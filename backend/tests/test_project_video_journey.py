@@ -285,7 +285,7 @@ def test_real_rs256_signed_token_through_project_status_route(enabled, monkeypat
     def sign(payload):
         return jwt.encode(payload, key, algorithm="RS256",
                           headers={"kid": "c42-test"})
-    with patch("project_oidc.jwt.PyJWKClient", return_value=jwks), \
+    with patch("project_oidc.CACHE.get", return_value=key.public_key()), \
          patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "require_project_role"), \
          TestClient(app) as client:

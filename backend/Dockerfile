@@ -75,3 +75,5 @@ COPY stage_a_runtime.py stage_a_runtime_cli.py notification_inbox.py .
 COPY paid_job_finalization.py .
 
 COPY notification_consumer.py paid_job_recovery.py .
+
+COPY project_signing_keys.py .

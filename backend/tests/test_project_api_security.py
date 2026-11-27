@@ -146,7 +146,7 @@ def test_modified_signature_rejected(configured, signing_key):
 def test_unregistered_identity_rejected(configured, signing_key):
     table = MagicMock()
     table.get_entity.side_effect = ResourceNotFoundError("missing")
-    with pytest.raises(ProjectIdentityError):
+    with pytest.raises(ProjectScopeDenied):
         verify_signed(configured, signing_key, table=table)
 
 
@@ -155,7 +155,7 @@ def test_inactive_identity_rejected(configured, signing_key):
     table.get_entity.return_value = {"active": False, "userId": uid()}
     jwks = MagicMock()
     jwks.get_signing_key_from_jwt.return_value = MagicMock(key=signing_key.public_key())
-    with pytest.raises(ProjectIdentityError):
+    with pytest.raises(ProjectScopeDenied):
         verify_project_token(
             signed_token(signing_key, claims()), table,
             jwks_client_factory=lambda _: jwks,
