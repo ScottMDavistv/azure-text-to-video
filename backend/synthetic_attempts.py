@@ -153,6 +153,14 @@ def repair_finalize(table,jid,store,*,enabled=False,expected_attempt,expected_et
             raise AttemptHeld('Completed artifact evidence inconsistent')
         return {'status':'completed','replayed':True,'event':'synthetic_completed'}
     if row.get('status')!='processing':raise AttemptHeld('Repair requires processing job')
+    # Validate local evidence before fencing: incomplete rows must remain untouched.
+    manifest(row)
+    try:
+        validate_id(row.get('executionOwnerToken'))
+    except (ValueError, TypeError):
+        raise AttemptHeld('Repair owner evidence incomplete') from None
+    if row.get('executionPhase') not in {'artifact_prepared', 'fenced'}:
+        raise AttemptHeld('Repair preparation evidence incomplete')
     token=str(uuid4())
     update(table,row,executionOwnerToken=token,executionPhase='fenced')
     attempt={'job_id':jid,'attempt_id':expected_attempt,'owner_token':token,

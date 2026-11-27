@@ -168,3 +168,29 @@ def test_finalize_write_rejected_preserves_existing_artifact_for_repair():
     assert table.get_entity('video',jid)['status']=='processing' and container.uploads==1
     table.update_entity=original
     assert repair(table,jid,store)['status']=='completed' and container.uploads==1
+
+@pytest.mark.parametrize('field,value', [
+    ('artifactExpectedName', None), ('artifactExpectedSha256', None),
+    ('artifactExpectedSha256', 'bad'), ('artifactExpectedBytes', True),
+    ('executionOwnerToken', None), ('executionOwnerToken', '*'),
+    ('executionPhase', 'rendering'), ('executionPhase', 'unknown'),
+    ('projectId', None), ('createdBy', None),
+])
+def test_repair_invalid_local_evidence_never_fences(field, value):
+    table,jid,container,store=context();a=claim(table,jid,now=NOW)
+    prepare_artifact(table,a,MP4,now=NOW)
+    table.rows['video',jid][field]=value
+    writes=table.writes
+    before=table.get_entity('video',jid)
+    with pytest.raises((AttemptHeld,ValueError,TypeError)):
+        repair(table,jid,store)
+    assert table.writes==writes and table.get_entity('video',jid)==before
+    assert container.uploads==0
+
+def test_repair_missing_manifest_never_fences():
+    table,jid,container,store=context();claim(table,jid,now=NOW)
+    writes=table.writes
+    with pytest.raises(AttemptHeld):
+        repair(table,jid,store)
+    assert table.writes==writes
+    assert table.get_entity('video',jid)['executionPhase']=='rendering'

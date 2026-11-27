@@ -206,7 +206,7 @@ def authorized_video(project_id, job_id, authorization):
     job = authorized_job(table, str(project_id), str(job_id), actor)
     if job.get("status") != "completed":
         raise HTTPException(409, "Video generation is not completed")
-    return get_video_resource(str(job_id))
+    return get_video_resource(str(job_id), authorized_job=job)
 
 @router.get("/{project_id}/jobs/{job_id}/video/metadata")
 def project_video_metadata(project_id: UUID, job_id: UUID,

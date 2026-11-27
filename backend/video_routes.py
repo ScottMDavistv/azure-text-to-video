@@ -15,6 +15,7 @@ import hmac
 import os
 from uuid import UUID
 
+from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceNotFoundError
 from azure.storage.blob import BlobServiceClient
 from fastapi import APIRouter, Header, HTTPException
@@ -80,7 +81,7 @@ def normalize_job_id(job_id):
         ) from None
 
 
-def get_video_resource(job_id):
+def get_video_resource(job_id, *, authorized_job=None):
     """
     Resolve a completed job to its private blob.
 
@@ -90,12 +91,17 @@ def get_video_resource(job_id):
     job_id = normalize_job_id(job_id)
 
     try:
-        table = storage.get_jobs_table_client()
-
-        job = table.get_entity(
-            partition_key="video",
-            row_key=job_id,
-        )
+        if authorized_job is None:
+            table = storage.get_jobs_table_client()
+            job = table.get_entity(partition_key="video", row_key=job_id)
+            # Even malformed/empty scope markers cannot fall back to legacy access.
+            if any(key in job for key in ("projectId", "createdBy", "executionAttemptId",
+                                          "executionOwnerToken", "artifactExpectedName")):
+                raise HTTPException(404, "Video job not found")
+        else:
+            job = authorized_job
+            if job.get("RowKey") != job_id or job.get("PartitionKey") != "video":
+                raise HTTPException(409, "Artifact identity unverified")
 
     except ResourceNotFoundError:
         raise HTTPException(
@@ -185,11 +191,16 @@ def get_video_resource(job_id):
             detail="Video exceeds delivery size limit",
         )
 
+    tag = properties.etag
+    if (type(tag) is not str or not tag or tag.strip() != tag or tag == "*"
+            or any(ord(char) < 33 or ord(char) > 126 for char in tag)):
+        raise HTTPException(409, "Artifact version unverified")
+
     return {
         "job_id": job_id,
         "blob_name": blob_name,
         "size_bytes": size,
-        "etag": properties.etag,
+        "etag": tag,
         "blob": blob,
     }
 
@@ -223,7 +234,8 @@ def stream_video(
     def video_chunks():
         downloaded = 0
         downloader = resource["blob"].download_blob(
-            max_concurrency=1,
+            max_concurrency=1, etag=resource["etag"],
+            match_condition=MatchConditions.IfNotModified,
         )
 
         for chunk in downloader.chunks():
