@@ -25,7 +25,7 @@ def _job_id(value):
         raise SubmissionBlocked("Invalid video job ID") from exc
 
 
-def create_intent(table, job_id):
+def create_intent(table, job_id, *, binding=None):
     """Create at most one submission intent per job."""
     job_id = _job_id(job_id)
 
@@ -38,6 +38,11 @@ def create_intent(table, job_id):
             timezone.utc
         ).isoformat(),
     }
+
+    if binding is not None:
+        if type(binding) is not dict or set(binding) != {"modelId", "projectId", "ownerId", "profile", "promptHash"}:
+            raise SubmissionBlocked("Invalid submission binding")
+        entity.update(binding)
 
     try:
         table.create_entity(entity)
@@ -72,6 +77,9 @@ def claim_intent(table, job_id):
             "Submission already claimed or unresolved"
         )
 
+    tag = getattr(entity, "metadata", {}).get("etag")
+    if not isinstance(tag, str) or not tag.strip() or tag.strip() == "*":
+        raise SubmissionBlocked("Specific submission ETag required")
     updated = dict(entity)
     updated["state"] = "submitting"
 

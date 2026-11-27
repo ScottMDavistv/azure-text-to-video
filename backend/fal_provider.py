@@ -32,7 +32,7 @@ def validate_model_id(model_id):
 
     model_id = model_id.strip()
 
-    if not MODEL_PATTERN.fullmatch(model_id):
+    if model_id != "wan/v2.6/text-to-video" and not MODEL_PATTERN.fullmatch(model_id):
         raise ValueError("Invalid Fal model ID")
 
     return model_id
@@ -69,9 +69,13 @@ class FalQueueClient:
         api_key=None,
         session=None,
         timeout=30,
+        one_clip=False,
     ):
         selected = model_id or os.getenv("FAL_MODEL_ID", "")
         self.model_id = validate_model_id(selected)
+        self.one_clip = one_clip is True
+        if self.one_clip and self.model_id != "wan/v2.6/text-to-video":
+            raise ValueError("One-clip model mismatch")
 
         self.api_key = (
             api_key
@@ -83,16 +87,24 @@ class FalQueueClient:
             raise ValueError("Fal API key is required")
 
         self.session = session or requests.Session()
+        if self.one_clip and isinstance(self.session, requests.Session):
+            self.session.trust_env = False
+            if any(a.max_retries.total != 0 for a in self.session.adapters.values()):
+                raise ValueError("One-clip transport retries prohibited")
         self.timeout = timeout
 
         if timeout <= 0:
             raise ValueError("Timeout must be positive")
 
     def _headers(self):
-        return {
+        headers = {
             "Authorization": f"Key {self.api_key}",
             "Content-Type": "application/json",
         }
+        if self.one_clip:
+            headers.update({"X-Fal-No-Retry": "1", "X-Fal-Store-IO": "0",
+                            "x-app-fal-disable-fallback": "true"})
+        return headers
 
     def _request(self, method, url, **kwargs):
         validate_queue_url(url)
@@ -148,7 +160,7 @@ class FalQueueClient:
         result = self._request(
             "POST",
             url,
-            json={"prompt": prompt},
+            json=one_clip_body(prompt) if self.one_clip else {"prompt": prompt},
         )
 
         if not result.get("request_id"):
@@ -161,6 +173,8 @@ class FalQueueClient:
             if result.get(key):
                 validate_queue_url(result[key])
 
+        if self.one_clip:
+            validate_one_clip_submission(result)
         return result
 
     def status(self, status_url):
@@ -216,3 +230,33 @@ def extract_video_url(result):
         )
 
     return url
+
+
+ONE_CLIP_MODEL = "wan/v2.6/text-to-video"
+
+
+def one_clip_body(prompt):
+    prompt = validate_prompt(prompt)
+    if len(prompt) > 1500:
+        raise ValueError("One-clip prompt exceeds profile")
+    return {"prompt": prompt, "duration": "5", "resolution": "720p",
+            "aspect_ratio": "16:9", "enable_safety_checker": True,
+            "enable_prompt_expansion": False, "multi_shots": False}
+
+
+def one_clip_urls(request_id):
+    from uuid import UUID
+    try:
+        if str(UUID(request_id)) != request_id:
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Invalid one-clip request identity") from None
+    root = "https://queue.fal.run/wan/v2.6/requests/" + request_id
+    return root + "/status", root
+
+
+def validate_one_clip_submission(result):
+    status_url, response_url = one_clip_urls(result.get("request_id"))
+    if (result.get("status_url") != status_url or result.get("response_url") != response_url
+            or result.get("status") not in {"IN_QUEUE", "IN_PROGRESS", "COMPLETED"}):
+        raise ValueError("One-clip queue binding rejected")

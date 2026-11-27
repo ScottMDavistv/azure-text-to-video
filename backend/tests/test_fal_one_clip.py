@@ -1,0 +1,83 @@
+import json
+from uuid import uuid4
+import pytest
+from one_clip_fixtures import context
+from budgeted_worker_service import process_one_clip_job
+from fal_one_clip import OneClipHeld
+from provider_submission_ledger import read_intent
+
+
+def test_fixed_wire_profile_and_restart_only_get(monkeypatch):
+    args,wire=context(monkeypatch)
+    assert process_one_clip_job(**args)['status']=='awaiting_private_validation'
+    assert process_one_clip_job(**args)['status']=='awaiting_private_validation'
+    posts=[c for c in wire.calls if c[0]=='POST'];assert len(posts)==1
+    _,url,kw=posts[0]
+    assert url=='https://queue.fal.run/wan/v2.6/text-to-video'
+    assert kw['json']==dict(prompt='Benign ocean waves',duration='5',resolution='720p',aspect_ratio='16:9',enable_safety_checker=True,enable_prompt_expansion=False,multi_shots=False)
+    assert kw['headers']['X-Fal-No-Retry']=='1'
+    assert kw['headers']['X-Fal-Store-IO']=='0'
+    assert kw['headers']['x-app-fal-disable-fallback']=='true'
+    assert kw['allow_redirects'] is False
+    intent=read_intent(args['submission_table'],args['job_id'])
+    assert intent['modelId']=='wan/v2.6/text-to-video'
+    assert intent['projectId']==args['project_id'] and intent['ownerId']==args['owner_id']
+
+
+def test_lost_post_held_never_reposted(monkeypatch,capsys):
+    args,wire=context(monkeypatch);wire.lost=True
+    for _ in range(2):
+        with pytest.raises(OneClipHeld) as error:process_one_clip_job(**args)
+        assert 'SECRET' not in str(error.value) and error.value.__suppress_context__
+    assert len(wire.calls)==1
+    assert read_intent(args['submission_table'],args['job_id'])['state']=='submitting'
+    assert not capsys.readouterr().out
+
+@pytest.mark.parametrize('change', ['disabled','scope','owner','lane','reservation','auth','wildcard','profile','readiness'])
+def test_preconditions_no_post(monkeypatch,change):
+    args,wire=context(monkeypatch);row=args['jobs_table'].rows['video',args['job_id']]
+    if change=='disabled':args['enabled']=False
+    if change=='scope':args['project_id']=str(uuid4())
+    if change=='owner':args['owner_id']=str(uuid4())
+    if change=='lane':row['dispatchQueueType']='synthetic'
+    if change=='profile':row['oneClipProfile']='other'
+    if change=='reservation':args['finance_table'].rows.clear()
+    if change=='auth':args['authorize_job']=lambda *a:False
+    if change=='wildcard':args['jobs_table'].tags['video',args['job_id']]='*'
+    if change=='readiness':
+        from worker_readiness import require_worker_readiness
+        monkeypatch.setattr('fal_one_clip.require_worker_readiness',require_worker_readiness)
+    with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert not wire.calls
+
+@pytest.mark.parametrize('change',['wrong_id','error','cancel','bad_state','missing_video','expired','wrong_result_id','wrong_url'])
+def test_queue_completed_not_media(monkeypatch,change):
+    args,wire=context(monkeypatch)
+    if change=='wrong_id':wire.status['request_id']=str(uuid4())
+    if change=='error':wire.status['error']='SECRET'
+    if change=='cancel':wire.status['cancelled']=True
+    if change=='bad_state':wire.status['status']='SECRET'
+    if change=='missing_video':wire.result={}
+    if change=='expired':wire.result_status=404
+    if change=='wrong_result_id':wire.result['request_id']=str(uuid4())
+    if change=='wrong_url':wire.submission['response_url']+='?secret=x'
+    for _ in range(2):
+        with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert sum(c[0]=='POST' for c in wire.calls)==1
+    assert args['jobs_table'].rows['video',args['job_id']]['status']=='processing'
+
+
+def test_pending_and_binding_drift(monkeypatch):
+    args,wire=context(monkeypatch);wire.status['status']='IN_PROGRESS'
+    assert process_one_clip_job(**args)['status']=='provider_pending'
+    args['submission_table'].rows['fal-submission-intents',args['job_id']]['modelId']='other'
+    n=len(wire.calls)
+    with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert len(wire.calls)==n
+
+
+def test_duplicate_claim_no_second_post(monkeypatch):
+    args,wire=context(monkeypatch);process_one_clip_job(**args)
+    args['jobs_table'].rows['video',args['job_id']]['status']='queued'
+    with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert sum(c[0]=='POST' for c in wire.calls)==1
