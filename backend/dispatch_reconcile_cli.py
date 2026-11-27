@@ -103,12 +103,19 @@ def run_cli(argv=None):
                       help="offline safety preflight only")
     mode.add_argument("--run-once", action="store_true",
                       help="opt-in queued dispatch reconciliation")
+    parser.add_argument("--lane", choices=("legacy", "synthetic"), default="legacy")
     parser.add_argument("--batch-size", type=int, default=25)
     parser.add_argument("--max-pages", type=int, default=20)
     args = parser.parse_args(argv)
 
     # Fail closed before establishing any Azure client.
-    validate_safe_defaults()
+    if args.lane == "legacy":
+        validate_safe_defaults()
+    else:
+        from synthetic_job_renderer import assert_offline
+        assert_offline()
+        if any(os.getenv(name, "").strip() for name in ("FAL_KEY", "FAL_API_KEY")):
+            raise RuntimeError("Paid credentials prohibited during synthetic recovery")
     if (os.getenv("VIDEO_RENDER_PROVIDER", "disabled").strip().lower()
             != "disabled"
             or os.getenv("ENABLE_LIVE_VIDEO_RENDERING", "").strip().lower()
@@ -123,7 +130,14 @@ def run_cli(argv=None):
     if os.getenv("ENABLE_DISPATCH_RECONCILIATION", "").lower() != "true":
         parser.error("live queue reconciliation requires explicit enable flag")
     logging.basicConfig(level=logging.INFO)
-    result = run_once(batch_size=args.batch_size, max_pages=args.max_pages)
+    reconcile = None
+    if args.lane == "synthetic":
+        if os.getenv("ENABLE_SYNTHETIC_DISPATCH_RECONCILIATION", "") != "true":
+            parser.error("synthetic recovery requires explicit separate enable flag")
+        from synthetic_worker_cli import require_synthetic_readiness
+        require_synthetic_readiness()
+        reconcile = lambda **kw: reconcile_queued_jobs(lane="synthetic", **kw)
+    result = run_once(batch_size=args.batch_size, max_pages=args.max_pages, reconcile=reconcile)
     return 2 if result["alert"] else 0
 
 
