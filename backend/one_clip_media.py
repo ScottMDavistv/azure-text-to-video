@@ -22,11 +22,11 @@ def _limits():
     resource.setrlimit(resource.RLIMIT_AS, (1024*1024*1024, 1024*1024*1024))
 
 
-def _tool(args, directory):
+def _tool(args, directory, *, stdin=subprocess.DEVNULL):
     # Fixed executable arguments, local file protocol only, no inherited creds.
     with tempfile.TemporaryFile(dir=directory) as out, tempfile.TemporaryFile(dir=directory) as err:
         try:
-            result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+            result = subprocess.run(args, stdin=stdin, stdout=out, stderr=err,
                 timeout=20, env={'PATH':os.defpath}, preexec_fn=_limits, check=False)
             if result.returncode != 0:
                 raise ClipMediaRejected('Media decode rejected')
@@ -35,6 +35,47 @@ def _tool(args, directory):
             return data
         except (OSError, subprocess.SubprocessError):
             raise ClipMediaRejected('Local media validator unavailable or bounded out') from None
+
+
+
+def _h264_square_pixels(path, directory, frame_count):
+    # MP4 pasp can override even decoded frame SAR. Demux without re-encoding,
+    # then decode elementary H.264 independently of all container aspect metadata.
+    # Raw bytes travel only through a bounded OS pipe, not a large temporary file.
+    producer = None
+    with tempfile.TemporaryFile(dir=directory) as err:
+        try:
+            producer = subprocess.Popen(['/usr/bin/ffmpeg','-v','error','-xerror',
+                '-nostdin','-threads','1','-protocol_whitelist','file,pipe',
+                '-i',str(path),'-map','0:v:0','-c:v','copy',
+                '-bsf:v','h264_mp4toannexb','-f','h264','pipe:1'],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                env={'PATH':os.defpath}, preexec_fn=_limits)
+            frames = json.loads(_tool(['/usr/bin/ffprobe','-v','error','-threads','1',
+                '-protocol_whitelist','pipe','-f','h264','-select_streams','v:0',
+                '-show_frames','-show_entries','frame=sample_aspect_ratio',
+                '-of','json','pipe:0'],directory,stdin=producer.stdout))['frames']
+            if producer.wait(timeout=1) != 0:
+                raise ClipMediaRejected('H264 aspect evidence rejected')
+            # Missing/unspecified VUI SAR is not evidence of square pixels.
+            # Every decoded frame must agree, including any later SPS changes.
+            if (not isinstance(frames, list) or len(frames) != frame_count
+                    or any(frame.get('sample_aspect_ratio') != '1:1' for frame in frames)):
+                raise ClipMediaRejected('H264 square-pixel evidence rejected')
+        except ClipMediaRejected:
+            raise
+        except Exception:
+            raise ClipMediaRejected('H264 aspect evidence unavailable') from None
+        finally:
+            if producer is not None:
+                if producer.stdout is not None:
+                    producer.stdout.close()
+                if producer.poll() is None:
+                    producer.kill()
+                try:
+                    producer.wait(timeout=2)
+                except subprocess.SubprocessError:
+                    raise ClipMediaRejected('H264 validator cleanup rejected') from None
 
 
 def validate_one_clip(data):
@@ -114,6 +155,7 @@ def validate_one_clip(data):
                 end = start + span
             if not 4.8 <= end <= 5.2 or abs(end - video_duration) > 0.05:
                 raise ClipMediaRejected('Decoded video duration rejected')
+            _h264_square_pixels(path, temp, len(decoded))
             _tool(['/usr/bin/ffmpeg','-v','error','-xerror','-nostdin','-threads','1',
                 '-protocol_whitelist','file,pipe','-i',str(path),'-map','0','-f','null','-'],temp)
         return {'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data),

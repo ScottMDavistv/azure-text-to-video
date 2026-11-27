@@ -147,3 +147,88 @@ def test_real_rotation_remains_rejected(tmp_path,clip):
     source=tmp_path/'source.mp4';source.write_bytes(clip);target=tmp_path/'rotated.mp4'
     subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin','-display_rotation','90','-i',str(source),'-c','copy',str(target)],check=True,timeout=30,capture_output=True,env={'PATH':'/usr/bin:/bin'})
     with pytest.raises(ClipMediaRejected):validate_one_clip(target.read_bytes())
+
+
+@pytest.mark.parametrize('sar',['1','4/3','0'])
+def test_real_h264_aspect_evidence_agrees_with_container(tmp_path,sar,monkeypatch):
+    import json
+    import struct
+    import one_clip_media
+    source=tmp_path/'sps.mp4';path=tmp_path/'container-square.mp4'
+    subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin','-f','lavfi','-i',
+        'color=c=blue:s=1280x720:r=24:d=5','-vf','setsar='+sar,
+        '-c:v','libx264','-threads','1','-pix_fmt','yuv420p',str(source)],
+        check=True,timeout=30,capture_output=True,env={'PATH':'/usr/bin:/bin'})
+    if sar=='4/3':
+        # Alter only the container pasp; leave the encoded SPS and samples intact.
+        data=source.read_bytes();old=b'pasp'+struct.pack('>II',4,3)
+        assert data.count(old)==1
+        path.write_bytes(data.replace(old,b'pasp'+struct.pack('>II',1,1)))
+    elif sar=='0':
+        # Missing SPS SAR is unspecified, not implicitly square. Supply a square
+        # container declaration without re-encoding to test this distinction.
+        subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin','-i',str(source),
+            '-c:v','copy','-aspect','16:9',str(path)],check=True,timeout=30,
+            capture_output=True,env={'PATH':'/usr/bin:/bin'})
+    else:path.write_bytes(source.read_bytes())
+    probe=json.loads(one_clip_media._tool(['/usr/bin/ffprobe','-v','error',
+        '-show_entries','stream=sample_aspect_ratio,display_aspect_ratio',
+        '-of','json',str(path)],tmp_path))['streams'][0]
+    assert probe['sample_aspect_ratio']=='1:1'
+    assert probe['display_aspect_ratio']=='16:9'
+    if sar=='1':assert validate_one_clip(path.read_bytes())['duration_ms']==5000
+    else:
+        with pytest.raises(ClipMediaRejected,match='H264 square-pixel evidence rejected'):
+            validate_one_clip(path.read_bytes())
+        args,wire=context(monkeypatch);container=Container()
+        args.update(artifact_writer=PrivateOneClipWriter(container),media_session=Download(path.read_bytes()))
+        with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+        assert container.writes==0
+        row=args['jobs_table'].rows['video',args['job_id']]
+        assert row['status']=='processing' and 'blobName' not in row
+        assert sum(c[0]=='POST' for c in wire.calls)==1
+
+
+@pytest.mark.parametrize('fault',['missing','unspecified','nonsquare','late_conflict',
+    'wrong_type','wrong_count','empty','malformed','unreadable','timeout'])
+def test_h264_aspect_unknown_and_ambiguous_fail_closed(monkeypatch,clip,fault):
+    import json
+    import one_clip_media
+    original=one_clip_media._tool
+    processes=[]
+    popen=one_clip_media.subprocess.Popen
+    def tracked(*args,**kwargs):
+        proc=popen(*args,**kwargs);processes.append(proc);return proc
+    monkeypatch.setattr(one_clip_media.subprocess,'Popen',tracked)
+    def probe(args,directory,**kwargs):
+        if fault=='timeout' and '-f' in args and 'h264' in args:
+            raise subprocess.TimeoutExpired('SECRET_SENTINEL',20)
+        data=original(args,directory,**kwargs)
+        if '-f' not in args or 'h264' not in args:return data
+        if fault=='unreadable':raise OSError('SECRET_SENTINEL')
+        if fault=='malformed':return b'SECRET_SENTINEL'
+        value=json.loads(data);frames=value['frames']
+        if fault=='missing':frames[0].pop('sample_aspect_ratio')
+        if fault=='unspecified':frames[0]['sample_aspect_ratio']='N/A'
+        if fault=='nonsquare':frames[0]['sample_aspect_ratio']='4:3'
+        if fault=='late_conflict':frames[-1]['sample_aspect_ratio']='4:3'
+        if fault=='wrong_type':frames[0]['sample_aspect_ratio']={'secret':'SECRET_SENTINEL'}
+        if fault=='wrong_count':frames.pop()
+        if fault=='empty':value['frames']=[]
+        return json.dumps(value).encode()
+    monkeypatch.setattr(one_clip_media,'_tool',probe)
+    with pytest.raises(ClipMediaRejected) as error:validate_one_clip(clip)
+    assert 'SECRET_SENTINEL' not in str(error.value)
+    assert processes and all(p.poll() is not None for p in processes)
+    assert all(p.stdout is None or p.stdout.closed for p in processes)
+
+
+def test_h264_demux_unavailable_fails_closed(monkeypatch,clip):
+    import one_clip_media
+    original=one_clip_media.subprocess.Popen
+    def unavailable(args,**kwargs):
+        if 'h264_mp4toannexb' in args:raise OSError('SECRET_SENTINEL')
+        return original(args,**kwargs)
+    monkeypatch.setattr(one_clip_media.subprocess,'Popen',unavailable)
+    with pytest.raises(ClipMediaRejected) as error:validate_one_clip(clip)
+    assert str(error.value)=='H264 aspect evidence unavailable'
