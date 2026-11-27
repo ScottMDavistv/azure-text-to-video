@@ -102,6 +102,13 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
             intent_binding=expected)
     intent = read_intent(submission_table, job_id)
     status_url, result_url = require_binding(intent, expected)
+    if job.get('blobName'):
+        from storage import PrivateOneClipWriter
+        if (type(artifact_writer) is not PrivateOneClipWriter or job.get('artifactProfile') != PROFILE
+                or job.get('billingStatus') != 'awaiting_verified_charge'
+                or artifact_writer.verify(job_id, {'sha256':job.get('artifactSha256'), 'bytes':job.get('artifactBytes')}) != job['blobName']):
+            raise OneClipHeld('Stored media verification required')
+        return {'status':'awaiting_verified_charge','event':'one_clip_artifact_verified'}
     status = client.status(status_url)  # one bounded GET per invocation, no busy loop
     request_id = intent['providerRequestId']
     if status.get('request_id') != request_id:
