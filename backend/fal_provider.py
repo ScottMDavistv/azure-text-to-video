@@ -34,7 +34,7 @@ def validate_model_id(model_id):
 
     model_id = model_id.strip()
 
-    if model_id != "wan/v2.6/text-to-video" and not MODEL_PATTERN.fullmatch(model_id):
+    if not MODEL_PATTERN.fullmatch(model_id):
         raise ValueError("Invalid Fal model ID")
 
     return model_id
@@ -74,8 +74,8 @@ class FalQueueClient:
         one_clip=False,
     ):
         selected = model_id or os.getenv("FAL_MODEL_ID", "")
-        self.model_id = validate_model_id(selected)
         self.one_clip = one_clip is True
+        self.model_id = selected if self.one_clip and selected == "wan/v2.6/text-to-video" else validate_model_id(selected)
         if self.one_clip and self.model_id != "wan/v2.6/text-to-video":
             raise ValueError("One-clip model mismatch")
 
