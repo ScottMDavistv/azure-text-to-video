@@ -65,9 +65,9 @@ def context(monkeypatch):
     monkeypatch.setattr('fal_one_clip.require_worker_readiness',lambda:None)
     jid,pid,oid=[str(uuid4()) for _ in range(3)]
     jobs,fin,intents=Table(),Table(),Table()
-    jobs.create_entity({'PartitionKey':'video','RowKey':jid,'projectId':pid,'createdBy':oid,'prompt':'Benign ocean waves','status':'queued','dispatchQueueType':LANE,'oneClipProfile':PROFILE})
+    jobs.create_entity({'PartitionKey':'video','RowKey':jid,'projectId':pid,'createdBy':oid,'prompt':'Benign ocean waves','status':'queued','dispatchQueueType':LANE,'oneClipProfile':PROFILE,'oneClipCurrency':'USD'})
     for key in ['global:fal','project:'+pid]:
-        fin.create_entity({'PartitionKey':PARTITION,'RowKey':key,'ceilingCents':1000,'spentCents':0,'reservedCents':0})
-    reserve(fin,pid,jid,100)
+        fin.create_entity({'PartitionKey':PARTITION,'RowKey':key,'ceilingCents':1000,'spentCents':0,'reservedCents':0,'currency':'USD'})
+    reserve(fin,pid,jid,100,currency="USD")
     wire=Wire();client=FalQueueClient(model_id='wan/v2.6/text-to-video',api_key='offline-fixture-not-a-key',session=wire,one_clip=True)
     return dict(enabled=True,job_id=jid,project_id=pid,owner_id=oid,jobs_table=jobs,finance_table=fin,submission_table=intents,client=client,authorize_job=lambda *args:True),wire

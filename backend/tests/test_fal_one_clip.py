@@ -81,3 +81,26 @@ def test_duplicate_claim_no_second_post(monkeypatch):
     args['jobs_table'].rows['video',args['job_id']]['status']='queued'
     with pytest.raises(OneClipHeld):process_one_clip_job(**args)
     assert sum(c[0]=='POST' for c in wire.calls)==1
+
+
+def test_committed_provider_id_lost_ack_resumes_get(monkeypatch):
+    args,wire=context(monkeypatch);table=args['submission_table'];update=table.update_entity
+    def interrupted(**kw):
+        update(**kw)
+        if kw['entity']['state']=='submitted':raise RuntimeError('SECRET lost storage ACK')
+    monkeypatch.setattr(table,'update_entity',interrupted)
+    with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert read_intent(table,args['job_id'])['state']=='submitted'
+    assert process_one_clip_job(**args)['status']=='awaiting_private_validation'
+    assert sum(c[0]=='POST' for c in wire.calls)==1
+
+
+def test_two_workers_only_one_submit(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    args,wire=context(monkeypatch)
+    def run():
+        try:return process_one_clip_job(**args)
+        except OneClipHeld:return {'status':'held'}
+    with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(lambda _:run(),range(2)))
+    assert sum(c[0]=='POST' for c in wire.calls)==1
+    assert all(r['status'] in {'held','awaiting_private_validation'} for r in results)

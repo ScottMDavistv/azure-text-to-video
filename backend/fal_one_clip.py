@@ -11,7 +11,7 @@ from fal_provider import FalQueueClient, ONE_CLIP_MODEL, one_clip_body, one_clip
 from fal_safe_submission import submit_once
 from provider_submission_ledger import read_intent
 from fal_budget_guard import verify_job_reservation
-from finance_controls import check_id
+from finance_controls import check_id, load
 from worker_readiness import require_worker_readiness
 
 PROFILE = 'wan26-single-5s-720p-v1'
@@ -43,7 +43,7 @@ def authorized_job(jobs, job_id, project_id, owner_id, authorize):
     job = jobs.get_entity(partition_key='video', row_key=job_id)
     if (job.get('RowKey') != job_id or job.get('projectId') != project_id
             or job.get('createdBy') != owner_id or job.get('dispatchQueueType') != LANE
-            or job.get('oneClipProfile') != PROFILE):
+            or job.get('oneClipProfile') != PROFILE or job.get('oneClipCurrency') != 'USD'):
         raise OneClipHeld('Job scope or lane mismatch')
     if not callable(authorize) or authorize(job_id, project_id, owner_id) is not True:
         raise OneClipHeld('Job authorization required')
@@ -87,7 +87,8 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
     expected = binding(job)
     if job.get('status') not in {'queued', 'processing'}:
         raise OneClipHeld('Job not eligible')
-    if verify_job_reservation(finance_table, job_id, project_id) is not True:
+    if (load(finance_table, 'reservation:'+job_id).get('currency') != 'USD'
+            or verify_job_reservation(finance_table, job_id, project_id) is not True):
         raise OneClipHeld('Reservation required')
     if job['status'] == 'queued':
         from budgeted_worker_service import _claim_on_table
