@@ -44,10 +44,15 @@ audience, expiry, delegated-scope or active mapping check was removed.
 
 Header algorithm, bounded kid and token size are checked before fetch. Trusted URL
 comes only from existing exact single-tenant configuration, never token claims.
-Direct HTTPS transport has a five-second deadline budget, bounded 64KiB response,
-no proxy, redirects, retries or alternate endpoints. DNS/TLS are OS dependencies;
-a socket deadline cannot impose a hard wall-clock bound on a stuck system DNS
-resolver. No live DNS/network timing proof is claimed. Error text is fixed, no
+Direct HTTPS transport uses a five-second per-operation socket timeout and a
+monotonic deadline checked while reading the body, with a bounded 64KiB response,
+no proxy, redirects, retries or alternate endpoints. Five seconds is NOT a total
+wall-clock bound: name resolution, connection attempts across multiple resolved
+addresses, TLS handshake and response-header reads are not hard wall-clock
+bounded. A slow header phase can exceed the nominal budget before the body loop
+checks its deadline. No live transport timing proof is claimed. L2 cache-lock
+availability hardening and other optional findings remain deferred; runtime is
+unchanged by this test/documentation delta. Error text is fixed, no
 raw token/response/key or arbitrary exception output is exposed.
 
 401: invalid/unverifiable token or unknown key against a usable key set.
@@ -66,3 +71,35 @@ no claim about recalling already delivered bytes or interrupting an established
 response. No live Entra tenant, registration, consent, R11 or deployment checks.
 No SEC-04–06, settings, roles, reviewer dispatch, publication, installs or spending.
 Later fal work awaits parent acknowledgement and was not started.
+
+
+## Review correction evidence
+
+The signed HTTP fixture is parameterized over the intended API GUID audience and
+the retained legacy api:// audience. Missing Authorization is tested on all five
+real HTTP routes (401). Existing project without actor membership denies create
+(403) and the other routes without writes/send/media access. A second active
+project B has actual membership for actor A: requests for an existing A job through
+B return exactly 404 on status, queue, metadata and download after reading the
+job, with no disclosure or side effects. No token verifier or membership bypass.
+
+Historical labels: the original four-file focused selection was 52 passes; adding
+container packaging yielded 55 passes and one opt-in skip. They were different
+commands, not conflicting outcomes. This delta records current per-file counts
+and exact commands in its review package; prior full-suite results are historical
+and are not presented as a rerun of this test-only delta.
+
+Current focused results (installed real dependencies, outbound network blocked):
+
+| Test file | Passed | Skipped |
+|---|---:|---:|
+| test_identity_alignment.py | 11 | 0 |
+| test_signing_key_cache.py | 10 | 0 |
+| test_signed_project_http.py | 24 | 0 |
+| test_project_api_security.py | 24 | 0 |
+| test_container_packaging.py | 3 | 1 |
+| Total, five-file command | 72 | 1 |
+
+The four security files alone total 69 passes without skips. The packaging skip
+requires an explicit already-installed Azurite executable opt-in; no emulator
+was started for this delta. These results do not prove live Entra behavior.
