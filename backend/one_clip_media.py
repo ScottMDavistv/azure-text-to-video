@@ -53,7 +53,7 @@ def validate_one_clip(data):
         with tempfile.TemporaryDirectory(prefix='one-clip-') as temp:
             path=Path(temp)/'clip.mp4';path.write_bytes(data)
             probe=json.loads(_tool(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
-                '-show_entries','format=format_name,duration:stream=codec_type,codec_name,width,height,duration',
+                '-show_entries','format=format_name,duration:stream=codec_type,codec_name,width,height,duration,sample_rate,pix_fmt,sample_aspect_ratio,display_aspect_ratio:stream_side_data=rotation',
                 '-of','json',str(path)],temp))
             streams=probe.get('streams',[]);video=[s for s in streams if s.get('codec_type')=='video']
             audio=[s for s in streams if s.get('codec_type')=='audio']
@@ -64,10 +64,60 @@ def validate_one_clip(data):
                     or 'mp4' not in probe['format']['format_name'].split(',')
                     or not math.isfinite(duration) or not 4.8<=duration<=5.2):
                 raise ClipMediaRejected('Media profile rejected')
+            v = video[0]
+            video_duration = float(v['duration'])
+            if (not math.isfinite(video_duration) or not 4.8 <= video_duration <= 5.2
+                    or v.get('pix_fmt') != 'yuv420p'
+                    or v.get('sample_aspect_ratio') != '1:1'
+                    or v.get('display_aspect_ratio') != '16:9'
+                    or any(float(side.get('rotation', 0)) != 0 for side in v.get('side_data_list', []))):
+                raise ClipMediaRejected('Video track profile rejected')
+            for stream in audio:
+                audio_duration = float(stream['duration'])
+                if not math.isfinite(audio_duration) or not 4.8 <= audio_duration <= 5.2:
+                    raise ClipMediaRejected('Audio track duration rejected')
+                rate = int(stream['sample_rate'])
+                if not 8000 <= rate <= 96000:
+                    raise ClipMediaRejected('Audio sample rate rejected')
+                audio_frames = json.loads(_tool(['/usr/bin/ffprobe','-v','error',
+                    '-threads','1','-protocol_whitelist','file,pipe','-select_streams','a:0',
+                    '-show_frames','-show_entries','frame=best_effort_timestamp_time,nb_samples',
+                    '-of','json',str(path)],temp))['frames']
+                audio_end = 0.0
+                if not 1 <= len(audio_frames) <= 512:
+                    raise ClipMediaRejected('Decoded audio coverage rejected')
+                for frame in audio_frames:
+                    start = float(frame['best_effort_timestamp_time'])
+                    samples = frame['nb_samples']
+                    if (not math.isfinite(start) or type(samples) is not int
+                            or not 0 < samples <= 4096 or abs(start-audio_end) > 0.002):
+                        raise ClipMediaRejected('Decoded audio timeline rejected')
+                    audio_end = start + samples/rate
+                if not 4.8 <= audio_end <= 5.2 or abs(audio_end-audio_duration) > 0.15:
+                    raise ClipMediaRejected('Decoded audio duration rejected')
+
+            # show_frames decodes the video, unlike nb_frames/container metadata.
+            decoded = json.loads(_tool(['/usr/bin/ffprobe','-v','error',
+                '-threads','1','-protocol_whitelist','file,pipe','-select_streams','v:0',
+                '-show_frames','-show_entries','frame=best_effort_timestamp_time,pkt_duration_time,duration_time',
+                '-of','json',str(path)],temp))['frames']
+            if not 72 <= len(decoded) <= 312:
+                raise ClipMediaRejected('Decoded video coverage rejected')
+            end = 0.0
+            for frame in decoded:
+                start = float(frame['best_effort_timestamp_time'])
+                span = float(frame.get('duration_time', frame.get('pkt_duration_time')))
+                if (not math.isfinite(start) or not math.isfinite(span)
+                        or not 0 < span <= 0.1
+                        or abs(start - end) > 0.002):
+                    raise ClipMediaRejected('Decoded video timeline rejected')
+                end = start + span
+            if not 4.8 <= end <= 5.2 or abs(end - video_duration) > 0.05:
+                raise ClipMediaRejected('Decoded video duration rejected')
             _tool(['/usr/bin/ffmpeg','-v','error','-xerror','-nostdin','-threads','1',
                 '-protocol_whitelist','file,pipe','-i',str(path),'-map','0','-f','null','-'],temp)
         return {'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data),
-                'width':1280,'height':720,'duration_ms':round(duration*1000),'codec':'h264'}
+                'width':1280,'height':720,'duration_ms':round(end*1000),'codec':'h264'}
     except ClipMediaRejected:raise
     except Exception:raise ClipMediaRejected('Media profile rejected') from None
 

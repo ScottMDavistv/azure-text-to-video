@@ -113,3 +113,37 @@ def test_revocation_during_download_prevents_write(monkeypatch,clip):
     args.update(artifact_writer=PrivateOneClipWriter(container),media_session=download)
     with pytest.raises(OneClipHeld):process_one_clip_job(**args)
     assert container.writes==0
+
+@pytest.mark.parametrize('kind',['short_video_audio','one_frame_audio','short_audio','long_audio','yuv444p','nonsquare','sparse_video','held_single_frame','valid_audio'])
+def test_real_track_coverage_and_browser_profile(tmp_path,kind,monkeypatch):
+    path=tmp_path/'track.mp4'
+    video_duration = '1' if kind=='short_video_audio' else ('0.041667' if kind=='one_frame_audio' else '5')
+    rate='1/5' if kind=='held_single_frame' else ('1' if kind=='sparse_video' else '24')
+    args=['/usr/bin/ffmpeg','-v','error','-nostdin','-f','lavfi','-i',f'color=c=blue:s=1280x720:r={rate}:d={video_duration}']
+    if kind in ('short_video_audio','one_frame_audio','short_audio','long_audio','valid_audio'):
+        audio_duration='1' if kind=='short_audio' else ('6' if kind=='long_audio' else '5')
+        args+=['-f','lavfi','-i',f'anullsrc=r=48000:cl=stereo:d={audio_duration}','-c:a','aac']
+    if kind=='nonsquare':args+=['-vf','setsar=4/3']
+    args+=['-c:v','libx264','-threads','1','-pix_fmt','yuv444p' if kind=='yuv444p' else 'yuv420p','-movflags','+faststart',str(path)]
+    subprocess.run(args,check=True,timeout=30,capture_output=True,env={'PATH':'/usr/bin:/bin'})
+    if kind=='valid_audio':assert validate_one_clip(path.read_bytes())['duration_ms']==5000
+    else:
+        with pytest.raises(ClipMediaRejected):validate_one_clip(path.read_bytes())
+        if kind in ('short_video_audio','one_frame_audio'):
+            import json
+            probe=json.loads(subprocess.check_output(['/usr/bin/ffprobe','-v','error','-show_entries','format=duration:stream=codec_type,duration','-of','json',str(path)],env={'PATH':'/usr/bin:/bin'},timeout=10))
+            assert float(probe['format']['duration'])==5.0
+            assert float(next(s for s in probe['streams'] if s['codec_type']=='video')['duration'])<=1.0
+            args,wire=context(monkeypatch);container=Container()
+            args.update(artifact_writer=PrivateOneClipWriter(container),media_session=Download(path.read_bytes()))
+            with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+            assert container.writes==0
+            row=args['jobs_table'].rows['video',args['job_id']]
+            assert row['status']=='processing' and 'blobName' not in row
+
+
+
+def test_real_rotation_remains_rejected(tmp_path,clip):
+    source=tmp_path/'source.mp4';source.write_bytes(clip);target=tmp_path/'rotated.mp4'
+    subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin','-display_rotation','90','-i',str(source),'-c','copy',str(target)],check=True,timeout=30,capture_output=True,env={'PATH':'/usr/bin:/bin'})
+    with pytest.raises(ClipMediaRejected):validate_one_clip(target.read_bytes())
