@@ -75,3 +75,6 @@ COPY stage_a_runtime.py stage_a_runtime_cli.py notification_inbox.py .
 COPY paid_job_finalization.py .
 
 COPY notification_consumer.py paid_job_recovery.py .
+
+# Inert one-clip adapter dependencies; no entrypoint or readiness activation.
+COPY fal_one_clip.py one_clip_media.py one_clip_receipts.py one_clip_events.py .
