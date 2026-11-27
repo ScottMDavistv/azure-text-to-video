@@ -45,7 +45,7 @@ def test_cross_job_type_or_missing_owner_rejected(config):
     table = Mock()
     table.get_entity.return_value = {**owned_job(), "createdBy": None}
     with patch.object(synthetic, "get_jobs_table_client", return_value=table), \
-         patch.object(synthetic, "process_synthetic_job") as worker, \
+         patch.object(synthetic, "process_attempted_synthetic_job") as worker, \
          pytest.raises(SyntheticRenderError):
         synthetic.process_owned_synthetic_job(JID)
     worker.assert_not_called()
@@ -56,12 +56,12 @@ def test_owned_job_calls_only_validated_renderer_and_private_writer(config):
     renderer = Mock(return_value=b"synthetic-mp4")
     writer = Mock(return_value="renders/" + JID + ".mp4")
     with patch.object(synthetic, "get_jobs_table_client", return_value=table), \
-         patch.object(synthetic, "process_synthetic_job",
+         patch.object(synthetic, "process_attempted_synthetic_job",
                       return_value={"status": "completed"}) as worker:
         result = synthetic.process_owned_synthetic_job(
             JID, renderer=renderer, artifact_writer=writer)
     assert result["status"] == "completed"
-    worker.assert_called_once_with(JID, renderer, artifact_writer=writer)
+    worker.assert_called_once_with(JID, renderer, table=table, store=writer)
 
 def test_worker_never_autoruns_with_no_once_flag(config):
     with patch.object(synthetic, "run_once") as worker:

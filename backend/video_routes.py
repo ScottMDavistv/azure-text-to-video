@@ -126,6 +126,15 @@ def get_video_resource(job_id):
     )
 
     blob_name = f"renders/{job_id}.mp4"
+    if job.get("executionAttemptId"):
+        from synthetic_attempts import manifest
+        try:
+            expected = manifest(job)
+            if job.get('blobName') != expected['name'] or job.get('artifactSha256') != expected['sha256']:
+                raise ValueError('Inconsistent artifact')
+            blob_name = expected['name']
+        except Exception:
+            raise HTTPException(409, 'Artifact identity unverified') from None
 
     try:
         service = BlobServiceClient(
@@ -154,6 +163,10 @@ def get_video_resource(job_id):
             detail="Video storage unavailable",
         ) from None
 
+    if job.get('executionAttemptId'):
+        from synthetic_artifacts import metadata
+        if properties.metadata != metadata(expected) or properties.size != expected['bytes']:
+            raise HTTPException(409, 'Artifact storage evidence changed')
     size = properties.size
 
     if (

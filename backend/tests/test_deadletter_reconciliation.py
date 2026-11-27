@@ -30,6 +30,7 @@ def make_job(status):
     entity.__getitem__.side_effect = {
         "status": status,
     }.__getitem__
+    entity.get.side_effect = {"status": status}.get
     entity.metadata = {"etag": 'W/"12345"'}
     return entity
 

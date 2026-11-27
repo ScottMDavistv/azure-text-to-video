@@ -23,6 +23,7 @@ import job_queue
 import jobs
 import project_video_routes
 import storage
+import video_routes
 import synthetic_worker_cli
 from main import app
 from project_access import Actor
@@ -67,11 +68,14 @@ def journey(monkeypatch):
                 try:
                     # Replace only the service/identity boundaries. All state
                     # transitions, queue I/O, rendering and blob I/O are real.
-                    for module in (jobs, project_video_routes, synthetic_worker_cli):
+                    for module in (jobs, project_video_routes, synthetic_worker_cli, storage):
                         monkeypatch.setattr(module, "get_jobs_table_client", lambda: table)
                     for module in (job_queue, synthetic_worker_cli):
                         monkeypatch.setattr(module, "get_synthetic_queue_client", lambda: queue)
                     monkeypatch.setattr(storage, "get_blob_container_client", lambda: container)
+                    monkeypatch.setattr(storage, "get_credential", lambda: None)
+                    monkeypatch.setattr(video_routes, "BlobServiceClient", lambda **kwargs: blobs)
+                    monkeypatch.setenv("AZURE_BLOB_CONTAINER", container.container_name)
                     monkeypatch.setattr(project_video_routes, "verify_project_token",
                                         lambda token, store: Actor(user_id, True))
                     monkeypatch.setattr(project_video_routes, "require_project_role",
@@ -94,7 +98,7 @@ def accept_prompt(client, base):
     return job_id, f"{base}/{job_id}"
 
 
-def test_prompt_to_private_mp4_and_retries(journey, tmp_path):
+def test_prompt_to_private_mp4_and_retries(journey, tmp_path, monkeypatch):
     client, base, table, queue, container = journey
     job_id, job_url = accept_prompt(client, base)
     queue_url = f"{job_url}/queue"
@@ -122,7 +126,8 @@ def test_prompt_to_private_mp4_and_retries(journey, tmp_path):
     assert client.get(job_url).json()["status"] == "completed"
     assert synthetic_worker_cli.run_once()["status"] == "empty"
 
-    blob_name = f"renders/{job_id}.mp4"
+    row = table.get_entity("video", job_id)
+    blob_name = f"renders/{job_id}/attempts/{row['executionAttemptId']}.mp4"
     assert table.get_entity("video", job_id)["blobName"] == blob_name
     blob = container.get_blob_client(blob_name)
     properties = blob.get_blob_properties()
@@ -134,6 +139,15 @@ def test_prompt_to_private_mp4_and_retries(journey, tmp_path):
 
     mp4 = tmp_path / "published.mp4"
     mp4.write_bytes(blob.download_blob().readall())
+    monkeypatch.setenv("ENABLE_VIDEO_DOWNLOADS", "true")
+    playback = client.get(f"{job_url}/video")
+    assert playback.status_code == 200 and playback.content == mp4.read_bytes()
+    from fastapi import HTTPException
+    def deny_membership(*args): raise HTTPException(403, "Access denied")
+    with monkeypatch.context() as denied:
+        denied.setattr(project_video_routes, "require_project_role", deny_membership)
+        assert client.get(f"{job_url}/video").status_code == 403
+
     probe = json.loads(subprocess.check_output([
         "ffprobe", "-v", "error", "-show_entries",
         "format=duration:stream=codec_name,codec_type", "-of", "json", str(mp4),
@@ -170,11 +184,12 @@ def test_worker_ffmpeg_failure_is_visible_and_not_republished(journey):
         assert args[0] == "ffmpeg"
         return subprocess.run(["ffmpeg", "-ticket86-invalid-option"], **kwargs)
 
-    with pytest.raises(SyntheticRenderError, match="rendering or inspection failed"):
+    from synthetic_attempts import AttemptHeld
+    with pytest.raises(AttemptHeld):
         synthetic_worker_cli.run_once(renderer=partial(render_scene_plan, runner=failing_ffmpeg))
     row = table.get_entity("video", job_id)
     assert row["failedAt"]
-    assert row["errorType"] == "SyntheticRenderError"
+    assert row["errorType"] == "RenderFailed"
     status = client.get(job_url).json()
     assert status["status"] == "failed"
     assert status["error_type"] == "RenderFailed"

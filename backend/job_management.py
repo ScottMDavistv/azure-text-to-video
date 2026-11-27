@@ -195,13 +195,11 @@ def cancel_job(
             "Only created or queued jobs can be cancelled"
         )
 
-    metadata = getattr(entity, "metadata", None) or {}
-    etag = metadata.get("etag")
-
-    if not etag:
-        raise JobConflictError(
-            "Cannot cancel job without a valid ETag"
-        )
+    from jobs import concurrency_etag, JobTransitionConflict
+    try:
+        etag = concurrency_etag(entity)
+    except JobTransitionConflict:
+        raise JobConflictError("Cannot cancel job without a specific ETag") from None
 
     cancelled_at = (
         now or datetime.now(timezone.utc)

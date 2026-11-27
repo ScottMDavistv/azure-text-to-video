@@ -38,6 +38,8 @@ def transition_job(job_id, next_status, **fields):
 
     table = get_jobs_table_client()
     entity = table.get_entity(partition_key="video", row_key=str(job_id))
+    if entity.get("executionAttemptId"):
+        raise JobTransitionConflict("Attempt-scoped finalizer required")
     current_status = entity["status"]
 
     if next_status not in VALID_TRANSITIONS.get(current_status, set()):
@@ -76,6 +78,8 @@ def claim_job(job_id):
     """
     table = get_jobs_table_client()
     entity = table.get_entity(partition_key="video", row_key=str(job_id))
+    if entity.get("executionAttemptId") or entity.get("dispatchQueueType") == "synthetic":
+        raise JobTransitionConflict("Dedicated synthetic attempt claim required")
     if entity["status"] != "queued":
         return None
 

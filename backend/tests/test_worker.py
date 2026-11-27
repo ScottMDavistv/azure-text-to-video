@@ -23,6 +23,7 @@ def test_created_to_queued():
     with patch("jobs.get_jobs_table_client") as mock_client:
         entity = MagicMock()
         entity.__getitem__.side_effect = {"status": "created"}.__getitem__
+        entity.get.side_effect = {"status": "created"}.get
         entity.metadata = {"etag": 'W/"1"'}
         mock_client.return_value.get_entity.return_value = entity
 

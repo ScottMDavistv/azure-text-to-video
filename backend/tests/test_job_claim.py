@@ -14,6 +14,7 @@ def make_entity(status):
         "status": status,
         "prompt": "Cinematic sunset",
     }.__getitem__
+    entity.get.side_effect = {"status": status}.get
     entity.metadata = {"etag": 'W/"12345"'}
     return entity
 

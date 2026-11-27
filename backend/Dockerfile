@@ -75,3 +75,8 @@ COPY stage_a_runtime.py stage_a_runtime_cli.py notification_inbox.py .
 COPY paid_job_finalization.py .
 
 COPY notification_consumer.py paid_job_recovery.py .
+
+# Synthetic attempt finalization dependencies; no entrypoint activation.
+COPY synthetic_attempts.py synthetic_artifacts.py .
+
+COPY synthetic_worker_cli.py synthetic_job_renderer.py .

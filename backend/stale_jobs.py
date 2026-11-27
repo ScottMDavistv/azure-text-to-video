@@ -122,6 +122,9 @@ def recover_stale_job(
         row_key=str(job_id),
     )
 
+    if entity.get("executionAttemptId"):
+        raise ValueError("Attempt-scoped inspection and repair required")
+
     if not is_stale(
         entity,
         now=now,

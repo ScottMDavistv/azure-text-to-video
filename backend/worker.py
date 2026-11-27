@@ -117,3 +117,30 @@ def process_synthetic_job(job_id, renderer, *, artifact_writer):
         render_input_builder=build_scene_plan_from_job,
         artifact_writer=write_expected_artifact,
     )
+
+
+def process_attempted_synthetic_job(job_id,renderer,*,table,store,now=None):
+    """Manual synthetic path; uncertain upload/finalize never becomes failure."""
+    from synthetic_job_renderer import assert_offline
+    from synthetic_scene_plan import build_scene_plan_from_job
+    from synthetic_attempts import claim,prepare_artifact,manifest,owned,finalize,fail_render,AttemptHeld
+    from fal_renderer import FalVideoRenderer
+    assert_offline()
+    if not callable(renderer) or isinstance(renderer,FalVideoRenderer):
+        raise AttemptHeld('Synthetic renderer required')
+    attempt=claim(table,job_id,now=now)
+    if attempt is None:return {'status':'skipped','event':'synthetic_not_claimed'}
+    try:
+        data=renderer(build_scene_plan_from_job(attempt['input']))
+    except Exception:
+        try:fail_render(table,attempt,now=now)
+        except Exception:raise AttemptHeld('Synthetic execution held') from None
+        raise AttemptHeld('Synthetic rendering failed before storage') from None
+    try:
+        row=prepare_artifact(table,attempt,data,now=now)
+        expected=manifest(row)
+        owned(table,attempt,now=now) # pre-I/O fence; late bytes stay attempt-scoped
+        store.put(expected,data)
+        return finalize(table,attempt,store,now=now)
+    except Exception:
+        raise AttemptHeld('Synthetic finalization held; inspect existing artifact') from None
