@@ -6,6 +6,8 @@ No default model or real API key is configured.
 """
 
 import os
+import json
+import math
 import re
 from urllib.parse import urlparse
 
@@ -91,6 +93,8 @@ class FalQueueClient:
             self.session.trust_env = False
             if any(a.max_retries.total != 0 for a in self.session.adapters.values()):
                 raise ValueError("One-clip transport retries prohibited")
+        if self.one_clip and (type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 30):
+            raise ValueError("One-clip timeout rejected")
         self.timeout = timeout
 
         if timeout <= 0:
@@ -109,6 +113,8 @@ class FalQueueClient:
     def _request(self, method, url, **kwargs):
         validate_queue_url(url)
 
+        if self.one_clip:
+            kwargs["stream"] = True
         try:
             response = self.session.request(
                 method,
@@ -128,16 +134,31 @@ class FalQueueClient:
             ) from exc
 
         if response.status_code >= 400:
+            if self.one_clip:
+                response.close()
             raise classify_http_status(response.status_code)
 
         if not 200 <= response.status_code < 300:
+            if self.one_clip:
+                response.close()
             raise RenderProviderError(
                 "Unexpected Fal response status",
                 error_code="provider_http_error",
             )
 
         try:
-            result = response.json()
+            if self.one_clip:
+                payload = bytearray()
+                try:
+                    for chunk in response.iter_content(chunk_size=16384):
+                        if len(payload)+len(chunk)>1024*1024:
+                            raise ValueError("Provider response oversized")
+                        payload.extend(chunk)
+                    result = json.loads(payload)
+                finally:
+                    response.close()
+            else:
+                result = response.json()
         except ValueError as exc:
             raise RenderProviderError(
                 "Fal returned invalid JSON",

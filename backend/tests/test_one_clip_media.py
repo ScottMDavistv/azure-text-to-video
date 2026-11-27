@@ -92,3 +92,24 @@ def test_persistence_denials(monkeypatch,clip,fault):
     if fault=='revoked':args['authorize_job']=lambda *a:False
     with pytest.raises(OneClipHeld):process_one_clip_job(**args)
     assert container.writes==0 and 'blobName' not in args['jobs_table'].rows['video',args['job_id']]
+
+
+def test_unknown_private_setting_fails_closed(monkeypatch,clip):
+    args,wire=context(monkeypatch);container=Container()
+    monkeypatch.setattr(container,'get_container_properties',lambda:{})
+    args.update(artifact_writer=PrivateOneClipWriter(container),media_session=Download(clip))
+    with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert container.writes==0
+
+
+def test_revocation_during_download_prevents_write(monkeypatch,clip):
+    args,wire=context(monkeypatch);container=Container();download=Download(clip)
+    valid=[True];args['authorize_job']=lambda *a:valid[0]
+    original=download.iter_content
+    def stream(**kw):
+        yield from original(**kw)
+        valid[0]=False
+    monkeypatch.setattr(download,'iter_content',stream)
+    args.update(artifact_writer=PrivateOneClipWriter(container),media_session=download)
+    with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert container.writes==0

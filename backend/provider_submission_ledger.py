@@ -136,6 +136,10 @@ def record_provider_request_id(table, job_id, request_id, *,
     except ResourceNotFoundError as exc:
         raise SubmissionBlocked("Intent not found") from exc
 
+    tag = getattr(entity, "metadata", {}).get("etag")
+    if not isinstance(tag, str) or not tag.strip() or tag.strip() == "*":
+        raise SubmissionBlocked("Specific provider persistence ETag required")
+
     if entity["state"] != "submitting":
         raise SubmissionBlocked(
             "Intent not awaiting provider response"

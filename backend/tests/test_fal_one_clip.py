@@ -104,3 +104,37 @@ def test_two_workers_only_one_submit(monkeypatch):
     with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(lambda _:run(),range(2)))
     assert sum(c[0]=='POST' for c in wire.calls)==1
     assert all(r['status'] in {'held','awaiting_private_validation'} for r in results)
+
+
+def test_oversized_provider_response_is_held(monkeypatch):
+    args,wire=context(monkeypatch);wire.result['ignored']='x'*(1024*1024+1)
+    with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert sum(c[0]=='POST' for c in wire.calls)==1
+
+
+def test_post_claim_ambiguous_commit_never_posts(monkeypatch):
+    args,wire=context(monkeypatch);table=args['submission_table'];update=table.update_entity
+    def interrupted(**kw):
+        update(**kw)
+        if kw['entity']['state']=='submitting':raise RuntimeError('SECRET claim ACK lost')
+    monkeypatch.setattr(table,'update_entity',interrupted)
+    for _ in range(2):
+        with pytest.raises(OneClipHeld):process_one_clip_job(**args)
+    assert not wire.calls and read_intent(table,args['job_id'])['state']=='submitting'
+
+
+def test_no_implicit_proxy_or_transport_retries():
+    import requests
+    from fal_provider import FalQueueClient
+    session=requests.Session()
+    client=FalQueueClient(model_id='wan/v2.6/text-to-video',api_key='offline-fixture',session=session,one_clip=True)
+    assert client.session.trust_env is False
+    session.mount('https://',requests.adapters.HTTPAdapter(max_retries=1))
+    with pytest.raises(ValueError):FalQueueClient(model_id='wan/v2.6/text-to-video',api_key='offline-fixture',session=session,one_clip=True)
+
+
+@pytest.mark.parametrize('timeout',[True,float('nan'),float('inf'),0,31])
+def test_one_clip_timeout_bounded(timeout):
+    from fal_provider import FalQueueClient
+    from one_clip_fixtures import Wire
+    with pytest.raises(ValueError):FalQueueClient(model_id='wan/v2.6/text-to-video',api_key='offline-fixture',session=Wire(),one_clip=True,timeout=timeout)

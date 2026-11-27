@@ -43,6 +43,10 @@ class Table:
 class Response:
     def __init__(self, data, status=200): self.data=data;self.status_code=status
     def json(self):return self.data
+    def iter_content(self,**kwargs):
+        import json
+        yield json.dumps(self.data).encode()
+    def close(self):pass
 
 class Wire:
     def __init__(self):

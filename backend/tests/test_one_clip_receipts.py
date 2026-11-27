@@ -94,3 +94,11 @@ def test_receipt_reused_across_jobs_denied_atomically(monkeypatch,clip):
     otherbill['finance_table']=fin
     with pytest.raises(OneClipHeld):settle_one_clip(**otherbill)
     assert load(fin,'reservation:'+other['job_id'])['state']=='reserved'
+
+
+def test_missing_currency_not_implicitly_inferred(monkeypatch,clip):
+    args,wire,bill,_=prepared(monkeypatch,clip)
+    from finance_controls import PARTITION
+    del args['finance_table'].rows[PARTITION,'reservation:'+args['job_id']]['currency']
+    with pytest.raises(OneClipHeld):settle_one_clip(**bill)
+    assert load(args['finance_table'],'reservation:'+args['job_id'])['state']=='reserved'
