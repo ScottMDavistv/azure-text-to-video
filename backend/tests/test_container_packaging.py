@@ -42,7 +42,7 @@ def payload(dockerfile):
         *sources, dest = copy.split()
         assert dest in {".", "./"} and sources
         for source in sources:
-            assert source in {"requirements.txt", "*.py"} or (
+            assert source in {"requirements.txt", "worker-requirements.lock", "*.py"} or (
                 source.endswith(".py") and source[:-3].isidentifier())
             matches = sorted(BACKEND.glob(source))
             assert matches, f"{dockerfile.name}: empty COPY source {source}"
@@ -71,7 +71,8 @@ def imports(path):
 def test_runtime_imports_are_in_copy_payload(recipe):
     packaged = payload(BACKEND / recipe)
     entrypoint = "main.py" if recipe == "Dockerfile" else "worker_runtime.py"
-    assert {"requirements.txt", entrypoint} <= packaged.keys()
+    deps = "requirements.txt" if recipe == "Dockerfile" else "worker-requirements.lock"
+    assert {deps, entrypoint} <= packaged.keys()
     local_modules = {path.stem for path in BACKEND.glob("*.py")}
     missing = {(path.name, mod) for path in packaged.values() if path.suffix == ".py"
                for mod in imports(path) if mod in local_modules and mod + ".py" not in packaged}
@@ -83,6 +84,72 @@ def test_worker_default_cannot_consume():
     assert [json.loads(cmd) for cmd in instructions(dockerfile, "CMD")] == [WORKER_DEFAULT]
     assert not instructions(dockerfile, "ENTRYPOINT")
     assert {"worker_runtime.py", "synthetic_worker_cli.py", "synthetic_job_renderer.py"} <= payload(dockerfile).keys()
+
+
+DIST = {"azure.core": "azure-core", "azure.data": "azure-data-tables", "azure.identity": "azure-identity",
+        "azure.storage": None, "requests": "requests"}
+
+
+def worker_lock():
+    lock = BACKEND / "worker-requirements.lock"
+    return dict(line.split(" ")[0].split("==") for line in lock.read_text().splitlines()
+                if line and not line.startswith(("#", " ")))
+
+
+def test_worker_lock_covers_worker_imports_and_matches_api_pins():
+    packaged = payload(BACKEND / "Dockerfile.worker")
+    local = {path.stem for path in BACKEND.glob("*.py")}
+    third, seen = set(), set()
+    # Import closure of the worker's entrypoints, including imports inside functions.
+    stack = ["worker_runtime", "synthetic_worker_cli", "budgeted_worker_service", "fal_auth_diagnostic"]
+    while stack:
+        module = stack.pop()
+        if module in seen:
+            continue
+        seen.add(module)
+        path = packaged[module + ".py"]
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import) else
+                     [node.module] if isinstance(node, ast.ImportFrom) and node.module and not node.level else [])
+            for name in names:
+                top = name.split(".")[0]
+                if top in local:
+                    stack.append(top)
+                elif top not in sys.stdlib_module_names:
+                    third.add(".".join(name.split(".")[:2]) if top == "azure" else top)
+    locked = worker_lock()
+    for module in third:
+        assert module in DIST, f"worker imports unlocked third-party module {module}"
+    for dist in ("azure-core", "azure-data-tables", "azure-identity", "azure-storage-blob",
+                 "azure-storage-queue", "requests"):
+        assert dist in locked
+    api = dict(line.split("==") for line in (BACKEND / "requirements.txt").read_text().split()
+               if "==" in line)
+    api = {k.lower().replace("_", "-"): v for k, v in api.items()}
+    assert {k: v for k, v in locked.items() if k in api} == {k: api[k] for k in locked if k in api}
+    assert not {"fastapi", "uvicorn", "openai", "fal-client", "pydantic"} & locked.keys()
+
+
+def test_worker_build_input_checker_refuses_unresolved_and_accepts_pinned(tmp_path):
+    checker = runpy.run_path(str(BACKEND.parent / "scripts" / "check_worker_build_inputs.py"))
+    lock = BACKEND / "worker-requirements.lock"
+    current = (BACKEND / "Dockerfile.worker").read_text()
+    assert checker["problems"](BACKEND / "Dockerfile.worker", lock)
+    pinned = (current.replace("UNRESOLVED_BASE_DIGEST", "a" * 64)
+              .replace("UNRESOLVED_DEBIAN_SNAPSHOT", "20261127T000000Z")
+              .replace("UNRESOLVED_FFMPEG_VERSION", "7:5.1.7-0+deb12u1"))
+    good = tmp_path / "Dockerfile.worker"
+    good.write_text(pinned)
+    assert checker["problems"](good, lock) == []
+    for bad in (pinned.replace("@sha256:" + "a" * 64, ""), pinned.replace("--platform=linux/amd64 ", ""),
+                pinned.replace("--require-hashes ", ""), pinned.replace("ffmpeg=7:5.1.7-0+deb12u1", "ffmpeg"),
+                pinned.replace("debian-security/20261127T000000Z", "debian-security/20261128T000000Z")):
+        good.write_text(bad)
+        assert checker["problems"](good, lock)
+
+
+def test_worker_image_runs_as_non_root():
+    assert instructions(BACKEND / "Dockerfile.worker", "USER") == ["10001:10001"]
 
 
 def stage(recipe, path):
