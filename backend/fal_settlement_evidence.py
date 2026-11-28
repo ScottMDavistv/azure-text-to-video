@@ -21,10 +21,12 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from finance_controls import check_id
+from fal_provider import ONE_CLIP_MODEL
 
-ENDPOINT = 'fal-ai/kling-video/v3/pro/text-to-video'
-# Pinned Release 3 request: 3 s, audio off (A1). Rate from the model page.
-PILOT_TERMS = {'unit': 'second', 'quantity': Decimal('3'), 'unit_price': Decimal('0.112')}
+ENDPOINT = ONE_CLIP_MODEL
+# Pinned Release 3 request: Wan 2.6, 5 s at 720p (profile wan26-single-5s-720p-v1).
+# Rate from the model page: $0.10 per second for 720p.
+PILOT_TERMS = {'unit': 'second', 'quantity': Decimal('5'), 'unit_price': Decimal('0.10')}
 USAGE_WINDOW = timedelta(hours=24)       # after this, missing usage needs a human
 MAX_CAPTURE_AGE = timedelta(hours=2)
 CLOCK_SKEW = timedelta(minutes=5)
@@ -143,8 +145,13 @@ def event_charge(event, request_id, terms):
     return -(-nano // 10000000), nano
 
 
-def evaluate(intent, reservation, request_capture, billing_capture, *, now, terms=PILOT_TERMS):
-    """Return one decision. Never raises; never resubmits; never releases funds."""
+def evaluate(intent, reservation, request_capture, billing_capture, *, now, terms=PILOT_TERMS,
+             ledger_state_checked=True):
+    """Return one decision. Never raises; never resubmits; never releases funds.
+
+    ledger_state_checked=False is for the receipt source used by settle_one_clip,
+    which enforces reservation state itself; the reservation amount bound stays.
+    """
     try:
         need(type(intent) is not bool and hasattr(intent, 'get'), 'HOLD_EVIDENCE')
         job_id = check_id(intent.get('RowKey'))
@@ -154,11 +161,11 @@ def evaluate(intent, reservation, request_capture, billing_capture, *, now, term
         need(state == 'submitted' and type(request_id) is str and REQUEST_ID.fullmatch(request_id),
              'HOLD_UNKNOWN_SUBMIT_OUTCOME')
         need(hasattr(reservation, 'get'), 'HOLD_EVIDENCE')
-        if reservation.get('state') == 'settled':
+        if ledger_state_checked and reservation.get('state') == 'settled':
             need(reservation.get('providerRequestId') == request_id, 'HOLD_SETTLED_FOR_OTHER_REQUEST')
             return decision(ALREADY_SETTLED, job_id=job_id, request_id=request_id)
-        need(reservation.get('state') == 'reserved' and type(reservation.get('reservedCents')) is int,
-             'HOLD_RESERVATION')
+        need((reservation.get('state') == 'reserved' or not ledger_state_checked) and
+             type(reservation.get('reservedCents')) is int, 'HOLD_RESERVATION')
         created = utc(intent.get('createdAt'))
 
         response, req_time = envelope(request_capture, 'fal_request_record', now)
@@ -221,3 +228,4 @@ def settle(finance_table, submission_table, result):
         finance_table, submission_table=submission_table, job_id=r['job_id'],
         actual_cents=r['amount_cents'], provider_request_id=r['request_id'],
         receipt_id=r['receipt_id'], provider_receipt=r, verify_provider_receipt=verifier(result))
+

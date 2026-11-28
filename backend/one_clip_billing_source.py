@@ -1,0 +1,47 @@
+"""Trusted receipt source for one one-clip job, from owner-captured Fal records.
+
+Implements F4-A's TrustedReceiptSource with the A5 evaluator. fetch_verified
+returns a VerifiedCharge only for a SETTLE_READY decision, None while evidence is
+pending (missing or delayed usage), and raises OneClipHeld for anything that must
+hold. Deterministic for the same captures, so settle_one_clip's ledger-boundary
+re-fetch compares equal. It never settles; settle_one_clip does, once.
+
+`captures` returns (request_capture, billing_capture) envelopes captured by the
+owner with a billing-scoped Fal key that never enters the worker.
+"""
+from fal_one_clip import OneClipHeld
+from fal_provider import ONE_CLIP_MODEL
+from fal_settlement_evidence import SETTLE_READY, evaluate
+from finance_controls import check_id, load
+from one_clip_receipts import TrustedReceiptSource, VerifiedCharge
+from provider_submission_ledger import read_intent
+
+
+class CapturedBillingSource(TrustedReceiptSource):
+    def __init__(self, *, job_id, project_id, submission_table, finance_table, captures, clock):
+        self.job_id, self.project_id = check_id(job_id), check_id(project_id)
+        self.submission_table, self.finance_table = submission_table, finance_table
+        if not callable(captures) or not callable(clock):
+            raise OneClipHeld('Captured evidence source required')
+        self.captures, self.clock = captures, clock
+
+    def fetch_verified(self, request_id):
+        intent = read_intent(self.submission_table, self.job_id)
+        if intent.get('providerRequestId') != request_id:
+            raise OneClipHeld('Receipt request mismatch')
+        reservation = load(self.finance_table, 'reservation:' + self.job_id)
+        if reservation.get('projectId') != self.project_id:
+            raise OneClipHeld('Receipt scope mismatch')
+        request_capture, billing_capture = self.captures()
+        # settle_one_clip enforces reservation state; the amount bound stays here.
+        result = evaluate(intent, reservation, request_capture, billing_capture,
+                          now=self.clock(), ledger_state_checked=False)
+        if result['code'].startswith('PENDING'):
+            return None
+        if result['code'] != SETTLE_READY:
+            raise OneClipHeld('Billing evidence held')
+        r = result['receipt']
+        return VerifiedCharge(job_id=self.job_id, project_id=self.project_id,
+                              reservation_id='reservation:' + self.job_id, request_id=request_id,
+                              model_id=ONE_CLIP_MODEL, receipt_id=r['receipt_id'],
+                              amount_cents=r['amount_cents'], currency='USD')

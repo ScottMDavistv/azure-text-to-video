@@ -83,7 +83,7 @@ def stamp(minutes):
     return (NOW + timedelta(minutes=minutes)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
-def world(request_id=REQ, reserved=84):
+def world(request_id=REQ, reserved=75):
     fin, subs = Table(), Table()
     project, job = str(uuid4()), str(uuid4())
     for key in ('global:fal', scope_key(project)):
@@ -114,7 +114,7 @@ def request_capture(status=200, ended=-30, request_id=REQ, endpoint=ev.ENDPOINT,
             'retrieved_at': stamp(retrieved), 'response': [{'items': items, 'next_cursor': None, 'has_more': False}]}
 
 
-def event(request_id=REQ, quantity=3, unit_price=0.112, unit='second', endpoint=ev.ENDPOINT, minutes=-45):
+def event(request_id=REQ, quantity=5, unit_price=0.10, unit='second', endpoint=ev.ENDPOINT, minutes=-45):
     total = round(quantity * unit_price, 9)
     return {'request_id': request_id, 'endpoint_id': endpoint, 'timestamp': stamp(minutes),
             'quantity': quantity, 'output_units': quantity, 'unit': unit, 'unit_price': unit_price,
@@ -144,13 +144,13 @@ def test_delayed_usage_then_exactly_one_settlement():
     assert pending['code'] == 'PENDING_USAGE' and pending['settle'] is False
     ready = evaluate(subs, fin, job, request_capture(), billing_capture([event()]))
     assert ready['code'] == ev.SETTLE_READY
-    assert ready['receipt']['amount_cents'] == 34          # $0.336 rounded up
-    assert ready['receipt']['cost_nano_usd'] == 336000000
+    assert ready['receipt']['amount_cents'] == 50          # 5 s x $0.10
+    assert ready['receipt']['cost_nano_usd'] == 500000000
     out = ev.settle(fin, subs, ready)
-    assert out['state'] == 'settled' and out['actual_cents'] == 34
+    assert out['state'] == 'settled' and out['actual_cents'] == 50
     for key in ('global:fal', scope_key(project)):
         limit = fin.get_entity(partition_key=PARTITION, row_key=key)
-        assert (limit['reservedCents'], limit['spentCents']) == (0, 34)
+        assert (limit['reservedCents'], limit['spentCents']) == (0, 50)
     again = evaluate(subs, fin, job, request_capture(), billing_capture([event()]))
     assert again['code'] == ev.ALREADY_SETTLED and again['settle'] is False
     with pytest.raises(FinanceDenied):
@@ -174,7 +174,7 @@ def test_concurrent_double_settlement_commits_once():
         outcomes = list(pool.map(attempt, range(6)))
     assert outcomes.count('settled') == 1
     limit = fin.get_entity(partition_key=PARTITION, row_key='global:fal')
-    assert limit['spentCents'] == 34
+    assert limit['spentCents'] == 50
 
 
 def test_same_request_evidence_cannot_settle_another_job():
@@ -213,7 +213,7 @@ def test_failed_or_cancelled_request_settles_only_on_an_explicit_record():
     assert ev.settle(fin, subs, d)['actual_cents'] == 0
     fin2, subs2, _, job2 = world()
     charged = evaluate(subs2, fin2, job2, request_capture(status=499), billing_capture([event()]))
-    assert charged['code'] == ev.SETTLE_READY and charged['receipt']['amount_cents'] == 34
+    assert charged['code'] == ev.SETTLE_READY and charged['receipt']['amount_cents'] == 50
 
 
 def test_not_terminal_or_missing_request_record_stays_pending():
@@ -285,7 +285,7 @@ def test_terms_arithmetic_and_reservation_bounds():
     boolean = event()
     boolean['quantity'] = True
     cases = {
-        'HOLD_TERMS_MISMATCH': [event(unit_price=0.168), event(quantity=5), event(unit='video')],
+        'HOLD_TERMS_MISMATCH': [event(unit_price=0.15), event(quantity=10), event(unit='video')],
         'HOLD_INCONSISTENT_EVENT': [bad_sum, bad_nano, boolean],
     }
     for code, events in cases.items():
@@ -320,7 +320,7 @@ def test_verifier_binds_exactly_one_decision():
     r = ready['receipt']
     verify = ev.verifier(ready)
     assert verify(r['job_id'], r['request_id'], r['receipt_id'], r['amount_cents'], r) is True
-    assert verify(r['job_id'], r['request_id'], r['receipt_id'], 35, r) is False
+    assert verify(r['job_id'], r['request_id'], r['receipt_id'], 51, r) is False
     assert verify(r['job_id'], r['request_id'], r['receipt_id'], r['amount_cents'], dict(r)) is False
     assert ev.verifier({'code': 'PENDING_USAGE'})(r['job_id'], r['request_id'], r['receipt_id'],
                                                    r['amount_cents'], r) is False
@@ -334,5 +334,5 @@ def test_module_has_no_network_or_credential_access():
     imported = {a.name.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
     imported |= {n.module.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     assert imported <= {'hashlib', 'json', 'math', 're', 'datetime', 'decimal', 'finance_controls',
-                        'finance_recovery'}
+                        'finance_recovery', 'fal_provider'}
     assert 'os.getenv' not in Path(ev.__file__).read_text() and 'environ' not in Path(ev.__file__).read_text()
