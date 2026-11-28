@@ -1,13 +1,16 @@
 """Local worker smoke test: no credentials, sockets/DNS denied, Fal stubbed."""
-import json, os, signal, subprocess, sys, threading, time
+import json, os, signal, subprocess, sys, tempfile, threading, time
 APP = sys.argv[1]; PY = sys.argv[2]
+# Helpers live outside the app directory, which is read-only for the image's non-root user.
+HELPERS = tempfile.mkdtemp(prefix='worker-smoke-')
 DENY = ("import socket,runpy,sys\n"
         "def deny(*a,**k): raise RuntimeError('SMOKE_SOCKET_DENIED')\n"
         "socket.create_connection=deny; socket.getaddrinfo=deny\n"
         "socket.socket.connect=deny; socket.socket.connect_ex=deny\n"
         "sys.argv=sys.argv[1:]; sys.path.insert(0,'.')\n"
         "runpy.run_path(sys.argv[0],run_name='__main__')\n")
-ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE': '1', 'HOME': '/nonexistent'}
+ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE': '1', 'HOME': '/nonexistent',
+       'TMPDIR': tempfile.gettempdir()}
 results = []
 def run(name, args, *, expect_rc, check=None, timeout=600):
     t = time.monotonic()
@@ -26,7 +29,7 @@ def readiness_ok(p):
 run('check_entrypoint_no_credentials', ['worker_runtime.py', '--check'], expect_rc=0, check=readiness_ok)
 run('run_blocked_fail_closed', ['worker_runtime.py', '--run', '--max-iterations', '1'], expect_rc=2,
     check=lambda p: 'Worker startup blocked' in p.stderr and 'SMOKE_SOCKET_DENIED' not in p.stderr)
-open(os.path.join(APP, '_smoke_media.py'), 'w').write('''
+open(os.path.join(HELPERS, '_smoke_media.py'), 'w').write('''
 import hashlib, json, sys
 from synthetic_scene_plan import build_scene_plan_from_job
 from synthetic_job_renderer import render_scene_plan
@@ -39,9 +42,9 @@ for junk in (b"", b"not an mp4 file", b"\\x00" * 64):
     except VideoProviderError: bad += 1
 print(json.dumps({"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest(), "rejected_invalid": bad}))
 ''')
-run('media_render_and_validate', ['_smoke_media.py'], expect_rc=0,
+run('media_render_and_validate', [os.path.join(HELPERS, '_smoke_media.py')], expect_rc=0,
     check=lambda p: json.loads(p.stdout.splitlines()[-1])['rejected_invalid'] == 3)
-open(os.path.join(APP, '_smoke_shutdown.py'), 'w').write('''
+open(os.path.join(HELPERS, '_smoke_shutdown.py'), 'w').write('''
 import json, os, signal, threading, time
 import worker_runtime as wr
 from video_provider import validate_mp4
@@ -64,8 +67,9 @@ before = signal.getsignal(signal.SIGTERM)
 out = wr.run_with_signals(poll_interval=1, max_iterations=None)
 print(json.dumps(dict(out, handler_restored=signal.getsignal(signal.SIGTERM) is before)))
 ''')
-run('sigterm_clean_shutdown_fake_fal', ['_smoke_shutdown.py'], expect_rc=0,
+run('sigterm_clean_shutdown_fake_fal', [os.path.join(HELPERS, '_smoke_shutdown.py')], expect_rc=0,
     check=lambda p: json.loads(p.stdout.splitlines()[-1]) == {'status': 'stopped_cleanly', 'renders': 1, 'handler_restored': True})
-for f in ('_smoke_media.py', '_smoke_shutdown.py'): os.remove(os.path.join(APP, f))
+for f in ('_smoke_media.py', '_smoke_shutdown.py'): os.remove(os.path.join(HELPERS, f))
+os.rmdir(HELPERS)
 print(json.dumps(results, indent=1))
 sys.exit(0 if all(r['pass'] for r in results) else 1)
