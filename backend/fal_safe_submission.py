@@ -50,7 +50,10 @@ def submit_once(table, job_id, prompt, client, *, verify_reservation, intent_bin
 
     # Every failure below is potentially billable and MUST leave the
     # intent non-retriable until provider reconciliation.
-    response = client.submit(prompt)
+    if getattr(client, 'one_clip', False) is True:
+        response = client.submit(prompt, operation_id=job_id)
+    else:
+        response = client.submit(prompt)
     if not isinstance(response, dict):
         raise PaidSubmissionBlocked("Unexpected FAL submission response")
 
