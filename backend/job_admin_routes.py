@@ -141,3 +141,49 @@ def cancel_job_endpoint(
         AzureError,
     ) as exc:
         map_job_error(exc)
+
+
+@router.get('/{job_id}/synthetic-recovery')
+def inspect_synthetic_recovery(job_id: str, authorization: str | None = Header(default=None)):
+    authorize_job_admin(authorization)
+    from synthetic_attempts import classify
+    from project_models import validate_id
+    from storage import get_jobs_table_client
+    try:
+        validate_id(job_id)
+        row=get_jobs_table_client().get_entity(partition_key='video',row_key=job_id)
+        return classify(row)
+    except Exception:
+        raise HTTPException(409,'Synthetic recovery evidence unavailable') from None
+
+
+from pydantic import BaseModel, ConfigDict, StrictBool
+
+class SyntheticRepairRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    expected_attempt: str
+    expected_etag: str
+    confirmed_worker_stopped: StrictBool = False
+
+
+@router.post('/{job_id}/repair-synthetic-finalization')
+def repair_synthetic_finalization(job_id: str, request: SyntheticRepairRequest,
+                                  authorization: str | None = Header(default=None)):
+    authorize_job_admin(authorization)
+    import os
+    if os.getenv('ENABLE_SYNTHETIC_FINALIZATION_REPAIR','')!='true':
+        raise HTTPException(503,'Synthetic finalization repair is disabled')
+    from synthetic_worker_cli import require_synthetic_readiness
+    from synthetic_attempts import repair_finalize
+    from synthetic_artifacts import SyntheticArtifactStore
+    from storage import get_jobs_table_client,get_blob_container_client
+    try:
+        require_synthetic_readiness()
+        def authorize(_):
+            authorize_job_admin(authorization)
+            return True
+        return repair_finalize(get_jobs_table_client(),job_id,SyntheticArtifactStore(get_blob_container_client()),
+            enabled=True,expected_attempt=request.expected_attempt,expected_etag=request.expected_etag,
+            confirmed_worker_stopped=request.confirmed_worker_stopped,authorize_operator=authorize)
+    except Exception:
+        raise HTTPException(409,'Synthetic finalization held; inspect evidence') from None

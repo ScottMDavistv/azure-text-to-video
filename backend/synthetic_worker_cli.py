@@ -10,9 +10,9 @@ from uuid import UUID
 from consumer import consume_one
 from job_queue import get_synthetic_queue_client, synthetic_queue_name
 from project_models import validate_id
-from storage import get_jobs_table_client, upload_rendered_video
+from storage import get_jobs_table_client
 from synthetic_job_renderer import assert_offline, render_scene_plan, SyntheticRenderError
-from worker import process_synthetic_job
+from worker import process_attempted_synthetic_job
 
 def require_synthetic_readiness():
     assert_offline()
@@ -28,7 +28,7 @@ def require_synthetic_readiness():
         raise SyntheticRenderError("Unauthenticated legacy mode prohibited")
 
 def process_owned_synthetic_job(job_id, *, renderer=render_scene_plan,
-                                artifact_writer=upload_rendered_video):
+                                artifact_writer=None):
     require_synthetic_readiness()
     canonical = str(UUID(str(job_id)))
     job = get_jobs_table_client().get_entity(partition_key="video", row_key=canonical)
@@ -41,10 +41,15 @@ def process_owned_synthetic_job(job_id, *, renderer=render_scene_plan,
         raise SyntheticRenderError("Synthetic-only queue job classification required")
     if job.get("status") != "queued":
         return {"job_id": canonical, "status": "skipped"}
-    return process_synthetic_job(canonical, renderer, artifact_writer=artifact_writer)
+    from synthetic_artifacts import SyntheticArtifactStore
+    from storage import get_blob_container_client
+    store = artifact_writer if artifact_writer is not None else SyntheticArtifactStore(get_blob_container_client())
+    if not callable(getattr(store, 'put', None)) or not callable(getattr(store, 'verify', None)):
+        raise SyntheticRenderError('Verified attempt artifact store required')
+    return process_attempted_synthetic_job(canonical, renderer, table=get_jobs_table_client(), store=store)
 
 def run_once(*, queue_client=None, renderer=render_scene_plan,
-             artifact_writer=upload_rendered_video):
+             artifact_writer=None):
     require_synthetic_readiness()
     return consume_one(
         processor=lambda job_id: process_owned_synthetic_job(

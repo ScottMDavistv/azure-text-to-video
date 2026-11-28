@@ -58,7 +58,7 @@ def _id(value):
 
 def _etag(entity):
     value = (getattr(entity, "metadata", None) or {}).get("etag")
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip() or value != value.strip() or value == "*":
         raise DispatchConflict("Dispatch state lacks concurrency ETag")
     return value
 
@@ -99,8 +99,14 @@ def dispatch_queued_job(job_id, *, table=None, send=None, now=None):
     queue_type = entity.get("dispatchQueueType", "legacy")
     if queue_type not in {"legacy", "synthetic"}:
         raise DispatchConflict("Unknown queue classification")
+    from job_queue import enqueue_synthetic_job
+    if queue_type == "legacy" and send is enqueue_synthetic_job:
+        raise DispatchConflict("Legacy job cannot enter synthetic queue")
     if queue_type == "synthetic":
-        from job_queue import enqueue_synthetic_job
+        try:
+            _id(entity.get("projectId")); _id(entity.get("createdBy"))
+        except (ValueError, TypeError, AttributeError):
+            raise DispatchConflict("Synthetic ownership evidence missing") from None
         if send is not enqueue_synthetic_job:
             raise DispatchConflict("Synthetic job requires dedicated queue recovery")
     if not _eligible(entity, now):
@@ -163,13 +169,20 @@ def dispatch_queued_job(job_id, *, table=None, send=None, now=None):
 
 
 def reconcile_queued_jobs(*, table=None, send=None, now=None, limit=50,
-                          cursor=None):
+                          cursor=None, lane="legacy"):
     """Explicit, cursor-paged recovery sweep; never auto-started.
 
     Callers must persist next_cursor across bounded batches, advancing through
     all queued jobs rather than repeatedly inspecting the first page. Restart
     from cursor=None after the final page. No paid submission is authorized.
     """
+    if lane not in {"legacy", "synthetic"}:
+        raise ValueError("Explicit supported recovery lane required")
+    if lane == "synthetic":
+        from job_queue import enqueue_synthetic_job
+        if send is not None and send is not enqueue_synthetic_job:
+            raise DispatchConflict("Dedicated synthetic writer required")
+        send = enqueue_synthetic_job
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("Recovery batch limit must be 1..50")
     if cursor is not None:
@@ -185,6 +198,8 @@ def reconcile_queued_jobs(*, table=None, send=None, now=None, limit=50,
     for row in page[:limit]:
         job_id = _id(row["RowKey"])
         try:
+            if row.get("dispatchQueueType", "legacy") != lane:
+                raise DispatchConflict("Job outside selected lane")
             result = dispatch_queued_job(
                 job_id, table=table, send=send, now=now,
             )
