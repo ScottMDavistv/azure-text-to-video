@@ -42,7 +42,7 @@ def signed(monkeypatch):
             "scp": "access_as_user",
         }
         claims.update(overrides)
-        return jwt.encode(claims, key, algorithm="RS256")
+        return jwt.encode(claims, key, algorithm="RS256", headers={"kid": "fixture-key"})
     jwks = MagicMock()
     jwks.get_signing_key_from_jwt.return_value = MagicMock(key=key.public_key())
     digest = lambda name: hashlib.sha256((ISSUER + "|" + name).encode()).hexdigest()

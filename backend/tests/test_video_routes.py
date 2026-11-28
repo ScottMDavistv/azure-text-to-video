@@ -34,6 +34,7 @@ def make_storage(status="completed", size=128):
     blob = MagicMock()
     properties = MagicMock()
     properties.size = size
+    properties.etag = '"fixture-version"'
 
     blob.get_blob_properties.return_value = properties
     service.get_blob_client.return_value = blob
@@ -255,3 +256,55 @@ def test_router_paths_registered():
 
     assert "/jobs/{job_id}/video" in routes
     assert "/jobs/{job_id}/video/metadata" in routes
+
+@pytest.mark.parametrize("route", [video_routes.get_video_metadata, video_routes.stream_video])
+@pytest.mark.parametrize("field", ["projectId", "createdBy", "executionAttemptId", "executionOwnerToken", "artifactExpectedName"])
+@pytest.mark.parametrize("value", ["scoped", "", None])
+def test_legacy_scope_refused_before_artifact(enabled, route, field, value):
+    table, service, blob = make_storage()
+    table.get_entity.return_value[field] = value
+    with patch.object(video_routes.storage, "get_jobs_table_client", return_value=table), patch.object(video_routes, "BlobServiceClient") as client:
+        with pytest.raises(HTTPException) as error:
+            route(JOB_ID, authorization=enabled)
+    assert error.value.status_code == 404
+    client.assert_not_called()
+
+@pytest.mark.parametrize("tag", [None, "", " ", "*", " padded ", 42, "bad\nvalue", "bad value"])
+def test_invalid_etag_no_download(enabled, tag):
+    table, service, blob = make_storage()
+    blob.get_blob_properties.return_value.etag = tag
+    with patch.object(video_routes.storage, "get_jobs_table_client", return_value=table), patch.object(video_routes.storage, "get_credential"), patch.object(video_routes, "BlobServiceClient", return_value=service):
+        with pytest.raises(HTTPException) as error:
+            video_routes.stream_video(JOB_ID, authorization=enabled)
+    assert error.value.status_code == 409
+    blob.download_blob.assert_not_called()
+
+@pytest.mark.parametrize("project", [False, True])
+def test_changed_etag_returns_no_unverified_bytes(enabled, project):
+    import asyncio
+    import project_video_routes as routes
+    from azure.core import MatchConditions
+    from azure.core.exceptions import ResourceModifiedError
+    table, service, blob = make_storage(size=8)
+    job = {"PartitionKey": "video", "RowKey": JOB_ID, "status": "completed"}
+    if project:
+        job.update(projectId=str(uuid4()), createdBy=str(uuid4()))
+    table.get_entity.return_value = job
+    def changed(**kw):
+        assert kw == dict(max_concurrency=1, etag='"fixture-version"', match_condition=MatchConditions.IfNotModified)
+        raise ResourceModifiedError("synthetic object changed")
+    blob.download_blob.side_effect = changed
+    with patch.object(video_routes.storage, "get_jobs_table_client", return_value=table), patch.object(video_routes.storage, "get_credential"), patch.object(video_routes, "BlobServiceClient", return_value=service):
+        if project:
+            resource = video_routes.get_video_resource(JOB_ID, authorized_job=job)
+            with patch.object(routes, "authorized_video", return_value=resource):
+                response = routes.project_video_download(uuid4(), JOB_ID, enabled)
+        else:
+            response = video_routes.stream_video(JOB_ID, enabled)
+        received = []
+        async def collect():
+            async for chunk in response.body_iterator:
+                received.append(chunk)
+        with pytest.raises(ResourceModifiedError):
+            asyncio.run(collect())
+    assert received == []

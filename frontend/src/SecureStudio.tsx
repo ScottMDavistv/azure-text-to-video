@@ -49,6 +49,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [queueError, setQueueError] = useState<string | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const errorSummary = useRef<HTMLParagraphElement | null>(null)
+  const jobStatusHeading = useRef<HTMLHeadingElement | null>(null)
   const generation = useRef(0)
   const inFlight = useRef<AbortController | null>(null)
   const terminalPoll = useRef<string | null>(null)
@@ -300,7 +301,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         {error ? <p id="secure-request-error" ref={errorSummary} tabIndex={-1} role="alert" className="field-error">{error}</p> : null}
       </section>
       <section className="panel" aria-labelledby="secure-job-heading">
-        <h2 id="secure-job-heading">Last confirmed job status</h2>
+        <h2 id="secure-job-heading" ref={jobStatusHeading} tabIndex={-1}>Last confirmed job status</h2>
         {creationUncertain ? <p className="muted">Any job shown below is the last confirmed job, not the uncertain creation request.</p> : null}
         {job ? <>
           <p><strong>{job.job_id}</strong></p>
@@ -308,6 +309,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           <p className="muted">Status is polled from the backend. No percentage is inferred.</p>
           {pollError ? <p role="alert" className="field-error">{pollError}</p> : null}
           {pollPaused && activeJobId ? <button className="secondary" type="button" disabled={busy} onClick={() => {
+            jobStatusHeading.current?.focus()
             terminalPoll.current = null
             setPollPaused(false)
             setPollError(null)

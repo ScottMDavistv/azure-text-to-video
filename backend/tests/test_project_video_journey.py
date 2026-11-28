@@ -285,7 +285,7 @@ def test_real_rs256_signed_token_through_project_status_route(enabled, monkeypat
     def sign(payload):
         return jwt.encode(payload, key, algorithm="RS256",
                           headers={"kid": "c42-test"})
-    with patch("project_oidc.jwt.PyJWKClient", return_value=jwks), \
+    with patch("project_oidc.CACHE.get", return_value=key.public_key()), \
          patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "require_project_role"), \
          TestClient(app) as client:
@@ -340,3 +340,101 @@ def test_queue_rejects_unclassified_job_before_state_mutation(enabled, monkeypat
             routes.queue_project_job(PID, JID, authorization="Bearer signed")
     assert error.value.status_code == 409
     transition.assert_not_called()
+
+
+@pytest.mark.parametrize("attempt_scoped", [False, True], ids=["project", "completed-attempt"])
+def test_authorized_http_download_real_resolver_snapshot_and_etag(
+        enabled, monkeypatch, attempt_scoped):
+    """Positive route/resolver integration; only identity and storage I/O are fake."""
+    import hashlib
+    from types import SimpleNamespace
+    from azure.core import MatchConditions
+    from azure.data.tables import TableEntity
+    from fastapi.testclient import TestClient
+    from main import app
+    import video_routes
+    from synthetic_attempts import artifact_name, manifest
+    from synthetic_artifacts import metadata
+
+    monkeypatch.setenv("ENABLE_VIDEO_DOWNLOADS", "true")
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "syntheticdownloadfixture")
+    monkeypatch.setenv("AZURE_BLOB_CONTAINER", "private-fixture")
+    payload = b"synthetic-private-video-bytes-for-route-test"
+    etag = '"checked-object-version"'
+    snapshot = TableEntity(record())
+    snapshot._metadata = {"etag": '"authorized-row-version"'}
+    blob_name = f"renders/{JID}.mp4"
+    blob_metadata = {}
+    if attempt_scoped:
+        aid = str(uuid4())
+        blob_name = artifact_name(JID, aid)
+        digest = hashlib.sha256(payload).hexdigest()
+        snapshot.update({
+            "executionAttemptId": aid, "executionOwnerToken": str(uuid4()),
+            "executionPhase": "completed", "artifactExpectedName": blob_name,
+            "artifactExpectedSha256": digest, "artifactExpectedBytes": len(payload),
+            "blobName": blob_name, "artifactSha256": digest,
+            "artifactBytes": len(payload),
+        })
+        expected = manifest(snapshot)
+        assert expected == {"name": blob_name, "sha256": digest,
+                            "bytes": len(payload), "attempt_id": aid,
+                            "job_id": JID, "project_id": PID, "owner_id": UID}
+        blob_metadata = metadata(expected)
+
+    table = MagicMock()
+    reads = []
+    def get_entity(*, partition_key, row_key):
+        reads.append((partition_key, row_key))
+        if (partition_key, row_key) == ("projects", PID):
+            return {"RowKey": PID, "name": "Synthetic project", "ownerId": UID,
+                    "status": "active"}
+        if (partition_key, row_key) == (f"project-members:{PID}", f"member:{UID}"):
+            return {"role": "member"}
+        assert (partition_key, row_key) == ("video", JID)
+        assert reads.count(("video", JID)) == 1  # no resolver re-fetch after authorization
+        return snapshot
+    table.get_entity.side_effect = get_entity
+    blob = MagicMock()
+    blob.get_blob_properties.return_value = SimpleNamespace(
+        size=len(payload), etag=etag, metadata=blob_metadata)
+    def download_blob(**kwargs):
+        blob.get_blob_properties.assert_called_once_with()
+        assert kwargs == {"etag": etag, "max_concurrency": 1,
+                          "match_condition": MatchConditions.IfNotModified}
+        return SimpleNamespace(chunks=lambda: iter([payload[:13], payload[13:]]))
+    blob.download_blob.side_effect = download_blob
+    service = MagicMock()
+    service.get_blob_client.return_value = blob
+    fake_credential = object()
+    # Assert the real imported function is wired; do not replace or wrap it.
+    assert routes.get_video_resource is video_routes.get_video_resource
+    with patch.object(routes, "get_jobs_table_client", return_value=table), \
+         patch.object(routes, "verify_project_token", return_value=ACTOR) as verify, \
+         patch.object(video_routes.storage, "get_jobs_table_client",
+                      side_effect=AssertionError("Resolver must use authorized snapshot")) as reread, \
+         patch.object(video_routes.storage, "get_credential", return_value=fake_credential), \
+         patch.object(video_routes, "BlobServiceClient", return_value=service) as factory, \
+         TestClient(app) as client:
+        response = client.get(f"/projects/{PID}/jobs/{JID}/video",
+                              headers={"Authorization": "Bearer synthetic-fixture"})
+    assert response.status_code == 200
+    assert response.content == payload
+    assert response.headers["content-type"] == "video/mp4"
+    assert response.headers["content-length"] == str(len(payload))
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.headers["x-content-type-options"] == "nosniff"
+    verify.assert_called_once_with("synthetic-fixture", table)
+    assert reads == [("projects", PID), (f"project-members:{PID}", f"member:{UID}"),
+                     ("video", JID)]
+    reread.assert_not_called()
+    factory.assert_called_once_with(
+        account_url="https://syntheticdownloadfixture.blob.core.windows.net",
+        credential=fake_credential)
+    service.get_blob_client.assert_called_once_with(container="private-fixture", blob=blob_name)
+    blob.download_blob.assert_called_once_with(
+        max_concurrency=1, etag=etag, match_condition=MatchConditions.IfNotModified)
+    table.create_entity.assert_not_called()
+    table.update_entity.assert_not_called()
+    blob.upload_blob.assert_not_called()
+    blob.delete_blob.assert_not_called()

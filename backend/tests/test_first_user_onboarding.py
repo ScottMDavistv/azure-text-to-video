@@ -65,7 +65,7 @@ def signed(key, monkeypatch):
     from unittest.mock import MagicMock
     jwks = MagicMock()
     jwks.get_signing_key_from_jwt.return_value = MagicMock(key=key.public_key())
-    return payload, lambda x: jwt.encode(x, key, algorithm="RS256"), lambda url: jwks
+    return payload, lambda x: jwt.encode(x, key, algorithm="RS256", headers={"kid": "fixture-key"}), lambda url: jwks
 
 
 def args(signed, **overrides):

@@ -427,7 +427,7 @@ def test_signed_two_admin_budget_approval_and_revocation(table, monkeypatch):
             "sub": subject, "iat": int(current.timestamp()),
             "exp": int((current + timedelta(minutes=30)).timestamp()),
             "scp": "access_as_user",
-        }, key, algorithm="RS256")
+        }, key, algorithm="RS256", headers={"kid": "fixture-key"})
     ids = {subject: uid() for subject in ("requester", "first", "second")}
     digests = {subject: hashlib.sha256(
         (issuer + "|" + subject).encode("utf-8")).hexdigest()

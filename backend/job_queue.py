@@ -125,6 +125,10 @@ def record_poison_message(message, reason):
         # The dead-letter record preserves orphaned messages.
         return record
 
+    # Delivery exhaustion does not prove an attempt stopped or artifact failed.
+    if job.get("executionAttemptId"):
+        return record
+
     # Never overwrite terminal job states.
     if job["status"] not in {"queued", "processing"}:
         return record
@@ -140,7 +144,7 @@ def record_poison_message(message, reason):
             "failedAt": now,
         },
         mode=UpdateMode.MERGE,
-        etag=job.metadata["etag"],
+        etag=__import__("jobs").concurrency_etag(job),
         match_condition=MatchConditions.IfNotModified,
     )
 

@@ -11,17 +11,18 @@ from uuid import UUID
 from urllib.parse import urlparse
 
 import jwt
+from project_signing_keys import CACHE, KeyDependencyError
 from azure.core.exceptions import ResourceNotFoundError, AzureError
 from project_access import Actor
 from project_models import validate_id
 
 
 class ProjectIdentityError(PermissionError):
-    """Invalid or unregistered identity: HTTP 401."""
+    """Invalid or unverifiable token: HTTP 401."""
 
 
 class ProjectScopeDenied(PermissionError):
-    """Valid token lacks delegated API permission: HTTP 403."""
+    """Authentic identity lacks required permission or active mapping: HTTP 403."""
 
 
 REQUIRED_SCOPE = "access_as_user"
@@ -75,11 +76,15 @@ def verify_entra_access_claims(token, *, jwks_client_factory=None):
     issuer, audience, jwks_url = oidc_config()
     if not isinstance(token, str) or not 1 <= len(token) <= 8192:
         raise ProjectIdentityError("Invalid bearer token")
-    factory = jwks_client_factory or jwt.PyJWKClient
     try:
-        signing_key = factory(jwks_url).get_signing_key_from_jwt(token)
+        header = jwt.get_unverified_header(token)
+        kid = header.get('kid')
+        if header.get('alg') != 'RS256' or type(kid) is not str or not 1 <= len(kid) <= 128:
+            raise jwt.InvalidTokenError('Invalid signing header')
+        signing_key = (jwks_client_factory(jwks_url).get_signing_key_from_jwt(token).key
+                       if jwks_client_factory else CACHE.get(jwks_url, kid))
         claims = jwt.decode(
-            token, signing_key.key,
+            token, signing_key,
             algorithms=["RS256"],
             issuer=issuer, audience=audience,
             options={"require": ["exp", "iat", "iss", "aud", "sub", "tid"]},
@@ -110,12 +115,12 @@ def verify_project_token(token, table, *, jwks_client_factory=None):
             row_key=digest,
         )
     except ResourceNotFoundError as exc:
-        raise ProjectIdentityError("Unregistered project identity") from exc
+        raise ProjectScopeDenied("Unregistered project identity") from exc
     # Propagate other Azure data failures rather than report false 401.
     if mapping.get("active") is not True:
-        raise ProjectIdentityError("Inactive project identity")
+        raise ProjectScopeDenied("Inactive project identity")
     try:
         internal_id = validate_id(mapping.get("userId"))
     except ValueError as exc:
-        raise ProjectIdentityError("Invalid registered user identity") from exc
+        raise ProjectScopeDenied("Invalid registered user identity") from exc
     return Actor(user_id=internal_id, authenticated=True)
