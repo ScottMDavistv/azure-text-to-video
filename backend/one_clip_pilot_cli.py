@@ -1,7 +1,9 @@
 """Manual one-clip pilot entry point for a manually started Container Apps Job.
 
-Default `--check` makes no network call. `--run` processes exactly one named job
-once and exits; it never loops, never picks a job from a queue, never retries.
+Default (and `--check`) makes no network call. `--run` processes exactly one named
+job and exits; it never picks a job from a queue and never resubmits. After the
+single POST it polls the same stored request with GET only, at most every
+POLL_INTERVAL seconds until POLL_BUDGET seconds, then exits pending if unfinished.
 Every live gate stays in force: both opt-in flags, the explicit --enable-paid-run
 argument, and worker readiness, which remains hard-blocked in this candidate
 (durable_cost_enforcement is False), so no real run can start.
@@ -16,6 +18,7 @@ import sys
 from uuid import UUID
 
 EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
+POLL_INTERVAL, POLL_BUDGET = 10, 900
 STATUSES = {'awaiting_private_validation', 'provider_pending', 'awaiting_verified_charge', 'completed'}
 
 
@@ -51,19 +54,35 @@ def check():
             'paid_worker_enabled': os.getenv('ENABLE_PAID_FAL_WORKER') == 'true'}
 
 
-def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None):
-    """One invocation for one job. deps is injected by tests; production builds its own."""
+def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
+        clock=None, sleep=None, interval=POLL_INTERVAL, budget=POLL_BUDGET):
+    """One run for one job. deps/clock/sleep are injected by tests.
+
+    Every pass re-runs the full admission checks. Only the first pass can POST;
+    once the request ID is durable, later passes are GET-only by construction.
+    """
+    import time
     from budgeted_worker_service import process_one_clip_job
     from fal_one_clip import OneClipHeld
     if enable_paid_run is not True:
         return {'status': 'held', 'reason': 'paid run not enabled'}
+    clock, sleep = clock or time.monotonic, sleep or time.sleep
+    if not (type(interval) in (int, float) and type(budget) in (int, float) and 0 < interval <= budget <= 900):
+        return {'status': 'held', 'reason': 'invalid polling bounds'}
     try:
         d = deps if deps is not None else production_deps()
-        result = process_one_clip_job(enabled=True, job_id=job_id, project_id=project_id, owner_id=owner_id,
-                                      jobs_table=d['jobs_table'], finance_table=d['finance_table'],
-                                      submission_table=d['submission_table'], client=d['client'],
-                                      authorize_job=d['authorize_job'], artifact_writer=d['artifact_writer'],
-                                      media_session=d.get('media_session'))
+        deadline = clock() + budget
+        while True:
+            result = process_one_clip_job(enabled=True, job_id=job_id, project_id=project_id,
+                                          owner_id=owner_id, jobs_table=d['jobs_table'],
+                                          finance_table=d['finance_table'],
+                                          submission_table=d['submission_table'], client=d['client'],
+                                          authorize_job=d['authorize_job'],
+                                          artifact_writer=d['artifact_writer'],
+                                          media_session=d.get('media_session'))
+            if result.get('status') != 'provider_pending' or clock() + interval > deadline:
+                break
+            sleep(interval)
     except OneClipHeld:
         return {'status': 'held', 'reason': 'reconcile existing evidence'}
     except Exception:
@@ -87,9 +106,17 @@ def production_deps():
             'artifact_writer': PrivateOneClipWriter(get_blob_container_client())}
 
 
+class FixedParser(argparse.ArgumentParser):
+    """Argument errors print a fixed line; nothing the caller typed is echoed."""
+
+    def error(self, message):
+        print(json.dumps({'status': 'held', 'reason': 'invalid arguments'}))
+        raise SystemExit(EXIT_USAGE)
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='One-clip pilot (manual, single job)')
-    mode = parser.add_mutually_exclusive_group(required=True)
+    parser = FixedParser(description='One-clip pilot (manual, single job)', add_help=False)
+    mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--check', action='store_true')
     mode.add_argument('--run', action='store_true')
     parser.add_argument('--job-id')
@@ -97,7 +124,7 @@ def main(argv=None):
     parser.add_argument('--owner-id')
     parser.add_argument('--enable-paid-run', action='store_true')
     args = parser.parse_args(argv)
-    if args.check:
+    if not args.run:          # default mode is --check
         print(json.dumps(check(), sort_keys=True))
         return EXIT_OK
     try:
