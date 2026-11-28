@@ -4,6 +4,7 @@ Set PACKAGING_AZURITE_BIN to an already installed Azurite executable for the
 loopback API/worker journey. It runs in isolated Python subprocesses against
 the separately staged API and worker payloads, not the backend source directory.
 """
+import hashlib
 import ast
 from contextlib import contextmanager
 import json
@@ -131,22 +132,30 @@ def test_worker_lock_covers_worker_imports_and_matches_api_pins():
     assert not {"fastapi", "uvicorn", "openai", "fal-client", "pydantic"} & locked.keys()
 
 
-def test_worker_build_input_checker_refuses_unresolved_and_accepts_pinned(tmp_path):
+def test_worker_build_input_checker_accepts_committed_pins_and_refuses_drift(tmp_path):
     checker = runpy.run_path(str(BACKEND.parent / "scripts" / "check_worker_build_inputs.py"))
     lock = BACKEND / "worker-requirements.lock"
-    current = (BACKEND / "Dockerfile.worker").read_text()
-    assert checker["problems"](BACKEND / "Dockerfile.worker", lock)
-    pinned = (current.replace("UNRESOLVED_BASE_DIGEST", "a" * 64)
-              .replace("UNRESOLVED_DEBIAN_SNAPSHOT", "20261127T000000Z")
-              .replace("UNRESOLVED_FFMPEG_VERSION", "7:5.1.7-0+deb12u1"))
-    good = tmp_path / "Dockerfile.worker"
-    good.write_text(pinned)
-    assert checker["problems"](good, lock) == []
-    for bad in (pinned.replace("@sha256:" + "a" * 64, ""), pinned.replace("FROM python", "FROM --platform=linux/amd64 python"),
-                pinned.replace("--require-hashes ", ""), pinned.replace("ffmpeg=7:5.1.7-0+deb12u1", "ffmpeg"),
+    pinned = (BACKEND / "Dockerfile.worker").read_text()
+    # Committed pins: the exact values the A4 Codespace build resolved and smoke-tested.
+    assert "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d" in pinned
+    assert pinned.count("/20261127T000000Z ") == 2 and "ffmpeg=7:5.1.9-0+deb12u1" in pinned
+    assert hashlib.sha256(pinned.encode()).hexdigest() == \
+        "bf0a68c1e03625c55b944b38db8258ca459b1444c2f627bbfe55a43588ea0166"
+    assert checker["problems"](BACKEND / "Dockerfile.worker", lock) == []
+    bad_file = tmp_path / "Dockerfile.worker"
+    digest = "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d"
+    for bad in (pinned.replace(digest, ""), pinned.replace(digest, "@sha256:UNRESOLVED_BASE_DIGEST"),
+                pinned.replace("FROM python", "FROM --platform=linux/amd64 python"),
+                pinned.replace("--require-hashes ", ""), pinned.replace("ffmpeg=7:5.1.9-0+deb12u1", "ffmpeg"),
                 pinned.replace("debian-security/20261127T000000Z", "debian-security/20261128T000000Z")):
-        good.write_text(bad)
-        assert checker["problems"](good, lock)
+        bad_file.write_text(bad)
+        assert checker["problems"](bad_file, lock)
+
+
+def test_local_build_script_verifies_and_never_rewrites_pins():
+    script = (BACKEND.parent / "scripts" / "build_worker_image_local.sh").read_text()
+    assert "sed -i" not in script and "UNRESOLVED" not in script
+    assert 'hold "snapshot $SNAPSHOT offers ffmpeg' in script and "imagetools inspect \"$BASE_REF@$AMD64_DIGEST\"" in script
 
 
 def test_worker_image_runs_as_non_root():

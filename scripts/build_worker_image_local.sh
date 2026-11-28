@@ -5,9 +5,9 @@
 # Usage (repository root, clean checkout of the commit to build):
 #   bash scripts/build_worker_image_local.sh <expected-40-char-source-sha> [out-dir]
 #
-# Resolves the three pinned inputs (python:3.12-slim-bookworm linux/amd64 manifest
-# digest, one Debian snapshot, the exact ffmpeg version in it) into a temporary copy
-# of backend/Dockerfile.worker, checks them, builds linux/amd64 OCI output with
+# Verifies the three committed pins in backend/Dockerfile.worker (python:3.12-slim-bookworm
+# linux/amd64 manifest digest, one Debian snapshot, the exact ffmpeg version in it)
+# against the registry and the snapshot, HOLDing on drift, checks them, builds linux/amd64 OCI output with
 # provenance and SBOM, runs the worker smoke test inside the image with no network
 # as UID 10001 on a read-only filesystem, and confirms the tested image is the
 # built one. Writes summary.json in the output directory.
@@ -40,20 +40,26 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 git archive "$HEAD_SHA" backend scripts | tar -x -C "$WORK"
 
-step '3. Resolve pinned inputs'
-INDEX_JSON=$(docker buildx imagetools inspect "$BASE_REF" --format '{{json .Manifest}}') || hold "cannot inspect $BASE_REF"
-read -r INDEX_DIGEST AMD64_DIGEST < <(python3 -c '
+step '3. Verify committed pins'
+# The pins live in backend/Dockerfile.worker (committed, reviewed). This step only
+# re-derives them from the registry and the snapshot and HOLDs on any drift; it
+# never rewrites the recipe.
+DF="$WORK/backend/Dockerfile.worker"
+AMD64_DIGEST=$(sed -n 's|^FROM python:3\.12-slim-bookworm@\(sha256:[0-9a-f]\{64\}\)$|\1|p' "$DF")
+PIN_SNAPSHOT=$(grep -o 'snapshot.debian.org/archive/debian/[0-9TZ]*' "$DF" | head -1 | sed 's|.*/||')
+PIN_FFMPEG=$(grep -o 'ffmpeg=[^ ]*' "$DF" | sed 's|ffmpeg=||')
+[[ -n "$AMD64_DIGEST" && "$PIN_SNAPSHOT" == "$SNAPSHOT" && -n "$PIN_FFMPEG" ]] || hold 'committed pins missing or unexpected'
+MANIFEST_JSON=$(docker buildx imagetools inspect "$BASE_REF@$AMD64_DIGEST" --raw) || hold "cannot inspect $BASE_REF@$AMD64_DIGEST"
+python3 -c '
 import json,sys
-m=json.loads(sys.argv[1]); a=[x for x in m.get("manifests",[]) if x.get("platform",{}).get("os")=="linux" and x["platform"].get("architecture")=="amd64" and not x["platform"].get("variant")]
-assert len(a)==1; print(m["digest"], a[0]["digest"])' "$INDEX_JSON") || hold 'base image has no single linux/amd64 manifest'
-echo "Base $BASE_REF index $INDEX_DIGEST, linux/amd64 $AMD64_DIGEST"
+m=json.loads(sys.argv[1]); assert "manifests" not in m and m.get("config",{}).get("digest")' "$MANIFEST_JSON" \
+  || hold 'pinned base digest is not a single image manifest'
+INDEX_DIGEST='not-used:build-pins-the-linux-amd64-manifest'
+echo "Base $BASE_REF@$AMD64_DIGEST (committed pin, single image manifest)"
 PROBE="printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$SNAPSHOT bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/$SNAPSHOT bookworm-security main\n' > /etc/apt/sources.list && rm -f /etc/apt/sources.list.d/debian.sources && apt-get update -qq >/dev/null && apt-cache policy ffmpeg"
 FFMPEG=$(docker run --rm --platform linux/amd64 "$BASE_REF@$AMD64_DIGEST" sh -c "$PROBE" | sed -n 's/^ *Candidate: *//p')
-[[ -n "$FFMPEG" && "$FFMPEG" != '(none)' ]] || hold "cannot resolve ffmpeg in snapshot $SNAPSHOT"
-echo "Debian snapshot $SNAPSHOT, ffmpeg $FFMPEG"
-DF="$WORK/backend/Dockerfile.worker"
-sed -i -e "s|@sha256:UNRESOLVED_BASE_DIGEST|@$AMD64_DIGEST|" -e "s|UNRESOLVED_DEBIAN_SNAPSHOT|$SNAPSHOT|g" \
-       -e "s|UNRESOLVED_FFMPEG_VERSION|$FFMPEG|" "$DF"
+[[ "$FFMPEG" == "$PIN_FFMPEG" ]] || hold "snapshot $SNAPSHOT offers ffmpeg '$FFMPEG', pinned '$PIN_FFMPEG'"
+echo "Debian snapshot $SNAPSHOT, ffmpeg $FFMPEG (matches pin)"
 CHECK=$(python3 "$WORK/scripts/check_worker_build_inputs.py" "$DF" || true)
 [[ "$CHECK" == WORKER_BUILD_INPUTS_PINNED ]] || hold "input checker: $CHECK"
 cp "$DF" "$OUT/Dockerfile.worker.resolved"

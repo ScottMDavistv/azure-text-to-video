@@ -9,9 +9,9 @@ no registry, deployment or Azure action occurred. The Studio/API image is not to
 |---|---|
 | Target architecture | `FROM` pins the linux/amd64 image manifest digest (not the multi-arch index); build with `--platform linux/amd64`. A constant `FROM --platform` fails `docker build --check` (FromPlatformFlagConstDisallowed) |
 | Python dependencies | `backend/worker-requirements.lock`: 21 packages, exact versions, sha256 of every cp312 linux/amd64 wheel; installed with `--require-hashes --only-binary=:all: --no-deps` |
-| Base image | `python:3.12-slim-bookworm@sha256:<linux/amd64 manifest digest>` — **UNRESOLVED** |
-| OS packages | Debian `snapshot.debian.org/<timestamp>` for main and security — **UNRESOLVED** |
-| FFmpeg | `ffmpeg=<exact Debian version>` from that snapshot — **UNRESOLVED** |
+| Base image | `python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d` (linux/amd64 manifest) — committed |
+| OS packages | Debian `snapshot.debian.org/20261127T000000Z` for main and security — committed |
+| FFmpeg | `ffmpeg=7:5.1.9-0+deb12u1` from that snapshot — committed |
 | Runtime user | `USER 10001:10001` (non-root, approved by Scott) |
 | Default command | unchanged: `python worker_runtime.py --check` |
 
@@ -24,7 +24,7 @@ omits transitive packages such as multidict, propcache and yarl.
 
 `scripts/check_worker_build_inputs.py` refuses the recipe while any placeholder, tag-only base,
 floating snapshot, unversioned FFmpeg, upgrade step or unhashed lock line remains. Today it
-returns `HOLD_WORKER_BUILD_INPUTS`. The UNRESOLVED tokens also make any build fail outright.
+returns `WORKER_BUILD_INPUTS_PINNED` for the committed recipe.
 
 ## Local smoke test (no Docker; this workspace cannot reach container registries or Debian)
 
@@ -45,10 +45,9 @@ root in this workspace, so non-root behaviour is proven only by the in-image smo
 ## Image build, digest and provenance (separately approved step, not done)
 
 On a machine with registry access, no credentials mounted, and no push:
-1. Resolve and record the base manifest-list digest and the linux/amd64 child digest for
-   `python:3.12-slim-bookworm`; choose one Debian snapshot timestamp; read the FFmpeg version
-   available in it. Replace the three UNRESOLVED tokens; the checker must print
-   `WORKER_BUILD_INPUTS_PINNED`.
+1. The committed pins are verified, not rewritten: the base digest must be a single
+   image manifest and the snapshot must still offer exactly the pinned FFmpeg; the checker
+   must print `WORKER_BUILD_INPUTS_PINNED`.
 2. `docker buildx build --platform linux/amd64 --provenance=mode=max --sbom=true
    --output type=oci,dest=worker.oci.tar -f backend/Dockerfile.worker backend`.
    Record the resulting manifest digest from the OCI index, the SBOM and provenance digests,
@@ -68,3 +67,12 @@ On a machine with registry access, no credentials mounted, and no push:
   The existing `job-textvideo-worker-dev` is not changed; its last verified digest remains
   `sha256:219ebbe03d9b1356a4091912b4955c1987ba8a0131a4e084953ab3796b5f0646`
   (see `docs/worker-image-digest-rollback.md`).
+
+
+## Committed pins (Release 3, PR #99)
+The three values above were resolved by the A4 Codespace build, which built and
+smoke-tested exactly this recipe (resolved Dockerfile sha256 `bf0a68c1…0166`,
+identical to the committed file). They are now committed so that main's CI
+`docker build --check` can parse the recipe. `scripts/build_worker_image_local.sh`
+no longer substitutes values: it re-derives them from the registry and the snapshot
+and HOLDs on any drift. Changing a pin is a reviewed commit.
