@@ -33,8 +33,14 @@ param enableFalOneClip string = 'false'
 @allowed(['false', 'true'])
 param enablePaidFalWorker string = 'false'
 
-var digestPattern = '@sha256:'
-var imageIsPinned = contains(workerImage, digestPattern) && length(last(split(workerImage, digestPattern))) == 64
+// The image must be exactly <registryServer>/textvideo-worker@sha256:<64 lowercase hex>,
+// from an ACR login server; anything else (tag, other repo or registry, short or
+// non-hex digest) deploys nothing. Preflight also runs scripts/worker-image-digest.py.
+var imagePrefix = '${registryServer}/textvideo-worker@sha256:'
+var imageDigest = last(split(workerImage, '@sha256:'))
+var imageDigestNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(imageDigest, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
+var registryIsAcr = endsWith(registryServer, '.azurecr.io') && !contains(registryServer, '/') && !contains(registryServer, '@')
+var imageIsPinned = registryIsAcr && workerImage == '${imagePrefix}${imageDigest}' && length(imageDigest) == 64 && empty(imageDigestNonHex)
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
   name: environmentName

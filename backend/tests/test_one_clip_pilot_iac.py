@@ -35,7 +35,7 @@ def test_default_command_is_check_and_paid_flags_default_off():
 
 def test_image_must_be_digest_pinned_and_identity_dedicated():
     assert "resource pilot 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned)" in PILOT
-    assert "length(last(split(workerImage, digestPattern))) == 64" in PILOT
+    assert "length(imageDigest) == 64" in PILOT
     assert "userAssignedIdentities" in PILOT and "SystemAssigned" not in PILOT
     assert "roleAssignments" not in PILOT     # grants are a separate, approved change
 
@@ -43,3 +43,69 @@ def test_image_must_be_digest_pinned_and_identity_dedicated():
 def test_existing_worker_job_untouched_by_pilot():
     worker = (INFRA / "worker-job.bicep").read_text()
     assert "one_clip" not in worker and "fal-api-key" not in worker
+
+
+# ------------------------------------------------------------------ A6-04: image guard
+
+import importlib.util as _ilu
+import pytest as _pytest
+
+_spec = _ilu.spec_from_file_location('one_clip_pilot_preflight',
+                                     INFRA.parent / 'scripts' / 'one_clip_pilot_preflight.py')
+preflight_mod = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(preflight_mod)
+LOGIN = preflight_mod.digest.LOGIN
+GOOD = LOGIN + '/textvideo-worker@sha256:' + 'a' * 64
+
+
+def bicep_guard(image, registry):
+    """Line-for-line mirror of the template's imageIsPinned expression."""
+    prefix = registry + '/textvideo-worker@sha256:'
+    dig = image.split('@sha256:')[-1]
+    non_hex = dig
+    for c in '0123456789abcdef':
+        non_hex = non_hex.replace(c, '')
+    acr = registry.endswith('.azurecr.io') and '/' not in registry and '@' not in registry
+    return acr and image == prefix + dig and len(dig) == 64 and non_hex == ''
+
+
+BAD_IMAGES = [
+    LOGIN + '/textvideo-worker:latest',                                   # tag
+    LOGIN + '/textvideo-worker:' + 'a' * 40,                              # commit tag
+    LOGIN + '/textvideo-worker@sha256:' + 'a' * 63,                       # short
+    LOGIN + '/textvideo-worker@sha256:' + 'a' * 65,                       # long
+    LOGIN + '/textvideo-worker@sha256:' + 'A' * 64,                       # uppercase
+    LOGIN + '/textvideo-worker@sha256:' + 'g' * 64,                       # non-hex
+    LOGIN + '/textvideo-api@sha256:' + 'a' * 64,                          # other repo
+    'evil.azurecr.io/textvideo-worker@sha256:' + 'a' * 64,                # other registry
+    'docker.io/textvideo-worker@sha256:' + 'a' * 64,                      # not ACR
+    'x/' + LOGIN + '/textvideo-worker@sha256:' + 'a' * 64,                # prefixed
+    LOGIN + '/textvideo-worker@sha256:' + 'a' * 64 + '@sha256:' + 'b' * 64,
+    '',
+]
+
+
+def test_template_guard_requires_exact_registry_repo_and_hex_digest():
+    for text in ("var imagePrefix = '${registryServer}/textvideo-worker@sha256:'",
+                 "workerImage == '${imagePrefix}${imageDigest}'", 'length(imageDigest) == 64',
+                 'empty(imageDigestNonHex)', "endsWith(registryServer, '.azurecr.io')"):
+        assert text in PILOT
+    for c in '0123456789abcdef':
+        assert f"'{c}', '')" in PILOT
+    assert bicep_guard(GOOD, LOGIN)
+    for image in BAD_IMAGES:
+        assert not bicep_guard(image, LOGIN), image
+    assert not bicep_guard('evil.azurecr.io/textvideo-worker@sha256:' + 'a' * 64, LOGIN)
+    assert not bicep_guard(GOOD.replace(LOGIN, 'x.example'), 'x.example')
+
+
+@_pytest.mark.parametrize('image', BAD_IMAGES)
+def test_preflight_blocks_malformed_or_mutable_images(image, capsys):
+    assert preflight_mod.main(['--worker-image', image, '--registry-server', LOGIN]) == 2
+
+
+def test_preflight_blocks_registry_mismatch_and_passes_exact_pin(capsys):
+    assert preflight_mod.main(['--worker-image', GOOD, '--registry-server', 'evil.azurecr.io']) == 2
+    assert preflight_mod.main(['--worker-image', GOOD, '--registry-server', LOGIN]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith('PASS ' + GOOD) and 'separate approval' in out
