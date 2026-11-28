@@ -371,7 +371,8 @@ def test_sleep_is_bounded_by_remaining_budget(monkeypatch):
 
 @pytest.mark.parametrize('terminal', [{'next_cursor': 'Q9', 'has_more': False},
                                       {'next_cursor': 'Q1', 'has_more': False},
-                                      {'next_cursor': None}])
+                                      {'next_cursor': None},
+                                      {'has_more': False}])           # next_cursor key omitted
 def test_capture_rejects_inconsistent_terminal_page(terminal):
     from fal_billing_capture import CaptureFailed, capture
     from fal_capture_envelope import canonical_url, page_url
@@ -424,3 +425,15 @@ def test_ledger_stall_after_pass_start_issues_no_get_past_deadline(monkeypatch):
                   clock=lambda: t['now'], sleep=lambda s: None, interval=5, budget=15)
     assert out['status'] == 'provider_pending'
     assert len(wire.calls) == 2 and sum(c[0] == 'POST' for c in wire.calls) == 1   # no GET after expiry
+
+
+def test_capture_accepts_explicit_null_terminal_cursor():
+    from fal_billing_capture import capture
+    from fal_capture_envelope import canonical_url, page_url
+    base = canonical_url('billing-events', [('endpoint_id', 'wan/v2.6/text-to-video'), ('request_id', str(uuid4())),
+                                            ('start', '2026-12-01')])
+    platform = FakePlatform({base: {'billing_events': [], 'next_cursor': 'Q1', 'has_more': True},
+                             page_url(base, 'Q1'): {'billing_events': [], 'next_cursor': None, 'has_more': False}})
+    env = capture(kind='fal_billing_events', base_url=base, items_key='billing_events', session=platform,
+                  billing_key='offline-billing-fixture-not-a-key')
+    assert len(env['pages']) == 2 and env['pages'][-1]['response']['next_cursor'] is None

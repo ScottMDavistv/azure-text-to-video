@@ -47,7 +47,7 @@ def capture(*, kind, base_url, items_key, session, billing_key, clock=None):
         cursor = page.get('next_cursor')
         if page.get('has_more') is not True:
             # A terminal page must say so exactly: has_more false and no cursor.
-            if page.get('has_more') is not False or cursor is not None:
+            if page.get('has_more') is not False or 'next_cursor' not in page or cursor is not None:
                 raise CaptureFailed('Fal platform terminal page inconsistent')
             break
         if type(cursor) is not str or not cursor or cursor in seen:
