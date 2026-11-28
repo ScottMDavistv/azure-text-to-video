@@ -95,6 +95,62 @@ def test_committed_provider_id_lost_ack_resumes_get(monkeypatch):
     assert sum(c[0]=='POST' for c in wire.calls)==1
 
 
+def test_provider_id_write_fails_before_commit_restart_does_not_call_provider(monkeypatch, capsys):
+    from copy import deepcopy
+    from unittest.mock import Mock
+    from fal_provider import FalQueueClient, ONE_CLIP_MODEL
+    from one_clip_fixtures import Wire
+
+    args, wire = context(monkeypatch)
+    intents = args['submission_table']
+    finance = args['finance_table']
+    finance_before = (deepcopy(finance.rows), finance.tags.copy(), finance.updates)
+    artifact_writer = Mock()
+    args['artifact_writer'] = artifact_writer
+    update = intents.update_entity
+    dropped_writes = []
+
+    def fail_before_commit(**kwargs):
+        entity = kwargs['entity']
+        if entity['state'] == 'submitted':
+            dropped_writes.append(entity['providerRequestId'])
+            raise RuntimeError('SECRET request-ID write never committed')
+        return update(**kwargs)
+
+    with monkeypatch.context() as write_fault:
+        write_fault.setattr(intents, 'update_entity', fail_before_commit)
+        with pytest.raises(OneClipHeld) as original:
+            process_one_clip_job(**args)
+
+    # Prove the response was accepted and its ID reached the write boundary.
+    assert [call[0] for call in wire.calls] == ['POST']
+    assert dropped_writes == [wire.rid]
+    held = read_intent(intents, args['job_id'])
+    assert held['state'] == 'submitting'
+    assert held['providerRequestId'] == ''
+    jobs = args['jobs_table']
+    job_key = ('video', args['job_id'])
+    assert jobs.rows[job_key]['status'] == 'processing'
+    before_restart = (deepcopy(jobs.rows), jobs.tags.copy(), jobs.updates)
+
+    restart_wire = Wire()
+    args['client'] = FalQueueClient(model_id=ONE_CLIP_MODEL,
+        api_key='offline-fixture-not-a-key', session=restart_wire, one_clip=True)
+    with pytest.raises(OneClipHeld) as restarted:
+        process_one_clip_job(**args)
+
+    for error in (original.value, restarted.value):
+        assert str(error) == 'One-clip held; reconcile existing evidence'
+        assert error.__suppress_context__
+    assert restart_wire.calls == []
+    assert artifact_writer.mock_calls == []
+    latest = read_intent(intents, args['job_id'])
+    assert latest == held and latest.metadata == held.metadata
+    assert (jobs.rows, jobs.tags, jobs.updates) == before_restart
+    assert (finance.rows, finance.tags, finance.updates) == finance_before
+    assert capsys.readouterr() == ('', '')
+
+
 def test_two_workers_only_one_submit(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     args,wire=context(monkeypatch)
