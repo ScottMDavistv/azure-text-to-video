@@ -2558,26 +2558,29 @@ TOP=$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null || true)
 # the pinned C1 test-suite head and must never widen C1_AUTH_TO_PW_FILES.
 C1_PR60_WORKFLOW_BASE='f4f1066af0a0def2b595a14c211341c27733064c'
 # Historical live-pin checks above are unchanged. This parked reconciliation
-# validates a different proof: the entire new #60 tree is preserved except
-# the explicitly inventoried #74 integration and harness paths.
+# validates a different proof. Release 3 (#97) rebuilt #60/#74 on Release 2
+# main, so scope and backend/scripts/tests are pinned to that exact main;
+# the #60 launcher and #74 WebRTC/Playwright pins below are unchanged.
 C1_PARKED_PR60_BASE='05683e35499e0e33c8ccfe2496e8d3bc87731084'
 C1_PARKED_PR74_SOURCE='9adfd4a417f2d3c2f13163359a0cd4f51476ce6a'
+C1_RELEASE2_MAIN='6b972aac616b22f311d76f710445a779ac153b45'
 if [[ -n "$TOP" ]] &&
    git -C "$TOP" merge-base --is-ancestor "$C1_PARKED_PR60_BASE" HEAD 2>/dev/null &&
-   git -C "$TOP" merge-base --is-ancestor "$C1_PARKED_PR74_SOURCE" HEAD 2>/dev/null; then
+   git -C "$TOP" merge-base --is-ancestor "$C1_PARKED_PR74_SOURCE" HEAD 2>/dev/null &&
+   git -C "$TOP" merge-base --is-ancestor "$C1_RELEASE2_MAIN" HEAD 2>/dev/null; then
   parked_reconciled_scope() {
     local expected actual
-    expected=$(printf '%s\n' '.github/workflows/frontend-quality-gates.yml' 'frontend/e2e/c1-webrtc-chromium.sh' 'frontend/e2e/c1-webrtc-policy.mjs' 'frontend/e2e/c1-webrtc-udp-check.mjs' 'frontend/playwright.config.mjs' 'tools/c1-harness/README.md' 'tools/c1-harness/SECURITY-REVIEW.md' 'tools/c1-harness/tests/test_c1_lib.sh' 'tools/c1-harness/tests/run-ci-fixtures-isolated.sh' 'tools/c1-harness/tests/ci-fixture-isolation.test.mjs' | LC_ALL=C sort)
-    actual=$(git -C "$TOP" diff --no-renames --name-only "$C1_PARKED_PR60_BASE" HEAD | LC_ALL=C sort)
+    expected=$(printf '%s\n' 'frontend/.gitignore' 'frontend/e2e/README.md' 'frontend/e2e/TIER1-TIER2.md' 'frontend/e2e/c1-guards.mjs' 'frontend/e2e/c1-lockfile-check.mjs' 'frontend/e2e/c1-mutation-check.mjs' 'frontend/e2e/c1-mutations.mjs' 'frontend/e2e/c1-operation-evidence.mjs' 'frontend/e2e/c1-source-policy.mjs' 'frontend/e2e/c1-webrtc-chromium.sh' 'frontend/e2e/c1-webrtc-policy.mjs' 'frontend/e2e/c1-webrtc-udp-check.mjs' 'frontend/e2e/entra-c1.spec.mjs' 'frontend/e2e/entra-tier1.spec.mjs' 'frontend/e2e/run-browser-mutations.mjs' 'frontend/e2e/run-browser-race.diagnostic.test.mjs' 'frontend/e2e/run-browser-race.mjs' 'frontend/e2e/sessionRaceHarness.mjs' 'frontend/playwright.config.mjs' 'frontend/src/App.tsx' 'frontend/src/c1BuildInfo.ts' 'frontend/tests/c1-operation-evidence.test.mjs' 'tools/c1-harness/README.md' 'tools/c1-harness/SECURITY-REVIEW.md' 'tools/c1-harness/tests/ci-fixture-isolation.test.mjs' 'tools/c1-harness/tests/run-ci-fixtures-isolated.sh' 'tools/c1-harness/tests/test_c1_lib.sh' | LC_ALL=C sort)
+    actual=$(git -C "$TOP" diff --no-renames --name-only "$C1_RELEASE2_MAIN" HEAD | LC_ALL=C sort)
     [[ "$actual" == "$expected" ]]
   }
-  t 'parked reconciliation changes only the inventoried reconciliation and fixture-isolation paths relative to current PR60' parked_reconciled_scope
+  t 'reconciliation changes only the inventoried C1 frontend and harness paths relative to Release 2 main' parked_reconciled_scope
   t 'parked reconciliation preserves the current PR60 launcher byte for byte' \
     git -C "$TOP" diff --quiet "$C1_PARKED_PR60_BASE" HEAD -- tools/c1-harness/c1-session.sh
   t 'parked reconciliation preserves incoming PR74 WebRTC files and Playwright config byte for byte' \
     git -C "$TOP" diff --quiet "$C1_PARKED_PR74_SOURCE" HEAD -- frontend/e2e/c1-webrtc-chromium.sh frontend/e2e/c1-webrtc-policy.mjs frontend/e2e/c1-webrtc-udp-check.mjs frontend/playwright.config.mjs
-  t 'parked reconciliation preserves current PR60 backend, scripts and tests' \
-    git -C "$TOP" diff --quiet "$C1_PARKED_PR60_BASE" HEAD -- backend scripts tests
+  t 'reconciliation preserves Release 2 main backend, scripts, tests, infra and workflows byte for byte' \
+    git -C "$TOP" diff --quiet "$C1_RELEASE2_MAIN" HEAD -- backend scripts tests infra .github
 elif [[ -n "$TOP" ]] && git -C "$TOP" cat-file -e "$C1_PR60_WORKFLOW_BASE^{commit}" 2>/dev/null \
    && git -C "$TOP" merge-base --is-ancestor "$C1_PR60_WORKFLOW_BASE" HEAD 2>/dev/null; then
   pinned_l2_scope() {
