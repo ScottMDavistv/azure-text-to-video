@@ -15,6 +15,9 @@ from finance_controls import check_id, load
 from worker_readiness import require_worker_readiness
 
 PROFILE = 'wan26-single-5s-720p-v1'
+# Pinned profile cost: 5 s x $0.10 per second at 720p (Fal model page). The
+# durable USD reservation must cover it before any POST can leave.
+PROFILE_COST_CENTS = 50
 LANE = 'paid-fal-one-clip'
 
 
@@ -49,6 +52,15 @@ def authorized_job(jobs, job_id, project_id, owner_id, authorize):
         raise OneClipHeld('Job authorization required')
     etag(job)
     return job
+
+
+def reservation_covers_profile(finance_table, job_id, project_id):
+    """Open USD reservation for this exact job and project, covering the pinned cost."""
+    row = load(finance_table, 'reservation:' + job_id)
+    amount = row.get('reservedCents')
+    return (row.get('currency') == 'USD' and row.get('state') == 'reserved'
+            and type(amount) is int and amount >= PROFILE_COST_CENTS
+            and verify_job_reservation(finance_table, job_id, project_id) is True)
 
 
 def require_binding(intent, expected):
@@ -87,8 +99,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
     expected = binding(job)
     if job.get('status') not in {'queued', 'processing'}:
         raise OneClipHeld('Job not eligible')
-    if (load(finance_table, 'reservation:'+job_id).get('currency') != 'USD'
-            or verify_job_reservation(finance_table, job_id, project_id) is not True):
+    if reservation_covers_profile(finance_table, job_id, project_id) is not True:
         raise OneClipHeld('Reservation required')
     if job['status'] == 'queued':
         from budgeted_worker_service import _claim_on_table
@@ -99,7 +110,8 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
         if latest.get('status') != 'processing' or binding(latest) != expected:
             raise OneClipHeld('Claimed scope changed')
         submit_once(submission_table, job_id, job['prompt'], client,
-            verify_reservation=lambda jid: verify_job_reservation(finance_table, jid, project_id),
+            # Re-read immediately before the POST: amount, currency and scope.
+            verify_reservation=lambda jid: reservation_covers_profile(finance_table, jid, project_id),
             intent_binding=expected)
     intent = read_intent(submission_table, job_id)
     status_url, result_url = require_binding(intent, expected)
