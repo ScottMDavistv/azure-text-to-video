@@ -101,7 +101,8 @@ def test_worker_lock_covers_worker_imports_and_matches_api_pins():
     local = {path.stem for path in BACKEND.glob("*.py")}
     third, seen = set(), set()
     # Import closure of the worker's entrypoints, including imports inside functions.
-    stack = ["worker_runtime", "synthetic_worker_cli", "budgeted_worker_service", "fal_auth_diagnostic"]
+    stack = ["worker_runtime", "synthetic_worker_cli", "budgeted_worker_service", "fal_auth_diagnostic",
+             "one_clip_pilot_cli"]
     while stack:
         module = stack.pop()
         if module in seen:
