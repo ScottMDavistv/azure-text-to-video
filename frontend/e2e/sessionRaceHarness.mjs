@@ -101,9 +101,25 @@ async function run() {
   await sleep(3200)
   assert(window.__raceRequests.length === pausedRequests, 'Polling continued after pause')
   assert(document.body.textContent.includes('Status: queued'), 'Failed observation invented job failure')
+  const resume = [...document.querySelectorAll('button')].find(b => b.textContent === 'Resume status checks')
+  const statusHeading = document.querySelector('#secure-job-heading')
+  assert(resume && statusHeading, 'Resume focus targets missing')
+  assert(statusHeading.tabIndex === -1, 'Status heading added a tab stop')
+  resume.focus()
+  assert(document.activeElement === resume, 'Resume button did not receive focus')
   window.__raceMode = 'immediate'
-  click('Resume status checks')
+  // Programmatic activation exercises the same click handler; native Enter,
+  // Space and Tab behavior requires the separate trusted browser driver.
+  resume.click()
+  assert(document.activeElement === statusHeading, 'Explicit resume lost focus before button removal')
   await until(() => document.body.textContent.includes('Status: completed'), 'explicit status resume')
+  assert(document.activeElement === statusHeading, 'Resumed polling moved status focus')
+  const nextControl = [...document.querySelectorAll('button,input,textarea,a[href],[tabindex]')]
+    .find(el => el.tabIndex >= 0 && !el.disabled && (statusHeading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
+  assert(nextControl === document.querySelector('.scene'), 'Unexpected subsequent tab destination')
+  nextControl.focus()
+  await sleep(3200)
+  assert(document.activeElement === nextControl, 'Background update stole operator focus')
   assert(window.__raceRequests.filter(r => r.method === 'POST').length === mutations, 'Status resume retried a mutation')
   window.__raceMode = 'cancelled'
   click('Submit authenticated job')
