@@ -1,7 +1,9 @@
 # Worker image recipe. Every input is pinned; unresolved values fail the build.
 # Resolve BASE digest and Debian SNAPSHOT in a separately approved step, then
 # verify with: python scripts/check_worker_build_inputs.py backend/Dockerfile.worker
-FROM --platform=linux/amd64 python:3.12-slim-bookworm@sha256:UNRESOLVED_BASE_DIGEST
+# Pinned to the linux/amd64 image manifest digest itself (not the multi-arch index),
+# so the architecture is fixed by content. Build with --platform linux/amd64.
+FROM python:3.12-slim-bookworm@sha256:UNRESOLVED_BASE_DIGEST
 
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1

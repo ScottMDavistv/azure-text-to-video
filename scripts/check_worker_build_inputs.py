@@ -3,7 +3,7 @@ import re
 import sys
 from pathlib import Path
 
-FROM = re.compile(r'^FROM --platform=linux/amd64 python:3\.12(\.\d+)?-slim-bookworm@sha256:[0-9a-f]{64}$')
+FROM = re.compile(r'^FROM python:3\.12(\.\d+)?-slim-bookworm@sha256:[0-9a-f]{64}$')
 SNAPSHOT = re.compile(r'snapshot\.debian\.org/archive/debian(-security)?/(\d{8}T\d{6}Z) ')
 FFMPEG = re.compile(r'ffmpeg=([0-9][A-Za-z0-9.+~:-]*)')
 HASHED = re.compile(r'^([a-z0-9][a-z0-9._-]*)==([0-9][A-Za-z0-9.+!-]*) \\$')
@@ -16,12 +16,14 @@ def problems(dockerfile, lock):
         out.append('unresolved placeholder present')
     froms = [l for l in text.splitlines() if l.upper().startswith('FROM')]
     if len(froms) != 1 or not FROM.fullmatch(froms[0]):
-        out.append('base image must be one linux/amd64 python 3.12 slim-bookworm digest')
+        out.append('base image must be one python 3.12 slim-bookworm linux/amd64 manifest digest')
     snaps = {m.group(2) for m in SNAPSHOT.finditer(text)}
     if len(snaps) != 1:
         out.append('Debian main and security must use one fixed snapshot timestamp')
     if len(FFMPEG.findall(text)) != 1:
         out.append('ffmpeg must be installed at one exact version')
+    if '--platform=' in text:
+        out.append('FROM --platform constant is disallowed by docker build --check; pin the amd64 digest')
     if 'apt-get upgrade' in text or 'pip install --upgrade' in text:
         out.append('upgrades are not pinned')
     if '--require-hashes' not in text or '--no-deps' not in text or 'worker-requirements.lock' not in text:

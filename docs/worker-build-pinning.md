@@ -7,9 +7,9 @@ no registry, deployment or Azure action occurred. The Studio/API image is not to
 
 | Input | Pin |
 |---|---|
-| Target architecture | `FROM --platform=linux/amd64` |
+| Target architecture | `FROM` pins the linux/amd64 image manifest digest (not the multi-arch index); build with `--platform linux/amd64`. A constant `FROM --platform` fails `docker build --check` (FromPlatformFlagConstDisallowed) |
 | Python dependencies | `backend/worker-requirements.lock`: 21 packages, exact versions, sha256 of every cp312 linux/amd64 wheel; installed with `--require-hashes --only-binary=:all: --no-deps` |
-| Base image | `python:3.12-slim-bookworm@sha256:<digest>` — **UNRESOLVED** |
+| Base image | `python:3.12-slim-bookworm@sha256:<linux/amd64 manifest digest>` — **UNRESOLVED** |
 | OS packages | Debian `snapshot.debian.org/<timestamp>` for main and security — **UNRESOLVED** |
 | FFmpeg | `ffmpeg=<exact Debian version>` from that snapshot — **UNRESOLVED** |
 | Runtime user | `USER 10001:10001` (non-root, approved by Scott) |

@@ -141,7 +141,7 @@ def test_worker_build_input_checker_refuses_unresolved_and_accepts_pinned(tmp_pa
     good = tmp_path / "Dockerfile.worker"
     good.write_text(pinned)
     assert checker["problems"](good, lock) == []
-    for bad in (pinned.replace("@sha256:" + "a" * 64, ""), pinned.replace("--platform=linux/amd64 ", ""),
+    for bad in (pinned.replace("@sha256:" + "a" * 64, ""), pinned.replace("FROM python", "FROM --platform=linux/amd64 python"),
                 pinned.replace("--require-hashes ", ""), pinned.replace("ffmpeg=7:5.1.7-0+deb12u1", "ffmpeg"),
                 pinned.replace("debian-security/20261127T000000Z", "debian-security/20261128T000000Z")):
         good.write_text(bad)
