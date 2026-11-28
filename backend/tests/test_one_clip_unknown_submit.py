@@ -162,11 +162,28 @@ def unknown(monkeypatch):
     return intent, binding(job), args['job_id'], wire.rid
 
 
-def tagged(job_id, events, request=None):
-    return {'kind': 'fal_tagged_billing_events',
-            'request': request or f'GET /v1/models/billing-events?source=tagged-billed&tag=vr-op={job_id}',
-            'retrieved_at': stamp(-1),
-            'response': [{'billing_events': events, 'next_cursor': None, 'has_more': False}]}
+CREATED = {}
+
+
+def canon(path, params):
+    from fal_capture_envelope import canonical_url
+    return canonical_url(path, params)
+
+
+def envelope(kind, url, key, items):
+    from fal_capture_envelope import CAPTURED_BY
+    return {'kind': kind, 'captured_by': CAPTURED_BY, 'retrieved_at': stamp(-1),
+            'pages': [{'request': url, 'response': {key: items, 'next_cursor': None, 'has_more': False}}]}
+
+
+def tagged_url(job_id):
+    from fal_capture_envelope import utc, window_start
+    return canon('billing-events', [('source', 'tagged-billed'), ('endpoint_id', ONE_CLIP_MODEL),
+                                    ('tag', 'vr-op=' + job_id), ('start', window_start(utc(stamp(-30))))])
+
+
+def tagged(job_id, events):
+    return envelope('fal_tagged_billing_events', tagged_url(job_id), 'billing_events', events)
 
 
 def event(job_id, rid, **over):
@@ -177,12 +194,10 @@ def event(job_id, rid, **over):
 
 
 def record(rid, endpoint=ONE_CLIP_MODEL):
-    return {'kind': 'fal_request_record',
-            'request': f'GET /v1/models/requests/by-endpoint?endpoint_id={endpoint}&request_id={rid}',
-            'retrieved_at': stamp(-1),
-            'response': [{'items': [{'request_id': rid, 'endpoint_id': endpoint, 'started_at': stamp(-20),
-                                     'sent_at': stamp(-20), 'ended_at': stamp(-10), 'status_code': 200}],
-                          'next_cursor': None, 'has_more': False}]}
+    url = canon('requests/by-endpoint', [('endpoint_id', ONE_CLIP_MODEL), ('request_id', rid)])
+    return envelope('fal_request_record', url, 'items',
+                    [{'request_id': rid, 'endpoint_id': endpoint, 'started_at': stamp(-20),
+                      'sent_at': stamp(-20), 'ended_at': stamp(-10), 'status_code': 200}])
 
 
 def never_authorizes(d):
@@ -225,13 +240,13 @@ def test_wrong_scope_stale_or_partial_evidence_holds(monkeypatch, case):
     if case == 'wrong_endpoint':
         bill = tagged(jid, [event(jid, rid, endpoint_id='fal-ai/kling-video/v3/pro/text-to-video')])
     if case == 'untagged_query':
-        bill['request'] = '/v1/models/billing-events?source=tagged-billed'
+        bill['pages'][0]['request'] = bill['pages'][0]['request'].split('&tag=')[0]
     if case == 'default_source':
-        bill['request'] = f'/v1/models/billing-events?tag=vr-op={jid}'
+        bill['pages'][0]['request'] = bill['pages'][0]['request'].replace('source=tagged-billed&', '')
     if case == 'aggregate':
-        bill['response'] = [{'time_series': [], 'next_cursor': None, 'has_more': False}]
+        bill['pages'][0]['response'] = {'time_series': [], 'next_cursor': None, 'has_more': False}
     if case == 'incomplete':
-        bill['response'][0].update(next_cursor='Mg==', has_more=True)
+        bill['pages'][0]['response'].update(next_cursor='Mg==', has_more=True)
     if case == 'stale':
         bill['retrieved_at'] = stamp(-300)
     if case == 'event_before_intent':

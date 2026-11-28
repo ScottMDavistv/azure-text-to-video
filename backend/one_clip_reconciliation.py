@@ -17,9 +17,9 @@ import re
 from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
+from fal_capture_envelope import CaptureHold, canonical_url, chained_items, window_start
 from fal_provider import ONE_CLIP_MODEL, ONE_CLIP_TAG_KEY
 
-MAX_CAPTURE_AGE = timedelta(hours=2)
 CLOCK_SKEW = timedelta(minutes=5)
 CANDIDATE = 'CANDIDATE_REQUEST_IDENTIFIED'
 
@@ -63,29 +63,6 @@ def utc(value):
         raise Hold('HOLD_EVIDENCE') from None
 
 
-def envelope(capture, kind, now):
-    need(type(capture) is dict and set(capture) == {'kind', 'request', 'retrieved_at', 'response'} and
-         capture['kind'] == kind and type(capture['request']) is str, 'HOLD_EVIDENCE')
-    retrieved = utc(capture['retrieved_at'])
-    need(timedelta(0) <= now - retrieved <= MAX_CAPTURE_AGE, 'HOLD_STALE_EVIDENCE')
-    return capture['request'], capture['response'], retrieved
-
-
-def pages(response, key):
-    need(type(response) is list and 1 <= len(response) <= 100, 'HOLD_EVIDENCE')
-    out = []
-    for i, page in enumerate(response):
-        need(type(page) is dict, 'HOLD_EVIDENCE')
-        need(not {'time_series', 'summary', 'results', 'bucket'} & set(page), 'HOLD_AGGREGATE_EVIDENCE')
-        last = i == len(response) - 1
-        need(set(page) == {key, 'next_cursor', 'has_more'} and type(page[key]) is list and
-             page['has_more'] is (not last) and
-             ((page['next_cursor'] is None) if last else (type(page['next_cursor']) is str and page['next_cursor'])),
-             'HOLD_INCOMPLETE_EVIDENCE')
-        out.extend(page[key])
-    return out
-
-
 def reconcile_unknown_submission(intent, expected_binding, tagged_billing, request_record, *, now):
     """One decision for an unresolved intent. Never raises; authorizes nothing."""
     try:
@@ -100,10 +77,11 @@ def reconcile_unknown_submission(intent, expected_binding, tagged_billing, reque
         created = utc(intent.get('createdAt'))
         tag = ONE_CLIP_TAG_KEY + '=' + job_id
 
-        request, response, retrieved = envelope(tagged_billing, 'fal_tagged_billing_events', now)
-        # The query itself must be the tag-scoped, tagged pivot for this job.
-        need('source=tagged-billed' in request and 'tag=' + tag in request, 'HOLD_EVIDENCE_SCOPE')
-        events = pages(response, 'billing_events')
+        # The query must be exactly the tag-scoped, tagged pivot for this job and day.
+        tagged_url = canonical_url('billing-events', [('source', 'tagged-billed'), ('endpoint_id', ONE_CLIP_MODEL),
+                                                      ('tag', tag), ('start', window_start(created))])
+        events, retrieved = chained_items(tagged_billing, kind='fal_tagged_billing_events', base_url=tagged_url,
+                                          items_key='billing_events', now=now)
         for e in events:
             need(type(e) is dict and type(e.get('tags')) is dict and
                  e['tags'].get(ONE_CLIP_TAG_KEY) == job_id, 'HOLD_WRONG_TAG')
@@ -119,9 +97,10 @@ def reconcile_unknown_submission(intent, expected_binding, tagged_billing, reque
         need(len(ids) == 1, 'HOLD_MULTIPLE_PROVIDER_REQUESTS')
         request_id = ids[0]
 
-        request, response, _ = envelope(request_record, 'fal_request_record', now)
-        need('request_id=' + request_id in request, 'HOLD_EVIDENCE_SCOPE')
-        items = pages(response, 'items')
+        record_url = canonical_url('requests/by-endpoint', [('endpoint_id', ONE_CLIP_MODEL),
+                                                            ('request_id', request_id)])
+        items, _ = chained_items(request_record, kind='fal_request_record', base_url=record_url,
+                                 items_key='items', now=now)
         need(len(items) == 1 and type(items[0]) is dict and items[0].get('request_id') == request_id and
              items[0].get('endpoint_id') == ONE_CLIP_MODEL, 'HOLD_REQUEST_RECORD')
         need(utc(items[0].get('started_at')) >= created - CLOCK_SKEW, 'HOLD_STALE_EVIDENCE')
@@ -130,7 +109,7 @@ def reconcile_unknown_submission(intent, expected_binding, tagged_billing, reque
         return decision(CANDIDATE, job_id=job_id, request_id=request_id,
                         terminal=items[0].get('ended_at') is not None,
                         status_code=items[0].get('status_code'))
-    except Hold as exc:
+    except (Hold, CaptureHold) as exc:
         return decision(exc.code)
     except Exception:
         return decision('HOLD_UNKNOWN')

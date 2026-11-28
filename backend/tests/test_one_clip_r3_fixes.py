@@ -154,3 +154,106 @@ def test_bare_cli_defaults_to_check_and_errors_never_echo(monkeypatch, capsys):
         assert canary not in captured.out + captured.err
         assert json.loads(captured.out) == {'status': 'held', 'reason': 'invalid arguments'}
         assert captured.err == ''
+
+
+# ------------------------------------------------------------------ A6-05: capture and owner settlement
+
+class FakePlatform:
+    """Answers only the canonical URLs it was given; records every call."""
+
+    def __init__(self, routes):
+        self.routes, self.calls = routes, []
+
+    def request(self, method, url, **kwargs):
+        import json as _json
+        self.calls.append((method, url, kwargs))
+
+        class R:
+            status_code = 200 if url in self.routes else 404
+            body = _json.dumps(self.routes.get(url, {})).encode()
+
+            def iter_content(self, chunk_size):
+                yield self.body
+
+            def close(self):
+                pass
+        return R()
+
+
+def platform_for(args, rid, events, status=200, split=False):
+    from datetime import datetime, timedelta, timezone
+    from fal_capture_envelope import page_url, utc
+    from fal_provider import ONE_CLIP_MODEL
+    from fal_settlement_evidence import canonical_queries
+    from provider_submission_ledger import read_intent
+    created = utc(read_intent(args['submission_table'], args['job_id'])['createdAt'])
+    req_url, bill_url = canonical_queries(rid, created)
+    now = datetime.now(timezone.utc)
+    ts = lambda s: (now + timedelta(seconds=s)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    record = {'request_id': rid, 'endpoint_id': ONE_CLIP_MODEL, 'started_at': ts(-60), 'sent_at': ts(-60),
+              'ended_at': ts(-30), 'status_code': status}
+    routes = {req_url: {'items': [record], 'next_cursor': None, 'has_more': False}}
+    if split:
+        routes[bill_url] = {'billing_events': [], 'next_cursor': 'Q1', 'has_more': True}
+        routes[page_url(bill_url, 'Q1')] = {'billing_events': events, 'next_cursor': None, 'has_more': False}
+    else:
+        routes[bill_url] = {'billing_events': events, 'next_cursor': None, 'has_more': False}
+    return FakePlatform(routes)
+
+
+def billing_event(rid):
+    from datetime import datetime, timedelta, timezone
+    from fal_provider import ONE_CLIP_MODEL
+    ts = (datetime.now(timezone.utc) - timedelta(seconds=45)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    return {'request_id': rid, 'endpoint_id': ONE_CLIP_MODEL, 'timestamp': ts, 'quantity': 5,
+            'output_units': 5, 'unit': 'second', 'unit_price': 0.10, 'percent_discount': None,
+            'cost_subtotal': 0.5, 'cost_discount': 0, 'cost_total': 0.5, 'cost_estimate_nano_usd': 500000000}
+
+
+def settle_deps(args, bill, platform):
+    return {'jobs_table': args['jobs_table'], 'finance_table': args['finance_table'],
+            'submission_table': args['submission_table'], 'authorize_job': args['authorize_job'],
+            'artifact_writer': bill['artifact_writer'], 'session': platform,
+            'billing_key': 'offline-billing-fixture-not-a-key'}
+
+
+@pytest.mark.parametrize('split', [False, True])
+def test_owner_settlement_captures_canonical_pages_and_settles_once(monkeypatch, clip, split):
+    import one_clip_settle_cli as settle_cli
+    from finance_controls import load
+    from test_one_clip_receipts import prepared
+    args, wire, bill, _ = prepared(monkeypatch, clip)
+    platform = platform_for(args, wire.rid, [billing_event(wire.rid)], split=split)
+    d = settle_deps(args, bill, platform)
+    ids = (args['job_id'], args['project_id'], args['owner_id'])
+    assert settle_cli.settle(*ids, enable_settlement=True, deps=d) == {'status': 'completed', 'replayed': False}
+    assert settle_cli.settle(*ids, enable_settlement=True, deps=d) == {'status': 'completed', 'replayed': True}
+    assert load(args['finance_table'], 'reservation:' + args['job_id'])['actualCents'] == 50
+    assert all(c[0] == 'GET' and c[2]['allow_redirects'] is False for c in platform.calls)
+    assert all(c[2]['headers'] == {'Authorization': 'Key offline-billing-fixture-not-a-key'} for c in platform.calls)
+    assert sum(c[0] == 'POST' for c in wire.calls) == 1
+
+
+def test_owner_settlement_pending_disabled_or_unreachable_keeps_reservation(monkeypatch, clip):
+    import one_clip_settle_cli as settle_cli
+    from finance_controls import load
+    from test_one_clip_receipts import prepared
+    args, wire, bill, _ = prepared(monkeypatch, clip)
+    ids = (args['job_id'], args['project_id'], args['owner_id'])
+    for platform, enable in ((platform_for(args, wire.rid, []), True),
+                             (platform_for(args, wire.rid, [billing_event(wire.rid)]), False),
+                             (FakePlatform({}), True)):
+        out = settle_cli.settle(*ids, enable_settlement=enable, deps=settle_deps(args, bill, platform))
+        assert out['status'] == 'held'
+        assert load(args['finance_table'], 'reservation:' + args['job_id'])['state'] == 'reserved'
+
+
+def test_worker_never_reads_billing_key_and_settlement_is_single_path():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[1]
+    worker = (root / 'one_clip_pilot_cli.py').read_text()
+    assert 'FAL_BILLING_KEY' not in worker and 'settle' not in worker.lower()
+    callers = [p.name for p in root.glob('*.py') if 'settle_one_clip(' in p.read_text()]
+    assert sorted(callers) == ['one_clip_receipts.py', 'one_clip_settle_cli.py']
+    assert not any('settle_unique_receipt(' in p.read_text() and p.name.startswith(('one_clip', 'fal_settlement'))
+                   for p in root.glob('*.py'))
