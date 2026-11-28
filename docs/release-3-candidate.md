@@ -21,6 +21,18 @@ Integration-only changes:
 - `one_clip_pilot_cli.py`: `--check` default (no network); `--run` processes exactly one named job once; requires `--enable-paid-run`, `ENABLE_FAL_ONE_CLIP=true`, `ENABLE_PAID_FAL_WORKER=true` and worker readiness.
 - `infra/one-clip-pilot-job.bicep`: separate disposable job. `worker-job.bicep` is unchanged (its tests require inspection-only with no Fal secret).
 
+## Review fixes (ChatGPT A6 review, CHANGES REQUESTED A6-01..07)
+
+| ID | Fix |
+|---|---|
+| A6-01 | `reservation_covers_profile`: open USD reservation for this job and project of at least 50 cents, checked at admission and again immediately before the POST. |
+| A6-02 | `POST /projects/{id}/one-clip-jobs` (`one_clip_intake_routes.py`): off unless `ENABLE_ONE_CLIP_INTAKE`, the two Entra project-route flags, and `ONE_CLIP_INTAKE_OWNER_ID` naming the caller, who must hold the project owner role. Creates the fixed-profile USD paid-lane job create-only and reserves 50 cents once; a retry with the same `operation_id` reconciles and never re-reserves. It does not queue or submit. `provision_limit(..., currency='USD')` added (admin-only, additive) because no production path could create the USD limit those reservations require. The worker authorizer now also requires the owner role. |
+| A6-03 | Review bundle built from full-history main; imports cleanly into an empty repository and passes `git fsck --strict`. |
+| A6-04 | Template deploys only for `<ACR login server>/textvideo-worker@sha256:<64 lowercase hex>`; `scripts/one_clip_pilot_preflight.py` runs `worker-image-digest.py` validation and the registry match before any what-if, and never runs Azure. |
+| A6-05 | `fal_capture_envelope.py`: every page carries its exact canonical request URL; later pages must follow the previous `next_cursor`; `captured_by` and freshness bound. Settlement evaluator and A2 reconciler both use it. Owner-run `fal_billing_capture.py` (billing-only `FAL_BILLING_KEY`, GET, no redirects) and `one_clip_settle_cli.py`, which calls `settle_one_clip`, the single settlement path. The A5 `settle()`/`verifier()` helpers are removed; the worker never reads the billing key. |
+| A6-06 | One run polls GET-only (10 s interval, 900 s budget) until terminal; only the first pass can POST. |
+| A6-07 | CLI defaults to `--check`; argument errors print a fixed line and echo nothing. |
+
 ## Manual job, one-submit guard, disable path
 
 - Job: Manual trigger, parallelism 1, replicaCompletionCount 1, replicaRetryLimit 0, replicaTimeout 1800 s (900 s polling budget plus download, validation and upload). No schedule, event trigger or ingress. Deployed only when the image reference is digest-pinned.
@@ -34,20 +46,22 @@ Success (one POST, private conditional write, replay verifies only); lost submit
 
 ## Tests run (offline, kernel network namespace, Python 3.13, FFmpeg 6.1.1)
 
-- Backend: 1210 passed, 79 skipped, 12 failed; Release 2 main: 1046 passed, same 12 failures (all `test_dispatch_deployment_readiness`, missing `bicep` CLI here).
+- Backend: 1263 passed, 79 skipped, 12 failed; Release 2 main: 1046 passed, same 12 failures (all `test_dispatch_deployment_readiness`, missing `bicep` CLI here).
+- Mutation checks: dropping the canonical-URL/cursor check, `captured_by`, the owner allowlist, or reserving 1 cent short each fails tests.
 - Repository `tests/` (design management, policy): pass on candidate and main.
-- Not run: frontend suites (frontend unchanged from main), Bicep compilation, any Azure what-if.
+- Not run: frontend suites (frontend unchanged from main), Bicep compilation (the A6-04 guard is covered by a line-for-line Python mirror and text assertions; compile in CI), any Azure what-if.
 
 ## Dependencies on #60/#74, R11 and live Entra
 
 - **#60 / #74 (C1):** none. They change only `frontend/` and `tools/c1-harness/`; the pilot uses neither. C1 is tracked separately (#97, draft #98).
 - **R11:** none. R11 is the supervised C1 Codespaces privacy run; the pilot does not use Codespaces or the C1 harness.
-- **Live Entra: real dependency, not bypassed.** A one-clip job must exist in the jobs table with the paid lane and profile, and its creator must be a current project member. Those rows are created only through the authenticated project API, which verifies Entra tokens. The pilot entry point checks current membership from backend tables; it does not create jobs, memberships or identities, and it never constructs an authenticated actor. So the pilot needs one job created through the live, Entra-authenticated API (or an approved, reviewed onboarding path). Seeding rows directly would bypass that boundary and is not offered.
+- **Live Entra: real dependency, not bypassed.** The only way to create the paid job and its reservation is the A6-02 intake route, which verifies an Entra token through the existing project verifier and reads owner membership from backend tables. So the pilot needs live Entra sign-in for the owner, an active project with the owner's membership, and USD budget limits provisioned by a verified admin. Seeding rows directly would bypass that boundary and is not offered.
 
 ## Open decisions and gaps (HOLD)
 
 1. Readiness: unblocking `require_worker_readiness` for the one-clip lane is a separate reviewed change; until then no real run is possible.
-2. Ledger placement: the CLI keeps finance and submission ledgers in the jobs table (distinct partitions); production table layout needs a decision.
+2. Ledger placement: intake, worker and settlement keep finance and submission ledgers in the jobs table (distinct partitions); production table layout needs a decision.
+7. Settlement runs as an owner step with a separate Fal billing-read key; issuing that key is a secret change (separate gate).
 3. Egress: the app restricts hosts (queue.fal.run, *.fal.media); platform-level egress control (UDR/firewall or A3's private environment) is not in this template.
 4. Role and secret changes: pilot identity needs Key Vault secret read and pilot Storage table/blob data roles; not declared here (separate gate).
 5. Fal tag reporting must be enabled by Fal for authoritative reconciliation (A2).
