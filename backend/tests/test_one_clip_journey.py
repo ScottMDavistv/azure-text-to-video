@@ -52,7 +52,11 @@ def test_local_full_journey_and_authorized_playback(monkeypatch,clip):
             assert kw['max_concurrency']==1 and kw['etag']=='fixture-blob'
             return self
         def chunks(self):yield container.data
-    monkeypatch.setattr(routes,'get_video_resource',lambda jobid: {'blob':Blob(),'etag':'fixture-blob','size_bytes':len(container.data)})
+    def resource(jobid, *, authorized_job):
+        # Release 2 main passes the already-authorized job; never a bare ID lookup.
+        assert jobid == jid and authorized_job['RowKey'] == jid and authorized_job['status'] == 'completed'
+        return {'blob':Blob(),'etag':'fixture-blob','size_bytes':len(container.data)}
+    monkeypatch.setattr(routes,'get_video_resource',resource)
     app=FastAPI();app.include_router(routes.router);client=TestClient(app)
     url=f'/projects/{pid}/jobs/{jid}/video'
     response=client.get(url,headers={'Authorization':'Bearer owner'})
