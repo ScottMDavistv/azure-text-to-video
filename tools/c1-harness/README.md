@@ -5,10 +5,16 @@ operational modes (including R11, preflight, cleanup, purge, offline-only and
 selftest) refuse before sourcing the harness or touching session state. No
 environment variable enables these modes.
 
-This reconciliation preserves the newer #60 tree and the unique #74 workflow,
-Playwright and WebRTC policy/test files. The frontend workflow can run inert
-test entry points directly; it does not activate the launcher or authorize live
-work. It is not a deployment or certification of any kind.
+This reconciliation preserves the newer #60 tree and the unique #74
+Playwright and WebRTC policy/test files. It does **not** include #74's workflow
+change: `.github/workflows/frontend-quality-gates.yml` stays at Release 2 main
+bytes, so no hosted CI job runs any C1 fixture or harness test at this
+candidate. Hosted C1 wiring is a separate, separately approved follow-up; its
+proposed steps are kept only as an inert test fixture in
+`tests/ci-fixture-isolation.test.mjs`. Statements in `SECURITY-REVIEW.md` about
+the Frontend Quality Gates workflow running C1 probes describe that #74
+proposal, not this candidate. Nothing here activates the launcher or authorizes
+live work. It is not a deployment or certification of any kind.
 
 For approved offline development, run the local shell and Node fixtures
 directly, in a loopback-only environment, from the repository root:
