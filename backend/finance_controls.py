@@ -214,7 +214,7 @@ def provision_limit(
 
 
 def reserve(
-    table, project_id, job_id, estimated_cents
+    table, project_id, job_id, estimated_cents, *, currency=None
 ):
     """Reserve project and global budgets atomically.
 
@@ -225,12 +225,16 @@ def reserve(
     check_id(project_id)
     check_id(job_id)
     amount = check_money(estimated_cents)
+    if currency is not None and currency != "USD":
+        raise FinanceDenied("Unsupported reservation denomination")
 
     for attempt in range(MAX_RESERVATION_ATTEMPTS):
         project = load(table, scope_key(project_id))
         global_limit = load(table, "global:fal")
 
         for limit in (project, global_limit):
+            if currency is not None and limit.get("currency") != currency:
+                raise FinanceDenied("Explicit matching budget denomination required")
             available = (
                 limit["ceilingCents"]
                 - limit["spentCents"]
@@ -249,6 +253,8 @@ def reserve(
             "state": "reserved",
             "createdAt": now(),
         }
+        if currency is not None:
+            reservation["currency"] = currency
         try:
             commit(table, [
                 replace(

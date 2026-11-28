@@ -81,3 +81,6 @@ COPY synthetic_attempts.py synthetic_artifacts.py .
 
 COPY synthetic_worker_cli.py synthetic_job_renderer.py .
 COPY project_signing_keys.py .
+
+# Inert one-clip adapter dependencies; no entrypoint or readiness activation.
+COPY fal_one_clip.py one_clip_media.py one_clip_receipts.py one_clip_events.py .

@@ -21,7 +21,7 @@ class PaidSubmissionBlocked(SubmissionBlocked):
     """No provider submission may occur without approved preconditions."""
 
 
-def submit_once(table, job_id, prompt, client, *, verify_reservation):
+def submit_once(table, job_id, prompt, client, *, verify_reservation, intent_binding=None):
     """Persist intent before contacting FAL; never retry ambiguous submissions.
 
     verify_reservation must be a trusted, server-side callback that
@@ -42,12 +42,18 @@ def submit_once(table, job_id, prompt, client, *, verify_reservation):
     if verify_reservation(job_id) is not True:
         raise PaidSubmissionBlocked("Verified reserved capacity required")
 
-    create_intent(table, job_id)
+    if intent_binding is None:
+        create_intent(table, job_id)
+    else:
+        create_intent(table, job_id, binding=intent_binding)
     claim_intent(table, job_id)
 
     # Every failure below is potentially billable and MUST leave the
     # intent non-retriable until provider reconciliation.
-    response = client.submit(prompt)
+    if getattr(client, 'one_clip', False) is True:
+        response = client.submit(prompt, operation_id=job_id)
+    else:
+        response = client.submit(prompt)
     if not isinstance(response, dict):
         raise PaidSubmissionBlocked("Unexpected FAL submission response")
 

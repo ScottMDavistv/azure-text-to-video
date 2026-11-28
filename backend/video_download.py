@@ -62,6 +62,7 @@ def download_mp4(
     session=None,
     max_bytes=MAX_VIDEO_BYTES,
     timeout=(10, 60),
+    strict_length=False,
 ):
     """
     Download a bounded MP4 from an approved Fal media host.
@@ -79,6 +80,10 @@ def download_mp4(
 
     client = session if session is not None else requests.Session()
 
+    if strict_length and isinstance(client, requests.Session):
+        client.trust_env = False
+        if any(a.max_retries.total != 0 for a in client.adapters.values()):
+            raise VideoDownloadError("Download transport retries prohibited")
     response = None
 
     try:
@@ -148,6 +153,8 @@ def download_mp4(
 
             chunks.append(chunk)
 
+        if strict_length and content_length is not None and total != declared_size:
+            raise VideoDownloadError("Incomplete media download", retryable=True)
         video_bytes = b"".join(chunks)
 
         try:
