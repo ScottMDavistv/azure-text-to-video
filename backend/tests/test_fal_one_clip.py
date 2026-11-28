@@ -132,6 +132,17 @@ def test_provider_id_write_fails_before_commit_restart_does_not_call_provider(mo
     job_key = ('video', args['job_id'])
     assert jobs.rows[job_key]['status'] == 'processing'
     before_restart = (deepcopy(jobs.rows), jobs.tags.copy(), jobs.updates)
+    # The only finance change from the first run is the pre-POST submission fence:
+    # same amounts and state, fence fields on the reservation, one audit row.
+    rkey = next(k for k in finance.rows if k[1] == 'reservation:' + args['job_id'])
+    fenced = finance.rows[rkey]
+    assert fenced['submissionFence'] == args['job_id'] and fenced['state'] == 'reserved'
+    assert {k: v for k, v in fenced.items() if k not in ('submissionFence', 'submissionFencedAt')} == \
+        finance_before[0][rkey]
+    added = set(finance.rows) - set(finance_before[0])
+    assert len(added) == 1 and next(iter(added))[1].startswith('audit:')
+    assert all(finance.rows[k] == v for k, v in finance_before[0].items() if k != rkey)
+    finance_before = (deepcopy(finance.rows), finance.tags.copy(), finance.updates)
 
     restart_wire = Wire()
     args['client'] = FalQueueClient(model_id=ONE_CLIP_MODEL,

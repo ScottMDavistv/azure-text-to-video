@@ -22,7 +22,7 @@ def capture(*, kind, base_url, items_key, session, billing_key, clock=None):
     if not base_url.startswith(API) or not isinstance(billing_key, str) or not billing_key.strip():
         raise CaptureFailed('Canonical query and billing key required')
     clock = clock or (lambda: datetime.now(timezone.utc))
-    pages, cursor = [], None
+    pages, cursor, seen = [], None, set()
     for _ in range(MAX_PAGES):
         url = page_url(base_url, cursor)
         response = session.request('GET', url, headers={'Authorization': 'Key ' + billing_key},
@@ -47,6 +47,9 @@ def capture(*, kind, base_url, items_key, session, billing_key, clock=None):
         cursor = page.get('next_cursor')
         if not page.get('has_more'):
             break
+        if type(cursor) is not str or not cursor or cursor in seen:
+            raise CaptureFailed('Fal platform cursor missing or repeated')
+        seen.add(cursor)
     else:
         raise CaptureFailed('Too many pages')
     return {'kind': kind, 'captured_by': CAPTURED_BY,

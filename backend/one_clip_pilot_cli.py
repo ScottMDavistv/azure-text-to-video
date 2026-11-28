@@ -75,6 +75,9 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
         d = deps if deps is not None else production_deps()
         deadline = clock() + budget
         while True:
+            # Every pass, including the first, starts only inside the budget.
+            if clock() > deadline:
+                return {'status': 'provider_pending'}
             result = process_one_clip_job(enabled=True, job_id=job_id, project_id=project_id,
                                           owner_id=owner_id, jobs_table=d['jobs_table'],
                                           finance_table=d['finance_table'],
@@ -82,9 +85,14 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
                                           authorize_job=d['authorize_job'],
                                           artifact_writer=d['artifact_writer'],
                                           media_session=d.get('media_session'))
-            if result.get('status') != 'provider_pending' or clock() + interval > deadline:
+            if result.get('status') != 'provider_pending':
                 break
-            sleep(interval)
+            remaining = deadline - clock()
+            if remaining < interval:
+                break
+            sleep(min(interval, remaining))
+            if clock() > deadline:  # sleep overran: no further status GET
+                break
     except OneClipHeld:
         return {'status': 'held', 'reason': 'reconcile existing evidence'}
     except Exception:

@@ -11,7 +11,7 @@ from fal_provider import FalQueueClient, ONE_CLIP_MODEL, one_clip_body, one_clip
 from fal_safe_submission import submit_once
 from provider_submission_ledger import read_intent
 from fal_budget_guard import verify_job_reservation
-from finance_controls import check_id, load
+from finance_controls import audit, check_id, commit, create, load, now, replace
 from worker_readiness import require_worker_readiness
 
 PROFILE = 'wan26-single-5s-720p-v1'
@@ -63,6 +63,27 @@ def reservation_covers_profile(finance_table, job_id, project_id):
             and verify_job_reservation(finance_table, job_id, project_id) is True)
 
 
+def fence_reservation_for_submit(finance_table, job_id, project_id):
+    """Mark this job's covering reservation as fenced by its claimed submission.
+
+    One atomic, ETag-conditional batch on the exact row just checked: a release or
+    settlement that changed the row first makes this fail (no POST); one that
+    comes later sees the fence and must refuse release.
+    """
+    row = load(finance_table, 'reservation:' + job_id)
+    amount = row.get('reservedCents')
+    if not (row.get('currency') == 'USD' and row.get('state') == 'reserved'
+            and row.get('projectId') == project_id and type(amount) is int
+            and amount >= PROFILE_COST_CENTS and not row.get('submissionFence')
+            and verify_job_reservation(finance_table, job_id, project_id) is True):
+        return False
+    from uuid import uuid4
+    op_id = str(uuid4())
+    commit(finance_table, [replace(row, submissionFence=job_id, submissionFencedAt=now()),
+                           create(audit('submission_fenced', op_id=op_id, jobId=job_id))], op_id=op_id)
+    return True
+
+
 def require_binding(intent, expected):
     if any(intent.get(k) != v for k, v in expected.items()):
         raise OneClipHeld('Stored submission binding mismatch')
@@ -112,6 +133,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
         submit_once(submission_table, job_id, job['prompt'], client,
             # Re-read immediately before the POST: amount, currency and scope.
             verify_reservation=lambda jid: reservation_covers_profile(finance_table, jid, project_id),
+            fence_reservation=lambda jid: fence_reservation_for_submit(finance_table, jid, project_id),
             intent_binding=expected)
     intent = read_intent(submission_table, job_id)
     status_url, result_url = require_binding(intent, expected)

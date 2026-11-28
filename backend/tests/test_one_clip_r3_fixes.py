@@ -1,5 +1,6 @@
 """Regression tests for the A6 review findings (A6-01 onward). Fixtures only."""
 import pytest
+from uuid import uuid4
 
 from budgeted_worker_service import process_one_clip_job
 from fal_one_clip import PROFILE_COST_CENTS, OneClipHeld
@@ -257,3 +258,110 @@ def test_worker_never_reads_billing_key_and_settlement_is_single_path():
     assert sorted(callers) == ['one_clip_receipts.py', 'one_clip_settle_cli.py']
     assert not any('settle_unique_receipt(' in p.read_text() and p.name.startswith(('one_clip', 'fal_settlement'))
                    for p in root.glob('*.py'))
+
+
+
+# ------------------------------------------------------------------ re-review: A6-01, A6-05, A6-06
+
+@pytest.mark.parametrize('change', ['released', 'reduced', 'other_project', 'concurrent_release'])
+def test_reservation_change_during_claim_sends_zero_posts(monkeypatch, change):
+    import fal_safe_submission
+    from budgeted_worker_service import process_one_clip_job
+    from fal_one_clip import OneClipHeld
+    from finance_controls import PARTITION, load
+    from one_clip_fixtures import context
+    from provider_submission_ledger import read_intent
+    args, wire = context(monkeypatch)
+    fin, jid = args['finance_table'], args['job_id']
+    real_claim = fal_safe_submission.claim_intent
+
+    def mutate():
+        key = (PARTITION, 'reservation:' + jid)
+        row = dict(fin.rows[key])
+        row.update({'released': {'state': 'released_unsubmitted'}, 'reduced': {'reservedCents': 49},
+                    'other_project': {'projectId': str(uuid4())}}.get(change, {}))
+        fin.rows[key] = row
+        fin.tags[key] += 1
+
+    def claim_then_change(table, job_id):
+        out = real_claim(table, job_id)
+        if change != 'concurrent_release':
+            mutate()
+        return out
+    monkeypatch.setattr(fal_safe_submission, 'claim_intent', claim_then_change)
+    if change == 'concurrent_release':
+        import fal_one_clip
+        real_commit = fal_one_clip.commit
+
+        def release_first(table, actions, op_id=None):
+            mutate()  # another writer changes the row after the fence read
+            return real_commit(table, actions, op_id=op_id)
+        monkeypatch.setattr(fal_one_clip, 'commit', release_first)
+    with pytest.raises((OneClipHeld, Exception)):
+        process_one_clip_job(**args)
+    assert sum(c[0] == 'POST' for c in wire.calls) == 0
+    assert read_intent(args['submission_table'], jid)['state'] == 'abandoned_unsent'
+    assert not load(fin, 'reservation:' + jid).get('submissionFence')
+
+
+def test_fenced_reservation_cannot_be_released(monkeypatch, clip):
+    from finance_controls import FinanceDenied, load
+    from finance_recovery import request_unsubmitted_release
+    from project_access import Actor
+    from test_one_clip_receipts import prepared
+    args, wire, _, _ = prepared(monkeypatch, clip)
+    row = load(args['finance_table'], 'reservation:' + args['job_id'])
+    assert row['submissionFence'] == args['job_id'] and sum(c[0] == 'POST' for c in wire.calls) == 1
+    with pytest.raises(FinanceDenied):
+        request_unsubmitted_release(args['finance_table'], job_id=args['job_id'],
+                                    first_admin=Actor(user_id=str(uuid4()), authenticated=True),
+                                    admin_lookup=lambda uid: True, release_id=str(uuid4()))
+    assert load(args['finance_table'], 'reservation:' + args['job_id'])['state'] == 'reserved'
+
+
+def test_capture_rejects_repeated_cursor():
+    import json as _json
+    from fal_billing_capture import CaptureFailed, capture
+    from fal_capture_envelope import canonical_url, page_url
+    base = canonical_url('billing-events', [('endpoint_id', 'wan/v2.6/text-to-video'), ('request_id', str(uuid4())),
+                                            ('start', '2026-12-01')])
+    loop = {'billing_events': [], 'next_cursor': 'Q1', 'has_more': True}
+    platform = FakePlatform({base: loop, page_url(base, 'Q1'): loop})
+    with pytest.raises(CaptureFailed):
+        capture(kind='fal_billing_events', base_url=base, items_key='billing_events', session=platform,
+                billing_key='offline-billing-fixture-not-a-key')
+    assert len(platform.calls) == 2
+
+
+def test_sleep_overrun_starts_no_further_pass(monkeypatch):
+    import one_clip_pilot_cli as cli
+    t = {'now': 0.0}
+    passes = []
+
+    def fake_process(**kw):
+        passes.append(t['now'])
+        return {'status': 'provider_pending'}
+    monkeypatch.setattr('budgeted_worker_service.process_one_clip_job', fake_process)
+
+    def oversleep(s):
+        t['now'] += s + 1000  # the platform paused us far past the deadline
+    out = cli.run(str(uuid4()), str(uuid4()), str(uuid4()), enable_paid_run=True, deps={k: None for k in (
+        'jobs_table', 'finance_table', 'submission_table', 'client', 'authorize_job', 'artifact_writer')},
+        clock=lambda: t['now'], sleep=oversleep, interval=10, budget=900)
+    assert passes == [0.0] and out['status'] == 'provider_pending'
+
+
+def test_sleep_is_bounded_by_remaining_budget(monkeypatch):
+    import one_clip_pilot_cli as cli
+    t = {'now': 0.0}
+    sleeps, passes = [], []
+    monkeypatch.setattr('budgeted_worker_service.process_one_clip_job',
+                        lambda **kw: passes.append(t['now']) or {'status': 'provider_pending'})
+
+    def sleep(s):
+        sleeps.append(s)
+        t['now'] += s
+    cli.run(str(uuid4()), str(uuid4()), str(uuid4()), enable_paid_run=True, deps={k: None for k in (
+        'jobs_table', 'finance_table', 'submission_table', 'client', 'authorize_job', 'artifact_writer')},
+        clock=lambda: t['now'], sleep=sleep, interval=10, budget=25)
+    assert all(p <= 25 for p in passes) and sum(sleeps) <= 25 and len(passes) == 3

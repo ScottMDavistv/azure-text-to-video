@@ -57,8 +57,8 @@ def event(rid=REQ, quantity=5, unit_price=0.10, unit='second', endpoint=ev.ENDPO
             'cost_estimate_nano_usd': int(round(total * 1e9))}
 
 
-def billing_capture(events, retrieved=-1, pages=None):
-    return chained('fal_billing_events', urls()[1], 'billing_events', pages or [events], retrieved)
+def billing_capture(events, retrieved=-1, pages=None, cursors=None):
+    return chained('fal_billing_events', urls()[1], 'billing_events', pages or [events], retrieved, cursors)
 
 
 def run(i=None, r=None, req=None, bill=None, now=NOW):
@@ -195,3 +195,10 @@ def test_module_decides_only():
     imported |= {n.module.split('.')[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
     assert imported <= {'hashlib', 'json', 'math', 're', 'datetime', 'decimal', 'finance_controls',
                         'fal_provider', 'fal_capture_envelope'}
+
+
+def test_repeated_cursor_holds():
+    looped = billing_capture(None, pages=[[], [], [event()]], cursors=['c1', 'c1'])
+    assert run(bill=looped)['code'] == 'HOLD_EVIDENCE_SCOPE'
+    distinct = billing_capture(None, pages=[[], [], [event()]], cursors=['c1', 'c2'])
+    assert run(bill=distinct)['code'] == ev.SETTLE_READY

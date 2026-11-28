@@ -103,6 +103,30 @@ def claim_intent(table, job_id):
     }
 
 
+def abandon_unsent(table, job_id):
+    """submitting -> abandoned_unsent, ONLY when the caller never called the provider.
+
+    Used when a pre-POST fence fails after the claim. A crash before this write
+    leaves 'submitting', which still holds for reconciliation (fail closed).
+    """
+    job_id = _job_id(job_id)
+    entity = table.get_entity(partition_key=PARTITION, row_key=job_id)
+    if entity["state"] != "submitting" or entity.get("providerRequestId"):
+        raise SubmissionBlocked("Only an unsent claim can be abandoned")
+    tag = getattr(entity, "metadata", {}).get("etag")
+    if not isinstance(tag, str) or not tag.strip() or tag.strip() == "*":
+        raise SubmissionBlocked("Specific submission ETag required")
+    updated = dict(entity)
+    updated["state"] = "abandoned_unsent"
+    updated["abandonedAt"] = datetime.now(timezone.utc).isoformat()
+    try:
+        table.update_entity(entity=updated, mode=UpdateMode.REPLACE, etag=tag,
+                            match_condition=MatchConditions.IfNotModified)
+    except HttpResponseError as exc:
+        raise SubmissionBlocked("Abandon not recorded; claim still holds") from exc
+    return {"job_id": job_id, "state": "abandoned_unsent"}
+
+
 def read_intent(table, job_id):
     """Read state without changing it."""
     job_id = _job_id(job_id)

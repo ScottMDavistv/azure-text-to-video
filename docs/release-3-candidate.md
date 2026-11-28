@@ -33,6 +33,15 @@ Integration-only changes:
 | A6-06 | One run polls GET-only (10 s interval, 900 s budget) until terminal; only the first pass can POST. |
 | A6-07 | CLI defaults to `--check`; argument errors print a fixed line and echo nothing. |
 
+## Re-review fixes (ChatGPT re-review of 9bc62c8c: A6-01, -04, -05, -06 PARTIAL)
+
+| ID | Fix |
+|---|---|
+| A6-01 | After the intent claim and before the POST, `submit_once` re-verifies the reservation and calls `fence_reservation_for_submit`: one ETag-conditional batch that marks the exact checked reservation row `submissionFence=<job_id>` plus an audit row. A release, reduction or scope change before the fence makes it fail; the claim is recorded `abandoned_unsent` and zero POSTs leave. Both release steps refuse a fenced reservation, so a release after the fence cannot succeed. |
+| A6-04 | Template bound to the one approved registry (`approvedRegistryServer`, same value as `worker-image-digest.py` LOGIN); another ACR supplied in both fields deploys nothing. |
+| A6-05 | Repeated cursors rejected in validation (`HOLD_EVIDENCE_SCOPE`) and in capture (stops before a second request on the loop). `captured_by` remains a label: before live settlement the owner must verify the Fal account and the billing key's scope (A7 item). |
+| A6-06 | Each pass starts only inside the budget; sleep is bounded by the remaining time; after waking past the deadline no further status GET. |
+
 ## Manual job, one-submit guard, disable path
 
 - Job: Manual trigger, parallelism 1, replicaCompletionCount 1, replicaRetryLimit 0, replicaTimeout 1800 s (900 s polling budget plus download, validation and upload). No schedule, event trigger or ingress. Deployed only when the image reference is digest-pinned.
@@ -46,8 +55,8 @@ Success (one POST, private conditional write, replay verifies only); lost submit
 
 ## Tests run (offline, kernel network namespace, Python 3.13, FFmpeg 6.1.1)
 
-- Backend: 1263 passed, 79 skipped, 12 failed; Release 2 main: 1046 passed, same 12 failures (all `test_dispatch_deployment_readiness`, missing `bicep` CLI here).
-- Mutation checks: dropping the canonical-URL/cursor check, `captured_by`, the owner allowlist, or reserving 1 cent short each fails tests.
+- Backend: 1273 passed, 79 skipped, 12 failed; Release 2 main: 1046 passed, same 12 failures (all `test_dispatch_deployment_readiness`, missing `bicep` CLI here).
+- Mutation checks: dropping the canonical-URL/cursor check, `captured_by`, the owner allowlist, or reserving 1 cent short each fails tests; so does removing the pre-POST fence, the release-side fence refusal, cursor-reuse rejection, or both deadline checks.
 - Repository `tests/` (design management, policy): pass on candidate and main.
 - Not run: frontend suites (frontend unchanged from main), Bicep compilation (the A6-04 guard is covered by a line-for-line Python mirror and text assertions; compile in CI), any Azure what-if.
 
@@ -61,7 +70,7 @@ Success (one POST, private conditional write, replay verifies only); lost submit
 
 1. Readiness: unblocking `require_worker_readiness` for the one-clip lane is a separate reviewed change; until then no real run is possible.
 2. Ledger placement: intake, worker and settlement keep finance and submission ledgers in the jobs table (distinct partitions); production table layout needs a decision.
-7. Settlement runs as an owner step with a separate Fal billing-read key; issuing that key is a secret change (separate gate).
+7. Settlement runs as an owner step with a separate Fal billing-read key; issuing that key is a secret change (separate gate), and its account and scope must be verified before live settlement.
 3. Egress: the app restricts hosts (queue.fal.run, *.fal.media); platform-level egress control (UDR/firewall or A3's private environment) is not in this template.
 4. Role and secret changes: pilot identity needs Key Vault secret read and pilot Storage table/blob data roles; not declared here (separate gate).
 5. Fal tag reporting must be enabled by Fal for authoritative reconciliation (A2).

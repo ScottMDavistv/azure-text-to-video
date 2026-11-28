@@ -65,7 +65,7 @@ def bicep_guard(image, registry):
     non_hex = dig
     for c in '0123456789abcdef':
         non_hex = non_hex.replace(c, '')
-    acr = registry.endswith('.azurecr.io') and '/' not in registry and '@' not in registry
+    acr = registry == 'acrtextvideo1794671698.azurecr.io'
     return acr and image == prefix + dig and len(dig) == 64 and non_hex == ''
 
 
@@ -88,7 +88,8 @@ BAD_IMAGES = [
 def test_template_guard_requires_exact_registry_repo_and_hex_digest():
     for text in ("var imagePrefix = '${registryServer}/textvideo-worker@sha256:'",
                  "workerImage == '${imagePrefix}${imageDigest}'", 'length(imageDigest) == 64',
-                 'empty(imageDigestNonHex)', "endsWith(registryServer, '.azurecr.io')"):
+                 'empty(imageDigestNonHex)', 'var registryIsAcr = registryServer == approvedRegistryServer',
+                 "var approvedRegistryServer = '" + LOGIN + "'"):
         assert text in PILOT
     for c in '0123456789abcdef':
         assert f"'{c}', '')" in PILOT
@@ -109,3 +110,11 @@ def test_preflight_blocks_registry_mismatch_and_passes_exact_pin(capsys):
     assert preflight_mod.main(['--worker-image', GOOD, '--registry-server', LOGIN]) == 0
     out = capsys.readouterr().out
     assert out.startswith('PASS ' + GOOD) and 'separate approval' in out
+
+
+def test_paired_substitution_of_another_acr_deploys_nothing():
+    other = 'otherregistry.azurecr.io'
+    paired = other + '/textvideo-worker@sha256:' + 'a' * 64
+    assert not bicep_guard(paired, other)
+    assert preflight_mod.main(['--worker-image', paired, '--registry-server', other]) == 2
+    assert PILOT.count("approvedRegistryServer = '") == 1 and "endsWith(registryServer" not in PILOT

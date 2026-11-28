@@ -62,7 +62,7 @@ def chained_items(capture, *, kind, base_url, items_key, now):
     need(timedelta(0) <= now - retrieved <= MAX_CAPTURE_AGE, 'HOLD_STALE_EVIDENCE')
     pages = capture['pages']
     need(type(pages) is list and 1 <= len(pages) <= MAX_PAGES, 'HOLD_EVIDENCE')
-    items, cursor = [], None
+    items, cursor, seen = [], None, set()
     for i, page in enumerate(pages):
         need(type(page) is dict and set(page) == {'request', 'response'}, 'HOLD_EVIDENCE')
         need(page['request'] == page_url(base_url, cursor), 'HOLD_EVIDENCE_SCOPE')
@@ -77,6 +77,9 @@ def chained_items(capture, *, kind, base_url, items_key, now):
             need(nxt is None and body['has_more'] is False, 'HOLD_INCOMPLETE_EVIDENCE')
         else:
             need(type(nxt) is str and nxt and body['has_more'] is True, 'HOLD_INCOMPLETE_EVIDENCE')
+            # A cursor may appear once: a repeat means a loop or replayed pages.
+            need(nxt not in seen, 'HOLD_EVIDENCE_SCOPE')
+            seen.add(nxt)
         items.extend(body[items_key])
         cursor = nxt
     return items, retrieved

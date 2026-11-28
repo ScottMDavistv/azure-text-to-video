@@ -39,7 +39,10 @@ param enablePaidFalWorker string = 'false'
 var imagePrefix = '${registryServer}/textvideo-worker@sha256:'
 var imageDigest = last(split(workerImage, '@sha256:'))
 var imageDigestNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(imageDigest, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
-var registryIsAcr = endsWith(registryServer, '.azurecr.io') && !contains(registryServer, '/') && !contains(registryServer, '@')
+// Bound to the one approved registry (same value as scripts/worker-image-digest.py LOGIN);
+// supplying another ACR in both workerImage and registryServer still deploys nothing.
+var approvedRegistryServer = 'acrtextvideo1794671698.azurecr.io'
+var registryIsAcr = registryServer == approvedRegistryServer
 var imageIsPinned = registryIsAcr && workerImage == '${imagePrefix}${imageDigest}' && length(imageDigest) == 64 && empty(imageDigestNonHex)
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
