@@ -89,8 +89,12 @@ print(json.dumps({'index_digest': top['digest'], 'linux_amd64_manifest_digest': 
 EOF
 ) || hold 'OCI output lacks one amd64 image or its attestations'
 CONFIG=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["config_digest"])' "$IMAGE_JSON")
+MANIFEST=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["linux_amd64_manifest_digest"])' "$IMAGE_JSON")
 LOADED=$(docker image inspect --format '{{.Id}}' "$TAG")
-[[ "$LOADED" == "$CONFIG" ]] || hold "smoke-test image $LOADED is not the OCI image config $CONFIG"
+# Classic image store reports the config digest; the containerd store reports the
+# image manifest digest. Either must equal this exact OCI image.
+[[ "$LOADED" == "$CONFIG" || "$LOADED" == "$MANIFEST" ]] \
+  || hold "smoke-test image $LOADED is neither OCI manifest $MANIFEST nor config $CONFIG"
 echo "$IMAGE_JSON"
 
 step '5. Smoke test inside the image (no network, UID 10001, read-only)'
