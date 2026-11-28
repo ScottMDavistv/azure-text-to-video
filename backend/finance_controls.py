@@ -178,11 +178,17 @@ def require_admin(actor, admin_lookup):
 
 
 def provision_limit(
-    table, actor, scope, ceiling_cents, admin_lookup
+    table, actor, scope, ceiling_cents, admin_lookup, *, currency=None
 ):
-    """Create a limit once. Never overwrite existing data."""
+    """Create a limit once. Never overwrite existing data.
+
+    currency='USD' records an explicit denomination, which currency-checked
+    reservations (the one-clip pilot) require; omitted keeps legacy behaviour.
+    """
     require_admin(actor, admin_lookup)
     check_money(ceiling_cents)
+    if currency is not None and currency != "USD":
+        raise FinanceDenied("Unsupported limit denomination")
 
     if scope != "global:fal":
         if (
@@ -201,6 +207,8 @@ def provision_limit(
         "spentCents": 0,
         "schemaVersion": 1,
     }
+    if currency is not None:
+        entity["currency"] = currency
 
     commit(table, [
         create(entity),

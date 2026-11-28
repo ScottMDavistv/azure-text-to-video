@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
+COPY one_clip_intake_routes.py .
 COPY video_routes.py .
 COPY job_admin_auth.py .
 COPY job_management.py .

@@ -35,6 +35,7 @@ def membership_authorizer(project_table):
     through the authenticated project API; this check does not replace that.
     """
     from project_access import Action, PERMISSIONS
+    from project_models import ProjectRole
     from project_store import get_membership_role, get_project
 
     def authorize(job_id, project_id, owner_id):
@@ -42,7 +43,8 @@ def membership_authorizer(project_table):
         if project is None or project.status.value != 'active':
             return False
         role = get_membership_role(project_table, project_id, owner_id)
-        return role is not None and Action.CREATE_JOB in PERMISSIONS.get(role, set())
+        # The paid pilot is owner-only at intake; the worker re-checks the same role.
+        return role == ProjectRole.OWNER and Action.REQUEST_BUDGET in PERMISSIONS.get(role, set())
     return authorize
 
 

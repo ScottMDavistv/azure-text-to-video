@@ -140,6 +140,7 @@ def test_membership_authorizer_reads_backend_tables_only(monkeypatch):
     assert cli.membership_authorizer(table)(str(uuid4()), pid, oid) is False      # no project row
     active = type('P', (), {'status': type('S', (), {'value': 'active'})()})()
     monkeypatch.setattr(project_store, 'get_project', lambda t, p: active)
-    for role, expected in ((None, False), (ProjectRole.MEMBER, True), (ProjectRole.OWNER, True)):
+    for role, expected in ((None, False), (ProjectRole.MEMBER, False), (ProjectRole.ADMIN, False),
+                           (ProjectRole.OWNER, True)):
         monkeypatch.setattr(project_store, 'get_membership_role', lambda t, p, u, r=role: r)
         assert cli.membership_authorizer(table)(str(uuid4()), pid, oid) is expected
