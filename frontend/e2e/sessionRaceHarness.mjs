@@ -107,17 +107,36 @@ async function run() {
   assert(statusHeading.tabIndex === -1, 'Status heading added a tab stop')
   resume.focus()
   assert(document.activeElement === resume, 'Resume button did not receive focus')
-  window.__raceMode = 'immediate'
+  const pendingPolls = window.__racePending.length
+  window.__raceMode = 'held'
   // Programmatic activation exercises the same click handler; native Enter,
   // Space and Tab behavior requires the separate trusted browser driver.
   resume.click()
   assert(document.activeElement === statusHeading, 'Explicit resume lost focus before button removal')
-  await until(() => document.body.textContent.includes('Status: completed'), 'explicit status resume')
-  assert(document.activeElement === statusHeading, 'Resumed polling moved status focus')
+  await until(() => window.__racePending.length === pendingPolls + 1, 'held resumed status read')
+  const firstRead = window.__raceRequests.at(-1)
+  assert(firstRead.method === 'GET' && firstRead.url.endsWith('/jobs/' + window.__raceUuid), 'Resume did not issue the expected status read')
+  const statusResponse = status => new Response(JSON.stringify({
+    job_id: window.__raceUuid, prompt: window.__raceJobPrompt, status,
+    created_at: '2026-11-17T00:00:00Z'
+  }), {headers: {'Content-Type': 'application/json'}})
+  window.__racePending[pendingPolls].resolve(statusResponse('processing'))
+  await until(() => document.body.textContent.includes('Status: processing'), 'nonterminal resumed status committed')
+  assert(document.activeElement === statusHeading, 'Active polling moved status focus')
   const nextControl = [...document.querySelectorAll('button,input,textarea,a[href],[tabindex]')]
     .find(el => el.tabIndex >= 0 && !el.disabled && (statusHeading.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
   assert(nextControl === document.querySelector('.scene'), 'Unexpected subsequent tab destination')
   nextControl.focus()
+  await until(() => window.__racePending.length === pendingPolls + 2, 'next active status read')
+  assert(document.body.textContent.includes('Status: processing'), 'Job became terminal before active focus check')
+  assert(document.activeElement === nextControl, 'Active polling stole operator focus')
+  const nextRead = window.__raceRequests.at(-1)
+  assert(nextRead.method === 'GET' && nextRead.url === firstRead.url, 'Active poll changed the job or operation')
+  assert(window.__raceRequests.filter(r => r.method === 'POST').length === mutations, 'Active status resume retried a mutation')
+  window.__raceMode = 'immediate'
+  window.__racePending[pendingPolls + 1].resolve(statusResponse('completed'))
+  await until(() => document.body.textContent.includes('Status: completed'), 'explicit status resume')
+  assert(document.activeElement === nextControl, 'Completion stole operator focus')
   await sleep(3200)
   assert(document.activeElement === nextControl, 'Background update stole operator focus')
   assert(window.__raceRequests.filter(r => r.method === 'POST').length === mutations, 'Status resume retried a mutation')
