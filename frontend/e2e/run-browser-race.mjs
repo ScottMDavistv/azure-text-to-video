@@ -182,15 +182,26 @@ try {
     '--disable-background-networking', '--disable-extensions',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--no-proxy-server',
     '--user-data-dir=' + profile, '--remote-debugging-pipe', 'about:blank',
-  ], {stdio:['ignore','ignore','ignore','pipe','pipe']}))
+  ], {stdio:['ignore','ignore','ignore','pipe','pipe'], detached: true}))
   browserClosed = new Promise(resolve => browser.once('close', resolve))
   await checkFixture(browser, origin)
 } catch (error) {
   recordFailure('UNKNOWN'); throw error
 } finally {
   try {
+    // Chromium runs in its own process group (detached). Its renderer and helper
+    // processes can outlive the main process and keep writing the profile, so
+    // the whole group is killed, even after the main process has exited.
+    const killGroup = () => {
+      if (!Number.isInteger(browser?.pid) || browser.pid <= 0) return
+      try { process.kill(-browser.pid, 'SIGKILL') } catch (error) {
+        if (Object.getOwnPropertyDescriptor(error ?? {}, 'code')?.value !== 'ESRCH') throw error
+      }
+    }
     if (browser && browser.exitCode === null && browser.signalCode === null) {
-      cleanupSync('terminate', () => browser.kill('SIGKILL'))
+      cleanupSync('terminate', () => { browser.kill('SIGKILL'); killGroup() })
+    } else if (Number.isInteger(browser?.pid)) {
+      cleanupSync('terminate', killGroup)
     } else { cleanup.terminate = 'NOT_REQUIRED' }
     if (browserClosed) {
       // Descendants inheriting a pipe must not prevent teardown.
@@ -211,7 +222,7 @@ try {
       }
     } else { cleanup.pipes = cleanup.close = 'NOT_REQUIRED' }
   } finally {
-    try { await cleanupAsync('server', () => server.close()) } finally { await cleanupAsync('profile', () => rm(profile, {recursive:true,force:true,maxRetries:3,retryDelay:100})) }
+    try { await cleanupAsync('server', () => server.close()) } finally { await cleanupAsync('profile', () => rm(profile, {recursive:true,force:true,maxRetries:10,retryDelay:100})) }
   }
 }
 }

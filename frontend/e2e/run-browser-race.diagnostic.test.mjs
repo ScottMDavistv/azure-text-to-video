@@ -10,10 +10,11 @@ const harness=readFileSync(root+'/frontend/e2e/sessionRaceHarness.mjs','utf8')
 const runner=readFileSync(root+'/frontend/e2e/run-browser-race.mjs','utf8').replace(/^import .*\n/gm,'')
 const codes=[...harness.matchAll(/checkpoint = '(C42_[A-Z_]+)'/g)].map(x=>x[1])
 const marker=(code,result='FAIL',text=result+': SECRET_SENTINEL')=>({tagName:'PRE',dataset:{result,...(code===undefined?{}:{checkpoint:code})},textContent:text})
-async function execute(markers,mode='normal',cleanupFailures=[],rmOutcomes=[]) {
+async function execute(markers,mode='normal',cleanupFailures=[],rmOutcomes=[],group=null) {
  const boom=()=>{throw new Error('SECRET_SENTINEL')}
  const breakCleanup=name=>{if(cleanupFailures.includes(name))boom()}
  const browser=new EventEmitter(); browser.exitCode=null;browser.signalCode=null
+ if(group){browser.pid=group.pid;if(group.exited){browser.exitCode=0;setImmediate(()=>browser.emit("close"))}}
  const output=new EventEmitter();output.setEncoding=()=>{};output.destroy=()=>{breakCleanup('pipes-output')}
  const input=new EventEmitter();input.destroy=()=>{breakCleanup('pipes')}
  const logs=[],errors=[];let cleaned=0,closed=0,evals=0
@@ -22,7 +23,7 @@ async function execute(markers,mode='normal',cleanupFailures=[],rmOutcomes=[]) {
  const fakeRm=async(path,options)=>{
   cleaned++
   assert.equal(path,'/synthetic/profile')
-  assert.equal(JSON.stringify(options),JSON.stringify({recursive:true,force:true,maxRetries:3,retryDelay:100}))
+  assert.equal(JSON.stringify(options),JSON.stringify({recursive:true,force:true,maxRetries:10,retryDelay:100}))
   breakCleanup('profile')
   for(let attempt=0;;attempt++){
    rmAttempts.push(attempt)
@@ -66,7 +67,7 @@ async function execute(markers,mode='normal',cleanupFailures=[],rmOutcomes=[]) {
  }
  browser.stdio=[null,null,null,input,output]
  browser.kill=()=>{breakCleanup('terminate');browser.signalCode='SIGKILL';browser.emit('exit');if(!cleanupFailures.includes('close'))browser.emit('close')}
- const context={process:{env:{},exitCode:undefined,cwd:()=>root+'/frontend'},createServer:async()=>({listen:async()=>{if(mode==='listen')boom()},httpServer:{address:()=>({address:mode==='loopback'?'0.0.0.0':'127.0.0.1',port:34567})},close:async()=>{closed++;breakCleanup('server')}}),react:()=>{},resolve,join:(...x)=>x.join('/'),tmpdir:()=>'/synthetic',mkdtemp:async()=>{if(mode==='setup')boom();return '/synthetic/profile'},rm:fakeRm,spawn:()=>{if(mode==='spawn')boom();return browser},sleep:(ms,value,options)=>sleep(ms===5000&&cleanupFailures.includes('close')?1:ms,value,options),setTimeout:(fn,ms)=>setTimeout(fn,mode==='timeout'?1:ms),clearTimeout,AbortController,URL,console:{log:x=>logs.push(x),error:x=>errors.push(x)}}
+ const context={process:{env:{},exitCode:undefined,cwd:()=>root+'/frontend',kill:(pid,signal)=>{if(!group)throw new Error('unexpected process.kill');group.kills.push([pid,signal]);if(group.error){const e=new Error('SECRET_SENTINEL');Object.defineProperty(e,'code',{value:group.error});throw e}}},createServer:async()=>({listen:async()=>{if(mode==='listen')boom()},httpServer:{address:()=>({address:mode==='loopback'?'0.0.0.0':'127.0.0.1',port:34567})},close:async()=>{closed++;breakCleanup('server')}}),react:()=>{},resolve,join:(...x)=>x.join('/'),tmpdir:()=>'/synthetic',mkdtemp:async()=>{if(mode==='setup')boom();return '/synthetic/profile'},rm:fakeRm,spawn:()=>{if(mode==='spawn')boom();return browser},sleep:(ms,value,options)=>sleep(ms===5000&&cleanupFailures.includes('close')?1:ms,value,options),setTimeout:(fn,ms)=>setTimeout(fn,mode==='timeout'?1:ms),clearTimeout,AbortController,URL,console:{log:x=>logs.push(x),error:x=>errors.push(x)}}
  await vm.runInNewContext('(async()=>{'+runner+'})()',context)
  assert.equal(cleaned,mode==='setup'?0:1);assert.equal(closed,mode==='setup'?0:1)
  assert.ok(![...logs,...errors].join('').includes('SECRET_SENTINEL'))
@@ -149,8 +150,8 @@ for(const code of ['EBUSY','EMFILE','ENFILE','ENOTEMPTY','EPERM'])for(const verd
   assert.ok(!r.diagnostics.some(x=>x.startsWith('C42_PROFILE_ERROR_')))
  })
  test('stubbed exhausted removal '+code+' fixture '+verdict,async()=>{
-  const r=await execute([marker('C42_FOCUS',verdict)],'normal',[],Array(4).fill(removalError(code)))
-  assert.equal(r.rmAttempts.length,4);assert.deepEqual(r.retryWaits,[100,200,300]);assert.equal(r.exit,1);assert.equal(r.logs.length,0)
+  const r=await execute([marker('C42_FOCUS',verdict)],'normal',[],Array(11).fill(removalError(code)))
+  assert.equal(r.rmAttempts.length,11);assert.deepEqual(r.retryWaits,[100,200,300,400,500,600,700,800,900,1000]);assert.equal(r.exit,1);assert.equal(r.logs.length,0)
   assert.equal(r.diagnostics[0],'C42_STAGE_'+(verdict==='PASS'?'CLEANUP':'FIXTURE_FAIL'))
   assert.ok(r.diagnostics.includes('C42_PROFILE_ERROR_'+code))
  })
@@ -165,4 +166,21 @@ test('error accessor is not read or printed',async()=>{
  const error=Object.defineProperty(new Error('SECRET_SENTINEL'),'code',{get(){throw new Error('SECRET_SENTINEL')}})
  const r=await execute([marker(undefined,'PASS')],'normal',[],[error])
  assert.equal(r.exit,1);assert.equal(r.logs.length,0);assert.ok(r.diagnostics.includes('C42_PROFILE_ERROR_UNKNOWN'))
+})
+
+test('cleanup kills the whole Chromium process group, also after the main process exited',async()=>{
+ for(const exited of [false,true]){
+  const group={pid:4242,exited,kills:[]}
+  const r=await execute([marker(undefined,'PASS','PASS: done')],'normal',[],[],group)
+  assert.deepEqual(group.kills,[[-4242,'SIGKILL']])
+  assert.equal(r.exit,undefined)
+ }
+})
+test('an already-gone process group is not a cleanup failure; other kill errors are',async()=>{
+ const gone={pid:4242,exited:false,kills:[],error:'ESRCH'}
+ assert.equal((await execute([marker(undefined,"PASS","PASS: done")],"normal",[],[],gone)).exit,undefined)
+ const denied={pid:4242,exited:false,kills:[],error:'EPERM'}
+ const r=await execute([marker(undefined,'PASS','PASS: done')],'normal',[],[],denied)
+ assert.equal(r.exit,1)
+ assert.ok(r.diagnostics.includes('C42_CLEANUP_TERMINATE_FAILED'))
 })
