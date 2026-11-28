@@ -365,3 +365,62 @@ def test_sleep_is_bounded_by_remaining_budget(monkeypatch):
         'jobs_table', 'finance_table', 'submission_table', 'client', 'authorize_job', 'artifact_writer')},
         clock=lambda: t['now'], sleep=sleep, interval=10, budget=25)
     assert all(p <= 25 for p in passes) and sum(sleeps) <= 25 and len(passes) == 3
+
+
+# ------------------------------------------------------------------ second re-review: A6-05, A6-06
+
+@pytest.mark.parametrize('terminal', [{'next_cursor': 'Q9', 'has_more': False},
+                                      {'next_cursor': 'Q1', 'has_more': False},
+                                      {'next_cursor': None}])
+def test_capture_rejects_inconsistent_terminal_page(terminal):
+    from fal_billing_capture import CaptureFailed, capture
+    from fal_capture_envelope import canonical_url, page_url
+    base = canonical_url('billing-events', [('endpoint_id', 'wan/v2.6/text-to-video'), ('request_id', str(uuid4())),
+                                            ('start', '2026-12-01')])
+    last = {'billing_events': []}
+    last.update(terminal)
+    platform = FakePlatform({base: {'billing_events': [], 'next_cursor': 'Q1', 'has_more': True},
+                             page_url(base, 'Q1'): last})
+    with pytest.raises(CaptureFailed):
+        capture(kind='fal_billing_events', base_url=base, items_key='billing_events', session=platform,
+                billing_key='offline-billing-fixture-not-a-key')
+
+
+def _submitted(monkeypatch):
+    args, wire = context(monkeypatch)
+    wire.status = {'request_id': wire.rid, 'status': 'IN_PROGRESS'}
+    process_one_clip_job(**args)                     # POST, then one status GET
+    assert [c[0] for c in wire.calls] == ['POST', 'GET']
+    return args, wire
+
+
+def test_no_status_get_when_budget_spent_and_timeout_capped(monkeypatch):
+    args, wire = _submitted(monkeypatch)
+    for spent in (0, -3, float('nan')):
+        assert process_one_clip_job(**args, remaining=lambda s=spent: s)['status'] == 'provider_pending'
+    assert len(wire.calls) == 2
+    process_one_clip_job(**args, remaining=lambda: 4.5)
+    assert len(wire.calls) == 3 and wire.calls[-1][2]['timeout'] == 4.5
+    process_one_clip_job(**args, remaining=lambda: 500)
+    assert wire.calls[-1][2]['timeout'] == 30                # never above the client bound
+
+
+def test_ledger_stall_after_pass_start_issues_no_get_past_deadline(monkeypatch):
+    """Reviewer reproduction: pass starts in time, a ledger read stalls past the budget."""
+    import one_clip_pilot_cli as cli
+    args, wire = _submitted(monkeypatch)
+    t = {'now': 0.0}
+    table = args['submission_table']
+    real_get = table.get_entity
+
+    def stalled_get(partition_key, row_key):
+        t['now'] += 30                                       # 30 s stall against a 15 s budget
+        return real_get(partition_key=partition_key, row_key=row_key)
+    monkeypatch.setattr(table, 'get_entity', stalled_get)
+    deps = {k: args[k] for k in ('jobs_table', 'finance_table', 'submission_table', 'client',
+                                 'authorize_job')}
+    deps['artifact_writer'] = None
+    out = cli.run(args['job_id'], args['project_id'], args['owner_id'], enable_paid_run=True, deps=deps,
+                  clock=lambda: t['now'], sleep=lambda s: None, interval=5, budget=15)
+    assert out['status'] == 'provider_pending'
+    assert len(wire.calls) == 2 and sum(c[0] == 'POST' for c in wire.calls) == 1   # no GET after expiry

@@ -84,7 +84,8 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
                                           submission_table=d['submission_table'], client=d['client'],
                                           authorize_job=d['authorize_job'],
                                           artifact_writer=d['artifact_writer'],
-                                          media_session=d.get('media_session'))
+                                          media_session=d.get('media_session'),
+                                          remaining=lambda: deadline - clock())
             if result.get('status') != 'provider_pending':
                 break
             remaining = deadline - clock()

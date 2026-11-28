@@ -45,7 +45,10 @@ def capture(*, kind, base_url, items_key, session, billing_key, clock=None):
             raise CaptureFailed('Unexpected Fal platform page')
         pages.append({'request': url, 'response': page})
         cursor = page.get('next_cursor')
-        if not page.get('has_more'):
+        if page.get('has_more') is not True:
+            # A terminal page must say so exactly: has_more false and no cursor.
+            if page.get('has_more') is not False or cursor is not None:
+                raise CaptureFailed('Fal platform terminal page inconsistent')
             break
         if type(cursor) is not str or not cursor or cursor in seen:
             raise CaptureFailed('Fal platform cursor missing or repeated')

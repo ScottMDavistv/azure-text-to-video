@@ -110,8 +110,13 @@ class FalQueueClient:
                             "x-app-fal-disable-fallback": "true"})
         return headers
 
-    def _request(self, method, url, *, extra_headers=None, **kwargs):
+    def _request(self, method, url, *, extra_headers=None, timeout=None, **kwargs):
         validate_queue_url(url)
+        if timeout is None:
+            timeout = self.timeout
+        elif (type(timeout) not in (int, float) or not math.isfinite(timeout)
+              or not 0 < timeout <= self.timeout):
+            raise ValueError("Request timeout must be positive and within the client bound")
         headers = self._headers()
         if extra_headers:
             headers.update(extra_headers)
@@ -123,7 +128,7 @@ class FalQueueClient:
                 method,
                 url,
                 headers=headers,
-                timeout=self.timeout,
+                timeout=timeout,
                 allow_redirects=False,
                 **kwargs,
             )
@@ -210,16 +215,18 @@ class FalQueueClient:
             validate_one_clip_submission(result)
         return result
 
-    def status(self, status_url):
+    def status(self, status_url, *, timeout=None):
         return self._request(
             "GET",
             validate_queue_url(status_url),
+            timeout=timeout,
         )
 
-    def result(self, response_url):
+    def result(self, response_url, *, timeout=None):
         return self._request(
             "GET",
             validate_queue_url(response_url),
+            timeout=timeout,
         )
 
 

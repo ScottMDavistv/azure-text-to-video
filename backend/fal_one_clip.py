@@ -97,20 +97,34 @@ def require_binding(intent, expected):
 
 def process_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
                      finance_table, submission_table, client, authorize_job,
-                     artifact_writer=None, media_session=None):
+                     artifact_writer=None, media_session=None, remaining=None):
     # Catch raw provider/storage exceptions at this explicit boundary. Never
     # return remote URL/prompt/error body or chain their messages into logs.
     try:
         return _process(enabled=enabled, job_id=job_id, project_id=project_id,
             owner_id=owner_id, jobs_table=jobs_table, finance_table=finance_table,
             submission_table=submission_table, client=client, authorize_job=authorize_job,
-            artifact_writer=artifact_writer, media_session=media_session)
+            artifact_writer=artifact_writer, media_session=media_session, remaining=remaining)
     except Exception:
         raise OneClipHeld('One-clip held; reconcile existing evidence') from None
 
 
+def provider_get_timeout(client, remaining):
+    """Timeout for the next provider GET, or None when the run's budget is spent.
+
+    remaining is the caller's clock (seconds left in this run); None means no run
+    budget applies (single invocation), so the client's own bound is used.
+    """
+    if remaining is None:
+        return client.timeout
+    left = remaining()
+    if type(left) not in (int, float) or left != left or left <= 0:
+        return None
+    return min(client.timeout, left)
+
+
 def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table,
-             submission_table, client, authorize_job, artifact_writer, media_session):
+             submission_table, client, authorize_job, artifact_writer, media_session, remaining=None):
     if enabled is not True or os.getenv('ENABLE_FAL_ONE_CLIP') != 'true' or os.getenv('ENABLE_PAID_FAL_WORKER') != 'true':
         raise OneClipHeld('One-clip disabled')
     require_worker_readiness()  # remains hard disabled; no environment can clear it
@@ -144,7 +158,12 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
                 or artifact_writer.verify(job_id, {'sha256':job.get('artifactSha256'), 'bytes':job.get('artifactBytes')}) != job['blobName']):
             raise OneClipHeld('Stored media verification required')
         return {'status':'awaiting_verified_charge','event':'one_clip_artifact_verified'}
-    status = client.status(status_url)  # one bounded GET per invocation, no busy loop
+    # One bounded GET per invocation, checked against the run budget at the call
+    # boundary: no budget left means no GET; otherwise the timeout is capped by it.
+    timeout = provider_get_timeout(client, remaining)
+    if timeout is None:
+        return {'status': 'provider_pending', 'event': 'one_clip_budget_spent'}
+    status = client.status(status_url, timeout=timeout)
     request_id = intent['providerRequestId']
     if status.get('request_id') != request_id:
         raise OneClipHeld('Provider status identity mismatch')
@@ -152,7 +171,10 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
         return {'status': 'provider_pending', 'event': 'one_clip_pending'}
     if status.get('status') != 'COMPLETED' or any(status.get(k) for k in ('error','error_type','cancelled')):
         raise OneClipHeld('Provider result unresolved')
-    result = client.result(result_url)
+    timeout = provider_get_timeout(client, remaining)
+    if timeout is None:
+        return {'status': 'provider_pending', 'event': 'one_clip_budget_spent'}
+    result = client.result(result_url, timeout=timeout)
     if (any(result.get(k) for k in ('error','error_type','detail','cancelled'))
             or ('request_id' in result and result['request_id'] != request_id)):
         raise OneClipHeld('Provider result rejected')

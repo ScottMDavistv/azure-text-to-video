@@ -42,6 +42,13 @@ Integration-only changes:
 | A6-05 | Repeated cursors rejected in validation (`HOLD_EVIDENCE_SCOPE`) and in capture (stops before a second request on the loop). `captured_by` remains a label: before live settlement the owner must verify the Fal account and the billing key's scope (A7 item). |
 | A6-06 | Each pass starts only inside the budget; sleep is bounded by the remaining time; after waking past the deadline no further status GET. |
 
+## Second re-review fixes (ChatGPT review of 8530044a: A6-05 Low, A6-06 Medium)
+
+| ID | Fix |
+|---|---|
+| A6-05 | Capture requires a terminal page to have exactly `has_more: false` and `next_cursor: null`; any other terminal page stops the capture. Verifying the Fal account, billing-only key scope and evidence custody is an accepted A7 pre-live gate. |
+| A6-06 | The run's remaining budget is carried to the provider-call boundary: before each status or result GET, no budget left means no GET (`provider_pending`), otherwise the request timeout is capped by the remaining time (never above the client's 30 s). Covers a pass that starts in time and then stalls on a ledger read. Media download after a completed result keeps its own bounded timeouts inside the 1800 s replica limit. |
+
 ## Manual job, one-submit guard, disable path
 
 - Job: Manual trigger, parallelism 1, replicaCompletionCount 1, replicaRetryLimit 0, replicaTimeout 1800 s (900 s polling budget plus download, validation and upload). No schedule, event trigger or ingress. Deployed only when the image reference is digest-pinned.
@@ -55,8 +62,8 @@ Success (one POST, private conditional write, replay verifies only); lost submit
 
 ## Tests run (offline, kernel network namespace, Python 3.13, FFmpeg 6.1.1)
 
-- Backend: 1273 passed, 79 skipped, 12 failed; Release 2 main: 1046 passed, same 12 failures (all `test_dispatch_deployment_readiness`, missing `bicep` CLI here).
-- Mutation checks: dropping the canonical-URL/cursor check, `captured_by`, the owner allowlist, or reserving 1 cent short each fails tests; so does removing the pre-POST fence, the release-side fence refusal, cursor-reuse rejection, or both deadline checks.
+- Backend: 1278 passed, 79 skipped, 12 failed; Release 2 main: 1046 passed, same 12 failures (all `test_dispatch_deployment_readiness`, missing `bicep` CLI here).
+- Mutation checks: dropping the canonical-URL/cursor check, `captured_by`, the owner allowlist, or reserving 1 cent short each fails tests; so does removing the pre-POST fence, the release-side fence refusal, cursor-reuse rejection, both deadline checks, the call-boundary budget check, or the terminal-page check.
 - Repository `tests/` (design management, policy): pass on candidate and main.
 - Not run: frontend suites (frontend unchanged from main), Bicep compilation (the A6-04 guard is covered by a line-for-line Python mirror and text assertions; compile in CI), any Azure what-if.
 
