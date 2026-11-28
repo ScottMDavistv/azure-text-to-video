@@ -155,7 +155,7 @@ def test_worker_build_input_checker_accepts_committed_pins_and_refuses_drift(tmp
 def test_local_build_script_verifies_and_never_rewrites_pins():
     script = (BACKEND.parent / "scripts" / "build_worker_image_local.sh").read_text()
     assert "sed -i" not in script and "UNRESOLVED" not in script
-    assert 'hold "snapshot $SNAPSHOT offers ffmpeg' in script and "imagetools inspect \"$BASE_REF@$AMD64_DIGEST\"" in script
+    assert 'hold "snapshot $SNAPSHOT offers ffmpeg' in script and '"$REG/manifests/$AMD64_DIGEST"' in script
 
 
 def test_worker_image_runs_as_non_root():
@@ -417,3 +417,71 @@ if __name__ == "__main__":
     else:
         assert mode == "journey"
         journey(ports, *map(Path, args))
+
+
+# ------------------------------------------------------------------ base image verifier (fail closed, also under -O)
+
+def _base_fixture(tmp_path, *, os_="linux", arch="amd64", variant=None, manifest_over=None, config_over=None):
+    config = {"architecture": arch, "os": os_, "rootfs": {"type": "layers", "diff_ids": ["sha256:" + "1" * 64]}}
+    if variant is not None:
+        config["variant"] = variant
+    if config_over:
+        config.update(config_over)
+    config_bytes = json.dumps(config).encode()
+    manifest = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": len(config_bytes),
+                           "digest": "sha256:" + hashlib.sha256(config_bytes).hexdigest()},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "size": 1,
+                            "digest": "sha256:" + "2" * 64}]}
+    if manifest_over:
+        manifest.update(manifest_over)
+    manifest_bytes = json.dumps(manifest).encode()
+    (tmp_path / "m.json").write_bytes(manifest_bytes)
+    (tmp_path / "c.json").write_bytes(config_bytes)
+    return "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+
+
+def _verify_base(tmp_path, pin, optimize):
+    script = BACKEND.parent / "scripts" / "verify_base_image.py"
+    cmd = [sys.executable] + (["-O"] if optimize else []) + [str(script), "verify", pin,
+                                                            str(tmp_path / "m.json"), str(tmp_path / "c.json")]
+    env = {"PATH": "/usr/bin:/bin", "PYTHONOPTIMIZE": "1" if optimize else ""}
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_base_image_verifier_accepts_only_bound_linux_amd64(tmp_path, optimize):
+    pin = _base_fixture(tmp_path)
+    good = _verify_base(tmp_path, pin, optimize)
+    assert good.returncode == 0 and good.stdout.strip() == "BASE_IMAGE_LINUX_AMD64"
+    cases = {
+        "arm64": dict(arch="arm64"), "windows": dict(os_="windows"), "variant": dict(variant="v8"),
+        "manifest_list": dict(manifest_over={"mediaType": "application/vnd.oci.image.index.v1+json",
+                                             "manifests": [{"digest": "sha256:" + "3" * 64}]}),
+        "list_key_only": dict(manifest_over={"manifests": []}),
+        "no_config": dict(manifest_over={"config": None}),
+        "bad_config_digest": dict(manifest_over={"config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                                                            "digest": "sha256:XYZ"}}),
+        "no_layers": dict(manifest_over={"layers": []}),
+        "schema1": dict(manifest_over={"schemaVersion": 1}),
+    }
+    for name, kwargs in cases.items():
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        pin_case = _base_fixture(case_dir, **kwargs)
+        out = _verify_base(case_dir, pin_case, optimize)
+        assert out.returncode == 2 and out.stdout == "" and "HOLD_BASE_IMAGE" in out.stderr, name
+    # Bytes must be bound to the pin and to the manifest's config digest.
+    assert _verify_base(tmp_path, "sha256:" + "0" * 64, optimize).returncode == 2
+    (tmp_path / "c.json").write_bytes(b'{"os":"linux","architecture":"amd64"}')
+    assert _verify_base(tmp_path, pin, optimize).returncode == 2
+    for junk in (b"", b"not json", b"[]", b"\xff\xfe"):
+        (tmp_path / "m.json").write_bytes(junk)
+        assert _verify_base(tmp_path, pin, optimize).returncode == 2
+
+
+def test_build_script_uses_the_verifier_and_has_no_asserts():
+    script = (BACKEND.parent / "scripts" / "build_worker_image_local.sh").read_text()
+    assert "assert" not in script
+    assert 'verify_base_image.py" config-digest' in script and 'verify_base_image.py" verify' in script
+    assert "BASE_IMAGE_LINUX_AMD64" in script and "unset HUB_TOKEN" in script
