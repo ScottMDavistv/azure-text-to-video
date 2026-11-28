@@ -15,7 +15,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from project_access import Action, AccessDenied
-from project_oidc import ProjectIdentityError, ProjectScopeDenied, verify_project_token
+from project_oidc import KeyDependencyError, ProjectIdentityError, ProjectScopeDenied, verify_project_token
 from project_security import require_project_role
 from storage import get_jobs_table_client
 from video_routes import downloads_enabled, get_video_resource, MAX_DELIVERY_BYTES
@@ -44,6 +44,8 @@ def verified_actor(table, authorization):
         raise HTTPException(401, "Bearer token required")
     try:
         return verify_project_token(token.strip(), table)
+    except KeyDependencyError:
+        raise HTTPException(503, "Identity signing keys unavailable") from None
     except ProjectScopeDenied as exc:
         raise HTTPException(403, "Required API permission missing") from exc
     except ProjectIdentityError as exc:

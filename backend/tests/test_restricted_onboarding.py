@@ -64,7 +64,7 @@ def setup(monkeypatch):
             "scp": "access_as_user",
         }
         payload.update(changes)
-        return jwt.encode(payload, key, algorithm="RS256")
+        return jwt.encode(payload, key, algorithm="RS256", headers={"kid": "fixture-key"})
     jwks = MagicMock()
     jwks.get_signing_key_from_jwt.return_value = MagicMock(key=key.public_key())
     factory = lambda _: jwks

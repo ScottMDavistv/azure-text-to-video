@@ -80,3 +80,4 @@ COPY notification_consumer.py paid_job_recovery.py .
 COPY synthetic_attempts.py synthetic_artifacts.py .
 
 COPY synthetic_worker_cli.py synthetic_job_renderer.py .
+COPY project_signing_keys.py .
