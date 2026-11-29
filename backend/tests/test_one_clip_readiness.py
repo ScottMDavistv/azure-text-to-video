@@ -90,23 +90,31 @@ def test_one_clip_code_never_uses_general_readiness():
 
 
 SETTLE = {k: v for k, v in LANE.items() if k != "FAL_KEY"}
-SETTLE["FAL_BILLING_KEY"] = "offline-billing-fixture-not-a-key"
-SETTLE["FAL_REQUESTS_KEY"] = "offline-requests-fixture-not-a-key"
+KEYS = ("offline-billing-fixture-not-a-key", "offline-requests-fixture-not-a-key")
 
 
 def test_settlement_role_needs_billing_key_not_render_key(clean):
-    clean.delenv("FAL_BILLING_KEY", raising=False)
-    clean.delenv("FAL_REQUESTS_KEY", raising=False)
     for name, v in SETTLE.items():
         clean.setenv(name, v)
-    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is True
+    assert wr.one_clip_readiness("settlement", KEYS)["ready_for_live_execution"] is True
     assert wr.one_clip_readiness("worker")["ready_for_live_execution"] is False      # no render key
-    clean.delenv("FAL_BILLING_KEY")
-    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is False
+    assert wr.one_clip_readiness("settlement", (KEYS[0], ""))["ready_for_live_execution"] is False
+    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is False   # keys must be passed
     clean.setenv("FAL_KEY", "offline-fixture-not-a-key")                              # render key is no substitute
-    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is False
+    assert wr.one_clip_readiness("settlement", (KEYS[0], ""))["ready_for_live_execution"] is False
     with pytest.raises(ValueError):
         wr.one_clip_readiness("admin")
+
+
+def test_settlement_readiness_ignores_key_variables_in_the_environment(clean):
+    """The read keys are passed in memory only; env values are not a substitute."""
+    for name, v in SETTLE.items():
+        clean.setenv(name, v)
+    clean.setenv("FAL_BILLING_KEY", KEYS[0])
+    clean.setenv("FAL_REQUESTS_KEY", KEYS[1])
+    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is False
+    for bad in (None, [KEYS[0], KEYS[1]], (KEYS[0],), (KEYS[0], KEYS[1], "x"), (KEYS[0], 7)):
+        assert wr.one_clip_readiness("settlement", bad)["ready_for_live_execution"] is False
 
 
 def test_real_readiness_owner_settlement_without_render_key(clean, clip):
@@ -126,9 +134,9 @@ def test_real_readiness_owner_settlement_without_render_key(clean, clip):
     writer = PrivateOneClipWriter(Container())
     args.update(artifact_writer=writer, media_session=Download(clip))
     process_one_clip_job(**args)                                   # worker run, with the render key
-    clean.delenv("FAL_KEY")                                         # owner step: billing key only
-    clean.setenv("FAL_BILLING_KEY", "offline-billing-fixture-not-a-key")
-    clean.setenv("FAL_REQUESTS_KEY", "offline-requests-fixture-not-a-key")
+    clean.delenv("FAL_KEY")                                         # owner step: read keys only, in memory
+    clean.delenv("FAL_BILLING_KEY", raising=False)
+    clean.delenv("FAL_REQUESTS_KEY", raising=False)
     platform = platform_for(args, wire.rid, [billing_event(wire.rid)])
     out = settle_cli.settle(args["job_id"], args["project_id"], args["owner_id"], enable_settlement=True,
                             deps=settle_deps(args, {"artifact_writer": writer}, platform))
@@ -142,16 +150,17 @@ def test_settlement_needs_two_distinct_read_keys_neither_a_render_key(clean, cas
         clean.delenv(name, raising=False)
     for name, v in SETTLE.items():
         clean.setenv(name, v)
-    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is True
+    assert wr.one_clip_readiness("settlement", KEYS)["ready_for_live_execution"] is True
+    keys = KEYS
     if case == "no_requests_key":
-        clean.delenv("FAL_REQUESTS_KEY")
+        keys = (KEYS[0], "")
     if case == "same_key_twice":
-        clean.setenv("FAL_REQUESTS_KEY", SETTLE["FAL_BILLING_KEY"])
+        keys = (KEYS[0], KEYS[0])
     if case == "billing_is_render_key":
-        clean.setenv("FAL_KEY", SETTLE["FAL_BILLING_KEY"])
+        clean.setenv("FAL_KEY", KEYS[0])
     if case == "requests_is_render_key":
-        clean.setenv("FAL_KEY", SETTLE["FAL_REQUESTS_KEY"])
-    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is False
+        clean.setenv("FAL_KEY", KEYS[1])
+    assert wr.one_clip_readiness("settlement", keys)["ready_for_live_execution"] is False
 
 
 def test_settle_cli_production_deps_require_two_distinct_keys(clean):

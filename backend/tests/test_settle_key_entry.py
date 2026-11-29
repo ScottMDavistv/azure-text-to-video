@@ -3,6 +3,8 @@ import getpass
 import io
 import json
 import os
+import subprocess
+import sys
 import warnings
 from uuid import uuid4
 
@@ -42,42 +44,97 @@ def main_with(monkeypatch, capsys, argv=ARGV, **kw):
 
     def factory(billing, requests_key):
         seen['args'] = (billing, requests_key)
-        os.environ['FAL_BILLING_KEY'], os.environ['FAL_REQUESTS_KEY'] = billing, requests_key   # what production_deps does
-        return 'DEPS'
+        return {'billing_key': billing, 'requests_key': requests_key}
 
     def fake_settle(*ids, enable_settlement, deps=None):
         seen['settle'] = (ids, enable_settlement, deps)
         seen['env_during'] = (os.environ.get('FAL_BILLING_KEY'), os.environ.get('FAL_REQUESTS_KEY'))
+        # a child process (as the Azure CLI credential would start) must not inherit the keys
+        child = subprocess.run([sys.executable, '-I', '-c', 'import os; print(sorted(k for k in os.environ if k.startswith("FAL_")))'],
+                               capture_output=True, text=True, check=True)
+        seen['child_fal_vars'] = child.stdout.strip()
         if enable_settlement is not True:
             return {'status': 'held', 'reason': 'settlement not enabled'}
         return {'status': 'completed', 'replayed': False}
 
     monkeypatch.setattr(cli, 'settle', fake_settle)
-    code = cli.main(argv, deps_factory=factory, **kw)
+    code = cli.main(argv, deps_factory=kw.pop('deps_factory', factory), **kw)
     return code, seen, capsys.readouterr()
 
 
-def test_hidden_prompt_keys_used_for_one_run_then_removed(monkeypatch, capsys):
+def no_secret(out, *keys):
+    text = out.out + out.err
+    return all(k not in text for k in keys + ('FAKESECRET',)) and 'Traceback' not in text
+
+
+def test_hidden_prompt_keys_stay_in_memory_never_in_env(monkeypatch, capsys):
     code, seen, out = main_with(monkeypatch, capsys, prompt=prompts(BILL, REQ))
     assert code == cli.EXIT_OK and seen['args'] == (BILL, REQ)
-    assert seen['env_during'] == (BILL, REQ)                     # in this process only, for the run
-    assert 'FAL_BILLING_KEY' not in os.environ and 'FAL_REQUESTS_KEY' not in os.environ
-    assert BILL not in out.out + out.err and REQ not in out.out + out.err
+    assert seen['settle'][2] == {'billing_key': BILL, 'requests_key': REQ}     # passed explicitly
+    assert seen['env_during'] == (None, None)                                   # never exported
+    assert seen['child_fal_vars'] == '[]'                                        # nothing for a child to inherit
+    assert no_secret(out, BILL, REQ)
 
 
-def test_keys_removed_even_when_settlement_raises(monkeypatch, capsys):
+def test_production_deps_never_touch_the_environment(monkeypatch):
+    import storage
+    monkeypatch.setattr(storage, 'get_jobs_table_client', lambda: 'TABLE')
+    monkeypatch.setattr(storage, 'get_blob_container_client', lambda: 'CONTAINER')
+    monkeypatch.setattr(storage, 'PrivateOneClipWriter', lambda c: ('WRITER', c))
+    before = dict(os.environ)
+    d = cli.production_deps(BILL, REQ)
+    assert dict(os.environ) == before
+    assert (d['billing_key'], d['requests_key']) == (BILL, REQ)
+
+
+@pytest.mark.parametrize('where', ['settle', 'deps'])
+def test_failures_give_a_fixed_hold_and_never_the_key(monkeypatch, capsys, where):
     def boom(*a, **k):
-        raise RuntimeError('settlement failed')
-    monkeypatch.setattr(cli, 'settle', boom)
-    with pytest.raises(RuntimeError):
-        cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=lambda b, r: os.environ.update(FAL_BILLING_KEY=b, FAL_REQUESTS_KEY=r))
+        raise RuntimeError('boom with ' + BILL + ' and ' + REQ)
+    if where == 'settle':
+        monkeypatch.setattr(cli, 'settle', boom)
+        code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=lambda b, r: {})
+    else:
+        code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=boom)
+    out = capsys.readouterr()
+    assert code == cli.EXIT_HELD
+    assert json.loads(out.out) == {'status': 'held', 'reason': 'unexpected failure' if where == 'settle' else 'settlement setup failed'}
+    assert out.err == '' and no_secret(out, BILL, REQ)
     assert 'FAL_BILLING_KEY' not in os.environ and 'FAL_REQUESTS_KEY' not in os.environ
+
+
+def test_interrupt_at_the_prompt_is_a_fixed_hold(monkeypatch, capsys):
+    def interrupted(_label):
+        raise KeyboardInterrupt()
+    code, seen, out = main_with(monkeypatch, capsys, prompt=interrupted)
+    assert code == cli.EXIT_HELD and 'settle' not in seen
+    assert json.loads(out.out) == {'status': 'held', 'reason': 'key entry failed'} and out.err == ''
 
 
 def test_piped_keys(monkeypatch, capsys):
-    code, seen, _ = main_with(monkeypatch, capsys, argv=ARGV + ['--keys-stdin'], stdin=Pipe(BILL + '\n' + REQ + '\n'),
-                              prompt=lambda _: pytest.fail('prompt used'))
+    code, seen, out = main_with(monkeypatch, capsys, argv=ARGV + ['--keys-stdin'], stdin=Pipe(BILL + '\n' + REQ + '\n'),
+                                prompt=lambda _: pytest.fail('prompt used'))
+    assert code == cli.EXIT_OK and seen['args'] == (BILL, REQ) and no_secret(out, BILL, REQ)
+
+
+def test_piped_keys_with_crlf(monkeypatch, capsys):
+    code, seen, _ = main_with(monkeypatch, capsys, argv=ARGV + ['--keys-stdin'], stdin=Pipe(BILL + '\r\n' + REQ + '\r\n'))
     assert code == cli.EXIT_OK and seen['args'] == (BILL, REQ)
+
+
+@pytest.mark.parametrize('data', [
+    BILL + '\n',                                  # one line
+    BILL + '\n' + REQ,                            # second line incomplete (no newline)
+    BILL + '\n' + REQ + '\nextra\n',              # trailing input
+    BILL + '\n' + REQ + '\n\n',                   # trailing empty line
+    BILL + '\n' + REQ + '\n' + 'x' * 2000,         # oversized
+    '',
+])
+def test_piped_input_must_be_exactly_two_complete_lines(monkeypatch, capsys, data):
+    code, seen, out = main_with(monkeypatch, capsys, argv=ARGV + ['--keys-stdin'], stdin=Pipe(data))
+    assert code == cli.EXIT_HELD and 'settle' not in seen
+    assert json.loads(out.out)['reason'] == 'piped input must be exactly two key lines'
+    assert no_secret(out, BILL, REQ)
 
 
 def test_keys_stdin_refuses_a_terminal(monkeypatch, capsys):
@@ -86,9 +143,10 @@ def test_keys_stdin_refuses_a_terminal(monkeypatch, capsys):
     assert json.loads(out.out)['reason'] == '--keys-stdin needs piped input'
 
 
+@pytest.mark.parametrize('value', ['anything:set-in-shell', ''])
 @pytest.mark.parametrize('name', ['FAL_BILLING_KEY', 'FAL_REQUESTS_KEY', 'FAL_KEY'])
-def test_refuses_keys_already_in_the_environment(monkeypatch, capsys, name):
-    monkeypatch.setenv(name, 'anything:set-in-shell')
+def test_refuses_any_key_variable_in_the_environment_even_empty(monkeypatch, capsys, name, value):
+    monkeypatch.setenv(name, value)
     code, seen, out = main_with(monkeypatch, capsys, prompt=lambda _: pytest.fail('prompted'))
     assert code == cli.EXIT_HELD and 'settle' not in seen
     assert 'must not be set in the environment' in out.out and 'set-in-shell' not in out.out
@@ -102,7 +160,8 @@ def test_echo_fallback_fails_closed(monkeypatch, capsys):
     assert code == cli.EXIT_HELD and 'settle' not in seen and 'use --keys-stdin' in out.out
 
 
-@pytest.mark.parametrize('pair', [(BILL, BILL), ('', REQ), ('no-colon', REQ), (BILL, 'has space:x'), (BILL, 'k:' + 'x' * 600)])
+@pytest.mark.parametrize('pair', [(BILL, BILL), ('', REQ), ('no-colon', REQ), (BILL, 'has space:x'), (BILL, 'k:' + 'x' * 600),
+                                  (' ' + BILL, REQ)])
 def test_malformed_or_identical_keys_hold_without_settling(monkeypatch, capsys, pair):
     code, seen, out = main_with(monkeypatch, capsys, prompt=prompts(*pair))
     assert code == cli.EXIT_HELD and 'settle' not in seen
@@ -117,3 +176,25 @@ def test_without_enable_settlement_no_keys_are_asked(monkeypatch, capsys):
 def test_settle_without_supplied_keys_holds():
     out = cli.settle(*IDS, enable_settlement=True, deps=None)
     assert out == {'status': 'held', 'reason': 'read keys not supplied'}
+
+
+def test_as_a_script_setup_failure_is_one_fixed_line_on_stdout_and_nothing_on_stderr(tmp_path):
+    """End to end in a real child process: no storage configured, so setup fails after the keys
+    are read. Output must be the fixed HOLD line only; neither key appears anywhere."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stub = tmp_path / 'stub'
+    stub.mkdir()
+    # storage that fails at setup, so the child never builds a credential or touches the network
+    (stub / 'storage.py').write_text(
+        'class PrivateOneClipWriter:\n    pass\n'
+        'def get_jobs_table_client():\n    raise RuntimeError("storage unavailable")\n'
+        'def get_blob_container_client():\n    raise RuntimeError("storage unavailable")\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('FAL_', 'AZURE_'))}
+    env.update(PYTHONPATH=os.pathsep.join([str(stub), here]), HTTPS_PROXY='http://127.0.0.1:9',
+               HTTP_PROXY='http://127.0.0.1:9', NO_PROXY='')
+    proc = subprocess.run([sys.executable, '-m', 'one_clip_settle_cli', *ARGV, '--keys-stdin'],
+                          input=BILL + '\n' + REQ + '\n', capture_output=True, text=True, env=env, cwd=str(tmp_path), timeout=60)
+    assert proc.returncode == cli.EXIT_HELD
+    assert json.loads(proc.stdout) == {'status': 'held', 'reason': 'settlement setup failed'}
+    assert proc.stderr == ''
+    assert BILL not in proc.stdout + proc.stderr and REQ not in proc.stdout + proc.stderr
