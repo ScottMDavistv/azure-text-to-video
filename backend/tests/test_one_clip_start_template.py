@@ -61,6 +61,15 @@ def test_only_args_and_four_switches_change():
     assert job == deployed()   # input not mutated
 
 
+@pytest.mark.parametrize("location", ["eastus", "East US"])
+@pytest.mark.parametrize("entry", [None, {}, {"principalId": "p"}, {"clientId": "193eb049-ff71-4d54-9afc-44aa098f2ffc"}])
+def test_accepted_location_spellings_and_client_id_forms(location, entry):
+    job = deployed()
+    job["location"] = location
+    job["identity"]["userAssignedIdentities"] = {IDENTITY.lower(): entry}
+    assert st.build(job, expected_image=IMAGE, **IDS)["containers"][0]["args"][1] == "--run"
+
+
 def test_cli_prints_template_and_holds_on_drift(tmp_path, capsys):
     path = tmp_path / "job.json"
     path.write_text("﻿" + json.dumps(deployed()))  # PowerShell often writes a BOM
@@ -141,6 +150,13 @@ CASES = {
     "registry password ref": mutate(("properties", "configuration", "registries", 0, "passwordSecretRef"), "acr-pass"),
     "registry extra field": mutate(("properties", "configuration", "registries", 0, "extra"), "x"),
     "identity not a dict": mutate(("identity",), "UserAssigned"),
+    # reviewer finding 3 (79ba1ccf): a listed null client ID, and odd region spellings
+    "identity client null": mutate(("identity", "userAssignedIdentities", IDENTITY.lower(), "clientId"), None),
+    "identity client empty": mutate(("identity", "userAssignedIdentities", IDENTITY.lower(), "clientId"), ""),
+    "spaced region": mutate(("location",), "e a s t u s"),
+    "region case": mutate(("location",), "EASTUS"),
+    "region eastus2": mutate(("location",), "eastus2"),
+    "region padded": mutate(("location",), " East US"),
 }
 
 

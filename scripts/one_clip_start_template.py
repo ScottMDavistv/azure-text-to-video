@@ -46,7 +46,7 @@ RG_ID = "/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-t
 JOB_ID = RG_ID + "/providers/Microsoft.App/jobs/" + JOB_NAME
 ENVIRONMENT_ID = RG_ID + "/providers/Microsoft.App/managedEnvironments/cae-textvideo-dev"
 WORKLOAD_PROFILE = "Consumption"
-LOCATION = "eastus"
+LOCATIONS = ("eastus", "East US")   # the two spellings ARM returns; nothing else
 # Fields Azure may return for these objects; anything else, or any of the "empty" ones
 # carrying a value, is a HOLD.
 CONFIG_KEYS = {"triggerType", "replicaTimeout", "replicaRetryLimit", "manualTriggerConfig", "secrets", "registries"}
@@ -103,8 +103,7 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     require(valid_image(expected_image), "expected image is not the registry + 64 lowercase hex digest form")
     require(isinstance(job, dict) and job.get("name") == JOB_NAME, "not the pilot job")
     require(same_id(job.get("id"), JOB_ID), "job ARM ID is not the approved pilot job")
-    require(isinstance(job.get("location"), str) and job["location"].replace(" ", "").lower() == LOCATION,
-            "job location is not eastus")
+    require(job.get("location") in LOCATIONS, "job location is not East US")
     identity = job.get("identity")
     require(isinstance(identity, dict) and identity.get("type") == "UserAssigned",
             "identity type is not exactly UserAssigned")
@@ -112,7 +111,9 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     require(isinstance(identities, dict) and len(identities) == 1 and same_id(next(iter(identities)), PILOT_IDENTITY_ID),
             "job identity is not exactly the pilot identity")
     entry = next(iter(identities.values()))
-    require(entry is None or (isinstance(entry, dict) and entry.get("clientId") in (None, PILOT_CLIENT_ID)),
+    # The client ID may be omitted; when the field is present it must be exactly the pilot client.
+    require(entry is None or (isinstance(entry, dict)
+                              and ("clientId" not in entry or entry["clientId"] == PILOT_CLIENT_ID)),
             "pilot identity client ID differs")
     props = job.get("properties")
     require(isinstance(props, dict), "job properties missing")
