@@ -26,6 +26,20 @@ ACCOUNT = "sttextvideo1794671698"
 TABLE = "VideoJobs"
 
 
+def oidc_environment():
+    """Trusted single-tenant Entra v2 settings for the operator CLIs.
+
+    The issuer is the v2 endpoint (project_oidc requires it), and an Entra v2.0
+    access token's ``aud`` is always the API's client ID, so the audience is the
+    bare GUID. ``api://<GUID>`` would reject every real v2 token.
+    """
+    return {
+        "PROJECT_OIDC_ISSUER": f"https://login.microsoftonline.com/{TENANT}/v2.0",
+        "PROJECT_OIDC_JWKS_URL": f"https://login.microsoftonline.com/{TENANT}/discovery/v2.0/keys",
+        "PROJECT_OIDC_AUDIENCE": APP_ID,
+    }
+
+
 def load_admin_allowlist(path):
     file_path = Path(path).expanduser()
     if file_path.is_symlink() or not file_path.is_file():
@@ -63,9 +77,8 @@ def main(argv=None, *, input_token=None, table_factory=None):
     if args.action == "propose" and not args.project_name:
         parser.error("--project-name required to propose")
     allowed = load_admin_allowlist(args.admin_policy)
-    os.environ["PROJECT_OIDC_ISSUER"] = f"https://login.microsoftonline.com/{TENANT}/v2.0"
-    os.environ["PROJECT_OIDC_JWKS_URL"] = f"https://login.microsoftonline.com/{TENANT}/discovery/v2.0/keys"
-    os.environ["PROJECT_OIDC_AUDIENCE"] = f"api://{APP_ID}"
+    for key, value in oidc_environment().items():
+        os.environ[key] = value
 
     get_token = input_token or getpass.getpass
     # Keep raw access tokens out of argv, logs, environment variables
