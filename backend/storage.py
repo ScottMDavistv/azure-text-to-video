@@ -51,3 +51,52 @@ def upload_rendered_video(job_id, content):
     )
 
     return blob_name
+
+
+class PrivateOneClipWriter:
+    """Explicit injected container only; never resolves a default Azure account.
+
+    Conditional create and bounded readback tolerate a lost upload ACK without
+    overwriting any bytes. Container privacy must be verified on every operation.
+    """
+    def __init__(self, container):
+        self.container = container
+
+    def _blob(self, job_id):
+        from uuid import UUID
+        from one_clip_media import ClipMediaRejected
+        if str(UUID(job_id)) != job_id:
+            raise ClipMediaRejected("Invalid artifact identity")
+        properties = self.container.get_container_properties()
+        if 'public_access' not in properties or properties['public_access'] is not None:
+            raise ClipMediaRejected("Private container verification required")
+        return self.container.get_blob_client(f"renders/{job_id}.mp4")
+
+    def verify(self, job_id, metadata):
+        from one_clip_media import validate_one_clip, MAX_BYTES, ClipMediaRejected
+        blob = self._blob(job_id)
+        data = bytearray()
+        for chunk in blob.download_blob().chunks():
+            if len(data)+len(chunk)>MAX_BYTES:
+                raise ClipMediaRejected("Stored artifact oversized")
+            data.extend(chunk)
+        actual = validate_one_clip(bytes(data))
+        if actual['sha256'] != metadata['sha256'] or actual['bytes'] != metadata['bytes']:
+            raise ClipMediaRejected("Stored artifact integrity mismatch")
+        return f"renders/{job_id}.mp4"
+
+    def __call__(self, job_id, data, metadata):
+        from azure.core.exceptions import ResourceExistsError
+        from azure.storage.blob import ContentSettings
+        from one_clip_media import validate_one_clip, ClipMediaRejected
+        actual = validate_one_clip(data)
+        if actual != metadata:
+            raise ClipMediaRejected("Artifact metadata mismatch")
+        blob = self._blob(job_id)
+        try:
+            blob.upload_blob(data, overwrite=False,
+                content_settings=ContentSettings(content_type='video/mp4'),
+                metadata={'sha256':actual['sha256']}, retry_total=0)
+        except ResourceExistsError:
+            pass  # Compare actual persisted bytes; never trust metadata alone.
+        return self.verify(job_id, actual)

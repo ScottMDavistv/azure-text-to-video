@@ -7,6 +7,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY main.py .
+COPY one_clip_intake_routes.py .
 COPY video_routes.py .
 COPY job_admin_auth.py .
 COPY job_management.py .
@@ -81,3 +82,6 @@ COPY synthetic_attempts.py synthetic_artifacts.py .
 
 COPY synthetic_worker_cli.py synthetic_job_renderer.py .
 COPY project_signing_keys.py .
+
+# Inert one-clip adapter dependencies; no entrypoint or readiness activation.
+COPY fal_one_clip.py one_clip_media.py one_clip_receipts.py one_clip_events.py .

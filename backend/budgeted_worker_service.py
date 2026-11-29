@@ -130,3 +130,9 @@ def run_budgeted_once(*, enabled=False, queue_client=None,
             client=client, authorize_job=authorize_job,
         ),
     )
+
+
+def process_one_clip_job(*, enabled=False, **kwargs):
+    """Dedicated manual one-job pilot; never consumed by either default queue."""
+    from fal_one_clip import process_one_clip
+    return process_one_clip(enabled=enabled, **kwargs)

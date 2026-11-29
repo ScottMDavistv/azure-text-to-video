@@ -175,6 +175,8 @@ def request_unsubmitted_release(table, *, job_id, first_admin,
     reservation = load(table, "reservation:" + job_id)
     if reservation["state"] != "reserved":
         raise FinanceDenied("Only open reservations can be reviewed")
+    if reservation.get("submissionFence"):
+        raise FinanceDenied("A submission was claimed; reconcile, never release")
     record = {"PartitionKey": PARTITION, "RowKey": "release:" + release_id,
               "jobId": job_id, "firstApproverId": first_admin.user_id,
               "status": "pending", "createdAt": now()}
@@ -224,6 +226,8 @@ def approve_unsubmitted_release(table, *, release_id, second_admin,
     reservation = load(table, "reservation:" + job_id)
     if reservation["state"] != "reserved":
         raise FinanceDenied("Reservation already closed")
+    if reservation.get("submissionFence"):
+        raise FinanceDenied("A submission was claimed; reconcile, never release")
     amount = reservation["reservedCents"]
     project = load(table, scope_key(reservation["projectId"]))
     global_limit = load(table, "global:fal")

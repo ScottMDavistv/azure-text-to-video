@@ -1,0 +1,121 @@
+"""A5 evidence as F4-A's trusted receipt source, through the real settle_one_clip."""
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import pytest
+
+from fal_one_clip import OneClipHeld
+from fal_provider import ONE_CLIP_MODEL
+from finance_controls import load
+from one_clip_billing_source import CapturedBillingSource
+from one_clip_receipts import settle_one_clip
+from test_one_clip_media import clip  # noqa: F401  (fixture)
+from test_one_clip_receipts import prepared
+
+NOW = datetime.now(timezone.utc)
+
+
+def stamp(seconds):
+    return (NOW + timedelta(seconds=seconds)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def captures(rid, events, status=200, ended=-30, created=None):
+    from fal_capture_envelope import CAPTURED_BY, utc
+    from fal_settlement_evidence import canonical_queries
+    request_url, billing_url = canonical_queries(rid, created or STATE['created'])
+
+    def env(kind, url, key, items):
+        return {'kind': kind, 'captured_by': CAPTURED_BY, 'retrieved_at': stamp(-1),
+                'pages': [{'request': url, 'response': {key: items, 'next_cursor': None, 'has_more': False}}]}
+    record = {'request_id': rid, 'endpoint_id': ONE_CLIP_MODEL, 'started_at': stamp(-60), 'sent_at': stamp(-60),
+              'ended_at': stamp(ended), 'status_code': status}
+    return (env('fal_request_record', request_url, 'items', [record]),
+            env('fal_billing_events', billing_url, 'billing_events', events))
+
+
+STATE = {}
+
+
+def event(rid, quantity=5, unit_price=0.10):
+    total = round(quantity * unit_price, 9)
+    return {'request_id': rid, 'endpoint_id': ONE_CLIP_MODEL, 'timestamp': stamp(-45), 'quantity': quantity,
+            'output_units': quantity, 'unit': 'second', 'unit_price': unit_price, 'percent_discount': None,
+            'cost_subtotal': total, 'cost_discount': 0, 'cost_total': total,
+            'cost_estimate_nano_usd': int(round(total * 1e9))}
+
+
+def source_for(args, rid, events, **kw):
+    from fal_capture_envelope import utc
+    from provider_submission_ledger import read_intent
+    STATE['created'] = utc(read_intent(args['submission_table'], args['job_id'])['createdAt'])
+    return CapturedBillingSource(job_id=args['job_id'], project_id=args['project_id'],
+                                 submission_table=args['submission_table'], finance_table=args['finance_table'],
+                                 captures=lambda: captures(rid, events, **kw), clock=lambda: NOW)
+
+
+def test_request_level_event_settles_once_through_one_clip(monkeypatch, clip):
+    args, wire, bill, container = prepared(monkeypatch, clip)
+    bill['source'] = source_for(args, wire.rid, [event(wire.rid)])
+    assert settle_one_clip(**bill) == {'status': 'completed', 'replayed': False, 'event': 'one_clip_completed'}
+    assert settle_one_clip(**bill)['replayed'] is True
+    r = load(args['finance_table'], 'reservation:' + args['job_id'])
+    assert r['state'] == 'settled' and r['actualCents'] == 50 and r['providerRequestId'] == wire.rid
+    assert load(args['finance_table'], 'global:fal')['spentCents'] == 50
+    assert sum(c[0] == 'POST' for c in wire.calls) == 1 and container.writes == 1
+
+
+@pytest.mark.parametrize('case', ['delayed', 'duplicate', 'wrong_request', 'rate', 'aggregate', 'failed_no_event'])
+def test_pending_or_held_evidence_keeps_reservation(monkeypatch, clip, case):
+    args, wire, bill, _ = prepared(monkeypatch, clip)
+    rid, kw = wire.rid, {}
+    events = {'delayed': [], 'duplicate': [event(rid), event(rid)], 'wrong_request': [event(str(uuid4()))],
+              'rate': [event(rid, unit_price=0.15)], 'aggregate': None, 'failed_no_event': []}[case]
+    if case == 'failed_no_event':
+        kw['status'] = 500
+    src = source_for(args, rid, events if events is not None else [], **kw)
+    if case == 'aggregate':
+        req, _ = captures(rid, [])
+        _, dash = captures(rid, [])
+        dash['pages'][0]['response'] = {'time_series': [], 'next_cursor': None, 'has_more': False}
+        src.captures = lambda: (req, dash)
+    bill['source'] = src
+    with pytest.raises(OneClipHeld):
+        settle_one_clip(**bill)
+    assert load(args['finance_table'], 'reservation:' + args['job_id'])['state'] == 'reserved'
+    assert args['jobs_table'].rows['video', args['job_id']]['status'] == 'processing'
+
+
+def test_source_rejects_other_request_and_scope(monkeypatch, clip):
+    args, wire, bill, _ = prepared(monkeypatch, clip)
+    src = source_for(args, wire.rid, [event(wire.rid)])
+    with pytest.raises(OneClipHeld):
+        src.fetch_verified(str(uuid4()))
+    other = CapturedBillingSource(job_id=args['job_id'], project_id=str(uuid4()),
+                                  submission_table=args['submission_table'], finance_table=args['finance_table'],
+                                  captures=src.captures, clock=src.clock)
+    with pytest.raises(OneClipHeld):
+        other.fetch_verified(wire.rid)
+    assert src.fetch_verified(wire.rid) == src.fetch_verified(wire.rid)   # deterministic re-fetch
+
+
+def test_concurrent_settlement_attempts_commit_once(monkeypatch, clip):
+    from concurrent.futures import ThreadPoolExecutor
+    args, wire, bill, _ = prepared(monkeypatch, clip)
+    bill['source'] = source_for(args, wire.rid, [event(wire.rid)])
+
+    def attempt(_):
+        try:
+            return settle_one_clip(**bill)['replayed']
+        except OneClipHeld:
+            return 'held'
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        outcomes = list(pool.map(attempt, range(6)))
+    assert outcomes.count(False) == 1
+    assert load(args['finance_table'], 'global:fal')['spentCents'] == 50
+
+
+def test_failed_request_with_explicit_zero_event_settles_zero(monkeypatch, clip):
+    args, wire, bill, _ = prepared(monkeypatch, clip)
+    bill['source'] = source_for(args, wire.rid, [event(wire.rid, quantity=0)], status=500)
+    assert settle_one_clip(**bill)['status'] == 'completed'
+    assert load(args['finance_table'], 'reservation:' + args['job_id'])['actualCents'] == 0

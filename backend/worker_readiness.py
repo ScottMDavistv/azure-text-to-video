@@ -132,3 +132,55 @@ def require_worker_readiness():
         )
 
     return status
+
+
+ONE_CLIP_PILOT_FLAG = "ENABLE_ONE_CLIP_PILOT_READINESS"
+
+
+ONE_CLIP_ROLES = {"worker": "FAL_KEY", "settlement": "FAL_BILLING_KEY"}
+
+
+def one_clip_readiness(role="worker"):
+    """Readiness for the single-job one-clip pilot lane ONLY.
+
+    role selects the one credential that role uses: the worker needs the render
+    key (FAL_KEY); owner settlement needs the billing-read key (FAL_BILLING_KEY)
+    and never the render key. All other lane checks are shared.
+
+    worker_readiness() above is unchanged and stays hard-blocked for every other
+    paid path. This lane's cost control is per job and durable: an open USD
+    reservation covering the pinned 50-cent profile, re-verified and fenced
+    (ETag-conditional) after the intent claim and before the single POST.
+    Every flag must be exactly 'true'; generic queue consumption and generic
+    live rendering must be off. Default: not ready.
+    """
+    if role not in ONE_CLIP_ROLES:
+        raise ValueError("Unknown one-clip readiness role")
+    exact = lambda name: os.getenv(name) == "true"
+    credential = (credential_is_configured("fal") if role == "worker"
+                  else bool(os.getenv(ONE_CLIP_ROLES[role], "").strip()))
+    checks = {
+        "one_clip_pilot_readiness_enabled": exact(ONE_CLIP_PILOT_FLAG),
+        "one_clip_enabled": exact("ENABLE_FAL_ONE_CLIP"),
+        "paid_worker_enabled": exact("ENABLE_PAID_FAL_WORKER"),
+        "billing_risk_acknowledged": exact("ACKNOWLEDGE_PROVIDER_BILLING_RISK"),
+        ("fal_credential_present" if role == "worker" else "fal_billing_credential_present"): credential,
+        "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
+        "generic_queue_consumption_off": not env_enabled("ENABLE_WORKER_CONSUMPTION"),
+        "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
+    }
+    return {
+        "service": "one-clip-pilot",
+        "role": role,
+        "ready_for_live_execution": all(value is True for value in checks.values()),
+        "checks": checks,
+        "cost_enforcement": "per-job durable USD reservation covering the pinned profile, fenced before POST",
+    }
+
+
+def require_one_clip_readiness(role="worker"):
+    status = one_clip_readiness(role)
+    if not status["ready_for_live_execution"]:
+        missing = sorted(key for key, passed in status["checks"].items() if passed is not True)
+        raise WorkerNotReadyError("One-clip pilot blocked by configuration: " + ", ".join(missing))
+    return status

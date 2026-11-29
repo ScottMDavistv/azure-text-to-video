@@ -178,11 +178,17 @@ def require_admin(actor, admin_lookup):
 
 
 def provision_limit(
-    table, actor, scope, ceiling_cents, admin_lookup
+    table, actor, scope, ceiling_cents, admin_lookup, *, currency=None
 ):
-    """Create a limit once. Never overwrite existing data."""
+    """Create a limit once. Never overwrite existing data.
+
+    currency='USD' records an explicit denomination, which currency-checked
+    reservations (the one-clip pilot) require; omitted keeps legacy behaviour.
+    """
     require_admin(actor, admin_lookup)
     check_money(ceiling_cents)
+    if currency is not None and currency != "USD":
+        raise FinanceDenied("Unsupported limit denomination")
 
     if scope != "global:fal":
         if (
@@ -201,6 +207,8 @@ def provision_limit(
         "spentCents": 0,
         "schemaVersion": 1,
     }
+    if currency is not None:
+        entity["currency"] = currency
 
     commit(table, [
         create(entity),
@@ -214,7 +222,7 @@ def provision_limit(
 
 
 def reserve(
-    table, project_id, job_id, estimated_cents
+    table, project_id, job_id, estimated_cents, *, currency=None
 ):
     """Reserve project and global budgets atomically.
 
@@ -225,12 +233,16 @@ def reserve(
     check_id(project_id)
     check_id(job_id)
     amount = check_money(estimated_cents)
+    if currency is not None and currency != "USD":
+        raise FinanceDenied("Unsupported reservation denomination")
 
     for attempt in range(MAX_RESERVATION_ATTEMPTS):
         project = load(table, scope_key(project_id))
         global_limit = load(table, "global:fal")
 
         for limit in (project, global_limit):
+            if currency is not None and limit.get("currency") != currency:
+                raise FinanceDenied("Explicit matching budget denomination required")
             available = (
                 limit["ceilingCents"]
                 - limit["spentCents"]
@@ -249,6 +261,8 @@ def reserve(
             "state": "reserved",
             "createdAt": now(),
         }
+        if currency is not None:
+            reservation["currency"] = currency
         try:
             commit(table, [
                 replace(

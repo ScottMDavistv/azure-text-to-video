@@ -4,6 +4,7 @@ Set PACKAGING_AZURITE_BIN to an already installed Azurite executable for the
 loopback API/worker journey. It runs in isolated Python subprocesses against
 the separately staged API and worker payloads, not the backend source directory.
 """
+import hashlib
 import ast
 from contextlib import contextmanager
 import json
@@ -42,7 +43,7 @@ def payload(dockerfile):
         *sources, dest = copy.split()
         assert dest in {".", "./"} and sources
         for source in sources:
-            assert source in {"requirements.txt", "*.py"} or (
+            assert source in {"requirements.txt", "worker-requirements.lock", "*.py"} or (
                 source.endswith(".py") and source[:-3].isidentifier())
             matches = sorted(BACKEND.glob(source))
             assert matches, f"{dockerfile.name}: empty COPY source {source}"
@@ -71,7 +72,8 @@ def imports(path):
 def test_runtime_imports_are_in_copy_payload(recipe):
     packaged = payload(BACKEND / recipe)
     entrypoint = "main.py" if recipe == "Dockerfile" else "worker_runtime.py"
-    assert {"requirements.txt", entrypoint} <= packaged.keys()
+    deps = "requirements.txt" if recipe == "Dockerfile" else "worker-requirements.lock"
+    assert {deps, entrypoint} <= packaged.keys()
     local_modules = {path.stem for path in BACKEND.glob("*.py")}
     missing = {(path.name, mod) for path in packaged.values() if path.suffix == ".py"
                for mod in imports(path) if mod in local_modules and mod + ".py" not in packaged}
@@ -83,6 +85,81 @@ def test_worker_default_cannot_consume():
     assert [json.loads(cmd) for cmd in instructions(dockerfile, "CMD")] == [WORKER_DEFAULT]
     assert not instructions(dockerfile, "ENTRYPOINT")
     assert {"worker_runtime.py", "synthetic_worker_cli.py", "synthetic_job_renderer.py"} <= payload(dockerfile).keys()
+
+
+DIST = {"azure.core": "azure-core", "azure.data": "azure-data-tables", "azure.identity": "azure-identity",
+        "azure.storage": None, "requests": "requests"}
+
+
+def worker_lock():
+    lock = BACKEND / "worker-requirements.lock"
+    return dict(line.split(" ")[0].split("==") for line in lock.read_text().splitlines()
+                if line and not line.startswith(("#", " ")))
+
+
+def test_worker_lock_covers_worker_imports_and_matches_api_pins():
+    packaged = payload(BACKEND / "Dockerfile.worker")
+    local = {path.stem for path in BACKEND.glob("*.py")}
+    third, seen = set(), set()
+    # Import closure of the worker's entrypoints, including imports inside functions.
+    stack = ["worker_runtime", "synthetic_worker_cli", "budgeted_worker_service", "fal_auth_diagnostic",
+             "one_clip_pilot_cli"]
+    while stack:
+        module = stack.pop()
+        if module in seen:
+            continue
+        seen.add(module)
+        path = packaged[module + ".py"]
+        for node in ast.walk(ast.parse(path.read_bytes())):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import) else
+                     [node.module] if isinstance(node, ast.ImportFrom) and node.module and not node.level else [])
+            for name in names:
+                top = name.split(".")[0]
+                if top in local:
+                    stack.append(top)
+                elif top not in sys.stdlib_module_names:
+                    third.add(".".join(name.split(".")[:2]) if top == "azure" else top)
+    locked = worker_lock()
+    for module in third:
+        assert module in DIST, f"worker imports unlocked third-party module {module}"
+    for dist in ("azure-core", "azure-data-tables", "azure-identity", "azure-storage-blob",
+                 "azure-storage-queue", "requests"):
+        assert dist in locked
+    api = dict(line.split("==") for line in (BACKEND / "requirements.txt").read_text().split()
+               if "==" in line)
+    api = {k.lower().replace("_", "-"): v for k, v in api.items()}
+    assert {k: v for k, v in locked.items() if k in api} == {k: api[k] for k in locked if k in api}
+    assert not {"fastapi", "uvicorn", "openai", "fal-client", "pydantic"} & locked.keys()
+
+
+def test_worker_build_input_checker_accepts_committed_pins_and_refuses_drift(tmp_path):
+    checker = runpy.run_path(str(BACKEND.parent / "scripts" / "check_worker_build_inputs.py"))
+    lock = BACKEND / "worker-requirements.lock"
+    pinned = (BACKEND / "Dockerfile.worker").read_text()
+    # Committed pins: the exact values the A4 Codespace build resolved and smoke-tested.
+    assert "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d" in pinned
+    assert pinned.count("/20261127T000000Z ") == 2 and "ffmpeg=7:5.1.9-0+deb12u1" in pinned
+    assert hashlib.sha256(pinned.encode()).hexdigest() == \
+        "bf0a68c1e03625c55b944b38db8258ca459b1444c2f627bbfe55a43588ea0166"
+    assert checker["problems"](BACKEND / "Dockerfile.worker", lock) == []
+    bad_file = tmp_path / "Dockerfile.worker"
+    digest = "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d"
+    for bad in (pinned.replace(digest, ""), pinned.replace(digest, "@sha256:UNRESOLVED_BASE_DIGEST"),
+                pinned.replace("FROM python", "FROM --platform=linux/amd64 python"),
+                pinned.replace("--require-hashes ", ""), pinned.replace("ffmpeg=7:5.1.9-0+deb12u1", "ffmpeg"),
+                pinned.replace("debian-security/20261127T000000Z", "debian-security/20261128T000000Z")):
+        bad_file.write_text(bad)
+        assert checker["problems"](bad_file, lock)
+
+
+def test_local_build_script_verifies_and_never_rewrites_pins():
+    script = (BACKEND.parent / "scripts" / "build_worker_image_local.sh").read_text()
+    assert "sed -i" not in script and "UNRESOLVED" not in script
+    assert 'hold "snapshot $SNAPSHOT offers ffmpeg' in script and 'fetch_base_image.sh' in script
+
+
+def test_worker_image_runs_as_non_root():
+    assert instructions(BACKEND / "Dockerfile.worker", "USER") == ["10001:10001"]
 
 
 def stage(recipe, path):
@@ -340,3 +417,175 @@ if __name__ == "__main__":
     else:
         assert mode == "journey"
         journey(ports, *map(Path, args))
+
+
+# ------------------------------------------------------------------ base image verifier (fail closed, also under -O)
+
+def _base_fixture(tmp_path, *, os_="linux", arch="amd64", variant=None, manifest_over=None, config_over=None):
+    config = {"architecture": arch, "os": os_, "rootfs": {"type": "layers", "diff_ids": ["sha256:" + "1" * 64]}}
+    if variant is not None:
+        config["variant"] = variant
+    if config_over:
+        config.update(config_over)
+    config_bytes = json.dumps(config).encode()
+    manifest = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": len(config_bytes),
+                           "digest": "sha256:" + hashlib.sha256(config_bytes).hexdigest()},
+                "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "size": 1,
+                            "digest": "sha256:" + "2" * 64}]}
+    if manifest_over:
+        manifest.update(manifest_over)
+    manifest_bytes = json.dumps(manifest).encode()
+    (tmp_path / "m.json").write_bytes(manifest_bytes)
+    (tmp_path / "c.json").write_bytes(config_bytes)
+    return "sha256:" + hashlib.sha256(manifest_bytes).hexdigest()
+
+
+def _verify_base(tmp_path, pin, optimize):
+    script = BACKEND.parent / "scripts" / "verify_base_image.py"
+    cmd = [sys.executable] + (["-O"] if optimize else []) + [str(script), "verify", pin,
+                                                            str(tmp_path / "m.json"), str(tmp_path / "c.json")]
+    env = {"PATH": "/usr/bin:/bin", "PYTHONOPTIMIZE": "1" if optimize else ""}
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=30)
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_base_image_verifier_accepts_only_bound_linux_amd64(tmp_path, optimize):
+    pin = _base_fixture(tmp_path)
+    good = _verify_base(tmp_path, pin, optimize)
+    assert good.returncode == 0 and good.stdout.strip() == "BASE_IMAGE_LINUX_AMD64"
+    cases = {
+        "arm64": dict(arch="arm64"), "windows": dict(os_="windows"), "variant": dict(variant="v8"),
+        "manifest_list": dict(manifest_over={"mediaType": "application/vnd.oci.image.index.v1+json",
+                                             "manifests": [{"digest": "sha256:" + "3" * 64}]}),
+        "list_key_only": dict(manifest_over={"manifests": []}),
+        "no_config": dict(manifest_over={"config": None}),
+        "bad_config_digest": dict(manifest_over={"config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                                                            "digest": "sha256:XYZ"}}),
+        "no_layers": dict(manifest_over={"layers": []}),
+        "schema1": dict(manifest_over={"schemaVersion": 1}),
+    }
+    for name, kwargs in cases.items():
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        pin_case = _base_fixture(case_dir, **kwargs)
+        out = _verify_base(case_dir, pin_case, optimize)
+        assert out.returncode == 2 and out.stdout == "" and "HOLD_BASE_IMAGE" in out.stderr, name
+    # Bytes must be bound to the pin and to the manifest's config digest.
+    assert _verify_base(tmp_path, "sha256:" + "0" * 64, optimize).returncode == 2
+    (tmp_path / "c.json").write_bytes(b'{"os":"linux","architecture":"amd64"}')
+    assert _verify_base(tmp_path, pin, optimize).returncode == 2
+    for junk in (b"", b"not json", b"[]", b"\xff\xfe"):
+        (tmp_path / "m.json").write_bytes(junk)
+        assert _verify_base(tmp_path, pin, optimize).returncode == 2
+
+
+def test_build_script_uses_the_verifier_and_has_no_asserts():
+    script = (BACKEND.parent / "scripts" / "build_worker_image_local.sh").read_text()
+    assert "assert" not in script
+    assert 'fetch_base_image.sh" "$AMD64_DIGEST"' in script and "BASE_IMAGE_LINUX_AMD64" in script
+    fetch = (BACKEND.parent / "scripts" / "fetch_base_image.sh").read_text()
+    assert "assert" not in fetch and "{ set +x; } 2>/dev/null" in fetch and "-H @<(auth_header)" in fetch
+    assert all(line.strip().startswith("curl -q ") for line in fetch.splitlines() if line.strip().startswith("curl "))
+    assert "HDR" not in fetch and ".registry-auth" not in fetch
+    assert "TOKEN" not in fetch.replace("Bearer", "")
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_base_image_verifier_rejects_non_string_types_without_traceback(tmp_path, optimize):
+    bad = {
+        "manifest_type_list": dict(manifest_over={"mediaType": ["application/vnd.oci.image.manifest.v1+json"]}),
+        "manifest_type_dict": dict(manifest_over={"mediaType": {"x": 1}}),
+        "config_type_list": dict(manifest_over={"config": {"mediaType": ["application/vnd.oci.image.config.v1+json"],
+                                                           "digest": "sha256:" + "4" * 64}}),
+        "config_not_dict": dict(manifest_over={"config": ["x"]}),
+        "os_list": dict(config_over={"os": ["linux"]}),
+        "arch_int": dict(config_over={"architecture": 64}),
+        "variant_list": dict(config_over={"variant": ["v8"]}),
+        "layers_dict": dict(manifest_over={"layers": {"a": 1}}),
+    }
+    for name, kwargs in bad.items():
+        case = tmp_path / name
+        case.mkdir()
+        pin = _base_fixture(case, **kwargs)
+        out = _verify_base(case, pin, optimize)
+        assert out.returncode == 2 and "HOLD_BASE_IMAGE" in out.stderr and "Traceback" not in out.stderr, name
+
+
+def test_registry_token_never_traced_logged_or_saved(tmp_path):
+    """bash -x over the fetch step with a fake curl: the token appears nowhere."""
+    sentinel = "SECRET_TRACE_SENTINEL_TOKEN"
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    pin = _base_fixture(fixtures)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "curl-argv.log"
+    fake = bin_dir / "curl"
+    fake.write_text(f"""#!/usr/bin/env python3
+import sys, shutil
+import os, time
+args = sys.argv[1:]
+open({str(log)!r}, 'a').write(' '.join(args) + '\\n')
+if not args or args[0] != '-q':
+    sys.exit(97)                       # every curl must start with -q (no .curlrc)
+url = args[-1]
+if os.environ.get('FAKE_SLOW') and '/manifests/' in url:
+    time.sleep(30)
+headers = [args[i + 1] for i, a in enumerate(args) if a == '-H']
+auth = [h for h in headers if h.startswith('@')]
+if 'auth.' in url:
+    print('{{"token": "{sentinel}"}}'); sys.exit(0)
+if not auth or open(auth[0][1:]).read() != 'Authorization: Bearer {sentinel}\\n':
+    sys.exit(22)
+out = args[args.index('-o') + 1]
+shutil.copyfile({str(fixtures)!r} + ('/m.json' if '/manifests/' in url else '/c.json'), out)
+""")
+    fake.chmod(0o755)
+    work, out_dir = tmp_path / "work", tmp_path / "out"
+    work.mkdir()
+    out_dir.mkdir()
+    script = BACKEND.parent / "scripts" / "fetch_base_image.sh"
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "BASE_IMAGE_REGISTRY": "https://registry.invalid/v2/library/python",
+           "BASE_IMAGE_AUTH_URL": "https://auth.invalid/token"}
+    for runner in (["bash", "-x"], ["bash"]):
+        res = subprocess.run(runner + [str(script), pin, str(work), str(out_dir)], capture_output=True, text=True,
+                             env=env, timeout=60)
+        assert res.returncode == 0 and res.stdout.strip() == "BASE_IMAGE_LINUX_AMD64", res.stderr[-400:]
+        assert sentinel not in res.stdout and sentinel not in res.stderr
+    assert sentinel not in log.read_text()                       # never a curl argument
+    leftovers = [p for p in list(work.rglob("*")) + list(out_dir.rglob("*")) if p.is_file()]
+    assert sorted(p.name for p in out_dir.iterdir()) == ["base-config.json", "base-manifest.json"]
+    assert [p.name for p in work.iterdir()] and all(p.name in ("base-manifest.json", "base-config.json")
+                                                   for p in work.iterdir())
+    assert all(sentinel not in p.read_text(errors="ignore") for p in leftovers)
+
+
+def test_registry_token_leaves_no_file_after_sigkill(tmp_path):
+    """kill -9 during the authenticated fetch: no file anywhere under work/out holds the token."""
+    import signal, time
+    sentinel = "SECRET_KILL_SENTINEL_TOKEN"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text(f"""#!/usr/bin/env python3
+import sys, time
+args = sys.argv[1:]
+if 'auth.' in args[-1]:
+    print('{{"token": "{sentinel}"}}'); sys.exit(0)
+time.sleep(30)
+""")
+    (bin_dir / "curl").chmod(0o755)
+    work, out_dir = tmp_path / "work", tmp_path / "out"
+    work.mkdir()
+    out_dir.mkdir()
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "BASE_IMAGE_REGISTRY": "https://registry.invalid/v2/library/python",
+           "BASE_IMAGE_AUTH_URL": "https://auth.invalid/token"}
+    proc = subprocess.Popen(["bash", str(BACKEND.parent / "scripts" / "fetch_base_image.sh"), "sha256:" + "a" * 64,
+                             str(work), str(out_dir)], env=env, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.5)
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=10)
+    files = [p for p in list(work.rglob("*")) + list(out_dir.rglob("*")) + list(tmp_path.glob("*")) if p.is_file()]
+    assert all(sentinel not in p.read_text(errors="ignore") for p in files)
+    assert not any(work.iterdir()) and not any(out_dir.iterdir())

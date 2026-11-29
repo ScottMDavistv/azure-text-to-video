@@ -105,9 +105,11 @@ def approve_increase_verified(table, *, request_id, access_token,
 
 
 def provision_limit_verified(table, *, scope, ceiling_cents, access_token,
-                             allowed_admin_digests, jwks_client_factory=None):
+                             allowed_admin_digests, jwks_client_factory=None,
+                             currency=None):
     actor, admin_lookup = _admin_lookup(
         table, access_token, allowed_admin_digests,
         jwks_client_factory=jwks_client_factory,
     )
-    return provision_limit(table, actor, scope, ceiling_cents, admin_lookup)
+    return provision_limit(table, actor, scope, ceiling_cents, admin_lookup,
+                           currency=currency)

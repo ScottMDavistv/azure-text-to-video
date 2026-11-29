@@ -176,6 +176,15 @@ jobs:
           python -m pytest -q backend/tests/test_azurite_dispatch_integration.py
           python -m dispatch_reconcile_cli --check
 
+      - name: Install FFmpeg for one-clip media validation tests
+        # Same runner-package step as synthetic-300s-acceptance.yml. The one-clip
+        # media tests generate and validate synthetic MP4s with /usr/bin/ffmpeg.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe
+          /usr/bin/ffmpeg -hide_banner -version | head -n1
+
       - name: Run all backend regression tests
         run: python -m pytest -q backend/tests
 
