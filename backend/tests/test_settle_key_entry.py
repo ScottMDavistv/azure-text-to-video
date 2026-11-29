@@ -51,7 +51,11 @@ def main_with(monkeypatch, capfd, argv=ARGV, **kw):
         seen['settle'] = (ids, enable_settlement, deps)
         seen['env_during'] = (os.environ.get('FAL_BILLING_KEY'), os.environ.get('FAL_REQUESTS_KEY'))
         # a child process (as the Azure CLI credential would start) must not inherit the keys
-        child = subprocess.run([sys.executable, '-I', '-c', 'import os; print(sorted(k for k in os.environ if k.startswith("FAL_")))'],
+        # The child reports the two key-variable names it sees and whether any variable holds
+        # either key value. Unrelated FAL_* settings of the host (CI sets some) don't matter.
+        probe = ('import os, sys; names = sorted(k for k in ("FAL_BILLING_KEY", "FAL_REQUESTS_KEY") if k in os.environ); '
+                 'vals = sum(1 for v in os.environ.values() if v in (sys.argv[1], sys.argv[2])); print(names, vals)')
+        child = subprocess.run([sys.executable, '-I', '-c', probe, BILL, REQ],
                                capture_output=True, text=True, check=True)
         seen['child_fal_vars'] = child.stdout.strip()
         if enable_settlement is not True:
@@ -73,7 +77,7 @@ def test_hidden_prompt_keys_stay_in_memory_never_in_env(monkeypatch, capfd):
     assert code == cli.EXIT_OK and seen['args'] == (BILL, REQ)
     assert seen['settle'][2] == {'billing_key': BILL, 'requests_key': REQ}     # passed explicitly
     assert seen['env_during'] == (None, None)                                   # never exported
-    assert seen['child_fal_vars'] == '[]'                                        # nothing for a child to inherit
+    assert seen['child_fal_vars'] == '[] 0'                                      # nothing for a child to inherit
     assert no_secret(out, BILL, REQ)
 
 
