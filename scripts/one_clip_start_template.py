@@ -12,8 +12,11 @@ differs from the deployed one in exactly two ways:
   --project-id P --owner-id O``;
 - the four paid/readiness switches become "true".
 
-Image digest, secret reference, identity, storage, resources and the two hard-off
-switches are copied unchanged and verified. Anything unexpected prints HOLD and
+Before anything is produced, the whole approved job is bound: its exact ARM ID,
+location, environment and workload profile; identity type UserAssigned with only the
+pilot identity; the Manual 1800 s / 0 retries / 1x1 configuration; the one secret and the
+one registry with no extra fields set. Image digest, secret reference, identity,
+storage, resources and the two hard-off switches are copied unchanged and verified. Anything unexpected prints HOLD and
 exits 2 with no output template. It never calls Azure; starting the execution is
 the owner's separately approved A10 step.
 
@@ -39,6 +42,19 @@ PILOT_CLIENT_ID = "193eb049-ff71-4d54-9afc-44aa098f2ffc"
 PILOT_IDENTITY_ID = ("/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev"
                      "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-textvideo-oneclip-pilot-dev")
 FAL_SECRET_URI = "https://kv-textvideo-1794671698.vault.azure.net/secrets/fal-api-key"
+RG_ID = "/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev"
+JOB_ID = RG_ID + "/providers/Microsoft.App/jobs/" + JOB_NAME
+ENVIRONMENT_ID = RG_ID + "/providers/Microsoft.App/managedEnvironments/cae-textvideo-dev"
+WORKLOAD_PROFILE = "Consumption"
+LOCATION = "eastus"
+# Fields Azure may return for these objects; anything else, or any of the "empty" ones
+# carrying a value, is a HOLD.
+CONFIG_KEYS = {"triggerType", "replicaTimeout", "replicaRetryLimit", "manualTriggerConfig", "secrets", "registries"}
+CONFIG_EMPTY = {"scheduleTriggerConfig", "eventTriggerConfig", "identitySettings"}
+SECRET_KEYS = {"name", "keyVaultUrl", "identity"}
+SECRET_EMPTY = {"value"}
+REGISTRY_KEYS = {"server", "identity"}
+REGISTRY_EMPTY = {"username", "passwordSecretRef"}
 HEX = set("0123456789abcdef")
 TEMPLATE_KEYS = {"containers", "initContainers", "volumes"}
 CONTAINER_KEYS = {"name", "image", "command", "args", "env", "resources", "probes", "volumeMounts"}
@@ -67,6 +83,14 @@ def same_id(a, b):
     return isinstance(a, str) and a.lower() == b.lower()
 
 
+def exact_fields(obj, required, may_be_empty):
+    """obj is a dict with every required key, and any other key is one Azure may return
+    empty (None, '', [] or {}) and is empty."""
+    if not isinstance(obj, dict) or not required <= set(obj):
+        return False
+    return all(key in required or (key in may_be_empty and obj[key] in (None, "", [], {})) for key in obj)
+
+
 def valid_image(image):
     prefix = REGISTRY + "/textvideo-worker@sha256:"
     return (isinstance(image, str) and image.startswith(prefix)
@@ -78,25 +102,41 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
                                          (owner_id, "owner ID"))]
     require(valid_image(expected_image), "expected image is not the registry + 64 lowercase hex digest form")
     require(isinstance(job, dict) and job.get("name") == JOB_NAME, "not the pilot job")
-    identities = (job.get("identity") or {}).get("userAssignedIdentities") or {}
-    require(len(identities) == 1 and same_id(next(iter(identities)), PILOT_IDENTITY_ID),
+    require(same_id(job.get("id"), JOB_ID), "job ARM ID is not the approved pilot job")
+    require(isinstance(job.get("location"), str) and job["location"].replace(" ", "").lower() == LOCATION,
+            "job location is not eastus")
+    identity = job.get("identity")
+    require(isinstance(identity, dict) and identity.get("type") == "UserAssigned",
+            "identity type is not exactly UserAssigned")
+    identities = identity.get("userAssignedIdentities")
+    require(isinstance(identities, dict) and len(identities) == 1 and same_id(next(iter(identities)), PILOT_IDENTITY_ID),
             "job identity is not exactly the pilot identity")
+    entry = next(iter(identities.values()))
+    require(entry is None or (isinstance(entry, dict) and entry.get("clientId") in (None, PILOT_CLIENT_ID)),
+            "pilot identity client ID differs")
     props = job.get("properties")
     require(isinstance(props, dict), "job properties missing")
-    config = props.get("configuration") or {}
+    require(same_id(props.get("environmentId"), ENVIRONMENT_ID), "job environment is not cae-textvideo-dev")
+    require(props.get("workloadProfileName") == WORKLOAD_PROFILE, "workload profile is not Consumption")
+    config = props.get("configuration")
+    require(exact_fields(config, CONFIG_KEYS, CONFIG_EMPTY), "unexpected job configuration fields")
     require(config.get("triggerType") == "Manual", "trigger is not Manual")
     require(config.get("replicaRetryLimit") == 0, "retry limit is not 0")
     require(config.get("replicaTimeout") == 1800, "replica timeout is not 1800")
-    manual = config.get("manualTriggerConfig") or {}
-    require(manual.get("parallelism") == 1 and manual.get("replicaCompletionCount") == 1,
+    manual = config.get("manualTriggerConfig")
+    require(exact_fields(manual, {"parallelism", "replicaCompletionCount"}, set())
+            and manual.get("parallelism") == 1 and manual.get("replicaCompletionCount") == 1,
             "parallelism/completions are not 1/1")
-    secrets = config.get("secrets") or []
-    require(len(secrets) == 1 and secrets[0].get("name") == "fal-api-key"
+    secrets = config.get("secrets")
+    require(isinstance(secrets, list) and len(secrets) == 1 and exact_fields(secrets[0], SECRET_KEYS, SECRET_EMPTY)
+            and secrets[0].get("name") == "fal-api-key"
             and secrets[0].get("keyVaultUrl") == FAL_SECRET_URI
             and same_id(secrets[0].get("identity"), PILOT_IDENTITY_ID),
             "secret is not exactly fal-api-key from the approved URI via the pilot identity")
-    registries = config.get("registries") or []
-    require(len(registries) == 1 and registries[0].get("server") == REGISTRY
+    registries = config.get("registries")
+    require(isinstance(registries, list) and len(registries) == 1
+            and exact_fields(registries[0], REGISTRY_KEYS, REGISTRY_EMPTY)
+            and registries[0].get("server") == REGISTRY
             and same_id(registries[0].get("identity"), PILOT_IDENTITY_ID),
             "registry is not exactly the approved ACR via the pilot identity")
 

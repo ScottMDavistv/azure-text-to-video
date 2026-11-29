@@ -33,8 +33,8 @@ def test_intake_needs_routes_intake_and_a_canonical_owner_id():
     assert "var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' && ownerIdValid" in TEXT
     rule = TEXT.split("var ownerIdValid = ")[1].split("\n")[0]
     for part in ("!empty(oneClipIntakeOwnerId)", "length(oneClipIntakeOwnerId) == 36",
-                 "toLower(oneClipIntakeOwnerId) == oneClipIntakeOwnerId", "length(ownerIdParts) == 5",
-                 "length(ownerIdParts[0]) == 8", "length(ownerIdParts[4]) == 12"):
+                 "ownerIdFiveGroups", "length(ownerIdParts[0]) == 8", "length(ownerIdParts[4]) == 12",
+                 "empty(ownerIdNonHex)"):
         assert part in rule
     assert env_value("ENABLE_ONE_CLIP_INTAKE") == "intakeOn ? 'true' : 'false'"
     assert env_value("ONE_CLIP_INTAKE_OWNER_ID") == "intakeOn ? oneClipIntakeOwnerId : ''"
@@ -43,8 +43,9 @@ def test_intake_needs_routes_intake_and_a_canonical_owner_id():
 
 def test_external_ingress_only_for_one_canonical_ipv4_slash_32():
     assert "@maxLength(15)\nparam ownerIngressIp string = ''" in TEXT
-    assert "var ownerCidr = parseCidr('${ownerIpForCheck}/32')" in TEXT
-    assert ("var externalIngress = !empty(ownerIngressIp) && ownerCidr.network == ownerIngressIp "
+    assert "var ownerIpIsV4Text = !contains(ownerIpForCheck, ':') && length(split(ownerIpForCheck, '.')) == 4" in TEXT
+    assert "var ownerCidr = parseCidr(ownerIpIsV4Text ? '${ownerIpForCheck}/32' : '192.0.2.1/32')" in TEXT
+    assert ("var externalIngress = !empty(ownerIngressIp) && ownerIpIsV4Text && ownerCidr.network == ownerIngressIp "
             "&& ownerCidr.cidr == 32") in TEXT
     assert "external: externalIngress" in TEXT
     rules = TEXT.split("ipSecurityRestrictions:")[1].split("] : []")[0]

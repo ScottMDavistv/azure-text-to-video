@@ -42,17 +42,22 @@ param oneClipIntakeOwnerId string = ''
 @maxLength(15)
 param ownerIngressIp string = ''
 
-// Owner ID: canonical lowercase UUID shape (8-4-4-4-12), or intake stays off.
+// Owner ID: canonical lowercase UUID, or intake stays off. 36 characters, hyphens exactly at
+// 8-4-4-4-12, and nothing but lowercase hex digits between them.
 var ownerIdForCheck = empty(oneClipIntakeOwnerId) ? '00000000-0000-0000-0000-000000000000' : oneClipIntakeOwnerId
-var ownerIdParts = split(ownerIdForCheck, '-')
-var ownerIdValid = !empty(oneClipIntakeOwnerId) && length(oneClipIntakeOwnerId) == 36 && toLower(oneClipIntakeOwnerId) == oneClipIntakeOwnerId && length(ownerIdParts) == 5 && length(ownerIdParts[0]) == 8 && length(ownerIdParts[1]) == 4 && length(ownerIdParts[2]) == 4 && length(ownerIdParts[3]) == 4 && length(ownerIdParts[4]) == 12
+var ownerIdFiveGroups = length(split(ownerIdForCheck, '-')) == 5
+var ownerIdParts = split(ownerIdFiveGroups ? ownerIdForCheck : '00000000-0000-0000-0000-000000000000', '-')
+var ownerIdNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(ownerIdForCheck, '-', ''), '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
+var ownerIdValid = !empty(oneClipIntakeOwnerId) && length(oneClipIntakeOwnerId) == 36 && ownerIdFiveGroups && length(ownerIdParts[0]) == 8 && length(ownerIdParts[1]) == 4 && length(ownerIdParts[2]) == 4 && length(ownerIdParts[3]) == 4 && length(ownerIdParts[4]) == 12 && empty(ownerIdNonHex)
 var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' && ownerIdValid
 
-// Ingress: exactly one canonical IPv4 address as a /32, or internal-only. parseCidr fails the
-// deployment on a malformed address; a non-canonical one (leading zeros, mask, spaces) stays internal.
+// Ingress: exactly one canonical IPv4 address as a /32, or internal-only. Explicitly IPv4: no ':'
+// and exactly four dot-separated parts; canonical: the /32 network round-trips to the same text
+// (no leading zeros, mask or spaces). parseCidr fails the deployment on a malformed address.
 var ownerIpForCheck = empty(ownerIngressIp) ? '192.0.2.1' : ownerIngressIp
-var ownerCidr = parseCidr('${ownerIpForCheck}/32')
-var externalIngress = !empty(ownerIngressIp) && ownerCidr.network == ownerIngressIp && ownerCidr.cidr == 32
+var ownerIpIsV4Text = !contains(ownerIpForCheck, ':') && length(split(ownerIpForCheck, '.')) == 4
+var ownerCidr = parseCidr(ownerIpIsV4Text ? '${ownerIpForCheck}/32' : '192.0.2.1/32')
+var externalIngress = !empty(ownerIngressIp) && ownerIpIsV4Text && ownerCidr.network == ownerIngressIp && ownerCidr.cidr == 32
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
   name: containerAppsEnvironmentName

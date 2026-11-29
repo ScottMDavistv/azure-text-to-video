@@ -27,13 +27,17 @@ def deployed():
     env += [{"name": n, "value": "false"} for n in st.SWITCHES]
     env += [{"name": "ENABLE_WORKER_CONSUMPTION", "value": "false"},
             {"name": "ENABLE_LIVE_VIDEO_RENDERING", "value": "false"}]
-    return {"name": "job-vr-oneclip-pilot01",
-            "identity": {"type": "UserAssigned", "userAssignedIdentities": {IDENTITY.lower(): {}}},
+    return {"name": "job-vr-oneclip-pilot01", "id": st.JOB_ID.lower(), "location": "East US",
+            "identity": {"type": "UserAssigned", "userAssignedIdentities": {IDENTITY.lower(): {
+                "principalId": "873dfdf8-8656-4b27-adee-bdf85b553e12", "clientId": "193eb049-ff71-4d54-9afc-44aa098f2ffc"}}},
             "properties": {
+        "environmentId": st.ENVIRONMENT_ID, "workloadProfileName": "Consumption",
         "configuration": {"triggerType": "Manual", "replicaRetryLimit": 0, "replicaTimeout": 1800,
                           "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
+                          "scheduleTriggerConfig": None, "eventTriggerConfig": None,
                           "secrets": [{"name": "fal-api-key", "keyVaultUrl": st.FAL_SECRET_URI, "identity": IDENTITY}],
-                          "registries": [{"server": "acrtextvideo1794671698.azurecr.io", "identity": IDENTITY}]},
+                          "registries": [{"server": "acrtextvideo1794671698.azurecr.io", "identity": IDENTITY,
+                                          "username": "", "passwordSecretRef": ""}]},
         "template": {"containers": [{"name": "one-clip-pilot", "image": IMAGE, "command": ["python"],
                                      "args": ["one_clip_pilot_cli.py", "--check"], "env": env,
                                      "resources": {"cpu": 0.5, "memory": "1Gi", "ephemeralStorage": "2Gi"}}],
@@ -115,6 +119,28 @@ CASES = {
     "init container": mutate(("properties", "template", "initContainers"), [{"name": "init"}]),
     "volume mount": mutate(C + ("volumeMounts",), [{"volumeName": "v"}]),
     "unknown container field": mutate(C + ("workingDir",), "/tmp"),
+    # reviewer finding 3 (7a42c72d): bind the full approved job configuration
+    "other job ARM id": mutate(("id",), st.RG_ID + "/providers/Microsoft.App/jobs/job-textvideo-worker-dev"),
+    "job ARM id other rg": mutate(("id",), st.JOB_ID.replace("rg-textvideo-dev", "rg-other")),
+    "no job ARM id": mutate(("id",), DELETE),
+    "other region": mutate(("location",), "West US 2"),
+    "other environment": mutate(("properties", "environmentId"), st.RG_ID + "/providers/Microsoft.App/managedEnvironments/cae-other"),
+    "no environment": mutate(("properties", "environmentId"), DELETE),
+    "dedicated profile": mutate(("properties", "workloadProfileName"), "D4"),
+    "no profile": mutate(("properties", "workloadProfileName"), DELETE),
+    "system+user identity": mutate(("identity", "type"), "SystemAssigned, UserAssigned"),
+    "no identity type": mutate(("identity", "type"), DELETE),
+    "identity client differs": mutate(("identity", "userAssignedIdentities", IDENTITY.lower(), "clientId"), "00000000-0000-4000-8000-000000000001"),
+    "schedule config set": mutate(("properties", "configuration", "scheduleTriggerConfig"), {"cronExpression": "* * * * *"}),
+    "event config set": mutate(("properties", "configuration", "eventTriggerConfig"), {"parallelism": 1}),
+    "unknown config field": mutate(("properties", "configuration", "dapr"), {"enabled": True}),
+    "manual extra field": mutate(("properties", "configuration", "manualTriggerConfig", "extra"), 1),
+    "secret extra field": mutate(("properties", "configuration", "secrets", 0, "extra"), "x"),
+    "secret literal value": mutate(("properties", "configuration", "secrets", 0, "value"), "plaintext"),
+    "registry username": mutate(("properties", "configuration", "registries", 0, "username"), "admin"),
+    "registry password ref": mutate(("properties", "configuration", "registries", 0, "passwordSecretRef"), "acr-pass"),
+    "registry extra field": mutate(("properties", "configuration", "registries", 0, "extra"), "x"),
+    "identity not a dict": mutate(("identity",), "UserAssigned"),
 }
 
 
