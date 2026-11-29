@@ -149,12 +149,19 @@ class _Discard(io.TextIOBase):
         return len(text)
 
 
+class ContainmentUnavailable(RuntimeError):
+    """Output could not be fully redirected; nothing may run."""
+
+
 @contextlib.contextmanager
 def _quiet():
     """Nothing reaches stdout or stderr while dependencies run: Python-level writes,
     logging (including the Azure SDK's credential diagnostics), warnings, and raw writes
     to file descriptors 1 and 2 by native code or child processes all go to a sink.
-    Only the fixed JSON line printed after this block is ever shown."""
+    Fails closed: if the sink cannot be opened or either descriptor cannot be redirected,
+    everything done so far is undone and ContainmentUnavailable is raised before the
+    caller's block runs. The caller prints its one fixed line through a separate receipt
+    descriptor, so a failed restoration cannot hide that line."""
     saved_streams = (sys.stdout, sys.stderr)
     saved_disable = logging.root.manager.disable
     saved_fds = []
@@ -162,14 +169,27 @@ def _quiet():
         with contextlib.suppress(Exception):
             stream.flush()
     devnull = None
+
+    def restore():
+        for fd, copy in reversed(saved_fds):
+            with contextlib.suppress(OSError):
+                os.dup2(copy, fd)
+            with contextlib.suppress(OSError):
+                os.close(copy)
+        saved_fds.clear()
+        if devnull is not None:
+            with contextlib.suppress(OSError):
+                os.close(devnull)
+
     try:
         devnull = os.open(os.devnull, os.O_WRONLY)
         for fd in (1, 2):
-            with contextlib.suppress(OSError):
-                saved_fds.append((fd, os.dup(fd)))
-                os.dup2(devnull, fd)
+            copy = os.dup(fd)
+            saved_fds.append((fd, copy))
+            os.dup2(devnull, fd)
     except OSError:
-        pass
+        restore()
+        raise ContainmentUnavailable('output containment unavailable') from None
     sys.stdout = sys.stderr = _Discard()
     logging.disable(logging.CRITICAL)
     try:
@@ -179,13 +199,33 @@ def _quiet():
     finally:
         logging.disable(saved_disable)
         sys.stdout, sys.stderr = saved_streams
-        for fd, copy in reversed(saved_fds):
+        restore()
+
+
+def _receipt_fd():
+    """A private duplicate of the original stdout, taken before containment, for the one
+    fixed result line. None if it cannot be made (then nothing may run)."""
+    try:
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
+        return os.dup(sys.stdout.fileno())
+    except (OSError, AttributeError, ValueError, io.UnsupportedOperation):
+        return None
+
+
+def _emit(line, receipt):
+    """Write the one result line: through the receipt descriptor when there is one (so it
+    survives a failed restoration), else through sys.stdout."""
+    if receipt is not None:
+        try:
+            os.write(receipt, (line + '\n').encode('utf-8'))
+            return
+        except OSError:
+            pass
+        finally:
             with contextlib.suppress(OSError):
-                os.dup2(copy, fd)
-                os.close(copy)
-        if devnull is not None:
-            with contextlib.suppress(OSError):
-                os.close(devnull)
+                os.close(receipt)
+    print(line)
 
 
 def _held(reason):
@@ -220,6 +260,10 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
         except BaseException:                        # includes KeyboardInterrupt/EOF at the prompt
             return _held('key entry failed')
         failure = None
+        receipt = _receipt_fd()
+        if receipt is None:                          # no separate channel for the result: run nothing
+            billing = requests_key = None
+            return _held('output containment unavailable')
         try:
             with _quiet():                           # dependency diagnostics never reach the screen
                 try:
@@ -231,12 +275,17 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
                         result = settle(*ids, enable_settlement=True, deps=deps)
                     except BaseException:
                         failure = 'unexpected failure'
+        except ContainmentUnavailable:
+            failure = 'output containment unavailable'    # nothing ran
         except BaseException:
             failure = failure or 'unexpected failure'
         finally:
             billing = requests_key = deps = None
         if failure is not None:
-            return _held(failure)
+            _emit(json.dumps({'status': 'held', 'reason': failure}), receipt)
+            return EXIT_HELD
+        _emit(json.dumps(result, sort_keys=True), receipt)
+        return EXIT_OK if result['status'] == 'completed' else EXIT_HELD
     print(json.dumps(result, sort_keys=True))
     return EXIT_OK if result['status'] == 'completed' else EXIT_HELD
 

@@ -40,7 +40,7 @@ def prompts(*values):
     return lambda _label: next(it)
 
 
-def main_with(monkeypatch, capsys, argv=ARGV, **kw):
+def main_with(monkeypatch, capfd, argv=ARGV, **kw):
     seen = {}
 
     def factory(billing, requests_key):
@@ -60,7 +60,7 @@ def main_with(monkeypatch, capsys, argv=ARGV, **kw):
 
     monkeypatch.setattr(cli, 'settle', fake_settle)
     code = cli.main(argv, deps_factory=kw.pop('deps_factory', factory), **kw)
-    return code, seen, capsys.readouterr()
+    return code, seen, capfd.readouterr()
 
 
 def no_secret(out, *keys):
@@ -68,8 +68,8 @@ def no_secret(out, *keys):
     return all(k not in text for k in keys + ('FAKESECRET',)) and 'Traceback' not in text
 
 
-def test_hidden_prompt_keys_stay_in_memory_never_in_env(monkeypatch, capsys):
-    code, seen, out = main_with(monkeypatch, capsys, prompt=prompts(BILL, REQ))
+def test_hidden_prompt_keys_stay_in_memory_never_in_env(monkeypatch, capfd):
+    code, seen, out = main_with(monkeypatch, capfd, prompt=prompts(BILL, REQ))
     assert code == cli.EXIT_OK and seen['args'] == (BILL, REQ)
     assert seen['settle'][2] == {'billing_key': BILL, 'requests_key': REQ}     # passed explicitly
     assert seen['env_during'] == (None, None)                                   # never exported
@@ -89,7 +89,7 @@ def test_production_deps_never_touch_the_environment(monkeypatch):
 
 
 @pytest.mark.parametrize('where', ['settle', 'deps'])
-def test_failures_give_a_fixed_hold_and_never_the_key(monkeypatch, capsys, where):
+def test_failures_give_a_fixed_hold_and_never_the_key(monkeypatch, capfd, where):
     def boom(*a, **k):
         raise RuntimeError('boom with ' + BILL + ' and ' + REQ)
     if where == 'settle':
@@ -97,7 +97,7 @@ def test_failures_give_a_fixed_hold_and_never_the_key(monkeypatch, capsys, where
         code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=lambda b, r: {})
     else:
         code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=boom)
-    out = capsys.readouterr()
+    out = capfd.readouterr()
     assert code == cli.EXIT_HELD
     assert json.loads(out.out) == {'status': 'held', 'reason': 'unexpected failure' if where == 'settle' else 'settlement setup failed'}
     assert out.err == '' and no_secret(out, BILL, REQ)
@@ -132,31 +132,31 @@ def test_diagnostics_emitted_before_a_failure_never_reach_the_screen(monkeypatch
     assert 'diag' not in out.out and 'child' not in out.out
 
 
-def test_streams_logging_and_warnings_are_restored_after_settlement(monkeypatch, capsys):
+def test_streams_logging_and_warnings_are_restored_after_settlement(monkeypatch, capfd):
     streams = (sys.stdout, sys.stderr)
     disabled = logging.root.manager.disable
-    code, seen, out = main_with(monkeypatch, capsys, prompt=prompts(BILL, REQ))
+    code, seen, out = main_with(monkeypatch, capfd, prompt=prompts(BILL, REQ))
     assert code == cli.EXIT_OK and (sys.stdout, sys.stderr) == streams
     assert logging.root.manager.disable == disabled
     assert json.loads(out.out) == {'status': 'completed', 'replayed': False}
 
 
-def test_interrupt_at_the_prompt_is_a_fixed_hold(monkeypatch, capsys):
+def test_interrupt_at_the_prompt_is_a_fixed_hold(monkeypatch, capfd):
     def interrupted(_label):
         raise KeyboardInterrupt()
-    code, seen, out = main_with(monkeypatch, capsys, prompt=interrupted)
+    code, seen, out = main_with(monkeypatch, capfd, prompt=interrupted)
     assert code == cli.EXIT_HELD and 'settle' not in seen
     assert json.loads(out.out) == {'status': 'held', 'reason': 'key entry failed'} and out.err == ''
 
 
-def test_piped_keys(monkeypatch, capsys):
-    code, seen, out = main_with(monkeypatch, capsys, argv=ARGV + ['--keys-stdin'], stdin=Pipe(BILL + '\n' + REQ + '\n'),
+def test_piped_keys(monkeypatch, capfd):
+    code, seen, out = main_with(monkeypatch, capfd, argv=ARGV + ['--keys-stdin'], stdin=Pipe(BILL + '\n' + REQ + '\n'),
                                 prompt=lambda _: pytest.fail('prompt used'))
     assert code == cli.EXIT_OK and seen['args'] == (BILL, REQ) and no_secret(out, BILL, REQ)
 
 
-def test_piped_keys_with_crlf(monkeypatch, capsys):
-    code, seen, _ = main_with(monkeypatch, capsys, argv=ARGV + ['--keys-stdin'], stdin=Pipe(BILL + '\r\n' + REQ + '\r\n'))
+def test_piped_keys_with_crlf(monkeypatch, capfd):
+    code, seen, _ = main_with(monkeypatch, capfd, argv=ARGV + ['--keys-stdin'], stdin=Pipe(BILL + '\r\n' + REQ + '\r\n'))
     assert code == cli.EXIT_OK and seen['args'] == (BILL, REQ)
 
 
@@ -168,46 +168,46 @@ def test_piped_keys_with_crlf(monkeypatch, capsys):
     BILL + '\n' + REQ + '\n' + 'x' * 2000,         # oversized
     '',
 ])
-def test_piped_input_must_be_exactly_two_complete_lines(monkeypatch, capsys, data):
-    code, seen, out = main_with(monkeypatch, capsys, argv=ARGV + ['--keys-stdin'], stdin=Pipe(data))
+def test_piped_input_must_be_exactly_two_complete_lines(monkeypatch, capfd, data):
+    code, seen, out = main_with(monkeypatch, capfd, argv=ARGV + ['--keys-stdin'], stdin=Pipe(data))
     assert code == cli.EXIT_HELD and 'settle' not in seen
     assert json.loads(out.out)['reason'] == 'piped input must be exactly two key lines'
     assert no_secret(out, BILL, REQ)
 
 
-def test_keys_stdin_refuses_a_terminal(monkeypatch, capsys):
-    code, seen, out = main_with(monkeypatch, capsys, argv=ARGV + ['--keys-stdin'], stdin=Tty(BILL + '\n' + REQ + '\n'))
+def test_keys_stdin_refuses_a_terminal(monkeypatch, capfd):
+    code, seen, out = main_with(monkeypatch, capfd, argv=ARGV + ['--keys-stdin'], stdin=Tty(BILL + '\n' + REQ + '\n'))
     assert code == cli.EXIT_HELD and 'settle' not in seen
     assert json.loads(out.out)['reason'] == '--keys-stdin needs piped input'
 
 
 @pytest.mark.parametrize('value', ['anything:set-in-shell', ''])
 @pytest.mark.parametrize('name', ['FAL_BILLING_KEY', 'FAL_REQUESTS_KEY', 'FAL_KEY'])
-def test_refuses_any_key_variable_in_the_environment_even_empty(monkeypatch, capsys, name, value):
+def test_refuses_any_key_variable_in_the_environment_even_empty(monkeypatch, capfd, name, value):
     monkeypatch.setenv(name, value)
-    code, seen, out = main_with(monkeypatch, capsys, prompt=lambda _: pytest.fail('prompted'))
+    code, seen, out = main_with(monkeypatch, capfd, prompt=lambda _: pytest.fail('prompted'))
     assert code == cli.EXIT_HELD and 'settle' not in seen
     assert 'must not be set in the environment' in out.out and 'set-in-shell' not in out.out
 
 
-def test_echo_fallback_fails_closed(monkeypatch, capsys):
+def test_echo_fallback_fails_closed(monkeypatch, capfd):
     def echoing(_label):
         warnings.warn('Can not control echo on the terminal.', getpass.GetPassWarning)
         return BILL
-    code, seen, out = main_with(monkeypatch, capsys, prompt=echoing)
+    code, seen, out = main_with(monkeypatch, capfd, prompt=echoing)
     assert code == cli.EXIT_HELD and 'settle' not in seen and 'use --keys-stdin' in out.out
 
 
 @pytest.mark.parametrize('pair', [(BILL, BILL), ('', REQ), ('no-colon', REQ), (BILL, 'has space:x'), (BILL, 'k:' + 'x' * 600),
                                   (' ' + BILL, REQ)])
-def test_malformed_or_identical_keys_hold_without_settling(monkeypatch, capsys, pair):
-    code, seen, out = main_with(monkeypatch, capsys, prompt=prompts(*pair))
+def test_malformed_or_identical_keys_hold_without_settling(monkeypatch, capfd, pair):
+    code, seen, out = main_with(monkeypatch, capfd, prompt=prompts(*pair))
     assert code == cli.EXIT_HELD and 'settle' not in seen
     assert all(k not in out.out for k in pair if len(k) > 3)
 
 
-def test_without_enable_settlement_no_keys_are_asked(monkeypatch, capsys):
-    code, seen, _ = main_with(monkeypatch, capsys, argv=ARGV[:-1], prompt=lambda _: pytest.fail('prompted'))
+def test_without_enable_settlement_no_keys_are_asked(monkeypatch, capfd):
+    code, seen, _ = main_with(monkeypatch, capfd, argv=ARGV[:-1], prompt=lambda _: pytest.fail('prompted'))
     assert code == cli.EXIT_HELD and seen['settle'][1] is False and seen['settle'][2] is None
 
 
@@ -242,4 +242,73 @@ def test_as_a_script_setup_failure_is_one_fixed_line_on_stdout_and_nothing_on_st
     assert proc.returncode == cli.EXIT_HELD
     assert json.loads(proc.stdout) == {'status': 'held', 'reason': 'settlement setup failed'}
     assert proc.stderr == ''
+    assert BILL not in proc.stdout + proc.stderr and REQ not in proc.stdout + proc.stderr
+
+
+# ---- reviewer finding (7a0972b1): containment must fail closed, and the result line must survive
+@pytest.mark.parametrize('fault', ['sink-open', 'redirect-stderr'])
+def test_no_dependency_runs_unless_both_descriptors_are_redirected(monkeypatch, capfd, fault):
+    ran = []
+    real_open, real_dup2 = os.open, os.dup2
+    if fault == 'sink-open':
+        monkeypatch.setattr(cli.os, 'open', lambda path, *a, **k: (_ for _ in ()).throw(OSError('no sink')) if path == os.devnull else real_open(path, *a, **k))
+    else:
+        def dup2(src, dst, *a, **k):
+            if dst == 2 and src not in (1, 2):
+                raise OSError('cannot redirect stderr')
+            return real_dup2(src, dst, *a, **k)
+        monkeypatch.setattr(cli.os, 'dup2', dup2)
+    code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=lambda b, r: ran.append(1) or {})
+    monkeypatch.undo()
+    out = capfd.readouterr()
+    assert code == cli.EXIT_HELD and ran == []
+    assert json.loads(out.out) == {'status': 'held', 'reason': 'output containment unavailable'} and out.err == ''
+
+
+WRAPPER = r'''
+import os, runpy, sys
+fault = sys.argv.pop(1)
+real_open, real_dup2 = os.open, os.dup2
+state = {'redirected': 0}
+def fopen(path, *a, **k):
+    if fault == 'sink-open' and path == os.devnull:
+        raise OSError('no sink')
+    return real_open(path, *a, **k)
+def fdup2(src, dst, *a, **k):
+    if fault == 'restore-stdout' and dst == 1 and state['redirected'] >= 2:
+        raise OSError('cannot restore stdout')          # restoring fd 1 fails; fd 1 stays on the sink
+    r = real_dup2(src, dst, *a, **k)
+    state['redirected'] += 1
+    return r
+os.open, os.dup2 = fopen, fdup2
+sys.argv[0] = 'one_clip_settle_cli'
+runpy.run_module('one_clip_settle_cli', run_name='__main__')
+'''
+
+
+@pytest.mark.parametrize('fault, reason', [('sink-open', 'output containment unavailable'),
+                                           ('restore-stdout', 'settlement setup failed')])
+def test_as_a_script_containment_faults(tmp_path, fault, reason):
+    """Real child process. sink-open: nothing runs (the noisy stub would print if it did).
+    restore-stdout: fd 1 cannot be restored, yet the fixed line still arrives on the
+    original stdout through the receipt descriptor."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    stub = tmp_path / 'stub'
+    stub.mkdir()
+    (stub / 'storage.py').write_text(
+        'import os, sys\n'
+        'class PrivateOneClipWriter:\n    pass\n'
+        'def get_jobs_table_client():\n'
+        '    os.write(1, b"STUB RAN fd1\\n"); os.write(2, b"STUB RAN fd2\\n")\n'
+        '    print("STUB RAN", file=sys.stderr, flush=True)\n'
+        '    raise RuntimeError("storage unavailable")\n'
+        'def get_blob_container_client():\n    raise RuntimeError("storage unavailable")\n')
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('FAL_', 'AZURE_'))}
+    env.update(PYTHONPATH=os.pathsep.join([str(stub), here]), HTTPS_PROXY='http://127.0.0.1:9',
+               HTTP_PROXY='http://127.0.0.1:9', NO_PROXY='')
+    proc = subprocess.run([sys.executable, '-c', WRAPPER, fault, *ARGV, '--keys-stdin'],
+                          input=BILL + '\n' + REQ + '\n', capture_output=True, text=True, env=env, cwd=str(tmp_path), timeout=60)
+    assert proc.returncode == cli.EXIT_HELD, proc.stdout + proc.stderr
+    assert json.loads(proc.stdout) == {'status': 'held', 'reason': reason}
+    assert proc.stderr == '' and 'STUB RAN' not in proc.stdout
     assert BILL not in proc.stdout + proc.stderr and REQ not in proc.stdout + proc.stderr
