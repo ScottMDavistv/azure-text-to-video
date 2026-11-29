@@ -11,13 +11,53 @@ param containerAppsEnvironmentName string = 'cae-textvideo-dev'
 @description('Existing user-assigned managed identity')
 param backendIdentityName string = 'id-textvideo-api-dev'
 
-@description('Key Vault secret URI holding a high-entropy legacy jobs API bearer token; required for secure deployment.')
-@minLength(1)
 @secure()
-param jobsApiTokenSecretUri string
+@description('Optional Key Vault URI of the legacy /jobs bearer token. Empty: no legacy secret is configured and /jobs stays closed (it requires that token)')
+param jobsApiTokenSecretUri string = ''
+
+var legacyJobsAuth = !empty(jobsApiTokenSecretUri)
 
 @description('Verified Docker image in Azure Container Registry')
 param backendImage string = 'acrtextvideo1794671698.azurecr.io/textvideo-api:9c8fa57d1442ba15e89d81214142aeb9c5da4fc7'
+
+@description('Entra tenant for signed project-route tokens (single tenant, v2 issuer)')
+param entraTenantId string = '773e9051-c546-4b75-9432-90f4f8242660'
+
+@description('API application (client) ID; the aud of an Entra v2.0 access token')
+param apiClientId string = 'a5a09b74-aead-455f-9de7-9b844c8a8465'
+
+@description('Entra-authenticated project routes (ENABLE_AUTHENTICATED_VIDEO_JOBS and ENABLE_PROJECT_ROUTES); default off')
+@allowed(['false', 'true'])
+param enableProjectRoutes string = 'false'
+
+@description('Release 3 one-clip intake route; default off. Effective only with project routes and an owner ID')
+@allowed(['false', 'true'])
+param enableOneClipIntake string = 'false'
+
+@description('Internal user ID (canonical lowercase UUID) of the only owner allowed to use the one-clip intake; empty disables it')
+@maxLength(36)
+param oneClipIntakeOwnerId string = ''
+
+@description('The owner\'s single public IPv4 address (no mask; /32 is applied) allowed through external ingress during the intake window; empty keeps ingress internal-only')
+@maxLength(15)
+param ownerIngressIp string = ''
+
+// Owner ID: canonical lowercase UUID, or intake stays off. 36 characters, hyphens exactly at
+// 8-4-4-4-12, and nothing but lowercase hex digits between them.
+var ownerIdForCheck = empty(oneClipIntakeOwnerId) ? '00000000-0000-0000-0000-000000000000' : oneClipIntakeOwnerId
+var ownerIdFiveGroups = length(split(ownerIdForCheck, '-')) == 5
+var ownerIdParts = split(ownerIdFiveGroups ? ownerIdForCheck : '00000000-0000-0000-0000-000000000000', '-')
+var ownerIdNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(ownerIdForCheck, '-', ''), '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
+var ownerIdValid = !empty(oneClipIntakeOwnerId) && length(oneClipIntakeOwnerId) == 36 && ownerIdFiveGroups && length(ownerIdParts[0]) == 8 && length(ownerIdParts[1]) == 4 && length(ownerIdParts[2]) == 4 && length(ownerIdParts[3]) == 4 && length(ownerIdParts[4]) == 12 && empty(ownerIdNonHex)
+var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' && ownerIdValid
+
+// Ingress: exactly one canonical IPv4 address as a /32, or internal-only. Explicitly IPv4: no ':'
+// and exactly four dot-separated parts; canonical: the /32 network round-trips to the same text
+// (no leading zeros, mask or spaces). parseCidr fails the deployment on a malformed address.
+var ownerIpForCheck = empty(ownerIngressIp) ? '192.0.2.1' : ownerIngressIp
+var ownerIpIsV4Text = !contains(ownerIpForCheck, ':') && length(split(ownerIpForCheck, '.')) == 4
+var ownerCidr = parseCidr(ownerIpIsV4Text ? '${ownerIpForCheck}/32' : '192.0.2.1/32')
+var externalIngress = !empty(ownerIngressIp) && ownerIpIsV4Text && ownerCidr.network == ownerIngressIp && ownerCidr.cidr == 32
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
   name: containerAppsEnvironmentName
@@ -40,13 +80,13 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
     environmentId: environment.id
     configuration: {
       activeRevisionsMode: 'Single'
-      secrets: [
+      secrets: legacyJobsAuth ? [
         {
           name: 'jobs-api-access-token'
           keyVaultUrl: jobsApiTokenSecretUri
           identity: backendIdentity.id
         }
-      ]
+      ] : []
       registries: [
         {
           server: 'acrtextvideo1794671698.azurecr.io'
@@ -54,10 +94,19 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
         }
       ]
       ingress: {
-        external: false
+        // External only with exactly one owner allow rule; otherwise internal-only.
+        external: externalIngress
         targetPort: 8000
         transport: 'auto'
         allowInsecure: false
+        ipSecurityRestrictions: externalIngress ? [
+          {
+            name: 'owner-only'
+            action: 'Allow'
+            ipAddressRange: '${ownerIngressIp}/32'
+            description: 'Release 3 intake window; remove after the one job'
+          }
+        ] : []
       }
     }
     template: {
@@ -65,7 +114,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
         {
           name: 'textvideo-api'
           image: backendImage
-          env: [
+          env: concat([
             {
               name: 'REQUIRE_JOB_API_AUTH'
               value: 'true'
@@ -73,10 +122,6 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
             {
               name: 'ALLOW_UNAUTHENTICATED_DEV'
               value: 'false'
-            }
-            {
-              name: 'API_ACCESS_TOKEN'
-              secretRef: 'jobs-api-access-token'
             }
             {
               name: 'AZURE_CLIENT_ID'
@@ -98,7 +143,40 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'AZURE_JOBS_QUEUE'
               value: 'textvideo-jobs'
             }
-          ]
+            {
+              name: 'PROJECT_OIDC_ISSUER'
+              value: 'https://login.microsoftonline.com/${entraTenantId}/v2.0'
+            }
+            {
+              name: 'PROJECT_OIDC_JWKS_URL'
+              value: 'https://login.microsoftonline.com/${entraTenantId}/discovery/v2.0/keys'
+            }
+            {
+              name: 'PROJECT_OIDC_AUDIENCE'
+              value: apiClientId
+            }
+            {
+              name: 'ENABLE_AUTHENTICATED_VIDEO_JOBS'
+              value: enableProjectRoutes
+            }
+            {
+              name: 'ENABLE_PROJECT_ROUTES'
+              value: enableProjectRoutes
+            }
+            {
+              name: 'ENABLE_ONE_CLIP_INTAKE'
+              value: intakeOn ? 'true' : 'false'
+            }
+            {
+              name: 'ONE_CLIP_INTAKE_OWNER_ID'
+              value: intakeOn ? oneClipIntakeOwnerId : ''
+            }
+          ], legacyJobsAuth ? [
+            {
+              name: 'API_ACCESS_TOKEN'
+              secretRef: 'jobs-api-access-token'
+            }
+          ] : [])
           resources: {
             cpu: json('0.5')
             memory: '1Gi'
