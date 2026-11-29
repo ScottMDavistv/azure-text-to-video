@@ -215,7 +215,8 @@ def settle_deps(args, bill, platform):
     return {'jobs_table': args['jobs_table'], 'finance_table': args['finance_table'],
             'submission_table': args['submission_table'], 'authorize_job': args['authorize_job'],
             'artifact_writer': bill['artifact_writer'], 'session': platform,
-            'billing_key': 'offline-billing-fixture-not-a-key'}
+            'billing_key': 'offline-billing-fixture-not-a-key',
+            'requests_key': 'offline-requests-fixture-not-a-key'}
 
 
 @pytest.mark.parametrize('split', [False, True])
@@ -231,7 +232,12 @@ def test_owner_settlement_captures_canonical_pages_and_settles_once(monkeypatch,
     assert settle_cli.settle(*ids, enable_settlement=True, deps=d) == {'status': 'completed', 'replayed': True}
     assert load(args['finance_table'], 'reservation:' + args['job_id'])['actualCents'] == 50
     assert all(c[0] == 'GET' and c[2]['allow_redirects'] is False for c in platform.calls)
-    assert all(c[2]['headers'] == {'Authorization': 'Key offline-billing-fixture-not-a-key'} for c in platform.calls)
+    # Each read uses its own key: request records the Requests-READ key, billing events the Billing key.
+    for method, url, kw in platform.calls:
+        want = 'offline-requests-fixture-not-a-key' if '/requests/by-endpoint' in url else 'offline-billing-fixture-not-a-key'
+        assert '/requests/by-endpoint' in url or '/billing-events' in url
+        assert kw['headers'] == {'Authorization': 'Key ' + want}
+    assert {('/requests/by-endpoint' in c[1]) for c in platform.calls} == {True, False}
     assert sum(c[0] == 'POST' for c in wire.calls) == 1
 
 
@@ -253,7 +259,7 @@ def test_worker_never_reads_billing_key_and_settlement_is_single_path():
     from pathlib import Path
     root = Path(__file__).resolve().parents[1]
     worker = (root / 'one_clip_pilot_cli.py').read_text()
-    assert 'FAL_BILLING_KEY' not in worker and 'settle' not in worker.lower()
+    assert 'FAL_BILLING_KEY' not in worker and 'FAL_REQUESTS_KEY' not in worker and 'settle' not in worker.lower()
     callers = [p.name for p in root.glob('*.py') if 'settle_one_clip(' in p.read_text()]
     assert sorted(callers) == ['one_clip_receipts.py', 'one_clip_settle_cli.py']
     assert not any('settle_unique_receipt(' in p.read_text() and p.name.startswith(('one_clip', 'fal_settlement'))
@@ -329,7 +335,7 @@ def test_capture_rejects_repeated_cursor():
     platform = FakePlatform({base: loop, page_url(base, 'Q1'): loop})
     with pytest.raises(CaptureFailed):
         capture(kind='fal_billing_events', base_url=base, items_key='billing_events', session=platform,
-                billing_key='offline-billing-fixture-not-a-key')
+                read_key='offline-billing-fixture-not-a-key')
     assert len(platform.calls) == 2
 
 
@@ -384,7 +390,7 @@ def test_capture_rejects_inconsistent_terminal_page(terminal):
                              page_url(base, 'Q1'): last})
     with pytest.raises(CaptureFailed):
         capture(kind='fal_billing_events', base_url=base, items_key='billing_events', session=platform,
-                billing_key='offline-billing-fixture-not-a-key')
+                read_key='offline-billing-fixture-not-a-key')
 
 
 def _submitted(monkeypatch):
@@ -435,5 +441,5 @@ def test_capture_accepts_explicit_null_terminal_cursor():
     platform = FakePlatform({base: {'billing_events': [], 'next_cursor': 'Q1', 'has_more': True},
                              page_url(base, 'Q1'): {'billing_events': [], 'next_cursor': None, 'has_more': False}})
     env = capture(kind='fal_billing_events', base_url=base, items_key='billing_events', session=platform,
-                  billing_key='offline-billing-fixture-not-a-key')
+                  read_key='offline-billing-fixture-not-a-key')
     assert len(env['pages']) == 2 and env['pages'][-1]['response']['next_cursor'] is None

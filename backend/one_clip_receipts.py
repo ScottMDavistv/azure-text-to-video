@@ -35,24 +35,24 @@ class TrustedReceiptSource:
 
 def settle_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
                     finance_table, submission_table, authorize_job,
-                    artifact_writer, source=None):
+                    artifact_writer, source=None, read_keys=None):
     try:
         return _settle(enabled=enabled,job_id=job_id,project_id=project_id,owner_id=owner_id,
             jobs_table=jobs_table,finance_table=finance_table,submission_table=submission_table,
-            authorize_job=authorize_job,artifact_writer=artifact_writer,source=source)
+            authorize_job=authorize_job,artifact_writer=artifact_writer,source=source,read_keys=read_keys)
     except Exception:
         raise OneClipHeld('One-clip billing held; verified evidence required') from None
 
 
 def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
-            submission_table,authorize_job,artifact_writer,source):
+            submission_table,authorize_job,artifact_writer,source,read_keys=None):
     import os
     from worker_readiness import require_one_clip_readiness
     from paid_job_finalization import finalize_paid_job
     from fal_billing_reconciliation import reconcile_verified_fal_charge
     if enabled is not True or os.getenv('ENABLE_FAL_ONE_CLIP')!='true' or os.getenv('ENABLE_PAID_FAL_WORKER')!='true':
         raise OneClipHeld('One-clip disabled')
-    require_one_clip_readiness('settlement')  # billing-read key only; never the render key
+    require_one_clip_readiness('settlement', read_keys)  # the two read keys, in memory; never the render key
     if not isinstance(source,TrustedReceiptSource) or type(artifact_writer) is not PrivateOneClipWriter:
         raise OneClipHeld('Trusted receipt and artifact adapters required')
     job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
