@@ -66,7 +66,7 @@ class Wire:
 def context(monkeypatch):
     from finance_controls import PARTITION
     monkeypatch.setenv('ENABLE_FAL_ONE_CLIP','true');monkeypatch.setenv('ENABLE_PAID_FAL_WORKER','true')
-    monkeypatch.setattr('fal_one_clip.require_one_clip_readiness',lambda:None)
+    monkeypatch.setattr('fal_one_clip.require_one_clip_readiness',lambda *a:None)
     jid,pid,oid=[str(uuid4()) for _ in range(3)]
     jobs,fin,intents=Table(),Table(),Table()
     jobs.create_entity({'PartitionKey':'video','RowKey':jid,'projectId':pid,'createdBy':oid,'prompt':'Benign ocean waves','status':'queued','dispatchQueueType':LANE,'oneClipProfile':PROFILE,'oneClipCurrency':'USD'})

@@ -31,7 +31,7 @@ def test_local_full_journey_and_authorized_playback(monkeypatch,clip):
     wire.status['status']='COMPLETED'
     assert process_one_clip_job(**dict(args))['status']=='awaiting_verified_charge'
     bill={k:v for k,v in args.items() if k not in {'client','media_session'}}
-    monkeypatch.setattr('worker_readiness.require_one_clip_readiness',lambda:None)
+    monkeypatch.setattr('worker_readiness.require_one_clip_readiness',lambda *a:None)
     with pytest.raises(OneClipHeld):settle_one_clip(**bill)
     assert jobs.rows['video',jid]['status']=='processing'
     bill['source']=FixtureSource(VerifiedCharge(jid,pid,'reservation:'+jid,wire.rid,'wan/v2.6/text-to-video','fixture-e2e-receipt',75,'USD'))

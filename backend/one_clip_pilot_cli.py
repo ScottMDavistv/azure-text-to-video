@@ -50,7 +50,7 @@ def membership_authorizer(project_table):
 
 def check():
     from worker_readiness import one_clip_readiness
-    status = one_clip_readiness()
+    status = one_clip_readiness('worker')
     return {'service': 'one-clip-pilot', 'ready_for_live_execution': status['ready_for_live_execution'],
             'readiness_checks': status['checks'],
             'one_clip_enabled': os.getenv('ENABLE_FAL_ONE_CLIP') == 'true',

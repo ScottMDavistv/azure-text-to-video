@@ -485,7 +485,9 @@ def test_build_script_uses_the_verifier_and_has_no_asserts():
     assert "assert" not in script
     assert 'fetch_base_image.sh" "$AMD64_DIGEST"' in script and "BASE_IMAGE_LINUX_AMD64" in script
     fetch = (BACKEND.parent / "scripts" / "fetch_base_image.sh").read_text()
-    assert "assert" not in fetch and "{ set +x; } 2>/dev/null" in fetch and '-H @"$HDR"' in fetch
+    assert "assert" not in fetch and "{ set +x; } 2>/dev/null" in fetch and "-H @<(auth_header)" in fetch
+    assert all(line.strip().startswith("curl -q ") for line in fetch.splitlines() if line.strip().startswith("curl "))
+    assert "HDR" not in fetch and ".registry-auth" not in fetch
     assert "TOKEN" not in fetch.replace("Bearer", "")
 
 
@@ -522,9 +524,14 @@ def test_registry_token_never_traced_logged_or_saved(tmp_path):
     fake = bin_dir / "curl"
     fake.write_text(f"""#!/usr/bin/env python3
 import sys, shutil
+import os, time
 args = sys.argv[1:]
 open({str(log)!r}, 'a').write(' '.join(args) + '\\n')
+if not args or args[0] != '-q':
+    sys.exit(97)                       # every curl must start with -q (no .curlrc)
 url = args[-1]
+if os.environ.get('FAKE_SLOW') and '/manifests/' in url:
+    time.sleep(30)
 headers = [args[i + 1] for i, a in enumerate(args) if a == '-H']
 auth = [h for h in headers if h.startswith('@')]
 if 'auth.' in url:
@@ -549,5 +556,36 @@ shutil.copyfile({str(fixtures)!r} + ('/m.json' if '/manifests/' in url else '/c.
     assert sentinel not in log.read_text()                       # never a curl argument
     leftovers = [p for p in list(work.rglob("*")) + list(out_dir.rglob("*")) if p.is_file()]
     assert sorted(p.name for p in out_dir.iterdir()) == ["base-config.json", "base-manifest.json"]
-    assert not (work / ".registry-auth-header").exists()
+    assert [p.name for p in work.iterdir()] and all(p.name in ("base-manifest.json", "base-config.json")
+                                                   for p in work.iterdir())
     assert all(sentinel not in p.read_text(errors="ignore") for p in leftovers)
+
+
+def test_registry_token_leaves_no_file_after_sigkill(tmp_path):
+    """kill -9 during the authenticated fetch: no file anywhere under work/out holds the token."""
+    import signal, time
+    sentinel = "SECRET_KILL_SENTINEL_TOKEN"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "curl").write_text(f"""#!/usr/bin/env python3
+import sys, time
+args = sys.argv[1:]
+if 'auth.' in args[-1]:
+    print('{{"token": "{sentinel}"}}'); sys.exit(0)
+time.sleep(30)
+""")
+    (bin_dir / "curl").chmod(0o755)
+    work, out_dir = tmp_path / "work", tmp_path / "out"
+    work.mkdir()
+    out_dir.mkdir()
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "BASE_IMAGE_REGISTRY": "https://registry.invalid/v2/library/python",
+           "BASE_IMAGE_AUTH_URL": "https://auth.invalid/token"}
+    proc = subprocess.Popen(["bash", str(BACKEND.parent / "scripts" / "fetch_base_image.sh"), "sha256:" + "a" * 64,
+                             str(work), str(out_dir)], env=env, start_new_session=True,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1.5)
+    os.killpg(proc.pid, signal.SIGKILL)
+    proc.wait(timeout=10)
+    files = [p for p in list(work.rglob("*")) + list(out_dir.rglob("*")) + list(tmp_path.glob("*")) if p.is_file()]
+    assert all(sentinel not in p.read_text(errors="ignore") for p in files)
+    assert not any(work.iterdir()) and not any(out_dir.iterdir())

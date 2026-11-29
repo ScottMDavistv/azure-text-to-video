@@ -1,5 +1,6 @@
 """BLOCKER2: lane-only readiness for the one-clip pilot. Default off; general readiness unchanged."""
 import pytest
+from test_one_clip_media import clip  # noqa: F401  (fixture)
 
 import worker_readiness as wr
 from fal_one_clip import OneClipHeld
@@ -86,3 +87,47 @@ def test_one_clip_code_never_uses_general_readiness():
     for name in ("fal_one_clip.py", "one_clip_receipts.py", "one_clip_pilot_cli.py"):
         text = (root / name).read_text()
         assert "require_worker_readiness" not in text, name
+
+
+SETTLE = {k: v for k, v in LANE.items() if k != "FAL_KEY"}
+SETTLE["FAL_BILLING_KEY"] = "offline-billing-fixture-not-a-key"
+
+
+def test_settlement_role_needs_billing_key_not_render_key(clean):
+    clean.delenv("FAL_BILLING_KEY", raising=False)
+    for name, v in SETTLE.items():
+        clean.setenv(name, v)
+    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is True
+    assert wr.one_clip_readiness("worker")["ready_for_live_execution"] is False      # no render key
+    clean.delenv("FAL_BILLING_KEY")
+    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is False
+    clean.setenv("FAL_KEY", "offline-fixture-not-a-key")                              # render key is no substitute
+    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is False
+    with pytest.raises(ValueError):
+        wr.one_clip_readiness("admin")
+
+
+def test_real_readiness_owner_settlement_without_render_key(clean, clip):
+    """Reviewer reproduction: billing-only owner settlement must not hold on a missing FAL_KEY."""
+    from one_clip_fixtures import context
+    import one_clip_settle_cli as settle_cli
+    from finance_controls import load
+    from test_one_clip_r3_fixes import billing_event, platform_for, settle_deps
+    from storage import PrivateOneClipWriter
+    from test_one_clip_media import Container, Download
+    from budgeted_worker_service import process_one_clip_job
+    args, wire = context(clean)
+    for name, v in LANE.items():
+        clean.setenv(name, v)
+    clean.setattr("fal_one_clip.require_one_clip_readiness", wr.require_one_clip_readiness)
+    clean.setattr("worker_readiness.require_one_clip_readiness", wr.require_one_clip_readiness)
+    writer = PrivateOneClipWriter(Container())
+    args.update(artifact_writer=writer, media_session=Download(clip))
+    process_one_clip_job(**args)                                   # worker run, with the render key
+    clean.delenv("FAL_KEY")                                         # owner step: billing key only
+    clean.setenv("FAL_BILLING_KEY", "offline-billing-fixture-not-a-key")
+    platform = platform_for(args, wire.rid, [billing_event(wire.rid)])
+    out = settle_cli.settle(args["job_id"], args["project_id"], args["owner_id"], enable_settlement=True,
+                            deps=settle_deps(args, {"artifact_writer": writer}, platform))
+    assert out == {"status": "completed", "replayed": False}
+    assert load(args["finance_table"], "reservation:" + args["job_id"])["actualCents"] == 50
