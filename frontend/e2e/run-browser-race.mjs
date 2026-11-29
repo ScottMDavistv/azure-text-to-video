@@ -11,6 +11,23 @@ process.env.VITE_ENABLE_AUTHENTICATED_JOURNEY = 'true'
 process.env.VITE_VIDEO_PROJECT_ID = 'c7e6a845-cb0c-468c-9a18-1e9df0b20545'
 process.env.VITE_VIDEO_API_ORIGIN = ''
 const fakeAuth = resolve('e2e/fakeAuth.mjs')
+// Owning supervisor (CommonJS, run with `node -e`). Started detached, so it leads
+// a new process group that contains Chromium and all of its helpers. It never
+// exits on its own: it keeps the group (and its ID) owned until the runner closes
+// its stdin, then SIGKILLs its own group while it is still a live member. The
+// runner therefore never signals a saved, possibly reused, process-group ID.
+// Fixed one-byte status on stdout: 'X' Chromium exited, 'E' Chromium spawn failed.
+const SUPERVISOR = String.raw`'use strict'
+const { spawn } = require('node:child_process')
+const [chrome, ...args] = process.argv.slice(1)
+let ended = false
+const end = () => { if (ended) return; ended = true; try { process.kill(0, 'SIGKILL') } catch { process.exit(70) } }
+process.stdin.on('end', end); process.stdin.on('error', end); process.stdin.resume()
+const report = code => { try { process.stdout.write(code) } catch { /* runner gone */ } }
+let child
+try { child = spawn(chrome, args, { stdio: ['ignore', 'ignore', 'ignore', 3, 4] }) } catch { report('E') }
+if (child) { child.once('error', () => report('E')); child.once('exit', () => report('X')) }
+`
 const server = await createServer({
   configFile: false,
   root: process.cwd(),
@@ -81,6 +98,12 @@ async function checkFixture(browser, origin) {
   })
   browser.once('error', () => stop('SPAWN', 'Could not start Chromium'))
   browser.once('exit', () => stop('EARLY_EXIT', 'Chromium exited before a fixture result'))
+  browser.stdout?.on('data', chunk => {
+    const status = String(chunk)
+    if (status.includes('E')) stop('SPAWN', 'Could not start Chromium')
+    else if (status.includes('X')) stop('EARLY_EXIT', 'Chromium exited before a fixture result')
+  })
+  browser.stdout?.on('error', () => stop('PIPE', 'Chromium supervisor pipe failed'))
   input.on('error', () => stop('PIPE', 'Chromium debugger pipe failed'))
   output.on('error', () => stop('PIPE', 'Chromium debugger pipe failed'))
   output.setEncoding('utf8')
@@ -176,32 +199,23 @@ try {
   if (address?.address !== '127.0.0.1') { recordFailure('LOOPBACK'); throw new Error('Browser fixture must listen on IPv4 loopback') }
   const origin = 'http://127.0.0.1:' + address.port
   const chrome = process.env.CHROME_BIN || 'google-chrome'
-  browser = observed('SPAWN', () => spawn(chrome, [
+  browser = observed('SPAWN', () => spawn(process.execPath, ['-e', SUPERVISOR, chrome,
     '--headless=new', '--no-sandbox', '--disable-gpu',
     '--disable-dev-shm-usage', '--no-first-run', '--no-default-browser-check',
     '--disable-background-networking', '--disable-extensions',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--no-proxy-server',
     '--user-data-dir=' + profile, '--remote-debugging-pipe', 'about:blank',
-  ], {stdio:['ignore','ignore','ignore','pipe','pipe'], detached: true}))
+  ], {stdio:['pipe','pipe','ignore','pipe','pipe'], detached: true}))
   browserClosed = new Promise(resolve => browser.once('close', resolve))
   await checkFixture(browser, origin)
 } catch (error) {
   recordFailure('UNKNOWN'); throw error
 } finally {
   try {
-    // Chromium runs in its own process group (detached). Its renderer and helper
-    // processes can outlive the main process and keep writing the profile, so
-    // the whole group is killed, even after the main process has exited.
-    const killGroup = () => {
-      if (!Number.isInteger(browser?.pid) || browser.pid <= 0) return
-      try { process.kill(-browser.pid, 'SIGKILL') } catch (error) {
-        if (Object.getOwnPropertyDescriptor(error ?? {}, 'code')?.value !== 'ESRCH') throw error
-      }
-    }
+    // Release the owning supervisor: it SIGKILLs its own group (Chromium and all
+    // helpers) while it is still a live member. Nothing here signals a group ID.
     if (browser && browser.exitCode === null && browser.signalCode === null) {
-      cleanupSync('terminate', () => { browser.kill('SIGKILL'); killGroup() })
-    } else if (Number.isInteger(browser?.pid)) {
-      cleanupSync('terminate', killGroup)
+      cleanupSync('terminate', () => browser.stdin.end())
     } else { cleanup.terminate = 'NOT_REQUIRED' }
     if (browserClosed) {
       // Descendants inheriting a pipe must not prevent teardown.
@@ -219,6 +233,9 @@ try {
         ]))
       } finally {
         deadline.abort()
+        if (browser.exitCode === null && browser.signalCode === null) {
+          try { browser.kill('SIGKILL') } catch { /* already recorded as a cleanup failure */ }
+        }
       }
     } else { cleanup.pipes = cleanup.close = 'NOT_REQUIRED' }
   } finally {
