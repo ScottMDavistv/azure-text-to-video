@@ -22,7 +22,7 @@ def prepared(monkeypatch,clip):
     args,wire=context(monkeypatch);container=Container()
     args.update(artifact_writer=PrivateOneClipWriter(container),media_session=Download(clip))
     process_one_clip_job(**args)
-    monkeypatch.setattr('worker_readiness.require_worker_readiness',lambda:None)
+    monkeypatch.setattr('worker_readiness.require_one_clip_readiness',lambda:None)
     evidence=VerifiedCharge(args['job_id'],args['project_id'],'reservation:'+args['job_id'],wire.rid,'wan/v2.6/text-to-video','fixture-receipt-1',75,'USD')
     bill={k:v for k,v in args.items() if k not in {'client','media_session'}}
     bill['source']=FixtureSource(evidence)

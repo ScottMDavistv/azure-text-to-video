@@ -49,9 +49,10 @@ def membership_authorizer(project_table):
 
 
 def check():
-    from worker_readiness import worker_readiness
-    status = worker_readiness()
+    from worker_readiness import one_clip_readiness
+    status = one_clip_readiness()
     return {'service': 'one-clip-pilot', 'ready_for_live_execution': status['ready_for_live_execution'],
+            'readiness_checks': status['checks'],
             'one_clip_enabled': os.getenv('ENABLE_FAL_ONE_CLIP') == 'true',
             'paid_worker_enabled': os.getenv('ENABLE_PAID_FAL_WORKER') == 'true'}
 

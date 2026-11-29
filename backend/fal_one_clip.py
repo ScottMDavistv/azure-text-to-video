@@ -12,7 +12,7 @@ from fal_safe_submission import submit_once
 from provider_submission_ledger import read_intent
 from fal_budget_guard import verify_job_reservation
 from finance_controls import audit, check_id, commit, create, load, now, replace
-from worker_readiness import require_worker_readiness
+from worker_readiness import require_one_clip_readiness
 
 PROFILE = 'wan26-single-5s-720p-v1'
 # Pinned profile cost: 5 s x $0.10 per second at 720p (Fal model page). The
@@ -127,7 +127,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
              submission_table, client, authorize_job, artifact_writer, media_session, remaining=None):
     if enabled is not True or os.getenv('ENABLE_FAL_ONE_CLIP') != 'true' or os.getenv('ENABLE_PAID_FAL_WORKER') != 'true':
         raise OneClipHeld('One-clip disabled')
-    require_worker_readiness()  # remains hard disabled; no environment can clear it
+    require_one_clip_readiness()  # lane-only; default off; general readiness stays hard-blocked
     if type(client) is not FalQueueClient or client.one_clip is not True or client.model_id != ONE_CLIP_MODEL:
         raise OneClipHeld('Fixed REST profile required')
     job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)

@@ -111,8 +111,8 @@ def test_process_interruption_after_accept_holds_on_restart(monkeypatch, clip):
 def test_paid_run_flag_and_readiness_gates(monkeypatch, clip):
     args, wire, container, d = deps(monkeypatch, clip)
     assert go(args, d, enable=False)['status'] == 'held' and wire.calls == []
-    from worker_readiness import require_worker_readiness
-    monkeypatch.setattr('fal_one_clip.require_worker_readiness', require_worker_readiness)
+    from worker_readiness import require_one_clip_readiness
+    monkeypatch.setattr('fal_one_clip.require_one_clip_readiness', require_one_clip_readiness)
     assert go(args, d)['status'] == 'held' and wire.calls == []   # readiness stays hard-blocked
     monkeypatch.delenv('ENABLE_FAL_ONE_CLIP')
     assert go(args, d)['status'] == 'held' and wire.calls == []
@@ -122,8 +122,15 @@ def test_main_check_is_offline_and_run_requires_ids(monkeypatch, capsys):
     monkeypatch.delenv('ENABLE_FAL_ONE_CLIP', raising=False)
     assert cli.main(['--check']) == cli.EXIT_OK
     out = json.loads(capsys.readouterr().out)
+    checks = out.pop('readiness_checks')
     assert out == {'one_clip_enabled': False, 'paid_worker_enabled': False,
                    'ready_for_live_execution': False, 'service': 'one-clip-pilot'}
+    # Names and booleans only: never a value, key or path.
+    assert set(checks) == {'one_clip_pilot_readiness_enabled', 'one_clip_enabled', 'paid_worker_enabled',
+                           'billing_risk_acknowledged', 'fal_credential_present',
+                           'azure_storage_account_configured', 'generic_queue_consumption_off',
+                           'generic_live_rendering_off'}
+    assert all(type(v) is bool for v in checks.values())
     assert cli.main(['--run', '--job-id', 'x']) == cli.EXIT_USAGE
     assert cli.main(['--run', '--job-id', '11111111-1111-4111-8111-111111111111',
                      '--project-id', '22222222-2222-4222-8222-222222222222',

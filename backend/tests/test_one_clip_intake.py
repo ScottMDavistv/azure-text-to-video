@@ -138,8 +138,8 @@ def test_intake_to_worker_to_owner_settlement(monkeypatch, clip):
 
     monkeypatch.setenv('ENABLE_FAL_ONE_CLIP', 'true')
     monkeypatch.setenv('ENABLE_PAID_FAL_WORKER', 'true')
-    monkeypatch.setattr('fal_one_clip.require_worker_readiness', lambda: None)
-    monkeypatch.setattr('worker_readiness.require_worker_readiness', lambda: None)
+    monkeypatch.setattr('fal_one_clip.require_one_clip_readiness', lambda: None)
+    monkeypatch.setattr('worker_readiness.require_one_clip_readiness', lambda: None)
     wire, container = Wire(), Container()
     deps = {'jobs_table': table, 'finance_table': table, 'submission_table': table,
             'client': FalQueueClient(model_id='wan/v2.6/text-to-video', api_key='offline-fixture-not-a-key',

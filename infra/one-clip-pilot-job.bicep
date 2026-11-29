@@ -32,6 +32,12 @@ param blobContainerName string
 param enableFalOneClip string = 'false'
 @allowed(['false', 'true'])
 param enablePaidFalWorker string = 'false'
+@description('Lane-only readiness switch for the one-clip pilot; default off')
+@allowed(['false', 'true'])
+param enableOneClipPilotReadiness string = 'false'
+@description('Explicit acknowledgement that a run may bill the Fal account; default off')
+@allowed(['false', 'true'])
+param acknowledgeProviderBillingRisk string = 'false'
 
 // The image must be exactly <registryServer>/textvideo-worker@sha256:<64 lowercase hex>,
 // from an ACR login server; anything else (tag, other repo or registry, short or
@@ -108,6 +114,8 @@ resource pilot 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned) {
             { name: 'AZURE_BLOB_CONTAINER', value: blobContainerName }
             { name: 'ENABLE_FAL_ONE_CLIP', value: enableFalOneClip }
             { name: 'ENABLE_PAID_FAL_WORKER', value: enablePaidFalWorker }
+            { name: 'ENABLE_ONE_CLIP_PILOT_READINESS', value: enableOneClipPilotReadiness }
+            { name: 'ACKNOWLEDGE_PROVIDER_BILLING_RISK', value: acknowledgeProviderBillingRisk }
             { name: 'ENABLE_WORKER_CONSUMPTION', value: 'false' }
             { name: 'ENABLE_LIVE_VIDEO_RENDERING', value: 'false' }
           ]

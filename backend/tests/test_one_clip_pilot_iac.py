@@ -118,3 +118,12 @@ def test_paired_substitution_of_another_acr_deploys_nothing():
     assert not bicep_guard(paired, other)
     assert preflight_mod.main(['--worker-image', paired, '--registry-server', other]) == 2
     assert PILOT.count("approvedRegistryServer = '") == 1 and "endsWith(registryServer" not in PILOT
+
+
+def test_lane_readiness_and_billing_ack_default_off():
+    for param in ("enableOneClipPilotReadiness", "acknowledgeProviderBillingRisk"):
+        assert f"param {param} string = 'false'" in PILOT
+    assert "{ name: 'ENABLE_ONE_CLIP_PILOT_READINESS', value: enableOneClipPilotReadiness }" in PILOT
+    assert "{ name: 'ACKNOWLEDGE_PROVIDER_BILLING_RISK', value: acknowledgeProviderBillingRisk }" in PILOT
+    assert "{ name: 'ENABLE_WORKER_CONSUMPTION', value: 'false' }" in PILOT
+    assert "{ name: 'ENABLE_LIVE_VIDEO_RENDERING', value: 'false' }" in PILOT

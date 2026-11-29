@@ -45,8 +45,8 @@ def test_preconditions_no_post(monkeypatch,change):
     if change=='auth':args['authorize_job']=lambda *a:False
     if change=='wildcard':args['jobs_table'].tags['video',args['job_id']]='*'
     if change=='readiness':
-        from worker_readiness import require_worker_readiness
-        monkeypatch.setattr('fal_one_clip.require_worker_readiness',require_worker_readiness)
+        from worker_readiness import require_one_clip_readiness
+        monkeypatch.setattr('fal_one_clip.require_one_clip_readiness',require_one_clip_readiness)
     with pytest.raises(OneClipHeld):process_one_clip_job(**args)
     assert not wire.calls
 

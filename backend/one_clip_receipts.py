@@ -47,12 +47,12 @@ def settle_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
 def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
             submission_table,authorize_job,artifact_writer,source):
     import os
-    from worker_readiness import require_worker_readiness
+    from worker_readiness import require_one_clip_readiness
     from paid_job_finalization import finalize_paid_job
     from fal_billing_reconciliation import reconcile_verified_fal_charge
     if enabled is not True or os.getenv('ENABLE_FAL_ONE_CLIP')!='true' or os.getenv('ENABLE_PAID_FAL_WORKER')!='true':
         raise OneClipHeld('One-clip disabled')
-    require_worker_readiness()
+    require_one_clip_readiness()
     if not isinstance(source,TrustedReceiptSource) or type(artifact_writer) is not PrivateOneClipWriter:
         raise OneClipHeld('Trusted receipt and artifact adapters required')
     job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)

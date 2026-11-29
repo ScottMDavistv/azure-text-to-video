@@ -75,7 +75,7 @@ Success (one POST, private conditional write, replay verifies only); lost submit
 
 ## Open decisions and gaps (HOLD)
 
-1. Readiness: unblocking `require_worker_readiness` for the one-clip lane is a separate reviewed change; until then no real run is possible.
+1. Readiness (BLOCKER2): `one_clip_readiness()` is lane-only. It needs `ENABLE_ONE_CLIP_PILOT_READINESS`, `ENABLE_FAL_ONE_CLIP`, `ENABLE_PAID_FAL_WORKER` and `ACKNOWLEDGE_PROVIDER_BILLING_RISK`, each exactly `true`, plus the Fal credential and the storage account, with generic consumption and live rendering off. All template switches default to `false`. The general `worker_readiness()` is unchanged and stays hard-blocked for every other paid path.
 2. Ledger placement: intake, worker and settlement keep finance and submission ledgers in the jobs table (distinct partitions); production table layout needs a decision.
 7. Settlement runs as an owner step with a separate Fal billing-read key; issuing that key is a secret change (separate gate), and its account and scope must be verified before live settlement.
 3. Egress: the app restricts hosts (queue.fal.run, *.fal.media); platform-level egress control (UDR/firewall or A3's private environment) is not in this template.
