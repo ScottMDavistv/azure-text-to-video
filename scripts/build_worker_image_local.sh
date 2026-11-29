@@ -49,24 +49,11 @@ AMD64_DIGEST=$(sed -n 's|^FROM python:3\.12-slim-bookworm@\(sha256:[0-9a-f]\{64\
 PIN_SNAPSHOT=$(grep -o 'snapshot.debian.org/archive/debian/[0-9TZ]*' "$DF" | head -1 | sed 's|.*/||')
 PIN_FFMPEG=$(grep -o 'ffmpeg=[^ ]*' "$DF" | sed 's|ffmpeg=||')
 [[ -n "$AMD64_DIGEST" && "$PIN_SNAPSHOT" == "$SNAPSHOT" && -n "$PIN_FFMPEG" ]] || hold 'committed pins missing or unexpected'
-# Fetch the exact manifest and config bytes by digest from Docker Hub and verify
-# them offline: manifest hash == pin, single image manifest, config hash bound by
-# the manifest, config reports linux/amd64 (scripts/verify_base_image.py).
-REG='https://registry-1.docker.io/v2/library/python'
-HUB_TOKEN=$(curl -fsS --max-time 20 'https://auth.docker.io/token?service=registry.docker.io&scope=repository:library/python:pull' \
-  | python3 -c 'import json,sys; t=json.load(sys.stdin).get("token"); print(t if isinstance(t,str) and t else "")') || hold 'registry token unavailable'
-[[ -n "$HUB_TOKEN" ]] || hold 'registry token unavailable'
-curl -fsS --max-time 30 -H "Authorization: Bearer $HUB_TOKEN" \
-  -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' \
-  -o "$WORK/base-manifest.json" "$REG/manifests/$AMD64_DIGEST" || hold "cannot fetch $BASE_REF@$AMD64_DIGEST"
-CONFIG_DIGEST=$(python3 "$WORK/scripts/verify_base_image.py" config-digest "$AMD64_DIGEST" "$WORK/base-manifest.json") \
-  || hold 'pinned base manifest failed verification'
-curl -fsSL --max-time 30 -H "Authorization: Bearer $HUB_TOKEN" -o "$WORK/base-config.json" "$REG/blobs/$CONFIG_DIGEST" \
-  || hold "cannot fetch base image config $CONFIG_DIGEST"
-unset HUB_TOKEN
-[[ "$(python3 "$WORK/scripts/verify_base_image.py" verify "$AMD64_DIGEST" "$WORK/base-manifest.json" "$WORK/base-config.json")" == BASE_IMAGE_LINUX_AMD64 ]] \
+# Fetch the exact manifest and config bytes by digest and verify them offline:
+# manifest hash == pin, single image manifest, config hash bound by the manifest,
+# config reports linux/amd64. The pull token never enters this shell or a trace.
+[[ "$(bash "$WORK/scripts/fetch_base_image.sh" "$AMD64_DIGEST" "$WORK" "$OUT")" == BASE_IMAGE_LINUX_AMD64 ]] \
   || hold 'pinned base image is not a verified linux/amd64 image'
-cp "$WORK/base-manifest.json" "$OUT/base-manifest.json"; cp "$WORK/base-config.json" "$OUT/base-config.json"
 INDEX_DIGEST='not-used:build-pins-the-linux-amd64-manifest'
 echo "Base $BASE_REF@$AMD64_DIGEST (committed pin; manifest and config hashes verified; linux/amd64)"
 PROBE="printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/$SNAPSHOT bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/$SNAPSHOT bookworm-security main\n' > /etc/apt/sources.list && rm -f /etc/apt/sources.list.d/debian.sources && apt-get update -qq >/dev/null && apt-cache policy ffmpeg"

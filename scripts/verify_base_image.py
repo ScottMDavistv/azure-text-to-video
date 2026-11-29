@@ -57,12 +57,14 @@ def config_digest(pin, manifest_path):
     raw, manifest = load(manifest_path, 'manifest')
     if digest_of(raw) != pin:
         hold('manifest bytes do not match the pinned digest')
-    if 'manifests' in manifest or manifest.get('mediaType') not in IMAGE_MANIFEST_TYPES:
+    media_type = manifest.get('mediaType')
+    if 'manifests' in manifest or type(media_type) is not str or media_type not in IMAGE_MANIFEST_TYPES:
         hold('pinned digest is not a single image manifest')
     if manifest.get('schemaVersion') != 2:
         hold('unexpected manifest schema')
     config = manifest.get('config')
-    if type(config) is not dict or config.get('mediaType') not in CONFIG_TYPES:
+    config_type = config.get('mediaType') if type(config) is dict else None
+    if type(config_type) is not str or config_type not in CONFIG_TYPES:
         hold('manifest has no image config descriptor')
     cdigest = config.get('digest')
     if type(cdigest) is not str or not DIGEST.fullmatch(cdigest):
@@ -78,9 +80,11 @@ def verify(pin, manifest_path, config_path):
     raw, config = load(config_path, 'config')
     if digest_of(raw) != cdigest:
         hold('config bytes do not match the manifest config digest')
-    if config.get('os') != 'linux' or config.get('architecture') != 'amd64':
+    if type(config.get('os')) is not str or type(config.get('architecture')) is not str:
+        hold('image config platform malformed')
+    if config['os'] != 'linux' or config['architecture'] != 'amd64':
         hold('image config is not linux/amd64')
-    if config.get('variant') not in (None, ''):
+    if 'variant' in config and config['variant'] not in (None, ''):
         hold('unexpected architecture variant')
     return 'BASE_IMAGE_LINUX_AMD64'
 
@@ -96,4 +100,9 @@ def main(argv):
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except Exception:  # any unexpected shape still fails closed, without a traceback
+        hold('unexpected input')

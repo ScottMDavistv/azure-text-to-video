@@ -155,7 +155,7 @@ def test_worker_build_input_checker_accepts_committed_pins_and_refuses_drift(tmp
 def test_local_build_script_verifies_and_never_rewrites_pins():
     script = (BACKEND.parent / "scripts" / "build_worker_image_local.sh").read_text()
     assert "sed -i" not in script and "UNRESOLVED" not in script
-    assert 'hold "snapshot $SNAPSHOT offers ffmpeg' in script and '"$REG/manifests/$AMD64_DIGEST"' in script
+    assert 'hold "snapshot $SNAPSHOT offers ffmpeg' in script and 'fetch_base_image.sh' in script
 
 
 def test_worker_image_runs_as_non_root():
@@ -483,5 +483,71 @@ def test_base_image_verifier_accepts_only_bound_linux_amd64(tmp_path, optimize):
 def test_build_script_uses_the_verifier_and_has_no_asserts():
     script = (BACKEND.parent / "scripts" / "build_worker_image_local.sh").read_text()
     assert "assert" not in script
-    assert 'verify_base_image.py" config-digest' in script and 'verify_base_image.py" verify' in script
-    assert "BASE_IMAGE_LINUX_AMD64" in script and "unset HUB_TOKEN" in script
+    assert 'fetch_base_image.sh" "$AMD64_DIGEST"' in script and "BASE_IMAGE_LINUX_AMD64" in script
+    fetch = (BACKEND.parent / "scripts" / "fetch_base_image.sh").read_text()
+    assert "assert" not in fetch and "{ set +x; } 2>/dev/null" in fetch and '-H @"$HDR"' in fetch
+    assert "TOKEN" not in fetch.replace("Bearer", "")
+
+
+@pytest.mark.parametrize("optimize", [False, True])
+def test_base_image_verifier_rejects_non_string_types_without_traceback(tmp_path, optimize):
+    bad = {
+        "manifest_type_list": dict(manifest_over={"mediaType": ["application/vnd.oci.image.manifest.v1+json"]}),
+        "manifest_type_dict": dict(manifest_over={"mediaType": {"x": 1}}),
+        "config_type_list": dict(manifest_over={"config": {"mediaType": ["application/vnd.oci.image.config.v1+json"],
+                                                           "digest": "sha256:" + "4" * 64}}),
+        "config_not_dict": dict(manifest_over={"config": ["x"]}),
+        "os_list": dict(config_over={"os": ["linux"]}),
+        "arch_int": dict(config_over={"architecture": 64}),
+        "variant_list": dict(config_over={"variant": ["v8"]}),
+        "layers_dict": dict(manifest_over={"layers": {"a": 1}}),
+    }
+    for name, kwargs in bad.items():
+        case = tmp_path / name
+        case.mkdir()
+        pin = _base_fixture(case, **kwargs)
+        out = _verify_base(case, pin, optimize)
+        assert out.returncode == 2 and "HOLD_BASE_IMAGE" in out.stderr and "Traceback" not in out.stderr, name
+
+
+def test_registry_token_never_traced_logged_or_saved(tmp_path):
+    """bash -x over the fetch step with a fake curl: the token appears nowhere."""
+    sentinel = "SECRET_TRACE_SENTINEL_TOKEN"
+    fixtures = tmp_path / "fixtures"
+    fixtures.mkdir()
+    pin = _base_fixture(fixtures)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    log = tmp_path / "curl-argv.log"
+    fake = bin_dir / "curl"
+    fake.write_text(f"""#!/usr/bin/env python3
+import sys, shutil
+args = sys.argv[1:]
+open({str(log)!r}, 'a').write(' '.join(args) + '\\n')
+url = args[-1]
+headers = [args[i + 1] for i, a in enumerate(args) if a == '-H']
+auth = [h for h in headers if h.startswith('@')]
+if 'auth.' in url:
+    print('{{"token": "{sentinel}"}}'); sys.exit(0)
+if not auth or open(auth[0][1:]).read() != 'Authorization: Bearer {sentinel}\\n':
+    sys.exit(22)
+out = args[args.index('-o') + 1]
+shutil.copyfile({str(fixtures)!r} + ('/m.json' if '/manifests/' in url else '/c.json'), out)
+""")
+    fake.chmod(0o755)
+    work, out_dir = tmp_path / "work", tmp_path / "out"
+    work.mkdir()
+    out_dir.mkdir()
+    script = BACKEND.parent / "scripts" / "fetch_base_image.sh"
+    env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "BASE_IMAGE_REGISTRY": "https://registry.invalid/v2/library/python",
+           "BASE_IMAGE_AUTH_URL": "https://auth.invalid/token"}
+    for runner in (["bash", "-x"], ["bash"]):
+        res = subprocess.run(runner + [str(script), pin, str(work), str(out_dir)], capture_output=True, text=True,
+                             env=env, timeout=60)
+        assert res.returncode == 0 and res.stdout.strip() == "BASE_IMAGE_LINUX_AMD64", res.stderr[-400:]
+        assert sentinel not in res.stdout and sentinel not in res.stderr
+    assert sentinel not in log.read_text()                       # never a curl argument
+    leftovers = [p for p in list(work.rglob("*")) + list(out_dir.rglob("*")) if p.is_file()]
+    assert sorted(p.name for p in out_dir.iterdir()) == ["base-config.json", "base-manifest.json"]
+    assert not (work / ".registry-auth-header").exists()
+    assert all(sentinel not in p.read_text(errors="ignore") for p in leftovers)
