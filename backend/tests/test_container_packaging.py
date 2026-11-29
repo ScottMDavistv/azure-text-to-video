@@ -589,3 +589,15 @@ time.sleep(30)
     files = [p for p in list(work.rglob("*")) + list(out_dir.rglob("*")) + list(tmp_path.glob("*")) if p.is_file()]
     assert all(sentinel not in p.read_text(errors="ignore") for p in files)
     assert not any(work.iterdir()) and not any(out_dir.iterdir())
+
+
+def test_smoke_script_reaches_the_container_on_stdin_not_a_bind_mount():
+    """B3 HOLD fix: a bind-mounted private workspace folder was unreadable by UID 10001."""
+    script = (BACKEND.parent / "scripts" / "build_worker_image_local.sh").read_text()
+    docker_runs = [l for l in script.splitlines() if "docker run" in l]
+    assert docker_runs and not any(" -v " in l or "--volume" in l or "--mount" in l for l in docker_runs)
+    assert ":/smoke" not in script and "python -I /smoke" not in script
+    assert ('"$TAG" python -I - /app /usr/local/bin/python < "$WORK/scripts/worker_local_smoke.py"' in script)
+    assert "docker run --rm -i --network none --user 10001:10001 --read-only --tmpfs /tmp" in script
+    smoke = (BACKEND.parent / "scripts" / "worker_local_smoke.py").read_text()
+    assert "__file__" not in smoke and "sys.stdin" not in smoke   # safe to run as `python -`

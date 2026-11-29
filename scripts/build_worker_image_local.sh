@@ -108,8 +108,11 @@ step '5. Smoke test inside the image (no network, UID 10001, read-only)'
 FACTS=$(docker run --rm --network none --read-only --tmpfs /tmp "$TAG" sh -c 'id -u; ffmpeg -hide_banner -version | head -n1; python --version')
 echo "$FACTS"
 [[ "$(head -n1 <<<"$FACTS")" == 10001 ]] || hold 'image does not run as UID 10001 by default'
-docker run --rm --network none --user 10001:10001 --read-only --tmpfs /tmp \
-  -v "$WORK/scripts:/smoke:ro" "$TAG" python -I /smoke/worker_local_smoke.py /app /usr/local/bin/python \
+# The smoke script reaches the container on stdin (python -I -), not through a bind
+# mount: a mounted host folder (for example this script's private mktemp workspace)
+# may not be readable by the image's non-root UID 10001.
+docker run --rm -i --network none --user 10001:10001 --read-only --tmpfs /tmp \
+  "$TAG" python -I - /app /usr/local/bin/python < "$WORK/scripts/worker_local_smoke.py" \
   > "$OUT/smoke-result.json" || { cat "$OUT/smoke-result.json"; hold 'smoke test failed inside the image'; }
 cat "$OUT/smoke-result.json"
 
