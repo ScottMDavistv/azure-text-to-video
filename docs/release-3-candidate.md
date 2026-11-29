@@ -77,7 +77,10 @@ Success (one POST, private conditional write, replay verifies only); lost submit
 
 1. Readiness (BLOCKER2): `one_clip_readiness()` is lane-only. It needs `ENABLE_ONE_CLIP_PILOT_READINESS`, `ENABLE_FAL_ONE_CLIP`, `ENABLE_PAID_FAL_WORKER` and `ACKNOWLEDGE_PROVIDER_BILLING_RISK`, each exactly `true`, plus the Fal credential and the storage account, with generic consumption and live rendering off. All template switches default to `false`. The general `worker_readiness()` is unchanged and stays hard-blocked for every other paid path.
 2. Ledger placement: intake, worker and settlement keep finance and submission ledgers in the jobs table (distinct partitions); production table layout needs a decision.
-7. Settlement runs as an owner step with a separate Fal billing-read key; issuing that key is a secret change (separate gate), and its account and scope must be verified before live settlement.
+7. Settlement runs as an owner step with two separate read-only Fal keys, because Fal's dashboard cannot combine the Billing preset with Requests READ in one key:
+   - `FAL_BILLING_KEY`: the Billing preset, for billing events;
+   - `FAL_REQUESTS_KEY`: custom, Requests READ only, for request records.
+   Settlement readiness requires both, distinct from each other and from any render key; the worker never reads either. Issuing them is a secret change (BLOCKER5), and their account and scope must be verified before live settlement.
 3. Egress: the app restricts hosts (queue.fal.run, *.fal.media); platform-level egress control (UDR/firewall or A3's private environment) is not in this template.
 4. Role and secret changes: pilot identity needs Key Vault secret read and pilot Storage table/blob data roles; not declared here (separate gate).
 5. Fal tag reporting must be enabled by Fal for authoritative reconciliation (A2).

@@ -1,8 +1,9 @@
 """Owner-run capture of Fal Platform API records into canonical envelopes.
 
-Runs only in the owner's settlement step, never in the worker. Uses a
-billing-scoped key passed explicitly (FAL_BILLING_KEY in the settlement command),
-which is never logged, stored in a capture, or accepted from a page. Each page is
+Runs only in the owner's settlement step, never in the worker. Uses a read-only
+key passed explicitly: FAL_BILLING_KEY for billing events, FAL_REQUESTS_KEY for
+request records (in the settlement command). A key is never logged, stored in a
+capture, or accepted from a page. Each page is
 requested at exactly the canonical URL; the next page is requested only with the
 cursor the previous page returned. No retries, redirects or proxies.
 """
@@ -18,14 +19,14 @@ class CaptureFailed(RuntimeError):
     pass
 
 
-def capture(*, kind, base_url, items_key, session, billing_key, clock=None):
-    if not base_url.startswith(API) or not isinstance(billing_key, str) or not billing_key.strip():
-        raise CaptureFailed('Canonical query and billing key required')
+def capture(*, kind, base_url, items_key, session, read_key, clock=None):
+    if not base_url.startswith(API) or not isinstance(read_key, str) or not read_key.strip():
+        raise CaptureFailed('Canonical query and read key required')
     clock = clock or (lambda: datetime.now(timezone.utc))
     pages, cursor, seen = [], None, set()
     for _ in range(MAX_PAGES):
         url = page_url(base_url, cursor)
-        response = session.request('GET', url, headers={'Authorization': 'Key ' + billing_key},
+        response = session.request('GET', url, headers={'Authorization': 'Key ' + read_key},
                                    timeout=30, allow_redirects=False, stream=True)
         try:
             if response.status_code != 200:

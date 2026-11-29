@@ -91,10 +91,12 @@ def test_one_clip_code_never_uses_general_readiness():
 
 SETTLE = {k: v for k, v in LANE.items() if k != "FAL_KEY"}
 SETTLE["FAL_BILLING_KEY"] = "offline-billing-fixture-not-a-key"
+SETTLE["FAL_REQUESTS_KEY"] = "offline-requests-fixture-not-a-key"
 
 
 def test_settlement_role_needs_billing_key_not_render_key(clean):
     clean.delenv("FAL_BILLING_KEY", raising=False)
+    clean.delenv("FAL_REQUESTS_KEY", raising=False)
     for name, v in SETTLE.items():
         clean.setenv(name, v)
     assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is True
@@ -126,8 +128,36 @@ def test_real_readiness_owner_settlement_without_render_key(clean, clip):
     process_one_clip_job(**args)                                   # worker run, with the render key
     clean.delenv("FAL_KEY")                                         # owner step: billing key only
     clean.setenv("FAL_BILLING_KEY", "offline-billing-fixture-not-a-key")
+    clean.setenv("FAL_REQUESTS_KEY", "offline-requests-fixture-not-a-key")
     platform = platform_for(args, wire.rid, [billing_event(wire.rid)])
     out = settle_cli.settle(args["job_id"], args["project_id"], args["owner_id"], enable_settlement=True,
                             deps=settle_deps(args, {"artifact_writer": writer}, platform))
     assert out == {"status": "completed", "replayed": False}
     assert load(args["finance_table"], "reservation:" + args["job_id"])["actualCents"] == 50
+
+
+@pytest.mark.parametrize("case", ["no_requests_key", "same_key_twice", "billing_is_render_key", "requests_is_render_key"])
+def test_settlement_needs_two_distinct_read_keys_neither_a_render_key(clean, case):
+    for name in ("FAL_BILLING_KEY", "FAL_REQUESTS_KEY", "FAL_KEY"):
+        clean.delenv(name, raising=False)
+    for name, v in SETTLE.items():
+        clean.setenv(name, v)
+    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is True
+    if case == "no_requests_key":
+        clean.delenv("FAL_REQUESTS_KEY")
+    if case == "same_key_twice":
+        clean.setenv("FAL_REQUESTS_KEY", SETTLE["FAL_BILLING_KEY"])
+    if case == "billing_is_render_key":
+        clean.setenv("FAL_KEY", SETTLE["FAL_BILLING_KEY"])
+    if case == "requests_is_render_key":
+        clean.setenv("FAL_KEY", SETTLE["FAL_REQUESTS_KEY"])
+    assert wr.one_clip_readiness("settlement")["ready_for_live_execution"] is False
+
+
+def test_settle_cli_production_deps_require_two_distinct_keys(clean):
+    import one_clip_settle_cli as settle_cli
+    for billing, req in (("b", ""), ("", "r"), ("same", "same")):
+        clean.setenv("FAL_BILLING_KEY", billing)
+        clean.setenv("FAL_REQUESTS_KEY", req)
+        with pytest.raises(RuntimeError):
+            settle_cli.production_deps()

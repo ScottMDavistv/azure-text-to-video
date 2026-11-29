@@ -1,7 +1,8 @@
 """Owner-run settlement for one one-clip job. Not part of the worker job.
 
-Captures Fal's request record and billing events for the job's durable request ID
-with a billing-scoped key (FAL_BILLING_KEY, read only here), then settles exactly
+Captures Fal's request record (with FAL_REQUESTS_KEY, Requests READ only) and
+billing events (with FAL_BILLING_KEY, the Billing preset) for the job's durable
+request ID. Both keys are read-only, distinct, and read only here. It then settles exactly
 once through one_clip_receipts.settle_one_clip, the single settlement path.
 Pending evidence leaves billing pending. Every live gate still applies, including
 worker readiness, which stays hard-blocked in this candidate.
@@ -15,7 +16,7 @@ from uuid import UUID
 EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
 
 
-def captures_for(*, job_id, submission_table, session, billing_key):
+def captures_for(*, job_id, submission_table, session, billing_key, requests_key):
     from fal_billing_capture import capture
     from fal_capture_envelope import utc
     from fal_settlement_evidence import canonical_queries
@@ -25,9 +26,9 @@ def captures_for(*, job_id, submission_table, session, billing_key):
         intent = read_intent(submission_table, job_id)
         request_url, billing_url = canonical_queries(intent.get('providerRequestId'), utc(intent.get('createdAt')))
         return (capture(kind='fal_request_record', base_url=request_url, items_key='items',
-                        session=session, billing_key=billing_key),
+                        session=session, read_key=requests_key),
                 capture(kind='fal_billing_events', base_url=billing_url, items_key='billing_events',
-                        session=session, billing_key=billing_key))
+                        session=session, read_key=billing_key))
     return take
 
 
@@ -43,7 +44,8 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
             job_id=job_id, project_id=project_id, submission_table=d['submission_table'],
             finance_table=d['finance_table'],
             captures=captures_for(job_id=job_id, submission_table=d['submission_table'],
-                                  session=d['session'], billing_key=d['billing_key']),
+                                  session=d['session'], billing_key=d['billing_key'],
+                                  requests_key=d['requests_key']),
             clock=d.get('clock') or (lambda: datetime.now(timezone.utc)))
         result = settle_one_clip(enabled=True, job_id=job_id, project_id=project_id, owner_id=owner_id,
                                  jobs_table=d['jobs_table'], finance_table=d['finance_table'],
@@ -62,13 +64,14 @@ def production_deps():
     from one_clip_pilot_cli import membership_authorizer
     from storage import PrivateOneClipWriter, get_blob_container_client, get_jobs_table_client
     key = os.getenv('FAL_BILLING_KEY', '').strip()
-    if not key:
-        raise RuntimeError('Billing key unavailable')
+    requests_key = os.getenv('FAL_REQUESTS_KEY', '').strip()
+    if not key or not requests_key or key == requests_key:
+        raise RuntimeError('Two distinct Fal read keys required')
     session = requests.Session()
     session.trust_env = False
     jobs = get_jobs_table_client()
     return {'jobs_table': jobs, 'finance_table': jobs, 'submission_table': jobs, 'session': session,
-            'billing_key': key, 'authorize_job': membership_authorizer(jobs),
+            'billing_key': key, 'requests_key': requests_key, 'authorize_job': membership_authorizer(jobs),
             'artifact_writer': PrivateOneClipWriter(get_blob_container_client())}
 
 

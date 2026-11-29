@@ -137,15 +137,16 @@ def require_worker_readiness():
 ONE_CLIP_PILOT_FLAG = "ENABLE_ONE_CLIP_PILOT_READINESS"
 
 
-ONE_CLIP_ROLES = {"worker": "FAL_KEY", "settlement": "FAL_BILLING_KEY"}
+ONE_CLIP_ROLES = {"worker": ("FAL_KEY",), "settlement": ("FAL_BILLING_KEY", "FAL_REQUESTS_KEY")}
 
 
 def one_clip_readiness(role="worker"):
     """Readiness for the single-job one-clip pilot lane ONLY.
 
-    role selects the one credential that role uses: the worker needs the render
-    key (FAL_KEY); owner settlement needs the billing-read key (FAL_BILLING_KEY)
-    and never the render key. All other lane checks are shared.
+    role selects the credentials that role uses: the worker needs the render key
+    (FAL_KEY); owner settlement needs two read-only Fal keys, FAL_BILLING_KEY
+    (billing events) and FAL_REQUESTS_KEY (request records), which must be distinct
+    from each other and from any render key. All other lane checks are shared.
 
     worker_readiness() above is unchanged and stays hard-blocked for every other
     paid path. This lane's cost control is per job and durable: an open USD
@@ -157,18 +158,25 @@ def one_clip_readiness(role="worker"):
     if role not in ONE_CLIP_ROLES:
         raise ValueError("Unknown one-clip readiness role")
     exact = lambda name: os.getenv(name) == "true"
-    credential = (credential_is_configured("fal") if role == "worker"
-                  else bool(os.getenv(ONE_CLIP_ROLES[role], "").strip()))
+    value = lambda name: os.getenv(name, "").strip()
     checks = {
         "one_clip_pilot_readiness_enabled": exact(ONE_CLIP_PILOT_FLAG),
         "one_clip_enabled": exact("ENABLE_FAL_ONE_CLIP"),
         "paid_worker_enabled": exact("ENABLE_PAID_FAL_WORKER"),
         "billing_risk_acknowledged": exact("ACKNOWLEDGE_PROVIDER_BILLING_RISK"),
-        ("fal_credential_present" if role == "worker" else "fal_billing_credential_present"): credential,
         "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
         "generic_queue_consumption_off": not env_enabled("ENABLE_WORKER_CONSUMPTION"),
         "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
     }
+    if role == "worker":
+        checks["fal_credential_present"] = credential_is_configured("fal")
+    else:
+        billing, requests_key, render = value("FAL_BILLING_KEY"), value("FAL_REQUESTS_KEY"), value("FAL_KEY")
+        checks["fal_billing_credential_present"] = bool(billing)
+        checks["fal_requests_credential_present"] = bool(requests_key)
+        # Two different read-only keys, neither of them a render (spending) key.
+        checks["fal_read_keys_distinct"] = (bool(billing) and bool(requests_key) and billing != requests_key
+                                            and render not in (billing, requests_key))
     return {
         "service": "one-clip-pilot",
         "role": role,
