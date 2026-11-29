@@ -2,6 +2,7 @@
 import getpass
 import io
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -103,6 +104,43 @@ def test_failures_give_a_fixed_hold_and_never_the_key(monkeypatch, capsys, where
     assert 'FAL_BILLING_KEY' not in os.environ and 'FAL_REQUESTS_KEY' not in os.environ
 
 
+def noisy(*_args, **_kw):
+    """A dependency that emits diagnostics on every channel before failing, as the Azure SDK
+    credential chain can."""
+    print('stdout diag ' + BILL)
+    print('stderr diag ' + REQ, file=sys.stderr)
+    logging.getLogger('azure.identity').warning('credential diag %s', BILL)
+    logging.warning('root diag %s', REQ)
+    warnings.warn('warning diag ' + BILL)
+    os.write(1, ('fd1 diag ' + REQ + '\n').encode())
+    os.write(2, ('fd2 diag ' + BILL + '\n').encode())
+    subprocess.run([sys.executable, '-I', '-c', 'import sys; print("child out"); print("child err", file=sys.stderr)'])
+    raise RuntimeError('boom ' + BILL)
+
+
+@pytest.mark.parametrize('where', ['deps', 'settle'])
+def test_diagnostics_emitted_before_a_failure_never_reach_the_screen(monkeypatch, capfd, where):
+    if where == 'settle':
+        monkeypatch.setattr(cli, 'settle', noisy)
+        code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=lambda b, r: {})
+    else:
+        code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=noisy)
+    out = capfd.readouterr()
+    assert code == cli.EXIT_HELD
+    assert out.out.strip() == json.dumps({'status': 'held', 'reason': 'unexpected failure' if where == 'settle' else 'settlement setup failed'})
+    assert out.err == ''
+    assert 'diag' not in out.out and 'child' not in out.out
+
+
+def test_streams_logging_and_warnings_are_restored_after_settlement(monkeypatch, capsys):
+    streams = (sys.stdout, sys.stderr)
+    disabled = logging.root.manager.disable
+    code, seen, out = main_with(monkeypatch, capsys, prompt=prompts(BILL, REQ))
+    assert code == cli.EXIT_OK and (sys.stdout, sys.stderr) == streams
+    assert logging.root.manager.disable == disabled
+    assert json.loads(out.out) == {'status': 'completed', 'replayed': False}
+
+
 def test_interrupt_at_the_prompt_is_a_fixed_hold(monkeypatch, capsys):
     def interrupted(_label):
         raise KeyboardInterrupt()
@@ -187,7 +225,14 @@ def test_as_a_script_setup_failure_is_one_fixed_line_on_stdout_and_nothing_on_st
     # storage that fails at setup, so the child never builds a credential or touches the network
     (stub / 'storage.py').write_text(
         'class PrivateOneClipWriter:\n    pass\n'
-        'def get_jobs_table_client():\n    raise RuntimeError("storage unavailable")\n'
+        'import logging, os, sys, warnings\n'
+        'def get_jobs_table_client():\n'
+        '    print("stub stdout diag", flush=True)\n'
+        '    print("stub stderr diag", file=sys.stderr, flush=True)\n'
+        '    logging.getLogger("azure.identity").warning("DefaultAzureCredential failed (stub)")\n'
+        '    warnings.warn("stub warning")\n'
+        '    os.write(2, b"stub fd2 diag\\n")\n'
+        '    raise RuntimeError("storage unavailable")\n'
         'def get_blob_container_client():\n    raise RuntimeError("storage unavailable")\n')
     env = {k: v for k, v in os.environ.items() if not k.startswith(('FAL_', 'AZURE_'))}
     env.update(PYTHONPATH=os.pathsep.join([str(stub), here]), HTTPS_PROXY='http://127.0.0.1:9',

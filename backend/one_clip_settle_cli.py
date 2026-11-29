@@ -12,11 +12,16 @@ them (hidden input), or reads exactly two complete lines from piped stdin with
 --keys-stdin. They are held in memory only and passed explicitly to the readiness gate
 and the two captures; they are never placed in the environment, so no child process
 (for example the Azure CLI credential) can inherit them. The tool refuses to run if
-FAL_BILLING_KEY, FAL_REQUESTS_KEY or FAL_KEY is set at all, even empty. Every failure
-prints a fixed HOLD line: no traceback, input or key text reaches stdout or stderr.
+FAL_BILLING_KEY, FAL_REQUESTS_KEY or FAL_KEY is set at all, even empty. While its
+dependencies run, stdout, stderr, logging and warnings are all discarded (including raw
+writes to file descriptors 1 and 2), so the only output is one fixed JSON line: no
+traceback, diagnostic, input or key text reaches the screen.
 """
+import contextlib
 import getpass
+import io
 import json
+import logging
 import os
 import re
 import sys
@@ -136,6 +141,53 @@ def production_deps(billing_key, requests_key):
             'artifact_writer': PrivateOneClipWriter(get_blob_container_client())}
 
 
+class _Discard(io.TextIOBase):
+    def writable(self):
+        return True
+
+    def write(self, text):
+        return len(text)
+
+
+@contextlib.contextmanager
+def _quiet():
+    """Nothing reaches stdout or stderr while dependencies run: Python-level writes,
+    logging (including the Azure SDK's credential diagnostics), warnings, and raw writes
+    to file descriptors 1 and 2 by native code or child processes all go to a sink.
+    Only the fixed JSON line printed after this block is ever shown."""
+    saved_streams = (sys.stdout, sys.stderr)
+    saved_disable = logging.root.manager.disable
+    saved_fds = []
+    for stream in saved_streams:
+        with contextlib.suppress(Exception):
+            stream.flush()
+    devnull = None
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        for fd in (1, 2):
+            with contextlib.suppress(OSError):
+                saved_fds.append((fd, os.dup(fd)))
+                os.dup2(devnull, fd)
+    except OSError:
+        pass
+    sys.stdout = sys.stderr = _Discard()
+    logging.disable(logging.CRITICAL)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter('ignore')
+            yield
+    finally:
+        logging.disable(saved_disable)
+        sys.stdout, sys.stderr = saved_streams
+        for fd, copy in reversed(saved_fds):
+            with contextlib.suppress(OSError):
+                os.dup2(copy, fd)
+                os.close(copy)
+        if devnull is not None:
+            with contextlib.suppress(OSError):
+                os.close(devnull)
+
+
 def _held(reason):
     print(json.dumps({'status': 'held', 'reason': reason}))
     return EXIT_HELD
@@ -167,17 +219,24 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
             return _held(str(exc))                   # fixed reasons only; never the input
         except BaseException:                        # includes KeyboardInterrupt/EOF at the prompt
             return _held('key entry failed')
+        failure = None
         try:
-            try:
-                deps = deps_factory(billing, requests_key) if deps_factory else production_deps(billing, requests_key)
-            except BaseException:
-                return _held('settlement setup failed')
-            try:
-                result = settle(*ids, enable_settlement=True, deps=deps)
-            except BaseException:
-                return _held('unexpected failure')
+            with _quiet():                           # dependency diagnostics never reach the screen
+                try:
+                    deps = deps_factory(billing, requests_key) if deps_factory else production_deps(billing, requests_key)
+                except BaseException:
+                    failure = 'settlement setup failed'
+                if failure is None:
+                    try:
+                        result = settle(*ids, enable_settlement=True, deps=deps)
+                    except BaseException:
+                        failure = 'unexpected failure'
+        except BaseException:
+            failure = failure or 'unexpected failure'
         finally:
             billing = requests_key = deps = None
+        if failure is not None:
+            return _held(failure)
     print(json.dumps(result, sort_keys=True))
     return EXIT_OK if result['status'] == 'completed' else EXIT_HELD
 
