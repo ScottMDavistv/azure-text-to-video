@@ -6,14 +6,55 @@ request ID. Both keys are read-only, distinct, and read only here. It then settl
 once through one_clip_receipts.settle_one_clip, the single settlement path.
 Pending evidence leaves billing pending. Every live gate still applies, including
 worker readiness, which stays hard-blocked in this candidate.
+
+The two read-only keys are never stored. With --enable-settlement the tool asks for
+them (hidden input), or reads exactly two lines from piped stdin with --keys-stdin. It
+holds them only in this process for this one run and removes them on exit. It refuses
+to run if either key, or the render key FAL_KEY, is already in the environment, so they
+never live in a shell. They are never printed.
 """
+import getpass
 import json
 import os
+import re
 import sys
+import warnings
 from datetime import datetime, timezone
 from uuid import UUID
 
 EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
+KEY_ENV = ('FAL_BILLING_KEY', 'FAL_REQUESTS_KEY')
+MAX_KEY_CHARS = 512
+
+
+class KeyEntryError(ValueError):
+    """Fixed, non-secret reason."""
+
+
+def read_keys(*, use_stdin=False, stdin=None, prompt=None):
+    """(billing_key, requests_key) from a hidden prompt or two piped lines; never from env."""
+    if any(os.environ.get(name) for name in KEY_ENV + ('FAL_KEY',)):
+        raise KeyEntryError('Fal keys must not be set in the environment; this tool asks for the two read-only keys')
+    if use_stdin:
+        stdin = stdin or sys.stdin
+        if stdin.isatty():
+            raise KeyEntryError('--keys-stdin needs piped input')
+        keys = [stdin.readline(MAX_KEY_CHARS + 2).strip() for _ in range(2)]
+    else:
+        prompt = prompt or getpass.getpass
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', getpass.GetPassWarning)
+                keys = [prompt('Fal BILLING read key (vr-r3-billing-read), hidden: ').strip(),
+                        prompt('Fal REQUESTS read key (vr-r3-requests-read), hidden: ').strip()]
+        except getpass.GetPassWarning:
+            raise KeyEntryError('hidden input is unavailable on this terminal; use --keys-stdin') from None
+    for key in keys:
+        if not key or len(key) > MAX_KEY_CHARS or re.search(r'\s', key) or not re.fullmatch(r'[^:]+:.+', key):
+            raise KeyEntryError('each key must be one key_id:secret value')
+    if keys[0] == keys[1]:
+        raise KeyEntryError('the two read-only keys must differ')
+    return keys[0], keys[1]
 
 
 def captures_for(*, job_id, submission_table, session, billing_key, requests_key):
@@ -39,7 +80,9 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
     if enable_settlement is not True:
         return {'status': 'held', 'reason': 'settlement not enabled'}
     try:
-        d = deps if deps is not None else production_deps()
+        if deps is None:
+            return {'status': 'held', 'reason': 'read keys not supplied'}   # keys come only via main()
+        d = deps
         source = CapturedBillingSource(
             job_id=job_id, project_id=project_id, submission_table=d['submission_table'],
             finance_table=d['finance_table'],
@@ -59,14 +102,16 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
             'replayed': result.get('replayed') is True}
 
 
-def production_deps():
+def production_deps(billing_key, requests_key):
+    """Keys come from read_keys(); they are placed in THIS process's environment only so the
+    unchanged settlement readiness gate can check them, and main() removes them on exit."""
     import requests
     from one_clip_pilot_cli import membership_authorizer
     from storage import PrivateOneClipWriter, get_blob_container_client, get_jobs_table_client
-    key = os.getenv('FAL_BILLING_KEY', '').strip()
-    requests_key = os.getenv('FAL_REQUESTS_KEY', '').strip()
+    key, requests_key = (billing_key or '').strip(), (requests_key or '').strip()
     if not key or not requests_key or key == requests_key:
         raise RuntimeError('Two distinct Fal read keys required')
+    os.environ['FAL_BILLING_KEY'], os.environ['FAL_REQUESTS_KEY'] = key, requests_key
     session = requests.Session()
     session.trust_env = False
     jobs = get_jobs_table_client()
@@ -75,13 +120,14 @@ def production_deps():
             'artifact_writer': PrivateOneClipWriter(get_blob_container_client())}
 
 
-def main(argv=None):
+def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     from one_clip_pilot_cli import FixedParser
     parser = FixedParser(add_help=False)
     parser.add_argument('--job-id')
     parser.add_argument('--project-id')
     parser.add_argument('--owner-id')
     parser.add_argument('--enable-settlement', action='store_true')
+    parser.add_argument('--keys-stdin', action='store_true')
     args = parser.parse_args(argv)
     try:
         ids = [v for v in (args.job_id, args.project_id, args.owner_id) if str(UUID(v)) == v]
@@ -90,7 +136,21 @@ def main(argv=None):
     except (TypeError, ValueError, AttributeError):
         print(json.dumps({'status': 'held', 'reason': 'job, project and owner IDs required'}))
         return EXIT_USAGE
-    result = settle(*ids, enable_settlement=args.enable_settlement)
+    if args.enable_settlement is not True:
+        result = settle(*ids, enable_settlement=False)
+    else:
+        try:
+            billing, requests_key = read_keys(use_stdin=args.keys_stdin, stdin=stdin, prompt=prompt)
+        except KeyEntryError as exc:
+            print(json.dumps({'status': 'held', 'reason': str(exc)}))
+            return EXIT_HELD
+        try:
+            result = settle(*ids, enable_settlement=True,
+                            deps=deps_factory(billing, requests_key) if deps_factory else production_deps(billing, requests_key))
+        finally:
+            billing = requests_key = None
+            for name in KEY_ENV:
+                os.environ.pop(name, None)
     print(json.dumps(result, sort_keys=True))
     return EXIT_OK if result['status'] == 'completed' else EXIT_HELD
 

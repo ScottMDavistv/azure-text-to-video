@@ -157,7 +157,5 @@ def test_settlement_needs_two_distinct_read_keys_neither_a_render_key(clean, cas
 def test_settle_cli_production_deps_require_two_distinct_keys(clean):
     import one_clip_settle_cli as settle_cli
     for billing, req in (("b", ""), ("", "r"), ("same", "same")):
-        clean.setenv("FAL_BILLING_KEY", billing)
-        clean.setenv("FAL_REQUESTS_KEY", req)
         with pytest.raises(RuntimeError):
-            settle_cli.production_deps()
+            settle_cli.production_deps(billing, req)

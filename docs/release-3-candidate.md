@@ -80,7 +80,8 @@ Success (one POST, private conditional write, replay verifies only); lost submit
 7. Settlement runs as an owner step with two separate read-only Fal keys, because Fal's dashboard cannot combine the Billing preset with Requests READ in one key:
    - `FAL_BILLING_KEY`: the Billing preset, for billing events;
    - `FAL_REQUESTS_KEY`: custom, Requests READ only, for request records.
-   Settlement readiness requires both, distinct from each other and from any render key; the worker never reads either. Issuing them is a secret change (BLOCKER5), and their account and scope must be verified before live settlement.
+   Settlement readiness requires both, distinct from each other and from any render key; the worker never reads either.
+   **They are never stored** (Scott, 2026-11-29: no Key Vault copy). `one_clip_settle_cli.py --enable-settlement` asks for both with hidden input, or reads two piped lines with `--keys-stdin`. It refuses to run if either key, or `FAL_KEY`, is already set in the environment. It holds them in its own process for that one run only and removes them on exit, and never prints them. Issuing them is still a Fal-side change (BLOCKER5), and their account and scope must be verified before live settlement.
 3. Egress: the app restricts hosts (queue.fal.run, *.fal.media); platform-level egress control (UDR/firewall or A3's private environment) is not in this template.
 4. Role and secret changes: pilot identity needs Key Vault secret read and pilot Storage table/blob data roles; not declared here (separate gate).
 5. Fal tag reporting must be enabled by Fal for authoritative reconciliation (A2).
