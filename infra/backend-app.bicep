@@ -33,14 +33,25 @@ param enableProjectRoutes string = 'false'
 @allowed(['false', 'true'])
 param enableOneClipIntake string = 'false'
 
-@description('Internal user ID of the only owner allowed to use the one-clip intake; empty disables it')
+@description('Internal user ID (canonical lowercase UUID) of the only owner allowed to use the one-clip intake; empty disables it')
+@maxLength(36)
 param oneClipIntakeOwnerId string = ''
 
-@description('Single owner IPv4 CIDR allowed through external ingress during the intake window; empty keeps ingress internal-only')
-param ownerIngressCidr string = ''
+@description('The owner\'s single public IPv4 address (no mask; /32 is applied) allowed through external ingress during the intake window; empty keeps ingress internal-only')
+@maxLength(15)
+param ownerIngressIp string = ''
 
-var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' && !empty(oneClipIntakeOwnerId)
-var externalIngress = !empty(ownerIngressCidr)
+// Owner ID: canonical lowercase UUID shape (8-4-4-4-12), or intake stays off.
+var ownerIdForCheck = empty(oneClipIntakeOwnerId) ? '00000000-0000-0000-0000-000000000000' : oneClipIntakeOwnerId
+var ownerIdParts = split(ownerIdForCheck, '-')
+var ownerIdValid = !empty(oneClipIntakeOwnerId) && length(oneClipIntakeOwnerId) == 36 && toLower(oneClipIntakeOwnerId) == oneClipIntakeOwnerId && length(ownerIdParts) == 5 && length(ownerIdParts[0]) == 8 && length(ownerIdParts[1]) == 4 && length(ownerIdParts[2]) == 4 && length(ownerIdParts[3]) == 4 && length(ownerIdParts[4]) == 12
+var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' && ownerIdValid
+
+// Ingress: exactly one canonical IPv4 address as a /32, or internal-only. parseCidr fails the
+// deployment on a malformed address; a non-canonical one (leading zeros, mask, spaces) stays internal.
+var ownerIpForCheck = empty(ownerIngressIp) ? '192.0.2.1' : ownerIngressIp
+var ownerCidr = parseCidr('${ownerIpForCheck}/32')
+var externalIngress = !empty(ownerIngressIp) && ownerCidr.network == ownerIngressIp && ownerCidr.cidr == 32
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
   name: containerAppsEnvironmentName
@@ -86,7 +97,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
           {
             name: 'owner-only'
             action: 'Allow'
-            ipAddressRange: ownerIngressCidr
+            ipAddressRange: '${ownerIngressIp}/32'
             description: 'Release 3 intake window; remove after the one job'
           }
         ] : []

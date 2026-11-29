@@ -35,6 +35,11 @@ FIXED = {"ENABLE_WORKER_CONSUMPTION": "false", "ENABLE_LIVE_VIDEO_RENDERING": "f
          "AZURE_JOBS_TABLE": "VideoJobs", "AZURE_BLOB_CONTAINER": "oneclip-pilot",
          "AZURE_STORAGE_ACCOUNT": "sttextvideo1794671698"}
 ENV_NAMES = set(SWITCHES) | set(FIXED) | {"FAL_KEY", "AZURE_CLIENT_ID"}
+PILOT_CLIENT_ID = "193eb049-ff71-4d54-9afc-44aa098f2ffc"
+PILOT_IDENTITY_ID = ("/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev"
+                     "/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-textvideo-oneclip-pilot-dev")
+FAL_SECRET_URI = "https://kv-textvideo-1794671698.vault.azure.net/secrets/fal-api-key"
+HEX = set("0123456789abcdef")
 TEMPLATE_KEYS = {"containers", "initContainers", "volumes"}
 CONTAINER_KEYS = {"name", "image", "command", "args", "env", "resources", "probes", "volumeMounts"}
 
@@ -57,10 +62,25 @@ def require(condition, reason):
         raise Hold(reason)
 
 
+def same_id(a, b):
+    """ARM resource IDs compare case-insensitively."""
+    return isinstance(a, str) and a.lower() == b.lower()
+
+
+def valid_image(image):
+    prefix = REGISTRY + "/textvideo-worker@sha256:"
+    return (isinstance(image, str) and image.startswith(prefix)
+            and len(image) == len(prefix) + 64 and set(image[len(prefix):]) <= HEX)
+
+
 def build(job, *, expected_image, job_id, project_id, owner_id):
     ids = [canonical(v, n) for v, n in ((job_id, "job ID"), (project_id, "project ID"),
                                          (owner_id, "owner ID"))]
+    require(valid_image(expected_image), "expected image is not the registry + 64 lowercase hex digest form")
     require(isinstance(job, dict) and job.get("name") == JOB_NAME, "not the pilot job")
+    identities = (job.get("identity") or {}).get("userAssignedIdentities") or {}
+    require(len(identities) == 1 and same_id(next(iter(identities)), PILOT_IDENTITY_ID),
+            "job identity is not exactly the pilot identity")
     props = job.get("properties")
     require(isinstance(props, dict), "job properties missing")
     config = props.get("configuration") or {}
@@ -71,9 +91,14 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     require(manual.get("parallelism") == 1 and manual.get("replicaCompletionCount") == 1,
             "parallelism/completions are not 1/1")
     secrets = config.get("secrets") or []
-    require([s.get("name") for s in secrets] == ["fal-api-key"], "secrets are not exactly fal-api-key")
-    require([r.get("server") for r in config.get("registries") or []] == [REGISTRY],
-            "registry is not the approved ACR")
+    require(len(secrets) == 1 and secrets[0].get("name") == "fal-api-key"
+            and secrets[0].get("keyVaultUrl") == FAL_SECRET_URI
+            and same_id(secrets[0].get("identity"), PILOT_IDENTITY_ID),
+            "secret is not exactly fal-api-key from the approved URI via the pilot identity")
+    registries = config.get("registries") or []
+    require(len(registries) == 1 and registries[0].get("server") == REGISTRY
+            and same_id(registries[0].get("identity"), PILOT_IDENTITY_ID),
+            "registry is not exactly the approved ACR via the pilot identity")
 
     template = props.get("template")
     require(isinstance(template, dict) and set(template) <= TEMPLATE_KEYS, "unexpected template fields")
@@ -85,10 +110,13 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     require(isinstance(c, dict) and set(c) <= CONTAINER_KEYS, "unexpected container fields")
     require(not c.get("probes") and not c.get("volumeMounts"), "probes or mounts present")
     require(c.get("name") == CONTAINER, "container name differs")
-    require(c.get("image") == expected_image and expected_image.startswith(REGISTRY + "/textvideo-worker@sha256:")
-            and len(expected_image.split("@sha256:")[1]) == 64, "image is not the expected digest")
+    require(c.get("image") == expected_image, "image is not the expected digest")
     require(c.get("command") == ["python"], "command differs")
     require(c.get("args") == ["one_clip_pilot_cli.py", "--check"], "deployed args are not the --check default")
+    res = c.get("resources")
+    require(isinstance(res, dict) and set(res) <= {"cpu", "memory", "ephemeralStorage"}
+            and res.get("cpu") == 0.5 and res.get("memory") == "1Gi"
+            and res.get("ephemeralStorage") in (None, "2Gi"), "resources are not 0.5 vCPU / 1Gi")
 
     env = c.get("env")
     require(isinstance(env, list) and all(isinstance(e, dict) for e in env), "env malformed")
@@ -100,11 +128,10 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
         require(by_name[name] == {"name": name, "value": value}, f"{name} differs")
     for name in SWITCHES:
         require(by_name[name] == {"name": name, "value": "false"}, f"{name} is not deployed false")
-    client = by_name["AZURE_CLIENT_ID"]
-    require(set(client) == {"name", "value"}, "AZURE_CLIENT_ID malformed")
-    canonical(client["value"], "AZURE_CLIENT_ID")
+    require(by_name["AZURE_CLIENT_ID"] == {"name": "AZURE_CLIENT_ID", "value": PILOT_CLIENT_ID},
+            "AZURE_CLIENT_ID is not the pilot identity's client ID")
 
-    out = {"containers": [copy.deepcopy(c)]}
+    out = copy.deepcopy(template)          # whole template: every field carried over
     run = out["containers"][0]
     run["args"] = ["one_clip_pilot_cli.py", "--run", "--enable-paid-run",
                    "--job-id", ids[0], "--project-id", ids[1], "--owner-id", ids[2]]
@@ -114,13 +141,31 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     return out
 
 
-def diff_summary(deployed, start):
-    a, b = deployed["containers"][0], start["containers"][0]
-    changed = sorted(k for k in set(a) | set(b) if k != "env" and a.get(k) != b.get(k))
-    env_a = {e["name"]: e for e in a["env"]}
-    env_b = {e["name"]: e for e in b["env"]}
-    changed += sorted("env." + n for n in env_a if env_a[n] != env_b.get(n))
-    return changed
+def changed_paths(a, b, path=""):
+    """Every leaf path where a and b differ (deep, order-sensitive for lists)."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = []
+        for key in sorted(set(a) | set(b)):
+            if key not in a or key not in b:
+                out.append(f"{path}.{key}".lstrip("."))
+            else:
+                out += changed_paths(a[key], b[key], f"{path}.{key}")
+        return out
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) != len(b):
+            return [path.lstrip(".")]
+        out = []
+        for i, (x, y) in enumerate(zip(a, b)):
+            out += changed_paths(x, y, f"{path}[{i}]")
+        return out
+    return [] if a == b and type(a) is type(b) else [path.lstrip(".")]
+
+
+def expected_paths(template):
+    env = template["containers"][0]["env"]
+    paths = ["containers[0].args"]
+    paths += [f"containers[0].env[{i}].value" for i, e in enumerate(env) if e.get("name") in SWITCHES]
+    return sorted(paths)
 
 
 def main(argv=None):
@@ -140,9 +185,9 @@ def main(argv=None):
         reason = str(exc) if isinstance(exc, Hold) else "job JSON unreadable"
         print(f"HOLD: {reason}; no template written", file=sys.stderr)
         return 2
-    changes = diff_summary(job["properties"]["template"], start)
-    expected = ["args"] + sorted("env." + n for n in SWITCHES)
-    if changes != expected:
+    deployed = job["properties"]["template"]
+    changes = sorted(changed_paths(deployed, start))
+    if changes != expected_paths(deployed):
         print("HOLD: unexpected template difference; no template written", file=sys.stderr)
         return 2
     print(json.dumps(start, indent=2, sort_keys=True))

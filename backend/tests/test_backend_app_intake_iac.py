@@ -26,24 +26,31 @@ def test_switches_default_off_and_owner_empty():
     assert param_default("enableProjectRoutes") == "false"
     assert param_default("enableOneClipIntake") == "false"
     assert param_default("oneClipIntakeOwnerId") == ""
-    assert param_default("ownerIngressCidr") == ""
+    assert param_default("ownerIngressIp") == ""
 
 
-def test_intake_needs_routes_intake_and_owner_together():
-    assert ("var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' "
-            "&& !empty(oneClipIntakeOwnerId)") in TEXT
+def test_intake_needs_routes_intake_and_a_canonical_owner_id():
+    assert "var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' && ownerIdValid" in TEXT
+    rule = TEXT.split("var ownerIdValid = ")[1].split("\n")[0]
+    for part in ("!empty(oneClipIntakeOwnerId)", "length(oneClipIntakeOwnerId) == 36",
+                 "toLower(oneClipIntakeOwnerId) == oneClipIntakeOwnerId", "length(ownerIdParts) == 5",
+                 "length(ownerIdParts[0]) == 8", "length(ownerIdParts[4]) == 12"):
+        assert part in rule
     assert env_value("ENABLE_ONE_CLIP_INTAKE") == "intakeOn ? 'true' : 'false'"
     assert env_value("ONE_CLIP_INTAKE_OWNER_ID") == "intakeOn ? oneClipIntakeOwnerId : ''"
     assert env_value("ENABLE_PROJECT_ROUTES") == env_value("ENABLE_AUTHENTICATED_VIDEO_JOBS") == "enableProjectRoutes"
 
 
-def test_external_ingress_only_with_one_owner_allow_rule():
-    assert "var externalIngress = !empty(ownerIngressCidr)" in TEXT
+def test_external_ingress_only_for_one_canonical_ipv4_slash_32():
+    assert "@maxLength(15)\nparam ownerIngressIp string = ''" in TEXT
+    assert "var ownerCidr = parseCidr('${ownerIpForCheck}/32')" in TEXT
+    assert ("var externalIngress = !empty(ownerIngressIp) && ownerCidr.network == ownerIngressIp "
+            "&& ownerCidr.cidr == 32") in TEXT
     assert "external: externalIngress" in TEXT
     rules = TEXT.split("ipSecurityRestrictions:")[1].split("] : []")[0]
-    assert rules.count("action: 'Allow'") == 1 and "ipAddressRange: ownerIngressCidr" in rules
-    assert "allowInsecure: false" in TEXT
-    assert "external: true" not in TEXT
+    assert rules.count("action: 'Allow'") == 1 and "ipAddressRange: '${ownerIngressIp}/32'" in rules
+    assert "allowInsecure: false" in TEXT and "external: true" not in TEXT
+    assert "ownerIngressCidr" not in TEXT
 
 
 def test_legacy_job_api_auth_unchanged():

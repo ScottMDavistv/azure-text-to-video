@@ -12,15 +12,20 @@ registered user whose issuer+subject digest is in the local finance policy file
 Never put the token on argv, in an environment variable or in a file. Either type
 it at the hidden prompt, or pipe it: ``az account get-access-token ... -o tsv |
 python budget_limit_cli.py ... --token-stdin``. Output is fixed JSON lines with no
-token, digest or user identifier.
+token, digest or user identifier. With --execute-writes only one run per host may
+hold the provisioning lock, and PASS needs a fresh read of both limits after writing;
+the owner must also not run any other budget writer while this runs.
 """
 import argparse
+import fcntl
 import getpass
 import json
 import os
 import re
 import stat
 import sys
+import tempfile
+import warnings
 from pathlib import Path
 from uuid import UUID
 
@@ -75,7 +80,13 @@ def read_token(use_stdin, stdin, prompt):
             raise Blocked("--token-stdin needs piped input; omit it to use the hidden prompt")
         token = stdin.readline(MAX_TOKEN_CHARS + 2).strip()
     else:
-        token = prompt("Finance administrator API access token (hidden input): ").strip()
+        try:
+            with warnings.catch_warnings():
+                # getpass silently falls back to echoing input when it cannot control the terminal.
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                token = prompt("Finance administrator API access token (hidden input): ").strip()
+        except getpass.GetPassWarning:
+            raise Blocked("Hidden input is unavailable on this terminal; pipe the token with --token-stdin") from None
     if not token or len(token) > MAX_TOKEN_CHARS or re.search(r"\s", token) or token.count(".") != 2:
         raise Blocked("Access token missing or not a JWT")
     return token
@@ -143,11 +154,30 @@ def run(args, *, token, table):
         if state != "matching":
             print("HOLD: %s not confirmed; rerun the check before anything else" % scope)
             return EXIT_HOLD
+    # Fresh read of BOTH limits: earlier snapshots must not decide PASS.
+    final = {scope: limit_state(table, scope) for scope in scopes}
+    for scope in scopes:
+        report(scope, "final-" + final[scope][0], final[scope][1])
+    if any(state != "matching" for state, _ in final.values()):
+        print("HOLD: a limit changed during provisioning; check before anything else")
+        return EXIT_HOLD
     print("PASS: both $1.00 USD limits present")
     return EXIT_OK
 
 
-def main(argv=None, *, prompt=None, stdin=None, table_factory=None):
+def single_writer_lock(path=None):
+    """Exclusive, non-blocking lock so only one budget CLI run provisions at a time on this host."""
+    path = path or os.path.join(tempfile.gettempdir(), "r3-budget-limit-cli.lock")
+    handle = open(path, "a")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        raise Blocked("Another budget CLI run holds the provisioning lock") from None
+    return handle
+
+
+def main(argv=None, *, prompt=None, stdin=None, table_factory=None, lock_path=None):
     parser = argparse.ArgumentParser(description="BLOCKER7 pilot budget limits; check by default")
     parser.add_argument("--admin-policy", required=True, help="Local trusted finance policy JSON")
     parser.add_argument("--project-id", required=True, help="Active pilot project UUID")
@@ -167,7 +197,12 @@ def main(argv=None, *, prompt=None, stdin=None, table_factory=None):
             ).get_table_client(TABLE)
         else:
             table = table_factory()
-        return run(args, token=token, table=table)
+        lock = single_writer_lock(lock_path) if args.execute_writes else None
+        try:
+            return run(args, token=token, table=table)
+        finally:
+            if lock:
+                lock.close()
     except Blocked as exc:
         print("BLOCKED: %s; nothing written" % exc, file=sys.stderr)
         return EXIT_BLOCKED

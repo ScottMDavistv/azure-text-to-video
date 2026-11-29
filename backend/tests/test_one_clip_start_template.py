@@ -14,6 +14,7 @@ st = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(st)
 
 IMAGE = "acrtextvideo1794671698.azurecr.io/textvideo-worker@sha256:" + "750e19a0" + "a" * 56
+IDENTITY = st.PILOT_IDENTITY_ID
 IDS = dict(job_id=str(uuid4()), project_id=str(uuid4()), owner_id=str(uuid4()))
 
 
@@ -26,11 +27,13 @@ def deployed():
     env += [{"name": n, "value": "false"} for n in st.SWITCHES]
     env += [{"name": "ENABLE_WORKER_CONSUMPTION", "value": "false"},
             {"name": "ENABLE_LIVE_VIDEO_RENDERING", "value": "false"}]
-    return {"name": "job-vr-oneclip-pilot01", "properties": {
+    return {"name": "job-vr-oneclip-pilot01",
+            "identity": {"type": "UserAssigned", "userAssignedIdentities": {IDENTITY.lower(): {}}},
+            "properties": {
         "configuration": {"triggerType": "Manual", "replicaRetryLimit": 0, "replicaTimeout": 1800,
                           "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
-                          "secrets": [{"name": "fal-api-key"}],
-                          "registries": [{"server": "acrtextvideo1794671698.azurecr.io", "identity": "x"}]},
+                          "secrets": [{"name": "fal-api-key", "keyVaultUrl": st.FAL_SECRET_URI, "identity": IDENTITY}],
+                          "registries": [{"server": "acrtextvideo1794671698.azurecr.io", "identity": IDENTITY}]},
         "template": {"containers": [{"name": "one-clip-pilot", "image": IMAGE, "command": ["python"],
                                      "args": ["one_clip_pilot_cli.py", "--check"], "env": env,
                                      "resources": {"cpu": 0.5, "memory": "1Gi", "ephemeralStorage": "2Gi"}}],
@@ -48,7 +51,9 @@ def test_only_args_and_four_switches_change():
     assert env["FAL_KEY"] == {"name": "FAL_KEY", "secretRef": "fal-api-key"}
     assert env["ENABLE_WORKER_CONSUMPTION"]["value"] == env["ENABLE_LIVE_VIDEO_RENDERING"]["value"] == "false"
     assert c["image"] == IMAGE and c["resources"] == job["properties"]["template"]["containers"][0]["resources"]
-    assert st.diff_summary(job["properties"]["template"], out) == ["args"] + sorted("env." + n for n in st.SWITCHES)
+    tpl = job["properties"]["template"]
+    assert sorted(st.changed_paths(tpl, out)) == st.expected_paths(tpl)
+    assert set(out) == set(tpl) and out["initContainers"] is None and out["volumes"] is None  # whole template kept
     assert job == deployed()   # input not mutated
 
 
@@ -86,7 +91,15 @@ CASES = {
     "retries": mutate(("properties", "configuration", "replicaRetryLimit"), 1),
     "parallel": mutate(("properties", "configuration", "manualTriggerConfig", "parallelism"), 2),
     "extra secret": mutate(("properties", "configuration", "secrets"), [{"name": "fal-api-key"}, {"name": "x"}]),
-    "other registry": mutate(("properties", "configuration", "registries"), [{"server": "evil.azurecr.io"}]),
+    "other registry": mutate(("properties", "configuration", "registries"), [{"server": "evil.azurecr.io", "identity": IDENTITY}]),
+    "registry identity": mutate(("properties", "configuration", "registries", 0, "identity"), IDENTITY + "x"),
+    "secret uri": mutate(("properties", "configuration", "secrets", 0, "keyVaultUrl"), st.FAL_SECRET_URI + "-old"),
+    "secret identity": mutate(("properties", "configuration", "secrets", 0, "identity"), "/x"),
+    "job identity": mutate(("identity", "userAssignedIdentities"), {"/subscriptions/x/other": {}}),
+    "extra job identity": mutate(("identity", "userAssignedIdentities"), {IDENTITY: {}, "/other": {}}),
+    "cpu": mutate(C + ("resources", "cpu"), 2.0),
+    "memory": mutate(C + ("resources", "memory"), "8Gi"),
+    "client id": mutate(ENV + (1, "value"), "00000000-0000-4000-8000-000000000000"),
     "other image": mutate(C + ("image",), IMAGE[:-1] + "b"),
     "tag image": mutate(C + ("image",), "acrtextvideo1794671698.azurecr.io/textvideo-worker:latest"),
     "command": mutate(C + ("command",), ["sh", "-c"]),
@@ -123,6 +136,20 @@ def test_ids_must_be_canonical(field):
     ids = dict(IDS); ids[field] = ids[field].upper()
     with pytest.raises(st.Hold):
         st.build(deployed(), expected_image=IMAGE, **ids)
+
+
+def test_non_hex_digest_rejected_even_when_it_matches():
+    bad = "acrtextvideo1794671698.azurecr.io/textvideo-worker@sha256:" + "z" * 64
+    job = deployed(); job["properties"]["template"]["containers"][0]["image"] = bad
+    with pytest.raises(st.Hold):
+        st.build(job, expected_image=bad, **IDS)
+
+
+def test_any_extra_difference_in_output_is_caught():
+    tpl = deployed()["properties"]["template"]
+    out = st.build(deployed(), expected_image=IMAGE, **IDS)
+    out["containers"][0]["resources"]["cpu"] = 4.0
+    assert sorted(st.changed_paths(tpl, out)) != st.expected_paths(tpl)
 
 
 def test_expected_image_must_be_the_approved_digest_form():

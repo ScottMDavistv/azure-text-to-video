@@ -254,3 +254,40 @@ def test_ambiguous_admin_mapping_blocks_even_the_check(policy, capsys):
     table = Table(mapped=("scott", "scott-alias"))   # two admin identities -> one user
     code, _ = run(policy, table, capsys=capsys)
     assert code == cli.EXIT_BLOCKED and table.writes == 0
+
+
+def test_pass_needs_fresh_read_of_both_limits(policy, capsys):
+    """Reviewer repro: global ceiling changed to 200 while the project limit was being created."""
+    table = Table()
+    original = table.submit_transaction
+    def racing(actions, **kw):
+        original(actions, **kw)
+        if any(e["RowKey"].startswith("project:") for _, e in actions):
+            table.rows[(PARTITION, "global:fal")]["ceilingCents"] = 200
+    table.submit_transaction = racing
+    code, out = run(policy, table, "--execute-writes", capsys=capsys)
+    assert code == cli.EXIT_HOLD and "PASS" not in out.out and "final-conflict" in out.out
+
+
+def test_getpass_echo_fallback_fails_closed(policy, capsys):
+    import getpass, warnings
+    def echoing_prompt(_):
+        warnings.warn("Can not control echo on the terminal.", getpass.GetPassWarning)
+        return token()
+    table = Table()
+    code = cli.main(["--admin-policy", str(policy), "--project-id", PROJECT, "--execute-writes"],
+                    prompt=echoing_prompt, table_factory=lambda: table)
+    assert code == cli.EXIT_BLOCKED and table.writes == 0
+    assert "pipe the token" in capsys.readouterr().err
+
+
+def test_second_concurrent_writer_is_blocked(policy, capsys, tmp_path):
+    lock_path = str(tmp_path / "lock")
+    held = cli.single_writer_lock(lock_path)
+    try:
+        table = Table()
+        code = cli.main(["--admin-policy", str(policy), "--project-id", PROJECT, "--execute-writes"],
+                        prompt=lambda _: token(), table_factory=lambda: table, lock_path=lock_path)
+        assert code == cli.EXIT_BLOCKED and table.writes == 0
+    finally:
+        held.close()
