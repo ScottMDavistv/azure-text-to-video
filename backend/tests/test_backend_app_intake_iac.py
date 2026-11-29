@@ -73,3 +73,17 @@ def test_default_oidc_settings_pass_the_runtime_validator(monkeypatch):
                                   "FAL_BILLING_KEY", "FAL_REQUESTS_KEY"])
 def test_api_never_gets_paid_switches_or_fal_keys(name):
     assert f"name: '{name}'" not in TEXT
+
+
+def test_legacy_jobs_token_is_optional_and_closed_when_absent(monkeypatch):
+    """G9: the deployed API has no legacy token secret; the template must deploy without one."""
+    assert "param jobsApiTokenSecretUri string = ''" in TEXT
+    assert "var legacyJobsAuth = !empty(jobsApiTokenSecretUri)" in TEXT
+    assert "secrets: legacyJobsAuth ? [" in TEXT
+    assert "], legacyJobsAuth ? [\n            {\n              name: 'API_ACCESS_TOKEN'\n              secretRef: 'jobs-api-access-token'" in TEXT
+    assert TEXT.count("name: 'API_ACCESS_TOKEN'") == 1
+    import api_access
+    monkeypatch.delenv("API_ACCESS_TOKEN", raising=False)
+    monkeypatch.setenv("ALLOW_UNAUTHENTICATED_DEV", "false")
+    assert api_access.api_auth_required() is True
+    assert api_access.check_api_authorization("Bearer " + "x" * 40) is False   # /jobs stays closed

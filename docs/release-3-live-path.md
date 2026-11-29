@@ -33,7 +33,7 @@ script `0009` reports; nothing here assumes them.
 | G6 | Tokens: the owner needs an `access_as_user` v2 token. Options: Azure CLI as an authorized client of the API app (`az account get-access-token --scope api://<GUID>/access_as_user`), or the SPA client. Requires the API app's `requestedAccessTokenVersion` = 2. | **LIVE + decision** (Entra app change is a role/config gate). |
 | G7 | Starting a job execution with an override replaces the job's **entire** template; a hand-written override can drop `FAL_KEY` or the hard-off switches. | **Added** `scripts/one_clip_start_template.py`: verifies the deployed job is exactly the reviewed template and emits one that changes only the args and the four switches. Tests: `test_one_clip_start_template.py`. |
 | G8 | The pilot job sets `workloadProfileName: 'Consumption'`, valid only in a workload-profiles environment. | **LIVE**: 0009 and the B8 what-if (0010) show it. |
-| G9 | The API's legacy `jobs-api-access-token` secret URI must be passed on redeploy; Key Vault inventory showed only `fal-api-key`. | **LIVE**: 0009 prints the app's secret reference URL (not the value). |
+| G9 | The deployed API has no legacy `/jobs` token secret, but the template required `jobsApiTokenSecretUri` (`jobs-api-access-token`, absent from Key Vault), so a redeploy would fail. | **Fixed (Scott chose: make it optional)**: an empty URI means no secret and no `API_ACCESS_TOKEN`; `/jobs` stays closed because it requires that token, and `ALLOW_UNAUTHENTICATED_DEV` stays `false`. |
 
 ## Cost bound (eastus retail, checked 2026-11-28)
 
