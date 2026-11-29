@@ -2,7 +2,8 @@
 import { createServer } from 'vite'
 import react from '@vitejs/plugin-react'
 import { spawn } from 'node:child_process'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
@@ -23,6 +24,7 @@ const [chrome, ...args] = process.argv.slice(1)
 let ended = false
 const end = () => { if (ended) return; ended = true; try { process.kill(0, 'SIGKILL') } catch { process.exit(70) } }
 process.stdin.on('end', end); process.stdin.on('error', end); process.stdin.resume()
+process.stdout.on('error', () => { /* status pipe broken: keep owning the group */ })
 const report = code => { try { process.stdout.write(code) } catch { /* runner gone */ } }
 let child
 try { child = spawn(chrome, args, { stdio: ['ignore', 'ignore', 'ignore', 3, 4] }) } catch { report('E') }
@@ -47,7 +49,7 @@ function classifyProfileError(error) {
     return ['EBUSY', 'EMFILE', 'ENFILE', 'ENOTEMPTY', 'EPERM', 'EACCES', 'EROFS', 'EIO'].includes(code) ? code : 'UNKNOWN'
   } catch { return 'UNKNOWN' }
 }
-const cleanup = { terminate: 'NOT_COMPLETED', pipes: 'NOT_COMPLETED', close: 'NOT_COMPLETED', server: 'NOT_COMPLETED', profile: 'NOT_COMPLETED' }
+const cleanup = { terminate: 'NOT_COMPLETED', pipes: 'NOT_COMPLETED', close: 'NOT_COMPLETED', tree: 'NOT_COMPLETED', server: 'NOT_COMPLETED', profile: 'NOT_COMPLETED' }
 const stages = new Set(['SETUP', 'LISTEN', 'LOOPBACK', 'SPAWN', 'EARLY_EXIT', 'PIPE', 'FRAME_LIMIT', 'FRAME_PARSE', 'CDP_COMMAND', 'INTERCEPTION', 'EGRESS', 'NAVIGATION', 'EVALUATION', 'MARKER', 'TIMEOUT', 'FIXTURE_FAIL', 'CLEANUP', 'UNKNOWN'])
 function recordFailure(stage) {
   if (primaryStage === null) primaryStage = stages.has(stage) ? stage : 'UNKNOWN'
@@ -188,9 +190,49 @@ async function checkFixture(browser, origin) {
   }
 }
 
+// Verified process-tree teardown. A process belongs to this run if its
+// environment carries this run's random marker (inherited by every descendant
+// that keeps its environment, including helpers that start a new session, such
+// as crashpad) or its command line names this run's unique profile directory
+// (Chromium's zygote and renderers rebuild their environment but show it). This
+// holds even after the supervisor itself has died. Each match is re-read
+// immediately before it is signalled; PASS requires that none remain. Linux
+// /proc only; elsewhere this fails closed.
+const TREE_MARKER = 'C42_RACE_OWNER=' + randomUUID()
+async function procText(pid, file) {
+  try { return await readFile('/proc/' + pid + '/' + file, 'latin1') } catch { return '' }  // gone or not ours
+}
+async function isOurs(pid, profile) {
+  if ((await procText(pid, 'environ')).split('\0').includes(TREE_MARKER)) return true
+  return (await procText(pid, 'cmdline')).includes(profile)
+}
+async function ourPids(profile) {
+  const pids = []
+  for (const name of await readdir('/proc')) {
+    if (!/^[0-9]+$/.test(name) || Number(name) <= 1 || Number(name) === process.pid) continue
+    if (await isOurs(Number(name), profile)) pids.push(Number(name))
+  }
+  return pids
+}
+async function verifyTreeGone(profile) {
+  if (process.platform !== 'linux') throw new Error('Process-tree verification unavailable')
+  if (typeof profile !== 'string' || profile.length < 12) throw new Error('Profile identity unavailable')
+  for (let round = 0; round < 30; round++) {
+    const pids = await ourPids(profile)
+    if (pids.length === 0) return
+    for (const pid of pids) {
+      if (await isOurs(pid, profile)) {
+        try { process.kill(pid, 'SIGKILL') } catch { /* exited in between */ }
+      }
+    }
+    await sleep(100)
+  }
+  throw new Error('Chromium process tree survived cleanup')
+}
 let failedCheckpoint = null
 let browser
 let browserClosed
+let releaseFailed = false
 async function runBrowserFixture() {
 const profile = await observedAsync('SETUP', () => mkdtemp(join(tmpdir(), 'c42-browser-')))
 try {
@@ -205,7 +247,10 @@ try {
     '--disable-background-networking', '--disable-extensions',
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1', '--no-proxy-server',
     '--user-data-dir=' + profile, '--remote-debugging-pipe', 'about:blank',
-  ], {stdio:['pipe','pipe','ignore','pipe','pipe'], detached: true}))
+  ], {stdio:['pipe','pipe','ignore','pipe','pipe'], detached: true,
+       env: {...process.env, C42_RACE_OWNER: TREE_MARKER.slice('C42_RACE_OWNER='.length)}}))
+  // An asynchronous release-pipe error (e.g. EPIPE) is a cleanup failure, never uncaught.
+  browser.stdin?.on('error', () => { releaseFailed = true })
   browserClosed = new Promise(resolve => browser.once('close', resolve))
   await checkFixture(browser, origin)
 } catch (error) {
@@ -238,8 +283,18 @@ try {
         }
       }
     } else { cleanup.pipes = cleanup.close = 'NOT_REQUIRED' }
+    // The owner must have ended by killing its own group, and its release must not have failed.
+    if (cleanup.terminate === 'OK' && (releaseFailed || browser.signalCode !== 'SIGKILL')) {
+      cleanup.terminate = 'FAILED'; recordFailure('CLEANUP')
+      throw new Error('Chromium supervisor did not complete its release')
+    }
   } finally {
-    try { await cleanupAsync('server', () => server.close()) } finally { await cleanupAsync('profile', () => rm(profile, {recursive:true,force:true,maxRetries:10,retryDelay:100})) }
+    try {
+      if (browser) await cleanupAsync('tree', () => verifyTreeGone(profile))
+      else cleanup.tree = 'NOT_REQUIRED'
+    } finally {
+      try { await cleanupAsync('server', () => server.close()) } finally { await cleanupAsync('profile', () => rm(profile, {recursive:true,force:true,maxRetries:10,retryDelay:100})) }
+    }
   }
 }
 }
@@ -252,7 +307,7 @@ try {
   console.error(failedCheckpoint || 'C42_RUNNER_FAILURE')
   console.error('C42_STAGE_' + primaryStage)
   console.error('C42_FIXTURE_' + fixtureState)
-  for (const name of ['terminate', 'pipes', 'close', 'server', 'profile']) {
+  for (const name of ['terminate', 'pipes', 'close', 'tree', 'server', 'profile']) {
     console.error('C42_CLEANUP_' + name.toUpperCase() + '_' + cleanup[name])
   }
   if (cleanup.profile === 'FAILED') console.error('C42_PROFILE_ERROR_' + profileErrorCode)

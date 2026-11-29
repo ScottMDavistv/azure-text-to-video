@@ -5,12 +5,13 @@ import {readFileSync} from 'node:fs'
 import {EventEmitter} from 'node:events'
 import {setTimeout as sleep} from 'node:timers/promises'
 import {resolve} from 'node:path'
+import {readdir as realReaddir, readFile as realReadFile} from 'node:fs/promises'
 const root=resolve(new URL('../..', import.meta.url).pathname)
 const harness=readFileSync(root+'/frontend/e2e/sessionRaceHarness.mjs','utf8')
 const runner=readFileSync(root+'/frontend/e2e/run-browser-race.mjs','utf8').replace(/^import .*\n/gm,'')
 const codes=[...harness.matchAll(/checkpoint = '(C42_[A-Z_]+)'/g)].map(x=>x[1])
 const marker=(code,result='FAIL',text=result+': SECRET_SENTINEL')=>({tagName:'PRE',dataset:{result,...(code===undefined?{}:{checkpoint:code})},textContent:text})
-async function execute(markers,mode='normal',cleanupFailures=[],rmOutcomes=[]) {
+async function execute(markers,mode='normal',cleanupFailures=[],rmOutcomes=[],proc={}) {
  const boom=()=>{throw new Error('SECRET_SENTINEL')}
  const breakCleanup=name=>{if(cleanupFailures.includes(name))boom()}
  const browser=new EventEmitter(); browser.exitCode=null;browser.signalCode=null
@@ -67,16 +68,28 @@ async function execute(markers,mode='normal',cleanupFailures=[],rmOutcomes=[]) {
   })
  }
  browser.stdio=[null,null,null,input,output]
- const release=()=>{breakCleanup('terminate');browser.signalCode='SIGKILL';browser.emit('exit');if(!cleanupFailures.includes('close'))browser.emit('close')}
- browser.stdin={end:release};browser.stdout=new EventEmitter()
- browser.kills=0;browser.kill=()=>{browser.kills++}
- const context={process:{env:{},exitCode:undefined,execPath:'/synthetic/node',cwd:()=>root+'/frontend',kill:()=>{throw new Error('runner must never signal a process group')}},createServer:async()=>({listen:async()=>{if(mode==='listen')boom()},httpServer:{address:()=>({address:mode==='loopback'?'0.0.0.0':'127.0.0.1',port:34567})},close:async()=>{closed++;breakCleanup('server')}}),react:()=>{},resolve,join:(...x)=>x.join('/'),tmpdir:()=>'/synthetic',mkdtemp:async()=>{if(mode==='setup')boom();return '/synthetic/profile'},rm:fakeRm,spawn:(command,args,options)=>{if(mode==='spawn')boom();spawned.push({command,args,options});return browser},sleep:(ms,value,options)=>sleep(ms===5000&&cleanupFailures.includes('close')?1:ms,value,options),setTimeout:(fn,ms)=>setTimeout(fn,mode==='timeout'?1:ms),clearTimeout,AbortController,URL,console:{log:x=>logs.push(x),error:x=>errors.push(x)}}
+ const stdinEvents=new EventEmitter()
+ const release=()=>{breakCleanup('terminate')
+  if(mode==='release-epipe'){queueMicrotask(()=>stdinEvents.emit('error',Object.assign(new Error('SECRET_SENTINEL'),{code:'EPIPE'})))}
+  if(cleanupFailures.includes('close'))return  // supervisor ignores release and stays alive
+  if(mode==='supervisor-exit-70'){browser.exitCode=70}else{browser.signalCode='SIGKILL'}
+  browser.emit('exit');browser.emit('close')}
+ browser.stdin={end:release,on:(e,f)=>stdinEvents.on(e,f)};browser.stdout=new EventEmitter()
+ browser.kills=0;browser.kill=()=>{browser.kills++;browser.signalCode='SIGKILL';browser.emit('exit');browser.emit('close')}
+ const marker='C42_RACE_OWNER=00000000-0000-4000-8000-000000000042'
+ const procTable=new Map(Object.entries(proc.table??{}))  // pid -> environ text
+ const killed=[],reads=new Map()
+ const context={process:{env:{},exitCode:undefined,execPath:'/synthetic/node',platform:proc.platform??'linux',cwd:()=>root+'/frontend',
+  kill:(pid,signal)=>{if(!(Number.isInteger(pid)&&pid>1))throw new Error('runner must never signal a process group');killed.push([pid,signal]);if(proc.real)return process.kill(pid,signal);if(!proc.unkillable)procTable.delete(String(pid))}},
+  randomUUID:()=>'00000000-0000-4000-8000-000000000042',
+  readdir:proc.real?realReaddir:async path=>{assert.equal(path,'/proc');return ['self','1',...procTable.keys()]},
+  readFile:proc.real?realReadFile:async(path,enc)=>{const pid=path.split('/')[2];if(!procTable.has(pid))throw Object.assign(new Error('gone'),{code:'ENOENT'});if(proc.reused?.includes(pid)){const n=(reads.get(pid)??0)+1;reads.set(pid,n);if(n>1){procTable.delete(pid);return 'UNRELATED=1'}}const text=procTable.get(pid);return path.endsWith('/cmdline')?(text.includes('PROFILE')?text.replace('PROFILE','/synthetic/profile'):''):text.replace('MARK',marker).replace('PROFILE','')},createServer:async()=>({listen:async()=>{if(mode==='listen')boom()},httpServer:{address:()=>({address:mode==='loopback'?'0.0.0.0':'127.0.0.1',port:34567})},close:async()=>{closed++;breakCleanup('server')}}),react:()=>{},resolve,join:(...x)=>x.join('/'),tmpdir:()=>'/synthetic',mkdtemp:async()=>{if(mode==='setup')boom();return '/synthetic/profile'},rm:fakeRm,spawn:(command,args,options)=>{if(mode==='spawn')boom();spawned.push({command,args,options});return browser},sleep:(ms,value,options)=>sleep(ms===5000&&cleanupFailures.includes('close')?1:ms,value,options),setTimeout:(fn,ms)=>setTimeout(fn,mode==='timeout'?1:ms),clearTimeout,AbortController,URL,console:{log:x=>logs.push(x),error:x=>errors.push(x)}}
  await vm.runInNewContext('(async()=>{'+runner+'})()',context)
  assert.equal(cleaned,mode==='setup'?0:1);assert.equal(closed,mode==='setup'?0:1)
  assert.ok(![...logs,...errors].join('').includes('SECRET_SENTINEL'))
  const diagnostics=errors.slice(1)
- for(const code of diagnostics)assert.match(code,/^C42_(STAGE_(SETUP|LISTEN|LOOPBACK|SPAWN|EARLY_EXIT|PIPE|FRAME_LIMIT|FRAME_PARSE|CDP_COMMAND|INTERCEPTION|EGRESS|NAVIGATION|EVALUATION|MARKER|TIMEOUT|FIXTURE_FAIL|CLEANUP|UNKNOWN)|PROFILE_ERROR_(EBUSY|EMFILE|ENFILE|ENOTEMPTY|EPERM|EACCES|EROFS|EIO|UNKNOWN)|FIXTURE_(NOT_OBSERVED|PENDING|PASS|FAIL|INVALID)|CLEANUP_(TERMINATE|PIPES|CLOSE|SERVER|PROFILE)_(NOT_REQUIRED|OK|FAILED|NOT_COMPLETED))$/)
- return {logs,errors:errors.slice(0,1),diagnostics,exit:context.process.exitCode,rmAttempts,retryWaits,spawned,browser}
+ for(const code of diagnostics)assert.match(code,/^C42_(STAGE_(SETUP|LISTEN|LOOPBACK|SPAWN|EARLY_EXIT|PIPE|FRAME_LIMIT|FRAME_PARSE|CDP_COMMAND|INTERCEPTION|EGRESS|NAVIGATION|EVALUATION|MARKER|TIMEOUT|FIXTURE_FAIL|CLEANUP|UNKNOWN)|PROFILE_ERROR_(EBUSY|EMFILE|ENFILE|ENOTEMPTY|EPERM|EACCES|EROFS|EIO|UNKNOWN)|FIXTURE_(NOT_OBSERVED|PENDING|PASS|FAIL|INVALID)|CLEANUP_(TERMINATE|PIPES|CLOSE|TREE|SERVER|PROFILE)_(NOT_REQUIRED|OK|FAILED|NOT_COMPLETED))$/)
+ return {logs,errors:errors.slice(0,1),diagnostics,exit:context.process.exitCode,rmAttempts,retryWaits,spawned,browser,killed}
 }
 for(const code of codes) test('known '+code,async()=>{
  const r=await execute([marker(code)]);assert.deepEqual(r.errors,[code]);assert.equal(r.logs.length,0);assert.equal(r.exit,1)
@@ -189,10 +202,10 @@ test('supervisor status bytes map to the existing failure stages without browser
  const e=await execute([marker(undefined,'PASS','PASS: done')],'supervisor-e')
  assert.equal(e.exit,1);assert.equal(e.diagnostics[0],'C42_STAGE_SPAWN')
 })
-test('a supervisor that does not close is killed directly, only while still unreaped',async()=>{
+test('a supervisor that ignores release is killed directly, once, while still unreaped',async()=>{
  const r=await execute([marker(undefined,'PASS','PASS: done')],'normal',['close'])
  assert.equal(r.exit,1);assert.ok(r.diagnostics.includes('C42_CLEANUP_CLOSE_FAILED'))
- assert.equal(r.browser.kills,0)  // fake marks SIGKILL on release, so it is no longer unreaped
+ assert.equal(r.browser.kills,1)
 })
 
 // Real processes (Linux): the supervisor owns the group until released.
@@ -255,4 +268,84 @@ test('real: if the runner dies, the supervisor sees stdin EOF and kills its grou
  sup.s.stdin.destroy()  // same EOF the supervisor gets when the runner process exits
  await sup.closed
  assert.ok(await until(()=>!alive(chrome)&&!alive(helper)))
+})
+
+const PASSM=()=>[marker(undefined,'PASS','PASS: done')]
+test('PASS requires the marked process tree to be gone; survivors are killed by verified PID',async()=>{
+ const r=await execute(PASSM(),'normal',[],[],{table:{'4242':'A=1\0MARK\0','4343':'MARK','5000':'UNRELATED=1'}})
+ assert.equal(r.exit,undefined);assert.equal(r.logs.length,1)
+ assert.equal(JSON.stringify(r.killed.map(k=>k[0]).sort()),JSON.stringify([4242,4343]))
+ assert.ok(r.killed.every(([,sig])=>sig==='SIGKILL'))
+})
+test('an unkillable survivor fails cleanup with a fixed code, even after a PASS marker',async()=>{
+ const r=await execute(PASSM(),'normal',[],[],{table:{'4242':'MARK'},unkillable:true})
+ assert.equal(r.exit,1);assert.equal(r.logs.length,0)
+ assert.ok(r.diagnostics.includes('C42_CLEANUP_TREE_FAILED'));assert.equal(r.diagnostics[0],'C42_STAGE_CLEANUP')
+})
+test('without /proc verification the runner fails closed',async()=>{
+ const r=await execute(PASSM(),'normal',[],[],{platform:'darwin'})
+ assert.equal(r.exit,1);assert.ok(r.diagnostics.includes('C42_CLEANUP_TREE_FAILED'))
+})
+test('a supervisor that exits by status (e.g. 70) instead of its own SIGKILL fails cleanup',async()=>{
+ const r=await execute(PASSM(),'supervisor-exit-70')
+ assert.equal(r.exit,1);assert.ok(r.diagnostics.includes('C42_CLEANUP_TERMINATE_FAILED'))
+ assert.ok(r.diagnostics.includes('C42_CLEANUP_TREE_OK'))  // the tree check still ran
+})
+test('an asynchronous EPIPE on the release pipe becomes a fixed cleanup failure, not an uncaught error',async()=>{
+ let uncaught=null;const onUncaught=e=>{uncaught=e};process.on('uncaughtException',onUncaught)
+ try{
+  const r=await execute(PASSM(),'release-epipe')
+  assert.equal(r.exit,1);assert.ok(r.diagnostics.includes('C42_CLEANUP_TERMINATE_FAILED'))
+  assert.ok(![...r.logs,...r.errors,...r.diagnostics].join('').includes('SECRET_SENTINEL'))
+ }finally{process.off('uncaughtException',onUncaught)}
+ assert.equal(uncaught,null)
+})
+
+// Real processes: the runner's own tree check, with real /proc and real signals.
+const RUN_MARK='00000000-0000-4000-8000-000000000042'
+test('real: a helper that escaped into its own session is found by its marker and killed before PASS',{skip:process.platform!=='linux'},async()=>{
+ const helper=realSpawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore',detached:true,env:{...process.env,C42_RACE_OWNER:RUN_MARK}})
+ try{
+  assert.ok(await until(()=>alive(helper.pid)))
+  const r=await execute(PASSM(),'normal',[],[],{real:true})
+  assert.equal(r.exit,undefined);assert.ok(r.killed.some(([pid])=>pid===helper.pid))
+  assert.ok(await until(()=>!alive(helper.pid)))
+ }finally{try{process.kill(helper.pid,'SIGKILL')}catch{}}
+})
+test('real: after the supervisor is killed externally, its orphaned group is still torn down',{skip:process.platform!=='linux'},async()=>{
+ const s=realSpawn(process.execPath,['-e',supervisorSource,process.execPath,fakeChrome(false)],{stdio:['pipe','pipe','ignore','pipe','pipe'],detached:true,env:{...process.env,C42_RACE_OWNER:RUN_MARK}})
+ let pids='';s.stdio[4].on('data',c=>{pids+=c})
+ const got=()=>pids.trim().split(/\s+/).map(Number).filter(Boolean)
+ try{
+  assert.ok(await until(()=>got().length===2));const [chrome,helper]=got()
+  s.kill('SIGKILL');await new Promise(r=>s.once('exit',r))   // owner dies without releasing; orphans keep the pipes open
+  assert.ok(alive(chrome)&&alive(helper))                     // orphans survive the owner
+  const r=await execute(PASSM(),'normal',[],[],{real:true})
+  assert.equal(r.exit,undefined)
+  assert.ok(await until(()=>!alive(chrome)&&!alive(helper)))
+ }finally{for(const pid of got())try{process.kill(pid,'SIGKILL')}catch{}}
+})
+test('real: a broken status pipe does not kill the supervisor; it still owns and releases its group',{skip:process.platform!=='linux'},async()=>{
+ const sup=startSupervisor(process.execPath,[fakeChrome(true)])
+ try{
+  assert.ok(await until(()=>sup.pids().length===2));const [,helper]=sup.pids()
+  sup.s.stdout.destroy()                 // the runner stops reading status: writes now EPIPE
+  await sleep(600)                       // fake Chromium exits; the supervisor reports X into a broken pipe
+  assert.equal(sup.s.exitCode,null);assert.equal(sup.s.signalCode,null)
+  assert.ok(alive(helper))
+  sup.s.stdin.end();await sup.closed
+  assert.ok(await until(()=>!alive(helper)))
+ }finally{if(sup.s.exitCode===null&&sup.s.signalCode===null)sup.s.stdin.end()}
+})
+
+test('a PID that stops carrying the marker between scan and signal is never signalled',async()=>{
+ const r=await execute(PASSM(),'normal',[],[],{table:{'4242':'MARK','4343':'MARK'},reused:['4343']})
+ assert.equal(r.exit,undefined)
+ assert.equal(JSON.stringify(r.killed.map(k=>k[0])),JSON.stringify([4242]))
+})
+
+test('a process naming this run\'s profile directory is ours even without the marker',async()=>{
+ const r=await execute(PASSM(),'normal',[],[],{table:{'4242':'PROFILE','5000':'/synthetic/other-profile'}})
+ assert.equal(r.exit,undefined)
+ assert.equal(JSON.stringify(r.killed.map(k=>k[0])),JSON.stringify([4242]))
 })
