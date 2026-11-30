@@ -244,20 +244,17 @@ def test_real_deployed_job_cli_prints_template(tmp_path, capsys):
     assert json.loads(out.out)["containers"][0]["args"][1:3] == ["--run", "--enable-paid-run"]
 
 
-@pytest.mark.parametrize("dapr", [{"enabled": True}, {"enabled": False}, "", "x", [], ["x"]])
-def test_dapr_must_be_null_or_empty_object(dapr):
+@pytest.mark.parametrize("dapr", [{"enabled": True}, {"enabled": False}, {}, "", "x", [], ["x"], 0, False])
+def test_dapr_must_be_exactly_null(dapr):
     job = real_job()
     job["properties"]["configuration"]["dapr"] = dapr
-    if dapr in ("", []):     # empty of any kind is accepted, as for the other empty-only fields
-        st.build(job, expected_image=REAL_IMAGE, **IDS)
-        return
     with pytest.raises(st.Hold, match="unexpected job configuration fields"):
         st.build(job, expected_image=REAL_IMAGE, **IDS)
 
 
-def test_dapr_empty_object_is_accepted():
+def test_dapr_absent_is_still_accepted():
     job = real_job()
-    job["properties"]["configuration"]["dapr"] = {}
+    del job["properties"]["configuration"]["dapr"]
     st.build(job, expected_image=REAL_IMAGE, **IDS)
 
 

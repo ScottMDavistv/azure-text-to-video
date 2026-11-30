@@ -50,7 +50,7 @@ LOCATIONS = ("eastus", "East US")   # the two spellings ARM returns; nothing els
 # Fields Azure may return for these objects; anything else, or any of the "empty" ones
 # carrying a value, is a HOLD.
 CONFIG_KEYS = {"triggerType", "replicaTimeout", "replicaRetryLimit", "manualTriggerConfig", "secrets", "registries"}
-CONFIG_EMPTY = {"scheduleTriggerConfig", "eventTriggerConfig", "identitySettings", "dapr"}   # the live API returns dapr: null
+CONFIG_EMPTY = {"scheduleTriggerConfig", "eventTriggerConfig", "identitySettings"}
 SECRET_KEYS = {"name", "keyVaultUrl", "identity"}
 SECRET_EMPTY = {"value"}
 REGISTRY_KEYS = {"server", "identity"}
@@ -120,7 +120,9 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     require(same_id(props.get("environmentId"), ENVIRONMENT_ID), "job environment is not cae-textvideo-dev")
     require(props.get("workloadProfileName") == WORKLOAD_PROFILE, "workload profile is not Consumption")
     config = props.get("configuration")
-    require(exact_fields(config, CONFIG_KEYS, CONFIG_EMPTY), "unexpected job configuration fields")
+    # The live API returns configuration.dapr = null for this job; only exactly null is accepted.
+    require(exact_fields({k: v for k, v in config.items() if not (k == "dapr" and v is None)}, CONFIG_KEYS, CONFIG_EMPTY),
+            "unexpected job configuration fields")
     require(config.get("triggerType") == "Manual", "trigger is not Manual")
     require(config.get("replicaRetryLimit") == 0, "retry limit is not 0")
     require(config.get("replicaTimeout") == 1800, "replica timeout is not 1800")
