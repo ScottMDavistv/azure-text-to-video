@@ -50,7 +50,7 @@ LOCATIONS = ("eastus", "East US")   # the two spellings ARM returns; nothing els
 # Fields Azure may return for these objects; anything else, or any of the "empty" ones
 # carrying a value, is a HOLD.
 CONFIG_KEYS = {"triggerType", "replicaTimeout", "replicaRetryLimit", "manualTriggerConfig", "secrets", "registries"}
-CONFIG_EMPTY = {"scheduleTriggerConfig", "eventTriggerConfig", "identitySettings"}
+CONFIG_EMPTY = {"scheduleTriggerConfig", "eventTriggerConfig", "identitySettings", "dapr"}   # the live API returns dapr: null
 SECRET_KEYS = {"name", "keyVaultUrl", "identity"}
 SECRET_EMPTY = {"value"}
 REGISTRY_KEYS = {"server", "identity"}
@@ -157,7 +157,7 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     res = c.get("resources")
     require(isinstance(res, dict) and set(res) <= {"cpu", "memory", "ephemeralStorage"}
             and res.get("cpu") == 0.5 and res.get("memory") == "1Gi"
-            and res.get("ephemeralStorage") in (None, "2Gi"), "resources are not 0.5 vCPU / 1Gi")
+            and res.get("ephemeralStorage") in (None, "", "2Gi"), "resources are not 0.5 vCPU / 1Gi")   # '' = unset (live API)
 
     env = c.get("env")
     require(isinstance(env, list) and all(isinstance(e, dict) for e in env), "env malformed")

@@ -212,3 +212,70 @@ def test_tool_matches_the_reviewed_bicep_env():
     assert "{ name: 'FAL_KEY', secretRef: 'fal-api-key' }" in text
     assert "'one_clip_pilot_cli.py'\n            '--check'" in text
     assert st.JOB_NAME in text and f"name: '{st.CONTAINER}'" in text
+
+
+# --- The real deployed pilot job, read back with `az containerapp job show -o json` on 2026-11-29
+# (B8 apply). It carries fields the hand-made model above did not: configuration.dapr = null and
+# resources.ephemeralStorage = "". No secret values: the Fal key is a Key Vault reference.
+REAL_IMAGE = ("acrtextvideo1794671698.azurecr.io/textvideo-worker@sha256:"
+              "750e19a057ae88044c59faba6c308169717f05a0c77b49b3448e1200e55ccb13")
+
+
+def real_job():
+    return json.loads((ROOT / "backend/tests/fixtures/r3_pilot_job_show_2026-11-29.json").read_text(encoding="utf-8"))
+
+
+def test_real_deployed_job_builds_with_only_args_and_switches_changed():
+    job = real_job()
+    assert job["properties"]["configuration"]["dapr"] is None
+    assert job["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] == ""
+    out = st.build(job, expected_image=REAL_IMAGE, **IDS)
+    tpl = job["properties"]["template"]
+    assert sorted(st.changed_paths(tpl, out)) == st.expected_paths(tpl)
+    assert out["containers"][0]["resources"] == {"cpu": 0.5, "ephemeralStorage": "", "memory": "1Gi"}
+
+
+def test_real_deployed_job_cli_prints_template(tmp_path, capsys):
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(real_job()), encoding="utf-8")
+    assert st.main(["--job-json", str(path), "--expected-image", REAL_IMAGE, "--job-id", IDS["job_id"],
+                    "--project-id", IDS["project_id"], "--owner-id", IDS["owner_id"]]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out)["containers"][0]["args"][1:3] == ["--run", "--enable-paid-run"]
+
+
+@pytest.mark.parametrize("dapr", [{"enabled": True}, {"enabled": False}, "", "x", [], ["x"]])
+def test_dapr_must_be_null_or_empty_object(dapr):
+    job = real_job()
+    job["properties"]["configuration"]["dapr"] = dapr
+    if dapr in ("", []):     # empty of any kind is accepted, as for the other empty-only fields
+        st.build(job, expected_image=REAL_IMAGE, **IDS)
+        return
+    with pytest.raises(st.Hold, match="unexpected job configuration fields"):
+        st.build(job, expected_image=REAL_IMAGE, **IDS)
+
+
+def test_dapr_empty_object_is_accepted():
+    job = real_job()
+    job["properties"]["configuration"]["dapr"] = {}
+    st.build(job, expected_image=REAL_IMAGE, **IDS)
+
+
+@pytest.mark.parametrize("storage", [" ", "4Gi", "1Gi", 0, False, ["2Gi"]])
+def test_ephemeral_storage_only_unset_empty_or_2gi(storage):
+    job = real_job()
+    job["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] = storage
+    with pytest.raises(st.Hold, match="resources"):
+        st.build(job, expected_image=REAL_IMAGE, **IDS)
+
+
+def test_real_job_with_a_switch_on_or_live_args_holds():
+    job = real_job()
+    c = job["properties"]["template"]["containers"][0]
+    next(e for e in c["env"] if e["name"] == "ENABLE_FAL_ONE_CLIP")["value"] = "true"
+    with pytest.raises(st.Hold):
+        st.build(job, expected_image=REAL_IMAGE, **IDS)
+    job = real_job()
+    job["properties"]["template"]["containers"][0]["args"] = ["one_clip_pilot_cli.py", "--run"]
+    with pytest.raises(st.Hold):
+        st.build(job, expected_image=REAL_IMAGE, **IDS)
