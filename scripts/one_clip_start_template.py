@@ -120,7 +120,10 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     require(same_id(props.get("environmentId"), ENVIRONMENT_ID), "job environment is not cae-textvideo-dev")
     require(props.get("workloadProfileName") == WORKLOAD_PROFILE, "workload profile is not Consumption")
     config = props.get("configuration")
-    require(exact_fields(config, CONFIG_KEYS, CONFIG_EMPTY), "unexpected job configuration fields")
+    require(isinstance(config, dict), "unexpected job configuration fields")
+    # The live API returns configuration.dapr = null for this job; only exactly null is accepted.
+    require(exact_fields({k: v for k, v in config.items() if not (k == "dapr" and v is None)}, CONFIG_KEYS, CONFIG_EMPTY),
+            "unexpected job configuration fields")
     require(config.get("triggerType") == "Manual", "trigger is not Manual")
     require(config.get("replicaRetryLimit") == 0, "retry limit is not 0")
     require(config.get("replicaTimeout") == 1800, "replica timeout is not 1800")
@@ -157,7 +160,7 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     res = c.get("resources")
     require(isinstance(res, dict) and set(res) <= {"cpu", "memory", "ephemeralStorage"}
             and res.get("cpu") == 0.5 and res.get("memory") == "1Gi"
-            and res.get("ephemeralStorage") in (None, "2Gi"), "resources are not 0.5 vCPU / 1Gi")
+            and res.get("ephemeralStorage") in (None, "", "2Gi"), "resources are not 0.5 vCPU / 1Gi")   # '' = unset (live API)
 
     env = c.get("env")
     require(isinstance(env, list) and all(isinstance(e, dict) for e in env), "env malformed")
