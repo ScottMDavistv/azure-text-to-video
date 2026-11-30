@@ -276,3 +276,20 @@ def test_real_job_with_a_switch_on_or_live_args_holds():
     job["properties"]["template"]["containers"][0]["args"] = ["one_clip_pilot_cli.py", "--run"]
     with pytest.raises(st.Hold):
         st.build(job, expected_image=REAL_IMAGE, **IDS)
+
+
+@pytest.mark.parametrize("config", ["missing", None, [], "x", 0])
+def test_malformed_configuration_is_a_controlled_hold(config, tmp_path, capsys):
+    job = real_job()
+    if config == "missing":
+        del job["properties"]["configuration"]
+    else:
+        job["properties"]["configuration"] = config
+    with pytest.raises(st.Hold, match="unexpected job configuration fields"):
+        st.build(job, expected_image=REAL_IMAGE, **IDS)
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(job), encoding="utf-8")
+    assert st.main(["--job-json", str(path), "--expected-image", REAL_IMAGE, "--job-id", IDS["job_id"],
+                    "--project-id", IDS["project_id"], "--owner-id", IDS["owner_id"]]) == 2
+    out = capsys.readouterr()
+    assert out.out == "" and out.err.strip() == "HOLD: unexpected job configuration fields; no template written"

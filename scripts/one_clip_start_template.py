@@ -120,6 +120,7 @@ def build(job, *, expected_image, job_id, project_id, owner_id):
     require(same_id(props.get("environmentId"), ENVIRONMENT_ID), "job environment is not cae-textvideo-dev")
     require(props.get("workloadProfileName") == WORKLOAD_PROFILE, "workload profile is not Consumption")
     config = props.get("configuration")
+    require(isinstance(config, dict), "unexpected job configuration fields")
     # The live API returns configuration.dapr = null for this job; only exactly null is accepted.
     require(exact_fields({k: v for k, v in config.items() if not (k == "dapr" and v is None)}, CONFIG_KEYS, CONFIG_EMPTY),
             "unexpected job configuration fields")
