@@ -630,3 +630,11 @@ def test_claim_rows_are_excluded_from_job_listings(api):
             return iter([])
     list_jobs(table=Recorder(), limit=10)
     assert "RowKey lt '~'" in seen["filter"]
+
+
+def test_malformed_claim_timestamp_is_treated_as_expired_not_a_500(api, clock):
+    client, table, _ = api
+    create(client, prompt="Bad stamp")
+    [key] = [k for k in table.rows if k[1].startswith("~dedupe:")]
+    table.rows[key]["createdAtEpoch"] = "not-a-number"
+    assert client.post(f"/projects/{PID}/jobs", json={"prompt": "Bad stamp"}).status_code == 201
