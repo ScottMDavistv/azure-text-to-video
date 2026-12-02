@@ -16,6 +16,29 @@ class ClipMediaRejected(RuntimeError):
     pass
 
 
+# R4 A20.1 (D7, provisional): an H.264 stream that signals no pixel aspect ratio
+# at all is accepted only at exactly 1280x720 (checked by the caller). "No
+# signal" must be consistent everywhere: stream SAR and DAR both unspecified,
+# no container override, and every Annex-B decoded frame unspecified. Any
+# explicit non-1:1 value, or any mix of specified and unspecified, is rejected.
+_UNSPECIFIED = object()
+_SQUARE = '1:1'
+
+
+def _aspect(entry, key):
+    """Classify one SAR/DAR field as square, unspecified or explicit."""
+    if not isinstance(entry, dict):
+        raise ClipMediaRejected('H264 aspect evidence unavailable')
+    if key not in entry:
+        return _UNSPECIFIED
+    value = entry[key]
+    if type(value) is not str:
+        raise ClipMediaRejected('H264 square-pixel evidence rejected')
+    if value in ('N/A', '0:1'):
+        return _UNSPECIFIED
+    return value
+
+
 def _limits():
     resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
     resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
@@ -38,7 +61,7 @@ def _tool(args, directory, *, stdin=subprocess.DEVNULL):
 
 
 
-def _h264_square_pixels(path, directory, frame_count):
+def _h264_square_pixels(path, directory, frame_count, *, allow_unspecified=False):
     # MP4 pasp can override even decoded frame SAR. Demux without re-encoding,
     # then decode elementary H.264 independently of all container aspect metadata.
     # Raw bytes travel only through a bounded OS pipe, not a large temporary file.
@@ -57,10 +80,13 @@ def _h264_square_pixels(path, directory, frame_count):
                 '-of','json','pipe:0'],directory,stdin=producer.stdout))['frames']
             if producer.wait(timeout=1) != 0:
                 raise ClipMediaRejected('H264 aspect evidence rejected')
-            # Missing/unspecified VUI SAR is not evidence of square pixels.
             # Every decoded frame must agree, including any later SPS changes.
-            if (not isinstance(frames, list) or len(frames) != frame_count
-                    or any(frame.get('sample_aspect_ratio') != '1:1' for frame in frames)):
+            # Unspecified VUI SAR is accepted only when the caller has already
+            # proven the whole file is consistently unsignalled at 1280x720.
+            if not isinstance(frames, list) or len(frames) != frame_count:
+                raise ClipMediaRejected('H264 square-pixel evidence rejected')
+            seen = {_aspect(frame, 'sample_aspect_ratio') for frame in frames}
+            if seen != {_SQUARE} and not (allow_unspecified and seen == {_UNSPECIFIED}):
                 raise ClipMediaRejected('H264 square-pixel evidence rejected')
         except ClipMediaRejected:
             raise
@@ -107,10 +133,14 @@ def validate_one_clip(data):
                 raise ClipMediaRejected('Media profile rejected')
             v = video[0]
             video_duration = float(v['duration'])
+            sar = _aspect(v, 'sample_aspect_ratio')
+            dar = _aspect(v, 'display_aspect_ratio')
+            square = sar == _SQUARE and dar == '16:9'
+            # Width/height are already pinned to exactly 1280x720 above.
+            unsignalled = sar is _UNSPECIFIED and dar is _UNSPECIFIED
             if (not math.isfinite(video_duration) or not 4.8 <= video_duration <= 5.2
                     or v.get('pix_fmt') != 'yuv420p'
-                    or v.get('sample_aspect_ratio') != '1:1'
-                    or v.get('display_aspect_ratio') != '16:9'
+                    or not (square or unsignalled)
                     or any(float(side.get('rotation', 0)) != 0 for side in v.get('side_data_list', []))):
                 raise ClipMediaRejected('Video track profile rejected')
             for stream in audio:
@@ -155,11 +185,12 @@ def validate_one_clip(data):
                 end = start + span
             if not 4.8 <= end <= 5.2 or abs(end - video_duration) > 0.05:
                 raise ClipMediaRejected('Decoded video duration rejected')
-            _h264_square_pixels(path, temp, len(decoded))
+            _h264_square_pixels(path, temp, len(decoded), allow_unspecified=unsignalled)
             _tool(['/usr/bin/ffmpeg','-v','error','-xerror','-nostdin','-threads','1',
                 '-protocol_whitelist','file,pipe','-i',str(path),'-map','0','-f','null','-'],temp)
         return {'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data),
-                'width':1280,'height':720,'duration_ms':round(end*1000),'codec':'h264'}
+                'width':1280,'height':720,'duration_ms':round(end*1000),'codec':'h264',
+                'pixel_aspect':'square' if square else 'unsignalled-1280x720'}
     except ClipMediaRejected:raise
     except Exception:raise ClipMediaRejected('Media profile rejected') from None
 
@@ -189,6 +220,7 @@ def persist_one_clip(*,job_id,project_id,owner_id,expected,jobs_table,authorize_
     if current.get('blobName') and (current['blobName']!=blob or current.get('artifactSha256')!=metadata['sha256']):
         raise OneClipHeld('Artifact conflict')
     jobs_table.update_entity(entity={**dict(current),'blobName':blob,'artifactSha256':metadata['sha256'],
-        'artifactBytes':metadata['bytes'],'artifactProfile':PROFILE,'billingStatus':'awaiting_verified_charge'},
+        'artifactBytes':metadata['bytes'],'artifactProfile':PROFILE,
+        'artifactPixelAspect':metadata['pixel_aspect'],'billingStatus':'awaiting_verified_charge'},
         mode=UpdateMode.REPLACE,etag=etag(current),match_condition=MatchConditions.IfNotModified)
     return {'status':'awaiting_verified_charge','event':'one_clip_artifact_verified'}

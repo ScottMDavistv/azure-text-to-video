@@ -232,3 +232,118 @@ def test_h264_demux_unavailable_fails_closed(monkeypatch,clip):
     monkeypatch.setattr(one_clip_media.subprocess,'Popen',unavailable)
     with pytest.raises(ClipMediaRejected) as error:validate_one_clip(clip)
     assert str(error.value)=='H264 aspect evidence unavailable'
+
+
+# --- R4 A20.1 (D7, provisional): unsignalled SAR accepted only at exactly 1280x720.
+
+def _render(path, *, size='1280x720', sar='0', audio=True, extra=()):
+    cmd = ['/usr/bin/ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
+           'color=c=blue:s=' + size + ':r=30:d=5']
+    if audio:
+        cmd += ['-f', 'lavfi', '-i', 'sine=d=5:r=44100']
+    cmd += ['-vf', 'setsar=' + sar, '-c:v', 'libx264', '-threads', '1',
+            '-pix_fmt', 'yuv420p']
+    if audio:
+        cmd += ['-c:a', 'aac', '-shortest']
+    cmd += list(extra) + [str(path)]
+    subprocess.run(cmd, check=True, timeout=60, capture_output=True,
+                   env={'PATH': '/usr/bin:/bin'})
+    return path.read_bytes()
+
+
+def _stream_aspect(path, directory):
+    import json
+    import one_clip_media
+    return json.loads(one_clip_media._tool(['/usr/bin/ffprobe', '-v', 'error',
+        '-select_streams', 'v:0', '-show_entries',
+        'stream=sample_aspect_ratio,display_aspect_ratio', '-of', 'json',
+        str(path)], directory))['streams'][0]
+
+
+def test_unsignalled_sar_at_exact_1280x720_is_accepted(tmp_path):
+    # Shape of Fal's real Wan 2.6 output (A10): H.264 + AAC, 30 fps, no SAR/DAR anywhere.
+    path = tmp_path / 'wan-shape.mp4'
+    data = _render(path)
+    stream = _stream_aspect(path, tmp_path)
+    assert stream.get('sample_aspect_ratio', 'N/A') in ('N/A', '0:1')
+    assert stream.get('display_aspect_ratio', 'N/A') in ('N/A', '0:1')
+    result = validate_one_clip(data)
+    assert result['pixel_aspect'] == 'unsignalled-1280x720'
+    assert (result['width'], result['height'], result['duration_ms']) == (1280, 720, 5000)
+    assert result['sha256'] == hashlib.sha256(data).hexdigest()
+
+
+def test_square_clip_still_reports_square(clip):
+    assert validate_one_clip(clip)['pixel_aspect'] == 'square'
+
+
+@pytest.mark.parametrize('size', ['1920x1080', '1280x718', '1278x720'])
+def test_unsignalled_sar_at_other_sizes_is_rejected(tmp_path, size):
+    data = _render(tmp_path / 'other.mp4', size=size)
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(data)
+
+
+@pytest.mark.parametrize('sar', ['4/3', '32/27'])
+def test_explicit_non_square_sar_still_rejected(tmp_path, sar):
+    data = _render(tmp_path / 'nonsquare.mp4', sar=sar)
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(data)
+
+
+def test_unsignalled_stream_with_container_square_override_rejected(tmp_path):
+    # Container says square (pasp/aspect) but the H.264 SPS says nothing: a mix
+    # of specified and unspecified evidence must still fail closed.
+    source = tmp_path / 'nosar.mp4'
+    _render(source)
+    target = tmp_path / 'override.mp4'
+    subprocess.run(['/usr/bin/ffmpeg', '-v', 'error', '-nostdin', '-i', str(source),
+                    '-c', 'copy', '-aspect', '16:9', str(target)], check=True,
+                   timeout=30, capture_output=True, env={'PATH': '/usr/bin:/bin'})
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(target.read_bytes())
+
+
+@pytest.mark.parametrize('fault', ['frame_square', 'frame_nonsquare', 'frame_wrong_type',
+                                   'stream_dar_only', 'stream_sar_only'])
+def test_unsignalled_mixed_evidence_fails_closed(monkeypatch, tmp_path, fault):
+    import json
+    import one_clip_media
+    data = _render(tmp_path / 'nosar.mp4')
+    original = one_clip_media._tool
+
+    def probe(args, directory, **kwargs):
+        out = original(args, directory, **kwargs)
+        value = json.loads(out)
+        if '-f' in args and 'h264' in args:
+            frames = value['frames']
+            if fault == 'frame_square':
+                frames[3]['sample_aspect_ratio'] = '1:1'
+            if fault == 'frame_nonsquare':
+                frames[-1]['sample_aspect_ratio'] = '4:3'
+            if fault == 'frame_wrong_type':
+                frames[0]['sample_aspect_ratio'] = 1
+        elif 'stream=codec_type,codec_name,width,height,duration,sample_rate,pix_fmt,sample_aspect_ratio,display_aspect_ratio:stream_side_data=rotation' in ','.join(args):
+            video = [s for s in value['streams'] if s.get('codec_type') == 'video'][0]
+            if fault == 'stream_dar_only':
+                video['display_aspect_ratio'] = '16:9'
+            if fault == 'stream_sar_only':
+                video['sample_aspect_ratio'] = '1:1'
+        return json.dumps(value).encode()
+
+    monkeypatch.setattr(one_clip_media, '_tool', probe)
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(data)
+
+
+def test_unsignalled_clip_persists_with_aspect_provenance(monkeypatch, tmp_path):
+    data = _render(tmp_path / 'nosar.mp4')
+    args, wire = context(monkeypatch)
+    container = Container()
+    args.update(artifact_writer=PrivateOneClipWriter(container),
+                media_session=Download(data))
+    assert process_one_clip_job(**args)['status'] == 'awaiting_verified_charge'
+    row = args['jobs_table'].rows['video', args['job_id']]
+    assert row['artifactPixelAspect'] == 'unsignalled-1280x720'
+    assert row['artifactSha256'] == hashlib.sha256(data).hexdigest()
+    assert container.writes == 1 and sum(c[0] == 'POST' for c in wire.calls) == 1
