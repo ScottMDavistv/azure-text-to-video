@@ -186,10 +186,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
 
   // Scott 2026-12-02: the same exact prompt within 60 s is asked first.
   const [duplicate, setDuplicate] = useState<{ project: string; prompt: string; job_id: string; seconds_ago: number } | null>(null)
-  // R4-16: the question is about the last 60 s; it closes itself after that.
+  // R4-16: the question is about the last 60 s; it closes when that window ends.
   useEffect(() => {
     if (!duplicate) return
-    const timer = setTimeout(() => setDuplicate(null), 60_000)
+    const timer = setTimeout(() => setDuplicate(null), Math.max(0, 60 - duplicate.seconds_ago) * 1000)
     return () => clearTimeout(timer)
   }, [duplicate])
   async function create(event: React.FormEvent<HTMLFormElement>) {
@@ -305,7 +305,22 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       // Recovery never queues automatically. A recovered created job may be
       // queued separately through the existing, known-ID queue action.
     } catch (cause) {
-      if (task.current()) setError(displayError(cause))
+      if (!task.current()) return
+      // Pre-review Low: a duplicate or contention 409 is a definite no-write for
+      // this operation (the server checks the operation's own job first), so
+      // the uncertain hold is released instead of locking the project.
+      const definite = cause instanceof Error && ('duplicate' in cause || 'contention' in cause)
+      if (definite) {
+        forgetCreation(pending)
+        setUncertainProjects(previous => {
+          const next = new Set(previous)
+          next.delete(pending.project)
+          return next
+        })
+        const earlier = (cause as { duplicate?: { job_id: string; seconds_ago: number } }).duplicate
+        if (earlier) { setDuplicate({ project: pending.project, prompt: pending.prompt, ...earlier }); return }
+      }
+      setError(displayError(cause))
     } finally {
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
@@ -421,10 +436,14 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     const task = begin()
     setBusy(true)
     try {
+      const account = accountIdentity
       const readBack = await api.status(project, draft.job_id, task.controller.signal)
-      if (!task.current()) return
+      if (!task.current() || (await getSignedInAccount())?.homeAccountId !== account) return
+      const saved = draft.prompt
       setJob(readBack)
-      setDraftText(readBack.prompt)
+      // Pre-review Low: text that differs from the last saved draft is the
+      // owner's unsaved work and is kept; an untouched editor follows the server.
+      setDraftText(current => current !== saved ? current : readBack.prompt)
       setDismissed(new Set())
       setAnswers({ key: '', responses: new Map() })
       setReviewState('review')

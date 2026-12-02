@@ -126,7 +126,10 @@ def create_job_with_claim(table, job, project_id, user_id, *, confirmed, now=Non
         except ResourceNotFoundError:
             prior = None
         if prior is not None and prior.get("jobId") != job["RowKey"] and not confirmed:
-            age = now - float(prior.get("createdAtEpoch", 0))
+            try:
+                age = now - float(prior.get("createdAtEpoch", 0))
+            except (TypeError, ValueError):
+                age = DUPLICATE_WINDOW_SECONDS  # malformed claim: treat as expired, not a 500
             # Clock skew: a claim that appears to be from the near future is
             # still recent (R4-02); only a wildly future value is ignored.
             if -DUPLICATE_WINDOW_SECONDS <= age < DUPLICATE_WINDOW_SECONDS:
