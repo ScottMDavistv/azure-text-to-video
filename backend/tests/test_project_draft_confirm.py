@@ -667,3 +667,36 @@ def test_keyed_replay_after_a_confirmed_second_create_returns_the_original(api, 
     table.get_entity = real_get
     assert replay.status_code == 201 and replay.json()["job_id"] == original["job_id"]
     assert len(video_rows(table)) == 2
+
+
+# --- ChatGPT re-review 3, R4-03: contention answers the attempt, not the operation --
+
+def test_original_commits_after_a_recovery_got_contention(api, clock):
+    # 1. A confirmed keyed create is sent; its reply is lost and it is still
+    #    running (not yet committed).
+    # 2. The recovery attempt (same operation ID) exhausts its retries against
+    #    another writer and gets contention: nothing committed BY THAT ATTEMPT.
+    # 3. The original then commits.
+    # 4. The next recovery returns the original draft, so a client that kept
+    #    its hold (Studio does) reconciles to the stored job.
+    client, table, _ = api
+    create(client, prompt="Slow original")
+    op = str(uuid4())
+    body = {"prompt": "Slow original", "operation_id": op, "confirm_duplicate": True}
+
+    def move_claim(operations):
+        claim = [o for o in operations if o[1]["RowKey"].startswith("~")][0][1]
+        key = ("video", claim["RowKey"])
+        if key in table.rows:
+            table.versions[key] += 1
+    table.before_transaction = move_claim
+    recovery = client.post(f"/projects/{PID}/jobs", json=body)
+    assert recovery.status_code == 409
+    assert recovery.json()["detail"]["code"] == "duplicate_check_contention"
+    assert len(video_rows(table)) == 1
+    table.before_transaction = None
+    original = client.post(f"/projects/{PID}/jobs", json=body)      # the original lands
+    assert original.status_code == 201
+    again = client.post(f"/projects/{PID}/jobs", json=body)         # later recovery
+    assert again.status_code == 201 and again.json()["job_id"] == original.json()["job_id"]
+    assert len(video_rows(table)) == 2

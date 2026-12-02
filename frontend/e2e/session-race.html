@@ -35,6 +35,8 @@ window.fetch = async (url, options) => {
   if (options?.method === 'POST' && path.endsWith('/jobs')) {
     const submitted = JSON.parse(options.body);
     if (window.__raceMode === 'recover-denied') return new Response('', {status:403});
+    // Re-review 3, R4-03: recovery gets contention while the original is still saving.
+    if (window.__raceMode === 'recover-contention') return new Response(JSON.stringify({detail:{code:'duplicate_check_contention'}}), {status:409, headers:{'Content-Type':'application/json'}});
     if (['create-uncertain','create-recover','create-uncertain-fast'].includes(window.__raceMode)) {
       const prior = window.__raceDurableRows.find(row => row.operation_id === submitted.operation_id && row.project_path === path);
       if (prior) {

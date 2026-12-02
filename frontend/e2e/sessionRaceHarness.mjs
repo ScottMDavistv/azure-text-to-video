@@ -1,7 +1,7 @@
 // Executes inside a real headless Chromium page against the React UI.
 // All authentication and API responses are in-memory mocks; no Azure or Entra.
 // Fixed phase codes only: never serialize the caught error or page content.
-const checkpointCodes = new Set(['C42_MOUNT', 'C42_FOCUS', 'C42_ACCOUNT_SWITCH', 'C42_PROJECT_SWITCH', 'C42_PRIVATE_MEDIA', 'C42_LOGOUT', 'C42_POLL_PAUSE', 'C42_POLL_RESUME', 'C42_CANCELLED', 'C42_CREATE_HOLD', 'C42_CREATE_RECOVERY', 'C42_QUEUE_RECOVERY', 'C42_QUEUE_FAILURE', 'C42_DENIED_RECOVERY', 'C42_FINAL_ACCOUNT'])
+const checkpointCodes = new Set(['C42_MOUNT', 'C42_FOCUS', 'C42_ACCOUNT_SWITCH', 'C42_PROJECT_SWITCH', 'C42_PRIVATE_MEDIA', 'C42_LOGOUT', 'C42_POLL_PAUSE', 'C42_POLL_RESUME', 'C42_CANCELLED', 'C42_CREATE_HOLD', 'C42_CREATE_RECOVERY', 'C42_QUEUE_RECOVERY', 'C42_QUEUE_FAILURE', 'C42_RECOVERY_CONTENTION', 'C42_DENIED_RECOVERY', 'C42_FINAL_ACCOUNT'])
 let checkpoint = 'C42_UNKNOWN'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
@@ -233,6 +233,24 @@ async function run() {
   window.__raceMode = 'create-uncertain-fast'
   click('Submit authenticated job')
   await until(() => document.body.textContent.includes('Creation is paused for this project'), 'negative recovery fixture')
+  // Re-review 3, R4-03: contention during recovery keeps the hold and offers
+  // recovery again (the original may still commit); a later recovery then
+  // returns the original, committed draft.
+  checkpoint = 'C42_RECOVERY_CONTENTION'
+  window.__raceMode = 'recover-contention'
+  click('Retry original creation once')
+  await until(() => document.body.textContent.includes('the project stays on hold'), 'recovery contention')
+  assert(document.body.textContent.includes('Creation is paused for this project'), 'Contention released the uncertain hold')
+  const againRetry = [...document.querySelectorAll('button')].find(b => b.textContent === 'Retry original creation once')
+  assert(againRetry && !againRetry.disabled, 'Recovery not offered again after contention')
+  window.__raceMode = 'create-recover'
+  againRetry.click()
+  await until(() => document.body.textContent.includes('Status: draft') && !document.body.textContent.includes('Creation is paused for this project'), 'recovery after contention')
+  checkpoint = 'C42_DENIED_RECOVERY'
+  window.__raceMode = 'create-uncertain-fast'
+  changeText('#secure-video-prompt', 'Second uncertain create for denial')
+  click('Submit authenticated job')
+  await until(() => document.body.textContent.includes('Creation is paused for this project'), 'negative recovery fixture 2')
   window.__raceMode = 'recover-denied'
   click('Retry original creation once')
   await until(() => document.body.textContent.includes('You do not have permission'), 'recovery denial')
