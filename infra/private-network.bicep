@@ -27,6 +27,9 @@ param logAnalyticsName string = 'log-textvideo-dev'
 @description('New private environment name')
 param privateEnvironmentName string = 'cae-textvideo-priv'
 
+@description('Owner client IPv4 address (Scott\'s public IP) allowed to reach the API ingress on 443. Required: empty deploys no ingress rule, so the API stays unreachable (fails closed).')
+param ownerIngressIp string = ''
+
 @description('VNet address space and subnets')
 param vnetName string = 'vnet-textvideo-dev'
 param addressSpace string = '10.40.0.0/16'
@@ -82,14 +85,31 @@ resource nat 'Microsoft.Network/natGateways@2023-11-01' = {
   }
 }
 
-// Environment subnet: no inbound from the internet except the Container Apps
-// managed ingress (the API's own IP restriction applies on top, D11).
+// Environment subnet. An external workload-profiles environment receives
+// ingress on nodes in this subnet, so the owner's IP must be allowed on 443;
+// the default DenyAllInBound blocks everyone else. The API's own
+// ipSecurityRestrictions (backend-app.bicep, D11) apply on top. Default rules
+// keep AzureLoadBalancer inbound and all outbound (NAT) working.
 resource environmentNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
   name: 'nsg-textvideo-cae'
   location: location
   tags: tags
   properties: {
-    securityRules: []
+    securityRules: empty(ownerIngressIp) ? [] : [
+      {
+        name: 'allow-owner-https-ingress'
+        properties: {
+          priority: 100
+          direction: 'Inbound'
+          access: 'Allow'
+          protocol: 'Tcp'
+          sourceAddressPrefix: '${ownerIngressIp}/32'
+          sourcePortRange: '*'
+          destinationAddressPrefix: 'VirtualNetwork'
+          destinationPortRange: '443'
+        }
+      }
+    ]
   }
 }
 

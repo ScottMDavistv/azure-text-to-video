@@ -2,12 +2,12 @@
 
 Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every live step below is its own approval.
 - **Decisions this rests on (provisional):** D10 (ACR stays Basic as a recorded exception) and D11 (IP-restricted API ingress with Entra sign-in).
-- **New decision:** D29 (cost window, see §6).
+- **New decision:** D29 (cost window, see §7).
 
 ## 1. Facts that shape the design
 - **The current environment can't be converted.** A Container Apps environment's network type is fixed when it's created, and NAT-gateway egress needs a workload-profiles environment. So the private path uses a **new** environment, `cae-textvideo-priv`, in a new VNet. `cae-textvideo-dev` stays unchanged until cutover is verified.
 - **ACR private endpoints need Premium.** The registry stays Basic. Pulls use a managed identity with AcrPull scoped to the registry, and anonymous pull stays off. The registry isn't on the data path: it serves only digest-pinned images.
-- **Templates never re-PUT existing resources.** Public network access on storage and Key Vault is switched by a separate owner command with PATCH semantics (§4). It is reversible with one command, so the templates never rewrite the existing storage account or vault.
+- **Templates never re-PUT existing resources.** Public network access on storage and Key Vault is switched by a separate owner command with PATCH semantics (§5, step 6). It is reversible with one command, so the templates never rewrite the existing storage account or vault.
 
 ## 2. Dependency map (every dependency the real Studio path uses)
 | # | Dependency | Used by | Path after A18 | Live check (each separately) |
@@ -23,7 +23,7 @@ Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every
 | 9 | Studio SPA → API ingress | Scott's browser | **D11:** external ingress on `cae-textvideo-priv`, IP-restricted to Scott's IP, Entra bearer required | From Scott's IP with sign-in: OK. From another IP: refused at ingress. Without a token: 401. |
 
 ## 3. Templates (this branch)
-- `infra/private-network.bicep`:
+- `infra/private-network.bicep` (new resources only; parameter `ownerIngressIp` required for ingress):
   - VNet `vnet-textvideo-dev` (10.40.0.0/16);
   - `snet-cae` (/23, delegated to `Microsoft.App/environments`, NAT, NSG);
   - `snet-pe` (/24, NSG allowing only VNet:443);
@@ -33,33 +33,51 @@ Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every
   - It creates only new resources.
 - `infra/roles-private.bicep`:
   - Every data role is scoped to **one** container, table or queue.
-  - The API gets Table Data Contributor (VideoJobs), Queue Message Sender (synthetic queue) and Blob Data Contributor (`videos`).
+  - The API gets Table Data Contributor (VideoJobs), Queue Message Sender (synthetic queue) and **Blob Data Reader** (`videos`). The API only reads and streams video.
+  - It also creates the synthetic-only queue inside the existing account. That is the one new item inside an existing resource; it is empty and changes nothing else.
   - A new `id-textvideo-synthetic-worker` gets Queue Message Processor, Blob Data Contributor, Table Data Contributor, and AcrPull on the registry.
   - No role at storage-account, resource-group or whole-vault scope.
+- **NSG on the environment subnet:** allows TCP 443 inbound from `ownerIngressIp`/32 only. An external workload-profiles environment takes ingress on nodes in this subnet, so without that rule the default DenyAllInBound would block the API. With an empty `ownerIngressIp`, no rule is created, so the API stays unreachable (fails closed).
 - **Not in templates:**
   - Removing the older, broader assignments (the API's vault-wide Key Vault Secrets User; pilot roles after A14). Each is a separately approved `az role assignment delete`, verified afterwards.
   - Reviewing `sp-textvideo-github-dev` (Contributor + AcrPush). That is recorded here and decided separately.
 
-## 4. Rollout order (each step is its own approval)
-1. **A18.3 preview (read-only):** what-if of `private-network.bicep`, then of `roles-private.bicep`. Scott approves the exact output, with the cost delta (§6).
+## 4. Before rollout: role inventory and the API's new address
+- **Role inventory (read-only):** `az role assignment list --assignee <api principal> --all` and the same for the worker identities. Every assignment broader than the scopes in §3 is listed for removal (role change, verified afterwards). If an account-wide storage role stays, the narrow scopes mean nothing.
+- **Legacy queue path:** the API's legacy `/jobs` route (and `enqueue_job` to `textvideo-jobs`) stays closed because no `API_ACCESS_TOKEN` is deployed. A18.6 confirms it returns 503, and no role on `textvideo-jobs` is granted.
+- **The API's address changes.** Moving the API to `cae-textvideo-priv` gives it a new FQDN. Studio runs on Scott's PC at `http://localhost:5173` (the Entra SPA redirect URI, unchanged). Only `VITE_VIDEO_API_ORIGIN` changes to the new API origin. Browser calls go cross-origin, so the API's CORS settings must allow exactly `http://localhost:5173` (checked at A18.5). The ingress IP restriction is re-applied with the same owner IP. Rollback restores the old `VITE_VIDEO_API_ORIGIN`.
+
+## 5. Rollout order (each step is its own approval)
+1. **A18.3 preview (read-only):** what-if of `private-network.bicep`, then of `roles-private.bicep`. Scott approves the exact output, with the cost delta (§7).
 2. **A18.4 roles (role change):** apply `roles-private.bicep`. Verify that each assignment exists at exactly its scope, and that nothing broader was added.
 3. **A18.5 apply (Azure apply):** apply `private-network.bicep`, then redeploy the API and synthetic worker into `cae-textvideo-priv` from pinned images, with the journey flags on and paid off. Studio is still served the same way.
 4. **A18.6 checks (live, read-only plus one synthetic job):** run every check in §2, row by row.
-5. **Public access off (reversible):**
+5. **Clients that "public access off" would cut off.** Each one is moved or finished **before** step 6:
+
+   | Client | Uses | Handling |
+   |---|---|---|
+   | `cae-textvideo-dev` API and worker jobs | Blob, Table, Queue, Key Vault | Replaced by the private environment in step 3; stopped (min replicas 0, no executions) before step 6 |
+   | R3 pilot job and the A20.2 collect job (old environment) | Blob `oneclip-pilot`, Table | **W1 completes first:** collect, A12 storage checks and settlement all happen before step 6 |
+   | Settlement CLI (owner, Codespace) and Scott's G10 table role from his PC | Table, Key Vault (read keys) | Settlement completes before step 6. Afterwards, owner table access is only through a job in the VNet |
+   | Evidence upload to `r3-evidence` and any `az storage` evidence step | Blob | Done before step 6 |
+   | CI / GitHub workflows | None today (deploy workflows are disabled) | Re-check at step 6 |
+
+6. **Public access off (reversible).** First record the current state to `r3-network-prechange.json` (read-only): the storage `publicNetworkAccess` and `networkRuleSet`, and the vault `publicNetworkAccess` and `networkAcls`. Then:
    ```
    az storage account update -g rg-textvideo-dev -n sttextvideo1794671698 --public-network-access Disabled
    az keyvault update -g rg-textvideo-dev -n kv-textvideo-1794671698 --public-network-access Disabled
    ```
    Then run the "outside is denied" half of §2 again.
-6. **A18.7 cleanup (deletion):** retire the old environment's apps and jobs only after step 5 passes. Delete the deferred R3 pilot items per A7.3 §4 row 8. **Before** any deletion, verify the evidence copy (§5).
+7. **A18.7 cleanup (deletion):** retire the old environment's apps and jobs only after step 6 passes. Delete the deferred R3 pilot items per A7.3 §4 row 8. **Before** any deletion, verify the evidence copy (§6).
 
-## 5. Evidence stays recoverable
+## 6. Evidence stays recoverable
 - **Location:** a private container `r3-evidence` in the same storage account, outside every teardown list. Uploading to it is its own approved write.
 - **Contents:** the R3 clip (sha256 `A9AB75E4…D88F`) and the receipts.
-- **Check before cleanup:** download through the private endpoint and compare the hash.
-- **Check after cleanup:** repeat. If it fails, run the rollback in §7 first; the evidence is never deleted.
+- **Who runs the check:** a one-shot `evidence-check` job in `cae-textvideo-priv`. Its identity has Blob Data Reader on `r3-evidence` only. It prints the sha256 of each named blob and nothing else. This is added with the owner scripts (B7), and its role is its own approval.
+- **Check before cleanup:** the `evidence-check` job, through the private endpoint, compares the hashes.
+- **Check after cleanup:** repeat. If it fails, run the rollback in §8 first; the evidence is never deleted.
 
-## 6. Cost: decision D29 (new)
+## 7. Cost: decision D29 (new)
 **Estimate, not verified** (confirm with the Azure pricing calculator at the A18.3 preview), eastus list prices:
 - NAT gateway: about $0.045/h, about $33/month, plus per-GB processing.
 - 4 private endpoints: about $0.01/h each, about $29/month.
@@ -75,13 +93,15 @@ Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every
 
 **Recommendation: (a).** The templates are idempotent, so redeploying for each window is cheap.
 
-## 7. Rollback
-- Re-enable public access (§4 step 5 with `Enabled`).
-- Point the API and worker back to `cae-textvideo-dev` by redeploying their templates with `environmentName=cae-textvideo-dev`.
+**Order matters for (a):** always **re-enable public access first** (restoring the recorded pre-change state), then delete the endpoints and NAT. Otherwise nothing, including the evidence copy, can reach the data until an owner re-enables access.
+
+## 8. Rollback (in this order)
+- Re-enable public access exactly as recorded in `r3-network-prechange.json` (storage `publicNetworkAccess` and `networkRuleSet`, vault `publicNetworkAccess` and `networkAcls`).
+- Point the API and worker back to `cae-textvideo-dev` by redeploying their templates with `environmentName=cae-textvideo-dev`, and restore the old `VITE_VIDEO_API_ORIGIN`.
 - Leave the new network resources in place for diagnosis, or delete them (deletion is its own approval).
 - No data moves in A18, so rollback loses nothing.
 
-## 8. Which acceptance checks need live Azure approval
+## 9. Which acceptance checks need live Azure approval
 | Check | Gate |
 |---|---|
 | Template compile, validator, dependency map ↔ template consistency | Offline (done in this branch) |

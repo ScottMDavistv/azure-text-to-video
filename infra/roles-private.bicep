@@ -26,6 +26,7 @@ param registryName string = 'acrtextvideo1794671698'
 
 // Built-in role definition IDs.
 var blobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+var blobDataReader = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 var tableDataContributor = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
 var queueMessageSender = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a'
 var queueMessageProcessor = '8a0f0c08-91a1-4084-bc3d-661d67233fed'
@@ -91,7 +92,7 @@ var assignments = [
   // API: create/read jobs, send to the synthetic queue, stream private video.
   { who: 'api', role: tableDataContributor, scope: 'table', label: 'api-table' }
   { who: 'api', role: queueMessageSender, scope: 'queue', label: 'api-queue-send' }
-  { who: 'api', role: blobDataContributor, scope: 'blob', label: 'api-blob' }
+  { who: 'api', role: blobDataReader, scope: 'blob', label: 'api-blob-read' } // the API only reads and streams
   // Synthetic worker: consume the synthetic queue, write private video, update jobs.
   { who: 'worker', role: queueMessageProcessor, scope: 'queue', label: 'worker-queue' }
   { who: 'worker', role: blobDataContributor, scope: 'blob', label: 'worker-blob' }

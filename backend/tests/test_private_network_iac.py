@@ -90,7 +90,8 @@ def test_roles_are_scoped_to_one_container_table_or_queue(roles):
     for broad in ("scope: storage\n", "scope: resourceGroup()", "scope: vault", "scope: subscription()"):
         assert broad not in source
     # Only data-plane roles plus AcrPull; never Owner/Contributor/Key Vault roles.
-    allowed = {"ba92f5b4-2d11-453d-a403-e96b0029c9fe", "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3",
+    allowed = {"ba92f5b4-2d11-453d-a403-e96b0029c9fe", "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1",
+               "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3",
                "c6a89b2d-59bc-44d0-9896-0f6e12d7b80a", "8a0f0c08-91a1-4084-bc3d-661d67233fed",
                "7f951dda-4ed3-4680-a7ca-43fe172d538d"}
     assert set(re.findall(r"'([0-9a-f-]{36})'", source)) == allowed
@@ -109,3 +110,24 @@ def test_dependency_map_lists_every_dependency_with_a_separate_check():
     assert "run separately for Table" in DOC and "Same three checks for Queue" in DOC
     assert "Which acceptance checks need live Azure approval" in DOC
     assert "Rollback" in DOC and "D29" in DOC
+
+
+def test_environment_nsg_allows_only_the_owner_ip_on_443(network):
+    nsg = [n for n in resources(network, "Microsoft.Network/networkSecurityGroups")
+           if n["name"] == "nsg-textvideo-cae"][0]
+    rules = json.dumps(nsg["properties"]["securityRules"])
+    assert "ownerIngressIp" in rules and "443" in rules and "'Allow'" in rules
+    assert "Internet" not in rules and "'*'" not in rules.split("sourceAddressPrefix")[1][:40]
+
+
+def test_api_only_reads_blobs():
+    source = (INFRA / "roles-private.bicep").read_text()
+    assert "{ who: 'api', role: blobDataReader, scope: 'blob'" in source
+    assert "{ who: 'api', role: blobDataContributor" not in source
+
+
+def test_doc_lists_clients_cut_off_by_public_access_off_and_rollback_order():
+    assert "Clients that \"public access off\" would cut off" in DOC
+    assert "re-enable public access first" in DOC
+    assert "r3-network-prechange.json" in DOC and "evidence-check" in DOC
+    assert "VITE_VIDEO_API_ORIGIN" in DOC
