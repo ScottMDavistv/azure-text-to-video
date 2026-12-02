@@ -71,17 +71,31 @@ def test_settlement_refuses_if_any_render_switch_or_render_key_is_present(pilot_
                     artifact_writer=PrivateOneClipWriter(container), read_keys=READ_KEYS,
                     source=FixtureSource(VerifiedCharge(jid, pid, "reservation:" + jid, wire.rid,
                                                         "wan/v2.6/text-to-video", "r", 75, "USD")))
+        # Refused for the right reason: settlement readiness itself says no
+        # (settle_one_clip wraps every refusal in one generic message).
+        import worker_readiness
+        assert worker_readiness.one_clip_readiness("settlement", READ_KEYS)["ready_for_live_execution"] is False
         with pytest.raises(OneClipHeld):
             settle_one_clip(**bill)
         paid_off.delenv(name)
+        assert worker_readiness.one_clip_readiness("settlement", READ_KEYS)["ready_for_live_execution"] is True
     assert sum(c[0] == "POST" for c in wire.calls) == 1
 
 
-def test_integrated_paid_studio_admission_stays_closed():
+def test_integrated_paid_studio_admission_stays_closed(monkeypatch):
+    # Behaviour, not constants: every paid switch on, admission still refuses
+    # before touching the ledger.
+    import uuid
     import duration_policy
-    import paid_admission
-    assert paid_admission.RELEASE4_ADMISSION_CLOSED is True
-    assert duration_policy.PROJECT_PAID_LIMIT_CENTS == 100
+    from paid_admission import PaidAdmissionDenied, admit_paid_request
+
+    class NoLedger:
+        def __getattr__(self, name):
+            raise AssertionError("ledger touched: " + name)
+    switches = {name: "true" for name in duration_policy.PAID_SWITCHES}
+    with pytest.raises(PaidAdmissionDenied, match="deferred"):
+        admit_paid_request(NoLedger(), str(uuid.uuid4()), str(uuid.uuid4()),
+                           duration_policy.WAN26_PROFILE, 5, environ=switches)
 
 
 # --- Cross-branch Medium: receipt-bound, owner-only playback of the pilot ----

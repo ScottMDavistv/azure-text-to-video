@@ -19,8 +19,18 @@ Status: offline code and tests only. Answers the ChatGPT cross-branch finding "R
 
    Anything else is refused, and nothing is written.
 
+## What is enforced today (pre-review M-D)
+- `read_pilot_for_owner` is **offline code with tests only**. Nothing calls it yet: there is no CLI or route, and its `owner_id` and `authorize_job` are supplied by the caller.
+- **Until the B7 owner playback script exists and is reviewed, there is no enforced live playback path.** Granting Scott a read role on `oneclip-pilot` on its own would bypass every check above, so that role is **not** requested before the script exists.
+- **The B7 script** must:
+  - take the owner's identity from the signed-in session, mapped to the project's recorded owner;
+  - call `read_pilot_for_owner`;
+  - write the verified bytes only to Scott's folder.
+
+  It is the only documented way to play the pilot clip.
+
 ## Who can read the container
-- **Live:** Scott's user gets Storage Blob Data Reader on `oneclip-pilot` only, for the A12 window. It is a role change with its own approval, and the §4 effective-role inventory in `docs/release-4-private-network.md` verifies it.
+- **Live, once the B7 script is reviewed:** Scott's user gets Storage Blob Data Reader on `oneclip-pilot` only, for the A12 window, and uses it only through that script. It is a role change with its own approval, and the §4 effective-role inventory in `docs/release-4-private-network.md` verifies it.
 - **No one else:** no other identity gets a new role on that container.
 - **Denial check:** the non-owner check is a live read-only test. A different signed-in user gets 403 from Storage.
 
