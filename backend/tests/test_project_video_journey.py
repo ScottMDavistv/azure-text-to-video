@@ -65,14 +65,17 @@ def test_cross_user_cross_project_or_legacy_jobs_hidden(enabled, owner, project)
     assert error.value.status_code == 404
 
 def test_authorized_creation_records_server_identity_not_caller_fields(enabled):
+    from azure.core.exceptions import ResourceNotFoundError
     table = MagicMock()
+    table.get_entity.side_effect = ResourceNotFoundError("no earlier claim")  # duplicate guard
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
          patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER):
         response = routes.create_project_job(
             PID, routes.PromptRequest(prompt="  Morning light  "),
             authorization="Bearer signed")
-    entity = table.create_entity.call_args.kwargs["entity"]
+    [entity] = [c.kwargs["entity"] for c in table.create_entity.call_args_list
+                if c.kwargs["entity"]["PartitionKey"] == "video"]
     assert entity["createdBy"] == UID
     assert entity["projectId"] == PID
     # R4 A21/A22: exact text stored, starts as a draft.
