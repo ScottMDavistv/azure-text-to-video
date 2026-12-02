@@ -84,7 +84,7 @@ def test_recover_ambiguous_dispatch_and_completion(monkeypatch, capsys, lost_ack
     })
     table.create_entity({
         "PartitionKey": f"project-members:{pid}", "RowKey": f"member:{uid}",
-        "role": "member",
+        "role": "owner",
     })
     for module in (dispatch_recovery, jobs, project_video_routes, storage,
                    synthetic_worker_cli):

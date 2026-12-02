@@ -153,7 +153,9 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     (jobId ? '/' + validateProjectId(jobId) : '')
 
   return {
-    async submit(projectId, prompt, signal, operationId) {
+    // R4: a fresh create must come back as a draft. Only an explicit recovery
+    // replay (recovery: true) may return an already-confirmed job.
+    async submit(projectId, prompt, signal, operationId, { recovery = false } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length < 1 ||
           prompt.length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
       const operation = operationId === undefined ? undefined : validateProjectId(operationId)
@@ -166,6 +168,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
             ...(operation === undefined ? {} : { operation_id: operation }) }, signal,
           onDispatch: () => { dispatched = true },
         }))
+        if (!recovery) validateDraft(job)
         if (job.prompt !== prompt) {
           throw new VideoApiError(502, 'Creation response does not match the submitted prompt.')
         }

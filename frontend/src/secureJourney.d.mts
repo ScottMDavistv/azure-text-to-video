@@ -10,7 +10,7 @@ export function createVideoApi(options: {
   fetcher?: typeof fetch
   requestTimeoutMs?: number
 }): {
-  submit(projectId: string, prompt: string, signal?: AbortSignal, operationId?: string): Promise<VideoJob>
+  submit(projectId: string, prompt: string, signal?: AbortSignal, operationId?: string, options?: { recovery?: boolean }): Promise<VideoJob>
   reviseDraft(projectId: string, draft: VideoJob, prompt: string, signal?: AbortSignal): Promise<VideoJob>
   confirm(projectId: string, draft: VideoJob, signal?: AbortSignal): Promise<VideoJob>
   queue(projectId: string, jobId: string, signal?: AbortSignal): Promise<{job_id: string;status: 'queued';dispatched: boolean}>

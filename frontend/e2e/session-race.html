@@ -46,7 +46,7 @@ window.fetch = async (url, options) => {
       return new Promise(() => {});
     }
     window.__raceJobPrompt = submitted.prompt;
-    if (['poll-failure','queue-failure','cancelled'].includes(window.__raceMode)) {
+    if (['poll-failure','queue-failure','cancelled','immediate'].includes(window.__raceMode)) {
       return new Response(JSON.stringify({job_id: window.__raceUuid, prompt: submitted.prompt, status: 'draft',
         created_at: '2026-11-17T00:00:00Z', ...window.__raceDraftFields}), {headers:{'Content-Type':'application/json'}});
     }

@@ -1,4 +1,5 @@
 """R4 A23: duration policy, estimate route and paid admission (offline only)."""
+from project_models import ProjectRole
 import ast
 import pathlib
 from unittest.mock import MagicMock, patch
@@ -110,7 +111,7 @@ def call_estimate(body, table=None):
     table = table or MagicMock()
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"):
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER):
         return routes.estimate_project_request(
             PID, routes.EstimateRequest(**body), authorization="Bearer signed"), table
 

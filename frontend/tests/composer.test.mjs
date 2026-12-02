@@ -49,25 +49,27 @@ test('rejects malformed brand term lists', () => {
   assert.throws(() => normalizeBrandTerms(['']))
 })
 
-test('focused questions: synthetic never asks about duration; at most three', () => {
+test('focused questions: the fixed synthetic profile asks nothing it cannot honour', () => {
   const synthetic = { paid: false, duration_s: 300, estimated_cents: 0, segments: [60, 60, 60, 60, 60] }
-  const qs = focusedQuestions('A cube', synthetic)
-  assert.ok(qs.length <= 3)
-  assert.ok(!qs.some(q => q.id === 'duration'))
-  assert.deepEqual(qs.map(q => q.id), ['aspect', 'style', 'scenes'])
+  assert.deepEqual(focusedQuestions('A cube', synthetic), [])
+})
+
+test('focused questions: a short paid prompt gets at most three material questions', () => {
+  const qs = focusedQuestions('A cube', { paid: true, duration_s: 15, estimated_cents: 150, segments: [5, 5, 5] })
+  assert.deepEqual(qs.map(q => q.id), ['duration', 'aspect', 'style'])
 })
 
 test('focused questions: paid asks about duration and cost first', () => {
   const qs = focusedQuestions('A cinematic 16:9 slow pan across a grey ceramic cube on a white table with soft light',
     { paid: true, duration_s: 10, estimated_cents: 100, segments: [5, 5] })
-  assert.deepEqual(qs.map(q => q.id), ['duration'])
+  assert.deepEqual(qs.map(q => q.id), ['duration', 'scenes'])
   assert.match(qs[0].text, /\$1\.00/)
 })
 
 test('focused questions: a complete prompt gets no questions', () => {
-  const qs = focusedQuestions('A cinematic 16:9 video in five scenes: a sunrise over hills, then a river, then a town, then a market, then dusk',
-    { paid: false, duration_s: 300, estimated_cents: 0, segments: [60, 60, 60, 60, 60] })
-  assert.deepEqual(qs, [])
+  const qs = focusedQuestions('A cinematic 16:9 video in three scenes: a sunrise over hills, then a river, then a town',
+    { paid: true, duration_s: 15, estimated_cents: 150, segments: [5, 5, 5] })
+  assert.deepEqual(qs.map(q => q.id), ['duration'])
 })
 
 test('contractions, possessives and hyphenated words are not flagged', () => {

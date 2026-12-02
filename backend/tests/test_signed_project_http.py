@@ -76,6 +76,9 @@ def test_signed_authorized_create_queue_status_metadata_private_download(http):
     client,table,pid,uid,jid,mapping,headers,send,media=http
     assert request(client,'POST',f'/projects/{pid}/jobs',headers).status_code==201
     table.rows['video',jid]['status']='created'
+    # R4: a persisted owner confirmation of this exact prompt and plan.
+    table.rows['video',jid].update(confirmedAt='2026-12-01T00:00:00Z',profile='synthetic-300s',
+        durationSeconds=300,estimatedCents=0,promptSha256=__import__('hashlib').sha256(b'Fixture').hexdigest())
     response=request(client,'POST',f'/projects/{pid}/jobs/{jid}/queue',headers)
     assert response.status_code==200,response.text
     send.assert_called_once_with(jid)

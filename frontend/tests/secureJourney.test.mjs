@@ -40,7 +40,7 @@ test('rejects insecure API origins and embedded credentials', () => {
 test('submits, queues and polls only with scoped bearer token', async () => {
   const calls = []
   const steps = [
-    { json: sample },
+    { json: { ...sample, status: 'draft', profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: 'b'.repeat(64) } },
     { json: { job_id: JOB, status: 'queued', dispatched: true } },
     { json: { ...sample, status: 'processing' } },
   ]
@@ -364,7 +364,7 @@ test('explicit same-operation replay recovers a committed job with one row and n
     } })
   await assert.rejects(api.submit(PROJECT,'Immutable original',undefined,operation), error=>error.outcomeUnknown===true)
   assert.equal(calls.length,1)
-  const recovered=await api.submit(PROJECT,'Immutable original',undefined,operation)
+  const recovered=await api.submit(PROJECT,'Immutable original',undefined,operation,{ recovery: true })
   assert.equal(recovered.job_id,JOB)
   assert.equal(rows.size,1)
   assert.deepEqual(calls,[0,1].map(()=>({url:`/projects/${PROJECT}/jobs`,body:{prompt:'Immutable original',operation_id:operation}})))
@@ -437,4 +437,13 @@ test('reviseDraft refuses a response that changed profile or duration', async ()
   const api = createVideoApi({ tokenProvider: async () => 't',
     fetcher: createFetch([{ json: { ...draftJob, prompt: 'x y', duration_s: 5, profile: 'wan26-single-5s-720p-v1' } }], []) })
   await assert.rejects(api.reviseDraft(PROJECT, draftJob, 'x y'), VideoApiError)
+})
+
+
+test('a fresh create must return a draft; only an explicit recovery may return a confirmed job', async () => {
+  const created = { ...draftJob, status: 'created' }
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ json: created }, { json: created }], []) })
+  await assert.rejects(api.submit(PROJECT, '  Morning light ', new AbortController().signal), VideoApiError)
+  const recovered = await api.submit(PROJECT, '  Morning light ', new AbortController().signal, JOB, { recovery: true })
+  assert.equal(recovered.status, 'created')
 })

@@ -43,8 +43,10 @@ class Table:
     def get_entity(self, *, partition_key, row_key):
         if partition_key == "projects" and row_key == PID:
             return {"RowKey": PID, "name": "Fixture", "ownerId": UID, "status": "active"}
-        if partition_key == "project-members:" + PID and row_key in ("member:" + UID, "member:" + OTHER):
-            return {"role": "member"}
+        if partition_key == "project-members:" + PID and row_key == "member:" + UID:
+            return {"role": "owner"}
+        if partition_key == "project-members:" + PID and row_key == "member:" + OTHER:
+            return {"role": "member"}  # enrolled non-owner on the allowed network
         key = (partition_key, row_key)
         if key not in self.rows:
             raise ResourceNotFoundError("absent")
@@ -70,6 +72,7 @@ def api(monkeypatch):
     monkeypatch.setenv("ENABLE_PROJECT_ROUTES", "true")
     monkeypatch.setenv("AZURE_SYNTHETIC_JOBS_QUEUE", "textvideo-synthetic-only")
     monkeypatch.setenv("ENABLE_SYNTHETIC_VIDEO_DISPATCH", "true")
+    monkeypatch.setenv("ENABLE_VIDEO_DOWNLOADS", "true")
     for name in ("ENABLE_PAID_FAL_WORKER", "ENABLE_LIVE_VIDEO_RENDERING",
                  "ENABLE_PAID_STUDIO_REQUESTS"):
         monkeypatch.setenv(name, "true")  # even with paid switches on, paid can't confirm
@@ -205,10 +208,16 @@ def test_other_member_cannot_revise_or_confirm_someone_elses_draft(api):
     client, table, actor = api
     job = create(client)
     actor["value"] = Actor(OTHER, True)
-    assert client.post(path(job) + "/confirm", json=confirm_body(job)).status_code == 404
+    # R4 owner-only: an enrolled non-owner on the allowed network is refused outright.
+    assert client.post(path(job) + "/confirm", json=confirm_body(job)).status_code == 403
     assert client.put(path(job) + "/draft", json={
         "prompt": "x", "profile": job["profile"], "duration_s": job["duration_s"],
-        "expected_prompt_sha256": job["prompt_sha256"]}).status_code == 404
+        "expected_prompt_sha256": job["prompt_sha256"]}).status_code == 403
+    for method, url in (("POST", f"/projects/{PID}/jobs"), ("POST", path(job) + "/queue"),
+                        ("GET", path(job)), ("GET", path(job) + "/video"),
+                        ("POST", f"/projects/{PID}/estimates")):
+        body = {"prompt": "x"} if url.endswith("/jobs") else ({} if url.endswith("estimates") else None)
+        assert client.request(method, url, json=body).status_code == 403, url
     assert table.rows[("video", job["job_id"])]["status"] == "draft"
 
 
@@ -272,3 +281,26 @@ def test_confirm_numbers_must_be_strict_integers(api, field, value):
     job = create(client)
     response = client.post(path(job) + "/confirm", json=confirm_body(job, **{field: value}))
     assert response.status_code == 422 and table.updates == 0
+
+
+def test_queue_refuses_a_created_row_without_recorded_confirmation(api):
+    client, table, _ = api
+    job = create(client)
+    row = table.rows[("video", job["job_id"])]
+    row["status"] = "created"  # e.g. a pre-R4 or migrated row: never confirmed
+    with patch("job_queue.enqueue_synthetic_job") as send:
+        response = client.post(path(job) + "/queue")
+        send.assert_not_called()
+    assert response.status_code == 409 and "confirmation" in response.json()["detail"]
+    row["confirmedAt"] = "2026-12-01T00:00:00Z"
+    row["prompt"] = "tampered after confirmation"
+    assert client.post(path(job) + "/queue").status_code == 409
+
+
+def test_legacy_jobs_route_never_writes_without_its_token(monkeypatch):
+    import main
+    monkeypatch.delenv("API_ACCESS_TOKEN", raising=False)
+    table = Table()
+    with patch.object(main, "get_jobs_table_client", return_value=table), TestClient(app) as client:
+        response = client.post("/jobs", json={"prompt": "bypass attempt"})
+    assert response.status_code in (401, 403, 503) and not table.rows

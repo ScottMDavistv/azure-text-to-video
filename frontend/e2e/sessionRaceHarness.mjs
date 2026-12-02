@@ -78,6 +78,8 @@ async function run() {
   window.__raceMode = 'immediate'
   changeText('#secure-video-prompt', 'offline browser test')
   click('Submit authenticated job')
+  await until(() => document.body.textContent.includes('Review your request'), 'B draft review')
+  click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('Status: completed'), 'B completed job')
   click('Retrieve private MP4')
   await until(() => document.querySelector('video[src^="blob:"]'), 'B private MP4 URL')
@@ -108,8 +110,10 @@ async function run() {
   changeText('#secure-video-prompt', 'offline bounded polling test')
   click('Submit authenticated job')
   // R4 A22: the request is a draft; nothing queues until the owner confirms.
+  const queuedBeforeReview = window.__raceQueueTargets.length
   await until(() => document.body.textContent.includes('Review your request'), 'draft review shown')
-  assert(window.__raceQueueTargets.length === 0, 'Draft was queued before confirmation')
+  await sleep(200)
+  assert(window.__raceQueueTargets.length === queuedBeforeReview, 'Draft was queued before confirmation')
   click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('Automatic status checks paused'), 'bounded poll failure', 10000)
   const pausedRequests = window.__raceRequests.length

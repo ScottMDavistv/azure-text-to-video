@@ -17,7 +17,7 @@ def setup_membership(client, base, table, monkeypatch):
     pid=base.split('/')[2]
     actor=routes.verify_project_token('offline-fixture',table)
     create_project(table,Project(pid,'Offline replay fixture',actor.user_id))
-    add_membership(table,pid,actor.user_id,ProjectRole.MEMBER)
+    add_membership(table,pid,actor.user_id,ProjectRole.OWNER)  # R4: Studio is owner-only
     monkeypatch.setattr(routes,'require_project_role',require_project_role)
     return pid,actor.user_id
 

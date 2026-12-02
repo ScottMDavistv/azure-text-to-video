@@ -50,11 +50,14 @@ def api(monkeypatch):
     rows = {
         ("projects", PID): {"RowKey": PID, "ownerId": UID,
                             "name": "Synthetic fixture", "status": "active"},
-        (f"project-members:{PID}", f"member:{UID}"): {"role": "member"},
+        (f"project-members:{PID}", f"member:{UID}"): {"role": "owner"},
         ("video", JID): {"PartitionKey": "video", "RowKey": JID,
                          "projectId": PID, "createdBy": UID, "status": "completed",
                          "prompt": "Synthetic fixture", "createdAt": "2000-01-01T00:00:00Z",
-                         "dispatchQueueType": "synthetic"},
+                         "dispatchQueueType": "synthetic",
+                         "profile": "synthetic-300s", "durationSeconds": 300, "estimatedCents": 0,
+                         "promptSha256": __import__("hashlib").sha256(b"Synthetic fixture").hexdigest(),
+                         "confirmedAt": "2000-01-01T00:00:01Z"},
     }
     table.get_entity.side_effect = lambda *, partition_key, row_key: rows[partition_key, row_key]
     monkeypatch.setattr(routes, "get_jobs_table_client", lambda: table)

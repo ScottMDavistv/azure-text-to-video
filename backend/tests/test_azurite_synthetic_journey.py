@@ -78,8 +78,9 @@ def journey(monkeypatch):
                     monkeypatch.setenv("AZURE_BLOB_CONTAINER", container.container_name)
                     monkeypatch.setattr(project_video_routes, "verify_project_token",
                                         lambda token, store: Actor(user_id, True))
+                    from project_models import ProjectRole
                     monkeypatch.setattr(project_video_routes, "require_project_role",
-                                        lambda *args: None)
+                                        lambda *args: ProjectRole.OWNER)
                     with TestClient(app, headers={"Authorization": "Bearer offline-fixture"}) as client:
                         yield client, f"/projects/{project_id}/jobs", table, queue, container
                 finally:

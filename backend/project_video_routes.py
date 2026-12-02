@@ -88,14 +88,26 @@ def verified_actor(table, authorization):
     except ProjectIdentityError as exc:
         raise HTTPException(401, "Invalid user identity") from exc
 
+def require_studio_owner(role):
+    """R4 (ChatGPT A21-H1/A25-H3): the Studio journey is owner-only.
+
+    Network controls (IP, CORS) are not identity. Every Studio route requires
+    the caller's server-recorded role on this exact project to be OWNER;
+    members and admins get 403 even from the allowed network.
+    """
+    from project_models import ProjectRole
+    if role != ProjectRole.OWNER:
+        raise HTTPException(403, "Project owner required")
+
 def authorized_job(table, project_id, job_id, actor, action=Action.READ):
     try:
-        require_project_role(table, actor, project_id, action)
+        role = require_project_role(table, actor, project_id, action)
         job = table.get_entity(partition_key="video", row_key=job_id)
     except ResourceNotFoundError:
         raise HTTPException(404, "Video job not found") from None
     except (AccessDenied, ValueError):
         raise HTTPException(403, "Project access denied") from None
+    require_studio_owner(role)
     # Missing ownership fields on legacy jobs are NOT treated as public.
     if (job.get("projectId") != project_id or
             job.get("createdBy") != actor.user_id):
@@ -106,9 +118,10 @@ def get_context(project_id, authorization, action):
     table = get_jobs_table_client()
     actor = verified_actor(table, authorization)
     try:
-        require_project_role(table, actor, project_id, action)
+        role = require_project_role(table, actor, project_id, action)
     except (AccessDenied, ValueError):
         raise HTTPException(403, "Project access denied") from None
+    require_studio_owner(role)
     return table, actor
 
 def response_job(job):
@@ -163,9 +176,10 @@ def create_project_job(project_id: UUID, request: PromptRequest,
                 raise
             # Recheck current membership before reading/returning the prior row.
             try:
-                require_project_role(table, actor, pid, Action.CREATE_JOB)
+                role = require_project_role(table, actor, pid, Action.CREATE_JOB)
             except (AccessDenied, ValueError):
                 raise HTTPException(403, "Project access denied") from None
+            require_studio_owner(role)
             prior = table.get_entity(partition_key="video", row_key=str(job_id))
             if any(prior.get(key) != job[key] for key in (
                     "RowKey", "projectId", "createdBy", "createOperationId",
@@ -301,6 +315,20 @@ def confirm_project_draft(project_id: UUID, job_id: UUID, request: ConfirmReques
     except AzureError:
         raise HTTPException(503, "Project job storage unavailable") from None
 
+def require_recorded_confirmation(job):
+    """R4 (ChatGPT A21-H2): only a job with a persisted R4 confirmation of its
+    exact prompt and plan may be queued. Legacy or pre-R4 'created' rows (no
+    confirmation) are refused rather than silently queued."""
+    if not isinstance(job.get("confirmedAt"), str) or not job.get("confirmedAt"):
+        raise HTTPException(409, "Owner confirmation required before queuing")
+    if (not isinstance(job.get("prompt"), str)
+            or job.get("promptSha256") != prompt_digest(job["prompt"])):
+        raise HTTPException(409, "Confirmed prompt does not match the stored job")
+    plan = draft_plan(job.get("profile"), job.get("durationSeconds"))
+    if (plan.paid or plan.total_seconds != job.get("durationSeconds")
+            or plan.estimated_cents != job.get("estimatedCents")):
+        raise HTTPException(409, "Confirmed plan does not match the stored job")
+
 def synthetic_dispatch_enabled():
     from job_queue import synthetic_queue_name
     try:
@@ -338,6 +366,7 @@ def queue_project_job(project_id: UUID, job_id: UUID,
         if job.get("status") == "draft":
             # R4 A22: never queue a draft, whatever the dispatch configuration.
             raise HTTPException(409, "Confirm the draft before queuing")
+        require_recorded_confirmation(job)
         if job.get("dispatchQueueType") != "synthetic":
             raise HTTPException(409, "Synthetic queue ownership marker required")
         if not synthetic_dispatch_enabled():

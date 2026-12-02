@@ -36,7 +36,7 @@ class AtomicTable:
         if partition_key == 'projects' and row_key in self.projects:
             return {'RowKey':row_key,'name':'Fixture','ownerId':UID,'status':'active'}
         if partition_key.removeprefix('project-members:') in self.projects and row_key.removeprefix('member:') in self.members and self.member:
-            return {'role':'member'}
+            return {'role':'owner'}
         if partition_key == 'video' and self.unreadable:
             raise ServiceResponseError('Synthetic read unavailable')
         try: return dict(self.rows[(partition_key,row_key)])

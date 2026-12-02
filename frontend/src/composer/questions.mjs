@@ -9,6 +9,9 @@ export function focusedQuestions(prompt, plan) {
     throw new TypeError('Prompt and server plan required')
   }
   const questions = []
+  // Ask only what the selected profile can honour (ChatGPT A21-M4). The fixed
+  // synthetic profile ignores aspect, style and scene wording, so it asks nothing.
+  if (!plan.paid) return questions
   // Duration only matters where it changes cost: paid profiles (L5).
   if (plan.paid) {
     questions.push({ id: 'duration', text: `This request is ${plan.duration_s} seconds and is estimated at $${(plan.estimated_cents / 100).toFixed(2)}. Is that the length you want?` })
@@ -20,8 +23,8 @@ export function focusedQuestions(prompt, plan) {
   if (words < 12 && !STYLE.test(prompt)) {
     questions.push({ id: 'style', text: 'Your prompt is short. Do you want to name a visual style (for example cinematic, animated or documentary)?' })
   }
-  if (!plan.paid && plan.segments?.length > 1 && !SCENES.test(prompt) && questions.length < 3) {
-    questions.push({ id: 'scenes', text: `The video has ${plan.segments.length} scenes. Do you want to say what happens in each?` })
+  if (plan.segments?.length > 1 && !SCENES.test(prompt) && questions.length < 3) {
+    questions.push({ id: 'scenes', text: `The video has ${plan.segments.length} segments. Do you want to say what happens in each?` })
   }
   return questions.slice(0, 3)
 }

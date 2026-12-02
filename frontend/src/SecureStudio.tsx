@@ -204,6 +204,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       setJob(created)
       setDraftText(created.prompt)
       setDismissed(new Set())
+      setSkipped(new Set())
       // R4 A22: a new request is a draft. Nothing queues until the owner
       // reviews it and confirms the prompt, duration and estimate.
     } catch (cause) {
@@ -238,7 +239,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         throw new Error('Authentication session changed')
       }
       const recovered = await api.submit(pending.project, pending.prompt,
-        task.controller.signal, pending.operationId)
+        task.controller.signal, pending.operationId, { recovery: true })
       if (!task.current() || (await getSignedInAccount())?.homeAccountId !== pending.account) return
       forgetCreation(pending)
       setUncertainProjects(previous => {
@@ -301,9 +302,16 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     setError(null)
     try {
       const revised = await api.reviseDraft(project, draft, nextPrompt, task.controller.signal)
-      if (task.current()) { setJob(revised); setDraftText(revised.prompt); setDismissed(new Set()) }
+      if (task.current()) {
+        setJob(revised)
+        // Keep anything the owner typed after this save started; it stays
+        // unsaved (and confirmation stays blocked) until saved again.
+        setDraftText(current => current === nextPrompt ? revised.prompt : current)
+        setDismissed(new Set())
+        setSkipped(new Set())  // answers and skips belong to one draft version
+      }
     } catch (cause) {
-      if (task.current()) setError(displayError(cause) + ' Your draft was not changed.')
+      if (task.current()) setError(displayError(cause) + ' The save may or may not have been applied. Reload the job status and review the draft again before confirming.')
     } finally {
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
@@ -366,7 +374,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         <h2 id="secure-review-heading">Review your request</h2>
         <p className="muted">Nothing has been queued. Suggestions are only applied if you choose them.</p>
         <label htmlFor="secure-draft-text" className="eyebrow">Draft prompt (exactly as it will be used)</label>
-        <textarea id="secure-draft-text" maxLength={2000} value={draftText} onChange={e => setDraftText(e.target.value)} />
+        <textarea id="secure-draft-text" maxLength={2000} value={draftText} readOnly={busy} aria-busy={busy} onChange={e => setDraftText(e.target.value)} />
         {draftText !== draft.prompt ? <button type="button" className="secondary" disabled={busy || !draftText.trim()} onClick={() => saveDraft(draftText)}>Save changes to draft</button> : null}
         {spelling.length ? <div role="group" aria-label="Spelling suggestions"><h3>Possible spelling fixes</h3><ul>
           {spelling.map(item => <li key={item.start + ':' + item.word}>“{item.word}”:{' '}
