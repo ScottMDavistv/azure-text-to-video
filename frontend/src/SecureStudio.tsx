@@ -328,6 +328,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   async function saveDraft(nextPrompt: string) {
     if (inFlight.current || !draft || !draft.prompt_sha256 || !Number.isSafeInteger(draft.draft_version)) return
     const project = projectId
+    // The editor text when this save started. A suggestion saves text the
+    // editor never showed, so both it and the saved text count as "not edited
+    // since" (pre-review M-C); anything else the owner typed is kept unsaved.
+    const startText = draftText
     const task = begin()
     setBusy(true)
     setError(null)
@@ -335,9 +339,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       const revised = await api.reviseDraft(project, draft, nextPrompt, task.controller.signal)
       if (task.current()) {
         setJob(revised)
-        // Keep anything the owner typed after this save started; it stays
-        // unsaved (and confirmation stays blocked) until saved again.
-        setDraftText(current => current === nextPrompt ? revised.prompt : current)
+        setDraftText(current => current === nextPrompt || current === startText ? revised.prompt : current)
         setDismissed(new Set())
         setNeedsReview(false)
         // The new draft version starts with no answers (answersKey changed).
@@ -352,9 +354,13 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       try { readBack = await api.status(project, draft.job_id, task.controller.signal) } catch { readBack = null }
       if (!task.current()) return
       if (readBack) {
+        const serverPrompt = readBack.prompt
         setJob(readBack)
+        // Follow the server only when it has this save and the editor was not
+        // touched since; otherwise keep the owner's text as unsaved.
+        setDraftText(current => serverPrompt === nextPrompt && (current === nextPrompt || current === startText) ? serverPrompt : current)
         setError(displayError(cause) + ' The save outcome was not confirmed, so the draft was reloaded from the server.' +
-          (readBack.prompt === nextPrompt ? ' The server has your edit.' : ' Your edit is kept below as unsaved text.') +
+          (serverPrompt === nextPrompt ? ' The server has your edit.' : ' Your edit is kept below as unsaved text.') +
           ' Review the draft and answer the questions again before confirming.')
       } else {
         setError(displayError(cause) + ' The save outcome is unknown and the draft could not be reloaded. Do not confirm; reload the job status first.')

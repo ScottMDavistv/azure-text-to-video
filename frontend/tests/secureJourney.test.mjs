@@ -471,3 +471,14 @@ test('confirm refuses a response for a different draft version or plan', async (
     await assert.rejects(api.confirm(PROJECT, draftJob), VideoApiError)
   }
 })
+
+test('recovery accepts a draft revised since creation, a fresh create never does', async () => {
+  const revised = { ...draftJob, prompt: 'Revised elsewhere', draft_version: 2 }
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ json: revised }, { json: revised }], []) })
+  await assert.rejects(api.submit(PROJECT, '  Morning light ', new AbortController().signal), VideoApiError)
+  const recovered = await api.submit(PROJECT, '  Morning light ', new AbortController().signal, JOB, { recovery: true })
+  assert.equal(recovered.prompt, 'Revised elsewhere')
+  const unrevised = createVideoApi({ tokenProvider: async () => 't',
+    fetcher: createFetch([{ json: { ...draftJob, prompt: 'Different', draft_version: 1 } }], []) })
+  await assert.rejects(unrevised.submit(PROJECT, '  Morning light ', new AbortController().signal, JOB, { recovery: true }), VideoApiError)
+})
