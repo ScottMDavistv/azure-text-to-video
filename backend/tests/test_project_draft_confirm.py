@@ -433,3 +433,84 @@ def test_malformed_vocabulary_is_refused_not_partially_used(api, raw):
 def test_no_vocabulary_is_reported_as_none(api):
     client, table, _ = api
     assert client.get(f"/projects/{PID}/vocabulary").json()["source"] == "none"
+
+
+# --- Scott 2026-12-02: same user, exact same prompt within 60 s is asked first -
+
+@pytest.fixture
+def clock(monkeypatch):
+    import time as real_time
+    now = {"t": 1_800_000_000.0}
+    monkeypatch.setattr(real_time, "time", lambda: now["t"])
+    return now
+
+
+def video_rows(table):
+    return [k for k in table.rows if k[0] == "video"]
+
+
+def test_same_prompt_within_60_seconds_is_asked_and_stores_nothing(api, clock):
+    client, table, _ = api
+    first = create(client, prompt="A red kite over the sea")
+    clock["t"] += 23
+    response = client.post(f"/projects/{PID}/jobs", json={"prompt": "A red kite over the sea"})
+    assert response.status_code == 409
+    detail = response.json()["detail"]
+    assert detail["code"] == "duplicate_recent_prompt"
+    assert detail["job_id"] == first["job_id"] and detail["seconds_ago"] == 23
+    assert detail["window_seconds"] == 60
+    assert len(video_rows(table)) == 1
+
+
+def test_confirmed_duplicate_creates_another(api, clock):
+    client, table, _ = api
+    first = create(client, prompt="A red kite over the sea")
+    second = create(client, prompt="A red kite over the sea", confirm_duplicate=True)
+    assert second["job_id"] != first["job_id"] and len(video_rows(table)) == 2
+    # The confirmed job now anchors the window.
+    clock["t"] += 5
+    third = client.post(f"/projects/{PID}/jobs", json={"prompt": "A red kite over the sea"})
+    assert third.status_code == 409 and third.json()["detail"]["job_id"] == second["job_id"]
+
+
+def test_after_60_seconds_or_with_any_change_there_is_no_question(api, clock):
+    client, table, _ = api
+    create(client, prompt="A red kite over the sea")
+    create(client, prompt="A red kite over the sea.")   # one character differs
+    create(client, prompt="a red kite over the sea")    # case differs: not exact
+    clock["t"] += 60
+    create(client, prompt="A red kite over the sea")    # window has passed
+    assert len(video_rows(table)) == 4
+
+
+def test_two_identical_submits_at_once_create_exactly_one(api, clock):
+    from concurrent.futures import ThreadPoolExecutor
+    client, table, _ = api
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        codes = list(pool.map(lambda _: client.post(
+            f"/projects/{PID}/jobs", json={"prompt": "Simultaneous prompt"}).status_code, range(6)))
+    assert codes.count(201) == 1 and codes.count(409) == 5
+    assert len(video_rows(table)) == 1
+
+
+def test_claim_without_a_stored_job_is_not_a_duplicate(api, clock):
+    client, table, _ = api
+    first = create(client, prompt="Lost create")
+    del table.rows[("video", first["job_id"])]   # the earlier job never landed
+    create(client, prompt="Lost create")
+    assert len(video_rows(table)) == 1
+
+
+def test_keyed_replay_of_the_same_operation_is_not_a_duplicate(api, clock):
+    client, table, _ = api
+    op = str(uuid4())
+    one = client.post(f"/projects/{PID}/jobs", json={"prompt": "Keyed", "operation_id": op})
+    two = client.post(f"/projects/{PID}/jobs", json={"prompt": "Keyed", "operation_id": op})
+    assert one.status_code == two.status_code == 201
+    assert one.json()["job_id"] == two.json()["job_id"]
+
+
+def test_confirm_duplicate_must_be_a_real_boolean(api):
+    client, table, _ = api
+    response = client.post(f"/projects/{PID}/jobs", json={"prompt": "x", "confirm_duplicate": "yes"})
+    assert response.status_code == 422

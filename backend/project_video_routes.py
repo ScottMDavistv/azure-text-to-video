@@ -12,7 +12,7 @@ from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ResourceExistsError
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from project_access import Action, AccessDenied
 from project_oidc import KeyDependencyError, ProjectIdentityError, ProjectScopeDenied, verify_project_token
@@ -30,6 +30,9 @@ class PromptRequest(BaseModel):
     # that can be confirmed in Release 4.
     profile: str = Field(default="synthetic-300s", min_length=1, max_length=64)
     duration_s: StrictInt | None = Field(default=None)
+    # Scott 2026-12-02: the same user sending the exact same prompt within 60 s
+    # is asked first; true means "yes, create another".
+    confirm_duplicate: StrictBool = False
 
 class DraftUpdate(BaseModel):
     """R4 A22: revise a draft. Profile and duration are required so a revision
@@ -77,6 +80,63 @@ def exact_prompt(prompt):
     if not prompt.strip():
         raise HTTPException(422, "Prompt cannot be blank")
     return prompt
+
+DUPLICATE_WINDOW_SECONDS = 60
+DUPLICATE_PARTITION = "create-dedupe"
+
+def duplicate_key(project_id, user_id, prompt_sha256):
+    return f"{project_id}:{user_id}:{prompt_sha256}"
+
+def claim_prompt(table, project_id, user_id, prompt_sha256, job_id, *, confirmed, now=None):
+    """Scott 2026-12-02: one create per user, project and exact prompt per 60 s
+    unless the user confirms. Returns None when this create may proceed, or the
+    earlier job's {job_id, seconds_ago} when the user must be asked first.
+
+    The claim is a create-only/ETag-conditional row written BEFORE the job, so
+    two tabs or a double-click cannot both pass: the loser re-reads the claim
+    and is asked. A claim whose job never got written (failed create) is
+    ignored. The same operation (same deterministic job ID) is never a
+    duplicate of itself, so keyed replays keep working.
+    """
+    import time
+    from azure.data.tables import UpdateMode
+    from jobs import JobTransitionConflict, concurrency_etag
+    now = time.time() if now is None else now
+    key = duplicate_key(project_id, user_id, prompt_sha256)
+    claim = {"PartitionKey": DUPLICATE_PARTITION, "RowKey": key,
+             "jobId": job_id, "createdAtEpoch": now}
+    for _ in range(3):
+        try:
+            prior = table.get_entity(partition_key=DUPLICATE_PARTITION, row_key=key)
+        except ResourceNotFoundError:
+            try:
+                table.create_entity(entity=claim)
+                return None
+            except ResourceExistsError:
+                continue  # another create claimed it first; re-read
+        prior_job = prior.get("jobId")
+        if prior_job == job_id:
+            return None  # same operation replaying
+        age = now - float(prior.get("createdAtEpoch", 0))
+        if not confirmed and 0 <= age < DUPLICATE_WINDOW_SECONDS:
+            try:
+                table.get_entity(partition_key="video", row_key=prior_job)
+                return {"job_id": prior_job, "seconds_ago": int(age)}
+            except ResourceNotFoundError:
+                pass  # the earlier create never stored its job: not a duplicate
+        try:
+            etag = concurrency_etag(prior)
+        except JobTransitionConflict:
+            raise HTTPException(503, "Duplicate check unavailable") from None
+        try:
+            table.update_entity(entity=claim, mode=UpdateMode.REPLACE, etag=etag,
+                                match_condition=MatchConditions.IfNotModified)
+            return None
+        except AzureError as exc:
+            if getattr(exc, "status_code", None) in (409, 412):
+                continue  # lost the race; re-read
+            raise
+    raise HTTPException(409, "Another request for this prompt is in progress; try again")
 
 # Versioned, public namespace; not a secret or an authorization boundary.
 CREATE_OPERATION_NAMESPACE = UUID("495bc78b-d6ab-4805-a609-53b7cba53572")
@@ -187,6 +247,19 @@ def create_project_job(project_id: UUID, request: PromptRequest,
         }
         if operation_id is not None:
             job["createOperationId"] = operation_id
+        existing = None
+        if operation_id is not None:
+            try:
+                existing = table.get_entity(partition_key="video", row_key=str(job_id))
+            except ResourceNotFoundError:
+                existing = None
+        if existing is None:
+            duplicate = claim_prompt(table, pid, actor.user_id, job["promptSha256"], str(job_id),
+                                     confirmed=request.confirm_duplicate)
+            if duplicate is not None:
+                raise HTTPException(409, {"code": "duplicate_recent_prompt",
+                                          "message": "You sent this exact prompt moments ago.",
+                                          "window_seconds": DUPLICATE_WINDOW_SECONDS, **duplicate})
         try:
             # Create-only, never upsert: concurrent attempts cannot replace a row.
             table.create_entity(entity=job)

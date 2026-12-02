@@ -23,7 +23,23 @@ class AtomicTable:
         self.lose_ack = False
         self.unreadable = False
         self.revoke_on_conflict = False
+    # Duplicate-prompt claim rows (create-dedupe) are kept apart so the job
+    # row counts below stay about jobs.
+    claims = None
+    def _claim_store(self):
+        if self.claims is None: self.claims = {}
+        return self.claims
+    def update_entity(self, *, entity, mode, etag, match_condition):
+        with self.lock:
+            assert entity['PartitionKey'] == 'create-dedupe'
+            self._claim_store()[entity['RowKey']] = dict(entity)
     def create_entity(self, *, entity):
+        if entity['PartitionKey'] == 'create-dedupe':
+            with self.lock:
+                store = self._claim_store()
+                if entity['RowKey'] in store: raise ResourceExistsError('claim exists')
+                store[entity['RowKey']] = dict(entity)
+            return
         with self.lock:
             key = (entity['PartitionKey'], entity['RowKey'])
             if key in self.rows:
@@ -33,6 +49,11 @@ class AtomicTable:
             self.writes += 1
             if self.lose_ack: raise ServiceResponseError('Synthetic lost create acknowledgement')
     def get_entity(self, *, partition_key, row_key):
+        if partition_key == 'create-dedupe':
+            row = self._claim_store().get(row_key)
+            if row is None: raise ResourceNotFoundError('no claim')
+            out = dict(row); out = type('Row', (dict,), {})(out); out.metadata = {'etag': 'W/"1"'}
+            return out
         if partition_key == 'projects' and row_key in self.projects:
             return {'RowKey':row_key,'name':'Fixture','ownerId':UID,'status':'active'}
         if partition_key.removeprefix('project-members:') in self.projects and row_key.removeprefix('member:') in self.members and self.member:
@@ -106,7 +127,12 @@ def test_nonmember_cannot_create(api):
 def test_legacy_clients_keep_independent_random_creations(api):
     client,table=api
     headers={'Authorization':'Bearer synthetic'}
-    results=[client.post(f'/projects/{PID}/jobs',json={'prompt':'Same'},headers=headers) for _ in range(2)]
+    first=client.post(f'/projects/{PID}/jobs',json={'prompt':'Same'},headers=headers)
+    # Scott 2026-12-02: the same prompt within 60 s is asked first.
+    asked=client.post(f'/projects/{PID}/jobs',json={'prompt':'Same'},headers=headers)
+    assert asked.status_code==409 and asked.json()['detail']['code']=='duplicate_recent_prompt'
+    again=client.post(f'/projects/{PID}/jobs',json={'prompt':'Same','confirm_duplicate':True},headers=headers)
+    results=[first,again]
     assert all(r.status_code==201 for r in results)
     assert results[0].json()['job_id']!=results[1].json()['job_id']
     assert all('createOperationId' not in row for row in table.rows.values())

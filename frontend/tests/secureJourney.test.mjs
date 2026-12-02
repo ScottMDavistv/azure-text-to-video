@@ -482,3 +482,27 @@ test('recovery accepts a draft revised since creation, a fresh create never does
     fetcher: createFetch([{ json: { ...draftJob, prompt: 'Different', draft_version: 1 } }], []) })
   await assert.rejects(unrevised.submit(PROJECT, '  Morning light ', new AbortController().signal, JOB, { recovery: true }), VideoApiError)
 })
+
+// --- Scott 2026-12-02: the same prompt within 60 s is asked first -------------
+test('a duplicate-prompt answer is a definite refusal with the earlier job, not an unknown outcome', async () => {
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ ok: false, status: 409,
+    json: { detail: { code: 'duplicate_recent_prompt', job_id: JOB, seconds_ago: 23, window_seconds: 60, message: 'x' } } }], []) })
+  await assert.rejects(api.submit(PROJECT, 'Same prompt', new AbortController().signal, PROJECT), error =>
+    error.status === 409 && error.duplicate?.job_id === JOB && error.duplicate.seconds_ago === 23 && !error.outcomeUnknown)
+})
+
+test('a malformed 409 is not treated as a duplicate', async () => {
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ ok: false, status: 409,
+    json: { detail: { code: 'duplicate_recent_prompt', job_id: 'not-a-uuid', seconds_ago: 1 } } }], []) })
+  await assert.rejects(api.submit(PROJECT, 'Same prompt', new AbortController().signal, PROJECT), error =>
+    error.duplicate === undefined)
+})
+
+test('confirmDuplicate sends the explicit flag only when asked', async () => {
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ json: draftJob }, { json: draftJob }], calls) })
+  await api.submit(PROJECT, '  Morning light ', new AbortController().signal)
+  await api.submit(PROJECT, '  Morning light ', new AbortController().signal, undefined, { confirmDuplicate: true })
+  assert.equal('confirm_duplicate' in JSON.parse(calls[0].init.body), false)
+  assert.equal(JSON.parse(calls[1].init.body).confirm_duplicate, true)
+})
