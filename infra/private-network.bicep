@@ -32,8 +32,14 @@ param logAnalyticsName string = 'log-textvideo-dev'
 @description('New private environment name')
 param privateEnvironmentName string = 'cae-textvideo-priv'
 
-@description('Owner client IPv4 address (Scott\'s public IP) allowed to reach the API ingress on 443. Required: empty deploys no ingress rule, so the API stays unreachable (fails closed).')
+@description('Owner client IPv4 address (Scott\'s public IP) allowed to reach the API ingress on 443. Must be one canonical IPv4 address (same check as backend-app.bicep). Empty or malformed deploys no ingress rule, so the API stays unreachable (fails closed).')
+@maxLength(15)
 param ownerIngressIp string = ''
+
+@description('Hard end of this approved test window (UTC, ISO 8601, e.g. 2026-12-03T23:00:00Z). Required (D29): tagged on every new resource; the owner window script tears down at this time whatever state the checks are in.')
+@minLength(20)
+@maxLength(20)
+param windowEndUtc string
 
 @description('VNet address space and subnets')
 param vnetName string = 'vnet-textvideo-dev'
@@ -45,7 +51,76 @@ var tags = {
   project: 'azure-text-to-video'
   environment: 'development'
   release: 'r4-a18'
+  windowEndUtc: windowEndUtc
 }
+
+// Owner IP: exactly one canonical IPv4 address, identical to backend-app.bicep's
+// check (verdict M5). parseCidr fails the deployment on a malformed address;
+// a non-canonical one (leading zeros, mask, spaces) simply gets no rule.
+var ownerIpForCheck = empty(ownerIngressIp) ? '192.0.2.1' : ownerIngressIp
+var ownerIpIsV4Text = !contains(ownerIpForCheck, ':') && length(split(ownerIpForCheck, '.')) == 4
+var ownerCidr = parseCidr(ownerIpIsV4Text ? '${ownerIpForCheck}/32' : '192.0.2.1/32')
+var ownerIpValid = !empty(ownerIngressIp) && ownerIpIsV4Text && ownerCidr.network == ownerIngressIp && ownerCidr.cidr == 32
+
+// Environment subnet rules. Platform exceptions are explicit (verdict M5) and
+// the default AllowVnetInBound is overridden by an explicit deny, so the only
+// inbound paths are: the owner on 443, Azure Load Balancer probes, and traffic
+// between the environment's own nodes. Confirm the platform exceptions against
+// the current Container Apps workload-profiles NSG guidance at the A18.3 preview.
+var platformInboundRules = [
+  {
+    name: 'allow-azure-load-balancer'
+    properties: {
+      priority: 200
+      direction: 'Inbound'
+      access: 'Allow'
+      protocol: '*'
+      sourceAddressPrefix: 'AzureLoadBalancer'
+      sourcePortRange: '*'
+      destinationAddressPrefix: environmentSubnetPrefix
+      destinationPortRange: '*'
+    }
+  }
+  {
+    name: 'allow-environment-internal'
+    properties: {
+      priority: 300
+      direction: 'Inbound'
+      access: 'Allow'
+      protocol: '*'
+      sourceAddressPrefix: environmentSubnetPrefix
+      sourcePortRange: '*'
+      destinationAddressPrefix: environmentSubnetPrefix
+      destinationPortRange: '*'
+    }
+  }
+  {
+    name: 'deny-other-vnet-inbound'
+    properties: {
+      priority: 4000
+      direction: 'Inbound'
+      access: 'Deny'
+      protocol: '*'
+      sourceAddressPrefix: 'VirtualNetwork'
+      sourcePortRange: '*'
+      destinationAddressPrefix: '*'
+      destinationPortRange: '*'
+    }
+  }
+  {
+    name: 'deny-all-other-inbound'
+    properties: {
+      priority: 4090
+      direction: 'Inbound'
+      access: 'Deny'
+      protocol: '*'
+      sourceAddressPrefix: '*'
+      sourcePortRange: '*'
+      destinationAddressPrefix: '*'
+      destinationPortRange: '*'
+    }
+  }
+]
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: storageAccountName
@@ -104,7 +179,7 @@ resource environmentNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
   location: location
   tags: tags
   properties: {
-    securityRules: empty(ownerIngressIp) ? [] : [
+    securityRules: concat(ownerIpValid ? [
       {
         name: 'allow-owner-https-ingress'
         properties: {
@@ -114,11 +189,11 @@ resource environmentNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
           protocol: 'Tcp'
           sourceAddressPrefix: '${ownerIngressIp}/32'
           sourcePortRange: '*'
-          destinationAddressPrefix: 'VirtualNetwork'
+          destinationAddressPrefix: environmentSubnetPrefix
           destinationPortRange: '443'
         }
       }
-    ]
+    ] : [], platformInboundRules)
   }
 }
 
@@ -326,3 +401,24 @@ output privateEnvironmentName string = privateEnvironment.name
 output natEgressIp string = natIp.properties.ipAddress
 output privateEndpointNames array = [for (item, i) in endpoints: privateEndpoints[i].name]
 output privateDnsZones array = [for item in endpoints: item.zone]
+output ownerIngressRuleDeployed bool = ownerIpValid
+output windowEndUtc string = windowEndUtc
+// Exact IDs of everything this template creates (verdict H2/H3): the window
+// teardown deletes only these IDs, and never the storage account, its
+// evidence container, the vault, the registry or the old environment.
+output createdResourceIds array = [
+  natIp.id
+  nat.id
+  environmentNsg.id
+  endpointNsg.id
+  vnet.id
+  privateEnvironment.id
+]
+output createdPrivateEndpointIds array = [for (item, i) in endpoints: privateEndpoints[i].id]
+output createdPrivateDnsZoneIds array = [for (item, i) in endpoints: zones[i].id]
+output protectedResourceIds array = [
+  storage.id
+  vault.id
+  registry.id
+  logAnalytics.id
+]

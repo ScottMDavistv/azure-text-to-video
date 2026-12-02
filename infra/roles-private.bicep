@@ -148,5 +148,20 @@ resource workerPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
   }
 }
 
+// Verdict M4: the API in the new environment pulls its image with its own
+// identity (backend-app.bicep registries[].identity). Grant that explicitly at
+// registry scope instead of relying on an inherited assignment; A18.4 still
+// inventories effective (inherited, group and custom) roles.
+resource apiPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(registry.id, 'api', acrPull)
+  scope: registry
+  properties: {
+    principalId: apiIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
+    description: 'R4 A18 api-acr-pull'
+  }
+}
+
 output syntheticWorkerIdentityId string = workerIdentity.id
 output syntheticQueueName string = syntheticQueue.name
