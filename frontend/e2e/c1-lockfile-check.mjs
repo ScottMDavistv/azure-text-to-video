@@ -1,9 +1,12 @@
-// npm lockfile integrity check for C1 runs (PR #71 review F-1).
-// Verifies, after `npm ci` plus the exact-version, no-save Playwright install:
+// npm lockfile integrity check for C1 runs (PR #71 review F-1; R4 verdict M2).
+// CI runs the TRUSTED, hash-pinned copy of this file (never the candidate's)
+// with the candidate's frontend directory as the working directory, after a
+// fresh `npm ci --ignore-scripts` of that tree. It verifies:
 //   - every lockfile entry is registry-resolved with an integrity hash;
 //   - every installed package matches its locked version exactly;
 //   - locked non-optional packages are all present;
-//   - the only extra top-level packages are the pinned Playwright test runner;
+//   - there are NO extra top-level packages: Playwright is pinned in the lock;
+//   - the locked @playwright/test is exactly the trusted pinned version;
 //   - package.json and package-lock.json are unmodified (git).
 import { readFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -12,8 +15,11 @@ import { execFileSync } from 'node:child_process'
 const frontend = process.cwd()
 const lock = JSON.parse(readFileSync(join(frontend, 'package-lock.json'), 'utf8'))
 const PLAYWRIGHT_VERSION = '1.65.1'
-const allowedExtras = new Map([['@playwright/test', PLAYWRIGHT_VERSION], ['playwright', PLAYWRIGHT_VERSION], ['playwright-core', PLAYWRIGHT_VERSION]])
 const problems = []
+for (const name of ['@playwright/test', 'playwright', 'playwright-core']) {
+  const entry = lock.packages?.['node_modules/' + name]
+  if (!entry || entry.version !== PLAYWRIGHT_VERSION) problems.push(name + ': not locked at ' + PLAYWRIGHT_VERSION)
+}
 
 if (lock.lockfileVersion < 2) problems.push('lockfileVersion ' + lock.lockfileVersion + ' lacks a packages map')
 let checked = 0
@@ -39,7 +45,7 @@ for (const name of readdirSync(top)) {
   for (const pkg of names) {
     if (locked.has('node_modules/' + pkg)) continue
     const version = existsSync(join(top, pkg, 'package.json')) ? JSON.parse(readFileSync(join(top, pkg, 'package.json'), 'utf8')).version : 'unknown'
-    if (allowedExtras.get(pkg) !== version) problems.push('node_modules/' + pkg + '@' + version + ': not in lockfile')
+    problems.push('node_modules/' + pkg + '@' + version + ': not in lockfile')
   }
 }
 
@@ -53,4 +59,4 @@ if (problems.length) {
   console.error('C1 LOCKFILE INTEGRITY: FAIL\n  ' + problems.slice(0, 40).join('\n  '))
   process.exit(1)
 }
-console.log('C1 LOCKFILE INTEGRITY: PASS (' + checked + ' installed packages match package-lock.json; extras limited to @playwright/test ' + PLAYWRIGHT_VERSION + ')')
+console.log('C1 LOCKFILE INTEGRITY: PASS (' + checked + ' installed packages match package-lock.json; @playwright/test ' + PLAYWRIGHT_VERSION + ' locked; no extras)')
