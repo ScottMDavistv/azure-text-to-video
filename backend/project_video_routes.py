@@ -12,7 +12,7 @@ from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ResourceExistsError
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 
 from project_access import Action, AccessDenied
 from project_oidc import KeyDependencyError, ProjectIdentityError, ProjectScopeDenied, verify_project_token
@@ -29,21 +29,22 @@ class PromptRequest(BaseModel):
     # R4 A22/A23: what the owner is drafting. Synthetic is the only profile
     # that can be confirmed in Release 4.
     profile: str = Field(default="synthetic-300s", min_length=1, max_length=64)
-    duration_s: int | None = Field(default=None)
+    duration_s: StrictInt | None = Field(default=None)
 
 class DraftUpdate(BaseModel):
-    """R4 A22: revise a draft. expected_prompt_sha256 guards against lost updates."""
+    """R4 A22: revise a draft. Profile and duration are required so a revision
+    can never silently reset them; expected_prompt_sha256 guards lost updates."""
     prompt: str = Field(min_length=1, max_length=2000)
-    profile: str = Field(default="synthetic-300s", min_length=1, max_length=64)
-    duration_s: int | None = Field(default=None)
+    profile: str = Field(min_length=1, max_length=64)
+    duration_s: StrictInt | None
     expected_prompt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 class ConfirmRequest(BaseModel):
     """R4 A22: the owner confirms exactly what they saw: prompt, duration, estimate."""
     prompt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
     profile: str = Field(min_length=1, max_length=64)
-    duration_s: int
-    estimated_cents: int
+    duration_s: StrictInt
+    estimated_cents: StrictInt
 
 def prompt_digest(prompt):
     import hashlib
@@ -183,7 +184,7 @@ def create_project_job(project_id: UUID, request: PromptRequest,
 
 class EstimateRequest(BaseModel):
     profile: str = Field(default="synthetic-300s", min_length=1, max_length=64)
-    duration_s: int | None = Field(default=None)
+    duration_s: StrictInt | None = Field(default=None)
 
 @router.post("/{project_id}/estimates")
 def estimate_project_request(project_id: UUID, request: EstimateRequest,

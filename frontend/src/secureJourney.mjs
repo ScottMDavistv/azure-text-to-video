@@ -183,14 +183,18 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       }
     },
     // R4 A22: server-side draft revision. Nothing queues.
-    async reviseDraft(projectId, jobId, prompt, expectedSha256, signal) {
+    // The current profile and duration are always resent, so a prompt edit can
+    // never silently change them.
+    async reviseDraft(projectId, draft, prompt, signal) {
+      validateDraft(draft)
       if (typeof prompt !== 'string' || prompt.trim().length < 1 || prompt.length > 2000) {
         throw new VideoApiError(422, 'Enter 1–2,000 characters.')
       }
-      if (!/^[0-9a-f]{64}$/.test(expectedSha256)) throw new VideoApiError(0, 'Draft version unknown.')
-      const job = validateJob(await request(path(projectId, jobId) + '/draft', {
-        method: 'PUT', body: { prompt, expected_prompt_sha256: expectedSha256 }, signal }))
-      if (job.job_id !== validateProjectId(jobId) || job.status !== 'draft' || job.prompt !== prompt) {
+      const job = validateDraft(await request(path(projectId, draft.job_id) + '/draft', {
+        method: 'PUT', signal, body: { prompt, profile: draft.profile, duration_s: draft.duration_s,
+          expected_prompt_sha256: draft.prompt_sha256 } }))
+      if (job.job_id !== draft.job_id || job.prompt !== prompt ||
+          job.profile !== draft.profile || job.duration_s !== draft.duration_s) {
         throw new VideoApiError(502, 'Unexpected draft response.')
       }
       return job

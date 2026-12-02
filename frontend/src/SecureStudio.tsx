@@ -4,7 +4,7 @@ import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import { createVideoApi, validateProjectId, type VideoJob } from './secureJourney.mjs'
 
 import { shouldPauseStatusPolling } from './statusPolling.mjs'
-import { applySuggestion, suggestSpelling } from './composer/spelling.mjs'
+import type { SpellingItem } from './composer/spelling.mjs'
 import { focusedQuestions } from './composer/questions.mjs'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
@@ -275,8 +275,19 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     }
   }
   const draft = job?.status === 'draft' ? job : null
-  const spelling = useMemo(() => draft ? suggestSpelling(draft.prompt)
-    .filter(item => !dismissed.has(item.start + ':' + item.word)) : [], [draft, dismissed])
+  // The word list is loaded only when a draft is reviewed, and the scan runs
+  // once per stored prompt (not on every dismissal).
+  const [speller, setSpeller] = useState<typeof import('./composer/spelling.mjs') | null>(null)
+  useEffect(() => {
+    if (!draft || speller) return
+    let live = true
+    void import('./composer/spelling.mjs').then(module => { if (live) setSpeller(module) }, () => {})
+    return () => { live = false }
+  }, [draft, speller])
+  const draftPrompt = draft?.prompt
+  const allSpelling = useMemo<SpellingItem[]>(() => speller && draftPrompt !== undefined
+    ? speller.suggestSpelling(draftPrompt) : [], [speller, draftPrompt])
+  const spelling = allSpelling.filter(item => !dismissed.has(item.start + ':' + item.word))
   const questions = useMemo(() => draft ? focusedQuestions(draft.prompt, {
     paid: draft.profile !== 'synthetic-300s', duration_s: draft.duration_s ?? 0,
     estimated_cents: draft.estimated_cents ?? 0,
@@ -289,8 +300,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     setBusy(true)
     setError(null)
     try {
-      const revised = await api.reviseDraft(project, draft.job_id, nextPrompt,
-        draft.prompt_sha256, task.controller.signal)
+      const revised = await api.reviseDraft(project, draft, nextPrompt, task.controller.signal)
       if (task.current()) { setJob(revised); setDraftText(revised.prompt); setDismissed(new Set()) }
     } catch (cause) {
       if (task.current()) setError(displayError(cause) + ' Your draft was not changed.')
@@ -361,7 +371,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         {spelling.length ? <div role="group" aria-label="Spelling suggestions"><h3>Possible spelling fixes</h3><ul>
           {spelling.map(item => <li key={item.start + ':' + item.word}>“{item.word}”:{' '}
             {item.suggestions.map(choice => <button key={choice} type="button" className="secondary" disabled={busy || draftText !== draft.prompt}
-              onClick={() => saveDraft(applySuggestion(draft.prompt, item, choice))}>Use “{choice}”</button>)}
+              onClick={() => {
+                try { void saveDraft(speller!.applySuggestion(draft.prompt, item, choice)) }
+                catch { setError('That suggestion no longer matches the draft. Review it again.') }
+              }}>Use “{choice}”</button>)}
             <button type="button" className="secondary" disabled={busy} onClick={() => setDismissed(previous => new Set([...previous, item.start + ':' + item.word]))}>Keep as written</button>
           </li>)}</ul></div> : null}
         {questions.length ? <div role="group" aria-label="Questions"><h3>Before you confirm</h3><ul>

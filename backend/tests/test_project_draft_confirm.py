@@ -149,7 +149,8 @@ def test_revision_changes_digest_and_stale_confirmation_is_rejected(api):
     client, table, _ = api
     job = create(client)
     revised = client.put(path(job) + "/draft", json={
-        "prompt": "A slow pan over a gray cube", "expected_prompt_sha256": job["prompt_sha256"]})
+        "prompt": "A slow pan over a gray cube", "profile": job["profile"],
+        "duration_s": job["duration_s"], "expected_prompt_sha256": job["prompt_sha256"]})
     assert revised.status_code == 200
     new = revised.json()
     assert new["status"] == "draft" and new["prompt"] == "A slow pan over a gray cube"
@@ -162,7 +163,8 @@ def test_revision_requires_current_digest(api):
     client, table, _ = api
     job = create(client)
     stale = client.put(path(job) + "/draft", json={
-        "prompt": "Other text", "expected_prompt_sha256": "f" * 64})
+        "prompt": "Other text", "profile": job["profile"], "duration_s": job["duration_s"],
+        "expected_prompt_sha256": "f" * 64})
     assert stale.status_code == 409 and table.updates == 0
 
 
@@ -171,7 +173,8 @@ def test_confirmed_or_queued_jobs_cannot_be_revised(api):
     job = create(client)
     client.post(path(job) + "/confirm", json=confirm_body(job))
     response = client.put(path(job) + "/draft", json={
-        "prompt": "Changed", "expected_prompt_sha256": job["prompt_sha256"]})
+        "prompt": "Changed", "profile": job["profile"], "duration_s": job["duration_s"],
+        "expected_prompt_sha256": job["prompt_sha256"]})
     assert response.status_code == 409
 
 
@@ -204,7 +207,8 @@ def test_other_member_cannot_revise_or_confirm_someone_elses_draft(api):
     actor["value"] = Actor(OTHER, True)
     assert client.post(path(job) + "/confirm", json=confirm_body(job)).status_code == 404
     assert client.put(path(job) + "/draft", json={
-        "prompt": "x", "expected_prompt_sha256": job["prompt_sha256"]}).status_code == 404
+        "prompt": "x", "profile": job["profile"], "duration_s": job["duration_s"],
+        "expected_prompt_sha256": job["prompt_sha256"]}).status_code == 404
     assert table.rows[("video", job["job_id"])]["status"] == "draft"
 
 
@@ -246,3 +250,25 @@ def test_legacy_jobs_route_stays_closed_without_its_token(monkeypatch):
         response = client.post("/jobs", json={"prompt": "bypass attempt"})
     assert response.status_code in (401, 403, 503)
     writer.assert_not_called()
+
+
+def test_revision_without_profile_and_duration_is_rejected_not_reset(api):
+    client, table, _ = api
+    job = create(client, profile="wan26-single-5s-720p-v1", duration_s=15)
+    response = client.put(path(job) + "/draft", json={
+        "prompt": "Only the prompt", "expected_prompt_sha256": job["prompt_sha256"]})
+    assert response.status_code == 422 and table.updates == 0
+    kept = client.put(path(job) + "/draft", json={
+        "prompt": "Only the prompt", "profile": job["profile"], "duration_s": 15,
+        "expected_prompt_sha256": job["prompt_sha256"]}).json()
+    assert (kept["profile"], kept["duration_s"], kept["estimated_cents"]) == (
+        "wan26-single-5s-720p-v1", 15, 150)
+
+
+@pytest.mark.parametrize("field,value", [("duration_s", "300"), ("duration_s", 300.0),
+                                         ("estimated_cents", False), ("estimated_cents", "0")])
+def test_confirm_numbers_must_be_strict_integers(api, field, value):
+    client, table, _ = api
+    job = create(client)
+    response = client.post(path(job) + "/confirm", json=confirm_body(job, **{field: value}))
+    assert response.status_code == 422 and table.updates == 0

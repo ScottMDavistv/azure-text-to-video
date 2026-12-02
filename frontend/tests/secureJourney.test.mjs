@@ -422,12 +422,19 @@ test('confirm refuses a non-draft or malformed draft before any request', async 
   assert.throws(() => validateDraft({ ...draftJob, estimated_cents: -1 }), VideoApiError)
 })
 
-test('reviseDraft sends the expected digest and checks the echo', async () => {
+test('reviseDraft resends profile and duration with the expected digest', async () => {
   const calls = []
   const api = createVideoApi({ tokenProvider: async () => 't',
     fetcher: createFetch([{ json: { ...draftJob, prompt: 'Morning lights' } }], calls) })
-  const job = await api.reviseDraft(PROJECT, JOB, 'Morning lights', DIGEST, new AbortController().signal)
+  const job = await api.reviseDraft(PROJECT, draftJob, 'Morning lights', new AbortController().signal)
   assert.equal(job.prompt, 'Morning lights')
   assert.equal(calls[0].init.method, 'PUT')
-  assert.deepEqual(JSON.parse(calls[0].init.body), { prompt: 'Morning lights', expected_prompt_sha256: DIGEST })
+  assert.deepEqual(JSON.parse(calls[0].init.body), { prompt: 'Morning lights', profile: 'synthetic-300s',
+    duration_s: 300, expected_prompt_sha256: DIGEST })
+})
+
+test('reviseDraft refuses a response that changed profile or duration', async () => {
+  const api = createVideoApi({ tokenProvider: async () => 't',
+    fetcher: createFetch([{ json: { ...draftJob, prompt: 'x y', duration_s: 5, profile: 'wan26-single-5s-720p-v1' } }], []) })
+  await assert.rejects(api.reviseDraft(PROJECT, draftJob, 'x y'), VideoApiError)
 })

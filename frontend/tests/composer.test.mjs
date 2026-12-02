@@ -69,3 +69,15 @@ test('focused questions: a complete prompt gets no questions', () => {
     { paid: false, duration_s: 300, estimated_cents: 0, segments: [60, 60, 60, 60, 60] })
   assert.deepEqual(qs, [])
 })
+
+test('contractions, possessives and hyphenated words are not flagged', () => {
+  assert.deepEqual(suggestSpelling("don't touch the man's well-lit camra").map(i => i.word), ['camra'])
+})
+
+test('a worst-case 2,000-character prompt is scanned quickly', () => {
+  const prompt = Array.from({ length: 220 }, (_, i) => 'zqxv' + String.fromCharCode(97 + (i % 26)) + 'k').join(' ').slice(0, 2000)
+  const started = performance.now()
+  const items = suggestSpelling(prompt)
+  assert.ok(performance.now() - started < 1500, 'spelling scan too slow')
+  assert.ok(items.length <= 25)
+})

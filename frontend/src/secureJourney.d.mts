@@ -11,7 +11,7 @@ export function createVideoApi(options: {
   requestTimeoutMs?: number
 }): {
   submit(projectId: string, prompt: string, signal?: AbortSignal, operationId?: string): Promise<VideoJob>
-  reviseDraft(projectId: string, jobId: string, prompt: string, expectedSha256: string, signal?: AbortSignal): Promise<VideoJob>
+  reviseDraft(projectId: string, draft: VideoJob, prompt: string, signal?: AbortSignal): Promise<VideoJob>
   confirm(projectId: string, draft: VideoJob, signal?: AbortSignal): Promise<VideoJob>
   queue(projectId: string, jobId: string, signal?: AbortSignal): Promise<{job_id: string;status: 'queued';dispatched: boolean}>
   status(projectId: string, jobId: string, signal?: AbortSignal): Promise<VideoJob>
