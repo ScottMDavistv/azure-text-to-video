@@ -10,7 +10,9 @@
 //   separate, reversible owner step (docs/release-4-private-network.md), so
 //   this template never re-PUTs the existing accounts;
 // - roles are in roles-private.bicep (their own approval).
-// ACR stays Basic and public, pulled by managed identity only (D10 exception).
+// D10 (Scott, 2026-12-01): ACR gets a private endpoint. That needs the Premium
+// SKU, which is switched by a separate owner command before this apply (and
+// back to Basic after the test window, once the endpoint is removed; D29).
 
 @description('Deployment location (eastus, same as the existing resources)')
 param location string = resourceGroup().location
@@ -20,6 +22,9 @@ param storageAccountName string = 'sttextvideo1794671698'
 
 @description('Existing Key Vault')
 param keyVaultName string = 'kv-textvideo-1794671698'
+
+@description('Existing container registry (must already be Premium when this deploys; D10)')
+param registryName string = 'acrtextvideo1794671698'
 
 @description('Existing Log Analytics workspace for the new environment')
 param logAnalyticsName string = 'log-textvideo-dev'
@@ -48,6 +53,10 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
 
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
   name: keyVaultName
+}
+
+resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
+  name: registryName
 }
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
@@ -221,6 +230,12 @@ var endpoints = [
     groupId: 'vault'
     zone: 'privatelink.vaultcore.azure.net'
     target: vault.id
+  }
+  {
+    name: 'registry'
+    groupId: 'registry'
+    zone: 'privatelink.azurecr.io'
+    target: registry.id
   }
 ]
 

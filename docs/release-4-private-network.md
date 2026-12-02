@@ -1,12 +1,12 @@
 # Release 4 · A18: private Blob + VNet for the Studio/API/worker path
 
 Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every live step below is its own approval.
-- **Decisions this rests on (provisional):** D10 (ACR stays Basic as a recorded exception) and D11 (IP-restricted API ingress with Entra sign-in).
-- **New decision:** D29 (cost window, see §7).
+- **Decisions this rests on (Scott, 2026-12-01 ~22:25 MT):** D10 (ACR Premium with a private endpoint, only during test windows), D11 (IP-restricted API ingress with Entra sign-in) and D29 (test windows).
+- **D29 decided:** test windows only (see §7).
 
 ## 1. Facts that shape the design
 - **The current environment can't be converted.** A Container Apps environment's network type is fixed when it's created, and NAT-gateway egress needs a workload-profiles environment. So the private path uses a **new** environment, `cae-textvideo-priv`, in a new VNet. `cae-textvideo-dev` stays unchanged until cutover is verified.
-- **ACR private endpoints need Premium.** The registry stays Basic. Pulls use a managed identity with AcrPull scoped to the registry, and anonymous pull stays off. The registry isn't on the data path: it serves only digest-pinned images.
+- **ACR private endpoints need Premium (D10).** Before each window's apply, an owner command switches the registry to Premium (`az acr update -n acrtextvideo1794671698 --sku Premium`). After the window, once the registry endpoint is removed, it goes back to Basic (`--sku Basic`). Each is its own approval. Pulls stay managed-identity only, with digest-pinned images.
 - **Templates never re-PUT existing resources.** Public network access on storage and Key Vault is switched by a separate owner command with PATCH semantics (§5, step 6). It is reversible with one command, so the templates never rewrite the existing storage account or vault.
 
 ## 2. Dependency map (every dependency the real Studio path uses)
@@ -16,7 +16,7 @@ Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every
 | 2 | Table: `VideoJobs` (jobs, drafts, membership, finance ledger) | API, worker, settlement | `pe-textvideo-table` + `privatelink.table…` | Same three checks, **run separately for Table**. |
 | 3 | Queue: `textvideo-synthetic` (synthetic only) | API (send), worker (process) | `pe-textvideo-queue` + `privatelink.queue…` | Same three checks for Queue. The legacy `textvideo-jobs` queue gets no new role. |
 | 4 | Key Vault | Collect job (optional media URL secret) and settlement keys. Not used by the synthetic Studio path. | `pe-textvideo-vault` + `privatelink.vaultcore.azure.net` | Resolves privately. A `get` with the right identity works; a different identity is denied; outside access is denied. |
-| 5 | ACR | Environment image pulls | **Exception (D10):** public endpoint, managed identity AcrPull, digest-pinned | A pull by managed identity works; an anonymous pull is denied. |
+| 5 | ACR | Environment image pulls | **D10:** private endpoint `pe-textvideo-registry` + `privatelink.azurecr.io` (Premium during the window); managed-identity AcrPull, digest-pinned | The registry and its data endpoint resolve to 10.40.4.x from the environment; a pull by managed identity works; an anonymous pull is denied; with registry public access off, a pull from outside is denied. |
 | 6 | Entra ID (token validation keys, sign-in) | API, Studio | Public, through the NAT egress IP | Sign-in works. A token from another tenant or audience is refused (existing tests). |
 | 7 | Azure Monitor / Log Analytics | Environment logs | Public ingestion through the platform (no AMPLS in R4; recorded) | Console logs appear for one job. |
 | 8 | Fal (`queue.fal.run`, `*.fal.media`) | **Not used in R4** (paid off). The collect job only does one GET of `*.fal.media`. | Public, through the NAT IP, behind the app allowlist | No Fal request is sent by Studio (Fal dashboard check in A17). |
@@ -28,7 +28,7 @@ Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every
   - `snet-cae` (/23, delegated to `Microsoft.App/environments`, NAT, NSG);
   - `snet-pe` (/24, NSG allowing only VNet:443);
   - NAT gateway with a static IP;
-  - four private endpoints, each with its own `privatelink` zone and VNet link;
+  - five private endpoints (blob, table, queue, vault, registry), each with its own `privatelink` zone and VNet link;
   - the new environment.
   - It creates only new resources.
 - `infra/roles-private.bicep`:
@@ -86,7 +86,9 @@ Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every
 
 **Total:** about **$65–70/month** if left running, above the **$50/month** subscription budget. Azure bills a partial hour as a full hour for NAT.
 
-**D29 options:**
+**D10 adds** ACR Premium (about $1.67/day, unverified) and a fifth endpoint while the window is up. Together that's an estimated $115–120/month if left running, or about $4–5/day per window.
+
+**D29 options (decided: (a)):**
 - **(a)** Run the private network only in approved test windows. Deploy for the A18.6/A17 window, then tear the network down (about $2–3 per day while up).
 - **(b)** Raise the budget.
 - **(c)** Keep it up and accept the overrun.

@@ -43,7 +43,8 @@ def roles():
 def test_one_private_endpoint_and_zone_per_dependency(network):
     source = (INFRA / "private-network.bicep").read_text()
     for group, zone in [("blob", "privatelink.blob."), ("table", "privatelink.table."),
-                        ("queue", "privatelink.queue."), ("vault", "privatelink.vaultcore.azure.net")]:
+                        ("queue", "privatelink.queue."), ("vault", "privatelink.vaultcore.azure.net"),
+                        ("registry", "privatelink.azurecr.io")]:
         assert f"groupId: '{group}'" in source
         assert zone in source
     assert len(resources(network, "Microsoft.Network/privateEndpoints")) == 1  # one copy loop
@@ -62,7 +63,7 @@ def test_new_environment_is_vnet_integrated_workload_profiles(network):
 
 def test_template_never_redeclares_existing_storage_vault_or_environment(network):
     for kind in ("Microsoft.Storage/storageAccounts", "Microsoft.KeyVault/vaults",
-                 "Microsoft.OperationalInsights/workspaces"):
+                 "Microsoft.OperationalInsights/workspaces", "Microsoft.ContainerRegistry/registries"):
         for resource in resources(network, kind):
             assert resource.get("existing") is True, kind
     text = json.dumps(network)
@@ -105,6 +106,7 @@ def test_synthetic_queue_is_distinct_from_legacy_queue(roles):
 
 
 def test_dependency_map_lists_every_dependency_with_a_separate_check():
+    assert "privatelink.azurecr.io" in DOC and "--sku Premium" in DOC and "--sku Basic" in DOC
     for name in ("Blob", "Table", "Queue", "Key Vault", "ACR", "Entra", "Log Analytics", "Fal", "Studio SPA"):
         assert name in DOC, name
     assert "run separately for Table" in DOC and "Same three checks for Queue" in DOC
