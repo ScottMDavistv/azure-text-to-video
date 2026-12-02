@@ -133,11 +133,14 @@ def create_job_with_claim(table, job, project_id, user_id, *, confirmed, now=Non
             # Clock skew: a claim that appears to be from the near future is
             # still recent (R4-02); only a wildly future value is ignored.
             if -DUPLICATE_WINDOW_SECONDS <= age < DUPLICATE_WINDOW_SECONDS:
-                try:
-                    table.get_entity(partition_key="video", row_key=prior["jobId"])
+                # Re-review R4-03: resolve THIS operation first. If its own job
+                # row already committed (lost acknowledgement), it is a replay,
+                # not a duplicate, whatever the claim points at now.
+                if _job_exists(table, job["RowKey"]):
+                    return "exists"
+                if _job_exists(table, prior["jobId"]):
                     raise DuplicatePrompt({"job_id": prior["jobId"], "seconds_ago": max(0, int(age))})
-                except ResourceNotFoundError:
-                    pass  # the earlier job was removed since; nothing to open
+                # else: the earlier job was removed since; nothing to open
         if prior is None:
             claim_op = ("create", claim)
         else:
@@ -158,7 +161,17 @@ def create_job_with_claim(table, job, project_id, user_id, *, confirmed, now=Non
                 return "exists"  # this job row is already stored: keyed replay
             except ResourceNotFoundError:
                 continue  # the claim moved under us; re-read and decide again
+    if _job_exists(table, job["RowKey"]):
+        return "exists"  # R4-03: contention never hides this operation's own job
     raise ClaimContention()
+
+
+def _job_exists(table, row_key):
+    try:
+        table.get_entity(partition_key="video", row_key=row_key)
+        return True
+    except ResourceNotFoundError:
+        return False
 
 
 # Versioned, public namespace; not a secret or an authorization boundary.

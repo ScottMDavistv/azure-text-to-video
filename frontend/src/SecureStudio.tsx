@@ -61,6 +61,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   // first; 'review' = reloaded, owner must review. Only a successful
   // same-session read moves 'readback' to 'review'.
   const [reviewState, setReviewState] = useState<null | 'readback' | 'review'>(null)
+  const attempt = useRef<{ jobId: string; text: string; startText: string } | null>(null)
   const needsReview = reviewState !== null
   const errorSummary = useRef<HTMLParagraphElement | null>(null)
   const jobStatusHeading = useRef<HTMLHeadingElement | null>(null)
@@ -410,19 +411,14 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       // review what the server actually holds before confirming.
       setReviewState('readback')
       setAnswers({ key: '', responses: new Map() })  // answers must be given again
-      let readBack: VideoJob | null
-      try { readBack = await api.status(project, draft.job_id, task.controller.signal) } catch { readBack = null }
+      // Re-review 2, R4-04: remember exactly what this save tried to store, so
+      // both read-back paths can show it (as unsaved) if the server lacks it.
+      attempt.current = { jobId: draft.job_id, text: nextPrompt, startText }
+      const outcome = await readBackDraft(project, draft.job_id, task)
       if (!task.current()) return
-      if (readBack) {
-        const serverPrompt = readBack.prompt
-        setJob(readBack)
-        setReviewState('review')
-        // Follow the server only when it has this save and the editor was not
-        // touched since; otherwise keep the owner's text as unsaved.
-        setDraftText(current => serverPrompt === nextPrompt && (current === nextPrompt || current === startText) ? serverPrompt : current)
+      if (outcome === 'reloaded') {
         setError(displayError(cause) + ' The save outcome was not confirmed, so the draft was reloaded from the server.' +
-          (serverPrompt === nextPrompt ? ' The server has your edit.' : ' Your edit is kept below as unsaved text.') +
-          ' Review the draft and answer the questions again before confirming.')
+          ' Review the draft (any edit the server lacks is shown below as unsaved) and answer the questions again before confirming.')
       } else {
         setError(displayError(cause) + ' The save outcome is unknown and the draft could not be reloaded. Reload it before reviewing or confirming.')
       }
@@ -430,24 +426,40 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
   }
+  // Re-review 2, R4-04: one account- and job-bound read-back used by both the
+  // automatic path (after an uncertain save) and the manual Reload button.
+  // Editor rule: newer typing is kept; otherwise the attempted edit is shown
+  // (as unsaved text) when the server lacks it, or the server copy when it has it.
+  async function readBackDraft(project: string, jobId: string, task: { controller: AbortController; current: () => boolean }): Promise<'reloaded' | 'failed'> {
+    const account = accountIdentity
+    let readBack: VideoJob | null
+    try { readBack = await api.status(project, jobId, task.controller.signal) } catch { readBack = null }
+    if (!task.current() || !readBack || readBack.job_id !== jobId ||
+        (await getSignedInAccount())?.homeAccountId !== account) return 'failed'
+    const serverPrompt = readBack.prompt
+    const tried = attempt.current && attempt.current.jobId === jobId ? attempt.current : null
+    setJob(readBack)
+    setDraftText(current => {
+      if (!tried) return current === draft?.prompt ? serverPrompt : current
+      if (current !== tried.startText && current !== tried.text) return current   // typed since
+      return serverPrompt === tried.text ? serverPrompt : tried.text
+    })
+    setDismissed(new Set())
+    setAnswers({ key: '', responses: new Map() })
+    setReviewState('review')
+    return 'reloaded'
+  }
   async function reloadDraft() {
     if (inFlight.current || !draft || reviewState !== 'readback') return
     const project = projectId
     const task = begin()
     setBusy(true)
     try {
-      const account = accountIdentity
-      const readBack = await api.status(project, draft.job_id, task.controller.signal)
-      if (!task.current() || (await getSignedInAccount())?.homeAccountId !== account) return
-      const saved = draft.prompt
-      setJob(readBack)
-      // Pre-review Low: text that differs from the last saved draft is the
-      // owner's unsaved work and is kept; an untouched editor follows the server.
-      setDraftText(current => current !== saved ? current : readBack.prompt)
-      setDismissed(new Set())
-      setAnswers({ key: '', responses: new Map() })
-      setReviewState('review')
-      setError('The draft was reloaded from the server. Review it and answer the questions again before confirming.')
+      const outcome = await readBackDraft(project, draft.job_id, task)
+      if (!task.current()) return
+      setError(outcome === 'reloaded'
+        ? 'The draft was reloaded from the server. Review it (any edit the server lacks is shown as unsaved) and answer the questions again before confirming.'
+        : 'The draft could not be reloaded; try again.')
     } catch (cause) {
       if (task.current()) setError(displayError(cause) + ' The draft could not be reloaded; try again.')
     } finally {
