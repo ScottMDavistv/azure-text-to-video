@@ -108,6 +108,7 @@ def _h264_square_pixels(path, directory, frame_count, *, allow_unspecified=False
 
 _IDENTITY = (0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
 _VISUAL_ENTRIES = {b'avc1'}
+_AUDIO_ENTRIES = {b'mp4a'}
 
 
 def _children(data, start, end):
@@ -128,16 +129,25 @@ def _children(data, start, end):
 # edts, free, colr, btrt, ...) are left alone.
 _STRUCTURAL = frozenset({b'moov', b'mvhd', b'trak', b'tkhd', b'mdia', b'mdhd', b'hdlr', b'minf',
                          b'vmhd', b'smhd', b'dinf', b'stbl', b'stsd', b'avc1', b'avcC', b'pasp',
-                         b'clap'})
+                         b'clap', b'mp4a', b'esds'})
 _PLACEMENT = {
     'file': frozenset({b'moov'}),
     'movie': frozenset({b'mvhd', b'trak'}),
     'track': frozenset({b'tkhd', b'mdia'}),
     'media': frozenset({b'mdhd', b'hdlr', b'minf'}),
     # QuickTime-style files may carry a data-handler hdlr inside minf.
-    'media information': frozenset({b'vmhd', b'smhd', b'dinf', b'stbl', b'hdlr'}),
+    # Re-review 2, R4-05: the media header must match the track handler.
+    'video media information': frozenset({b'vmhd', b'dinf', b'stbl', b'hdlr'}),
+    'sound media information': frozenset({b'smhd', b'dinf', b'stbl', b'hdlr'}),
     'sample table': frozenset({b'stsd'}),
+    'video sample description': frozenset({b'avc1'}),
+    'sound sample description': frozenset({b'mp4a'}),
     'sample entry': frozenset({b'avcC', b'pasp'}),
+    'audio sample entry': frozenset({b'esds'}),
+}
+_HANDLERS = {
+    b'vide': ('video media information', b'vmhd', 'video sample description'),
+    b'soun': ('sound media information', b'smhd', 'sound sample description'),
 }
 
 
@@ -197,7 +207,14 @@ def _check_track_geometry(data, start, end):
             continue
         trak = _unique(data, body, stop, {b'tkhd', b'mdia'}, where='track')
         mdia = _unique(data, *trak[b'mdia'], {b'hdlr', b'minf'}, where='media')
-        minf = _unique(data, *mdia[b'minf'], {b'stbl'}, where='media information')
+        hb, he = mdia[b'hdlr']
+        if he - hb < 12:
+            raise ClipMediaRejected('MP4 handler rejected')
+        handler = data[hb+8:hb+12]
+        if handler not in _HANDLERS:
+            raise ClipMediaRejected('MP4 track handler rejected')
+        info_where, media_header, entry_where = _HANDLERS[handler]
+        minf = _unique(data, *mdia[b'minf'], {b'stbl', media_header}, where=info_where)
         stbl = _unique(data, *minf[b'stbl'], {b'stsd'}, where='sample table')
         tkhd = data[trak[b'tkhd'][0]:trak[b'tkhd'][1]]
         # tkhd: times/track/reserved/duration (20 or 32), reserved 8, layer..volume 8.
@@ -205,10 +222,6 @@ def _check_track_geometry(data, start, end):
         if len(tkhd) < at + 44:
             raise ClipMediaRejected('MP4 track header rejected')
         width, height = struct.unpack('>II', tkhd[at+36:at+44])
-        hb, he = mdia[b'hdlr']
-        if he - hb < 12:
-            raise ClipMediaRejected('MP4 handler rejected')
-        handler = data[hb+8:hb+12]
         if matrix != _IDENTITY:
             raise ClipMediaRejected('MP4 display geometry rejected')
         sb, se = stbl[b'stsd']
@@ -218,10 +231,12 @@ def _check_track_geometry(data, start, end):
         entries = list(_children(data, sb + 8, se))
         if count != 1 or len(entries) != 1:
             raise ClipMediaRejected('MP4 sample description count rejected')
+        # R4-05: the sole entry's type is checked against the handler before
+        # branching, and each handler's entry has its own permitted children.
+        _placed(entries[0][0], entry_where)
         if handler == b'soun':
+            _check_audio_entry(data, *entries[0])
             continue
-        if handler != b'vide':
-            raise ClipMediaRejected('MP4 track handler rejected')
         video_tracks += 1
         if width != 1280 << 16 or height != 720 << 16:
             raise ClipMediaRejected('MP4 display geometry rejected')
@@ -249,6 +264,23 @@ def _check_track_geometry(data, start, end):
     if video_tracks != 1:
         raise ClipMediaRejected('MP4 container rejected')
     return pasp
+
+
+def _check_audio_entry(data, entry, eb, et):
+    # ISO AudioSampleEntry v0: 28 fixed bytes (6 reserved, data reference
+    # index, 8 reserved incl. version 0, channels, sample size, 4 reserved,
+    # rate) before child boxes. QuickTime v1/v2 layouts are refused.
+    if entry not in _AUDIO_ENTRIES or et - eb < 28 or data[eb+8:eb+10] != b'\x00\x00':
+        raise ClipMediaRejected('MP4 audio sample description rejected')
+    seen = set()
+    for child, _cb, _ct in _children(data, eb + 28, et):
+        _placed(child, 'audio sample entry')
+        if child == b'esds':
+            if child in seen:
+                raise ClipMediaRejected('Duplicate MP4 audio sample entry box')
+            seen.add(child)
+    if b'esds' not in seen:
+        raise ClipMediaRejected('MP4 audio sample description rejected')
 
 
 def validate_one_clip(data):

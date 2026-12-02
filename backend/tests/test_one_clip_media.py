@@ -412,7 +412,7 @@ def test_unsignalled_stream_with_square_frames_is_rejected(monkeypatch, tmp_path
 import struct as _struct
 
 _PLAIN = {b'moov', b'trak', b'mdia', b'minf', b'stbl'}
-_PREFIX = {b'stsd': 8, b'avc1': 78}  # fixed bytes before child boxes
+_PREFIX = {b'stsd': 8, b'avc1': 78, b'mp4a': 28}  # fixed bytes before child boxes
 
 
 def _parse(data, start=0, end=None):
@@ -673,3 +673,54 @@ def test_ancillary_boxes_are_still_allowed(unsignalled):
         _node(_find(tree, b'moov', b'trak'), b'trak')[2].append([b'free', b'\x00' * 4, None])
         _stsd(tree)[2][0][2].append([b'btrt', b'\x00' * 12, None])
     assert validate_one_clip(_mutate(unsignalled, change))['pixel_aspect'] == 'unsignalled-1280x720'
+
+
+
+# --- ChatGPT re-review 2, R4-05: the audio sample entry is placement-checked --
+
+@pytest.fixture(scope='module')
+def with_audio(tmp_path_factory):
+    return _render(tmp_path_factory.mktemp('r405') / 'av.mp4')
+
+
+def _audio_entry(tree):
+    level = _find(tree, b'moov', b'trak', b'mdia', b'minf', b'stbl', b'stsd', handler=b'soun')
+    return _node(level, b'stsd')[2][0]
+
+
+def _audio_minf(tree):
+    return _node(_find(tree, b'moov', b'trak', b'mdia', b'minf', handler=b'soun'), b'minf')
+
+
+def test_audio_track_with_ancillary_box_is_accepted(with_audio):
+    assert validate_one_clip(with_audio)
+    def change(tree):
+        _audio_entry(tree)[2].append([b'btrt', b'\x00' * 12, None])
+    assert validate_one_clip(_mutate(with_audio, change))
+
+
+@pytest.mark.parametrize('change,match', [
+    (lambda t: _audio_entry(t)[2].append([b'avcC', b'\x01' * 8, None]), 'wrong parent'),
+    (lambda t: _audio_entry(t)[2].append([b'pasp', _struct.pack('>II', 4, 3), None]), 'wrong parent'),
+    (lambda t: _audio_entry(t)[2].append([b'clap', b'\x00' * 32, None]), 'wrong parent'),
+    (lambda t: _audio_entry(t)[2].append(list(_node(_audio_entry(t)[2], b'esds'))), 'Duplicate'),
+    (lambda t: _audio_entry(t)[2].__setitem__(slice(None), [n for n in _audio_entry(t)[2] if n[0] != b'esds']),
+     'audio sample description'),
+    (lambda t: _audio_entry(t).__setitem__(0, b'avc1'), 'wrong parent'),
+    (lambda t: _audio_entry(t).__setitem__(0, b'ac-3'), 'audio sample description'),
+    (lambda t: _audio_entry(t).__setitem__(1, _audio_entry(t)[1][:8] + b'\x00\x01' + _audio_entry(t)[1][10:]),
+     'audio sample description'),
+    (lambda t: _audio_minf(t)[2].__setitem__(
+        slice(None), [[b'vmhd', b'\x00' * 12, None] if n[0] == b'smhd' else n for n in _audio_minf(t)[2]]),
+     'wrong parent'),
+])
+def test_audio_sample_entry_structure_is_checked(with_audio, change, match):
+    with pytest.raises(ClipMediaRejected, match=match):
+        validate_one_clip(_mutate(with_audio, change))
+
+
+def test_video_entry_type_is_checked_against_the_video_handler(unsignalled):
+    def change(tree):
+        _stsd(tree)[2][0][0] = b'mp4a'
+    with pytest.raises(ClipMediaRejected, match='wrong parent'):
+        validate_one_clip(_mutate(unsignalled, change))
