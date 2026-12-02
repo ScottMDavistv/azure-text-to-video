@@ -78,8 +78,16 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       if (response.status === 409 && method === 'POST') {
         let detail = null
         try { detail = (await response.json())?.detail } catch { detail = null }
+        if (detail?.code === 'duplicate_check_contention') {
+          // R4-03: a definite no-write for this request; safe to try again.
+          const contention = new VideoApiError(409, 'Another request for this prompt is in progress. Nothing was created; try again.')
+          contention.contention = true
+          throw contention
+        }
+        // R4-16: the guard is 60 s; anything else is not a valid answer.
         if (detail?.code === 'duplicate_recent_prompt' && UUID.test(detail.job_id ?? '') &&
-            Number.isSafeInteger(detail.seconds_ago) && detail.seconds_ago >= 0 && detail.seconds_ago < 3600) {
+            Number.isSafeInteger(detail.seconds_ago) && detail.seconds_ago >= 0 && detail.seconds_ago < 60 &&
+            detail.window_seconds === 60) {
           const duplicate = new VideoApiError(409,
             `You sent this exact prompt ${detail.seconds_ago} seconds ago. Nothing new was created.`)
           duplicate.duplicate = { job_id: detail.job_id, seconds_ago: detail.seconds_ago }
@@ -195,7 +203,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         return job
       } catch (error) {
         const refused = error instanceof VideoApiError &&
-          ([400, 401, 403, 404, 413, 422].includes(error.status) || error.duplicate !== undefined)
+          ([400, 401, 403, 404, 413, 422].includes(error.status) || error.duplicate !== undefined ||
+           error.contention === true)
         if (dispatched && !refused) {
           const unknown = new VideoApiError(error instanceof VideoApiError ? error.status : 0,
             'Creation outcome unknown. A job may have been saved, but no confirmed job ID was received. Do not submit again or reload to retry. Ask an authorized operator to reconcile this project before creating a replacement.')

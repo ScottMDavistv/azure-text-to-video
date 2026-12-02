@@ -506,3 +506,30 @@ test('confirmDuplicate sends the explicit flag only when asked', async () => {
   assert.equal('confirm_duplicate' in JSON.parse(calls[0].init.body), false)
   assert.equal(JSON.parse(calls[1].init.body).confirm_duplicate, true)
 })
+
+// --- ChatGPT R4-03 / R4-16 ------------------------------------------------------
+test('contention is a typed, definite refusal that is safe to retry', async () => {
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ ok: false, status: 409,
+    json: { detail: { code: 'duplicate_check_contention', message: 'x' } } }], []) })
+  await assert.rejects(api.submit(PROJECT, 'Same prompt', new AbortController().signal, PROJECT), error =>
+    error.status === 409 && error.contention === true && !error.outcomeUnknown)
+})
+
+test('only a 60-second duplicate answer is accepted', async () => {
+  for (const detail of [
+    { code: 'duplicate_recent_prompt', job_id: JOB, seconds_ago: 60, window_seconds: 60 },
+    { code: 'duplicate_recent_prompt', job_id: JOB, seconds_ago: 5, window_seconds: 3600 },
+    { code: 'duplicate_recent_prompt', job_id: JOB, seconds_ago: 5 },
+  ]) {
+    const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ ok: false, status: 409, json: { detail } }], []) })
+    await assert.rejects(api.submit(PROJECT, 'Same prompt', new AbortController().signal, PROJECT), error =>
+      error.duplicate === undefined)
+  }
+})
+
+test('a recovery replay carries the approved duplicate choice', async () => {
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ json: draftJob }], calls) })
+  await api.submit(PROJECT, '  Morning light ', new AbortController().signal, JOB, { recovery: true, confirmDuplicate: true })
+  assert.equal(JSON.parse(calls[0].init.body).confirm_duplicate, true)
+})

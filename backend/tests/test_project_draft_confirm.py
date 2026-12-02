@@ -65,6 +65,31 @@ class Table:
             self.versions[key] += 1
             self.updates += 1
 
+    # Entity-group transaction: all operations apply, or none do.
+    before_transaction = None  # test hook: called (outside the lock) before commit
+
+    def submit_transaction(self, operations):
+        from azure.data.tables import TableTransactionError
+        if self.before_transaction:
+            self.before_transaction(operations)
+        with self.lock:
+            for op in operations:
+                kind, entity = op[0], op[1]
+                key = (entity["PartitionKey"], entity["RowKey"])
+                if kind == "create" and key in self.rows:
+                    error = TableTransactionError(message="exists")
+                    error.status_code = 409
+                    raise error
+                if kind == "update" and (key not in self.rows
+                                         or op[2]["etag"] != 'W/"%d"' % self.versions[key]):
+                    error = TableTransactionError(message="etag")
+                    error.status_code = 412
+                    raise error
+            for op in operations:
+                key = (op[1]["PartitionKey"], op[1]["RowKey"])
+                self.rows[key] = dict(op[1])
+                self.versions[key] = self.versions.get(key, 0) + 1
+
 
 @pytest.fixture
 def api(monkeypatch):
@@ -446,7 +471,7 @@ def clock(monkeypatch):
 
 
 def video_rows(table):
-    return [k for k in table.rows if k[0] == "video"]
+    return [k for k in table.rows if k[0] == "video" and not k[1].startswith("~")]
 
 
 def test_same_prompt_within_60_seconds_is_asked_and_stores_nothing(api, clock):
@@ -514,3 +539,94 @@ def test_confirm_duplicate_must_be_a_real_boolean(api):
     client, table, _ = api
     response = client.post(f"/projects/{PID}/jobs", json={"prompt": "x", "confirm_duplicate": "yes"})
     assert response.status_code == 422
+
+
+# --- ChatGPT R4-02: atomic claim + job, deterministic interleavings ------------
+
+def test_writer_paused_before_commit_cannot_create_a_second_job(api, clock):
+    # A reads "no claim" and pauses before its transaction; B creates and
+    # commits; A resumes. Exactly one job exists and A is asked.
+    import threading
+    client, table, _ = api
+    a_paused, b_done = threading.Event(), threading.Event()
+    calls = {"n": 0}
+
+    def hook(operations):
+        calls["n"] += 1
+        if calls["n"] == 1:          # A's first commit attempt
+            a_paused.set()
+            assert b_done.wait(5)
+    table.before_transaction = hook
+    results = {}
+
+    def run_a():
+        results["a"] = client.post(f"/projects/{PID}/jobs", json={"prompt": "Barrier prompt"})
+    thread = threading.Thread(target=run_a)
+    thread.start()
+    assert a_paused.wait(5)
+    results["b"] = client.post(f"/projects/{PID}/jobs", json={"prompt": "Barrier prompt"})
+    b_done.set()
+    thread.join(5)
+    codes = sorted([results["a"].status_code, results["b"].status_code])
+    assert codes == [201, 409]
+    loser = results["a"] if results["a"].status_code == 409 else results["b"]
+    assert loser.json()["detail"]["code"] == "duplicate_recent_prompt"
+    assert len(video_rows(table)) == 1
+
+
+def test_failed_confirmed_create_keeps_the_last_successful_claim(api, clock):
+    client, table, _ = api
+    first = create(client, prompt="Keep the anchor")
+
+    def fail(operations):
+        from azure.core.exceptions import ServiceRequestError
+        raise ServiceRequestError("network dropped before commit")
+    table.before_transaction = fail
+    response = client.post(f"/projects/{PID}/jobs",
+                           json={"prompt": "Keep the anchor", "confirm_duplicate": True})
+    assert response.status_code == 503
+    table.before_transaction = None
+    clock["t"] += 5
+    asked = client.post(f"/projects/{PID}/jobs", json={"prompt": "Keep the anchor"})
+    assert asked.status_code == 409 and asked.json()["detail"]["job_id"] == first["job_id"]
+    assert len(video_rows(table)) == 1
+
+
+def test_claim_from_the_near_future_still_counts_as_recent(api, clock):
+    client, table, _ = api
+    first = create(client, prompt="Skewed clock")
+    clock["t"] -= 10          # this instance's clock is 10 s behind the writer's
+    asked = client.post(f"/projects/{PID}/jobs", json={"prompt": "Skewed clock"})
+    assert asked.status_code == 409 and asked.json()["detail"]["seconds_ago"] == 0
+    assert asked.json()["detail"]["job_id"] == first["job_id"]
+
+
+def test_persistent_contention_is_a_typed_definite_refusal(api, clock):
+    client, table, _ = api
+    create(client, prompt="Contended", )
+
+    def move_claim(operations):
+        claim = [op for op in operations if op[1]["RowKey"].startswith("~")][0][1]
+        key = ("video", claim["RowKey"])
+        if key in table.rows:
+            table.versions[key] += 1   # another writer changed the claim
+    table.before_transaction = move_claim
+    response = client.post(f"/projects/{PID}/jobs",
+                           json={"prompt": "Contended", "confirm_duplicate": True})
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "duplicate_check_contention"
+    assert len(video_rows(table)) == 1
+
+
+def test_claim_rows_are_excluded_from_job_listings(api):
+    from job_management import list_jobs
+    client, table, _ = api
+    create(client, prompt="Listed once")
+    seen = {}
+
+    class Recorder:
+        def query_entities(self, *, query_filter, results_per_page):
+            seen["filter"] = query_filter
+            return iter([])
+    list_jobs(table=Recorder(), limit=10)
+    assert "RowKey lt '~'" in seen["filter"]
