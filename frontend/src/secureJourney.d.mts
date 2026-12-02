@@ -1,5 +1,5 @@
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; constructor(status: number, message: string) }
-export type VideoJob = { job_id: string; prompt: string; status: 'draft' | 'created' | 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled'; created_at: string; profile?: string; duration_s?: number; estimated_cents?: number; prompt_sha256?: string }
+export type VideoJob = { job_id: string; prompt: string; status: 'draft' | 'created' | 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled'; created_at: string; profile?: string; duration_s?: number; estimated_cents?: number; prompt_sha256?: string; draft_version?: number }
 export function validateDraft(data: unknown): VideoJob
 export type VideoMetadata = { job_id: string; status: string; available: true; content_type: 'video/mp4'; size_bytes: number; download_endpoint: string }
 export function validateProjectId(value: string): string
@@ -13,6 +13,7 @@ export function createVideoApi(options: {
   submit(projectId: string, prompt: string, signal?: AbortSignal, operationId?: string, options?: { recovery?: boolean }): Promise<VideoJob>
   reviseDraft(projectId: string, draft: VideoJob, prompt: string, signal?: AbortSignal): Promise<VideoJob>
   confirm(projectId: string, draft: VideoJob, signal?: AbortSignal): Promise<VideoJob>
+  vocabulary(projectId: string, signal?: AbortSignal): Promise<string[]>
   queue(projectId: string, jobId: string, signal?: AbortSignal): Promise<{job_id: string;status: 'queued';dispatched: boolean}>
   status(projectId: string, jobId: string, signal?: AbortSignal): Promise<VideoJob>
   metadata(projectId: string, jobId: string, signal?: AbortSignal): Promise<VideoMetadata>

@@ -29,6 +29,7 @@ export function validateJob(data) {
 export function validateDraft(data) {
   validateJob(data)
   if (data.status !== 'draft' || !/^[0-9a-f]{64}$/.test(data.prompt_sha256 ?? '') ||
+      !Number.isSafeInteger(data.draft_version) || data.draft_version < 1 ||
       typeof data.profile !== 'string' || !Number.isSafeInteger(data.duration_s) ||
       !Number.isSafeInteger(data.estimated_cents) || data.estimated_cents < 0) {
     throw new VideoApiError(502, 'Unexpected draft response.')
@@ -195,9 +196,10 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       }
       const job = validateDraft(await request(path(projectId, draft.job_id) + '/draft', {
         method: 'PUT', signal, body: { prompt, profile: draft.profile, duration_s: draft.duration_s,
-          expected_prompt_sha256: draft.prompt_sha256 } }))
+          expected_draft_version: draft.draft_version } }))
       if (job.job_id !== draft.job_id || job.prompt !== prompt ||
-          job.profile !== draft.profile || job.duration_s !== draft.duration_s) {
+          job.profile !== draft.profile || job.duration_s !== draft.duration_s ||
+          job.draft_version !== draft.draft_version + 1) {
         throw new VideoApiError(502, 'Unexpected draft response.')
       }
       return job
@@ -208,11 +210,24 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const job = validateJob(await request(path(projectId, draft.job_id) + '/confirm', {
         method: 'POST', signal, body: {
           prompt_sha256: draft.prompt_sha256, profile: draft.profile,
-          duration_s: draft.duration_s, estimated_cents: draft.estimated_cents } }))
-      if (job.job_id !== draft.job_id || job.status !== 'created' || job.prompt_sha256 !== draft.prompt_sha256) {
+          duration_s: draft.duration_s, estimated_cents: draft.estimated_cents,
+          draft_version: draft.draft_version } }))
+      if (job.job_id !== draft.job_id || job.status !== 'created' || job.prompt_sha256 !== draft.prompt_sha256 ||
+          job.draft_version !== draft.draft_version || job.profile !== draft.profile ||
+          job.duration_s !== draft.duration_s || job.estimated_cents !== draft.estimated_cents) {
         throw new VideoApiError(502, 'Unexpected confirmation response.')
       }
       return job
+    },
+    // R4 A21 (verdict L7): project-approved vocabulary, read-only, owner-only.
+    async vocabulary(projectId, signal) {
+      const result = await request('/projects/' + validateProjectId(projectId) + '/vocabulary', { signal })
+      if (!result || !Array.isArray(result.terms) || result.terms.length > 200 ||
+          result.terms.some(term => typeof term !== 'string' || !term.trim() || term.length > 80) ||
+          (result.source !== 'project' && result.source !== 'none')) {
+        throw new VideoApiError(502, 'Unexpected vocabulary response.')
+      }
+      return result.terms
     },
     async queue(projectId, jobId, signal) {
       const result = await request(path(projectId, jobId) + '/queue', { method: 'POST', signal })

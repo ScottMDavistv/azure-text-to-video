@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { applySuggestion, editDistance, suggestSpelling } from '../src/composer/spelling.mjs'
-import { focusedQuestions } from '../src/composer/questions.mjs'
+import { answersKey, focusedQuestions, openQuestions, readyToConfirm } from '../src/composer/questions.mjs'
 import { normalizeBrandTerms } from '../src/composer/brandTerms.mjs'
 
 test('suggests corrections without changing the prompt', () => {
@@ -49,27 +49,45 @@ test('rejects malformed brand term lists', () => {
   assert.throws(() => normalizeBrandTerms(['']))
 })
 
+const WAN = 'wan26-single-5s-720p-v1'
+
 test('focused questions: the fixed synthetic profile asks nothing it cannot honour', () => {
-  const synthetic = { paid: false, duration_s: 300, estimated_cents: 0, segments: [60, 60, 60, 60, 60] }
+  const synthetic = { profile: 'synthetic-300s', paid: false, duration_s: 300, estimated_cents: 0, segments: [60, 60, 60, 60, 60] }
   assert.deepEqual(focusedQuestions('A cube', synthetic), [])
+  assert.deepEqual(focusedQuestions('A vertical 9:16 cartoon in three scenes', synthetic), [])
 })
 
-test('focused questions: a short paid prompt gets at most three material questions', () => {
-  const qs = focusedQuestions('A cube', { paid: true, duration_s: 15, estimated_cents: 150, segments: [5, 5, 5] })
-  assert.deepEqual(qs.map(q => q.id), ['duration', 'aspect', 'style'])
+test('focused questions: Wan asks only what its fixed 1280x720 single-segment profile honours', () => {
+  const qs = focusedQuestions('A cube', { profile: WAN, paid: true, duration_s: 5, estimated_cents: 50, segments: [5] })
+  assert.deepEqual(qs.map(q => q.id), ['duration', 'style'])  // no aspect, no scenes
+  assert.equal(qs[0].material, true)
+  assert.equal(qs[1].material, false)
+  assert.match(qs[0].text, /\$0\.50/)
 })
 
-test('focused questions: paid asks about duration and cost first', () => {
-  const qs = focusedQuestions('A cinematic 16:9 slow pan across a grey ceramic cube on a white table with soft light',
-    { paid: true, duration_s: 10, estimated_cents: 100, segments: [5, 5] })
-  assert.deepEqual(qs.map(q => q.id), ['duration', 'scenes'])
-  assert.match(qs[0].text, /\$1\.00/)
-})
-
-test('focused questions: a complete prompt gets no questions', () => {
-  const qs = focusedQuestions('A cinematic 16:9 video in three scenes: a sunrise over hills, then a river, then a town',
-    { paid: true, duration_s: 15, estimated_cents: 150, segments: [5, 5, 5] })
+test('focused questions: a complete Wan prompt still confirms cost explicitly', () => {
+  const qs = focusedQuestions('A cinematic slow pan across a grey ceramic cube on a white table with soft light',
+    { profile: WAN, paid: true, duration_s: 5, estimated_cents: 50, segments: [5] })
   assert.deepEqual(qs.map(q => q.id), ['duration'])
+})
+
+test('focused questions: an unknown profile asks nothing', () => {
+  assert.deepEqual(focusedQuestions('A cube', { profile: 'unknown', paid: true, duration_s: 5, estimated_cents: 50 }), [])
+})
+
+test('material questions need an answer or an accepted default; optional ones can be skipped', () => {
+  const qs = focusedQuestions('A cube', { profile: WAN, paid: true, duration_s: 5, estimated_cents: 50, segments: [5] })
+  assert.equal(readyToConfirm(qs, new Map()), false)
+  assert.equal(readyToConfirm(qs, new Map([['duration', 'skipped']])), false)
+  assert.equal(readyToConfirm(qs, new Map([['duration', 'accepted-default']])), true)
+  assert.equal(readyToConfirm(qs, new Map([['duration', 'answered'], ['style', 'skipped']])), true)
+  assert.deepEqual(openQuestions(qs, new Map([['duration', 'accepted-default']])).map(q => q.id), ['style'])
+})
+
+test('answers are scoped to one draft version', () => {
+  const job = { job_id: 'j', draft_version: 1 }
+  assert.notEqual(answersKey(job), answersKey({ ...job, draft_version: 2 }))
+  assert.throws(() => answersKey({ job_id: 'j' }))
 })
 
 test('contractions, possessives and hyphenated words are not flagged', () => {

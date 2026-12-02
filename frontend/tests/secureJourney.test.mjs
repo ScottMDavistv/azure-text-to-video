@@ -40,7 +40,7 @@ test('rejects insecure API origins and embedded credentials', () => {
 test('submits, queues and polls only with scoped bearer token', async () => {
   const calls = []
   const steps = [
-    { json: { ...sample, status: 'draft', profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: 'b'.repeat(64) } },
+    { json: { ...sample, status: 'draft', profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: 'b'.repeat(64), draft_version: 1 } },
     { json: { job_id: JOB, status: 'queued', dispatched: true } },
     { json: { ...sample, status: 'processing' } },
   ]
@@ -385,7 +385,7 @@ test('optional operation rejects invalid ID before dispatch and mismatched respo
 import { validateDraft } from '../src/secureJourney.mjs'
 const DIGEST = 'a'.repeat(64)
 const draftJob = { job_id: JOB, prompt: '  Morning light ', status: 'draft', created_at: '2026-12-01T00:00:00Z',
-  profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: DIGEST }
+  profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: DIGEST, draft_version: 1 }
 
 test('submit sends the exact prompt and accepts a draft', async () => {
   const calls = []
@@ -410,7 +410,7 @@ test('confirm sends exactly the reviewed values and never queues', async () => {
   assert.equal(calls.length, 1)
   assert.match(calls[0].url, /\/confirm$/)
   assert.deepEqual(JSON.parse(calls[0].init.body),
-    { prompt_sha256: DIGEST, profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0 })
+    { prompt_sha256: DIGEST, profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, draft_version: 1 })
 })
 
 test('confirm refuses a non-draft or malformed draft before any request', async () => {
@@ -425,17 +425,17 @@ test('confirm refuses a non-draft or malformed draft before any request', async 
 test('reviseDraft resends profile and duration with the expected digest', async () => {
   const calls = []
   const api = createVideoApi({ tokenProvider: async () => 't',
-    fetcher: createFetch([{ json: { ...draftJob, prompt: 'Morning lights' } }], calls) })
+    fetcher: createFetch([{ json: { ...draftJob, prompt: 'Morning lights', draft_version: 2 } }], calls) })
   const job = await api.reviseDraft(PROJECT, draftJob, 'Morning lights', new AbortController().signal)
   assert.equal(job.prompt, 'Morning lights')
   assert.equal(calls[0].init.method, 'PUT')
   assert.deepEqual(JSON.parse(calls[0].init.body), { prompt: 'Morning lights', profile: 'synthetic-300s',
-    duration_s: 300, expected_prompt_sha256: DIGEST })
+    duration_s: 300, expected_draft_version: 1 })
 })
 
 test('reviseDraft refuses a response that changed profile or duration', async () => {
   const api = createVideoApi({ tokenProvider: async () => 't',
-    fetcher: createFetch([{ json: { ...draftJob, prompt: 'x y', duration_s: 5, profile: 'wan26-single-5s-720p-v1' } }], []) })
+    fetcher: createFetch([{ json: { ...draftJob, prompt: 'x y', duration_s: 5, profile: 'wan26-single-5s-720p-v1', draft_version: 2 } }], []) })
   await assert.rejects(api.reviseDraft(PROJECT, draftJob, 'x y'), VideoApiError)
 })
 
@@ -446,4 +446,28 @@ test('a fresh create must return a draft; only an explicit recovery may return a
   await assert.rejects(api.submit(PROJECT, '  Morning light ', new AbortController().signal), VideoApiError)
   const recovered = await api.submit(PROJECT, '  Morning light ', new AbortController().signal, JOB, { recovery: true })
   assert.equal(recovered.status, 'created')
+})
+
+
+// --- ChatGPT verdict M5 (composer): versioned drafts -------------------------
+test('reviseDraft requires the server to advance the draft version by exactly one', async () => {
+  for (const version of [1, 3]) {
+    const api = createVideoApi({ tokenProvider: async () => 't',
+      fetcher: createFetch([{ json: { ...draftJob, prompt: 'Morning lights', draft_version: version } }], []) })
+    await assert.rejects(api.reviseDraft(PROJECT, draftJob, 'Morning lights'), VideoApiError)
+  }
+})
+
+test('a draft without a version is not a valid draft', () => {
+  const { draft_version, ...unversioned } = draftJob
+  assert.throws(() => validateDraft(unversioned), VideoApiError)
+  assert.throws(() => validateDraft({ ...draftJob, draft_version: 0 }), VideoApiError)
+})
+
+test('confirm refuses a response for a different draft version or plan', async () => {
+  for (const change of [{ draft_version: 2 }, { duration_s: 5 }, { estimated_cents: 1 }]) {
+    const api = createVideoApi({ tokenProvider: async () => 't',
+      fetcher: createFetch([{ json: { ...draftJob, status: 'created', ...change } }], []) })
+    await assert.rejects(api.confirm(PROJECT, draftJob), VideoApiError)
+  }
 })

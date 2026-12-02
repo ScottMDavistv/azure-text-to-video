@@ -67,7 +67,7 @@ def test_concurrent_same_operation_creates_exactly_one_row(api):
     # R4 A21/A22: the exact submitted text is stored; nothing is trimmed or rewritten.
     assert row['prompt']=='  Fixture prompt  '
     assert set(row)=={'PartitionKey','RowKey','prompt','status','createdAt','projectId','createdBy','dispatchQueueType','createOperationId',
-                      'profile','durationSeconds','estimatedCents','promptSha256'}
+                      'profile','durationSeconds','estimatedCents','promptSha256','draftVersion','creationFingerprint'}
     assert row['status']=='draft'
 
 def test_committed_row_lost_ack_replays_without_second_creation(api):

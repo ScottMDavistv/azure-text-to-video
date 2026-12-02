@@ -33,11 +33,12 @@ class PromptRequest(BaseModel):
 
 class DraftUpdate(BaseModel):
     """R4 A22: revise a draft. Profile and duration are required so a revision
-    can never silently reset them; expected_prompt_sha256 guards lost updates."""
+    can never silently reset them. expected_draft_version (verdict M5) guards
+    lost updates to ANY draft field, including plan-only edits."""
     prompt: str = Field(min_length=1, max_length=2000)
     profile: str = Field(min_length=1, max_length=64)
     duration_s: StrictInt | None
-    expected_prompt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_draft_version: StrictInt = Field(ge=1)
 
 class ConfirmRequest(BaseModel):
     """R4 A22: the owner confirms exactly what they saw: prompt, duration, estimate."""
@@ -45,10 +46,23 @@ class ConfirmRequest(BaseModel):
     profile: str = Field(min_length=1, max_length=64)
     duration_s: StrictInt
     estimated_cents: StrictInt
+    draft_version: StrictInt = Field(ge=1)
 
 def prompt_digest(prompt):
     import hashlib
     return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+def creation_fingerprint(prompt, profile, duration_s):
+    """Immutable digest of the original create request (verdict M5).
+
+    A create replay is compared with this, never with the mutable draft, so a
+    replay still recognises its own job after the owner has revised it.
+    """
+    import hashlib
+    import json
+    body = json.dumps({"prompt": prompt, "profile": profile, "duration_s": duration_s},
+                      sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 def draft_plan(profile, duration_s):
     """Server-computed plan; never adjusts the owner's numbers silently."""
@@ -136,6 +150,8 @@ def response_job(job):
         response["duration_s"] = job.get("durationSeconds")
         response["estimated_cents"] = job.get("estimatedCents")
         response["prompt_sha256"] = job.get("promptSha256")
+        if type(job.get("draftVersion")) is int:
+            response["draft_version"] = job["draftVersion"]
     if job["status"] == "failed":
         # Storage is not a public error vocabulary. Never return arbitrary
         # exception names/messages, even from legacy or malformed records.
@@ -165,6 +181,9 @@ def create_project_job(project_id: UUID, request: PromptRequest,
             "profile": plan.profile_id, "durationSeconds": plan.total_seconds,
             "estimatedCents": plan.estimated_cents,
             "promptSha256": prompt_digest(prompt),
+            "draftVersion": 1,
+            "creationFingerprint": creation_fingerprint(
+                prompt, request.profile, request.duration_s),
         }
         if operation_id is not None:
             job["createOperationId"] = operation_id
@@ -181,9 +200,14 @@ def create_project_job(project_id: UUID, request: PromptRequest,
                 raise HTTPException(403, "Project access denied") from None
             require_studio_owner(role)
             prior = table.get_entity(partition_key="video", row_key=str(job_id))
-            if any(prior.get(key) != job[key] for key in (
-                    "RowKey", "projectId", "createdBy", "createOperationId",
-                    "prompt", "dispatchQueueType", "profile", "durationSeconds")):
+            # Immutable keys only: the draft's prompt and plan may have been
+            # revised since creation (verdict M5). Rows written before the
+            # fingerprint existed are compared on their original fields.
+            immutable = ("RowKey", "projectId", "createdBy", "createOperationId",
+                         "dispatchQueueType")
+            original = (("creationFingerprint",) if "creationFingerprint" in prior
+                        else ("prompt", "profile", "durationSeconds"))
+            if any(prior.get(key) != job[key] for key in immutable + original):
                 raise HTTPException(409, "Creation operation conflicts with stored job")
             if (not isinstance(prior.get("status"), str)
                     or prior.get("status") not in {
@@ -226,6 +250,44 @@ def estimate_project_request(project_id: UUID, request: EstimateRequest,
     result["paid_available"] = False
     return result
 
+MAX_APPROVED_TERMS = 200
+
+def approved_terms(project_row):
+    """R4 A21 (verdict L7): the project's approved vocabulary.
+
+    Stored on the project row as ``approvedTerms`` (a JSON list of 1-80
+    character strings, at most 200), set by an administrator outside the
+    Studio. Anything malformed is refused rather than partially used.
+    """
+    import json
+    raw = project_row.get("approvedTerms")
+    if raw is None:
+        return []
+    try:
+        terms = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        terms = None
+    if (not isinstance(terms, list) or len(terms) > MAX_APPROVED_TERMS
+            or any(type(t) is not str or not t.strip() or len(t) > 80 for t in terms)):
+        raise HTTPException(503, "Project vocabulary unavailable")
+    return terms
+
+@router.get("/{project_id}/vocabulary")
+def read_project_vocabulary(project_id: UUID,
+                            authorization: str | None = Header(default=None)):
+    """Owner-only, read-only: terms the spelling suggester must never flag."""
+    pid = str(project_id)
+    try:
+        table, _ = get_context(pid, authorization, Action.READ)
+        project = table.get_entity(partition_key="projects", row_key=pid)
+        terms = approved_terms(project)
+        return {"project_id": pid, "terms": terms,
+                "source": "project" if terms else "none"}
+    except ResourceNotFoundError:
+        raise HTTPException(404, "Project not found") from None
+    except AzureError:
+        raise HTTPException(503, "Project storage unavailable") from None
+
 @router.get("/{project_id}/jobs/{job_id}")
 def read_project_job(project_id: UUID, job_id: UUID,
                      authorization: str | None = Header(default=None)):
@@ -267,14 +329,19 @@ def revise_project_draft(project_id: UUID, job_id: UUID, request: DraftUpdate,
         job = authorized_job(table, str(project_id), str(job_id), actor, Action.CREATE_JOB)
         if job.get("status") != "draft":
             raise HTTPException(409, "Only drafts can be revised")
-        if job.get("promptSha256") != request.expected_prompt_sha256:
+        version = job.get("draftVersion")
+        if type(version) is not int or version < 1:
+            raise HTTPException(409, "Draft has no version; create a new draft")
+        if version != request.expected_draft_version:
             raise HTTPException(409, "Draft changed since it was loaded; refresh")
         prompt = exact_prompt(request.prompt)
         plan = draft_plan(request.profile, request.duration_s)
+        # The table ETag still guards the write; the version makes every
+        # change (prompt or plan) visible to the client that saw the draft.
         updated = _conditional_replace(
             table, job, prompt=prompt, promptSha256=prompt_digest(prompt),
             profile=plan.profile_id, durationSeconds=plan.total_seconds,
-            estimatedCents=plan.estimated_cents,
+            estimatedCents=plan.estimated_cents, draftVersion=version + 1,
             revisedAt=datetime.now(timezone.utc).isoformat())
         return response_job(updated)
     except AzureError:
@@ -296,9 +363,11 @@ def confirm_project_draft(project_id: UUID, job_id: UUID, request: ConfirmReques
         job = authorized_job(table, str(project_id), str(job_id), actor, Action.CREATE_JOB)
         status = job.get("status")
         stored = (job.get("promptSha256"), job.get("profile"),
-                  job.get("durationSeconds"), job.get("estimatedCents"))
+                  job.get("durationSeconds"), job.get("estimatedCents"),
+                  job.get("draftVersion"))
         supplied = (request.prompt_sha256, request.profile,
-                    request.duration_s, request.estimated_cents)
+                    request.duration_s, request.estimated_cents,
+                    request.draft_version)
         if status == "created" and stored == supplied and job.get("confirmedAt"):
             return response_job(job)  # idempotent replay of the same confirmation
         if status != "draft":
@@ -307,7 +376,7 @@ def confirm_project_draft(project_id: UUID, job_id: UUID, request: ConfirmReques
             raise HTTPException(409, "Stored draft is inconsistent; refresh")
         plan = draft_plan(job.get("profile"), job.get("durationSeconds"))
         fresh = (prompt_digest(job["prompt"]), plan.profile_id,
-                 plan.total_seconds, plan.estimated_cents)
+                 plan.total_seconds, plan.estimated_cents, job.get("draftVersion"))
         if supplied != stored or supplied != fresh:
             raise HTTPException(409, "Confirmation does not match the current draft or estimate")
         if plan.paid:

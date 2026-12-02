@@ -102,7 +102,7 @@ def studio(journey, monkeypatch):
 
 
 def job_status(page):
-    return page.get_by_role("region", name="Live job status").get_by_role("status")
+    return page.get_by_role("region", name="Last confirmed job status").get_by_role("status")
 
 
 def submit_prompt(page, base, table, *, queue_status=200):
@@ -178,7 +178,10 @@ def test_studio_plays_and_downloads_private_worker_artifact(studio, tmp_path):
     assert download.value.suggested_filename == f"{job_id}.mp4"
     path = tmp_path / "download.mp4"
     download.value.save_as(path)
-    blob = container.get_blob_client(f"renders/{job_id}.mp4")
+    # Synthetic attempts write an attempt-specific name recorded on the job
+    # row (video_routes.get_video_resource uses the same manifest name).
+    blob_name = table.get_entity("video", job_id)["blobName"]
+    blob = container.get_blob_client(blob_name)
     assert path.read_bytes() == blob.download_blob().readall()
     print(f"Browser played a {duration:.3f}s private MP4 and downloaded identical bytes")
 
@@ -193,9 +196,13 @@ def test_studio_shows_safe_worker_failure_without_video(studio):
         assert args[0] == "ffmpeg"
         return subprocess.run(["ffmpeg", "-invalid-studio-test-option"], **kwargs)
 
-    with pytest.raises(SyntheticRenderError):
+    # The attempt-based worker records a render failure as RenderFailed and
+    # raises AttemptHeld (worker.process_attempted_synthetic_job).
+    from synthetic_attempts import AttemptHeld
+    with pytest.raises((SyntheticRenderError, AttemptHeld)):
         synthetic_worker_cli.run_once(renderer=partial(render_scene_plan, runner=fail_ffmpeg))
-    assert table.get_entity("video", job_id)["errorType"] == "SyntheticRenderError"
+    row = table.get_entity("video", job_id)
+    assert row["status"] == "failed" and row["errorType"] == "RenderFailed"
     expect(job_status(page)).to_have_text("Status: failed", timeout=12000)
     expect(page.get_by_role("alert")).to_have_text("The job failed. Review server-side evidence before retrying.")
     expect(page.get_by_text("SyntheticRenderError")).to_have_count(0)
@@ -279,7 +286,8 @@ def test_stalled_status_times_out_then_recovers_without_overlap(studio):
     assert page.evaluate("window.statusFixture.aborted") == 1
     assert page.evaluate("window.statusFixture.active") == 0
     expect(job_status(page)).to_have_text("Status: queued", timeout=6000)
-    assert page.evaluate("window.statusFixture.calls") >= 2
+    # The queue response already shows "queued"; wait for the next real poll.
+    page.wait_for_function("window.statusFixture.calls >= 2", timeout=12000)
     assert not page.evaluate("window.statusFixture.overlap")
     expect(page.get_by_text("The status check timed out. The studio will try again.")).to_have_count(0)
     page.evaluate("window.statusFixture.finish()")
@@ -294,7 +302,7 @@ def test_polling_stops_on_terminal_status(studio, code):
     page, *_ = studio
     install_status_fixture(page, terminal=code)
     start_polling(page)
-    expect(page.get_by_role("region", name="Live job status").get_by_role("alert")).to_be_visible()
+    expect(page.get_by_role("region", name="Last confirmed job status").get_by_role("alert")).to_be_visible()
     expect(page.get_by_text("internal fixture detail")).to_have_count(0)
     page.wait_for_timeout(3500)
     assert page.evaluate("window.statusFixture.calls") == 1

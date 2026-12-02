@@ -141,7 +141,8 @@ def test_recover_ambiguous_dispatch_and_completion(monkeypatch, capsys, lost_ack
         draft = created.json()
         confirmed = client.post(path + "/confirm", json={
             "prompt_sha256": draft["prompt_sha256"], "profile": draft["profile"],
-            "duration_s": draft["duration_s"], "estimated_cents": draft["estimated_cents"]})
+            "duration_s": draft["duration_s"], "estimated_cents": draft["estimated_cents"],
+        "draft_version": draft["draft_version"]})
         assert confirmed.status_code == 200 and confirmed.json()["status"] == "created"
         queue_path = path + "/queue"
         assert client.post(queue_path).status_code == 503

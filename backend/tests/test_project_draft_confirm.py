@@ -96,7 +96,8 @@ def create(client, prompt="A slow pan over a grey cube  ", **extra):
 
 def confirm_body(job, **changes):
     body = {"prompt_sha256": job["prompt_sha256"], "profile": job["profile"],
-            "duration_s": job["duration_s"], "estimated_cents": job["estimated_cents"]}
+            "duration_s": job["duration_s"], "estimated_cents": job["estimated_cents"],
+            "draft_version": job["draft_version"]}
     body.update(changes)
     return body
 
@@ -153,7 +154,7 @@ def test_revision_changes_digest_and_stale_confirmation_is_rejected(api):
     job = create(client)
     revised = client.put(path(job) + "/draft", json={
         "prompt": "A slow pan over a gray cube", "profile": job["profile"],
-        "duration_s": job["duration_s"], "expected_prompt_sha256": job["prompt_sha256"]})
+        "duration_s": job["duration_s"], "expected_draft_version": job["draft_version"]})
     assert revised.status_code == 200
     new = revised.json()
     assert new["status"] == "draft" and new["prompt"] == "A slow pan over a gray cube"
@@ -167,7 +168,7 @@ def test_revision_requires_current_digest(api):
     job = create(client)
     stale = client.put(path(job) + "/draft", json={
         "prompt": "Other text", "profile": job["profile"], "duration_s": job["duration_s"],
-        "expected_prompt_sha256": "f" * 64})
+        "expected_draft_version": 99})
     assert stale.status_code == 409 and table.updates == 0
 
 
@@ -177,7 +178,7 @@ def test_confirmed_or_queued_jobs_cannot_be_revised(api):
     client.post(path(job) + "/confirm", json=confirm_body(job))
     response = client.put(path(job) + "/draft", json={
         "prompt": "Changed", "profile": job["profile"], "duration_s": job["duration_s"],
-        "expected_prompt_sha256": job["prompt_sha256"]})
+        "expected_draft_version": job["draft_version"]})
     assert response.status_code == 409
 
 
@@ -212,7 +213,7 @@ def test_other_member_cannot_revise_or_confirm_someone_elses_draft(api):
     assert client.post(path(job) + "/confirm", json=confirm_body(job)).status_code == 403
     assert client.put(path(job) + "/draft", json={
         "prompt": "x", "profile": job["profile"], "duration_s": job["duration_s"],
-        "expected_prompt_sha256": job["prompt_sha256"]}).status_code == 403
+        "expected_draft_version": job["draft_version"]}).status_code == 403
     for method, url in (("POST", f"/projects/{PID}/jobs"), ("POST", path(job) + "/queue"),
                         ("GET", path(job)), ("GET", path(job) + "/video"),
                         ("POST", f"/projects/{PID}/estimates")):
@@ -254,22 +255,28 @@ def test_draft_routes_import_no_provider_code():
 def test_legacy_jobs_route_stays_closed_without_its_token(monkeypatch):
     # Plan L3: the legacy /jobs route bypasses drafts, so it must stay closed in
     # the Studio journey configuration (no API_ACCESS_TOKEN deployed).
+    # Verdict M6: assert against the real write boundary (main.create_job ->
+    # get_jobs_table_client().create_entity), not a name that does not exist.
+    import main
+    from unittest.mock import MagicMock
     monkeypatch.delenv("API_ACCESS_TOKEN", raising=False)
-    with patch("main.create_job_record", create=True) as writer, TestClient(app) as client:
+    table = MagicMock()
+    with patch.object(main, "get_jobs_table_client", return_value=table), TestClient(app) as client:
         response = client.post("/jobs", json={"prompt": "bypass attempt"})
     assert response.status_code in (401, 403, 503)
-    writer.assert_not_called()
+    table.create_entity.assert_not_called()
+    assert not hasattr(main, "create_job_record")  # the old patch target never existed
 
 
 def test_revision_without_profile_and_duration_is_rejected_not_reset(api):
     client, table, _ = api
     job = create(client, profile="wan26-single-5s-720p-v1", duration_s=15)
     response = client.put(path(job) + "/draft", json={
-        "prompt": "Only the prompt", "expected_prompt_sha256": job["prompt_sha256"]})
+        "prompt": "Only the prompt", "expected_draft_version": job["draft_version"]})
     assert response.status_code == 422 and table.updates == 0
     kept = client.put(path(job) + "/draft", json={
         "prompt": "Only the prompt", "profile": job["profile"], "duration_s": 15,
-        "expected_prompt_sha256": job["prompt_sha256"]}).json()
+        "expected_draft_version": job["draft_version"]}).json()
     assert (kept["profile"], kept["duration_s"], kept["estimated_cents"]) == (
         "wan26-single-5s-720p-v1", 15, 150)
 
@@ -304,3 +311,125 @@ def test_legacy_jobs_route_never_writes_without_its_token(monkeypatch):
     with patch.object(main, "get_jobs_table_client", return_value=table), TestClient(app) as client:
         response = client.post("/jobs", json={"prompt": "bypass attempt"})
     assert response.status_code in (401, 403, 503) and not table.rows
+
+
+
+# --- ChatGPT verdict M5 (composer): draft version and immutable creation
+# fingerprint ------------------------------------------------------------------
+
+def revise(client, job, **changes):
+    body = {"prompt": job["prompt"], "profile": job["profile"],
+            "duration_s": job["duration_s"], "expected_draft_version": job["draft_version"]}
+    body.update(changes)
+    return client.put(path(job) + "/draft", json=body)
+
+
+def test_every_revision_bumps_the_draft_version(api):
+    client, table, _ = api
+    job = create(client)
+    assert job["draft_version"] == 1
+    second = revise(client, job, prompt="Second text").json()
+    assert second["draft_version"] == 2
+    third = revise(client, second, prompt="Third text").json()
+    assert third["draft_version"] == 3
+
+
+def test_plan_only_edit_is_a_conflict_for_a_client_holding_the_old_version(api):
+    # A prompt hash alone would miss this: same prompt, different plan.
+    client, table, _ = api
+    job = create(client, profile="wan26-single-5s-720p-v1", duration_s=5)
+    plan_edit = revise(client, job, duration_s=10)
+    assert plan_edit.status_code == 200 and plan_edit.json()["prompt"] == job["prompt"]
+    updates = table.updates
+    stale = revise(client, job, prompt="Edit from a stale tab")
+    assert stale.status_code == 409 and table.updates == updates
+    # Confirming the pre-edit view also fails: the version moved.
+    assert client.post(path(job) + "/confirm", json=confirm_body(job)).status_code == 409
+
+
+def test_confirm_requires_the_current_draft_version(api):
+    client, table, _ = api
+    job = create(client)
+    assert client.post(path(job) + "/confirm",
+                       json=confirm_body(job, draft_version=2)).status_code == 409
+    assert client.post(path(job) + "/confirm", json=confirm_body(job)).status_code == 200
+
+
+def test_create_replay_still_matches_after_the_draft_was_revised(api):
+    client, table, _ = api
+    op = str(uuid4())
+    body = {"prompt": "Original words", "operation_id": op}
+    first = client.post(f"/projects/{PID}/jobs", json=body).json()
+    revised = revise(client, first, prompt="Revised words").json()
+    replay = client.post(f"/projects/{PID}/jobs", json=body)
+    assert replay.status_code == 201
+    # The replay returns the job as it is now, not a stale copy.
+    assert replay.json()["job_id"] == first["job_id"]
+    assert replay.json()["prompt"] == "Revised words" and replay.json()["draft_version"] == 2
+    assert revised["draft_version"] == 2
+
+
+def test_create_replay_with_a_different_original_request_conflicts(api):
+    client, table, _ = api
+    op = str(uuid4())
+    client.post(f"/projects/{PID}/jobs", json={"prompt": "Original words", "operation_id": op})
+    other = client.post(f"/projects/{PID}/jobs", json={"prompt": "Different words", "operation_id": op})
+    assert other.status_code == 409
+
+
+def test_creation_fingerprint_is_immutable_across_revisions(api):
+    client, table, _ = api
+    job = create(client)
+    key = ("video", job["job_id"])
+    before = table.rows[key]["creationFingerprint"]
+    revise(client, job, prompt="Changed")
+    assert table.rows[key]["creationFingerprint"] == before
+
+
+def test_unversioned_legacy_draft_cannot_be_revised(api):
+    client, table, _ = api
+    job = create(client)
+    del table.rows[("video", job["job_id"])]["draftVersion"]
+    response = client.put(path(job) + "/draft", json={
+        "prompt": "x", "profile": job["profile"], "duration_s": job["duration_s"],
+        "expected_draft_version": 1})
+    assert response.status_code == 409
+
+
+# --- ChatGPT verdict L7 (composer): project-approved vocabulary --------------
+
+def test_vocabulary_is_owner_only_and_read_from_the_project(api):
+    import json
+    client, table, actor = api
+    original = table.get_entity
+
+    def with_terms(*, partition_key, row_key):
+        row = original(partition_key=partition_key, row_key=row_key)
+        if partition_key == "projects":
+            row = {**row, "approvedTerms": json.dumps(["Kaleidra", "Starving Man Design"])}
+        return row
+    table.get_entity = with_terms
+    response = client.get(f"/projects/{PID}/vocabulary")
+    assert response.status_code == 200
+    assert response.json() == {"project_id": PID, "terms": ["Kaleidra", "Starving Man Design"],
+                               "source": "project"}
+    actor["value"] = Actor(OTHER, True)  # enrolled member, not the owner
+    assert client.get(f"/projects/{PID}/vocabulary").status_code == 403
+
+
+@pytest.mark.parametrize("raw", ["not json", "[1]", '[""]', '["' + "x" * 81 + '"]',
+                                 '{"a": 1}', "[" + ",".join(['"t"'] * 201) + "]"])
+def test_malformed_vocabulary_is_refused_not_partially_used(api, raw):
+    client, table, _ = api
+    original = table.get_entity
+
+    def with_terms(*, partition_key, row_key):
+        row = original(partition_key=partition_key, row_key=row_key)
+        return {**row, "approvedTerms": raw} if partition_key == "projects" else row
+    table.get_entity = with_terms
+    assert client.get(f"/projects/{PID}/vocabulary").status_code == 503
+
+
+def test_no_vocabulary_is_reported_as_none(api):
+    client, table, _ = api
+    assert client.get(f"/projects/{PID}/vocabulary").json()["source"] == "none"

@@ -101,7 +101,8 @@ def accept_prompt(client, base):
     assert client.post(f"{base}/{job_id}/queue").status_code == 409
     confirmed = client.post(f"{base}/{job_id}/confirm", json={
         "prompt_sha256": draft["prompt_sha256"], "profile": draft["profile"],
-        "duration_s": draft["duration_s"], "estimated_cents": draft["estimated_cents"]})
+        "duration_s": draft["duration_s"], "estimated_cents": draft["estimated_cents"],
+        "draft_version": draft["draft_version"]})
     assert confirmed.status_code == 200 and confirmed.json()["status"] == "created"
     return job_id, f"{base}/{job_id}"
 
