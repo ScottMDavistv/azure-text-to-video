@@ -39,9 +39,9 @@ test('fixture payload refuses the parent namespace before touching fixture paths
   assert.match(result.stderr, /runner is root or still in the parent network namespace/)
 })
 
-// Inert fixture: the C1 steps proposed by #74 head b3e346b4 (workflow blob
-// 138776f80f3c56f5d69b9c9835eee5ff54d9fc12), copied verbatim. It is test data,
-// not a workflow; it keeps isolation coverage for the deferred follow-up.
+// The C1 steps from #74 head b3e346b4 (workflow blob
+// 138776f80f3c56f5d69b9c9835eee5ff54d9fc12), copied verbatim. Release 4 checks
+// them into the workflow; this copy is the reference the workflow must match.
 const proposedWiring = `
       - name: Run exact-head offline C1 browser regressions and security mutations
         working-directory: frontend
@@ -122,14 +122,17 @@ test('proposed-wiring checks still reject direct C1 invocation and unstaged runn
 // b3e346b4). It runs only offline fixtures through the isolated runner, with
 // no secrets, no Entra, Azure or Fal access, and C1_LIVE=0.
 test('the checked-in workflow carries exactly the reviewed #74 C1 wiring', () => {
-  const expected = proposedWiring.replaceAll('\\${{', '${{').replaceAll('\\${', '${')
-  for (const block of expected.split('\n  c1-harness:\n')) {
-    assert.ok(workflow.includes(block.trim().split('\n').slice(0, 3).join('\n')), 'wiring block missing')
-  }
-  assert.match(workflow, /^  c1-harness:$/m)
+  // The fixture is a template literal: undo its \${ and \0 escapes to get the file bytes.
+  const expected = proposedWiring.replaceAll('\\${', '${').replaceAll('\u0000', '\\0')
+  const [browserBlock, harnessBlock] = expected.split('\n  c1-harness:\n')
+  // Whole blocks, byte for byte: removing a runner call or changing a step fails.
+  assert.ok(workflow.includes(browserBlock.replace(/^\n/, '')), 'browser wiring differs from #74')
+  assert.ok(workflow.includes('  c1-harness:\n' + harnessBlock), 'harness job differs from #74')
+  assert.equal((workflow.match(/run-ci-fixtures-isolated\.sh/g) || []).length, 2)
   assert.match(workflow, /C1_LIVE: '0'/)
-  assert.match(workflow, /persist-credentials: false/)
+  assert.equal((workflow.match(/persist-credentials: false/g) || []).length >= 1, true)
+  assert.doesNotMatch(workflow, /pull_request_target/)
+  assert.doesNotMatch(workflow, /:\s*write\b/)
   assert.doesNotMatch(workflow, /secrets\./)
   assert.doesNotMatch(workflow, /^\s+(?:bash|npx|node|xvfb-run)\b[^\n]*(?:c1-session\.sh|test_c1_|c1-webrtc-udp-check|run-browser-mutations|c1-mutation-check|playwright test)/m)
 })
-
