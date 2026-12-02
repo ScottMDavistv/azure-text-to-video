@@ -20,6 +20,7 @@ param environmentName string = 'cae-textvideo-priv'
 param workerJobName string = 'caj-textvideo-synthetic-priv'
 
 @description('Synthetic worker identity from roles-private.bicep (queue processor, video blob, jobs table, AcrPull only)')
+@allowed(['id-textvideo-synthetic-worker'])
 param identityName string = 'id-textvideo-synthetic-worker'
 
 @description('Worker image pinned by digest: <registry>/textvideo-worker@sha256:<64 hex>')
@@ -28,8 +29,12 @@ param workerImage string
 @description('Registry login server holding workerImage')
 param registryServer string = 'acrtextvideo1794671698.azurecr.io'
 
+// Re-review R4-10: one storage target shared with backend-app.bicep and roles-private.bicep.
+@allowed(['sttextvideo1794671698'])
 param storageAccountName string = 'sttextvideo1794671698'
+@allowed(['VideoJobs'])
 param jobsTableName string = 'VideoJobs'
+@allowed(['videos'])
 param videoContainerName string = 'videos'
 @description('One canonical synthetic queue shared with backend-app.bicep and roles-private.bicep (verdict A25-M4)')
 @allowed(['textvideo-synthetic'])
@@ -115,6 +120,7 @@ resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDe
   }
 }
 
+output storageTarget object = (imageIsPinned && queueIsDedicated) ? { account: storageAccountName, table: jobsTableName, videoContainer: videoContainerName, syntheticQueue: syntheticQueueName } : {}
 output syntheticQueueName string = (imageIsPinned && queueIsDedicated) ? syntheticQueueName : ''
 output triggerType string = (imageIsPinned && queueIsDedicated) ? 'Manual' : ''
 output syntheticWorkerJobName string = (imageIsPinned && queueIsDedicated) ? worker.name : 'NOT_DEPLOYED_IMAGE_OR_QUEUE_INVALID'
