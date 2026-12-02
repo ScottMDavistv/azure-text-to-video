@@ -1,10 +1,16 @@
-FROM python:3.12-slim
+# API image recipe (R4 A25): pinned like the worker image. Same linux/amd64
+# base manifest digest as Dockerfile.worker; every Python wheel is hash-locked.
+FROM python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
 
 WORKDIR /app
 
-COPY requirements.txt .
+COPY api-requirements.lock .
 
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: --no-deps -r api-requirements.lock
 
 COPY main.py .
 COPY one_clip_intake_routes.py .
@@ -38,6 +44,9 @@ COPY fal_renderer.py .
 COPY render_pipeline.py .
 
 EXPOSE 8000
+
+# R4 (ChatGPT A25-L6): run unprivileged, like the worker.
+USER 10001:10001
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 

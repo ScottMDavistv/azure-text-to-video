@@ -69,7 +69,10 @@ jobs:
         run: bandit -r backend -ll -ii -x backend/tests
 
       - name: Audit Python dependencies against vulnerability advisories
-        run: python -m pip_audit --requirement backend/requirements.txt --progress-spinner off
+        run: |
+          python -m pip_audit --requirement backend/requirements.txt --progress-spinner off
+          # R4 A25: also audit the hash-locked set the API image actually ships.
+          python -m pip_audit --requirement backend/api-requirements.lock --require-hashes --disable-pip --progress-spinner off
 
       - name: Summarize safeguards
         if: always()
