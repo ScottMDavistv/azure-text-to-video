@@ -121,3 +121,18 @@ test('workflow keeps the non-deploying security boundary', () => {
   assert.match(payload, /xvfb-run -a node e2e\/c1-webrtc-udp-check\.mjs/)
   assert.match(payload, /test "\$rc" -eq 78/)
 })
+
+// Pre-review M-A: no candidate code runs on the C1 browser runner before the
+// trusted launcher is checked out and hash-verified.
+test('C1 browser fixtures run in their own job with nothing from the candidate before the trusted launcher', () => {
+  const quality = workflow.split('\n  frontend-quality:\n')[1].split('\n  c1-browser:\n')[0]
+  const browser = workflow.split('\n  c1-browser:\n')[1].split('\n  c1-harness:\n')[0]
+    .split('\n').filter(line => !/^\s*#/.test(line)).join('\n')
+  assert.ok(browser, 'c1-browser job missing')
+  assert.doesNotMatch(quality, /run-ci-fixtures-isolated|c1-candidate|c1-trusted/)
+  const verified = browser.indexOf('sha256sum --check --strict')
+  const firstCandidate = browser.indexOf('c1-candidate')
+  assert.ok(verified > 0 && firstCandidate > verified, 'candidate referenced before the trusted launcher is verified')
+  assert.doesNotMatch(browser.slice(0, verified), /npm (?:ci|test|install|run)|npx /)
+  assert.doesNotMatch(browser, /npm test|npm run /)
+})
