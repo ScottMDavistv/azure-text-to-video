@@ -1,7 +1,7 @@
 // Entra-backed video API client. No token persistence or service credentials.
 // Caller must acquire a fresh delegated token for each request.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const STATES = new Set(['created', 'queued', 'processing', 'completed', 'failed', 'cancelled'])
+const STATES = new Set(['draft', 'created', 'queued', 'processing', 'completed', 'failed', 'cancelled'])
 
 export class VideoApiError extends Error {
   constructor(status, message) {
@@ -22,6 +22,16 @@ export function validateJob(data) {
   if (!data || !UUID.test(data.job_id) || !STATES.has(data.status) ||
       typeof data.prompt !== 'string' || typeof data.created_at !== 'string') {
     throw new VideoApiError(502, 'Unexpected API job response.')
+  }
+  return data
+}
+
+export function validateDraft(data) {
+  validateJob(data)
+  if (data.status !== 'draft' || !/^[0-9a-f]{64}$/.test(data.prompt_sha256 ?? '') ||
+      typeof data.profile !== 'string' || !Number.isSafeInteger(data.duration_s) ||
+      !Number.isSafeInteger(data.estimated_cents) || data.estimated_cents < 0) {
+    throw new VideoApiError(502, 'Unexpected draft response.')
   }
   return data
 }
@@ -145,17 +155,18 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
   return {
     async submit(projectId, prompt, signal, operationId) {
       if (typeof prompt !== 'string' || prompt.trim().length < 1 ||
-          prompt.trim().length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
+          prompt.length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
       const operation = operationId === undefined ? undefined : validateProjectId(operationId)
       // Reuse an operation only through an explicit caller action, never automatically.
       let dispatched = false
       try {
         const job = validateJob(await request(path(projectId), {
-          method: 'POST', body: { prompt: prompt.trim(),
+          // R4 A21/A22: send exactly what the owner wrote; the server stores it unchanged.
+          method: 'POST', body: { prompt,
             ...(operation === undefined ? {} : { operation_id: operation }) }, signal,
           onDispatch: () => { dispatched = true },
         }))
-        if (operation !== undefined && job.prompt !== prompt.trim()) {
+        if (job.prompt !== prompt) {
           throw new VideoApiError(502, 'Creation response does not match the submitted prompt.')
         }
         return job
@@ -170,6 +181,31 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         }
         throw error
       }
+    },
+    // R4 A22: server-side draft revision. Nothing queues.
+    async reviseDraft(projectId, jobId, prompt, expectedSha256, signal) {
+      if (typeof prompt !== 'string' || prompt.trim().length < 1 || prompt.length > 2000) {
+        throw new VideoApiError(422, 'Enter 1–2,000 characters.')
+      }
+      if (!/^[0-9a-f]{64}$/.test(expectedSha256)) throw new VideoApiError(0, 'Draft version unknown.')
+      const job = validateJob(await request(path(projectId, jobId) + '/draft', {
+        method: 'PUT', body: { prompt, expected_prompt_sha256: expectedSha256 }, signal }))
+      if (job.job_id !== validateProjectId(jobId) || job.status !== 'draft' || job.prompt !== prompt) {
+        throw new VideoApiError(502, 'Unexpected draft response.')
+      }
+      return job
+    },
+    // R4 A22: confirm exactly what the owner saw. Confirming never queues.
+    async confirm(projectId, draft, signal) {
+      validateDraft(draft)
+      const job = validateJob(await request(path(projectId, draft.job_id) + '/confirm', {
+        method: 'POST', signal, body: {
+          prompt_sha256: draft.prompt_sha256, profile: draft.profile,
+          duration_s: draft.duration_s, estimated_cents: draft.estimated_cents } }))
+      if (job.job_id !== draft.job_id || job.status !== 'created' || job.prompt_sha256 !== draft.prompt_sha256) {
+        throw new VideoApiError(502, 'Unexpected confirmation response.')
+      }
+      return job
     },
     async queue(projectId, jobId, signal) {
       const result = await request(path(projectId, jobId) + '/queue', { method: 'POST', signal })

@@ -107,6 +107,10 @@ async function run() {
   await until(() => document.querySelector('#secure-video-prompt') && document.body.textContent.includes('Signed in:'), 'new fixture session')
   changeText('#secure-video-prompt', 'offline bounded polling test')
   click('Submit authenticated job')
+  // R4 A22: the request is a draft; nothing queues until the owner confirms.
+  await until(() => document.body.textContent.includes('Review your request'), 'draft review shown')
+  assert(window.__raceQueueTargets.length === 0, 'Draft was queued before confirmation')
+  click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('Automatic status checks paused'), 'bounded poll failure', 10000)
   const pausedRequests = window.__raceRequests.length
   const mutations = window.__raceRequests.filter(r => r.method === 'POST').length
@@ -156,6 +160,8 @@ async function run() {
   checkpoint = 'C42_CANCELLED'
   window.__raceMode = 'cancelled'
   click('Submit authenticated job')
+  await until(() => document.body.textContent.includes('Review your request'), 'cancelled draft review')
+  click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('Status: cancelled'), 'cancelled job visible')
   assert(document.body.textContent.includes('No video is available for this job.'), 'Cancellation guidance absent')
   assert(!document.querySelector('video'), 'Cancelled job retained preview')
@@ -189,7 +195,7 @@ async function run() {
   const queueCount = window.__raceQueueTargets.length
   const retry = [...document.querySelectorAll('button')].find(b => b.textContent === 'Retry original creation once')
   retry.click(); retry.click()
-  await until(() => document.body.textContent.includes('Status: created') && !document.body.textContent.includes('Creation is paused for this project'), 'explicit original creation recovery')
+  await until(() => document.body.textContent.includes('Status: draft') && !document.body.textContent.includes('Creation is paused for this project'), 'explicit original creation recovery')
   assert(window.__raceDurableRows.length === 1, 'Replay inserted a second row')
   const stored = window.__raceDurableRows[0]
   const attempts = window.__raceRequests.filter(r => r.body && JSON.parse(r.body).operation_id === stored.operation_id)
@@ -197,11 +203,13 @@ async function run() {
   assert(document.body.textContent.includes(stored.job_id), 'Recovered ID not shown')
   assert(window.__raceQueueTargets.length === queueCount, 'Recovery auto-queued')
   checkpoint = 'C42_QUEUE_RECOVERY'
-  const queueButton = [...document.querySelectorAll('button')].find(b => b.textContent === 'Retry synthetic queue')
+  // The recovered draft is queued only through the owner's explicit confirmation.
+  const queueButton = [...document.querySelectorAll('button')].find(b => b.textContent === 'Confirm prompt, duration and estimate')
   queueButton.click(); queueButton.click()
   await until(() => document.body.textContent.includes('Status: queued'), 'explicit recovered-ID queue')
   await sleep(100)
   assert(window.__raceQueueTargets.length === queueCount + 1 && window.__raceQueueTargets.at(-1) === stored.job_id, 'Recovered job queued twice or wrong ID')
+  assert(window.__raceConfirms.filter(id => id === stored.job_id).length === 1, 'Recovered draft confirmed twice')
   window.__raceAccount = {homeAccountId:'account-D', name:'Account D', username:'d@example.test'}
   await until(() => document.body.textContent.includes('Signed in: Account D'), 'new account after uncertain create')
   assert(!document.body.textContent.includes('Creation is paused for this project'), 'Old pending state carried into another account')
@@ -211,6 +219,8 @@ async function run() {
   window.__raceMode = 'queue-failure'
   changeText('#secure-video-prompt', 'Known job queue failure')
   click('Submit authenticated job')
+  await until(() => document.body.textContent.includes('Review your request'), 'queue-failure draft review')
+  click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('The job was saved.'), 'known queue failure')
   assert(document.body.textContent.includes(window.__raceUuid), 'Known job ID lost on queue failure')
   assert(!document.body.textContent.includes('Creation is paused for this project'), 'Queue failure misclassified as unknown creation')

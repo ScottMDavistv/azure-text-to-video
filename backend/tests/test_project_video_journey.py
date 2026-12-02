@@ -70,9 +70,10 @@ def test_authorized_creation_records_server_identity_not_caller_fields(enabled):
     entity = table.create_entity.call_args.kwargs["entity"]
     assert entity["createdBy"] == UID
     assert entity["projectId"] == PID
-    assert entity["prompt"] == "Morning light"
+    # R4 A21/A22: exact text stored, starts as a draft.
+    assert entity["prompt"] == "  Morning light  "
     assert entity["dispatchQueueType"] == "synthetic"
-    assert response["status"] == "created"
+    assert response["status"] == "draft"
     assert "createdBy" not in response
 
 def test_queue_requires_synthetic_enabled_and_never_paid(enabled, monkeypatch):

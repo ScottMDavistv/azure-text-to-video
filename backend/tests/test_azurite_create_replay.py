@@ -49,7 +49,7 @@ def test_real_committed_row_with_lost_response_can_be_replayed(journey,monkeypat
     with patch.object(routes,'get_jobs_table_client',return_value=LoseAck()):
         assert client.post(base,json=payload).status_code==503
         rows=list(table.query_entities("PartitionKey eq 'video'"))
-        assert len(rows)==1 and rows[0]['status']=='created'
+        assert len(rows)==1 and rows[0]['status']=='draft'  # R4 A22: creation yields a draft
         result=client.post(base,json=payload)
         assert result.status_code==201 and result.json()['job_id']==rows[0]['RowKey']
     assert len(list(table.query_entities("PartitionKey eq 'video'")))==1

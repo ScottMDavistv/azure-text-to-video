@@ -110,15 +110,21 @@ def submit_prompt(page, base, table, *, queue_status=200):
 
     prompt = "Morning light over a lake"
     page.get_by_label("Video prompt").fill(prompt)
-    with (
-        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as created,
-        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/queue")) as queued,
-    ):
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as created:
         page.get_by_role("button", name="Submit authenticated job").click()
     assert created.value.status == 201
-    assert queued.value.status == queue_status
     job = created.value.json()
-    assert job["prompt"] == prompt
+    assert job["prompt"] == prompt and job["status"] == "draft"
+    # R4 A22: the draft is reviewed and confirmed before anything is queued.
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    assert table.get_entity("video", job["job_id"]).get("dispatchAttempts") is None
+    with (
+        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/confirm")) as confirmed,
+        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/queue")) as queued,
+    ):
+        page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
+    assert confirmed.value.status == 200
+    assert queued.value.status == queue_status
     expect(job_status(page)).to_have_text("Status: queued")
     row = table.get_entity("video", job["job_id"])
     assert row["createdBy"] == USER_ID
@@ -255,6 +261,7 @@ def install_status_fixture(page, terminal=None):
 def start_polling(page):
     page.get_by_label("Video prompt").fill("Exercise status polling")
     page.get_by_role("button", name="Submit authenticated job").click()
+    page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
     page.wait_for_function("window.statusFixture.calls === 1")
 
 

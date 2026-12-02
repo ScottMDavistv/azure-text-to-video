@@ -133,9 +133,16 @@ def test_recover_ambiguous_dispatch_and_completion(monkeypatch, capsys, lost_ack
         create_body = {"prompt": "A quiet lake", "operation_id": str(uuid4())}
         created = client.post(path, json=create_body)
         assert created.status_code == 201
-        assert created.json()["status"] == "created"
+        # R4 A22: a new request is a draft until the owner confirms it.
+        assert created.json()["status"] == "draft"
         jid = created.json()["job_id"]
         path += "/" + jid
+        assert client.post(path + "/queue").status_code == 409  # drafts never queue
+        draft = created.json()
+        confirmed = client.post(path + "/confirm", json={
+            "prompt_sha256": draft["prompt_sha256"], "profile": draft["profile"],
+            "duration_s": draft["duration_s"], "estimated_cents": draft["estimated_cents"]})
+        assert confirmed.status_code == 200 and confirmed.json()["status"] == "created"
         queue_path = path + "/queue"
         assert client.post(queue_path).status_code == 503
         assert client.get(path).json()["status"] == "queued"

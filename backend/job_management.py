@@ -24,6 +24,7 @@ from storage import get_jobs_table_client
 
 
 ALLOWED_STATUSES = frozenset({
+    "draft",
     "created",
     "queued",
     "processing",
@@ -33,6 +34,7 @@ ALLOWED_STATUSES = frozenset({
 })
 
 CANCELLABLE_STATUSES = frozenset({
+    "draft",
     "created",
     "queued",
 })
@@ -192,7 +194,7 @@ def cancel_job(
 
     if status not in CANCELLABLE_STATUSES:
         raise JobConflictError(
-            "Only created or queued jobs can be cancelled"
+            "Only draft, created or queued jobs can be cancelled"
         )
 
     from jobs import concurrency_etag, JobTransitionConflict

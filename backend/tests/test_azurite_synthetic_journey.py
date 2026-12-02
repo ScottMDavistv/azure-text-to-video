@@ -93,8 +93,15 @@ def journey(monkeypatch):
 def accept_prompt(client, base):
     response = client.post(base, json={"prompt": "Morning light over a lake"})
     assert response.status_code == 201, response.text
-    assert response.json()["status"] == "created"
-    job_id = response.json()["job_id"]
+    draft = response.json()
+    # R4 A22: new requests are drafts; a draft cannot be queued.
+    assert draft["status"] == "draft"
+    job_id = draft["job_id"]
+    assert client.post(f"{base}/{job_id}/queue").status_code == 409
+    confirmed = client.post(f"{base}/{job_id}/confirm", json={
+        "prompt_sha256": draft["prompt_sha256"], "profile": draft["profile"],
+        "duration_s": draft["duration_s"], "estimated_cents": draft["estimated_cents"]})
+    assert confirmed.status_code == 200 and confirmed.json()["status"] == "created"
     return job_id, f"{base}/{job_id}"
 
 

@@ -4,6 +4,8 @@ import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import { createVideoApi, validateProjectId, type VideoJob } from './secureJourney.mjs'
 
 import { shouldPauseStatusPolling } from './statusPolling.mjs'
+import { applySuggestion, suggestSpelling } from './composer/spelling.mjs'
+import { focusedQuestions } from './composer/questions.mjs'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const initialProject = import.meta.env.VITE_VIDEO_PROJECT_ID?.trim() || ''
@@ -48,6 +50,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [pollError, setPollError] = useState<string | null>(null)
   const [queueError, setQueueError] = useState<string | null>(null)
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
+  const [draftText, setDraftText] = useState('')
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(() => new Set())
+  const [skipped, setSkipped] = useState<ReadonlySet<string>>(() => new Set())
   const errorSummary = useRef<HTMLParagraphElement | null>(null)
   const jobStatusHeading = useRef<HTMLHeadingElement | null>(null)
   const generation = useRef(0)
@@ -94,7 +99,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   useEffect(() => () => { if (videoUrl) URL.revokeObjectURL(videoUrl) }, [videoUrl])
   useEffect(() => () => { generation.current += 1; inFlight.current?.abort() }, [])
 
-  const activeJobId = job && job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled' ? job.job_id : null
+  const activeJobId = job && job.status !== 'draft' && job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled' ? job.job_id : null
   useEffect(() => {
     if (!accountIdentity || !activeJobId || busy) return
     const sessionKey = JSON.stringify([accountIdentity, projectId, activeJobId])
@@ -181,7 +186,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     } catch (cause) { setError(displayError(cause)); return }
     const project = validateProjectId(projectId)
     const pending: PendingCreation = Object.freeze({ project, account: accountIdentity!,
-      prompt: prompt.trim(), operationId: crypto.randomUUID(), retried: false })
+      prompt, operationId: crypto.randomUUID(), retried: false })
     rememberCreation(pending)
     const task = begin()
     setBusy(true)
@@ -197,7 +202,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       }
       forgetCreation(pending)
       setJob(created)
-      if (created.status === 'created') await queueJob(project, created.job_id, task)
+      setDraftText(created.prompt)
+      setDismissed(new Set())
+      // R4 A22: a new request is a draft. Nothing queues until the owner
+      // reviews it and confirms the prompt, duration and estimate.
     } catch (cause) {
       if (cause instanceof Error && 'outcomeUnknown' in cause && cause.outcomeUnknown === true) {
         // Keep the original project's hold even if the owner changed projects
@@ -239,6 +247,8 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         return next
       })
       setJob(recovered)
+      setDraftText(recovered.prompt)
+      setDismissed(new Set())
       setQueueError(null)
       setPollError(null)
       // Recovery never queues automatically. A recovered created job may be
@@ -260,6 +270,48 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     setPollError(null)
     try {
       await queueJob(project, jobId, task)
+    } finally {
+      if (task.current()) { setBusy(false); inFlight.current = null }
+    }
+  }
+  const draft = job?.status === 'draft' ? job : null
+  const spelling = useMemo(() => draft ? suggestSpelling(draft.prompt)
+    .filter(item => !dismissed.has(item.start + ':' + item.word)) : [], [draft, dismissed])
+  const questions = useMemo(() => draft ? focusedQuestions(draft.prompt, {
+    paid: draft.profile !== 'synthetic-300s', duration_s: draft.duration_s ?? 0,
+    estimated_cents: draft.estimated_cents ?? 0,
+    segments: draft.profile === 'synthetic-300s' ? [60, 60, 60, 60, 60] : [],
+  }).filter(question => !skipped.has(question.id)) : [], [draft, skipped])
+  async function saveDraft(nextPrompt: string) {
+    if (inFlight.current || !draft || !draft.prompt_sha256) return
+    const project = projectId
+    const task = begin()
+    setBusy(true)
+    setError(null)
+    try {
+      const revised = await api.reviseDraft(project, draft.job_id, nextPrompt,
+        draft.prompt_sha256, task.controller.signal)
+      if (task.current()) { setJob(revised); setDraftText(revised.prompt); setDismissed(new Set()) }
+    } catch (cause) {
+      if (task.current()) setError(displayError(cause) + ' Your draft was not changed.')
+    } finally {
+      if (task.current()) { setBusy(false); inFlight.current = null }
+    }
+  }
+  async function confirmAndQueue() {
+    if (inFlight.current || !draft) return
+    const project = projectId
+    const task = begin()
+    setBusy(true)
+    setError(null)
+    setQueueError(null)
+    try {
+      const confirmed = await api.confirm(project, draft, task.controller.signal)
+      if (!task.current()) return
+      setJob(confirmed)
+      await queueJob(project, confirmed.job_id, task)
+    } catch (cause) {
+      if (task.current()) setError(displayError(cause) + ' Nothing was queued. Refresh the draft and review it again.')
     } finally {
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
@@ -300,6 +352,28 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           onClick={recoverCreation}>Retry original creation once</button> : null}
         {error ? <p id="secure-request-error" ref={errorSummary} tabIndex={-1} role="alert" className="field-error">{error}</p> : null}
       </section>
+      {draft ? <section className="panel" aria-labelledby="secure-review-heading">
+        <h2 id="secure-review-heading">Review your request</h2>
+        <p className="muted">Nothing has been queued. Suggestions are only applied if you choose them.</p>
+        <label htmlFor="secure-draft-text" className="eyebrow">Draft prompt (exactly as it will be used)</label>
+        <textarea id="secure-draft-text" maxLength={2000} value={draftText} onChange={e => setDraftText(e.target.value)} />
+        {draftText !== draft.prompt ? <button type="button" className="secondary" disabled={busy || !draftText.trim()} onClick={() => saveDraft(draftText)}>Save changes to draft</button> : null}
+        {spelling.length ? <div role="group" aria-label="Spelling suggestions"><h3>Possible spelling fixes</h3><ul>
+          {spelling.map(item => <li key={item.start + ':' + item.word}>“{item.word}”:{' '}
+            {item.suggestions.map(choice => <button key={choice} type="button" className="secondary" disabled={busy || draftText !== draft.prompt}
+              onClick={() => saveDraft(applySuggestion(draft.prompt, item, choice))}>Use “{choice}”</button>)}
+            <button type="button" className="secondary" disabled={busy} onClick={() => setDismissed(previous => new Set([...previous, item.start + ':' + item.word]))}>Keep as written</button>
+          </li>)}</ul></div> : null}
+        {questions.length ? <div role="group" aria-label="Questions"><h3>Before you confirm</h3><ul>
+          {questions.map(question => <li key={question.id}>{question.text}{' '}
+            <button type="button" className="secondary" onClick={() => setSkipped(previous => new Set([...previous, question.id]))}>Skip</button></li>)}
+        </ul><p className="muted">To answer, edit the draft prompt above and save it.</p></div> : null}
+        <dl>
+          <dt>Duration</dt><dd>{draft.duration_s} seconds{draft.profile === 'synthetic-300s' ? ' (synthetic test video)' : ''}</dd>
+          <dt>Estimated provider cost</dt><dd>${((draft.estimated_cents ?? 0) / 100).toFixed(2)}</dd>
+        </dl>
+        <button type="button" className="primary" disabled={busy || draftText !== draft.prompt} onClick={confirmAndQueue}>Confirm prompt, duration and estimate</button>
+      </section> : null}
       <section className="panel" aria-labelledby="secure-job-heading">
         <h2 id="secure-job-heading" ref={jobStatusHeading} tabIndex={-1}>Last confirmed job status</h2>
         {creationUncertain ? <p className="muted">Any job shown below is the last confirmed job, not the uncertain creation request.</p> : null}

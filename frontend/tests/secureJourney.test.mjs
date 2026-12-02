@@ -45,7 +45,7 @@ test('submits, queues and polls only with scoped bearer token', async () => {
     { json: { ...sample, status: 'processing' } },
   ]
   const api = createVideoApi({ tokenProvider: async () => 'scoped-access', fetcher: createFetch(steps, calls) })
-  assert.equal((await api.submit(PROJECT, '  Morning light ')).job_id, JOB)
+  assert.equal((await api.submit(PROJECT, 'Morning light')).job_id, JOB)
   assert.equal((await api.queue(PROJECT, JOB)).status, 'queued')
   assert.equal((await api.status(PROJECT, JOB)).status, 'processing')
   assert.ok(calls.every(x => x.init.headers.Authorization === 'Bearer scoped-access'))
@@ -325,7 +325,8 @@ test('committed creation with lost response is marked uncertain and never retrie
   await assert.rejects(api.submit(PROJECT, '  Preserved prompt  '), error =>
     error.outcomeUnknown === true && /authorized operator/.test(error.message))
   assert.equal(durableRows.size, 1)
-  assert.deepEqual(durableRows.get(JOB), {project:PROJECT, prompt:'Preserved prompt'})
+  // R4 A21/A22: the exact text is sent; nothing is trimmed.
+  assert.deepEqual(durableRows.get(JOB), {project:PROJECT, prompt:'  Preserved prompt  '})
   assert.deepEqual(calls, [`/projects/${PROJECT}/jobs`])
 })
 
@@ -378,4 +379,55 @@ test('optional operation rejects invalid ID before dispatch and mismatched respo
   assert.equal(calls,0)
   await assert.rejects(api.submit(PROJECT,'Different',undefined,PROJECT),error=>error.outcomeUnknown===true)
   assert.equal(calls,1)
+})
+
+// --- R4 A21/A22: drafts, exact prompts, confirmation --------------------------
+import { validateDraft } from '../src/secureJourney.mjs'
+const DIGEST = 'a'.repeat(64)
+const draftJob = { job_id: JOB, prompt: '  Morning light ', status: 'draft', created_at: '2026-12-01T00:00:00Z',
+  profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: DIGEST }
+
+test('submit sends the exact prompt and accepts a draft', async () => {
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ json: draftJob }], calls) })
+  const job = await api.submit(PROJECT, '  Morning light ', new AbortController().signal)
+  assert.equal(JSON.parse(calls[0].init.body).prompt, '  Morning light ')
+  assert.equal(job.status, 'draft')
+})
+
+test('submit refuses a server response that changed the prompt', async () => {
+  const api = createVideoApi({ tokenProvider: async () => 't',
+    fetcher: createFetch([{ json: { ...draftJob, prompt: 'Morning light' } }], []) })
+  await assert.rejects(api.submit(PROJECT, '  Morning light ', new AbortController().signal), VideoApiError)
+})
+
+test('confirm sends exactly the reviewed values and never queues', async () => {
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 't',
+    fetcher: createFetch([{ json: { ...draftJob, status: 'created' } }], calls) })
+  const job = await api.confirm(PROJECT, draftJob, new AbortController().signal)
+  assert.equal(job.status, 'created')
+  assert.equal(calls.length, 1)
+  assert.match(calls[0].url, /\/confirm$/)
+  assert.deepEqual(JSON.parse(calls[0].init.body),
+    { prompt_sha256: DIGEST, profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0 })
+})
+
+test('confirm refuses a non-draft or malformed draft before any request', async () => {
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([], calls) })
+  await assert.rejects(api.confirm(PROJECT, { ...draftJob, status: 'created' }), VideoApiError)
+  await assert.rejects(api.confirm(PROJECT, { ...draftJob, prompt_sha256: 'x' }), VideoApiError)
+  assert.equal(calls.length, 0)
+  assert.throws(() => validateDraft({ ...draftJob, estimated_cents: -1 }), VideoApiError)
+})
+
+test('reviseDraft sends the expected digest and checks the echo', async () => {
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 't',
+    fetcher: createFetch([{ json: { ...draftJob, prompt: 'Morning lights' } }], calls) })
+  const job = await api.reviseDraft(PROJECT, JOB, 'Morning lights', DIGEST, new AbortController().signal)
+  assert.equal(job.prompt, 'Morning lights')
+  assert.equal(calls[0].init.method, 'PUT')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { prompt: 'Morning lights', expected_prompt_sha256: DIGEST })
 })
