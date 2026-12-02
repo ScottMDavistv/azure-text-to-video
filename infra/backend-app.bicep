@@ -38,6 +38,17 @@ param enableOneClipIntake string = 'false'
 @maxLength(36)
 param oneClipIntakeOwnerId string = ''
 
+@description('R4 A25 Studio journey: synthetic dispatch to the dedicated queue and private downloads; default off. Effective only with project routes on. Paid stays off.')
+@allowed(['false', 'true'])
+param enableStudioJourney string = 'false'
+
+@description('Dedicated synthetic-only queue (never the legacy jobs queue)')
+param syntheticQueueName string = 'textvideo-synthetic'
+
+@description('The one browser origin allowed by CORS when the Studio journey is on (Studio runs locally for the owner)')
+@allowed(['http://localhost:5173'])
+param studioOrigin string = 'http://localhost:5173'
+
 @description('The owner\'s single public IPv4 address (no mask; /32 is applied) allowed through external ingress during the intake window; empty keeps ingress internal-only')
 @maxLength(15)
 param ownerIngressIp string = ''
@@ -50,6 +61,7 @@ var ownerIdParts = split(ownerIdFiveGroups ? ownerIdForCheck : '00000000-0000-00
 var ownerIdNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(ownerIdForCheck, '-', ''), '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
 var ownerIdValid = !empty(oneClipIntakeOwnerId) && length(oneClipIntakeOwnerId) == 36 && ownerIdFiveGroups && length(ownerIdParts[0]) == 8 && length(ownerIdParts[1]) == 4 && length(ownerIdParts[2]) == 4 && length(ownerIdParts[3]) == 4 && length(ownerIdParts[4]) == 12 && empty(ownerIdNonHex)
 var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' && ownerIdValid
+var journeyOn = enableProjectRoutes == 'true' && enableStudioJourney == 'true' && syntheticQueueName != 'textvideo-jobs'
 
 // Ingress: exactly one canonical IPv4 address as a /32, or internal-only. Explicitly IPv4: no ':'
 // and exactly four dot-separated parts; canonical: the /32 network round-trips to the same text
@@ -104,9 +116,27 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
             name: 'owner-only'
             action: 'Allow'
             ipAddressRange: '${ownerIngressIp}/32'
-            description: 'Release 3 intake window; remove after the one job'
+            description: 'Owner-only window (R3 intake; R4 Studio journey)'
           }
         ] : []
+        // R4 A25: Studio calls the API cross-origin from the owner's local Studio.
+        // One exact origin, bearer header only, no cookies.
+        corsPolicy: journeyOn && externalIngress ? {
+          allowedOrigins: [
+            studioOrigin
+          ]
+          allowedMethods: [
+            'GET'
+            'POST'
+            'PUT'
+          ]
+          allowedHeaders: [
+            'Authorization'
+            'Content-Type'
+          ]
+          allowCredentials: false
+          maxAge: 600
+        } : null
       }
     }
     template: {
@@ -171,7 +201,22 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
               name: 'ONE_CLIP_INTAKE_OWNER_ID'
               value: intakeOn ? oneClipIntakeOwnerId : ''
             }
-          ], legacyJobsAuth ? [
+          ], journeyOn ? [
+            // R4 A25: synthetic-only dispatch and private downloads. Every paid
+            // switch is absent, so synthetic_dispatch_enabled() stays safe.
+            {
+              name: 'ENABLE_SYNTHETIC_VIDEO_DISPATCH'
+              value: 'true'
+            }
+            {
+              name: 'AZURE_SYNTHETIC_JOBS_QUEUE'
+              value: syntheticQueueName
+            }
+            {
+              name: 'ENABLE_VIDEO_DOWNLOADS'
+              value: 'true'
+            }
+          ] : [], legacyJobsAuth ? [
             {
               name: 'API_ACCESS_TOKEN'
               secretRef: 'jobs-api-access-token'
