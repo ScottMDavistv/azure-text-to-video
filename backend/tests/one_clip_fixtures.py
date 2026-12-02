@@ -75,3 +75,11 @@ def context(monkeypatch):
     reserve(fin,pid,jid,100,currency="USD")
     wire=Wire();client=FalQueueClient(model_id='wan/v2.6/text-to-video',api_key='offline-fixture-not-a-key',session=wire,one_clip=True)
     return dict(enabled=True,job_id=jid,project_id=pid,owner_id=oid,jobs_table=jobs,finance_table=fin,submission_table=intents,client=client,authorize_job=lambda *args:True),wire
+
+
+def settlement_env(monkeypatch):
+    """R4: settlement runs with its own switch and every render/paid switch off."""
+    monkeypatch.setenv('ENABLE_ONE_CLIP_SETTLEMENT', 'true')
+    for name in ('ENABLE_FAL_ONE_CLIP', 'ENABLE_PAID_FAL_WORKER', 'FAL_KEY', 'FAL_API_KEY',
+                 'ENABLE_LIVE_VIDEO_RENDERING', 'ENABLE_WORKER_CONSUMPTION'):
+        monkeypatch.delenv(name, raising=False)

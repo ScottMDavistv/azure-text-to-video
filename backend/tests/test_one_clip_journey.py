@@ -1,4 +1,5 @@
 """Local fake-provider, real FFmpeg and existing authorized HTTP playback path."""
+from one_clip_fixtures import settlement_env
 from uuid import uuid4
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -31,6 +32,7 @@ def test_local_full_journey_and_authorized_playback(monkeypatch,clip):
     wire.status['status']='COMPLETED'
     assert process_one_clip_job(**dict(args))['status']=='awaiting_verified_charge'
     bill={k:v for k,v in args.items() if k not in {'client','media_session'}}
+    settlement_env(monkeypatch)
     monkeypatch.setattr('worker_readiness.require_one_clip_readiness',lambda *a:None)
     with pytest.raises(OneClipHeld):settle_one_clip(**bill)
     assert jobs.rows['video',jid]['status']=='processing'

@@ -161,15 +161,30 @@ def one_clip_readiness(role="worker", read_keys=None):
         raise ValueError("Unknown one-clip readiness role")
     exact = lambda name: os.getenv(name) == "true"
     value = lambda name: os.getenv(name, "").strip()
-    checks = {
-        "one_clip_pilot_readiness_enabled": exact(ONE_CLIP_PILOT_FLAG),
-        "one_clip_enabled": exact("ENABLE_FAL_ONE_CLIP"),
-        "paid_worker_enabled": exact("ENABLE_PAID_FAL_WORKER"),
-        "billing_risk_acknowledged": exact("ACKNOWLEDGE_PROVIDER_BILLING_RISK"),
-        "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
-        "generic_queue_consumption_off": not env_enabled("ENABLE_WORKER_CONSUMPTION"),
-        "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
-    }
+    if role == "settlement":
+        # R4 (ChatGPT cross-branch High): settlement readiness is separate from
+        # submit readiness. Settling the original request needs only its own
+        # switch and the two read keys; every render/paid switch must be OFF
+        # and no render credential may be present in the process.
+        checks = {
+            "settlement_enabled": exact("ENABLE_ONE_CLIP_SETTLEMENT"),
+            "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
+            "render_credential_absent": not value("FAL_KEY") and not value("FAL_API_KEY"),
+            "one_clip_submit_off": not env_enabled("ENABLE_FAL_ONE_CLIP"),
+            "paid_worker_off": not env_enabled("ENABLE_PAID_FAL_WORKER"),
+            "generic_queue_consumption_off": not env_enabled("ENABLE_WORKER_CONSUMPTION"),
+            "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
+        }
+    else:
+        checks = {
+            "one_clip_pilot_readiness_enabled": exact(ONE_CLIP_PILOT_FLAG),
+            "one_clip_enabled": exact("ENABLE_FAL_ONE_CLIP"),
+            "paid_worker_enabled": exact("ENABLE_PAID_FAL_WORKER"),
+            "billing_risk_acknowledged": exact("ACKNOWLEDGE_PROVIDER_BILLING_RISK"),
+            "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
+            "generic_queue_consumption_off": not env_enabled("ENABLE_WORKER_CONSUMPTION"),
+            "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
+        }
     if role == "worker":
         checks["fal_credential_present"] = credential_is_configured("fal")
     else:

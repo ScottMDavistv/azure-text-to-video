@@ -31,7 +31,29 @@ SOURCES = ("fal-cdn", "owner-collected")
 
 OPERATOR_GAP = ("The original clip could not be collected or did not match the A10 "
                 "evidence. Nothing was stored and no Fal request was sent. Record the "
-                "gap in the A11 report and decide with the owner; do not rerun.")
+                "gap in the A11 report and decide with the owner; never rerender.")
+OPERATOR_UNCERTAIN = ("The clip matched the A10 evidence, but the storage outcome is "
+                      "uncertain (a write may have completed). No Fal request was sent. "
+                      "Run collect again: it reads back the exact blob and row and never "
+                      "stores twice. Never rerender.")
+
+
+class CollectSourceGap(RuntimeError):
+    """Source missing or bytes not the A10 clip: nothing stored. Record the gap."""
+
+
+def preflight(environ=None):
+    """Checks that need no credential: opt-in on, no render key, paid switches off.
+
+    The CLI calls this before building any Azure credential (ChatGPT A20.2-M3).
+    """
+    env = os.environ if environ is None else environ
+    if not collect_enabled(env):
+        raise CollectHeld("Collect disabled")
+    if "FAL_KEY" in env or "FAL_API_KEY" in env or any(env.get(name) not in (None, "", "false") for name in (
+            "ENABLE_PAID_FAL_WORKER", "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING",
+            "ENABLE_PAID_STUDIO_REQUESTS")):
+        raise CollectHeld("Collect refuses to run with a render key or paid switch set")
 
 
 class CollectHeld(RuntimeError):
@@ -45,25 +67,38 @@ def collect_enabled(environ=None):
 
 def _pinned(data, pilot):
     if type(data) is not bytes or len(data) != pilot["bytes"]:
-        raise CollectHeld("Collected size does not match the A10 evidence")
+        raise CollectSourceGap("Collected size does not match the A10 evidence")
     if hashlib.sha256(data).hexdigest() != pilot["sha256"]:
-        raise CollectHeld("Collected bytes do not match the A10 evidence")
+        raise CollectSourceGap("Collected bytes do not match the A10 evidence")
     return data
 
 
 def _read_owner_file(path, pilot):
-    candidate = Path(path)
-    if not candidate.is_file() or candidate.is_symlink():
-        raise CollectHeld("Owner-collected file unavailable")
-    with candidate.open("rb") as handle:
+    import stat
+    try:
+        # One no-follow handle, checked as a regular file through that handle.
+        fd = os.open(str(Path(path)), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        raise CollectSourceGap("Owner-collected file unavailable") from None
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise CollectSourceGap("Owner-collected file is not a regular file")
         data = handle.read(pilot["bytes"] + 1)
     return _pinned(data, pilot)
 
 
 def _fetch_cdn(media_url, session, pilot):
-    from one_clip_media import MAX_BYTES
     from video_download import download_mp4  # *.fal.media allowlist, no redirects
-    data = download_mp4(media_url, session=session, max_bytes=MAX_BYTES, strict_length=True)
+    try:
+        # Byte limit is the pinned clip size; connect/read timeouts are bounded.
+        data = download_mp4(media_url, session=session, max_bytes=pilot["bytes"],
+                            strict_length=True, timeout=(10, 60))
+    except Exception:
+        raise CollectSourceGap("Original clip unavailable from the CDN source") from None
+    finally:
+        close = getattr(session, "close", None)
+        if callable(close):
+            close()
     return _pinned(bytes(data), pilot)
 
 
@@ -72,30 +107,29 @@ def collect_pilot_clip(*, enabled=False, source, jobs_table, finance_table, subm
                        owner_file=None, environ=None, pilot=None):
     """Store the A10 clip privately and record the verified artifact. GET-only or offline."""
     pilot = PILOT if pilot is None else pilot  # read at call time, not definition time
+    stored_attempted = []
     try:
-        return _collect(enabled=enabled, source=source, jobs_table=jobs_table,
+        return _collect(stored_attempted=stored_attempted, enabled=enabled, source=source, jobs_table=jobs_table,
                         finance_table=finance_table, submission_table=submission_table,
                         authorize_job=authorize_job, artifact_writer=artifact_writer,
                         media_url=media_url, media_session=media_session,
                         owner_file=owner_file, environ=environ, pilot=pilot)
     except CollectHeld:
         raise
+    except CollectSourceGap as gap:
+        raise CollectHeld(str(gap) + ". " + OPERATOR_GAP) from None
     except Exception:
-        # Never echo URLs, storage errors or provider bodies.
-        raise CollectHeld("Collect held; " + OPERATOR_GAP) from None
+        # Never echo URLs, storage errors or provider bodies. Once the verified
+        # bytes went to storage, the outcome is uncertain, not "nothing stored".
+        raise CollectHeld("Collect held; " + (OPERATOR_UNCERTAIN if stored_attempted
+                                              else OPERATOR_GAP)) from None
 
 
-def _collect(*, enabled, source, jobs_table, finance_table, submission_table, authorize_job,
+def _collect(*, stored_attempted, enabled, source, jobs_table, finance_table, submission_table, authorize_job,
              artifact_writer, media_url, media_session, owner_file, environ, pilot):
-    if enabled is not True or not collect_enabled(environ):
+    if enabled is not True:
         raise CollectHeld("Collect disabled")
-    env = os.environ if environ is None else environ
-    # The collect job must run without a render key, and every paid switch must
-    # be absent or exactly "false".
-    if "FAL_KEY" in env or "FAL_API_KEY" in env or any(env.get(name) not in (None, "", "false") for name in (
-            "ENABLE_PAID_FAL_WORKER", "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING",
-            "ENABLE_PAID_STUDIO_REQUESTS")):
-        raise CollectHeld("Collect refuses to run with a render key or paid switch set")
+    preflight(environ)
     if source not in SOURCES:
         raise CollectHeld("Unknown collect source")
 
@@ -143,6 +177,7 @@ def _collect(*, enabled, source, jobs_table, finance_table, submission_table, au
             raise CollectHeld("Owner-collected file required")
         data = _read_owner_file(owner_file, pilot)
 
+    stored_attempted.append(True)
     return persist_verified_bytes(
         job_id=job_id, project_id=project_id, owner_id=owner_id, expected=expected,
         jobs_table=jobs_table, authorize_job=authorize_job, data=data,

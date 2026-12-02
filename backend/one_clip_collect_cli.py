@@ -52,8 +52,9 @@ def _session():
 
 
 def collect(source, owner_file=None, deps=None, session_factory=_session):
-    from one_clip_collect import CollectHeld, collect_pilot_clip
+    from one_clip_collect import CollectHeld, collect_pilot_clip, preflight
     try:
+        preflight()  # opt-in, no render key, paid off: before any Azure credential exists
         deps = deps if deps is not None else production_deps()
         extra = {}
         if source == "fal-cdn":

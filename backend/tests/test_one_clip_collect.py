@@ -245,12 +245,32 @@ def test_collect_template_has_no_render_key_or_paid_switch():
     text = json.dumps(compiled_collect_template())
     for forbidden in ("FAL_KEY", "fal-api-key", "falKeySecretUri", "ENABLE_PAID_FAL_WORKER",
                       "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING",
-                      "ACKNOWLEDGE_PROVIDER_BILLING_RISK", "one_clip_pilot_cli"):
+                      "ACKNOWLEDGE_PROVIDER_BILLING_RISK", "one_clip_pilot_cli", "pilotIdentityName"):
         assert forbidden not in text
     assert "'one_clip_collect_cli.py'\n            '--check'" in source
     assert "replicaRetryLimit: 0" in source and "parallelism: 1" in source
     assert "param enableOneClipCollect string = 'false'" in source
     assert "triggerType: 'Manual'" in source
+
+
+def test_collect_template_binds_identity_targets_digest_and_secret():
+    source = (INFRA / "one-clip-collect-job.bicep").read_text()
+    # Dedicated identity created here; no caller-chosen identity, image, env or storage.
+    assert "name: 'id-textvideo-oneclip-collect'" in source
+    params = {line.split()[1] for line in source.splitlines() if line.startswith("param ")}
+    assert params == {"location", "useMediaUrlSecret", "enableOneClipCollect"}
+    for fixed in ("var environmentName = 'cae-textvideo-dev'", "var storageAccountName = 'sttextvideo1794671698'",
+                  "var blobContainerName = 'oneclip-pilot'", "var vaultName = 'kv-textvideo-1794671698'",
+                  "var mediaUrlSecretName = 'one-clip-collect-media-url'",
+                  "var reviewedImageDigest = 'UNREVIEWED'"):
+        assert fixed in source, fixed
+    # Fails closed until a reviewed commit sets the digest.
+    assert "= if (digestIsHex)" in source and "NOT_DEPLOYED_IMAGE_DIGEST_NOT_REVIEWED" in source
+    # Roles: one container, one table, the one secret (only if used), registry pull. Never the render key.
+    for scope in ("scope: pilotContainer", "scope: jobsTable", "scope: mediaUrlSecret", "scope: registry"):
+        assert scope in source
+    assert "scope: vault\n" not in source and "fal-api-key" not in source
+    assert "keyVaultUrl: '${vault.properties.vaultUri}secrets/${mediaUrlSecretName}'" in source
 
 
 def test_collect_cli_check_makes_no_network_call(monkeypatch, capsys):
@@ -349,22 +369,3 @@ def test_already_stored_rechecks_reservation_and_refuses_after_settlement(pilot_
         run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
 
 
-@pytest.mark.parametrize("uri,ok", [
-    ("", True),
-    ("https://kv-textvideo-1794671698.vault.azure.net/secrets/one-clip-collect-media-url", True),
-    ("https://kv-textvideo-1794671698.vault.azure.net/secrets/one-clip-collect-media-url/0123abc", True),
-    ("https://kv-textvideo-1794671698.vault.azure.net/secrets/fal-api-key", False),
-    ("https://kv-textvideo-1794671698.vault.azure.net/secrets/one-clip-collect-media-url-x", False),
-    ("http://kv.vault.azure.net/secrets/one-clip-collect-media-url", False),
-])
-def test_template_mounts_only_the_dedicated_media_url_secret(uri, ok):
-    if not shutil.which("bicep"):
-        pytest.skip("bicep CLI unavailable")
-    template = compiled_collect_template()
-    expr = template["variables"]["mediaUrlOk"]
-    # Evaluate the same rule in Python to keep the template and this test in step.
-    parts = (uri + "//////").split("/")
-    py_ok = (not uri) or (uri.startswith("https://") and parts[3] == "secrets"
-                          and parts[4] == "one-clip-collect-media-url" and len(uri.split("/")) <= 6)
-    assert py_ok is ok
-    assert "one-clip-collect-media-url" in expr and "secrets" in expr

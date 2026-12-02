@@ -14,7 +14,7 @@ OTHER = ("ENABLE_WORKER_CONSUMPTION", "ENABLE_LIVE_VIDEO_RENDERING", "FAL_API_KE
 
 @pytest.fixture
 def clean(monkeypatch):
-    for name in list(LANE) + list(OTHER):
+    for name in list(LANE) + list(OTHER) + ["ENABLE_ONE_CLIP_SETTLEMENT"]:
         monkeypatch.delenv(name, raising=False)
     return monkeypatch
 
@@ -89,7 +89,8 @@ def test_one_clip_code_never_uses_general_readiness():
         assert "require_worker_readiness" not in text, name
 
 
-SETTLE = {k: v for k, v in LANE.items() if k != "FAL_KEY"}
+# R4: settlement has its own switch; every render/paid switch stays off.
+SETTLE = {"ENABLE_ONE_CLIP_SETTLEMENT": "true", "AZURE_STORAGE_ACCOUNT": "stofflinefixture"}
 KEYS = ("offline-billing-fixture-not-a-key", "offline-requests-fixture-not-a-key")
 
 
@@ -134,7 +135,8 @@ def test_real_readiness_owner_settlement_without_render_key(clean, clip):
     writer = PrivateOneClipWriter(Container())
     args.update(artifact_writer=writer, media_session=Download(clip))
     process_one_clip_job(**args)                                   # worker run, with the render key
-    clean.delenv("FAL_KEY")                                         # owner step: read keys only, in memory
+    from one_clip_fixtures import settlement_env
+    settlement_env(clean)                                           # owner step: render off, read keys only
     clean.delenv("FAL_BILLING_KEY", raising=False)
     clean.delenv("FAL_REQUESTS_KEY", raising=False)
     platform = platform_for(args, wire.rid, [billing_event(wire.rid)])
@@ -168,3 +170,15 @@ def test_settle_cli_production_deps_require_two_distinct_keys(clean):
     for billing, req in (("b", ""), ("", "r"), ("same", "same")):
         with pytest.raises(RuntimeError):
             settle_cli.production_deps(billing, req)
+
+
+
+@pytest.mark.parametrize("name", ["ENABLE_FAL_ONE_CLIP", "ENABLE_PAID_FAL_WORKER", "FAL_KEY", "FAL_API_KEY",
+                                  "ENABLE_LIVE_VIDEO_RENDERING", "ENABLE_WORKER_CONSUMPTION"])
+def test_settlement_refuses_any_render_switch_or_render_credential(clean, name):
+    """R4 (ChatGPT cross-branch High): settle the original request with rendering fully off."""
+    for key, v in SETTLE.items():
+        clean.setenv(key, v)
+    assert wr.one_clip_readiness("settlement", KEYS)["ready_for_live_execution"] is True
+    clean.setenv(name, "true" if name.startswith("ENABLE") else "offline-fixture-not-a-key")
+    assert wr.one_clip_readiness("settlement", KEYS)["ready_for_live_execution"] is False
