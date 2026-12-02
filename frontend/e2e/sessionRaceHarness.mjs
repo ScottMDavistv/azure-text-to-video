@@ -243,6 +243,13 @@ async function run() {
   assert(document.body.textContent.includes('Creation is paused for this project'), 'Contention released the uncertain hold')
   const againRetry = [...document.querySelectorAll('button')].find(b => b.textContent === 'Retry original creation once')
   assert(againRetry && !againRetry.disabled, 'Recovery not offered again after contention')
+  // Re-review 4: a duplicate answer during recovery is attempt-level too.
+  window.__raceMode = 'recover-duplicate'
+  againRetry.click()
+  await until(() => document.body.textContent.includes('matched an earlier job'), 'recovery duplicate')
+  assert(document.body.textContent.includes('Creation is paused for this project'), 'Duplicate released the uncertain hold')
+  assert(!document.querySelector('[role="alertdialog"]'), 'Recovery duplicate opened the create-another dialog')
+  await until(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent === 'Retry original creation once'); return b && !b.disabled }, 'recovery offered again after duplicate')
   window.__raceMode = 'create-recover'
   againRetry.click()
   await until(() => document.body.textContent.includes('Status: draft') && !document.body.textContent.includes('Creation is paused for this project'), 'recovery after contention')

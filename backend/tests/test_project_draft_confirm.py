@@ -700,3 +700,28 @@ def test_original_commits_after_a_recovery_got_contention(api, clock):
     again = client.post(f"/projects/{PID}/jobs", json=body)         # later recovery
     assert again.status_code == 201 and again.json()["job_id"] == original.json()["job_id"]
     assert len(video_rows(table)) == 2
+
+
+# --- ChatGPT re-review 4, R4-03: duplicate at the 60 s boundary is attempt-level --
+
+def test_recovery_duplicate_inside_the_window_then_original_commits_outside_it(api, clock):
+    # The earlier job's claim is at T0. The recovery attempt runs at T0+59.5 s
+    # (inside the window) and is told "duplicate"; nothing is created by that
+    # attempt. The original request, still running, checks at T0+60.5 s
+    # (outside) and commits. A client that cleared its hold on the duplicate
+    # would lose that draft; the next recovery returns it.
+    client, table, _ = api
+    create(client, prompt="Boundary prompt")
+    op = str(uuid4())
+    body = {"prompt": "Boundary prompt", "operation_id": op}
+    clock["t"] += 59.5
+    recovery = client.post(f"/projects/{PID}/jobs", json=body)
+    assert recovery.status_code == 409
+    assert recovery.json()["detail"]["code"] == "duplicate_recent_prompt"
+    assert len(video_rows(table)) == 1
+    clock["t"] += 1.0
+    original = client.post(f"/projects/{PID}/jobs", json=body)
+    assert original.status_code == 201
+    again = client.post(f"/projects/{PID}/jobs", json=body)
+    assert again.status_code == 201 and again.json()["job_id"] == original.json()["job_id"]
+    assert len(video_rows(table)) == 2
