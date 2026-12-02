@@ -5,7 +5,18 @@ commands; makes no Azure call and deletes nothing.
 
 Usage:
   python scripts/a18_teardown_manifest.py PRE_APPLY.json OUTPUTS.json POST_APPLY.json \
-      ROLLBACK.json RETIREMENT.json > r4-a18-resource-ids.json
+      ROLLBACK.json RETIREMENT.json [APP_OUTPUTS.json ...] > r4-a18-resource-ids.json
+  python scripts/a18_teardown_manifest.py preflight PRE_APPLY.json PREEXISTING.json
+
+APP_OUTPUTS.json (pre-review M-3): outputs of the window's app deployments
+(backend-app.bicep for ca-textvideo-api-priv, synthetic-worker-job.bicep for
+caj-textvideo-synthetic-priv). Their createdResourceIds join windowCreated with
+the same pre/post and ownership-tag checks, so teardown removes the apps
+before the environment.
+
+preflight (before what-if): PREEXISTING.json is the preexistingDnsZones list
+that will be passed to the template. Refuses if a private DNS zone the
+template would create already exists but is not listed.
 
 - PRE_APPLY.json:  `az resource list -g rg-textvideo-dev -o json` taken BEFORE apply.
 - OUTPUTS.json:    the private-network deployment's outputs (`az deployment group show
@@ -58,7 +69,29 @@ def _key(resource_id):
     return resource_id.rstrip("/").lower()
 
 
-def build_manifest(pre_apply, outputs, post_apply, rollback, retirement):
+TEMPLATE_ZONES = ("privatelink.blob.core.windows.net", "privatelink.table.core.windows.net",
+                  "privatelink.queue.core.windows.net", "privatelink.vaultcore.azure.net",
+                  "privatelink.azurecr.io")
+
+
+def preflight(pre_apply, preexisting):
+    """Refuse an apply that would PUT (and re-tag) a zone that already exists."""
+    if not isinstance(preexisting, list) or not all(isinstance(z, str) for z in preexisting):
+        raise ManifestRefused("preexistingDnsZones must be a list of zone names")
+    listed = {z.lower() for z in preexisting}
+    existing = {r["id"].rstrip("/").split("/")[-1].lower() for r in pre_apply
+                if "/providers/microsoft.network/privatednszones/" in r["id"].lower()
+                and "/virtualnetworklinks/" not in r["id"].lower()}
+    missing = sorted((existing & set(TEMPLATE_ZONES)) - listed)
+    if missing:
+        raise ManifestRefused(f"Zone exists but is not in preexistingDnsZones: {missing[0]}")
+    stray = sorted(listed - existing)
+    if stray:
+        raise ManifestRefused(f"Listed as pre-existing but not found: {stray[0]}")
+    return {"result": "PASS", "preexistingDnsZones": sorted(listed)}
+
+
+def build_manifest(pre_apply, outputs, post_apply, rollback, retirement, app_outputs=()):
     pre = {_key(r["id"]): r for r in pre_apply}
     post = {_key(r["id"]): r for r in post_apply}
     window_end = _value(outputs, "windowEndUtc")
@@ -68,6 +101,10 @@ def build_manifest(pre_apply, outputs, post_apply, rollback, retirement):
     created = []
     for name in CREATED_OUTPUTS:
         created += _ids(_value(outputs, name) or [], name)
+    for extra in app_outputs:
+        created += _ids(_value(extra, "createdResourceIds") or [], "app createdResourceIds")
+        if _value(extra, "windowEndUtc") != window_end:
+            raise ManifestRefused("App deployment belongs to a different window")
     protected = _ids(_value(outputs, "protectedResourceIds") or [], "protectedResourceIds")
     rollback = _ids(rollback, "rollback targets")
     retirement = _ids(retirement, "retirement candidates")
@@ -85,9 +122,11 @@ def build_manifest(pre_apply, outputs, post_apply, rollback, retirement):
         if rid in pre:
             raise ManifestRefused(f"Existed before apply, so not created by this window: {rid}")
         found = post.get(rid)
-        # DNS zone links are child resources not listed by `az resource list`;
-        # their parent zone and the VNet carry the ownership check.
+        # DNS zone links are child resources `az resource list` does not show.
+        # They are tagged and named for this window's VNet; check the name.
         if "/virtualnetworklinks/" in rid:
+            if not rid.endswith("/link-vnet-textvideo-dev"):
+                raise ManifestRefused(f"Zone link is not this window's: {rid}")
             continue
         if found is None:
             raise ManifestRefused(f"Created resource missing after apply: {rid}")
@@ -105,16 +144,21 @@ def build_manifest(pre_apply, outputs, post_apply, rollback, retirement):
             "retirementRequires": "in-window rollback proof passed, then one approval per deletion"}
 
 
+def _load(path):
+    with open(path, encoding="utf-8-sig") as handle:
+        return json.load(handle)
+
+
 def main(argv):
-    if len(argv) != 6:
-        print(__doc__, file=sys.stderr)
-        return 2
-    loaded = []
-    for path in argv[1:]:
-        with open(path, encoding="utf-8-sig") as handle:
-            loaded.append(json.load(handle))
     try:
-        manifest = build_manifest(*loaded)
+        if len(argv) == 4 and argv[1] == "preflight":
+            print(json.dumps(preflight(_load(argv[2]), _load(argv[3]))))
+            return 0
+        if len(argv) < 6:
+            print(__doc__, file=sys.stderr)
+            return 2
+        loaded = [_load(path) for path in argv[1:6]]
+        manifest = build_manifest(*loaded, app_outputs=[_load(path) for path in argv[6:]])
     except ManifestRefused as exc:
         print(json.dumps({"result": "REFUSED", "reason": str(exc)}))
         return 1

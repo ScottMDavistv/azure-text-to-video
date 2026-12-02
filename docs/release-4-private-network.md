@@ -70,7 +70,9 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
    a. Write `r3-network-prechange.json` **before the ACR SKU upgrade or any other change**. It records, for storage, vault and registry, every field this runbook might touch (listed in step 6), the registry's `sku`, and the private DNS zones already in the resource group. Hash it (sha256) and record the hash in the window log. Restores use this file only, and the hash is checked first.
    b. Run `az resource list -g rg-textvideo-dev -o json` to produce `PRE_APPLY.json`. Every private DNS zone already listed there is passed to the template as `preexistingDnsZones`, so it is referenced, never created, re-tagged or deleted.
    c. List the rollback targets: the old API app, its jobs and the old environment, by full resource ID.
-0b. **Teardown manifest (offline), right after apply.** Run `az resource list` again to produce `POST_APPLY.json`. Then `scripts/a18_teardown_manifest.py` builds `r4-a18-resource-ids.json` from the pre-apply inventory, the deployment outputs, the post-apply inventory, the rollback targets and the proposed retirement list. It has three disjoint allowlists:
+0b. **Teardown manifest (offline), right after apply.**
+   - **Before the what-if,** `scripts/a18_teardown_manifest.py preflight PRE_APPLY.json PREEXISTING.json` refuses if any private DNS zone the template would create already exists but is missing from `preexistingDnsZones`. That way a shared zone can never be PUT and re-tagged.
+   - **After apply,** run `az resource list` again to produce `POST_APPLY.json`. The tool then builds `r4-a18-resource-ids.json` from the pre-apply inventory, the outputs of **every window deployment** (private network, `ca-textvideo-api-priv` and `caj-textvideo-synthetic-priv`, pre-review M-3), the post-apply inventory, the rollback targets and the proposed retirement list. It has three disjoint allowlists:
    - **protected**: the template's protected IDs plus the rollback targets;
    - **windowCreated**: only IDs that did not exist before apply and carry this window's `release` and `windowEndUtc` tags;
    - **retirement**.
@@ -91,7 +93,7 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
    | Evidence upload to `r3-evidence` and any `az storage` evidence step | Blob | Done and verified (§6) before step 6 |
    | CI / GitHub workflows | None today (deploy workflows are disabled) | Re-check at step 6 |
 
-6. **Public access off (reversible), including ACR (H1).** First record the current state to `r3-network-prechange.json` (read-only):
+6. **Public access off (reversible), including ACR (H1).** The state to restore is the starting snapshot `r3-network-prechange.json` from step 0a (its hash is checked first). It is not re-recorded here. It holds:
    - storage: `publicNetworkAccess`, `networkRuleSet` (default action, bypass, IP and VNet rules);
    - vault: `publicNetworkAccess`, `networkAcls`;
    - **registry:** `publicNetworkAccess`, `networkRuleSet`, `networkRuleBypassOptions` (trusted services), `anonymousPullEnabled`, `dataEndpointEnabled`, `sku`.
@@ -112,10 +114,12 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
    ```
    `anonymousPullEnabled` is set to false (read back) in the same step. `dataEndpointEnabled` is left as recorded: the private endpoint serves the data endpoint through `privatelink.azurecr.io`, and §8 restores the recorded value either way.
    Read each back. **Only now** run the "outside is denied" half of §2, **authenticated**, for every dependency (Blob, Table, Queue, Vault, ACR), and repeat the inside checks for every dependency, so both halves are proven after cutover. Each outside check uses **the same identity and the same operation** that just succeeded inside, so a denial proves the network path, not a missing permission.
-7. **Rollback proof inside the window, before anything is retired (Scott, 2026-12-02, ChatGPT Q3).** By exact ID from `r4-a18-resource-ids.json`:
-   - re-open the old API's ingress with its recorded settings;
-   - check it serves a signed-in, read-only request;
-   - close its ingress again and read that back.
+7. **Rollback proof inside the window, before anything is retired (Scott, 2026-12-02, ChatGPT Q3).** The old API runs in `cae-textvideo-dev`, which has no VNet, so it can reach storage only over the public endpoint (pre-review M-2). The proof is therefore the real §8 sequence, by exact ID from `r4-a18-resource-ids.json`, each step read back:
+   1. restore public access on storage, vault and registry from the step 0a snapshot;
+   2. re-open the old API's ingress with its recorded settings;
+   3. check it serves a signed-in, read-only request (`GET /projects/{id}/jobs/{job}` for an existing job);
+   4. close its ingress again;
+   5. turn public access off again with the step 6 commands, and repeat the step 6 outside-denial checks.
 
    The result is recorded in the window log. **Retirement stays held until this passes.** A read-back of resources alone is not rollback proof.
 8. **A18.7 retirement (deletion).** Only after steps 6 and 7 pass, and only for exact IDs listed in `r4-a18-resource-ids.json`. Delete the deferred R3 pilot items per A7.3 §4 row 8. **Before** any deletion, verify the evidence copy (§6). **Hold every deletion** if any proof is missing.
@@ -154,7 +158,7 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
   4. return ACR to the SKU in the starting snapshot (`--sku <snapshot sku>`), after its private endpoint is gone, and read back;
   5. run evidence check 3 (§6).
 - **Estimate, not a limit:** $6.50 is a list-price estimate until the A18.3 what-if and the pricing calculator confirm it, and Scott decides the cap at A18.3. The template cannot enforce cost or the deadline. The B7 window script does that: it refuses to open a window without a valid `windowEndUtc` within 24 h, and starts teardown at that time. Until that script exists and is reviewed, no window opens.
-- **Shutdown is verified**, not assumed: every created ID reads back as not found, ACR reads back as Basic with public access restored, and the next day's cost view shows no network line items.
+- **Shutdown is verified**, not assumed: every created ID reads back as not found, ACR reads back with the snapshot SKU and public access restored, and the next day's cost view shows no network line items.
 - **D29 decided: (a)**, run the private network only in approved test windows. **Recommendation unchanged: (a).** The templates are idempotent, so redeploying for each window is cheap.
 
 ## 8. Rollback (in this order)
