@@ -61,12 +61,16 @@ import tempfile
 
 PINNED_API = "acrtextvideo1794671698.azurecr.io/textvideo-api@sha256:" + "a" * 64
 PINNED_WORKER = "acrtextvideo1794671698.azurecr.io/textvideo-worker@sha256:" + "b" * 64
-PRIVATE = {"containerAppsEnvironmentName": "cae-textvideo-priv", "backendAppName": "ca-textvideo-api-priv"}
+WINDOW_END = "2026-12-03T23:00:00Z"
+PRIVATE = {"containerAppsEnvironmentName": "cae-textvideo-priv", "backendAppName": "ca-textvideo-api-priv",
+           "windowEndUtc": WINDOW_END}
 OWNER_IP = "203.0.113.7"
 
 
 def snapshot(template, **params):
     """Return (resources, outputs) or raise CalledProcessError if parameters are refused."""
+    if template == "synthetic-worker-job.bicep":
+        params.setdefault("windowEndUtc", WINDOW_END)
     with tempfile.TemporaryDirectory() as directory:
         work = pathlib.Path(directory)
         shutil.copy(INFRA / template, work / template)
@@ -88,7 +92,7 @@ def evaluate_condition(expression, params, variables=None):
     fails the test rather than being guessed."""
     import re
     assert expression.startswith("[") and expression.endswith("]")
-    tokens = re.findall(r"'(?:[^']|'')*'|[A-Za-z]+|[(),]", expression[1:-1])
+    tokens = re.findall(r"'(?:[^']|'')*'|[A-Za-z]+|\d+|[(),]", expression[1:-1])
     position = 0
 
     def take():
@@ -100,6 +104,8 @@ def evaluate_condition(expression, params, variables=None):
         token = take()
         if token.startswith("'"):
             return token[1:-1].replace("''", "'")
+        if token.isdigit():
+            return int(token)
         assert tokens[position] == "(", token
         take()
         args = []
@@ -111,7 +117,7 @@ def evaluate_condition(expression, params, variables=None):
         functions = {
             "and": lambda *a: all(a), "or": lambda *a: any(a), "not": lambda a: not a,
             "true": lambda: True, "false": lambda: False, "empty": lambda a: len(a) == 0,
-            "equals": lambda a, b: a == b, "parameters": lambda name: params.get(name, ""),
+            "equals": lambda a, b: a == b, "length": lambda a: len(a), "parameters": lambda name: params.get(name, ""),
             "variables": lambda name: (variables or {})[name],
         }
         assert token in functions, "unsupported ARM function in condition: " + token
@@ -305,3 +311,32 @@ def test_api_storage_env_matches_the_bound_target():
     env = env_of(app)
     assert (env["AZURE_STORAGE_ACCOUNT"], env["AZURE_JOBS_TABLE"], env["AZURE_BLOB_CONTAINER"]) == (
         "sttextvideo1794671698", "VideoJobs", "videos")
+
+
+
+# --- pre-review M-3: window apps are tagged and report what they created -------
+
+def test_evaluated_window_apps_carry_ownership_tags_and_created_ids():
+    app, api_outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
+                               enableStudioJourney="true", ownerIngressIp=OWNER_IP, **PRIVATE)
+    assert app["tags"] == {"release": "r4-a18", "windowEndUtc": WINDOW_END}
+    created = output(api_outputs, "createdResourceIds")
+    assert len(created) == 1 and "ca-textvideo-api-priv" in json.dumps(created)
+    assert output(api_outputs, "windowEndUtc") == WINDOW_END
+    resources, worker_outputs = snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER)
+    [job] = [r for r in resources if r["type"] == "Microsoft.App/jobs"]
+    assert job["tags"] == {"release": "r4-a18", "windowEndUtc": WINDOW_END}
+    assert "caj-textvideo-synthetic-priv" in json.dumps(output(worker_outputs, "createdResourceIds"))
+
+
+def test_evaluated_journey_without_a_window_end_deploys_nothing():
+    params = {**PRIVATE}
+    params.pop("windowEndUtc")
+    app, outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
+                           enableStudioJourney="true", ownerIngressIp=OWNER_IP, **params)
+    assert app is None and output(outputs, "createdResourceIds") == []
+
+
+def test_worker_requires_a_window_end():
+    with pytest.raises(subprocess.CalledProcessError):
+        snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER, windowEndUtc="")

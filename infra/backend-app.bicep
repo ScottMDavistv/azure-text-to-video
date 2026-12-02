@@ -74,10 +74,14 @@ var journeyOn = enableProjectRoutes == 'true' && enableStudioJourney == 'true' &
 // R4 (ChatGPT A25-H2): the Studio journey profile can never coexist with the
 // R3 paid one-clip intake or the legacy service-token /jobs path. Asking for
 // both deploys nothing.
+@description('Hard end of the approved private-network window this app belongs to (UTC, YYYY-MM-DDTHH:MM:SSZ). Required for the Studio journey; tagged so the A18 teardown manifest can prove ownership (pre-review M-3).')
+@maxLength(20)
+param windowEndUtc string = ''
+
 // R4 (A18-H2): the Studio journey runs only as a NEW app in the private
 // environment; it is never a same-name redeploy of the old API, which stays
 // the rollback target.
-var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth || containerAppsEnvironmentName != 'cae-textvideo-priv' || backendAppName != 'ca-textvideo-api-priv')
+var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth || containerAppsEnvironmentName != 'cae-textvideo-priv' || backendAppName != 'ca-textvideo-api-priv' || length(windowEndUtc) != 20)
 var deployApi = apiImageIsPinned && !journeyConflict
 
 // Ingress: exactly one canonical IPv4 address as a /32, or internal-only. Explicitly IPv4: no ':'
@@ -99,6 +103,7 @@ resource backendIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-
 resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
   name: backendAppName
   location: location
+  tags: empty(windowEndUtc) ? {} : { release: 'r4-a18', windowEndUtc: windowEndUtc }
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: {
@@ -262,4 +267,7 @@ output syntheticQueueName string = deployApi && journeyOn ? syntheticQueueName :
 // R4 A25: the Studio journey is only reachable from the owner's browser when
 // external owner-IP ingress (and so CORS) is on as well.
 // Re-review R4-11: configuration intent only, and false whenever nothing deploys.
+// Pre-review M-3: what this deployment created, for the A18 teardown manifest.
+output createdResourceIds array = (deployApi && journeyOn) ? [ backendApp.id ] : []
+output windowEndUtc string = windowEndUtc
 output studioReachable bool = deployApi && journeyOn && externalIngress

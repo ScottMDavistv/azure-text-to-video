@@ -15,6 +15,11 @@ param location string = resourceGroup().location
 @allowed(['cae-textvideo-priv'])
 param environmentName string = 'cae-textvideo-priv'
 
+@description('Hard end of the approved private-network window (UTC, YYYY-MM-DDTHH:MM:SSZ); tagged for the A18 teardown manifest (pre-review M-3)')
+@minLength(20)
+@maxLength(20)
+param windowEndUtc string
+
 @description('Worker job name: a new resource in the private environment (A18-H2)')
 @allowed(['caj-textvideo-synthetic-priv'])
 param workerJobName string = 'caj-textvideo-synthetic-priv'
@@ -58,6 +63,7 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' 
 resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDedicated) {
   name: workerJobName
   location: location
+  tags: { release: 'r4-a18', windowEndUtc: windowEndUtc }
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: {
@@ -123,4 +129,6 @@ resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDe
 output storageTarget object = (imageIsPinned && queueIsDedicated) ? { account: storageAccountName, table: jobsTableName, videoContainer: videoContainerName, syntheticQueue: syntheticQueueName } : {}
 output syntheticQueueName string = (imageIsPinned && queueIsDedicated) ? syntheticQueueName : ''
 output triggerType string = (imageIsPinned && queueIsDedicated) ? 'Manual' : ''
+output createdResourceIds array = (imageIsPinned && queueIsDedicated) ? [ worker.id ] : []
+output windowEndUtc string = windowEndUtc
 output syntheticWorkerJobName string = (imageIsPinned && queueIsDedicated) ? worker.name : 'NOT_DEPLOYED_IMAGE_OR_QUEUE_INVALID'
