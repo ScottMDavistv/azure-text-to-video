@@ -9,6 +9,7 @@ param backendAppName string = 'ca-textvideo-api-dev'
 param containerAppsEnvironmentName string = 'cae-textvideo-dev'
 
 @description('Existing user-assigned managed identity')
+@allowed(['id-textvideo-api-dev'])
 param backendIdentityName string = 'id-textvideo-api-dev'
 
 @secure()
@@ -255,7 +256,10 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
 output backendAppId string = deployApi ? backendApp.id : (!apiImageIsPinned ? 'NOT_DEPLOYED_IMAGE_NOT_DIGEST_PINNED' : 'NOT_DEPLOYED_JOURNEY_CONFLICT_INTAKE_LEGACY_OR_NOT_PRIVATE')
 // R4 (A25-M4): the queue the API will send to, for the owner script to compare
 // with the worker job's read-back. Empty when the journey is off.
+// Re-review R4-10: the exact storage target the API is bound to.
+output storageTarget object = deployApi ? { account: 'sttextvideo1794671698', table: 'VideoJobs', videoContainer: 'videos', syntheticQueue: syntheticQueueName } : {}
 output syntheticQueueName string = deployApi && journeyOn ? syntheticQueueName : ''
 // R4 A25: the Studio journey is only reachable from the owner's browser when
 // external owner-IP ingress (and so CORS) is on as well.
-output studioReachable bool = journeyOn && externalIngress
+// Re-review R4-11: configuration intent only, and false whenever nothing deploys.
+output studioReachable bool = deployApi && journeyOn && externalIngress

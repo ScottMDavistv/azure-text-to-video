@@ -81,7 +81,7 @@ def snapshot(template, **params):
     return data["predictedResources"], data.get("outputs", {})
 
 
-def evaluate_condition(expression, params):
+def evaluate_condition(expression, params, variables=None):
     """Strictly evaluate the residual boolean ARM expression `bicep snapshot`
     leaves when a @secure parameter is involved. Only and/or/not/true/false/
     empty/equals/parameters and string literals are allowed; anything else
@@ -112,6 +112,7 @@ def evaluate_condition(expression, params):
             "and": lambda *a: all(a), "or": lambda *a: any(a), "not": lambda a: not a,
             "true": lambda: True, "false": lambda: False, "empty": lambda a: len(a) == 0,
             "equals": lambda a, b: a == b, "parameters": lambda name: params.get(name, ""),
+            "variables": lambda name: (variables or {})[name],
         }
         assert token in functions, "unsupported ARM function in condition: " + token
         return functions[token](*args)
@@ -184,6 +185,13 @@ def test_evaluated_journey_conflicts_deploy_nothing(params):
     app, outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
                            enableStudioJourney="true", ownerIngressIp=OWNER_IP, **params)
     assert app is None
+    # Re-review R4-11: nothing deployed is never reported as reachable, even
+    # though these inputs make the journey and the owner ingress valid.
+    reachable = output(outputs, "studioReachable")
+    if isinstance(reachable, str):
+        reachable = evaluate_condition(reachable, {**params, "ownerIngressIp": OWNER_IP},
+                                       {"journeyOn": True, "externalIngress": True})
+    assert reachable is False
     backend_id = output(outputs, "backendAppId")
     # A residual expression (secure parameter) still names the not-deployed reason.
     assert backend_id.startswith("NOT_DEPLOYED") or "NOT_DEPLOYED_JOURNEY_CONFLICT" in backend_id
@@ -199,6 +207,7 @@ def test_evaluated_unpinned_or_foreign_api_image_deploys_nothing(image):
     app, outputs = api_app(backendImage=image, enableProjectRoutes="true",
                            enableStudioJourney="true", ownerIngressIp=OWNER_IP, **PRIVATE)
     assert app is None and output(outputs, "backendAppId") == "NOT_DEPLOYED_IMAGE_NOT_DIGEST_PINNED"
+    assert output(outputs, "studioReachable") is False   # re-review R4-11
 
 
 @pytest.mark.parametrize("ip", ["", "010.0.0.1", "203.0.113.7/24", "2001:db8::1"])
@@ -257,5 +266,42 @@ def test_condition_evaluator_is_strict():
     expr = "[and(true(), not(or(false(), not(empty(parameters('x'))))))]"
     assert evaluate_condition(expr, {"x": ""}) is True
     assert evaluate_condition(expr, {"x": "set"}) is False
-    with pytest.raises(AssertionError):
+    with pytest.raises(KeyError):          # an unknown variable is never guessed
         evaluate_condition("[variables('y')]", {})
+    with pytest.raises(AssertionError):    # an unsupported function is refused
+        evaluate_condition("[reference('x')]", {})
+
+
+
+# --- ChatGPT re-review R4-10: one storage target across API, worker and roles ---
+
+def test_evaluated_api_and_worker_bind_the_same_storage_target():
+    _, api_outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
+                             enableStudioJourney="true", ownerIngressIp=OWNER_IP, **PRIVATE)
+    _, worker_outputs = snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER)
+    expected = {"account": "sttextvideo1794671698", "table": "VideoJobs", "videoContainer": "videos",
+                "syntheticQueue": "textvideo-synthetic"}
+    assert output(api_outputs, "storageTarget") == expected
+    assert output(worker_outputs, "storageTarget") == expected
+
+
+@pytest.mark.parametrize("override", [
+    {"storageAccountName": "stother"}, {"jobsTableName": "OtherJobs"},
+    {"videoContainerName": "oneclip-pilot"}, {"identityName": "id-other"},
+])
+def test_evaluated_worker_refuses_any_other_storage_target_or_identity(override):
+    with pytest.raises(subprocess.CalledProcessError):
+        snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER, **override)
+
+
+def test_evaluated_api_refuses_another_identity():
+    with pytest.raises(subprocess.CalledProcessError):
+        api_app(backendImage=PINNED_API, backendIdentityName="id-other")
+
+
+def test_api_storage_env_matches_the_bound_target():
+    app, _ = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
+                     enableStudioJourney="true", ownerIngressIp=OWNER_IP, **PRIVATE)
+    env = env_of(app)
+    assert (env["AZURE_STORAGE_ACCOUNT"], env["AZURE_JOBS_TABLE"], env["AZURE_BLOB_CONTAINER"]) == (
+        "sttextvideo1794671698", "VideoJobs", "videos")
