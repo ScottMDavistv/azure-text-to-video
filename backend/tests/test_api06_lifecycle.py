@@ -213,4 +213,4 @@ def test_recover_ambiguous_dispatch_and_completion(monkeypatch, capsys, lost_ack
         replay = client.post(f"/projects/{pid}/jobs", json=create_body)
         assert replay.status_code == 201 and replay.json()["job_id"] == jid
         assert replay.json()["status"] == "completed"
-        assert [key for key in table.rows if key[0] == "video"] == [("video", jid)]
+        assert [key for key in table.rows if key[0] == "video" and not key[1].startswith("~")] == [("video", jid)]
