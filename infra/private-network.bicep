@@ -36,6 +36,9 @@ param privateEnvironmentName string = 'cae-textvideo-priv'
 @maxLength(15)
 param ownerIngressIp string = ''
 
+@description('Private DNS zones that already exist in this resource group before the window (from the owner pre-apply inventory, R4-01). They are referenced, never created, re-tagged or deleted.')
+param preexistingDnsZones array = []
+
 @description('Hard end of this approved test window (UTC, ISO 8601, e.g. 2026-12-03T23:00:00Z). Required (D29): tagged on every new resource; the owner window script tears down at this time whatever state the checks are in.')
 @minLength(20)
 @maxLength(20)
@@ -314,22 +317,30 @@ var endpoints = [
   }
 ]
 
-resource zones 'Microsoft.Network/privateDnsZones@2020-06-01' = [for item in endpoints: {
+// Re-review R4-01: a zone that already exists before the window is never
+// declared (so never adopted, re-tagged or reported as created); only zones
+// absent from the owner's pre-apply inventory are created by this template.
+resource zones 'Microsoft.Network/privateDnsZones@2020-06-01' = [for item in endpoints: if (!contains(preexistingDnsZones, item.zone)) {
   name: item.zone
   location: 'global'
   tags: tags
 }]
 
+// The VNet link is always new (named for this window's VNet) and is created
+// under either a new or a pre-existing zone.
 resource zoneLinks 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = [for (item, i) in endpoints: {
-  parent: zones[i]
-  name: 'link-${vnetName}'
+  name: '${item.zone}/link-${vnetName}'
   location: 'global'
+  tags: tags
   properties: {
     registrationEnabled: false
     virtualNetwork: {
       id: vnet.id
     }
   }
+  dependsOn: [
+    zones
+  ]
 }]
 
 resource privateEndpoints 'Microsoft.Network/privateEndpoints@2023-11-01' = [for item in endpoints: {
@@ -362,7 +373,7 @@ resource zoneGroups 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@202
       {
         name: replace(item.zone, '.', '-')
         properties: {
-          privateDnsZoneId: zones[i].id
+          privateDnsZoneId: resourceId('Microsoft.Network/privateDnsZones', item.zone)
         }
       }
     ]
@@ -415,7 +426,9 @@ output createdResourceIds array = [
   privateEnvironment.id
 ]
 output createdPrivateEndpointIds array = [for (item, i) in endpoints: privateEndpoints[i].id]
-output createdPrivateDnsZoneIds array = [for (item, i) in endpoints: zones[i].id]
+output createdPrivateDnsZoneIds array = [for item in filter(endpoints, e => !contains(preexistingDnsZones, e.zone)): resourceId('Microsoft.Network/privateDnsZones', item.zone)]
+output createdDnsZoneLinkIds array = [for item in endpoints: resourceId('Microsoft.Network/privateDnsZones/virtualNetworkLinks', item.zone, 'link-${vnetName}')]
+output preexistingDnsZoneIds array = [for zone in preexistingDnsZones: resourceId('Microsoft.Network/privateDnsZones', zone)]
 output protectedResourceIds array = [
   storage.id
   vault.id

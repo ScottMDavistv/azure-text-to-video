@@ -106,7 +106,8 @@ def test_synthetic_queue_is_distinct_from_legacy_queue(roles):
 
 
 def test_dependency_map_lists_every_dependency_with_a_separate_check():
-    assert "privatelink.azurecr.io" in DOC and "--sku Premium" in DOC and "--sku Basic" in DOC
+    assert "privatelink.azurecr.io" in DOC and "--sku Premium" in DOC
+    assert "--sku Basic" not in DOC and "--sku <snapshot sku>" in DOC   # re-review R4-07
     for name in ("Blob", "Table", "Queue", "Key Vault", "ACR", "Entra", "Log Analytics", "Fal", "Studio SPA"):
         assert name in DOC, name
     assert "run separately for Table" in DOC and "Same three checks for Queue" in DOC
@@ -231,3 +232,73 @@ def test_dependency_map_names_caller_route_and_operation_per_dependency():  # M4
         assert column in header
     assert "owner-entered" in DOC and "--include-inherited --include-groups" in DOC
     assert "The A20.2 collect job runs in the **old** environment" in DOC
+
+
+
+# --- ChatGPT re-review R4-01, R4-07, R4-08, R4-10 -----------------------------
+
+def test_preexisting_dns_zones_are_never_declared_or_reported_as_created(network):  # R4-01
+    zones = [r for r in network["resources"].values() if r["type"] == "Microsoft.Network/privateDnsZones"] \
+        if isinstance(network["resources"], dict) else \
+        [r for r in network["resources"] if r["type"] == "Microsoft.Network/privateDnsZones"]
+    assert zones and all("preexistingDnsZones" in zone.get("condition", "") for zone in zones)
+    created = json.dumps(network["outputs"]["createdPrivateDnsZoneIds"])
+    assert "preexistingDnsZones" in created
+    assert "preexistingDnsZoneIds" in network["outputs"] and "createdDnsZoneLinkIds" in network["outputs"]
+
+
+def test_starting_snapshot_precedes_every_change_and_drives_restores():  # R4-07
+    step0 = DOC.split("0. **Starting snapshot")[1].split("1. **A18.3 preview")[0]
+    assert "before the ACR SKU upgrade or any other change" in step0
+    assert "a18_teardown_manifest.py" in step0 and "three disjoint allowlists" in step0
+    step6 = DOC.split("6. **Public access off")[1].split("7. **Rollback proof")[0]
+    assert "**Changed**" in step6 and "**Left intact**" in step6
+    assert "the same identity and the same operation" in step6
+
+
+def test_rollback_is_proven_in_window_and_evidence_manifest_is_pinned():  # Q3, R4-08
+    assert "Retirement stays held until this passes" in DOC
+    assert "9143bb2da8911743cbf3aefec3bc6cc7c56317b7268f72555567badd18ff4e3e" in DOC
+    assert "No identity in the new environment is granted any role on `r3-evidence`" in DOC
+    assert "Until that script exists and is reviewed, no window opens" in DOC
+
+
+def test_role_template_pins_targets_and_identities():  # R4-10
+    source = (INFRA / "roles-private.bicep").read_text()
+    for line in ("@allowed(['sttextvideo1794671698'])", "@allowed(['videos'])", "@allowed(['VideoJobs'])",
+                 "@allowed(['id-textvideo-api-dev'])", "@allowed(['id-textvideo-synthetic-worker'])",
+                 "@allowed(['acrtextvideo1794671698'])"):
+        assert line in source, line
+    assert "oneclip-pilot" not in source.replace("never the pilot container", "")
+
+
+def test_evaluated_preexisting_zone_is_referenced_not_created():  # R4-01, bicep snapshot
+    import shutil
+    import subprocess
+    import tempfile
+    with tempfile.TemporaryDirectory() as directory:
+        work = pathlib.Path(directory)
+        shutil.copy(INFRA / "private-network.bicep", work / "private-network.bicep")
+        (work / "case.bicepparam").write_text(
+            "using 'private-network.bicep'\n"
+            "param windowEndUtc = '2026-12-03T23:00:00Z'\n"
+            "param ownerIngressIp = '203.0.113.7'\n"
+            "param preexistingDnsZones = ['privatelink.vaultcore.azure.net']\n")
+        subprocess.run(["bicep", "snapshot", str(work / "case.bicepparam"), "--mode", "overwrite",
+                        "--subscription-id", "00000000-0000-0000-0000-000000000000",
+                        "--resource-group", "rg-textvideo-dev", "--location", "eastus"],
+                       check=True, capture_output=True, text=True, timeout=120)
+        snap = json.loads((work / "case.snapshot.json").read_text())
+    zones = [r["name"] for r in snap["predictedResources"] if r["type"] == "Microsoft.Network/privateDnsZones"]
+    links = [r["name"] for r in snap["predictedResources"]
+             if r["type"] == "Microsoft.Network/privateDnsZones/virtualNetworkLinks"]
+    # The storage zone names use environment().suffixes, which only a real
+    # deployment resolves; the literal vault zone exercises the same rule.
+    assert "privatelink.vaultcore.azure.net" not in zones and len(zones) == 4
+    assert "privatelink.vaultcore.azure.net/link-vnet-textvideo-dev" in links and len(links) == 5
+    # Snapshot does not always return outputs; the output expression is checked
+    # on the compiled template (test_preexisting_dns_zones_are_never_declared...).
+    created = (snap.get("outputs") or {}).get("createdPrivateDnsZoneIds")
+    if created is not None:
+        created = created["value"] if isinstance(created, dict) else created
+        assert not any("privatelink.vaultcore.azure.net" in str(x) for x in created)
