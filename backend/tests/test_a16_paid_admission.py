@@ -361,7 +361,8 @@ def test_inconsistent_duration_ledger_fails_closed():
     project = uid()
     table = Table(ledger(project))
     with pytest.raises(PaidAdmissionDenied, match="Inconsistent"):
-        duration_close_actions(table, {"projectId": project, "reservedSeconds": 5}, consumed=True)
+        duration_close_actions(table, {"projectId": project, "reservedSeconds": 5, "segments": "5",
+                                       "profile": policy.WAN26_PROFILE}, consumed=True)
 
 
 def test_studio_paid_reservation_cannot_fund_a_one_clip_submission(monkeypatch):
@@ -387,3 +388,40 @@ def test_budget_rows_without_explicit_currency_are_refused():
     table = Table(rows)
     with pytest.raises(PaidAdmissionDenied, match="USD"):
         admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 5, environ=PAID_ON)
+
+
+# --- ChatGPT re-review R4-15: close only a well-formed single paid segment -------
+from paid_admission import require_single_segment
+
+
+@pytest.mark.parametrize("row", [
+    {"reservedSeconds": 5},                                            # partial: no segments
+    {"reservedSeconds": 5, "segments": "5"},                           # partial: no profile
+    {"reservedSeconds": 5, "segments": "x", "profile": policy.WAN26_PROFILE},
+    {"reservedSeconds": 5, "segments": "05", "profile": policy.WAN26_PROFILE},
+    {"reservedSeconds": 5, "segments": "5,5", "profile": policy.WAN26_PROFILE},
+    {"reservedSeconds": 10, "segments": "5", "profile": policy.WAN26_PROFILE},   # seconds mismatch
+    {"reservedSeconds": 4, "segments": "4", "profile": policy.WAN26_PROFILE},    # not an allowed length
+    {"reservedSeconds": 60, "segments": "60", "profile": "synthetic-300s"},       # not a paid profile
+    {"reservedSeconds": 5, "segments": "5", "profile": "unknown-profile"},
+])
+def test_malformed_or_partial_duration_rows_are_refused(row):
+    with pytest.raises(PaidAdmissionDenied):
+        require_single_segment(row)
+
+
+def test_legacy_and_valid_single_segment_rows_are_accepted():
+    require_single_segment({"projectId": "p", "reservedCents": 50})        # R3 legacy shape
+    require_single_segment({"reservedSeconds": 5, "segments": "5", "profile": policy.WAN26_PROFILE})
+
+
+def test_closeout_validates_the_whole_duration_row():
+    project, job = uid(), uid()
+    table = Table(ledger(project, cents=100, seconds=15))
+    admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    table.records[duration_key(project)]["usedSeconds"] = 14   # used + reserved > ceiling
+    with pytest.raises(PaidAdmissionDenied, match="Inconsistent"):
+        settle_unique_receipt(table, job_id=job, actual_cents=50, provider_request_id="req-1",
+                              receipt_id="rcpt-1", provider_receipt={"ok": True},
+                              verify_provider_receipt=lambda *a: True,
+                              submission_table=SubmissionTable(job, "req-1"))
