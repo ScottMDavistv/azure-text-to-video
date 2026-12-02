@@ -36,6 +36,28 @@ def _check_seconds(value):
     return value
 
 
+def duration_close_actions(table, reservation, *, consumed):
+    """Ledger actions that close a reservation's paid-duration hold.
+
+    Returns [] for reservations without seconds (the R3 one-clip pilot and
+    legacy rows). Otherwise releases the reserved seconds and, when the job was
+    actually charged (settled), records them as used. The caller puts these
+    actions in the same atomic batch that closes the reservation.
+    """
+    if "reservedSeconds" not in reservation:
+        return []
+    seconds = _check_seconds(reservation["reservedSeconds"])
+    row = load(table, duration_key(reservation["projectId"]))
+    reserved = _check_seconds(row.get("reservedSeconds"))
+    used = _check_seconds(row.get("usedSeconds"))
+    if reserved < seconds:
+        raise PaidAdmissionDenied("Inconsistent reserved duration")
+    changes = {"reservedSeconds": reserved - seconds}
+    if consumed:
+        changes["usedSeconds"] = _check_seconds(used + seconds)
+    return [replace(row, **changes)]
+
+
 def admit_paid_request(table, project_id, job_id, profile_id, duration_s, *,
                        environ=None, sleep=time.sleep):
     """Reserve cents and seconds for one paid job, or refuse. Never calls a provider."""
@@ -61,7 +83,7 @@ def admit_paid_request(table, project_id, job_id, profile_id, duration_s, *,
             # No admin-provisioned duration limit means no paid duration at all.
             raise PaidAdmissionDenied("Project paid-duration limit not provisioned") from None
         for limit in (project, global_limit):
-            if limit.get("currency", "USD") != "USD":
+            if limit.get("currency") != "USD":
                 raise PaidAdmissionDenied("USD budget required")
             available = (limit["ceilingCents"] - limit["spentCents"]
                          - limit["reservedCents"])

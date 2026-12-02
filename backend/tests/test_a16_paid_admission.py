@@ -156,7 +156,7 @@ def test_duplicate_job_id_never_reserves_twice():
     project, job = uid(), uid()
     table = Table(ledger(project, cents=500, seconds=60))
     admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
-    with pytest.raises(FinanceDenied):
+    with pytest.raises(FinanceDenied, match="write rejected"):
         admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
     assert reservations(table) == ["reservation:" + job]
     assert table.records[duration_key(project)]["reservedSeconds"] == 5
@@ -206,3 +206,91 @@ def test_lost_request_before_commit_is_uncertain_and_writes_nothing():
         admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
     assert error.value.op_id
     assert not reservations(table)
+
+
+# --- B2 pre-review follow-ups: seconds close with the reservation ------------
+
+from types import SimpleNamespace
+from finance_recovery import (approve_unsubmitted_release, request_unsubmitted_release,
+                              settle_unique_receipt)
+from paid_admission import duration_close_actions
+
+
+class SubmissionTable:
+    def __init__(self, job, request_id):
+        self.row = {"PartitionKey": "fal-submission-intents", "RowKey": job,
+                    "state": "submitted", "providerRequestId": request_id}
+
+    def get_entity(self, *, partition_key, row_key):
+        if partition_key == self.row["PartitionKey"] and row_key == self.row["RowKey"]:
+            return dict(self.row)
+        raise ResourceNotFoundError("missing")
+
+
+def test_settlement_moves_seconds_from_reserved_to_used():
+    project, job = uid(), uid()
+    table = Table(ledger(project, cents=200, seconds=15))
+    admit_paid_request(table, project, job, policy.WAN26_PROFILE, 10, environ=PAID_ON)
+    settle_unique_receipt(table, job_id=job, actual_cents=100, provider_request_id="req-1",
+                          receipt_id="rcpt-1", provider_receipt={"ok": True},
+                          verify_provider_receipt=lambda *a: True,
+                          submission_table=SubmissionTable(job, "req-1"))
+    seconds = table.records[duration_key(project)]
+    assert (seconds["reservedSeconds"], seconds["usedSeconds"]) == (0, 10)
+    assert table.records[scope_key(project)]["reservedCents"] == 0
+    assert table.records[scope_key(project)]["spentCents"] == 100
+
+
+def test_unsubmitted_release_returns_seconds_without_using_them():
+    project, job = uid(), uid()
+    table = Table(ledger(project, cents=200, seconds=15))
+    admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    admins = {uid(): True, uid(): True}
+    first, second = (SimpleNamespace(user_id=a, authenticated=True) for a in admins)
+    release = uid()
+    request_unsubmitted_release(table, job_id=job, first_admin=first,
+                                admin_lookup=lambda u: u in admins, release_id=release)
+    approve_unsubmitted_release(table, release_id=release, second_admin=second,
+                                admin_lookup=lambda u: u in admins,
+                                no_submission_evidence={"proof": True},
+                                verify_never_submitted=lambda *a: True)
+    seconds = table.records[duration_key(project)]
+    assert (seconds["reservedSeconds"], seconds["usedSeconds"]) == (0, 0)
+    # The released seconds are available again.
+    admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 15, environ=PAID_ON)
+
+
+def test_legacy_reservations_close_without_duration_actions():
+    assert duration_close_actions(Table({}), {"projectId": uid(), "reservedCents": 50}, consumed=True) == []
+
+
+def test_inconsistent_duration_ledger_fails_closed():
+    project = uid()
+    table = Table(ledger(project))
+    with pytest.raises(PaidAdmissionDenied, match="Inconsistent"):
+        duration_close_actions(table, {"projectId": project, "reservedSeconds": 5}, consumed=True)
+
+
+def test_studio_paid_reservation_cannot_fund_a_one_clip_submission(monkeypatch):
+    import fal_one_clip
+    project, job = uid(), uid()
+    table = Table(ledger(project, cents=200))
+    admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    monkeypatch.setattr(fal_one_clip, "verify_job_reservation", lambda *a: True)
+    assert fal_one_clip.reservation_covers_profile(table, job, project) is False
+    assert fal_one_clip.fence_reservation_for_submit(table, job, project) is False
+    assert "submissionFence" not in table.records["reservation:" + job]
+
+
+def test_paid_switch_values_must_be_exactly_true():
+    assert policy.paid_requests_enabled({n: " true" for n in policy.PAID_SWITCHES}) is False
+    assert policy.paid_requests_enabled({n: "TRUE" for n in policy.PAID_SWITCHES}) is False
+
+
+def test_budget_rows_without_explicit_currency_are_refused():
+    project = uid()
+    rows = ledger(project)
+    del rows["global:fal"]["currency"]
+    table = Table(rows)
+    with pytest.raises(PaidAdmissionDenied, match="USD"):
+        admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 5, environ=PAID_ON)

@@ -23,7 +23,7 @@ COPY worker_service.py worker_readiness.py .
 COPY worker_cli.py .
 COPY provider_config.py .
 COPY video_provider.py .
-COPY render_request.py duration_policy.py .
+COPY render_request.py duration_policy.py paid_admission.py .
 COPY provider_errors.py .
 COPY provider_execution.py .
 COPY provider_credentials.py .

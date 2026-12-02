@@ -58,7 +58,9 @@ def reservation_covers_profile(finance_table, job_id, project_id):
     """Open USD reservation for this exact job and project, covering the pinned cost."""
     row = load(finance_table, 'reservation:' + job_id)
     amount = row.get('reservedCents')
+    # A Studio paid admission (it carries reservedSeconds) never funds a one-clip POST.
     return (row.get('currency') == 'USD' and row.get('state') == 'reserved'
+            and 'reservedSeconds' not in row
             and type(amount) is int and amount >= PROFILE_COST_CENTS
             and verify_job_reservation(finance_table, job_id, project_id) is True)
 
@@ -75,6 +77,7 @@ def fence_reservation_for_submit(finance_table, job_id, project_id):
     if not (row.get('currency') == 'USD' and row.get('state') == 'reserved'
             and row.get('projectId') == project_id and type(amount) is int
             and amount >= PROFILE_COST_CENTS and not row.get('submissionFence')
+            and 'reservedSeconds' not in row
             and verify_job_reservation(finance_table, job_id, project_id) is True):
         return False
     from uuid import uuid4

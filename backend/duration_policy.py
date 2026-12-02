@@ -119,4 +119,4 @@ def paid_requests_enabled(environ=None):
     the paid path reserves before any provider call when it is ever enabled.
     """
     env = os.environ if environ is None else environ
-    return all(env.get(name, "").strip().lower() == "true" for name in PAID_SWITCHES)
+    return all(env.get(name) == "true" for name in PAID_SWITCHES)
