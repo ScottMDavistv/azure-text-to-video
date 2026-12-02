@@ -26,13 +26,16 @@ EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
 
 def check():
     from one_clip_collect import PILOT, collect_enabled
-    from worker_readiness import SETTLEMENT_PROHIBITED_CREDENTIALS, SETTLEMENT_PROHIBITED_SWITCHES
+    from worker_readiness import (SETTLEMENT_PROHIBITED_CREDENTIALS, SETTLEMENT_PROHIBITED_SWITCHES,
+                                  SETTLEMENT_PROVIDER_SETTINGS, paid_off_violations)
     env = os.environ
+    bad = set(paid_off_violations(env))  # R4-13: same predicate as preflight
     return {"service": "one-clip-collect", "collect_enabled": collect_enabled(),
             "pilot_job": PILOT["job_id"], "pilot_request": PILOT["request_id"],
-            "render_key_present": any(n in env for n in SETTLEMENT_PROHIBITED_CREDENTIALS),
-            "paid_switches_on": any(env.get(n) not in (None, "", "false")
-                                    for n in SETTLEMENT_PROHIBITED_SWITCHES),
+            "render_key_present": bool(bad & set(SETTLEMENT_PROHIBITED_CREDENTIALS)),
+            "paid_switches_on": bool(bad & set(SETTLEMENT_PROHIBITED_SWITCHES)),
+            "render_provider_set": bool(bad & set(SETTLEMENT_PROVIDER_SETTINGS)),
+            "paid_off": not bad,
             "media_url_configured": bool(env.get("ONE_CLIP_COLLECT_MEDIA_URL"))}
 
 

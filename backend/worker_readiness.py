@@ -157,6 +157,22 @@ SETTLEMENT_PROHIBITED_CREDENTIALS = ("FAL_KEY", "FAL_API_KEY")
 SETTLEMENT_PROVIDER_SETTINGS = ("VIDEO_PROVIDER", "VIDEO_RENDER_PROVIDER")
 
 
+def paid_off_violations(environ=None):
+    """Re-review 2, R4-13: the ONE paid-off predicate.
+
+    Used by settlement readiness, collect preflight and the collect CLI check.
+    Returns the names that break "paid off" (empty list = paid off):
+    - a switch is off only when absent, empty or exactly "false";
+    - a render credential breaks it when present at all, even empty;
+    - a provider setting breaks it unless absent, empty or "disabled".
+    """
+    env = os.environ if environ is None else environ
+    bad = [n for n in SETTLEMENT_PROHIBITED_SWITCHES if env.get(n) not in (None, "", "false")]
+    bad += [n for n in SETTLEMENT_PROHIBITED_CREDENTIALS if n in env]
+    bad += [n for n in SETTLEMENT_PROVIDER_SETTINGS if env.get(n) not in (None, "", "disabled")]
+    return bad
+
+
 def one_clip_readiness(role="worker", read_keys=None):
     """Readiness for the single-job one-clip pilot lane ONLY.
 
@@ -176,9 +192,6 @@ def one_clip_readiness(role="worker", read_keys=None):
     """
     if role not in ONE_CLIP_ROLES:
         raise ValueError("Unknown one-clip readiness role")
-    def prohibited_off(name):
-        # Off means absent or exactly "false"; any other value counts as on.
-        return os.getenv(name, "").strip() in ("", "false")
     exact = lambda name: os.getenv(name) == "true"
     value = lambda name: os.getenv(name, "").strip()
     if role == "settlement":
@@ -187,15 +200,16 @@ def one_clip_readiness(role="worker", read_keys=None):
         # switch and the two read keys; every render/paid switch must be OFF
         # and no render credential may be present in the process.
         # Re-review R4-13: one explicit inventory, each switch checked on its own.
+        bad = set(paid_off_violations())
         checks = {
             "settlement_enabled": exact("ENABLE_ONE_CLIP_SETTLEMENT"),
             "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
             # Present at all (even empty) counts, matching collect preflight.
-            "render_credential_absent": all(n not in os.environ for n in SETTLEMENT_PROHIBITED_CREDENTIALS),
-            "render_provider_disabled": all(value(n) in ("", "disabled") for n in SETTLEMENT_PROVIDER_SETTINGS),
+            "render_credential_absent": not bad & set(SETTLEMENT_PROHIBITED_CREDENTIALS),
+            "render_provider_disabled": not bad & set(SETTLEMENT_PROVIDER_SETTINGS),
         }
         for name in SETTLEMENT_PROHIBITED_SWITCHES:
-            checks[name.lower() + "_off"] = prohibited_off(name)
+            checks[name.lower() + "_off"] = name not in bad
     else:
         checks = {
             "one_clip_pilot_readiness_enabled": exact(ONE_CLIP_PILOT_FLAG),

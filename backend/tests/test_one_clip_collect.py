@@ -502,3 +502,55 @@ def test_lost_row_write_ack_is_uncertain_then_reads_back_as_already_stored(pilot
 
 def test_approved_owner_is_pinned_next_to_the_pilot():
     assert collect.APPROVED_OWNER_OID == OWNER_OID
+
+
+# --- ChatGPT re-review 2, R4-13: one paid-off predicate everywhere ----------
+
+import worker_readiness as _wr
+import one_clip_collect_cli as _cli
+
+_EVERY_PAID_NAME = (_wr.SETTLEMENT_PROHIBITED_SWITCHES + _wr.SETTLEMENT_PROHIBITED_CREDENTIALS
+                    + _wr.SETTLEMENT_PROVIDER_SETTINGS)
+
+
+def _clean(monkeypatch):
+    for name in _EVERY_PAID_NAME:
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize('name', _wr.SETTLEMENT_PROVIDER_SETTINGS)
+@pytest.mark.parametrize('value', ['fal', 'FAL', ' disabled', 'true'])
+def test_each_provider_setting_holds_collect_check_and_settlement(monkeypatch, name, value):
+    _clean(monkeypatch)
+    monkeypatch.setenv('ENABLE_ONE_CLIP_COLLECT', 'true')
+    monkeypatch.setenv(name, value)
+    assert _wr.paid_off_violations() == [name]
+    with pytest.raises(CollectHeld):
+        collect.preflight()
+    report = _cli.check()
+    assert report['render_provider_set'] and not report['paid_off']
+    monkeypatch.setenv('ENABLE_ONE_CLIP_SETTLEMENT', 'true')
+    monkeypatch.setenv('AZURE_STORAGE_ACCOUNT', 'acct')
+    status = _wr.one_clip_readiness('settlement', read_keys=('b-key', 'r-key'))
+    assert status['checks']['render_provider_disabled'] is False and not status['ready_for_live_execution']
+
+
+@pytest.mark.parametrize('value', ['', 'disabled'])
+@pytest.mark.parametrize('name', _wr.SETTLEMENT_PROVIDER_SETTINGS)
+def test_provider_setting_absent_empty_or_disabled_is_paid_off(monkeypatch, name, value):
+    _clean(monkeypatch)
+    monkeypatch.setenv(name, value)
+    assert _wr.paid_off_violations() == []
+
+
+@pytest.mark.parametrize('name', _EVERY_PAID_NAME)
+def test_collect_check_and_preflight_agree_for_every_name(monkeypatch, name):
+    _clean(monkeypatch)
+    monkeypatch.setenv('ENABLE_ONE_CLIP_COLLECT', 'true')
+    monkeypatch.setenv(name, 'x')
+    assert _cli.check()['paid_off'] is False
+    with pytest.raises(CollectHeld):
+        collect.preflight()
+    monkeypatch.delenv(name)
+    assert _cli.check()['paid_off'] is True
+    collect.preflight()
