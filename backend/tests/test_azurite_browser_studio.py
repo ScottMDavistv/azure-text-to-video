@@ -403,6 +403,49 @@ def test_failed_save_and_failed_readback_cannot_be_acknowledged(studio):
     expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_enabled()
 
 
+def test_stale_readback_after_the_account_wait_changes_nothing(studio):
+    # ChatGPT re-review 3, R4-04: the read-back is invalidated (project change)
+    # while it waits for the account lookup; it must not touch state afterwards.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Evening lihgt over a lake")
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    page.route("**/draft", lambda route: route.abort())
+    # Hold only the account lookups made after the read-back GET has answered,
+    # i.e. the read-back's final account check.
+    page.evaluate("""() => {
+      const realFetch = window.fetch
+      window.fetch = async (url, options) => {
+        let response
+        try { response = await realFetch(url, options) } catch (error) {
+          if (String(url).endsWith('/draft')) window.__raceDraftFailed = true
+          throw error
+        }
+        if (window.__raceDraftFailed && (options?.method ?? 'GET') === 'GET' && /[/]jobs[/][^/]+$/.test(String(url))) {
+          const body = await response.clone().json()   // the read-back has its answer
+          window.__raceReadBackDone = true
+          return new Response(JSON.stringify(body), {status: response.status, headers: response.headers})
+        }
+        return response
+      }
+      // The first lookup after the GET is the API fetcher's own response
+      // check; the next one is the read-back's final account check.
+      let skip = 1
+      window.__raceGateWhen = () => window.__raceReadBackDone === true && skip-- <= 0
+      window.__raceAccountGate = new Promise(r => { window.__raceReleaseAccount = r })
+    }""")
+    page.get_by_role("button", name="Use “light”").click()
+    page.wait_for_function("window.__raceAccountWaiting === true")
+    page.get_by_label("Authorized project ID").fill("33333333-3333-4333-8333-333333333333")
+    page.evaluate("window.__raceReleaseAccount(); window.__raceAccountGate = null")
+    page.wait_for_timeout(500)
+    expect(page.get_by_role("heading", name="Review your request")).to_have_count(0)
+    expect(page.get_by_text("reloaded from the server")).to_have_count(0)
+    expect(page.get_by_role("button", name="I have reviewed the reloaded draft")).to_have_count(0)
+
+
 def test_duplicate_dialog_focuses_the_safe_action(studio):
     from playwright.sync_api import expect
 

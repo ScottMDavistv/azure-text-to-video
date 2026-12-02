@@ -231,7 +231,7 @@ async function checkFixture(browser, origin) {
             if (!(result === 'PASS' || result === 'FAIL') ||
                 !markers[0].textContent.startsWith(result + ': ')) return 'INVALID';
             if (result === 'PASS') return result;
-            const allowed = ['C42_MOUNT', 'C42_FOCUS', 'C42_ACCOUNT_SWITCH', 'C42_PROJECT_SWITCH', 'C42_PRIVATE_MEDIA', 'C42_LOGOUT', 'C42_POLL_PAUSE', 'C42_POLL_RESUME', 'C42_CANCELLED', 'C42_CREATE_HOLD', 'C42_CREATE_RECOVERY', 'C42_QUEUE_RECOVERY', 'C42_QUEUE_FAILURE', 'C42_DENIED_RECOVERY', 'C42_FINAL_ACCOUNT'];
+            const allowed = ['C42_MOUNT', 'C42_FOCUS', 'C42_ACCOUNT_SWITCH', 'C42_PROJECT_SWITCH', 'C42_PRIVATE_MEDIA', 'C42_LOGOUT', 'C42_POLL_PAUSE', 'C42_POLL_RESUME', 'C42_CANCELLED', 'C42_CREATE_HOLD', 'C42_CREATE_RECOVERY', 'C42_QUEUE_RECOVERY', 'C42_QUEUE_FAILURE', 'C42_RECOVERY_CONTENTION', 'C42_DENIED_RECOVERY', 'C42_FINAL_ACCOUNT'];
             const code = markers[0].dataset.checkpoint;
             return 'FAIL:' + (allowed.includes(code) ? code : 'C42_UNKNOWN');
           })()`,
@@ -240,7 +240,7 @@ async function checkFixture(browser, origin) {
         if (evaluation.exceptionDetails) { recordFailure('EVALUATION'); throw new Error('Could not read the Chromium fixture result') }
         const result = evaluation.result?.value
         if (result === 'PASS') { fixtureState = 'PASS'; return }
-        const failures = ['C42_MOUNT', 'C42_FOCUS', 'C42_ACCOUNT_SWITCH', 'C42_PROJECT_SWITCH', 'C42_PRIVATE_MEDIA', 'C42_LOGOUT', 'C42_POLL_PAUSE', 'C42_POLL_RESUME', 'C42_CANCELLED', 'C42_CREATE_HOLD', 'C42_CREATE_RECOVERY', 'C42_QUEUE_RECOVERY', 'C42_QUEUE_FAILURE', 'C42_DENIED_RECOVERY', 'C42_FINAL_ACCOUNT', 'C42_UNKNOWN'].map(code => 'FAIL:' + code)
+        const failures = ['C42_MOUNT', 'C42_FOCUS', 'C42_ACCOUNT_SWITCH', 'C42_PROJECT_SWITCH', 'C42_PRIVATE_MEDIA', 'C42_LOGOUT', 'C42_POLL_PAUSE', 'C42_POLL_RESUME', 'C42_CANCELLED', 'C42_CREATE_HOLD', 'C42_CREATE_RECOVERY', 'C42_QUEUE_RECOVERY', 'C42_QUEUE_FAILURE', 'C42_RECOVERY_CONTENTION', 'C42_DENIED_RECOVERY', 'C42_FINAL_ACCOUNT', 'C42_UNKNOWN'].map(code => 'FAIL:' + code)
         if (failures.includes(result)) {
           fixtureState = 'FAIL'
           recordFailure('FIXTURE_FAIL')

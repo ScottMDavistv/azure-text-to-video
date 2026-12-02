@@ -24,6 +24,8 @@ function displayError(error: unknown): string {
 
 export default function SecureStudio({ accountIdentity }: { accountIdentity: string | null }) {
   const [projectId, setProjectId] = useState(initialProject)
+  const projectRef = useRef(initialProject)
+  projectRef.current = projectId
   const [uncertainProjects, setUncertainProjects] = useState<ReadonlySet<string>>(() => new Set())
   const [availableRecoveries, setAvailableRecoveries] = useState<ReadonlySet<string>>(() => new Set())
   const recoveryKey = (account: string, project: string) => JSON.stringify([account, project])
@@ -307,10 +309,19 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       // queued separately through the existing, known-ID queue action.
     } catch (cause) {
       if (!task.current()) return
-      // Pre-review Low: a duplicate or contention 409 is a definite no-write for
-      // this operation (the server checks the operation's own job first), so
-      // the uncertain hold is released instead of locking the project.
-      const definite = cause instanceof Error && ('duplicate' in cause || 'contention' in cause)
+      // A duplicate 409 is definite for this operation: the server checks the
+      // operation's own job first, and an unconfirmed original can never commit
+      // past an existing claim. Re-review 3, R4-03: contention is definite for
+      // THIS ATTEMPT only (the original request may still commit), so the hold
+      // stays and recovery is offered again until the outcome is reconciled.
+      if (cause instanceof Error && 'contention' in cause) {
+        // This attempt was answered definitely, so it does not spend the one recovery.
+        pendingCreations.current.set(pending.project, Object.freeze({ ...pending, retried: false }))
+        setAvailableRecoveries(previous => new Set(previous).add(recoveryKey(pending.account, pending.project)))
+        setError(displayError(cause) + ' The original request may still be saving; the project stays on hold. Try recovery again in a moment.')
+        return
+      }
+      const definite = cause instanceof Error && 'duplicate' in cause
       if (definite) {
         forgetCreation(pending)
         setUncertainProjects(previous => {
@@ -434,8 +445,11 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     const account = accountIdentity
     let readBack: VideoJob | null
     try { readBack = await api.status(project, jobId, task.controller.signal) } catch { readBack = null }
-    if (!task.current() || !readBack || readBack.job_id !== jobId ||
-        (await getSignedInAccount())?.homeAccountId !== account) return 'failed'
+    if (!task.current() || !readBack || readBack.job_id !== jobId) return 'failed'
+    const signedIn = (await getSignedInAccount())?.homeAccountId
+    // Re-review 3, R4-04: re-check the task and its context AFTER the final
+    // await, immediately before touching state.
+    if (!task.current() || signedIn !== account || projectRef.current !== project) return 'failed'
     const serverPrompt = readBack.prompt
     const tried = attempt.current && attempt.current.jobId === jobId ? attempt.current : null
     setJob(readBack)

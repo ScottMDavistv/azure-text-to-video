@@ -80,7 +80,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         try { detail = (await response.json())?.detail } catch { detail = null }
         if (detail?.code === 'duplicate_check_contention') {
           // R4-03: a definite no-write for this request; safe to try again.
-          const contention = new VideoApiError(409, 'Another request for this prompt is in progress. Nothing was created; try again.')
+          const contention = new VideoApiError(409, 'Another request for this prompt is in progress. This attempt created nothing; try again.')
           contention.contention = true
           throw contention
         }
