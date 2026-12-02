@@ -12,7 +12,7 @@ window.__raceQueueTargets = [];
 window.__raceJobPrompt = "offline browser test";
 window.__raceLifecycle = "created";
 window.__raceConfirms = [];
-window.__raceDraftFields = {profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: 'a'.repeat(64)};
+window.__raceDraftFields = {profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: 'a'.repeat(64), draft_version: 1};
 const revoke = URL.revokeObjectURL.bind(URL);
 URL.revokeObjectURL = url => { window.__raceRevoked.push(url); return revoke(url); };
 window.__raceUuid = '14588b13-6c3b-4dd0-8e8b-0d22d3e26f2c';
@@ -27,6 +27,11 @@ window.fetch = async (url, options) => {
     });
   }
   const path = String(url);
+  // R4 A21 (verdict L7): the project's approved vocabulary; none in this fixture.
+  if (path.endsWith('/vocabulary')) {
+    return new Response(JSON.stringify({project_id: path.split('/').at(-2), terms: [], source: 'none'}),
+      {headers: {'Content-Type': 'application/json'}});
+  }
   if (options?.method === 'POST' && path.endsWith('/jobs')) {
     const submitted = JSON.parse(options.body);
     if (window.__raceMode === 'recover-denied') return new Response('', {status:403});
