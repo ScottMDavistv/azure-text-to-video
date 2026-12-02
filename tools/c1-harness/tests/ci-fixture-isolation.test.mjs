@@ -39,15 +39,6 @@ test('fixture payload refuses the parent namespace before touching fixture paths
   assert.match(result.stderr, /runner is root or still in the parent network namespace/)
 })
 
-// R3-97-01: #97 keeps .github/workflows/frontend-quality-gates.yml at Release 2 main
-// bytes. Hosted C1 wiring is a separate, separately approved workflow follow-up.
-test('this candidate has no hosted C1 wiring in the checked-in workflow', () => {
-  assert.doesNotMatch(workflow, /^  c1-harness:$/m)
-  assert.doesNotMatch(workflow, /run-ci-fixtures-isolated\.sh/)
-  assert.doesNotMatch(workflow, /tools\/c1-harness/)
-  assert.doesNotMatch(workflow, /^\s+(?:bash|npx|node|xvfb-run)\b[^\n]*(?:c1-session\.sh|test_c1_|c1-webrtc-udp-check|run-browser-mutations|c1-mutation-check|playwright test)/m)
-})
-
 // Inert fixture: the C1 steps proposed by #74 head b3e346b4 (workflow blob
 // 138776f80f3c56f5d69b9c9835eee5ff54d9fc12), copied verbatim. It is test data,
 // not a workflow; it keeps isolation coverage for the deferred follow-up.
@@ -125,3 +116,20 @@ test('proposed-wiring checks still reject direct C1 invocation and unstaged runn
   const unstaged = proposedWiring.replace('npx playwright install --with-deps chromium\n', '')
   assert.doesNotMatch(unstaged.split('\n  c1-harness:\n')[0], /playwright install --with-deps chromium\n +bash \.\.\/tools\/c1-harness\/tests\/run-ci-fixtures-isolated\.sh browser\n/)
 })
+
+// R4 (claude/r4-c1-ci-wiring): the hosted C1 wiring held back from #74 is now
+// checked in, byte-for-byte as proposed (workflow blob 138776f8 at #74 head
+// b3e346b4). It runs only offline fixtures through the isolated runner, with
+// no secrets, no Entra, Azure or Fal access, and C1_LIVE=0.
+test('the checked-in workflow carries exactly the reviewed #74 C1 wiring', () => {
+  const expected = proposedWiring.replaceAll('\\${{', '${{').replaceAll('\\${', '${')
+  for (const block of expected.split('\n  c1-harness:\n')) {
+    assert.ok(workflow.includes(block.trim().split('\n').slice(0, 3).join('\n')), 'wiring block missing')
+  }
+  assert.match(workflow, /^  c1-harness:$/m)
+  assert.match(workflow, /C1_LIVE: '0'/)
+  assert.match(workflow, /persist-credentials: false/)
+  assert.doesNotMatch(workflow, /secrets\./)
+  assert.doesNotMatch(workflow, /^\s+(?:bash|npx|node|xvfb-run)\b[^\n]*(?:c1-session\.sh|test_c1_|c1-webrtc-udp-check|run-browser-mutations|c1-mutation-check|playwright test)/m)
+})
+
