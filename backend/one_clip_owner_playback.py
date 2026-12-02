@@ -41,7 +41,8 @@ def read_pilot_for_owner(*, job_id, project_id, owner_id, jobs_table, finance_ta
         from one_clip_collect import PILOT as pilot
     if (job_id, project_id, owner_id) != (pilot["job_id"], pilot["project_id"], pilot["owner_id"]):
         raise OneClipHeld('Not the A10 pilot')
-    if getattr(container, "container_name", PLAYBACK_CONTAINER) != PLAYBACK_CONTAINER:
+    # Pre-review Low: fail closed when the container does not name itself.
+    if getattr(container, "container_name", None) != PLAYBACK_CONTAINER:
         raise OneClipHeld('Playback reads only the oneclip-pilot container')
     try:
         job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)

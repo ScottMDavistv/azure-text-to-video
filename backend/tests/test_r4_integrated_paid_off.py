@@ -120,7 +120,9 @@ def _settled(pilot_state, clip, tmp_path, paid_off):
     return args, pilot, container, bill
 
 
-def _read(args, pilot, container, **changes):
+def _read(args, pilot, container, name_it=True, **changes):
+    if name_it and not hasattr(container, "container_name"):
+        container.container_name = "oneclip-pilot"   # the real ContainerClient names itself
     kwargs = dict(job_id=pilot["job_id"], project_id=pilot["project_id"], owner_id=pilot["owner_id"],
                   jobs_table=args["jobs_table"], finance_table=args["finance_table"],
                   authorize_job=args["authorize_job"], container=container, pilot=pilot)
@@ -212,3 +214,11 @@ def test_every_studio_paid_switch_is_in_the_settlement_inventory():  # re-review
     import duration_policy
     import worker_readiness
     assert set(duration_policy.PAID_SWITCHES) <= set(worker_readiness.SETTLEMENT_PROHIBITED_SWITCHES)
+
+
+
+def test_playback_refuses_a_container_that_does_not_name_itself(pilot_state, clip, tmp_path, paid_off):
+    args, pilot, container, bill = _settled(pilot_state, clip, tmp_path, paid_off)
+    settle_one_clip(**bill)
+    with pytest.raises(OneClipHeld, match="oneclip-pilot"):
+        _read(args, pilot, container, name_it=False)
