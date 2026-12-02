@@ -178,7 +178,9 @@ def test_real_h264_aspect_evidence_agrees_with_container(tmp_path,sar,monkeypatc
     assert probe['display_aspect_ratio']=='16:9'
     if sar=='1':assert validate_one_clip(path.read_bytes())['duration_ms']==5000
     else:
-        with pytest.raises(ClipMediaRejected,match='H264 square-pixel evidence rejected'):
+        # The 4:3 case is now also caught earlier by the tkhd display-size pin.
+        with pytest.raises(ClipMediaRejected,
+                match='H264 square-pixel evidence rejected|MP4 display geometry rejected'):
             validate_one_clip(path.read_bytes())
         args,wire=context(monkeypatch);container=Container()
         args.update(artifact_writer=PrivateOneClipWriter(container),media_session=Download(path.read_bytes()))
@@ -347,3 +349,57 @@ def test_unsignalled_clip_persists_with_aspect_provenance(monkeypatch, tmp_path)
     assert row['artifactPixelAspect'] == 'unsignalled-1280x720'
     assert row['artifactSha256'] == hashlib.sha256(data).hexdigest()
     assert container.writes == 1 and sum(c[0] == 'POST' for c in wire.calls) == 1
+
+
+# --- B1 pre-review follow-ups: geometry pinned at the MP4 box level ----------
+
+def _tkhd_offsets(data):
+    import struct
+    i = data.index(b'tkhd') - 4
+    version = data[i + 8]
+    fixed = i + 8 + 4 + (32 if version == 1 else 20) + 8 + 8
+    return fixed, fixed + 36  # matrix offset, width offset
+
+
+@pytest.mark.parametrize('field', ['width', 'height', 'matrix'])
+def test_track_header_display_geometry_is_pinned(tmp_path, field):
+    import struct
+    data = bytearray(_render(tmp_path / 'nosar.mp4', audio=False))
+    matrix, width = _tkhd_offsets(bytes(data))
+    if field == 'width':
+        data[width:width + 4] = struct.pack('>I', 960 << 16)
+    elif field == 'height':
+        data[width + 4:width + 8] = struct.pack('>I', 540 << 16)
+    else:
+        data[matrix:matrix + 4] = struct.pack('>I', 0x0000C000)  # 0.75 x-scale
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(bytes(data))
+
+
+def test_clean_aperture_box_is_rejected(tmp_path):
+    data = _render(tmp_path / 'nosar.mp4', audio=False)
+    moov = data.index(b'moov')
+    btrt = data.index(b'btrt', moov)
+    patched = data[:btrt] + b'clap' + data[btrt + 4:]
+    with pytest.raises(ClipMediaRejected, match='clean aperture'):
+        validate_one_clip(patched)
+
+
+def test_unsignalled_stream_with_square_frames_is_rejected(monkeypatch, tmp_path):
+    import json
+    import one_clip_media
+    data = _render(tmp_path / 'nosar.mp4')
+    original = one_clip_media._tool
+
+    def probe(args, directory, **kwargs):
+        out = original(args, directory, **kwargs)
+        if '-f' in args and 'h264' in args:
+            value = json.loads(out)
+            for frame in value['frames']:
+                frame['sample_aspect_ratio'] = '1:1'
+            return json.dumps(value).encode()
+        return out
+
+    monkeypatch.setattr(one_clip_media, '_tool', probe)
+    with pytest.raises(ClipMediaRejected, match='square-pixel'):
+        validate_one_clip(data)

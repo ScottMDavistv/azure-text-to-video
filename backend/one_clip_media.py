@@ -86,7 +86,9 @@ def _h264_square_pixels(path, directory, frame_count, *, allow_unspecified=False
             if not isinstance(frames, list) or len(frames) != frame_count:
                 raise ClipMediaRejected('H264 square-pixel evidence rejected')
             seen = {_aspect(frame, 'sample_aspect_ratio') for frame in frames}
-            if seen != {_SQUARE} and not (allow_unspecified and seen == {_UNSPECIFIED}):
+            # D7 "consistent everywhere": an unsignalled stream must have
+            # unsignalled frames too; a square stream must have square frames.
+            if seen != ({_UNSPECIFIED} if allow_unspecified else {_SQUARE}):
                 raise ClipMediaRejected('H264 square-pixel evidence rejected')
         except ClipMediaRejected:
             raise
@@ -104,6 +106,72 @@ def _h264_square_pixels(path, directory, frame_count, *, allow_unspecified=False
                     raise ClipMediaRejected('H264 validator cleanup rejected') from None
 
 
+_CONTAINERS = {b'moov', b'trak', b'mdia', b'minf', b'stbl'}
+_IDENTITY = (0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+
+
+def _children(data, start, end):
+    offset = start
+    while offset < end:
+        if end - offset < 8:
+            raise ClipMediaRejected('Invalid MP4 box')
+        size, kind = struct.unpack('>I4s', data[offset:offset+8])
+        if size < 8 or size > end - offset:
+            raise ClipMediaRejected('Invalid MP4 box')
+        yield kind, offset + 8, offset + size
+        offset += size
+
+
+def _check_track_geometry(data, start, end):
+    """Players honour tkhd display size/matrix and clap even where FFmpeg does
+    not, so pin them directly: every video track displays exactly 1280x720 with
+    an identity matrix, and no clean-aperture override exists (R4 A20.1)."""
+    video_tracks = 0
+    for kind, body, stop in _children(data, start, end):
+        if kind != b'trak':
+            continue
+        tkhd = None
+        handler = None
+        entries = []
+        stack = [(body, stop)]
+        while stack:
+            s, e = stack.pop()
+            for k, b, t in _children(data, s, e):
+                if k == b'tkhd':
+                    tkhd = data[b:t]
+                elif k == b'hdlr' and t - b >= 12:
+                    handler = data[b+8:b+12]
+                elif k == b'stsd':
+                    entries.append((b, t))
+                elif k in _CONTAINERS:
+                    stack.append((b, t))
+        if tkhd is None or len(tkhd) < 4:
+            raise ClipMediaRejected('MP4 track header rejected')
+        version = tkhd[0]
+        fixed = 4 + (32 if version == 1 else 20) + 8 + 8
+        if version not in (0, 1) or len(tkhd) < fixed + 36 + 8:
+            raise ClipMediaRejected('MP4 track header rejected')
+        matrix = struct.unpack('>9I', tkhd[fixed:fixed+36])
+        width, height = struct.unpack('>II', tkhd[fixed+36:fixed+44])
+        if handler != b'vide':
+            continue
+        video_tracks += 1
+        if matrix != _IDENTITY or width != 1280 << 16 or height != 720 << 16:
+            raise ClipMediaRejected('MP4 display geometry rejected')
+        for b, t in entries:
+            if t - b < 8:
+                raise ClipMediaRejected('MP4 sample description rejected')
+            for k, eb, et in _children(data, b + 8, t):
+                # Visual sample entry: 78 bytes of fixed fields before child boxes.
+                if et - eb < 78:
+                    raise ClipMediaRejected('MP4 sample description rejected')
+                for child, cb, ct in _children(data, eb + 78, et):
+                    if child == b'clap':
+                        raise ClipMediaRejected('MP4 clean aperture rejected')
+    if video_tracks != 1:
+        raise ClipMediaRejected('MP4 container rejected')
+
+
 def validate_one_clip(data):
     try:
         if type(data) is not bytes or not 12 <= len(data) <= MAX_BYTES:
@@ -117,6 +185,9 @@ def validate_one_clip(data):
             boxes.append(kind);offset+=size
         if boxes[0]!=b'ftyp' or boxes.count(b'moov')!=1 or boxes.count(b'mdat')!=1 or b'moof' in boxes:
             raise ClipMediaRejected('MP4 container rejected')
+        for kind, body, stop in _children(data, 0, len(data)):
+            if kind == b'moov':
+                _check_track_geometry(data, body, stop)
         with tempfile.TemporaryDirectory(prefix='one-clip-') as temp:
             path=Path(temp)/'clip.mp4';path.write_bytes(data)
             probe=json.loads(_tool(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
