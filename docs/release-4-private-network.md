@@ -35,7 +35,7 @@ Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every
   - Every data role is scoped to **one** container, table or queue.
   - The API gets Table Data Contributor (VideoJobs), Queue Message Sender (synthetic queue) and **Blob Data Reader** (`videos`). The API only reads and streams video.
   - It also creates the synthetic-only queue inside the existing account. That is the one new item inside an existing resource; it is empty and changes nothing else.
-  - A new `id-textvideo-synthetic-worker` gets Queue Message Processor, Blob Data Contributor, Table Data Contributor, and AcrPull on the registry.
+  - A new `id-textvideo-synthetic-worker` gets Queue Data Contributor (on the synthetic queue only; it renews message visibility while rendering), Blob Data Contributor, Table Data Contributor, and AcrPull on the registry.
   - No role at storage-account, resource-group or whole-vault scope.
 - **NSG on the environment subnet:** allows TCP 443 inbound from `ownerIngressIp`/32 only. An external workload-profiles environment takes ingress on nodes in this subnet, so without that rule the default DenyAllInBound would block the API. With an empty `ownerIngressIp`, no rule is created, so the API stays unreachable (fails closed).
 - **Not in templates:**

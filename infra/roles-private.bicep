@@ -29,7 +29,9 @@ var blobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
 var blobDataReader = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1'
 var tableDataContributor = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
 var queueMessageSender = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a'
-var queueMessageProcessor = '8a0f0c08-91a1-4084-bc3d-661d67233fed'
+// The worker renews message visibility (update_message) while rendering, which
+// needs messages/write; Message Processor lacks it. Scoped to the one queue.
+var queueDataContributor = '974c5e8b-45b9-4653-ba55-5f855dd0fb88'
 var acrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
@@ -94,7 +96,7 @@ var assignments = [
   { who: 'api', role: queueMessageSender, scope: 'queue', label: 'api-queue-send' }
   { who: 'api', role: blobDataReader, scope: 'blob', label: 'api-blob-read' } // the API only reads and streams
   // Synthetic worker: consume the synthetic queue, write private video, update jobs.
-  { who: 'worker', role: queueMessageProcessor, scope: 'queue', label: 'worker-queue' }
+  { who: 'worker', role: queueDataContributor, scope: 'queue', label: 'worker-queue' }
   { who: 'worker', role: blobDataContributor, scope: 'blob', label: 'worker-blob' }
   { who: 'worker', role: tableDataContributor, scope: 'table', label: 'worker-table' }
 ]
