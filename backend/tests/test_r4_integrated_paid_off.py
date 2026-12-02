@@ -1,0 +1,168 @@
+"""R4 cross-branch (ChatGPT verdict, cross-branch High): paid-off holds in the
+integrated release. The original pilot request is collected, verified and
+settled with every render/paid switch off, no render credential in the
+environment and zero submit calls. Settlement readiness is real (not patched).
+"""
+import os
+
+import pytest
+
+import fal_one_clip
+from fal_one_clip import OneClipHeld
+from one_clip_receipts import VerifiedCharge, settle_one_clip
+from storage import PrivateOneClipWriter
+from test_one_clip_collect import Container, clip, pilot_state, run  # noqa: F401 (fixtures)
+from test_one_clip_receipts import FixtureSource
+
+RENDER_AND_PAID = ("ENABLE_FAL_ONE_CLIP", "ENABLE_PAID_FAL_WORKER", "ENABLE_LIVE_VIDEO_RENDERING",
+                   "ENABLE_WORKER_CONSUMPTION", "ENABLE_ONE_CLIP_PILOT_READINESS",
+                   "ACKNOWLEDGE_PROVIDER_BILLING_RISK", "ENABLE_PAID_STUDIO_REQUESTS",
+                   "FAL_KEY", "FAL_API_KEY", "VIDEO_PROVIDER", "VIDEO_RENDER_PROVIDER")
+READ_KEYS = ("offline-billing-fixture-not-a-key", "offline-requests-fixture-not-a-key")
+
+
+@pytest.fixture
+def paid_off(monkeypatch):
+    for name in RENDER_AND_PAID:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ENABLE_ONE_CLIP_SETTLEMENT", "true")
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "stofflinefixture")
+    return monkeypatch
+
+
+def test_collect_verify_settle_with_render_off_and_zero_submits(pilot_state, clip, tmp_path, paid_off):
+    args, wire, pilot = pilot_state
+    posts_before = sum(c[0] == "POST" for c in wire.calls)
+    copy = tmp_path / "r3-a10-paid.mp4"
+    copy.write_bytes(clip)
+    container = Container()
+    collected, _ = run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+    assert collected["status"] == "awaiting_verified_charge"
+    assert not any(os.environ.get(name) for name in RENDER_AND_PAID)
+
+    jid, pid = pilot["job_id"], pilot["project_id"]
+    bill = dict(enabled=True, job_id=jid, project_id=pid, owner_id=pilot["owner_id"],
+                jobs_table=args["jobs_table"], finance_table=args["finance_table"],
+                submission_table=args["submission_table"], authorize_job=args["authorize_job"],
+                artifact_writer=PrivateOneClipWriter(container), read_keys=READ_KEYS,
+                source=FixtureSource(VerifiedCharge(jid, pid, "reservation:" + jid, wire.rid,
+                                                    "wan/v2.6/text-to-video", "fixture-r4-receipt",
+                                                    75, "USD")))
+    assert settle_one_clip(**bill)["status"] == "completed"
+    # Zero submit calls: pilot_state already forbids building a Fal client or
+    # calling submit_once; the wire shows no new POST either.
+    assert sum(c[0] == "POST" for c in wire.calls) == posts_before == 1
+    assert container.writes == 1
+
+
+def test_settlement_refuses_if_any_render_switch_or_render_key_is_present(pilot_state, clip, tmp_path,
+                                                                          paid_off):
+    args, wire, pilot = pilot_state
+    copy = tmp_path / "r3-a10-paid.mp4"
+    copy.write_bytes(clip)
+    container = Container()
+    run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+    jid, pid = pilot["job_id"], pilot["project_id"]
+    for name, value in (("FAL_KEY", "offline-fixture-not-a-key"), ("ENABLE_PAID_FAL_WORKER", "true")):
+        paid_off.setenv(name, value)
+        bill = dict(enabled=True, job_id=jid, project_id=pid, owner_id=pilot["owner_id"],
+                    jobs_table=args["jobs_table"], finance_table=args["finance_table"],
+                    submission_table=args["submission_table"], authorize_job=args["authorize_job"],
+                    artifact_writer=PrivateOneClipWriter(container), read_keys=READ_KEYS,
+                    source=FixtureSource(VerifiedCharge(jid, pid, "reservation:" + jid, wire.rid,
+                                                        "wan/v2.6/text-to-video", "r", 75, "USD")))
+        with pytest.raises(OneClipHeld):
+            settle_one_clip(**bill)
+        paid_off.delenv(name)
+    assert sum(c[0] == "POST" for c in wire.calls) == 1
+
+
+def test_integrated_paid_studio_admission_stays_closed():
+    import duration_policy
+    import paid_admission
+    assert paid_admission.RELEASE4_ADMISSION_CLOSED is True
+    assert duration_policy.PROJECT_PAID_LIMIT_CENTS == 100
+
+
+# --- Cross-branch Medium: receipt-bound, owner-only playback of the pilot ----
+
+from one_clip_owner_playback import read_pilot_for_owner
+
+
+def _settled(pilot_state, clip, tmp_path, paid_off):
+    args, wire, pilot = pilot_state
+    copy = tmp_path / "r3-a10-paid.mp4"
+    copy.write_bytes(clip)
+    container = Container()
+    run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+    jid, pid = pilot["job_id"], pilot["project_id"]
+    bill = dict(enabled=True, job_id=jid, project_id=pid, owner_id=pilot["owner_id"],
+                jobs_table=args["jobs_table"], finance_table=args["finance_table"],
+                submission_table=args["submission_table"], authorize_job=args["authorize_job"],
+                artifact_writer=PrivateOneClipWriter(container), read_keys=READ_KEYS,
+                source=FixtureSource(VerifiedCharge(jid, pid, "reservation:" + jid, wire.rid,
+                                                    "wan/v2.6/text-to-video", "fixture-r4-receipt",
+                                                    75, "USD")))
+    return args, pilot, container, bill
+
+
+def _read(args, pilot, container, **changes):
+    kwargs = dict(job_id=pilot["job_id"], project_id=pilot["project_id"], owner_id=pilot["owner_id"],
+                  jobs_table=args["jobs_table"], finance_table=args["finance_table"],
+                  authorize_job=args["authorize_job"], container=container)
+    kwargs.update(changes)
+    return read_pilot_for_owner(**kwargs)
+
+
+def test_owner_reads_exact_bytes_only_after_settlement_and_finalization(pilot_state, clip, tmp_path,
+                                                                         paid_off):
+    import hashlib
+    args, pilot, container, bill = _settled(pilot_state, clip, tmp_path, paid_off)
+    with pytest.raises(OneClipHeld, match="settled"):
+        _read(args, pilot, container)  # collected but not settled yet
+    settle_one_clip(**bill)
+    result = _read(args, pilot, container)
+    assert result["bytes"] == clip and result["sha256"] == hashlib.sha256(clip).hexdigest()
+    assert result["receipt_key"] and result["provider_request_id"]
+
+
+def test_non_owner_and_public_or_tampered_storage_are_refused(pilot_state, clip, tmp_path, paid_off):
+    args, pilot, container, bill = _settled(pilot_state, clip, tmp_path, paid_off)
+    settle_one_clip(**bill)
+    with pytest.raises(OneClipHeld, match="Owner authorization"):
+        _read(args, pilot, container, authorize_job=lambda *a: False)
+    import uuid
+    with pytest.raises(OneClipHeld, match="Owner authorization"):
+        _read(args, pilot, container, owner_id=str(uuid.uuid4()))
+
+    class Public(Container):
+        def get_container_properties(self):
+            return {"public_access": "blob"}
+    public = Public()
+    public.data = container.data
+    with pytest.raises(OneClipHeld, match="Private container"):
+        _read(args, pilot, public)
+    tampered = Container()
+    tampered.data = container.data[:-1] + bytes([container.data[-1] ^ 1])
+    with pytest.raises(OneClipHeld, match="integrity"):
+        _read(args, pilot, tampered)
+
+
+def test_playback_refuses_an_unsettled_reservation_even_if_the_row_says_completed(
+        pilot_state, clip, tmp_path, paid_off):
+    args, pilot, container, bill = _settled(pilot_state, clip, tmp_path, paid_off)
+    settle_one_clip(**bill)
+    key = "reservation:" + pilot["job_id"]
+    finance = args["finance_table"]
+    row = dict(finance.rows[next(k for k in finance.rows if k[1] == key)])
+    row["state"] = "reserved"
+    finance.rows[next(k for k in finance.rows if k[1] == key)] = row
+    with pytest.raises(OneClipHeld, match="receipt"):
+        _read(args, pilot, container)
+
+
+def test_studio_api_role_is_not_widened_to_the_pilot_container():
+    import pathlib
+    roles = (pathlib.Path(__file__).resolve().parents[2] / "infra" / "roles-private.bicep").read_text()
+    assert "oneclip-pilot" not in roles
+    assert "param videoContainerName string = 'videos'" in roles
