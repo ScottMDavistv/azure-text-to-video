@@ -21,7 +21,19 @@ The PR head is checked out separately as data, gets its own
 `npm ci --ignore-scripts` with Playwright pinned in `package-lock.json`, and
 runs fixture code only inside the isolated namespace. A missing harness fails
 the job. Changing the launcher or checker means updating the pins, which a
-test enforces. Nothing here activates the launcher or authorizes live
+test enforces.
+
+Re-review R4-12 (2026-12-02):
+- The trusted checker also runs with `--before-install`, before `npm ci`, with
+  the registry and script policy set by the workflow environment.
+- **Still needs Scott's GitHub setting:** a hash check proves bytes, not who
+  controls the pins. The workflow file that declares `C1_TRUSTED_REF` can be
+  edited in a PR. The pins have real authority only once a repository ruleset
+  on `main` requires this check and requires review of changes to
+  `.github/workflows/**` and `tools/c1-harness/**` (CODEOWNERS). That is a
+  settings change, decided separately from this code.
+- **After merge:** merge with a merge commit (so the pinned commit stays
+  reachable), or re-pin `C1_TRUSTED_REF` to the merged commit. Nothing here activates the launcher or authorizes live
 work. It is not a deployment or certification of any kind, and issues #61 and
 #82 (live C1 / R11) stay open.
 

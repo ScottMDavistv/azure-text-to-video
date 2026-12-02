@@ -87,7 +87,14 @@ test('workflow runs only the pinned, hash-checked trusted launcher and lockfile 
 })
 
 test('candidate gets its own fresh integrity-locked install and trees are never switched', () => {
-  assert.match(workflow, /working-directory: c1-candidate\/frontend\n\s+run: \|\n\s+set -euo pipefail\n\s+npm ci --ignore-scripts --no-audit --no-fund\n/)
+  // Re-review R4-12: the trusted pre-install check runs before npm ci, with
+  // the registry and script policy set by the workflow, not the candidate.
+  const install = workflow.split('Install candidate dependencies')[1].split('- name:')[0]
+  assert.match(install, /npm_config_registry: https:\/\/registry\.npmjs\.org\//)
+  assert.match(install, /npm_config_ignore_scripts: 'true'/)
+  const pre = install.indexOf('c1-lockfile-check.mjs" --before-install')
+  const ci = install.indexOf('npm ci --ignore-scripts --no-audit --no-fund')
+  assert.ok(pre > 0 && ci > pre, 'pre-install lock check must precede npm ci')
   assert.doesNotMatch(workflow, /git checkout --detach/)
   assert.doesNotMatch(workflow, /npm install --no-save/)
   assert.match(workflow, /npx --yes "playwright@\$C1_PLAYWRIGHT_VERSION" install --with-deps chromium/)

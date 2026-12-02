@@ -17,9 +17,9 @@ permissions:
 # hash-checked commit, never from the PR head. Changing them means changing
 # these lines, which is visible in review.
 env:
-  C1_TRUSTED_REF: d49baf2a11ffe04b56500338f037adfec5eae891
+  C1_TRUSTED_REF: 9c8e4d9669d4bde1b4e3a6c3ed62d586297f8f24
   C1_LAUNCHER_SHA256: cee26de8588d134fd7ab43f27d1ed55bd9f71c11e8e7f1ca54e1526283fd1779
-  C1_LOCKCHECK_SHA256: c4f5dff88fbf766dadaec2061285bd70a0774f0ef46a80536a24bd222943a589
+  C1_LOCKCHECK_SHA256: a8aab66244050d3767e6e8698550927077edc8867876fde3637aef3237e84eae
   C1_PLAYWRIGHT_VERSION: 1.65.1
 
 concurrency:
@@ -123,8 +123,15 @@ jobs:
           persist-credentials: false
       - name: Install candidate dependencies (integrity-locked, no lifecycle scripts)
         working-directory: c1-candidate/frontend
+        env:
+          # Registry policy is fixed here, not taken from the candidate tree.
+          npm_config_registry: https://registry.npmjs.org/
+          npm_config_ignore_scripts: 'true'
         run: |
           set -euo pipefail
+          # Re-review R4-12: the trusted checker validates the candidate lock
+          # and registry policy BEFORE anything from the candidate is installed.
+          node "$GITHUB_WORKSPACE/c1-trusted/frontend/e2e/c1-lockfile-check.mjs" --before-install
           npm ci --ignore-scripts --no-audit --no-fund
           node "$GITHUB_WORKSPACE/c1-trusted/frontend/e2e/c1-lockfile-check.mjs"
       - name: Stage system packages and the pinned Chromium (trusted tooling)
