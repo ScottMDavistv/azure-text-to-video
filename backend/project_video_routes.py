@@ -12,7 +12,7 @@ from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ResourceExistsError
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from project_access import Action, AccessDenied
 from project_oidc import KeyDependencyError, ProjectIdentityError, ProjectScopeDenied, verify_project_token
@@ -26,6 +26,57 @@ class PromptRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)
     operation_id: str | None = Field(default=None, pattern=(
         r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"))
+    # R4 A22/A23: what the owner is drafting. Synthetic is the only profile
+    # that can be confirmed in Release 4.
+    profile: str = Field(default="synthetic-300s", min_length=1, max_length=64)
+    duration_s: StrictInt | None = Field(default=None)
+
+class DraftUpdate(BaseModel):
+    """R4 A22: revise a draft. Profile and duration are required so a revision
+    can never silently reset them. expected_draft_version (verdict M5) guards
+    lost updates to ANY draft field, including plan-only edits."""
+    prompt: str = Field(min_length=1, max_length=2000)
+    profile: str = Field(min_length=1, max_length=64)
+    duration_s: StrictInt | None
+    expected_draft_version: StrictInt = Field(ge=1)
+
+class ConfirmRequest(BaseModel):
+    """R4 A22: the owner confirms exactly what they saw: prompt, duration, estimate."""
+    prompt_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    profile: str = Field(min_length=1, max_length=64)
+    duration_s: StrictInt
+    estimated_cents: StrictInt
+    draft_version: StrictInt = Field(ge=1)
+
+def prompt_digest(prompt):
+    import hashlib
+    return hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+
+def creation_fingerprint(prompt, profile, duration_s):
+    """Immutable digest of the original create request (verdict M5).
+
+    A create replay is compared with this, never with the mutable draft, so a
+    replay still recognises its own job after the owner has revised it.
+    """
+    import hashlib
+    import json
+    body = json.dumps({"prompt": prompt, "profile": profile, "duration_s": duration_s},
+                      sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+def draft_plan(profile, duration_s):
+    """Server-computed plan; never adjusts the owner's numbers silently."""
+    from duration_policy import DurationPolicyError, plan_request
+    try:
+        return plan_request(profile, duration_s)
+    except DurationPolicyError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+def exact_prompt(prompt):
+    # R4 A21/A22: store exactly what the owner wrote; only reject blank text.
+    if not prompt.strip():
+        raise HTTPException(422, "Prompt cannot be blank")
+    return prompt
 
 # Versioned, public namespace; not a secret or an authorization boundary.
 CREATE_OPERATION_NAMESPACE = UUID("495bc78b-d6ab-4805-a609-53b7cba53572")
@@ -51,14 +102,26 @@ def verified_actor(table, authorization):
     except ProjectIdentityError as exc:
         raise HTTPException(401, "Invalid user identity") from exc
 
+def require_studio_owner(role):
+    """R4 (ChatGPT A21-H1/A25-H3): the Studio journey is owner-only.
+
+    Network controls (IP, CORS) are not identity. Every Studio route requires
+    the caller's server-recorded role on this exact project to be OWNER;
+    members and admins get 403 even from the allowed network.
+    """
+    from project_models import ProjectRole
+    if role != ProjectRole.OWNER:
+        raise HTTPException(403, "Project owner required")
+
 def authorized_job(table, project_id, job_id, actor, action=Action.READ):
     try:
-        require_project_role(table, actor, project_id, action)
+        role = require_project_role(table, actor, project_id, action)
         job = table.get_entity(partition_key="video", row_key=job_id)
     except ResourceNotFoundError:
         raise HTTPException(404, "Video job not found") from None
     except (AccessDenied, ValueError):
         raise HTTPException(403, "Project access denied") from None
+    require_studio_owner(role)
     # Missing ownership fields on legacy jobs are NOT treated as public.
     if (job.get("projectId") != project_id or
             job.get("createdBy") != actor.user_id):
@@ -69,9 +132,10 @@ def get_context(project_id, authorization, action):
     table = get_jobs_table_client()
     actor = verified_actor(table, authorization)
     try:
-        require_project_role(table, actor, project_id, action)
+        role = require_project_role(table, actor, project_id, action)
     except (AccessDenied, ValueError):
         raise HTTPException(403, "Project access denied") from None
+    require_studio_owner(role)
     return table, actor
 
 def response_job(job):
@@ -81,6 +145,13 @@ def response_job(job):
         "prompt": job["prompt"],
         "created_at": job["createdAt"],
     }
+    if isinstance(job.get("profile"), str):
+        response["profile"] = job["profile"]
+        response["duration_s"] = job.get("durationSeconds")
+        response["estimated_cents"] = job.get("estimatedCents")
+        response["prompt_sha256"] = job.get("promptSha256")
+        if type(job.get("draftVersion")) is int:
+            response["draft_version"] = job["draftVersion"]
     if job["status"] == "failed":
         # Storage is not a public error vocabulary. Never return arbitrary
         # exception names/messages, even from legacy or malformed records.
@@ -98,14 +169,22 @@ def create_project_job(project_id: UUID, request: PromptRequest,
         job_id = (uuid5(CREATE_OPERATION_NAMESPACE,
                        f"{pid}:{actor.user_id}:{operation_id}")
                   if operation_id is not None else uuid4())
+        prompt = exact_prompt(request.prompt)
+        plan = draft_plan(request.profile, request.duration_s)
+        # R4 A22: every new Studio request starts as a draft. A draft cannot be
+        # queued and never reaches a provider; only /confirm makes it "created".
         job = {
             "PartitionKey": "video", "RowKey": str(job_id),
-            "prompt": request.prompt.strip(), "status": "created",
+            "prompt": prompt, "status": "draft",
             "createdAt": now, "projectId": pid, "createdBy": actor.user_id,
             "dispatchQueueType": "synthetic",
+            "profile": plan.profile_id, "durationSeconds": plan.total_seconds,
+            "estimatedCents": plan.estimated_cents,
+            "promptSha256": prompt_digest(prompt),
+            "draftVersion": 1,
+            "creationFingerprint": creation_fingerprint(
+                prompt, request.profile, request.duration_s),
         }
-        if not job["prompt"]:
-            raise HTTPException(422, "Prompt cannot be blank")
         if operation_id is not None:
             job["createOperationId"] = operation_id
         try:
@@ -116,17 +195,23 @@ def create_project_job(project_id: UUID, request: PromptRequest,
                 raise
             # Recheck current membership before reading/returning the prior row.
             try:
-                require_project_role(table, actor, pid, Action.CREATE_JOB)
+                role = require_project_role(table, actor, pid, Action.CREATE_JOB)
             except (AccessDenied, ValueError):
                 raise HTTPException(403, "Project access denied") from None
+            require_studio_owner(role)
             prior = table.get_entity(partition_key="video", row_key=str(job_id))
-            if any(prior.get(key) != job[key] for key in (
-                    "RowKey", "projectId", "createdBy", "createOperationId",
-                    "prompt", "dispatchQueueType")):
+            # Immutable keys only: the draft's prompt and plan may have been
+            # revised since creation (verdict M5). Rows written before the
+            # fingerprint existed are compared on their original fields.
+            immutable = ("RowKey", "projectId", "createdBy", "createOperationId",
+                         "dispatchQueueType")
+            original = (("creationFingerprint",) if "creationFingerprint" in prior
+                        else ("prompt", "profile", "durationSeconds"))
+            if any(prior.get(key) != job[key] for key in immutable + original):
                 raise HTTPException(409, "Creation operation conflicts with stored job")
             if (not isinstance(prior.get("status"), str)
                     or prior.get("status") not in {
-                    "created", "queued", "processing", "completed", "failed", "cancelled"}
+                    "draft", "created", "queued", "processing", "completed", "failed", "cancelled"}
                     or not isinstance(prior.get("createdAt"), str)
                     or not prior["createdAt"]):
                 raise HTTPException(503, "Stored creation result unavailable")
@@ -134,6 +219,74 @@ def create_project_job(project_id: UUID, request: PromptRequest,
         return response_job(job)
     except AzureError:
         raise HTTPException(503, "Project job storage unavailable") from None
+
+class EstimateRequest(BaseModel):
+    # Verdict L4: strict types, no coercion, no extra fields.
+    model_config = ConfigDict(extra="forbid")
+    profile: StrictStr = Field(default="synthetic-300s", min_length=1, max_length=64)
+    duration_s: StrictInt | None = Field(default=None)
+
+@router.post("/{project_id}/estimates")
+def estimate_project_request(project_id: UUID, request: EstimateRequest,
+                             authorization: str | None = Header(default=None)):
+    """R4 A23: read-only, server-computed duration plan and cost estimate.
+
+    Creates nothing, reserves nothing and never touches a provider. Paid
+    profiles are still estimated so the owner can see the cap, but the
+    response says whether paid requests are enabled (Release 4: never).
+    """
+    from duration_policy import DurationPolicyError, plan_request
+    try:
+        get_context(str(project_id), authorization, Action.CREATE_JOB)
+    except AzureError:
+        raise HTTPException(503, "Project storage unavailable") from None
+    try:
+        plan = plan_request(request.profile, request.duration_s)
+    except DurationPolicyError as exc:
+        raise HTTPException(422, str(exc)) from None
+    result = plan.to_dict()
+    # Release 4: paid execution is unavailable whatever the switches say.
+    result["paid_enabled"] = False
+    result["paid_available"] = False
+    return result
+
+MAX_APPROVED_TERMS = 200
+
+def approved_terms(project_row):
+    """R4 A21 (verdict L7): the project's approved vocabulary.
+
+    Stored on the project row as ``approvedTerms`` (a JSON list of 1-80
+    character strings, at most 200), set by an administrator outside the
+    Studio. Anything malformed is refused rather than partially used.
+    """
+    import json
+    raw = project_row.get("approvedTerms")
+    if raw is None:
+        return []
+    try:
+        terms = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        terms = None
+    if (not isinstance(terms, list) or len(terms) > MAX_APPROVED_TERMS
+            or any(type(t) is not str or not t.strip() or len(t) > 80 for t in terms)):
+        raise HTTPException(503, "Project vocabulary unavailable")
+    return terms
+
+@router.get("/{project_id}/vocabulary")
+def read_project_vocabulary(project_id: UUID,
+                            authorization: str | None = Header(default=None)):
+    """Owner-only, read-only: terms the spelling suggester must never flag."""
+    pid = str(project_id)
+    try:
+        table, _ = get_context(pid, authorization, Action.READ)
+        project = table.get_entity(partition_key="projects", row_key=pid)
+        terms = approved_terms(project)
+        return {"project_id": pid, "terms": terms,
+                "source": "project" if terms else "none"}
+    except ResourceNotFoundError:
+        raise HTTPException(404, "Project not found") from None
+    except AzureError:
+        raise HTTPException(503, "Project storage unavailable") from None
 
 @router.get("/{project_id}/jobs/{job_id}")
 def read_project_job(project_id: UUID, job_id: UUID,
@@ -145,6 +298,109 @@ def read_project_job(project_id: UUID, job_id: UUID,
         return response_job(job)
     except AzureError:
         raise HTTPException(503, "Project job storage unavailable") from None
+
+def _conditional_replace(table, current, **changes):
+    from azure.data.tables import UpdateMode
+    from jobs import JobTransitionConflict, concurrency_etag
+    try:
+        etag = concurrency_etag(current)
+    except JobTransitionConflict:
+        raise HTTPException(409, "Job state changed; refresh") from None
+    entity = {**dict(current), **changes}
+    try:
+        table.update_entity(entity=entity, mode=UpdateMode.REPLACE, etag=etag,
+                            match_condition=MatchConditions.IfNotModified)
+    except ResourceNotFoundError:
+        raise HTTPException(404, "Video job not found") from None
+    except AzureError as exc:
+        status = getattr(exc, "status_code", None)
+        if status in (409, 412):
+            raise HTTPException(409, "Job state changed; refresh") from None
+        raise
+    return entity
+
+@router.put("/{project_id}/jobs/{job_id}/draft")
+def revise_project_draft(project_id: UUID, job_id: UUID, request: DraftUpdate,
+                         authorization: str | None = Header(default=None)):
+    """R4 A22: the owner revises a draft (prompt, profile, duration). Nothing queues."""
+    try:
+        table = get_jobs_table_client()
+        actor = verified_actor(table, authorization)
+        job = authorized_job(table, str(project_id), str(job_id), actor, Action.CREATE_JOB)
+        if job.get("status") != "draft":
+            raise HTTPException(409, "Only drafts can be revised")
+        version = job.get("draftVersion")
+        if type(version) is not int or version < 1:
+            raise HTTPException(409, "Draft has no version; create a new draft")
+        if version != request.expected_draft_version:
+            raise HTTPException(409, "Draft changed since it was loaded; refresh")
+        prompt = exact_prompt(request.prompt)
+        plan = draft_plan(request.profile, request.duration_s)
+        # The table ETag still guards the write; the version makes every
+        # change (prompt or plan) visible to the client that saw the draft.
+        updated = _conditional_replace(
+            table, job, prompt=prompt, promptSha256=prompt_digest(prompt),
+            profile=plan.profile_id, durationSeconds=plan.total_seconds,
+            estimatedCents=plan.estimated_cents, draftVersion=version + 1,
+            revisedAt=datetime.now(timezone.utc).isoformat())
+        return response_job(updated)
+    except AzureError:
+        raise HTTPException(503, "Project job storage unavailable") from None
+
+@router.post("/{project_id}/jobs/{job_id}/confirm")
+def confirm_project_draft(project_id: UUID, job_id: UUID, request: ConfirmRequest,
+                          authorization: str | None = Header(default=None)):
+    """R4 A22: the owner confirms the revised prompt, duration and estimate.
+
+    Every value must equal both the stored draft and a freshly computed server
+    plan; any difference is a 409 and nothing changes. Confirming only moves
+    draft -> created. Queuing stays a separate, explicit step. Paid profiles
+    cannot be confirmed in Release 4.
+    """
+    try:
+        table = get_jobs_table_client()
+        actor = verified_actor(table, authorization)
+        job = authorized_job(table, str(project_id), str(job_id), actor, Action.CREATE_JOB)
+        status = job.get("status")
+        stored = (job.get("promptSha256"), job.get("profile"),
+                  job.get("durationSeconds"), job.get("estimatedCents"),
+                  job.get("draftVersion"))
+        supplied = (request.prompt_sha256, request.profile,
+                    request.duration_s, request.estimated_cents,
+                    request.draft_version)
+        if status == "created" and stored == supplied and job.get("confirmedAt"):
+            return response_job(job)  # idempotent replay of the same confirmation
+        if status != "draft":
+            raise HTTPException(409, "Only drafts can be confirmed")
+        if not isinstance(job.get("prompt"), str) or prompt_digest(job["prompt"]) != job.get("promptSha256"):
+            raise HTTPException(409, "Stored draft is inconsistent; refresh")
+        plan = draft_plan(job.get("profile"), job.get("durationSeconds"))
+        fresh = (prompt_digest(job["prompt"]), plan.profile_id,
+                 plan.total_seconds, plan.estimated_cents, job.get("draftVersion"))
+        if supplied != stored or supplied != fresh:
+            raise HTTPException(409, "Confirmation does not match the current draft or estimate")
+        if plan.paid:
+            raise HTTPException(409, "Paid requests are not available in this release")
+        updated = _conditional_replace(
+            table, job, status="created",
+            confirmedAt=datetime.now(timezone.utc).isoformat())
+        return response_job(updated)
+    except AzureError:
+        raise HTTPException(503, "Project job storage unavailable") from None
+
+def require_recorded_confirmation(job):
+    """R4 (ChatGPT A21-H2): only a job with a persisted R4 confirmation of its
+    exact prompt and plan may be queued. Legacy or pre-R4 'created' rows (no
+    confirmation) are refused rather than silently queued."""
+    if not isinstance(job.get("confirmedAt"), str) or not job.get("confirmedAt"):
+        raise HTTPException(409, "Owner confirmation required before queuing")
+    if (not isinstance(job.get("prompt"), str)
+            or job.get("promptSha256") != prompt_digest(job["prompt"])):
+        raise HTTPException(409, "Confirmed prompt does not match the stored job")
+    plan = draft_plan(job.get("profile"), job.get("durationSeconds"))
+    if (plan.paid or plan.total_seconds != job.get("durationSeconds")
+            or plan.estimated_cents != job.get("estimatedCents")):
+        raise HTTPException(409, "Confirmed plan does not match the stored job")
 
 def synthetic_dispatch_enabled():
     from job_queue import synthetic_queue_name
@@ -180,6 +436,10 @@ def queue_project_job(project_id: UUID, job_id: UUID,
         table = get_jobs_table_client()
         actor = verified_actor(table, authorization)
         job = authorized_job(table, str(project_id), str(job_id), actor, Action.CREATE_JOB)
+        if job.get("status") == "draft":
+            # R4 A22: never queue a draft, whatever the dispatch configuration.
+            raise HTTPException(409, "Confirm the draft before queuing")
+        require_recorded_confirmation(job)
         if job.get("dispatchQueueType") != "synthetic":
             raise HTTPException(409, "Synthetic queue ownership marker required")
         if not synthetic_dispatch_enabled():

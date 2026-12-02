@@ -62,6 +62,7 @@ def build_event(
 
     if status is not None:
         if status not in {
+            "draft",
             "created",
             "queued",
             "processing",

@@ -36,7 +36,7 @@ class AtomicTable:
         if partition_key == 'projects' and row_key in self.projects:
             return {'RowKey':row_key,'name':'Fixture','ownerId':UID,'status':'active'}
         if partition_key.removeprefix('project-members:') in self.projects and row_key.removeprefix('member:') in self.members and self.member:
-            return {'role':'member'}
+            return {'role':'owner'}
         if partition_key == 'video' and self.unreadable:
             raise ServiceResponseError('Synthetic read unavailable')
         try: return dict(self.rows[(partition_key,row_key)])
@@ -64,15 +64,18 @@ def test_concurrent_same_operation_creates_exactly_one_row(api):
     assert len({r.json()['job_id'] for r in responses}) == 1
     assert table.writes == len(table.rows) == 1
     row=next(iter(table.rows.values()))
-    assert row['prompt']=='Fixture prompt'
-    assert set(row)=={'PartitionKey','RowKey','prompt','status','createdAt','projectId','createdBy','dispatchQueueType','createOperationId'}
+    # R4 A21/A22: the exact submitted text is stored; nothing is trimmed or rewritten.
+    assert row['prompt']=='  Fixture prompt  '
+    assert set(row)=={'PartitionKey','RowKey','prompt','status','createdAt','projectId','createdBy','dispatchQueueType','createOperationId',
+                      'profile','durationSeconds','estimatedCents','promptSha256','draftVersion','creationFingerprint'}
+    assert row['status']=='draft'
 
 def test_committed_row_lost_ack_replays_without_second_creation(api):
     client,table=api
     table.lose_ack=True
     assert post(client).status_code==503
     assert table.writes==len(table.rows)==1
-    assert next(iter(table.rows.values()))['status']=='created'
+    assert next(iter(table.rows.values()))['status']=='draft'
     result=post(client)
     assert result.status_code==201
     assert result.json()['job_id']==next(iter(table.rows.values()))['RowKey']

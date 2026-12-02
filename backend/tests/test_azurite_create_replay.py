@@ -17,7 +17,7 @@ def setup_membership(client, base, table, monkeypatch):
     pid=base.split('/')[2]
     actor=routes.verify_project_token('offline-fixture',table)
     create_project(table,Project(pid,'Offline replay fixture',actor.user_id))
-    add_membership(table,pid,actor.user_id,ProjectRole.MEMBER)
+    add_membership(table,pid,actor.user_id,ProjectRole.OWNER)  # R4: Studio is owner-only
     monkeypatch.setattr(routes,'require_project_role',require_project_role)
     return pid,actor.user_id
 
@@ -49,7 +49,7 @@ def test_real_committed_row_with_lost_response_can_be_replayed(journey,monkeypat
     with patch.object(routes,'get_jobs_table_client',return_value=LoseAck()):
         assert client.post(base,json=payload).status_code==503
         rows=list(table.query_entities("PartitionKey eq 'video'"))
-        assert len(rows)==1 and rows[0]['status']=='created'
+        assert len(rows)==1 and rows[0]['status']=='draft'  # R4 A22: creation yields a draft
         result=client.post(base,json=payload)
         assert result.status_code==201 and result.json()['job_id']==rows[0]['RowKey']
     assert len(list(table.query_entities("PartitionKey eq 'video'")))==1

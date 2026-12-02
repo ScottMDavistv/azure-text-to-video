@@ -65,9 +65,9 @@ def test_local_full_journey_and_authorized_playback(monkeypatch,clip):
     assert b'fal.media' not in response.content
     assert client.get(url).status_code==401
     assert client.get(url,headers={'Authorization':'Bearer other'}).status_code==403
-    # A different member cannot read the owner's artifact.
+    # A different member cannot read the owner's artifact (R4: Studio routes are owner-only, 403).
     add_membership(jobs,pid,actors['Bearer other'].user_id,ProjectRole.MEMBER)
-    assert client.get(url,headers={'Authorization':'Bearer other'}).status_code==404
+    assert client.get(url,headers={'Authorization':'Bearer other'}).status_code==403
     del jobs.rows['project-members:'+pid,'member:'+oid]
     assert client.get(url,headers={'Authorization':'Bearer owner'}).status_code==403
     with pytest.raises(OneClipHeld):settle_one_clip(**bill)
