@@ -76,7 +76,7 @@ var journeyOn = enableProjectRoutes == 'true' && enableStudioJourney == 'true' &
 // R4 (A18-H2): the Studio journey runs only as a NEW app in the private
 // environment; it is never a same-name redeploy of the old API, which stays
 // the rollback target.
-var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth || containerAppsEnvironmentName != 'cae-textvideo-priv' || backendAppName == 'ca-textvideo-api-dev')
+var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth || containerAppsEnvironmentName != 'cae-textvideo-priv' || backendAppName != 'ca-textvideo-api-priv')
 var deployApi = apiImageIsPinned && !journeyConflict
 
 // Ingress: exactly one canonical IPv4 address as a /32, or internal-only. Explicitly IPv4: no ':'
