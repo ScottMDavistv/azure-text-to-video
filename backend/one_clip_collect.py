@@ -1,0 +1,145 @@
+"""R4 A20.2: collect-only recovery of the Release 3 pilot clip.
+
+This module stores the clip that Fal already produced for the one paid request
+(01a2348b-600e-7841-8444-4b142760b780), so the reviewed settlement can run. It
+can never send a new Fal request:
+- it never constructs FalQueueClient or calls submit_once (both guarded by tests);
+- the deployed collect job carries no Fal key and no paid switches;
+- it reads the existing `submitted` intent and refuses anything else;
+- the only network call is one GET of an allowlisted *.fal.media file URL
+  (no Authorization header, not a Fal API call), or no network at all when the
+  owner-collected copy is supplied (D6-b).
+
+Every byte stored must equal the A10 evidence: sha256 A9AB75E4...D88F, 979,963 B.
+If the clip can't be obtained or doesn't match, the run HOLDs with an operator
+action. It never falls back to anything that could re-render.
+"""
+import hashlib
+import os
+from pathlib import Path
+
+# The one Release 3 paid request. These are evidence, not configuration.
+PILOT = {
+    "job_id": "bedab896-f256-52ca-a017-7231c9c48009",
+    "project_id": "05b384c7-aa3f-5954-80fb-0398e3bc0aa8",
+    "owner_id": "ab8fe50e-915b-523f-b883-e409d87c0ce6",
+    "request_id": "01a2348b-600e-7841-8444-4b142760b780",
+    "sha256": "a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f",
+    "bytes": 979963,
+}
+SOURCES = ("fal-cdn", "owner-collected")
+
+OPERATOR_GAP = ("The original clip could not be collected or did not match the A10 "
+                "evidence. Nothing was stored and no Fal request was sent. Record the "
+                "gap in the A11 report and decide with the owner; do not rerun.")
+
+
+class CollectHeld(RuntimeError):
+    pass
+
+
+def collect_enabled(environ=None):
+    env = os.environ if environ is None else environ
+    return env.get("ENABLE_ONE_CLIP_COLLECT") == "true"
+
+
+def _pinned(data, pilot):
+    if type(data) is not bytes or len(data) != pilot["bytes"]:
+        raise CollectHeld("Collected size does not match the A10 evidence")
+    if hashlib.sha256(data).hexdigest() != pilot["sha256"]:
+        raise CollectHeld("Collected bytes do not match the A10 evidence")
+    return data
+
+
+def _read_owner_file(path, pilot):
+    candidate = Path(path)
+    if not candidate.is_file() or candidate.is_symlink():
+        raise CollectHeld("Owner-collected file unavailable")
+    with candidate.open("rb") as handle:
+        data = handle.read(pilot["bytes"] + 1)
+    return _pinned(data, pilot)
+
+
+def _fetch_cdn(media_url, session, pilot):
+    from one_clip_media import MAX_BYTES
+    from video_download import download_mp4  # *.fal.media allowlist, no redirects
+    data = download_mp4(media_url, session=session, max_bytes=MAX_BYTES, strict_length=True)
+    return _pinned(bytes(data), pilot)
+
+
+def collect_pilot_clip(*, enabled=False, source, jobs_table, finance_table, submission_table,
+                       authorize_job, artifact_writer, media_url=None, media_session=None,
+                       owner_file=None, environ=None, pilot=PILOT):
+    """Store the A10 clip privately and record the verified artifact. GET-only or offline."""
+    try:
+        return _collect(enabled=enabled, source=source, jobs_table=jobs_table,
+                        finance_table=finance_table, submission_table=submission_table,
+                        authorize_job=authorize_job, artifact_writer=artifact_writer,
+                        media_url=media_url, media_session=media_session,
+                        owner_file=owner_file, environ=environ, pilot=pilot)
+    except CollectHeld:
+        raise
+    except Exception:
+        # Never echo URLs, storage errors or provider bodies.
+        raise CollectHeld("Collect held; " + OPERATOR_GAP) from None
+
+
+def _collect(*, enabled, source, jobs_table, finance_table, submission_table, authorize_job,
+             artifact_writer, media_url, media_session, owner_file, environ, pilot):
+    if enabled is not True or not collect_enabled(environ):
+        raise CollectHeld("Collect disabled")
+    env = os.environ if environ is None else environ
+    # The collect job must run without a render key, and every paid switch must
+    # be absent or exactly "false".
+    if env.get("FAL_KEY") or any(env.get(name) not in (None, "", "false") for name in (
+            "ENABLE_PAID_FAL_WORKER", "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING",
+            "ENABLE_PAID_STUDIO_REQUESTS")):
+        raise CollectHeld("Collect refuses to run with a render key or paid switch set")
+    if source not in SOURCES:
+        raise CollectHeld("Unknown collect source")
+
+    from fal_one_clip import OneClipHeld, authorized_job, binding, require_binding
+    from provider_submission_ledger import read_intent
+    from finance_controls import load
+    from one_clip_media import persist_verified_bytes
+
+    job_id, project_id, owner_id = pilot["job_id"], pilot["project_id"], pilot["owner_id"]
+    try:
+        job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
+    except OneClipHeld:
+        raise CollectHeld("Pilot job scope check failed") from None
+    if job.get("blobName"):
+        # Already collected: verify the stored bytes, never store twice.
+        if (job.get("artifactSha256") != pilot["sha256"] or job.get("artifactBytes") != pilot["bytes"]
+                or artifact_writer.verify(job_id, {"sha256": pilot["sha256"], "bytes": pilot["bytes"]})
+                != job["blobName"]):
+            raise CollectHeld("Stored artifact does not match the A10 evidence")
+        return {"status": "awaiting_verified_charge", "event": "one_clip_collect_already_stored"}
+    if job.get("status") != "processing":
+        raise CollectHeld("Pilot job is not in the expected processing state")
+    expected = binding(job)
+    intent = read_intent(submission_table, job_id)
+    try:
+        require_binding(intent, expected)  # state must be 'submitted'; never POSTs
+    except OneClipHeld:
+        raise CollectHeld("Submission intent does not match the pilot") from None
+    if intent.get("providerRequestId") != pilot["request_id"]:
+        raise CollectHeld("Provider request is not the A10 request")
+    reservation = load(finance_table, "reservation:" + job_id)
+    if (reservation.get("state") != "reserved" or reservation.get("submissionFence") != job_id
+            or reservation.get("projectId") != project_id):
+        raise CollectHeld("Pilot reservation is not the fenced A10 reservation")
+
+    if source == "fal-cdn":
+        if not isinstance(media_url, str) or media_session is None:
+            raise CollectHeld("Media URL and session required for the CDN source")
+        data = _fetch_cdn(media_url, media_session, pilot)
+    else:
+        if owner_file is None:
+            raise CollectHeld("Owner-collected file required")
+        data = _read_owner_file(owner_file, pilot)
+
+    return persist_verified_bytes(
+        job_id=job_id, project_id=project_id, owner_id=owner_id, expected=expected,
+        jobs_table=jobs_table, authorize_job=authorize_job, data=data,
+        writer=artifact_writer, provider_file_size=pilot["bytes"], artifact_source=source)

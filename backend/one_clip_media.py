@@ -267,19 +267,35 @@ def validate_one_clip(data):
 
 
 def persist_one_clip(*,job_id,project_id,owner_id,expected,jobs_table,authorize_job,video,writer,media_session):
-    from fal_one_clip import authorized_job,binding,etag,PROFILE,OneClipHeld
+    from fal_one_clip import authorized_job,binding,OneClipHeld
     from video_download import download_mp4
+    current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
+    if current.get('status')!='processing' or binding(current)!=expected:
+        raise OneClipHeld('Job changed before download')
+    data=download_mp4(video.get('url'),session=media_session,max_bytes=MAX_BYTES,strict_length=True)
+    return persist_verified_bytes(job_id=job_id,project_id=project_id,owner_id=owner_id,
+        expected=expected,jobs_table=jobs_table,authorize_job=authorize_job,data=data,
+        writer=writer,provider_file_size=video.get('file_size',None) if 'file_size' in video else _ABSENT)
+
+
+_ABSENT=object()
+
+
+def persist_verified_bytes(*,job_id,project_id,owner_id,expected,jobs_table,authorize_job,data,writer,
+                           provider_file_size=_ABSENT,artifact_source=None):
+    """Validate bytes, store them privately once, and record the verified artifact.
+
+    Shared by the worker path (bytes from the provider's media URL) and the R4
+    collect-only path (A20.2), so settlement sees exactly the same row shape.
+    """
+    from fal_one_clip import authorized_job,binding,etag,PROFILE,OneClipHeld
     from storage import PrivateOneClipWriter
     from azure.core import MatchConditions
     from azure.data.tables import UpdateMode
     if type(writer) is not PrivateOneClipWriter:
         raise OneClipHeld('Reviewed private writer required')
-    current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
-    if current.get('status')!='processing' or binding(current)!=expected:
-        raise OneClipHeld('Job changed before download')
-    data=download_mp4(video.get('url'),session=media_session,max_bytes=MAX_BYTES,strict_length=True)
     metadata=validate_one_clip(data)
-    if 'file_size' in video and (type(video['file_size']) is not int or video['file_size']!=len(data)):
+    if provider_file_size is not _ABSENT and (type(provider_file_size) is not int or provider_file_size!=len(data)):
         raise OneClipHeld('Provider size mismatch')
     current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if current.get('status')!='processing' or binding(current)!=expected:
@@ -290,8 +306,13 @@ def persist_one_clip(*,job_id,project_id,owner_id,expected,jobs_table,authorize_
         raise OneClipHeld('Job changed after persistence')
     if current.get('blobName') and (current['blobName']!=blob or current.get('artifactSha256')!=metadata['sha256']):
         raise OneClipHeld('Artifact conflict')
-    jobs_table.update_entity(entity={**dict(current),'blobName':blob,'artifactSha256':metadata['sha256'],
+    row={**dict(current),'blobName':blob,'artifactSha256':metadata['sha256'],
         'artifactBytes':metadata['bytes'],'artifactProfile':PROFILE,
-        'artifactPixelAspect':metadata['pixel_aspect'],'billingStatus':'awaiting_verified_charge'},
+        'artifactPixelAspect':metadata['pixel_aspect'],'billingStatus':'awaiting_verified_charge'}
+    if artifact_source is not None:
+        if artifact_source not in ('fal-cdn','owner-collected'):
+            raise OneClipHeld('Unknown artifact source')
+        row['artifactSource']=artifact_source
+    jobs_table.update_entity(entity=row,
         mode=UpdateMode.REPLACE,etag=etag(current),match_condition=MatchConditions.IfNotModified)
     return {'status':'awaiting_verified_charge','event':'one_clip_artifact_verified'}
