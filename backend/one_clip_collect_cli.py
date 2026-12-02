@@ -69,6 +69,20 @@ def _token_oid(token):
         return ""
 
 
+class _OwnerBoundCredential:
+    """Wraps the owner's credential; refuses any token not issued to the owner."""
+
+    def __init__(self, inner, oid):
+        self._inner, self._oid = inner, oid
+
+    def get_token(self, *scopes, **kwargs):
+        from one_clip_collect import CollectHeld
+        token = self._inner.get_token(*scopes, **kwargs)
+        if _token_oid(getattr(token, "token", "")) != self._oid:
+            raise CollectHeld("Signed-in principal is not the approved owner")
+        return token
+
+
 def owner_file_deps(principal_oid, environ=None, credential=None, clients=None):
     """Storage dependencies for the owner-collected source, bound to exact targets."""
     import uuid
@@ -89,12 +103,15 @@ def owner_file_deps(principal_oid, environ=None, credential=None, clients=None):
     if credential is None:
         from azure.identity import AzureCliCredential  # the owner's own sign-in only
         credential = AzureCliCredential()
+    # Re-review 2, R4-06: the checked credential IS the one the clients use,
+    # and every token it hands them is re-checked against the approved owner.
+    credential = _OwnerBoundCredential(credential, expected)
     try:
-        token = credential.get_token("https://storage.azure.com/.default").token
+        credential.get_token("https://storage.azure.com/.default")
+    except CollectHeld:
+        raise
     except Exception:
         raise CollectHeld("Owner sign-in unavailable") from None
-    if _token_oid(token) != expected:
-        raise CollectHeld("Signed-in principal is not the approved owner")
     if clients is None:
         from azure.data.tables import TableServiceClient
         from azure.storage.blob import BlobServiceClient
