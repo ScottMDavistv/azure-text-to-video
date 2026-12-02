@@ -51,7 +51,15 @@ def main(argv):
     # expected + 1 bytes, so an oversized or endless input is never hashed whole.
     import os
     import stat
-    with open(path, "rb") as handle:
+    # Pre-review Low: no-follow and non-blocking, so a link is refused and a
+    # FIFO cannot hang the open.
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError as exc:
+        print(json.dumps({"tool": "one_clip_validation_receipt", "result": "HOLD",
+                          "reason": f"input cannot be opened safely ({exc.__class__.__name__})"}, indent=2))
+        return 1
+    with os.fdopen(fd, "rb") as handle:
         info = os.fstat(handle.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size != expected_bytes:
             print(json.dumps({"tool": "one_clip_validation_receipt", "result": "HOLD",

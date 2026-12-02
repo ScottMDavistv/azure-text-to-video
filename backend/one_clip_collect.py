@@ -28,6 +28,10 @@ PILOT = {
     "bytes": 979963,
 }
 SOURCES = ("fal-cdn", "owner-collected")
+# The approved owner's Entra object ID (Scott confirmed 2026-12-02; the
+# principal on his R3 VideoJobs table-role assignment, r3-g10-assignment.json).
+# The owner-collected run must be signed in as exactly this principal.
+APPROVED_OWNER_OID = "d707e5a8-c225-40f3-a3c2-978ab90114b7"
 
 OPERATOR_GAP = ("The original clip could not be collected or did not match the A10 "
                 "evidence. Nothing was stored and no Fal request was sent. Record the "

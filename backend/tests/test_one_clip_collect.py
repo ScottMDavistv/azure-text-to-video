@@ -440,6 +440,9 @@ def test_owner_file_deps_bind_principal_and_targets(pilot_state):
 
 @pytest.mark.parametrize("oid,cred_oid,env,reason", [
     (OWNER_OID, "00000000-0000-0000-0000-000000000001", {}, "not the approved owner"),
+    # Pre-review M-4: a signed-in user who types their OWN id is still refused.
+    ("00000000-0000-0000-0000-000000000001", "00000000-0000-0000-0000-000000000001", {},
+     "not the approved owner"),
     ("not-a-uuid", OWNER_OID, {}, "principal required"),
     (OWNER_OID, OWNER_OID, {"AZURE_STORAGE_ACCOUNT": "stother"}, "differs"),
     (OWNER_OID, OWNER_OID, {"AZURE_JOBS_TABLE": "OtherJobs"}, "differs"),
@@ -494,3 +497,8 @@ def test_lost_row_write_ack_is_uncertain_then_reads_back_as_already_stored(pilot
     result, _ = run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
     assert result["event"] == "one_clip_collect_already_stored" and container.writes == 1
     assert sum(c[0] == "POST" for c in wire.calls) == 1
+
+
+
+def test_approved_owner_is_pinned_next_to_the_pilot():
+    assert collect.APPROVED_OWNER_OID == OWNER_OID
