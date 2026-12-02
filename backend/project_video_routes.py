@@ -135,6 +135,32 @@ def create_project_job(project_id: UUID, request: PromptRequest,
     except AzureError:
         raise HTTPException(503, "Project job storage unavailable") from None
 
+class EstimateRequest(BaseModel):
+    profile: str = Field(default="synthetic-300s", min_length=1, max_length=64)
+    duration_s: int | None = Field(default=None)
+
+@router.post("/{project_id}/estimates")
+def estimate_project_request(project_id: UUID, request: EstimateRequest,
+                             authorization: str | None = Header(default=None)):
+    """R4 A23: read-only, server-computed duration plan and cost estimate.
+
+    Creates nothing, reserves nothing and never touches a provider. Paid
+    profiles are still estimated so the owner can see the cap, but the
+    response says whether paid requests are enabled (Release 4: never).
+    """
+    from duration_policy import DurationPolicyError, paid_requests_enabled, plan_request
+    try:
+        get_context(str(project_id), authorization, Action.CREATE_JOB)
+    except AzureError:
+        raise HTTPException(503, "Project storage unavailable") from None
+    try:
+        plan = plan_request(request.profile, request.duration_s)
+    except DurationPolicyError as exc:
+        raise HTTPException(422, str(exc)) from None
+    result = plan.to_dict()
+    result["paid_enabled"] = bool(plan.paid and paid_requests_enabled())
+    return result
+
 @router.get("/{project_id}/jobs/{job_id}")
 def read_project_job(project_id: UUID, job_id: UUID,
                      authorization: str | None = Header(default=None)):
