@@ -121,7 +121,10 @@ def require_single_segment(reservation):
     segments, profile_id = reservation["segments"], reservation["profile"]
     if type(segments) is not str or not segments or "," in segments:
         raise PaidAdmissionDenied("Multi-segment settlement requires a receipt per segment")
-    if not segments.isdigit() or segments != str(int(segments)):
+    # Re-review 2, R4-15: short canonical ASCII digits only, checked BEFORE
+    # int(), so Unicode digits ("²", "٣") get the typed refusal, not ValueError.
+    if not (1 <= len(segments) <= 4 and segments.isascii() and segments.isdigit()
+            and (segments == "0" or segments[0] != "0")):
         raise PaidAdmissionDenied("Malformed paid segment")
     from duration_policy import get_profile
     try:

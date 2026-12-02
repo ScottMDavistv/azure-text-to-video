@@ -425,3 +425,17 @@ def test_closeout_validates_the_whole_duration_row():
                               receipt_id="rcpt-1", provider_receipt={"ok": True},
                               verify_provider_receipt=lambda *a: True,
                               submission_table=SubmissionTable(job, "req-1"))
+
+
+# --- ChatGPT re-review 2, R4-15: typed refusal for non-canonical segment digits --
+
+@pytest.mark.parametrize("segments", ["²", "٣", "５", "05", "00005", "5 ", "+5", "-5", "5.0", "１０"])
+def test_non_ascii_or_non_canonical_segment_gets_the_typed_refusal(segments):
+    row = {"reservedSeconds": 5, "segments": segments, "profile": policy.WAN26_PROFILE}
+    with pytest.raises(PaidAdmissionDenied):
+        paid_admission.require_single_segment(row)
+
+
+def test_canonical_segment_still_accepted():
+    paid_admission.require_single_segment(
+        {"reservedSeconds": 5, "segments": "5", "profile": policy.WAN26_PROFILE})
