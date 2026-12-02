@@ -6,15 +6,24 @@ selftest) refuse before sourcing the harness or touching session state. No
 environment variable enables these modes.
 
 This reconciliation preserves the newer #60 tree and the unique #74
-Playwright and WebRTC policy/test files. It does **not** include #74's workflow
-change: `.github/workflows/frontend-quality-gates.yml` stays at Release 2 main
-bytes, so no hosted CI job runs any C1 fixture or harness test at this
-candidate. Hosted C1 wiring is a separate, separately approved follow-up; its
-proposed steps are kept only as an inert test fixture in
-`tests/ci-fixture-isolation.test.mjs`. Statements in `SECURITY-REVIEW.md` about
-the Frontend Quality Gates workflow running C1 probes describe that #74
-proposal, not this candidate. Nothing here activates the launcher or authorizes
-live work. It is not a deployment or certification of any kind.
+Playwright and WebRTC policy/test files. Release 4 (branch
+`claude/r4-c1-ci-wiring`) also checks in #74's previously held workflow change:
+`.github/workflows/frontend-quality-gates.yml` runs the offline C1 browser
+regressions and the harness gates through the isolated runner, at the exact
+head, with no secrets and `C1_LIVE=0`. That wiring is CI evidence for the
+offline suites only.
+
+After the ChatGPT review (R4 verdict M1–M3): the launcher
+(`tests/run-ci-fixtures-isolated.sh browser|harness <candidate-checkout>`) and
+the lockfile checker run from a **pinned, sha256-checked trusted commit**
+(`C1_TRUSTED_REF` and the two hashes in the workflow), never from the PR head.
+The PR head is checked out separately as data, gets its own
+`npm ci --ignore-scripts` with Playwright pinned in `package-lock.json`, and
+runs fixture code only inside the isolated namespace. A missing harness fails
+the job. Changing the launcher or checker means updating the pins, which a
+test enforces. Nothing here activates the launcher or authorizes live
+work. It is not a deployment or certification of any kind, and issues #61 and
+#82 (live C1 / R11) stay open.
 
 For approved offline development, run the local shell and Node fixtures
 directly, in a loopback-only environment, from the repository root:
