@@ -319,3 +319,21 @@ def test_project_change_aborts_status_and_ignores_late_result(studio):
     page.evaluate("window.statusFixture.finish()")
     expect(page.get_by_text("No authorized job in this session.")).to_be_visible()
     expect(page.get_by_role("button", name="Retrieve private MP4")).to_have_count(0)
+
+
+def test_accepted_spelling_suggestion_updates_the_editor_and_allows_confirm(studio):
+    # Pre-review M-C: after "Use suggestion" saves, the editor shows the saved
+    # text (not the old wording as unsaved) and Confirm is enabled.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Morning lihgt over a lake")
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/draft")) as saved:
+        page.get_by_role("button", name="Use “light”").click()
+    assert saved.value.status == 200 and saved.value.json()["draft_version"] == 2
+    editor = page.get_by_label("Draft prompt (exactly as it will be used)")
+    expect(editor).to_have_value("Morning light over a lake")
+    expect(page.get_by_role("button", name="Save changes to draft")).to_have_count(0)
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_enabled()

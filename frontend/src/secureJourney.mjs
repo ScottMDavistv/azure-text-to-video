@@ -170,7 +170,11 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           onDispatch: () => { dispatched = true },
         }))
         if (!recovery) validateDraft(job)
-        if (job.prompt !== prompt) {
+        // A recovery replay is matched on the server by the immutable creation
+        // fingerprint, so a draft revised since creation (draft_version > 1)
+        // legitimately carries newer text; the owner reviews it again.
+        const revisedSince = recovery && Number.isSafeInteger(job.draft_version) && job.draft_version > 1
+        if (job.prompt !== prompt && !revisedSince) {
           throw new VideoApiError(502, 'Creation response does not match the submitted prompt.')
         }
         return job
