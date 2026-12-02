@@ -20,7 +20,7 @@ param workerImage string
 @description('Registry login server holding workerImage')
 param registryServer string
 
-@description('Optional Key Vault secret URI holding the recorded fal.media file URL (D6-a). Empty = no URL.')
+@description('Optional Key Vault secret URI for the recorded fal.media file URL (D6-a). Empty = no URL. Must name the dedicated secret one-clip-collect-media-url; any other secret (for example the Fal key) deploys nothing.')
 param mediaUrlSecretUri string = ''
 
 @description('Pilot storage account, jobs table and private blob container')
@@ -39,6 +39,10 @@ var approvedRegistryServer = 'acrtextvideo1794671698.azurecr.io'
 var registryIsAcr = registryServer == approvedRegistryServer
 var imageIsPinned = registryIsAcr && workerImage == '${imagePrefix}${imageDigest}' && length(imageDigest) == 64 && empty(imageDigestNonHex)
 var hasMediaUrl = !empty(mediaUrlSecretUri)
+// Only the dedicated secret may be mounted: https://<vault>.vault.azure.net/secrets/one-clip-collect-media-url[/<version>]
+// Padded split so every index exists; ARM evaluates all operands of && eagerly.
+var mediaUrlParts = split('${mediaUrlSecretUri}//////', '/')
+var mediaUrlOk = !hasMediaUrl || (startsWith(mediaUrlSecretUri, 'https://') && mediaUrlParts[3] == 'secrets' && mediaUrlParts[4] == 'one-clip-collect-media-url' && length(split(mediaUrlSecretUri, '/')) <= 6)
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
   name: environmentName
@@ -48,7 +52,10 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' 
   name: pilotIdentityName
 }
 
-resource collect 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned) {
+// Before any collect run, the R3 pilot identity's Key Vault role for the Fal key
+// must be removed (A7.3 cleanup, separately approved), so this job's identity
+// cannot read the render key at all.
+resource collect 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && mediaUrlOk) {
   name: 'job-vr-oneclip-collect01'
   location: location
   identity: {
@@ -113,4 +120,4 @@ resource collect 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned) {
   }
 }
 
-output collectJobName string = imageIsPinned ? collect.name : 'NOT_DEPLOYED_IMAGE_NOT_DIGEST_PINNED'
+output collectJobName string = !imageIsPinned ? 'NOT_DEPLOYED_IMAGE_NOT_DIGEST_PINNED' : (!mediaUrlOk ? 'NOT_DEPLOYED_SECRET_NOT_DEDICATED' : collect.name)

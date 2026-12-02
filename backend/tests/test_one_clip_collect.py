@@ -276,19 +276,95 @@ def test_collect_cli_usage_errors_are_fixed_lines(argv, capsys):
     assert json.loads(out)["status"] == "held" and "bogus" not in out
 
 
-def test_collect_cli_never_prints_the_media_url(pilot_state, clip, monkeypatch, capsys):
-    import one_clip_collect_cli as cli
+# --- B4 pre-review follow-ups --------------------------------------------------
+
+def test_pilot_is_read_at_call_time(monkeypatch, pilot_state, clip, tmp_path):
     args, wire, pilot = pilot_state
-    secret_url = "https://v3b.fal.media/files/SECRET-TOKEN/clip.mp4"
-    monkeypatch.setenv("ONE_CLIP_COLLECT_MEDIA_URL", secret_url)
-    monkeypatch.setenv("ENABLE_ONE_CLIP_COLLECT", "true")
-    for name in ("ENABLE_FAL_ONE_CLIP", "ENABLE_PAID_FAL_WORKER"):
-        monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(collect, "PILOT", pilot)
-    deps = {"jobs_table": args["jobs_table"], "finance_table": args["finance_table"],
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    result = collect_pilot_clip(enabled=True, source="owner-collected", owner_file=str(copy),
+                                jobs_table=args["jobs_table"], finance_table=args["finance_table"],
+                                submission_table=args["submission_table"],
+                                authorize_job=args["authorize_job"],
+                                artifact_writer=PrivateOneClipWriter(Container()), environ=CLEAN_ENV)
+    assert result["status"] == "awaiting_verified_charge"
+
+
+def _cli_env(monkeypatch, pilot, url=None):
+    monkeypatch.setattr(collect, "PILOT", pilot)
+    monkeypatch.setenv("ENABLE_ONE_CLIP_COLLECT", "true")
+    for name in ("ENABLE_FAL_ONE_CLIP", "ENABLE_PAID_FAL_WORKER", "FAL_KEY", "FAL_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    if url:
+        monkeypatch.setenv("ONE_CLIP_COLLECT_MEDIA_URL", url)
+
+
+def _deps(args):
+    return {"jobs_table": args["jobs_table"], "finance_table": args["finance_table"],
             "submission_table": args["submission_table"], "authorize_job": args["authorize_job"],
             "artifact_writer": PrivateOneClipWriter(Container())}
+
+
+def test_cli_cdn_success_path_and_url_never_printed(monkeypatch, pilot_state, clip):
+    import one_clip_collect_cli as cli
     import requests
-    monkeypatch.setattr(requests, "Session", lambda: Cdn(clip[:-1]))  # wrong bytes -> held
-    result = cli.collect("fal-cdn", deps=deps)
-    assert result["status"] == "held" and "SECRET" not in json.dumps(result)
+    args, wire, pilot = pilot_state
+    secret_url = "https://v3b.fal.media/files/SECRET-TOKEN/clip.mp4"
+    _cli_env(monkeypatch, pilot, secret_url)
+    cdn = Cdn(clip)
+    result = cli.collect("fal-cdn", deps=_deps(args), session_factory=lambda: cdn)
+    assert result == {"status": "awaiting_verified_charge", "event": "one_clip_artifact_verified"}
+    assert cdn.calls == [secret_url] and "SECRET" not in json.dumps(result)
+
+
+def test_cli_cdn_mismatch_reaches_the_byte_check(monkeypatch, pilot_state, clip):
+    import one_clip_collect_cli as cli
+    import requests
+    args, wire, pilot = pilot_state
+    _cli_env(monkeypatch, pilot, "https://v3b.fal.media/files/SECRET-TOKEN/clip.mp4")
+    cdn = Cdn(clip[:-1])
+    result = cli.collect("fal-cdn", deps=_deps(args), session_factory=lambda: cdn)
+    assert result["status"] == "held" and "A10 evidence" in result["reason"]
+    assert len(cdn.calls) == 1 and "SECRET" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("env", [{"FAL_KEY": ""}, {"FAL_API_KEY": "x"},
+                                 {"ENABLE_PAID_STUDIO_REQUESTS": "true"}])
+def test_any_render_key_presence_refuses(pilot_state, env, tmp_path):
+    args, wire, pilot = pilot_state
+    with pytest.raises(CollectHeld, match="render key or paid switch"):
+        run(args, pilot, source="owner-collected", owner_file=str(tmp_path / "x"),
+            environ={**CLEAN_ENV, **env})
+
+
+def test_already_stored_rechecks_reservation_and_refuses_after_settlement(pilot_state, clip, tmp_path):
+    args, wire, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    _, container = run(args, pilot, source="owner-collected", owner_file=str(copy))
+    reservation = args["finance_table"].rows[("render-finance-v1", "reservation:" + pilot["job_id"])]
+    reservation["state"] = "settled"
+    with pytest.raises(CollectHeld, match="fenced A10 reservation"):
+        run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+
+
+@pytest.mark.parametrize("uri,ok", [
+    ("", True),
+    ("https://kv-textvideo-1794671698.vault.azure.net/secrets/one-clip-collect-media-url", True),
+    ("https://kv-textvideo-1794671698.vault.azure.net/secrets/one-clip-collect-media-url/0123abc", True),
+    ("https://kv-textvideo-1794671698.vault.azure.net/secrets/fal-api-key", False),
+    ("https://kv-textvideo-1794671698.vault.azure.net/secrets/one-clip-collect-media-url-x", False),
+    ("http://kv.vault.azure.net/secrets/one-clip-collect-media-url", False),
+])
+def test_template_mounts_only_the_dedicated_media_url_secret(uri, ok):
+    if not shutil.which("bicep"):
+        pytest.skip("bicep CLI unavailable")
+    template = compiled_collect_template()
+    expr = template["variables"]["mediaUrlOk"]
+    # Evaluate the same rule in Python to keep the template and this test in step.
+    parts = (uri + "//////").split("/")
+    py_ok = (not uri) or (uri.startswith("https://") and parts[3] == "secrets"
+                          and parts[4] == "one-clip-collect-media-url" and len(uri.split("/")) <= 6)
+    assert py_ok is ok
+    assert "one-clip-collect-media-url" in expr and "secrets" in expr

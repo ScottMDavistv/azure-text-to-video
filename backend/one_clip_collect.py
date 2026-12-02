@@ -69,8 +69,9 @@ def _fetch_cdn(media_url, session, pilot):
 
 def collect_pilot_clip(*, enabled=False, source, jobs_table, finance_table, submission_table,
                        authorize_job, artifact_writer, media_url=None, media_session=None,
-                       owner_file=None, environ=None, pilot=PILOT):
+                       owner_file=None, environ=None, pilot=None):
     """Store the A10 clip privately and record the verified artifact. GET-only or offline."""
+    pilot = PILOT if pilot is None else pilot  # read at call time, not definition time
     try:
         return _collect(enabled=enabled, source=source, jobs_table=jobs_table,
                         finance_table=finance_table, submission_table=submission_table,
@@ -91,14 +92,14 @@ def _collect(*, enabled, source, jobs_table, finance_table, submission_table, au
     env = os.environ if environ is None else environ
     # The collect job must run without a render key, and every paid switch must
     # be absent or exactly "false".
-    if env.get("FAL_KEY") or any(env.get(name) not in (None, "", "false") for name in (
+    if "FAL_KEY" in env or "FAL_API_KEY" in env or any(env.get(name) not in (None, "", "false") for name in (
             "ENABLE_PAID_FAL_WORKER", "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING",
             "ENABLE_PAID_STUDIO_REQUESTS")):
         raise CollectHeld("Collect refuses to run with a render key or paid switch set")
     if source not in SOURCES:
         raise CollectHeld("Unknown collect source")
 
-    from fal_one_clip import OneClipHeld, authorized_job, binding, require_binding
+    from fal_one_clip import PROFILE, OneClipHeld, authorized_job, binding, require_binding
     from provider_submission_ledger import read_intent
     from finance_controls import load
     from one_clip_media import persist_verified_bytes
@@ -108,13 +109,6 @@ def _collect(*, enabled, source, jobs_table, finance_table, submission_table, au
         job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
     except OneClipHeld:
         raise CollectHeld("Pilot job scope check failed") from None
-    if job.get("blobName"):
-        # Already collected: verify the stored bytes, never store twice.
-        if (job.get("artifactSha256") != pilot["sha256"] or job.get("artifactBytes") != pilot["bytes"]
-                or artifact_writer.verify(job_id, {"sha256": pilot["sha256"], "bytes": pilot["bytes"]})
-                != job["blobName"]):
-            raise CollectHeld("Stored artifact does not match the A10 evidence")
-        return {"status": "awaiting_verified_charge", "event": "one_clip_collect_already_stored"}
     if job.get("status") != "processing":
         raise CollectHeld("Pilot job is not in the expected processing state")
     expected = binding(job)
@@ -127,8 +121,18 @@ def _collect(*, enabled, source, jobs_table, finance_table, submission_table, au
         raise CollectHeld("Provider request is not the A10 request")
     reservation = load(finance_table, "reservation:" + job_id)
     if (reservation.get("state") != "reserved" or reservation.get("submissionFence") != job_id
-            or reservation.get("projectId") != project_id):
+            or reservation.get("projectId") != project_id or reservation.get("currency") != "USD"
+            or type(reservation.get("reservedCents")) is not int or reservation["reservedCents"] < 50):
         raise CollectHeld("Pilot reservation is not the fenced A10 reservation")
+    if job.get("blobName"):
+        # Already collected: verify the stored bytes, never store twice.
+        if (job.get("artifactSha256") != pilot["sha256"] or job.get("artifactBytes") != pilot["bytes"]
+                or job.get("artifactProfile") != PROFILE
+                or job.get("billingStatus") != "awaiting_verified_charge"
+                or artifact_writer.verify(job_id, {"sha256": pilot["sha256"], "bytes": pilot["bytes"]})
+                != job["blobName"]):
+            raise CollectHeld("Stored artifact does not match the A10 evidence")
+        return {"status": "awaiting_verified_charge", "event": "one_clip_collect_already_stored"}
 
     if source == "fal-cdn":
         if not isinstance(media_url, str) or media_session is None:

@@ -27,9 +27,10 @@ def check():
     env = os.environ
     return {"service": "one-clip-collect", "collect_enabled": collect_enabled(),
             "pilot_job": PILOT["job_id"], "pilot_request": PILOT["request_id"],
-            "render_key_present": bool(env.get("FAL_KEY")),
-            "paid_switches_present": any(env.get(n) for n in (
-                "ENABLE_PAID_FAL_WORKER", "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING")),
+            "render_key_present": "FAL_KEY" in env or "FAL_API_KEY" in env,
+            "paid_switches_on": any(env.get(n) not in (None, "", "false") for n in (
+                "ENABLE_PAID_FAL_WORKER", "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING",
+                "ENABLE_PAID_STUDIO_REQUESTS")),
             "media_url_configured": bool(env.get("ONE_CLIP_COLLECT_MEDIA_URL"))}
 
 
@@ -43,17 +44,21 @@ def production_deps():
             "artifact_writer": PrivateOneClipWriter(get_blob_container_client())}
 
 
-def collect(source, owner_file=None, deps=None):
+def _session():
+    import requests
+    session = requests.Session()
+    session.trust_env = False  # no proxy or netrc credentials from the environment
+    return session
+
+
+def collect(source, owner_file=None, deps=None, session_factory=_session):
     from one_clip_collect import CollectHeld, collect_pilot_clip
     try:
         deps = deps if deps is not None else production_deps()
         extra = {}
         if source == "fal-cdn":
-            import requests
-            session = requests.Session()
-            session.trust_env = False
             extra = {"media_url": os.environ.get("ONE_CLIP_COLLECT_MEDIA_URL"),
-                     "media_session": session}
+                     "media_session": session_factory()}
         else:
             extra = {"owner_file": owner_file}
         result = collect_pilot_clip(enabled=True, source=source, **deps, **extra)
