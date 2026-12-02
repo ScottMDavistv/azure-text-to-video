@@ -4,8 +4,10 @@
 // synthetic_worker_cli refuses unless the dedicated synthetic queue is set.
 //
 // Deploying it is a separately approved Azure apply into the private
-// environment (A18). It runs on a one-minute schedule only while enabled;
-// each run handles at most one message and exits when the queue is empty.
+// environment (A18). It runs on a one-minute schedule only while enabled (only
+// during an approved test window); each execution handles at most one message
+// and exits when the queue is empty. Executions can overlap; the conditional
+// claim in synthetic_attempts makes each job render at most once.
 
 @description('Deployment location')
 param location string = resourceGroup().location
@@ -58,7 +60,8 @@ resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDe
     environmentId: environment.id
     workloadProfileName: 'Consumption'
     configuration: {
-      // Disabled: Manual (never starts by itself). Enabled: every minute, one at a time.
+      // Disabled: Manual (never starts by itself). Enabled: a new execution every
+      // minute, one replica each (executions may overlap; claims are conditional).
       triggerType: enableSchedule == 'true' ? 'Schedule' : 'Manual'
       scheduleTriggerConfig: enableSchedule == 'true' ? {
         cronExpression: '*/1 * * * *'

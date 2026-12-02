@@ -237,3 +237,6 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
 }
 
 output backendAppId string = backendApp.id
+// R4 A25: the Studio journey is only reachable from the owner's browser when
+// external owner-IP ingress (and so CORS) is on as well.
+output studioReachable bool = journeyOn && externalIngress
