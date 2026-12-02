@@ -219,7 +219,7 @@ def test_evidence_reader_survives_cleanup():  # H3
 
 def test_one_capped_cost_estimate_and_hard_window_end():  # M5
     section = DOC.split("## 7.")[1].split("## 8.")[0]
-    assert "$5.00 per window day, all in" in section
+    assert "$6.50 for a one-day window, all in" in section and "**≤ $6.50**" in section
     assert "$2–3" not in DOC and "$65–70" not in DOC
     assert "windowEndUtc" in section and "at most 24 hours" in section
     assert "Shutdown is verified" in section

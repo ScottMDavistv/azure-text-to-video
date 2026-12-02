@@ -11,6 +11,7 @@ param storageAccountName string = 'sttextvideo1794671698'
 @description('Studio journey data: private video container, jobs table, synthetic-only queue')
 param videoContainerName string = 'videos'
 param jobsTableName string = 'VideoJobs'
+@allowed(['textvideo-synthetic'])
 param syntheticQueueName string = 'textvideo-synthetic'
 
 @description('Existing API identity (Studio routes)')
