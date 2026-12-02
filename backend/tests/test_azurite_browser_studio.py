@@ -392,9 +392,14 @@ def test_failed_save_and_failed_readback_cannot_be_acknowledged(studio):
     expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_disabled()
     block["reads"] = False
     page.get_by_role("button", name="Reload the draft from the server").click()
-    expect(page.get_by_role("button", name="I have reviewed the reloaded draft")).to_be_visible()
+    # Re-review 2, R4-04: the server never got the suggestion, so the editor
+    # shows the attempted correction as unsaved text (not the old prompt).
+    editor = page.get_by_label("Draft prompt (exactly as it will be used)")
+    expect(editor).to_have_value("Morning light over a lake")
     expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_disabled()
-    page.get_by_role("button", name="I have reviewed the reloaded draft").click()
+    page.unroute("**/draft")
+    page.get_by_role("button", name="Save changes to draft").click()
+    expect(editor).to_have_value("Morning light over a lake")
     expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_enabled()
 
 

@@ -638,3 +638,32 @@ def test_malformed_claim_timestamp_is_treated_as_expired_not_a_500(api, clock):
     [key] = [k for k in table.rows if k[1].startswith("~dedupe:")]
     table.rows[key]["createdAtEpoch"] = "not-a-number"
     assert client.post(f"/projects/{PID}/jobs", json={"prompt": "Bad stamp"}).status_code == 201
+
+
+# --- ChatGPT re-review 2, R4-03: a keyed replay resolves its own operation first --
+
+def test_keyed_replay_after_a_confirmed_second_create_returns_the_original(api, clock):
+    # 1. Original keyed create commits but its reply is lost.
+    # 2. The owner confirms "create another" (same prompt): the claim now
+    #    points at the second job.
+    # 3. The original operation is replayed: it must get ITS job back, never
+    #    "duplicate", so Studio does not drop a stored draft.
+    client, table, _ = api
+    op = str(uuid4())
+    original = client.post(f"/projects/{PID}/jobs", json={"prompt": "Lost reply", "operation_id": op}).json()
+    second = create(client, prompt="Lost reply", confirm_duplicate=True)
+    assert second["job_id"] != original["job_id"]
+    real_get = table.get_entity
+    calls = {"n": 0}
+
+    def miss_first_lookup(*, partition_key, row_key):
+        # The replay's first by-ID lookup races the original commit and misses.
+        if partition_key == "video" and row_key == original["job_id"] and calls["n"] == 0:
+            calls["n"] += 1
+            raise ResourceNotFoundError("not yet visible")
+        return real_get(partition_key=partition_key, row_key=row_key)
+    table.get_entity = miss_first_lookup
+    replay = client.post(f"/projects/{PID}/jobs", json={"prompt": "Lost reply", "operation_id": op})
+    table.get_entity = real_get
+    assert replay.status_code == 201 and replay.json()["job_id"] == original["job_id"]
+    assert len(video_rows(table)) == 2
