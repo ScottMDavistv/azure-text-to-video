@@ -11,8 +11,13 @@
 @description('Deployment location')
 param location string = resourceGroup().location
 
-@description('Private Container Apps environment (A18)')
+@description('Private Container Apps environment (A18); the worker never runs in the old environment')
+@allowed(['cae-textvideo-priv'])
 param environmentName string = 'cae-textvideo-priv'
+
+@description('Worker job name: a new resource in the private environment (A18-H2)')
+@allowed(['caj-textvideo-synthetic-priv'])
+param workerJobName string = 'caj-textvideo-synthetic-priv'
 
 @description('Synthetic worker identity from roles-private.bicep (queue processor, video blob, jobs table, AcrPull only)')
 param identityName string = 'id-textvideo-synthetic-worker'
@@ -26,6 +31,8 @@ param registryServer string = 'acrtextvideo1794671698.azurecr.io'
 param storageAccountName string = 'sttextvideo1794671698'
 param jobsTableName string = 'VideoJobs'
 param videoContainerName string = 'videos'
+@description('One canonical synthetic queue shared with backend-app.bicep and roles-private.bicep (verdict A25-M4)')
+@allowed(['textvideo-synthetic'])
 param syntheticQueueName string = 'textvideo-synthetic'
 
 
@@ -44,7 +51,7 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' 
 }
 
 resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDedicated) {
-  name: 'job-textvideo-synthetic'
+  name: workerJobName
   location: location
   identity: {
     type: 'UserAssigned'
@@ -108,4 +115,6 @@ resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDe
   }
 }
 
+output syntheticQueueName string = (imageIsPinned && queueIsDedicated) ? syntheticQueueName : ''
+output triggerType string = (imageIsPinned && queueIsDedicated) ? 'Manual' : ''
 output syntheticWorkerJobName string = (imageIsPinned && queueIsDedicated) ? worker.name : 'NOT_DEPLOYED_IMAGE_OR_QUEUE_INVALID'

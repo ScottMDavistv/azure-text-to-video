@@ -49,7 +49,8 @@ param oneClipIntakeOwnerId string = ''
 @allowed(['false', 'true'])
 param enableStudioJourney string = 'false'
 
-@description('Dedicated synthetic-only queue (never the legacy jobs queue)')
+@description('Dedicated synthetic-only queue. One canonical name shared with synthetic-worker-job.bicep and roles-private.bicep (verdict A25-M4)')
+@allowed(['textvideo-synthetic'])
 param syntheticQueueName string = 'textvideo-synthetic'
 
 @description('The one browser origin allowed by CORS when the Studio journey is on (Studio runs locally for the owner)')
@@ -72,7 +73,10 @@ var journeyOn = enableProjectRoutes == 'true' && enableStudioJourney == 'true' &
 // R4 (ChatGPT A25-H2): the Studio journey profile can never coexist with the
 // R3 paid one-clip intake or the legacy service-token /jobs path. Asking for
 // both deploys nothing.
-var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth)
+// R4 (A18-H2): the Studio journey runs only as a NEW app in the private
+// environment; it is never a same-name redeploy of the old API, which stays
+// the rollback target.
+var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth || containerAppsEnvironmentName != 'cae-textvideo-priv' || backendAppName == 'ca-textvideo-api-dev')
 var deployApi = apiImageIsPinned && !journeyConflict
 
 // Ingress: exactly one canonical IPv4 address as a /32, or internal-only. Explicitly IPv4: no ':'
@@ -248,7 +252,10 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
   }
 }
 
-output backendAppId string = deployApi ? backendApp.id : (!apiImageIsPinned ? 'NOT_DEPLOYED_IMAGE_NOT_DIGEST_PINNED' : 'NOT_DEPLOYED_JOURNEY_CONFLICTS_WITH_INTAKE_OR_LEGACY_TOKEN')
+output backendAppId string = deployApi ? backendApp.id : (!apiImageIsPinned ? 'NOT_DEPLOYED_IMAGE_NOT_DIGEST_PINNED' : 'NOT_DEPLOYED_JOURNEY_CONFLICT_INTAKE_LEGACY_OR_NOT_PRIVATE')
+// R4 (A25-M4): the queue the API will send to, for the owner script to compare
+// with the worker job's read-back. Empty when the journey is off.
+output syntheticQueueName string = deployApi && journeyOn ? syntheticQueueName : ''
 // R4 A25: the Studio journey is only reachable from the owner's browser when
 // external owner-IP ingress (and so CORS) is on as well.
 output studioReachable bool = journeyOn && externalIngress
