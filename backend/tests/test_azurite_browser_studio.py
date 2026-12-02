@@ -372,3 +372,38 @@ def test_same_prompt_within_a_minute_asks_before_creating_another(studio):
     assert again.value.status == 201 and again.value.json()["job_id"] != first_id
     jobs = [e for e in table.query_entities("PartitionKey eq 'video'") if e.get("prompt") == prompt]
     assert len(jobs) == 2
+
+
+def test_failed_save_and_failed_readback_cannot_be_acknowledged(studio):
+    # ChatGPT R4-04: only a successful same-session read unlocks review.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Morning lihgt over a lake")
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    block = {"reads": True}
+    page.route("**/draft", lambda route: route.abort())
+    page.route("**/jobs/*", lambda route: route.abort() if block["reads"] and route.request.method == "GET"
+               else route.continue_())
+    page.get_by_role("button", name="Use “light”").click()
+    expect(page.get_by_role("button", name="Reload the draft from the server")).to_be_visible()
+    expect(page.get_by_role("button", name="I have reviewed the reloaded draft")).to_have_count(0)
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_disabled()
+    block["reads"] = False
+    page.get_by_role("button", name="Reload the draft from the server").click()
+    expect(page.get_by_role("button", name="I have reviewed the reloaded draft")).to_be_visible()
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_disabled()
+    page.get_by_role("button", name="I have reviewed the reloaded draft").click()
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_enabled()
+
+
+def test_duplicate_dialog_focuses_the_safe_action(studio):
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Focus check prompt")
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("button", name="Open the earlier job")).to_be_focused()

@@ -82,61 +82,81 @@ def exact_prompt(prompt):
     return prompt
 
 DUPLICATE_WINDOW_SECONDS = 60
-DUPLICATE_PARTITION = "create-dedupe"
+# Claim rows live in the job partition so the claim and the job commit in ONE
+# entity-group transaction (ChatGPT R4-02). Their RowKeys start with "~", which
+# sorts after every UUID job RowKey; job listings stop before "~".
+CLAIM_PREFIX = "~dedupe:"
+
+
+class DuplicatePrompt(Exception):
+    def __init__(self, info):
+        super().__init__("duplicate")
+        self.info = info
+
+
+class ClaimContention(Exception):
+    pass
+
 
 def duplicate_key(project_id, user_id, prompt_sha256):
-    return f"{project_id}:{user_id}:{prompt_sha256}"
+    return f"{CLAIM_PREFIX}{project_id}:{user_id}:{prompt_sha256}"
 
-def claim_prompt(table, project_id, user_id, prompt_sha256, job_id, *, confirmed, now=None):
+
+def create_job_with_claim(table, job, project_id, user_id, *, confirmed, now=None):
     """Scott 2026-12-02: one create per user, project and exact prompt per 60 s
-    unless the user confirms. Returns None when this create may proceed, or the
-    earlier job's {job_id, seconds_ago} when the user must be asked first.
+    unless the user confirms.
 
-    The claim is a create-only/ETag-conditional row written BEFORE the job, so
-    two tabs or a double-click cannot both pass: the loser re-reads the claim
-    and is asked. A claim whose job never got written (failed create) is
-    ignored. The same operation (same deterministic job ID) is never a
-    duplicate of itself, so keyed replays keep working.
+    The job row and its claim row are written in one atomic transaction, so a
+    claim never exists without its job and a writer can never be superseded
+    mid-flight (ChatGPT R4-02). A confirmed create that fails leaves the
+    previous claim untouched. Returns "created", or "exists" when this exact
+    job row already exists (keyed replay); raises DuplicatePrompt or
+    ClaimContention.
     """
     import time
-    from azure.data.tables import UpdateMode
+    from azure.data.tables import TableTransactionError, UpdateMode
     from jobs import JobTransitionConflict, concurrency_etag
     now = time.time() if now is None else now
-    key = duplicate_key(project_id, user_id, prompt_sha256)
-    claim = {"PartitionKey": DUPLICATE_PARTITION, "RowKey": key,
-             "jobId": job_id, "createdAtEpoch": now}
+    key = duplicate_key(project_id, user_id, job["promptSha256"])
+    claim = {"PartitionKey": "video", "RowKey": key, "rowKind": "create-dedupe",
+             "jobId": job["RowKey"], "createdAtEpoch": now}
     for _ in range(3):
         try:
-            prior = table.get_entity(partition_key=DUPLICATE_PARTITION, row_key=key)
+            prior = table.get_entity(partition_key="video", row_key=key)
         except ResourceNotFoundError:
+            prior = None
+        if prior is not None and prior.get("jobId") != job["RowKey"] and not confirmed:
+            age = now - float(prior.get("createdAtEpoch", 0))
+            # Clock skew: a claim that appears to be from the near future is
+            # still recent (R4-02); only a wildly future value is ignored.
+            if -DUPLICATE_WINDOW_SECONDS <= age < DUPLICATE_WINDOW_SECONDS:
+                try:
+                    table.get_entity(partition_key="video", row_key=prior["jobId"])
+                    raise DuplicatePrompt({"job_id": prior["jobId"], "seconds_ago": max(0, int(age))})
+                except ResourceNotFoundError:
+                    pass  # the earlier job was removed since; nothing to open
+        if prior is None:
+            claim_op = ("create", claim)
+        else:
             try:
-                table.create_entity(entity=claim)
-                return None
-            except ResourceExistsError:
-                continue  # another create claimed it first; re-read
-        prior_job = prior.get("jobId")
-        if prior_job == job_id:
-            return None  # same operation replaying
-        age = now - float(prior.get("createdAtEpoch", 0))
-        if not confirmed and 0 <= age < DUPLICATE_WINDOW_SECONDS:
+                etag = concurrency_etag(prior)
+            except JobTransitionConflict:
+                raise ClaimContention() from None
+            claim_op = ("update", claim, {"mode": UpdateMode.REPLACE, "etag": etag,
+                                          "match_condition": MatchConditions.IfNotModified})
+        try:
+            table.submit_transaction([("create", job), claim_op])
+            return "created"
+        except TableTransactionError as exc:
+            if getattr(exc, "status_code", None) not in (409, 412):
+                raise
             try:
-                table.get_entity(partition_key="video", row_key=prior_job)
-                return {"job_id": prior_job, "seconds_ago": int(age)}
+                table.get_entity(partition_key="video", row_key=job["RowKey"])
+                return "exists"  # this job row is already stored: keyed replay
             except ResourceNotFoundError:
-                pass  # the earlier create never stored its job: not a duplicate
-        try:
-            etag = concurrency_etag(prior)
-        except JobTransitionConflict:
-            raise HTTPException(503, "Duplicate check unavailable") from None
-        try:
-            table.update_entity(entity=claim, mode=UpdateMode.REPLACE, etag=etag,
-                                match_condition=MatchConditions.IfNotModified)
-            return None
-        except AzureError as exc:
-            if getattr(exc, "status_code", None) in (409, 412):
-                continue  # lost the race; re-read
-            raise
-    raise HTTPException(409, "Another request for this prompt is in progress; try again")
+                continue  # the claim moved under us; re-read and decide again
+    raise ClaimContention()
+
 
 # Versioned, public namespace; not a secret or an authorization boundary.
 CREATE_OPERATION_NAMESPACE = UUID("495bc78b-d6ab-4805-a609-53b7cba53572")
@@ -253,16 +273,23 @@ def create_project_job(project_id: UUID, request: PromptRequest,
                 existing = table.get_entity(partition_key="video", row_key=str(job_id))
             except ResourceNotFoundError:
                 existing = None
-        if existing is None:
-            duplicate = claim_prompt(table, pid, actor.user_id, job["promptSha256"], str(job_id),
-                                     confirmed=request.confirm_duplicate)
-            if duplicate is not None:
+        try:
+            if existing is not None:
+                raise ResourceExistsError("keyed replay")
+            try:
+                outcome = create_job_with_claim(table, job, pid, actor.user_id,
+                                                confirmed=request.confirm_duplicate)
+            except DuplicatePrompt as dup:
                 raise HTTPException(409, {"code": "duplicate_recent_prompt",
                                           "message": "You sent this exact prompt moments ago.",
-                                          "window_seconds": DUPLICATE_WINDOW_SECONDS, **duplicate})
-        try:
-            # Create-only, never upsert: concurrent attempts cannot replace a row.
-            table.create_entity(entity=job)
+                                          "window_seconds": DUPLICATE_WINDOW_SECONDS,
+                                          **dup.info}) from None
+            except ClaimContention:
+                # Definite no-write for this request (R4-03): typed, retryable.
+                raise HTTPException(409, {"code": "duplicate_check_contention",
+                                          "message": "Another request for this prompt is in progress; try again."}) from None
+            if outcome == "exists":
+                raise ResourceExistsError("keyed replay")
         except ResourceExistsError:
             if operation_id is None:
                 raise

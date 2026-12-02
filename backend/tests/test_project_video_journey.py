@@ -74,8 +74,8 @@ def test_authorized_creation_records_server_identity_not_caller_fields(enabled):
         response = routes.create_project_job(
             PID, routes.PromptRequest(prompt="  Morning light  "),
             authorization="Bearer signed")
-    [entity] = [c.kwargs["entity"] for c in table.create_entity.call_args_list
-                if c.kwargs["entity"]["PartitionKey"] == "video"]
+    [operations] = [c.args[0] for c in table.submit_transaction.call_args_list]
+    [entity] = [op[1] for op in operations if not op[1]["RowKey"].startswith("~")]
     assert entity["createdBy"] == UID
     assert entity["projectId"] == PID
     # R4 A21/A22: exact text stored, starts as a draft.

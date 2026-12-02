@@ -12,7 +12,7 @@ const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const initialProject = import.meta.env.VITE_VIDEO_PROJECT_ID?.trim() || ''
 const pollInterval = 3000
 const statusDeadline = 10000
-type PendingCreation = Readonly<{ project: string; account: string; prompt: string; operationId: string; retried: boolean }>
+type PendingCreation = Readonly<{ project: string; account: string; prompt: string; operationId: string; retried: boolean; confirmDuplicate: boolean }>
 
 function displayError(error: unknown): string {
   if (error instanceof Error && (
@@ -57,7 +57,11 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [answers, setAnswers] = useState<{ key: string; responses: ReadonlyMap<string, QuestionResponse> }>(() => ({ key: '', responses: new Map() }))
   const [vocabulary, setVocabulary] = useState<{ project: string; terms: string[]; status: 'project' | 'none' | 'unavailable' } | null>(null)
   const [spellingUnavailable, setSpellingUnavailable] = useState(false)
-  const [needsReview, setNeedsReview] = useState(false)
+  // R4-04: after an uncertain save, 'readback' = must reload from the server
+  // first; 'review' = reloaded, owner must review. Only a successful
+  // same-session read moves 'readback' to 'review'.
+  const [reviewState, setReviewState] = useState<null | 'readback' | 'review'>(null)
+  const needsReview = reviewState !== null
   const errorSummary = useRef<HTMLParagraphElement | null>(null)
   const jobStatusHeading = useRef<HTMLHeadingElement | null>(null)
   const generation = useRef(0)
@@ -182,6 +186,12 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
 
   // Scott 2026-12-02: the same exact prompt within 60 s is asked first.
   const [duplicate, setDuplicate] = useState<{ project: string; prompt: string; job_id: string; seconds_ago: number } | null>(null)
+  // R4-16: the question is about the last 60 s; it closes itself after that.
+  useEffect(() => {
+    if (!duplicate) return
+    const timer = setTimeout(() => setDuplicate(null), 60_000)
+    return () => clearTimeout(timer)
+  }, [duplicate])
   async function create(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
     await startCreation(false)
@@ -200,7 +210,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       setDraftText(found.prompt)
       setDismissed(new Set())
       setAnswers({ key: '', responses: new Map() })
-      setNeedsReview(false)
+      setReviewState(null)
     } catch (cause) {
       if (task.current()) setError(displayError(cause))
     } finally {
@@ -217,7 +227,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     } catch (cause) { setError(displayError(cause)); return }
     const project = validateProjectId(projectId)
     const pending: PendingCreation = Object.freeze({ project, account: accountIdentity!,
-      prompt, operationId: crypto.randomUUID(), retried: false })
+      prompt, operationId: crypto.randomUUID(), retried: false, confirmDuplicate })
     rememberCreation(pending)
     const task = begin()
     setBusy(true)
@@ -238,7 +248,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       setDraftText(created.prompt)
       setDismissed(new Set())
       setAnswers({ key: '', responses: new Map() })
-      setNeedsReview(false)
+      setReviewState(null)
       // R4 A22: a new request is a draft. Nothing queues until the owner
       // reviews it and confirms the prompt, duration and estimate.
     } catch (cause) {
@@ -279,7 +289,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         throw new Error('Authentication session changed')
       }
       const recovered = await api.submit(pending.project, pending.prompt,
-        task.controller.signal, pending.operationId, { recovery: true })
+        task.controller.signal, pending.operationId, { recovery: true, confirmDuplicate: pending.confirmDuplicate })
       if (!task.current() || (await getSignedInAccount())?.homeAccountId !== pending.account) return
       forgetCreation(pending)
       setUncertainProjects(previous => {
@@ -375,7 +385,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         setJob(revised)
         setDraftText(current => current === nextPrompt || current === startText ? revised.prompt : current)
         setDismissed(new Set())
-        setNeedsReview(false)
+        setReviewState(null)
         // The new draft version starts with no answers (answersKey changed).
       }
     } catch (cause) {
@@ -383,13 +393,15 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       // Verdict M5: never claim the draft is unchanged when the outcome is
       // unknown. Read the draft back with the same sign-in and make the owner
       // review what the server actually holds before confirming.
-      setNeedsReview(true)
+      setReviewState('readback')
+      setAnswers({ key: '', responses: new Map() })  // answers must be given again
       let readBack: VideoJob | null
       try { readBack = await api.status(project, draft.job_id, task.controller.signal) } catch { readBack = null }
       if (!task.current()) return
       if (readBack) {
         const serverPrompt = readBack.prompt
         setJob(readBack)
+        setReviewState('review')
         // Follow the server only when it has this save and the editor was not
         // touched since; otherwise keep the owner's text as unsaved.
         setDraftText(current => serverPrompt === nextPrompt && (current === nextPrompt || current === startText) ? serverPrompt : current)
@@ -397,8 +409,28 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           (serverPrompt === nextPrompt ? ' The server has your edit.' : ' Your edit is kept below as unsaved text.') +
           ' Review the draft and answer the questions again before confirming.')
       } else {
-        setError(displayError(cause) + ' The save outcome is unknown and the draft could not be reloaded. Do not confirm; reload the job status first.')
+        setError(displayError(cause) + ' The save outcome is unknown and the draft could not be reloaded. Reload it before reviewing or confirming.')
       }
+    } finally {
+      if (task.current()) { setBusy(false); inFlight.current = null }
+    }
+  }
+  async function reloadDraft() {
+    if (inFlight.current || !draft || reviewState !== 'readback') return
+    const project = projectId
+    const task = begin()
+    setBusy(true)
+    try {
+      const readBack = await api.status(project, draft.job_id, task.controller.signal)
+      if (!task.current()) return
+      setJob(readBack)
+      setDraftText(readBack.prompt)
+      setDismissed(new Set())
+      setAnswers({ key: '', responses: new Map() })
+      setReviewState('review')
+      setError('The draft was reloaded from the server. Review it and answer the questions again before confirming.')
+    } catch (cause) {
+      if (task.current()) setError(displayError(cause) + ' The draft could not be reloaded; try again.')
     } finally {
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
@@ -459,7 +491,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           <h3 id="duplicate-heading">Run the same prompt again?</h3>
           <p>You submitted this exact prompt {duplicate.seconds_ago} seconds ago. Nothing new was created.</p>
           <div className="actions">
-            <button type="button" className="primary" disabled={busy} onClick={openEarlierJob}>Open the earlier job</button>
+            <button type="button" className="primary" autoFocus disabled={busy} onClick={openEarlierJob}>Open the earlier job</button>
             <button type="button" className="secondary" disabled={busy || !accountIdentity} onClick={() => void startCreation(true)}>Yes, create another</button>
             <button type="button" className="secondary" disabled={busy} onClick={() => setDuplicate(null)}>Cancel</button>
           </div>
@@ -496,7 +528,8 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           <dt>Duration</dt><dd>{draft.duration_s} seconds{draft.profile === 'synthetic-300s' ? ' (synthetic test video)' : ''}</dd>
           <dt>Estimated provider cost</dt><dd>${((draft.estimated_cents ?? 0) / 100).toFixed(2)}</dd>
         </dl>
-        {needsReview ? <button type="button" className="secondary" disabled={busy || draftText !== draft.prompt} onClick={() => setNeedsReview(false)}>I have reviewed the reloaded draft</button> : null}
+        {reviewState === 'readback' ? <button type="button" className="secondary" disabled={busy} onClick={() => void reloadDraft()}>Reload the draft from the server</button> : null}
+        {reviewState === 'review' ? <button type="button" className="secondary" disabled={busy || draftText !== draft.prompt} onClick={() => setReviewState(null)}>I have reviewed the reloaded draft</button> : null}
         <button type="button" className="primary" disabled={busy || needsReview || !questionsReady || draftText !== draft.prompt} onClick={confirmAndQueue}>Confirm prompt, duration and estimate</button>
       </section> : null}
       <section className="panel" aria-labelledby="secure-job-heading">
