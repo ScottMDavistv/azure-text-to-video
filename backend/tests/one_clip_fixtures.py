@@ -80,6 +80,7 @@ def context(monkeypatch):
 def settlement_env(monkeypatch):
     """R4: settlement runs with its own switch and every render/paid switch off."""
     monkeypatch.setenv('ENABLE_ONE_CLIP_SETTLEMENT', 'true')
-    for name in ('ENABLE_FAL_ONE_CLIP', 'ENABLE_PAID_FAL_WORKER', 'FAL_KEY', 'FAL_API_KEY',
-                 'ENABLE_LIVE_VIDEO_RENDERING', 'ENABLE_WORKER_CONSUMPTION'):
+    from worker_readiness import (SETTLEMENT_PROHIBITED_CREDENTIALS, SETTLEMENT_PROHIBITED_SWITCHES,
+                                  SETTLEMENT_PROVIDER_SETTINGS)
+    for name in SETTLEMENT_PROHIBITED_SWITCHES + SETTLEMENT_PROHIBITED_CREDENTIALS + SETTLEMENT_PROVIDER_SETTINGS:
         monkeypatch.delenv(name, raising=False)

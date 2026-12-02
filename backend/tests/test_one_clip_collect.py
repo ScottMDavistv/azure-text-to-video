@@ -369,3 +369,128 @@ def test_already_stored_rechecks_reservation_and_refuses_after_settlement(pilot_
         run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
 
 
+
+
+# --- ChatGPT re-review R4-14: bounded, link-free, non-blocking owner-file read --
+import os
+from one_clip_collect import CollectSourceGap, _read_owner_file
+
+
+def _pilot_for(data):
+    return {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def test_owner_file_read_refuses_a_fifo_without_blocking(tmp_path):
+    fifo = tmp_path / "clip.mp4"
+    os.mkfifo(fifo)
+    with pytest.raises(CollectSourceGap):
+        _read_owner_file(str(fifo), {"bytes": 10, "sha256": "0" * 64})
+
+
+def test_owner_file_read_refuses_a_link_in_a_parent_directory(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "clip.mp4").write_bytes(b"x" * 10)
+    (tmp_path / "linked").symlink_to(real, target_is_directory=True)
+    with pytest.raises(CollectSourceGap, match="no links"):
+        _read_owner_file(str(tmp_path / "linked" / "clip.mp4"), _pilot_for(b"x" * 10))
+
+
+def test_owner_file_read_refuses_relative_paths_and_wrong_size_before_reading(tmp_path, monkeypatch):
+    (tmp_path / "clip.mp4").write_bytes(b"x" * 11)
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(CollectSourceGap, match="absolute"):
+        _read_owner_file("clip.mp4", _pilot_for(b"x" * 11))
+    with pytest.raises(CollectSourceGap, match="size"):
+        _read_owner_file(str(tmp_path / "clip.mp4"), _pilot_for(b"x" * 10))
+
+
+def test_owner_file_read_accepts_the_exact_file(tmp_path):
+    (tmp_path / "clip.mp4").write_bytes(b"y" * 12)
+    assert _read_owner_file(str(tmp_path / "clip.mp4"), _pilot_for(b"y" * 12)) == b"y" * 12
+
+
+# --- ChatGPT re-review R4-06: owner-file collect bound to exact targets ---------
+import base64 as _b64
+import json as _json
+import one_clip_collect_cli as _cli
+
+OWNER_OID = "d707e5a8-c225-40f3-a3c2-978ab90114b7"
+
+
+class _Cred:
+    def __init__(self, oid):
+        body = _b64.urlsafe_b64encode(_json.dumps({"oid": oid}).encode()).decode().rstrip("=")
+        self.token = "e30." + body + ".sig"
+
+    def get_token(self, scope):
+        assert scope == "https://storage.azure.com/.default"
+        return type("T", (), {"token": self.token})()
+
+
+def test_owner_file_deps_bind_principal_and_targets(pilot_state):
+    args, _, _ = pilot_state
+    deps = _cli.owner_file_deps(OWNER_OID, environ={}, credential=_Cred(OWNER_OID),
+                                clients=(args["jobs_table"], Container()))
+    assert set(deps) == {"jobs_table", "finance_table", "submission_table", "authorize_job",
+                         "artifact_writer"}
+    assert _cli.OWNER_COLLECT_TARGET == {"account": "sttextvideo1794671698", "table": "VideoJobs",
+                                         "container": "oneclip-pilot"}
+
+
+@pytest.mark.parametrize("oid,cred_oid,env,reason", [
+    (OWNER_OID, "00000000-0000-0000-0000-000000000001", {}, "not the approved owner"),
+    ("not-a-uuid", OWNER_OID, {}, "principal required"),
+    (OWNER_OID, OWNER_OID, {"AZURE_STORAGE_ACCOUNT": "stother"}, "differs"),
+    (OWNER_OID, OWNER_OID, {"AZURE_JOBS_TABLE": "OtherJobs"}, "differs"),
+    (OWNER_OID, OWNER_OID, {"AZURE_BLOB_CONTAINER": "videos"}, "differs"),
+])
+def test_owner_file_deps_refuse_drift_before_any_storage_client(oid, cred_oid, env, reason):
+    with pytest.raises(collect.CollectHeld, match=reason):
+        _cli.owner_file_deps(oid, environ=env, credential=_Cred(cred_oid),
+                             clients=(object(), object()))
+
+
+def test_owner_collected_cli_requires_the_principal(capsys):
+    code = _cli.main(["--collect-only", "--source", "owner-collected", "--owner-file", "/x.mp4"])
+    assert code == _cli.EXIT_USAGE
+    assert "principal" in _json.loads(capsys.readouterr().out)["reason"]
+
+
+def test_lost_blob_write_ack_is_resolved_by_reading_the_blob_back(pilot_state, clip, tmp_path):
+    # The upload commits but its reply is lost: the writer reads the exact
+    # blob back, verifies bytes and hash, and records the row. One write only.
+    args, wire, pilot = pilot_state
+    copy = tmp_path / "clip.mp4"
+    copy.write_bytes(clip)
+    container = Container()
+    container.lost = True
+    result, _ = run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+    assert result["status"] == "awaiting_verified_charge" and container.writes == 1
+    container.lost = False
+    again, _ = run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+    assert again["event"] == "one_clip_collect_already_stored" and container.writes == 1
+    assert sum(c[0] == "POST" for c in wire.calls) == 1
+
+
+def test_lost_row_write_ack_is_uncertain_then_reads_back_as_already_stored(pilot_state, clip, tmp_path):
+    from azure.core.exceptions import ServiceResponseError
+    args, wire, pilot = pilot_state
+    copy = tmp_path / "clip.mp4"
+    copy.write_bytes(clip)
+    container = Container()
+    table = args["jobs_table"]
+    original = table.update_entity
+
+    def lose_ack(*a, **k):
+        original(*a, **k)            # the row update commits ...
+        raise ServiceResponseError("synthetic lost acknowledgement")   # ... the reply is lost
+    table.update_entity = lose_ack
+    try:
+        with pytest.raises(collect.CollectHeld, match="uncertain"):
+            run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+    finally:
+        table.update_entity = original
+    result, _ = run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+    assert result["event"] == "one_clip_collect_already_stored" and container.writes == 1
+    assert sum(c[0] == "POST" for c in wire.calls) == 1

@@ -182,3 +182,53 @@ def test_settlement_refuses_any_render_switch_or_render_credential(clean, name):
     assert wr.one_clip_readiness("settlement", KEYS)["ready_for_live_execution"] is True
     clean.setenv(name, "true" if name.startswith("ENABLE") else "offline-fixture-not-a-key")
     assert wr.one_clip_readiness("settlement", KEYS)["ready_for_live_execution"] is False
+
+
+# --- ChatGPT re-review R4-13: every prohibited switch, checked on its own -------
+import worker_readiness as _wr
+
+_KEYS = ("offline-billing-fixture-not-a-key", "offline-requests-fixture-not-a-key")
+
+
+def _clean_settlement(monkeypatch):
+    for name in (_wr.SETTLEMENT_PROHIBITED_SWITCHES + _wr.SETTLEMENT_PROHIBITED_CREDENTIALS
+                 + _wr.SETTLEMENT_PROVIDER_SETTINGS):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ENABLE_ONE_CLIP_SETTLEMENT", "true")
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "stofflinefixture")
+
+
+def test_clean_settlement_process_is_ready(monkeypatch):
+    _clean_settlement(monkeypatch)
+    assert _wr.one_clip_readiness("settlement", _KEYS)["ready_for_live_execution"] is True
+
+
+@pytest.mark.parametrize("name", _wr.SETTLEMENT_PROHIBITED_SWITCHES)
+@pytest.mark.parametrize("value", ["true", "1", "yes", "TRUE"])
+def test_each_prohibited_switch_blocks_settlement(monkeypatch, name, value):
+    _clean_settlement(monkeypatch)
+    monkeypatch.setenv(name, value)
+    assert _wr.one_clip_readiness("settlement", _KEYS)["ready_for_live_execution"] is False
+
+
+@pytest.mark.parametrize("name", _wr.SETTLEMENT_PROHIBITED_CREDENTIALS)
+def test_each_render_credential_blocks_settlement(monkeypatch, name):
+    _clean_settlement(monkeypatch)
+    monkeypatch.setenv(name, "offline-fixture-not-a-key")
+    assert _wr.one_clip_readiness("settlement", _KEYS)["ready_for_live_execution"] is False
+
+
+@pytest.mark.parametrize("name", _wr.SETTLEMENT_PROVIDER_SETTINGS)
+def test_a_live_provider_setting_blocks_settlement(monkeypatch, name):
+    _clean_settlement(monkeypatch)
+    monkeypatch.setenv(name, "fal")
+    assert _wr.one_clip_readiness("settlement", _KEYS)["ready_for_live_execution"] is False
+    monkeypatch.setenv(name, "disabled")
+    assert _wr.one_clip_readiness("settlement", _KEYS)["ready_for_live_execution"] is True
+
+
+def test_explicit_false_counts_as_off(monkeypatch):
+    _clean_settlement(monkeypatch)
+    for name in _wr.SETTLEMENT_PROHIBITED_SWITCHES:
+        monkeypatch.setenv(name, "false")
+    assert _wr.one_clip_readiness("settlement", _KEYS)["ready_for_live_execution"] is True

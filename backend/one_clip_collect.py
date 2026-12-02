@@ -50,9 +50,9 @@ def preflight(environ=None):
     env = os.environ if environ is None else environ
     if not collect_enabled(env):
         raise CollectHeld("Collect disabled")
-    if "FAL_KEY" in env or "FAL_API_KEY" in env or any(env.get(name) not in (None, "", "false") for name in (
-            "ENABLE_PAID_FAL_WORKER", "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING",
-            "ENABLE_PAID_STUDIO_REQUESTS")):
+    from worker_readiness import SETTLEMENT_PROHIBITED_CREDENTIALS, SETTLEMENT_PROHIBITED_SWITCHES
+    if any(name in env for name in SETTLEMENT_PROHIBITED_CREDENTIALS) or any(
+            env.get(name) not in (None, "", "false") for name in SETTLEMENT_PROHIBITED_SWITCHES):
         raise CollectHeld("Collect refuses to run with a render key or paid switch set")
 
 
@@ -74,15 +74,32 @@ def _pinned(data, pilot):
 
 
 def _read_owner_file(path, pilot):
+    """Re-review R4-14: one bounded read of a regular file at a canonical path.
+
+    - The path must be absolute and canonical: no symlink anywhere in it
+      (realpath must equal the normalized path), not just the last part.
+    - Opened no-follow and non-blocking, so a FIFO or device cannot hang the
+      open; the handle must be a regular file whose size is exactly the pinned
+      clip size before anything is read.
+    - At most pinned-size + 1 bytes are read; the hash check follows.
+    """
     import stat
+    raw = str(path)
+    nofollow, nonblock = getattr(os, "O_NOFOLLOW", None), getattr(os, "O_NONBLOCK", None)
+    if nofollow is None or nonblock is None:
+        raise CollectSourceGap("Owner-collected file cannot be opened safely on this platform")
+    if not os.path.isabs(raw) or os.path.realpath(raw) != os.path.normpath(raw):
+        raise CollectSourceGap("Owner-collected file path must be absolute with no links")
     try:
-        # One no-follow handle, checked as a regular file through that handle.
-        fd = os.open(str(Path(path)), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(raw, os.O_RDONLY | nofollow | nonblock)
     except OSError:
         raise CollectSourceGap("Owner-collected file unavailable") from None
     with os.fdopen(fd, "rb") as handle:
-        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise CollectSourceGap("Owner-collected file is not a regular file")
+        if info.st_size != pilot["bytes"]:
+            raise CollectSourceGap("Collected size does not match the A10 evidence")
         data = handle.read(pilot["bytes"] + 1)
     return _pinned(data, pilot)
 

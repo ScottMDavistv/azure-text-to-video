@@ -9,8 +9,10 @@ Sources (decision D6):
 - `--source fal-cdn`: the media URL comes only from ONE_CLIP_COLLECT_MEDIA_URL
   (a Key Vault secret reference on the collect job), never from arguments, and
   is never printed;
-- `--source owner-collected --owner-file PATH`: Scott's hash-verified copy; no
-  network. Intended for an owner-run Codespace session.
+- `--source owner-collected --owner-file PATH --principal-oid OID`: Scott's
+  hash-verified copy (D6, decided 2026-12-02). Reading the file needs no
+  network; persisting it writes only to sttextvideo1794671698 / VideoJobs /
+  oneclip-pilot, with the owner's own Azure CLI sign-in, which must be OID.
 
 Output is one fixed JSON line. Exit 0 stored or already stored, 78 held, 64 usage.
 """
@@ -24,13 +26,13 @@ EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
 
 def check():
     from one_clip_collect import PILOT, collect_enabled
+    from worker_readiness import SETTLEMENT_PROHIBITED_CREDENTIALS, SETTLEMENT_PROHIBITED_SWITCHES
     env = os.environ
     return {"service": "one-clip-collect", "collect_enabled": collect_enabled(),
             "pilot_job": PILOT["job_id"], "pilot_request": PILOT["request_id"],
-            "render_key_present": "FAL_KEY" in env or "FAL_API_KEY" in env,
-            "paid_switches_on": any(env.get(n) not in (None, "", "false") for n in (
-                "ENABLE_PAID_FAL_WORKER", "ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING",
-                "ENABLE_PAID_STUDIO_REQUESTS")),
+            "render_key_present": any(n in env for n in SETTLEMENT_PROHIBITED_CREDENTIALS),
+            "paid_switches_on": any(env.get(n) not in (None, "", "false")
+                                    for n in SETTLEMENT_PROHIBITED_SWITCHES),
             "media_url_configured": bool(env.get("ONE_CLIP_COLLECT_MEDIA_URL"))}
 
 
@@ -44,6 +46,64 @@ def production_deps():
             "artifact_writer": PrivateOneClipWriter(get_blob_container_client())}
 
 
+# Re-review R4-06 (D6 = owner-collected copy): the owner-file run is bound to
+# exactly these storage targets and to the approved owner's signed-in Azure CLI
+# principal. Environment overrides that point anywhere else are refused.
+OWNER_COLLECT_TARGET = {"account": "sttextvideo1794671698", "table": "VideoJobs",
+                        "container": "oneclip-pilot"}
+_TARGET_ENV = {"AZURE_STORAGE_ACCOUNT": "account", "AZURE_JOBS_TABLE": "table",
+               "AZURE_BLOB_CONTAINER": "container"}
+
+
+def _token_oid(token):
+    """The oid claim of our own access token (identity self-check, not auth)."""
+    import base64
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get("oid", "").lower()
+    except (IndexError, ValueError, AttributeError):
+        return ""
+
+
+def owner_file_deps(principal_oid, environ=None, credential=None, clients=None):
+    """Storage dependencies for the owner-collected source, bound to exact targets."""
+    import uuid
+    from one_clip_collect import CollectHeld
+    env = os.environ if environ is None else environ
+    try:
+        expected = str(uuid.UUID(principal_oid)).lower()
+    except (TypeError, ValueError, AttributeError):
+        raise CollectHeld("Approved owner principal required") from None
+    for name, field in _TARGET_ENV.items():
+        if env.get(name) not in (None, "", OWNER_COLLECT_TARGET[field]):
+            raise CollectHeld("Storage target differs from the approved collect target")
+    if credential is None:
+        from azure.identity import AzureCliCredential  # the owner's own sign-in only
+        credential = AzureCliCredential()
+    try:
+        token = credential.get_token("https://storage.azure.com/.default").token
+    except Exception:
+        raise CollectHeld("Owner sign-in unavailable") from None
+    if _token_oid(token) != expected:
+        raise CollectHeld("Signed-in principal is not the approved owner")
+    if clients is None:
+        from azure.data.tables import TableServiceClient
+        from azure.storage.blob import BlobServiceClient
+        account = OWNER_COLLECT_TARGET["account"]
+        clients = (
+            TableServiceClient(endpoint=f"https://{account}.table.core.windows.net",
+                               credential=credential).get_table_client(OWNER_COLLECT_TARGET["table"]),
+            BlobServiceClient(account_url=f"https://{account}.blob.core.windows.net",
+                              credential=credential).get_container_client(OWNER_COLLECT_TARGET["container"]))
+    from one_clip_pilot_cli import membership_authorizer
+    from storage import PrivateOneClipWriter
+    jobs, container = clients
+    return {"jobs_table": jobs, "finance_table": jobs, "submission_table": jobs,
+            "authorize_job": membership_authorizer(jobs),
+            "artifact_writer": PrivateOneClipWriter(container)}
+
+
 def _session():
     import requests
     session = requests.Session()
@@ -51,11 +111,12 @@ def _session():
     return session
 
 
-def collect(source, owner_file=None, deps=None, session_factory=_session):
+def collect(source, owner_file=None, deps=None, session_factory=_session, principal_oid=None):
     from one_clip_collect import CollectHeld, collect_pilot_clip, preflight
     try:
         preflight()  # opt-in, no render key, paid off: before any Azure credential exists
-        deps = deps if deps is not None else production_deps()
+        if deps is None:
+            deps = owner_file_deps(principal_oid) if source == "owner-collected" else production_deps()
         extra = {}
         if source == "fal-cdn":
             extra = {"media_url": os.environ.get("ONE_CLIP_COLLECT_MEDIA_URL"),
@@ -84,14 +145,18 @@ def main(argv=None):
     mode.add_argument("--collect-only", action="store_true")
     parser.add_argument("--source", choices=("fal-cdn", "owner-collected"))
     parser.add_argument("--owner-file")
+    parser.add_argument("--principal-oid")
     args = parser.parse_args(argv)
     if not args.collect_only:
         print(json.dumps(check(), sort_keys=True))
         return EXIT_OK
-    if args.source is None or (args.source == "owner-collected") != (args.owner_file is not None):
-        print(json.dumps({"status": "held", "reason": "source (and owner file for owner-collected) required"}))
+    owner = args.source == "owner-collected"
+    if (args.source is None or owner != (args.owner_file is not None)
+            or owner != (args.principal_oid is not None)):
+        print(json.dumps({"status": "held",
+                          "reason": "source (and owner file and principal for owner-collected) required"}))
         return EXIT_USAGE
-    result = collect(args.source, args.owner_file)
+    result = collect(args.source, args.owner_file, principal_oid=args.principal_oid)
     print(json.dumps(result, sort_keys=True))
     return EXIT_OK if result["status"] != "held" else EXIT_HELD
 
