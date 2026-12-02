@@ -7,7 +7,7 @@ Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every
 ## 1. Facts that shape the design
 - **The current environment can't be converted.** A Container Apps environment's network type is fixed when it's created, and NAT-gateway egress needs a workload-profiles environment. So the private path uses a **new** environment, `cae-textvideo-priv`, in a new VNet. `cae-textvideo-dev` stays unchanged until cutover is verified.
 - **New apps get new names (H2).** The API and the synthetic worker in the new environment are **new resources with distinct names and IDs**: `ca-textvideo-api-priv` and `caj-textvideo-synthetic-priv`. Nothing is moved by a same-name redeploy. The old `ca-textvideo-api-dev` (and its jobs) are the **rollback target** and are retained, unchanged, until A18.7.
-- **ACR private endpoints need Premium (D10).** Before each window's apply, an owner command switches the registry to Premium (`az acr update -n acrtextvideo1794671698 --sku Premium`). After the window, once the registry endpoint is removed, it goes back to Basic (`--sku Basic`). Each is its own approval. Pulls stay managed-identity only, with digest-pinned images.
+- **ACR private endpoints need Premium (D10).** Before each window's apply, an owner command switches the registry to Premium (`az acr update -n acrtextvideo1794671698 --sku Premium`). After the window, once the registry endpoint is removed, it goes back to **the SKU recorded in the starting snapshot** (§5 step 0a; Basic today), never a hard-coded value. Each change is its own approval. Pulls stay managed-identity only, with digest-pinned images.
 - **ACR public access is switched and restored like Storage and Key Vault (H1).** A private endpoint alone does not close the public registry endpoint. ACR public access, its network rule set and its trusted-services bypass are inventoried, disabled and restored by separate, gated owner commands (§5 step 6, §8).
 - **Templates never re-PUT existing resources.** Public network access on storage, Key Vault and ACR is switched by separate owner commands with PATCH semantics. Each is reversible with one command, so the templates never rewrite the existing storage account, vault or registry.
 
@@ -66,7 +66,16 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
 - **The API's address changes.** `ca-textvideo-api-priv` gets a new FQDN. Studio runs on Scott's PC at `http://localhost:5173` (the Entra SPA redirect URI, unchanged). Only `VITE_VIDEO_API_ORIGIN` changes to the new API origin. Browser calls go cross-origin, so the API's CORS settings must allow exactly `http://localhost:5173` (checked at A18.5). Rollback restores the old `VITE_VIDEO_API_ORIGIN`.
 
 ## 5. Rollout order (each step is its own approval)
-0. **Record the window's exact IDs (read-only).** Write `r4-a18-resource-ids.json` with the full resource IDs of: the old API app and every old job (rollback target), the storage account, the `r3-evidence` container, the vault, the registry. This file is the only source for retirement in A18.7.
+0. **Starting snapshot and pre-apply inventory (read-only), before the first change of the window (re-review R4-01, R4-07).**
+   a. Write `r3-network-prechange.json` **before the ACR SKU upgrade or any other change**. It records, for storage, vault and registry, every field this runbook might touch (listed in step 6), the registry's `sku`, and the private DNS zones already in the resource group. Hash it (sha256) and record the hash in the window log. Restores use this file only, and the hash is checked first.
+   b. Run `az resource list -g rg-textvideo-dev -o json` to produce `PRE_APPLY.json`. Every private DNS zone already listed there is passed to the template as `preexistingDnsZones`, so it is referenced, never created, re-tagged or deleted.
+   c. List the rollback targets: the old API app, its jobs and the old environment, by full resource ID.
+0b. **Teardown manifest (offline), right after apply.** Run `az resource list` again to produce `POST_APPLY.json`. Then `scripts/a18_teardown_manifest.py` builds `r4-a18-resource-ids.json` from the pre-apply inventory, the deployment outputs, the post-apply inventory, the rollback targets and the proposed retirement list. It has three disjoint allowlists:
+   - **protected**: the template's protected IDs plus the rollback targets;
+   - **windowCreated**: only IDs that did not exist before apply and carry this window's `release` and `windowEndUtc` tags;
+   - **retirement**.
+
+   The tool refuses on any overlap, on reuse of anything that already existed, and on a rollback target proposed for retirement. Teardown deletes only `windowCreated`, and retirement deletes only `retirement`, each by exact ID.
 1. **A18.3 preview (read-only):** what-if of `private-network.bicep` (with `windowEndUtc`), then of `roles-private.bicep`. Scott approves the exact output, with the capped cost (§7).
 2. **A18.4 roles (role change):** apply `roles-private.bicep`. Verify that each assignment exists at exactly its scope, and that nothing broader was added (effective inventory, §4).
 3. **A18.5 apply (Azure apply):** apply `private-network.bicep`, then deploy the **new** `ca-textvideo-api-priv` and `caj-textvideo-synthetic-priv` into `cae-textvideo-priv` from pinned digests, journey flags on and paid off. The old API is not touched.
@@ -87,6 +96,14 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
    - vault: `publicNetworkAccess`, `networkAcls`;
    - **registry:** `publicNetworkAccess`, `networkRuleSet`, `networkRuleBypassOptions` (trusted services), `anonymousPullEnabled`, `dataEndpointEnabled`, `sku`.
 
+   This is the starting snapshot from step 0a, not a fresh read. **Changed** by step 6, then restored from the snapshot and read back field by field:
+   - storage `publicNetworkAccess`;
+   - vault `publicNetworkAccess`;
+   - registry `publicNetworkAccess`, `networkRuleBypassOptions` and `anonymousPullEnabled`;
+   - registry `sku`, via the separate SKU steps.
+
+   **Left intact**, and read back to confirm they are unchanged: storage `networkRuleSet`, vault `networkAcls`, registry `networkRuleSet` and `dataEndpointEnabled`.
+
    Then, **each its own approval**:
    ```
    az storage account update -g rg-textvideo-dev -n sttextvideo1794671698 --public-network-access Disabled
@@ -94,17 +111,23 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
    az acr update -g rg-textvideo-dev -n acrtextvideo1794671698 --public-network-enabled false --allow-trusted-services false --anonymous-pull-enabled false
    ```
    `anonymousPullEnabled` is set to false (read back) in the same step. `dataEndpointEnabled` is left as recorded: the private endpoint serves the data endpoint through `privatelink.azurecr.io`, and §8 restores the recorded value either way.
-   Read each back. **Only now** run the "outside is denied" half of §2, **authenticated**, for every dependency (Blob, Table, Queue, Vault, ACR), and repeat the inside checks for every dependency, so both halves are proven after cutover.
-7. **Rollback proof before retirement (H2).** With the old API's ingress still closed, confirm the rollback target is intact and deployable: the old app, its revision and its image digest are present (read-back by exact ID from `r4-a18-resource-ids.json`). The full rollback (§8) is rehearsed only if Scott approves it as its own live step.
+   Read each back. **Only now** run the "outside is denied" half of §2, **authenticated**, for every dependency (Blob, Table, Queue, Vault, ACR), and repeat the inside checks for every dependency, so both halves are proven after cutover. Each outside check uses **the same identity and the same operation** that just succeeded inside, so a denial proves the network path, not a missing permission.
+7. **Rollback proof inside the window, before anything is retired (Scott, 2026-12-02, ChatGPT Q3).** By exact ID from `r4-a18-resource-ids.json`:
+   - re-open the old API's ingress with its recorded settings;
+   - check it serves a signed-in, read-only request;
+   - close its ingress again and read that back.
+
+   The result is recorded in the window log. **Retirement stays held until this passes.** A read-back of resources alone is not rollback proof.
 8. **A18.7 retirement (deletion).** Only after steps 6 and 7 pass, and only for exact IDs listed in `r4-a18-resource-ids.json`. Delete the deferred R3 pilot items per A7.3 §4 row 8. **Before** any deletion, verify the evidence copy (§6). **Hold every deletion** if any proof is missing.
 
 ## 6. Evidence stays recoverable (H3)
 - **Location:** a private container `r3-evidence` in the existing storage account `sttextvideo1794671698`. The account and the container are in `protectedResourceIds` and outside every teardown list; window teardown deletes only the IDs the network template created.
 - **Contents:** the R3 clip (sha256 `A9AB75E4…D88F`, 979,963 bytes) and the receipts, listed with their byte counts and sha256 in an `r3-evidence/SHA256SUMS.txt` manifest.
+- **Manifest pinned independently (re-review R4-08).** The manifest itself has sha256 `9143bb2da8911743cbf3aefec3bc6cc7c56317b7268f72555567badd18ff4e3e` (67 lines, 68 files). All 68 matched on Scott's PC on 2026-12-02. The evidence check verifies this hash before trusting any line of the manifest.
 - **Surviving reader.** The check never depends on anything the window creates or removes. It is an **owner-run `evidence-check` script on Scott's PC**, signed in as Scott, whose effective role is **Storage Blob Data Reader on `r3-evidence` only** (verified in the §4 inventory). It downloads each named blob in full (`az storage blob download --auth-mode login`), and prints the byte count and sha256 of each, compared against the manifest.
 - **When it runs:**
   1. **Before step 6** (public route): full download, byte count and hash match.
-  2. **During the window** (after step 6), through the private path, as part of A18.6, from a one-shot job in `cae-textvideo-priv`: proves the private route, not survival.
+  2. **During the window:** no evidence read (re-review R4-08). No identity in the new environment is granted any role on `r3-evidence`. The private Blob route is proven by the §2 Blob checks on `videos`, using the API and worker identities. Evidence survival is proven only by checks 1 and 3, with the owner's own reader.
   3. **After window teardown** (public access restored per §7 order): the owner script again, full download, byte count and hash match.
 - **Restoring an ACL is not proof.** Only a full authenticated read with matching bytes and hashes counts. If check 3 fails, run the rollback in §8 first; the evidence is never deleted, and no further deletion proceeds.
 
@@ -128,8 +151,9 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
   1. **re-enable public access first** on storage, vault and registry, restoring exactly the values in `r3-network-prechange.json`, and read each back;
   2. switch Studio back to the old API (§8) if the window ends early;
   3. delete only the IDs in the template's created outputs (endpoints, zones, VNet links, NAT, IP, NSGs, VNet, new environment and the new apps), each read back as gone;
-  4. return ACR to Basic (`--sku Basic`), after its private endpoint is gone, and read back;
+  4. return ACR to the SKU in the starting snapshot (`--sku <snapshot sku>`), after its private endpoint is gone, and read back;
   5. run evidence check 3 (§6).
+- **Estimate, not a limit:** $6.50 is a list-price estimate until the A18.3 what-if and the pricing calculator confirm it, and Scott decides the cap at A18.3. The template cannot enforce cost or the deadline. The B7 window script does that: it refuses to open a window without a valid `windowEndUtc` within 24 h, and starts teardown at that time. Until that script exists and is reviewed, no window opens.
 - **Shutdown is verified**, not assumed: every created ID reads back as not found, ACR reads back as Basic with public access restored, and the next day's cost view shows no network line items.
 - **D29 decided: (a)**, run the private network only in approved test windows. **Recommendation unchanged: (a).** The templates are idempotent, so redeploying for each window is cheap.
 

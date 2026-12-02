@@ -6,23 +6,30 @@
 // separate owner step, recorded in docs/release-4-private-network.md.
 
 @description('Existing storage account')
+@allowed(['sttextvideo1794671698'])
 param storageAccountName string = 'sttextvideo1794671698'
 
 @description('Studio journey data: private video container, jobs table, synthetic-only queue')
+// Re-review R4-10: never the pilot container; the API role stays on `videos`.
+@allowed(['videos'])
 param videoContainerName string = 'videos'
+@allowed(['VideoJobs'])
 param jobsTableName string = 'VideoJobs'
 @allowed(['textvideo-synthetic'])
 param syntheticQueueName string = 'textvideo-synthetic'
 
 @description('Existing API identity (Studio routes)')
+@allowed(['id-textvideo-api-dev'])
 param apiIdentityName string = 'id-textvideo-api-dev'
 
 @description('Synthetic worker identity (created here; no Key Vault or provider access)')
+@allowed(['id-textvideo-synthetic-worker'])
 param syntheticWorkerIdentityName string = 'id-textvideo-synthetic-worker'
 
 param location string = resourceGroup().location
 
 @description('Existing registry; the synthetic worker identity may only pull from it')
+@allowed(['acrtextvideo1794671698'])
 param registryName string = 'acrtextvideo1794671698'
 
 // Built-in role definition IDs.
