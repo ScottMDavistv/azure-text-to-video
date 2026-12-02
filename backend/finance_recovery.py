@@ -123,6 +123,8 @@ def settle_unique_receipt(table, *, job_id, actual_cents,
     reservation = load(table, "reservation:" + job_id)
     if reservation["state"] != "reserved":
         raise FinanceDenied("Reservation is not open")
+    from paid_admission import require_single_segment
+    require_single_segment(reservation)
     if actual > reservation["reservedCents"]:
         raise FinanceDenied("Overrun requires independent reconciliation")
     project = load(table, scope_key(reservation["projectId"]))

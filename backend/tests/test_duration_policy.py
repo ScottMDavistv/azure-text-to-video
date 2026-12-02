@@ -119,7 +119,8 @@ def call_estimate(body, table=None):
 def test_estimate_route_is_read_only_and_reports_paid_disabled(enabled):
     result, table = call_estimate({"profile": policy.WAN26_PROFILE, "duration_s": 15})
     assert result == {"profile": policy.WAN26_PROFILE, "paid": True, "segments": [5, 5, 5],
-                      "duration_s": 15, "estimated_cents": 150, "paid_enabled": False}
+                      "duration_s": 15, "estimated_cents": 150, "paid_enabled": False,
+                      "paid_available": False}
     for name in ("create_entity", "update_entity", "upsert_entity",
                  "submit_transaction", "delete_entity"):
         getattr(table, name).assert_not_called()
@@ -152,3 +153,24 @@ def test_estimate_disabled_without_journey_flags(monkeypatch):
     with pytest.raises(HTTPException) as error:
         call_estimate({})
     assert error.value.status_code == 503
+
+
+def test_estimate_reports_paid_unavailable_even_with_every_switch_on(enabled, monkeypatch):
+    # Verdict L4: Release 4 never advertises paid execution.
+    for name in policy.PAID_SWITCHES:
+        monkeypatch.setenv(name, "true")
+    result, _ = call_estimate({"profile": policy.WAN26_PROFILE, "duration_s": 5})
+    assert result["paid_enabled"] is False and result["paid_available"] is False
+
+
+@pytest.mark.parametrize("body", [
+    {"profile": policy.WAN26_PROFILE, "duration_s": "5"},
+    {"profile": policy.WAN26_PROFILE, "duration_s": 5.0},
+    {"profile": policy.WAN26_PROFILE, "duration_s": True},
+    {"profile": 7, "duration_s": 5},
+    {"profile": policy.WAN26_PROFILE, "duration_s": 5, "extra": 1},
+])
+def test_estimate_input_is_strict(body):
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        routes.EstimateRequest(**body)

@@ -15,7 +15,17 @@ import duration_policy as policy
 from finance_controls import AmbiguousCommit, FinanceDenied, scope_key
 from paid_admission import PaidAdmissionDenied, admit_paid_request, duration_key
 
+import paid_admission
+
 PAID_ON = {name: "true" for name in policy.PAID_SWITCHES}
+
+
+@pytest.fixture(autouse=True)
+def open_admission_in_process(request, monkeypatch):
+    """The reserve-before-dispatch tests open admission in this process only.
+    Release 4 keeps it closed (verdict M3); see test_release4_admission_is_closed."""
+    if "admission_is_closed" not in request.node.name:
+        monkeypatch.setattr(paid_admission, "RELEASE4_ADMISSION_CLOSED", False)
 
 
 def uid():
@@ -103,30 +113,103 @@ def test_default_environment_refuses_before_any_ledger_read():
     assert table.transactions == 0
 
 
+def test_release4_admission_is_closed_even_with_every_paid_switch_on():
+    project = uid()
+    table = Table(ledger(project))
+    assert paid_admission.RELEASE4_ADMISSION_CLOSED is True
+    with pytest.raises(PaidAdmissionDenied, match="deferred"):
+        admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    assert table.transactions == 0
+
+
 def test_admission_reserves_cents_and_seconds_atomically():
     project, job = uid(), uid()
-    table = Table(ledger(project, cents=200))
-    result = admit_paid_request(table, project, job, policy.WAN26_PROFILE, 15, environ=PAID_ON)
-    assert result["plan"]["estimated_cents"] == 150
+    table = Table(ledger(project, cents=100))
+    result = admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    assert result["plan"]["estimated_cents"] == 50
     row = table.records["reservation:" + job]
-    assert row["reservedSeconds"] == 15 and row["state"] == "reserved"
-    assert table.records[duration_key(project)]["reservedSeconds"] == 15
+    assert row["reservedSeconds"] == 5 and row["state"] == "reserved"
+    assert table.records[duration_key(project)]["reservedSeconds"] == 5
     assert table.records[scope_key(project)]["reservedCents"] == row["reservedCents"]
     assert table.records["global:fal"]["reservedCents"] == row["reservedCents"]
 
 
+@pytest.mark.parametrize("request_s", [10, 15])
+def test_stitched_paid_jobs_are_refused_before_any_write(request_s):
+    # Verdict H2: one receipt can never settle several segments, so a
+    # multi-segment paid reservation cannot be created in the first place.
+    project = uid()
+    table = Table(ledger(project, cents=100, seconds=15))
+    with pytest.raises(PaidAdmissionDenied, match="Stitched"):
+        admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, request_s, environ=PAID_ON)
+    assert table.transactions == 0 and not reservations(table)
+
+
+def test_multi_segment_reservation_cannot_be_settled_with_one_receipt():
+    # A stitched row written by any other path still cannot settle.
+    project, job = uid(), uid()
+    table = Table(ledger(project, cents=100, seconds=15))
+    admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    table.records["reservation:" + job]["segments"] = "5,5"
+    with pytest.raises(FinanceDenied, match="receipt per segment"):
+        settle_unique_receipt(table, job_id=job, actual_cents=50, provider_request_id="req-1",
+                              receipt_id="rcpt-1", provider_receipt={"ok": True},
+                              verify_provider_receipt=lambda *a: True,
+                              submission_table=SubmissionTable(job, "req-1"))
+    assert table.records["reservation:" + job]["state"] == "reserved"
+
+
 def test_admission_ok_within_both_limits():
     project, job = uid(), uid()
-    table = Table(ledger(project, cents=200, seconds=15))
-    result = admit_paid_request(table, project, job, policy.WAN26_PROFILE, 10, environ=PAID_ON)
-    assert result["plan"] == {"profile": policy.WAN26_PROFILE, "paid": True, "segments": [5, 5],
-                              "duration_s": 10, "estimated_cents": 100}
+    table = Table(ledger(project, cents=100, seconds=15))
+    result = admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    assert result["plan"] == {"profile": policy.WAN26_PROFILE, "paid": True, "segments": [5],
+                              "duration_s": 5, "estimated_cents": 50}
+
+
+def test_stored_project_ceiling_above_one_dollar_is_capped():
+    # Verdict M1: a 200-cent row still only allows 100 cents of project spend.
+    project = uid()
+    table = Table(ledger(project, cents=200, seconds=60))
+    for _ in range(2):
+        admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    with pytest.raises(PaidAdmissionDenied, match="spending"):
+        admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    assert table.records[scope_key(project)]["reservedCents"] == 100
+
+
+def test_prior_spend_counts_against_the_one_dollar_cap():
+    project = uid()
+    rows = ledger(project, cents=200, seconds=60)
+    rows[scope_key(project)]["spentCents"] = 60
+    table = Table(rows)
+    with pytest.raises(PaidAdmissionDenied, match="spending"):
+        admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    assert table.transactions == 0
+
+
+@pytest.mark.parametrize("row,field,value", [
+    ("project", "spentCents", -1), ("project", "reservedCents", "10"),
+    ("project", "ceilingCents", True), ("project", "spentCents", 90.0),
+    ("global", "reservedCents", None), ("project", "reservedCents", 300),
+    ("seconds", "usedSeconds", 20),
+])
+def test_invalid_or_inconsistent_counters_fail_closed(row, field, value):
+    project = uid()
+    rows = ledger(project, cents=200, seconds=15)
+    key = {"project": scope_key(project), "global": "global:fal",
+           "seconds": duration_key(project)}[row]
+    rows[key][field] = value
+    table = Table(rows)
+    with pytest.raises(PaidAdmissionDenied, match="Invalid|Inconsistent"):
+        admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    assert table.transactions == 0
 
 
 @pytest.mark.parametrize("cents,seconds,request_s,reason", [
     (40, 15, 5, "spending"),          # money cap smaller than one segment
-    (200, 5, 10, "duration capacity"),  # project paid-duration cap
-    (200, 15, 20, "limit"),            # per-job stitched cap (policy)
+    (100, 0, 5, "duration capacity"),   # project paid-duration cap
+    (100, 15, 20, "limit"),            # per-job stitched cap (policy)
 ])
 def test_over_limit_requests_never_write(cents, seconds, request_s, reason):
     project = uid()
@@ -154,7 +237,7 @@ def test_synthetic_profile_cannot_be_admitted_as_paid():
 
 def test_duplicate_job_id_never_reserves_twice():
     project, job = uid(), uid()
-    table = Table(ledger(project, cents=500, seconds=60))
+    table = Table(ledger(project, cents=100, seconds=60))
     admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
     with pytest.raises(FinanceDenied, match="write rejected"):
         admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
@@ -163,14 +246,22 @@ def test_duplicate_job_id_never_reserves_twice():
     assert table.records[scope_key(project)]["reservedCents"] == 50
 
 
-def test_concurrent_admissions_never_overspend_cents_or_seconds():
+@pytest.mark.parametrize("cents,seconds,prior_spent,expected", [
+    (1000, 10, 0, 2),   # seconds bind: 10 s / 5 s each
+    (1000, 60, 0, 2),   # cents bind: stored 1000 capped to 100 / 50 each
+    (1000, 60, 50, 1),  # prior spend plus concurrent holds
+])
+def test_concurrent_admissions_never_overspend_cents_or_seconds(cents, seconds, prior_spent,
+                                                                 expected):
     project = uid()
-    table = Table(ledger(project, cents=1000, seconds=20))
+    rows = ledger(project, cents=cents, seconds=seconds)
+    rows[scope_key(project)]["spentCents"] = prior_spent
+    table = Table(rows)
     jobs = [uid() for _ in range(12)]
 
     def attempt(job):
         try:
-            admit_paid_request(table, project, job, policy.WAN26_PROFILE, 10,
+            admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5,
                                environ=PAID_ON, sleep=lambda s: None)
             return True
         except FinanceDenied:
@@ -178,9 +269,10 @@ def test_concurrent_admissions_never_overspend_cents_or_seconds():
 
     with ThreadPoolExecutor(max_workers=12) as pool:
         wins = sum(pool.map(attempt, jobs))
-    assert wins == 2  # 20 s project cap / 10 s each
-    assert table.records[duration_key(project)]["reservedSeconds"] == 10 * wins
-    assert table.records[scope_key(project)]["reservedCents"] == 100 * wins
+    assert wins == expected
+    assert table.records[duration_key(project)]["reservedSeconds"] == 5 * wins
+    assert table.records[scope_key(project)]["reservedCents"] == 50 * wins
+    assert prior_spent + 50 * wins <= policy.PROJECT_PAID_LIMIT_CENTS
     assert len(reservations(table)) == wins
 
 
@@ -229,16 +321,16 @@ class SubmissionTable:
 
 def test_settlement_moves_seconds_from_reserved_to_used():
     project, job = uid(), uid()
-    table = Table(ledger(project, cents=200, seconds=15))
-    admit_paid_request(table, project, job, policy.WAN26_PROFILE, 10, environ=PAID_ON)
-    settle_unique_receipt(table, job_id=job, actual_cents=100, provider_request_id="req-1",
+    table = Table(ledger(project, cents=100, seconds=15))
+    admit_paid_request(table, project, job, policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    settle_unique_receipt(table, job_id=job, actual_cents=50, provider_request_id="req-1",
                           receipt_id="rcpt-1", provider_receipt={"ok": True},
                           verify_provider_receipt=lambda *a: True,
                           submission_table=SubmissionTable(job, "req-1"))
     seconds = table.records[duration_key(project)]
-    assert (seconds["reservedSeconds"], seconds["usedSeconds"]) == (0, 10)
+    assert (seconds["reservedSeconds"], seconds["usedSeconds"]) == (0, 5)
     assert table.records[scope_key(project)]["reservedCents"] == 0
-    assert table.records[scope_key(project)]["spentCents"] == 100
+    assert table.records[scope_key(project)]["spentCents"] == 50
 
 
 def test_unsubmitted_release_returns_seconds_without_using_them():
@@ -257,7 +349,8 @@ def test_unsubmitted_release_returns_seconds_without_using_them():
     seconds = table.records[duration_key(project)]
     assert (seconds["reservedSeconds"], seconds["usedSeconds"]) == (0, 0)
     # The released seconds are available again.
-    admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 15, environ=PAID_ON)
+    admit_paid_request(table, project, uid(), policy.WAN26_PROFILE, 5, environ=PAID_ON)
+    assert table.records[duration_key(project)]["reservedSeconds"] == 5
 
 
 def test_legacy_reservations_close_without_duration_actions():

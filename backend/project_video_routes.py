@@ -12,7 +12,7 @@ from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ResourceExistsError
 from fastapi import APIRouter, Header, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from project_access import Action, AccessDenied
 from project_oidc import KeyDependencyError, ProjectIdentityError, ProjectScopeDenied, verify_project_token
@@ -197,7 +197,9 @@ def create_project_job(project_id: UUID, request: PromptRequest,
         raise HTTPException(503, "Project job storage unavailable") from None
 
 class EstimateRequest(BaseModel):
-    profile: str = Field(default="synthetic-300s", min_length=1, max_length=64)
+    # Verdict L4: strict types, no coercion, no extra fields.
+    model_config = ConfigDict(extra="forbid")
+    profile: StrictStr = Field(default="synthetic-300s", min_length=1, max_length=64)
     duration_s: StrictInt | None = Field(default=None)
 
 @router.post("/{project_id}/estimates")
@@ -209,7 +211,7 @@ def estimate_project_request(project_id: UUID, request: EstimateRequest,
     profiles are still estimated so the owner can see the cap, but the
     response says whether paid requests are enabled (Release 4: never).
     """
-    from duration_policy import DurationPolicyError, paid_requests_enabled, plan_request
+    from duration_policy import DurationPolicyError, plan_request
     try:
         get_context(str(project_id), authorization, Action.CREATE_JOB)
     except AzureError:
@@ -219,7 +221,9 @@ def estimate_project_request(project_id: UUID, request: EstimateRequest,
     except DurationPolicyError as exc:
         raise HTTPException(422, str(exc)) from None
     result = plan.to_dict()
-    result["paid_enabled"] = bool(plan.paid and paid_requests_enabled())
+    # Release 4: paid execution is unavailable whatever the switches say.
+    result["paid_enabled"] = False
+    result["paid_available"] = False
     return result
 
 @router.get("/{project_id}/jobs/{job_id}")

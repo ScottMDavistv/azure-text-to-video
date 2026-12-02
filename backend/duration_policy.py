@@ -46,6 +46,10 @@ PROFILES = {
         per_job_max_seconds=15, cents_per_second=10),
 }
 
+# D9 (confirmed 2026-12-01): $1.00 project paid limit. Admission caps the
+# project's effective ceiling here even if a stored row says more.
+PROJECT_PAID_LIMIT_CENTS = 100
+
 PAID_SWITCHES = ("ENABLE_PAID_FAL_WORKER", "ENABLE_LIVE_VIDEO_RENDERING",
                  "ENABLE_PAID_STUDIO_REQUESTS")
 
