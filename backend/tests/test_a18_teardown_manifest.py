@@ -110,3 +110,42 @@ def test_cli_refuses_with_one_json_line(tmp_path):
     result = subprocess.run([sys.executable, str(SCRIPT), *files], capture_output=True, text=True, timeout=60)
     assert result.returncode == 1
     assert json.loads(result.stdout)["result"] == "REFUSED"
+
+
+# --- pre-review M-3 and the pre-apply zone check ---------------------------------
+NEW_API = f"{RG}/Microsoft.App/containerApps/ca-textvideo-api-priv"
+NEW_JOB = f"{RG}/Microsoft.App/jobs/caj-textvideo-synthetic-priv"
+
+
+def app_outputs(*ids, end=END):
+    return {"createdResourceIds": {"value": list(ids)}, "windowEndUtc": {"value": end}}
+
+
+def test_window_apps_join_window_created_with_the_same_checks():
+    post = POST + resources(NEW_API, NEW_JOB, tags=OWNED)
+    manifest = tool.build_manifest(PRE, outputs(), post, [OLD_API, OLD_ENV], [],
+                                   app_outputs=[app_outputs(NEW_API), app_outputs(NEW_JOB)])
+    assert NEW_API.lower() in manifest["windowCreated"] and NEW_JOB.lower() in manifest["windowCreated"]
+    with pytest.raises(tool.ManifestRefused, match="ownership tags"):
+        tool.build_manifest(PRE, outputs(), POST + resources(NEW_API), [OLD_API], [],
+                            app_outputs=[app_outputs(NEW_API)])
+    with pytest.raises(tool.ManifestRefused, match="different window"):
+        tool.build_manifest(PRE, outputs(), post, [OLD_API], [],
+                            app_outputs=[app_outputs(NEW_API, end="2026-12-09T00:00:00Z")])
+    with pytest.raises(tool.ManifestRefused, match="overlap"):
+        tool.build_manifest(PRE, outputs(), POST, [OLD_API], [], app_outputs=[app_outputs(OLD_API)])
+
+
+def test_preflight_refuses_an_unlisted_existing_zone_and_a_stray_listing():
+    pre = PRE + resources(BLOB_ZONE)
+    with pytest.raises(tool.ManifestRefused, match="not in preexistingDnsZones"):
+        tool.preflight(pre, [])
+    assert tool.preflight(pre, ["privatelink.blob.core.windows.net"])["result"] == "PASS"
+    with pytest.raises(tool.ManifestRefused, match="not found"):
+        tool.preflight(PRE, ["privatelink.blob.core.windows.net"])
+
+
+def test_zone_links_must_be_named_for_this_windows_vnet():
+    foreign = f"{BLOB_ZONE}/virtualNetworkLinks/link-someone-else"
+    with pytest.raises(tool.ManifestRefused, match="Zone link"):
+        tool.build_manifest(PRE, outputs(createdDnsZoneLinkIds=[foreign]), POST, [OLD_API], [])

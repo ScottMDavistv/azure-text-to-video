@@ -378,6 +378,12 @@ resource zoneGroups 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@202
       }
     ]
   }
+  // Pre-review M-1: resourceId() carries no implicit dependency, so wait for
+  // the zone (when this window creates it) and its VNet link explicitly.
+  dependsOn: [
+    zones
+    zoneLinks
+  ]
 }]
 
 // New workload-profiles environment in the VNet. External (not internal) so

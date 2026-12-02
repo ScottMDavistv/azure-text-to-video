@@ -302,3 +302,17 @@ def test_evaluated_preexisting_zone_is_referenced_not_created():  # R4-01, bicep
     if created is not None:
         created = created["value"] if isinstance(created, dict) else created
         assert not any("privatelink.vaultcore.azure.net" in str(x) for x in created)
+
+
+def test_zone_groups_wait_for_zones_and_links(network):  # pre-review M-1
+    resources = network["resources"].values() if isinstance(network["resources"], dict) else network["resources"]
+    [groups] = [r for r in resources if r["type"].endswith("privateDnsZoneGroups")]
+    depends = json.dumps(groups.get("dependsOn", []))
+    assert "zones" in depends and "zoneLinks" in depends
+
+
+def test_rollback_proof_restores_public_access_first():  # pre-review M-2
+    step7 = DOC.split("7. **Rollback proof")[1].split("8. **A18.7 retirement")[0]
+    assert step7.index("restore public access") < step7.index("re-open the old API")
+    assert "turn public access off again" in step7
+    assert "First record the current state" not in DOC and "ACR reads back as Basic" not in DOC
