@@ -403,3 +403,221 @@ def test_unsignalled_stream_with_square_frames_is_rejected(monkeypatch, tmp_path
     monkeypatch.setattr(one_clip_media, '_tool', probe)
     with pytest.raises(ClipMediaRejected, match='square-pixel'):
         validate_one_clip(data)
+
+
+# --- ChatGPT verdict M1 (r4-a20-validator-58e7606c): unique box chain, pasp,
+# movie transform and sample-description count, with negative container
+# fixtures built by editing a real ffmpeg-generated file's box tree. -----------
+
+import struct as _struct
+
+_PLAIN = {b'moov', b'trak', b'mdia', b'minf', b'stbl'}
+_PREFIX = {b'stsd': 8, b'avc1': 78}  # fixed bytes before child boxes
+
+
+def _parse(data, start=0, end=None):
+    end = len(data) if end is None else end
+    nodes, offset = [], start
+    while offset < end:
+        size, kind = _struct.unpack('>I4s', data[offset:offset + 8])
+        body = data[offset + 8:offset + size]
+        if kind in _PLAIN:
+            nodes.append([kind, b'', _parse(body)])
+        elif kind in _PREFIX:
+            cut = _PREFIX[kind]
+            nodes.append([kind, body[:cut], _parse(body[cut:])])
+        else:
+            nodes.append([kind, body, None])
+        offset += size
+    return nodes
+
+
+def _build(nodes):
+    out = b''
+    for kind, head, children in nodes:
+        body = head + (_build(children) if children is not None else b'')
+        out += _struct.pack('>I4s', len(body) + 8, kind) + body
+    return out
+
+
+def _find(nodes, *path, handler=b'vide'):
+    """Return the node list holding path[-1], following the video track."""
+    level = nodes
+    for kind in path[:-1]:
+        matches = [n for n in level if n[0] == kind]
+        if kind == b'trak':
+            matches = [n for n in matches
+                       if _hdlr(n) == handler]
+        level = matches[0][2]
+    return level
+
+
+def _hdlr(trak):
+    mdia = [n for n in trak[2] if n[0] == b'mdia'][0]
+    hdlr = [n for n in mdia[2] if n[0] == b'hdlr'][0]
+    return hdlr[1][8:12]
+
+
+def _node(level, kind):
+    return [n for n in level if n[0] == kind][0]
+
+
+@pytest.fixture(scope='module')
+def unsignalled(tmp_path_factory):
+    return _render(tmp_path_factory.mktemp('m1') / 'nosar.mp4')
+
+
+def _mutate(data, change):
+    import copy
+    tree = copy.deepcopy(_parse(data))
+    change(tree)
+    return _build(tree)
+
+
+def test_box_tree_round_trips_and_is_accepted(unsignalled):
+    assert _build(_parse(unsignalled)) == unsignalled
+    assert validate_one_clip(_mutate(unsignalled, lambda t: None))['pixel_aspect'] == \
+        'unsignalled-1280x720'
+
+
+def _dup(path, kind):
+    def change(tree):
+        level = _find(tree, *path, kind)
+        level.append(list(_node(level, kind)))
+    return change
+
+
+@pytest.mark.parametrize('path,kind', [
+    ((b'moov', b'trak'), b'tkhd'),                          # later tkhd replacing earlier
+    ((b'moov', b'trak'), b'mdia'),
+    ((b'moov', b'trak', b'mdia'), b'hdlr'),
+    ((b'moov', b'trak', b'mdia'), b'minf'),
+    ((b'moov', b'trak', b'mdia', b'minf'), b'stbl'),
+    ((b'moov', b'trak', b'mdia', b'minf', b'stbl'), b'stsd'),
+    ((b'moov',), b'mvhd'),
+])
+def test_duplicate_box_in_the_chain_is_rejected(unsignalled, path, kind):
+    if path == (b'moov',):
+        change = lambda tree: _node(tree, b'moov')[2].append(list(_node(_node(tree, b'moov')[2], b'mvhd')))
+    else:
+        change = _dup(path, kind)
+    with pytest.raises(ClipMediaRejected, match='Duplicate'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def _stsd(tree):
+    return _node(_find(tree, b'moov', b'trak', b'mdia', b'minf', b'stbl', b'stsd'), b'stsd')
+
+
+def test_second_sample_description_entry_is_rejected(unsignalled):
+    def change(tree):
+        stsd = _stsd(tree)
+        stsd[2].append(list(stsd[2][0]))
+        stsd[1] = stsd[1][:4] + _struct.pack('>I', 2)
+    with pytest.raises(ClipMediaRejected, match='count'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_sample_description_count_must_match_entries(unsignalled):
+    def change(tree):
+        stsd = _stsd(tree)
+        stsd[1] = stsd[1][:4] + _struct.pack('>I', 2)
+    with pytest.raises(ClipMediaRejected, match='count'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_coded_size_in_sample_entry_is_pinned(unsignalled):
+    def change(tree):
+        avc1 = _stsd(tree)[2][0]
+        avc1[1] = avc1[1][:24] + _struct.pack('>HH', 1280, 718) + avc1[1][28:]
+    with pytest.raises(ClipMediaRejected, match='coded size'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_movie_level_transform_is_rejected(unsignalled):
+    def change(tree):
+        mvhd = _node(_node(tree, b'moov')[2], b'mvhd')
+        at = 4 + (28 if mvhd[1][0] == 1 else 16) + 16
+        mvhd[1] = mvhd[1][:at] + _struct.pack('>I', 0x0000C000) + mvhd[1][at + 4:]
+    with pytest.raises(ClipMediaRejected, match='movie transform'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_box_outside_its_track_is_rejected(unsignalled):
+    def change(tree):
+        moov = _node(tree, b'moov')
+        stbl = _node(_find(tree, b'moov', b'trak', b'mdia', b'minf', b'stbl'), b'stbl')
+        moov[2].append(list(stbl))
+    with pytest.raises(ClipMediaRejected, match='outside its track'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_unknown_track_handler_is_rejected(tmp_path):
+    data = _render(tmp_path / 'av.mp4')  # video + audio
+
+    def change(tree):
+        level = _find(tree, b'moov', b'trak', b'mdia', b'hdlr', handler=b'soun')
+        hdlr = _node(level, b'hdlr')
+        hdlr[1] = hdlr[1][:8] + b'text' + hdlr[1][12:]
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(_mutate(data, change))
+
+
+def _with_pasp(h, v):
+    def change(tree):
+        avc1 = _stsd(tree)[2][0]
+        avc1[2].append([b'pasp', _struct.pack('>II', h, v), None])
+    return change
+
+
+@pytest.mark.parametrize('h,v', [(1, 1), (4, 3), (0, 0)])
+def test_unsignalled_stream_rejects_any_explicit_pasp(unsignalled, h, v):
+    # D7: "unsignalled" must be consistent everywhere, including the container.
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(_mutate(unsignalled, _with_pasp(h, v)))
+
+
+def _set_pasp(h, v):
+    def change(tree):
+        children = _stsd(tree)[2][0][2]
+        children[:] = [n for n in children if n[0] != b'pasp']
+        children.append([b'pasp', _struct.pack('>II', h, v), None])
+    return change
+
+
+def test_square_stream_allows_only_an_equal_spacing_pasp(clip):
+    assert validate_one_clip(_mutate(clip, _set_pasp(1, 1)))['pixel_aspect'] == 'square'
+    for h, v in ((4, 3), (0, 0), (2, 2)):
+        if (h, v) == (2, 2):
+            # Equal spacing other than 1:1 still means square pixels.
+            assert validate_one_clip(_mutate(clip, _set_pasp(h, v)))['pixel_aspect'] == 'square'
+            continue
+        with pytest.raises(ClipMediaRejected):
+            validate_one_clip(_mutate(clip, _set_pasp(h, v)))
+
+
+def test_duplicate_pasp_is_rejected(clip):
+    def change(tree):
+        _set_pasp(1, 1)(tree)
+        _with_pasp(1, 1)(tree)
+    with pytest.raises(ClipMediaRejected, match='Duplicate'):
+        validate_one_clip(_mutate(clip, change))
+
+
+def test_validation_receipt_holds_on_hash_mismatch_and_passes_on_match(tmp_path, unsignalled):
+    import json
+    import pathlib
+    import sys
+    script = pathlib.Path(__file__).resolve().parents[2] / 'scripts' / 'one_clip_validation_receipt.py'
+    clip_path = tmp_path / 'c.mp4'
+    clip_path.write_bytes(unsignalled)
+    good = hashlib.sha256(unsignalled).hexdigest()
+    run = lambda sha, size: subprocess.run([sys.executable, str(script), str(clip_path), sha, str(size)],
+                                           capture_output=True, text=True, timeout=120)
+    held = run('0' * 64, len(unsignalled))
+    assert held.returncode == 1 and json.loads(held.stdout)['result'] == 'HOLD'
+    passed = run(good, len(unsignalled))
+    receipt = json.loads(passed.stdout)
+    assert passed.returncode == 0 and receipt['result'] == 'PASS'
+    assert receipt['validation']['pixel_aspect'] == 'unsignalled-1280x720'
+    assert receipt['ffprobe'].startswith('ffprobe version')

@@ -106,8 +106,8 @@ def _h264_square_pixels(path, directory, frame_count, *, allow_unspecified=False
                     raise ClipMediaRejected('H264 validator cleanup rejected') from None
 
 
-_CONTAINERS = {b'moov', b'trak', b'mdia', b'minf', b'stbl'}
 _IDENTITY = (0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+_VISUAL_ENTRIES = {b'avc1'}
 
 
 def _children(data, start, end):
@@ -122,54 +122,108 @@ def _children(data, start, end):
         offset += size
 
 
-def _check_track_geometry(data, start, end):
-    """Players honour tkhd display size/matrix and clap even where FFmpeg does
-    not, so pin them directly: every video track displays exactly 1280x720 with
-    an identity matrix, and no clean-aperture override exists (R4 A20.1)."""
-    video_tracks = 0
+def _unique(data, start, end, required, *, where):
+    """Children of one box, with each box in ``required`` present exactly once.
+
+    Verdict M1: a later tkhd/hdlr/stsd (or a second mdia/minf/stbl) can no
+    longer replace an earlier one, because duplicates are refused outright.
+    """
+    found = {}
     for kind, body, stop in _children(data, start, end):
+        if kind in required:
+            if kind in found:
+                raise ClipMediaRejected('Duplicate MP4 %s box' % where)
+            found[kind] = (body, stop)
+    if set(found) != set(required):
+        raise ClipMediaRejected('MP4 %s box chain rejected' % where)
+    return found
+
+
+def _matrix(box, prefix_v0, prefix_v1, *, where):
+    if len(box) < 4 or box[0] not in (0, 1):
+        raise ClipMediaRejected('MP4 %s header rejected' % where)
+    at = 4 + (prefix_v1 if box[0] == 1 else prefix_v0)
+    if len(box) < at + 36:
+        raise ClipMediaRejected('MP4 %s header rejected' % where)
+    return at, struct.unpack('>9I', box[at:at+36])
+
+
+def _check_track_geometry(data, start, end):
+    """Pin display geometry at the MP4 box level (R4 A20.1, verdict M1).
+
+    Canonical, unique chain moov/mvhd and trak/{tkhd, mdia/{hdlr,
+    minf/stbl/stsd}}. Movie and track matrices are identity; the one video
+    track displays 1280x720; its stsd has exactly one avc1 entry whose coded
+    size is 1280x720; no clean aperture. Returns the pasp ratio of the video
+    sample entry, or None when there is no pasp, so the caller can require it
+    to agree with the H.264 evidence.
+    """
+    moov = _unique(data, start, end, {b'mvhd'}, where='movie')
+    mvhd = data[moov[b'mvhd'][0]:moov[b'mvhd'][1]]
+    # mvhd: times/timescale/duration (16 or 28), rate 4, volume 2, reserved 10.
+    _, movie_matrix = _matrix(mvhd, 16 + 16, 28 + 16, where='movie')
+    if movie_matrix != _IDENTITY:
+        raise ClipMediaRejected('MP4 movie transform rejected')
+    video_tracks = 0
+    pasp = None
+    for kind, body, stop in _children(data, start, end):
+        if kind in (b'mdia', b'minf', b'stbl', b'stsd', b'tkhd', b'hdlr'):
+            raise ClipMediaRejected('MP4 box outside its track')
         if kind != b'trak':
             continue
-        tkhd = None
-        handler = None
-        entries = []
-        stack = [(body, stop)]
-        while stack:
-            s, e = stack.pop()
-            for k, b, t in _children(data, s, e):
-                if k == b'tkhd':
-                    tkhd = data[b:t]
-                elif k == b'hdlr' and t - b >= 12:
-                    handler = data[b+8:b+12]
-                elif k == b'stsd':
-                    entries.append((b, t))
-                elif k in _CONTAINERS:
-                    stack.append((b, t))
-        if tkhd is None or len(tkhd) < 4:
+        trak = _unique(data, body, stop, {b'tkhd', b'mdia'}, where='track')
+        mdia = _unique(data, *trak[b'mdia'], {b'hdlr', b'minf'}, where='media')
+        minf = _unique(data, *mdia[b'minf'], {b'stbl'}, where='media information')
+        stbl = _unique(data, *minf[b'stbl'], {b'stsd'}, where='sample table')
+        tkhd = data[trak[b'tkhd'][0]:trak[b'tkhd'][1]]
+        # tkhd: times/track/reserved/duration (20 or 32), reserved 8, layer..volume 8.
+        at, matrix = _matrix(tkhd, 20 + 16, 32 + 16, where='track')
+        if len(tkhd) < at + 44:
             raise ClipMediaRejected('MP4 track header rejected')
-        version = tkhd[0]
-        fixed = 4 + (32 if version == 1 else 20) + 8 + 8
-        if version not in (0, 1) or len(tkhd) < fixed + 36 + 8:
-            raise ClipMediaRejected('MP4 track header rejected')
-        matrix = struct.unpack('>9I', tkhd[fixed:fixed+36])
-        width, height = struct.unpack('>II', tkhd[fixed+36:fixed+44])
-        if handler != b'vide':
-            continue
-        video_tracks += 1
-        if matrix != _IDENTITY or width != 1280 << 16 or height != 720 << 16:
+        width, height = struct.unpack('>II', tkhd[at+36:at+44])
+        hb, he = mdia[b'hdlr']
+        if he - hb < 12:
+            raise ClipMediaRejected('MP4 handler rejected')
+        handler = data[hb+8:hb+12]
+        if matrix != _IDENTITY:
             raise ClipMediaRejected('MP4 display geometry rejected')
-        for b, t in entries:
-            if t - b < 8:
-                raise ClipMediaRejected('MP4 sample description rejected')
-            for k, eb, et in _children(data, b + 8, t):
-                # Visual sample entry: 78 bytes of fixed fields before child boxes.
-                if et - eb < 78:
-                    raise ClipMediaRejected('MP4 sample description rejected')
-                for child, cb, ct in _children(data, eb + 78, et):
-                    if child == b'clap':
-                        raise ClipMediaRejected('MP4 clean aperture rejected')
+        sb, se = stbl[b'stsd']
+        if se - sb < 8:
+            raise ClipMediaRejected('MP4 sample description rejected')
+        (count,) = struct.unpack('>I', data[sb+4:sb+8])
+        entries = list(_children(data, sb + 8, se))
+        if count != 1 or len(entries) != 1:
+            raise ClipMediaRejected('MP4 sample description count rejected')
+        if handler == b'soun':
+            continue
+        if handler != b'vide':
+            raise ClipMediaRejected('MP4 track handler rejected')
+        video_tracks += 1
+        if width != 1280 << 16 or height != 720 << 16:
+            raise ClipMediaRejected('MP4 display geometry rejected')
+        entry, eb, et = entries[0]
+        # Visual sample entry: 78 bytes of fixed fields before child boxes;
+        # coded width/height at bytes 24..28.
+        if entry not in _VISUAL_ENTRIES or et - eb < 78:
+            raise ClipMediaRejected('MP4 sample description rejected')
+        if struct.unpack('>HH', data[eb+24:eb+28]) != (1280, 720):
+            raise ClipMediaRejected('MP4 coded size rejected')
+        seen = set()
+        for child, cb, ct in _children(data, eb + 78, et):
+            if child in seen and child in (b'avcC', b'pasp'):
+                raise ClipMediaRejected('Duplicate MP4 sample entry box')
+            seen.add(child)
+            if child == b'clap':
+                raise ClipMediaRejected('MP4 clean aperture rejected')
+            if child == b'pasp':
+                if ct - cb != 8:
+                    raise ClipMediaRejected('MP4 pixel aspect box rejected')
+                pasp = struct.unpack('>II', data[cb:ct])
+        if b'avcC' not in seen:
+            raise ClipMediaRejected('MP4 sample description rejected')
     if video_tracks != 1:
         raise ClipMediaRejected('MP4 container rejected')
+    return pasp
 
 
 def validate_one_clip(data):
@@ -185,9 +239,10 @@ def validate_one_clip(data):
             boxes.append(kind);offset+=size
         if boxes[0]!=b'ftyp' or boxes.count(b'moov')!=1 or boxes.count(b'mdat')!=1 or b'moof' in boxes:
             raise ClipMediaRejected('MP4 container rejected')
+        pasp = None
         for kind, body, stop in _children(data, 0, len(data)):
             if kind == b'moov':
-                _check_track_geometry(data, body, stop)
+                pasp = _check_track_geometry(data, body, stop)
         with tempfile.TemporaryDirectory(prefix='one-clip-') as temp:
             path=Path(temp)/'clip.mp4';path.write_bytes(data)
             probe=json.loads(_tool(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
@@ -209,6 +264,11 @@ def validate_one_clip(data):
             square = sar == _SQUARE and dar == '16:9'
             # Width/height are already pinned to exactly 1280x720 above.
             unsignalled = sar is _UNSPECIFIED and dar is _UNSPECIFIED
+            # Verdict M1: an explicit container pasp must agree independently
+            # of FFprobe's normalised output. Unsignalled means no pasp at all;
+            # square allows only an absent or exactly equal-spacing pasp.
+            if pasp is not None and (unsignalled or pasp[0] == 0 or pasp[0] != pasp[1]):
+                raise ClipMediaRejected('MP4 pixel aspect box rejected')
             if (not math.isfinite(video_duration) or not 4.8 <= video_duration <= 5.2
                     or v.get('pix_fmt') != 'yuv420p'
                     or not (square or unsignalled)
