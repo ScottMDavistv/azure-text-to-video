@@ -16,6 +16,29 @@ class ClipMediaRejected(RuntimeError):
     pass
 
 
+# R4 A20.1 (D7, provisional): an H.264 stream that signals no pixel aspect ratio
+# at all is accepted only at exactly 1280x720 (checked by the caller). "No
+# signal" must be consistent everywhere: stream SAR and DAR both unspecified,
+# no container override, and every Annex-B decoded frame unspecified. Any
+# explicit non-1:1 value, or any mix of specified and unspecified, is rejected.
+_UNSPECIFIED = object()
+_SQUARE = '1:1'
+
+
+def _aspect(entry, key):
+    """Classify one SAR/DAR field as square, unspecified or explicit."""
+    if not isinstance(entry, dict):
+        raise ClipMediaRejected('H264 aspect evidence unavailable')
+    if key not in entry:
+        return _UNSPECIFIED
+    value = entry[key]
+    if type(value) is not str:
+        raise ClipMediaRejected('H264 square-pixel evidence rejected')
+    if value in ('N/A', '0:1'):
+        return _UNSPECIFIED
+    return value
+
+
 def _limits():
     resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
     resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
@@ -38,7 +61,7 @@ def _tool(args, directory, *, stdin=subprocess.DEVNULL):
 
 
 
-def _h264_square_pixels(path, directory, frame_count):
+def _h264_square_pixels(path, directory, frame_count, *, allow_unspecified=False):
     # MP4 pasp can override even decoded frame SAR. Demux without re-encoding,
     # then decode elementary H.264 independently of all container aspect metadata.
     # Raw bytes travel only through a bounded OS pipe, not a large temporary file.
@@ -57,10 +80,15 @@ def _h264_square_pixels(path, directory, frame_count):
                 '-of','json','pipe:0'],directory,stdin=producer.stdout))['frames']
             if producer.wait(timeout=1) != 0:
                 raise ClipMediaRejected('H264 aspect evidence rejected')
-            # Missing/unspecified VUI SAR is not evidence of square pixels.
             # Every decoded frame must agree, including any later SPS changes.
-            if (not isinstance(frames, list) or len(frames) != frame_count
-                    or any(frame.get('sample_aspect_ratio') != '1:1' for frame in frames)):
+            # Unspecified VUI SAR is accepted only when the caller has already
+            # proven the whole file is consistently unsignalled at 1280x720.
+            if not isinstance(frames, list) or len(frames) != frame_count:
+                raise ClipMediaRejected('H264 square-pixel evidence rejected')
+            seen = {_aspect(frame, 'sample_aspect_ratio') for frame in frames}
+            # D7 "consistent everywhere": an unsignalled stream must have
+            # unsignalled frames too; a square stream must have square frames.
+            if seen != ({_UNSPECIFIED} if allow_unspecified else {_SQUARE}):
                 raise ClipMediaRejected('H264 square-pixel evidence rejected')
         except ClipMediaRejected:
             raise
@@ -78,6 +106,126 @@ def _h264_square_pixels(path, directory, frame_count):
                     raise ClipMediaRejected('H264 validator cleanup rejected') from None
 
 
+_IDENTITY = (0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000)
+_VISUAL_ENTRIES = {b'avc1'}
+
+
+def _children(data, start, end):
+    offset = start
+    while offset < end:
+        if end - offset < 8:
+            raise ClipMediaRejected('Invalid MP4 box')
+        size, kind = struct.unpack('>I4s', data[offset:offset+8])
+        if size < 8 or size > end - offset:
+            raise ClipMediaRejected('Invalid MP4 box')
+        yield kind, offset + 8, offset + size
+        offset += size
+
+
+def _unique(data, start, end, required, *, where):
+    """Children of one box, with each box in ``required`` present exactly once.
+
+    Verdict M1: a later tkhd/hdlr/stsd (or a second mdia/minf/stbl) can no
+    longer replace an earlier one, because duplicates are refused outright.
+    """
+    found = {}
+    for kind, body, stop in _children(data, start, end):
+        if kind in required:
+            if kind in found:
+                raise ClipMediaRejected('Duplicate MP4 %s box' % where)
+            found[kind] = (body, stop)
+    if set(found) != set(required):
+        raise ClipMediaRejected('MP4 %s box chain rejected' % where)
+    return found
+
+
+def _matrix(box, prefix_v0, prefix_v1, *, where):
+    if len(box) < 4 or box[0] not in (0, 1):
+        raise ClipMediaRejected('MP4 %s header rejected' % where)
+    at = 4 + (prefix_v1 if box[0] == 1 else prefix_v0)
+    if len(box) < at + 36:
+        raise ClipMediaRejected('MP4 %s header rejected' % where)
+    return at, struct.unpack('>9I', box[at:at+36])
+
+
+def _check_track_geometry(data, start, end):
+    """Pin display geometry at the MP4 box level (R4 A20.1, verdict M1).
+
+    Canonical, unique chain moov/mvhd and trak/{tkhd, mdia/{hdlr,
+    minf/stbl/stsd}}. Movie and track matrices are identity; the one video
+    track displays 1280x720; its stsd has exactly one avc1 entry whose coded
+    size is 1280x720; no clean aperture. Returns the pasp ratio of the video
+    sample entry, or None when there is no pasp, so the caller can require it
+    to agree with the H.264 evidence.
+    """
+    moov = _unique(data, start, end, {b'mvhd'}, where='movie')
+    mvhd = data[moov[b'mvhd'][0]:moov[b'mvhd'][1]]
+    # mvhd: times/timescale/duration (16 or 28), rate 4, volume 2, reserved 10.
+    _, movie_matrix = _matrix(mvhd, 16 + 16, 28 + 16, where='movie')
+    if movie_matrix != _IDENTITY:
+        raise ClipMediaRejected('MP4 movie transform rejected')
+    video_tracks = 0
+    pasp = None
+    for kind, body, stop in _children(data, start, end):
+        if kind in (b'mdia', b'minf', b'stbl', b'stsd', b'tkhd', b'hdlr'):
+            raise ClipMediaRejected('MP4 box outside its track')
+        if kind != b'trak':
+            continue
+        trak = _unique(data, body, stop, {b'tkhd', b'mdia'}, where='track')
+        mdia = _unique(data, *trak[b'mdia'], {b'hdlr', b'minf'}, where='media')
+        minf = _unique(data, *mdia[b'minf'], {b'stbl'}, where='media information')
+        stbl = _unique(data, *minf[b'stbl'], {b'stsd'}, where='sample table')
+        tkhd = data[trak[b'tkhd'][0]:trak[b'tkhd'][1]]
+        # tkhd: times/track/reserved/duration (20 or 32), reserved 8, layer..volume 8.
+        at, matrix = _matrix(tkhd, 20 + 16, 32 + 16, where='track')
+        if len(tkhd) < at + 44:
+            raise ClipMediaRejected('MP4 track header rejected')
+        width, height = struct.unpack('>II', tkhd[at+36:at+44])
+        hb, he = mdia[b'hdlr']
+        if he - hb < 12:
+            raise ClipMediaRejected('MP4 handler rejected')
+        handler = data[hb+8:hb+12]
+        if matrix != _IDENTITY:
+            raise ClipMediaRejected('MP4 display geometry rejected')
+        sb, se = stbl[b'stsd']
+        if se - sb < 8:
+            raise ClipMediaRejected('MP4 sample description rejected')
+        (count,) = struct.unpack('>I', data[sb+4:sb+8])
+        entries = list(_children(data, sb + 8, se))
+        if count != 1 or len(entries) != 1:
+            raise ClipMediaRejected('MP4 sample description count rejected')
+        if handler == b'soun':
+            continue
+        if handler != b'vide':
+            raise ClipMediaRejected('MP4 track handler rejected')
+        video_tracks += 1
+        if width != 1280 << 16 or height != 720 << 16:
+            raise ClipMediaRejected('MP4 display geometry rejected')
+        entry, eb, et = entries[0]
+        # Visual sample entry: 78 bytes of fixed fields before child boxes;
+        # coded width/height at bytes 24..28.
+        if entry not in _VISUAL_ENTRIES or et - eb < 78:
+            raise ClipMediaRejected('MP4 sample description rejected')
+        if struct.unpack('>HH', data[eb+24:eb+28]) != (1280, 720):
+            raise ClipMediaRejected('MP4 coded size rejected')
+        seen = set()
+        for child, cb, ct in _children(data, eb + 78, et):
+            if child in seen and child in (b'avcC', b'pasp'):
+                raise ClipMediaRejected('Duplicate MP4 sample entry box')
+            seen.add(child)
+            if child == b'clap':
+                raise ClipMediaRejected('MP4 clean aperture rejected')
+            if child == b'pasp':
+                if ct - cb != 8:
+                    raise ClipMediaRejected('MP4 pixel aspect box rejected')
+                pasp = struct.unpack('>II', data[cb:ct])
+        if b'avcC' not in seen:
+            raise ClipMediaRejected('MP4 sample description rejected')
+    if video_tracks != 1:
+        raise ClipMediaRejected('MP4 container rejected')
+    return pasp
+
+
 def validate_one_clip(data):
     try:
         if type(data) is not bytes or not 12 <= len(data) <= MAX_BYTES:
@@ -91,6 +239,10 @@ def validate_one_clip(data):
             boxes.append(kind);offset+=size
         if boxes[0]!=b'ftyp' or boxes.count(b'moov')!=1 or boxes.count(b'mdat')!=1 or b'moof' in boxes:
             raise ClipMediaRejected('MP4 container rejected')
+        pasp = None
+        for kind, body, stop in _children(data, 0, len(data)):
+            if kind == b'moov':
+                pasp = _check_track_geometry(data, body, stop)
         with tempfile.TemporaryDirectory(prefix='one-clip-') as temp:
             path=Path(temp)/'clip.mp4';path.write_bytes(data)
             probe=json.loads(_tool(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
@@ -107,10 +259,19 @@ def validate_one_clip(data):
                 raise ClipMediaRejected('Media profile rejected')
             v = video[0]
             video_duration = float(v['duration'])
+            sar = _aspect(v, 'sample_aspect_ratio')
+            dar = _aspect(v, 'display_aspect_ratio')
+            square = sar == _SQUARE and dar == '16:9'
+            # Width/height are already pinned to exactly 1280x720 above.
+            unsignalled = sar is _UNSPECIFIED and dar is _UNSPECIFIED
+            # Verdict M1: an explicit container pasp must agree independently
+            # of FFprobe's normalised output. Unsignalled means no pasp at all;
+            # square allows only an absent or exactly equal-spacing pasp.
+            if pasp is not None and (unsignalled or pasp[0] == 0 or pasp[0] != pasp[1]):
+                raise ClipMediaRejected('MP4 pixel aspect box rejected')
             if (not math.isfinite(video_duration) or not 4.8 <= video_duration <= 5.2
                     or v.get('pix_fmt') != 'yuv420p'
-                    or v.get('sample_aspect_ratio') != '1:1'
-                    or v.get('display_aspect_ratio') != '16:9'
+                    or not (square or unsignalled)
                     or any(float(side.get('rotation', 0)) != 0 for side in v.get('side_data_list', []))):
                 raise ClipMediaRejected('Video track profile rejected')
             for stream in audio:
@@ -155,29 +316,46 @@ def validate_one_clip(data):
                 end = start + span
             if not 4.8 <= end <= 5.2 or abs(end - video_duration) > 0.05:
                 raise ClipMediaRejected('Decoded video duration rejected')
-            _h264_square_pixels(path, temp, len(decoded))
+            _h264_square_pixels(path, temp, len(decoded), allow_unspecified=unsignalled)
             _tool(['/usr/bin/ffmpeg','-v','error','-xerror','-nostdin','-threads','1',
                 '-protocol_whitelist','file,pipe','-i',str(path),'-map','0','-f','null','-'],temp)
         return {'sha256':hashlib.sha256(data).hexdigest(),'bytes':len(data),
-                'width':1280,'height':720,'duration_ms':round(end*1000),'codec':'h264'}
+                'width':1280,'height':720,'duration_ms':round(end*1000),'codec':'h264',
+                'pixel_aspect':'square' if square else 'unsignalled-1280x720'}
     except ClipMediaRejected:raise
     except Exception:raise ClipMediaRejected('Media profile rejected') from None
 
 
 def persist_one_clip(*,job_id,project_id,owner_id,expected,jobs_table,authorize_job,video,writer,media_session):
-    from fal_one_clip import authorized_job,binding,etag,PROFILE,OneClipHeld
+    from fal_one_clip import authorized_job,binding,OneClipHeld
     from video_download import download_mp4
+    current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
+    if current.get('status')!='processing' or binding(current)!=expected:
+        raise OneClipHeld('Job changed before download')
+    data=download_mp4(video.get('url'),session=media_session,max_bytes=MAX_BYTES,strict_length=True)
+    return persist_verified_bytes(job_id=job_id,project_id=project_id,owner_id=owner_id,
+        expected=expected,jobs_table=jobs_table,authorize_job=authorize_job,data=data,
+        writer=writer,provider_file_size=video.get('file_size',None) if 'file_size' in video else _ABSENT)
+
+
+_ABSENT=object()
+
+
+def persist_verified_bytes(*,job_id,project_id,owner_id,expected,jobs_table,authorize_job,data,writer,
+                           provider_file_size=_ABSENT,artifact_source=None):
+    """Validate bytes, store them privately once, and record the verified artifact.
+
+    Shared by the worker path (bytes from the provider's media URL) and the R4
+    collect-only path (A20.2), so settlement sees exactly the same row shape.
+    """
+    from fal_one_clip import authorized_job,binding,etag,PROFILE,OneClipHeld
     from storage import PrivateOneClipWriter
     from azure.core import MatchConditions
     from azure.data.tables import UpdateMode
     if type(writer) is not PrivateOneClipWriter:
         raise OneClipHeld('Reviewed private writer required')
-    current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
-    if current.get('status')!='processing' or binding(current)!=expected:
-        raise OneClipHeld('Job changed before download')
-    data=download_mp4(video.get('url'),session=media_session,max_bytes=MAX_BYTES,strict_length=True)
     metadata=validate_one_clip(data)
-    if 'file_size' in video and (type(video['file_size']) is not int or video['file_size']!=len(data)):
+    if provider_file_size is not _ABSENT and (type(provider_file_size) is not int or provider_file_size!=len(data)):
         raise OneClipHeld('Provider size mismatch')
     current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if current.get('status')!='processing' or binding(current)!=expected:
@@ -188,7 +366,13 @@ def persist_one_clip(*,job_id,project_id,owner_id,expected,jobs_table,authorize_
         raise OneClipHeld('Job changed after persistence')
     if current.get('blobName') and (current['blobName']!=blob or current.get('artifactSha256')!=metadata['sha256']):
         raise OneClipHeld('Artifact conflict')
-    jobs_table.update_entity(entity={**dict(current),'blobName':blob,'artifactSha256':metadata['sha256'],
-        'artifactBytes':metadata['bytes'],'artifactProfile':PROFILE,'billingStatus':'awaiting_verified_charge'},
+    row={**dict(current),'blobName':blob,'artifactSha256':metadata['sha256'],
+        'artifactBytes':metadata['bytes'],'artifactProfile':PROFILE,
+        'artifactPixelAspect':metadata['pixel_aspect'],'billingStatus':'awaiting_verified_charge'}
+    if artifact_source is not None:
+        if artifact_source not in ('fal-cdn','owner-collected'):
+            raise OneClipHeld('Unknown artifact source')
+        row['artifactSource']=artifact_source
+    jobs_table.update_entity(entity=row,
         mode=UpdateMode.REPLACE,etag=etag(current),match_condition=MatchConditions.IfNotModified)
     return {'status':'awaiting_verified_charge','event':'one_clip_artifact_verified'}

@@ -178,7 +178,9 @@ def test_real_h264_aspect_evidence_agrees_with_container(tmp_path,sar,monkeypatc
     assert probe['display_aspect_ratio']=='16:9'
     if sar=='1':assert validate_one_clip(path.read_bytes())['duration_ms']==5000
     else:
-        with pytest.raises(ClipMediaRejected,match='H264 square-pixel evidence rejected'):
+        # The 4:3 case is now also caught earlier by the tkhd display-size pin.
+        with pytest.raises(ClipMediaRejected,
+                match='H264 square-pixel evidence rejected|MP4 display geometry rejected'):
             validate_one_clip(path.read_bytes())
         args,wire=context(monkeypatch);container=Container()
         args.update(artifact_writer=PrivateOneClipWriter(container),media_session=Download(path.read_bytes()))
@@ -232,3 +234,390 @@ def test_h264_demux_unavailable_fails_closed(monkeypatch,clip):
     monkeypatch.setattr(one_clip_media.subprocess,'Popen',unavailable)
     with pytest.raises(ClipMediaRejected) as error:validate_one_clip(clip)
     assert str(error.value)=='H264 aspect evidence unavailable'
+
+
+# --- R4 A20.1 (D7, provisional): unsignalled SAR accepted only at exactly 1280x720.
+
+def _render(path, *, size='1280x720', sar='0', audio=True, extra=()):
+    cmd = ['/usr/bin/ffmpeg', '-v', 'error', '-nostdin', '-f', 'lavfi', '-i',
+           'color=c=blue:s=' + size + ':r=30:d=5']
+    if audio:
+        cmd += ['-f', 'lavfi', '-i', 'sine=d=5:r=44100']
+    cmd += ['-vf', 'setsar=' + sar, '-c:v', 'libx264', '-threads', '1',
+            '-pix_fmt', 'yuv420p']
+    if audio:
+        cmd += ['-c:a', 'aac', '-shortest']
+    cmd += list(extra) + [str(path)]
+    subprocess.run(cmd, check=True, timeout=60, capture_output=True,
+                   env={'PATH': '/usr/bin:/bin'})
+    return path.read_bytes()
+
+
+def _stream_aspect(path, directory):
+    import json
+    import one_clip_media
+    return json.loads(one_clip_media._tool(['/usr/bin/ffprobe', '-v', 'error',
+        '-select_streams', 'v:0', '-show_entries',
+        'stream=sample_aspect_ratio,display_aspect_ratio', '-of', 'json',
+        str(path)], directory))['streams'][0]
+
+
+def test_unsignalled_sar_at_exact_1280x720_is_accepted(tmp_path):
+    # Shape of Fal's real Wan 2.6 output (A10): H.264 + AAC, 30 fps, no SAR/DAR anywhere.
+    path = tmp_path / 'wan-shape.mp4'
+    data = _render(path)
+    stream = _stream_aspect(path, tmp_path)
+    assert stream.get('sample_aspect_ratio', 'N/A') in ('N/A', '0:1')
+    assert stream.get('display_aspect_ratio', 'N/A') in ('N/A', '0:1')
+    result = validate_one_clip(data)
+    assert result['pixel_aspect'] == 'unsignalled-1280x720'
+    assert (result['width'], result['height'], result['duration_ms']) == (1280, 720, 5000)
+    assert result['sha256'] == hashlib.sha256(data).hexdigest()
+
+
+def test_square_clip_still_reports_square(clip):
+    assert validate_one_clip(clip)['pixel_aspect'] == 'square'
+
+
+@pytest.mark.parametrize('size', ['1920x1080', '1280x718', '1278x720'])
+def test_unsignalled_sar_at_other_sizes_is_rejected(tmp_path, size):
+    data = _render(tmp_path / 'other.mp4', size=size)
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(data)
+
+
+@pytest.mark.parametrize('sar', ['4/3', '32/27'])
+def test_explicit_non_square_sar_still_rejected(tmp_path, sar):
+    data = _render(tmp_path / 'nonsquare.mp4', sar=sar)
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(data)
+
+
+def test_unsignalled_stream_with_container_square_override_rejected(tmp_path):
+    # Container says square (pasp/aspect) but the H.264 SPS says nothing: a mix
+    # of specified and unspecified evidence must still fail closed.
+    source = tmp_path / 'nosar.mp4'
+    _render(source)
+    target = tmp_path / 'override.mp4'
+    subprocess.run(['/usr/bin/ffmpeg', '-v', 'error', '-nostdin', '-i', str(source),
+                    '-c', 'copy', '-aspect', '16:9', str(target)], check=True,
+                   timeout=30, capture_output=True, env={'PATH': '/usr/bin:/bin'})
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(target.read_bytes())
+
+
+@pytest.mark.parametrize('fault', ['frame_square', 'frame_nonsquare', 'frame_wrong_type',
+                                   'stream_dar_only', 'stream_sar_only'])
+def test_unsignalled_mixed_evidence_fails_closed(monkeypatch, tmp_path, fault):
+    import json
+    import one_clip_media
+    data = _render(tmp_path / 'nosar.mp4')
+    original = one_clip_media._tool
+
+    def probe(args, directory, **kwargs):
+        out = original(args, directory, **kwargs)
+        value = json.loads(out)
+        if '-f' in args and 'h264' in args:
+            frames = value['frames']
+            if fault == 'frame_square':
+                frames[3]['sample_aspect_ratio'] = '1:1'
+            if fault == 'frame_nonsquare':
+                frames[-1]['sample_aspect_ratio'] = '4:3'
+            if fault == 'frame_wrong_type':
+                frames[0]['sample_aspect_ratio'] = 1
+        elif 'stream=codec_type,codec_name,width,height,duration,sample_rate,pix_fmt,sample_aspect_ratio,display_aspect_ratio:stream_side_data=rotation' in ','.join(args):
+            video = [s for s in value['streams'] if s.get('codec_type') == 'video'][0]
+            if fault == 'stream_dar_only':
+                video['display_aspect_ratio'] = '16:9'
+            if fault == 'stream_sar_only':
+                video['sample_aspect_ratio'] = '1:1'
+        return json.dumps(value).encode()
+
+    monkeypatch.setattr(one_clip_media, '_tool', probe)
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(data)
+
+
+def test_unsignalled_clip_persists_with_aspect_provenance(monkeypatch, tmp_path):
+    data = _render(tmp_path / 'nosar.mp4')
+    args, wire = context(monkeypatch)
+    container = Container()
+    args.update(artifact_writer=PrivateOneClipWriter(container),
+                media_session=Download(data))
+    assert process_one_clip_job(**args)['status'] == 'awaiting_verified_charge'
+    row = args['jobs_table'].rows['video', args['job_id']]
+    assert row['artifactPixelAspect'] == 'unsignalled-1280x720'
+    assert row['artifactSha256'] == hashlib.sha256(data).hexdigest()
+    assert container.writes == 1 and sum(c[0] == 'POST' for c in wire.calls) == 1
+
+
+# --- B1 pre-review follow-ups: geometry pinned at the MP4 box level ----------
+
+def _tkhd_offsets(data):
+    import struct
+    i = data.index(b'tkhd') - 4
+    version = data[i + 8]
+    fixed = i + 8 + 4 + (32 if version == 1 else 20) + 8 + 8
+    return fixed, fixed + 36  # matrix offset, width offset
+
+
+@pytest.mark.parametrize('field', ['width', 'height', 'matrix'])
+def test_track_header_display_geometry_is_pinned(tmp_path, field):
+    import struct
+    data = bytearray(_render(tmp_path / 'nosar.mp4', audio=False))
+    matrix, width = _tkhd_offsets(bytes(data))
+    if field == 'width':
+        data[width:width + 4] = struct.pack('>I', 960 << 16)
+    elif field == 'height':
+        data[width + 4:width + 8] = struct.pack('>I', 540 << 16)
+    else:
+        data[matrix:matrix + 4] = struct.pack('>I', 0x0000C000)  # 0.75 x-scale
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(bytes(data))
+
+
+def test_clean_aperture_box_is_rejected(tmp_path):
+    data = _render(tmp_path / 'nosar.mp4', audio=False)
+    moov = data.index(b'moov')
+    btrt = data.index(b'btrt', moov)
+    patched = data[:btrt] + b'clap' + data[btrt + 4:]
+    with pytest.raises(ClipMediaRejected, match='clean aperture'):
+        validate_one_clip(patched)
+
+
+def test_unsignalled_stream_with_square_frames_is_rejected(monkeypatch, tmp_path):
+    import json
+    import one_clip_media
+    data = _render(tmp_path / 'nosar.mp4')
+    original = one_clip_media._tool
+
+    def probe(args, directory, **kwargs):
+        out = original(args, directory, **kwargs)
+        if '-f' in args and 'h264' in args:
+            value = json.loads(out)
+            for frame in value['frames']:
+                frame['sample_aspect_ratio'] = '1:1'
+            return json.dumps(value).encode()
+        return out
+
+    monkeypatch.setattr(one_clip_media, '_tool', probe)
+    with pytest.raises(ClipMediaRejected, match='square-pixel'):
+        validate_one_clip(data)
+
+
+# --- ChatGPT verdict M1 (r4-a20-validator-58e7606c): unique box chain, pasp,
+# movie transform and sample-description count, with negative container
+# fixtures built by editing a real ffmpeg-generated file's box tree. -----------
+
+import struct as _struct
+
+_PLAIN = {b'moov', b'trak', b'mdia', b'minf', b'stbl'}
+_PREFIX = {b'stsd': 8, b'avc1': 78}  # fixed bytes before child boxes
+
+
+def _parse(data, start=0, end=None):
+    end = len(data) if end is None else end
+    nodes, offset = [], start
+    while offset < end:
+        size, kind = _struct.unpack('>I4s', data[offset:offset + 8])
+        body = data[offset + 8:offset + size]
+        if kind in _PLAIN:
+            nodes.append([kind, b'', _parse(body)])
+        elif kind in _PREFIX:
+            cut = _PREFIX[kind]
+            nodes.append([kind, body[:cut], _parse(body[cut:])])
+        else:
+            nodes.append([kind, body, None])
+        offset += size
+    return nodes
+
+
+def _build(nodes):
+    out = b''
+    for kind, head, children in nodes:
+        body = head + (_build(children) if children is not None else b'')
+        out += _struct.pack('>I4s', len(body) + 8, kind) + body
+    return out
+
+
+def _find(nodes, *path, handler=b'vide'):
+    """Return the node list holding path[-1], following the video track."""
+    level = nodes
+    for kind in path[:-1]:
+        matches = [n for n in level if n[0] == kind]
+        if kind == b'trak':
+            matches = [n for n in matches
+                       if _hdlr(n) == handler]
+        level = matches[0][2]
+    return level
+
+
+def _hdlr(trak):
+    mdia = [n for n in trak[2] if n[0] == b'mdia'][0]
+    hdlr = [n for n in mdia[2] if n[0] == b'hdlr'][0]
+    return hdlr[1][8:12]
+
+
+def _node(level, kind):
+    return [n for n in level if n[0] == kind][0]
+
+
+@pytest.fixture(scope='module')
+def unsignalled(tmp_path_factory):
+    return _render(tmp_path_factory.mktemp('m1') / 'nosar.mp4')
+
+
+def _mutate(data, change):
+    import copy
+    tree = copy.deepcopy(_parse(data))
+    change(tree)
+    return _build(tree)
+
+
+def test_box_tree_round_trips_and_is_accepted(unsignalled):
+    assert _build(_parse(unsignalled)) == unsignalled
+    assert validate_one_clip(_mutate(unsignalled, lambda t: None))['pixel_aspect'] == \
+        'unsignalled-1280x720'
+
+
+def _dup(path, kind):
+    def change(tree):
+        level = _find(tree, *path, kind)
+        level.append(list(_node(level, kind)))
+    return change
+
+
+@pytest.mark.parametrize('path,kind', [
+    ((b'moov', b'trak'), b'tkhd'),                          # later tkhd replacing earlier
+    ((b'moov', b'trak'), b'mdia'),
+    ((b'moov', b'trak', b'mdia'), b'hdlr'),
+    ((b'moov', b'trak', b'mdia'), b'minf'),
+    ((b'moov', b'trak', b'mdia', b'minf'), b'stbl'),
+    ((b'moov', b'trak', b'mdia', b'minf', b'stbl'), b'stsd'),
+    ((b'moov',), b'mvhd'),
+])
+def test_duplicate_box_in_the_chain_is_rejected(unsignalled, path, kind):
+    if path == (b'moov',):
+        change = lambda tree: _node(tree, b'moov')[2].append(list(_node(_node(tree, b'moov')[2], b'mvhd')))
+    else:
+        change = _dup(path, kind)
+    with pytest.raises(ClipMediaRejected, match='Duplicate'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def _stsd(tree):
+    return _node(_find(tree, b'moov', b'trak', b'mdia', b'minf', b'stbl', b'stsd'), b'stsd')
+
+
+def test_second_sample_description_entry_is_rejected(unsignalled):
+    def change(tree):
+        stsd = _stsd(tree)
+        stsd[2].append(list(stsd[2][0]))
+        stsd[1] = stsd[1][:4] + _struct.pack('>I', 2)
+    with pytest.raises(ClipMediaRejected, match='count'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_sample_description_count_must_match_entries(unsignalled):
+    def change(tree):
+        stsd = _stsd(tree)
+        stsd[1] = stsd[1][:4] + _struct.pack('>I', 2)
+    with pytest.raises(ClipMediaRejected, match='count'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_coded_size_in_sample_entry_is_pinned(unsignalled):
+    def change(tree):
+        avc1 = _stsd(tree)[2][0]
+        avc1[1] = avc1[1][:24] + _struct.pack('>HH', 1280, 718) + avc1[1][28:]
+    with pytest.raises(ClipMediaRejected, match='coded size'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_movie_level_transform_is_rejected(unsignalled):
+    def change(tree):
+        mvhd = _node(_node(tree, b'moov')[2], b'mvhd')
+        at = 4 + (28 if mvhd[1][0] == 1 else 16) + 16
+        mvhd[1] = mvhd[1][:at] + _struct.pack('>I', 0x0000C000) + mvhd[1][at + 4:]
+    with pytest.raises(ClipMediaRejected, match='movie transform'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_box_outside_its_track_is_rejected(unsignalled):
+    def change(tree):
+        moov = _node(tree, b'moov')
+        stbl = _node(_find(tree, b'moov', b'trak', b'mdia', b'minf', b'stbl'), b'stbl')
+        moov[2].append(list(stbl))
+    with pytest.raises(ClipMediaRejected, match='outside its track'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_unknown_track_handler_is_rejected(tmp_path):
+    data = _render(tmp_path / 'av.mp4')  # video + audio
+
+    def change(tree):
+        level = _find(tree, b'moov', b'trak', b'mdia', b'hdlr', handler=b'soun')
+        hdlr = _node(level, b'hdlr')
+        hdlr[1] = hdlr[1][:8] + b'text' + hdlr[1][12:]
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(_mutate(data, change))
+
+
+def _with_pasp(h, v):
+    def change(tree):
+        avc1 = _stsd(tree)[2][0]
+        avc1[2].append([b'pasp', _struct.pack('>II', h, v), None])
+    return change
+
+
+@pytest.mark.parametrize('h,v', [(1, 1), (4, 3), (0, 0)])
+def test_unsignalled_stream_rejects_any_explicit_pasp(unsignalled, h, v):
+    # D7: "unsignalled" must be consistent everywhere, including the container.
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(_mutate(unsignalled, _with_pasp(h, v)))
+
+
+def _set_pasp(h, v):
+    def change(tree):
+        children = _stsd(tree)[2][0][2]
+        children[:] = [n for n in children if n[0] != b'pasp']
+        children.append([b'pasp', _struct.pack('>II', h, v), None])
+    return change
+
+
+def test_square_stream_allows_only_an_equal_spacing_pasp(clip):
+    assert validate_one_clip(_mutate(clip, _set_pasp(1, 1)))['pixel_aspect'] == 'square'
+    for h, v in ((4, 3), (0, 0), (2, 2)):
+        if (h, v) == (2, 2):
+            # Equal spacing other than 1:1 still means square pixels.
+            assert validate_one_clip(_mutate(clip, _set_pasp(h, v)))['pixel_aspect'] == 'square'
+            continue
+        with pytest.raises(ClipMediaRejected):
+            validate_one_clip(_mutate(clip, _set_pasp(h, v)))
+
+
+def test_duplicate_pasp_is_rejected(clip):
+    def change(tree):
+        _set_pasp(1, 1)(tree)
+        _with_pasp(1, 1)(tree)
+    with pytest.raises(ClipMediaRejected, match='Duplicate'):
+        validate_one_clip(_mutate(clip, change))
+
+
+def test_validation_receipt_holds_on_hash_mismatch_and_passes_on_match(tmp_path, unsignalled):
+    import json
+    import pathlib
+    import sys
+    script = pathlib.Path(__file__).resolve().parents[2] / 'scripts' / 'one_clip_validation_receipt.py'
+    clip_path = tmp_path / 'c.mp4'
+    clip_path.write_bytes(unsignalled)
+    good = hashlib.sha256(unsignalled).hexdigest()
+    run = lambda sha, size: subprocess.run([sys.executable, str(script), str(clip_path), sha, str(size)],
+                                           capture_output=True, text=True, timeout=120)
+    held = run('0' * 64, len(unsignalled))
+    assert held.returncode == 1 and json.loads(held.stdout)['result'] == 'HOLD'
+    passed = run(good, len(unsignalled))
+    receipt = json.loads(passed.stdout)
+    assert passed.returncode == 0 and receipt['result'] == 'PASS'
+    assert receipt['validation']['pixel_aspect'] == 'unsignalled-1280x720'
+    assert receipt['ffprobe'].startswith('ffprobe version')

@@ -50,8 +50,9 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
     from worker_readiness import require_one_clip_readiness
     from paid_job_finalization import finalize_paid_job
     from fal_billing_reconciliation import reconcile_verified_fal_charge
-    if enabled is not True or os.getenv('ENABLE_FAL_ONE_CLIP')!='true' or os.getenv('ENABLE_PAID_FAL_WORKER')!='true':
-        raise OneClipHeld('One-clip disabled')
+    # Settlement has its own switch; render/paid switches must be off (see readiness).
+    if enabled is not True or os.getenv('ENABLE_ONE_CLIP_SETTLEMENT')!='true':
+        raise OneClipHeld('One-clip settlement disabled')
     require_one_clip_readiness('settlement', read_keys)  # the two read keys, in memory; never the render key
     if not isinstance(source,TrustedReceiptSource) or type(artifact_writer) is not PrivateOneClipWriter:
         raise OneClipHeld('Trusted receipt and artifact adapters required')
