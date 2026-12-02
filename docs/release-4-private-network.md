@@ -91,8 +91,9 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
    ```
    az storage account update -g rg-textvideo-dev -n sttextvideo1794671698 --public-network-access Disabled
    az keyvault update -g rg-textvideo-dev -n kv-textvideo-1794671698 --public-network-access Disabled
-   az acr update -g rg-textvideo-dev -n acrtextvideo1794671698 --public-network-enabled false --allow-trusted-services false
+   az acr update -g rg-textvideo-dev -n acrtextvideo1794671698 --public-network-enabled false --allow-trusted-services false --anonymous-pull-enabled false
    ```
+   `anonymousPullEnabled` is set to false (read back) in the same step. `dataEndpointEnabled` is left as recorded: the private endpoint serves the data endpoint through `privatelink.azurecr.io`, and §8 restores the recorded value either way.
    Read each back. **Only now** run the "outside is denied" half of §2, **authenticated**, for every dependency (Blob, Table, Queue, Vault, ACR), and repeat the inside checks for every dependency, so both halves are proven after cutover.
 7. **Rollback proof before retirement (H2).** With the old API's ingress still closed, confirm the rollback target is intact and deployable: the old app, its revision and its image digest are present (read-back by exact ID from `r4-a18-resource-ids.json`). The full rollback (§8) is rehearsed only if Scott approves it as its own live step.
 8. **A18.7 retirement (deletion).** Only after steps 6 and 7 pass, and only for exact IDs listed in `r4-a18-resource-ids.json`. Delete the deferred R3 pilot items per A7.3 §4 row 8. **Before** any deletion, verify the evidence copy (§6). **Hold every deletion** if any proof is missing.
@@ -110,17 +111,19 @@ Each row is checked **separately**; Blob passing proves nothing for Table, Queue
 ## 7. Cost and the window (D29, M5)
 **One capped, all-in estimate per window day** (eastus list prices, unverified until the A18.3 what-if and the pricing calculator):
 
-| Item | Per window day |
-|---|---|
-| NAT gateway (~$0.045/h, a partial hour bills as a full hour) | $1.08 |
-| Five private endpoints (~$0.01/h each) | $1.20 |
-| Static public IP | $0.12 |
-| Five private DNS zones (monthly charge, assume one full month each) | $2.50 one-time per month |
-| ACR Premium uplift over Basic (D10) | ~$1.50 |
-| Container Apps consumption, Log Analytics, data processing | ≤ $0.10 |
-| **Cap** | **$5.00 per window day, all in, including the first day's DNS zones** |
+| Item | Day 1 | Each later day |
+|---|---|---|
+| NAT gateway (~$0.045/h; a partial hour bills as a full hour) | $1.08 | $1.08 |
+| Five private endpoints (~$0.01/h each) | $1.20 | $1.20 |
+| Static public IP | $0.12 | $0.12 |
+| Five private DNS zones (monthly charge; assume one full month each, billed once) | $2.50 | $0.00 |
+| ACR Premium uplift over Basic (D10) | $1.50 | $1.50 |
+| Container Apps consumption, Log Analytics, data processing | ≤ $0.10 | ≤ $0.10 |
+| **Total** | **≤ $6.50** | **≤ $4.00** |
 
-- **Hard window end.** `windowEndUtc` is required by the template and tagged on every created resource. A window is at most 24 hours. At `windowEndUtc`, teardown starts whatever state the checks are in.
+**Cap (pre-review M-B, one all-in figure):** $6.50 for a one-day window, all in, including the DNS zones' monthly charge. That is above the separate $5 Azure limit used for the R3 pilot (A9), so **the window needs Scott's approval of the $6.50 cap at the A18.3 preview**, or a cheaper plan. The A18.3 what-if and pricing calculator confirm it before any apply. Windows are one day by default.
+
+- **Hard window end.** `windowEndUtc` is required by the template (exactly a `YYYY-MM-DDTHH:MM:SSZ` string; the template checks its length only) and tagged on every created resource. A window is at most 24 hours. The end is enforced by the owner window script (B7), which refuses to start a window whose `windowEndUtc` is not a valid UTC time within 24 hours of now, and starts teardown at that time. Until that script exists and is reviewed, the hard end is procedural. At `windowEndUtc`, teardown starts whatever state the checks are in.
 - **Teardown order (always the same):**
   1. **re-enable public access first** on storage, vault and registry, restoring exactly the values in `r3-network-prechange.json`, and read each back;
   2. switch Studio back to the old API (§8) if the window ends early;
