@@ -43,9 +43,11 @@ def test_real_committed_row_with_lost_response_can_be_replayed(journey,monkeypat
     payload={'prompt':'Lost response fixture','operation_id':str(uuid4())}
     class LoseAck:
         def get_entity(self,**kwargs): return table.get_entity(**kwargs)
+        def update_entity(self,**kwargs): return table.update_entity(**kwargs)
         def create_entity(self,**kwargs):
             table.create_entity(**kwargs)  # real commit precedes synthetic lost ACK
-            raise ServiceResponseError('Synthetic withheld acknowledgement')
+            if kwargs['entity']['PartitionKey']=='video':  # the job row's ACK is lost
+                raise ServiceResponseError('Synthetic withheld acknowledgement')
     with patch.object(routes,'get_jobs_table_client',return_value=LoseAck()):
         assert client.post(base,json=payload).status_code==503
         rows=list(table.query_entities("PartitionKey eq 'video'"))
@@ -54,3 +56,24 @@ def test_real_committed_row_with_lost_response_can_be_replayed(journey,monkeypat
         assert result.status_code==201 and result.json()['job_id']==rows[0]['RowKey']
     assert len(list(table.query_entities("PartitionKey eq 'video'")))==1
     assert not list(queue.receive_messages(max_messages=1))
+
+
+def test_lost_ack_on_the_duplicate_claim_is_recovered_by_the_same_operation(journey,monkeypatch):
+    # Scott 2026-12-02 guard: the claim row is written first. If its ACK is
+    # lost, retrying the same operation finds its own claim and creates the job.
+    client,base,table,queue,container=journey
+    setup_membership(client,base,table,monkeypatch)
+    payload={'prompt':'Lost claim fixture','operation_id':str(uuid4())}
+    class LoseClaimAck:
+        def get_entity(self,**kwargs): return table.get_entity(**kwargs)
+        def update_entity(self,**kwargs): return table.update_entity(**kwargs)
+        def create_entity(self,**kwargs):
+            table.create_entity(**kwargs)
+            if kwargs['entity']['PartitionKey']=='create-dedupe':
+                raise ServiceResponseError('Synthetic withheld acknowledgement')
+    with patch.object(routes,'get_jobs_table_client',return_value=LoseClaimAck()):
+        assert client.post(base,json=payload).status_code==503
+    assert not list(table.query_entities("PartitionKey eq 'video'"))
+    result=client.post(base,json=payload)
+    assert result.status_code==201
+    assert len(list(table.query_entities("PartitionKey eq 'video'")))==1
