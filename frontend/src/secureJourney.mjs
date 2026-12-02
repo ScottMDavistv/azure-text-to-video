@@ -72,6 +72,20 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
     if (!response.ok) {
+      // Scott 2026-12-02: a definite "you sent this exact prompt moments ago"
+      // answer. Only the fixed code, an earlier job ID and a seconds count are
+      // read from the body; nothing else is echoed.
+      if (response.status === 409 && method === 'POST') {
+        let detail = null
+        try { detail = (await response.json())?.detail } catch { detail = null }
+        if (detail?.code === 'duplicate_recent_prompt' && UUID.test(detail.job_id ?? '') &&
+            Number.isSafeInteger(detail.seconds_ago) && detail.seconds_ago >= 0 && detail.seconds_ago < 3600) {
+          const duplicate = new VideoApiError(409,
+            `You sent this exact prompt ${detail.seconds_ago} seconds ago. Nothing new was created.`)
+          duplicate.duplicate = { job_id: detail.job_id, seconds_ago: detail.seconds_ago }
+          throw duplicate
+        }
+      }
       // Do not echo server error bodies that might include sensitive records.
       const messages = {
         401: 'Sign in again to access this project.',
@@ -156,7 +170,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
   return {
     // R4: a fresh create must come back as a draft. Only an explicit recovery
     // replay (recovery: true) may return an already-confirmed job.
-    async submit(projectId, prompt, signal, operationId, { recovery = false } = {}) {
+    async submit(projectId, prompt, signal, operationId, { recovery = false, confirmDuplicate = false } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length < 1 ||
           prompt.length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
       const operation = operationId === undefined ? undefined : validateProjectId(operationId)
@@ -166,7 +180,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         const job = validateJob(await request(path(projectId), {
           // R4 A21/A22: send exactly what the owner wrote; the server stores it unchanged.
           method: 'POST', body: { prompt,
-            ...(operation === undefined ? {} : { operation_id: operation }) }, signal,
+            ...(operation === undefined ? {} : { operation_id: operation }),
+            ...(confirmDuplicate === true ? { confirm_duplicate: true } : {}) }, signal,
           onDispatch: () => { dispatched = true },
         }))
         if (!recovery) validateDraft(job)
@@ -180,7 +195,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         return job
       } catch (error) {
         const refused = error instanceof VideoApiError &&
-          [400, 401, 403, 404, 413, 422].includes(error.status)
+          ([400, 401, 403, 404, 413, 422].includes(error.status) || error.duplicate !== undefined)
         if (dispatched && !refused) {
           const unknown = new VideoApiError(error instanceof VideoApiError ? error.status : 0,
             'Creation outcome unknown. A job may have been saved, but no confirmed job ID was received. Do not submit again or reload to retry. Ask an authorized operator to reconcile this project before creating a replacement.')

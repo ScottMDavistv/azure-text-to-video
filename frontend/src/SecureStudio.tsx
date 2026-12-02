@@ -180,8 +180,34 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     }
   }
 
+  // Scott 2026-12-02: the same exact prompt within 60 s is asked first.
+  const [duplicate, setDuplicate] = useState<{ project: string; prompt: string; job_id: string; seconds_ago: number } | null>(null)
   async function create(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    await startCreation(false)
+  }
+  async function openEarlierJob() {
+    if (inFlight.current || !duplicate) return
+    const earlier = duplicate
+    const task = begin()
+    setBusy(true)
+    setError(null)
+    try {
+      const found = await api.status(earlier.project, earlier.job_id, task.controller.signal)
+      if (!task.current()) return
+      setDuplicate(null)
+      setJob(found)
+      setDraftText(found.prompt)
+      setDismissed(new Set())
+      setAnswers({ key: '', responses: new Map() })
+      setNeedsReview(false)
+    } catch (cause) {
+      if (task.current()) setError(displayError(cause))
+    } finally {
+      if (task.current()) { setBusy(false); inFlight.current = null }
+    }
+  }
+  async function startCreation(confirmDuplicate: boolean) {
     if (inFlight.current || creationUncertain || pendingCreations.current.has(projectId.toLowerCase())) return
     const promptError = validatePrompt(prompt)
     if (promptError) { setError(promptError); return }
@@ -200,12 +226,14 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     setQueueError(null)
     setVideoUrl(null)
     try {
-      const created = await api.submit(project, pending.prompt, task.controller.signal, pending.operationId)
+      const created = await api.submit(project, pending.prompt, task.controller.signal, pending.operationId,
+        { confirmDuplicate })
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || !task.current()) {
         setUncertainProjects(previous => new Set([...previous, project]))
         return
       }
       forgetCreation(pending)
+      setDuplicate(null)
       setJob(created)
       setDraftText(created.prompt)
       setDismissed(new Set())
@@ -220,6 +248,12 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         setUncertainProjects(previous => new Set([...previous, project.toLowerCase()]))
       } else {
         forgetCreation(pending)
+      }
+      const earlier = cause instanceof Error && 'duplicate' in cause
+        ? (cause as { duplicate?: { job_id: string; seconds_ago: number } }).duplicate : undefined
+      if (earlier && task.current()) {
+        setDuplicate({ project, prompt: pending.prompt, ...earlier })
+        return
       }
       if (task.current()) setError(displayError(cause))
     } finally {
@@ -421,6 +455,15 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         {creationUncertain ? <button type="button" className="secondary" disabled={busy ||
           !accountIdentity || !availableRecoveries.has(recoveryKey(accountIdentity, projectId.toLowerCase()))}
           onClick={recoverCreation}>Retry original creation once</button> : null}
+        {duplicate && duplicate.project === projectId.toLowerCase() && duplicate.prompt === prompt ? <div role="alertdialog" aria-labelledby="duplicate-heading" className="notice">
+          <h3 id="duplicate-heading">Run the same prompt again?</h3>
+          <p>You submitted this exact prompt {duplicate.seconds_ago} seconds ago. Nothing new was created.</p>
+          <div className="actions">
+            <button type="button" className="primary" disabled={busy} onClick={openEarlierJob}>Open the earlier job</button>
+            <button type="button" className="secondary" disabled={busy || !accountIdentity} onClick={() => void startCreation(true)}>Yes, create another</button>
+            <button type="button" className="secondary" disabled={busy} onClick={() => setDuplicate(null)}>Cancel</button>
+          </div>
+        </div> : null}
         {error ? <p id="secure-request-error" ref={errorSummary} tabIndex={-1} role="alert" className="field-error">{error}</p> : null}
       </section>
       {draft ? <section className="panel" aria-labelledby="secure-review-heading">

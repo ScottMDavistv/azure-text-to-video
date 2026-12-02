@@ -337,3 +337,38 @@ def test_accepted_spelling_suggestion_updates_the_editor_and_allows_confirm(stud
     expect(editor).to_have_value("Morning light over a lake")
     expect(page.get_by_role("button", name="Save changes to draft")).to_have_count(0)
     expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_enabled()
+
+
+def test_same_prompt_within_a_minute_asks_before_creating_another(studio):
+    # Scott 2026-12-02: same user, exact same prompt within 60 s -> ask first.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    prompt = "Duplicate guard prompt"
+    page.get_by_label("Video prompt").fill(prompt)
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as first:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    first_id = first.value.json()["job_id"]
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as asked:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    assert asked.value.status == 409
+    dialog = page.get_by_role("alertdialog", name="Run the same prompt again?")
+    expect(dialog).to_contain_text("You submitted this exact prompt")
+    jobs = [e for e in table.query_entities("PartitionKey eq 'video'") if e.get("prompt") == prompt]
+    assert len(jobs) == 1  # nothing new was stored
+
+    dialog.get_by_role("button", name="Open the earlier job").click()
+    expect(page.get_by_role("alertdialog")).to_have_count(0)
+    expect(page.get_by_text(first_id)).to_be_visible()
+
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as asked_again:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    assert asked_again.value.status == 409
+    expect(page.get_by_role("alertdialog")).to_be_visible()
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as again:
+        page.get_by_role("alertdialog").get_by_role("button", name="Yes, create another").click()
+    assert again.value.status == 201 and again.value.json()["job_id"] != first_id
+    jobs = [e for e in table.query_entities("PartitionKey eq 'video'") if e.get("prompt") == prompt]
+    assert len(jobs) == 2
