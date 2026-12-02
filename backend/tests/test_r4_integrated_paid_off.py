@@ -123,7 +123,7 @@ def _settled(pilot_state, clip, tmp_path, paid_off):
 def _read(args, pilot, container, **changes):
     kwargs = dict(job_id=pilot["job_id"], project_id=pilot["project_id"], owner_id=pilot["owner_id"],
                   jobs_table=args["jobs_table"], finance_table=args["finance_table"],
-                  authorize_job=args["authorize_job"], container=container)
+                  authorize_job=args["authorize_job"], container=container, pilot=pilot)
     kwargs.update(changes)
     return read_pilot_for_owner(**kwargs)
 
@@ -146,7 +146,7 @@ def test_non_owner_and_public_or_tampered_storage_are_refused(pilot_state, clip,
     with pytest.raises(OneClipHeld, match="Owner authorization"):
         _read(args, pilot, container, authorize_job=lambda *a: False)
     import uuid
-    with pytest.raises(OneClipHeld, match="Owner authorization"):
+    with pytest.raises(OneClipHeld, match="Not the A10 pilot"):
         _read(args, pilot, container, owner_id=str(uuid.uuid4()))
 
     class Public(Container):
@@ -180,3 +180,35 @@ def test_studio_api_role_is_not_widened_to_the_pilot_container():
     roles = (pathlib.Path(__file__).resolve().parents[2] / "infra" / "roles-private.bicep").read_text()
     assert "oneclip-pilot" not in roles
     assert "param videoContainerName string = 'videos'" in roles
+
+
+
+# --- ChatGPT re-review R4-09: bound to the exact A10 pilot and receipt ----------
+
+def test_playback_is_bound_to_the_exact_pilot_container_and_request(pilot_state, clip, tmp_path, paid_off):
+    import uuid
+    args, pilot, container, bill = _settled(pilot_state, clip, tmp_path, paid_off)
+    settle_one_clip(**bill)
+    with pytest.raises(OneClipHeld, match="Not the A10 pilot"):
+        _read(args, pilot, container, project_id=str(uuid.uuid4()))
+    other = Container()
+    other.data = container.data
+    other.container_name = "videos"
+    with pytest.raises(OneClipHeld, match="oneclip-pilot"):
+        _read(args, pilot, other)
+    with pytest.raises(OneClipHeld, match="receipt"):
+        _read(args, {**pilot, "request_id": "a-different-provider-request"}, container)
+    with pytest.raises(OneClipHeld, match="settled, finalized"):
+        _read(args, {**pilot, "sha256": "0" * 64}, container)
+    assert _read(args, pilot, container)["provider_request_id"] == pilot["request_id"]
+
+
+def test_playback_module_says_it_is_a_verification_procedure():
+    import one_clip_owner_playback
+    assert "OWNER\nVERIFICATION PROCEDURE, not an access boundary" in one_clip_owner_playback.__doc__
+
+
+def test_every_studio_paid_switch_is_in_the_settlement_inventory():  # re-review R4-13
+    import duration_policy
+    import worker_readiness
+    assert set(duration_policy.PAID_SWITCHES) <= set(worker_readiness.SETTLEMENT_PROHIBITED_SWITCHES)

@@ -1,6 +1,11 @@
 """R4 cross-branch (ChatGPT verdict, cross-branch Medium): owner playback of the
 recovered R3 pilot clip.
 
+Decision (Scott, 2026-12-02, ChatGPT re-review Q2): this is an OWNER
+VERIFICATION PROCEDURE, not an access boundary. Scott holds a direct read role
+on oneclip-pilot for the A12 window; this check proves the bytes he plays are
+the exact A10 clip, settled against its own verified receipt.
+
 The pilot artifact lives in the private ``oneclip-pilot`` container written by
 A20.2 collect. The Studio API keeps Blob Data Reader on ``videos`` only; this
 path does NOT widen that. Instead the owner reads the clip with an owner-run,
@@ -25,8 +30,19 @@ from finance_controls import load
 from one_clip_media import MAX_BYTES
 
 
+PLAYBACK_CONTAINER = "oneclip-pilot"
+
+
 def read_pilot_for_owner(*, job_id, project_id, owner_id, jobs_table, finance_table,
-                         authorize_job, container):
+                         authorize_job, container, pilot=None):
+    # Re-review R4-09: bound to the exact A10 pilot (job, project, owner,
+    # provider request, bytes and hash) and to the oneclip-pilot container.
+    if pilot is None:
+        from one_clip_collect import PILOT as pilot
+    if (job_id, project_id, owner_id) != (pilot["job_id"], pilot["project_id"], pilot["owner_id"]):
+        raise OneClipHeld('Not the A10 pilot')
+    if getattr(container, "container_name", PLAYBACK_CONTAINER) != PLAYBACK_CONTAINER:
+        raise OneClipHeld('Playback reads only the oneclip-pilot container')
     try:
         job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
     except Exception:
@@ -36,7 +52,7 @@ def read_pilot_for_owner(*, job_id, project_id, owner_id, jobs_table, finance_ta
     size = job.get('artifactBytes')
     if (job.get('status') != 'completed' or job.get('billingStatus') != 'settled'
             or job.get('artifactProfile') != PROFILE or job.get('blobName') != expected_name
-            or type(sha) is not str or len(sha) != 64 or type(size) is not int
+            or sha != pilot["sha256"] or size != pilot["bytes"]
             or not 0 < size <= MAX_BYTES):
         raise OneClipHeld('Playback requires a settled, finalized artifact')
     try:
@@ -44,7 +60,7 @@ def read_pilot_for_owner(*, job_id, project_id, owner_id, jobs_table, finance_ta
     except Exception:
         raise OneClipHeld('Settlement receipt required') from None
     if (reservation.get('state') != 'settled' or not reservation.get('receiptKey')
-            or not reservation.get('providerRequestId')
+            or reservation.get('providerRequestId') != pilot['request_id']
             or reservation.get('projectId') != project_id):
         raise OneClipHeld('Settlement receipt required')
     properties = container.get_container_properties()
