@@ -548,7 +548,7 @@ def test_box_outside_its_track_is_rejected(unsignalled):
         moov = _node(tree, b'moov')
         stbl = _node(_find(tree, b'moov', b'trak', b'mdia', b'minf', b'stbl'), b'stbl')
         moov[2].append(list(stbl))
-    with pytest.raises(ClipMediaRejected, match='outside its track'):
+    with pytest.raises(ClipMediaRejected, match='wrong parent'):
         validate_one_clip(_mutate(unsignalled, change))
 
 
@@ -621,3 +621,55 @@ def test_validation_receipt_holds_on_hash_mismatch_and_passes_on_match(tmp_path,
     assert passed.returncode == 0 and receipt['result'] == 'PASS'
     assert receipt['validation']['pixel_aspect'] == 'unsignalled-1280x720'
     assert receipt['ffprobe'].startswith('ffprobe version')
+
+
+# --- ChatGPT re-review R4-05: structural boxes in a wrong parent, every level ---
+
+def _insert(path, box_kind, *, into):
+    """Copy the first `box_kind` found along `path` (video track) into the
+    children of the node named by `into` (a path tuple)."""
+    def change(tree):
+        import copy
+        source = copy.deepcopy(_node(_find(tree, *path, box_kind), box_kind))
+        if into == ():
+            tree.append(list(source))
+            return
+        target = _node(_find(tree, *into), into[-1])
+        target[2].append(list(source))
+    return change
+
+
+@pytest.mark.parametrize('path,kind,into', [
+    ((b'moov', b'trak', b'mdia', b'minf', b'stbl'), b'stsd', ()),                      # file level
+    ((b'moov', b'trak', b'mdia', b'minf'), b'stbl', (b'moov', b'trak')),               # stbl in trak
+    ((b'moov', b'trak'), b'tkhd', (b'moov', b'trak', b'mdia')),                        # tkhd in mdia
+    ((b'moov',), b'mvhd', (b'moov', b'trak', b'mdia', b'minf')),                       # mvhd in minf
+    ((b'moov', b'trak', b'mdia'), b'minf', (b'moov', b'trak', b'mdia', b'minf', b'stbl')),  # minf in stbl
+    ((b'moov', b'trak', b'mdia', b'minf', b'stbl'), b'stsd', (b'moov', b'trak', b'mdia')),  # stsd in mdia
+])
+def test_structural_box_in_a_wrong_parent_is_rejected(unsignalled, path, kind, into):
+    with pytest.raises(ClipMediaRejected, match='wrong parent'):
+        validate_one_clip(_mutate(unsignalled, _insert(path, kind, into=into)))
+
+
+def test_structural_box_inside_the_sample_entry_is_rejected(unsignalled):
+    def change(tree):
+        hdlr = _node(_find(tree, b'moov', b'trak', b'mdia', b'hdlr'), b'hdlr')
+        _stsd(tree)[2][0][2].append(list(hdlr))
+    with pytest.raises(ClipMediaRejected, match='wrong parent'):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_second_movie_box_is_rejected(unsignalled):
+    def change(tree):
+        tree.append(list(_node(tree, b'moov')))
+    with pytest.raises(ClipMediaRejected):
+        validate_one_clip(_mutate(unsignalled, change))
+
+
+def test_ancillary_boxes_are_still_allowed(unsignalled):
+    def change(tree):
+        _node(tree, b'moov')[2].append([b'udta', b'', []])
+        _node(_find(tree, b'moov', b'trak'), b'trak')[2].append([b'free', b'\x00' * 4, None])
+        _stsd(tree)[2][0][2].append([b'btrt', b'\x00' * 12, None])
+    assert validate_one_clip(_mutate(unsignalled, change))['pixel_aspect'] == 'unsignalled-1280x720'

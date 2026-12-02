@@ -140,6 +140,23 @@ ONE_CLIP_PILOT_FLAG = "ENABLE_ONE_CLIP_PILOT_READINESS"
 ONE_CLIP_ROLES = {"worker": ("FAL_KEY",), "settlement": ("FAL_BILLING_KEY", "FAL_REQUESTS_KEY")}
 
 
+# Re-review R4-13: every paid or render switch that must be OFF for the
+# settlement-only process. The integrated tree tests that duration_policy's
+# Studio PAID_SWITCHES are all listed here.
+SETTLEMENT_PROHIBITED_SWITCHES = (
+    "ENABLE_FAL_ONE_CLIP",
+    "ENABLE_PAID_FAL_WORKER",
+    "ENABLE_ONE_CLIP_PILOT_READINESS",
+    "ACKNOWLEDGE_PROVIDER_BILLING_RISK",
+    "ENABLE_WORKER_CONSUMPTION",
+    "ENABLE_LIVE_VIDEO_RENDERING",
+    "ENABLE_PAID_STUDIO_REQUESTS",
+    "ENABLE_ONE_CLIP_INTAKE",
+)
+SETTLEMENT_PROHIBITED_CREDENTIALS = ("FAL_KEY", "FAL_API_KEY")
+SETTLEMENT_PROVIDER_SETTINGS = ("VIDEO_PROVIDER", "VIDEO_RENDER_PROVIDER")
+
+
 def one_clip_readiness(role="worker", read_keys=None):
     """Readiness for the single-job one-clip pilot lane ONLY.
 
@@ -159,6 +176,9 @@ def one_clip_readiness(role="worker", read_keys=None):
     """
     if role not in ONE_CLIP_ROLES:
         raise ValueError("Unknown one-clip readiness role")
+    def prohibited_off(name):
+        # Off means absent or exactly "false"; any other value counts as on.
+        return os.getenv(name, "").strip() in ("", "false")
     exact = lambda name: os.getenv(name) == "true"
     value = lambda name: os.getenv(name, "").strip()
     if role == "settlement":
@@ -166,15 +186,15 @@ def one_clip_readiness(role="worker", read_keys=None):
         # submit readiness. Settling the original request needs only its own
         # switch and the two read keys; every render/paid switch must be OFF
         # and no render credential may be present in the process.
+        # Re-review R4-13: one explicit inventory, each switch checked on its own.
         checks = {
             "settlement_enabled": exact("ENABLE_ONE_CLIP_SETTLEMENT"),
             "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
-            "render_credential_absent": not value("FAL_KEY") and not value("FAL_API_KEY"),
-            "one_clip_submit_off": not env_enabled("ENABLE_FAL_ONE_CLIP"),
-            "paid_worker_off": not env_enabled("ENABLE_PAID_FAL_WORKER"),
-            "generic_queue_consumption_off": not env_enabled("ENABLE_WORKER_CONSUMPTION"),
-            "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
+            "render_credential_absent": all(not value(n) for n in SETTLEMENT_PROHIBITED_CREDENTIALS),
+            "render_provider_disabled": all(value(n) in ("", "disabled") for n in SETTLEMENT_PROVIDER_SETTINGS),
         }
+        for name in SETTLEMENT_PROHIBITED_SWITCHES:
+            checks[name.lower() + "_off"] = prohibited_off(name)
     else:
         checks = {
             "one_clip_pilot_readiness_enabled": exact(ONE_CLIP_PILOT_FLAG),

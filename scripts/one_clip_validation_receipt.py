@@ -47,7 +47,18 @@ def main(argv):
         print(__doc__, file=sys.stderr)
         return 2
     path, expected_sha, expected_bytes = argv[1], argv[2].lower(), int(argv[3])
-    data = pathlib.Path(path).read_bytes()
+    # Re-review R4-14: check the size through the open handle and read at most
+    # expected + 1 bytes, so an oversized or endless input is never hashed whole.
+    import os
+    import stat
+    with open(path, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size != expected_bytes:
+            print(json.dumps({"tool": "one_clip_validation_receipt", "result": "HOLD",
+                              "reason": "input is not a regular file of the expected byte count",
+                              "expected": {"sha256": expected_sha, "bytes": expected_bytes}}, indent=2))
+            return 1
+        data = handle.read(expected_bytes + 1)
     receipt = {
         "tool": "one_clip_validation_receipt",
         "utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

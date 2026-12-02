@@ -122,14 +122,40 @@ def _children(data, start, end):
         offset += size
 
 
+# Boxes that carry track structure or display geometry. Each may appear only
+# under its canonical parent (ChatGPT re-review R4-05): anywhere else the file
+# is refused, whatever a decoder would make of it. Ancillary boxes (udta, meta,
+# edts, free, colr, btrt, ...) are left alone.
+_STRUCTURAL = frozenset({b'moov', b'mvhd', b'trak', b'tkhd', b'mdia', b'mdhd', b'hdlr', b'minf',
+                         b'vmhd', b'smhd', b'dinf', b'stbl', b'stsd', b'avc1', b'avcC', b'pasp',
+                         b'clap'})
+_PLACEMENT = {
+    'file': frozenset({b'moov'}),
+    'movie': frozenset({b'mvhd', b'trak'}),
+    'track': frozenset({b'tkhd', b'mdia'}),
+    'media': frozenset({b'mdhd', b'hdlr', b'minf'}),
+    # QuickTime-style files may carry a data-handler hdlr inside minf.
+    'media information': frozenset({b'vmhd', b'smhd', b'dinf', b'stbl', b'hdlr'}),
+    'sample table': frozenset({b'stsd'}),
+    'sample entry': frozenset({b'avcC', b'pasp'}),
+}
+
+
+def _placed(kind, where):
+    if kind in _STRUCTURAL and kind not in _PLACEMENT[where]:
+        raise ClipMediaRejected('MP4 %s box in the wrong parent' % kind.decode('latin-1'))
+
+
 def _unique(data, start, end, required, *, where):
     """Children of one box, with each box in ``required`` present exactly once.
 
     Verdict M1: a later tkhd/hdlr/stsd (or a second mdia/minf/stbl) can no
     longer replace an earlier one, because duplicates are refused outright.
+    R4-05: any structural box placed under the wrong parent is refused too.
     """
     found = {}
     for kind, body, stop in _children(data, start, end):
+        _placed(kind, where)
         if kind in required:
             if kind in found:
                 raise ClipMediaRejected('Duplicate MP4 %s box' % where)
@@ -167,8 +193,6 @@ def _check_track_geometry(data, start, end):
     video_tracks = 0
     pasp = None
     for kind, body, stop in _children(data, start, end):
-        if kind in (b'mdia', b'minf', b'stbl', b'stsd', b'tkhd', b'hdlr'):
-            raise ClipMediaRejected('MP4 box outside its track')
         if kind != b'trak':
             continue
         trak = _unique(data, body, stop, {b'tkhd', b'mdia'}, where='track')
@@ -210,11 +234,12 @@ def _check_track_geometry(data, start, end):
             raise ClipMediaRejected('MP4 coded size rejected')
         seen = set()
         for child, cb, ct in _children(data, eb + 78, et):
+            if child == b'clap':
+                raise ClipMediaRejected('MP4 clean aperture rejected')
+            _placed(child, 'sample entry')
             if child in seen and child in (b'avcC', b'pasp'):
                 raise ClipMediaRejected('Duplicate MP4 sample entry box')
             seen.add(child)
-            if child == b'clap':
-                raise ClipMediaRejected('MP4 clean aperture rejected')
             if child == b'pasp':
                 if ct - cb != 8:
                     raise ClipMediaRejected('MP4 pixel aspect box rejected')
@@ -240,9 +265,14 @@ def validate_one_clip(data):
         if boxes[0]!=b'ftyp' or boxes.count(b'moov')!=1 or boxes.count(b'mdat')!=1 or b'moof' in boxes:
             raise ClipMediaRejected('MP4 container rejected')
         pasp = None
+        movies = 0
         for kind, body, stop in _children(data, 0, len(data)):
+            _placed(kind, 'file')
             if kind == b'moov':
+                movies += 1
                 pasp = _check_track_geometry(data, body, stop)
+        if movies != 1:
+            raise ClipMediaRejected('MP4 container rejected')
         with tempfile.TemporaryDirectory(prefix='one-clip-') as temp:
             path=Path(temp)/'clip.mp4';path.write_bytes(data)
             probe=json.loads(_tool(['/usr/bin/ffprobe','-v','error','-protocol_whitelist','file,pipe',
