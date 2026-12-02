@@ -11,16 +11,16 @@ set -euo pipefail
 fail() { printf 'C1 fixture isolation: %s\n' "$1" >&2; exit 1; }
 [[ $# == 2 && ( $1 == browser || $1 == harness ) ]] || fail 'choose browser or harness and a candidate checkout'
 [[ ${C1_LIVE:-0} == 0 && ${C1_MUTATION_MODE:-0} == 0 ]] || fail 'live or mutation mode supplied at entry'
-uid=$(/usr/bin/id -u)
-gid=$(/usr/bin/id -g)
-(( uid != 0 && gid != 0 )) || fail 'fixtures must run as the non-root runner'
-parent_net=$(/usr/bin/readlink /proc/self/ns/net)
 [[ $2 == /* && -d $2 && ! -L $2 ]] || fail 'candidate checkout must be an absolute, real directory'
 repo=$(cd -- "$2" && pwd -P)
 [[ $repo == "$2" ]] || fail 'candidate checkout path must be canonical'
 launcher_root=$(cd -- "$(/usr/bin/dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 [[ $repo != "$launcher_root" ]] || fail 'candidate checkout must not be the trusted launcher tree'
 [[ -d $repo/frontend && -d $repo/tools/c1-harness ]] || fail 'candidate checkout lacks the C1 fixtures'
+uid=$(/usr/bin/id -u)
+gid=$(/usr/bin/id -g)
+(( uid != 0 && gid != 0 )) || fail 'fixtures must run as the non-root runner'
+parent_net=$(/usr/bin/readlink /proc/self/ns/net)
 
 # The privileged phase runs fixed system commands only, never repository tests.
 # Both ends of the veth are created INSIDE the new namespace, with no peer
