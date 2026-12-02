@@ -178,7 +178,8 @@ def test_evaluated_journey_off_is_internal_without_cors_or_synthetic_dispatch():
     {"jobsApiTokenSecretUri": "https://kv-textvideo-1794671698.vault.azure.net/secrets/jobs-token", **PRIVATE},
     {"containerAppsEnvironmentName": "cae-textvideo-dev", "backendAppName": "ca-textvideo-api-priv"},
     {"containerAppsEnvironmentName": "cae-textvideo-priv", "backendAppName": "ca-textvideo-api-dev"},
-], ids=["paid-intake", "legacy-token", "old-environment", "same-name-as-rollback-target"])
+    {"containerAppsEnvironmentName": "cae-textvideo-priv", "backendAppName": "ca-textvideo-api-other"},
+], ids=["paid-intake", "legacy-token", "old-environment", "same-name-as-rollback-target", "unexpected-name"])
 def test_evaluated_journey_conflicts_deploy_nothing(params):
     app, outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
                            enableStudioJourney="true", ownerIngressIp=OWNER_IP, **params)
