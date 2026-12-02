@@ -554,3 +554,45 @@ def test_collect_check_and_preflight_agree_for_every_name(monkeypatch, name):
     monkeypatch.delenv(name)
     assert _cli.check()['paid_off'] is True
     collect.preflight()
+
+
+# --- ChatGPT re-review 2, R4-06 (credential part): later tokens are re-checked --
+
+class _SwitchingCred:
+    """First token is the owner's; later tokens belong to someone else."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def get_token(self, *scopes, **kwargs):
+        self.calls += 1
+        return _Cred(OWNER_OID if self.calls == 1 else "00000000-0000-0000-0000-000000000009") \
+            .get_token("https://storage.azure.com/.default")
+
+
+def test_clients_receive_the_bound_credential_and_every_token_is_rechecked(monkeypatch):
+    seen = {}
+
+    class _Svc:
+        def __init__(self, *a, credential=None, **k):
+            seen.setdefault("creds", []).append(credential)
+
+        def get_table_client(self, name):
+            return object()
+
+        def get_container_client(self, name):
+            return object()
+    import azure.data.tables as _t
+    import azure.storage.blob as _b
+    monkeypatch.setattr(_t, "TableServiceClient", _Svc)
+    monkeypatch.setattr(_b, "BlobServiceClient", _Svc)
+    monkeypatch.setattr(_cli, "membership_authorizer", lambda jobs: None, raising=False)
+    import one_clip_pilot_cli
+    monkeypatch.setattr(one_clip_pilot_cli, "membership_authorizer", lambda jobs: None)
+    inner = _SwitchingCred()
+    _cli.owner_file_deps(OWNER_OID, environ={}, credential=inner)
+    assert len(seen["creds"]) == 2
+    for cred in seen["creds"]:
+        assert cred is not inner and isinstance(cred, _cli._OwnerBoundCredential)
+        with pytest.raises(collect.CollectHeld, match="not the approved owner"):
+            cred.get_token("https://storage.azure.com/.default")
