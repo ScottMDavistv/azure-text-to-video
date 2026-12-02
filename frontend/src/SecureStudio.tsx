@@ -309,28 +309,20 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       // queued separately through the existing, known-ID queue action.
     } catch (cause) {
       if (!task.current()) return
-      // A duplicate 409 is definite for this operation: the server checks the
-      // operation's own job first, and an unconfirmed original can never commit
-      // past an existing claim. Re-review 3, R4-03: contention is definite for
-      // THIS ATTEMPT only (the original request may still commit), so the hold
-      // stays and recovery is offered again until the outcome is reconciled.
-      if (cause instanceof Error && 'contention' in cause) {
+      // Re-review 3/4, R4-03: contention AND duplicate answers are definite for
+      // THIS ATTEMPT only. The original request may still commit (e.g. it saw
+      // the earlier claim just outside the 60 s window while this attempt saw
+      // it just inside), so the hold stays and recovery is offered again until
+      // the server returns the operation's own job.
+      if (cause instanceof Error && ('contention' in cause || 'duplicate' in cause)) {
         // This attempt was answered definitely, so it does not spend the one recovery.
         pendingCreations.current.set(pending.project, Object.freeze({ ...pending, retried: false }))
         setAvailableRecoveries(previous => new Set(previous).add(recoveryKey(pending.account, pending.project)))
-        setError(displayError(cause) + ' The original request may still be saving; the project stays on hold. Try recovery again in a moment.')
+        setError(('duplicate' in cause
+          ? 'This recovery attempt matched an earlier job with the same prompt and created nothing.'
+          : displayError(cause)) +
+          ' The original request may still be saving; the project stays on hold. Try recovery again in a moment.')
         return
-      }
-      const definite = cause instanceof Error && 'duplicate' in cause
-      if (definite) {
-        forgetCreation(pending)
-        setUncertainProjects(previous => {
-          const next = new Set(previous)
-          next.delete(pending.project)
-          return next
-        })
-        const earlier = (cause as { duplicate?: { job_id: string; seconds_ago: number } }).duplicate
-        if (earlier) { setDuplicate({ project: pending.project, prompt: pending.prompt, ...earlier }); return }
       }
       setError(displayError(cause))
     } finally {
