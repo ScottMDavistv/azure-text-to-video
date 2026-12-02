@@ -84,13 +84,15 @@ def duration_close_actions(table, reservation, *, consumed):
     actually charged (settled), records them as used. The caller puts these
     actions in the same atomic batch that closes the reservation.
     """
+    require_single_segment(reservation)  # re-review R4-15: shape checked at close too
     if "reservedSeconds" not in reservation:
         return []
     seconds = _check_seconds(reservation["reservedSeconds"])
     row = load(table, duration_key(reservation["projectId"]))
+    ceiling = _check_seconds(row.get("ceilingSeconds"))
     reserved = _check_seconds(row.get("reservedSeconds"))
     used = _check_seconds(row.get("usedSeconds"))
-    if reserved < seconds:
+    if reserved < seconds or used + reserved > ceiling:
         raise PaidAdmissionDenied("Inconsistent reserved duration")
     changes = {"reservedSeconds": reserved - seconds}
     if consumed:
@@ -98,15 +100,39 @@ def duration_close_actions(table, reservation, *, consumed):
     return [replace(row, **changes)]
 
 
+_DURATION_FIELDS = ("reservedSeconds", "segments", "profile")
+
+
 def require_single_segment(reservation):
-    """Refuse to settle a stitched reservation with one receipt (verdict H2)."""
-    segments = reservation.get("segments")
-    if segments is None:
-        return  # R3 one-clip pilot and legacy rows: one request by construction.
-    if (type(segments) is not str or not segments
-            or len(segments.split(",")) > MAX_PAID_SEGMENTS_PER_RESERVATION):
-        raise PaidAdmissionDenied(
-            "Multi-segment settlement requires a receipt per segment")
+    """Refuse to settle anything but one verified segment (verdict H2, re-review R4-15).
+
+    Two shapes are accepted:
+    - legacy (R3 one-clip pilot): none of reservedSeconds/segments/profile;
+    - paid-duration: all three present, one segment whose seconds equal the
+      reserved seconds, within the profile's per-request maximum, and a
+      segment length the profile allows.
+    A partial or malformed duration row is refused rather than treated as legacy.
+    """
+    present = [name for name in _DURATION_FIELDS if name in reservation]
+    if not present:
+        return
+    if len(present) != len(_DURATION_FIELDS):
+        raise PaidAdmissionDenied("Incomplete paid-duration reservation")
+    segments, profile_id = reservation["segments"], reservation["profile"]
+    if type(segments) is not str or not segments or "," in segments:
+        raise PaidAdmissionDenied("Multi-segment settlement requires a receipt per segment")
+    if not segments.isdigit() or segments != str(int(segments)):
+        raise PaidAdmissionDenied("Malformed paid segment")
+    from duration_policy import get_profile
+    try:
+        profile = get_profile(profile_id)
+    except DurationPolicyError:
+        raise PaidAdmissionDenied("Unknown paid profile") from None
+    seconds = int(segments)
+    if (not profile.paid or seconds != _check_seconds(reservation["reservedSeconds"])
+            or seconds not in profile.allowed_segment_seconds
+            or seconds > profile.per_request_max_seconds):
+        raise PaidAdmissionDenied("Paid segment does not match its reservation")
 
 
 def admit_paid_request(table, project_id, job_id, profile_id, duration_s, *,
