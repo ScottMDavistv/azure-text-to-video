@@ -622,6 +622,10 @@ def test_api_image_is_pinned_like_the_worker():
         if "==" in line:
             name, version = line.split("==")
             pins[name.lower().replace("_", "-").replace(".", "-")] = version
+    test_only = {"pytest", "pluggy", "iniconfig", "pygments"}
+    assert not test_only & lock.keys()  # test tooling never ships in the API image
     for name, version in pins.items():
-        assert lock.get(name) == version, name
+        if name not in test_only:
+            assert lock.get(name) == version, name
+    assert "USER 10001:10001" in api
     assert "fal-client" in lock  # range-pinned in requirements.txt, exact in the lock

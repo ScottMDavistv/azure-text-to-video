@@ -18,7 +18,14 @@ param jobsApiTokenSecretUri string = ''
 var legacyJobsAuth = !empty(jobsApiTokenSecretUri)
 
 @description('Verified Docker image in Azure Container Registry')
-param backendImage string = 'acrtextvideo1794671698.azurecr.io/textvideo-api:9c8fa57d1442ba15e89d81214142aeb9c5da4fc7'
+param backendImage string
+
+// R4 (ChatGPT A25-H1): the API image must be the approved registry and
+// repository pinned by digest. A tag (or anything else) deploys nothing.
+var apiImagePrefix = 'acrtextvideo1794671698.azurecr.io/textvideo-api@sha256:'
+var apiImageDigest = last(split(backendImage, '@sha256:'))
+var apiImageDigestNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(apiImageDigest, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
+var apiImageIsPinned = backendImage == '${apiImagePrefix}${apiImageDigest}' && length(apiImageDigest) == 64 && empty(apiImageDigestNonHex)
 
 @description('Entra tenant for signed project-route tokens (single tenant, v2 issuer)')
 param entraTenantId string = '773e9051-c546-4b75-9432-90f4f8242660'
@@ -62,6 +69,11 @@ var ownerIdNonHex = replace(replace(replace(replace(replace(replace(replace(repl
 var ownerIdValid = !empty(oneClipIntakeOwnerId) && length(oneClipIntakeOwnerId) == 36 && ownerIdFiveGroups && length(ownerIdParts[0]) == 8 && length(ownerIdParts[1]) == 4 && length(ownerIdParts[2]) == 4 && length(ownerIdParts[3]) == 4 && length(ownerIdParts[4]) == 12 && empty(ownerIdNonHex)
 var intakeOn = enableProjectRoutes == 'true' && enableOneClipIntake == 'true' && ownerIdValid
 var journeyOn = enableProjectRoutes == 'true' && enableStudioJourney == 'true' && syntheticQueueName != 'textvideo-jobs'
+// R4 (ChatGPT A25-H2): the Studio journey profile can never coexist with the
+// R3 paid one-clip intake or the legacy service-token /jobs path. Asking for
+// both deploys nothing.
+var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth)
+var deployApi = apiImageIsPinned && !journeyConflict
 
 // Ingress: exactly one canonical IPv4 address as a /32, or internal-only. Explicitly IPv4: no ':'
 // and exactly four dot-separated parts; canonical: the /32 network round-trips to the same text
@@ -79,7 +91,7 @@ resource backendIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-
   name: backendIdentityName
 }
 
-resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
+resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
   name: backendAppName
   location: location
   identity: {
@@ -236,7 +248,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
-output backendAppId string = backendApp.id
+output backendAppId string = deployApi ? backendApp.id : (!apiImageIsPinned ? 'NOT_DEPLOYED_IMAGE_NOT_DIGEST_PINNED' : 'NOT_DEPLOYED_JOURNEY_CONFLICTS_WITH_INTAKE_OR_LEGACY_TOKEN')
 // R4 A25: the Studio journey is only reachable from the owner's browser when
 // external owner-IP ingress (and so CORS) is on as well.
 output studioReachable bool = journeyOn && externalIngress

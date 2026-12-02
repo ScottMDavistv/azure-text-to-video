@@ -4,9 +4,8 @@
 // synthetic_worker_cli refuses unless the dedicated synthetic queue is set.
 //
 // Deploying it is a separately approved Azure apply into the private
-// environment (A18). It runs on a one-minute schedule only while enabled (only
-// during an approved test window); each execution handles at most one message
-// and exits when the queue is empty. Executions can overlap; the conditional
+// environment (A18). It is Manual only: each owner-started execution handles at
+// most one message and exits. Should two executions overlap, the conditional
 // claim in synthetic_attempts makes each job render at most once.
 
 @description('Deployment location')
@@ -29,9 +28,6 @@ param jobsTableName string = 'VideoJobs'
 param videoContainerName string = 'videos'
 param syntheticQueueName string = 'textvideo-synthetic'
 
-@description('Run on the schedule only when explicitly enabled; default off (the job exists but never starts)')
-@allowed(['false', 'true'])
-param enableSchedule string = 'false'
 
 var imagePrefix = '${registryServer}/textvideo-worker@sha256:'
 var imageDigest = last(split(workerImage, '@sha256:'))
@@ -60,15 +56,11 @@ resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDe
     environmentId: environment.id
     workloadProfileName: 'Consumption'
     configuration: {
-      // Disabled: Manual (never starts by itself). Enabled: a new execution every
-      // minute, one replica each (executions may overlap; claims are conditional).
-      triggerType: enableSchedule == 'true' ? 'Schedule' : 'Manual'
-      scheduleTriggerConfig: enableSchedule == 'true' ? {
-        cronExpression: '*/1 * * * *'
-        parallelism: 1
-        replicaCompletionCount: 1
-      } : null
-      manualTriggerConfig: enableSchedule == 'true' ? null : {
+      // R4 (ChatGPT A25-M4): Manual only. The owner script starts one bounded
+      // execution per confirmed job; nothing runs on a timer, so closing the
+      // test window needs no schedule to be stopped.
+      triggerType: 'Manual'
+      manualTriggerConfig: {
         parallelism: 1
         replicaCompletionCount: 1
       }

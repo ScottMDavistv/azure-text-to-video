@@ -22,7 +22,7 @@ def test_synthetic_worker_has_no_provider_key_and_no_paid_switch():
         assert forbidden not in text
     source = (INFRA / "synthetic-worker-job.bicep").read_text()
     assert "'synthetic_worker_cli.py'\n            '--once'" in source
-    assert "param enableSchedule string = 'false'" in source
+    assert "triggerType: 'Manual'" in source and "Schedule" not in source.replace("schedule", "")
     assert "replicaRetryLimit: 0" in source and "{ name: 'VIDEO_RENDER_PROVIDER', value: 'disabled' }" in source
     assert "syntheticQueueName != 'textvideo-jobs'" in source
 
@@ -34,3 +34,19 @@ def test_api_journey_is_off_by_default_and_never_paid():
     text = json.dumps(build("backend-app.bicep"))
     assert "ENABLE_PAID" not in text and "FAL_KEY" not in text
     assert "allowCredentials" in text and "corsPolicy" in text
+
+
+def test_api_image_must_be_digest_pinned_and_journey_excludes_paid_intake():
+    source = (INFRA / "backend-app.bicep").read_text()
+    assert "param backendImage string\n" in source  # no tag default
+    assert "resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi)" in source
+    assert "var deployApi = apiImageIsPinned && !journeyConflict" in source
+    assert "enableOneClipIntake == 'true' || legacyJobsAuth" in source
+
+
+def test_synthetic_queue_name_agrees_across_templates():
+    import re
+    api = (INFRA / "backend-app.bicep").read_text()
+    worker = (INFRA / "synthetic-worker-job.bicep").read_text()
+    names = {re.search(r"param syntheticQueueName string = '([^']+)'", t).group(1) for t in (api, worker)}
+    assert names == {"textvideo-synthetic"}

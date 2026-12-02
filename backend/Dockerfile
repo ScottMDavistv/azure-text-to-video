@@ -45,6 +45,9 @@ COPY render_pipeline.py .
 
 EXPOSE 8000
 
+# R4 (ChatGPT A25-L6): run unprivileged, like the worker.
+USER 10001:10001
+
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 COPY api_access.py .
