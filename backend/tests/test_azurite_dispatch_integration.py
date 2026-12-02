@@ -117,11 +117,13 @@ def test_real_sdk_concurrent_dispatch_one_sender(emulator):
     seed(table, job_id)
     def attempt(_):
         try:
-            dispatch_queued_job(
+            result = dispatch_queued_job(
                 job_id, table=table,
                 send=lambda value: queue.send_message(
                     '{"job_id":"' + value + '"}'))
-            return True
+            # A thread that reads the job after the winner committed returns
+            # "already_dispatched" (dispatched False) instead of conflicting.
+            return result["dispatched"] is True
         except DispatchConflict:
             return False
     with ThreadPoolExecutor(max_workers=6) as pool:
