@@ -54,10 +54,9 @@ def preflight(environ=None):
     env = os.environ if environ is None else environ
     if not collect_enabled(env):
         raise CollectHeld("Collect disabled")
-    from worker_readiness import SETTLEMENT_PROHIBITED_CREDENTIALS, SETTLEMENT_PROHIBITED_SWITCHES
-    if any(name in env for name in SETTLEMENT_PROHIBITED_CREDENTIALS) or any(
-            env.get(name) not in (None, "", "false") for name in SETTLEMENT_PROHIBITED_SWITCHES):
-        raise CollectHeld("Collect refuses to run with a render key or paid switch set")
+    from worker_readiness import paid_off_violations
+    if paid_off_violations(env):  # R4-13: the one shared paid-off predicate
+        raise CollectHeld("Collect refuses to run with a render key or paid switch set, or a render provider")
 
 
 class CollectHeld(RuntimeError):
