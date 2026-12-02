@@ -71,10 +71,15 @@ def owner_file_deps(principal_oid, environ=None, credential=None, clients=None):
     import uuid
     from one_clip_collect import CollectHeld
     env = os.environ if environ is None else environ
+    from one_clip_collect import APPROVED_OWNER_OID
     try:
         expected = str(uuid.UUID(principal_oid)).lower()
     except (TypeError, ValueError, AttributeError):
         raise CollectHeld("Approved owner principal required") from None
+    # Pre-review M-4: the supplied ID must BE the approved owner, not merely
+    # match whoever is signed in.
+    if expected != APPROVED_OWNER_OID:
+        raise CollectHeld("Principal is not the approved owner")
     for name, field in _TARGET_ENV.items():
         if env.get(name) not in (None, "", OWNER_COLLECT_TARGET[field]):
             raise CollectHeld("Storage target differs from the approved collect target")

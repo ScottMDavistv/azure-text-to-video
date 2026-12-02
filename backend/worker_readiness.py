@@ -190,7 +190,8 @@ def one_clip_readiness(role="worker", read_keys=None):
         checks = {
             "settlement_enabled": exact("ENABLE_ONE_CLIP_SETTLEMENT"),
             "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
-            "render_credential_absent": all(not value(n) for n in SETTLEMENT_PROHIBITED_CREDENTIALS),
+            # Present at all (even empty) counts, matching collect preflight.
+            "render_credential_absent": all(n not in os.environ for n in SETTLEMENT_PROHIBITED_CREDENTIALS),
             "render_provider_disabled": all(value(n) in ("", "disabled") for n in SETTLEMENT_PROVIDER_SETTINGS),
         }
         for name in SETTLEMENT_PROHIBITED_SWITCHES:

@@ -212,9 +212,10 @@ def test_each_prohibited_switch_blocks_settlement(monkeypatch, name, value):
 
 
 @pytest.mark.parametrize("name", _wr.SETTLEMENT_PROHIBITED_CREDENTIALS)
-def test_each_render_credential_blocks_settlement(monkeypatch, name):
+@pytest.mark.parametrize("value", ["offline-fixture-not-a-key", ""])
+def test_each_render_credential_blocks_settlement(monkeypatch, name, value):
     _clean_settlement(monkeypatch)
-    monkeypatch.setenv(name, "offline-fixture-not-a-key")
+    monkeypatch.setenv(name, value)  # present at all, even empty, blocks
     assert _wr.one_clip_readiness("settlement", _KEYS)["ready_for_live_execution"] is False
 
 
