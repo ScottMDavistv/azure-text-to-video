@@ -13,6 +13,15 @@ on:
 permissions:
   contents: read
 
+# R4 verdict M1: the C1 launcher and lockfile checker run from this pinned,
+# hash-checked commit, never from the PR head. Changing them means changing
+# these lines, which is visible in review.
+env:
+  C1_TRUSTED_REF: d49baf2a11ffe04b56500338f037adfec5eae891
+  C1_LAUNCHER_SHA256: cee26de8588d134fd7ab43f27d1ed55bd9f71c11e8e7f1ca54e1526283fd1779
+  C1_LOCKCHECK_SHA256: c4f5dff88fbf766dadaec2061285bd70a0774f0ef46a80536a24bd222943a589
+  C1_PLAYWRIGHT_VERSION: 1.65.1
+
 concurrency:
   group: frontend-quality-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
@@ -50,27 +59,59 @@ jobs:
             echo 'No frontend test script found; add npm test before merging frontend feature work.'
             exit 1
           fi
+      # --- C1 offline fixtures (R4 verdict M1/M2) ---------------------------
+      # Trusted inputs: the launcher and lockfile checker come from a pinned
+      # commit and are hash-checked before use; the PR head is only data until
+      # it is inside the isolated namespace. The candidate gets its own fresh,
+      # integrity-locked install (no lifecycle scripts) in its own directory;
+      # the lint/build steps below keep using the event checkout's own install.
+      - name: Checkout trusted C1 launcher (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.C1_TRUSTED_REF }}
+          path: c1-trusted
+          persist-credentials: false
+          sparse-checkout: |
+            tools/c1-harness/tests/run-ci-fixtures-isolated.sh
+            frontend/e2e/c1-lockfile-check.mjs
+          sparse-checkout-cone-mode: false
+      - name: Verify trusted C1 launcher bytes
+        run: |
+          set -euo pipefail
+          cd c1-trusted
+          printf '%s  %s\n' \
+            "$C1_LAUNCHER_SHA256" tools/c1-harness/tests/run-ci-fixtures-isolated.sh \
+            "$C1_LOCKCHECK_SHA256" frontend/e2e/c1-lockfile-check.mjs | sha256sum --check --strict
+      - name: Checkout exact PR head for C1 fixtures (data only)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: c1-candidate
+          persist-credentials: false
+      - name: Install candidate dependencies (integrity-locked, no lifecycle scripts)
+        working-directory: c1-candidate/frontend
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          node "$GITHUB_WORKSPACE/c1-trusted/frontend/e2e/c1-lockfile-check.mjs"
+      - name: Stage system packages and the pinned Chromium (trusted tooling)
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth iproute2
+          npx --yes "playwright@$C1_PLAYWRIGHT_VERSION" install --with-deps chromium
       - name: Run exact-head offline C1 browser regressions and security mutations
-        working-directory: frontend
         timeout-minutes: 15
         env:
           C1_LIVE: '0'
           C1_UNCONFIGURED: '0'
           C1_MUTATION_MODE: '0'
-          C1_PR_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          # The PR head is tested directly; avoid validating only a synthetic merge commit.
-          # Read-only checkout, zero secrets, zero Entra/Azure/FAL requests.
-          git checkout --detach "$C1_PR_HEAD"
-          npm install --no-save --ignore-scripts --no-audit --no-fund @playwright/test@1.65.1
-          # Fail if the extra install drifted any locked dependency (PR #71 review F-1).
-          node e2e/c1-lockfile-check.mjs
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xvfb xauth iproute2
-          npx playwright install --with-deps chromium
-          bash ../tools/c1-harness/tests/run-ci-fixtures-isolated.sh browser
-          node e2e/c1-lockfile-check.mjs
-          git checkout --detach "$GITHUB_SHA"
+          # Read-only checkouts, zero secrets, zero Entra/Azure/FAL requests.
+          bash "$GITHUB_WORKSPACE/c1-trusted/tools/c1-harness/tests/run-ci-fixtures-isolated.sh" browser "$GITHUB_WORKSPACE/c1-candidate"
+          node "$GITHUB_WORKSPACE/c1-trusted/frontend/e2e/c1-lockfile-check.mjs"
+        working-directory: c1-candidate/frontend
       - name: Lint frontend
         working-directory: frontend
         run: npm run lint
@@ -97,10 +138,25 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Checkout exact head without write credentials
+      - name: Checkout trusted C1 launcher (pinned commit)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.C1_TRUSTED_REF }}
+          path: c1-trusted
+          persist-credentials: false
+          sparse-checkout: |
+            tools/c1-harness/tests/run-ci-fixtures-isolated.sh
+          sparse-checkout-cone-mode: false
+      - name: Verify trusted C1 launcher bytes
+        run: |
+          set -euo pipefail
+          cd c1-trusted
+          printf '%s  %s\n' "$C1_LAUNCHER_SHA256" tools/c1-harness/tests/run-ci-fixtures-isolated.sh | sha256sum --check --strict
+      - name: Checkout exact head without write credentials (data only)
         uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          path: c1-candidate
           fetch-depth: 0
           persist-credentials: false
       - name: Set up Node.js 22
@@ -108,17 +164,20 @@ jobs:
         with:
           node-version: '22'
       - name: Run offline harness gates
+        working-directory: c1-candidate
         run: |
           set -euo pipefail
+          # Verdict M3: the required harness missing is a failure, never green.
           if [[ ! -d tools/c1-harness ]]; then
-            echo 'C1 harness is absent at this head.'
-            exit 0
+            echo 'C1 harness is absent at this head; the required suite cannot run.' >&2
+            exit 1
           fi
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends shellcheck xvfb x11vnc novnc websockify fluxbox xauth iproute2
           mapfile -d '' -t scripts < <(find tools/c1-harness -type f -name '*.sh' -print0; printf '%s\0' frontend/e2e/c1-webrtc-chromium.sh)
+          # Syntax and static checks only: nothing from the candidate executes here.
           for script in "${scripts[@]}"; do
             bash -n "$script"
           done
           shellcheck --severity=error --external-sources --source-path=SCRIPTDIR "${scripts[@]}"
-          bash tools/c1-harness/tests/run-ci-fixtures-isolated.sh harness
+          bash "$GITHUB_WORKSPACE/c1-trusted/tools/c1-harness/tests/run-ci-fixtures-isolated.sh" harness "$GITHUB_WORKSPACE/c1-candidate"

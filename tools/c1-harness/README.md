@@ -11,7 +11,17 @@ Playwright and WebRTC policy/test files. Release 4 (branch
 `.github/workflows/frontend-quality-gates.yml` runs the offline C1 browser
 regressions and the harness gates through the isolated runner, at the exact
 head, with no secrets and `C1_LIVE=0`. That wiring is CI evidence for the
-offline suites only. Nothing here activates the launcher or authorizes live
+offline suites only.
+
+After the ChatGPT review (R4 verdict M1–M3): the launcher
+(`tests/run-ci-fixtures-isolated.sh browser|harness <candidate-checkout>`) and
+the lockfile checker run from a **pinned, sha256-checked trusted commit**
+(`C1_TRUSTED_REF` and the two hashes in the workflow), never from the PR head.
+The PR head is checked out separately as data, gets its own
+`npm ci --ignore-scripts` with Playwright pinned in `package-lock.json`, and
+runs fixture code only inside the isolated namespace. A missing harness fails
+the job. Changing the launcher or checker means updating the pins, which a
+test enforces. Nothing here activates the launcher or authorizes live
 work. It is not a deployment or certification of any kind, and issues #61 and
 #82 (live C1 / R11) stay open.
 
