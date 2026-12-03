@@ -51,8 +51,19 @@ elif args[:3] == ['role', 'assignment', 'create']:
     if fault('create-lostack'): sys.exit(1)
 elif args[:3] == ['role', 'assignment', 'delete']:
     if fault('delete-fail'): sys.exit(1)
+    if 'post-delete-garbage' in faults: open(D + '/deleted-marker', 'w').close()
     if not fault('delete-noop'):
         st = [r for r in st if r['id'] != opt('--ids')]; save()
+elif args[:1] == ['rest']:
+    url = opt('--url'); i = url.split('https://management.azure.com', 1)[1].split('?')[0]
+    if fault('get-unknown'): print('ERROR: (InternalServerError) transient', file=sys.stderr); sys.exit(1)
+    if fault('get-garbage') or os.path.exists(D + '/deleted-marker'): print('{"id": "%s", "properties": {}}' % i); sys.exit(0)
+    rows = [r for r in st if r['id'].lower() == i.lower()]
+    if fault('get-absent-once') or not rows:
+        print("ERROR: (RoleAssignmentNotFound) The role assignment '%s' is not found." % i.rsplit('/',1)[-1], file=sys.stderr); sys.exit(1)
+    r = rows[0]
+    print(json.dumps({'id': r['id'], 'name': r['name'], 'type': 'Microsoft.Authorization/roleAssignments',
+                      'properties': {k: r.get(k) for k in ('principalId', 'roleDefinitionId', 'scope', 'condition', 'conditionVersion')}}))
 elif args[:2] == ['account', 'get-access-token']:
     b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip('=')
     t = b({'alg': 'none'}) + '.' + b({'oid': OWNER, 'tid': T}) + '.sig'

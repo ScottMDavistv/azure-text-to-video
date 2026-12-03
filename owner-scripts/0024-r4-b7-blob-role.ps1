@@ -15,7 +15,7 @@
 param([ValidateSet('show', 'define', 'grant', 'remove')] [string] $Mode = 'show', [string] $Approve = '', [ValidateRange(1, 4)] [int] $Hours = 2)
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Pins = @{ 'r4-b7\b7-role.sh' = 'a16f868fa74b6cd863dcd4a99b13d0e6e7948447655b6f587646d672edd02d82'; 'r4-b7\b7-common.sh' = 'ea565a450c7e86ec40f397bb17a2658dde2d145d32b1ea31d0030001b0aad919' }
+$Pins = @{ 'r4-b7\b7-role.sh' = '7953e50ced70f34e3c71201ca1214a856995e2a74012d48d4e1061e5a2e40f17'; 'r4-b7\b7-common.sh' = 'c8c5aff7841f5dcca7ed4689bdf98361a19b9eb864b4e5970bce8943137a932a' }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
 function Stop-B7($m, $code = 78) { Write-Host "STOPPED: $m"; exit $code }
@@ -39,7 +39,8 @@ $evid = Join-Path $repo ("Powershell Scripts\r4-evidence\b7-role-{0}-{1}" -f $Mo
 New-Item -ItemType Directory -Path $evid -Force | Out-Null
 $log = Join-Path $evid 'b7-role-log.txt'
 "B7 role $Mode started {0:u} on {1}; b7-role.sh={2}" -f (Get-Date).ToUniversalTime(), $env:COMPUTERNAME, $Pins['r4-b7\b7-role.sh'].Substring(0,12) | Set-Content -LiteralPath $log -Encoding UTF8
-$wslArgs = @('-d', $Distro, '--', 'bash', (To-Wsl (Join-Path $here 'r4-b7\b7-role.sh')), $Mode, (To-Wsl $evid))
+# B7-02: nothing inherited reaches bash: --exec (no shell), env -i, no profile or rc files.
+$wslArgs = @('-d', $Distro, '--exec', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8', '/bin/bash', '--noprofile', '--norc', (To-Wsl (Join-Path $here 'r4-b7\b7-role.sh')), $Mode, (To-Wsl $evid))
 if ($Mode -eq 'grant') { $wslArgs += [string]$Hours }
 $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 $out = New-Object System.Collections.ArrayList

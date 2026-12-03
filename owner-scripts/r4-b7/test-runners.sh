@@ -2,22 +2,24 @@
 # Offline regression suite for b7-role.sh / b7-wsl.sh v5 against a stateful fake az at /usr/bin/az.
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
-D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-081e434.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
+D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
 reset() {
-  rm -rf "$H" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e"; mkdir -p "$H"; touch "$D/loggedin"
+  rm -rf "$H/r4-b7" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
   /usr/bin/python3 - "$A" <<'P'
 import json,sys
 A=sys.argv[1]
 json.dump([{"id":A+"/tableServices/default/tables/VideoJobs/providers/Microsoft.Authorization/roleAssignments/t1","name":"t1","principalId":"d707e5a8-c225-40f3-a3c2-978ab90114b7","roleDefinitionId":"/x/roleDefinitions/0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3","scope":A+"/tableServices/default/tables/VideoJobs","condition":None,"roleDefinitionName":"Storage Table Data Contributor"}],open("/tmp/b7w/state.json","w"))
 P
+  echo '[]' > "$D/roles.json"; touch "$D/faults" "$D/calls"; chmod 666 "$D/state.json" "$D/roles.json" "$D/faults" "$D/calls" "$D/loggedin"
 }
-role() { HOME=$H bash /home/claude/b7/b7-role.sh "$@" $D/e 2>&1; }
-roleh() { HOME=$H bash /home/claude/b7/b7-role.sh "$1" $D/e "$2" 2>&1; }
-wsl() { HOME=$H timeout 600 bash /home/claude/b7/b7-wsl.sh "$1" $B $S $D/a10.mp4 $D/e 2>&1; }
-faults() { echo "$*" > $D/faults; }
+U="runuser -u b7test --"
+role() { $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh "$@" $D/e 2>&1; }
+roleh() { $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh "$1" $D/e "$2" 2>&1; }
+wsl() { timeout 600 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh "$1" $B $S $D/a10.mp4 $D/e 2>&1; }
+faults() { echo "$*" > $D/faults; chmod 666 $D/faults; }
 n_assign() { /usr/bin/python3 -c "import json;print(sum(1 for r in json.load(open('$D/state.json')) if r['scope']=='$C'))"; }
 check() { if eval "$2"; then pass=$((pass+1)); echo "PASS $1"; else fail=$((fail+1)); echo "FAIL $1"; echo "$out" | tail -5 | sed 's/^/    /'; fi; }
 cp /home/claude/a10clip/r3-a10-paid-bedab896.mp4 $D/a10.mp4
@@ -42,22 +44,35 @@ st.append({"id":C+"/providers/Microsoft.Authorization/roleAssignments/other","na
 json.dump(st,open("/tmp/b7w/state.json","w"))
 P
 wait
-check "R1 failed create never adopts another writer's assignment" '[[ "$out" == *"chosen assignment does not exist"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
-out=$(role remove); check "R1 remove without receipt leaves the other assignment" '[[ "$out" == *"nothing removed"* ]] && [ "$(n_assign)" = 1 ]'
+check "R1 failed create never adopts another writer's assignment" '[[ "$out" == *"Receipt kept as planned"* ]]'
+out=$(role remove); check "R1 remove settles the planned receipt and leaves the other assignment" '[[ "$out" == *"confirmed absent"* ]] && [ "$(n_assign)" = 1 ]'
 
 reset; role define >/dev/null; faults create-fail-other
-out=$(role grant); check "R1 another writer's matching assignment (same role, condition) appearing during a failed create is not adopted" '[[ "$out" == *"chosen assignment does not exist"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
-out=$(role remove); check "R1 and is never deleted by remove" '[[ "$out" == *"nothing removed"* ]] && [ "$(n_assign)" = 1 ]'
+out=$(role grant); check "R1 another writer's matching assignment (same role, condition) appearing during a failed create is not adopted" '[[ "$out" == *"Receipt kept as planned"* ]]'
+out=$(role remove); check "R1 and is never deleted by remove" '[[ "$out" == *"confirmed absent"* ]] && [ "$(n_assign)" = 1 ]'
 
 # --- mandatory regression 2: failed-removal read-back --------------------------
 reset; role define >/dev/null; role grant >/dev/null
 faults delete-noop
-out=$(role remove); check "R2 delete that did nothing keeps the receipt open (exit 78)" '[[ "$out" == *"still present after delete; receipt kept"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
-faults list-fail
-out=$(role remove); check "R2 failed read keeps the receipt open" '[[ "$out" == *"read failed; receipt kept"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
-out=$(role remove); check "R2 clean remove closes the receipt only when absent" '[[ "$out" == *"removed:"* ]] && [ ! -f $H/r4-b7/role-receipt.json ] && [ "$(n_assign)" = 0 ]'
+out=$(role remove); check "R2 delete that did nothing keeps the receipt open (exit 78)" '[[ "$out" == *"after delete the grant is present"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
+faults get-unknown get-unknown get-unknown
+out=$(role remove); check "R2 failed read keeps the receipt open" '[[ "$out" == *"could not be read definitively"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
+out=$(role remove); check "R2 clean remove closes the receipt only when absent" '[[ "$out" == *"removed (confirmed"* ]] && [ ! -f $H/r4-b7/role-receipt.json ] && [ "$(n_assign)" = 0 ]'
 reset; role define >/dev/null; role grant >/dev/null; faults delete-fail
 out=$(role remove); check "R2 delete failure keeps the receipt" '[[ "$out" == *"delete failed; receipt kept"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
+
+# --- round 3: the two reproduced receipt-loss cases --------------------------------
+reset; role define >/dev/null; faults create-lostack get-absent-once
+out=$(role grant); check "R3a lost ack + a read that misses the new grant: receipt KEPT as planned" '[[ "$out" == *"Receipt kept as planned"* ]] && grep -q planned $H/r4-b7/role-receipt.json'
+out=$(role remove); check "R3a remove then finds the grant by exact ID, deletes it, confirms absence, closes" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]] && [ ! -f $H/r4-b7/role-receipt.json ] && [ "$(n_assign)" = 0 ]'
+reset; role define >/dev/null; role grant >/dev/null; faults post-delete-garbage
+out=$(role remove); check "R3b unparseable read after delete keeps the receipt (no false 'removed')" '[[ "$out" == *"after delete the grant is unknown"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
+reset; role define >/dev/null; role grant >/dev/null; faults get-unknown get-unknown get-unknown
+out=$(role remove); check "R3c transient read errors before delete keep the receipt and delete nothing" '[[ "$out" == *"could not be read definitively"* ]] && [ -f $H/r4-b7/role-receipt.json ] && [ "$(n_assign)" = 1 ]'
+out=$(role remove); check "R3c later remove succeeds" '[[ "$out" == *"removed (confirmed"* ]] && [ "$(n_assign)" = 0 ]'
+reset; role define >/dev/null; faults create-fail
+out=$(role grant); check "R3d failed create keeps a planned receipt (not closed by grant)" '[[ "$out" == *"Receipt kept as planned"* ]]'
+out=$(role remove); check "R3d remove confirms absence by exact ID and closes" '[[ "$out" == *"confirmed absent"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
 
 # --- B7-01 condition and role ---------------------------------------------------
 reset; out=$(role define); check "define creates the custom role" '[[ "$out" == *"custom role defined"* ]]'
@@ -82,7 +97,7 @@ out=$(role grant); check "existing access at the container refuses grant" '[[ "$
 out=$(role remove); check "remove never touches baseline" '[ "$(n_assign)" = 1 ]'
 reset; role define >/dev/null; faults create-lostack; out=$(role grant)
 check "lost acknowledgement reconciled by the chosen ID" '[[ "$out" == *"granted until"* ]]'
-out=$(role remove); check "then removed cleanly" '[[ "$out" == *"removed:"* ]] && [ "$(n_assign)" = 0 ]'
+out=$(role remove); check "then removed cleanly" '[[ "$out" == *"removed (confirmed"* ]] && [ "$(n_assign)" = 0 ]'
 
 # --- B7-04 collect gate ----------------------------------------------------------
 reset; role define >/dev/null
@@ -106,12 +121,16 @@ out=$(wsl collect); check "collect gate passes with grant + table role (Python s
 check "fresh venv is hash-locked (20 wheels) and the run dir is removed" '[[ "$out" == *"hash-locked (20 wheels)"* ]] && [ -z "$(ls -d $H/r4-b7/run.* 2>/dev/null)" ]'
 
 # --- B7-02 clean environment ----------------------------------------------------
-reset; out=$(PIP_INDEX_URL=http://127.0.0.1:9/ PYTHONPATH=/nonexistent B7_AZ=/bin/false B7_PY=/bin/false HOME=$H timeout 600 bash /home/claude/b7/b7-wsl.sh preflight $B $S $D/a10.mp4 $D/e 2>&1)
-check "hostile environment variables are ignored (env -i re-exec)" '[[ "$out" == *"hash-locked (20 wheels)"* ]]'
+reset; out=$($U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 PIP_INDEX_URL=http://127.0.0.1:9/ /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh preflight $B $S $D/a10.mp4 $D/e 2>&1)
+check "an inherited variable (PIP_INDEX_URL) is refused before anything runs" '[[ "$out" == *"unexpected environment variable PIP_INDEX_URL"* ]]'
+out=$($U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 B7_CLEAN=1 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh show $D/e 2>&1)
+check "an inherited B7_CLEAN marker is refused, not trusted" '[[ "$out" == *"unexpected environment variable B7_CLEAN"* ]]'
+out=$($U env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh show $D/e 2>&1)
+check "a different PATH is refused" '[[ "$out" == *"unexpected PATH"* ]]'
 
 # --- misc ------------------------------------------------------------------------
-reset; ( HOME=$H; mkdir -p $H/r4-b7; exec 9>$H/r4-b7/b7.lock; flock 9; sleep 6 ) & sleep 1
+reset; $U bash -c "mkdir -p $H/r4-b7; exec 9>$H/r4-b7/b7.lock; flock 9; sleep 6" & sleep 1
 out=$(role show); wait; check "concurrent B7 run refused" '[[ "$out" == *"another B7 run is in progress"* ]]'
-reset; out=$(HOME=$H bash /home/claude/b7/b7-wsl.sh preflight $B $(printf 'c%.0s' {1..64}) $D/a10.mp4 $D/e 2>&1)
+reset; out=$($U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh preflight $B $(printf 'c%.0s' {1..64}) $D/a10.mp4 $D/e 2>&1)
 check "bundle hash mismatch stops" '[[ "$out" == *"bundle hash differs"* ]]'
 echo "TOTAL pass=$pass fail=$fail"

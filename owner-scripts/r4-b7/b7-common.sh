@@ -1,4 +1,4 @@
-# R4 B7 shared settings and checks (v5). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# R4 B7 shared settings and checks (v6). Sourced by b7-wsl.sh and b7-role.sh; all three are
 # hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
 TENANT=773e9051-c546-4b75-9432-90f4f8242660
 OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
@@ -10,6 +10,18 @@ TABLE_SCOPE=$ACCOUNT_ID/tableServices/default/tables/VideoJobs
 TABLE_ROLE_ID=0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3    # Storage Table Data Contributor (built-in)
 ROLE_NAME="R4 B7 pilot blob writer"                    # custom role: blob read/write/add only
 BLOB_ACTIONS="Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action"
+# B7-02 (round 3): the PS wrappers start bash through `wsl --exec /usr/bin/env -i PATH=/usr/bin:/bin
+# LANG=C.UTF-8 /bin/bash --noprofile --norc`, so nothing inherited reaches bash startup. Refuse anything else.
+b7_require_clean_env() {
+  local n
+  for n in $(compgen -e); do
+    case "$n" in PATH|LANG|PWD|OLDPWD|SHLVL|_) ;; *) printf 'STOPPED: unexpected environment variable %s (start through the 0023/0024 wrapper)\n' "$n"; exit 78;; esac
+  done
+  [ "$PATH" = /usr/bin:/bin ] || { echo "STOPPED: unexpected PATH"; exit 78; }
+}
+b7_require_clean_env
+HOME=$(getent passwd "$(id -u)" | cut -d: -f6); export HOME
+[ -n "$HOME" ] && [ -d "$HOME" ] || { echo "STOPPED: no home directory"; exit 78; }
 STATE=$HOME/r4-b7
 RECEIPT=$STATE/role-receipt.json
 AZ=/usr/bin/az
@@ -53,6 +65,48 @@ b7_read_assignments() {
   "$PY" -I -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(v,list) else 1)' "$2"
 }
 
+# B7-03 (round 3): exact-ID read (Role Assignments - Get By ID). Writes the assignment JSON to $2 and
+# prints present, absent (only for a confirmed RoleAssignmentNotFound) or unknown (anything else).
+b7_get_assignment() {
+  local err rc; err=$(mktemp)
+  "$AZ" rest --method get --url "https://management.azure.com$1?api-version=2022-04-01" -o json > "$2" 2> "$err"
+  rc=$?
+  if [ $rc -eq 0 ]; then
+    if "$PY" -I -c '
+import json,sys
+r=json.load(open(sys.argv[1])); p=r.get("properties") or {}
+sys.exit(0 if r.get("id","").lower()==sys.argv[2].lower() and p.get("principalId") and p.get("roleDefinitionId") and p.get("scope") else 1)' "$2" "$1" 2>/dev/null
+    then echo present; else echo unknown; fi
+  elif grep -q 'RoleAssignmentNotFound' "$err"; then echo absent
+  else echo unknown
+  fi
+  rm -f "$err"
+}
+
+# Exact-ID read with a few retries for a definite answer (present or absent). Prints the last state.
+b7_get_assignment_settled() {
+  local st i
+  for i in 1 2 3; do
+    st=$(b7_get_assignment "$1" "$2")
+    [ "$st" != unknown ] && { echo "$st"; return 0; }
+    sleep 5
+  done
+  echo unknown
+}
+
+# Atomic receipt write: JSON from argv pairs, written to a temp file then renamed.
+b7_write_receipt() {
+  "$PY" -I - "$RECEIPT" "$@" <<'P'
+import json, os, sys
+path = sys.argv[1]; kv = sys.argv[2:]
+d = dict(zip(kv[0::2], kv[1::2]))
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, path)
+P
+}
+
 # Verifies the custom role definition exactly; prints its GUID (role name) or stops.
 b7_role_def_id() {
   local f; f=$(mktemp)
@@ -73,33 +127,33 @@ P
   rm -f "$f"
 }
 
-# The window-owned grant, re-read from Azure and checked field by field against the receipt.
-# Prints "ok <deadline> <minutes-left>" or a reason. Never trusts the receipt alone.
+# The window-owned grant, re-read from Azure BY EXACT ID and checked field by field against the
+# receipt. Prints "ok <deadline> <minutes-left>" or a reason. Never trusts the receipt alone.
 b7_check_receipt() {
   [ -f "$RECEIPT" ] || { say "no window-owned grant recorded"; return 0; }
-  local roleid live
+  local roleid one st id deadline
   roleid=$(b7_role_def_id) || { say "custom role missing or not exactly as reviewed"; return 0; }
-  live=$(mktemp)
-  b7_read_assignments "$CONTAINER_SCOPE" "$live" || { rm -f "$live"; say "assignment read failed"; return 0; }
-  "$PY" -I - "$RECEIPT" "$live" "$OWNER" "$roleid" "$CONTAINER_SCOPE" "$(b7_condition "$("$PY" -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("deadline",""))' "$RECEIPT")")" <<'P'
+  id=$("$PY" -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("id",""))' "$RECEIPT")
+  deadline=$("$PY" -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("deadline",""))' "$RECEIPT")
+  one=$(mktemp)
+  st=$(b7_get_assignment "$id" "$one")
+  [ "$st" = present ] || { rm -f "$one"; say "recorded grant is $st in Azure"; return 0; }
+  "$PY" -I - "$RECEIPT" "$one" "$OWNER" "$roleid" "$CONTAINER_SCOPE" "$(b7_condition "$deadline")" <<'P'
 import json, sys, datetime
-rec = json.load(open(sys.argv[1])); live = json.load(open(sys.argv[2])); owner, roleid, scope, want = sys.argv[3:7]
+rec = json.load(open(sys.argv[1])); r = json.load(open(sys.argv[2])); owner, roleid, scope, want = sys.argv[3:7]
+p = r.get("properties") or {}
 norm = lambda s: " ".join(str(s or "").split())
 if rec.get("state") != "active":
     print("receipt is not active"); sys.exit(0)
-rows = [r for r in live if r.get("id") == rec.get("id")]
-if len(rows) != 1:
-    print("recorded grant not found in Azure"); sys.exit(0)
-r = rows[0]
-if not (r.get("principalId") == owner and str(r.get("roleDefinitionId", "")).endswith("/" + roleid)
-        and r.get("scope") == scope and norm(r.get("condition")) == norm(want)
-        and str(r.get("conditionVersion")) == "2.0" and r.get("name") == rec["id"].rsplit("/", 1)[-1]):
+if not (p.get("principalId") == owner and str(p.get("roleDefinitionId", "")).endswith("/" + roleid)
+        and p.get("scope") == scope and norm(p.get("condition")) == norm(want)
+        and str(p.get("conditionVersion")) == "2.0" and r.get("name") == rec["id"].rsplit("/", 1)[-1]):
     print("recorded grant does not match principal, role, scope, condition and version"); sys.exit(0)
 deadline = datetime.datetime.strptime(rec["deadline"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 left = (deadline - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
 print(f"ok {rec['deadline']} {int(left // 60)}" if left > 0 else "recorded grant has expired")
 P
-  rm -f "$live"
+  rm -f "$one"
 }
 
 # Field-by-field table role check: an unconditional Storage Table Data Contributor for the

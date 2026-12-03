@@ -20,9 +20,9 @@ param([ValidateSet('preflight', 'collect')] [string] $Mode = 'preflight', [strin
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
 $Pins = @{
-  'r4-b7\b7-wsl.sh' = '6846826a05bb9dd06f997edabb3752dbbc9adc4570d97f5b8807c5886af4eb1b'
-  'r4-b7\b7-common.sh' = 'ea565a450c7e86ec40f397bb17a2658dde2d145d32b1ea31d0030001b0aad919'
-  'r4-b7\r4-b7-backend-081e434.tar.gz' = 'd69eabd8e088feb6c5e31bcb3906dda5f6756bc5c21ded3fd054bbd94c2f1873'
+  'r4-b7\b7-wsl.sh' = 'f8bdbaa5da2676ee070a11355f85f9b73d335a45105e13b815c203d4f9298ffd'
+  'r4-b7\b7-common.sh' = 'c8c5aff7841f5dcca7ed4689bdf98361a19b9eb864b4e5970bce8943137a932a'
+  'r4-b7\r4-b7-backend-e83bade.tar.gz' = '99fdb07d433e388b90137960e4120dc37daa2321d5a478a9e025673b2176a7f7'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963
 $here = $PSScriptRoot
@@ -53,9 +53,10 @@ $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
 $evid = Join-Path $repo ("Powershell Scripts\r4-evidence\b7-{0}-{1}" -f $Mode, $stamp)
 New-Item -ItemType Directory -Path $evid -Force | Out-Null
 $log = Join-Path $evid 'b7-run-log.txt'
-$bundle = Join-Path $here 'r4-b7\r4-b7-backend-081e434.tar.gz'
-$wslArgs = @('-d', $Distro, '--', 'bash', (To-Wsl (Join-Path $here 'r4-b7\b7-wsl.sh')), $Mode,
-             (To-Wsl $bundle), $Pins['r4-b7\r4-b7-backend-081e434.tar.gz'], (To-Wsl $a10), (To-Wsl $evid))
+$bundle = Join-Path $here 'r4-b7\r4-b7-backend-e83bade.tar.gz'
+# B7-02: nothing inherited reaches bash: --exec (no shell), env -i, no profile or rc files.
+$wslArgs = @('-d', $Distro, '--exec', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8', '/bin/bash', '--noprofile', '--norc', (To-Wsl (Join-Path $here 'r4-b7\b7-wsl.sh')), $Mode,
+             (To-Wsl $bundle), $Pins['r4-b7\r4-b7-backend-e83bade.tar.gz'], (To-Wsl $a10), (To-Wsl $evid))
 "B7 $Mode started {0:u} on {1}; files: {2}" -f (Get-Date).ToUniversalTime(), $env:COMPUTERNAME,
   (($Pins.Keys | Sort-Object | ForEach-Object { "$_=$($Pins[$_].Substring(0,12))" }) -join ' ') | Set-Content -LiteralPath $log -Encoding UTF8
 Write-Host "Running in $Distro. If a device code appears, open the link and enter the code to sign in."

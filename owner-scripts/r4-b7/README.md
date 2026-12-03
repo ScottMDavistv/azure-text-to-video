@@ -38,3 +38,10 @@
 - **B7-05/B7-06/Q3:** backend: only `BlobNotFound` is absence; an already-recorded artifact is verified read-only with no upload attempt; uncertain outcomes point to the read-only preflight; results carry `outcome` = fresh / already_recorded / preflight_ok / uncertain / held, and `target`.
 - Bundle `r4-b7-backend-081e434.tar.gz`, sha256 `d69eabd8e088feb6c5e31bcb3906dda5f6756bc5c21ded3fd054bbd94c2f1873`.
 - Offline: `test-runners.sh` (28/28) against `fake-az-for-tests.py` installed at `/usr/bin/az` in a sandbox, with real Python 3.12 and the hash-locked wheels. Watcher 2026-12-03 13:38Z: 28/28 on PowerShell 5.1.
+
+## v6 (answers ChatGPT's B7 round 3 on 4ca4c84)
+- **B7-03:** exact-ID reads (`az rest GET …/roleAssignments/<guid>?api-version=2022-04-01`, Role Assignments – Get By ID): `present` only for a parsed assignment with the same ID and populated principal/role/scope; `absent` only for `RoleAssignmentNotFound`; anything else is `unknown` (3 tries). Receipt written atomically (temp file + `os.replace`). Grant never closes a receipt: if the chosen ID is not confirmed present, it stays `planned` and remove settles it. Remove deletes only if present and ours, and closes only on a confirmed `RoleAssignmentNotFound`.
+- **B7-02:** the wrappers start `wsl --exec /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc <script>`; the scripts refuse any other environment variable (no trusted marker) or PATH; HOME comes from `getent passwd`.
+- **B7-04/B7-05/B7-06 (backend):** preflight returns `container_read: ok` (Get Container Properties succeeded through the owner's existing access); a conflict hold carries `target: conflict`; any hold after a possible write is reported as uncertain with the read-only reconciliation instruction.
+- Bundle `r4-b7-backend-e83bade.tar.gz`, sha256 `99fdb07d433e388b90137960e4120dc37daa2321d5a478a9e025673b2176a7f7`.
+- Offline: `test-runners.sh` 37/37 (run as a dedicated non-root user with a clean environment), including the two reproduced receipt-loss cases (R3a, R3b). Watcher 2026-12-03 14:44Z: 28/28 on PowerShell 5.1.

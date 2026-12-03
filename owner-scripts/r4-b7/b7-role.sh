@@ -1,19 +1,17 @@
 #!/usr/bin/env bash
-# R4 B7 (v5): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v6): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
 #         actions; assignable in rg-textvideo-dev only), or verifies it exactly.
-# grant:  refuses if the owner has ANY assignment at the container scope. Chooses the assignment
-#         GUID and saves it in the receipt BEFORE creating, then reconciles only that exact ID.
-#         The assignment's condition refuses all three data actions after the deadline.
-# remove: deletes only the receipt's exact ID after re-verifying it field by field; closes the
-#         receipt only after a clean read shows that ID absent. Any failed read keeps it open.
+# grant:  refuses if the owner has ANY assignment at the container scope or any receipt exists.
+#         Chooses the assignment GUID and writes the receipt atomically BEFORE creating; afterwards it
+#         reads only that exact ID (Get By ID). It never closes the receipt: if the grant is not
+#         confirmed present, the receipt stays "planned" and remove settles it.
+# remove: reads the receipt's exact ID; deletes it only if present and ours; closes the receipt only
+#         on a confirmed RoleAssignmentNotFound. Any failed, unparseable or ambiguous read keeps it.
 set -euo pipefail
-if [ "${B7_CLEAN:-}" != 1 ]; then  # B7-02: start from an empty environment
-  exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin LANG=C.UTF-8 B7_CLEAN=1 /bin/bash "$0" "$@"
-fi
-. "$(dirname "$0")/b7-common.sh"
+. "$(dirname "$0")/b7-common.sh"   # refuses any inherited environment (B7-02)
 [ $# -ge 2 ] && [ $# -le 3 ] || stop "usage: show|define|grant|remove evidence-dir [hours]"
 MODE=$1; EVID=$2; HOURS=${3:-2}
 case "$MODE" in show|define|grant|remove) ;; *) stop "mode must be show, define, grant or remove";; esac
@@ -61,17 +59,18 @@ P
     guid=$("$PY" -I -c 'import uuid; print(uuid.uuid4())')
     id=$CONTAINER_SCOPE/providers/Microsoft.Authorization/roleAssignments/$guid
     deadline=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
-    printf '{"state": "planned", "id": "%s", "deadline": "%s", "role": "%s"}\n' "$id" "$deadline" "$roleid" > "$RECEIPT"
+    b7_write_receipt state planned id "$id" deadline "$deadline" role "$roleid"
     set +e
     "$AZ" role assignment create --name "$guid" --assignee-object-id "$OWNER" --assignee-principal-type User \
       --role "$roleid" --scope "$CONTAINER_SCOPE" --condition "$(b7_condition "$deadline")" --condition-version 2.0 \
       --description "R4 B7 window $guid; blob data actions refused after $deadline" -o none
     rc=$?
     set -e
-    b7_read_assignments "$CONTAINER_SCOPE" "$LIVE" || stop "read-back failed after create (exit $rc); receipt kept as planned; run remove"
-    present=$("$PY" -I -c 'import json,sys; print(sum(1 for r in json.load(open(sys.argv[1])) if r.get("id")==sys.argv[2]))' "$LIVE" "$id")
-    if [ "$present" = 0 ]; then close_receipt; stop "create failed (exit $rc); the chosen assignment does not exist; nothing granted"; fi
-    "$PY" -I -c 'import json,sys; r=json.load(open(sys.argv[1])); r["state"]="active"; json.dump(r,open(sys.argv[1],"w"))' "$RECEIPT"
+    st=$(b7_get_assignment_settled "$id" "$LIVE")
+    if [ "$st" != present ]; then
+      stop "create exit $rc; the chosen assignment is $st by exact ID. Receipt kept as planned: run -Mode remove to settle it"
+    fi
+    b7_write_receipt state active id "$id" deadline "$deadline" role "$roleid" created "$(date -u +%FT%TZ)"
     check=$(b7_check_receipt)
     case "$check" in ok*) say "granted until $deadline: $id" ;; *) stop "granted but not verified: $check (run remove)";; esac ;;
 
@@ -79,28 +78,27 @@ P
     [ -f "$RECEIPT" ] || { say "no window-owned grant recorded; nothing removed"; exit 0; }
     id=$(pyfield "$RECEIPT" id); roleid=$(pyfield "$RECEIPT" role)
     case "$id" in "$CONTAINER_SCOPE"/providers/Microsoft.Authorization/roleAssignments/*) ;; *) stop "receipt ID is not at the container scope; receipt kept";; esac
-    b7_read_assignments "$CONTAINER_SCOPE" "$LIVE" || stop "assignment read failed; receipt kept"
-    verdict=$("$PY" -I - "$LIVE" "$id" "$OWNER" "$roleid" "$CONTAINER_SCOPE" <<'P'
+    st=$(b7_get_assignment_settled "$id" "$LIVE")
+    case "$st" in
+      absent) close_receipt; say "recorded grant is confirmed absent (RoleAssignmentNotFound); receipt closed"; st=done ;;
+      present) ;;
+      *) stop "the recorded grant could not be read definitively ($st); receipt kept" ;;
+    esac
+    if [ "$st" = present ]; then
+      owned=$("$PY" -I - "$LIVE" "$id" "$OWNER" "$roleid" "$CONTAINER_SCOPE" <<'P'
 import json, sys
-live = json.load(open(sys.argv[1])); i, owner, roleid, scope = sys.argv[2:6]
-rows = [r for r in live if r.get("id") == i]
-if not rows: print("absent")
-elif (rows[0].get("principalId") == owner and str(rows[0].get("roleDefinitionId", "")).endswith("/" + roleid)
-      and rows[0].get("scope") == scope and rows[0].get("name") == i.rsplit("/", 1)[-1]): print("ours")
-else: print("foreign")
+r = json.load(open(sys.argv[1])); i, owner, roleid, scope = sys.argv[2:6]; p = r.get("properties") or {}
+print("ours" if (r.get("id", "").lower() == i.lower() and r.get("name") == i.rsplit("/", 1)[-1]
+                 and p.get("principalId") == owner and str(p.get("roleDefinitionId", "")).endswith("/" + roleid)
+                 and p.get("scope") == scope) else "foreign")
 P
 )
-    case "$verdict" in
-      absent) close_receipt; say "recorded grant is already absent; receipt closed" ;;
-      foreign) stop "the recorded ID does not match the window grant; not deleting; receipt kept" ;;
-      ours)
-        "$AZ" role assignment delete --ids "$id" || stop "delete failed; receipt kept"
-        b7_read_assignments "$CONTAINER_SCOPE" "$LIVE" || stop "read-back after delete failed; receipt kept"
-        if "$PY" -I -c 'import json,sys; sys.exit(0 if any(r.get("id")==sys.argv[2] for r in json.load(open(sys.argv[1]))) else 1)' "$LIVE" "$id"; then
-          stop "assignment still present after delete; receipt kept"
-        fi
-        close_receipt; say "removed: $id" ;;
-    esac ;;
+      [ "$owned" = ours ] || stop "the recorded ID does not match the window grant; not deleting; receipt kept"
+      "$AZ" role assignment delete --ids "$id" || stop "delete failed; receipt kept"
+      st=$(b7_get_assignment_settled "$id" "$LIVE")
+      [ "$st" = absent ] || stop "after delete the grant is $st by exact ID; receipt kept"
+      close_receipt; say "removed (confirmed RoleAssignmentNotFound): $id"
+    fi ;;
 esac
 printf '%s\n' "mode=$MODE" "utc=$(date -u +%FT%TZ)" > "$EVID/b7-role-$MODE.txt"
 [ -f "$RECEIPT" ] && cp "$RECEIPT" "$EVID/b7-role-receipt.json" || true

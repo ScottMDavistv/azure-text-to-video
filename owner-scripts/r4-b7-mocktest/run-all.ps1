@@ -15,7 +15,7 @@ if (-not (Test-Path -LiteralPath $a10Real)) { Write-Output "STOPPED: real A10 co
 $results = Join-Path $here 'results'
 if (Test-Path $results) { Remove-Item -LiteralPath $results -Recurse -Force }
 New-Item -ItemType Directory -Path $results | Out-Null
-$lines = @("0023/0024 B7 v5 collect and blob-role mocked test, Windows PowerShell $($PSVersionTable.PSVersion)", '')
+$lines = @("0023/0024 B7 v6 collect and blob-role mocked test, Windows PowerShell $($PSVersionTable.PSVersion)", '')
 foreach ($n in ($expected.Keys | Sort-Object)) { $lines += "  $n sha256 $($expected[$n])" }
 $lines += ''
 $pass = 0; $fail = 0
@@ -45,7 +45,7 @@ foreach ($c in $cases) {
   New-Item -ItemType Directory -Path (Join-Path $work 'pilot-output') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0023-r4-b7-collect.ps1') -Destination $ps
   Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-wsl.sh') -Destination (Join-Path $ps 'r4-b7')
-  Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\r4-b7-backend-081e434.tar.gz') -Destination (Join-Path $ps 'r4-b7')
+  Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\r4-b7-backend-e83bade.tar.gz') -Destination (Join-Path $ps 'r4-b7')
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0024-r4-b7-blob-role.ps1') -Destination $ps
   Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-role.sh') -Destination (Join-Path $ps 'r4-b7')
   Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-common.sh') -Destination (Join-Path $ps 'r4-b7')
@@ -56,8 +56,8 @@ foreach ($c in $cases) {
     'role-sh-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
     'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
     'role-common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
-    'bundle-tampered'  { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-081e434.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-081e434.tar.gz'), $b) }
-    'bundle-missing'   { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-081e434.tar.gz') }
+    'bundle-tampered'  { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-e83bade.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-e83bade.tar.gz'), $b) }
+    'bundle-missing'   { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-e83bade.tar.gz') }
     'a10-wrong-bytes'  { $b = [IO.File]::ReadAllBytes($a10); $b[5000] = $b[5000] -bxor 1; [IO.File]::WriteAllBytes($a10, $b) }
     'a10-missing'      { Remove-Item -LiteralPath $a10 }
     'a10-one-byte-short' { $b = [IO.File]::ReadAllBytes($a10); [IO.File]::WriteAllBytes($a10, $b[0..($b.Length - 2)]) }
@@ -75,20 +75,20 @@ foreach ($c in $cases) {
   if ($called -and $wantWsl -and $name -like 'role-*') {
     $a = @((Get-Content -LiteralPath $wslFile) | Where-Object { $_ -ne '----' })
     $ws = '/mnt/' + $work.Substring(0,1).ToLowerInvariant() + '/' + ($work.Substring(3) -replace '\\', '/')
-    $want = @('-d', 'Ubuntu-24.04', '--', 'bash', "$ws/Powershell Scripts/r4-b7/b7-role.sh", $wantMode)
+    $want = @('-d', 'Ubuntu-24.04', '--exec', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8', '/bin/bash', '--noprofile', '--norc', "$ws/Powershell Scripts/r4-b7/b7-role.sh", $wantMode)
     for ($i = 0; $i -lt $want.Count; $i++) { if ($a[$i] -cne $want[$i]) { $problems += "arg $i '$($a[$i])' expected '$($want[$i])'" } }
-    $wantCount = 7; if ($wantMode -eq 'grant') { $wantCount = 8; $h = '2'; if ($name -eq 'role-grant-3h') { $h = '3' }; if ($a[7] -cne $h) { $problems += "hours arg '$($a[7])' expected '$h'" } }
-    if ($a.Count -ne $wantCount -or $a[6] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/b7-role-$wantMode-") + '\d{8}-\d{6}$')) { $problems += "evidence arg '$($a[6])'" }
+    $wantCount = 13; if ($wantMode -eq 'grant') { $wantCount = 14; $h = '2'; if ($name -eq 'role-grant-3h') { $h = '3' }; if ($a[13] -cne $h) { $problems += "hours arg '$($a[13])' expected '$h'" } }
+    if ($a.Count -ne $wantCount -or $a[12] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/b7-role-$wantMode-") + '\d{8}-\d{6}$')) { $problems += "evidence arg '$($a[12])'" }
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Recurse -Filter 'b7-role-log.txt')
     if ($logs.Count -ne 1 -or -not ((Get-Content -LiteralPath $logs[0].FullName -Raw) -match "exit=$wantExit")) { $problems += 'role log missing or wrong exit' }
   } elseif ($called -and $wantWsl) {
     $a = @((Get-Content -LiteralPath $wslFile) | Where-Object { $_ -ne '----' })
     $ws = '/mnt/' + $work.Substring(0,1).ToLowerInvariant() + '/' + ($work.Substring(3) -replace '\\', '/')
-    $want = @('-d', 'Ubuntu-24.04', '--', 'bash', "$ws/Powershell Scripts/r4-b7/b7-wsl.sh", $wantMode,
-              "$ws/Powershell Scripts/r4-b7/r4-b7-backend-081e434.tar.gz", 'd69eabd8e088feb6c5e31bcb3906dda5f6756bc5c21ded3fd054bbd94c2f1873',
+    $want = @('-d', 'Ubuntu-24.04', '--exec', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8', '/bin/bash', '--noprofile', '--norc', "$ws/Powershell Scripts/r4-b7/b7-wsl.sh", $wantMode,
+              "$ws/Powershell Scripts/r4-b7/r4-b7-backend-e83bade.tar.gz", '99fdb07d433e388b90137960e4120dc37daa2321d5a478a9e025673b2176a7f7',
               "$ws/pilot-output/r3-a10-paid-bedab896.mp4")
     for ($i = 0; $i -lt $want.Count; $i++) { if ($a[$i] -cne $want[$i]) { $problems += "arg $i '$($a[$i])' expected '$($want[$i])'" } }
-    if ($a.Count -ne 10 -or $a[9] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/b7-$wantMode-") + '\d{8}-\d{6}$')) { $problems += "evidence arg '$($a[9])'" }
+    if ($a.Count -ne 16 -or $a[15] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/b7-$wantMode-") + '\d{8}-\d{6}$')) { $problems += "evidence arg '$($a[15])'" }
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Recurse -Filter 'b7-run-log.txt')
     if ($logs.Count -ne 1 -or -not ((Get-Content -LiteralPath $logs[0].FullName -Raw) -match "exit=$wantExit")) { $problems += 'run log missing or wrong exit' }
   }

@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
-# R4 B7 (v5): owner-copy collect runner inside WSL Ubuntu-24.04 (decision section 8, 2026-12-02).
+# R4 B7 (v6): owner-copy collect runner inside WSL Ubuntu-24.04 (decision section 8, 2026-12-02).
 # Called only by 0023-r4-b7-collect.ps1. Usage:
 #   b7-wsl.sh <mode: preflight|collect> <bundle.tar.gz> <bundle-sha256> <owner-file> <evidence-dir>
 # Order: lock, runtime, bundle -> FRESH private extraction, FRESH venv from hash-locked wheels (no cache,
 # no Fal client), owner file, then sign-in, role checks, then the Python step in a clean environment.
 # --preflight writes nothing. --collect-only writes once and needs the active, unexpired window grant.
 set -euo pipefail
-if [ "${B7_CLEAN:-}" != 1 ]; then  # B7-02: start from an empty environment, before anything else runs
-  exec /usr/bin/env -i HOME="$HOME" PATH=/usr/bin:/bin LANG=C.UTF-8 B7_CLEAN=1 /bin/bash "$0" "$@"
-fi
-. "$(dirname "$0")/b7-common.sh"
+. "$(dirname "$0")/b7-common.sh"   # refuses any inherited environment (B7-02)
 A10_SHA=a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f
 A10_BYTES=979963
 [ $# -eq 5 ] || stop "usage: mode bundle sha owner-file evidence-dir"
