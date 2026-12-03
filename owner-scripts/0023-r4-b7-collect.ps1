@@ -1,0 +1,64 @@
+# Release 4 B7: owner-copy collect (A20.2) for the A10 pilot clip, run inside WSL Ubuntu-24.04
+# (Scott's decision 2026-12-02, preapprovals section 8). Windows PowerShell 5.1.
+#
+#   Read-only preflight (no writes anywhere):
+#     powershell -ExecutionPolicy Bypass -File .\0023-r4-b7-collect.ps1 -Mode preflight
+#   Collect (writes the A10 clip ONCE; needs Scott's separate approval):
+#     powershell -ExecutionPolicy Bypass -File .\0023-r4-b7-collect.ps1 -Mode collect -Approve STORE-A10-ONCE
+#
+# What it does:
+#   1. Checks the pinned files next to it: r4-b7\b7-wsl.sh and the reviewed backend bundle (sha256).
+#   2. Checks the A10 file in pilot-output\ (sha256 and exact byte count).
+#   3. Runs r4-b7\b7-wsl.sh inside Ubuntu-24.04. That script uses the NATIVE Linux az only, signs in with
+#      az login --tenant <approved> (device code: open the link it prints and enter the code), checks the
+#      tenant and object ID, records your role assignments on the storage account (read-only), and runs
+#      one_clip_collect_cli.py --preflight (or --collect-only) in a clean environment.
+#   4. Saves everything to r4-evidence\b7-<mode>-<time>\ and exits with the runner's code
+#      (0 ok, 78 held/stopped, 64 usage).
+# Never: no Fal call, no render key, no role change, no deployment.
+param([ValidateSet('preflight', 'collect')] [string] $Mode = 'preflight', [string] $Approve = '')
+$ErrorActionPreference = 'Stop'
+$Distro = 'Ubuntu-24.04'
+$Pins = @{
+  'r4-b7\b7-wsl.sh' = '11e03393b6df02fe47d6a6322e46251dec3c0383306e12275d2cc8fd7dceae55'
+  'r4-b7\r4-b7-backend-c75d2d9.tar.gz' = '3e08a6d6ff77f981bdd9a93606def4425fd813e7ccd919dbcde46ce406c1f16c'
+}
+$A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963
+$here = $PSScriptRoot
+$repo = Split-Path -Parent $here
+$a10 = Join-Path $repo 'pilot-output\r3-a10-paid-bedab896.mp4'
+function Stop-B7($m, $code = 78) { Write-Host "STOPPED: $m"; exit $code }
+function Sha($p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
+function To-Wsl($p) {
+  $full = [IO.Path]::GetFullPath($p)
+  if ($full -notmatch '^([A-Za-z]):\\(.*)$') { Stop-B7 "not a drive path: $full" }
+  return '/mnt/' + $Matches[1].ToLowerInvariant() + '/' + ($Matches[2] -replace '\\', '/')
+}
+
+if ($Mode -eq 'collect' -and $Approve -cne 'STORE-A10-ONCE') { Stop-B7 'collect needs -Approve STORE-A10-ONCE (a separate, approved run)' 64 }
+foreach ($rel in $Pins.Keys) {
+  $p = Join-Path $here $rel
+  if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { Stop-B7 "missing $rel" }
+  if ((Sha $p) -ne $Pins[$rel]) { Stop-B7 "$rel is not the reviewed file" }
+}
+if (-not (Test-Path -LiteralPath $a10 -PathType Leaf)) { Stop-B7 'A10 file not found in pilot-output' }
+$item = Get-Item -LiteralPath $a10
+if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { Stop-B7 'A10 file is a link' }
+if ($item.Length -ne $A10Bytes -or (Sha $a10) -ne $A10Sha) { Stop-B7 'A10 file is not the pinned clip' }
+
+$stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
+$evid = Join-Path $repo ("Powershell Scripts\r4-evidence\b7-{0}-{1}" -f $Mode, $stamp)
+New-Item -ItemType Directory -Path $evid -Force | Out-Null
+$log = Join-Path $evid 'b7-run-log.txt'
+$bundle = Join-Path $here 'r4-b7\r4-b7-backend-c75d2d9.tar.gz'
+$wslArgs = @('-d', $Distro, '--', 'bash', (To-Wsl (Join-Path $here 'r4-b7\b7-wsl.sh')), $Mode,
+             (To-Wsl $bundle), $Pins['r4-b7\r4-b7-backend-c75d2d9.tar.gz'], (To-Wsl $a10), (To-Wsl $evid))
+"B7 $Mode started {0:u} on {1}; files: {2}" -f (Get-Date).ToUniversalTime(), $env:COMPUTERNAME,
+  (($Pins.Keys | Sort-Object | ForEach-Object { "$_=$($Pins[$_].Substring(0,12))" }) -join ' ') | Set-Content -LiteralPath $log
+Write-Host "Running in $Distro. If a device code appears, open the link and enter the code to sign in."
+$old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+try { & wsl @wslArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append; $code = $LASTEXITCODE }
+finally { $ErrorActionPreference = $old }
+"exit=$code" | Add-Content -LiteralPath $log
+Write-Host "B7 $Mode finished with exit $code. Evidence: $evid"
+exit $code
