@@ -23,6 +23,10 @@ faults() { echo "$*" > $D/faults; chmod 666 $D/faults; }
 n_assign() { /usr/bin/python3 -c "import json;print(sum(1 for r in json.load(open('$D/state.json')) if r['scope']=='$C'))"; }
 check() { if eval "$2"; then pass=$((pass+1)); echo "PASS $1"; else fail=$((fail+1)); echo "FAIL $1"; echo "$out" | tail -5 | sed 's/^/    /'; fi; }
 cp /home/claude/a10clip/r3-a10-paid-bedab896.mp4 $D/a10.mp4
+# Sandbox fake ARM (HTTPS on 127.0.0.1:443 as management.azure.com, test CA in system trust).
+grep -q " management.azure.com$" /etc/hosts || echo "127.0.0.1 management.azure.com" >> /etc/hosts
+pkill -f fake-arm-for-tests.py; pkill -f /tmp/b7w/fake-arm.py; sleep 1
+(setsid nohup /usr/bin/python3 /home/claude/b7/fake-arm-for-tests.py > $D/arm.log 2>&1 &); sleep 2
 
 # --- mandatory regression 1: exact-ID ownership --------------------------------
 reset; role define >/dev/null
@@ -110,7 +114,26 @@ import json; p="/tmp/b7w/home/r4-b7/role-receipt.json"; r=json.load(open(p)); r[
 P
 out=$(role remove; echo "rc=$?"); check "R5a unknown receipt state: kept, exit 78" '[[ "$out" == *"could not be validated"* ]] && [[ "$out" == *"rc=78"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
 reset; role define >/dev/null; role grant >/dev/null; out=$(role remove)
-check "R5 control: a clean 404 RoleAssignmentNotFound after delete closes; token sent as Bearer header" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]] && grep -q "auth=yes" $D/arm-calls && ! grep -q "eyJ" $D/calls'
+check "R5 control: a clean 404 RoleAssignmentNotFound after delete closes; every ARM read carried the exact token" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]] && grep -q "auth=exact" $D/arm-calls && ! grep -q "auth=WRONG" $D/arm-calls && ! grep -q "eyJ" $D/calls'
+
+# --- round 6: authenticated readback, redirect refusal, strict receipt JSON ---
+reset; role define >/dev/null; faults token-empty; out=$(role grant; echo "rc=$?")
+check "R6a empty ARM token: grant cannot verify (unknown), receipt kept as planned, no ARM call made" '[[ "$out" != *"granted until"* ]] && [ "$(/usr/bin/python3 -c "import json;print(json.load(open(\"$H/r4-b7/role-receipt.json\"))[\"state\"])")" = planned ] && [ ! -s $D/arm-calls ]'
+reset; role define >/dev/null; faults token-other; out=$(role grant; echo "rc=$?")
+check "R6a wrong ARM token: server answers 401, grant not verified, receipt kept as planned" '[[ "$out" != *"granted until"* ]] && grep -q "auth=WRONG" $D/arm-calls && [ -f $H/r4-b7/role-receipt.json ]'
+reset; role define >/dev/null; role grant >/dev/null; rec=$(cat $H/r4-b7/role-receipt.json); faults arm-after-delete=get-redirect
+out=$(role remove)
+check "R6b after delete, a redirect to a 404 is not followed and not proof: same receipt kept" '[[ "$out" == *"after delete the grant is unknown"* ]] && [ "$(cat $H/r4-b7/role-receipt.json)" = "$rec" ] && ! grep -q "redirected-elsewhere" $D/arm-calls'
+out=$(role grant); check "R6b ... and a new grant stays blocked" '[[ "$out" == *"receipt already exists"* ]]'
+reset; role define >/dev/null; faults create-fail; role grant >/dev/null
+/usr/bin/python3 - <<'P'
+p="/tmp/b7w/home/r4-b7/role-receipt.json"; t=open(p).read().rstrip()
+open(p,"w").write(t[:-1] + ', "state": "active"}')
+P
+rec=$(cat $H/r4-b7/role-receipt.json); out=$(role remove; echo "rc=$?")
+check "R6c receipt with duplicate state keys: kept unchanged, exit 78 (never read as active)" '[[ "$out" == *"could not be validated"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(cat $H/r4-b7/role-receipt.json)" = "$rec" ]'
+out=$(role grant; echo "rc=$?"); check "R6c ... and a new grant stays blocked" '[[ "$out" == *"receipt already exists"* ]] || [[ "$out" == *"rc=78"* ]]'
+
 
 # --- B7-01 condition and role ---------------------------------------------------
 reset; out=$(role define); check "define creates the custom role" '[[ "$out" == *"custom role defined"* ]]'

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v8): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v9): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
@@ -23,7 +23,10 @@ mkdir -p "$EVID"
 b7_lock
 b7_native_az
 b7_sign_in
-pyfield() { "$PY" -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2],""))' "$1" "$2"; }
+# Strict field read (duplicate keys anywhere stop with 78; the receipt is never changed here).
+pyfield() { "$PY" -I -c "$B7_PY_STRICT"'
+import sys
+print(strict_file(sys.argv[1]).get(sys.argv[2], ""))' "$1" "$2" || { echo "STOPPED: $1 could not be parsed strictly; kept" >&2; exit 78; }; }
 close_receipt() { mv "$RECEIPT" "$STATE/role-receipt-closed-$(date -u +%Y%m%dT%H%M%SZ).json"; }
 LIVE=$(mktemp); trap 'rm -f "$LIVE"' EXIT
 

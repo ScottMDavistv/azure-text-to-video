@@ -59,6 +59,8 @@ elif args[:3] == ['role', 'assignment', 'delete']:
 elif args[:2] == ['account', 'get-access-token']:
     b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip('=')
     t = b({'alg': 'none'}) + '.' + b({'oid': OWNER, 'tid': T}) + '.sig'
+    if 'token-empty' in faults: t = ''
+    if 'token-other' in faults: t = t[:-3] + 'XYZ'
     if opt('--query') == 'accessToken': print(t)
     else: print(json.dumps({'accessToken': t, 'expiresOn': '2099-01-01 00:00:00.000000', 'expires_on': 4070908800, 'tokenType': 'Bearer', 'tenant': T}))
 else:

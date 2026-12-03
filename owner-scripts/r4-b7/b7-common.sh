@@ -1,4 +1,4 @@
-# R4 B7 shared settings and checks (v8). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# R4 B7 shared settings and checks (v9). Sourced by b7-wsl.sh and b7-role.sh; all three are
 # hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
 TENANT=773e9051-c546-4b75-9432-90f4f8242660
 OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
@@ -74,28 +74,43 @@ b7_read_assignments() {
 #            "RoleAssignmentNotFound" (the key appearing once)
 #   unknown  anything else: other status, network or TLS error, duplicate keys, extra keys, bad JSON
 ARM=https://management.azure.com
-b7_get_assignment() {
-  local token
-  token=$("$AZ" account get-access-token --resource "$ARM/" --query accessToken -o tsv 2>/dev/null) || { echo unknown; return 0; }
-  [ -n "$token" ] || { echo unknown; return 0; }
-  printf '%s' "$token" | "$PY" -I - "$ARM$1?api-version=2022-04-01" "$2" "$1" <<'P'
-import json, sys, urllib.request, urllib.error
+# Strict JSON loader shared by every receipt and ARM parse: duplicate keys at any depth are an error.
+B7_PY_STRICT='
+import json
+def _pairs(items):
+    keys = [k for k, _ in items]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(items)
+def strict(text):
+    return json.loads(text, object_pairs_hook=_pairs)
+def strict_file(path):
+    with open(path, encoding="utf-8") as f:
+        return strict(f.read())
+'
+# B7-03 (round 6): the program is passed with -c, so stdin carries ONLY the token (round 6 found a
+# heredoc had replaced the piped token). An empty token, any redirect, or a response from any URL
+# other than the exact one requested is "unknown".
+B7_ARM_READ=$B7_PY_STRICT'
+import sys, urllib.request, urllib.error
 url, out, want = sys.argv[1], sys.argv[2], sys.argv[3]
 token = sys.stdin.read().strip()
-def strict(text):
-    def pairs(items):
-        keys = [k for k, _ in items]
-        if len(keys) != len(set(keys)):
-            raise ValueError("duplicate key")
-        return dict(items)
-    return json.loads(text, object_pairs_hook=pairs)
+if not token or any(c.isspace() for c in token) or not url.startswith("https://management.azure.com/"):
+    print("unknown"); sys.exit(0)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None                      # 3xx is surfaced as HTTPError -> unknown; never followed
+opener = urllib.request.build_opener(NoRedirect)
 req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+final = url
 try:
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        status, body = resp.status, resp.read().decode("utf-8")
+    with opener.open(req, timeout=30) as resp:
+        status, final, body = resp.status, resp.geturl(), resp.read().decode("utf-8")
 except urllib.error.HTTPError as e:
-    status, body = e.code, e.read().decode("utf-8", "replace")
+    status, final, body = e.code, (e.geturl() or url), e.read().decode("utf-8", "replace")
 except Exception:
+    print("unknown"); sys.exit(0)
+if final != url:
     print("unknown"); sys.exit(0)
 try:
     doc = strict(body)
@@ -105,7 +120,9 @@ if status == 200:
     p = doc.get("properties") if isinstance(doc, dict) else None
     if (isinstance(p, dict) and str(doc.get("id", "")).lower() == want.lower()
             and p.get("principalId") and p.get("roleDefinitionId") and p.get("scope")):
-        json.dump(doc, open(out, "w")); print("present")
+        with open(out, "w") as f:
+            json.dump(doc, f)
+        print("present")
     else:
         print("unknown")
 elif status == 404:
@@ -114,7 +131,12 @@ elif status == 404:
     print("absent" if ok else "unknown")
 else:
     print("unknown")
-P
+'
+b7_get_assignment() {
+  local token
+  token=$("$AZ" account get-access-token --resource "$ARM/" --query accessToken -o tsv 2>/dev/null) || { echo unknown; return 0; }
+  [ -n "$token" ] || { echo unknown; return 0; }
+  printf '%s' "$token" | "$PY" -I -c "$B7_ARM_READ" "$ARM$1?api-version=2022-04-01" "$2" "$1"
 }
 
 # Exact-ID read with a few retries for a definite answer (present or absent). Prints the last state.
@@ -130,19 +152,27 @@ b7_get_assignment_settled() {
 
 # B7-03 (round 5): strict receipt check. Prints "<state> before|after" (relative to the receipt's
 # deadline) or stops (exit 78) on any malformed state, ID, deadline or clock problem.
-b7_receipt_phase() {
-  "$PY" -I - "$RECEIPT" "$CONTAINER_SCOPE" <<'P' || { echo "STOPPED: receipt or clock could not be validated; receipt kept" >&2; exit 78; }
-import datetime, json, re, sys
-r = json.load(open(sys.argv[1]))
-state, i, dl = r.get("state"), str(r.get("id", "")), str(r.get("deadline", ""))
+B7_RECEIPT_CHECK=$B7_PY_STRICT'
+import datetime, re, sys
+r = strict_file(sys.argv[1])
+if not isinstance(r, dict): sys.exit(1)
+state, i, dl = r.get("state"), r.get("id"), r.get("deadline")
 if state not in ("planned", "active"): sys.exit(1)
-if not i.startswith(sys.argv[2] + "/providers/Microsoft.Authorization/roleAssignments/"): sys.exit(1)
-if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", dl): sys.exit(1)
+if not isinstance(i, str) or not re.fullmatch(re.escape(sys.argv[2]) + r"/providers/Microsoft\.Authorization/roleAssignments/[0-9a-f-]{36}", i): sys.exit(1)
+if not isinstance(dl, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", dl): sys.exit(1)
 deadline = datetime.datetime.strptime(dl, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 now = datetime.datetime.now(datetime.timezone.utc)
 if now.year < 2026: sys.exit(1)          # clock obviously wrong
 print(state, "after" if now >= deadline else "before")
-P
+'
+b7_receipt_phase() {
+  "$PY" -I -c "$B7_RECEIPT_CHECK" "$RECEIPT" "$CONTAINER_SCOPE" || { echo "STOPPED: receipt or clock could not be validated; receipt kept" >&2; exit 78; }
+}
+# Reads one field of an already validated receipt (strict parse; duplicate keys stop with 78).
+b7_receipt_field() {
+  "$PY" -I -c "$B7_PY_STRICT"'
+import sys
+print(strict_file(sys.argv[1]).get(sys.argv[2], ""))' "$RECEIPT" "$1" || { echo "STOPPED: receipt could not be parsed strictly; receipt kept" >&2; exit 78; }
 }
 
 # Atomic receipt write: JSON from argv pairs, written to a temp file then renamed.
@@ -184,14 +214,20 @@ b7_check_receipt() {
   [ -f "$RECEIPT" ] || { say "no window-owned grant recorded"; return 0; }
   local roleid one st id deadline
   roleid=$(b7_role_def_id) || { say "custom role missing or not exactly as reviewed"; return 0; }
-  id=$("$PY" -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("id",""))' "$RECEIPT")
-  deadline=$("$PY" -I -c 'import json,sys;print(json.load(open(sys.argv[1])).get("deadline",""))' "$RECEIPT")
+  "$PY" -I -c "$B7_RECEIPT_CHECK" "$RECEIPT" "$CONTAINER_SCOPE" >/dev/null 2>&1 || { say "receipt could not be validated strictly"; return 0; }
+  id=$(b7_receipt_field id) || { say "receipt could not be validated strictly"; return 0; }
+  deadline=$(b7_receipt_field deadline) || { say "receipt could not be validated strictly"; return 0; }
   one=$(mktemp)
   st=$(b7_get_assignment "$id" "$one")
   [ "$st" = present ] || { rm -f "$one"; say "recorded grant is $st in Azure"; return 0; }
   "$PY" -I - "$RECEIPT" "$one" "$OWNER" "$roleid" "$CONTAINER_SCOPE" "$(b7_condition "$deadline")" <<'P'
-import json, sys, datetime
-rec = json.load(open(sys.argv[1])); r = json.load(open(sys.argv[2])); owner, roleid, scope, want = sys.argv[3:7]
+import sys, datetime, json
+def _pairs(items):
+    keys = [k for k, _ in items]
+    if len(keys) != len(set(keys)): raise ValueError("duplicate key")
+    return dict(items)
+strict_file = lambda path: json.loads(open(path, encoding="utf-8").read(), object_pairs_hook=_pairs)
+rec = strict_file(sys.argv[1]); r = strict_file(sys.argv[2]); owner, roleid, scope, want = sys.argv[3:7]
 p = r.get("properties") or {}
 norm = lambda s: " ".join(str(s or "").split())
 if rec.get("state") != "active":

@@ -1,8 +1,11 @@
 #!/usr/bin/python3
 # Sandbox-only stand-in for Azure Resource Manager Role Assignments - Get By ID, on
 # https://management.azure.com (hosts entry + test CA). Reads the same state and faults as the fake az.
-import json, os, ssl, http.server
+import base64, json, os, ssl, http.server
 D = '/tmp/b7w'
+OWNER = 'd707e5a8-c225-40f3-a3c2-978ab90114b7'; T = '773e9051-c546-4b75-9432-90f4f8242660'
+_b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip('=')
+TOKEN = _b({'alg': 'none'}) + '.' + _b({'oid': OWNER, 'tid': T}) + '.sig'   # the exact fixture token the fake az issues
 def faults():
     return open(D + '/faults').read().split() if os.path.exists(D + '/faults') else []
 def take(name):
@@ -16,7 +19,10 @@ class H(http.server.BaseHTTPRequestHandler):
         b = body.encode(); self.send_response(code); self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
-        open(D + '/arm-calls', 'a').write(self.path + ' auth=' + ('yes' if self.headers.get('Authorization','').startswith('Bearer ') else 'no') + '\n')
+        exact = self.headers.get('Authorization', '') == 'Bearer ' + TOKEN
+        open(D + '/arm-calls', 'a').write(self.path + ' auth=' + ('exact' if exact else 'WRONG') + '\n')
+        if not exact:
+            return self.send(401, '{"error":{"code":"InvalidAuthenticationToken"}}')
         i = self.path.split('?')[0]
         st = json.load(open(D + '/state.json')) if os.path.exists(D + '/state.json') else []
         rows = [r for r in st if r['id'].lower() == i.lower()]
@@ -24,6 +30,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if os.path.exists(D + '/after-delete'):
             mode = open(D + '/after-delete').read().strip(); open(D + '/faults', 'a').write(' ' + mode)
 
+        if take('get-redirect'):
+            self.send_response(302); self.send_header('Location', 'https://management.azure.com/redirected-elsewhere?api-version=2022-04-01')
+            self.send_header('Content-Length', '0'); self.end_headers(); return
         if take('get-unknown'): return self.send(500, '{"error":{"code":"InternalServerError"}}')
         if take('get-garbage') or os.path.exists(D + '/deleted-marker'): return self.send(200, json.dumps({'id': i, 'properties': {}}))
         if take('get-dup-code'): return self.send(404, '{"error":{"code":"RoleAssignmentNotFound","code":"Other"}}')
