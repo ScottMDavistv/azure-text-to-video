@@ -13,3 +13,7 @@
 - Child-scope roles: **Storage Table Data Contributor on `VideoJobs` only. No blob data role on `oneclip-pilot`.** Subscription Owner is control-plane only, so the collect blob write would fail (403) and leave an "uncertain" hold.
 - v3 of the runner checks this: preflight prints a NOTE; collect STOPS before the Python step unless Storage Blob Data Contributor/Owner is on the container or the account.
 - Collect therefore needs a time-bounded Storage Blob Data Contributor on `oneclip-pilot` for Scott (its own approval, removed afterwards).
+
+## 0024 blob role (grant/remove/show)
+- One role (Storage Blob Data Contributor `ba92f5b4-…`), one principal (Scott), one scope (`…/containers/oneclip-pilot`). Grant is idempotent and read back; remove deletes only matching assignments by ID (refuses any ID outside the container scope) and checks they are gone. `-Approve GRANT-BLOB-ROLE` / `REMOVE-BLOB-ROLE` required.
+- Bash runner tested in Linux with a stateful fake `az` (grant, re-grant, remove, re-remove, foreign ID refused, wrong owner, create failure, no read-back, delete no-op). Watcher run 2026-12-03 04:29Z: 22/22 PASS (0023 + 0024) on PowerShell 5.1.
