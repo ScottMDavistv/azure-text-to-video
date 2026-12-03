@@ -168,14 +168,18 @@ def collect(source, owner_file=None, deps=None, session_factory=_session, princi
         result = collect_pilot_clip(enabled=True, source=source, dry_run=dry_run, **deps, **extra)
         out = {"status": result["status"], "event": result["event"],
                "outcome": _OUTCOMES.get(result["event"], "held")}
-        if "target" in result:          # B7-05: keep the validated target state in the evidence
-            out["target"] = result["target"]
+        for key in ("target", "container_read"):  # B7-05/B7-04: structured evidence
+            if key in result:
+                out[key] = result[key]
         return out
     except CollectHeld as exc:
         # CollectHeld messages are fixed strings written in one_clip_collect.
         from one_clip_collect import OPERATOR_UNCERTAIN
-        return {"status": "held", "reason": str(exc),
-                "outcome": "uncertain" if OPERATOR_UNCERTAIN in str(exc) else "held"}
+        out = {"status": "held", "reason": str(exc),
+               "outcome": "uncertain" if OPERATOR_UNCERTAIN in str(exc) else "held"}
+        if getattr(exc, "target", None):
+            out["target"] = exc.target
+        return out
     except Exception:
         return {"status": "held", "reason": "unexpected failure; no Fal request was sent", "outcome": "held"}
 
