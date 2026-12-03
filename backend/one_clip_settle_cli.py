@@ -38,6 +38,30 @@ class KeyEntryError(ValueError):
     """Fixed, non-secret reason."""
 
 
+KEY_PROMPT_SECONDS = 300      # A20.5: the hidden prompts give up after 5 minutes (window time is finite)
+
+
+@contextlib.contextmanager
+def _prompt_time_limit(seconds):
+    """Bounds key entry. Where SIGALRM is unavailable (or in a non-main thread) no limit is set;
+    the window deadline is still re-checked before every Fal read and ledger mutation."""
+    import signal
+    import threading
+    if not hasattr(signal, 'SIGALRM') or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(signum, frame):
+        raise KeyEntryError('key entry timed out')
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def _bounded_two_lines(stdin):
     """Exactly two complete lines ('\n'-terminated, optional '\r'), nothing after them."""
     limit = 2 * (MAX_KEY_CHARS + 2)
@@ -77,7 +101,7 @@ def read_keys(*, use_stdin=False, stdin=None, prompt=None):
     return keys[0], keys[1]
 
 
-def captures_for(*, job_id, submission_table, session, billing_key, requests_key):
+def captures_for(*, job_id, submission_table, session, billing_key, requests_key, pinned_request_id=None):
     from fal_billing_capture import capture
     from fal_capture_envelope import utc
     from fal_settlement_evidence import canonical_queries
@@ -85,7 +109,10 @@ def captures_for(*, job_id, submission_table, session, billing_key, requests_key
 
     def take():
         intent = read_intent(submission_table, job_id)
-        request_url, billing_url = canonical_queries(intent.get('providerRequestId'), utc(intent.get('createdAt')))
+        rid = intent.get('providerRequestId')
+        if pinned_request_id is not None and rid != pinned_request_id:
+            raise ValueError('intent is not bound to the pinned request')   # A20.5: no query for another request
+        request_url, billing_url = canonical_queries(rid, utc(intent.get('createdAt')))
         return (capture(kind='fal_request_record', base_url=request_url, items_key='items',
                         session=session, read_key=requests_key),
                 capture(kind='fal_billing_events', base_url=billing_url, items_key='billing_events',
@@ -132,6 +159,12 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
         if deps is None:
             return {'status': 'held', 'reason': 'read keys not supplied'}   # keys come only via main()
         d = deps
+        if d.get('not_after') is not None:           # A20.5: the approved read window, checked first
+            from one_clip_receipts import require_window
+            try:
+                require_window(d['not_after'], d.get('clock'))
+            except OneClipHeld:
+                return {'status': 'held', 'reason': 'approved window ending'}
         if d.get('pilot') is not None:               # production always pins (production_deps)
             try:
                 pilot_pin_check(job_id, project_id, owner_id, d, d['pilot'])
@@ -144,13 +177,15 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
             finance_table=d['finance_table'],
             captures=captures_for(job_id=job_id, submission_table=d['submission_table'],
                                   session=d['session'], billing_key=d['billing_key'],
-                                  requests_key=d['requests_key']),
+                                  requests_key=d['requests_key'],
+                                  pinned_request_id=(d.get('pilot') or {}).get('request_id')),
             clock=d.get('clock') or (lambda: datetime.now(timezone.utc)))
         result = settle_one_clip(enabled=True, job_id=job_id, project_id=project_id, owner_id=owner_id,
                                  jobs_table=d['jobs_table'], finance_table=d['finance_table'],
                                  submission_table=d['submission_table'], authorize_job=d['authorize_job'],
                                  artifact_writer=d['artifact_writer'], source=source,
-                                 read_keys=(d['billing_key'], d['requests_key']))
+                                 read_keys=(d['billing_key'], d['requests_key']),
+                                 pin=d.get('pilot'), not_after=d.get('not_after'), clock=d.get('clock'))
     except OneClipHeld:
         return {'status': 'held', 'reason': 'billing pending or held'}
     except Exception:
@@ -283,7 +318,17 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     parser.add_argument('--owner-id')
     parser.add_argument('--enable-settlement', action='store_true')
     parser.add_argument('--keys-stdin', action='store_true')
+    parser.add_argument('--not-after')                 # A20.5: the reader window's deadline (UTC, ...Z)
     args = parser.parse_args(argv)
+    not_after = None
+    if args.not_after is not None:
+        try:
+            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', args.not_after):
+                raise ValueError()
+            not_after = datetime.strptime(args.not_after, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        except ValueError:
+            print(json.dumps({'status': 'held', 'reason': 'window deadline must be YYYY-MM-DDTHH:MM:SSZ'}))
+            return EXIT_USAGE
     try:
         ids = [v for v in (args.job_id, args.project_id, args.owner_id) if str(UUID(v)) == v]
         if len(ids) != 3:
@@ -295,8 +340,16 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
         result = settle(*ids, enable_settlement=False)
     else:
         billing = requests_key = deps = None
+        if not_after is not None:                    # no key prompt at all if the window is already ending
+            from one_clip_receipts import require_window
+            from fal_one_clip import OneClipHeld
+            try:
+                require_window(not_after, None)
+            except OneClipHeld:
+                return _held('approved window ending')
         try:
-            billing, requests_key = read_keys(use_stdin=args.keys_stdin, stdin=stdin, prompt=prompt)
+            with _prompt_time_limit(KEY_PROMPT_SECONDS):
+                billing, requests_key = read_keys(use_stdin=args.keys_stdin, stdin=stdin, prompt=prompt)
         except KeyEntryError as exc:
             return _held(str(exc))                   # fixed reasons only; never the input
         except BaseException:                        # includes KeyboardInterrupt/EOF at the prompt
@@ -310,6 +363,8 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
             with _quiet():                           # dependency diagnostics never reach the screen
                 try:
                     deps = deps_factory(billing, requests_key) if deps_factory else production_deps(billing, requests_key)
+                    if not_after is not None:
+                        deps['not_after'] = not_after
                 except BaseException:
                     failure = 'settlement setup failed'
                 if failure is None:

@@ -130,3 +130,169 @@ def test_owner_file_deps_refuse_other_storage_targets(monkeypatch):
                         ('AZURE_STORAGE_ACCOUNT', 'otheraccount')):
         with pytest.raises(CollectHeld):
             owner_file_deps(APPROVED_OWNER_OID, environ={name: value}, credential=object(), clients=('t', 'c'))
+
+
+# --- review 1 High: pins hold on every read settlement acts on (not one snapshot) ---------------
+def _drift_on_call(d, n, mutate):
+    """authorize_job runs right AFTER each authorized row read: 1 pilot_pin_check, 2 settle start,
+    3+ ledger-boundary verifier, last before finalization. Mutating during call n changes what
+    the NEXT read sees. n may also be a predicate on the call number."""
+    inner, count = d['authorize_job'], {'n': 0}
+
+    def hooked(*a):
+        count['n'] += 1
+        if (n(count['n']) if callable(n) else count['n'] == n):
+            mutate()
+        return inner(*a)
+    d['authorize_job'] = hooked
+
+
+def _intent_key(args):
+    from provider_submission_ledger import PARTITION
+    return (PARTITION, args['job_id'])
+
+
+OTHER_RID = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+
+
+def _rebind_intent(args):
+    """Consistent drift (the reviewer's reproduction): another request ID with matching polling
+    URLs, so every pre-existing binding check still passes."""
+    from fal_one_clip import one_clip_urls
+    intent = args['submission_table'].rows[_intent_key(args)]
+    status, result = one_clip_urls(OTHER_RID)
+    intent.update(providerRequestId=OTHER_RID, statusUrl=status, responseUrl=result)
+
+
+@pytest.mark.parametrize('what', ['sha', 'bytes', 'blob', 'request', 'request-consistent'])
+def test_drift_after_pin_check_holds_before_any_fal_read(world, what):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    rows = args['jobs_table'].rows
+
+    def mutate():
+        job = rows['video', args['job_id']]
+        if what == 'sha': job['artifactSha256'] = '0' * 64
+        if what == 'bytes': job['artifactBytes'] = job['artifactBytes'] + 1
+        if what == 'blob': job['blobName'] = 'renders/other.mp4'
+        if what == 'request': args['submission_table'].rows[_intent_key(args)]['providerRequestId'] = OTHER_RID
+        if what == 'request-consistent': _rebind_intent(args)
+    writer, first = d['artifact_writer'], {'x': True}
+    real_verify = writer.verify
+
+    def verify_then_drift(*a):                        # the pin check's stored-bytes verify is its LAST step
+        out = real_verify(*a)
+        if first['x']:
+            first['x'] = False
+            mutate()                                  # drift right after the pin check passed
+        return out
+    writer.verify = verify_then_drift
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held'
+    assert d['session'].calls == []                   # no Fal read for the drifted (or any) request
+    assert not any(OTHER_RID in c[1] for c in d['session'].calls)
+    assert reservation(args)['state'] == 'reserved'
+
+
+@pytest.mark.parametrize('what', ['sha', 'request', 'request-consistent'])
+def test_drift_at_ledger_boundary_keeps_reservation(world, what):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    rows = args['jobs_table'].rows
+
+    def mutate():
+        if what == 'sha': rows['video', args['job_id']]['artifactSha256'] = '0' * 64
+        if what == 'request': args['submission_table'].rows[_intent_key(args)]['providerRequestId'] = OTHER_RID
+        if what == 'request-consistent': _rebind_intent(args)
+    _drift_on_call(d, 2, mutate)                      # after settlement's first read, before the ledger boundary
+    assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'held'
+    assert reservation(args)['state'] == 'reserved'
+    assert rows['video', args['job_id']]['status'] == 'processing'
+
+
+def test_drift_before_finalization_does_not_complete(world):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    rows = args['jobs_table'].rows
+    done = {'x': False}
+
+    def once_settled(_n):                             # first authorized read after the ledger settled
+        if not done['x'] and reservation(args)['state'] == 'settled':
+            done['x'] = True
+            return True
+        return False
+    _drift_on_call(d, once_settled, lambda: _rebind_intent(args))
+    assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'held'
+    assert done['x'] and rows['video', args['job_id']]['status'] == 'processing'
+
+
+def test_pinned_request_is_the_only_one_queried(world):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'completed'
+    rid = d['pilot']['request_id']
+    assert all(rid in c[1] or 'billing-events' in c[1] for c in d['session'].calls)
+
+
+# --- review 1 Medium: the approved window bounds the whole settlement ------------------------------
+def _at(minutes):
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes)
+
+
+def test_window_already_ending_holds_before_anything(world):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    d['not_after'] = _at(4)                            # under the 5-minute margin
+    assert cli.settle(*ids, enable_settlement=True, deps=d) == {'status': 'held', 'reason': 'approved window ending'}
+    assert d['session'].calls == [] and reservation(args)['state'] == 'reserved'
+
+
+def test_window_ending_during_settlement_holds_at_the_ledger_boundary(world):
+    import one_clip_settle_cli as cli
+    from datetime import timedelta
+    args, d, ids, _ = world
+    d['not_after'] = _at(30)
+    calls = {'n': 0}
+    base = _at(0)
+
+    def clock():                                      # each check is 10 minutes later than the last
+        calls['n'] += 1
+        return base + timedelta(minutes=10 * (calls['n'] - 1))
+    d['clock'] = clock
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held'
+    assert reservation(args)['state'] == 'reserved'
+
+
+def test_window_with_time_left_settles(world):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    d['not_after'] = _at(50)
+    assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'completed'
+
+
+def test_cli_not_after_validation_and_no_prompt_when_ending(monkeypatch, capsys):
+    import one_clip_settle_cli as cli
+    from one_clip_collect import PILOT
+    ids = ['--job-id', PILOT['job_id'], '--project-id', PILOT['project_id'], '--owner-id', PILOT['owner_id'], '--enable-settlement']
+    for bad in ('2026-12-03 10:00:00', 'tomorrow', '2026-12-03T10:00:00+00:00'):
+        assert cli.main(ids + ['--not-after', bad], prompt=lambda p: pytest.fail('prompted')) == cli.EXIT_USAGE
+    prompted = []
+    ending = _at(2).strftime('%Y-%m-%dT%H:%M:%SZ')
+    assert cli.main(ids + ['--not-after', ending], prompt=lambda p: prompted.append(p) or 'k:v') == cli.EXIT_HELD
+    assert prompted == [] and 'approved window ending' in capsys.readouterr().out
+
+
+def test_cli_key_prompt_is_time_limited(monkeypatch, capsys):
+    import time
+    import one_clip_settle_cli as cli
+    from one_clip_collect import PILOT
+    monkeypatch.setattr(cli, 'KEY_PROMPT_SECONDS', 1)
+    ids = ['--job-id', PILOT['job_id'], '--project-id', PILOT['project_id'], '--owner-id', PILOT['owner_id'], '--enable-settlement']
+
+    def slow(p):
+        time.sleep(3)
+        return 'k:v'
+    assert cli.main(ids, prompt=slow, deps_factory=lambda *a: pytest.fail('ran')) == cli.EXIT_HELD
+    assert 'key entry timed out' in capsys.readouterr().out

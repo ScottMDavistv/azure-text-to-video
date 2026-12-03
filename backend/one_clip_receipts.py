@@ -35,17 +35,47 @@ class TrustedReceiptSource:
 
 def settle_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
                     finance_table, submission_table, authorize_job,
-                    artifact_writer, source=None, read_keys=None):
+                    artifact_writer, source=None, read_keys=None, pin=None, not_after=None,
+                    clock=None):
     try:
         return _settle(enabled=enabled,job_id=job_id,project_id=project_id,owner_id=owner_id,
             jobs_table=jobs_table,finance_table=finance_table,submission_table=submission_table,
-            authorize_job=authorize_job,artifact_writer=artifact_writer,source=source,read_keys=read_keys)
+            authorize_job=authorize_job,artifact_writer=artifact_writer,source=source,read_keys=read_keys,
+            pin=pin,not_after=not_after,clock=clock)
     except Exception:
         raise OneClipHeld('One-clip billing held; verified evidence required') from None
 
 
+# A20.5 (ChatGPT settle review 1, High): when the owner settles the pinned A10 pilot, the pins
+# hold on EVERY read the settlement acts on, not just one snapshot: before any Fal read, at the
+# ledger boundary (the verifier runs immediately before the reservation is mutated) and before
+# finalization. Job and reservation writes are ETag-conditional in finance_controls and
+# paid_job_finalization.
+WINDOW_MARGIN_SECONDS = 300
+
+
+def require_pin(job, intent, pin, job_id):
+    if pin is None:
+        return
+    if (job.get('artifactSha256') != pin['sha256'] or job.get('artifactBytes') != pin['bytes']
+            or job.get('blobName') != 'renders/%s.mp4' % job_id
+            or intent.get('providerRequestId') != pin['request_id'] or intent.get('state') != 'submitted'):
+        raise OneClipHeld('Pinned pilot drifted')
+
+
+def require_window(not_after, clock):
+    """The approved read window must have at least WINDOW_MARGIN_SECONDS left."""
+    if not_after is None:
+        return
+    from datetime import datetime, timezone, timedelta
+    now = (clock or (lambda: datetime.now(timezone.utc)))()
+    if now + timedelta(seconds=WINDOW_MARGIN_SECONDS) > not_after:
+        raise OneClipHeld('Approved window ending')
+
+
 def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
-            submission_table,authorize_job,artifact_writer,source,read_keys=None):
+            submission_table,authorize_job,artifact_writer,source,read_keys=None,
+            pin=None,not_after=None,clock=None):
     import os
     from worker_readiness import require_one_clip_readiness
     from paid_job_finalization import finalize_paid_job
@@ -60,7 +90,8 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
     if job.get('status') not in {'processing','completed'} or job.get('artifactProfile')!=PROFILE:
         raise OneClipHeld('Validated artifact required')
     intent=read_intent(submission_table,job_id);require_binding(intent,binding(job))
-    rid=intent['providerRequestId']
+    require_pin(job,intent,pin,job_id);require_window(not_after,clock)
+    rid=intent['providerRequestId'] if pin is None else pin['request_id']
     if artifact_writer.verify(job_id,{'sha256':job.get('artifactSha256'),'bytes':job.get('artifactBytes')})!=job.get('blobName'):
         raise OneClipHeld('Artifact mismatch')
     reservation=load(finance_table,'reservation:'+job_id)
@@ -83,6 +114,11 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
     def verifier(jid,request,amount,claimed):
         # Re-fetch at the ledger boundary; changed/delayed/conflicting evidence
         # cannot be replaced by an equality-only verifier.
+        if pin is not None or not_after is not None:
+            # A20.5: pins and the approved window re-checked on fresh reads right before mutation.
+            now_job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
+            require_pin(now_job,read_intent(submission_table,job_id),pin,job_id)
+            require_window(not_after,clock)
         again=source.fetch_verified(rid)
         return (again==evidence and jid==job_id and request==rid
                 and amount==evidence.amount_cents and claimed==receipt)
@@ -98,6 +134,7 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
     latest=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if binding(latest)!=binding(job) or latest.get('artifactSha256')!=job.get('artifactSha256'):
         raise OneClipHeld('Job changed during settlement')
+    require_pin(latest,read_intent(submission_table,job_id),pin,job_id);require_window(not_after,clock)
     result=finalize_paid_job(job_id=job_id,jobs_table=jobs_table,finance_table=finance_table,
         submission_table=submission_table)
     return {'status':result['status'],'replayed':result['replayed'],'event':'one_clip_completed'}
