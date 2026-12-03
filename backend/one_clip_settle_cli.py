@@ -93,6 +93,35 @@ def captures_for(*, job_id, submission_table, session, billing_key, requests_key
     return take
 
 
+class PinMismatch(Exception):
+    """A20.5: the live job, intent or stored bytes differ from the pinned A10 pilot."""
+
+
+def pilot_pin_check(job_id, project_id, owner_id, d, pilot):
+    """A20.5 (ChatGPT collect-window review, Medium): before any ledger write, prove the
+    live job row, the submission intent and the STORED BYTES are exactly the pinned A10
+    pilot, in the oneclip-pilot container. Read-only. Any difference raises PinMismatch."""
+    from fal_one_clip import authorized_job
+    from provider_submission_ledger import read_intent
+    if (job_id, project_id, owner_id) != (pilot['job_id'], pilot['project_id'], pilot['owner_id']):
+        raise PinMismatch('not the pinned pilot job')
+    writer = d['artifact_writer']
+    if getattr(getattr(writer, 'container', None), 'container_name', None) != 'oneclip-pilot':
+        raise PinMismatch('settlement reads only the oneclip-pilot container')
+    job = authorized_job(d['jobs_table'], job_id, project_id, owner_id, d['authorize_job'])
+    blob = 'renders/%s.mp4' % job_id
+    if (job.get('artifactSha256') != pilot['sha256'] or job.get('artifactBytes') != pilot['bytes']
+            or job.get('blobName') != blob):
+        raise PinMismatch('job row does not carry the pinned artifact')
+    state = (job.get('status'), job.get('billingStatus'))
+    if state not in {('processing', 'awaiting_verified_charge'), ('completed', 'settled')}:
+        raise PinMismatch('job is not awaiting settlement (or already settled)')
+    if read_intent(d['submission_table'], job_id).get('providerRequestId') != pilot['request_id']:
+        raise PinMismatch('intent is not bound to the pinned Fal request')
+    if writer.verify(job_id, {'sha256': pilot['sha256'], 'bytes': pilot['bytes']}) != blob:
+        raise PinMismatch('stored bytes are not the pinned artifact')
+
+
 def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
     from fal_one_clip import OneClipHeld
     from one_clip_billing_source import CapturedBillingSource
@@ -103,6 +132,13 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
         if deps is None:
             return {'status': 'held', 'reason': 'read keys not supplied'}   # keys come only via main()
         d = deps
+        if d.get('pilot') is not None:               # production always pins (production_deps)
+            try:
+                pilot_pin_check(job_id, project_id, owner_id, d, d['pilot'])
+            except PinMismatch:
+                return {'status': 'held', 'reason': 'pilot pin mismatch'}
+            except Exception:
+                return {'status': 'held', 'reason': 'pilot pin check failed'}
         source = CapturedBillingSource(
             job_id=job_id, project_id=project_id, submission_table=d['submission_table'],
             finance_table=d['finance_table'],
@@ -125,20 +161,26 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
 
 def production_deps(billing_key, requests_key):
     """Keys come from read_keys() and stay in memory: they go into the returned deps only,
-    never into os.environ, so the storage credential's child processes cannot inherit them."""
+    never into os.environ, so the storage credential's child processes cannot inherit them.
+
+    A20.5 (ChatGPT collect-window review, Medium): storage is the owner-collected target
+    only, through the same owner- and tenant-bound Azure CLI credential as collect:
+    account sttextvideo1794671698, table VideoJobs, container oneclip-pilot. Environment
+    overrides pointing anywhere else are refused (never the 'videos' default). The A10
+    pilot pins are always enforced before any ledger write."""
     import requests
-    from one_clip_pilot_cli import membership_authorizer
-    from storage import PrivateOneClipWriter, get_blob_container_client, get_jobs_table_client
+    from one_clip_collect import APPROVED_OWNER_OID, PILOT
+    from one_clip_collect_cli import owner_file_deps
     if (not isinstance(billing_key, str) or not isinstance(requests_key, str) or not billing_key
             or not requests_key or billing_key != billing_key.strip() or requests_key != requests_key.strip()
             or billing_key == requests_key):
         raise RuntimeError('Two distinct Fal read keys required')
+    deps = owner_file_deps(APPROVED_OWNER_OID)
     session = requests.Session()
     session.trust_env = False
-    jobs = get_jobs_table_client()
-    return {'jobs_table': jobs, 'finance_table': jobs, 'submission_table': jobs, 'session': session,
-            'billing_key': billing_key, 'requests_key': requests_key, 'authorize_job': membership_authorizer(jobs),
-            'artifact_writer': PrivateOneClipWriter(get_blob_container_client())}
+    deps.update({'session': session, 'billing_key': billing_key, 'requests_key': requests_key,
+                 'pilot': dict(PILOT)})
+    return deps
 
 
 class _Discard(io.TextIOBase):
