@@ -5,7 +5,7 @@ import pathlib
 import subprocess
 
 import pytest
-from azure.core.exceptions import ResourceExistsError
+from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 
 import fal_one_clip
 import one_clip_collect as collect
@@ -37,6 +37,8 @@ class Container:
         self.writes += 1
 
     def download_blob(self):
+        if self.data is None:
+            raise ResourceNotFoundError("missing")
         return self
 
     def chunks(self):
@@ -631,7 +633,7 @@ def test_preflight_runs_every_read_check_and_writes_nothing(pilot_state, clip, t
     before = {k: dict(v) for k, v in args["jobs_table"].rows.items()}
     calls = len(wire.calls)
     result, container = run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True)
-    assert result == {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok"}
+    assert result == {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok", "target": "absent"}
     assert container.writes == 0 and container.data is None
     assert {k: dict(v) for k, v in args["jobs_table"].rows.items()} == before
     assert len(wire.calls) == calls
@@ -661,3 +663,46 @@ def test_preflight_cli_mode_passes_dry_run(monkeypatch, capsys):
     code = _cli.main(["--preflight", "--source", "owner-collected", "--owner-file", "/x.mp4",
                       "--principal-oid", OWNER_OID])
     assert code == 0 and seen["dry_run"] is True
+
+
+
+# --- B7 review: B7-05 target blob in preflight; B7-06 overlapping collect ----
+
+def test_preflight_reports_a_matching_unrecorded_blob_and_holds_on_a_conflict(pilot_state, clip, tmp_path):
+    args, _, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    matching = Container()
+    matching.data = clip          # an earlier run stored it but never recorded blobName
+    result, _ = run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True, container=matching)
+    assert result["target"] == "matching" and matching.writes == 0
+    other = Container()
+    other.data = clip[:-1] + bytes([clip[-1] ^ 1])
+    with pytest.raises(collect.CollectHeld, match="different blob"):
+        run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True, container=other)
+
+
+def test_an_overlapping_second_persist_of_the_same_artifact_changes_nothing(pilot_state, clip, tmp_path):
+    from one_clip_media import persist_verified_bytes
+    from fal_one_clip import binding
+    args, _, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    _, container = run(args, pilot, source="owner-collected", owner_file=str(copy))
+    key = ("video", pilot["job_id"])
+    before = dict(args["jobs_table"].rows[key])
+    updates = {"n": 0}
+    real = args["jobs_table"].update_entity
+
+    def counting(**kwargs):
+        updates["n"] += 1
+        return real(**kwargs)
+    args["jobs_table"].update_entity = counting
+    # The second invocation had already passed the "not yet stored" read, so it reaches persist.
+    result = persist_verified_bytes(job_id=pilot["job_id"], project_id=pilot["project_id"], owner_id=pilot["owner_id"],
+                                    expected=binding(before), jobs_table=args["jobs_table"],
+                                    authorize_job=args["authorize_job"], data=clip,
+                                    writer=PrivateOneClipWriter(container), provider_file_size=len(clip),
+                                    artifact_source="owner-collected")
+    assert result["event"] == "one_clip_artifact_already_recorded"
+    assert updates["n"] == 0 and container.writes == 1 and dict(args["jobs_table"].rows[key]) == before

@@ -210,7 +210,11 @@ def _collect(*, stored_attempted, enabled, source, jobs_table, finance_table, su
         validate_one_clip(data)
         if artifact_writer.private_container_ok() is not True:
             raise CollectHeld("Pilot container is not verifiably private")
-        return {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok"}
+        # B7-05: read the exact target. A different blob already there is a conflict.
+        target = artifact_writer.target_state(job_id, {"sha256": pilot["sha256"], "bytes": pilot["bytes"]})
+        if target == "conflict":
+            raise CollectHeld("A different blob already exists at the pilot target")
+        return {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok", "target": target}
     stored_attempted.append(True)
     return persist_verified_bytes(
         job_id=job_id, project_id=project_id, owner_id=owner_id, expected=expected,
