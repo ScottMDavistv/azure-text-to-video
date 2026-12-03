@@ -1,20 +1,28 @@
-"""R4 A18: offline checks that the private-network templates match the dependency map.
+"""R4 A18 rebuild (D44): offline checks that the templates, the plan tool and the runbook agree.
 
-Compiles the Bicep with the real CLI. Nothing here contacts Azure.
+Compiles the Bicep and predicts resources with the real CLI (`bicep build`,
+`bicep snapshot`). Nothing here contacts Azure.
 """
+import importlib.util
 import json
 import pathlib
 import re
 import shutil
 import subprocess
+import tempfile
 
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 INFRA = ROOT / "infra"
 DOC = (ROOT / "docs" / "release-4-private-network.md").read_text()
+spec = importlib.util.spec_from_file_location("a18_manifest", ROOT / "scripts" / "a18_teardown_manifest.py")
+manifest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(manifest)
 
 pytestmark = pytest.mark.skipif(not shutil.which("bicep"), reason="bicep CLI unavailable")
+SUB = "11111111-2222-3333-4444-555555555555"
+END = "2026-12-04T23:00:00Z"
 
 
 def compiled(name):
@@ -30,6 +38,18 @@ def resources(template, kind):
     return [r for r in found if r["type"] == kind]
 
 
+def snapshot(name, group, params):
+    with tempfile.TemporaryDirectory() as directory:
+        work = pathlib.Path(directory)
+        shutil.copy(INFRA / name, work / name)
+        (work / "case.bicepparam").write_text(f"using '{name}'\n" + "".join(
+            f"param {k} = {json.dumps(v).replace(chr(34), chr(39))}\n" for k, v in params.items()))
+        subprocess.run(["bicep", "snapshot", str(work / "case.bicepparam"), "--mode", "overwrite",
+                        "--subscription-id", SUB, "--resource-group", group, "--location", "eastus"],
+                       check=True, capture_output=True, text=True, timeout=120)
+        return json.loads((work / "case.snapshot.json").read_text())
+
+
 @pytest.fixture(scope="module")
 def network():
     return compiled("private-network.bicep")
@@ -40,106 +60,145 @@ def roles():
     return compiled("roles-private.bicep")
 
 
-def test_one_private_endpoint_and_zone_per_dependency(network):
-    source = (INFRA / "private-network.bicep").read_text()
-    for group, zone in [("blob", "privatelink.blob."), ("table", "privatelink.table."),
-                        ("queue", "privatelink.queue."), ("vault", "privatelink.vaultcore.azure.net"),
-                        ("registry", "privatelink.azurecr.io")]:
-        assert f"groupId: '{group}'" in source
-        assert zone in source
-    assert len(resources(network, "Microsoft.Network/privateEndpoints")) == 1  # one copy loop
-    assert "privateDnsZoneGroups" in json.dumps(network)
-    assert "virtualNetworkLinks" in json.dumps(network)
+@pytest.fixture(scope="module")
+def plan():
+    return manifest.build_plan(SUB, END)
 
 
-def test_new_environment_is_vnet_integrated_workload_profiles(network):
-    env = resources(network, "Microsoft.App/managedEnvironments")
-    assert len(env) == 1
-    props = env[0]["properties"]
-    assert "vnetConfiguration" in props and props["vnetConfiguration"]["internal"] is False
-    assert props["workloadProfiles"][0]["workloadProfileType"] == "Consumption"
-    assert "cae-textvideo-priv" in json.dumps(network["parameters"])
+def _source(name):
+    return (INFRA / name).read_text()
 
 
-def test_template_never_redeclares_existing_storage_vault_or_environment(network):
+# ---------------------------------------------------------------- template <-> plan (R4-01)
+def test_snapshot_of_network_template_equals_the_planned_creates(plan):
+    snap = snapshot("private-network.bicep", "rg-textvideo-r4-window",
+                    {"windowEndUtc": END, "ownerIngressIp": "203.0.113.7"})
+    predicted = {r["id"].lower() for r in snap["predictedResources"]}
+    assert predicted == {x.lower() for x in plan["whatIfNetworkCreates"]}
+    window = f"/subscriptions/{SUB}/resourcegroups/rg-textvideo-r4-window/"
+    assert all(rid.startswith(window) for rid in predicted)  # nothing outside the window group
+
+
+def test_snapshot_of_roles_template_equals_the_planned_outside_creates(plan):
+    snap = snapshot("roles-private.bicep", "rg-textvideo-dev",
+                    {"windowEndUtc": END, "assignmentNames": plan["assignmentNames"]})
+    predicted = {r["id"].lower() for r in snap["predictedResources"]}
+    planned = {plan["outsideCreates"]["syntheticQueue"].lower()} | \
+        {g["id"].lower() for g in plan["outsideCreates"]["grants"].values()}
+    assert predicted == planned
+    by_id = {r["id"].lower(): r for r in snap["predictedResources"]}
+    for grant in plan["outsideCreates"]["grants"].values():
+        props = by_id[grant["id"].lower()]["properties"]
+        assert props["roleDefinitionId"].endswith(grant["roleDefinition"])
+        assert "condition" not in props
+
+
+def test_every_created_resource_carries_the_window_tags(network):
+    tagged = [r for r in (network["resources"].values() if isinstance(network["resources"], dict)
+                          else network["resources"])
+              if not r.get("existing") and r["type"] not in (
+                  "Microsoft.Network/privateEndpoints/privateDnsZoneGroups",)]
+    assert tagged and all(r.get("tags") == "[variables('tags')]" for r in tagged), \
+        [r["type"] for r in tagged if r.get("tags") != "[variables('tags')]"]
+    assert network["variables"]["tags"]["release"] == "r4-a18"
+
+
+def test_endpoint_nics_and_platform_group_have_fixed_names(network):
+    [pe] = resources(network, "Microsoft.Network/privateEndpoints")
+    assert pe["properties"]["customNetworkInterfaceName"] == "[format('nic-pe-textvideo-{0}', lambdaVariables('item').name)]" \
+        or "nic-pe-textvideo-" in json.dumps(pe["properties"]["customNetworkInterfaceName"])
+    [env] = resources(network, "Microsoft.App/managedEnvironments")
+    assert "environmentInfrastructureGroup" in json.dumps(env["properties"]["infrastructureResourceGroup"])
+    assert network["variables"]["names"]["environmentInfrastructureGroup"] == manifest.PLATFORM_GROUP
+
+
+# ---------------------------------------------------------------- pins (R4-10)
+def test_network_template_pins_every_existing_target(network):
+    params = network["parameters"]
+    for name, value in (("storageAccountName", "sttextvideo1794671698"), ("keyVaultName", "kv-textvideo-1794671698"),
+                        ("registryName", "acrtextvideo1794671698"), ("logAnalyticsName", "log-textvideo-dev"),
+                        ("sharedResourceGroupName", "rg-textvideo-dev"), ("location", "eastus")):
+        assert params[name]["allowedValues"] == [value], name
     for kind in ("Microsoft.Storage/storageAccounts", "Microsoft.KeyVault/vaults",
                  "Microsoft.OperationalInsights/workspaces", "Microsoft.ContainerRegistry/registries"):
-        for resource in resources(network, kind):
-            assert resource.get("existing") is True, kind
-    text = json.dumps(network)
-    assert "cae-textvideo-dev" not in text
-    assert "publicNetworkAccess" not in text  # switched by the reversible owner step only
+        # Cross-group `existing` references compile to resourceId() only: never deployed.
+        assert all(r.get("existing") for r in resources(network, kind)), kind
+    source = _source("private-network.bicep")
+    assert source.count("scope: resourceGroup(sharedResourceGroupName)") == 4
+    assert "privateEndpointTargets" in network["outputs"]
 
 
-def test_subnets_have_nsgs_nat_and_delegation(network):
-    vnet = resources(network, "Microsoft.Network/virtualNetworks")[0]
-    subnets = {s["name"]: s["properties"] for s in vnet["properties"]["subnets"]}
-    assert set(subnets) == {"snet-cae", "snet-pe"}
-    assert subnets["snet-cae"]["delegations"][0]["properties"]["serviceName"] == "Microsoft.App/environments"
-    assert "natGateway" in subnets["snet-cae"] and "networkSecurityGroup" in subnets["snet-cae"]
-    assert "networkSecurityGroup" in subnets["snet-pe"]
-    nsgs = resources(network, "Microsoft.Network/networkSecurityGroups")
-    pe_rules = [r for n in nsgs if n["name"] == "nsg-textvideo-pe" for r in n["properties"]["securityRules"]]
-    assert any(r["properties"]["access"] == "Deny" and r["properties"]["sourceAddressPrefix"] == "*"
-               for r in pe_rules)
+def test_role_template_pins_targets_and_window_identities(roles):
+    params = roles["parameters"]
+    for name, value in (("storageAccountName", "sttextvideo1794671698"), ("videoContainerName", "videos"),
+                        ("jobsTableName", "VideoJobs"), ("syntheticQueueName", "textvideo-synthetic"),
+                        ("registryName", "acrtextvideo1794671698"),
+                        ("windowResourceGroupName", "rg-textvideo-r4-window"),
+                        ("apiIdentityName", "id-textvideo-api-win"),
+                        ("workerIdentityName", "id-textvideo-synthetic-worker")):
+        assert params[name]["allowedValues"] == [value], name
+    source = _source("roles-private.bicep")
+    assert "id-textvideo-api-dev'" not in source  # the rollback target's identity gets nothing new
+    assert "oneclip-pilot" not in source and "r3-evidence" not in source
 
 
-def test_roles_are_scoped_to_one_container_table_or_queue(roles):
-    source = (INFRA / "roles-private.bicep").read_text()
+# ---------------------------------------------------------------- least privilege
+def test_roles_are_scoped_to_one_container_table_queue_or_registry(roles):
+    source = _source("roles-private.bicep")
     scopes = re.findall(r"^\s+scope: (\w+)$", source, re.M)
     assert set(scopes) == {"videoContainer", "jobsTable", "syntheticQueue", "registry"}
     for broad in ("scope: storage\n", "scope: resourceGroup()", "scope: vault", "scope: subscription()"):
         assert broad not in source
-    # Only data-plane roles plus AcrPull; never Owner/Contributor/Key Vault roles.
-    allowed = {"ba92f5b4-2d11-453d-a403-e96b0029c9fe", "2a2b9908-6ea1-4ae2-8e65-a410df84e7d1",
-               "0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3",
-               "c6a89b2d-59bc-44d0-9896-0f6e12d7b80a", "974c5e8b-45b9-4653-ba55-5f855dd0fb88",
-               "7f951dda-4ed3-4680-a7ca-43fe172d538d"}
-    assert set(re.findall(r"'([0-9a-f-]{36})'", source)) == allowed
+    allowed = {manifest.BLOB_CONTRIBUTOR, manifest.BLOB_READER, manifest.TABLE_CONTRIBUTOR,
+               manifest.QUEUE_SENDER, manifest.QUEUE_CONTRIBUTOR, manifest.ACR_PULL}
+    assert set(re.findall(r"'([0-9a-f]{8}-[0-9a-f-]{27})'", source)) == allowed
     assert len(resources(roles, "Microsoft.Authorization/roleAssignments")) == 5  # 3 loops + 2 AcrPull
 
 
-def test_synthetic_queue_is_distinct_from_legacy_queue(roles):
-    source = (INFRA / "roles-private.bicep").read_text()
-    assert "param syntheticQueueName string = 'textvideo-synthetic'" in source
-    assert "name: 'textvideo-jobs'" not in source and "= 'textvideo-jobs'" not in source
-
-
-def test_dependency_map_lists_every_dependency_with_a_separate_check():
-    assert "privatelink.azurecr.io" in DOC and "--sku Premium" in DOC
-    assert "--sku Basic" not in DOC and "--sku <snapshot sku>" in DOC   # re-review R4-07
-    for name in ("Blob", "Table", "Queue", "Key Vault", "ACR", "Entra", "Log Analytics", "Fal", "Studio SPA"):
-        assert name in DOC, name
-    assert "run separately for Table" in DOC and "Same three checks for Queue" in DOC
-    assert "Which acceptance checks need live Azure approval" in DOC
-    assert "Rollback" in DOC and "D29" in DOC
-
-
-def test_environment_nsg_allows_only_the_owner_ip_on_443(network):
-    nsg = [n for n in resources(network, "Microsoft.Network/networkSecurityGroups")
-           if n["name"] == "nsg-textvideo-cae"][0]
-    rules = json.dumps(nsg["properties"]["securityRules"])
-    assert "ownerIpValid" in rules and "ownerIngressIp" in rules and "443" in rules
-    assert "Internet" not in rules
-
-
-def test_api_only_reads_blobs():
-    source = (INFRA / "roles-private.bicep").read_text()
-    assert "{ who: 'api', role: blobDataReader, scope: 'blob'" in source
+def test_api_only_reads_blobs_and_nobody_gets_a_vault_role():
+    source = _source("roles-private.bicep")
+    assert "{ who: 'api', role: blobDataReader, scope: 'blob', key: 'apiBlobRead' }" in source
     assert "{ who: 'api', role: blobDataContributor" not in source
+    for role in ("4633458b-17de-408a-b874-0445c86b69e6", "00482a5a-887f-4fb3-b363-3b7fe8e74483"):
+        assert role not in source  # Key Vault Secrets User / Administrator
 
 
-def test_doc_lists_clients_cut_off_by_public_access_off_and_rollback_order():
-    assert "Clients that \"public access off\" would cut off" in DOC
-    assert "re-enable public access first" in DOC
-    assert "r3-network-prechange.json" in DOC and "evidence-check" in DOC
-    assert "VITE_VIDEO_API_ORIGIN" in DOC
+def test_planned_grants_match_the_template_assignment_table(plan):
+    source = _source("roles-private.bicep")
+    for key, (who, role, scope) in manifest.ASSIGNMENTS.items():
+        if scope != "registry":
+            var = {manifest.TABLE_CONTRIBUTOR: "tableDataContributor", manifest.QUEUE_SENDER: "queueMessageSender",
+                   manifest.BLOB_READER: "blobDataReader", manifest.QUEUE_CONTRIBUTOR: "queueDataContributor",
+                   manifest.BLOB_CONTRIBUTOR: "blobDataContributor"}[role]
+            assert f"{{ who: '{who}', role: {var}, scope: '{scope}', key: '{key}' }}" in source
+        else:
+            assert f"name: assignmentNames.{key}" in source
 
 
-# --- ChatGPT verdict on r4-a18-network-85e0dc4f ---------------------------------
+# ---------------------------------------------------------------- network shape
+def test_new_environment_is_vnet_integrated_workload_profiles(network):
+    [env] = resources(network, "Microsoft.App/managedEnvironments")
+    props = env["properties"]
+    assert props["vnetConfiguration"]["internal"] is False
+    assert props["workloadProfiles"][0]["workloadProfileType"] == "Consumption"
+    assert "cae-textvideo-dev" not in json.dumps(network)
+    assert "publicNetworkAccess" not in json.dumps(network)  # switched by the reversible owner step only
 
-def _source(name):
-    return (INFRA / name).read_text()
+
+def test_subnets_have_nsgs_nat_and_delegation(network):
+    [vnet] = resources(network, "Microsoft.Network/virtualNetworks")
+    subnets = {s["name"]: s["properties"] for s in vnet["properties"]["subnets"]}
+    assert set(subnets) == {"snet-cae", "snet-pe"}
+    assert subnets["snet-cae"]["delegations"][0]["properties"]["serviceName"] == "Microsoft.App/environments"
+    assert "natGateway" in subnets["snet-cae"] and "networkSecurityGroup" in subnets["snet-pe"]
+
+
+def test_zone_links_bind_only_this_vnet_and_never_auto_register(network):
+    [links] = resources(network, "Microsoft.Network/privateDnsZones/virtualNetworkLinks")
+    assert links["properties"]["registrationEnabled"] is False
+    assert "vnet" in json.dumps(links["properties"]["virtualNetwork"])
+    [zones] = resources(network, "Microsoft.Network/privateDnsZones")
+    assert "condition" not in zones  # every zone is new, in the window group
 
 
 def test_owner_ip_uses_the_same_canonical_check_as_the_api():  # M5
@@ -148,171 +207,67 @@ def test_owner_ip_uses_the_same_canonical_check_as_the_api():  # M5
                  "var ownerCidr = parseCidr(ownerIpIsV4Text ? '${ownerIpForCheck}/32' : '192.0.2.1/32')"):
         assert line in network and line in api
     assert "ownerCidr.network == ownerIngressIp && ownerCidr.cidr == 32" in network
-    assert "@maxLength(15)\nparam ownerIngressIp" in network
 
 
 def test_environment_nsg_evaluated_rules_override_default_vnet_inbound(network):  # M5
     rules = {r["name"]: r["properties"] for r in network["variables"]["platformInboundRules"]}
     assert set(rules) == {"allow-azure-load-balancer", "allow-environment-internal",
                           "deny-other-vnet-inbound", "deny-all-other-inbound"}
-    assert rules["allow-azure-load-balancer"]["sourceAddressPrefix"] == "AzureLoadBalancer"
-    assert rules["deny-other-vnet-inbound"]["access"] == "Deny"
     assert rules["deny-other-vnet-inbound"]["sourceAddressPrefix"] == "VirtualNetwork"
-    # Every explicit rule outranks the default AllowVnetInBound (65000).
     assert all(r["priority"] < 65000 for r in rules.values())
     allows = [r for r in rules.values() if r["access"] == "Allow"]
-    assert all(r["sourceAddressPrefix"] in ("AzureLoadBalancer", "[parameters('environmentSubnetPrefix')]")
+    assert all(r["sourceAddressPrefix"] in ("AzureLoadBalancer", "[variables('environmentSubnetPrefix')]")
                for r in allows)
 
 
-def test_window_end_is_required_and_tagged(network):  # M5 / D29
+def test_window_end_is_required(network):  # D29
     param = network["parameters"]["windowEndUtc"]
-    assert "defaultValue" not in param and param["minLength"] == 20
-    assert "windowEndUtc" in json.dumps(network["variables"]["tags"])
+    assert "defaultValue" not in param and param["minLength"] == 20 and param["maxLength"] == 20
 
 
-def test_template_reports_exact_created_and_protected_ids(network):  # H2 / H3
-    outputs = network["outputs"]
-    for name in ("createdResourceIds", "createdPrivateEndpointIds", "createdPrivateDnsZoneIds",
-                 "protectedResourceIds", "ownerIngressRuleDeployed"):
-        assert name in outputs, name
-    protected = json.dumps(outputs["protectedResourceIds"])
-    created = json.dumps(outputs["createdResourceIds"])
-    for existing in ("storageAccounts", "vaults", "registries"):
-        assert existing in protected and existing not in created
+# ---------------------------------------------------------------- runbook
+def test_runbook_has_check_matrix_with_network_error_codes():
+    section = DOC.split("## 3. Checks per dependency")[1].split("## 4.")[0]
+    for row in ("| Blob |", "| Table |", "| Queue |", "| Key Vault |", "| ACR |"):
+        assert row in section, row
+    assert "AuthorizationFailure" in section and "AuthorizationPermissionMismatch" in section
+    assert "ForbiddenByFirewall" in section and "is not allowed access" in section
+    assert "same identity and the same command" in section
+    assert "No in-path operation exists" in section and "Limitation (R4-07)" in section
+    assert "verify-effective" in section and "Any extra entry is a HOLD" in section
 
 
-def test_api_pull_is_granted_at_registry_scope():  # M4
-    source = _source("roles-private.bicep")
-    assert "resource apiPull" in source and "principalId: apiIdentity.properties.principalId" in source
-    assert source.count("scope: registry") == 2
+def test_runbook_inventory_classes_cover_delete_and_protect():
+    section = DOC.split("## 4. Delete / protect inventory")[1].split("## 5.")[0]
+    for label in ("**A. Window-created, in the window group**", "**B. Window-created, outside the group**",
+                  "**C. Platform-created**", "**D. Changed, then restored", "**E. Left intact",
+                  "**F. Protected", "**G. Retirement"):
+        assert label in section, label
+    assert "**`r3-evidence`**" in section and "RoleAssignmentNotFound" in section
+    assert "`dataEndpointEnabled`" in section.split("**E. Left intact")[1].split("**F.")[0]
+    assert "dataEndpointEnabled" not in section.split("**D. Changed")[1].split("**E.")[0]
 
 
-def test_acr_public_access_is_inventoried_disabled_and_restored():  # H1
-    for text in ("networkRuleBypassOptions", "anonymousPullEnabled", "dataEndpointEnabled",
-                 "az acr update -g rg-textvideo-dev -n acrtextvideo1794671698 "
-                 "--public-network-enabled false --allow-trusted-services false",
-                 "restoring exactly the values in `r3-network-prechange.json`"):
-        assert text in DOC, text
-    step6 = DOC.split("6. **Public access off")[1].split("7. **Rollback proof")[0]
-    # Outside denial is proven only after the switch, for every dependency.
-    assert step6.index("--public-network-access Disabled") < step6.index("outside is denied")
-    assert "Blob, Table, Queue, Vault, ACR" in step6
+def test_runbook_teardown_order_matches_the_tool(plan):
+    section = DOC.split("## 8. Rollback and teardown sequence")[1].split("## 9.")[0]
+    points = [section.index(s) for s in ("Restore public access", "Delete the eight grants",
+                                         "Delete the synthetic queue", "Delete `rg-textvideo-r4-window`",
+                                         "Return ACR to the snapshot SKU", "`verify-gone`")]
+    assert points == sorted(points)
+    order = " ".join(plan["teardownOrder"])
+    assert order.index("restore public access") < order.index("role assignments") < order.index("delete the window group")
 
 
-def test_cutover_uses_distinct_ids_closes_ingress_and_drains():  # H2
-    assert "ca-textvideo-api-priv" in DOC and "caj-textvideo-synthetic-priv" in DOC
-    assert "Nothing is moved by a same-name redeploy" in DOC
-    assert "environmentName=cae-textvideo-dev" not in DOC
-    assert "az containerapp ingress disable" in DOC
-    assert "Scaling to zero does not close ingress" in DOC
-    assert "az containerapp job execution list" in DOC
-    assert "r4-a18-resource-ids.json" in DOC and "Hold every deletion" in DOC
-
-
-def test_evidence_reader_survives_cleanup():  # H3
-    section = DOC.split("## 6. Evidence")[1].split("## 7.")[0]
-    assert "owner-run `evidence-check` script on Scott's PC" in section
-    assert "After window teardown" in section and "full download, byte count and hash" in section
-    assert "Restoring an ACL is not proof" in section
-    assert "protectedResourceIds" in section
-
-
-def test_one_capped_cost_estimate_and_hard_window_end():  # M5
-    section = DOC.split("## 7.")[1].split("## 8.")[0]
-    assert "$6.50 for a one-day window, all in" in section and "**≤ $6.50**" in section
-    assert "$2–3" not in DOC and "$65–70" not in DOC
-    assert "windowEndUtc" in section and "at most 24 hours" in section
-    assert "Shutdown is verified" in section
-
-
-def test_dependency_map_names_caller_route_and_operation_per_dependency():  # M4
-    header = [l for l in DOC.splitlines() if l.startswith("| # | Dependency")][0]
-    for column in ("Caller", "DNS name and route", "Data operation", "Role needed"):
-        assert column in header
-    assert "owner-entered" in DOC and "--include-inherited --include-groups" in DOC
-    assert "The A20.2 collect job runs in the **old** environment" in DOC
-
-
-
-# --- ChatGPT re-review R4-01, R4-07, R4-08, R4-10 -----------------------------
-
-def test_preexisting_dns_zones_are_never_declared_or_reported_as_created(network):  # R4-01
-    zones = [r for r in network["resources"].values() if r["type"] == "Microsoft.Network/privateDnsZones"] \
-        if isinstance(network["resources"], dict) else \
-        [r for r in network["resources"] if r["type"] == "Microsoft.Network/privateDnsZones"]
-    assert zones and all("preexistingDnsZones" in zone.get("condition", "") for zone in zones)
-    created = json.dumps(network["outputs"]["createdPrivateDnsZoneIds"])
-    assert "preexistingDnsZones" in created
-    assert "preexistingDnsZoneIds" in network["outputs"] and "createdDnsZoneLinkIds" in network["outputs"]
-
-
-def test_starting_snapshot_precedes_every_change_and_drives_restores():  # R4-07
-    step0 = DOC.split("0. **Starting snapshot")[1].split("1. **A18.3 preview")[0]
-    assert "before the ACR SKU upgrade or any other change" in step0
-    assert "a18_teardown_manifest.py" in step0 and "three disjoint allowlists" in step0
-    step6 = DOC.split("6. **Public access off")[1].split("7. **Rollback proof")[0]
-    assert "**Changed**" in step6 and "**Left intact**" in step6
-    assert "the same identity and the same operation" in step6
-
-
-def test_rollback_is_proven_in_window_and_evidence_manifest_is_pinned():  # Q3, R4-08
+def test_runbook_keeps_rollback_proof_evidence_pin_and_start_gate():
     assert "Retirement stays held until this passes" in DOC
     assert "9143bb2da8911743cbf3aefec3bc6cc7c56317b7268f72555567badd18ff4e3e" in DOC
-    assert "No identity in the new environment is granted any role on `r3-evidence`" in DOC
-    assert "Until that script exists and is reviewed, no window opens" in DOC
+    assert "no window opens until the A18 window runner" in DOC
+    assert "R4-08 hard start gate" in DOC
+    assert "--sku Basic" not in DOC and "This is an estimate, not a limit" in DOC
 
 
-def test_role_template_pins_targets_and_identities():  # R4-10
-    source = (INFRA / "roles-private.bicep").read_text()
-    for line in ("@allowed(['sttextvideo1794671698'])", "@allowed(['videos'])", "@allowed(['VideoJobs'])",
-                 "@allowed(['id-textvideo-api-dev'])", "@allowed(['id-textvideo-synthetic-worker'])",
-                 "@allowed(['acrtextvideo1794671698'])"):
-        assert line in source, line
-    assert "oneclip-pilot" not in source.replace("never the pilot container", "")
-
-
-def test_evaluated_preexisting_zone_is_referenced_not_created():  # R4-01, bicep snapshot
-    import shutil
-    import subprocess
-    import tempfile
-    with tempfile.TemporaryDirectory() as directory:
-        work = pathlib.Path(directory)
-        shutil.copy(INFRA / "private-network.bicep", work / "private-network.bicep")
-        (work / "case.bicepparam").write_text(
-            "using 'private-network.bicep'\n"
-            "param windowEndUtc = '2026-12-03T23:00:00Z'\n"
-            "param ownerIngressIp = '203.0.113.7'\n"
-            "param preexistingDnsZones = ['privatelink.vaultcore.azure.net']\n")
-        subprocess.run(["bicep", "snapshot", str(work / "case.bicepparam"), "--mode", "overwrite",
-                        "--subscription-id", "00000000-0000-0000-0000-000000000000",
-                        "--resource-group", "rg-textvideo-dev", "--location", "eastus"],
-                       check=True, capture_output=True, text=True, timeout=120)
-        snap = json.loads((work / "case.snapshot.json").read_text())
-    zones = [r["name"] for r in snap["predictedResources"] if r["type"] == "Microsoft.Network/privateDnsZones"]
-    links = [r["name"] for r in snap["predictedResources"]
-             if r["type"] == "Microsoft.Network/privateDnsZones/virtualNetworkLinks"]
-    # The storage zone names use environment().suffixes, which only a real
-    # deployment resolves; the literal vault zone exercises the same rule.
-    assert "privatelink.vaultcore.azure.net" not in zones and len(zones) == 4
-    assert "privatelink.vaultcore.azure.net/link-vnet-textvideo-dev" in links and len(links) == 5
-    # Snapshot does not always return outputs; the output expression is checked
-    # on the compiled template (test_preexisting_dns_zones_are_never_declared...).
-    created = (snap.get("outputs") or {}).get("createdPrivateDnsZoneIds")
-    if created is not None:
-        created = created["value"] if isinstance(created, dict) else created
-        assert not any("privatelink.vaultcore.azure.net" in str(x) for x in created)
-
-
-def test_zone_groups_wait_for_zones_and_links(network):  # pre-review M-1
-    resources = network["resources"].values() if isinstance(network["resources"], dict) else network["resources"]
-    [groups] = [r for r in resources if r["type"].endswith("privateDnsZoneGroups")]
-    depends = json.dumps(groups.get("dependsOn", []))
-    assert "zones" in depends and "zoneLinks" in depends
-
-
-def test_rollback_proof_restores_public_access_first():  # pre-review M-2
-    step7 = DOC.split("7. **Rollback proof")[1].split("8. **A18.7 retirement")[0]
-    assert step7.index("restore public access") < step7.index("re-open the old API")
-    assert "turn public access off again" in step7
-    assert "First record the current state" not in DOC and "ACR reads back as Basic" not in DOC
+def test_runbook_names_single_writer_boundaries():
+    section = DOC.split("## 10. Not in this branch")[1].split("## 11.")[0]
+    assert "claude/r4-b7-owner-scripts" in section and "infra/backend-app.bicep" in section
+    assert "already fits unchanged" in section
+    assert "This branch does not edit those files" in section

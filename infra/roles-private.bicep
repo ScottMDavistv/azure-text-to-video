@@ -1,16 +1,28 @@
-// Release 4 A18.4: least-privilege data roles for the Studio/API/worker path.
-// Every assignment is scoped to ONE container, table or queue, never the
-// storage account, resource group or whole vault. Applying this file is a
-// separately approved role change. Removing the older, broader assignments
-// (for example the API identity's vault-wide Key Vault Secrets User) is a
-// separate owner step, recorded in docs/release-4-private-network.md.
+// Release 4 A18.4 (rebuild): least-privilege data roles for the window identities.
+//
+// Deploy at rg-textvideo-dev (the role scopes live there). Applying this file
+// is a separately approved role change. Lifecycle (verdict Q3): EVERYTHING
+// here is temporary to the window.
+// - The grantees are the two window-only identities in rg-textvideo-r4-window
+//   (private-network.bicep). The old API identity id-textvideo-api-dev, which
+//   the rollback target uses, gets nothing new.
+// - Every assignment has an exact name chosen BEFORE any mutation
+//   (`assignmentNames`, recorded by scripts/a18_teardown_manifest.py plan), so
+//   the what-if, the post-apply check and teardown all use the same exact IDs.
+// - Teardown deletes each assignment by exact ID and confirms 404 before the
+//   window group (and the identities) is deleted, so no orphaned grant remains.
+// - The synthetic-only queue is the one data object created inside the
+//   existing storage account. It is planned by exact ID and removed at
+//   teardown (empty check first); see docs/release-4-private-network.md §6.
+// Every data role is scoped to ONE container, table or queue, never the
+// account, resource group or vault. No identity gets any Key Vault role.
 
 @description('Existing storage account')
 @allowed(['sttextvideo1794671698'])
 param storageAccountName string = 'sttextvideo1794671698'
 
 @description('Studio journey data: private video container, jobs table, synthetic-only queue')
-// Re-review R4-10: never the pilot container; the API role stays on `videos`.
+// R4-10: never the pilot or evidence containers.
 @allowed(['videos'])
 param videoContainerName string = 'videos'
 @allowed(['VideoJobs'])
@@ -18,19 +30,26 @@ param jobsTableName string = 'VideoJobs'
 @allowed(['textvideo-synthetic'])
 param syntheticQueueName string = 'textvideo-synthetic'
 
-@description('Existing API identity (Studio routes)')
-@allowed(['id-textvideo-api-dev'])
-param apiIdentityName string = 'id-textvideo-api-dev'
-
-@description('Synthetic worker identity (created here; no Key Vault or provider access)')
-@allowed(['id-textvideo-synthetic-worker'])
-param syntheticWorkerIdentityName string = 'id-textvideo-synthetic-worker'
-
-param location string = resourceGroup().location
-
-@description('Existing registry; the synthetic worker identity may only pull from it')
+@description('Existing registry')
 @allowed(['acrtextvideo1794671698'])
 param registryName string = 'acrtextvideo1794671698'
+
+@description('Window resource group that holds the window identities (D44)')
+@allowed(['rg-textvideo-r4-window'])
+param windowResourceGroupName string = 'rg-textvideo-r4-window'
+
+@allowed(['id-textvideo-api-win'])
+param apiIdentityName string = 'id-textvideo-api-win'
+@allowed(['id-textvideo-synthetic-worker'])
+param workerIdentityName string = 'id-textvideo-synthetic-worker'
+
+@description('Exact role assignment names (GUIDs) planned before the window opens: apiTable, apiQueueSend, apiBlobRead, apiAcrPull, workerQueue, workerBlob, workerTable, workerAcrPull.')
+param assignmentNames object
+
+@description('Same windowEndUtc as the network deployment; written into each assignment description.')
+@minLength(20)
+@maxLength(20)
+param windowEndUtc string
 
 // Built-in role definition IDs.
 var blobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
@@ -75,8 +94,8 @@ resource queueService 'Microsoft.Storage/storageAccounts/queueServices@2023-05-0
   name: 'default'
 }
 
-// The synthetic-only queue is created here (empty, metadata-free) so its role
-// can be scoped to it. It is distinct from the legacy textvideo-jobs queue.
+// Window-temporary, empty, metadata-free. Distinct from the legacy
+// textvideo-jobs queue, which gets no role.
 resource syntheticQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' = {
   parent: queueService
   name: syntheticQueueName
@@ -84,92 +103,87 @@ resource syntheticQueue 'Microsoft.Storage/storageAccounts/queueServices/queues@
 
 resource apiIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
   name: apiIdentityName
+  scope: resourceGroup(windowResourceGroupName)
 }
 
-resource workerIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: syntheticWorkerIdentityName
-  location: location
-  tags: {
-    project: 'azure-text-to-video'
-    environment: 'development'
-    release: 'r4-a18'
-  }
+resource workerIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' existing = {
+  name: workerIdentityName
+  scope: resourceGroup(windowResourceGroupName)
 }
 
-// Static assignment list (who, role, scope). Principal IDs are resolved per
-// assignment below, so the loop shape is known before deployment.
+// Static assignment list (who, role, scope, planned-name key).
 var assignments = [
   // API: create/read jobs, send to the synthetic queue, stream private video.
-  { who: 'api', role: tableDataContributor, scope: 'table', label: 'api-table' }
-  { who: 'api', role: queueMessageSender, scope: 'queue', label: 'api-queue-send' }
-  { who: 'api', role: blobDataReader, scope: 'blob', label: 'api-blob-read' } // the API only reads and streams
+  { who: 'api', role: tableDataContributor, scope: 'table', key: 'apiTable' }
+  { who: 'api', role: queueMessageSender, scope: 'queue', key: 'apiQueueSend' }
+  { who: 'api', role: blobDataReader, scope: 'blob', key: 'apiBlobRead' } // the API only reads and streams
   // Synthetic worker: consume the synthetic queue, write private video, update jobs.
-  { who: 'worker', role: queueDataContributor, scope: 'queue', label: 'worker-queue' }
-  { who: 'worker', role: blobDataContributor, scope: 'blob', label: 'worker-blob' }
-  { who: 'worker', role: tableDataContributor, scope: 'table', label: 'worker-table' }
+  { who: 'worker', role: queueDataContributor, scope: 'queue', key: 'workerQueue' }
+  { who: 'worker', role: blobDataContributor, scope: 'blob', key: 'workerBlob' }
+  { who: 'worker', role: tableDataContributor, scope: 'table', key: 'workerTable' }
 ]
 var blobAssignments = filter(assignments, a => a.scope == 'blob')
 var tableAssignments = filter(assignments, a => a.scope == 'table')
 var queueAssignments = filter(assignments, a => a.scope == 'queue')
 
 resource blobRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for item in blobAssignments: {
-  name: guid(videoContainer.id, item.who, item.role)
+  name: assignmentNames[item.key]
   scope: videoContainer
   properties: {
     principalId: item.who == 'api' ? apiIdentity.properties.principalId : workerIdentity.properties.principalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', item.role)
-    description: 'R4 A18 ${item.label}'
+    description: 'R4 A18 window ${windowEndUtc} ${item.key}'
   }
 }]
 
 resource tableRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for item in tableAssignments: {
-  name: guid(jobsTable.id, item.who, item.role)
+  name: assignmentNames[item.key]
   scope: jobsTable
   properties: {
     principalId: item.who == 'api' ? apiIdentity.properties.principalId : workerIdentity.properties.principalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', item.role)
-    description: 'R4 A18 ${item.label}'
+    description: 'R4 A18 window ${windowEndUtc} ${item.key}'
   }
 }]
 
 resource queueRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for item in queueAssignments: {
-  name: guid(syntheticQueue.id, item.who, item.role)
+  name: assignmentNames[item.key]
   scope: syntheticQueue
   properties: {
     principalId: item.who == 'api' ? apiIdentity.properties.principalId : workerIdentity.properties.principalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', item.role)
-    description: 'R4 A18 ${item.label}'
+    description: 'R4 A18 window ${windowEndUtc} ${item.key}'
   }
 }]
 
-resource workerPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(registry.id, 'worker', acrPull)
-  scope: registry
-  properties: {
-    principalId: workerIdentity.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
-    description: 'R4 A18 worker-acr-pull'
-  }
-}
-
-// Verdict M4: the API in the new environment pulls its image with its own
-// identity (backend-app.bicep registries[].identity). Grant that explicitly at
-// registry scope instead of relying on an inherited assignment; A18.4 still
-// inventories effective (inherited, group and custom) roles.
 resource apiPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(registry.id, 'api', acrPull)
+  name: assignmentNames.apiAcrPull
   scope: registry
   properties: {
     principalId: apiIdentity.properties.principalId
     principalType: 'ServicePrincipal'
     roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
-    description: 'R4 A18 api-acr-pull'
+    description: 'R4 A18 window ${windowEndUtc} apiAcrPull'
   }
 }
 
-output syntheticWorkerIdentityId string = workerIdentity.id
-output syntheticQueueName string = syntheticQueue.name
+resource workerPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: assignmentNames.workerAcrPull
+  scope: registry
+  properties: {
+    principalId: workerIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
+    description: 'R4 A18 window ${windowEndUtc} workerAcrPull'
+  }
+}
+
+output syntheticQueueId string = syntheticQueue.id
+output blobAssignmentIds array = [for (item, i) in blobAssignments: blobRoles[i].id]
+output tableAssignmentIds array = [for (item, i) in tableAssignments: tableRoles[i].id]
+output queueAssignmentIds array = [for (item, i) in queueAssignments: queueRoles[i].id]
+output registryAssignmentIds array = [apiPull.id, workerPull.id]
+output windowEndUtc string = windowEndUtc

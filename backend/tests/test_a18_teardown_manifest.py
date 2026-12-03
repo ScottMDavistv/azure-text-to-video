@@ -1,4 +1,9 @@
-"""ChatGPT re-review R4-01: teardown deletes only what this window created."""
+"""R4 A18 rebuild (D44): plan, what-if, post-apply, teardown and gone checks by exact ID.
+
+Offline. Fixtures imitate the shapes of the read-only `az` commands named in
+scripts/a18_teardown_manifest.py. Nothing here contacts Azure.
+"""
+import copy
 import importlib.util
 import json
 import pathlib
@@ -7,145 +12,384 @@ import sys
 
 import pytest
 
-SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "a18_teardown_manifest.py"
-spec = importlib.util.spec_from_file_location("a18_teardown_manifest", SCRIPT)
-tool = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(tool)
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "a18_teardown_manifest.py"
+spec = importlib.util.spec_from_file_location("a18_manifest", SCRIPT)
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
 
-RG = "/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers"
-END = "2026-12-03T23:00:00Z"
-STORAGE = f"{RG}/Microsoft.Storage/storageAccounts/sttextvideo1794671698"
-VAULT = f"{RG}/Microsoft.KeyVault/vaults/kv-textvideo-1794671698"
-REGISTRY = f"{RG}/Microsoft.ContainerRegistry/registries/acrtextvideo1794671698"
-OLD_API = f"{RG}/Microsoft.App/containerApps/ca-textvideo-api-dev"
-OLD_ENV = f"{RG}/Microsoft.App/managedEnvironments/cae-textvideo-dev"
-OLD_PILOT_JOB = f"{RG}/Microsoft.App/jobs/job-textvideo-one-clip-pilot"
-VNET = f"{RG}/Microsoft.Network/virtualNetworks/vnet-textvideo-dev"
-NEW_ENV = f"{RG}/Microsoft.App/managedEnvironments/cae-textvideo-priv"
-BLOB_ZONE = f"{RG}/Microsoft.Network/privateDnsZones/privatelink.blob.core.windows.net"
-BLOB_LINK = f"{BLOB_ZONE}/virtualNetworkLinks/link-vnet-textvideo-dev"
-
-OWNED = {"release": "r4-a18", "windowEndUtc": END}
+SUB = "11111111-2222-3333-4444-555555555555"
+END = "2026-12-04T23:00:00Z"
+API_PID = "aaaaaaaa-0000-0000-0000-000000000001"
+WORKER_PID = "aaaaaaaa-0000-0000-0000-000000000002"
+OLD_JOB = f"/subscriptions/{SUB}/resourceGroups/rg-textvideo-dev/providers/Microsoft.App/jobs/caj-textvideo-worker-dev"
 
 
-def resources(*ids, tags=None):
-    return [{"id": rid, "tags": tags or {}} for rid in ids]
+@pytest.fixture()
+def plan():
+    return m.build_plan(SUB, END, [OLD_JOB])
 
 
-def outputs(**overrides):
-    base = {"windowEndUtc": {"value": END},
-            "createdResourceIds": {"value": [VNET, NEW_ENV]},
-            "createdPrivateEndpointIds": {"value": []},
-            "createdPrivateDnsZoneIds": {"value": [BLOB_ZONE]},
-            "createdDnsZoneLinkIds": {"value": [BLOB_LINK]},
-            "protectedResourceIds": {"value": [STORAGE, VAULT, REGISTRY]}}
-    base.update({k: {"value": v} for k, v in overrides.items()})
-    return base
+def tagged(rid, end=END):
+    return {"id": rid, "tags": {"release": "r4-a18", "windowEndUtc": end}}
 
 
-PRE = resources(STORAGE, VAULT, REGISTRY, OLD_API, OLD_ENV, OLD_PILOT_JOB)
-POST = PRE + resources(VNET, NEW_ENV, BLOB_ZONE, tags=OWNED)
+def shared_inventory(plan):
+    items = [{"id": rid} for name, rid in plan["protected"].items() if name != "sharedGroup"]
+    return items + [{"id": OLD_JOB}, {"id": f"/subscriptions/{SUB}/resourceGroups/rg-textvideo-dev/providers/"
+                                             "Microsoft.Web/sites/unrelated"}]
 
 
-def test_clean_window_produces_three_disjoint_allowlists():
-    manifest = tool.build_manifest(PRE, outputs(), POST, [OLD_API, OLD_ENV], [OLD_PILOT_JOB])
-    assert BLOB_ZONE.lower() in manifest["windowCreated"]
-    assert OLD_API.lower() in manifest["protected"] and STORAGE.lower() in manifest["protected"]
-    assert manifest["retirement"] == [OLD_PILOT_JOB.lower()]
-    assert not set(manifest["windowCreated"]) & set(manifest["protected"])
+def network_whatif(plan):
+    return {"status": "Succeeded", "changes": [{"changeType": "Create", "resourceId": rid}
+                                               for rid in plan["whatIfNetworkCreates"]]}
 
 
-def test_a_preexisting_dns_zone_is_never_treated_as_created():
-    pre = PRE + resources(BLOB_ZONE)          # shared zone already there before apply
-    with pytest.raises(tool.ManifestRefused, match="Existed before apply"):
-        tool.build_manifest(pre, outputs(), pre + resources(VNET, NEW_ENV, tags=OWNED),
-                            [OLD_API, OLD_ENV], [])
-    # Declared correctly via preexistingDnsZones, the template no longer lists it.
-    manifest = tool.build_manifest(pre, outputs(createdPrivateDnsZoneIds=[]),
-                                   pre + resources(VNET, NEW_ENV, tags=OWNED), [OLD_API, OLD_ENV], [])
-    assert BLOB_ZONE.lower() not in manifest["windowCreated"]
+def roles_whatif(plan):
+    outside = [plan["outsideCreates"]["syntheticQueue"]] + \
+        [g["id"] for g in plan["outsideCreates"]["grants"].values()]
+    unrelated = {"changeType": "Ignore", "resourceId": OLD_JOB}
+    return {"status": "Succeeded", "changes": [{"changeType": "Create", "resourceId": r} for r in outside]
+            + [unrelated]}
 
 
-def test_the_old_api_can_never_be_proposed_for_retirement():
-    with pytest.raises(tool.ManifestRefused, match="overlap"):
-        tool.build_manifest(PRE, outputs(), POST, [OLD_API, OLD_ENV], [OLD_API])
+def post_window(plan, stage="network"):
+    return [({"id": rid} if "/networkInterfaces/" in rid else tagged(rid))
+            for rid in plan["postApplyWindow"][stage]]
 
 
-def test_a_protected_resource_can_never_be_window_created_or_retired():
-    with pytest.raises(tool.ManifestRefused, match="overlap"):
-        tool.build_manifest(PRE, outputs(createdResourceIds=[VNET, NEW_ENV, STORAGE]), POST,
-                            [OLD_API], [])
-    with pytest.raises(tool.ManifestRefused, match="overlap"):
-        tool.build_manifest(PRE, outputs(), POST, [OLD_API], [VAULT])
+def links(plan):
+    return [dict(tagged(rid), virtualNetwork={"id": plan["vnetId"]}, registrationEnabled=False)
+            for rid in plan["links"].values()]
 
 
-def test_created_resources_must_carry_this_windows_ownership_tags():
-    post = PRE + resources(VNET, NEW_ENV, tags=OWNED) + resources(BLOB_ZONE, tags={"release": "other"})
-    with pytest.raises(tool.ManifestRefused, match="ownership tags"):
-        tool.build_manifest(PRE, outputs(), post, [OLD_API], [])
-    stale = PRE + resources(VNET, NEW_ENV, BLOB_ZONE, tags={"release": "r4-a18",
-                                                           "windowEndUtc": "2026-12-01T00:00:00Z"})
-    with pytest.raises(tool.ManifestRefused, match="ownership tags"):
-        tool.build_manifest(PRE, outputs(), stale, [OLD_API], [])
+def zone_groups(plan):
+    return [{"id": plan["zoneGroups"][g], "privateDnsZoneConfigs": [{"privateDnsZoneId": plan["zones"][g]}]}
+            for g in plan["zoneGroups"]]
 
 
-def test_retirement_candidates_must_have_existed_before_the_window():
-    with pytest.raises(tool.ManifestRefused, match="did not exist"):
-        tool.build_manifest(PRE, outputs(), POST, [OLD_API], [f"{RG}/Microsoft.App/jobs/never-existed"])
+def grants(plan):
+    pid = {"api": API_PID, "worker": WORKER_PID}
+    return [{"id": g["id"], "scope": g["scope"], "principalId": pid[g["who"]],
+             "roleDefinitionId": f"/subscriptions/{SUB}/providers/Microsoft.Authorization/roleDefinitions/"
+                                 f"{g['roleDefinition']}"}
+            for g in plan["outsideCreates"]["grants"].values()]
 
 
-def test_ids_are_compared_case_insensitively():
-    post = PRE + resources(VNET.upper().replace("/SUBSCRIPTIONS/", "/subscriptions/"), NEW_ENV,
-                           BLOB_ZONE, tags=OWNED)
-    tool.build_manifest(PRE, outputs(), post, [OLD_API], [])
+def connections(plan, include_window=True, state="Approved"):
+    other = {"id": f"{plan['protected']['storage']}/privateEndpointConnections/other.1",
+             "privateEndpoint": {"id": f"/subscriptions/{SUB}/resourceGroups/rg-other/providers/"
+                                       "Microsoft.Network/privateEndpoints/pe-other"},
+             "privateLinkServiceConnectionState": {"status": "Approved"}}
+    mine = [{"id": f"{plan['endpointTargets'][g]}/privateEndpointConnections/pe-textvideo-{g}.abc",
+             "privateEndpoint": {"id": plan["endpoints"][g]},
+             "privateLinkServiceConnectionState": {"status": state}} for g in m.ENDPOINT_GROUPS]
+    return [other] + (mine if include_window else [])
 
 
-def test_cli_refuses_with_one_json_line(tmp_path):
-    files = []
-    for name, data in (("pre", PRE + resources(BLOB_ZONE)), ("out", outputs()), ("post", POST),
-                       ("rollback", [OLD_API]), ("retire", [])):
-        path = tmp_path / f"{name}.json"
-        path.write_text(json.dumps(data))
-        files.append(str(path))
-    result = subprocess.run([sys.executable, str(SCRIPT), *files], capture_output=True, text=True, timeout=60)
-    assert result.returncode == 1
-    assert json.loads(result.stdout)["result"] == "REFUSED"
+def outputs(plan):
+    return {"windowEndUtc": {"value": END},
+            "apiIdentityPrincipalId": {"value": API_PID},
+            "workerIdentityPrincipalId": {"value": WORKER_PID},
+            "environmentInfrastructureGroup": {"value": "rg-textvideo-r4-window-infra"},
+            "privateEndpointTargets": {"value": dict(plan["endpointTargets"])}}
 
 
-# --- pre-review M-3 and the pre-apply zone check ---------------------------------
-NEW_API = f"{RG}/Microsoft.App/containerApps/ca-textvideo-api-priv"
-NEW_JOB = f"{RG}/Microsoft.App/jobs/caj-textvideo-synthetic-priv"
+def post_args(plan, stage="network"):
+    return [plan, stage, post_window(plan, stage), links(plan), zone_groups(plan), grants(plan),
+            connections(plan), outputs(plan)]
 
 
-def app_outputs(*ids, end=END):
-    return {"createdResourceIds": {"value": list(ids)}, "windowEndUtc": {"value": end}}
+def groups(*names):
+    return [{"id": f"/subscriptions/{SUB}/resourceGroups/{n}"} for n in names]
 
 
-def test_window_apps_join_window_created_with_the_same_checks():
-    post = POST + resources(NEW_API, NEW_JOB, tags=OWNED)
-    manifest = tool.build_manifest(PRE, outputs(), post, [OLD_API, OLD_ENV], [],
-                                   app_outputs=[app_outputs(NEW_API), app_outputs(NEW_JOB)])
-    assert NEW_API.lower() in manifest["windowCreated"] and NEW_JOB.lower() in manifest["windowCreated"]
-    with pytest.raises(tool.ManifestRefused, match="ownership tags"):
-        tool.build_manifest(PRE, outputs(), POST + resources(NEW_API), [OLD_API], [],
-                            app_outputs=[app_outputs(NEW_API)])
-    with pytest.raises(tool.ManifestRefused, match="different window"):
-        tool.build_manifest(PRE, outputs(), post, [OLD_API], [],
-                            app_outputs=[app_outputs(NEW_API, end="2026-12-09T00:00:00Z")])
-    with pytest.raises(tool.ManifestRefused, match="overlap"):
-        tool.build_manifest(PRE, outputs(), POST, [OLD_API], [], app_outputs=[app_outputs(OLD_API)])
+# ------------------------------------------------------------------ plan
+def test_plan_lists_every_create_by_exact_id_before_mutation(plan):
+    assert len(plan["whatIfNetworkCreates"]) == 8 + 5 * 4  # 8 top-level + PE, zone, link, zone group per dep
+    assert len(plan["postApplyWindow"]["network"]) == 8 + 5 * 3  # + NICs, no children
+    assert len(plan["postApplyWindow"]["full"]) == len(plan["postApplyWindow"]["network"]) + 2
+    window = plan["windowGroup"].lower() + "/"
+    assert all(r.lower().startswith(window) for r in plan["postApplyWindow"]["full"])
+    assert all("/networkInterfaces/nic-pe-textvideo-" in r for r in plan["postApplyWindow"]["network"]
+               if "networkInterfaces" in r)
+    assert len(plan["outsideCreates"]["grants"]) == 8
+    assert plan["outsideCreates"]["syntheticQueue"].endswith("/queues/textvideo-synthetic")
 
 
-def test_preflight_refuses_an_unlisted_existing_zone_and_a_stray_listing():
-    pre = PRE + resources(BLOB_ZONE)
-    with pytest.raises(tool.ManifestRefused, match="not in preexistingDnsZones"):
-        tool.preflight(pre, [])
-    assert tool.preflight(pre, ["privatelink.blob.core.windows.net"])["result"] == "PASS"
-    with pytest.raises(tool.ManifestRefused, match="not found"):
-        tool.preflight(PRE, ["privatelink.blob.core.windows.net"])
+def test_evidence_and_pilot_containers_are_explicitly_protected(plan):
+    prot = plan["protected"]
+    assert prot["evidenceContainer"].endswith("/blobServices/default/containers/r3-evidence")
+    assert prot["pilotContainer"].endswith("/containers/oneclip-pilot")
+    assert prot["oldApiIdentity"].endswith("/id-textvideo-api-dev")
+    created = m._all_creates(plan)
+    assert not created & {r.lower() for r in prot.values()}
 
 
-def test_zone_links_must_be_named_for_this_windows_vnet():
-    foreign = f"{BLOB_ZONE}/virtualNetworkLinks/link-someone-else"
-    with pytest.raises(tool.ManifestRefused, match="Zone link"):
-        tool.build_manifest(PRE, outputs(createdDnsZoneLinkIds=[foreign]), POST, [OLD_API], [])
+def test_no_window_grant_touches_evidence_pilot_vault_or_old_identity(plan):
+    for g in plan["outsideCreates"]["grants"].values():
+        assert "/containers/videos/" in g["id"] or "/tables/VideoJobs/" in g["id"] \
+            or "/queues/textvideo-synthetic/" in g["id"] or "/registries/acrtextvideo1794671698/" in g["id"]
+        assert "vaults" not in g["scope"]
+
+
+def test_plan_refuses_edits_and_bad_inputs(plan):
+    edited = copy.deepcopy(plan)
+    edited["postApplyWindow"]["network"].append(edited["protected"]["storage"])
+    with pytest.raises(m.Refused, match="edited"):
+        m.preflight(edited, [], shared_inventory(plan), [])
+    with pytest.raises(m.Refused, match="Subscription"):
+        m.build_plan("not-a-guid", END)
+    with pytest.raises(m.Refused, match="windowEndUtc"):
+        m.build_plan(SUB, "2026-12-04 23:00")
+    dup = {k: "00000000-0000-0000-0000-000000000001" for k in m.ASSIGNMENTS}
+    with pytest.raises(m.Refused, match="distinct"):
+        m.build_plan(SUB, END, assignment_names=dup)
+    inside = plan["postApplyWindow"]["network"][0]
+    with pytest.raises(m.Refused, match="rollback"):
+        m.build_plan(SUB, END, [inside])
+
+
+# ------------------------------------------------------------------ preflight
+def test_preflight_passes_on_a_clean_start(plan):
+    assert m.preflight(plan, groups("rg-textvideo-dev"), shared_inventory(plan), [])["result"] == "PASS"
+
+
+@pytest.mark.parametrize("group", ["rg-textvideo-r4-window", "rg-textvideo-r4-window-infra"])
+def test_preflight_refuses_when_a_window_group_already_exists(plan, group):
+    # Verdict R4-01 reproduction: an existing fixed-name VNet could be updated.
+    # With D44 the whole group must be absent, so nothing pre-existing can be adopted.
+    with pytest.raises(m.Refused, match="exists before"):
+        m.preflight(plan, groups("rg-textvideo-dev", group), shared_inventory(plan), [])
+
+
+def test_preflight_refuses_missing_evidence_container(plan):
+    inv = [i for i in shared_inventory(plan) if "r3-evidence" not in i["id"]]
+    with pytest.raises(m.Refused, match="evidenceContainer"):
+        m.preflight(plan, groups("rg-textvideo-dev"), inv, [])
+
+
+def test_preflight_refuses_existing_queue_or_grant(plan):
+    inv = shared_inventory(plan) + [{"id": plan["outsideCreates"]["syntheticQueue"]}]
+    with pytest.raises(m.Refused, match="synthetic queue"):
+        m.preflight(plan, groups("rg-textvideo-dev"), inv, [])
+    pre_roles = [{"id": plan["outsideCreates"]["grants"]["apiTable"]["id"]}]
+    with pytest.raises(m.Refused, match="apiTable"):
+        m.preflight(plan, groups("rg-textvideo-dev"), shared_inventory(plan), pre_roles)
+
+
+def test_preflight_refuses_missing_rollback_target(plan):
+    inv = [i for i in shared_inventory(plan) if i["id"] != OLD_JOB]
+    with pytest.raises(m.Refused, match="Rollback target"):
+        m.preflight(plan, groups("rg-textvideo-dev"), inv, [])
+
+
+# ------------------------------------------------------------------ what-if
+def test_whatif_passes_only_for_exact_planned_creates(plan):
+    assert m.check_whatif(plan, network_whatif(plan), roles_whatif(plan))["networkCreates"] == 28
+
+
+@pytest.mark.parametrize("change", ["Modify", "NoChange", "Ignore", "Delete", "Deploy", "Unsupported"])
+def test_whatif_refuses_anything_but_create_in_the_window(plan, change):
+    w = network_whatif(plan)
+    w["changes"][0]["changeType"] = change
+    with pytest.raises(m.Refused):
+        m.check_whatif(plan, w, roles_whatif(plan))
+
+
+def test_whatif_refuses_missing_or_unplanned_or_outside_creates(plan):
+    w = network_whatif(plan)
+    w["changes"].pop()  # a planned link or zone group never appears
+    with pytest.raises(m.Refused, match="missing"):
+        m.check_whatif(plan, w, roles_whatif(plan))
+    w = network_whatif(plan)
+    w["changes"].append({"changeType": "Create", "resourceId": plan["windowGroup"] +
+                         "/providers/Microsoft.Network/virtualNetworks/vnet-extra"})
+    with pytest.raises(m.Refused, match="unplanned"):
+        m.check_whatif(plan, w, roles_whatif(plan))
+    w = network_whatif(plan)
+    w["changes"].append({"changeType": "Create", "resourceId": plan["protected"]["storage"]})
+    with pytest.raises(m.Refused, match="outside the window"):
+        m.check_whatif(plan, w, roles_whatif(plan))
+
+
+def test_roles_whatif_refuses_modify_of_existing_and_unplanned_grant(plan):
+    r = roles_whatif(plan)
+    r["changes"].append({"changeType": "Modify", "resourceId": plan["protected"]["evidenceContainer"]})
+    with pytest.raises(m.Refused, match="Modify"):
+        m.check_whatif(plan, network_whatif(plan), r)
+    r = roles_whatif(plan)
+    r["changes"].append({"changeType": "Create", "resourceId": plan["protected"]["evidenceContainer"] +
+                         "/providers/Microsoft.Authorization/roleAssignments/00000000-0000-0000-0000-00000000dead"})
+    with pytest.raises(m.Refused, match="unplanned"):
+        m.check_whatif(plan, network_whatif(plan), r)
+    r = roles_whatif(plan)
+    r["changes"][0]["changeType"] = "Ignore"  # the planned queue already exists
+    with pytest.raises(m.Refused):
+        m.check_whatif(plan, network_whatif(plan), r)
+
+
+# ------------------------------------------------------------------ post-apply
+def test_post_apply_passes_for_network_and_full_stage(plan):
+    assert m.verify_post(*post_args(plan))["result"] == "PASS"
+    assert m.verify_post(*post_args(plan, "full"))["windowResources"] == 25
+
+
+def test_post_apply_refuses_unplanned_or_untagged_resource(plan):
+    args = post_args(plan)
+    args[2].append(tagged(plan["windowGroup"] + "/providers/Microsoft.Storage/storageAccounts/stray"))
+    with pytest.raises(m.Refused, match="unplanned"):
+        m.verify_post(*args)
+    args = post_args(plan)
+    args[2][-1]["tags"]["windowEndUtc"] = "2026-12-05T23:00:00Z"
+    with pytest.raises(m.Refused, match="ownership tags"):
+        m.verify_post(*args)
+
+
+def test_post_apply_refuses_link_never_seen_or_bound_elsewhere(plan):
+    # Verdict R4-01 reproduction: a DNS link accepted by name suffix alone.
+    args = post_args(plan)
+    args[3].pop()
+    with pytest.raises(m.Refused, match="Zone links differ"):
+        m.verify_post(*args)
+    args = post_args(plan)
+    args[3][0]["virtualNetwork"]["id"] = plan["vnetId"].replace("r4-window", "dev")
+    with pytest.raises(m.Refused, match="VNet only"):
+        m.verify_post(*args)
+    args = post_args(plan)
+    args[3][0]["registrationEnabled"] = True
+    with pytest.raises(m.Refused, match="VNet only"):
+        m.verify_post(*args)
+    args = post_args(plan)
+    args[3][0]["tags"] = {}
+    with pytest.raises(m.Refused, match="ownership tags"):
+        m.verify_post(*args)
+
+
+def test_post_apply_refuses_zone_group_pointing_at_another_zone(plan):
+    args = post_args(plan)
+    args[4][0]["privateDnsZoneConfigs"][0]["privateDnsZoneId"] = plan["zones"]["vault"]
+    with pytest.raises(m.Refused, match="planned zone"):
+        m.verify_post(*args)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("scope", "STORAGE"), ("principalId", "bbbbbbbb-0000-0000-0000-000000000009"),
+    ("roleDefinitionId", "/x/roleDefinitions/8e3af657-a8ff-443c-a75c-2fe8c4bcb635"),
+    ("condition", "@Environment[UtcNow] < '2026-12-05'")])
+def test_post_apply_refuses_grant_that_drifts_from_its_plan(plan, field, value):
+    args = post_args(plan)
+    args[5][0][field] = plan["protected"]["storage"] if value == "STORAGE" else value
+    with pytest.raises(m.Refused, match="does not match its plan"):
+        m.verify_post(*args)
+
+
+def test_post_apply_refuses_missing_or_pending_endpoint_connection(plan):
+    args = post_args(plan)
+    args[6] = connections(plan)[:-1]
+    with pytest.raises(m.Refused, match="connections"):
+        m.verify_post(*args)
+    args = post_args(plan)
+    args[6] = connections(plan, state="Pending")
+    with pytest.raises(m.Refused, match="connections"):
+        m.verify_post(*args)
+
+
+def test_post_apply_refuses_endpoint_target_drift(plan):  # R4-10
+    args = post_args(plan)
+    args[7]["privateEndpointTargets"]["value"]["blob"] = plan["protected"]["storage"].replace(
+        "sttextvideo1794671698", "stother")
+    with pytest.raises(m.Refused, match="R4-10"):
+        m.verify_post(*args)
+
+
+# ------------------------------------------------------------------ effective roles
+def effective(plan, who):
+    pid = API_PID if who == "api" else WORKER_PID
+    return [g for g in grants(plan) if g["principalId"] == pid]
+
+
+def test_effective_roles_must_equal_the_plan_exactly(plan):
+    out = outputs(plan)
+    assert m.verify_effective(plan, out, effective(plan, "api"), effective(plan, "worker"))["result"] == "PASS"
+    inherited = effective(plan, "api") + [{
+        "principalId": API_PID, "scope": f"/subscriptions/{SUB}/resourceGroups/rg-textvideo-dev",
+        "roleDefinitionId": "/x/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c"}]
+    with pytest.raises(m.Refused, match="extra"):
+        m.verify_effective(plan, out, inherited, effective(plan, "worker"))
+    with pytest.raises(m.Refused, match="differ"):
+        m.verify_effective(plan, out, effective(plan, "api")[1:], effective(plan, "worker"))
+
+
+# ------------------------------------------------------------------ teardown
+def test_teardown_ready_lists_exact_ids_in_order(plan):
+    out = m.teardown_ready(plan, post_window(plan, "full"))
+    assert out["deleteGroup"] == plan["windowGroup"]
+    assert len(out["deleteByExactId"]) == 9
+    order = " ".join(out["order"])
+    assert order.index("restore public access") < order.index("role assignments") \
+        < order.index("synthetic queue") < order.index("delete the window group") < order.index("SKU")
+
+
+def test_teardown_ready_refuses_unplanned_resource(plan):
+    inv = post_window(plan, "full") + [{"id": plan["windowGroup"] +
+                                        "/providers/Microsoft.Storage/storageAccounts/copy"}]
+    with pytest.raises(m.Refused, match="delete nothing"):
+        m.teardown_ready(plan, inv)
+
+
+def gone_args(plan):
+    roles = {g["id"]: {"httpStatus": 404, "errorCode": "RoleAssignmentNotFound"}
+             for g in plan["outsideCreates"]["grants"].values()}
+    queue = {plan["outsideCreates"]["syntheticQueue"]: {"httpStatus": 404, "errorCode": "ResourceNotFound"}}
+    return [plan, groups("rg-textvideo-dev"), roles, queue, connections(plan, include_window=False),
+            shared_inventory(plan)]
+
+
+def test_verify_gone_passes_after_full_teardown(plan):
+    assert m.verify_gone(*gone_args(plan))["result"] == "PASS"
+
+
+def test_verify_gone_refuses_each_leftover(plan):
+    args = gone_args(plan)
+    args[1] = groups("rg-textvideo-dev", "rg-textvideo-r4-window-infra")
+    with pytest.raises(m.Refused, match="still exists"):
+        m.verify_gone(*args)
+    args = gone_args(plan)
+    first = next(iter(args[2]))
+    args[2][first] = {"httpStatus": 404, "errorCode": "SomethingElse"}  # B7-03 lesson: exact code only
+    with pytest.raises(m.Refused, match="RoleAssignmentNotFound"):
+        m.verify_gone(*args)
+    args = gone_args(plan)
+    args[4] = connections(plan)
+    with pytest.raises(m.Refused, match="still has a connection"):
+        m.verify_gone(*args)
+    args = gone_args(plan)
+    args[5] = [i for i in args[5] if "r3-evidence" not in i["id"]]
+    with pytest.raises(m.Refused, match="evidenceContainer"):
+        m.verify_gone(*args)
+
+
+# ------------------------------------------------------------------ CLI
+def run(*args):
+    return subprocess.run([sys.executable, "-I", str(SCRIPT), *args], capture_output=True, text=True, timeout=60)
+
+
+def test_cli_round_trip_and_refusal_exit_codes(tmp_path):
+    rb = tmp_path / "rollback.json"
+    rb.write_text(json.dumps([OLD_JOB]))
+    done = run("plan", SUB, END, str(rb))
+    assert done.returncode == 0
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(done.stdout)
+    plan = json.loads(done.stdout)
+    for name, data in {"g.json": groups("rg-textvideo-dev"), "s.json": shared_inventory(plan),
+                       "r.json": [], "bad.json": {"not": "a list"}}.items():
+        (tmp_path / name).write_text(json.dumps(data))
+    ok = run("preflight", str(plan_file), str(tmp_path / "g.json"), str(tmp_path / "s.json"),
+             str(tmp_path / "r.json"))
+    assert ok.returncode == 0 and json.loads(ok.stdout)["result"] == "PASS"
+    bad = run("preflight", str(plan_file), str(tmp_path / "bad.json"), str(tmp_path / "s.json"),
+              str(tmp_path / "r.json"))
+    assert bad.returncode == 1 and json.loads(bad.stdout)["result"] == "REFUSED"
+    assert run("preflight", str(plan_file)).returncode == 2

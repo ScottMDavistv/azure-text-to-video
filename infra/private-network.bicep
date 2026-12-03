@@ -1,54 +1,72 @@
-// Release 4 A18: private Blob, Table, Queue and Key Vault access for the
-// Studio/API/worker path, plus a new VNet-integrated Container Apps environment.
+// Release 4 A18 (rebuild, D44): the private-network test window.
 //
-// Deploying this file is a separately approved Azure apply (what-if first). It
-// creates NEW resources only. It does not change the existing environment
-// (cae-textvideo-dev), the storage account or Key Vault settings, or any role:
-// - an environment's network type can't be changed after creation, so the
-//   private path uses a new workload-profiles environment;
-// - storage and Key Vault public network access are switched off later by a
-//   separate, reversible owner step (docs/release-4-private-network.md), so
-//   this template never re-PUTs the existing accounts;
-// - roles are in roles-private.bicep (their own approval).
-// D10 (Scott, 2026-12-01): ACR gets a private endpoint. That needs the Premium
-// SKU, which is switched by a separate owner command before this apply (and
-// back to Basic after the test window, once the endpoint is removed; D29).
+// Deploy at the WINDOW resource group (rg-textvideo-r4-window), which must not
+// exist before the window opens. Everything this template creates lives in
+// that one group, so teardown is: verify the group holds exactly the planned
+// IDs, then delete the group (D44). Nothing in rg-textvideo-dev is created,
+// changed or deleted by this template:
+// - storage, Key Vault, the registry and Log Analytics are referenced
+//   `existing` in rg-textvideo-dev, by pinned name (@allowed, R4-10);
+// - public network access on those resources is switched by separate,
+//   reversible owner steps (docs/release-4-private-network.md), never here;
+// - role assignments at data scopes in rg-textvideo-dev are in
+//   roles-private.bicep (their own approval, exact planned IDs).
+// Every created name is fixed, including private endpoint NICs and the
+// environment's infrastructure resource group, so scripts/a18_teardown_manifest.py
+// can list every create by exact ID before any mutation (R4-01).
+// D10: the registry must already be Premium when this deploys (separate owner
+// step; restored to the snapshot SKU after the endpoint is gone; D29).
 
 @description('Deployment location (eastus, same as the existing resources)')
-param location string = resourceGroup().location
+@allowed(['eastus'])
+param location string = 'eastus'
+
+@description('Resource group that holds the existing, protected resources. Never modified by this template.')
+@allowed(['rg-textvideo-dev'])
+param sharedResourceGroupName string = 'rg-textvideo-dev'
 
 @description('Existing storage account (Blob, Table, Queue)')
+@allowed(['sttextvideo1794671698'])
 param storageAccountName string = 'sttextvideo1794671698'
 
 @description('Existing Key Vault')
+@allowed(['kv-textvideo-1794671698'])
 param keyVaultName string = 'kv-textvideo-1794671698'
 
 @description('Existing container registry (must already be Premium when this deploys; D10)')
+@allowed(['acrtextvideo1794671698'])
 param registryName string = 'acrtextvideo1794671698'
 
 @description('Existing Log Analytics workspace for the new environment')
+@allowed(['log-textvideo-dev'])
 param logAnalyticsName string = 'log-textvideo-dev'
-
-@description('New private environment name')
-param privateEnvironmentName string = 'cae-textvideo-priv'
 
 @description('Owner client IPv4 address (Scott\'s public IP) allowed to reach the API ingress on 443. Must be one canonical IPv4 address (same check as backend-app.bicep). Empty or malformed deploys no ingress rule, so the API stays unreachable (fails closed).')
 @maxLength(15)
 param ownerIngressIp string = ''
 
-@description('Private DNS zones that already exist in this resource group before the window (from the owner pre-apply inventory, R4-01). They are referenced, never created, re-tagged or deleted.')
-param preexistingDnsZones array = []
-
-@description('Hard end of this approved test window (UTC, ISO 8601, e.g. 2026-12-03T23:00:00Z). Required (D29): tagged on every new resource; the owner window script tears down at this time whatever state the checks are in.')
+@description('Hard end of this approved test window (UTC, YYYY-MM-DDTHH:MM:SSZ). Required (D29): tagged on every created resource; the owner window runner refuses a window that ends more than 24 h after it opens and tears down at this time.')
 @minLength(20)
 @maxLength(20)
 param windowEndUtc string
 
-@description('VNet address space and subnets')
-param vnetName string = 'vnet-textvideo-dev'
-param addressSpace string = '10.40.0.0/16'
-param environmentSubnetPrefix string = '10.40.0.0/23'
-param privateEndpointSubnetPrefix string = '10.40.4.0/24'
+var names = {
+  vnet: 'vnet-textvideo-r4-window'
+  natIp: 'pip-textvideo-r4-nat'
+  nat: 'ng-textvideo-r4-window'
+  environmentNsg: 'nsg-textvideo-r4-cae'
+  endpointNsg: 'nsg-textvideo-r4-pe'
+  environment: 'cae-textvideo-priv'
+  // Platform-managed group the workload-profiles environment creates. It sits
+  // outside the window group, so it is named here and verified gone after
+  // the environment is deleted.
+  environmentInfrastructureGroup: 'rg-textvideo-r4-window-infra'
+  apiIdentity: 'id-textvideo-api-win'
+  workerIdentity: 'id-textvideo-synthetic-worker'
+}
+var addressSpace = '10.40.0.0/16'
+var environmentSubnetPrefix = '10.40.0.0/23'
+var privateEndpointSubnetPrefix = '10.40.4.0/24'
 
 var tags = {
   project: 'azure-text-to-video'
@@ -127,24 +145,45 @@ var platformInboundRules = [
 
 resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' existing = {
   name: storageAccountName
+  scope: resourceGroup(sharedResourceGroupName)
 }
 
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' existing = {
   name: keyVaultName
+  scope: resourceGroup(sharedResourceGroupName)
 }
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
   name: registryName
+  scope: resourceGroup(sharedResourceGroupName)
 }
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' existing = {
   name: logAnalyticsName
+  scope: resourceGroup(sharedResourceGroupName)
 }
 
-// Outbound internet (Entra, Azure Monitor, and later Fal) leaves through one
-// static IP, so egress is attributable and can be allowlisted.
+// Window-only identities (role lifecycle, verdict Q3). Fresh identities carry
+// no inherited or legacy grants, so "effective roles == planned grants" is a
+// complete least-privilege check, and the old API identity (the rollback
+// target) is never given new access. Deleted with the window group; their
+// grants in rg-textvideo-dev are removed by exact ID first.
+resource apiIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: names.apiIdentity
+  location: location
+  tags: tags
+}
+
+resource workerIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: names.workerIdentity
+  location: location
+  tags: tags
+}
+
+// Outbound internet (Entra, Azure Monitor) leaves through one static IP, so
+// egress is attributable. No Fal call is made from this environment in R4.
 resource natIp 'Microsoft.Network/publicIPAddresses@2023-11-01' = {
-  name: 'pip-textvideo-nat'
+  name: names.natIp
   location: location
   tags: tags
   sku: {
@@ -156,7 +195,7 @@ resource natIp 'Microsoft.Network/publicIPAddresses@2023-11-01' = {
 }
 
 resource nat 'Microsoft.Network/natGateways@2023-11-01' = {
-  name: 'ng-textvideo-dev'
+  name: names.nat
   location: location
   tags: tags
   sku: {
@@ -172,13 +211,8 @@ resource nat 'Microsoft.Network/natGateways@2023-11-01' = {
   }
 }
 
-// Environment subnet. An external workload-profiles environment receives
-// ingress on nodes in this subnet, so the owner's IP must be allowed on 443;
-// the default DenyAllInBound blocks everyone else. The API's own
-// ipSecurityRestrictions (backend-app.bicep, D11) apply on top. Default rules
-// keep AzureLoadBalancer inbound and all outbound (NAT) working.
 resource environmentNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
-  name: 'nsg-textvideo-cae'
+  name: names.environmentNsg
   location: location
   tags: tags
   properties: {
@@ -202,7 +236,7 @@ resource environmentNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
 
 // Private endpoint subnet: only the VNet may reach the endpoints.
 resource endpointNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
-  name: 'nsg-textvideo-pe'
+  name: names.endpointNsg
   location: location
   tags: tags
   properties: {
@@ -238,7 +272,7 @@ resource endpointNsg 'Microsoft.Network/networkSecurityGroups@2023-11-01' = {
 }
 
 resource vnet 'Microsoft.Network/virtualNetworks@2023-11-01' = {
-  name: vnetName
+  name: names.vnet
   location: location
   tags: tags
   properties: {
@@ -282,25 +316,30 @@ resource vnet 'Microsoft.Network/virtualNetworks@2023-11-01' = {
   }
 }
 
-// One private endpoint and one privatelink DNS zone per dependency. Each is
-// verified separately (Blob passing proves nothing for Table, Queue or Vault).
+// One private endpoint and one privatelink DNS zone per dependency, each
+// verified separately. Zones are always new and live in the window group
+// (D44), so no shared or pre-existing zone is ever adopted or re-tagged
+// (R4-01). Only this window's VNet links to them.
 var endpoints = [
   {
     name: 'blob'
     groupId: 'blob'
-    zone: 'privatelink.blob.${environment().suffixes.storage}'
+    #disable-next-line no-hardcoded-env-urls
+    zone: 'privatelink.blob.core.windows.net' // public cloud only, same as the plan tool
     target: storage.id
   }
   {
     name: 'table'
     groupId: 'table'
-    zone: 'privatelink.table.${environment().suffixes.storage}'
+    #disable-next-line no-hardcoded-env-urls
+    zone: 'privatelink.table.core.windows.net' // public cloud only, same as the plan tool
     target: storage.id
   }
   {
     name: 'queue'
     groupId: 'queue'
-    zone: 'privatelink.queue.${environment().suffixes.storage}'
+    #disable-next-line no-hardcoded-env-urls
+    zone: 'privatelink.queue.core.windows.net' // public cloud only, same as the plan tool
     target: storage.id
   }
   {
@@ -317,19 +356,15 @@ var endpoints = [
   }
 ]
 
-// Re-review R4-01: a zone that already exists before the window is never
-// declared (so never adopted, re-tagged or reported as created); only zones
-// absent from the owner's pre-apply inventory are created by this template.
-resource zones 'Microsoft.Network/privateDnsZones@2020-06-01' = [for item in endpoints: if (!contains(preexistingDnsZones, item.zone)) {
+resource zones 'Microsoft.Network/privateDnsZones@2020-06-01' = [for item in endpoints: {
   name: item.zone
   location: 'global'
   tags: tags
 }]
 
-// The VNet link is always new (named for this window's VNet) and is created
-// under either a new or a pre-existing zone.
 resource zoneLinks 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = [for (item, i) in endpoints: {
-  name: '${item.zone}/link-${vnetName}'
+  parent: zones[i]
+  name: 'link-${names.vnet}'
   location: 'global'
   tags: tags
   properties: {
@@ -338,9 +373,6 @@ resource zoneLinks 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-0
       id: vnet.id
     }
   }
-  dependsOn: [
-    zones
-  ]
 }]
 
 resource privateEndpoints 'Microsoft.Network/privateEndpoints@2023-11-01' = [for item in endpoints: {
@@ -348,6 +380,9 @@ resource privateEndpoints 'Microsoft.Network/privateEndpoints@2023-11-01' = [for
   location: location
   tags: tags
   properties: {
+    // Fixed NIC name, so the NIC is a planned exact ID (R4-01), not a
+    // platform-generated one.
+    customNetworkInterfaceName: 'nic-pe-textvideo-${item.name}'
     subnet: {
       id: vnet.properties.subnets[1].id
     }
@@ -373,15 +408,12 @@ resource zoneGroups 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@202
       {
         name: replace(item.zone, '.', '-')
         properties: {
-          privateDnsZoneId: resourceId('Microsoft.Network/privateDnsZones', item.zone)
+          privateDnsZoneId: zones[i].id
         }
       }
     ]
   }
-  // Pre-review M-1: resourceId() carries no implicit dependency, so wait for
-  // the zone (when this window creates it) and its VNet link explicitly.
   dependsOn: [
-    zones
     zoneLinks
   ]
 }]
@@ -390,10 +422,11 @@ resource zoneGroups 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@202
 // the API can keep an IP-restricted ingress for Scott's browser (D11); every
 // backend dependency is reached through the private endpoints above.
 resource privateEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
-  name: privateEnvironmentName
+  name: names.environment
   location: location
   tags: tags
   properties: {
+    infrastructureResourceGroup: names.environmentInfrastructureGroup
     vnetConfiguration: {
       infrastructureSubnetId: vnet.properties.subnets[0].id
       internal: false
@@ -414,30 +447,22 @@ resource privateEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   }
 }
 
-output privateEnvironmentName string = privateEnvironment.name
+output privateEnvironmentId string = privateEnvironment.id
 output natEgressIp string = natIp.properties.ipAddress
-output privateEndpointNames array = [for (item, i) in endpoints: privateEndpoints[i].name]
-output privateDnsZones array = [for item in endpoints: item.zone]
 output ownerIngressRuleDeployed bool = ownerIpValid
 output windowEndUtc string = windowEndUtc
-// Exact IDs of everything this template creates (verdict H2/H3): the window
-// teardown deletes only these IDs, and never the storage account, its
-// evidence container, the vault, the registry or the old environment.
-output createdResourceIds array = [
-  natIp.id
-  nat.id
-  environmentNsg.id
-  endpointNsg.id
-  vnet.id
-  privateEnvironment.id
-]
-output createdPrivateEndpointIds array = [for (item, i) in endpoints: privateEndpoints[i].id]
-output createdPrivateDnsZoneIds array = [for item in filter(endpoints, e => !contains(preexistingDnsZones, e.zone)): resourceId('Microsoft.Network/privateDnsZones', item.zone)]
-output createdDnsZoneLinkIds array = [for item in endpoints: resourceId('Microsoft.Network/privateDnsZones/virtualNetworkLinks', item.zone, 'link-${vnetName}')]
-output preexistingDnsZoneIds array = [for zone in preexistingDnsZones: resourceId('Microsoft.Network/privateDnsZones', zone)]
-output protectedResourceIds array = [
-  storage.id
-  vault.id
-  registry.id
-  logAnalytics.id
-]
+output vnetId string = vnet.id
+output apiIdentityId string = apiIdentity.id
+output apiIdentityPrincipalId string = apiIdentity.properties.principalId
+output workerIdentityId string = workerIdentity.id
+output workerIdentityPrincipalId string = workerIdentity.properties.principalId
+// R4-10: each endpoint's target as a full resource ID. The plan checker
+// requires these to equal the pinned protected IDs exactly.
+output privateEndpointTargets object = {
+  blob: storage.id
+  table: storage.id
+  queue: storage.id
+  vault: vault.id
+  registry: registry.id
+}
+output environmentInfrastructureGroup string = names.environmentInfrastructureGroup
