@@ -73,11 +73,17 @@ tid=$("$AZ" account show --query tenantId -o tsv); oid=$("$AZ" ad signed-in-user
 [ "$oid" = "$OWNER" ] || stop "signed-in object ID is $oid, not the approved owner"
 say "tenant: $tid"; say "object id: $oid"
 
-say "== role assignments on sttextvideo1794671698 (read-only record)"
+say "== role assignments (read-only record)"
+# Inherited (account and above) AND child scopes (table, container): data-plane
+# write scope on VideoJobs / oneclip-pilot normally sits at the child scope.
 "$AZ" role assignment list --assignee "$OWNER" --scope "$STORAGE_ID" --include-inherited \
   --query "[].{role:roleDefinitionName, scope:scope}" -o json > "$EVID/b7-role-assignments.json" \
   || stop "role assignment read failed"
-cat "$EVID/b7-role-assignments.json"
+"$AZ" role assignment list --assignee "$OWNER" --all \
+  --query "[?starts_with(scope, '$STORAGE_ID/')].{role:roleDefinitionName, scope:scope}" -o json \
+  > "$EVID/b7-role-assignments-child-scopes.json" || stop "child-scope role assignment read failed"
+say "inherited (account and above):"; cat "$EVID/b7-role-assignments.json"
+say "child scopes (tables, containers):"; cat "$EVID/b7-role-assignments-child-scopes.json"
 
 say "== collect ($MODE)"
 FLAG=--preflight; [ "$MODE" = collect ] && FLAG=--collect-only

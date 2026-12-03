@@ -20,7 +20,7 @@ param([ValidateSet('preflight', 'collect')] [string] $Mode = 'preflight', [strin
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
 $Pins = @{
-  'r4-b7\b7-wsl.sh' = '11e03393b6df02fe47d6a6322e46251dec3c0383306e12275d2cc8fd7dceae55'
+  'r4-b7\b7-wsl.sh' = '6d52a8bd3835a8e4f47eceff02fde9583e9ffe4086956d645ea05ab08f3368d3'
   'r4-b7\r4-b7-backend-c75d2d9.tar.gz' = '3e08a6d6ff77f981bdd9a93606def4425fd813e7ccd919dbcde46ce406c1f16c'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963
@@ -54,11 +54,14 @@ $bundle = Join-Path $here 'r4-b7\r4-b7-backend-c75d2d9.tar.gz'
 $wslArgs = @('-d', $Distro, '--', 'bash', (To-Wsl (Join-Path $here 'r4-b7\b7-wsl.sh')), $Mode,
              (To-Wsl $bundle), $Pins['r4-b7\r4-b7-backend-c75d2d9.tar.gz'], (To-Wsl $a10), (To-Wsl $evid))
 "B7 $Mode started {0:u} on {1}; files: {2}" -f (Get-Date).ToUniversalTime(), $env:COMPUTERNAME,
-  (($Pins.Keys | Sort-Object | ForEach-Object { "$_=$($Pins[$_].Substring(0,12))" }) -join ' ') | Set-Content -LiteralPath $log
+  (($Pins.Keys | Sort-Object | ForEach-Object { "$_=$($Pins[$_].Substring(0,12))" }) -join ' ') | Set-Content -LiteralPath $log -Encoding UTF8
 Write-Host "Running in $Distro. If a device code appears, open the link and enter the code to sign in."
 $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-try { & wsl @wslArgs 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $log -Append; $code = $LASTEXITCODE }
+# Lines are shown live and kept; the log is written once as UTF-8 (Tee-Object would append UTF-16 on 5.1).
+$out = New-Object System.Collections.ArrayList
+try { & wsl @wslArgs 2>&1 | ForEach-Object { $line = "$_"; Write-Host $line; [void]$out.Add($line) }; $code = $LASTEXITCODE }
 finally { $ErrorActionPreference = $old }
-"exit=$code" | Add-Content -LiteralPath $log
+$out | Add-Content -LiteralPath $log -Encoding UTF8
+"exit=$code" | Add-Content -LiteralPath $log -Encoding UTF8
 Write-Host "B7 $Mode finished with exit $code. Evidence: $evid"
 exit $code
