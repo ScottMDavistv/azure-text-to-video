@@ -77,6 +77,19 @@ class PrivateOneClipWriter:
         properties = self.container.get_container_properties()
         return 'public_access' in properties and properties['public_access'] is None
 
+    def target_state(self, job_id, metadata):
+        """B7-05, read-only: 'absent', 'matching' (the exact verified bytes are already
+        there), or 'conflict' (something else is there). Unreadable propagates."""
+        from azure.core.exceptions import ResourceNotFoundError
+        from one_clip_media import ClipMediaRejected
+        try:
+            self.verify(job_id, metadata)
+            return 'matching'
+        except ResourceNotFoundError:
+            return 'absent'
+        except ClipMediaRejected:
+            return 'conflict'
+
     def verify(self, job_id, metadata):
         from one_clip_media import validate_one_clip, MAX_BYTES, ClipMediaRejected
         blob = self._blob(job_id)

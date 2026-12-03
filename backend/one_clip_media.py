@@ -396,6 +396,11 @@ def persist_verified_bytes(*,job_id,project_id,owner_id,expected,jobs_table,auth
         raise OneClipHeld('Job changed after persistence')
     if current.get('blobName') and (current['blobName']!=blob or current.get('artifactSha256')!=metadata['sha256']):
         raise OneClipHeld('Artifact conflict')
+    # B7-06: an identical artifact already committed by an overlapping run is a no-op.
+    if (current.get('blobName')==blob and current.get('artifactSha256')==metadata['sha256']
+            and current.get('artifactBytes')==metadata['bytes'] and current.get('artifactProfile')==PROFILE
+            and current.get('billingStatus')=='awaiting_verified_charge'):
+        return {'status':'awaiting_verified_charge','event':'one_clip_artifact_already_recorded'}
     row={**dict(current),'blobName':blob,'artifactSha256':metadata['sha256'],
         'artifactBytes':metadata['bytes'],'artifactProfile':PROFILE,
         'artifactPixelAspect':metadata['pixel_aspect'],'billingStatus':'awaiting_verified_charge'}
