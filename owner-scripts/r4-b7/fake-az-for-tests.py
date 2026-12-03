@@ -26,7 +26,7 @@ elif args[:3] == ['role', 'definition', 'list']:
     else: print(json.dumps(rows))
 elif args[:3] == ['role', 'definition', 'create']:
     d = json.load(open(opt('--role-definition')[1:]))
-    name = '11111111-aaaa-4bbb-8ccc-000000000001'
+    name = '11111111-aaaa-4bbb-8ccc-%012d' % (len(roles) + 1)
     if fault('define-wrong'): d['DataActions'] = d['DataActions'] + ['Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete']
     roles.append({'name': name, 'roleName': d['Name'], 'roleType': 'CustomRole', 'assignableScopes': d['AssignableScopes'],
                   'permissions': [{'actions': d['Actions'], 'notActions': d['NotActions'], 'dataActions': d['DataActions'], 'notDataActions': d['NotDataActions']}]})
@@ -45,7 +45,7 @@ elif args[:3] == ['role', 'assignment', 'create']:
             'roleDefinitionId': '/x/roleDefinitions/' + opt('--role'), 'scope': sc, 'condition': opt('--condition'), 'conditionVersion': '2.0'}); save(); sys.exit(1)
     r = {'id': opt('--scope') + '/providers/Microsoft.Authorization/roleAssignments/' + opt('--name'), 'name': opt('--name'),
          'principalId': opt('--assignee-object-id'), 'roleDefinitionId': '/subscriptions/x/providers/Microsoft.Authorization/roleDefinitions/' + opt('--role'),
-         'scope': opt('--scope'), 'condition': opt('--condition'), 'conditionVersion': opt('--condition-version'), 'roleDefinitionName': 'R4 B7 pilot blob writer'}
+         'scope': opt('--scope'), 'condition': opt('--condition'), 'conditionVersion': opt('--condition-version'), 'roleDefinitionName': next((r['roleName'] for r in roles if r['name'] == opt('--role')), 'unknown')}
     if fault('reverse-condition'): r['condition'] = r['condition'].replace('DateTimeLessThan', 'DateTimeGreaterThan')
     st.append(r); save()
     if fault('create-lostack'): sys.exit(1)

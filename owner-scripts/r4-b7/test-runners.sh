@@ -3,11 +3,12 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
+B2=$(ls /home/claude/b7/r4-b7-backend-a9916de.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
 reset() {
-  rm -rf "$H/r4-b7" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn" "$D/arm-calls" "$D/after-delete"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
+  rm -rf "$H/r4-b7" "$H/r4-b7-reader" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn" "$D/arm-calls" "$D/after-delete"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
   /usr/bin/python3 - "$A" <<'P'
 import json,sys
 A=sys.argv[1]
@@ -191,7 +192,7 @@ json.dump(st,open(p,"w"))
 P
 out=$(wsl collect); check "table role for another principal does not count" '[[ "$out" == *"no unconditional Storage Table Data Contributor"* ]]'
 reset; role define >/dev/null; role grant >/dev/null
-out=$(wsl collect); check "collect gate passes with grant + table role (Python step then has no Azure here)" '[[ "$out" == *"window grant on oneclip-pilot (exact ID, role, scope, condition, version): ok"* ]] && [[ "$out" != *STOPPED* ]]'
+out=$(wsl collect); check "collect gate passes with grant + table role (Python step then has no Azure here)" '[[ "$out" == *"window grant on oneclip-pilot (R4 B7 pilot blob writer; exact ID, role, scope, condition, version): ok"* ]] && [[ "$out" != *STOPPED* ]]'
 check "fresh venv is hash-locked (20 wheels) and the run dir is removed" '[[ "$out" == *"hash-locked (20 wheels)"* ]] && [ -z "$(ls -d $H/r4-b7/run.* 2>/dev/null)" ]'
 
 # --- B7-02 clean environment ----------------------------------------------------
@@ -207,4 +208,43 @@ reset; $U bash -c "mkdir -p $H/r4-b7; exec 9>$H/r4-b7/b7.lock; flock 9; sleep 6"
 out=$(role show); wait; check "concurrent B7 run refused" '[[ "$out" == *"another B7 run is in progress"* ]]'
 reset; out=$($U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh preflight $B $(printf 'c%.0s' {1..64}) $D/a10.mp4 $D/e 2>&1)
 check "bundle hash mismatch stops" '[[ "$out" == *"bundle hash differs"* ]]'
+# --- v12: read-only role kind (A20.5 settlement / A12) ---
+reset; out=$(role define-reader)
+rd=$(/usr/bin/python3 -c "import json;print([r for r in json.load(open('$D/roles.json')) if r['roleName']=='R4 B7 pilot blob reader'][0]['permissions'][0]['dataActions'])")
+check "K1 define-reader creates 'R4 B7 pilot blob reader' with blob READ only" '[[ "$out" == *"custom role defined"* ]] && [ "$rd" = "['"'"'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'"'"']" ]'
+out=$(role define-reader); check "K1 define-reader again only verifies" '[[ "$out" == *"already defined exactly as reviewed"* ]]'
+out=$(roleh grant-reader 1)
+cond=$(/usr/bin/python3 -c "import json;print([r for r in json.load(open('$D/state.json')) if r['scope']=='$C'][0]['condition'])")
+check "K2 grant-reader: receipt in ~/r4-b7-reader, condition names blob read only, writer state untouched" '[[ "$out" == *"granted until"* ]] && [ -f $H/r4-b7-reader/role-receipt.json ] && [ ! -f $H/r4-b7/role-receipt.json ] && [[ "$cond" == *"blobs/read"* ]] && [[ "$cond" != *"blobs/write"* ]] && [[ "$cond" != *"add/action"* ]]'
+rrole=$(/usr/bin/python3 -c "import json;print(json.load(open('$H/r4-b7-reader/role-receipt.json'))['role'])")
+wrole=$(/usr/bin/python3 -c "import json;print([r['name'] for r in json.load(open('$D/roles.json')) if r['roleName']=='R4 B7 pilot blob writer'] or ['none'])")
+check "K2 the reader grant uses the reader role, never the writer" '[ "$rrole" = "$(/usr/bin/python3 -c "import json;print([r for r in json.load(open(\"$D/roles.json\")) if r[\"roleName\"]==\"R4 B7 pilot blob reader\"][0][\"name\"])")" ] && [[ "$wrole" == *none* ]]'
+out=$(role grant; echo "rc=$?"); check "K3 a writer grant is refused while the reader window is open" '[[ "$out" == *"rc=78"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
+out=$(role remove-reader)
+check "K4 remove-reader deletes the exact reader ID and writes its closure record" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]] && [ ! -f $H/r4-b7-reader/role-receipt.json ] && [ -f $D/e/b7-role-receipt-closed.json ] && [ "$(n_assign)" = 0 ]'
+out=$(role remove; echo "rc=$?"); check "K4 plain remove does not see reader state" '[[ "$out" == *"no window-owned grant recorded"* ]]'
+out=$(role bogus-reader; echo "rc=$?"); check "K5 unknown reader mode refused" '[[ "$out" == *"rc=78"* ]]'
+
+# --- v12: A20.5 settle mode (needs a terminal; keys typed at hidden prompts; never logged) ---
+settle_tty() {   # types the keys only once the hidden prompt is reached (as Scott would)
+  rm -f $D/settle-done
+  ( for _ in $(seq 1 600); do
+      [ -f $D/settle-done ] && exit 0
+      if grep -q "== settle (A20.5" $D/e/b7-run-log.txt 2>/dev/null && pgrep -f one_clip_settle_cli.py >/dev/null; then
+        sleep 4; printf '%s\n' 'kbill-id:BILLSECRETxyz'; sleep 1; printf '%s\n' 'kreq-id:REQSECRETxyz'; sleep 2; exit 0; fi
+      sleep 1; done ) | timeout 900 script -qec "runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e; echo rc=\$?; touch $D/settle-done" /dev/null 2>&1
+}
+reset; out=$(timeout 300 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e </dev/null 2>&1; echo "rc=$?")
+check "S1 settle without a terminal stops before anything" '[[ "$out" == *"needs an interactive console"* ]] && [[ "$out" == *"rc=78"* ]]'
+reset; out=$(settle_tty)
+check "S2 settle with no reader window stops before the Python step" '[[ "$out" == *"settle needs the active window grant"* ]] && [[ "$out" != *"== settle (A20.5"* ]]'
+reset; role define >/dev/null; role grant >/dev/null; role define-reader >/dev/null; out=$(settle_tty)
+check "S3 a WRITER window does not satisfy settle" '[[ "$out" == *"settle needs the active window grant"* ]]'
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; out=$(settle_tty)
+res=$(cat $D/e/b7-settle-result.json 2>/dev/null)
+check "S4 with the reader window: settle runs the pinned CLI and holds offline (storage unreachable)" '[[ "$out" == *"== settle (A20.5"* ]] && [[ "$res" == *"\"status\": \"held\""* ]] && [[ "$out" == *"rc=78"* ]]'
+check "S4 the typed keys appear nowhere: screen, run log, result" '[[ "$out" != *BILLSECRET* ]] && [[ "$out" != *REQSECRET* ]] && ! grep -rq "BILLSECRET\|REQSECRET" $D/e'
+check "S4 the run log exists and holds no device-code line" '[ -s $D/e/b7-run-log.txt ] && ! grep -qi "devicelogin\|enter the code" $D/e/b7-run-log.txt'
+role remove-reader >/dev/null
+
 echo "TOTAL pass=$pass fail=$fail"

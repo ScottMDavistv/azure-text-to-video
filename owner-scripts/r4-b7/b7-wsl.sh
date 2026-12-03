@@ -1,19 +1,33 @@
 #!/usr/bin/env bash
-# R4 B7 (v6): owner-copy collect runner inside WSL Ubuntu-24.04 (decision section 8, 2026-12-02).
+# R4 B7 (v7): owner-copy collect and A20.5 settlement runner inside WSL Ubuntu-24.04 (decision section 8, 2026-12-02).
 # Called only by 0023-r4-b7-collect.ps1. Usage:
-#   b7-wsl.sh <mode: preflight|collect> <bundle.tar.gz> <bundle-sha256> <owner-file> <evidence-dir>
+#   b7-wsl.sh <mode: preflight|collect|settle> <bundle.tar.gz> <bundle-sha256> <owner-file> <evidence-dir>
+# settle (A20.5): needs the active READ-ONLY window grant ("R4 B7 pilot blob reader", >=15 min left) and
+#   the owner's table role; runs one_clip_settle_cli.py for the pinned A10 pilot with settlement enabled,
+#   every render/paid switch absent, storage pinned to the owner-collected target, and the two read-only
+#   Fal keys typed at a hidden prompt (never stored, never in the environment or the logs).
 # Order: lock, runtime, bundle -> FRESH private extraction, FRESH venv from hash-locked wheels (no cache,
 # no Fal client), owner file, then sign-in, role checks, then the Python step in a clean environment.
 # --preflight writes nothing. --collect-only writes once and needs the active, unexpired window grant.
 set -euo pipefail
+case "${1:-}" in settle) B7_KIND=reader;; *) B7_KIND=writer;; esac
 . "$(dirname "$0")/b7-common.sh"   # refuses any inherited environment (B7-02)
 A10_SHA=a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f
 A10_BYTES=979963
+PILOT_JOB=bedab896-f256-52ca-a017-7231c9c48009          # the A10 pilot (one_clip_collect.PILOT)
+PILOT_PROJECT=05b384c7-aa3f-5954-80fb-0398e3bc0aa8
+PILOT_OWNER=ab8fe50e-915b-523f-b883-e409d87c0ce6
 [ $# -eq 5 ] || stop "usage: mode bundle sha owner-file evidence-dir"
 MODE=$1; BUNDLE=$2; BUNDLE_SHA=$3; OWNER_FILE=$4; EVID=$5
-case "$MODE" in preflight|collect) ;; *) stop "mode must be preflight or collect";; esac
+case "$MODE" in preflight|collect|settle) ;; *) stop "mode must be preflight, collect or settle";; esac
 [[ "$BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]] || stop "bundle sha256 malformed"
 mkdir -p "$EVID"
+if [ "$MODE" = settle ]; then
+  # settle runs attached to the console (the key prompts need a terminal), so this script keeps its own
+  # log; device-code lines are shown on screen but never written (B7-08).
+  ( : < /dev/tty ) 2>/dev/null || stop "settle needs an interactive console for the hidden key prompts"
+  exec > >(tee >(grep --line-buffered -v -i -E 'devicelogin|enter the code' > "$EVID/b7-run-log.txt")) 2>&1
+fi
 b7_lock
 
 say "== runtime"
@@ -34,7 +48,7 @@ got=$(sha256sum "$RUN/bundle.tar.gz" | cut -d' ' -f1)
 [ "$got" = "$BUNDLE_SHA" ] || stop "bundle hash differs inside Linux ($got)"
 mkdir "$RUN/src"; tar -xzf "$RUN/bundle.tar.gz" -C "$RUN/src" --no-same-owner --no-same-permissions
 BACKEND=$RUN/src/backend
-[ -f "$BACKEND/one_clip_collect_cli.py" ] && [ -f "$RUN/src/requirements-b7.lock" ] || stop "bundle layout unexpected"
+[ -f "$BACKEND/one_clip_collect_cli.py" ] && [ -f "$BACKEND/one_clip_settle_cli.py" ] && [ -f "$RUN/src/requirements-b7.lock" ] || stop "bundle layout unexpected"
 "$PY" -I -m venv "$RUN/venv"
 # No pip config files (global, user or site), no user site-packages, no cache.
 PIP_CONFIG_FILE=/dev/null PYTHONNOUSERSITE=1 "$RUN/venv/bin/python" -I -m pip install --quiet \
@@ -69,13 +83,27 @@ for f in sys.argv[1:]:
 table_ok=$(b7_table_role_ok)
 grant=$(b7_check_receipt)
 say "table write role on VideoJobs (owner, exact scope, unconditional): $table_ok"
-say "window grant on oneclip-pilot (exact ID, role, scope, condition, version): $grant"
-if [ "$MODE" = collect ]; then
+say "window grant on oneclip-pilot ($ROLE_NAME; exact ID, role, scope, condition, version): $grant"
+if [ "$MODE" = collect ] || [ "$MODE" = settle ]; then
   [ "$table_ok" = yes ] || stop "no unconditional Storage Table Data Contributor for the owner on VideoJobs"
   case "$grant" in
     ok*) left=${grant##* }; [ "$left" -ge 15 ] || stop "window grant has under 15 minutes left";;
-    *) stop "collect needs the active window grant from 0024 ($grant)";;
+    *) stop "$MODE needs the active window grant ($grant)";;
   esac
+fi
+
+if [ "$MODE" = settle ]; then
+  say "== settle (A20.5, pinned A10 pilot; type the two READ-ONLY Fal keys at the hidden prompts)"
+  set +e
+  (cd "$BACKEND" && env -i HOME="$HOME" PATH=/usr/bin:/bin ENABLE_ONE_CLIP_SETTLEMENT=true \
+    AZURE_STORAGE_ACCOUNT=sttextvideo1794671698 \
+    "$RUN/venv/bin/python" -E -s one_clip_settle_cli.py --job-id "$PILOT_JOB" --project-id "$PILOT_PROJECT" \
+    --owner-id "$PILOT_OWNER" --enable-settlement) > "$EVID/b7-settle-result.json" </dev/tty
+  code=$?
+  set -e
+  cat "$EVID/b7-settle-result.json"
+  say "exit: $code"
+  exit $code
 fi
 
 say "== collect ($MODE)"

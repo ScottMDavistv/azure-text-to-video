@@ -1,4 +1,4 @@
-# R4 B7 shared settings and checks (v10). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# R4 B7 shared settings and checks (v12). Sourced by b7-wsl.sh and b7-role.sh; all three are
 # hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
 TENANT=773e9051-c546-4b75-9432-90f4f8242660
 OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
@@ -8,8 +8,20 @@ ACCOUNT_ID=$RG_ID/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671
 CONTAINER_SCOPE=$ACCOUNT_ID/blobServices/default/containers/oneclip-pilot
 TABLE_SCOPE=$ACCOUNT_ID/tableServices/default/tables/VideoJobs
 TABLE_ROLE_ID=0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3    # Storage Table Data Contributor (built-in)
-ROLE_NAME="R4 B7 pilot blob writer"                    # custom role: blob read/write/add only
-BLOB_ACTIONS="Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action"
+# v12 (A20.5): two role kinds, chosen by the CALLING SCRIPT (a shell variable, never the environment):
+#   writer  "R4 B7 pilot blob writer": blob read/write/add (A20.2 collect). State in ~/r4-b7.
+#   reader  "R4 B7 pilot blob reader": blob read ONLY (A20.5 settlement's stored-bytes check, A12).
+#           State in ~/r4-b7-reader, so a reader window never touches a writer receipt.
+B7_BLOB=Microsoft.Storage/storageAccounts/blobServices/containers/blobs
+case "${B7_KIND:-writer}" in
+  writer) ROLE_NAME="R4 B7 pilot blob writer"; STATE_DIR=r4-b7
+          BLOB_ACTIONS="$B7_BLOB/read $B7_BLOB/write $B7_BLOB/add/action"
+          ROLE_DESC="R4 B7: read, write and add blobs only (A10 owner-copy collect). No delete, no move, no container or control-plane actions." ;;
+  reader) ROLE_NAME="R4 B7 pilot blob reader"; STATE_DIR=r4-b7-reader
+          BLOB_ACTIONS="$B7_BLOB/read"
+          ROLE_DESC="R4 A20.5/A12: read blobs only (pilot settlement check and owner playback). No write, delete, move, container or control-plane actions." ;;
+  *) echo "STOPPED: unknown role kind"; exit 78 ;;
+esac
 # B7-02 (round 3): the PS wrappers start bash through `wsl --exec /usr/bin/env -i PATH=/usr/bin:/bin
 # LANG=C.UTF-8 /bin/bash --noprofile --norc`, so nothing inherited reaches bash startup. Refuse anything else.
 b7_require_clean_env() {
@@ -22,7 +34,7 @@ b7_require_clean_env() {
 b7_require_clean_env
 HOME=$(getent passwd "$(id -u)" | cut -d: -f6); export HOME
 [ -n "$HOME" ] && [ -d "$HOME" ] || { echo "STOPPED: no home directory"; exit 78; }
-STATE=$HOME/r4-b7
+STATE=$HOME/$STATE_DIR
 RECEIPT=$STATE/role-receipt.json
 AZ=/usr/bin/az
 PY=/usr/bin/python3.12
@@ -55,8 +67,11 @@ b7_sign_in() {  # the device code is shown on screen; the PS wrappers keep it ou
 # The exact condition text for a deadline (yyyy-mm-ddThh:mm:ssZ); the grant submits it and every
 # check compares the live assignment to it as a whole (whitespace-normalized), with version 2.0.
 b7_condition() {
-  local dl=${1%Z}.0Z A=Microsoft.Storage/storageAccounts/blobServices/containers/blobs
-  printf '%s' "((!(ActionMatches{'$A/read'}) AND !(ActionMatches{'$A/write'}) AND !(ActionMatches{'$A/add/action'})) OR (@Environment[UtcNow] DateTimeLessThan '$dl'))"
+  # Refuses every data action of the role kind once the deadline passes (writer: unchanged text).
+  local dl=${1%Z}.0Z a parts=()
+  for a in $BLOB_ACTIONS; do parts+=("!(ActionMatches{'$a'})"); done
+  local joined; joined=$(printf ' AND %s' "${parts[@]}"); joined=${joined# AND }
+  printf '%s' "(($joined) OR (@Environment[UtcNow] DateTimeLessThan '$dl'))"
 }
 
 # Writes the owner's assignments at exactly $1 (full JSON) to $2. Exit 0 only on a clean read.

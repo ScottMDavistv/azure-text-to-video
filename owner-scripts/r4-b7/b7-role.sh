@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v11): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v12): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
@@ -14,9 +14,11 @@
 #         closed before its deadline: remove exits 75 "reconcile-required" and keeps it, which also
 #         blocks a new grant. After the deadline the grant's condition makes any late assignment inert.
 set -euo pipefail
+# v12: "<mode>-reader" works on the read-only role kind (A20.5/A12); plain modes on the writer.
+case "${1:-}" in *-reader) B7_KIND=reader;; *) B7_KIND=writer;; esac
 . "$(dirname "$0")/b7-common.sh"   # refuses any inherited environment (B7-02)
 [ $# -ge 2 ] && [ $# -le 3 ] || stop "usage: show|define|grant|remove evidence-dir [hours]"
-MODE=$1; EVID=$2; HOURS=${3:-2}
+MODE=${1%-reader}; EVID=$2; HOURS=${3:-2}
 case "$MODE" in show|define|grant|remove) ;; *) stop "mode must be show, define, grant or remove";; esac
 [[ "$HOURS" =~ ^[1-4]$ ]] || stop "hours must be 1 to 4"
 mkdir -p "$EVID"
@@ -60,10 +62,10 @@ case "$MODE" in
         || stop "role definition read failed"
       [ "$existing" = 0 ] || stop "a custom role named '$ROLE_NAME' exists but differs; not changing it"
       def=$(mktemp)
-      "$PY" -I - "$def" "$ROLE_NAME" "$RG_ID" "$BLOB_ACTIONS" <<'P'
+      "$PY" -I - "$def" "$ROLE_NAME" "$RG_ID" "$BLOB_ACTIONS" "$ROLE_DESC" <<'P'
 import json, sys
 json.dump({"Name": sys.argv[2], "IsCustom": True,
-           "Description": "R4 B7: read, write and add blobs only (A10 owner-copy collect). No delete, no move, no container or control-plane actions.",
+           "Description": sys.argv[5],
            "Actions": [], "NotActions": [], "DataActions": sys.argv[4].split(), "NotDataActions": [],
            "AssignableScopes": [sys.argv[3]]}, open(sys.argv[1], "w"))
 P
@@ -72,7 +74,7 @@ P
       roleid=$(b7_role_def_id) || stop "created role does not read back exactly as reviewed"
       say "custom role defined: $roleid"
     fi
-    printf '%s\n' "mode=define" "role=$roleid" "utc=$(date -u +%FT%TZ)" > "$EVID/b7-role-define.txt" ;;
+    printf '%s\n' "mode=define" "kind=$B7_KIND" "role=$roleid" "utc=$(date -u +%FT%TZ)" > "$EVID/b7-role-define.txt" ;;
 
   grant)
     roleid=$(b7_role_def_id) || stop "custom role missing or not exactly as reviewed (run -Mode define first)"

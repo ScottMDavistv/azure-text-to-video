@@ -16,7 +16,7 @@
 param([ValidateSet('show', 'define', 'grant', 'remove')] [string] $Mode = 'show', [string] $Approve = '', [ValidateRange(1, 4)] [int] $Hours = 2)
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Pins = @{ 'r4-b7\b7-role.sh' = 'b5dd07b6a5d34cf4034d79f386d7786c3d01164462e7858ae1463c3ac39ff570'; 'r4-b7\b7-common.sh' = '898854f827b058570eb67e7330a2f20e8cbf00a35ffcf60093e5487957161cd8' }
+$Pins = @{ 'r4-b7\b7-role.sh' = '46bc64f64ecc4f5975c5e364ecc67063333f9dbdd5c8b281ffe2c3d35ff2613f'; 'r4-b7\b7-common.sh' = '681e6472c32ea28e61571fab7fcbee9d06d582e3aa596b8c89700a4b748eca88' }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
 function Stop-B7($m, $code = 78) { Write-Host "STOPPED: $m"; exit $code }

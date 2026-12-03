@@ -1,0 +1,282 @@
+# R4 B7 shared settings and checks (v12). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
+TENANT=773e9051-c546-4b75-9432-90f4f8242660
+OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
+SUB=41fbffdc-1793-44f9-b70f-220ea8a9bc6c
+RG_ID=/subscriptions/$SUB/resourceGroups/rg-textvideo-dev
+ACCOUNT_ID=$RG_ID/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
+CONTAINER_SCOPE=$ACCOUNT_ID/blobServices/default/containers/oneclip-pilot
+TABLE_SCOPE=$ACCOUNT_ID/tableServices/default/tables/VideoJobs
+TABLE_ROLE_ID=0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3    # Storage Table Data Contributor (built-in)
+# v12 (A20.5): two role kinds, chosen by the CALLING SCRIPT (a shell variable, never the environment):
+#   writer  "R4 B7 pilot blob writer": blob read/write/add (A20.2 collect). State in ~/r4-b7.
+#   reader  "R4 B7 pilot blob reader": blob read ONLY (A20.5 settlement's stored-bytes check, A12).
+#           State in ~/r4-b7-reader, so a reader window never touches a writer receipt.
+B7_BLOB=Microsoft.Storage/storageAccounts/blobServices/containers/blobs
+case "${B7_KIND:-writer}" in
+  writer) ROLE_NAME="R4 B7 pilot blob writer"; STATE_DIR=r4-b7
+          BLOB_ACTIONS="$B7_BLOB/read $B7_BLOB/write $B7_BLOB/add/action"
+          ROLE_DESC="R4 B7: read, write and add blobs only (A10 owner-copy collect). No delete, no move, no container or control-plane actions." ;;
+  reader) ROLE_NAME="R4 B7 pilot blob reader"; STATE_DIR=r4-b7-reader
+          BLOB_ACTIONS="$B7_BLOB/read"
+          ROLE_DESC="R4 A20.5/A12: read blobs only (pilot settlement check and owner playback). No write, delete, move, container or control-plane actions." ;;
+  *) echo "STOPPED: unknown role kind"; exit 78 ;;
+esac
+# B7-02 (round 3): the PS wrappers start bash through `wsl --exec /usr/bin/env -i PATH=/usr/bin:/bin
+# LANG=C.UTF-8 /bin/bash --noprofile --norc`, so nothing inherited reaches bash startup. Refuse anything else.
+b7_require_clean_env() {
+  local n
+  for n in $(compgen -e); do
+    case "$n" in PATH|LANG|PWD|OLDPWD|SHLVL|_) ;; *) printf 'STOPPED: unexpected environment variable %s (start through the 0023/0024 wrapper)\n' "$n"; exit 78;; esac
+  done
+  [ "$PATH" = /usr/bin:/bin ] || { echo "STOPPED: unexpected PATH"; exit 78; }
+}
+b7_require_clean_env
+HOME=$(getent passwd "$(id -u)" | cut -d: -f6); export HOME
+[ -n "$HOME" ] && [ -d "$HOME" ] || { echo "STOPPED: no home directory"; exit 78; }
+STATE=$HOME/$STATE_DIR
+RECEIPT=$STATE/role-receipt.json
+AZ=/usr/bin/az
+PY=/usr/bin/python3.12
+say() { printf '%s\n' "$*"; }
+stop() { say "STOPPED: $*"; exit 78; }
+
+b7_lock() {  # one B7 operation at a time on this PC (collect, preflight, define, grant, remove)
+  mkdir -p "$STATE"; chmod 700 "$STATE"
+  exec 9>"$STATE/b7.lock"
+  flock -n 9 || stop "another B7 run is in progress"
+}
+
+b7_native_az() {
+  [ -x "$AZ" ] || stop "native Linux Azure CLI not found at $AZ"
+  case "$(readlink -f "$AZ")" in /mnt/*) stop "az resolves to a Windows path; native Linux az required";; esac
+}
+
+b7_sign_in() {  # the device code is shown on screen; the PS wrappers keep it out of saved logs
+  if ! "$AZ" account show --query tenantId -o tsv 2>/dev/null | grep -qx "$TENANT"; then
+    "$AZ" login --tenant "$TENANT" --use-device-code --allow-no-subscriptions >/dev/null || stop "az login failed"
+  fi
+  "$AZ" account set --subscription "$SUB" || stop "subscription $SUB not available to this sign-in"
+  local tid oid
+  tid=$("$AZ" account show --query tenantId -o tsv); oid=$("$AZ" ad signed-in-user show --query id -o tsv)
+  [ "$tid" = "$TENANT" ] || stop "signed-in tenant is $tid, not the approved tenant"
+  [ "$oid" = "$OWNER" ] || stop "signed-in object ID is $oid, not the approved owner"
+  say "tenant: $tid"; say "object id: $oid"
+}
+
+# The exact condition text for a deadline (yyyy-mm-ddThh:mm:ssZ); the grant submits it and every
+# check compares the live assignment to it as a whole (whitespace-normalized), with version 2.0.
+b7_condition() {
+  # Refuses every data action of the role kind once the deadline passes (writer: unchanged text).
+  local dl=${1%Z}.0Z a parts=()
+  for a in $BLOB_ACTIONS; do parts+=("!(ActionMatches{'$a'})"); done
+  local joined; joined=$(printf ' AND %s' "${parts[@]}"); joined=${joined# AND }
+  printf '%s' "(($joined) OR (@Environment[UtcNow] DateTimeLessThan '$dl'))"
+}
+
+# Writes the owner's assignments at exactly $1 (full JSON) to $2. Exit 0 only on a clean read.
+b7_read_assignments() {
+  "$AZ" role assignment list --assignee "$OWNER" --scope "$1" -o json > "$2" 2>/dev/null || return 1
+  "$PY" -I -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(v,list) else 1)' "$2"
+}
+
+# B7-03 (round 5): exact-ID read (Role Assignments - Get By ID) made DIRECTLY against Azure Resource
+# Manager with Python's standard library, so the numeric HTTP status is known. The ARM token comes from
+# the signed-in native az and is passed on stdin (never in argv or the environment). Writes the
+# assignment JSON to $2 and prints:
+#   present  HTTP 200, strictly parsed (no duplicate keys anywhere), same ID, populated principal/role/scope
+#   absent   HTTP 404, strictly parsed body that is exactly {"error": {...}} with error.code exactly
+#            "RoleAssignmentNotFound" (the key appearing once)
+#   unknown  anything else: other status, network or TLS error, duplicate keys, extra keys, bad JSON
+ARM=https://management.azure.com
+# Strict JSON loader shared by every receipt and ARM parse: duplicate keys at any depth are an error.
+B7_PY_STRICT='
+import json
+def _pairs(items):
+    keys = [k for k, _ in items]
+    if len(keys) != len(set(keys)):
+        raise ValueError("duplicate key")
+    return dict(items)
+def _no_constant(name):
+    raise ValueError("nonstandard JSON constant " + name)   # NaN, Infinity, -Infinity
+def strict(text):
+    return json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
+def strict_file(path):
+    with open(path, encoding="utf-8") as f:
+        return strict(f.read())
+'
+# B7-03 (round 6): the program is passed with -c, so stdin carries ONLY the token (round 6 found a
+# heredoc had replaced the piped token). An empty token, any redirect, or a response from any URL
+# other than the exact one requested is "unknown".
+B7_ARM_READ=$B7_PY_STRICT'
+import sys, urllib.request, urllib.error
+url, out, want = sys.argv[1], sys.argv[2], sys.argv[3]
+token = sys.stdin.read().strip()
+if not token or any(c.isspace() for c in token) or not url.startswith("https://management.azure.com/"):
+    print("unknown"); sys.exit(0)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None                      # 3xx is surfaced as HTTPError -> unknown; never followed
+opener = urllib.request.build_opener(NoRedirect)
+req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+final = url
+try:
+    with opener.open(req, timeout=30) as resp:
+        status, final, body = resp.status, resp.geturl(), resp.read().decode("utf-8")
+except urllib.error.HTTPError as e:
+    status, final, body = e.code, (e.geturl() or url), e.read().decode("utf-8", "replace")
+except Exception:
+    print("unknown"); sys.exit(0)
+if final != url:
+    print("unknown"); sys.exit(0)
+try:
+    doc = strict(body)
+except Exception:
+    print("unknown"); sys.exit(0)
+if status == 200:
+    p = doc.get("properties") if isinstance(doc, dict) else None
+    if (isinstance(p, dict) and str(doc.get("id", "")).lower() == want.lower()
+            and p.get("principalId") and p.get("roleDefinitionId") and p.get("scope")):
+        with open(out, "w") as f:
+            json.dump(doc, f)
+        print("present")
+    else:
+        print("unknown")
+elif status == 404:
+    ok = (isinstance(doc, dict) and set(doc) == {"error"} and isinstance(doc["error"], dict)
+          and doc["error"].get("code") == "RoleAssignmentNotFound")
+    print("absent" if ok else "unknown")
+else:
+    print("unknown")
+'
+b7_get_assignment() {
+  local token
+  token=$("$AZ" account get-access-token --resource "$ARM/" --query accessToken -o tsv 2>/dev/null) || { echo unknown; return 0; }
+  [ -n "$token" ] || { echo unknown; return 0; }
+  printf '%s' "$token" | "$PY" -I -c "$B7_ARM_READ" "$ARM$1?api-version=2022-04-01" "$2" "$1"
+}
+
+# Exact-ID read with a few retries for a definite answer (present or absent). Prints the last state.
+b7_get_assignment_settled() {
+  local st i
+  for i in 1 2 3; do
+    st=$(b7_get_assignment "$1" "$2")
+    [ "$st" != unknown ] && { echo "$st"; return 0; }
+    sleep 5
+  done
+  echo unknown
+}
+
+# B7-03 (round 5): strict receipt check. Prints "<state> before|after" (relative to the receipt's
+# deadline) or stops (exit 78) on any malformed state, ID, deadline or clock problem.
+B7_RECEIPT_CHECK=$B7_PY_STRICT'
+import datetime, re, sys
+r = strict_file(sys.argv[1])
+if not isinstance(r, dict): sys.exit(1)
+state, i, dl = r.get("state"), r.get("id"), r.get("deadline")
+if state not in ("planned", "active"): sys.exit(1)
+prefix = sys.argv[2] + "/providers/Microsoft.Authorization/roleAssignments/"
+if not isinstance(i, str) or not i.startswith(prefix): sys.exit(1)
+import uuid
+try:
+    g = i[len(prefix):]
+    if str(uuid.UUID(g)) != g: sys.exit(1)               # canonical lowercase 8-4-4-4-12 only
+except ValueError:
+    sys.exit(1)
+if not isinstance(dl, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", dl): sys.exit(1)
+deadline = datetime.datetime.strptime(dl, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+now = datetime.datetime.now(datetime.timezone.utc)
+if now.year < 2026: sys.exit(1)          # clock obviously wrong
+print(state, "after" if now >= deadline else "before")
+'
+b7_receipt_phase() {
+  "$PY" -I -c "$B7_RECEIPT_CHECK" "$RECEIPT" "$CONTAINER_SCOPE" || { echo "STOPPED: receipt or clock could not be validated; receipt kept" >&2; exit 78; }
+}
+# Reads one field of an already validated receipt (strict parse; duplicate keys stop with 78).
+b7_receipt_field() {
+  "$PY" -I -c "$B7_PY_STRICT"'
+import sys
+print(strict_file(sys.argv[1]).get(sys.argv[2], ""))' "$RECEIPT" "$1" || { echo "STOPPED: receipt could not be parsed strictly; receipt kept" >&2; exit 78; }
+}
+
+# Atomic receipt write: JSON from argv pairs, written to a temp file then renamed.
+b7_write_receipt() {
+  "$PY" -I - "$RECEIPT" "$@" <<'P'
+import json, os, sys
+path = sys.argv[1]; kv = sys.argv[2:]
+d = dict(zip(kv[0::2], kv[1::2]))
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f); f.flush(); os.fsync(f.fileno())
+os.replace(tmp, path)
+P
+}
+
+# Verifies the custom role definition exactly; prints its GUID (role name) or stops.
+b7_role_def_id() {
+  local f; f=$(mktemp)
+  "$AZ" role definition list --name "$ROLE_NAME" --custom-role-only true -o json > "$f" 2>/dev/null || { rm -f "$f"; stop "role definition read failed"; }
+  "$PY" -I - "$f" "$RG_ID" "$BLOB_ACTIONS" <<'P' || { rm -f "$f"; stop "custom role missing or not exactly as reviewed"; }
+import json, sys
+rows = json.load(open(sys.argv[1])); rg = sys.argv[2]; want = sorted(sys.argv[3].split())
+if len(rows) != 1: sys.exit(1)
+r = rows[0]; perms = r.get("permissions") or []
+if len(perms) != 1: sys.exit(1)
+p = perms[0]
+ok = (sorted(p.get("dataActions") or []) == want and not (p.get("actions") or []) and not (p.get("notActions") or [])
+      and not (p.get("notDataActions") or []) and (r.get("assignableScopes") or []) == [rg]
+      and r.get("roleType") == "CustomRole")
+if not ok: sys.exit(1)
+print(r["name"])
+P
+  rm -f "$f"
+}
+
+# The window-owned grant, re-read from Azure BY EXACT ID and checked field by field against the
+# receipt. Prints "ok <deadline> <minutes-left>" or a reason. Never trusts the receipt alone.
+b7_check_receipt() {
+  [ -f "$RECEIPT" ] || { say "no window-owned grant recorded"; return 0; }
+  local roleid one st id deadline
+  roleid=$(b7_role_def_id) || { say "custom role missing or not exactly as reviewed"; return 0; }
+  "$PY" -I -c "$B7_RECEIPT_CHECK" "$RECEIPT" "$CONTAINER_SCOPE" >/dev/null 2>&1 || { say "receipt could not be validated strictly"; return 0; }
+  id=$(b7_receipt_field id) || { say "receipt could not be validated strictly"; return 0; }
+  deadline=$(b7_receipt_field deadline) || { say "receipt could not be validated strictly"; return 0; }
+  one=$(mktemp)
+  st=$(b7_get_assignment "$id" "$one")
+  [ "$st" = present ] || { rm -f "$one"; say "recorded grant is $st in Azure"; return 0; }
+  "$PY" -I - "$RECEIPT" "$one" "$OWNER" "$roleid" "$CONTAINER_SCOPE" "$(b7_condition "$deadline")" <<'P'
+import sys, datetime, json
+def _pairs(items):
+    keys = [k for k, _ in items]
+    if len(keys) != len(set(keys)): raise ValueError("duplicate key")
+    return dict(items)
+def _no_constant(name): raise ValueError("nonstandard JSON constant")
+strict_file = lambda path: json.loads(open(path, encoding="utf-8").read(), object_pairs_hook=_pairs, parse_constant=_no_constant)
+rec = strict_file(sys.argv[1]); r = strict_file(sys.argv[2]); owner, roleid, scope, want = sys.argv[3:7]
+p = r.get("properties") or {}
+norm = lambda s: " ".join(str(s or "").split())
+if rec.get("state") != "active":
+    print("receipt is not active"); sys.exit(0)
+if not (p.get("principalId") == owner and str(p.get("roleDefinitionId", "")).endswith("/" + roleid)
+        and p.get("scope") == scope and norm(p.get("condition")) == norm(want)
+        and str(p.get("conditionVersion")) == "2.0" and r.get("name") == rec["id"].rsplit("/", 1)[-1]):
+    print("recorded grant does not match principal, role, scope, condition and version"); sys.exit(0)
+deadline = datetime.datetime.strptime(rec["deadline"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+left = (deadline - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+print(f"ok {rec['deadline']} {int(left // 60)}" if left > 0 else "recorded grant has expired")
+P
+  rm -f "$one"
+}
+
+# Field-by-field table role check: an unconditional Storage Table Data Contributor for the
+# owner at exactly the VideoJobs scope. Prints yes or no.
+b7_table_role_ok() {
+  local live; live=$(mktemp)
+  b7_read_assignments "$TABLE_SCOPE" "$live" || { rm -f "$live"; say no; return 0; }
+  "$PY" -I -c '
+import json,sys
+rows=json.load(open(sys.argv[1])); owner,role,scope=sys.argv[2:5]
+print("yes" if any(r.get("principalId")==owner and str(r.get("roleDefinitionId","")).endswith("/"+role)
+                   and r.get("scope")==scope and not r.get("condition") for r in rows) else "no")' "$live" "$OWNER" "$TABLE_ROLE_ID" "$TABLE_SCOPE"
+  rm -f "$live"
+}

@@ -76,3 +76,27 @@
 - On a confirmed absence, remove writes a **closure record** to the evidence folder (`b7-role-receipt-closed.json`) and to state. The record holds the receipt's fields plus `state: closed`, `prior_state`, `closed` (UTC) and `final_readback`. If that write fails, the active receipt is kept (exit 78).
 - Collect window order per the review: grant → fresh read-only preflight → collect once → exact-ID remove. A12 comes later, after verified removal, with its own read-only role and approval.
 - Offline: `test-runners.sh` 70/70 (adds W1).
+
+## v12 (A20.5 settlement, one command per window: Scott's decision D-speed-1, 2026-12-03)
+- **`0025-r4-a20-settle-window.ps1 -Approve SETTLE-A10-WINDOW` [-Hours 1|2, default 1]:** one approved run for the whole window: define-reader → grant-reader → settle → remove-reader.
+  - Stops at the first problem; nothing runs after a failed define.
+  - **Remove always runs** after any grant attempt, including a failed one.
+  - Exit codes: 0 only when settled and removal is confirmed; 75 when removal needs reconciling (`-RemoveOnly -Approve SETTLE-A10-WINDOW` removes only); otherwise 78; 64 for usage errors.
+  - Evidence: `r4-evidence\a20-settle-<time>\` with `1-define`, `2-grant`, `3-settle`, `4-remove` and `window-summary.txt` (full pins).
+- **Read-only role kind:** "R4 B7 pilot blob reader" (blob **read** only, assignable in rg-textvideo-dev).
+  - `b7-role.sh <mode>-reader`; its state lives in `~/r4-b7-reader`, separate from the writer.
+  - The condition refuses reads after the deadline.
+  - The writer's condition text is byte-identical to v11.
+  - The writer role is never used for settlement, and a writer grant is refused while a reader window is open.
+- **`b7-wsl.sh settle`:**
+  - Needs the active **reader** window (at least 15 minutes left) and the owner's table role. A writer window does not count.
+  - Runs `one_clip_settle_cli.py` for the pinned A10 pilot with settlement enabled, storage pinned and every render/paid switch absent.
+  - The two read-only Fal keys are typed at hidden prompts, so it needs a console. Its log is written by bash with device-code lines filtered out.
+- **Backend `claude/r4-a20-settle` at `a9916de`, bundled as `r4-b7-backend-a9916de.tar.gz`, sha256 `7cc05b50ceeef4cb1df3c41574b8786ecb3d0cd31d9d06a7c35217862659117a`:**
+  - Settlement storage comes from `owner_file_deps` (owner- and tenant-bound; account, VideoJobs and oneclip-pilot; no `videos` default).
+  - `pilot_pin_check` runs before any Fal read or ledger write. It checks the IDs, the container, the job row's sha256/bytes/blobName and state, that the intent is bound to `01a2348b…`, and the stored bytes against the pin.
+  - `mkbundle.py` reproduces both bundles byte for byte.
+- **Offline results:**
+  - backend `test_one_clip_settle_pins.py` 15/15; full backend suite 2013 passed, 85 skipped;
+  - `test-runners.sh` 84/84, adding K1–K5 (reader kind) and S1–S4 (settle in a real pty: keys typed, never on screen or in any file; it holds at the pin check offline);
+  - PowerShell 5.1 watchers: `r4-a20-settle-mocktest` 18/18 and `r4-b7-mocktest` 29/29.
