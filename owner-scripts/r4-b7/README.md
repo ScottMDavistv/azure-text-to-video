@@ -8,3 +8,8 @@
 ## First real preflight (2026-12-03 04:18Z, Scott, read-only): exit 0, `preflight_ok`
 - Ubuntu 24.04.5, Python 3.12.3, native az 2.94.0, ffmpeg 6.1.1; tenant `773e9051-…` and object ID `d707e5a8-…` confirmed.
 - Inherited roles: Owner (subscription), Foundry User/Owner. Child-scope (table/container) assignments were not listed by that version; v2 of the runner records them, and the run log is now written as UTF-8 (5.1 Tee-Object appended UTF-16).
+
+## Second real preflight (2026-12-03 04:22Z, read-only): exit 0, `preflight_ok`
+- Child-scope roles: **Storage Table Data Contributor on `VideoJobs` only. No blob data role on `oneclip-pilot`.** Subscription Owner is control-plane only, so the collect blob write would fail (403) and leave an "uncertain" hold.
+- v3 of the runner checks this: preflight prints a NOTE; collect STOPS before the Python step unless Storage Blob Data Contributor/Owner is on the container or the account.
+- Collect therefore needs a time-bounded Storage Blob Data Contributor on `oneclip-pilot` for Scott (its own approval, removed afterwards).

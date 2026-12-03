@@ -20,7 +20,7 @@ param([ValidateSet('preflight', 'collect')] [string] $Mode = 'preflight', [strin
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
 $Pins = @{
-  'r4-b7\b7-wsl.sh' = '6d52a8bd3835a8e4f47eceff02fde9583e9ffe4086956d645ea05ab08f3368d3'
+  'r4-b7\b7-wsl.sh' = '51770e31734113d1524f62f29c3b5b4542a9cfe943eabb60441529fe36ec6332'
   'r4-b7\r4-b7-backend-c75d2d9.tar.gz' = '3e08a6d6ff77f981bdd9a93606def4425fd813e7ccd919dbcde46ce406c1f16c'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963

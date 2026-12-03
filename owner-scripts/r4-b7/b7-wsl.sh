@@ -84,6 +84,22 @@ say "== role assignments (read-only record)"
   > "$EVID/b7-role-assignments-child-scopes.json" || stop "child-scope role assignment read failed"
 say "inherited (account and above):"; cat "$EVID/b7-role-assignments.json"
 say "child scopes (tables, containers):"; cat "$EVID/b7-role-assignments-child-scopes.json"
+# Collect writes the blob with a data-plane action: control-plane Owner is not enough.
+# It needs Storage Blob Data Contributor (or Owner) on the oneclip-pilot container or the account.
+CONTAINER_ID=$STORAGE_ID/blobServices/default/containers/oneclip-pilot
+blob_ok=$(python3 -c '
+import json,sys
+rows=[r for f in sys.argv[3:] for r in json.load(open(f))]
+ok={"Storage Blob Data Contributor","Storage Blob Data Owner"}
+scopes={sys.argv[1].lower(), sys.argv[2].lower()}
+print("yes" if any(r.get("role") in ok and str(r.get("scope","")).lower() in scopes for r in rows) else "no")' \
+  "$STORAGE_ID" "$CONTAINER_ID" "$EVID/b7-role-assignments.json" "$EVID/b7-role-assignments-child-scopes.json") \
+  || stop "role check failed"
+say "blob write role on oneclip-pilot: $blob_ok"
+if [ "$blob_ok" != yes ]; then
+  [ "$MODE" = collect ] && stop "no Storage Blob Data Contributor on oneclip-pilot; the collect write would fail"
+  say "NOTE: collect will need a time-bounded Storage Blob Data Contributor on oneclip-pilot (its own approval)"
+fi
 
 say "== collect ($MODE)"
 FLAG=--preflight; [ "$MODE" = collect ] && FLAG=--collect-only
