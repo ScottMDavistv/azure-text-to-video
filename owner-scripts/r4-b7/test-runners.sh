@@ -7,7 +7,7 @@ A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvide
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
 reset() {
-  rm -rf "$H/r4-b7" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
+  rm -rf "$H/r4-b7" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn" "$D/arm-calls" "$D/after-delete"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
   /usr/bin/python3 - "$A" <<'P'
 import json,sys
 A=sys.argv[1]
@@ -86,13 +86,31 @@ role grant >/dev/null
 import json; p="/tmp/b7w/home/r4-b7/role-receipt.json"; r=json.load(open(p)); r["deadline"]="2020-01-01T00:00:00Z"; json.dump(r,open(p,"w"))
 P
 out=$(role remove); check "R4a planned + absent after its deadline closes (late assignment would be inert)" '[[ "$out" == *"confirmed absent after its deadline"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
-reset; role define >/dev/null; role grant >/dev/null; faults get-fake-notfound get-fake-notfound get-fake-notfound
-out=$(role remove); check "R4b an error that merely mentions RoleAssignmentNotFound is unknown; receipt kept, nothing deleted" '[[ "$out" == *"could not be read definitively (unknown)"* ]] && [ -f $H/r4-b7/role-receipt.json ] && [ "$(n_assign)" = 1 ]'
-faults get-fake-notfound-nested get-fake-notfound-nested get-fake-notfound-nested
-out=$(role remove); check "R4b a 404 whose TOP-LEVEL code is not RoleAssignmentNotFound is unknown" '[[ "$out" == *"(unknown)"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
-role remove >/dev/null; faults post-delete-garbage
-reset; role define >/dev/null; role grant >/dev/null; touch $D/warn; chmod 666 $D/warn
-out=$(role remove); rm -f $D/warn; check "R4b a genuine 404 with a CLI WARNING line still counts as absent" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]]'
+# --- round 5: strict receipt parsing and structured absence (HTTP status + strict body) ---
+for f in get-dup-code get-dup-error get-404-extra get-404-other get-400-mention; do
+  reset; role define >/dev/null; role grant >/dev/null; rec=$(cat $H/r4-b7/role-receipt.json)
+  faults arm-after-delete=$f
+  # the assignment is deleted by az, but every exact-ID read returns the ambiguous/foreign response
+  out=$(role remove)
+  check "R5b after delete, '$f' is not proof of absence: same receipt kept" '[[ "$out" == *"after delete the grant is unknown"* ]] && [ "$(cat $H/r4-b7/role-receipt.json)" = "$rec" ]'
+  out=$(role grant); check "R5b ... and a new grant stays blocked ($f)" '[[ "$out" == *"receipt already exists"* ]]'
+done
+reset; role define >/dev/null; faults create-fail; role grant >/dev/null; rec0=$(cat $H/r4-b7/role-receipt.json)
+for bad in "2026-13-45T99:99:99Z" "tomorrow" "" "2026-12-03 10:00:00"; do
+  /usr/bin/python3 - "$bad" <<'P'
+import json,sys; p="/tmp/b7w/home/r4-b7/role-receipt.json"; r=json.load(open(p)); r["deadline"]=sys.argv[1]; json.dump(r,open(p,"w"))
+P
+  rec=$(cat $H/r4-b7/role-receipt.json)
+  out=$(role remove; echo "rc=$?")
+  check "R5a malformed deadline '$bad': receipt kept unchanged, exit 78" '[[ "$out" == *"receipt or clock could not be validated"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(cat $H/r4-b7/role-receipt.json)" = "$rec" ]'
+done
+out=$(role grant); check "R5a ... and a new grant stays blocked" '[[ "$out" == *"receipt already exists"* ]]'
+/usr/bin/python3 - <<'P'
+import json; p="/tmp/b7w/home/r4-b7/role-receipt.json"; r=json.load(open(p)); r["state"]="weird"; r["deadline"]="2020-01-01T00:00:00Z"; json.dump(r,open(p,"w"))
+P
+out=$(role remove; echo "rc=$?"); check "R5a unknown receipt state: kept, exit 78" '[[ "$out" == *"could not be validated"* ]] && [[ "$out" == *"rc=78"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
+reset; role define >/dev/null; role grant >/dev/null; out=$(role remove)
+check "R5 control: a clean 404 RoleAssignmentNotFound after delete closes; token sent as Bearer header" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]] && grep -q "auth=yes" $D/arm-calls && ! grep -q "eyJ" $D/calls'
 
 # --- B7-01 condition and role ---------------------------------------------------
 reset; out=$(role define); check "define creates the custom role" '[[ "$out" == *"custom role defined"* ]]'

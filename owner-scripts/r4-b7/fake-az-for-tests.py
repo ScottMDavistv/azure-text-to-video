@@ -52,26 +52,14 @@ elif args[:3] == ['role', 'assignment', 'create']:
 elif args[:3] == ['role', 'assignment', 'delete']:
     if fault('delete-fail'): sys.exit(1)
     if 'post-delete-garbage' in faults: open(D + '/deleted-marker', 'w').close()
+    for f in faults:
+        if f.startswith('arm-after-delete='): open(D + '/after-delete', 'w').write(f.split('=', 1)[1])
     if not fault('delete-noop'):
         st = [r for r in st if r['id'] != opt('--ids')]; save()
-elif args[:1] == ['rest']:
-    url = opt('--url'); i = url.split('https://management.azure.com', 1)[1].split('?')[0]
-    if fault('get-unknown'): print('ERROR: (InternalServerError) transient', file=sys.stderr); sys.exit(1)
-    if fault('get-garbage') or os.path.exists(D + '/deleted-marker'): print('{"id": "%s", "properties": {}}' % i); sys.exit(0)
-    rows = [r for r in st if r['id'].lower() == i.lower()]
-    if fault('get-fake-notfound'):
-        print('ERROR: Bad Request({"error":{"code":"InvalidRequest","message":"see RoleAssignmentNotFound docs"}})', file=sys.stderr); sys.exit(1)
-    if fault('get-fake-notfound-nested'):
-        print('ERROR: Not Found({"error":{"code":"ResourceNotFound","details":[{"code":"RoleAssignmentNotFound"}]}})', file=sys.stderr); sys.exit(1)
-    if fault('get-absent-once') or not rows:
-        if os.path.exists(D + '/warn'): print('WARNING: You have 2 update(s) available.', file=sys.stderr)
-        print('ERROR: Not Found({"error":{"code":"RoleAssignmentNotFound","message":"The role assignment \'%s\' is not found."}})' % i.rsplit('/',1)[-1], file=sys.stderr); sys.exit(1)
-    r = rows[0]
-    print(json.dumps({'id': r['id'], 'name': r['name'], 'type': 'Microsoft.Authorization/roleAssignments',
-                      'properties': {k: r.get(k) for k in ('principalId', 'roleDefinitionId', 'scope', 'condition', 'conditionVersion')}}))
 elif args[:2] == ['account', 'get-access-token']:
     b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip('=')
     t = b({'alg': 'none'}) + '.' + b({'oid': OWNER, 'tid': T}) + '.sig'
-    print(json.dumps({'accessToken': t, 'expiresOn': '2099-01-01 00:00:00.000000', 'expires_on': 4070908800, 'tokenType': 'Bearer', 'tenant': T}))
+    if opt('--query') == 'accessToken': print(t)
+    else: print(json.dumps({'accessToken': t, 'expiresOn': '2099-01-01 00:00:00.000000', 'expires_on': 4070908800, 'tokenType': 'Bearer', 'tenant': T}))
 else:
     print('unexpected az ' + j, file=sys.stderr); sys.exit(2)

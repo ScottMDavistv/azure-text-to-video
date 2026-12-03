@@ -1,4 +1,4 @@
-# R4 B7 shared settings and checks (v7). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# R4 B7 shared settings and checks (v8). Sourced by b7-wsl.sh and b7-role.sh; all three are
 # hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
 TENANT=773e9051-c546-4b75-9432-90f4f8242660
 OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
@@ -65,40 +65,56 @@ b7_read_assignments() {
   "$PY" -I -c 'import json,sys; v=json.load(open(sys.argv[1])); sys.exit(0 if isinstance(v,list) else 1)' "$2"
 }
 
-# B7-03 (round 3): exact-ID read (Role Assignments - Get By ID). Writes the assignment JSON to $2 and
-# prints present, absent (only for a confirmed RoleAssignmentNotFound) or unknown (anything else).
+# B7-03 (round 5): exact-ID read (Role Assignments - Get By ID) made DIRECTLY against Azure Resource
+# Manager with Python's standard library, so the numeric HTTP status is known. The ARM token comes from
+# the signed-in native az and is passed on stdin (never in argv or the environment). Writes the
+# assignment JSON to $2 and prints:
+#   present  HTTP 200, strictly parsed (no duplicate keys anywhere), same ID, populated principal/role/scope
+#   absent   HTTP 404, strictly parsed body that is exactly {"error": {...}} with error.code exactly
+#            "RoleAssignmentNotFound" (the key appearing once)
+#   unknown  anything else: other status, network or TLS error, duplicate keys, extra keys, bad JSON
+ARM=https://management.azure.com
 b7_get_assignment() {
-  local err rc; err=$(mktemp)
-  "$AZ" rest --method get --url "https://management.azure.com$1?api-version=2022-04-01" -o json > "$2" 2> "$err"
-  rc=$?
-  if [ $rc -eq 0 ]; then
-    if "$PY" -I -c '
-import json,sys
-r=json.load(open(sys.argv[1])); p=r.get("properties") or {}
-sys.exit(0 if r.get("id","").lower()==sys.argv[2].lower() and p.get("principalId") and p.get("roleDefinitionId") and p.get("scope") else 1)' "$2" "$1" 2>/dev/null
-    then echo present; else echo unknown; fi
-  else
-    # B7-03 (round 4): absence only for the exact Get By ID 404. `az rest` reports an HTTP error as
-    # one line "ERROR: <reason phrase>(<response body>)"; require reason "Not Found" (HTTP 404) and a
-    # body whose TOP-LEVEL error code is exactly RoleAssignmentNotFound. CLI "WARNING:" lines are
-    # ignored; any other line, shape or code is unknown.
-    "$PY" -I - "$err" <<'P'
-import json, re, sys
-lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip() and not l.startswith("WARNING: ")]
-ok = False
-if len(lines) == 1:
-    m = re.fullmatch(r"ERROR: Not Found\((\{.*\})\)", lines[0])
-    if m:
-        try:
-            body = json.loads(m.group(1))
-            ok = (isinstance(body, dict) and set(body) == {"error"} and isinstance(body["error"], dict)
-                  and body["error"].get("code") == "RoleAssignmentNotFound")
-        except ValueError:
-            ok = False
-print("absent" if ok else "unknown")
+  local token
+  token=$("$AZ" account get-access-token --resource "$ARM/" --query accessToken -o tsv 2>/dev/null) || { echo unknown; return 0; }
+  [ -n "$token" ] || { echo unknown; return 0; }
+  printf '%s' "$token" | "$PY" -I - "$ARM$1?api-version=2022-04-01" "$2" "$1" <<'P'
+import json, sys, urllib.request, urllib.error
+url, out, want = sys.argv[1], sys.argv[2], sys.argv[3]
+token = sys.stdin.read().strip()
+def strict(text):
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError("duplicate key")
+        return dict(items)
+    return json.loads(text, object_pairs_hook=pairs)
+req = urllib.request.Request(url, headers={"Authorization": "Bearer " + token, "Accept": "application/json"})
+try:
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        status, body = resp.status, resp.read().decode("utf-8")
+except urllib.error.HTTPError as e:
+    status, body = e.code, e.read().decode("utf-8", "replace")
+except Exception:
+    print("unknown"); sys.exit(0)
+try:
+    doc = strict(body)
+except Exception:
+    print("unknown"); sys.exit(0)
+if status == 200:
+    p = doc.get("properties") if isinstance(doc, dict) else None
+    if (isinstance(p, dict) and str(doc.get("id", "")).lower() == want.lower()
+            and p.get("principalId") and p.get("roleDefinitionId") and p.get("scope")):
+        json.dump(doc, open(out, "w")); print("present")
+    else:
+        print("unknown")
+elif status == 404:
+    ok = (isinstance(doc, dict) and set(doc) == {"error"} and isinstance(doc["error"], dict)
+          and doc["error"].get("code") == "RoleAssignmentNotFound")
+    print("absent" if ok else "unknown")
+else:
+    print("unknown")
 P
-  fi
-  rm -f "$err"
 }
 
 # Exact-ID read with a few retries for a definite answer (present or absent). Prints the last state.
@@ -110,6 +126,23 @@ b7_get_assignment_settled() {
     sleep 5
   done
   echo unknown
+}
+
+# B7-03 (round 5): strict receipt check. Prints "<state> before|after" (relative to the receipt's
+# deadline) or stops (exit 78) on any malformed state, ID, deadline or clock problem.
+b7_receipt_phase() {
+  "$PY" -I - "$RECEIPT" "$CONTAINER_SCOPE" <<'P' || { echo "STOPPED: receipt or clock could not be validated; receipt kept" >&2; exit 78; }
+import datetime, json, re, sys
+r = json.load(open(sys.argv[1]))
+state, i, dl = r.get("state"), str(r.get("id", "")), str(r.get("deadline", ""))
+if state not in ("planned", "active"): sys.exit(1)
+if not i.startswith(sys.argv[2] + "/providers/Microsoft.Authorization/roleAssignments/"): sys.exit(1)
+if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", dl): sys.exit(1)
+deadline = datetime.datetime.strptime(dl, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+now = datetime.datetime.now(datetime.timezone.utc)
+if now.year < 2026: sys.exit(1)          # clock obviously wrong
+print(state, "after" if now >= deadline else "before")
+P
 }
 
 # Atomic receipt write: JSON from argv pairs, written to a temp file then renamed.

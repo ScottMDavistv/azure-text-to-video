@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v7): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v8): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
@@ -79,14 +79,16 @@ P
 
   remove)
     [ -f "$RECEIPT" ] || { say "no window-owned grant recorded; nothing removed"; exit 0; }
+    phase=$(b7_receipt_phase)            # stops (receipt kept) if the receipt or clock is not valid
     id=$(pyfield "$RECEIPT" id); roleid=$(pyfield "$RECEIPT" role)
     case "$id" in "$CONTAINER_SCOPE"/providers/Microsoft.Authorization/roleAssignments/*) ;; *) stop "receipt ID is not at the container scope; receipt kept";; esac
     st=$(b7_get_assignment_settled "$id" "$LIVE")
     case "$st" in
       absent)
-        if [ "$(pyfield "$RECEIPT" state)" = planned ]; then
-          dl=$(pyfield "$RECEIPT" deadline)
-          if [ "$(date -u +%s)" -lt "$(date -u -d "$dl" +%s)" ]; then
+        phase=$(b7_receipt_phase)
+        dl=$(pyfield "$RECEIPT" deadline)
+        if [ "${phase%% *}" = planned ]; then
+          if [ "${phase##* }" != after ]; then
             say "RECONCILE-REQUIRED: the planned grant's create was never confirmed and it reads absent now,"
             say "but it could still appear before its deadline $dl. Receipt kept (new grants stay blocked)."
             say "Run -Mode remove again after $dl (or earlier: it deletes the grant if it has appeared)."
