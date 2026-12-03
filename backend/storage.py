@@ -85,8 +85,12 @@ class PrivateOneClipWriter:
         try:
             self.verify(job_id, metadata)
             return 'matching'
-        except ResourceNotFoundError:
-            return 'absent'
+        except ResourceNotFoundError as exc:
+            # B7 round 2, B7-05: only a confirmed blob-not-found is absence. A missing
+            # container (or any other not-found) propagates and holds.
+            if getattr(exc, 'error_code', None) == 'BlobNotFound':
+                return 'absent'
+            raise
         except ClipMediaRejected:
             return 'conflict'
 

@@ -166,12 +166,25 @@ def collect(source, owner_file=None, deps=None, session_factory=_session, princi
         else:
             extra = {"owner_file": owner_file}
         result = collect_pilot_clip(enabled=True, source=source, dry_run=dry_run, **deps, **extra)
-        return {"status": result["status"], "event": result["event"]}
+        out = {"status": result["status"], "event": result["event"],
+               "outcome": _OUTCOMES.get(result["event"], "held")}
+        if "target" in result:          # B7-05: keep the validated target state in the evidence
+            out["target"] = result["target"]
+        return out
     except CollectHeld as exc:
         # CollectHeld messages are fixed strings written in one_clip_collect.
-        return {"status": "held", "reason": str(exc)}
+        from one_clip_collect import OPERATOR_UNCERTAIN
+        return {"status": "held", "reason": str(exc),
+                "outcome": "uncertain" if OPERATOR_UNCERTAIN in str(exc) else "held"}
     except Exception:
-        return {"status": "held", "reason": "unexpected failure; no Fal request was sent"}
+        return {"status": "held", "reason": "unexpected failure; no Fal request was sent", "outcome": "held"}
+
+
+# B7 round 2, Q3: operator evidence names the outcome plainly.
+_OUTCOMES = {"one_clip_artifact_verified": "fresh",
+             "one_clip_artifact_already_recorded": "already_recorded",
+             "one_clip_collect_already_stored": "already_recorded",
+             "one_clip_collect_preflight_ok": "preflight_ok"}
 
 
 class FixedParser(argparse.ArgumentParser):
