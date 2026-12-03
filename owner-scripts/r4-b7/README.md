@@ -45,3 +45,8 @@
 - **B7-04/B7-05/B7-06 (backend):** preflight returns `container_read: ok` (Get Container Properties succeeded through the owner's existing access); a conflict hold carries `target: conflict`; any hold after a possible write is reported as uncertain with the read-only reconciliation instruction.
 - Bundle `r4-b7-backend-e83bade.tar.gz`, sha256 `99fdb07d433e388b90137960e4120dc37daa2321d5a478a9e025673b2176a7f7`.
 - Offline: `test-runners.sh` 37/37 (run as a dedicated non-root user with a clean environment), including the two reproduced receipt-loss cases (R3a, R3b). Watcher 2026-12-03 14:44Z: 28/28 on PowerShell 5.1.
+
+## v7 (answers ChatGPT's B7 round 4 on 6c0b021: the two remaining B7-03 closure cases)
+- **Absence proof:** `absent` only when `az rest` reports exactly one error line `ERROR: Not Found(<body>)` (HTTP 404 reason phrase) and the body's top-level object is `{"error": {...}}` with `code == "RoleAssignmentNotFound"`. CLI `WARNING:` lines are ignored; any other text, reason, shape or code (including a different error that mentions RoleAssignmentNotFound, or a nested one) is `unknown`, and the receipt is kept.
+- **Planned grants:** a receipt whose create was never confirmed is never closed before its deadline. Remove then exits **75 (reconcile-required)** with the receipt kept, which also blocks a new grant; it still deletes the grant if it has appeared. After the deadline, a confirmed absence closes it (any late assignment is inert by its condition).
+- Offline: `test-runners.sh` 44/44, including R4a (both initial reads miss the assignment) and R4b (look-alike error text). Watcher 2026-12-03 15:29Z: 29/29 on PowerShell 5.1 (adds exit-75 passthrough).

@@ -7,7 +7,7 @@ A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvide
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
 reset() {
-  rm -rf "$H/r4-b7" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
+  rm -rf "$H/r4-b7" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
   /usr/bin/python3 - "$A" <<'P'
 import json,sys
 A=sys.argv[1]
@@ -45,11 +45,11 @@ json.dump(st,open("/tmp/b7w/state.json","w"))
 P
 wait
 check "R1 failed create never adopts another writer's assignment" '[[ "$out" == *"Receipt kept as planned"* ]]'
-out=$(role remove); check "R1 remove settles the planned receipt and leaves the other assignment" '[[ "$out" == *"confirmed absent"* ]] && [ "$(n_assign)" = 1 ]'
+out=$(role remove); check "R1 remove keeps the planned receipt (RECONCILE-REQUIRED) and leaves the other assignment" '[[ "$out" == *"RECONCILE-REQUIRED"* ]] && [ "$(n_assign)" = 1 ]'
 
 reset; role define >/dev/null; faults create-fail-other
 out=$(role grant); check "R1 another writer's matching assignment (same role, condition) appearing during a failed create is not adopted" '[[ "$out" == *"Receipt kept as planned"* ]]'
-out=$(role remove); check "R1 and is never deleted by remove" '[[ "$out" == *"confirmed absent"* ]] && [ "$(n_assign)" = 1 ]'
+out=$(role remove); check "R1 and is never deleted by remove" '[[ "$out" == *"RECONCILE-REQUIRED"* ]] && [ "$(n_assign)" = 1 ]'
 
 # --- mandatory regression 2: failed-removal read-back --------------------------
 reset; role define >/dev/null; role grant >/dev/null
@@ -72,7 +72,27 @@ out=$(role remove); check "R3c transient read errors before delete keep the rece
 out=$(role remove); check "R3c later remove succeeds" '[[ "$out" == *"removed (confirmed"* ]] && [ "$(n_assign)" = 0 ]'
 reset; role define >/dev/null; faults create-fail
 out=$(role grant); check "R3d failed create keeps a planned receipt (not closed by grant)" '[[ "$out" == *"Receipt kept as planned"* ]]'
-out=$(role remove); check "R3d remove confirms absence by exact ID and closes" '[[ "$out" == *"confirmed absent"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
+out=$(role remove); check "R3d remove of a never-confirmed planned grant is RECONCILE-REQUIRED before its deadline" '[[ "$out" == *"RECONCILE-REQUIRED"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
+
+# --- round 4: the two remaining closure cases -----------------------------------
+reset; role define >/dev/null; faults create-lostack get-absent-once get-absent-once
+out=$(role grant); out2=$(role remove; echo "rc=$?")
+check "R4a planned grant + reads that miss it: remove says RECONCILE-REQUIRED (exit 75), keeps receipt" '[[ "$out2" == *"RECONCILE-REQUIRED"* ]] && [[ "$out2" == *"rc=75"* ]] && grep -q planned $H/r4-b7/role-receipt.json'
+out=$(role grant); check "R4a and a new grant stays blocked" '[[ "$out" == *"receipt already exists (planned)"* ]]'
+out=$(role remove); check "R4a once reads see it, remove deletes it and closes" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]] && [ "$(n_assign)" = 0 ] && [ ! -f $H/r4-b7/role-receipt.json ]'
+reset; role define >/dev/null; faults create-fail
+role grant >/dev/null
+/usr/bin/python3 - <<'P'
+import json; p="/tmp/b7w/home/r4-b7/role-receipt.json"; r=json.load(open(p)); r["deadline"]="2020-01-01T00:00:00Z"; json.dump(r,open(p,"w"))
+P
+out=$(role remove); check "R4a planned + absent after its deadline closes (late assignment would be inert)" '[[ "$out" == *"confirmed absent after its deadline"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
+reset; role define >/dev/null; role grant >/dev/null; faults get-fake-notfound get-fake-notfound get-fake-notfound
+out=$(role remove); check "R4b an error that merely mentions RoleAssignmentNotFound is unknown; receipt kept, nothing deleted" '[[ "$out" == *"could not be read definitively (unknown)"* ]] && [ -f $H/r4-b7/role-receipt.json ] && [ "$(n_assign)" = 1 ]'
+faults get-fake-notfound-nested get-fake-notfound-nested get-fake-notfound-nested
+out=$(role remove); check "R4b a 404 whose TOP-LEVEL code is not RoleAssignmentNotFound is unknown" '[[ "$out" == *"(unknown)"* ]] && [ -f $H/r4-b7/role-receipt.json ]'
+role remove >/dev/null; faults post-delete-garbage
+reset; role define >/dev/null; role grant >/dev/null; touch $D/warn; chmod 666 $D/warn
+out=$(role remove); rm -f $D/warn; check "R4b a genuine 404 with a CLI WARNING line still counts as absent" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]]'
 
 # --- B7-01 condition and role ---------------------------------------------------
 reset; out=$(role define); check "define creates the custom role" '[[ "$out" == *"custom role defined"* ]]'

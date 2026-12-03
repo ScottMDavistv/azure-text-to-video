@@ -15,7 +15,7 @@ if (-not (Test-Path -LiteralPath $a10Real)) { Write-Output "STOPPED: real A10 co
 $results = Join-Path $here 'results'
 if (Test-Path $results) { Remove-Item -LiteralPath $results -Recurse -Force }
 New-Item -ItemType Directory -Path $results | Out-Null
-$lines = @("0023/0024 B7 v6 collect and blob-role mocked test, Windows PowerShell $($PSVersionTable.PSVersion)", '')
+$lines = @("0023/0024 B7 v7 collect and blob-role mocked test, Windows PowerShell $($PSVersionTable.PSVersion)", '')
 foreach ($n in ($expected.Keys | Sort-Object)) { $lines += "  $n sha256 $($expected[$n])" }
 $lines += ''
 $pass = 0; $fail = 0
@@ -34,7 +34,7 @@ $cases = @(
   @('sh-tampered', 78, $false, ''), @('bundle-tampered', 78, $false, ''), @('bundle-missing', 78, $false, ''),
   @('a10-wrong-bytes', 78, $false, ''), @('a10-missing', 78, $false, ''), @('a10-one-byte-short', 78, $false, ''),
   @('role-show', 0, $true, 'show'), @('role-define', 0, $true, 'define'), @('role-define-no-approve', 64, $false, ''), @('role-grant-no-approve', 64, $false, ''), @('role-grant-wrong', 64, $false, ''),
-  @('role-grant', 0, $true, 'grant'), @('role-grant-3h', 0, $true, 'grant'), @('role-grant-5h', 1, $false, ''), @('role-remove-no-approve', 64, $false, ''), @('role-remove', 0, $true, 'remove'),
+  @('role-grant', 0, $true, 'grant'), @('role-grant-3h', 0, $true, 'grant'), @('role-grant-5h', 1, $false, ''), @('role-remove-no-approve', 64, $false, ''), @('role-remove', 0, $true, 'remove'), @('role-reconcile', 75, $true, 'remove'),
   @('role-sh-tampered', 78, $false, ''), @('common-tampered', 78, $false, ''), @('role-common-tampered', 78, $false, ''), @('role-held', 78, $true, 'grant')
 )
 foreach ($c in $cases) {

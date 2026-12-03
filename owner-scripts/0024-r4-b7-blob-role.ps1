@@ -11,11 +11,12 @@
 # expires even if remove never runs. Grant refuses if any matching assignment already exists; remove deletes
 # only the assignment ID that grant recorded. Grant and remove are each Scott's separate approval. One role, one principal (d707e5a8-...), one scope
 # (.../containers/oneclip-pilot). Grant is idempotent; remove deletes only matching assignments by ID and
-# checks they are gone. Evidence goes to r4-evidence\b7-role-<mode>-<time>\. Exit 0 ok, 78 stopped, 64 usage.
+# checks they are gone. Evidence goes to r4-evidence\b7-role-<mode>-<time>\. Exit 0 ok, 78 stopped, 64 usage,
+# 75 reconcile-required (remove of a never-confirmed planned grant before its deadline; run remove again).
 param([ValidateSet('show', 'define', 'grant', 'remove')] [string] $Mode = 'show', [string] $Approve = '', [ValidateRange(1, 4)] [int] $Hours = 2)
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Pins = @{ 'r4-b7\b7-role.sh' = '7953e50ced70f34e3c71201ca1214a856995e2a74012d48d4e1061e5a2e40f17'; 'r4-b7\b7-common.sh' = 'c8c5aff7841f5dcca7ed4689bdf98361a19b9eb864b4e5970bce8943137a932a' }
+$Pins = @{ 'r4-b7\b7-role.sh' = 'a08abde932dbfc4740215a64c7f8966f0ac94cbaae5456687d65b94ae83f6147'; 'r4-b7\b7-common.sh' = '8430d8e475e206093278f4c05aabd0cacabbe19744a57ba48a46812fb8e85c10' }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
 function Stop-B7($m, $code = 78) { Write-Host "STOPPED: $m"; exit $code }

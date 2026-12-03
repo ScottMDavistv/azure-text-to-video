@@ -23,6 +23,7 @@ switch ($Scenario) {
   'role-common-tampered'  { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode grant -Approve 'GRANT-BLOB-ROLE' }
   'role-remove-no-approve' { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode remove -Approve 'GRANT-BLOB-ROLE' }
   'role-remove'           { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode remove -Approve 'REMOVE-BLOB-ROLE' }
+  'role-reconcile'        { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode remove -Approve 'REMOVE-BLOB-ROLE' }
   'role-sh-tampered'      { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode grant -Approve 'GRANT-BLOB-ROLE' }
   'role-held'             { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode grant -Approve 'GRANT-BLOB-ROLE' }
   default                 { & $script }

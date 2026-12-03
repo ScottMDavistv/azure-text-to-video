@@ -59,8 +59,13 @@ elif args[:1] == ['rest']:
     if fault('get-unknown'): print('ERROR: (InternalServerError) transient', file=sys.stderr); sys.exit(1)
     if fault('get-garbage') or os.path.exists(D + '/deleted-marker'): print('{"id": "%s", "properties": {}}' % i); sys.exit(0)
     rows = [r for r in st if r['id'].lower() == i.lower()]
+    if fault('get-fake-notfound'):
+        print('ERROR: Bad Request({"error":{"code":"InvalidRequest","message":"see RoleAssignmentNotFound docs"}})', file=sys.stderr); sys.exit(1)
+    if fault('get-fake-notfound-nested'):
+        print('ERROR: Not Found({"error":{"code":"ResourceNotFound","details":[{"code":"RoleAssignmentNotFound"}]}})', file=sys.stderr); sys.exit(1)
     if fault('get-absent-once') or not rows:
-        print("ERROR: (RoleAssignmentNotFound) The role assignment '%s' is not found." % i.rsplit('/',1)[-1], file=sys.stderr); sys.exit(1)
+        if os.path.exists(D + '/warn'): print('WARNING: You have 2 update(s) available.', file=sys.stderr)
+        print('ERROR: Not Found({"error":{"code":"RoleAssignmentNotFound","message":"The role assignment \'%s\' is not found."}})' % i.rsplit('/',1)[-1], file=sys.stderr); sys.exit(1)
     r = rows[0]
     print(json.dumps({'id': r['id'], 'name': r['name'], 'type': 'Microsoft.Authorization/roleAssignments',
                       'properties': {k: r.get(k) for k in ('principalId', 'roleDefinitionId', 'scope', 'condition', 'conditionVersion')}}))

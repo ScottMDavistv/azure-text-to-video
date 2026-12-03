@@ -7,6 +7,7 @@ function global:wsl {
   Add-Content -LiteralPath (Join-Path $global:Work 'wsl-args.txt') -Value ($args -join "`n")
   Add-Content -LiteralPath (Join-Path $global:Work 'wsl-args.txt') -Value '----'
   switch -Wildcard ($global:Scenario) {
+    '*reconcile*' { 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code FAKE12345 to authenticate.'; 'RECONCILE-REQUIRED: the planned grant was never confirmed'; $global:LASTEXITCODE = 75 }
     '*held*' { 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code FAKE12345 to authenticate.'; 'STOPPED: owner file is not the A10 clip'; $global:LASTEXITCODE = 78 }
     default  { 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code FAKE12345 to authenticate.'; '== runtime'; 'os: Ubuntu 24.04.5 LTS'; '{"event": "one_clip_collect_preflight_ok", "status": "preflight_ok"}'; 'exit: 0'; $global:LASTEXITCODE = 0 }
   }

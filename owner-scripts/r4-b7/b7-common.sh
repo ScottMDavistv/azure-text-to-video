@@ -1,4 +1,4 @@
-# R4 B7 shared settings and checks (v6). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# R4 B7 shared settings and checks (v7). Sourced by b7-wsl.sh and b7-role.sh; all three are
 # hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
 TENANT=773e9051-c546-4b75-9432-90f4f8242660
 OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
@@ -77,8 +77,26 @@ import json,sys
 r=json.load(open(sys.argv[1])); p=r.get("properties") or {}
 sys.exit(0 if r.get("id","").lower()==sys.argv[2].lower() and p.get("principalId") and p.get("roleDefinitionId") and p.get("scope") else 1)' "$2" "$1" 2>/dev/null
     then echo present; else echo unknown; fi
-  elif grep -q 'RoleAssignmentNotFound' "$err"; then echo absent
-  else echo unknown
+  else
+    # B7-03 (round 4): absence only for the exact Get By ID 404. `az rest` reports an HTTP error as
+    # one line "ERROR: <reason phrase>(<response body>)"; require reason "Not Found" (HTTP 404) and a
+    # body whose TOP-LEVEL error code is exactly RoleAssignmentNotFound. CLI "WARNING:" lines are
+    # ignored; any other line, shape or code is unknown.
+    "$PY" -I - "$err" <<'P'
+import json, re, sys
+lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip() and not l.startswith("WARNING: ")]
+ok = False
+if len(lines) == 1:
+    m = re.fullmatch(r"ERROR: Not Found\((\{.*\})\)", lines[0])
+    if m:
+        try:
+            body = json.loads(m.group(1))
+            ok = (isinstance(body, dict) and set(body) == {"error"} and isinstance(body["error"], dict)
+                  and body["error"].get("code") == "RoleAssignmentNotFound")
+        except ValueError:
+            ok = False
+print("absent" if ok else "unknown")
+P
   fi
   rm -f "$err"
 }

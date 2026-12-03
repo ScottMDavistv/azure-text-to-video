@@ -21,7 +21,7 @@ $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
 $Pins = @{
   'r4-b7\b7-wsl.sh' = 'f8bdbaa5da2676ee070a11355f85f9b73d335a45105e13b815c203d4f9298ffd'
-  'r4-b7\b7-common.sh' = 'c8c5aff7841f5dcca7ed4689bdf98361a19b9eb864b4e5970bce8943137a932a'
+  'r4-b7\b7-common.sh' = '8430d8e475e206093278f4c05aabd0cacabbe19744a57ba48a46812fb8e85c10'
   'r4-b7\r4-b7-backend-e83bade.tar.gz' = '99fdb07d433e388b90137960e4120dc37daa2321d5a478a9e025673b2176a7f7'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963

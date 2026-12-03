@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v6): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v7): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
@@ -9,7 +9,10 @@
 #         reads only that exact ID (Get By ID). It never closes the receipt: if the grant is not
 #         confirmed present, the receipt stays "planned" and remove settles it.
 # remove: reads the receipt's exact ID; deletes it only if present and ours; closes the receipt only
-#         on a confirmed RoleAssignmentNotFound. Any failed, unparseable or ambiguous read keeps it.
+#         on a confirmed RoleAssignmentNotFound (exact HTTP 404 + top-level code). Any failed,
+#         unparseable or ambiguous read keeps it. A PLANNED receipt (create never confirmed) is not
+#         closed before its deadline: remove exits 75 "reconcile-required" and keeps it, which also
+#         blocks a new grant. After the deadline the grant's condition makes any late assignment inert.
 set -euo pipefail
 . "$(dirname "$0")/b7-common.sh"   # refuses any inherited environment (B7-02)
 [ $# -ge 2 ] && [ $# -le 3 ] || stop "usage: show|define|grant|remove evidence-dir [hours]"
@@ -80,7 +83,20 @@ P
     case "$id" in "$CONTAINER_SCOPE"/providers/Microsoft.Authorization/roleAssignments/*) ;; *) stop "receipt ID is not at the container scope; receipt kept";; esac
     st=$(b7_get_assignment_settled "$id" "$LIVE")
     case "$st" in
-      absent) close_receipt; say "recorded grant is confirmed absent (RoleAssignmentNotFound); receipt closed"; st=done ;;
+      absent)
+        if [ "$(pyfield "$RECEIPT" state)" = planned ]; then
+          dl=$(pyfield "$RECEIPT" deadline)
+          if [ "$(date -u +%s)" -lt "$(date -u -d "$dl" +%s)" ]; then
+            say "RECONCILE-REQUIRED: the planned grant's create was never confirmed and it reads absent now,"
+            say "but it could still appear before its deadline $dl. Receipt kept (new grants stay blocked)."
+            say "Run -Mode remove again after $dl (or earlier: it deletes the grant if it has appeared)."
+            exit 75
+          fi
+          close_receipt; say "planned grant confirmed absent after its deadline $dl (any late assignment is inert); receipt closed"
+        else
+          close_receipt; say "recorded grant is confirmed absent (RoleAssignmentNotFound); receipt closed"
+        fi
+        st=done ;;
       present) ;;
       *) stop "the recorded grant could not be read definitively ($st); receipt kept" ;;
     esac
