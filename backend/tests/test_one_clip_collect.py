@@ -636,7 +636,8 @@ def test_preflight_runs_every_read_check_and_writes_nothing(pilot_state, clip, t
     before = {k: dict(v) for k, v in args["jobs_table"].rows.items()}
     calls = len(wire.calls)
     result, container = run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True)
-    assert result == {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok", "target": "absent"}
+    assert result == {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok", "target": "absent",
+                      "container_read": "ok"}
     assert container.writes == 0 and container.data is None
     assert {k: dict(v) for k, v in args["jobs_table"].rows.items()} == before
     assert len(wire.calls) == calls
@@ -753,3 +754,60 @@ def test_cli_labels_an_uncertain_hold(monkeypatch):
     monkeypatch.setattr(collect, "collect_pilot_clip", uncertain)
     result = _cli.collect("owner-collected", "/x.mp4", deps={}, principal_oid=OWNER_OID)
     assert result["status"] == "held" and result["outcome"] == "uncertain"
+
+
+# --- B7 review round 3: B7-05 structured conflict, B7-06 post-write holds, B7-04 container read --
+
+def test_conflict_hold_carries_a_structured_target(pilot_state, clip, tmp_path, monkeypatch):
+    args, _, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    other = Container()
+    other.data = clip[:-1] + bytes([clip[-1] ^ 1])
+    with pytest.raises(collect.CollectHeld) as info:
+        run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True, container=other)
+    assert info.value.target == "conflict"
+    monkeypatch.setattr(collect, "preflight", lambda *a, **k: None)
+
+    def raising(**k):
+        raise info.value
+    monkeypatch.setattr(collect, "collect_pilot_clip", raising)
+    result = _cli.collect("owner-collected", "/x.mp4", deps={}, principal_oid=OWNER_OID, dry_run=True)
+    assert result["status"] == "held" and result["target"] == "conflict" and result["outcome"] == "held"
+
+
+def test_a_typed_hold_after_a_possible_write_becomes_uncertain(pilot_state, clip, tmp_path):
+    # Upload succeeds, then the credential refuses during the read-back.
+    args, _, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+
+    class CredentialFailsAfterUpload(Container):
+        def download_blob(self):
+            if self.writes:
+                raise collect.CollectHeld("Signed-in tenant is not the approved tenant")
+            return super().download_blob()
+    box = CredentialFailsAfterUpload()
+    with pytest.raises(collect.CollectHeld) as info:
+        run(args, pilot, source="owner-collected", owner_file=str(copy), container=box)
+    assert box.writes == 1
+    assert collect.OPERATOR_UNCERTAIN in str(info.value)
+
+
+def test_a_typed_hold_before_any_write_stays_an_ordinary_hold(pilot_state, clip, tmp_path):
+    args, _, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    public = Container()
+    public.get_container_properties = lambda: {"public_access": "blob"}
+    with pytest.raises(collect.CollectHeld) as info:
+        run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True, container=public)
+    assert collect.OPERATOR_UNCERTAIN not in str(info.value)
+
+
+def test_preflight_reports_the_container_read_explicitly(pilot_state, clip, tmp_path):
+    args, _, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    result, _ = run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True)
+    assert result["container_read"] == "ok"

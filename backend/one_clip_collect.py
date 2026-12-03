@@ -63,7 +63,10 @@ def preflight(environ=None):
 
 
 class CollectHeld(RuntimeError):
-    pass
+    """A fixed-text hold. `target` (B7-05) carries a structured target state when known."""
+    def __init__(self, message, target=None):
+        super().__init__(message)
+        self.target = target
 
 
 def collect_enabled(environ=None):
@@ -141,7 +144,11 @@ def collect_pilot_clip(*, enabled=False, source, jobs_table, finance_table, subm
                         authorize_job=authorize_job, artifact_writer=artifact_writer,
                         media_url=media_url, media_session=media_session,
                         owner_file=owner_file, environ=environ, pilot=pilot, dry_run=dry_run)
-    except CollectHeld:
+    except CollectHeld as held:
+        # B7 round 3, B7-06: once a write may have happened, no hold is "ordinary":
+        # it is uncertain and needs read-only reconciliation.
+        if stored_attempted and OPERATOR_UNCERTAIN not in str(held):
+            raise CollectHeld("Collect held; " + OPERATOR_UNCERTAIN, target=held.target) from None
         raise
     except CollectSourceGap as gap:
         raise CollectHeld(str(gap) + ". " + OPERATOR_GAP) from None
@@ -214,8 +221,11 @@ def _collect(*, stored_attempted, enabled, source, jobs_table, finance_table, su
         # B7-05: read the exact target. A different blob already there is a conflict.
         target = artifact_writer.target_state(job_id, {"sha256": pilot["sha256"], "bytes": pilot["bytes"]})
         if target == "conflict":
-            raise CollectHeld("A different blob already exists at the pilot target")
-        return {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok", "target": target}
+            raise CollectHeld("A different blob already exists at the pilot target", target="conflict")
+        # B7-04: the private-container check above is a Get Container Properties call; it
+        # succeeding proves the owner's existing access supplies containers/read.
+        return {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok", "target": target,
+                "container_read": "ok"}
     stored_attempted.append(True)
     return persist_verified_bytes(
         job_id=job_id, project_id=project_id, owner_id=owner_id, expected=expected,
