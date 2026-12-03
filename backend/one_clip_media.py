@@ -403,6 +403,12 @@ def persist_one_clip(*,job_id,project_id,owner_id,expected,jobs_table,authorize_
 _ABSENT=object()
 
 
+def _already_recorded(row,metadata,profile):
+    return (bool(row.get('blobName')) and row.get('artifactSha256')==metadata['sha256']
+            and row.get('artifactBytes')==metadata['bytes'] and row.get('artifactProfile')==profile
+            and row.get('billingStatus')=='awaiting_verified_charge')
+
+
 def persist_verified_bytes(*,job_id,project_id,owner_id,expected,jobs_table,authorize_job,data,writer,
                            provider_file_size=_ABSENT,artifact_source=None):
     """Validate bytes, store them privately once, and record the verified artifact.
@@ -422,16 +428,20 @@ def persist_verified_bytes(*,job_id,project_id,owner_id,expected,jobs_table,auth
     current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if current.get('status')!='processing' or binding(current)!=expected:
         raise OneClipHeld('Job changed before persistence')
+    # B7 round 2, B7-06: an identical artifact already committed is verified read-only
+    # and returned; no second upload is attempted.
+    if _already_recorded(current,metadata,PROFILE):
+        if writer.verify(job_id,{'sha256':metadata['sha256'],'bytes':metadata['bytes']})!=current['blobName']:
+            raise OneClipHeld('Recorded artifact does not verify')
+        return {'status':'awaiting_verified_charge','event':'one_clip_artifact_already_recorded'}
     blob=writer(job_id,data,metadata)
     current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if current.get('status')!='processing' or binding(current)!=expected:
         raise OneClipHeld('Job changed after persistence')
     if current.get('blobName') and (current['blobName']!=blob or current.get('artifactSha256')!=metadata['sha256']):
         raise OneClipHeld('Artifact conflict')
-    # B7-06: an identical artifact already committed by an overlapping run is a no-op.
-    if (current.get('blobName')==blob and current.get('artifactSha256')==metadata['sha256']
-            and current.get('artifactBytes')==metadata['bytes'] and current.get('artifactProfile')==PROFILE
-            and current.get('billingStatus')=='awaiting_verified_charge'):
+    # B7-06: an identical artifact committed by an overlapping run meanwhile is a no-op.
+    if current.get('blobName')==blob and _already_recorded(current,metadata,PROFILE):
         return {'status':'awaiting_verified_charge','event':'one_clip_artifact_already_recorded'}
     row={**dict(current),'blobName':blob,'artifactSha256':metadata['sha256'],
         'artifactBytes':metadata['bytes'],'artifactProfile':PROFILE,
