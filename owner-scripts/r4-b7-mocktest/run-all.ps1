@@ -15,7 +15,7 @@ if (-not (Test-Path -LiteralPath $a10Real)) { Write-Output "STOPPED: real A10 co
 $results = Join-Path $here 'results'
 if (Test-Path $results) { Remove-Item -LiteralPath $results -Recurse -Force }
 New-Item -ItemType Directory -Path $results | Out-Null
-$lines = @("0023/0024 B7 collect and blob-role mocked test, Windows PowerShell $($PSVersionTable.PSVersion)", '')
+$lines = @("0023/0024 B7 v5 collect and blob-role mocked test, Windows PowerShell $($PSVersionTable.PSVersion)", '')
 foreach ($n in ($expected.Keys | Sort-Object)) { $lines += "  $n sha256 $($expected[$n])" }
 $lines += ''
 $pass = 0; $fail = 0
@@ -33,7 +33,7 @@ $cases = @(
   @('collect-approved', 0, $true, 'collect'), @('bad-mode', 1, $false, ''),
   @('sh-tampered', 78, $false, ''), @('bundle-tampered', 78, $false, ''), @('bundle-missing', 78, $false, ''),
   @('a10-wrong-bytes', 78, $false, ''), @('a10-missing', 78, $false, ''), @('a10-one-byte-short', 78, $false, ''),
-  @('role-show', 0, $true, 'show'), @('role-grant-no-approve', 64, $false, ''), @('role-grant-wrong', 64, $false, ''),
+  @('role-show', 0, $true, 'show'), @('role-define', 0, $true, 'define'), @('role-define-no-approve', 64, $false, ''), @('role-grant-no-approve', 64, $false, ''), @('role-grant-wrong', 64, $false, ''),
   @('role-grant', 0, $true, 'grant'), @('role-grant-3h', 0, $true, 'grant'), @('role-grant-5h', 1, $false, ''), @('role-remove-no-approve', 64, $false, ''), @('role-remove', 0, $true, 'remove'),
   @('role-sh-tampered', 78, $false, ''), @('common-tampered', 78, $false, ''), @('role-common-tampered', 78, $false, ''), @('role-held', 78, $true, 'grant')
 )
@@ -45,7 +45,7 @@ foreach ($c in $cases) {
   New-Item -ItemType Directory -Path (Join-Path $work 'pilot-output') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0023-r4-b7-collect.ps1') -Destination $ps
   Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-wsl.sh') -Destination (Join-Path $ps 'r4-b7')
-  Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\r4-b7-backend-a12cb8a.tar.gz') -Destination (Join-Path $ps 'r4-b7')
+  Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\r4-b7-backend-081e434.tar.gz') -Destination (Join-Path $ps 'r4-b7')
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0024-r4-b7-blob-role.ps1') -Destination $ps
   Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-role.sh') -Destination (Join-Path $ps 'r4-b7')
   Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-common.sh') -Destination (Join-Path $ps 'r4-b7')
@@ -56,8 +56,8 @@ foreach ($c in $cases) {
     'role-sh-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
     'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
     'role-common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
-    'bundle-tampered'  { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-a12cb8a.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-a12cb8a.tar.gz'), $b) }
-    'bundle-missing'   { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-a12cb8a.tar.gz') }
+    'bundle-tampered'  { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-081e434.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-081e434.tar.gz'), $b) }
+    'bundle-missing'   { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-081e434.tar.gz') }
     'a10-wrong-bytes'  { $b = [IO.File]::ReadAllBytes($a10); $b[5000] = $b[5000] -bxor 1; [IO.File]::WriteAllBytes($a10, $b) }
     'a10-missing'      { Remove-Item -LiteralPath $a10 }
     'a10-one-byte-short' { $b = [IO.File]::ReadAllBytes($a10); [IO.File]::WriteAllBytes($a10, $b[0..($b.Length - 2)]) }
@@ -85,7 +85,7 @@ foreach ($c in $cases) {
     $a = @((Get-Content -LiteralPath $wslFile) | Where-Object { $_ -ne '----' })
     $ws = '/mnt/' + $work.Substring(0,1).ToLowerInvariant() + '/' + ($work.Substring(3) -replace '\\', '/')
     $want = @('-d', 'Ubuntu-24.04', '--', 'bash', "$ws/Powershell Scripts/r4-b7/b7-wsl.sh", $wantMode,
-              "$ws/Powershell Scripts/r4-b7/r4-b7-backend-a12cb8a.tar.gz", '41616117e4c5a23b339c5c724bb484f0b3333750eefcc4a8979031d254e293e1',
+              "$ws/Powershell Scripts/r4-b7/r4-b7-backend-081e434.tar.gz", 'd69eabd8e088feb6c5e31bcb3906dda5f6756bc5c21ded3fd054bbd94c2f1873',
               "$ws/pilot-output/r3-a10-paid-bedab896.mp4")
     for ($i = 0; $i -lt $want.Count; $i++) { if ($a[$i] -cne $want[$i]) { $problems += "arg $i '$($a[$i])' expected '$($want[$i])'" } }
     if ($a.Count -ne 10 -or $a[9] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/b7-$wantMode-") + '\d{8}-\d{6}$')) { $problems += "evidence arg '$($a[9])'" }

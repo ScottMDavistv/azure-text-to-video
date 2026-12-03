@@ -28,3 +28,13 @@
 - **B7-08:** device-code lines are shown on screen and filtered out of the saved logs at capture time.
 - Bundle: `r4-b7-backend-a12cb8a.tar.gz` (integration `a12cb8a` backend without tests + `requirements-b7.lock`, deterministic tar), sha256 `41616117…93e1`.
 - Offline: end-to-end runs of both runners with a stateful fake `az` and real Python 3.12 + the hash-locked wheels; watcher 2026-12-03 04:52Z: 26/26 PASS on PowerShell 5.1.
+
+## v5 (answers ChatGPT's B7 round 2 on 6658662)
+- Custom role **"R4 B7 pilot blob writer"** (owner decision): data actions blobs `read`, `write`, `add/action` only; no actions, notActions or notDataActions; assignable only in `rg-textvideo-dev`. `0024 -Mode define -Approve DEFINE-B7-ROLE` creates it once or verifies it exactly; every grant re-verifies it.
+- **B7-01:** the live condition must equal the expected full condition (whitespace-normalized) for exactly those three actions with `DateTimeLessThan '<deadline>.0Z'`, and `conditionVersion` must be `2.0`.
+- **B7-03:** the grant chooses the assignment GUID and records it (state `planned`) before `az role assignment create --name <guid>`; reconciliation looks only for that exact ID. Remove verifies ownership (ID, name, principal, role, scope), deletes, and closes the receipt only after a clean read shows that ID absent; any failed or ambiguous read keeps the receipt and exits 78.
+- **B7-02:** both runners re-exec under `env -i` (HOME, PATH=/usr/bin:/bin, LANG) before anything else; fixed `/usr/bin/az` and `/usr/bin/python3.12`; no test overrides; venv via `python3.12 -I -m venv`; pip with `-I`, `PIP_CONFIG_FILE=/dev/null`, `PYTHONNOUSERSITE=1`, `--no-input`.
+- **B7-04:** the table role is checked field by field (principal, built-in role ID, exact scope, no condition).
+- **B7-05/B7-06/Q3:** backend: only `BlobNotFound` is absence; an already-recorded artifact is verified read-only with no upload attempt; uncertain outcomes point to the read-only preflight; results carry `outcome` = fresh / already_recorded / preflight_ok / uncertain / held, and `target`.
+- Bundle `r4-b7-backend-081e434.tar.gz`, sha256 `d69eabd8e088feb6c5e31bcb3906dda5f6756bc5c21ded3fd054bbd94c2f1873`.
+- Offline: `test-runners.sh` (28/28) against `fake-az-for-tests.py` installed at `/usr/bin/az` in a sandbox, with real Python 3.12 and the hash-locked wheels. Watcher 2026-12-03 13:38Z: 28/28 on PowerShell 5.1.

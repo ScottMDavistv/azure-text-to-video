@@ -13,6 +13,8 @@ switch ($Scenario) {
   'collect-approved'      { & $script -Mode collect -Approve 'STORE-A10-ONCE' }
   'bad-mode'              { & $script -Mode execute }
   'role-show'             { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') }
+  'role-define'           { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode define -Approve 'DEFINE-B7-ROLE' }
+  'role-define-no-approve' { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode define -Approve 'GRANT-BLOB-ROLE' }
   'role-grant-no-approve' { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode grant }
   'role-grant-wrong'      { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode grant -Approve 'REMOVE-BLOB-ROLE' }
   'role-grant'            { & (Join-Path $ps '0024-r4-b7-blob-role.ps1') -Mode grant -Approve 'GRANT-BLOB-ROLE' }

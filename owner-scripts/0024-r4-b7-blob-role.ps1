@@ -1,7 +1,9 @@
-# Release 4 B7: Scott's time-bounded Storage Blob Data Contributor on the oneclip-pilot container ONLY,
+# Release 4 B7 (v5): the custom role 'R4 B7 pilot blob writer' (blob read/write/add only) and Scott's
+# deadline-bound grant of it on the oneclip-pilot container ONLY,
 # for the A10 collect write (A20.4) and the A12 playback read. Windows PowerShell 5.1; runs in WSL Ubuntu-24.04.
 #
 #   Read-only:  powershell -ExecutionPolicy Bypass -File .\0024-r4-b7-blob-role.ps1 -Mode show
+#   Define:     powershell -ExecutionPolicy Bypass -File .\0024-r4-b7-blob-role.ps1 -Mode define -Approve DEFINE-B7-ROLE   (once)
 #   Grant:      powershell -ExecutionPolicy Bypass -File .\0024-r4-b7-blob-role.ps1 -Mode grant  -Approve GRANT-BLOB-ROLE [-Hours 1..4, default 2]
 #   Remove:     powershell -ExecutionPolicy Bypass -File .\0024-r4-b7-blob-role.ps1 -Mode remove -Approve REMOVE-BLOB-ROLE
 #
@@ -10,10 +12,10 @@
 # only the assignment ID that grant recorded. Grant and remove are each Scott's separate approval. One role, one principal (d707e5a8-...), one scope
 # (.../containers/oneclip-pilot). Grant is idempotent; remove deletes only matching assignments by ID and
 # checks they are gone. Evidence goes to r4-evidence\b7-role-<mode>-<time>\. Exit 0 ok, 78 stopped, 64 usage.
-param([ValidateSet('show', 'grant', 'remove')] [string] $Mode = 'show', [string] $Approve = '', [ValidateRange(1, 4)] [int] $Hours = 2)
+param([ValidateSet('show', 'define', 'grant', 'remove')] [string] $Mode = 'show', [string] $Approve = '', [ValidateRange(1, 4)] [int] $Hours = 2)
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Pins = @{ 'r4-b7\b7-role.sh' = '8bbafa5f6877bab8177e7bd6c435658ac3a2a59b7bf8a1c733e288c406077ca4'; 'r4-b7\b7-common.sh' = 'efa274ee046cd1d8c214239cce109c6390d411080c6d7dab6b481379e4e3bcee' }
+$Pins = @{ 'r4-b7\b7-role.sh' = 'a16f868fa74b6cd863dcd4a99b13d0e6e7948447655b6f587646d672edd02d82'; 'r4-b7\b7-common.sh' = 'ea565a450c7e86ec40f397bb17a2658dde2d145d32b1ea31d0030001b0aad919' }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
 function Stop-B7($m, $code = 78) { Write-Host "STOPPED: $m"; exit $code }
@@ -25,7 +27,7 @@ function To-Wsl($p) {
   if ($full -notmatch '^([A-Za-z]):\\(.*)$') { Stop-B7 "not a drive path: $full" }
   return '/mnt/' + $Matches[1].ToLowerInvariant() + '/' + ($Matches[2] -replace '\\', '/')
 }
-$need = @{ grant = 'GRANT-BLOB-ROLE'; remove = 'REMOVE-BLOB-ROLE' }
+$need = @{ define = 'DEFINE-B7-ROLE'; grant = 'GRANT-BLOB-ROLE'; remove = 'REMOVE-BLOB-ROLE' }
 if ($need.ContainsKey($Mode) -and $Approve -cne $need[$Mode]) { Stop-B7 "$Mode needs -Approve $($need[$Mode]) (a separate, approved run)" 64 }
 foreach ($rel in $Pins.Keys) {
   $p = Join-Path $here $rel
