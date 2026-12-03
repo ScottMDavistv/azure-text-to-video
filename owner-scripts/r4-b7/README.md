@@ -65,3 +65,8 @@
   - **R6b:** after delete, a 302 to a 404. It is not followed, the same receipt is kept and regrant is blocked.
   - **R6c:** duplicate `state` keys in the receipt. It is kept unchanged, exits 78 and regrant is blocked.
   - **Control:** every ARM read carried the exact token.
+
+## v10 (ChatGPT B7 round 7 on cd6095a: PASS for the first live window; two Lows fixed)
+- The strict JSON loader also rejects nonstandard constants (`NaN`, `Infinity`, `-Infinity`) via `parse_constant`, for ARM responses and receipts alike. A 404 with the right code plus `NaN` elsewhere is `unknown`.
+- The receipt's assignment GUID must parse as a UUID in canonical lowercase 8-4-4-4-12 form. Anything else stops with 78, receipt kept, before any ARM read.
+- Offline: `test-runners.sh` 69/69 (adds the NaN case to R5b and three non-canonical GUIDs as R7).

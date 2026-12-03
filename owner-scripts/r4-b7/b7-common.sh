@@ -1,4 +1,4 @@
-# R4 B7 shared settings and checks (v9). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# R4 B7 shared settings and checks (v10). Sourced by b7-wsl.sh and b7-role.sh; all three are
 # hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
 TENANT=773e9051-c546-4b75-9432-90f4f8242660
 OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
@@ -82,8 +82,10 @@ def _pairs(items):
     if len(keys) != len(set(keys)):
         raise ValueError("duplicate key")
     return dict(items)
+def _no_constant(name):
+    raise ValueError("nonstandard JSON constant " + name)   # NaN, Infinity, -Infinity
 def strict(text):
-    return json.loads(text, object_pairs_hook=_pairs)
+    return json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
 def strict_file(path):
     with open(path, encoding="utf-8") as f:
         return strict(f.read())
@@ -158,7 +160,14 @@ r = strict_file(sys.argv[1])
 if not isinstance(r, dict): sys.exit(1)
 state, i, dl = r.get("state"), r.get("id"), r.get("deadline")
 if state not in ("planned", "active"): sys.exit(1)
-if not isinstance(i, str) or not re.fullmatch(re.escape(sys.argv[2]) + r"/providers/Microsoft\.Authorization/roleAssignments/[0-9a-f-]{36}", i): sys.exit(1)
+prefix = sys.argv[2] + "/providers/Microsoft.Authorization/roleAssignments/"
+if not isinstance(i, str) or not i.startswith(prefix): sys.exit(1)
+import uuid
+try:
+    g = i[len(prefix):]
+    if str(uuid.UUID(g)) != g: sys.exit(1)               # canonical lowercase 8-4-4-4-12 only
+except ValueError:
+    sys.exit(1)
 if not isinstance(dl, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", dl): sys.exit(1)
 deadline = datetime.datetime.strptime(dl, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
 now = datetime.datetime.now(datetime.timezone.utc)
@@ -226,7 +235,8 @@ def _pairs(items):
     keys = [k for k, _ in items]
     if len(keys) != len(set(keys)): raise ValueError("duplicate key")
     return dict(items)
-strict_file = lambda path: json.loads(open(path, encoding="utf-8").read(), object_pairs_hook=_pairs)
+def _no_constant(name): raise ValueError("nonstandard JSON constant")
+strict_file = lambda path: json.loads(open(path, encoding="utf-8").read(), object_pairs_hook=_pairs, parse_constant=_no_constant)
 rec = strict_file(sys.argv[1]); r = strict_file(sys.argv[2]); owner, roleid, scope, want = sys.argv[3:7]
 p = r.get("properties") or {}
 norm = lambda s: " ".join(str(s or "").split())

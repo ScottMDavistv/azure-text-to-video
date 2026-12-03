@@ -30,6 +30,7 @@ class H(http.server.BaseHTTPRequestHandler):
         if os.path.exists(D + '/after-delete'):
             mode = open(D + '/after-delete').read().strip(); open(D + '/faults', 'a').write(' ' + mode)
 
+        if take('get-404-nan'): return self.send(404, '{"error":{"code":"RoleAssignmentNotFound","retry":NaN}}')
         if take('get-redirect'):
             self.send_response(302); self.send_header('Location', 'https://management.azure.com/redirected-elsewhere?api-version=2022-04-01')
             self.send_header('Content-Length', '0'); self.end_headers(); return

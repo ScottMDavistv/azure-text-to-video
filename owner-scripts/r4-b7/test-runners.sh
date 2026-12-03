@@ -91,7 +91,7 @@ import json; p="/tmp/b7w/home/r4-b7/role-receipt.json"; r=json.load(open(p)); r[
 P
 out=$(role remove); check "R4a planned + absent after its deadline closes (late assignment would be inert)" '[[ "$out" == *"confirmed absent after its deadline"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
 # --- round 5: strict receipt parsing and structured absence (HTTP status + strict body) ---
-for f in get-dup-code get-dup-error get-404-extra get-404-other get-400-mention; do
+for f in get-dup-code get-dup-error get-404-extra get-404-other get-400-mention get-404-nan; do
   reset; role define >/dev/null; role grant >/dev/null; rec=$(cat $H/r4-b7/role-receipt.json)
   faults arm-after-delete=$f
   # the assignment is deleted by az, but every exact-ID read returns the ambiguous/foreign response
@@ -133,6 +133,16 @@ P
 rec=$(cat $H/r4-b7/role-receipt.json); out=$(role remove; echo "rc=$?")
 check "R6c receipt with duplicate state keys: kept unchanged, exit 78 (never read as active)" '[[ "$out" == *"could not be validated"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(cat $H/r4-b7/role-receipt.json)" = "$rec" ]'
 out=$(role grant; echo "rc=$?"); check "R6c ... and a new grant stays blocked" '[[ "$out" == *"receipt already exists"* ]] || [[ "$out" == *"rc=78"* ]]'
+# --- round 7 Lows: non-UUID receipt suffix stops before any ARM read ---
+for g in "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz" "ABCDEF01-2345-6789-ABCD-EF0123456789" "{abcdef01-2345-6789-abcd-ef0123456789}"; do
+  reset; role define >/dev/null; role grant >/dev/null
+  /usr/bin/python3 - "$g" <<'P'
+import json,sys; p="/tmp/b7w/home/r4-b7/role-receipt.json"; r=json.load(open(p)); r["id"]=r["id"].rsplit("/",1)[0]+"/"+sys.argv[1]; json.dump(r,open(p,"w"))
+P
+  rec=$(cat $H/r4-b7/role-receipt.json); rm -f $D/arm-calls
+  out=$(role remove; echo "rc=$?")
+  check "R7 non-canonical receipt GUID '$g': kept, exit 78, no ARM read" '[[ "$out" == *"could not be validated"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(cat $H/r4-b7/role-receipt.json)" = "$rec" ] && [ ! -s $D/arm-calls ]'
+done
 
 
 # --- B7-01 condition and role ---------------------------------------------------
