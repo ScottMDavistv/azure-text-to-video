@@ -32,6 +32,8 @@ SOURCES = ("fal-cdn", "owner-collected")
 # principal on his R3 VideoJobs table-role assignment, r3-g10-assignment.json).
 # The owner-collected run must be signed in as exactly this principal.
 APPROVED_OWNER_OID = "d707e5a8-c225-40f3-a3c2-978ab90114b7"
+# B7 / re-review 3 R4-06: the approved Entra tenant (same as the Studio API).
+APPROVED_TENANT_ID = "773e9051-c546-4b75-9432-90f4f8242660"
 
 OPERATOR_GAP = ("The original clip could not be collected or did not match the A10 "
                 "evidence. Nothing was stored and no Fal request was sent. Record the "
@@ -124,8 +126,12 @@ def _fetch_cdn(media_url, session, pilot):
 
 def collect_pilot_clip(*, enabled=False, source, jobs_table, finance_table, submission_table,
                        authorize_job, artifact_writer, media_url=None, media_session=None,
-                       owner_file=None, environ=None, pilot=None):
-    """Store the A10 clip privately and record the verified artifact. GET-only or offline."""
+                       owner_file=None, environ=None, pilot=None, dry_run=False):
+    """Store the A10 clip privately and record the verified artifact. GET-only or offline.
+
+    dry_run=True (B7 preflight) runs every read-only check, reads and validates
+    the clip, checks the container is private, and stops before any write.
+    """
     pilot = PILOT if pilot is None else pilot  # read at call time, not definition time
     stored_attempted = []
     try:
@@ -133,7 +139,7 @@ def collect_pilot_clip(*, enabled=False, source, jobs_table, finance_table, subm
                         finance_table=finance_table, submission_table=submission_table,
                         authorize_job=authorize_job, artifact_writer=artifact_writer,
                         media_url=media_url, media_session=media_session,
-                        owner_file=owner_file, environ=environ, pilot=pilot)
+                        owner_file=owner_file, environ=environ, pilot=pilot, dry_run=dry_run)
     except CollectHeld:
         raise
     except CollectSourceGap as gap:
@@ -146,7 +152,7 @@ def collect_pilot_clip(*, enabled=False, source, jobs_table, finance_table, subm
 
 
 def _collect(*, stored_attempted, enabled, source, jobs_table, finance_table, submission_table, authorize_job,
-             artifact_writer, media_url, media_session, owner_file, environ, pilot):
+             artifact_writer, media_url, media_session, owner_file, environ, pilot, dry_run=False):
     if enabled is not True:
         raise CollectHeld("Collect disabled")
     preflight(environ)
@@ -197,6 +203,18 @@ def _collect(*, stored_attempted, enabled, source, jobs_table, finance_table, su
             raise CollectHeld("Owner-collected file required")
         data = _read_owner_file(owner_file, pilot)
 
+    if dry_run:
+        # B7 preflight: decode-validate the exact bytes and prove the container
+        # is private, then stop. Nothing is written.
+        from one_clip_media import validate_one_clip
+        validate_one_clip(data)
+        if artifact_writer.private_container_ok() is not True:
+            raise CollectHeld("Pilot container is not verifiably private")
+        # B7-05: read the exact target. A different blob already there is a conflict.
+        target = artifact_writer.target_state(job_id, {"sha256": pilot["sha256"], "bytes": pilot["bytes"]})
+        if target == "conflict":
+            raise CollectHeld("A different blob already exists at the pilot target")
+        return {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok", "target": target}
     stored_attempted.append(True)
     return persist_verified_bytes(
         job_id=job_id, project_id=project_id, owner_id=owner_id, expected=expected,
