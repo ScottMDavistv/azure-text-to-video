@@ -31,6 +31,7 @@ class Container:
 
     def upload_blob(self, data, **kwargs):
         assert kwargs["overwrite"] is False
+        self.upload_attempts = getattr(self, "upload_attempts", 0) + 1
         if self.data is not None:
             raise ResourceExistsError("exists")
         self.data = data
@@ -38,7 +39,9 @@ class Container:
 
     def download_blob(self):
         if self.data is None:
-            raise ResourceNotFoundError("missing")
+            err = ResourceNotFoundError("missing")
+            err.error_code = getattr(self, "missing_code", "BlobNotFound")
+            raise err
         return self
 
     def chunks(self):
@@ -336,7 +339,7 @@ def test_cli_cdn_success_path_and_url_never_printed(monkeypatch, pilot_state, cl
     _cli_env(monkeypatch, pilot, secret_url)
     cdn = Cdn(clip)
     result = cli.collect("fal-cdn", deps=_deps(args), session_factory=lambda: cdn)
-    assert result == {"status": "awaiting_verified_charge", "event": "one_clip_artifact_verified"}
+    assert result == {"status": "awaiting_verified_charge", "event": "one_clip_artifact_verified", "outcome": "fresh"}
     assert cdn.calls == [secret_url] and "SECRET" not in json.dumps(result)
 
 
@@ -706,3 +709,47 @@ def test_an_overlapping_second_persist_of_the_same_artifact_changes_nothing(pilo
                                     artifact_source="owner-collected")
     assert result["event"] == "one_clip_artifact_already_recorded"
     assert updates["n"] == 0 and container.writes == 1 and dict(args["jobs_table"].rows[key]) == before
+    # Round 2, B7-06: no second upload is even attempted for an already-recorded artifact.
+    assert container.upload_attempts == 1
+
+
+
+# --- B7 review round 2: B7-05 missing container, B7-06 outcome labels --------
+
+def test_preflight_holds_when_the_container_itself_is_missing(pilot_state, clip, tmp_path):
+    args, _, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    gone = Container()
+    gone.missing_code = "ContainerNotFound"
+    with pytest.raises(collect.CollectHeld):
+        run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True, container=gone)
+
+
+def test_uncertain_outcome_points_to_read_only_reconciliation():
+    assert "read-only preflight" in collect.OPERATOR_UNCERTAIN
+    assert "Run collect again" not in collect.OPERATOR_UNCERTAIN
+
+
+@pytest.mark.parametrize("event,outcome", [
+    ("one_clip_artifact_verified", "fresh"),
+    ("one_clip_artifact_already_recorded", "already_recorded"),
+    ("one_clip_collect_already_stored", "already_recorded"),
+    ("one_clip_collect_preflight_ok", "preflight_ok"),
+])
+def test_cli_result_names_the_outcome_and_keeps_the_target(monkeypatch, event, outcome):
+    monkeypatch.setattr(collect, "preflight", lambda *a, **k: None)
+    monkeypatch.setattr(collect, "collect_pilot_clip",
+                        lambda **k: {"status": "x", "event": event, "target": "absent"})
+    result = _cli.collect("owner-collected", "/x.mp4", deps={}, principal_oid=OWNER_OID, dry_run=True)
+    assert result["outcome"] == outcome and result["target"] == "absent"
+
+
+def test_cli_labels_an_uncertain_hold(monkeypatch):
+    monkeypatch.setattr(collect, "preflight", lambda *a, **k: None)
+
+    def uncertain(**k):
+        raise collect.CollectHeld("Collect held; " + collect.OPERATOR_UNCERTAIN)
+    monkeypatch.setattr(collect, "collect_pilot_clip", uncertain)
+    result = _cli.collect("owner-collected", "/x.mp4", deps={}, principal_oid=OWNER_OID)
+    assert result["status"] == "held" and result["outcome"] == "uncertain"

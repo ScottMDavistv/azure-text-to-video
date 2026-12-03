@@ -40,8 +40,9 @@ OPERATOR_GAP = ("The original clip could not be collected or did not match the A
                 "gap in the A11 report and decide with the owner; never rerender.")
 OPERATOR_UNCERTAIN = ("The clip matched the A10 evidence, but the storage outcome is "
                       "uncertain (a write may have completed). No Fal request was sent. "
-                      "Run collect again: it reads back the exact blob and row and never "
-                      "stores twice. Never rerender.")
+                      "Reconcile with the read-only preflight (0023 -Mode preflight): it reports "
+                      "the stored row and the target blob (absent, matching or conflict). Do not "
+                      "collect again unless the owner approves after that. Never rerender.")
 
 
 class CollectSourceGap(RuntimeError):
