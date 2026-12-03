@@ -3,7 +3,7 @@
 #
 #   Read-only preflight (no writes anywhere):
 #     powershell -ExecutionPolicy Bypass -File .\0023-r4-b7-collect.ps1 -Mode preflight
-#   Collect (writes the A10 clip ONCE; needs Scott's separate approval):
+#   Collect (writes the A10 clip ONCE; needs Scott's separate approval AND the active 0024 window grant):
 #     powershell -ExecutionPolicy Bypass -File .\0023-r4-b7-collect.ps1 -Mode collect -Approve STORE-A10-ONCE
 #
 # What it does:
@@ -20,14 +20,17 @@ param([ValidateSet('preflight', 'collect')] [string] $Mode = 'preflight', [strin
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
 $Pins = @{
-  'r4-b7\b7-wsl.sh' = '51770e31734113d1524f62f29c3b5b4542a9cfe943eabb60441529fe36ec6332'
-  'r4-b7\r4-b7-backend-c75d2d9.tar.gz' = '3e08a6d6ff77f981bdd9a93606def4425fd813e7ccd919dbcde46ce406c1f16c'
+  'r4-b7\b7-wsl.sh' = '9a97fb335e50a20c000a3326627f8c24c1f411e15d0bae2fa601c5b139302088'
+  'r4-b7\b7-common.sh' = 'efa274ee046cd1d8c214239cce109c6390d411080c6d7dab6b481379e4e3bcee'
+  'r4-b7\r4-b7-backend-a12cb8a.tar.gz' = '41616117e4c5a23b339c5c724bb484f0b3333750eefcc4a8979031d254e293e1'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
 $a10 = Join-Path $repo 'pilot-output\r3-a10-paid-bedab896.mp4'
 function Stop-B7($m, $code = 78) { Write-Host "STOPPED: $m"; exit $code }
+# B7-08: device codes are shown on screen but never written to the saved log.
+function Test-Secret($l) { return ($l -match 'devicelogin' -or $l -match '(?i)enter the code') }
 function Sha($p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 function To-Wsl($p) {
   $full = [IO.Path]::GetFullPath($p)
@@ -50,9 +53,9 @@ $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss')
 $evid = Join-Path $repo ("Powershell Scripts\r4-evidence\b7-{0}-{1}" -f $Mode, $stamp)
 New-Item -ItemType Directory -Path $evid -Force | Out-Null
 $log = Join-Path $evid 'b7-run-log.txt'
-$bundle = Join-Path $here 'r4-b7\r4-b7-backend-c75d2d9.tar.gz'
+$bundle = Join-Path $here 'r4-b7\r4-b7-backend-a12cb8a.tar.gz'
 $wslArgs = @('-d', $Distro, '--', 'bash', (To-Wsl (Join-Path $here 'r4-b7\b7-wsl.sh')), $Mode,
-             (To-Wsl $bundle), $Pins['r4-b7\r4-b7-backend-c75d2d9.tar.gz'], (To-Wsl $a10), (To-Wsl $evid))
+             (To-Wsl $bundle), $Pins['r4-b7\r4-b7-backend-a12cb8a.tar.gz'], (To-Wsl $a10), (To-Wsl $evid))
 "B7 $Mode started {0:u} on {1}; files: {2}" -f (Get-Date).ToUniversalTime(), $env:COMPUTERNAME,
   (($Pins.Keys | Sort-Object | ForEach-Object { "$_=$($Pins[$_].Substring(0,12))" }) -join ' ') | Set-Content -LiteralPath $log -Encoding UTF8
 Write-Host "Running in $Distro. If a device code appears, open the link and enter the code to sign in."
@@ -61,7 +64,7 @@ $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 $out = New-Object System.Collections.ArrayList
 try { & wsl @wslArgs 2>&1 | ForEach-Object { $line = "$_"; Write-Host $line; [void]$out.Add($line) }; $code = $LASTEXITCODE }
 finally { $ErrorActionPreference = $old }
-$out | Add-Content -LiteralPath $log -Encoding UTF8
+$out | Where-Object { -not (Test-Secret $_) } | Add-Content -LiteralPath $log -Encoding UTF8
 "exit=$code" | Add-Content -LiteralPath $log -Encoding UTF8
 Write-Host "B7 $Mode finished with exit $code. Evidence: $evid"
 exit $code

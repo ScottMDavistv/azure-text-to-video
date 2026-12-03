@@ -34,8 +34,8 @@ $cases = @(
   @('sh-tampered', 78, $false, ''), @('bundle-tampered', 78, $false, ''), @('bundle-missing', 78, $false, ''),
   @('a10-wrong-bytes', 78, $false, ''), @('a10-missing', 78, $false, ''), @('a10-one-byte-short', 78, $false, ''),
   @('role-show', 0, $true, 'show'), @('role-grant-no-approve', 64, $false, ''), @('role-grant-wrong', 64, $false, ''),
-  @('role-grant', 0, $true, 'grant'), @('role-remove-no-approve', 64, $false, ''), @('role-remove', 0, $true, 'remove'),
-  @('role-sh-tampered', 78, $false, ''), @('role-held', 78, $true, 'grant')
+  @('role-grant', 0, $true, 'grant'), @('role-grant-3h', 0, $true, 'grant'), @('role-grant-5h', 1, $false, ''), @('role-remove-no-approve', 64, $false, ''), @('role-remove', 0, $true, 'remove'),
+  @('role-sh-tampered', 78, $false, ''), @('common-tampered', 78, $false, ''), @('role-common-tampered', 78, $false, ''), @('role-held', 78, $true, 'grant')
 )
 foreach ($c in $cases) {
   $name, $wantExit, $wantWsl, $wantMode = $c
@@ -45,16 +45,19 @@ foreach ($c in $cases) {
   New-Item -ItemType Directory -Path (Join-Path $work 'pilot-output') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0023-r4-b7-collect.ps1') -Destination $ps
   Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-wsl.sh') -Destination (Join-Path $ps 'r4-b7')
-  Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\r4-b7-backend-c75d2d9.tar.gz') -Destination (Join-Path $ps 'r4-b7')
+  Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\r4-b7-backend-a12cb8a.tar.gz') -Destination (Join-Path $ps 'r4-b7')
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0024-r4-b7-blob-role.ps1') -Destination $ps
   Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-role.sh') -Destination (Join-Path $ps 'r4-b7')
+  Copy-Item -LiteralPath (Join-Path $here 'pkg\r4-b7\b7-common.sh') -Destination (Join-Path $ps 'r4-b7')
   $a10 = Join-Path $work 'pilot-output\r3-a10-paid-bedab896.mp4'
   Copy-Item -LiteralPath $a10Real -Destination $a10
   switch ($name) {
     'sh-tampered'      { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-wsl.sh') -Value '# extra' }
     'role-sh-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
-    'bundle-tampered'  { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-c75d2d9.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-c75d2d9.tar.gz'), $b) }
-    'bundle-missing'   { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-c75d2d9.tar.gz') }
+    'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
+    'role-common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
+    'bundle-tampered'  { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-a12cb8a.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-a12cb8a.tar.gz'), $b) }
+    'bundle-missing'   { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-a12cb8a.tar.gz') }
     'a10-wrong-bytes'  { $b = [IO.File]::ReadAllBytes($a10); $b[5000] = $b[5000] -bxor 1; [IO.File]::WriteAllBytes($a10, $b) }
     'a10-missing'      { Remove-Item -LiteralPath $a10 }
     'a10-one-byte-short' { $b = [IO.File]::ReadAllBytes($a10); [IO.File]::WriteAllBytes($a10, $b[0..($b.Length - 2)]) }
@@ -74,19 +77,25 @@ foreach ($c in $cases) {
     $ws = '/mnt/' + $work.Substring(0,1).ToLowerInvariant() + '/' + ($work.Substring(3) -replace '\\', '/')
     $want = @('-d', 'Ubuntu-24.04', '--', 'bash', "$ws/Powershell Scripts/r4-b7/b7-role.sh", $wantMode)
     for ($i = 0; $i -lt $want.Count; $i++) { if ($a[$i] -cne $want[$i]) { $problems += "arg $i '$($a[$i])' expected '$($want[$i])'" } }
-    if ($a.Count -ne 7 -or $a[6] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/b7-role-$wantMode-") + '\d{8}-\d{6}$')) { $problems += "evidence arg '$($a[6])'" }
+    $wantCount = 7; if ($wantMode -eq 'grant') { $wantCount = 8; $h = '2'; if ($name -eq 'role-grant-3h') { $h = '3' }; if ($a[7] -cne $h) { $problems += "hours arg '$($a[7])' expected '$h'" } }
+    if ($a.Count -ne $wantCount -or $a[6] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/b7-role-$wantMode-") + '\d{8}-\d{6}$')) { $problems += "evidence arg '$($a[6])'" }
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Recurse -Filter 'b7-role-log.txt')
     if ($logs.Count -ne 1 -or -not ((Get-Content -LiteralPath $logs[0].FullName -Raw) -match "exit=$wantExit")) { $problems += 'role log missing or wrong exit' }
   } elseif ($called -and $wantWsl) {
     $a = @((Get-Content -LiteralPath $wslFile) | Where-Object { $_ -ne '----' })
     $ws = '/mnt/' + $work.Substring(0,1).ToLowerInvariant() + '/' + ($work.Substring(3) -replace '\\', '/')
     $want = @('-d', 'Ubuntu-24.04', '--', 'bash', "$ws/Powershell Scripts/r4-b7/b7-wsl.sh", $wantMode,
-              "$ws/Powershell Scripts/r4-b7/r4-b7-backend-c75d2d9.tar.gz", '3e08a6d6ff77f981bdd9a93606def4425fd813e7ccd919dbcde46ce406c1f16c',
+              "$ws/Powershell Scripts/r4-b7/r4-b7-backend-a12cb8a.tar.gz", '41616117e4c5a23b339c5c724bb484f0b3333750eefcc4a8979031d254e293e1',
               "$ws/pilot-output/r3-a10-paid-bedab896.mp4")
     for ($i = 0; $i -lt $want.Count; $i++) { if ($a[$i] -cne $want[$i]) { $problems += "arg $i '$($a[$i])' expected '$($want[$i])'" } }
     if ($a.Count -ne 10 -or $a[9] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/b7-$wantMode-") + '\d{8}-\d{6}$')) { $problems += "evidence arg '$($a[9])'" }
     $logs = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Recurse -Filter 'b7-run-log.txt')
     if ($logs.Count -ne 1 -or -not ((Get-Content -LiteralPath $logs[0].FullName -Raw) -match "exit=$wantExit")) { $problems += 'run log missing or wrong exit' }
+  }
+  if ($called -and $wantWsl) {
+    $allLogs = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Recurse -Filter '*log.txt')
+    foreach ($lg in $allLogs) { if ((Get-Content -LiteralPath $lg.FullName -Raw) -match 'FAKE12345|devicelogin') { $problems += "device code saved in $($lg.Name)" } }
+    if (-not ((Get-Content -LiteralPath $out -Raw) -match 'FAKE12345')) { $problems += 'device code not shown on screen' }
   }
   if ($problems) { $fail++; $lines += "FAIL $name : $($problems -join '; ')" } else { $pass++; $lines += "PASS $name (exit $code)" }
 }

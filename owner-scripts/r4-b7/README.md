@@ -17,3 +17,14 @@
 ## 0024 blob role (grant/remove/show)
 - One role (Storage Blob Data Contributor `ba92f5b4-…`), one principal (Scott), one scope (`…/containers/oneclip-pilot`). Grant is idempotent and read back; remove deletes only matching assignments by ID (refuses any ID outside the container scope) and checks they are gone. `-Approve GRANT-BLOB-ROLE` / `REMOVE-BLOB-ROLE` required.
 - Bash runner tested in Linux with a stateful fake `az` (grant, re-grant, remove, re-remove, foreign ID refused, wrong owner, create failure, no read-back, delete no-op). Watcher run 2026-12-03 04:29Z: 22/22 PASS (0023 + 0024) on PowerShell 5.1.
+
+## v4 (answers ChatGPT's B7 review of 3fe11c4)
+- **B7-01:** the grant carries an Azure condition that refuses every Blob Data Contributor data action after `@Environment[UtcNow]` reaches the deadline (`-Hours` 1–4, default 2). Durable receipt `~/r4-b7/role-receipt.json` in WSL.
+- **B7-02:** every run hashes a private copy of the bundle, extracts it into a fresh `mktemp -d` (0700) and builds a fresh venv with `pip install --require-hashes --only-binary=:all: --no-deps --no-cache-dir` from `requirements-b7.lock` (20 wheels, CPython 3.12, no fal-client; the run stops if `fal_client` is importable). The run directory is deleted on exit. Python 3.12 is required.
+- **B7-03:** grant refuses if any matching assignment exists; remove deletes only the receipt's ID (re-verified), never a baseline; a lost create acknowledgement is reconciled by read-back under the lock.
+- **B7-04:** collect requires the receipt's exact assignment (ID, principal, role definition, container scope, deadline in the condition, at least 15 minutes left) and, separately, an unconditional Storage Table Data Contributor at the exact `VideoJobs` scope. Role records are labelled as configuration evidence, not write proof.
+- **B7-05 / B7-06:** backend (see diff): preflight reads the exact target blob (absent / matching / conflict → hold); an identical committed artifact is a no-op; one B7 run at a time (`flock`).
+- **B7-07:** the first live sequence is grant → preflight → collect once → remove. A12 is a later, separate step after settlement (A20.5), with its own read-only, deadline-bound role.
+- **B7-08:** device-code lines are shown on screen and filtered out of the saved logs at capture time.
+- Bundle: `r4-b7-backend-a12cb8a.tar.gz` (integration `a12cb8a` backend without tests + `requirements-b7.lock`, deterministic tar), sha256 `41616117…93e1`.
+- Offline: end-to-end runs of both runners with a stateful fake `az` and real Python 3.12 + the hash-locked wheels; watcher 2026-12-03 04:52Z: 26/26 PASS on PowerShell 5.1.

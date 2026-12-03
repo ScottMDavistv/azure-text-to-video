@@ -2,19 +2,23 @@
 # for the A10 collect write (A20.4) and the A12 playback read. Windows PowerShell 5.1; runs in WSL Ubuntu-24.04.
 #
 #   Read-only:  powershell -ExecutionPolicy Bypass -File .\0024-r4-b7-blob-role.ps1 -Mode show
-#   Grant:      powershell -ExecutionPolicy Bypass -File .\0024-r4-b7-blob-role.ps1 -Mode grant  -Approve GRANT-BLOB-ROLE
+#   Grant:      powershell -ExecutionPolicy Bypass -File .\0024-r4-b7-blob-role.ps1 -Mode grant  -Approve GRANT-BLOB-ROLE [-Hours 1..4, default 2]
 #   Remove:     powershell -ExecutionPolicy Bypass -File .\0024-r4-b7-blob-role.ps1 -Mode remove -Approve REMOVE-BLOB-ROLE
 #
-# Grant and remove are each Scott's separate approval. One role, one principal (d707e5a8-...), one scope
+# The grant carries an Azure condition that refuses every blob data action after its deadline, so it
+# expires even if remove never runs. Grant refuses if any matching assignment already exists; remove deletes
+# only the assignment ID that grant recorded. Grant and remove are each Scott's separate approval. One role, one principal (d707e5a8-...), one scope
 # (.../containers/oneclip-pilot). Grant is idempotent; remove deletes only matching assignments by ID and
 # checks they are gone. Evidence goes to r4-evidence\b7-role-<mode>-<time>\. Exit 0 ok, 78 stopped, 64 usage.
-param([ValidateSet('show', 'grant', 'remove')] [string] $Mode = 'show', [string] $Approve = '')
+param([ValidateSet('show', 'grant', 'remove')] [string] $Mode = 'show', [string] $Approve = '', [ValidateRange(1, 4)] [int] $Hours = 2)
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Pins = @{ 'r4-b7\b7-role.sh' = '8d6e1cdcf7b6c5eac54008635ed2050fcf0fd7e0d29f525a202808cadd092e48' }
+$Pins = @{ 'r4-b7\b7-role.sh' = '8bbafa5f6877bab8177e7bd6c435658ac3a2a59b7bf8a1c733e288c406077ca4'; 'r4-b7\b7-common.sh' = 'efa274ee046cd1d8c214239cce109c6390d411080c6d7dab6b481379e4e3bcee' }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
 function Stop-B7($m, $code = 78) { Write-Host "STOPPED: $m"; exit $code }
+# B7-08: device codes are shown on screen but never written to the saved log.
+function Test-Secret($l) { return ($l -match 'devicelogin' -or $l -match '(?i)enter the code') }
 function Sha($p) { (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant() }
 function To-Wsl($p) {
   $full = [IO.Path]::GetFullPath($p)
@@ -34,11 +38,12 @@ New-Item -ItemType Directory -Path $evid -Force | Out-Null
 $log = Join-Path $evid 'b7-role-log.txt'
 "B7 role $Mode started {0:u} on {1}; b7-role.sh={2}" -f (Get-Date).ToUniversalTime(), $env:COMPUTERNAME, $Pins['r4-b7\b7-role.sh'].Substring(0,12) | Set-Content -LiteralPath $log -Encoding UTF8
 $wslArgs = @('-d', $Distro, '--', 'bash', (To-Wsl (Join-Path $here 'r4-b7\b7-role.sh')), $Mode, (To-Wsl $evid))
+if ($Mode -eq 'grant') { $wslArgs += [string]$Hours }
 $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 $out = New-Object System.Collections.ArrayList
 try { & wsl @wslArgs 2>&1 | ForEach-Object { $line = "$_"; Write-Host $line; [void]$out.Add($line) }; $code = $LASTEXITCODE }
 finally { $ErrorActionPreference = $old }
-$out | Add-Content -LiteralPath $log -Encoding UTF8
+$out | Where-Object { -not (Test-Secret $_) } | Add-Content -LiteralPath $log -Encoding UTF8
 "exit=$code" | Add-Content -LiteralPath $log -Encoding UTF8
 Write-Host "B7 role $Mode finished with exit $code. Evidence: $evid"
 exit $code

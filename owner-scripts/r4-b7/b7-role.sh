@@ -1,62 +1,78 @@
 #!/usr/bin/env bash
-# R4 B7: Scott's time-bounded blob data role for the A10 collect write and A12 playback read.
-# Called only by 0024-r4-b7-blob-role.ps1. Usage: b7-role.sh <show|grant|remove> <evidence-dir>
-# - Native Linux az only; approved tenant and object ID checked first.
-# - Exactly one role (Storage Blob Data Contributor), one principal (Scott), one scope (the
-#   oneclip-pilot container). Nothing at any other scope is created or removed.
-# - grant is idempotent; remove deletes only assignments matching all three, by ID.
+# R4 B7: Scott's time-bounded Storage Blob Data Contributor on the oneclip-pilot container ONLY.
+# Called only by 0024-r4-b7-blob-role.ps1. Usage: b7-role.sh <show|grant|remove> <evidence-dir> [hours 1-4]
+# - grant: refuses if ANY matching assignment already exists (no baseline is ever touched). Creates one
+#   assignment whose Azure condition refuses every blob data action after the deadline (UtcNow), so the
+#   grant expires even if remove never runs. Records a durable receipt (~/r4-b7/role-receipt.json).
+# - remove: deletes ONLY the receipt's assignment ID after re-checking principal, role, scope and
+#   deadline; verifies it is gone. Without a receipt it removes nothing.
 set -euo pipefail
-TENANT=773e9051-c546-4b75-9432-90f4f8242660
-OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
-SUB=41fbffdc-1793-44f9-b70f-220ea8a9bc6c
-ROLE_ID=ba92f5b4-2d11-453d-a403-e96b0029c9fe   # Storage Blob Data Contributor (built-in)
-SCOPE=/subscriptions/$SUB/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698/blobServices/default/containers/oneclip-pilot
-AZ=${B7_AZ:-/usr/bin/az}
-say() { printf '%s\n' "$*"; }
-stop() { say "STOPPED: $*"; exit 78; }
-[ $# -eq 2 ] || stop "usage: show|grant|remove evidence-dir"
-MODE=$1; EVID=$2
+. "$(dirname "$0")/b7-common.sh"
+[ $# -ge 2 ] && [ $# -le 3 ] || stop "usage: show|grant|remove evidence-dir [hours]"
+MODE=$1; EVID=$2; HOURS=${3:-2}
 case "$MODE" in show|grant|remove) ;; *) stop "mode must be show, grant or remove";; esac
+[[ "$HOURS" =~ ^[1-4]$ ]] || stop "hours must be 1 to 4"
 mkdir -p "$EVID"
-[ -x "$AZ" ] || stop "native Linux Azure CLI not found at $AZ"
-case "$(readlink -f "$AZ")" in /mnt/*) stop "az resolves to a Windows path; native Linux az required";; esac
+b7_lock
+b7_native_az
+b7_sign_in
 
-if ! "$AZ" account show --query tenantId -o tsv 2>/dev/null | grep -qx "$TENANT"; then
-  "$AZ" login --tenant "$TENANT" --use-device-code --allow-no-subscriptions >/dev/null || stop "az login failed"
-fi
-"$AZ" account set --subscription "$SUB" || stop "subscription not available"
-[ "$("$AZ" account show --query tenantId -o tsv)" = "$TENANT" ] || stop "wrong tenant"
-[ "$("$AZ" ad signed-in-user show --query id -o tsv)" = "$OWNER" ] || stop "signed in as someone other than the approved owner"
-
-list() {  # IDs of assignments matching role + principal + exact scope
-  "$AZ" role assignment list --assignee "$OWNER" --scope "$SCOPE" \
-    --query "[?scope=='$SCOPE' && ends_with(roleDefinitionId, '$ROLE_ID')].id" -o tsv
+matching() {  # IDs: Blob Data Contributor, this principal, exactly the container scope
+  b7_assignments_at "$CONTAINER_SCOPE" | python3 -c '
+import json,sys
+role=sys.argv[1]
+print("\n".join(r["id"] for r in json.load(sys.stdin) if str(r.get("roleDefinitionId","")).endswith("/"+role)))' "$BLOB_ROLE_ID"
 }
-before=$(list) || stop "role assignment read failed"
+before=$(matching)
 say "matching assignments before: ${before:-none}"
+say "receipt: $( [ -f "$RECEIPT" ] && cat "$RECEIPT" || echo none )"
+
 case "$MODE" in
-  show) ;;
+  show)
+    say "window grant: $(b7_check_receipt)" ;;
   grant)
-    if [ -n "$before" ]; then say "already granted; nothing created"
+    [ -z "$before" ] || stop "a matching assignment already exists; B7 will not open a window over existing access"
+    if [ -f "$RECEIPT" ] && grep -q '"state": "active"' "$RECEIPT"; then stop "an active receipt exists; run remove first"; fi
+    deadline=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
+    dl=${deadline%Z}.0Z
+    A=Microsoft.Storage/storageAccounts/blobServices/containers/blobs
+    cond="((!(ActionMatches{'$A/read'}) AND !(ActionMatches{'$A/write'}) AND !(ActionMatches{'$A/add/action'}) AND !(ActionMatches{'$A/delete'}) AND !(ActionMatches{'$A/move/action'})) OR (@Environment[UtcNow] DateTimeLessThan '$dl'))"
+    printf '{"state": "creating", "deadline": "%s"}\n' "$deadline" > "$RECEIPT"
+    set +e
+    "$AZ" role assignment create --assignee-object-id "$OWNER" --assignee-principal-type User \
+      --role "$BLOB_ROLE_ID" --scope "$CONTAINER_SCOPE" --condition "$cond" --condition-version 2.0 \
+      --description "R4 B7 window; blob data actions refused after $deadline" -o none
+    rc=$?
+    set -e
+    # Reconcile by read-back (covers a lost acknowledgement): the baseline was empty under the lock,
+    # so exactly one matching assignment now is the window's own.
+    after=$(matching)
+    n=$(printf '%s' "$after" | grep -c . || true)
+    if [ "$n" = 1 ]; then
+      printf '{"state": "active", "id": "%s", "deadline": "%s", "created": "%s"}\n' "$after" "$deadline" "$(date -u +%FT%TZ)" > "$RECEIPT"
+      check=$(b7_check_receipt)
+      case "$check" in ok*) say "granted until $deadline: $after" ;; *) stop "granted but not verified: $check (run remove)";; esac
+    elif [ "$n" = 0 ]; then
+      rm -f "$RECEIPT"; stop "create failed (exit $rc); nothing granted"
     else
-      "$AZ" role assignment create --assignee-object-id "$OWNER" --assignee-principal-type User \
-        --role "$ROLE_ID" --scope "$SCOPE" --query id -o tsv > "$EVID/b7-role-created-id.txt" || stop "create failed"
-      say "created: $(cat "$EVID/b7-role-created-id.txt")"
+      stop "more than one matching assignment after grant; investigate before anything else"
     fi ;;
   remove)
-    if [ -z "$before" ]; then say "nothing to remove"
-    else
-      while read -r id; do
-        [ -n "$id" ] || continue
-        case "$id" in "$SCOPE"/providers/Microsoft.Authorization/roleAssignments/*) ;; *) stop "refusing to delete $id (not at the container scope)";; esac
-        "$AZ" role assignment delete --ids "$id" || stop "delete failed for $id"
-        say "removed: $id"
-      done <<< "$before"
-    fi ;;
+    [ -f "$RECEIPT" ] || { say "no window-owned grant recorded; nothing removed"; exit 0; }
+    id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("id",""))' "$RECEIPT")
+    if [ -z "$id" ]; then
+      [ -z "$before" ] || stop "receipt has no ID but a matching assignment exists; not deleting it (could be baseline)"
+      mv "$RECEIPT" "$STATE/role-receipt-closed-$(date -u +%Y%m%dT%H%M%SZ).json"; say "no grant was created; receipt closed"; exit 0
+    fi
+    case "$id" in "$CONTAINER_SCOPE"/providers/Microsoft.Authorization/roleAssignments/*) ;; *) stop "receipt ID is not at the container scope";; esac
+    printf '%s\n' "$before" | grep -qxF "$id" || { mv "$RECEIPT" "$STATE/role-receipt-closed-$(date -u +%Y%m%dT%H%M%SZ).json"; say "recorded grant already gone; receipt closed"; exit 0; }
+    "$AZ" role assignment delete --ids "$id" || stop "delete failed for $id"
+    if matching | grep -qxF "$id"; then stop "assignment still present after remove: $id"; fi
+    mv "$RECEIPT" "$STATE/role-receipt-closed-$(date -u +%Y%m%dT%H%M%SZ).json"
+    say "removed: $id" ;;
 esac
-after=$(list) || stop "role assignment read-back failed"
+after=$(matching)
 say "matching assignments after: ${after:-none}"
 printf '%s\n' "mode=$MODE" "before=${before:-none}" "after=${after:-none}" "utc=$(date -u +%FT%TZ)" > "$EVID/b7-role-$MODE.txt"
-if [ "$MODE" = grant ] && [ -z "$after" ]; then stop "grant not visible on read-back"; fi
-if [ "$MODE" = remove ] && [ -n "$after" ]; then stop "assignment still present after remove"; fi
+[ -f "$RECEIPT" ] && cp "$RECEIPT" "$EVID/b7-role-receipt.json" || true
 exit 0
