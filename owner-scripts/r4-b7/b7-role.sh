@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v9): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v11): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
@@ -27,7 +27,25 @@ b7_sign_in
 pyfield() { "$PY" -I -c "$B7_PY_STRICT"'
 import sys
 print(strict_file(sys.argv[1]).get(sys.argv[2], ""))' "$1" "$2" || { echo "STOPPED: $1 could not be parsed strictly; kept" >&2; exit 78; }; }
-close_receipt() { mv "$RECEIPT" "$STATE/role-receipt-closed-$(date -u +%Y%m%dT%H%M%SZ).json"; }
+# Closes the receipt only after a confirmed absence: writes a closure record (the receipt's fields plus
+# state=closed, the close time and the final exact-ID readback) to the state folder and the evidence
+# folder, then removes the active receipt. If the record cannot be written, the receipt is kept (78).
+close_receipt() {
+  local closed="$STATE/role-receipt-closed-$(date -u +%Y%m%dT%H%M%SZ).json"
+  "$PY" -I -c "$B7_PY_STRICT"'
+import os, sys, datetime
+r = strict_file(sys.argv[1])
+r["prior_state"] = r.get("state"); r["state"] = "closed"
+r["closed"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+r["final_readback"] = sys.argv[4]
+for path in sys.argv[2:4]:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(r, f); f.flush(); os.fsync(f.fileno())
+    os.replace(tmp, path)' "$RECEIPT" "$closed" "$EVID/b7-role-receipt-closed.json" "${1:-HTTP 404 RoleAssignmentNotFound (exact ID)}" \
+    || { echo "STOPPED: closure record could not be written; receipt kept" >&2; exit 78; }
+  rm -f "$RECEIPT"
+}
 LIVE=$(mktemp); trap 'rm -f "$LIVE"' EXIT
 
 case "$MODE" in

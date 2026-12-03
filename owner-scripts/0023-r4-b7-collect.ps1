@@ -58,7 +58,7 @@ $bundle = Join-Path $here 'r4-b7\r4-b7-backend-e83bade.tar.gz'
 $wslArgs = @('-d', $Distro, '--exec', '/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C.UTF-8', '/bin/bash', '--noprofile', '--norc', (To-Wsl (Join-Path $here 'r4-b7\b7-wsl.sh')), $Mode,
              (To-Wsl $bundle), $Pins['r4-b7\r4-b7-backend-e83bade.tar.gz'], (To-Wsl $a10), (To-Wsl $evid))
 "B7 $Mode started {0:u} on {1}; files: {2}" -f (Get-Date).ToUniversalTime(), $env:COMPUTERNAME,
-  (($Pins.Keys | Sort-Object | ForEach-Object { "$_=$($Pins[$_].Substring(0,12))" }) -join ' ') | Set-Content -LiteralPath $log -Encoding UTF8
+  (($Pins.Keys | Sort-Object | ForEach-Object { "$_=$($Pins[$_])" }) -join ' ') | Set-Content -LiteralPath $log -Encoding UTF8
 Write-Host "Running in $Distro. If a device code appears, open the link and enter the code to sign in."
 $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
 # Lines are shown live and kept; the log is written once as UTF-8 (Tee-Object would append UTF-16 on 5.1).

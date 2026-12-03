@@ -70,3 +70,9 @@
 - The strict JSON loader also rejects nonstandard constants (`NaN`, `Infinity`, `-Infinity`) via `parse_constant`, for ARM responses and receipts alike. A 404 with the right code plus `NaN` elsewhere is `unknown`.
 - The receipt's assignment GUID must parse as a UUID in canonical lowercase 8-4-4-4-12 form. Anything else stops with 78, receipt kept, before any ARM read.
 - Offline: `test-runners.sh` 69/69 (adds the NaN case to R5b and three non-canonical GUIDs as R7).
+
+## v11 (ChatGPT window-1 review on 0150bc2: PASS; two evidence Lows fixed)
+- The 0024 and 0023 logs record the **full** sha256 of every pinned script (0024: b7-role.sh and b7-common.sh).
+- On a confirmed absence, remove writes a **closure record** to the evidence folder (`b7-role-receipt-closed.json`) and to state. The record holds the receipt's fields plus `state: closed`, `prior_state`, `closed` (UTC) and `final_readback`. If that write fails, the active receipt is kept (exit 78).
+- Collect window order per the review: grant → fresh read-only preflight → collect once → exact-ID remove. A12 comes later, after verified removal, with its own read-only role and approval.
+- Offline: `test-runners.sh` 70/70 (adds W1).

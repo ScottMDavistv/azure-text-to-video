@@ -133,6 +133,9 @@ P
 rec=$(cat $H/r4-b7/role-receipt.json); out=$(role remove; echo "rc=$?")
 check "R6c receipt with duplicate state keys: kept unchanged, exit 78 (never read as active)" '[[ "$out" == *"could not be validated"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(cat $H/r4-b7/role-receipt.json)" = "$rec" ]'
 out=$(role grant; echo "rc=$?"); check "R6c ... and a new grant stays blocked" '[[ "$out" == *"receipt already exists"* ]] || [[ "$out" == *"rc=78"* ]]'
+# --- window-1 review Low: closure record in evidence ---
+reset; role define >/dev/null; role grant >/dev/null; id=$(/usr/bin/python3 -c "import json;print(json.load(open('$H/r4-b7/role-receipt.json'))['id'])"); out=$(role remove)
+check "W1 remove writes a closed receipt (same ID, state closed, final readback) to evidence and state; active receipt gone" '[ ! -f $H/r4-b7/role-receipt.json ] && /usr/bin/python3 -c "import json,sys;r=json.load(open(\"$D/e/b7-role-receipt-closed.json\"));sys.exit(0 if r[\"id\"]==\"$id\" and r[\"state\"]==\"closed\" and r[\"prior_state\"]==\"active\" and \"RoleAssignmentNotFound\" in r[\"final_readback\"] else 1)" && ls $H/r4-b7/role-receipt-closed-*.json >/dev/null'
 # --- round 7 Lows: non-UUID receipt suffix stops before any ARM read ---
 for g in "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz" "ABCDEF01-2345-6789-ABCD-EF0123456789" "{abcdef01-2345-6789-abcd-ef0123456789}"; do
   reset; role define >/dev/null; role grant >/dev/null
