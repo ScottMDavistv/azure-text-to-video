@@ -72,6 +72,11 @@ class PrivateOneClipWriter:
             raise ClipMediaRejected("Private container verification required")
         return self.container.get_blob_client(f"renders/{job_id}.mp4")
 
+    def private_container_ok(self):
+        """Read-only: True only if the container reports no public access."""
+        properties = self.container.get_container_properties()
+        return 'public_access' in properties and properties['public_access'] is None
+
     def verify(self, job_id, metadata):
         from one_clip_media import validate_one_clip, MAX_BYTES, ClipMediaRejected
         blob = self._blob(job_id)

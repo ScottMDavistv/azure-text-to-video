@@ -419,8 +419,8 @@ OWNER_OID = "d707e5a8-c225-40f3-a3c2-978ab90114b7"
 
 
 class _Cred:
-    def __init__(self, oid):
-        body = _b64.urlsafe_b64encode(_json.dumps({"oid": oid}).encode()).decode().rstrip("=")
+    def __init__(self, oid, tid="773e9051-c546-4b75-9432-90f4f8242660"):
+        body = _b64.urlsafe_b64encode(_json.dumps({"oid": oid, "tid": tid}).encode()).decode().rstrip("=")
         self.token = "e30." + body + ".sig"
 
     def get_token(self, scope):
@@ -596,3 +596,68 @@ def test_clients_receive_the_bound_credential_and_every_token_is_rechecked(monke
         assert cred is not inner and isinstance(cred, _cli._OwnerBoundCredential)
         with pytest.raises(collect.CollectHeld, match="not the approved owner"):
             cred.get_token("https://storage.azure.com/.default")
+
+
+# --- B7: tenant binding and the read-only --preflight mode -------------------
+
+def test_a_token_from_another_tenant_is_refused(pilot_state):
+    with pytest.raises(collect.CollectHeld, match="not the approved tenant"):
+        _cli.owner_file_deps(OWNER_OID, environ={},
+                             credential=_Cred(OWNER_OID, tid="00000000-0000-0000-0000-0000000000aa"),
+                             clients=(object(), object()))
+
+
+def test_default_cli_credential_is_pinned_to_the_approved_tenant(monkeypatch):
+    seen = {}
+
+    class _Cli:
+        def __init__(self, **kwargs):
+            seen.update(kwargs)
+
+        def get_token(self, scope):
+            return _Cred(OWNER_OID).get_token(scope)
+    import azure.identity
+    monkeypatch.setattr(azure.identity, "AzureCliCredential", _Cli)
+    import one_clip_pilot_cli
+    monkeypatch.setattr(one_clip_pilot_cli, "membership_authorizer", lambda jobs: None)
+    _cli.owner_file_deps(OWNER_OID, environ={}, clients=(object(), object()))
+    assert seen == {"tenant_id": collect.APPROVED_TENANT_ID}
+
+
+def test_preflight_runs_every_read_check_and_writes_nothing(pilot_state, clip, tmp_path):
+    args, wire, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    before = {k: dict(v) for k, v in args["jobs_table"].rows.items()}
+    calls = len(wire.calls)
+    result, container = run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True)
+    assert result == {"status": "preflight_ok", "event": "one_clip_collect_preflight_ok"}
+    assert container.writes == 0 and container.data is None
+    assert {k: dict(v) for k, v in args["jobs_table"].rows.items()} == before
+    assert len(wire.calls) == calls
+    # The real collect still works afterwards.
+    stored, _ = run(args, pilot, source="owner-collected", owner_file=str(copy), container=container)
+    assert stored["status"] == "awaiting_verified_charge"
+
+
+def test_preflight_holds_on_a_public_container_or_wrong_bytes(pilot_state, clip, tmp_path):
+    args, _, pilot = pilot_state
+    copy = tmp_path / "c.mp4"
+    copy.write_bytes(clip)
+    public = Container()
+    public.get_container_properties = lambda: {"public_access": "blob"}
+    with pytest.raises(collect.CollectHeld, match="not verifiably private"):
+        run(args, pilot, source="owner-collected", owner_file=str(copy), dry_run=True, container=public)
+    bad = tmp_path / "bad.mp4"
+    bad.write_bytes(clip[:-1] + bytes([clip[-1] ^ 1]))
+    with pytest.raises(collect.CollectHeld):
+        run(args, pilot, source="owner-collected", owner_file=str(bad), dry_run=True)
+
+
+def test_preflight_cli_mode_passes_dry_run(monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr(_cli, "collect", lambda *a, **k: seen.update(k) or {"status": "preflight_ok",
+                                                                         "event": "x"})
+    code = _cli.main(["--preflight", "--source", "owner-collected", "--owner-file", "/x.mp4",
+                      "--principal-oid", OWNER_OID])
+    assert code == 0 and seen["dry_run"] is True

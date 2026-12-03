@@ -1,6 +1,7 @@
 """R4 A20.2: manual, collect-only entry point for the Release 3 pilot clip.
 
-Default (and `--check`) makes no network call. `--collect-only` stores the one
+Default (and `--check`) makes no network call. `--preflight` (B7) runs every
+read-only check of `--collect-only` and stops before any write. `--collect-only` stores the one
 A10 clip once and exits. It can never send a Fal request: no Fal client is
 built, no Fal key is read, and it refuses to start if a render key or paid
 switch is present in its environment.
@@ -58,27 +59,41 @@ _TARGET_ENV = {"AZURE_STORAGE_ACCOUNT": "account", "AZURE_JOBS_TABLE": "table",
                "AZURE_BLOB_CONTAINER": "container"}
 
 
-def _token_oid(token):
-    """The oid claim of our own access token (identity self-check, not auth)."""
+def _token_claims(token):
+    """Claims of our own access token (identity self-check, not auth)."""
     import base64
     try:
         payload = token.split(".")[1]
         payload += "=" * (-len(payload) % 4)
-        return json.loads(base64.urlsafe_b64decode(payload)).get("oid", "").lower()
+        claims = json.loads(base64.urlsafe_b64decode(payload))
+        return claims if isinstance(claims, dict) else {}
     except (IndexError, ValueError, AttributeError):
-        return ""
+        return {}
+
+
+def _token_oid(token):
+    return str(_token_claims(token).get("oid", "")).lower()
+
+
+def _token_tid(token):
+    return str(_token_claims(token).get("tid", "")).lower()
 
 
 class _OwnerBoundCredential:
     """Wraps the owner's credential; refuses any token not issued to the owner."""
 
-    def __init__(self, inner, oid):
-        self._inner, self._oid = inner, oid
+    def __init__(self, inner, oid, tid=None):
+        from one_clip_collect import APPROVED_TENANT_ID
+        self._inner, self._oid, self._tid = inner, oid, (tid or APPROVED_TENANT_ID)
 
     def get_token(self, *scopes, **kwargs):
         from one_clip_collect import CollectHeld
         token = self._inner.get_token(*scopes, **kwargs)
-        if _token_oid(getattr(token, "token", "")) != self._oid:
+        raw = getattr(token, "token", "")
+        # B7 / re-review 3 R4-06: tenant AND owner, on every token handed out.
+        if _token_tid(raw) != self._tid:
+            raise CollectHeld("Signed-in tenant is not the approved tenant")
+        if _token_oid(raw) != self._oid:
             raise CollectHeld("Signed-in principal is not the approved owner")
         return token
 
@@ -102,7 +117,8 @@ def owner_file_deps(principal_oid, environ=None, credential=None, clients=None):
             raise CollectHeld("Storage target differs from the approved collect target")
     if credential is None:
         from azure.identity import AzureCliCredential  # the owner's own sign-in only
-        credential = AzureCliCredential()
+        from one_clip_collect import APPROVED_TENANT_ID
+        credential = AzureCliCredential(tenant_id=APPROVED_TENANT_ID)
     # Re-review 2, R4-06: the checked credential IS the one the clients use,
     # and every token it hands them is re-checked against the approved owner.
     credential = _OwnerBoundCredential(credential, expected)
@@ -136,7 +152,8 @@ def _session():
     return session
 
 
-def collect(source, owner_file=None, deps=None, session_factory=_session, principal_oid=None):
+def collect(source, owner_file=None, deps=None, session_factory=_session, principal_oid=None,
+            dry_run=False):
     from one_clip_collect import CollectHeld, collect_pilot_clip, preflight
     try:
         preflight()  # opt-in, no render key, paid off: before any Azure credential exists
@@ -148,7 +165,7 @@ def collect(source, owner_file=None, deps=None, session_factory=_session, princi
                      "media_session": session_factory()}
         else:
             extra = {"owner_file": owner_file}
-        result = collect_pilot_clip(enabled=True, source=source, **deps, **extra)
+        result = collect_pilot_clip(enabled=True, source=source, dry_run=dry_run, **deps, **extra)
         return {"status": result["status"], "event": result["event"]}
     except CollectHeld as exc:
         # CollectHeld messages are fixed strings written in one_clip_collect.
@@ -168,11 +185,14 @@ def main(argv=None):
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true")
     mode.add_argument("--collect-only", action="store_true")
+    # B7: every read-only check of --collect-only (sign-in, pilot rows, owner
+    # file, decode validation, private container); stops before any write.
+    mode.add_argument("--preflight", action="store_true")
     parser.add_argument("--source", choices=("fal-cdn", "owner-collected"))
     parser.add_argument("--owner-file")
     parser.add_argument("--principal-oid")
     args = parser.parse_args(argv)
-    if not args.collect_only:
+    if not (args.collect_only or args.preflight):
         print(json.dumps(check(), sort_keys=True))
         return EXIT_OK
     owner = args.source == "owner-collected"
@@ -181,7 +201,8 @@ def main(argv=None):
         print(json.dumps({"status": "held",
                           "reason": "source (and owner file and principal for owner-collected) required"}))
         return EXIT_USAGE
-    result = collect(args.source, args.owner_file, principal_oid=args.principal_oid)
+    result = collect(args.source, args.owner_file, principal_oid=args.principal_oid,
+                     dry_run=args.preflight)
     print(json.dumps(result, sort_keys=True))
     return EXIT_OK if result["status"] != "held" else EXIT_HELD
 
