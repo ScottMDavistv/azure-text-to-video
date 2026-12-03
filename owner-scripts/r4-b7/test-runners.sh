@@ -3,12 +3,12 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B2=$(ls /home/claude/b7/r4-b7-backend-a9916de.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
+B2=$(ls /home/claude/b7/r4-b7-backend-9e78d98.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
 reset() {
-  rm -rf "$H/r4-b7" "$H/r4-b7-reader" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn" "$D/arm-calls" "$D/after-delete"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
+  rm -rf "$H/r4-b7" "$H/r4-b7-reader" "$H/.r4-b7-window.lock" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn" "$D/arm-calls" "$D/after-delete"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
   /usr/bin/python3 - "$A" <<'P'
 import json,sys
 A=sys.argv[1]
@@ -204,7 +204,7 @@ out=$($U env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 /bin/bash --nopro
 check "a different PATH is refused" '[[ "$out" == *"unexpected PATH"* ]]'
 
 # --- misc ------------------------------------------------------------------------
-reset; $U bash -c "mkdir -p $H/r4-b7; exec 9>$H/r4-b7/b7.lock; flock 9; sleep 6" & sleep 1
+reset; $U bash -c "mkdir -p $H/r4-b7; exec 9>$H/.r4-b7-window.lock; flock 9; sleep 6" & sleep 1
 out=$(role show); wait; check "concurrent B7 run refused" '[[ "$out" == *"another B7 run is in progress"* ]]'
 reset; out=$($U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh preflight $B $(printf 'c%.0s' {1..64}) $D/a10.mp4 $D/e 2>&1)
 check "bundle hash mismatch stops" '[[ "$out" == *"bundle hash differs"* ]]'
@@ -219,7 +219,8 @@ check "K2 grant-reader: receipt in ~/r4-b7-reader, condition names blob read onl
 rrole=$(/usr/bin/python3 -c "import json;print(json.load(open('$H/r4-b7-reader/role-receipt.json'))['role'])")
 wrole=$(/usr/bin/python3 -c "import json;print([r['name'] for r in json.load(open('$D/roles.json')) if r['roleName']=='R4 B7 pilot blob writer'] or ['none'])")
 check "K2 the reader grant uses the reader role, never the writer" '[ "$rrole" = "$(/usr/bin/python3 -c "import json;print([r for r in json.load(open(\"$D/roles.json\")) if r[\"roleName\"]==\"R4 B7 pilot blob reader\"][0][\"name\"])")" ] && [[ "$wrole" == *none* ]]'
-out=$(role grant; echo "rc=$?"); check "K3 a writer grant is refused while the reader window is open" '[[ "$out" == *"rc=78"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
+role define >/dev/null
+out=$(role grant; echo "rc=$?"); check "K3 a writer grant (writer role defined) is refused while the reader window is open" '[[ "$out" == *"rc=78"* ]] && [[ "$out" == *"unresolved window receipt exists"* ]] && [ ! -f $H/r4-b7/role-receipt.json ]'
 out=$(role remove-reader)
 check "K4 remove-reader deletes the exact reader ID and writes its closure record" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]] && [ ! -f $H/r4-b7-reader/role-receipt.json ] && [ -f $D/e/b7-role-receipt-closed.json ] && [ "$(n_assign)" = 0 ]'
 out=$(role remove; echo "rc=$?"); check "K4 plain remove does not see reader state" '[[ "$out" == *"no window-owned grant recorded"* ]]'
@@ -247,4 +248,31 @@ check "S4 the typed keys appear nowhere: screen, run log, result" '[[ "$out" != 
 check "S4 the run log exists and holds no device-code line" '[ -s $D/e/b7-run-log.txt ] && ! grep -qi "devicelogin\|enter the code" $D/e/b7-run-log.txt'
 role remove-reader >/dev/null
 
+# --- v13 (A20.5 review 1 Mediums): serialized windows, cleanup bound to the planned assignment ---
+reset; role define >/dev/null; role define-reader >/dev/null; role grant >/dev/null
+out=$(roleh grant-reader 1; echo "rc=$?")
+check "L1 a reader grant is refused while a WRITER receipt exists" '[[ "$out" == *"unresolved window receipt exists"* ]] && [[ "$out" == *"rc=78"* ]] && [ ! -f $H/r4-b7-reader/role-receipt.json ]'
+reset; role define-reader >/dev/null; out=$(roleh grant-reader 1)
+g=$(cat $D/e/b7-role-planned.txt); rid=$(/usr/bin/python3 -c "import json;print(json.load(open('$H/r4-b7-reader/role-receipt.json'))['id'])")
+check "L2 grant writes the planned GUID before create, equal to the receipt ID" '[ -n "$g" ] && [ "${rid##*/}" = "$g" ]'
+rec=$(cat $H/r4-b7-reader/role-receipt.json)
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e 00000000-0000-4000-8000-000000000000 2>&1; echo "rc=$?")
+check "L3 remove bound to ANOTHER planned GUID never touches the open receipt" '[[ "$out" == *"not the planned assignment"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(cat $H/r4-b7-reader/role-receipt.json)" = "$rec" ] && [ "$(n_assign)" = 1 ]'
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e $g 2>&1; echo "rc=$?")
+check "L4 remove bound to the planned GUID removes it and writes the matching closure record" '[[ "$out" == *"removed (confirmed RoleAssignmentNotFound)"* ]] && [[ "$out" == *"rc=0"* ]] && grep -q "$g" $D/e/b7-role-receipt-closed.json && [ "$(n_assign)" = 0 ]'
+rm -f $D/e/b7-role-receipt-closed.json
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e $g 2>&1; echo "rc=$?")
+check "L5 the same planned GUID again: already closed, closure record re-supplied, exit 0" '[[ "$out" == *"already closed"* ]] && [[ "$out" == *"rc=0"* ]] && grep -q "$g" $D/e/b7-role-receipt-closed.json'
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e 11111111-2222-4333-8444-555555555555 2>&1; echo "rc=$?")
+check "L6 a planned GUID with no receipt and no closure record is not reported as cleaned" '[[ "$out" == *"no open receipt and no closure record"* ]] && [[ "$out" == *"rc=78"* ]]'
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e NOT-A-GUID 2>&1; echo "rc=$?")
+check "L7 a malformed planned GUID is refused" '[[ "$out" == *"lowercase GUID"* ]] && [[ "$out" == *"rc=78"* ]]'
+reset; role define >/dev/null
+( runuser -u b7test -- /usr/bin/flock $H/.r4-b7-window.lock sleep 20 & ); sleep 2
+out=$(role define-reader; echo "rc=$?")
+check "L8 one lock for both kinds: a reader step waits out (refuses) while any B7 step holds it" '[[ "$out" == *"another B7 run is in progress"* ]] && [[ "$out" == *"rc=78"* ]]'
+sleep 19
+check "L9 settle carries the window deadline into the CLI (--not-after)" 'grep -q -- "--not-after \"\$WINDOW_DEADLINE\"" /home/claude/b7/b7-wsl.sh'
+
 echo "TOTAL pass=$pass fail=$fail"
+[ "$fail" = 0 ]   # Low (review 1): any failed assertion makes the suite exit nonzero

@@ -100,3 +100,32 @@
   - backend `test_one_clip_settle_pins.py` 15/15; full backend suite 2013 passed, 85 skipped;
   - `test-runners.sh` 84/84, adding K1–K5 (reader kind) and S1–S4 (settle in a real pty: keys typed, never on screen or in any file; it holds at the pin check offline);
   - PowerShell 5.1 watchers: `r4-a20-settle-mocktest` 18/18 and `r4-b7-mocktest` 29/29.
+
+## v13 (A20.5 review 1 on 1fbbafb: REQUEST CHANGES; all findings addressed)
+- **High (backend `claude/r4-a20-settle` at `9e78d98`; bundle sha256 `b011b4f72b934608d77a98f09a19c9b394e1f76435df87f6f28d11d00ff32faf`):** the pins hold on every read settlement acts on.
+  - `settle_one_clip(pin=, not_after=)` checks the job's artifact sha256/bytes/blobName and the intent's request ID and state at three points: on settlement's first read (before any Fal read), in the ledger-boundary verifier (fresh job and intent reads, immediately before mutation), and before finalization.
+  - The request ID comes from the pin. Captures query only the pinned request.
+  - Job and reservation writes are ETag-conditional.
+- **Medium, windows serialize:**
+  - One lock for both kinds (`~/.r4-b7-window.lock`).
+  - A grant of either kind is refused while a receipt of either kind exists.
+  - Grant writes `b7-role-planned.txt` (the GUID) before create.
+  - `remove <guid>` touches only that planned assignment. It succeeds only with a matching closure record, and an already-closed planned assignment re-supplies its record.
+- **Medium, cleanup always runs:**
+  - In `0025`, grant and settle are inside try/finally, and cleanup is bound to the GUID planned in this run. A run that planned nothing removes nothing.
+  - `CLEANUP-PENDING.txt` holds the exact recovery command and is deleted only after closure is confirmed.
+  - `-RemoveOnly -AssignmentId <guid>` checks only the two role scripts' pins: no bundle, no clip and no settle code are needed.
+  - The messages never suggest re-running settlement.
+- **Medium, window deadline:**
+  - `b7-wsl.sh settle` passes the verified window deadline as `--not-after`.
+  - The CLI refuses to prompt if under 5 minutes remain, and the key prompts give up after 300 seconds.
+  - The window (5-minute margin) is re-checked before any Fal read, at the ledger boundary and before finalization.
+  - Billing reads keep their 30-second per-request timeout.
+- **Low:**
+  - K3 now defines the writer role first, so the overlap check is what refuses.
+  - The suite exits nonzero on any failure.
+  - The transcript is a full rerun at the exact head.
+- **Offline results:**
+  - backend `test_one_clip_settle_pins.py` 30/30, including the reviewer's consistent-drift reproduction, which fails on a9916de; full backend suite 2028 passed, 85 skipped;
+  - `test-runners.sh`, full exact-head transcript;
+  - watchers: `r4-a20-settle-mocktest` 25/25 and `r4-b7-mocktest` 29/29.

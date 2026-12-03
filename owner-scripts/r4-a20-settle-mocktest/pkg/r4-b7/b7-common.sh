@@ -1,4 +1,4 @@
-# R4 B7 shared settings and checks (v12). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# R4 B7 shared settings and checks (v13). Sourced by b7-wsl.sh and b7-role.sh; all three are
 # hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
 TENANT=773e9051-c546-4b75-9432-90f4f8242660
 OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
@@ -42,10 +42,14 @@ say() { printf '%s\n' "$*"; }
 stop() { say "STOPPED: $*"; exit 78; }
 
 b7_lock() {  # one B7 operation at a time on this PC (collect, preflight, define, grant, remove)
+  # v13 (A20.5 review 1): ONE lock for both role kinds, so a writer and a reader step can never
+  # interleave (a grant not yet visible in the role listing cannot escape the cross-kind check).
   mkdir -p "$STATE"; chmod 700 "$STATE"
-  exec 9>"$STATE/b7.lock"
+  exec 9>"$HOME/.r4-b7-window.lock"
   flock -n 9 || stop "another B7 run is in progress"
 }
+# v13: the receipt of EITHER kind; a grant of any kind is refused while one exists (windows serialize).
+B7_ALL_RECEIPTS="$HOME/r4-b7/role-receipt.json $HOME/r4-b7-reader/role-receipt.json"
 
 b7_native_az() {
   [ -x "$AZ" ] || stop "native Linux Azure CLI not found at $AZ"

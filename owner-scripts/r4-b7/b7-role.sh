@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v12): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v13): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
@@ -17,9 +17,16 @@ set -euo pipefail
 # v12: "<mode>-reader" works on the read-only role kind (A20.5/A12); plain modes on the writer.
 case "${1:-}" in *-reader) B7_KIND=reader;; *) B7_KIND=writer;; esac
 . "$(dirname "$0")/b7-common.sh"   # refuses any inherited environment (B7-02)
-[ $# -ge 2 ] && [ $# -le 3 ] || stop "usage: show|define|grant|remove evidence-dir [hours]"
-MODE=${1%-reader}; EVID=$2; HOURS=${3:-2}
+[ $# -ge 2 ] && [ $# -le 3 ] || stop "usage: show|define|grant|remove evidence-dir [hours | expected-assignment-guid]"
+MODE=${1%-reader}; EVID=$2; HOURS=2; EXPECT=
 case "$MODE" in show|define|grant|remove) ;; *) stop "mode must be show, define, grant or remove";; esac
+if [ "$MODE" = remove ]; then
+  # v13: remove may be bound to the assignment a particular grant PLANNED; it then never touches any other.
+  EXPECT=${3:-}
+  [ -z "$EXPECT" ] || [[ "$EXPECT" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || stop "expected assignment must be a lowercase GUID"
+else
+  HOURS=${3:-2}
+fi
 [[ "$HOURS" =~ ^[1-4]$ ]] || stop "hours must be 1 to 4"
 mkdir -p "$EVID"
 b7_lock
@@ -79,6 +86,9 @@ P
   grant)
     roleid=$(b7_role_def_id) || stop "custom role missing or not exactly as reviewed (run -Mode define first)"
     [ ! -f "$RECEIPT" ] || stop "a receipt already exists ($(pyfield "$RECEIPT" state)); run remove first"
+    for other in $B7_ALL_RECEIPTS; do                # v13: windows of either kind serialize
+      [ ! -e "$other" ] || stop "an unresolved window receipt exists ($other); close it first"
+    done
     b7_read_assignments "$CONTAINER_SCOPE" "$LIVE" || stop "assignment read failed"
     n=$("$PY" -I -c 'import json,sys; print(sum(1 for r in json.load(open(sys.argv[1])) if r.get("principalId")==sys.argv[2]))' "$LIVE" "$OWNER")
     [ "$n" = 0 ] || stop "the owner already has $n assignment(s) at the container scope; B7 will not open a window over existing access"
@@ -86,6 +96,7 @@ P
     id=$CONTAINER_SCOPE/providers/Microsoft.Authorization/roleAssignments/$guid
     deadline=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
     b7_write_receipt state planned id "$id" deadline "$deadline" role "$roleid"
+    printf '%s\n' "$guid" > "$EVID/b7-role-planned.txt"   # v13: what THIS grant planned (cleanup binds to it)
     set +e
     "$AZ" role assignment create --name "$guid" --assignee-object-id "$OWNER" --assignee-principal-type User \
       --role "$roleid" --scope "$CONTAINER_SCOPE" --condition "$(b7_condition "$deadline")" --condition-version 2.0 \
@@ -101,6 +112,17 @@ P
     case "$check" in ok*) say "granted until $deadline: $id" ;; *) stop "granted but not verified: $check (run remove)";; esac ;;
 
   remove)
+    if [ -n "$EXPECT" ]; then
+      want=$CONTAINER_SCOPE/providers/Microsoft.Authorization/roleAssignments/$EXPECT
+      if [ ! -f "$RECEIPT" ]; then
+        # Already closed earlier? Only a closure record for exactly this ID counts.
+        rec=$(grep -l "\"$want\"" "$STATE"/role-receipt-closed-*.json 2>/dev/null | tail -1 || true)
+        [ -n "$rec" ] || stop "no open receipt and no closure record for the planned assignment $EXPECT"
+        cp "$rec" "$EVID/b7-role-receipt-closed.json"
+        say "planned assignment $EXPECT was already closed: $(basename "$rec")"; exit 0
+      fi
+      [ "$(pyfield "$RECEIPT" id)" = "$want" ] || stop "the open receipt is not the planned assignment $EXPECT; not touching it"
+    fi
     [ -f "$RECEIPT" ] || { say "no window-owned grant recorded; nothing removed"; exit 0; }
     phase=$(b7_receipt_phase)            # stops (receipt kept) if the receipt or clock is not valid
     id=$(pyfield "$RECEIPT" id); roleid=$(pyfield "$RECEIPT" role)

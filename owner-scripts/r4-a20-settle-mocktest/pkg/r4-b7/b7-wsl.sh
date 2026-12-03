@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v7): owner-copy collect and A20.5 settlement runner inside WSL Ubuntu-24.04 (decision section 8, 2026-12-02).
+# R4 B7 (v8): owner-copy collect and A20.5 settlement runner inside WSL Ubuntu-24.04 (decision section 8, 2026-12-02).
 # Called only by 0023-r4-b7-collect.ps1. Usage:
 #   b7-wsl.sh <mode: preflight|collect|settle> <bundle.tar.gz> <bundle-sha256> <owner-file> <evidence-dir>
 # settle (A20.5): needs the active READ-ONLY window grant ("R4 B7 pilot blob reader", >=15 min left) and
@@ -87,7 +87,9 @@ say "window grant on oneclip-pilot ($ROLE_NAME; exact ID, role, scope, condition
 if [ "$MODE" = collect ] || [ "$MODE" = settle ]; then
   [ "$table_ok" = yes ] || stop "no unconditional Storage Table Data Contributor for the owner on VideoJobs"
   case "$grant" in
-    ok*) left=${grant##* }; [ "$left" -ge 15 ] || stop "window grant has under 15 minutes left";;
+    ok*) left=${grant##* }; [ "$left" -ge 15 ] || stop "window grant has under 15 minutes left"
+         WINDOW_DEADLINE=$(set -- $grant; echo "$2")     # v8: carried into settle (--not-after)
+         [[ "$WINDOW_DEADLINE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || stop "window deadline unreadable";;
     *) stop "$MODE needs the active window grant ($grant)";;
   esac
 fi
@@ -98,7 +100,7 @@ if [ "$MODE" = settle ]; then
   (cd "$BACKEND" && env -i HOME="$HOME" PATH=/usr/bin:/bin ENABLE_ONE_CLIP_SETTLEMENT=true \
     AZURE_STORAGE_ACCOUNT=sttextvideo1794671698 \
     "$RUN/venv/bin/python" -E -s one_clip_settle_cli.py --job-id "$PILOT_JOB" --project-id "$PILOT_PROJECT" \
-    --owner-id "$PILOT_OWNER" --enable-settlement) > "$EVID/b7-settle-result.json" </dev/tty
+    --owner-id "$PILOT_OWNER" --enable-settlement --not-after "$WINDOW_DEADLINE") > "$EVID/b7-settle-result.json" </dev/tty
   code=$?
   set -e
   cat "$EVID/b7-settle-result.json"
