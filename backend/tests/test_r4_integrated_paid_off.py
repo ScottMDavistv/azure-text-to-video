@@ -178,10 +178,32 @@ def test_playback_refuses_an_unsettled_reservation_even_if_the_row_says_complete
 
 
 def test_studio_api_role_is_not_widened_to_the_pilot_container():
+    # A18 round 3 (Q3): the window grants only on its own run-named scopes and the registry. No window
+    # grant names videos, VideoJobs, oneclip-pilot or r3-evidence (the old videoContainerName pin is gone).
+    import importlib.util
     import pathlib
-    roles = (pathlib.Path(__file__).resolve().parents[2] / "infra" / "roles-private.bicep").read_text()
-    assert "oneclip-pilot" not in roles
-    assert "param videoContainerName string = 'videos'" in roles
+    root = pathlib.Path(__file__).resolve().parents[2]
+    code = "\n".join(line for line in (root / "infra" / "roles-private.bicep").read_text().splitlines()
+                     if not line.lstrip().startswith("//"))
+    for shared in ("'videos'", "VideoJobs", "oneclip-pilot", "r3-evidence"):
+        assert shared not in code, shared
+    spec = importlib.util.spec_from_file_location("a18_manifest", root / "scripts" / "a18_teardown_manifest.py")
+    manifest = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(manifest)
+    sub = "11111111-2222-3333-4444-555555555555"
+    dev = f"/subscriptions/{sub}/resourceGroups/rg-textvideo-dev"
+    plan = manifest.build_plan(sub, "2026-12-04T23:00:00Z", {
+        "snapshotSha256": "0" * 64, "ownerIp": "203.0.113.7",
+        "rollback": {"oldApi": f"{dev}/providers/Microsoft.App/containerApps/ca-textvideo-api-dev",
+                     "oldEnvironment": f"{dev}/providers/Microsoft.App/managedEnvironments/cae-textvideo-dev",
+                     "oldJobs": [f"{dev}/providers/Microsoft.App/jobs/caj-textvideo-worker-dev"],
+                     "studioOrigin": "https://ca-textvideo-api-dev.example.io"}}, run_id="0123456789ab")
+    shared_scopes = {plan["protected"][k].lower() for k in ("videosContainer", "jobsTable", "pilotContainer",
+                                                            "evidenceContainer")}
+    for grant in plan["grants"].values():
+        assert grant["scope"].lower() not in shared_scopes
+        assert "r4w0123456789ab" in grant["scope"].lower().replace("-", "") or \
+            grant["scope"].endswith("/registries/acrtextvideo1794671698")
 
 
 
