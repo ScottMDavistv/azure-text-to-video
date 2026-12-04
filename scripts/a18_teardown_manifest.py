@@ -182,9 +182,13 @@ JOURNAL_KINDS = {
     "group-create", "network-apply", "acr-premium", "roles-apply", "apps-apply", "owner-seed",
     "studio-switch", "smoke", "old-close", "public-off", "probe", "writer-quiesce", "public-restore",
     "old-intake-gate", "old-reopen", "old-path-proof", "studio-restore", "delete-grant", "delete-scope",
-    "delete-group", "acr-restore", "owner-table-decision", "evidence-check", "reconcile", "old-route-verified"}
+    "delete-group", "acr-restore", "owner-table-decision", "evidence-check", "reconcile", "old-route-verified",
+    "rollback-start"}
 MUTATIONS = JOURNAL_KINDS - {"smoke", "probe", "old-intake-gate", "old-path-proof", "owner-table-decision",
-                             "evidence-check", "reconcile", "old-route-verified"}
+                             "evidence-check", "reconcile", "old-route-verified", "rollback-start"}
+# Round 7 (R6-02, Scott: explicit record): rollback work needs the one-way rollback-start record first.
+ROLLBACK_MUTATIONS = {"writer-quiesce", "public-restore", "old-reopen", "studio-restore", "delete-grant",
+                      "delete-scope", "delete-group", "acr-restore"}
 # Round 5 (R4-10): forward mutations may not be dispatched at or after stopNewWorkUtc.
 FORWARD_MUTATIONS = {"group-create", "network-apply", "acr-premium", "roles-apply", "apps-apply", "owner-seed",
                      "studio-switch", "old-close", "public-off"}
@@ -273,8 +277,14 @@ def _journal(plan, journal):
       attempt's operationId, or `not-sent` with the read digest of the evidence that it never reached Azure.
       A later success on the same resource does not settle an earlier attempt.
     - R4-10: a forward mutation intent at or after stopNewWorkUtc is refused.
-    - Round-6 pre-review H-2: once the rollback has begun (the first writer-quiesce intent), no forward mutation
-      may be dispatched at all; the window writer is never redeployed or re-enabled after it is fenced.
+    - Round 7 (R6-02; Scott: rollback-start is an explicit record): the rollback begins with ONE `rollback-start`
+      record, journaled before any rollback mutation or gate, even when the writer is already stopped. It is
+      one-way: after it no forward mutation may be dispatched; before it no rollback mutation or gate.
+    - Round 7 (R6-01): `not-sent` needs the unknown done to say the request was never written
+      (detail.sendState "unsent") and to carry no operationId; a missing activity-log row is not proof. A terminal
+      reconcile names the done's own operationId, or, if the response was lost, an operationId recovered by a
+      positive activity-log match on the attempt's client request ID (detail.activityLogSha256). An operationId
+      belongs to one attempt only.
     - Round-6 pre-review H-1: an old-reopen intent needs a journaled old-intake gate with nothing since it but
       old-reopen, reconcile and old-route-verified entries (so no reopen precedes a gate, and every reopen
       follows the newest gate).
@@ -284,7 +294,7 @@ def _journal(plan, journal):
         raise Refused("Run journal is not this run's, or has extra top-level keys (L-44)")
     prev, last, out, open_intent = hashlib.sha256(f"a18-journal:{plan['runId']}".encode()).hexdigest(), None, [], {}
     stop = _utc(plan["stopNewWorkUtc"], "stopNewWorkUtc")
-    attempts, pending, rollback = {}, {}, False
+    attempts, pending, rollback, op_owner = {}, {}, False, {}
     for i, e in enumerate(journal["entries"], start=1):
         _entry_shape(e, i)
         if e["seq"] != i or e["prevSha256"] != prev:
@@ -306,9 +316,10 @@ def _journal(plan, journal):
             if e["kind"] in FORWARD_MUTATIONS and at >= stop:
                 raise Refused(f"Run journal entry {i} dispatches forward work at or after stopNewWorkUtc (R4-10)")
             if e["kind"] in FORWARD_MUTATIONS and rollback:
-                raise Refused(f"Run journal entry {i} dispatches forward work after the rollback began (H-2)")
-            if e["kind"] == "writer-quiesce":
-                rollback = True
+                raise Refused(f"Run journal entry {i} dispatches forward work after the rollback began (H-2, R6-02)")
+            if e["kind"] in ROLLBACK_MUTATIONS and not rollback:
+                raise Refused(f"Run journal entry {i} dispatches rollback work before the rollback-start record"
+                              " (R6-02)")
             if e["kind"] == "old-reopen":
                 gates = [n for n, x in enumerate(out) if x["kind"] == "old-intake-gate"]
                 if not gates or any(x["kind"] not in ("old-reopen", "reconcile", "old-route-verified")
@@ -326,6 +337,11 @@ def _journal(plan, journal):
                 raise Refused(f"Run journal entry {i} completes a different target or attempt than its intent (R5-01)")
             if "operationId" in detail and (not isinstance(detail["operationId"], str) or not detail["operationId"]):
                 raise Refused(f"Run journal entry {i}: operationId must be the attempt's operation reference")
+            if "operationId" in detail:
+                if op_owner.setdefault(detail["operationId"], detail["attemptId"]) != detail["attemptId"]:
+                    raise Refused(f"Run journal entry {i}: operationId already belongs to another attempt (R6-01)")
+            if "sendState" in detail and detail["sendState"] not in ("unsent", "sent"):
+                raise Refused(f"Run journal entry {i}: sendState is unsent or sent (R6-01)")
             if e["outcome"] == "unknown":
                 if not _sha_ok(detail.get("readSha256")) or \
                         _utc(detail.get("readAtUtc"), f"journal entry {i} readAtUtc") > at:
@@ -336,10 +352,20 @@ def _journal(plan, journal):
             aid, disposition = detail.get("attemptId"), detail.get("disposition")
             if aid not in pending or detail.get("target") != pending[aid]["detail"]["target"]:
                 raise Refused(f"Run journal entry {i} reconciles an attempt with no unknown outcome pending (R5-01)")
-            known_op = pending[aid]["detail"].get("operationId")
+            done = pending[aid]["detail"]
+            known_op = done.get("operationId")
             if disposition == "terminal" and known_op is not None and detail.get("operationId") != known_op:
                 raise Refused(f"Run journal entry {i}: a terminal reconcile names a different operation than its"
                               " attempt (M-1)")
+            if disposition == "terminal" and known_op is None:
+                if not _sha_ok(detail.get("activityLogSha256")):
+                    raise Refused(f"Run journal entry {i}: a recovered operationId needs a positive activity-log"
+                                  " match on the attempt's client request ID (R6-01)")
+                if op_owner.setdefault(detail.get("operationId"), aid) != aid:
+                    raise Refused(f"Run journal entry {i}: operationId already belongs to another attempt (R6-01)")
+            if disposition == "not-sent" and (known_op is not None or done.get("sendState") != "unsent"):
+                raise Refused(f"Run journal entry {i}: not-sent needs the request recorded as never written and no"
+                              " operation reference; otherwise the attempt may have reached Azure (R6-01)")
             if e["outcome"] != "ok" or not _sha_ok(detail.get("readSha256")) or \
                     disposition not in ("terminal", "not-sent") or \
                     (disposition == "terminal" and (not isinstance(detail.get("operationId"), str) or
@@ -349,6 +375,12 @@ def _journal(plan, journal):
             del pending[aid]
         elif e["outcome"] != "ok":
             raise Refused(f"Run journal entry {i}: a {e['kind']} record must have outcome ok (R4-08)")
+        elif e["kind"] == "rollback-start":
+            if rollback or open_intent:
+                raise Refused(f"Run journal entry {i}: rollback-start is journaled once, with nothing in flight (R6-02)")
+            rollback = True
+        elif e["kind"] == "old-intake-gate" and not rollback:
+            raise Refused(f"Run journal entry {i}: a gate before the rollback-start record (R6-02)")
         last, prev = at, canonical_sha(e)
         out.append(dict(e, at=at))
     return out, prev, {k: v["seq"] for k, v in open_intent.items()}
@@ -2160,6 +2192,8 @@ def gate_old_intake(plan, public_receipt, capture):
     at, observed = _fenced(plan, writer, entries)
     if any(e["kind"] == "studio-restore" for e in journal):
         raise Refused("Studio was touched before the gate (R3-02)")
+    if not any(e["kind"] == "rollback-start" for e in journal):
+        raise Refused("Old intake stays fenced: the journal has no rollback-start record (R6-02)")
     shared_at = _settled_after(journal, {"public-off", "public-restore"})  # R5-01: incl. their reconciles
     if shared_at and _utc(public.get("observedAtUtc"), "public-restored observedAtUtc") <= shared_at:
         raise Refused("The public-restored receipt is older than the last shared-network change or its"
@@ -2260,6 +2294,8 @@ def verify_restore(plan, snapshot_bytes, capture):
             raise Refused("The gate receipt is not journaled immediately after the head it was taken on (R4-02)")
         if any(e["kind"] == "old-intake-gate" for e in since[1:]):
             raise Refused("This gate was superseded by a newer gate (R4-02)")
+        if since[0]["at"] < gate_at0:
+            raise Refused("The gate record precedes the gate's own observation (R6-04)")
         if open_intent or any(e["kind"] not in ("old-reopen", "reconcile", "old-route-verified", "old-path-proof")
                               for e in since[1:]):
             raise Refused("Since the gate the journal shows other work or a mutation in flight (R4-02)")
@@ -2611,6 +2647,12 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
         refs = [_k((n or {}).get("id") or "") for n in (body.get("properties") or {}).get("networkInterfaces") or []]
         if refs != [_k(plan["nics"][g])]:
             unknown.append(f"endpoint {g}: its NIC references are not exactly the planned NIC (R5-03)")
+        # R6-03 (Scott: the receipt lists the full deletion set): the referenced NIC must also be read exactly and
+        # be in the group listing; a member the checker never saw holds the group.
+        for ref in refs:
+            if ref not in nic_reads or ref not in listed:
+                unknown.append(f"endpoint {g}: referenced NIC {ref} is missing from the NIC reads or the listing"
+                               " (R6-03)")
     _, child_unknown, present, children = _children(plan, _cap(capture, "children"), group_absent, strict=False)
     unknown.extend(child_unknown)
     for prid in _parents(plan):
@@ -2652,7 +2694,8 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
     return {"result": "PASS", "check": "teardown-ready", "deleteInOrder": order, "identityStatus": status,
             "heldForOwner": sorted(held), "alreadyAbsent": sorted(absent_keys), "order": plan["teardownOrder"],
             "journalSeq": journal[-1]["seq"] if journal else 0, "journalHeadSha256": head,
-            "groupMembersReconciled": sorted(listed) if group_owned else []}
+            "groupMembersReconciled": sorted(listed) if group_owned else [],
+            "deletionSet": sorted(listed) if group_owned else []}
 
 
 def verify_gone(plan, pre_receipt, teardown_receipt, capture):
@@ -2778,6 +2821,27 @@ def _nested_receipts(value, path):
             yield from _nested_receipts(item, f"{path}[{i}]")
 
 
+def pre_dispatch(plan, capture):
+    """Round 7 (ChatGPT round-6 Q1, Scott: ship it): the runner calls this BEFORE every Azure change.
+    Capture: journal (as persisted), intent {kind, atUtc, detail} (the entry the runner is about to append).
+    The checker computes seq and prevSha256, appends the intent and applies every journal rule (_journal):
+    nothing in flight, unique attemptId and exact target, the stop time, the rollback-start phase order, a reopen
+    only after a current gate. A forward intent is also refused while any attempt is unresolved. PASS returns the
+    exact entry to persist; the runner sends the request only after persisting it."""
+    plan = _load_plan(plan)
+    journal = _cap(capture, "journal")
+    intent = _cap(capture, "intent")
+    if not isinstance(intent, dict) or set(intent) != {"kind", "atUtc", "detail"}:
+        raise Refused("The proposed intent is exactly {kind, atUtc, detail}")
+    entries, head, _ = _journal(plan, journal)
+    entry = {"seq": len(entries) + 1, "kind": intent["kind"], "phase": "intent", "atUtc": intent["atUtc"],
+             "detail": intent["detail"], "prevSha256": head}
+    if intent["kind"] in FORWARD_MUTATIONS and _unresolved(entries):
+        raise Refused("Forward work waits until every unknown attempt is reconciled (R6-01)")
+    _journal(plan, {"runId": journal["runId"], "entries": list(journal["entries"]) + [entry]})
+    return {"result": "PASS", "check": "pre-dispatch", "entry": entry}
+
+
 def _bind_receipts(values, spec, plan_sha):
     """M4: every consumed receipt, positional or nested, must name these exact plan bytes."""
     for i, (kind, value) in enumerate(zip(spec[1:], values[1:]), start=2):
@@ -2792,12 +2856,12 @@ def _bind_receipts(values, spec, plan_sha):
 SPECS = {"preflight": "jbj", "gate-old-intake": "jrj", "check-whatif-network": "jjbb", "verify-network": "jrbbj",
          "check-whatif-roles": "jrjbb", "verify-roles": "jrrbbj", "verify-full": "jrj", "verify-smoke": "jrj",
          "verify-public-off": "jrbj", "verify-probe": "jrrrjj", "verify-quiesce": "jj", "verify-restore": "jbj",
-         "teardown-ready": "jrrj", "verify-gone": "jrrj", "complete": "jrrr"}
+         "teardown-ready": "jrrj", "verify-gone": "jrrj", "complete": "jrrr", "pre-dispatch": "jj"}
 FUNCS = {"preflight": preflight, "gate-old-intake": gate_old_intake, "check-whatif-network": check_whatif_network, "verify-network": verify_network,
          "check-whatif-roles": check_whatif_roles, "verify-roles": verify_roles, "verify-full": verify_full,
          "verify-smoke": verify_smoke, "verify-public-off": verify_public_off, "verify-probe": verify_probe,
          "verify-quiesce": verify_quiesce, "verify-restore": verify_restore, "teardown-ready": teardown_ready,
-         "verify-gone": verify_gone, "complete": complete}
+         "verify-gone": verify_gone, "complete": complete, "pre-dispatch": pre_dispatch}
 
 
 def run(argv):
