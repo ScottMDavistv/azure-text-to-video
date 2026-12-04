@@ -202,12 +202,12 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
         if ledger not in ('not_written', 'committed', 'uncertain'):
             ledger = 'uncertain'
         reason = {'not_written': 'billing pending or held; nothing was written to the ledger',
-                  'committed': 'ledger settled; a later step held (re-run settles nothing twice)',
+                  'committed': 'ledger settled; completion was not applied; reconcile read-only before any re-run',
                   'uncertain': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}[ledger]
         out = {'status': 'held', 'reason': reason, 'ledger': ledger}
         if getattr(exc, 'finalize', 'not_sent') == 'uncertain':
             out['finalize'] = 'uncertain'
-            out['reason'] = 'ledger settled; completion sent but not acknowledged; reconcile read-only, never re-run settlement'
+            out['reason'] = 'ledger settled; completion may have been applied; reconcile read-only, never re-run settlement'
         if getattr(exc, 'interrupted', False):
             out['interrupted'] = True
         return out

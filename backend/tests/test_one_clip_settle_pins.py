@@ -401,7 +401,7 @@ def test_reads_get_only_the_remaining_budget_and_none_after_it():
         def request(self, method, url, **kw):
             seen.append(kw['timeout'])
             raise RuntimeError('stop after recording the timeout')
-    with _p.raises(RuntimeError):
+    with _p.raises(CaptureFailed):
         capture(kind='k', base_url=API + '/x?a=1', items_key='items', session=S(), read_key='k:v',
                 clock=lambda: now, deadline=now + timedelta(seconds=12))
     assert seen == [12.0]
@@ -522,3 +522,140 @@ def test_interrupt_before_any_write_reports_not_written(world, monkeypatch):
     d['session'].request = interrupted
     out = cli.settle(*ids, enable_settlement=True, deps=d)
     assert out['status'] == 'held' and out['ledger'] == 'not_written' and out.get('interrupted') is True
+
+
+# --- review 4 Mediums --------------------------------------------------------------------------------
+def test_a_stalled_page_returns_at_the_deadline_and_is_closed():
+    """Reproduction: requests' timeout is per-read inactivity; a trickling or stalled response must
+    not keep the caller past the deadline. Real wall-clock here."""
+    import time
+    from datetime import datetime, timedelta, timezone
+    import pytest as _p
+    from fal_billing_capture import capture, CaptureFailed
+    from fal_capture_envelope import API
+    closed = []
+
+    class Trickle:
+        status_code = 200
+
+        def iter_content(self, chunk_size):
+            time.sleep(0.2)
+            yield b' '
+            time.sleep(2.5)                           # stalls inside one read; no chunk boundary to check at
+            yield b' '
+
+        def close(self):
+            closed.append(1)
+
+    class S:
+        def request(self, method, url, **kw):
+            return Trickle()
+    start = time.monotonic()
+    with _p.raises(CaptureFailed):
+        capture(kind='k', base_url=API + '/x?a=1', items_key='items', session=S(), read_key='k:v',
+                deadline=datetime.now(timezone.utc) + timedelta(seconds=1.1))
+    took = time.monotonic() - start
+    assert took < 1.4, took
+    time.sleep(0.5)
+    assert closed
+
+
+def test_a_hung_header_phase_returns_at_the_deadline():
+    import time
+    from datetime import datetime, timedelta, timezone
+    import pytest as _p
+    from fal_billing_capture import capture, CaptureFailed
+    from fal_capture_envelope import API
+
+    class S:
+        def request(self, method, url, **kw):
+            time.sleep(3)                             # no headers yet
+            raise RuntimeError('too late')
+    start = time.monotonic()
+    with _p.raises(CaptureFailed):
+        capture(kind='k', base_url=API + '/x?a=1', items_key='items', session=S(), read_key='k:v',
+                deadline=datetime.now(timezone.utc) + timedelta(seconds=1.1))
+    assert time.monotonic() - start < 1.4
+
+
+def _finalize_world(world):
+    from finance_controls import load
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    return args, d, ids, args['jobs_table']
+
+
+def test_completion_late_at_dispatch_is_not_sent(world):
+    """The deadline reaches the transport: a send that would leave after it is refused at dispatch."""
+    from datetime import timedelta
+    import paid_job_finalization as pf
+    import pytest as _p
+    args, d, ids, table = _finalize_world(world)
+    import one_clip_settle_cli as cli
+    from datetime import datetime, timezone
+    calls = {'n': 0}
+    base = datetime.now(timezone.utc)
+
+    def clock():                                      # in time for the checks, late at the dispatch hook
+        calls['n'] += 1
+        return base if calls['n'] < 2 else base + timedelta(minutes=10)
+    row = table.rows['video', args['job_id']]
+    with _p.raises(pf.FinalizationBlocked):
+        pf.finalize_paid_job(job_id=args['job_id'], jobs_table=table, finance_table=args['finance_table'],
+                             submission_table=args['submission_table'], expect=lambda *a: True,
+                             send_deadline=base + timedelta(minutes=5), clock=clock)
+
+
+def _completion_failure(world, monkeypatch, failure):
+    import one_clip_settle_cli as cli
+    args, d, ids, table = _finalize_world(world)
+    real = table.update_entity
+
+    def fail_after_dispatch(*a, **kw):
+        if (kw.get('entity') or {}).get('status') == 'completed':
+            kw['raw_request_hook'](None)              # dispatched
+            raise failure()
+        return real(*a, **kw)
+    monkeypatch.setattr(table, 'update_entity', fail_after_dispatch)
+    return cli.settle(*ids, enable_settlement=True, deps=d)
+
+
+def test_http_500_after_dispatch_is_uncertain(world, monkeypatch):
+    from azure.core.exceptions import HttpResponseError
+    out = _completion_failure(world, monkeypatch, lambda: _http(500))
+    assert out['ledger'] == 'committed' and out['finalize'] == 'uncertain'
+    assert 'never re-run settlement' in out['reason'] and 're-run settles nothing twice' not in out['reason']
+
+
+def test_ctrl_c_after_dispatch_is_uncertain(world, monkeypatch):
+    out = _completion_failure(world, monkeypatch, KeyboardInterrupt)
+    assert out['ledger'] == 'committed' and out['finalize'] == 'uncertain' and out.get('interrupted') is True
+
+
+def test_412_after_dispatch_is_a_definite_rejection(world, monkeypatch):
+    out = _completion_failure(world, monkeypatch, lambda: _http(412))
+    assert out['ledger'] == 'committed' and 'finalize' not in out
+    assert out['reason'] == 'ledger settled; completion was not applied; reconcile read-only before any re-run'
+
+
+def test_completion_send_carries_the_remaining_time(world, monkeypatch):
+    import one_clip_settle_cli as cli
+    args, d, ids, table = _finalize_world(world)
+    d['not_after'] = _at(30)
+    real = table.update_entity
+    seen = {}
+
+    def spy(*a, **kw):
+        if (kw.get('entity') or {}).get('status') == 'completed':
+            seen.update({k: kw.get(k) for k in ('retry_total', 'connection_timeout', 'read_timeout')})
+        return real(*a, **kw)
+    monkeypatch.setattr(table, 'update_entity', spy)
+    assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'completed'
+    assert seen['retry_total'] == 0 and 0 < seen['connection_timeout'] <= 30 and 0 < seen['read_timeout'] <= 30
+
+
+def _http(status):
+    from azure.core.exceptions import HttpResponseError
+    e = HttpResponseError('status %d' % status)
+    e.status_code = status
+    return e

@@ -21,7 +21,12 @@ class FinalizationUncertain(RuntimeError):
     """The bound completion write may or may not have been applied (lost acknowledgement)."""
 
 
-def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, expect=None):
+class FinalizationLateDispatch(RuntimeError):
+    """Raised by the dispatch hook: the completion was NOT sent (window ended)."""
+
+
+def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, expect=None,
+                      send_deadline=None, clock=None, send_phase=None):
     """Idempotent completion only after both provider and financial evidence.
 
     A20.5 (settle review 2, High): an optional caller expectation is checked on the EXACT
@@ -66,20 +71,65 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, ex
         "billingStatus": "settled",
         "completedAt": datetime.now(timezone.utc).isoformat(),
     }
-    # A20.5 (settle review 3): a bound (expect) completion is sent exactly once: no SDK retry can
-    # re-send it after the window check above. A lost acknowledgement is reported as uncertain.
-    once = {"retry_total": 0} if expect is not None else {}
+    if expect is None:
+        try:
+            jobs_table.update_entity(
+                entity=updated, mode=UpdateMode.REPLACE, etag=etag,
+                match_condition=MatchConditions.IfNotModified,
+            )
+        except HttpResponseError as exc:
+            raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
+        return {"job_id": job_id, "status": "completed", "replayed": False}
+    # A20.5 (settle reviews 3-4): the bound completion is sent at most once, inside the approved window.
+    # - no SDK retries (retry_total=0);
+    # - the deadline is carried to the transport: a pipeline hook runs at the moment of dispatch and
+    #   refuses a late send (definitely not sent); connection and read timeouts get only the remaining time;
+    # - after dispatch, only a definite rejection (412 precondition) counts as "not applied"; any other
+    #   HTTP status (e.g. 500 OperationTimedOut), transport error, timeout or interruption is UNCERTAIN.
+    clock = clock or (lambda: datetime.now(timezone.utc))
+    phase = {"sent": False}
+    mark = send_phase if callable(send_phase) else (lambda p: None)
+
+    def at_dispatch(request):
+        if send_deadline is not None and clock() >= send_deadline:
+            raise FinalizationLateDispatch("Completion not sent: the approved window has ended")
+        phase["sent"] = True
+        mark("sending")
+    options = {"retry_total": 0, "raw_request_hook": at_dispatch}
+    if send_deadline is not None:
+        remaining = (send_deadline - clock()).total_seconds()
+        if remaining <= 0:
+            raise FinalizationBlocked("Completion not sent: the approved window has ended")
+        options["connection_timeout"] = min(30.0, remaining)
+        options["read_timeout"] = min(30.0, remaining)
     try:
         jobs_table.update_entity(
             entity=updated, mode=UpdateMode.REPLACE, etag=etag,
-            match_condition=MatchConditions.IfNotModified, **once,
+            match_condition=MatchConditions.IfNotModified, **options,
         )
+    except FinalizationLateDispatch as exc:
+        mark("not_sent")
+        raise FinalizationBlocked(str(exc)) from exc
     except HttpResponseError as exc:
-        raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
-    except Exception as exc:
-        if expect is not None:
-            raise FinalizationUncertain("Completion sent; acknowledgement lost; reconcile read-only") from exc
+        if phase["sent"] and getattr(exc, "status_code", None) == 412:
+            mark("rejected")
+            raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
+        if not phase["sent"]:
+            mark("not_sent")
+            raise FinalizationBlocked("Completion not sent") from exc
+        mark("uncertain")
+        raise FinalizationUncertain("Completion sent; outcome ambiguous; reconcile read-only") from exc
+    except BaseException as exc:
+        if phase["sent"]:
+            mark("uncertain")
+            if isinstance(exc, Exception):
+                raise FinalizationUncertain("Completion sent; acknowledgement lost; reconcile read-only") from exc
+            raise                                   # interruption: the caller reports the tracked phase
+        mark("not_sent")
+        if isinstance(exc, Exception):
+            raise FinalizationBlocked("Completion not sent") from exc
         raise
+    mark("applied")
     return {"job_id": job_id, "status": "completed", "replayed": False}
 
 

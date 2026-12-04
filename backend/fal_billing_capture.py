@@ -19,10 +19,72 @@ class CaptureFailed(RuntimeError):
     pass
 
 
+def _read_page(session, url, read_key, timeout, deadline, clock, state):
+    """One GET and its body. With a deadline, state carries the live response so the waiting
+    caller can close it the moment the deadline passes."""
+    response = session.request('GET', url, headers={'Authorization': 'Key ' + read_key},
+                               timeout=timeout, allow_redirects=False, stream=True)
+    if state is not None:
+        state['response'] = response
+        if state.get('abandoned'):
+            response.close()
+            raise CaptureFailed('Fal platform read abandoned at the deadline')
+    try:
+        if response.status_code != 200:
+            raise CaptureFailed('Fal platform read failed')
+        body = bytearray()
+        for chunk in response.iter_content(chunk_size=16384):
+            if len(body) + len(chunk) > MAX_PAGE_BYTES:
+                raise CaptureFailed('Fal platform page oversized')
+            if deadline is not None and clock() > deadline:
+                raise CaptureFailed('Fal platform page finished after the read deadline')
+            body.extend(chunk)
+        if deadline is not None and clock() > deadline:
+            raise CaptureFailed('Fal platform page finished after the read deadline')
+        return bytes(body)
+    finally:
+        response.close()
+
+
+def _read_page_before(session, url, read_key, timeout, deadline, clock):
+    """A20.5 (settle review 4): ONE cancellable deadline over the whole page -- connection, response
+    headers and body. requests' timeout is only an inactivity timeout, so the page is read on a worker
+    thread and the caller waits no longer than the remaining time; on expiry the response is closed
+    and the page is refused. A late result from the worker is never used."""
+    import threading
+    state, result = {}, {}
+
+    def work():
+        try:
+            result['body'] = _read_page(session, url, read_key, timeout, deadline, clock, state)
+        except BaseException as exc:               # surfaced to the caller below
+            result['error'] = exc
+    worker = threading.Thread(target=work, name='fal-capture-page', daemon=True)
+    worker.start()
+    worker.join(max(0.0, (deadline - clock()).total_seconds()))
+    if worker.is_alive():
+        state['abandoned'] = True
+        response = state.get('response')
+        if response is not None:
+            try:
+                response.close()
+            except Exception:
+                pass
+        raise CaptureFailed('Fal platform read did not finish before the read deadline')
+    if 'error' in result:
+        error = result['error']
+        if isinstance(error, CaptureFailed):
+            raise error
+        raise CaptureFailed('Fal platform read failed') from None
+    if clock() > deadline:
+        raise CaptureFailed('Fal platform page finished after the read deadline')
+    return result['body']
+
+
 def capture(*, kind, base_url, items_key, session, read_key, clock=None, deadline=None):
-    """deadline (A20.5, settle reviews 2-3): an aware UTC datetime. Each page request gets only the
-    time remaining before it (at most 30 s); no page is started once it has passed; and the deadline
-    is absolute through body consumption: a page that finishes late is rejected."""
+    """deadline (A20.5, settle reviews 2-4): an aware UTC datetime. No page is started once it has
+    passed, and each page -- connection, headers and body -- must finish before it: the caller never
+    waits past the deadline (the response is closed on expiry) and a page that finishes late is refused."""
     if not base_url.startswith(API) or not isinstance(read_key, str) or not read_key.strip():
         raise CaptureFailed('Canonical query and read key required')
     clock = clock or (lambda: datetime.now(timezone.utc))
@@ -35,22 +97,10 @@ def capture(*, kind, base_url, items_key, session, read_key, clock=None, deadlin
             if remaining <= 1:
                 raise CaptureFailed('Read time budget exhausted')
             timeout = min(30, remaining)
-        response = session.request('GET', url, headers={'Authorization': 'Key ' + read_key},
-                                   timeout=timeout, allow_redirects=False, stream=True)
-        try:
-            if response.status_code != 200:
-                raise CaptureFailed('Fal platform read failed')
-            body = bytearray()
-            for chunk in response.iter_content(chunk_size=16384):
-                if len(body) + len(chunk) > MAX_PAGE_BYTES:
-                    raise CaptureFailed('Fal platform page oversized')
-                if deadline is not None and clock() > deadline:      # A20.5 review 3: absolute, through the body
-                    raise CaptureFailed('Fal platform page finished after the read deadline')
-                body.extend(chunk)
-            if deadline is not None and clock() > deadline:
-                raise CaptureFailed('Fal platform page finished after the read deadline')
-        finally:
-            response.close()
+        if deadline is None:
+            body = _read_page(session, url, read_key, timeout, None, clock, None)
+        else:
+            body = _read_page_before(session, url, read_key, timeout, deadline, clock)
         try:
             page = json.loads(body)
         except ValueError:

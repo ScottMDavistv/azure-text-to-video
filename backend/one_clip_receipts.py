@@ -51,7 +51,8 @@ def settle_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
         held=OneClipHeld('One-clip billing held; verified evidence required')
         ledger=progress['ledger']
         held.ledger='uncertain' if ledger=='sending' else ledger
-        held.finalize=progress.get('finalize','not_sent')
+        finalize=progress.get('finalize','not_sent')
+        held.finalize='uncertain' if finalize in ('sending','uncertain') else finalize
         held.interrupted=not isinstance(exc,Exception)
         raise held from None
 
@@ -191,10 +192,9 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
             return False
         require_window(not_after,clock)
         return True
-    from paid_job_finalization import FinalizationUncertain
-    try:
-        result=finalize_paid_job(job_id=job_id,jobs_table=jobs_table,finance_table=finance_table,
-            submission_table=submission_table,expect=expect)
-    except FinalizationUncertain:
-        progress['finalize']='uncertain'; raise
+    from datetime import timedelta
+    send_deadline=None if not_after is None else not_after-timedelta(seconds=WINDOW_MARGIN_SECONDS)
+    result=finalize_paid_job(job_id=job_id,jobs_table=jobs_table,finance_table=finance_table,
+        submission_table=submission_table,expect=expect,send_deadline=send_deadline,clock=clock,
+        send_phase=lambda phase: progress.__setitem__('finalize',phase))
     return {'status':result['status'],'replayed':result['replayed'],'event':'one_clip_completed'}
