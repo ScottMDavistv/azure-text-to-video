@@ -17,6 +17,9 @@ from one_clip_collect import PILOT
 from one_clip_collect_cli import OWNER_COLLECT_TARGET
 
 ANONYMOUS_DENIED = (401, 403, 404, 409)
+# Review 7: a status alone proves nothing; only Azure's own denial codes for an unauthenticated read count.
+DENIAL_CODES = {'PublicAccessNotPermitted', 'NoAuthenticationInformation', 'ResourceNotFound',
+                'AuthenticationFailed', 'AuthorizationFailure', 'BlobNotFound', 'ContainerNotFound'}
 
 
 class ReadOnlyViolation(RuntimeError):
@@ -64,14 +67,16 @@ def _result(name, state, detail):
 
 
 def _anonymous_get(url, timeout=20):
-    import requests
-    session = requests.Session()
-    session.trust_env = False                      # no proxy, netrc or ambient credentials
-    response = session.get(url, timeout=timeout, allow_redirects=False, stream=True)
+    """Review 7: headers only. urllib3 directly (requests reads a redirect body even with redirects off):
+    no redirects, no retries, no proxies, no credentials; the body is never read. Returns (status,
+    x-ms-error-code)."""
+    import urllib3
+    http = urllib3.PoolManager(retries=False, timeout=urllib3.Timeout(connect=timeout, read=timeout))
+    response = http.request('GET', url, redirect=False, preload_content=False, retries=False)
     try:
-        return response.status_code
+        return response.status, response.headers.get('x-ms-error-code')
     finally:
-        response.close()                          # never read the body
+        response.close()                          # never read the body (drops the connection)
 
 
 def check_playback(*, jobs_table, container, finance_table=None, submission_table=None, pin=None, anonymous_get=_anonymous_get,
@@ -101,7 +106,7 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
         row = table.get_entity(partition_key='video', row_key=job_id)
         bad = [k for k, want in (('status', 'completed'), ('billingStatus', 'settled'), ('blobName', blob_name),
                                  ('artifactSha256', pin['sha256']), ('artifactBytes', pin['bytes']),
-                                 ('projectId', pin['project_id']))
+                                 ('projectId', pin['project_id']), ('createdBy', pin['owner_id']))
                if row.get(k) != want]
         return ('fail', 'differs: ' + ', '.join(bad)) if bad else ('pass', 'completed, settled, pinned blob')
 
@@ -121,7 +126,10 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
             problems.append('providerRequestId')
         if res.get('projectId') != pin['project_id']:
             problems.append('projectId')
-        if not isinstance(res.get('receiptKey'), str) or not res.get('receiptKey'):
+        if res.get('currency') != 'USD':
+            problems.append('currency')
+        key = res.get('receiptKey')
+        if not isinstance(key, str) or not key:
             problems.append('receiptKey')
         if type(cents) is not int or cents < 0:
             problems.append('actualCents')
@@ -129,7 +137,17 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
             problems.append('actualCents not within reservedCents')
         if problems:
             return 'fail', 'differs: ' + ', '.join(problems)
-        return 'pass', 'settled at %d cents, receipt recorded' % cents
+        # Review 7: the durable receipt row itself, bound to this job, request and amount.
+        from finance_controls import FinanceDenied
+        try:
+            receipt = load(finance, key)
+        except FinanceDenied:
+            return 'fail', 'receipt row %s not found' % key
+        bad = [k for k, want in (('jobId', job_id), ('providerRequestId', pin['request_id']),
+                                 ('actualCents', cents), ('provider', 'fal')) if receipt.get(k) != want]
+        if bad:
+            return 'fail', 'receipt row differs: ' + ', '.join(bad)
+        return 'pass', 'settled at %d cents USD; receipt row %s bound to this job and request' % (cents, key)
 
     def artifact():
         writer = PrivateOneClipWriter(_ReadOnlyContainer(container))
@@ -138,17 +156,22 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
 
     def anonymous():
         url = 'https://%s.blob.core.windows.net/%s/%s' % (account, container_name(container), blob_name)
-        status = anonymous_get(url)
-        if status in ANONYMOUS_DENIED:
-            return 'pass', 'anonymous GET refused (HTTP %d)' % status
-        return 'fail', 'anonymous GET returned HTTP %s' % status
+        status, code = anonymous_get(url)
+        if 200 <= status < 400:
+            return 'fail', 'anonymous GET returned HTTP %s' % status
+        if status in ANONYMOUS_DENIED and code in DENIAL_CODES:
+            return 'pass', 'anonymous GET refused (HTTP %d %s)' % (status, code)
+        return 'unverified', 'anonymous GET answered HTTP %s %s: not a recognized denial' % (status, code)
 
     for name, fn in (('job', job), ('intent', intent), ('settlement', settlement),
                      ('artifact', artifact), ('anonymous', anonymous)):
         run(name, fn)
     states = {c['state'] for c in checks}
+    # Review 7, Q3: say exactly what was proven.
     overall = 'PASS' if states == {'pass'} else ('FAIL' if 'fail' in states else 'UNVERIFIED')
-    return {'result': overall, 'job_id': job_id, 'checks': checks, 'writes': 0}
+    return {'result': overall, 'job_id': job_id, 'checks': checks, 'writes': 0,
+            'proves': 'owner download, sha256 and one-clip media validation of the stored copy; '
+                      'not playback through the product'}
 
 
 def container_name(container):
@@ -170,14 +193,53 @@ def production_clients():
     return deps['jobs_table'], deps['artifact_writer'].container
 
 
-def main(argv=None, *, clients_factory=None, anonymous_get=_anonymous_get):
-    """One JSON line on stdout. Exit 0 only for PASS; 78 for FAIL / UNVERIFIED / setup failure."""
+READ_MARGIN_SECONDS = 120     # review 7: the read phase ends this long before the grant expires
+
+
+def bounded(fn, until, now=None):
+    """Run fn on a daemon thread; wait no longer than `until` (aware UTC). Late results are never used."""
+    import threading
+    from datetime import datetime, timezone
+    now = now or (lambda: datetime.now(timezone.utc))
+    box = {}
+
+    def work():
+        try:
+            box['value'] = fn()
+        except BaseException as exc:
+            box['error'] = exc
+    worker = threading.Thread(target=work, name='a12-read-phase', daemon=True)
+    worker.start()
+    worker.join(max(0.0, (until - now()).total_seconds()))
+    if worker.is_alive():
+        return {'result': 'UNVERIFIED', 'reason': 'read phase did not finish before the window deadline'}
+    if 'error' in box:
+        raise box['error']
+    return box['value']
+
+
+def main(argv=None, *, clients_factory=None, anonymous_get=_anonymous_get, now=None):
+    """--check-pilot --not-after YYYY-MM-DDTHH:MM:SSZ (the verified grant expiry). One JSON line on stdout.
+    Exit 0 only for PASS; 78 for FAIL / UNVERIFIED / setup failure; 64 usage."""
     import json
+    import re
+    from datetime import datetime, timedelta, timezone
     from one_clip_settle_cli import ContainmentUnavailable, _emit, _quiet, _receipt_fd
     args = list(argv if argv is not None else __import__('sys').argv[1:])
-    if args != ['--check-pilot']:
-        print(json.dumps({'result': 'UNVERIFIED', 'reason': 'usage: --check-pilot'}))
+    if (len(args) != 3 or args[0] != '--check-pilot' or args[1] != '--not-after'
+            or not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', args[2])):
+        print(json.dumps({'result': 'UNVERIFIED', 'reason': 'usage: --check-pilot --not-after YYYY-MM-DDTHH:MM:SSZ'}))
         return EXIT_USAGE
+    try:
+        not_after = datetime.strptime(args[2], '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+    except ValueError:
+        print(json.dumps({'result': 'UNVERIFIED', 'reason': 'usage: --not-after is not a valid UTC time'}))
+        return EXIT_USAGE
+    now = now or (lambda: datetime.now(timezone.utc))
+    until = not_after - timedelta(seconds=READ_MARGIN_SECONDS)
+    if until <= now():
+        print(json.dumps({'result': 'UNVERIFIED', 'reason': 'window deadline too close; nothing read'}))
+        return EXIT_NOT_PASS
     receipt = _receipt_fd()
     if receipt is None:
         print(json.dumps({'result': 'UNVERIFIED', 'reason': 'output containment unavailable'}))
@@ -186,8 +248,10 @@ def main(argv=None, *, clients_factory=None, anonymous_get=_anonymous_get):
     try:
         with _quiet():                               # SDK diagnostics never reach the screen
             try:
-                jobs, container = (clients_factory or production_clients)()
-                out = check_playback(jobs_table=jobs, container=container, anonymous_get=anonymous_get)
+                def run():
+                    jobs, container = (clients_factory or production_clients)()
+                    return check_playback(jobs_table=jobs, container=container, anonymous_get=anonymous_get)
+                out = bounded(run, until, now)
             except ReadOnlyViolation:
                 out = {'result': 'FAIL', 'reason': 'a write was attempted; refused'}
             except BaseException:

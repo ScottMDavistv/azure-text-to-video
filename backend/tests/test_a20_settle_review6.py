@@ -74,10 +74,9 @@ class _Server:
 def _client(server):
     from azure.core.credentials import AzureNamedKeyCredential
     from azure.data.tables import TableClient
-    from deadline_send import guard_policies
-    return TableClient(endpoint='http://127.0.0.1:%d/devstoreaccount1' % server.port, table_name='VideoJobs',
-                       credential=AzureNamedKeyCredential('devstoreaccount1', KEY),
-                       per_retry_policies=guard_policies())
+    from deadline_send import guarded_table_client
+    return guarded_table_client(endpoint='http://127.0.0.1:%d/devstoreaccount1' % server.port,
+                                table_name='VideoJobs', credential=AzureNamedKeyCredential('devstoreaccount1', KEY))
 
 
 class _SkewClock:
@@ -321,7 +320,7 @@ def test_auth_challenge_resend_after_the_cutoff_never_reaches_the_server():
     from azure.core.credentials import AccessToken
     from azure.core.pipeline.transport import RequestsTransport
     from azure.data.tables import TableClient, UpdateMode
-    from deadline_send import DeadlineSend, SentUncertain, guard_policies
+    from deadline_send import DeadlineSend, SentUncertain, guarded_table_client
     reqs = []
     srv = socket.socket()
     srv.bind(('127.0.0.1', 0))
@@ -359,8 +358,8 @@ def test_auth_challenge_resend_after_the_cutoff_never_reaches_the_server():
             request.url = request.url.replace('https://acct.table.core.windows.net', 'http://127.0.0.1:%d' % port)
             return super().send(request, **kw)
     try:
-        tc = TableClient(endpoint='https://acct.table.core.windows.net', table_name='VideoJobs', credential=Cred(),
-                         transport=T(), per_retry_policies=guard_policies())
+        tc = guarded_table_client(endpoint='https://acct.table.core.windows.net', table_name='VideoJobs',
+                                  credential=Cred(), inner_transport=T())
         guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.6))
         start = time.monotonic()
         with pytest.raises(SentUncertain):
@@ -390,26 +389,249 @@ def test_a_client_without_the_guard_policy_sends_nothing():
         server.close()
 
 
-def test_production_owner_clients_carry_the_guard_policy(monkeypatch):
-    import one_clip_collect_cli as cc
-    from deadline_send import DeadlineGuardPolicy
-    from azure.core.credentials import AccessToken
-    captured = {}
-    import azure.data.tables as adt
-    real = adt.TableServiceClient
 
-    def spy(*a, **kw):
-        captured.update(kw)
-        return real(*a, **kw)
-    monkeypatch.setattr(adt, 'TableServiceClient', spy)
+
+# --- round 8 (review 7): the PRODUCTION factory's client is the first acceptance gate -------------------
+class _Rewrite:
+    """Inner transport for the production client: rewrites the account URL to the loopback server."""
+
+    def __init__(self, port):
+        from azure.core.pipeline.transport import RequestsTransport
+        self.real = RequestsTransport()
+        self.port = port
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+    def open(self):
+        pass
+
+    def close(self):
+        pass
+
+    def send(self, request, **kw):
+        request.url = request.url.replace('https://sttextvideo1794671698.table.core.windows.net',
+                                          'http://127.0.0.1:%d' % self.port)
+        return self.real.send(request, **kw)
+
+
+def _production_table(monkeypatch, server, slow_tenant_auth=0.0):
+    """The exact Tables client owner_file_deps() returns (what 0025 uses), with only its innermost network
+    transport pointed at the loopback server."""
+    import one_clip_collect_cli as cc
+    from azure.core.credentials import AccessToken
+    from one_clip_collect import APPROVED_OWNER_OID
 
     class Cred:
         def get_token(self, *a, **k):
+            if k.get('tenant_id') and slow_tenant_auth:
+                time.sleep(slow_tenant_auth)
             return AccessToken('t', int(time.time()) + 3600)
     monkeypatch.setattr(cc, '_OwnerBoundCredential', lambda inner, oid: inner)
-    from one_clip_collect import APPROVED_OWNER_OID
+    deps = cc.owner_file_deps(APPROVED_OWNER_OID, environ={}, credential=Cred())
+    table = deps['jobs_table']
+    from deadline_send import GuardTransport, has_guard
+    assert has_guard(table)                               # the returned client itself carries the guard
+    pipeline = table._client._client._pipeline
+    assert isinstance(pipeline._transport, GuardTransport)
+    pipeline._transport._inner = _Rewrite(server.port)
+    return table, deps
+
+
+def test_production_client_completion_slow_ack_is_uncertain_at_the_cutoff(completion_world, monkeypatch):
+    pf = completion_world
+    server = _Server('trickle', period=0.5)
     try:
-        cc.owner_file_deps(APPROVED_OWNER_OID, environ={}, credential=Cred())
-    except Exception:
-        pass
-    assert any(isinstance(p, DeadlineGuardPolicy) for p in captured.get('per_retry_policies', []))
+        table, _ = _production_table(monkeypatch, server)
+        monkeypatch.setattr(table, 'get_entity', lambda **kw: _get_job(table))
+        phases = []
+        start = time.monotonic()
+        with pytest.raises(pf.FinalizationUncertain):
+            _completion(table, _SkewClock(), datetime.now(timezone.utc) + timedelta(seconds=2.25), phases)
+        assert time.monotonic() - start < 2.25 + 0.3
+        time.sleep(0.3)
+        assert len(server.requests) == 1 and server.requests[0].startswith('PUT ')
+    finally:
+        server.close()
+
+
+def test_production_client_ledger_batch_one_send_and_ambiguous_on_lost_ack(monkeypatch):
+    from deadline_send import DeadlineSend
+    from finance_controls import AmbiguousCommit
+    server = _Server('drop')
+    try:
+        table, _ = _production_table(monkeypatch, server)
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=20))
+        with pytest.raises(AmbiguousCommit):
+            _batch(table, guard)
+        time.sleep(0.3)
+        assert len(server.requests) == 1 and '$batch' in server.requests[0] and guard.dispatches == 1
+    finally:
+        server.close()
+
+
+def test_production_client_ledger_batch_zero_sends_when_signing_crosses_the_cutoff(monkeypatch):
+    from deadline_send import DeadlineSend
+    from finance_controls import FinanceDenied
+    from azure.core.pipeline.policies import BearerTokenCredentialPolicy
+    server = _Server('stall')
+    try:
+        table, _ = _production_table(monkeypatch, server)
+        clock = _SkewClock()
+        real = BearerTokenCredentialPolicy.on_request
+
+        def slow_auth(self, request):
+            clock.offset += timedelta(seconds=9)
+            return real(self, request)
+        monkeypatch.setattr(BearerTokenCredentialPolicy, 'on_request', slow_auth)
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=10), clock=clock)
+        with pytest.raises(FinanceDenied):
+            _batch(table, guard)
+        time.sleep(0.2)
+        assert server.requests == [] and guard.sent is False
+    finally:
+        server.close()
+
+
+def test_production_client_auth_challenge_resend_never_reaches_the_server(monkeypatch):
+    from azure.data.tables import UpdateMode
+    from deadline_send import DeadlineSend, SentUncertain
+    reqs = []
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(5)
+
+    class P:
+        port = srv.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            data = b''
+            c.settimeout(5)
+            while b'\r\n\r\n' not in data:
+                data += c.recv(65536)
+            reqs.append(time.monotonic())
+            c.sendall(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer authorization_uri='
+                      b'"https://login.microsoftonline.com/othertenant", resource="https://storage.azure.com"'
+                      b'\r\nContent-Length: 0\r\n\r\n')
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    try:
+        table, _ = _production_table(monkeypatch, P, slow_tenant_auth=3.0)
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.6))
+        with pytest.raises(SentUncertain):
+            guard.call(lambda **o: table.update_entity({'PartitionKey': 'p', 'RowKey': 'r'}, mode=UpdateMode.REPLACE, **o))
+        time.sleep(3.5)
+        assert len(reqs) == 1 and guard.fenced is True
+    finally:
+        srv.close()
+
+
+# --- round 8: admission is in the transport -------------------------------------------------------------
+def test_a_transmission_paused_before_admission_never_sends_after_the_fence(monkeypatch):
+    import deadline_send as ds
+    from deadline_send import DeadlineSend, NotSent
+    from azure.data.tables import UpdateMode
+    server = _Server('stall')
+    try:
+        table = _client(server)
+        real = ds.DeadlineSend._transmit
+
+        def late(self, send, kwargs):
+            time.sleep(3.0)                               # the worker is still before admission at the cutoff
+            return real(self, send, kwargs)
+        monkeypatch.setattr(ds.DeadlineSend, '_transmit', late)
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.5))
+        start = time.monotonic()
+        with pytest.raises(NotSent):
+            guard.call(lambda **o: table.update_entity({'PartitionKey': 'p', 'RowKey': 'r'}, mode=UpdateMode.REPLACE, **o))
+        assert time.monotonic() - start < 2.5 + 0.3
+        time.sleep(1.5)                                   # the worker resumes, is refused at admission
+        assert server.requests == [] and guard.sent is False and guard.fenced is True
+    finally:
+        server.close()
+
+
+def test_a_transmission_admitted_before_the_fence_is_uncertain(monkeypatch):
+    from deadline_send import DeadlineSend, SentUncertain
+    from azure.data.tables import UpdateMode
+    server = _Server('stall')
+    try:
+        table = _client(server)
+        inner = table._client._client._pipeline._transport._inner
+        real = inner.send
+
+        def slow_connect(request, **kw):
+            time.sleep(3.0)                               # admitted, then slow before bytes leave
+            return real(request, **kw)
+        monkeypatch.setattr(inner, 'send', slow_connect)
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.5))
+        with pytest.raises(SentUncertain):
+            guard.call(lambda **o: table.update_entity({'PartitionKey': 'p', 'RowKey': 'r'}, mode=UpdateMode.REPLACE, **o))
+        assert guard.sent is True
+    finally:
+        server.close()
+
+
+def test_a_client_without_the_guard_transport_sends_nothing():
+    from azure.core.credentials import AzureNamedKeyCredential
+    from azure.data.tables import TableClient, UpdateMode
+    from deadline_send import DeadlineGuardPolicy, DeadlineSend, NotSent
+    server = _Server('stall')
+    try:
+        policy_only = TableClient(endpoint='http://127.0.0.1:%d/devstoreaccount1' % server.port, table_name='VideoJobs',
+                                  credential=AzureNamedKeyCredential('devstoreaccount1', KEY),
+                                  per_retry_policies=[DeadlineGuardPolicy()])
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=20))
+        with pytest.raises(NotSent):
+            guard.call(lambda **o: policy_only.update_entity({'PartitionKey': 'p', 'RowKey': 'r'}, mode=UpdateMode.REPLACE, **o))
+        time.sleep(0.2)
+        assert server.requests == []
+    finally:
+        server.close()
+
+
+# --- round 8: a 409/412 on the guarded batch is a definite rejection, with no extra read ----------------
+class _StatusServer(_Server):
+    def __init__(self, status):
+        self.status = status
+        super().__init__('custom')
+
+    def _one(self, conn):
+        try:
+            conn.settimeout(10)
+            data = conn.recv(65536)
+            if not data:
+                return
+            self.requests.append(data.split(b'\r\n', 1)[0].decode('latin-1'))
+            body = b'{"odata.error":{"code":"UpdateConditionNotSatisfied","message":{"value":"x"}}}'
+            conn.sendall(b'HTTP/1.1 %d X\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n'
+                         % (self.status, len(body)) + body)
+            conn.close()
+        except OSError:
+            pass
+
+
+@pytest.mark.parametrize('status', [409, 412])
+def test_guarded_batch_conflict_is_a_rejection_without_an_audit_read(status):
+    from deadline_send import DeadlineSend
+    from finance_controls import FinanceConflict, FinanceDenied
+    server = _StatusServer(status)
+    try:
+        table = _client(server)
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.25))
+        start = time.monotonic()
+        with pytest.raises(FinanceConflict if status == 412 else FinanceDenied):
+            _batch(table, guard)
+        assert time.monotonic() - start < 2.25
+        time.sleep(0.2)
+        assert len(server.requests) == 1 and server.requests[0].startswith('POST ')   # no audit GET
+    finally:
+        server.close()

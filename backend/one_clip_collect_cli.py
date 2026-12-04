@@ -129,14 +129,12 @@ def owner_file_deps(principal_oid, environ=None, credential=None, clients=None):
     except Exception:
         raise CollectHeld("Owner sign-in unavailable") from None
     if clients is None:
-        from azure.data.tables import TableServiceClient
         from azure.storage.blob import BlobServiceClient
         account = OWNER_COLLECT_TARGET["account"]
-        from deadline_send import guard_policies  # A20.5: settlement writes are checked at every send
+        from deadline_send import guarded_table_client  # A20.5 review 7 (High): the exact client, guarded
         clients = (
-            TableServiceClient(endpoint=f"https://{account}.table.core.windows.net",
-                               credential=credential, per_retry_policies=guard_policies()
-                               ).get_table_client(OWNER_COLLECT_TARGET["table"]),
+            guarded_table_client(endpoint=f"https://{account}.table.core.windows.net",
+                                 table_name=OWNER_COLLECT_TARGET["table"], credential=credential),
             BlobServiceClient(account_url=f"https://{account}.blob.core.windows.net",
                               credential=credential).get_container_client(OWNER_COLLECT_TARGET["container"]))
     from one_clip_pilot_cli import membership_authorizer

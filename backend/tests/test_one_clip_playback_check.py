@@ -7,6 +7,11 @@ from test_one_clip_media import clip  # noqa: F401  (fixture)
 from test_one_clip_settle_pins import world  # noqa: F401  (fixture)
 
 
+def _soon(minutes):
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 def _settled(world):
     import one_clip_settle_cli as cli
     args, d, ids, container = world
@@ -14,7 +19,7 @@ def _settled(world):
     return args, d, container
 
 
-def _check(args, d, container, anonymous=403):
+def _check(args, d, container, anonymous=(409, 'PublicAccessNotPermitted')):
     from one_clip_playback_check import check_playback
     return check_playback(jobs_table=args['jobs_table'], finance_table=args['finance_table'],
                           submission_table=args['submission_table'], container=container,
@@ -67,11 +72,18 @@ def test_public_container_or_changed_bytes_is_not_a_pass(world, monkeypatch):
     assert out['result'] != 'PASS' and _states(out)['artifact'] != 'pass'
 
 
-@pytest.mark.parametrize('status', [200, 206, 302, 500])
+@pytest.mark.parametrize('status', [200, 206, 302])
 def test_anonymous_access_that_is_not_refused_fails(world, status):
     args, d, container = _settled(world)
-    out = _check(args, d, container, anonymous=status)
+    out = _check(args, d, container, anonymous=(status, None))
     assert out['result'] == 'FAIL' and _states(out)['anonymous'] == 'fail'
+
+
+@pytest.mark.parametrize('answer', [(409, 'ContainerBeingDeleted'), (409, None), (500, 'InternalError'), (403, None)])
+def test_a_status_without_a_recognized_azure_denial_is_unverified(world, answer):
+    args, d, container = _settled(world)
+    out = _check(args, d, container, anonymous=answer)
+    assert out['result'] == 'UNVERIFIED' and _states(out)['anonymous'] == 'unverified'
 
 
 def test_unreadable_record_is_unverified_never_pass(world, monkeypatch):
@@ -121,8 +133,8 @@ def test_cli_one_line_and_exit_codes(world, capfd):
         return real(pin=d['pilot'], **kw)
     one_clip_playback_check.check_playback = pinned
     try:
-        code = m.main(['--check-pilot'], clients_factory=lambda: (Merged(), container),
-                      anonymous_get=lambda url: 409)
+        code = m.main(['--check-pilot', '--not-after', _soon(30)], clients_factory=lambda: (Merged(), container),
+                      anonymous_get=lambda url: (409, 'PublicAccessNotPermitted'))
     finally:
         one_clip_playback_check.check_playback = real
     out = capfd.readouterr().out.strip().splitlines()
@@ -135,6 +147,95 @@ def test_cli_setup_failure_is_unverified(capfd):
 
     def no_sign_in():
         raise RuntimeError('no owner sign-in')
-    assert m.main(['--check-pilot'], clients_factory=no_sign_in) == 78
+    assert m.main(['--check-pilot', '--not-after', _soon(30)], clients_factory=no_sign_in) == 78
     line = capfd.readouterr().out.strip().splitlines()[-1]
     assert json.loads(line) == {'reason': 'playback check setup failed', 'result': 'UNVERIFIED'}
+
+
+# --- round 8 (review 7, A12 Medium): owner, currency and the receipt row itself ------------------------
+def test_a_different_owner_fails(world):
+    args, d, container = _settled(world)
+    args['jobs_table'].rows['video', args['job_id']]['createdBy'] = 'someone-else'
+    out = _check(args, d, container)
+    assert out['result'] == 'FAIL' and _states(out)['job'] == 'fail'
+
+
+def test_a_non_usd_reservation_fails(world):
+    from finance_controls import PARTITION
+    args, d, container = _settled(world)
+    args['finance_table'].rows[PARTITION, 'reservation:' + args['job_id']]['currency'] = 'EUR'
+    out = _check(args, d, container)
+    assert out['result'] == 'FAIL' and _states(out)['settlement'] == 'fail'
+
+
+def test_a_receipt_key_pointing_to_no_row_fails(world):
+    from finance_controls import PARTITION
+    args, d, container = _settled(world)
+    args['finance_table'].rows[PARTITION, 'reservation:' + args['job_id']]['receiptKey'] = 'receipt:fal:nope'
+    out = _check(args, d, container)
+    assert out['result'] == 'FAIL' and 'not found' in [c for c in out['checks'] if c['check'] == 'settlement'][0]['detail']
+
+
+@pytest.mark.parametrize('field,value', [('jobId', 'other'), ('providerRequestId', 'other'), ('actualCents', 1)])
+def test_a_receipt_row_bound_to_something_else_fails(world, field, value):
+    from finance_controls import PARTITION, load
+    args, d, container = _settled(world)
+    key = load(args['finance_table'], 'reservation:' + args['job_id'])['receiptKey']
+    args['finance_table'].rows[PARTITION, key][field] = value
+    out = _check(args, d, container)
+    assert out['result'] == 'FAIL' and _states(out)['settlement'] == 'fail'
+
+
+def test_the_receipt_says_what_was_proven(world):
+    args, d, container = _settled(world)
+    out = _check(args, d, container)
+    assert 'not playback through the product' in out['proves']
+
+
+# --- round 8 (review 7, A12 Medium): the read phase is bounded by the window deadline -----------------
+def test_a_stalled_read_phase_ends_before_the_window_deadline(capfd):
+    import json
+    import time
+    import one_clip_playback_check as m
+    from datetime import datetime, timedelta, timezone
+    real_now = lambda: datetime.now(timezone.utc)
+    not_after = real_now() + timedelta(seconds=m.READ_MARGIN_SECONDS + 1.5)
+
+    def stalled():
+        time.sleep(10)
+    start = time.monotonic()
+    code = m.main(['--check-pilot', '--not-after', not_after.strftime('%Y-%m-%dT%H:%M:%SZ')], clients_factory=stalled)
+    took = time.monotonic() - start
+    line = json.loads(capfd.readouterr().out.strip().splitlines()[-1])
+    assert code == 78 and line['result'] == 'UNVERIFIED' and 'deadline' in line['reason'] and took < 3.5, took
+
+
+def test_cli_refuses_without_a_window_deadline(capfd):
+    import one_clip_playback_check as m
+    assert m.main(['--check-pilot']) == 64
+    assert m.main(['--check-pilot', '--not-after', 'tomorrow']) == 64
+
+
+def test_anonymous_probe_reads_headers_only_even_on_a_redirect():
+    """Review 7: requests consumed a 302 body even with redirects off. The urllib3 probe returns after the
+    headers; a body that never arrives does not hold it."""
+    import socket
+    import threading
+    import time
+    import one_clip_playback_check as m
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(2)
+    seen = []
+
+    def serve():
+        c, _ = srv.accept()
+        seen.append(c.recv(65536).split(b'\r\n', 1)[0])
+        c.sendall(b'HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/x\r\nContent-Length: 100000\r\n\r\npartial')
+        time.sleep(5)                                     # the rest of the body never comes
+        c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    start = time.monotonic()
+    status, code = m._anonymous_get('http://127.0.0.1:%d/oneclip-pilot/renders/x.mp4' % srv.getsockname()[1], timeout=4)
+    assert status == 302 and time.monotonic() - start < 1.0 and len(seen) == 1
+    srv.close()

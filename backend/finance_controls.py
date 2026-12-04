@@ -162,6 +162,13 @@ def commit(table, actions, op_id=None, send_guard=None):
     except HttpResponseError as exc:
         if not sent():
             raise FinanceDenied("Atomic financial write not sent") from exc
+        if send_guard is not None and exc.status_code in (409, 412):
+            # A20.5 (settle review 7): with the guard the batch is transmitted exactly once (no SDK retry,
+            # no redirect, no challenge resend), so a 409/412 answers THIS transmission: a definite whole-
+            # batch rejection. No audit read here (it could outlive the cutoff); reconciliation is read-only.
+            if exc.status_code == 412:
+                raise FinanceConflict("Concurrent financial update; batch rejected") from exc
+            raise FinanceDenied("Atomic financial write rejected") from exc
         if exc.status_code in (409, 412) and operation_applied(table, op_id):
             return
         if exc.status_code == 412:

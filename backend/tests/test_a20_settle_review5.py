@@ -179,9 +179,9 @@ def _table_with_transport(clock, prep_seconds, sent):
             r.url = request.url
             return RequestsTransportResponse(request, r)
 
-    from deadline_send import guard_policies
-    return TableClient(endpoint='https://acct.table.core.windows.net', table_name='VideoJobs',
-                       credential=SlowCredential(), transport=Recorder(), per_retry_policies=guard_policies())
+    from deadline_send import guarded_table_client
+    return guarded_table_client(endpoint='https://acct.table.core.windows.net', table_name='VideoJobs',
+                                credential=SlowCredential(), inner_transport=Recorder())
 
 
 def _world_for_real_pipeline(monkeypatch, client):
@@ -209,7 +209,7 @@ def test_sdk_preparation_time_shrinks_the_actual_transport_budget(monkeypatch):
     assert out['status'] == 'completed'
     assert len(sent) == 1
     # 20 s at the call; the token step used 7 s before dispatch, so the transport got 13 s, not 20 s.
-    assert sent[0] == {'connection_timeout': 13.0, 'read_timeout': 13.0}
+    assert sent[0] == {'connection_timeout': 12.0, 'read_timeout': 13.0}   # round 8: connect gets 1 s less
     assert phases == ['sending', 'applied']
 
 
@@ -232,7 +232,7 @@ def test_transport_timeout_after_dispatch_stays_uncertain(monkeypatch):
     clock = _Clock()
     sent = []
     client = _table_with_transport(clock, prep_seconds=1, sent=sent)
-    transport = client._client._client._pipeline._transport
+    transport = client._client._client._pipeline._transport._inner   # behind the guard transport
 
     def timed_out(request, **kwargs):
         sent.append(kwargs.get('read_timeout'))
@@ -255,7 +255,7 @@ def test_a_redirect_is_never_followed_and_is_uncertain(monkeypatch):
     clock = _Clock()
     sent = []
     client = _table_with_transport(clock, prep_seconds=1, sent=sent)
-    transport = client._client._client._pipeline._transport
+    transport = client._client._client._pipeline._transport._inner   # behind the guard transport
     original = transport.send
 
     def redirect_first(request, **kwargs):
