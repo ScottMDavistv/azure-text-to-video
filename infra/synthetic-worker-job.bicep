@@ -37,20 +37,28 @@ param registryServer string = 'acrtextvideo1794671698.azurecr.io'
 // Re-review R4-10: one storage target shared with backend-app.bicep and roles-private.bicep.
 @allowed(['sttextvideo1794671698'])
 param storageAccountName string = 'sttextvideo1794671698'
-@allowed(['VideoJobs'])
-param jobsTableName string = 'VideoJobs'
-@allowed(['videos'])
-param videoContainerName string = 'videos'
-@description('One canonical synthetic queue shared with backend-app.bicep and roles-private.bicep (verdict A25-M4)')
-@allowed(['textvideo-synthetic'])
-param syntheticQueueName string = 'textvideo-synthetic'
+
+// R4 A18 round 3 (A25 §5; Scott, A18 Q3): the worker writes only to the run's
+// disposable scopes, never to videos or VideoJobs. The names are DERIVED from the
+// A18 plan's run ID, exactly as roles-private.bicep and backend-app.bicep derive
+// them, so the three templates can't disagree.
+@description('A18 run ID (12 lower-case hex), the same as the network and roles deployments')
+@minLength(12)
+@maxLength(12)
+param a18RunId string
+
+var runIdNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(a18RunId, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
+var runIdValid = empty(runIdNonHex)
+var jobsTableName = 'R4w${a18RunId}'
+var videoContainerName = 'r4w-${a18RunId}'
+var syntheticQueueName = 'r4w-${a18RunId}'
 
 
 var imagePrefix = '${registryServer}/textvideo-worker@sha256:'
 var imageDigest = last(split(workerImage, '@sha256:'))
 var imageDigestNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(imageDigest, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
 var imageIsPinned = registryServer == 'acrtextvideo1794671698.azurecr.io' && workerImage == '${imagePrefix}${imageDigest}' && length(imageDigest) == 64 && empty(imageDigestNonHex)
-var queueIsDedicated = syntheticQueueName != 'textvideo-jobs' && !empty(syntheticQueueName)
+var queueIsDedicated = runIdValid && syntheticQueueName != 'textvideo-jobs'
 
 resource environment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
   name: environmentName
@@ -63,7 +71,7 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' 
 resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDedicated) {
   name: workerJobName
   location: location
-  tags: { release: 'r4-a18', windowEndUtc: windowEndUtc }
+  tags: { release: 'r4-a18', windowEndUtc: windowEndUtc, a18Run: a18RunId }
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: {
@@ -131,4 +139,5 @@ output syntheticQueueName string = (imageIsPinned && queueIsDedicated) ? synthet
 output triggerType string = (imageIsPinned && queueIsDedicated) ? 'Manual' : ''
 output createdResourceIds array = (imageIsPinned && queueIsDedicated) ? [ worker.id ] : []
 output windowEndUtc string = windowEndUtc
+output a18RunId string = a18RunId
 output syntheticWorkerJobName string = (imageIsPinned && queueIsDedicated) ? worker.name : 'NOT_DEPLOYED_IMAGE_OR_QUEUE_INVALID'

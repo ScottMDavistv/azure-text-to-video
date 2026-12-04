@@ -1,184 +1,299 @@
-# Release 4 · A18: private Blob + VNet for the Studio/API/worker path
+# Release 4 · A18: private Blob + VNet for the Studio/API/worker path (round 3, combined with A25)
 
-Status: OFFLINE DESIGN AND TEMPLATES ONLY. Nothing here has been deployed. Every live step below is its own approval.
-- **Decisions this rests on (Scott, 2026-12-01 ~22:25 MT):** D10 (ACR Premium with a private endpoint, only during test windows), D11 (IP-restricted API ingress with Entra sign-in) and D29 (test windows).
-- **Revised 2026-12-02** for the ChatGPT verdict on `r4-a18-network-85e0dc4f` (H1 ACR public access, H2 reversible cutover, H3 evidence that survives cleanup, M4 per-dependency map, M5 NSG/IP/window/cost).
+Status: **OFFLINE DESIGN, TEMPLATES AND CHECK TOOL ONLY.** Nothing here has been deployed. Every live step is its own approval, and no window opens until the A18 window runner (§10) is written and reviewed.
+
+- **Decisions it rests on:**
+  - D10: ACR Premium with a private endpoint, only in test windows.
+  - D11: IP-restricted API ingress with Entra sign-in.
+  - D29: test windows.
+  - D32 (Scott, 2026-12-03 ~20:27 MT): the first window is capped at **$6.50 all-in, one day**.
+  - D35: rollback proven in the first window, before any retirement.
+  - D44: every window resource in its own resource group.
+  - D-speed-1: one runner per window.
+  - D62: Low findings are queued for Scott, not fixed by default. L-06 (one grant-absence rule) is marked Fix and is in this round.
+  - **Scott, 2026-12-03 evening** (`release-4-decisions-2026-12-03-a18-rebuild.md`):
+    - Q1: the rollback rehearsal **ends on the verified old path**;
+    - Q2: Queue and Key Vault prove **reachability only**;
+    - Q3: **disposable window data scopes**.
+- **Round 3** answers ChatGPT verdict `edf79a4` (H1–H4, M1–M6, L1, Q1–Q3) and combines the A25 delivery changes into this branch (ChatGPT Q3). §11 maps each finding to its fix.
 
 ## 1. Facts that shape the design
-- **The current environment can't be converted.** A Container Apps environment's network type is fixed when it's created, and NAT-gateway egress needs a workload-profiles environment. So the private path uses a **new** environment, `cae-textvideo-priv`, in a new VNet. `cae-textvideo-dev` stays unchanged until cutover is verified.
-- **New apps get new names (H2).** The API and the synthetic worker in the new environment are **new resources with distinct names and IDs**: `ca-textvideo-api-priv` and `caj-textvideo-synthetic-priv`. Nothing is moved by a same-name redeploy. The old `ca-textvideo-api-dev` (and its jobs) are the **rollback target** and are retained, unchanged, until A18.7.
-- **ACR private endpoints need Premium (D10).** Before each window's apply, an owner command switches the registry to Premium (`az acr update -n acrtextvideo1794671698 --sku Premium`). After the window, once the registry endpoint is removed, it goes back to **the SKU recorded in the starting snapshot** (§5 step 0a; Basic today), never a hard-coded value. Each change is its own approval. Pulls stay managed-identity only, with digest-pinned images.
-- **ACR public access is switched and restored like Storage and Key Vault (H1).** A private endpoint alone does not close the public registry endpoint. ACR public access, its network rule set and its trusted-services bypass are inventoried, disabled and restored by separate, gated owner commands (§5 step 6, §8).
-- **Templates never re-PUT existing resources.** Public network access on storage, Key Vault and ACR is switched by separate owner commands with PATCH semantics. Each is reversible with one command, so the templates never rewrite the existing storage account, vault or registry.
+- **The current environment can't be converted.** A Container Apps environment's network type is fixed at creation, and NAT egress needs a workload-profiles environment. So the private path is a **new** environment, `cae-textvideo-priv`, in a new VNet. `cae-textvideo-dev` changes only through the reversible ingress and trigger steps in §5.
+- **One run, one receipt.** `plan` generates a **run ID** (12 hex characters) before anything changes. It goes on:
+  - the window group;
+  - every created resource, as the `a18Run` tag (the A25 apps too);
+  - every grant's description;
+  - the names (and, where supported, the metadata) of the disposable data scopes.
 
-## 2. Dependency map: caller, route and operation for each dependency (M4)
-Each row is checked **separately**; Blob passing proves nothing for Table, Queue, Vault or ACR. "Effective roles" means `az role assignment list --assignee <principal> --all --include-inherited --include-groups`, plus any custom role definitions those assignments use, not only direct grants.
+  Teardown deletes only what carries this run's ID. It classifies every target as **confirmed absent**, **owned**, or **unknown**. Any unknown is a HOLD that deletes nothing.
+- **The window has its own resource group (D44).** Everything the window creates is in `rg-textvideo-r4-window`, which must not exist when the window opens. Nothing in `rg-textvideo-dev` is created, re-tagged or deleted by the network template.
+- **Window identities, not the live ones.** The window API and worker run as two new identities in the window group: `id-textvideo-api-win` and `id-textvideo-synthetic-worker`. The old API identity `id-textvideo-api-dev` (used by the rollback target) gets nothing new.
+- **Disposable data scopes (Q3).** The window never writes to `videos` or `VideoJobs`. It gets its own container `r4w-<run>`, table `R4w<run>` and queue `r4w-<run>` inside the existing account. The roles template, `backend-app.bicep` (window profile) and `synthetic-worker-job.bicep` all **derive** these names from the one run ID, so they cannot drift. All three are absent at preflight, granted to only the two window identities, and deleted by exact ID at teardown with everything written into them.
+- **New apps, new IDs.** `ca-textvideo-api-priv` and `caj-textvideo-synthetic-priv` are new resources in the window group. Nothing is moved by a same-name redeploy.
+- **The window API is the D11 app or nothing (A25 window profile).** With `a18RunId` set, `backend-app.bicep` deploys only as: the window identity, the private environment and name, the Studio journey on, external ingress allow-only for the owner's /32, Entra settings on, and no secret of any kind. Any other combination deploys nothing.
+- **ACR private endpoints need Premium (D10).** An owner step switches the registry to Premium before the apply. After the endpoint is gone, the registry returns to **the SKU in the step-0 snapshot**.
+- **Public network access** on storage, vault and registry is switched by separate reversible owner commands. The templates never re-PUT an existing resource.
 
-| # | Dependency | Caller (identity) | DNS name and route | Data operation | Role needed (scope) | Live check (each separately) |
-|---|---|---|---|---|---|---|
-| 1 | Blob: container `videos` (private MP4s) | API `id-textvideo-api-dev` (stream); synthetic worker `id-textvideo-synthetic-worker` (write) | `sttextvideo1794671698.blob.core.windows.net` → `privatelink.blob.core.windows.net` → `pe-textvideo-blob` (10.40.4.x) | API: read/stream. Worker: create/write | API: Blob Data Reader (`videos`). Worker: Blob Data Contributor (`videos`) | (a) From the environment, the blob FQDN resolves to 10.40.4.x. (b) The owner's download through Studio works. (c) After step 6, from outside the VNet, a blob GET with valid credentials is denied. |
-| 2 | Table: `VideoJobs` (jobs, drafts, membership, finance ledger) | API; synthetic worker | `…table.core.windows.net` → `privatelink.table…` → `pe-textvideo-table` | Read, create, conditional update | Table Data Contributor (`VideoJobs`), API and worker | Same three checks, **run separately for Table**. |
-| 3 | Queue: `textvideo-synthetic` (synthetic only) | API (send); worker (receive, renew visibility, delete) | `…queue.core.windows.net` → `privatelink.queue…` → `pe-textvideo-queue` | API: send. Worker: receive, update, delete | API: Queue Message Sender. Worker: Queue Data Contributor (one queue) | Same three checks for Queue. The legacy `textvideo-jobs` queue gets no new role. |
-| 4 | Key Vault | **No caller on the Studio path.** Settlement keys are **owner-entered** at a hidden prompt in the settlement CLI and are never read from Key Vault in R4. The collect job's optional media-URL secret is read in the **old** environment (public route) and finishes before step 6. | `kv-textvideo-1794671698.vault.azure.net` → `privatelink.vaultcore.azure.net` → `pe-textvideo-vault` | None on the R4 path | None new. The API's existing vault-wide Secrets User is listed for removal (§4). | Resolves privately; outside access is denied after step 6. No in-path `get` is needed because nothing on the path reads the vault. |
-| 5 | ACR | Image pulls by the **API identity** and the **synthetic worker identity** (each app's `registries[].identity`) | `acrtextvideo1794671698.azurecr.io` and its data endpoint `acrtextvideo1794671698.eastus.data.azurecr.io` → `privatelink.azurecr.io` → `pe-textvideo-registry` | Pull by digest | AcrPull at registry scope, **API and worker** (both in `roles-private.bicep`) | Both FQDNs resolve to 10.40.4.x from the environment; a pull by each managed identity works; an anonymous pull is denied; after step 6, a pull from outside is denied. |
-| 6 | Entra ID (token validation keys, sign-in) | API (JWKS fetch); Studio in Scott's browser | Public, through the NAT egress IP | Read signing keys | None | Sign-in works. A token from another tenant or audience is refused (existing tests). |
-| 7 | Azure Monitor / Log Analytics | Environment platform | Public ingestion through the platform (no AMPLS in R4; recorded) | Write logs | Platform | Console logs appear for one job. |
-| 8 | Fal (`queue.fal.run`, `*.fal.media`) | **Nothing in R4.** The collect job's one `*.fal.media` GET runs in the **old** environment, before step 6. | Public, NAT IP | None in the new environment | None | No Fal request is sent by Studio (Fal dashboard check in A17). |
-| 9 | Studio SPA → API ingress | Scott's browser | **D11:** external ingress on `cae-textvideo-priv`, NSG and app IP restriction to Scott's /32, Entra bearer required | HTTPS 443 | Owner membership (server-side) | From Scott's IP with sign-in: OK. From another IP: refused. Without a token: 401. |
+## 2. Dependency map
+| # | Dependency | Caller (identity) | DNS name and route | Data operation | Role (exact scope) |
+|---|---|---|---|---|---|
+| 1 | Blob: window container `r4w-<run>` | API `id-textvideo-api-win` (stream); worker `id-textvideo-synthetic-worker` (write) | `sttextvideo1794671698.blob.core.windows.net` → `privatelink.blob.core.windows.net` → `pe-textvideo-blob` NIC | API: read and stream. Worker: create and write | API: Blob Data Reader. Worker: Blob Data Contributor. Both on the window container only |
+| 2 | Table: window table `R4w<run>` | API; worker | `…table.core.windows.net` → `privatelink.table…` → `pe-textvideo-table` NIC | Read, create, conditional update | Table Data Contributor (window table), each |
+| 3 | Queue: window queue `r4w-<run>` | API (send); worker (receive, renew visibility, delete) | `…queue.core.windows.net` → `privatelink.queue…` → `pe-textvideo-queue` NIC | API: send. Worker: receive, update, delete | API: Queue Message Sender. Worker: Queue Data Contributor (window queue) |
+| 4 | Key Vault | **No caller on the R4 path.** Settlement keys are owner-entered and never read from Key Vault | `kv-textvideo-1794671698.vault.azure.net` → `privatelink.vaultcore.azure.net` → `pe-textvideo-vault` NIC | None | **None** |
+| 5 | ACR | Image pulls by the API and worker identities | `acrtextvideo1794671698.azurecr.io` (manifests) and `acrtextvideo1794671698.eastus.data.azurecr.io` (layers) → `privatelink.azurecr.io` → `pe-textvideo-registry` NIC | Pull by digest | AcrPull (registry), each |
+| 6 | Entra ID | API (JWKS); Studio | Public, via the NAT egress IP | Read signing keys | None |
+| 7 | Azure Monitor / Log Analytics | Environment platform | Public platform ingestion (no AMPLS in R4) | Write logs | Platform |
+| 8 | Fal | **Nothing in R4** | — | None | None |
+| 9 | Studio SPA → API ingress | Scott's browser | D11: external ingress, app-level allow-only rule for Scott's /32 (the subnet NSG is a second, subnet-level control), Entra bearer | HTTPS 443 | Owner membership, seeded in the window table by the probe |
 
-**Collect job route (M4).** The A20.2 collect job runs in the **old** environment, on the public route, with its own identity and roles (`infra/one-clip-collect-job.bicep`). It must finish, and its result must be verified, **before** step 6. It is never moved into `cae-textvideo-priv`.
+`videos`, `VideoJobs`, `oneclip-pilot`, `r3-evidence` and the legacy `textvideo-jobs` queue get **no** window grant.
 
-## 3. Templates (this branch)
-- `infra/private-network.bicep` (new resources only):
-  - VNet `vnet-textvideo-dev` (10.40.0.0/16);
-  - `snet-cae` (/23, delegated to `Microsoft.App/environments`, NAT, NSG);
-  - `snet-pe` (/24, NSG allowing only VNet:443);
-  - NAT gateway with a static IP;
-  - five private endpoints (blob, table, queue, vault, registry), each with its own `privatelink` zone and VNet link;
-  - the new environment.
-  - **Required `windowEndUtc`** (D29, M5): tagged on every new resource.
-  - **Outputs the exact IDs** it created (`createdResourceIds`, `createdPrivateEndpointIds`, `createdPrivateDnsZoneIds`) and the IDs it must never delete (`protectedResourceIds`). Window teardown deletes only the created IDs (§7).
-- **Owner IP (M5).** `ownerIngressIp` uses the **same canonical IPv4 check as `backend-app.bicep`**: four dot-separated parts, no `:`, and `parseCidr` must round-trip to exactly the same text as a /32. A malformed address fails the deployment; a non-canonical one deploys no owner rule (fails closed). Output `ownerIngressRuleDeployed` says which.
-- **NSG on the environment subnet (M5), evaluated rules:**
+## 3. Checks per dependency: DNS, connectivity and least privilege
+`verify-probe` checks these. Each dependency is checked **separately**.
 
-  | Priority | Rule | Source → destination | Why |
-  |---|---|---|---|
-  | 100 | allow-owner-https-ingress (only if the IP is valid) | owner /32 → `snet-cae`, TCP 443 | D11 |
-  | 200 | allow-azure-load-balancer | `AzureLoadBalancer` → `snet-cae` | Platform exception: health probes |
-  | 300 | allow-environment-internal | `snet-cae` → `snet-cae` | Platform exception: node-to-node |
-  | 4000 | deny-other-vnet-inbound | `VirtualNetwork` → any | Overrides the default `AllowVnetInBound` |
-  | 4090 | deny-all-other-inbound | any → any | Explicit |
+**Endpoint binding (R4-07).** `verify-network` reads each endpoint and its NIC by exact ID and builds an FQDN → IP → NIC map from **the NIC itself** (`ipConfigurations[].properties.privateLinkConnectionProperties.fqdns` and `privateIPAddress`). It never uses the endpoint's `customDnsConfigs`, which can be empty once a zone group is attached. Every planned A record must be present and point at that same NIC address only. That covers all six hosts, including **both ACR hosts**. The inside probe records, for every row, the address the name resolved to **and** the peer address the connection actually used. Both must equal that host's own NIC address. Any address in 10.40.4.x is not enough.
 
-  The two platform exceptions are checked against current Container Apps workload-profiles NSG guidance at the A18.3 preview; if Azure requires more, the preview stops and the change comes back for review.
-- `infra/roles-private.bicep`:
-  - Every data role is scoped to **one** container, table or queue.
-  - The API gets Table Data Contributor (VideoJobs), Queue Message Sender (synthetic queue), **Blob Data Reader** (`videos`) and **AcrPull** (registry).
-  - It also creates the synthetic-only queue inside the existing account. That is the one new item inside an existing resource; it is empty and changes nothing else.
-  - A new `id-textvideo-synthetic-worker` gets Queue Data Contributor (synthetic queue only; it renews message visibility while rendering), Blob Data Contributor, Table Data Contributor, and AcrPull on the registry.
-  - No role at storage-account, resource-group or whole-vault scope.
-- **Not in templates:**
-  - Removing the older, broader assignments (the API's vault-wide Key Vault Secrets User; pilot roles after A14). Each is a separately approved `az role assignment delete`, verified afterwards.
-  - Reviewing `sp-textvideo-github-dev` (Contributor + AcrPush). That is recorded here and decided separately.
+**Inside (probe job `caj-textvideo-r4-probe`, planned by exact ID, runs as each window identity).** Every row carries the probe execution's exact ID. The execution must have succeeded and must have started **after** the step-7 configuration read-back. Each (identity, dependency, operation) appears exactly once. These must succeed with a **2xx**:
+- worker writes and reads a blob in the window container; API reads it;
+- API and worker write a row in the window table;
+- API sends to the window queue; worker receives it, renews its visibility and deletes it;
+- each identity pulls its image manifest from the **login host** and a layer blob from the **data host** (a measured connection to each ACR host);
+- an anonymous request reaches the vault (reachability only; the 401 challenge).
 
-## 4. Before rollout: role inventory and the API's new address
-- **Effective role inventory (read-only, M4):** for the API identity, the synthetic worker identity, the collect identity and Scott's user, run `az role assignment list --assignee <id> --all --include-inherited --include-groups -o json` and resolve every `roleDefinitionId` (built-in or custom) with `az role definition list --name <id>`. Every effective permission broader than §2 is listed for removal (role change, verified afterwards). If an account-wide storage role stays, the narrow scopes mean nothing.
-- **Legacy queue path:** the API's legacy `/jobs` route (and `enqueue_job` to `textvideo-jobs`) stays closed because no `API_ACCESS_TOKEN` is deployed. A18.6 confirms it returns 503, and no role on `textvideo-jobs` is granted.
-- **The API's address changes.** `ca-textvideo-api-priv` gets a new FQDN. Studio runs on Scott's PC at `http://localhost:5173` (the Entra SPA redirect URI, unchanged). Only `VITE_VIDEO_API_ORIGIN` changes to the new API origin. Browser calls go cross-origin, so the API's CORS settings must allow exactly `http://localhost:5173` (checked at A18.5). Rollback restores the old `VITE_VIDEO_API_ORIGIN`.
+These must be **denied with `AuthorizationPermissionMismatch`** (RBAC, not network):
+- API writes a blob;
+- API receives from the queue;
+- either identity reads `r3-evidence`;
+- either identity reads `VideoJobs`.
 
-## 5. Rollout order (each step is its own approval)
-0. **Starting snapshot and pre-apply inventory (read-only), before the first change of the window (re-review R4-01, R4-07).**
-   a. Write `r3-network-prechange.json` **before the ACR SKU upgrade or any other change**. It records, for storage, vault and registry, every field this runbook might touch (listed in step 6), the registry's `sku`, and the private DNS zones already in the resource group. Hash it (sha256) and record the hash in the window log. Restores use this file only, and the hash is checked first.
-   b. Run `az resource list -g rg-textvideo-dev -o json` to produce `PRE_APPLY.json`. Every private DNS zone already listed there is passed to the template as `preexistingDnsZones`, so it is referenced, never created, re-tagged or deleted.
-   c. List the rollback targets: the old API app, its jobs and the old environment, by full resource ID.
-0b. **Teardown manifest (offline), right after apply.**
-   - **Before the what-if,** `scripts/a18_teardown_manifest.py preflight PRE_APPLY.json PREEXISTING.json` refuses if any private DNS zone the template would create already exists but is missing from `preexistingDnsZones`. That way a shared zone can never be PUT and re-tagged.
-   - **After apply,** run `az resource list` again to produce `POST_APPLY.json`. The tool then builds `r4-a18-resource-ids.json` from the pre-apply inventory, the outputs of **every window deployment** (private network, `ca-textvideo-api-priv` and `caj-textvideo-synthetic-priv`, pre-review M-3), the post-apply inventory, the rollback targets and the proposed retirement list. It has three disjoint allowlists:
-   - **protected**: the template's protected IDs plus the rollback targets;
-   - **windowCreated**: only IDs that did not exist before apply and carry this window's `release` and `windowEndUtc` tags;
-   - **retirement**.
+**Outside pairs (Scott's PC; identical command, identity and fixture; the before row is timed before the step-7 read-back and the after row after it):**
 
-   The tool refuses on any overlap, on reuse of anything that already existed, and on a rollback target proposed for retirement. Teardown deletes only `windowCreated`, and retirement deletes only `retirement`, each by exact ID.
-1. **A18.3 preview (read-only):** what-if of `private-network.bicep` (with `windowEndUtc`), then of `roles-private.bicep`. Scott approves the exact output, with the capped cost (§7).
-2. **A18.4 roles (role change):** apply `roles-private.bicep`. Verify that each assignment exists at exactly its scope, and that nothing broader was added (effective inventory, §4).
-3. **A18.5 apply (Azure apply):** apply `private-network.bicep`, then deploy the **new** `ca-textvideo-api-priv` and `caj-textvideo-synthetic-priv` into `cae-textvideo-priv` from pinned digests, journey flags on and paid off. The old API is not touched.
-4. **A18.6 inside checks (live, read-only plus one synthetic job):** for each dependency in §2, DNS resolves privately and the in-path operation works.
-5. **Close and drain the old path (H2). Clients that "public access off" would cut off.** Each one is moved or finished **before** step 6:
+| Dependency | Pair | Before | After step 7 (service-specific network error) |
+|---|---|---|---|
+| Blob | Authenticated (Scott, Blob Data Reader on `r3-evidence`) | Download a manifest-listed blob: 2xx | 403 `AuthorizationFailure` |
+| Table | Authenticated (Scott's existing G10 role on `VideoJobs`) | Read one known entity: 2xx | 403 `AuthorizationFailure` |
+| ACR | Authenticated (Scott, Owner) | `az acr manifest list-metadata`: 2xx | `DENIED` with "client with IP … is not allowed access" |
+| Queue | **Reachability only (Q2)**, anonymous | The service answers with an auth error that is not a network error | 403 `AuthorizationFailure` |
+| Key Vault | **Reachability only (Q2)**, anonymous | 401 challenge | 403 with inner code `ForbiddenByFirewall` |
 
-   | Client | Uses | Handling |
-   |---|---|---|
-   | Old API `ca-textvideo-api-dev` | Blob, Table, Queue | **Close its ingress explicitly** (`az containerapp ingress disable`, recorded so rollback can re-enable it). Scaling to zero does not close ingress. Read back that ingress is disabled. |
-   | Old worker and dispatch jobs in `cae-textvideo-dev` | Blob, Table, Queue | **Disable schedules and event triggers** (manual trigger only) and **drain**: `az containerapp job execution list` shows no running execution. Read back. |
-   | R3 pilot job and the A20.2 collect job (old environment) | Blob `oneclip-pilot`, Table | **W1 completes first:** collect, A12 storage checks and settlement all happen before step 6 |
-   | Settlement CLI (owner, Codespace) and Scott's G10 table role from his PC | Table (settlement keys are owner-entered) | Settlement completes before step 6. Afterwards, owner table access is only through a job in the VNet |
-   | Evidence upload to `r3-evidence` and any `az storage` evidence step | Blob | Done and verified (§6) before step 6 |
-   | CI / GitHub workflows | None today (deploy workflows are disabled) | Re-check at step 6 |
+- **RBAC errors never count.** A generic 403, an RBAC code (`AuthorizationPermissionMismatch`), or an ACR denial without the client-IP text is never counted as a network denial. An authenticated 401 is never a baseline success.
+- **Queue and Key Vault are reported as "reachability only", not as same-identity proof (Q2).**
+- **Effective roles (least privilege).** `verify-roles` and `verify-full` compare each window principal's full assignment list (`--assignee-object-id … --all`) with its four planned grant IDs. Any extra or missing entry refuses.
 
-6. **Public access off (reversible), including ACR (H1).** The state to restore is the starting snapshot `r3-network-prechange.json` from step 0a (its hash is checked first). It is not re-recorded here. It holds:
-   - storage: `publicNetworkAccess`, `networkRuleSet` (default action, bypass, IP and VNet rules);
-   - vault: `publicNetworkAccess`, `networkAcls`;
-   - **registry:** `publicNetworkAccess`, `networkRuleSet`, `networkRuleBypassOptions` (trusted services), `anonymousPullEnabled`, `dataEndpointEnabled`, `sku`.
+## 4. Delete / protect inventory
+| Class | What | How it goes | Verified by |
+|---|---|---|---|
+| **A. Window-created, in the window group** | 2 identities, NAT IP, NAT gateway, 2 NSGs, VNet, environment, 5 endpoints, 5 NICs (fixed names), 5 private DNS zones, the two A25 apps and the probe job | Deleting the **owned** window group | `teardown-ready` (the group body is bound by ID and type and carries this run's tags; every listed resource carries them; each NIC belongs to its planned endpoint; the exact identity reads agree with the group listing); `verify-gone` (group absent) |
+| **A′. Children (provider APIs, per parent)** | 2 subnets, 5 VNet links (bound to this VNet, no auto-registration), 5 zone groups (each to its own zone), the SOA record and the A records the zone groups create (only the planned host names) | With their parents | `verify-network` (every parent present, every planned child present) and `teardown-ready` (each present parent needs its complete child listing; children under an absent parent, or a present parent without a listing, are unknown) |
+| **B. Window-created, outside the group** | 8 grants (planned GUIDs, run ID in the description); window container, table and queue (run-named; container and queue carry run metadata). The table carries no metadata, so its ownership needs the run-unique name, its absence at preflight, a read-back that names it, **and an exact-ID create record** (the `verify-roles` PASS or the roles deployment's Create operation for that table) | By exact ID, **before** the group: grants, then the data scopes | Data scopes must read back 404 with **the same code recorded at preflight**. Grants follow the **one grant-absence rule** (L1): a 404 with `RoleAssignmentNotFound`, `ResourceNotFound` or `ParentResourceNotFound`, everywhere (preflight, teardown, verify-gone and the runner), because the code can change once the parent scope is gone |
+| **C. Platform-created** | The environment group `rg-textvideo-r4-window-infra`; endpoint connections on storage (3), vault (1) and registry (1) | Removed by Azure with the environment or endpoint | `teardown-ready` (absent, or exactly this group, managed by this run's environment); `verify-gone`: the group is absent, and no connection on any target references the window |
+| **C′. Recorded, not owned** | Network Watcher in eastus, if Azure creates one | Never deleted by the window | Preflight records the exact watcher IDs; `verify-gone` reports any new one |
+| **D. Changed, then restored** | Storage `publicNetworkAccess`; vault `publicNetworkAccess`; registry `publicNetworkAccess`, `networkRuleBypassOptions`, `anonymousPullEnabled`, `sku`; old API ingress; **every old job's trigger**; **the Studio origin** | From the step-0 snapshot (digest pinned in the plan) | `verify-restore`, field by field, per stage |
+| **E. Left intact** | Storage `networkRuleSet`; vault `networkAcls`; registry `networkRuleSet` and `dataEndpointEnabled`; the old API's route flags | Not touched | `verify-public-off` and `verify-restore` read them back equal to the snapshot |
+| **F. Protected** | `rg-textvideo-dev`; storage account; `videos`, `oneclip-pilot`, **`r3-evidence`**; `VideoJobs`; `textvideo-jobs`; vault; registry; Log Analytics; `cae-textvideo-dev`; `ca-textvideo-api-dev`; `id-textvideo-api-dev`; every old job (exact IDs in the plan) | Never | `preflight` (present before) and `verify-gone` (present after) |
+| **G. Retirement (A18.7)** | Deferred R3 pilot items; the old API identity's vault-wide Secrets User | Separate approval each, after the rollback proof | Exact-ID read-back |
 
-   This is the starting snapshot from step 0a, not a fresh read. **Changed** by step 6, then restored from the snapshot and read back field by field:
-   - storage `publicNetworkAccess`;
-   - vault `publicNetworkAccess`;
-   - registry `publicNetworkAccess`, `networkRuleBypassOptions` and `anonymousPullEnabled`;
-   - registry `sku`, via the separate SKU steps.
+## 5. Window sequence
+Under D-speed-1, one runner (§10) does each approved stage in order. It stops at the first refusal and always runs the bound recovery (§8) in a `finally` block.
+- Every tool PASS carries `runId`, `planSha256` and the digests of its inputs, from bytes read once.
+- **Every receipt the tool consumes must carry the plan's exact `planSha256`** (M4): positional receipts and receipts nested inside a capture (for example `principalRecord`, `quiesceReceipt`). A missing or different digest refuses. The runner keeps the validated chain.
+- Each apply uses the exact template and parameter bytes whose digests the preview PASS recorded; the next verify stage takes those bytes and refuses any difference (M1).
 
-   **Left intact**, and read back to confirm they are unchanged: storage `networkRuleSet`, vault `networkAcls`, registry `networkRuleSet` and `dataEndpointEnabled`.
+0. **Snapshot and plan (read-only, then one empty group).**
+   1. **Snapshot.** Write `r3-network-prechange.json`: class D/E fields; the old API ingress and its route flag `ENABLE_VIDEO_DOWNLOADS`; the **complete job inventory of `cae-textvideo-dev`** (`oldEnvironmentJobInventory`); every old job's concrete trigger configuration; the Studio origin. Record its sha256.
+   2. **Plan.** `plan SUBSCRIPTION windowEndUtc INPUTS.json`, where `INPUTS.json` holds the snapshot digest, the D11 owner IP (one canonical IPv4), the rollback targets (old API, old environment, **every old job**, Studio origin) and the approved app digests. Refuses a window end that isn't a real UTC instant 30 minutes to 24 hours ahead (D32: the window must end within one day). Write `PLAN.json` and `CLEANUP-PENDING.txt` first.
+   3. **Preflight.** `preflight PLAN CAPTURE`. Capture keys: `groups`, `sharedInventory`, `absentReadback` (an exact-ID GET of each of the 11 outside creates), `watchers`, `jobInventory` (`az containerapp job list` across the subscription, full objects). Checks:
+      - the window group and platform group are absent;
+      - every protected ID and old job is present, and the jobs in `cae-textvideo-dev` are exactly the plan's old jobs (M3);
+      - each data scope reads back 404 with a not-found code, which is recorded and becomes the only code `verify-gone` accepts for it; each grant reads back 404 under the one grant rule.
+   4. **Create the empty window group** with tags `release`, `windowEndUtc` and `a18Run`. This is the first mutation.
+1. **Network preview (read-only).** `check-whatif-network PLAN WHATIF TEMPLATE PARAMS` passes only if:
+   - every row is a `Create`, with no duplicates, of exactly the 28 planned IDs;
+   - every created resource carries this run's tags;
+   - each endpoint previews its pinned target and its own subresource, `snet-pe`, its fixed NIC name, and no manual connection;
+   - each link previews this VNet without auto-registration;
+   - each zone group previews its own zone only;
+   - the VNet previews its address space and both subnets (prefix, Container Apps delegation, NAT, NSG, endpoint network policies);
+   - both NSGs preview exactly the planned rules (the owner's /32 on 443, the platform exceptions, explicit denies);
+   - the environment previews `snet-cae`, external, with the planned platform group.
 
-   Then, **each its own approval**:
+   The PASS records the template and parameter digests. Scott approves that output.
+2. **ACR to Premium.** Read back.
+3. **Network apply** with the approved bytes, then **`verify-network PLAN WHATIF_RECEIPT TEMPLATE PARAMS CAPTURE`** (H1: **zero grants expected**). Capture keys:
+   - `windowGroup` (ARM GET);
+   - `identities`: exact-ID GETs of both window identities. **Principal and client IDs come only from these**, never from deployment outputs;
+   - `groupResources`;
+   - `children`: `parents` (a read-back of the VNet, the five zones and the five endpoints) and the child lists **keyed by parent**: `subnets`, `links`, `recordSets`, `zoneGroups`;
+   - `vnet`, `nsgs`, `environment`, `endpoints`, `nics`, `connections` (listed per target, all three targets);
+   - `grantReadback`: an exact-ID GET of all 8 planned grants, each 404 under the grant rule;
+   - `principalInventory`: both lists **empty**.
+
+   The PASS **persists the principals and client IDs** (M5). The runner stores it as the first principal record.
+4. **Roles preview, only now that the identities exist.** `check-whatif-roles PLAN NETWORK_RECEIPT WHATIF TEMPLATE PARAMS` consumes the network PASS:
+   - every grant previews the persisted principal ID, `ServicePrincipal`, its role, no condition, and this run in its description;
+   - the container previews `publicAccess: None`; the container and queue carry this run's metadata.
+
+   Scott approves it.
+5. **Roles apply** with the approved bytes, then **`verify-roles PLAN NETWORK_RECEIPT ROLES_WHATIF_RECEIPT TEMPLATE PARAMS CAPTURE`**. Capture keys:
+   - `identities` (unchanged principals and client IDs);
+   - `grants` (8 exact-ID GETs: principal, role, scope, no condition, run marker);
+   - `dataScopes` (exact-ID read-backs: container private with run metadata, queue with run metadata, table named);
+   - `effective` (each principal's full list equals its four planned grants).
+6. **Apps** from the approved digests (A25 window profile, `a18RunId` = the plan's run ID), then **`verify-full PLAN ROLES_RECEIPT CAPTURE`**. Capture keys: everything `verify-network` reads except `grantReadback` and `principalInventory`, plus `grants`, `effective`, `dataScopes`, `apps` and `apiRevision` (the active revision). It checks (H4), for both apps:
+   - identity type `UserAssigned` only, exactly the window identity, `AZURE_CLIENT_ID` equal to that identity's client ID;
+   - registry pull by that identity only, and **no secrets and no `secretRef`**;
+   - provisioned, in `cae-textvideo-priv`, the approved digest, the window data scopes, paid switches off, provider disabled.
+
+   For the API it also checks:
+   - single-revision mode, the latest revision ready, and the active revision on the approved digest with all traffic;
+   - external HTTPS-only ingress on 8000 whose **only** rule allows the owner's /32 (D11, app level);
+   - CORS for the one Studio origin without credentials;
+   - the Entra settings (`REQUIRE_JOB_API_AUTH`, issuer, JWKS, audience; unauthenticated dev off).
+
+   The worker is manual with no retries.
+7. **Point Studio at the window API, then `verify-smoke PLAN FULL_RECEIPT SMOKE`, before the old route closes (H3, Q3).** Rows, each with the window API host, source address, status and time:
+   - from the owner IP: `/health` 200; an anonymous project route 401; a signed-in owner read 200;
+   - the Studio journey: create a job, see it complete, download its video (sha256 and size recorded);
+   - from another address: 403 (off-IP denial).
+8. **Close and drain the old path:** old API ingress off; old job triggers manual; no running execution. Settlement (A20.5) and A12 must not be in a window: the runner refuses while any B7 receipt or lock exists. Evidence check 1 must pass before this step.
+9. **Public access off** (each its own approval):
    ```
    az storage account update -g rg-textvideo-dev -n sttextvideo1794671698 --public-network-access Disabled
    az keyvault update -g rg-textvideo-dev -n kv-textvideo-1794671698 --public-network-access Disabled
    az acr update -g rg-textvideo-dev -n acrtextvideo1794671698 --public-network-enabled false --allow-trusted-services false --anonymous-pull-enabled false
    ```
-   `anonymousPullEnabled` is set to false (read back) in the same step. `dataEndpointEnabled` is left as recorded: the private endpoint serves the data endpoint through `privatelink.azurecr.io`, and §8 restores the recorded value either way.
-   Read each back. **Only now** run the "outside is denied" half of §2, **authenticated**, for every dependency (Blob, Table, Queue, Vault, ACR), and repeat the inside checks for every dependency, so both halves are proven after cutover. Each outside check uses **the same identity and the same operation** that just succeeded inside, so a denial proves the network path, not a missing permission.
-7. **Rollback proof inside the window, before anything is retired (Scott, 2026-12-02, ChatGPT Q3).** The old API runs in `cae-textvideo-dev`, which has no VNet, so it can reach storage only over the public endpoint (pre-review M-2). The proof is therefore the real §8 sequence, by exact ID from `r4-a18-resource-ids.json`, each step read back:
-   1. restore public access on storage, vault and registry from the step 0a snapshot;
-   2. re-open the old API's ingress with its recorded settings;
-   3. check it serves a signed-in, read-only request (`GET /projects/{id}/jobs/{job}` for an existing job);
-   4. close its ingress again;
-   5. turn public access off again with the step 6 commands, and repeat the step 6 outside-denial checks.
+   Then **`verify-public-off PLAN SNAPSHOT CAPTURE`** (the step-7 configuration read-back, M2). Capture keys: `observedAtUtc`, `readback` (class D off, class E unchanged, registry Premium, old API ingress closed, old jobs manual) and `executions` (no running old execution). Then the inside probe and the outside pairs, and **`verify-probe PLAN FULL_RECEIPT SMOKE_RECEIPT PUBLIC_OFF_RECEIPT PROBE OUTSIDE`**.
+10. **Rollback and teardown (§8).** The window ends on the verified old path.
 
-   The result is recorded in the window log. **Retirement stays held until this passes.** A read-back of resources alone is not rollback proof.
-8. **A18.7 retirement (deletion).** Only after steps 6 and 7 pass, and only for exact IDs listed in `r4-a18-resource-ids.json`. Delete the deferred R3 pilot items per A7.3 §4 row 8. **Before** any deletion, verify the evidence copy (§6). **Hold every deletion** if any proof is missing.
-
-## 6. Evidence stays recoverable (H3)
-- **Location:** a private container `r3-evidence` in the existing storage account `sttextvideo1794671698`. The account and the container are in `protectedResourceIds` and outside every teardown list; window teardown deletes only the IDs the network template created.
-- **Contents:** the R3 clip (sha256 `A9AB75E4…D88F`, 979,963 bytes) and the receipts, listed with their byte counts and sha256 in an `r3-evidence/SHA256SUMS.txt` manifest.
-- **Manifest pinned independently (re-review R4-08).** The manifest itself has sha256 `9143bb2da8911743cbf3aefec3bc6cc7c56317b7268f72555567badd18ff4e3e` (67 lines, 68 files). All 68 matched on Scott's PC on 2026-12-02. The evidence check verifies this hash before trusting any line of the manifest.
-- **Surviving reader.** The check never depends on anything the window creates or removes. It is an **owner-run `evidence-check` script on Scott's PC**, signed in as Scott, whose effective role is **Storage Blob Data Reader on `r3-evidence` only** (verified in the §4 inventory). It downloads each named blob in full (`az storage blob download --auth-mode login`), and prints the byte count and sha256 of each, compared against the manifest.
+## 6. Evidence stays recoverable
+- **Location:** container `r3-evidence`. Class F; no window grant names it.
+- **Manifest:** the R3 clip (sha256 `A9AB75E4…D88F`, 979,963 bytes) and the receipts, listed in `r3-evidence/SHA256SUMS.txt`. The manifest is pinned at sha256 `9143bb2da8911743cbf3aefec3bc6cc7c56317b7268f72555567badd18ff4e3e` (68 files).
+- **Surviving reader:** the owner-run `evidence-check` on Scott's PC, signed in as Scott, with Blob Data Reader on `r3-evidence` only. It downloads **every** listed blob in full and compares byte count and sha256 with the manifest. Its receipt carries the plan's `planSha256` (M4).
 - **When it runs:**
-  1. **Before step 6** (public route): full download, byte count and hash match.
-  2. **During the window:** no evidence read (re-review R4-08). No identity in the new environment is granted any role on `r3-evidence`. The private Blob route is proven by the §2 Blob checks on `videos`, using the API and worker identities. Evidence survival is proven only by checks 1 and 3, with the owner's own reader.
-  3. **After window teardown** (public access restored per §7 order): the owner script again, full download, byte count and hash match.
-- **Restoring an ACL is not proof.** Only a full authenticated read with matching bytes and hashes counts. If check 3 fails, run the rollback in §8 first; the evidence is never deleted, and no further deletion proceeds.
+  1. before step 8;
+  2. never during the window;
+  3. after teardown.
+- **`complete`** clears `CLEANUP-PENDING.txt` only with three PASS receipts for this run:
+  - restore at the final stage;
+  - `verify-gone`;
+  - evidence check 3 (`stage: after-teardown`, 68 of 68 files matching, the pinned manifest digest).
+- **Precondition (Q-C, D61):** `preflight` refuses unless `r3-evidence` exists. The 68-file upload is approved in principle and built by Lane 1 as a one-command window; running it needs Scott's click.
 
-## 7. Cost and the window (D29, M5)
-**One capped, all-in estimate per window day** (eastus list prices, unverified until the A18.3 what-if and the pricing calculator):
+## 7. Cost and the window (D29, D32)
+| Item | One day |
+|---|---|
+| NAT gateway (~$0.045/h) | $1.08 |
+| Five private endpoints (~$0.01/h each) | $1.20 |
+| Static public IP | $0.12 |
+| Five private DNS zones (monthly charge, assume billed once) | $2.50 |
+| ACR Premium uplift over Basic | $1.50 |
+| Container Apps, Log Analytics, data processing | ≤ $0.10 |
+| **Estimate** | **≤ $6.50** |
 
-| Item | Day 1 | Each later day |
-|---|---|---|
-| NAT gateway (~$0.045/h; a partial hour bills as a full hour) | $1.08 | $1.08 |
-| Five private endpoints (~$0.01/h each) | $1.20 | $1.20 |
-| Static public IP | $0.12 | $0.12 |
-| Five private DNS zones (monthly charge; assume one full month each, billed once) | $2.50 | $0.00 |
-| ACR Premium uplift over Basic (D10) | $1.50 | $1.50 |
-| Container Apps consumption, Log Analytics, data processing | ≤ $0.10 | ≤ $0.10 |
-| **Total** | **≤ $6.50** | **≤ $4.00** |
+- **D32 (Scott, 2026-12-03 ~20:27 MT): the first window is capped at $6.50 all-in, one day.** The estimate uses eastus list prices, to be confirmed at the preview (A18.3). A preview whose confirmed prices exceed the cap stops the window before any apply.
+- **Hard end.** The plan refuses a window that ends more than 24 hours after it is generated. The runner starts §8 at `windowEndUtc` at the latest.
 
-**Cap (pre-review M-B, one all-in figure):** $6.50 for a one-day window, all in, including the DNS zones' monthly charge. That is above the separate $5 Azure limit used for the R3 pilot (A9), so **the window needs Scott's approval of the $6.50 cap at the A18.3 preview**, or a cheaper plan. The A18.3 what-if and pricing calculator confirm it before any apply. Windows are one day by default.
+## 8. Rollback and teardown sequence (exact order; the window ends on the old path)
+`plan` records this order. Each step is read back before the next. It is a **receipt chain** (H3): a later stage refuses without the earlier stage's PASS.
+1. **Quiesce the departing writer first.**
+   - close `ca-textvideo-api-priv` ingress;
+   - set the window worker and probe jobs to manual;
+   - drain (no running execution).
 
-- **Hard window end.** `windowEndUtc` is required by the template (exactly a `YYYY-MM-DDTHH:MM:SSZ` string; the template checks its length only) and tagged on every created resource. A window is at most 24 hours. The end is enforced by the owner window script (B7), which refuses to start a window whose `windowEndUtc` is not a valid UTC time within 24 hours of now, and starts teardown at that time. Until that script exists and is reviewed, the hard end is procedural. At `windowEndUtc`, teardown starts whatever state the checks are in.
-- **Teardown order (always the same):**
-  1. **re-enable public access first** on storage, vault and registry, restoring exactly the values in `r3-network-prechange.json`, and read each back;
-  2. switch Studio back to the old API (§8) if the window ends early;
-  3. delete only the IDs in the template's created outputs (endpoints, zones, VNet links, NAT, IP, NSGs, VNet, new environment and the new apps), each read back as gone;
-  4. return ACR to the SKU in the starting snapshot (`--sku <snapshot sku>`), after its private endpoint is gone, and read back;
-  5. run evidence check 3 (§6).
-- **Estimate, not a limit:** $6.50 is a list-price estimate until the A18.3 what-if and the pricing calculator confirm it, and Scott decides the cap at A18.3. The template cannot enforce cost or the deadline. The B7 window script does that: it refuses to open a window without a valid `windowEndUtc` within 24 h, and starts teardown at that time. Until that script exists and is reviewed, no window opens.
-- **Shutdown is verified**, not assumed: every created ID reads back as not found, ACR reads back with the snapshot SKU and public access restored, and the next day's cost view shows no network line items.
-- **D29 decided: (a)**, run the private network only in approved test windows. **Recommendation unchanged: (a).** The templates are idempotent, so redeploying for each window is cheap.
+   `verify-quiesce PLAN CAPTURE`. Capture keys: `observedAtUtc`, `apps` (read-backs of the API, worker and probe; a 404 counts as fenced) and `executions`. **A failed quiesce never blocks step 2.**
+2. **Restore public access** on storage, vault and registry from the snapshot, **whatever step 1 did**. Then `verify-restore` (stage `public-restored`): class D/E fields equal the snapshot, except the registry SKU, which waits for step 9. This shared-network change is independent and always safe to revert.
+3. **Restore and prove the old route, while the writer is fenced.** This step needs the `verify-quiesce` PASS and the `public-restored` PASS. While the writer is not fenced, old intake stays fenced and the runner holds here (partial-state recovery, Q2):
+   - re-open the old API's ingress from the snapshot;
+   - restore every old job's trigger, and check the old API's route flag is unchanged;
+   - prove the old path's operations: `/health`, a signed-in `GET /projects/{id}/jobs/{job}` (Table), and an owner playback read through the old API (Blob). `n/a-route-off` is accepted only when the snapshot shows `ENABLE_VIDEO_DOWNLOADS` off.
 
-## 8. Rollback (in this order)
-- **Re-enable public access first** on storage, vault and registry, exactly as recorded in `r3-network-prechange.json`, and read back.
-- **Re-open the old API's ingress** (`ca-textvideo-api-dev`, by exact ID) with the recorded settings, restore its old job triggers if they were changed, and restore the old `VITE_VIDEO_API_ORIGIN`. The old app was never redeployed or moved, so nothing needs rebuilding.
-- **Close the new API's ingress** (`ca-textvideo-api-priv`) and stop the new worker job's triggers; drain executions.
-- Leave the new network resources in place for diagnosis, or delete them by exact ID (deletion is its own approval).
-- No data moves in A18, so rollback loses nothing.
+   During the proof Studio still points where it did: at the window API if `verify-smoke` switched it (the capture includes that `smokeReceipt`), otherwise at the old origin. `verify-restore` (stage `old-path-proven`).
 
-## 9. Which acceptance checks need live Azure approval
+   **Only then** restore the Studio origin; `verify-restore` (stage `studio-restored`, which needs the `old-path-proven` PASS). **The rehearsal ends here, on the verified old path (Q1).** Switching back to the private path is a separate, later decision. There is no second shutdown in this window.
+4. **Reconcile the window principals** inside `teardown-ready`: each one's full assignment inventory must **equal** its owned planned grants. Any other grant, or an owned grant missing from the inventory, is a HOLD.
+5. **`teardown-ready PLAN PREFLIGHT_RECEIPT RESTORE_RECEIPT CAPTURE`** (the restore receipt must be `studio-restored`). Capture keys:
+   - `windowGroupReadback` and `platformGroupReadback`, each an exact-ID GET wrapped as `{httpStatus, errorCode, body}`, bodies bound by ID and type;
+   - `identities`: exact-ID GETs of both window identities;
+   - `groupResources`, `nics`, `children` (per parent, as in §5);
+   - `outsideReadback`: an exact-ID GET of all 11 outside targets, taken immediately before deletion;
+   - `principalInventory`;
+   - optional `principalRecord`: this run's `verify-network`, `verify-roles`, `verify-full` or an earlier `teardown-ready` PASS;
+   - optional `tableCreateRecord`: the `verify-roles` PASS or the roles deployment's Create operation for the table;
+   - optional `networkDeploymentOperations`: the network deployment's complete operation list, read while the window group exists.
+
+   Classification:
+   - An identity read that says `ResourceGroupNotFound` counts as absent only when the window group itself reads back absent (M5).
+   - An absent identity takes its principal from the persisted record. With no record, it is `never-created` only if the network deployment proves it was never created. Otherwise it is unknown.
+   - An owned grant needs the exact principal, role, scope, no condition and this run in its description (H2).
+   - The PASS persists the identity status, which a restart uses as its `principalRecord` and `verify-gone` uses for the final reconciliation (Q2).
+   - Every target is classified as confirmed absent, owned or unknown. A partial apply is recoverable: an owned group with only some planned resources is fine.
+   - **Any unknown refuses, and nothing is deleted.** Unknown includes an unowned, untagged or misfiled group, an untagged resource at a planned ID, a same-name object without this run's ID, a disagreement between an exact read and the group listing, a 5xx or 403, an unplanned or missing grant, or an unproven principal.
+6. **Delete the owned grants** by exact ID. Each must read back 404 under the one grant-absence rule.
+7. **Delete the owned data scopes** (container, table, queue) by exact ID. Each must read back 404 with its preflight code.
+8. **Delete the owned window group.** Confirm it and the platform group are absent.
+9. **Return ACR to the snapshot SKU** (the endpoint is gone by now). `verify-restore` (stage `acr-sku-restored`, which needs the `studio-restored` PASS).
+10. **`verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE`:**
+    - both groups absent;
+    - both identities absent;
+    - 11 outside targets absent (grants under the grant rule, data scopes at their preflight codes);
+    - **empty** principal inventories for every recorded principal;
+    - no window connection on any target;
+    - every protected resource and old job present;
+    - new Network Watchers reported.
+
+    Then evidence check 3, then **`complete`**.
+
+**Rollback proof (D35).** Steps 1–3 are the rollback proof. Retirement (A18.7) stays held until they pass.
+
+## 9. Which checks need live Azure approval
 | Check | Gate |
 |---|---|
-| Template compile, validator, dependency map ↔ template consistency, evaluated NSG rules | Offline (done in this branch) |
-| What-if output and capped cost | Read-only live (approval to run) |
-| Effective role inventory | Read-only live |
-| Role assignments exist at exact scope | Role change + read-only verify |
-| Private DNS resolution, in-path access, per dependency | Live test |
-| Old ingress closed, schedules off, executions drained | Azure change (reversible) + read-back |
-| Public access off / on, per resource, including ACR | Azure change (reversible), one approval each |
-| Outside denial, authenticated, per dependency, after cutover | Live test |
-| Evidence copy recoverable before, during and after the window | Read-only live, plus approved deletions in between |
-| Retirement by exact ID | Deletion |
-| Owner journey through the private environment (A17) | Live test |
+| Template compile, `bicep snapshot` ↔ plan and ↔ what-if checker equality, checker tests, NSG rules | Offline (this branch) |
+| Snapshot, preflight, effective inventory, read-backs | Read-only live |
+| Creating the empty window group | Azure change (first mutation) |
+| Network and roles previews | Read-only live, each approved on its PASS digests |
+| ACR SKU up / back | Azure change, one approval each |
+| Network apply, apps apply | Azure apply |
+| Roles apply, and their exact-ID removal | Role change |
+| Smoke, probe and outside pairs | Live test |
+| Studio origin switch and restore | Owner configuration (reversible) |
+| Old ingress and triggers off / on | Azure change (reversible) |
+| Public access off / on | Azure change (reversible) |
+| Grant, data-scope and group deletion | Deletion |
+| Evidence checks 1 and 3 | Read-only live |
+| Retirement (A18.7) | Deletion, after the rollback proof |
+
+## 10. Single-writer boundaries
+- **In this branch (Lane 2):** the A18 templates, the check tool, this runbook, and since round 3 the **A25 app templates** (`backend-app.bicep` window profile, `synthetic-worker-job.bicep`), merged from `claude/r4-a25-delivery`. Both branches have one writer: Lane 2. The Dockerfile is untouched, so the A23 line `COPY render_request.py duration_policy.py paid_admission.py` survives the combination.
+- **The A18 window runner is the R4-08 hard start gate.** It belongs with the owner scripts on `claude/r4-b7-owner-scripts` (writer: Lane 1; see `claude/release-4-board.md`; D65). It must:
+  - reuse the B7 window lock, so A18 and B7 windows never overlap;
+  - write the plan before any mutation;
+  - use try/finally with `CLEANUP-PENDING.txt` and a recovery mode that needs only the plan and preflight receipt;
+  - enforce the deadline and keep the full-hash log headers;
+  - keep the validated receipt chain and pass nested receipts with their `planSha256`;
+  - host the probe job, the smoke script and the evidence-check script (whose receipt carries `planSha256`);
+  - follow the partial-state recovery in §8 (hold with old intake fenced while the writer is not fenced).
+- **Integration** (`claude/r4-integration`, Lane 2): `backend/tests/test_r4_integrated_paid_off.py` asserted that `roles-private.bicep` contains `param videoContainerName string = 'videos'`. That parameter no longer exists. On the integration line the assertion becomes "no window grant on `videos`, `VideoJobs`, `oneclip-pilot` or `r3-evidence`".
+
+## 11. Finding → fix (verdict edf79a4, round 3)
+| Finding | Fix |
+|---|---|
+| **H1: the first post-network stage cannot pass** | `verify-post` is split into `verify-network` (zero grants expected: all 8 read back 404, both inventories empty), `verify-roles` (grants, read-back scopes, effective inventory; consumes the network PASS) and `verify-full` (apps). `check-whatif-roles` consumes the network PASS; its principals come from the exact identity GETs. One test walks the real sequence from zero grants, in functions and over the CLI (Q1) |
+| **H2: teardown can authorize deletion with contradictory ownership** | An owned grant needs the exact principal (identity GET or persisted record), role, scope, no condition and the run marker. Each principal's inventory must **equal** its owned grants. Group bodies (window and platform) are bound by ID and type. Children are read per parent: a present parent without its complete listing is unknown. Exact identity reads and parents must agree with the group listing. The table needs an exact-ID create record |
+| **H3: rollback failure can strand the old route** | A receipt chain: `public-restored` needs nothing (always safe); `old-path-proven` needs `verify-quiesce` + `public-restored` and proves the old route while Studio still points where it did; `studio-restored` needs that proof; `teardown-ready` needs `studio-restored`. `verify-smoke` proves the private Studio/API journey and off-IP denial before the old route closes. Q2 (a) and (b) are tested |
+| **H4: full-app PASS does not enforce D11 or the runtime identity** | `verify-full` checks identity type, exact identity, `AZURE_CLIENT_ID` against the identity's client ID, registry pull identity, no secrets or `secretRef`, provisioning, the active revision, allow-only owner /32 app ingress, HTTPS only, CORS and the Entra settings. A25's window profile deploys only that app or nothing. The subnet NSG is treated as a subnet control |
+| M1: material preview settings unchecked | Zone-group target, endpoint subnet, NIC name and connection mode, subnets, both NSGs' rules, environment placement; roles preview: `publicAccess: None`, `ServicePrincipal`, metadata. The apply bytes must equal the previewed bytes. The scopes are read back after the roles apply. The evaluated network template passes the what-if checker (IaC test). The endpoint and environment take their subnet by deterministic `resourceId`, so the real what-if shows the ID |
+| M2: probe PASS overstates what was observed | Authenticated baselines must be 2xx; rows unique; outside pairs keyed by dependency, command, identity and fixture, timed on each side of the `verify-public-off` read-back; inside rows bound to one succeeded probe execution started after it; a measured connection to each ACR host |
+| M3: restore accepts missing or unproven state | The old job set equals a complete inventory of `cae-textvideo-dev` (snapshot and preflight); triggers must be concrete; read-backs must have exactly the snapshotted keys; `n/a-route-off` only when the snapshotted route flag is off and unchanged |
+| M4: receipt plan binding optional | Every consumed receipt, positional or nested, must carry the plan's exact `planSha256`; missing and mismatched digests are tested, including a nested `principalRecord` and the evidence receipt |
+| M5: identity absence handling | `ResourceGroupNotFound` is absent only when the group reads back absent; principals are persisted by `verify-network` and `teardown-ready`; "never created" needs the network deployment's complete operation list, otherwise unknown |
+| M6: exact-ID inputs don't bind bodies | Every ARM body is bound to its exact expected ID and type (identities, groups, endpoints, NICs, children, grants, scopes, apps, revisions, executions, connections, operations); duplicate list entries refuse before mapping |
+| L1 (L-06, Fix): grant-absence contract disagrees | One grant-absence rule (`GRANT_GONE`) in preflight, teardown-ready, verify-gone and this runbook |
+
+## 12. Open items
+- **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.
+- **A18.3 preview.** Confirm prices against the D32 cap.
+- **R4-08 runner (Lane 1, D65).**
+
+Sources: [Storage 403 troubleshooting](https://learn.microsoft.com/troubleshoot/azure/azure-storage/blobs/authentication/storage-troubleshoot-403-errors), [Key Vault private link diagnostics](https://learn.microsoft.com/azure/key-vault/general/private-link-diagnostics), [ACR "client with IP is not allowed access"](https://learn.microsoft.com/troubleshoot/azure/azure-container-registry/client-ip-address-not-allowed-access), [Container Apps networking](https://learn.microsoft.com/azure/container-apps/networking), [Container Apps IP restrictions](https://learn.microsoft.com/azure/container-apps/ip-restrictions).

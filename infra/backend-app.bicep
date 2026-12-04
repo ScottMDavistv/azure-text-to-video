@@ -8,9 +8,32 @@ param backendAppName string = 'ca-textvideo-api-dev'
 @description('Existing Container Apps environment')
 param containerAppsEnvironmentName string = 'cae-textvideo-dev'
 
-@description('Existing user-assigned managed identity')
-@allowed(['id-textvideo-api-dev'])
+@description('Existing user-assigned managed identity: the old API identity (legacy profile) or the A18 window identity (window profile, in rg-textvideo-r4-window)')
+@allowed(['id-textvideo-api-dev', 'id-textvideo-api-win'])
 param backendIdentityName string = 'id-textvideo-api-dev'
+
+// R4 A18 round 3 (A25 §5): the window profile. Set to the A18 plan's run ID
+// (12 lower-case hex) to deploy the Studio journey into the private window.
+// The data scopes are then DERIVED from it (container r4w-<run>, table
+// R4w<run>, queue r4w-<run>), so they can't drift from the roles template.
+// Empty keeps the legacy profile and its pinned scopes.
+@description('A18 run ID (12 lower-case hex) for the window profile; empty for the legacy profile')
+@maxLength(12)
+param a18RunId string = ''
+
+var runIdNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(a18RunId, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
+var windowProfile = !empty(a18RunId)
+var runIdValid = length(a18RunId) == 12 && empty(runIdNonHex)
+// Window profile: run-named disposable scopes (Scott, A18 Q3). Legacy profile: the pinned shared scopes.
+var dataScopes = windowProfile ? {
+  container: 'r4w-${a18RunId}'
+  table: 'R4w${a18RunId}'
+  queue: 'r4w-${a18RunId}'
+} : {
+  container: 'videos'
+  table: 'VideoJobs'
+  queue: syntheticQueueName
+}
 
 @secure()
 @description('Optional Key Vault URI of the legacy /jobs bearer token. Empty: no legacy secret is configured and /jobs stays closed (it requires that token)')
@@ -81,8 +104,16 @@ param windowEndUtc string = ''
 // R4 (A18-H2): the Studio journey runs only as a NEW app in the private
 // environment; it is never a same-name redeploy of the old API, which stays
 // the rollback target.
-var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth || containerAppsEnvironmentName != 'cae-textvideo-priv' || backendAppName != 'ca-textvideo-api-priv' || length(windowEndUtc) != 20)
-var deployApi = apiImageIsPinned && !journeyConflict
+var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == 'true' || legacyJobsAuth || containerAppsEnvironmentName != 'cae-textvideo-priv' || backendAppName != 'ca-textvideo-api-priv' || length(windowEndUtc) != 20 || !windowProfile)
+// R4 A18 round 3 (A25 §5, H4): the window profile deploys only as the complete
+// D11 window app: a valid run ID, the window identity, the private environment
+// and name, the Studio journey on, external ingress for exactly the owner's /32,
+// and no secret of any kind (journeyConflict refuses the legacy token whenever
+// the journey is on). The legacy profile keeps the old identity. Any
+// mix deploys nothing.
+var windowProfileValid = runIdValid && backendIdentityName == 'id-textvideo-api-win' && containerAppsEnvironmentName == 'cae-textvideo-priv' && backendAppName == 'ca-textvideo-api-priv' && journeyOn && externalIngress && length(windowEndUtc) == 20
+var profileValid = windowProfile ? windowProfileValid : backendIdentityName == 'id-textvideo-api-dev'
+var deployApi = apiImageIsPinned && !journeyConflict && profileValid
 
 // Ingress: exactly one canonical IPv4 address as a /32, or internal-only. Explicitly IPv4: no ':'
 // and exactly four dot-separated parts; canonical: the /32 network round-trips to the same text
@@ -103,7 +134,7 @@ resource backendIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-
 resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
   name: backendAppName
   location: location
-  tags: empty(windowEndUtc) ? {} : { release: 'r4-a18', windowEndUtc: windowEndUtc }
+  tags: windowProfile ? { release: 'r4-a18', windowEndUtc: windowEndUtc, a18Run: a18RunId } : (empty(windowEndUtc) ? {} : { release: 'r4-a18', windowEndUtc: windowEndUtc })
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: {
@@ -185,11 +216,11 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
             }
             {
               name: 'AZURE_BLOB_CONTAINER'
-              value: 'videos'
+              value: dataScopes.container
             }
             {
               name: 'AZURE_JOBS_TABLE'
-              value: 'VideoJobs'
+              value: dataScopes.table
             }
             {
               name: 'AZURE_JOBS_QUEUE'
@@ -232,7 +263,7 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
             }
             {
               name: 'AZURE_SYNTHETIC_JOBS_QUEUE'
-              value: syntheticQueueName
+              value: dataScopes.queue
             }
             {
               name: 'ENABLE_VIDEO_DOWNLOADS'
@@ -262,8 +293,12 @@ output backendAppId string = deployApi ? backendApp.id : (!apiImageIsPinned ? 'N
 // R4 (A25-M4): the queue the API will send to, for the owner script to compare
 // with the worker job's read-back. Empty when the journey is off.
 // Re-review R4-10: the exact storage target the API is bound to.
-output storageTarget object = deployApi ? { account: 'sttextvideo1794671698', table: 'VideoJobs', videoContainer: 'videos', syntheticQueue: syntheticQueueName } : {}
-output syntheticQueueName string = deployApi && journeyOn ? syntheticQueueName : ''
+output storageTarget object = deployApi ? { account: 'sttextvideo1794671698', table: dataScopes.table, videoContainer: dataScopes.container, syntheticQueue: dataScopes.queue } : {}
+output syntheticQueueName string = deployApi && journeyOn ? dataScopes.queue : ''
+output a18RunId string = a18RunId
+// A18 round 3: which profile these parameters select, and whether it is complete (owner script and tests).
+output windowProfile bool = windowProfile
+output profileValid bool = profileValid
 // R4 A25: the Studio journey is only reachable from the owner's browser when
 // external owner-IP ingress (and so CORS) is on as well.
 // Re-review R4-11: configuration intent only, and false whenever nothing deploys.
