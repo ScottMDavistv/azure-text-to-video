@@ -82,14 +82,27 @@ def test_hidden_prompt_keys_stay_in_memory_never_in_env(monkeypatch, capfd):
 
 
 def test_production_deps_never_touch_the_environment(monkeypatch):
-    import storage
-    monkeypatch.setattr(storage, 'get_jobs_table_client', lambda: 'TABLE')
-    monkeypatch.setattr(storage, 'get_blob_container_client', lambda: 'CONTAINER')
-    monkeypatch.setattr(storage, 'PrivateOneClipWriter', lambda c: ('WRITER', c))
+    """D117: this test never reaches a real Azure sign-in. GitHub runners have an az that isn't signed in,
+    so the owner-file dependencies are replaced, and any child process (az included) fails the test."""
+    import subprocess
+    import one_clip_collect_cli
+    seen = []
+
+    def fake_owner_file_deps(expected):
+        seen.append(expected)
+        return {'jobs_table': 'TABLE', 'finance_table': 'FINANCE', 'container': 'CONTAINER'}
+
+    def no_child(*a, **k):
+        raise AssertionError('production_deps started a child process: ' + repr(a[:1]))
+    monkeypatch.setattr(one_clip_collect_cli, 'owner_file_deps', fake_owner_file_deps)
+    monkeypatch.setattr(subprocess, 'Popen', no_child)
     before = dict(os.environ)
     d = cli.production_deps(BILL, REQ)
     assert dict(os.environ) == before
     assert (d['billing_key'], d['requests_key']) == (BILL, REQ)
+    from one_clip_collect import APPROVED_OWNER_OID
+    assert seen == [APPROVED_OWNER_OID]
+    assert d['pinned_event'] is True and d['session'].trust_env is False
 
 
 @pytest.mark.parametrize('where', ['settle', 'deps'])
