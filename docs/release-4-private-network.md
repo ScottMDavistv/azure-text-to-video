@@ -400,6 +400,8 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | R6-05 (Low) | Queued (D62) |
 | R5-04..R5-08 (Medium) | Unchanged: accepted residuals under D93 if this round has no High |
 
+**teardown-ready capture key `listingPages` (round 8):** `{"groupResources": [pages], "subnets": {parentId: [pages]}, "links": {...}, "recordSets": {...}, "zoneGroups": {...}}`, each page `{requestUrl, count, nextLink?}` in the order read.
+
 ### Round 8 (verdict on 38c1901, review 7; D107: Q1–Q3 yes; D109: R6-05 and R7-06 deferred to Release 5)
 | Finding | Fix |
 |---|---|
@@ -409,6 +411,10 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | **R7-04: `observed` could settle a probe launch** | New forward attempt kind `job-start`, settled only by its exact terminal execution |
 | R7-05 (Medium): recovered-operation evidence was a bare digest | The reconcile carries the matching terminal activity-log event; the digest must be its canonical digest |
 | R5-04..R5-08 (Medium) | Unchanged: accepted residuals under D93 if this round has no High (R5-08's launch lockout is now covered by `job-start`) |
+| Pre-review H-1: the page chain wasn't tied to its listing | Page 1 must be the exact unfiltered ARM list URL (`{group}/resources`; children: `{parent}/subnets`, `/virtualNetworkLinks`, `/ALL`, `/privateDnsZoneGroups`; no `$filter`/`$top`), and the pages' `count`s must add up to the items captured. A group that reads 404 has no pages to record (its listing must be empty) |
+| Pre-review M-1 / M-2 / M-4 | verify-gone refuses a journaled delete the teardown receipt didn't authorize (or that is held or protected); an `executionId` belongs to one launch; pre-dispatch refuses a delete while any attempt is unresolved, or a second delete of a target already deleted |
+| Pre-review M-3 (Medium, not fixed) | `verify-probe` doesn't yet bind its execution to a journaled `job-start`; residual under D93 (overlaps R5-08) |
+| Pre-review L-1..L-3 (Low) | Queued: delete kind vs target and order; a reopen retry under the same gate refused at pre-dispatch; `listingPages` in §8's capture list (done below) |
 
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.

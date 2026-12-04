@@ -1272,7 +1272,7 @@ def restore_capture(plan, stage, snap=None, steps=None, **receipts):
         now["studioOrigin"] = f"https://{FQDN}"
     if steps is None:
         steps = forward_steps(plan) + rollback_steps(JOURNAL_UPTO[stage]) + \
-            (teardown_steps() if stage == "acr-sku-restored" else [])
+            (teardown_steps(plan) if stage == "acr-sku-restored" else [])
     cap = {"stage": stage, "readback": raw(plan, now), "observedAtUtc": OBSERVED_AT[stage],
            "journal": journal(*steps), "oldPathProof": old_path_rows()}
     if stage == "old-path-proven":
@@ -1504,10 +1504,13 @@ def deployment(plan, name, state="Succeeded"):
     return arm(plan["deployments"][name], "Microsoft.Resources/deployments", {"provisioningState": state}, False)
 
 
-def teardown_steps():
-    return (mut("delete-grant", "2026-12-04T12:45:00Z", "2026-12-04T12:46:00Z") +
-            mut("delete-scope", "2026-12-04T12:47:00Z", "2026-12-04T12:48:00Z") +
-            mut("delete-group", "2026-12-04T12:50:00Z", "2026-12-04T12:55:00Z") +
+def teardown_steps(p=None):
+    p = p or PLAN0()  # round-8 pre-review M-1: the deletes are ones the teardown receipt authorizes
+    grant = next(g["id"] for g in p["grants"].values() if "/tables/" not in g["id"])  # table grants go with D73
+    return (mut("delete-grant", "2026-12-04T12:45:00Z", "2026-12-04T12:46:00Z", detail={"target": grant}) +
+            mut("delete-scope", "2026-12-04T12:47:00Z", "2026-12-04T12:48:00Z",
+                detail={"target": p["dataScopes"]["container"]}) +
+            mut("delete-group", "2026-12-04T12:50:00Z", "2026-12-04T12:55:00Z", detail={"target": p["windowGroup"]}) +
             mut("acr-restore", "2026-12-04T13:00:00Z", "2026-12-04T13:10:00Z"))
 
 
@@ -1531,13 +1534,21 @@ def tear_capture(plan):
     return out
 
 
-def listing_pages(cap):
-    one = lambda url, n: [{"requestUrl": url, "count": n}]
-    pages = {"groupResources": one("https://management.azure.com/group/resources", len(cap["groupResources"]))}
+def listing_pages(cap, plan=None):
+    """R7-03: one complete page per listing, bound to its exact ARM list URL and item count."""
+    plan = plan or PLAN0()
+    one = lambda url, n: [{"requestUrl": url + "?api-version=2024-03-01", "count": n}]
+    pages = {"groupResources": one(f"{m.ARM}{plan['windowGroup']}/resources", len(cap["groupResources"]))}
     for key in ("subnets", "links", "recordSets", "zoneGroups"):
-        pages[key] = {pid: one(f"https://management.azure.com{pid}/{key}", len(items))
+        pages[key] = {pid: one(f"{m.ARM}{pid}/{m.LIST_SEGMENT[key]}", len(items))
                       for pid, items in cap["children"][key].items()}
     return pages
+
+
+def repage(cap):
+    """After a test edits a listing, re-record the runner's page chain for what it now captured."""
+    cap["listingPages"] = listing_pages(cap)
+    return cap
 
 
 def studio_on(plan, head):
@@ -1674,11 +1685,11 @@ def test_d69_the_runs_table_is_held_for_scott(plan, pre, studio):
         m.verify_gone(plan, pre, out, gone)
     keep = ("owner-table-decision", "done", "2026-12-04T13:35:00Z", "ok", {"decision": "keep", "resourceId": table})
     early = forward_steps(plan) + rollback_steps()[:-2] + [keep[:2] + ("2026-12-04T12:29:00Z",) + keep[3:]] + \
-        rollback_steps()[-2:] + teardown_steps()
+        rollback_steps()[-2:] + teardown_steps(plan)
     gone["journal"] = journal(*early)  # R4-09: a keep journaled before teardown-ready doesn't count
     with pytest.raises(m.Refused):
         m.verify_gone(plan, pre, out, gone)
-    gone["journal"] = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() + [keep])
+    gone["journal"] = journal(*forward_steps(plan) + rollback_steps() + teardown_steps(plan) + [keep])
     assert m.verify_gone(plan, pre, out, gone)["keptByOwner"] == [table.lower()]
     gone["outsideReadback"][table] = rb(200, body=arm(plan["dataScopes"]["container"], "container", {}, False))
     with pytest.raises(m.Refused, match="R4-09"):  # a container body in the table's slot
@@ -1716,7 +1727,7 @@ def empty_window(plan, cap):
     cap["identities"] = identities(plan, "absent")
     cap["platformGroupReadback"] = rb(404, "ResourceGroupNotFound")
     cap["outsideReadback"] = {rid: rb(404, code_for(rid)) for rid in outside_ids(plan)}
-    return cap
+    return repage(cap)
 
 
 def test_partial_apply_without_identities_needs_proof_they_were_never_created(plan, pre, studio):  # M5, R3-05
@@ -1875,7 +1886,7 @@ def test_teardown_needs_preflight_codes_and_the_studio_restored_receipt(plan, pr
 def gone_capture(plan, watchers=()):
     shared = [rid for name, rid in plan["protected"].items() if name != "sharedGroup"] + [OLD_JOB]
     return {"observedAtUtc": "2026-12-04T13:40:00Z",
-            "journal": journal(*forward_steps(plan) + rollback_steps() + teardown_steps()),
+            "journal": journal(*forward_steps(plan) + rollback_steps() + teardown_steps(plan)),
             "windowGroupReadback": rb(404, "ResourceGroupNotFound"),
             "platformGroupReadback": rb(404, "ResourceGroupNotFound"),
             "groups": groups("rg-textvideo-dev"), "identities": identities(plan, "absent", "ResourceGroupNotFound"),
@@ -2211,7 +2222,7 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
     second = stamp(m.teardown_ready(plan, pre, studio, again))
     assert second["deleteInOrder"] == [] and second["identityStatus"] == PIDS
     # 7. The ACR downgrade and verify-gone follow the same teardown lineage (R4-09).
-    done = full + teardown_steps()
+    done = full + teardown_steps(plan)
     acr = restore_capture(plan, "acr-sku-restored", steps=done, studioReceipt=studio, teardownReceipt=second)
     assert m.verify_restore(plan, SNAP_BYTES, acr)["result"] == "PASS"
     gone = gone_capture(plan)
@@ -2634,7 +2645,7 @@ def test_r4_08_only_a_successful_timely_smoke_record_authorizes_cutover(plan, mu
 @pytest.mark.parametrize("mutate", ["group-still-there", "no-acr-restore", "connection-left", "other-teardown"])
 def test_r4_09_acr_downgrade_follows_the_teardown_lineage(plan, pre, studio, mutate):
     teardown = tear_receipt(plan, pre, studio)
-    steps = forward_steps(plan) + rollback_steps() + teardown_steps()
+    steps = forward_steps(plan) + rollback_steps() + teardown_steps(plan)
     if mutate == "no-acr-restore":
         steps = [st for st in steps if st[0] != "acr-restore"]
     cap = restore_capture(plan, "acr-sku-restored", steps=steps, studioReceipt=studio, teardownReceipt=teardown)
@@ -2670,7 +2681,7 @@ def test_frozen_schema_names_exactly_the_checkers_kinds():
 
 def test_frozen_schema_accepts_the_transcript_journal_and_refuses_bad_shapes(plan):
     jsonschema = pytest.importorskip("jsonschema")
-    good = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() +
+    good = journal(*forward_steps(plan) + rollback_steps() + teardown_steps(plan) +
                    mut("delete-scope", "2026-12-04T13:15:00Z", "2026-12-04T13:16:00Z", outcome="unknown",
                        detail={"sendState": "unsent"}) + [
         ("reconcile", "done", "2026-12-04T13:20:00Z", "ok", {"target": target("delete-scope"), "readSha256": "f" * 64,
@@ -2739,14 +2750,14 @@ def test_prereview5_f3_regate_without_a_second_reopen_and_a_superseding_proof(pl
 
 def test_prereview5_f4_acr_after_a_restarted_teardown(plan, pre, studio):
     full = forward_steps(plan) + rollback_steps()
-    deleted = full + teardown_steps()[:6]  # grants, scope and group deleted; the runner restarts
+    deleted = full + teardown_steps(plan)[:6]  # grants, scope and group deleted; the runner restarts
     again = empty_window(plan, tear_capture(plan))
     again.update(journal=journal(*deleted), windowGroupReadback=rb(404, "ResourceGroupNotFound"),
                  identities=identities(plan, "absent", code="ResourceGroupNotFound"),
                  principalRecord=tear_receipt(plan, pre, studio))
     again["children"]["parents"] = {p: rb(404, "ResourceGroupNotFound") for p in m._parents(plan)}
     second = stamp(m.teardown_ready(plan, pre, studio, again))
-    done = deleted + teardown_steps()[6:]
+    done = deleted + teardown_steps(plan)[6:]
     cap = restore_capture(plan, "acr-sku-restored", steps=done, studioReceipt=studio, teardownReceipt=second)
     assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
 
@@ -2881,7 +2892,7 @@ def test_l44_journal_shape_matches_the_frozen_schema(plan, bad):
 def test_r5_07_verify_gone_refuses_an_unresolved_delete(plan, pre, studio):
     out = tear_receipt(plan, pre, studio)
     gone = gone_capture(plan)
-    gone["journal"] = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() +
+    gone["journal"] = journal(*forward_steps(plan) + rollback_steps() + teardown_steps(plan) +
                               mut("delete-scope", "2026-12-04T13:12:00Z", "2026-12-04T13:13:00Z", outcome="unknown"))
     with pytest.raises(m.Refused, match="unresolved"):
         m.verify_gone(plan, pre, out, gone)
@@ -2889,7 +2900,7 @@ def test_r5_07_verify_gone_refuses_an_unresolved_delete(plan, pre, studio):
 
 def test_frozen_schema_accepts_every_round6_fixture_journal(plan):
     jsonschema = pytest.importorskip("jsonschema")
-    for steps in (forward_steps(plan) + rollback_steps() + teardown_steps(),
+    for steps in (forward_steps(plan) + rollback_steps() + teardown_steps(plan),
                   forward_steps(plan) + mut("apps-apply", "2026-12-04T11:30:00Z", "2026-12-04T11:40:00Z", outcome="unknown") +
                   [("reconcile", "done", "2026-12-04T11:45:00Z", "ok", {"target": target("apps-apply"),
                                                                        "readSha256": "f" * 64, "disposition": "terminal"})] +
@@ -3169,8 +3180,10 @@ def test_r7_03_a_truncated_listing_holds_the_group(plan, pre, studio, where):
     with pytest.raises(m.Refused, match="HOLD"):
         m.teardown_ready(plan, pre, studio, cap)
     chained = tear_capture(plan)
+    url, n = f"{m.ARM}{plan['windowGroup']}/resources", len(chained["groupResources"])
     chained["listingPages"]["groupResources"] = [
-        {"requestUrl": "u1", "count": 10, "nextLink": "u2"}, {"requestUrl": "u2", "count": 5}]
+        {"requestUrl": url, "count": n - 1, "nextLink": url + "?$skiptoken=2"},
+        {"requestUrl": url + "?$skiptoken=2", "count": 1}]
     out = m.teardown_ready(plan, pre, studio, chained)
     assert set(out["cascadingMembers"]) <= set(out["deletionSet"]) and out["cascadingMembers"]
 
@@ -3226,3 +3239,62 @@ def test_frozen_schema_accepts_every_round8_fixture_journal(plan):
     j = journal(*steps)
     jsonschema.validate(j, SCHEMA)
     m._journal(plan, j)
+
+
+# --- Round-8 pre-review (fresh agent on bb3e226): H-1 the chain is bound to its listing; M-1, M-2, M-4 ------------
+
+@pytest.mark.parametrize("bad", ["extra-page", "wrong-url", "filtered"])
+def test_prereview8_h1_the_page_chain_describes_this_listing(plan, pre, studio, bad):
+    cap = tear_capture(plan)
+    url, n = f"{m.ARM}{plan['windowGroup']}/resources", len(cap["groupResources"])
+    if bad == "extra-page":  # reproduction: 5 members on a page 2 that were never captured
+        cap["listingPages"]["groupResources"] = [{"requestUrl": url, "count": n, "nextLink": url + "?p=2"},
+                                                 {"requestUrl": url + "?p=2", "count": 5}]
+    elif bad == "wrong-url":
+        cap["listingPages"]["groupResources"] = [{"requestUrl": "https://example.invalid/anything", "count": n}]
+    else:
+        cap["listingPages"]["groupResources"] = [{"requestUrl": url + "?$top=1", "count": n}]
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, studio, cap)
+
+
+def test_prereview8_m1_verify_gone_refuses_an_unauthorized_delete(plan, pre, studio):
+    second = m.teardown_ready(plan, pre, studio, tear_capture(plan))
+    full = forward_steps(plan) + rollback_steps()
+    rogue = full + mut("delete-scope", "2026-12-04T12:47:00Z", "2026-12-04T12:48:00Z",
+                       detail={"target": plan["dataScopes"]["table"]})
+    gone = gone_capture(plan)
+    gone["journal"] = journal(*rogue)
+    with pytest.raises(m.Refused, match="R7-01"):
+        m.verify_gone(plan, pre, stamp(second), gone)
+
+
+def test_prereview8_m2_an_execution_belongs_to_one_launch(plan):
+    job = plan["probeJob"]
+    e1 = job + "/executions/e1"
+    steps = forward_steps(plan, "apps-apply") + [
+        ("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"}),
+        ("job-start", "done", "2026-12-04T09:31:00Z", "ok", {"target": job, "attemptId": "j1", "executionId": e1}),
+        ("job-start", "intent", "2026-12-04T09:32:00Z", None, {"target": job, "attemptId": "j2"}),
+        ("job-start", "done", "2026-12-04T09:33:00Z", "unknown", {"target": job, "attemptId": "j2", "sendState": "sent",
+                                                                 "readSha256": "e" * 64, "readAtUtc": "2026-12-04T09:32:30Z"}),
+        ("reconcile", "done", "2026-12-04T09:34:00Z", "ok", {"attemptId": "j2", "target": job, "readSha256": "f" * 64,
+                                                            "disposition": "terminal", "operationId": "op-j2",
+                                                            "executionId": e1, "executionStatus": "Succeeded"})]
+    journal_refuses(plan, steps, "M-2")
+
+
+def test_prereview8_m4_no_delete_while_unresolved_and_no_second_delete(plan, pre, studio):
+    full = forward_steps(plan) + rollback_steps()
+    tear = tear_capture(plan)
+    tear["journal"] = journal(*full)
+    receipt = tear_receipt(plan, pre, studio, tear)
+    group = {"kind": "delete-group", "atUtc": "2026-12-04T12:58:00Z",
+             "detail": {"target": plan["windowGroup"], "attemptId": "g2"}}
+    done = full + mut("delete-group", "2026-12-04T12:50:00Z", "2026-12-04T12:55:00Z", detail={"target": plan["windowGroup"]})
+    with pytest.raises(m.Refused, match="already deleted"):
+        m.pre_dispatch(plan, {"journal": journal(*done), "intent": group, "authorization": receipt})
+    pending = full + mut("delete-grant", "2026-12-04T12:45:00Z", "2026-12-04T12:46:00Z", outcome="unknown",
+                         detail={"target": receipt["deleteInOrder"][0], "sendState": "sent"})
+    with pytest.raises(m.Refused, match="unknown attempt"):
+        m.pre_dispatch(plan, {"journal": journal(*pending), "intent": group, "authorization": receipt})
