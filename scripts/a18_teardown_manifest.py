@@ -272,13 +272,19 @@ def _journal(plan, journal):
       unresolved until a `reconcile` for the same attemptId and target: disposition `terminal` with the
       attempt's operationId, or `not-sent` with the read digest of the evidence that it never reached Azure.
       A later success on the same resource does not settle an earlier attempt.
-    - R4-10: a forward mutation intent at or after stopNewWorkUtc is refused."""
+    - R4-10: a forward mutation intent at or after stopNewWorkUtc is refused.
+    - Round-6 pre-review H-2: once the rollback has begun (the first writer-quiesce intent), no forward mutation
+      may be dispatched at all; the window writer is never redeployed or re-enabled after it is fenced.
+    - Round-6 pre-review H-1: an old-reopen intent needs a journaled old-intake gate with nothing since it but
+      old-reopen, reconcile and old-route-verified entries (so no reopen precedes a gate, and every reopen
+      follows the newest gate).
+    - Round-6 pre-review M-1: a terminal reconcile carries the attempt's own operationId when its done named one."""
     if not isinstance(journal, dict) or set(journal) != {"runId", "entries"} or journal["runId"] != plan["runId"] or \
             not isinstance(journal["entries"], list):
         raise Refused("Run journal is not this run's, or has extra top-level keys (L-44)")
     prev, last, out, open_intent = hashlib.sha256(f"a18-journal:{plan['runId']}".encode()).hexdigest(), None, [], {}
     stop = _utc(plan["stopNewWorkUtc"], "stopNewWorkUtc")
-    attempts, pending = {}, {}
+    attempts, pending, rollback = {}, {}, False
     for i, e in enumerate(journal["entries"], start=1):
         _entry_shape(e, i)
         if e["seq"] != i or e["prevSha256"] != prev:
@@ -299,6 +305,16 @@ def _journal(plan, journal):
                 raise Refused(f"Run journal entry {i}: every dispatch needs its own unique attemptId (R5-01)")
             if e["kind"] in FORWARD_MUTATIONS and at >= stop:
                 raise Refused(f"Run journal entry {i} dispatches forward work at or after stopNewWorkUtc (R4-10)")
+            if e["kind"] in FORWARD_MUTATIONS and rollback:
+                raise Refused(f"Run journal entry {i} dispatches forward work after the rollback began (H-2)")
+            if e["kind"] == "writer-quiesce":
+                rollback = True
+            if e["kind"] == "old-reopen":
+                gates = [n for n, x in enumerate(out) if x["kind"] == "old-intake-gate"]
+                if not gates or any(x["kind"] not in ("old-reopen", "reconcile", "old-route-verified")
+                                    for x in out[gates[-1] + 1:]):
+                    raise Refused(f"Run journal entry {i} reopens old intake without a journaled gate after the last"
+                                  " other work (H-1, R4-02)")
             attempts[aid] = e
             open_intent[e["kind"]] = e
         elif e["kind"] in MUTATIONS:
@@ -320,6 +336,10 @@ def _journal(plan, journal):
             aid, disposition = detail.get("attemptId"), detail.get("disposition")
             if aid not in pending or detail.get("target") != pending[aid]["detail"]["target"]:
                 raise Refused(f"Run journal entry {i} reconciles an attempt with no unknown outcome pending (R5-01)")
+            known_op = pending[aid]["detail"].get("operationId")
+            if disposition == "terminal" and known_op is not None and detail.get("operationId") != known_op:
+                raise Refused(f"Run journal entry {i}: a terminal reconcile names a different operation than its"
+                              " attempt (M-1)")
             if e["outcome"] != "ok" or not _sha_ok(detail.get("readSha256")) or \
                     disposition not in ("terminal", "not-sent") or \
                     (disposition == "terminal" and (not isinstance(detail.get("operationId"), str) or
@@ -374,6 +394,14 @@ def _dispatched_deployments(journal):
         elif e["kind"] == "reconcile" and d.get("disposition") == "not-sent":
             not_sent.add(d.get("attemptId"))
     return {target for aid, target in sent.items() if aid not in not_sent}
+
+
+def _not_sent_deployments(journal):
+    """Round-6 pre-review M-2: pinned deployments targeted by an attempt reconciled not-sent."""
+    targets = {e["detail"]["attemptId"]: _k(e["detail"]["target"]) for e in journal
+               if e["kind"] in DEPLOYMENT_KINDS and e["phase"] == "intent"}
+    return {targets[e["detail"]["attemptId"]] for e in journal if e["kind"] == "reconcile" and
+            e["detail"].get("disposition") == "not-sent" and e["detail"].get("attemptId") in targets}
 
 
 def _owner_ip(value):
@@ -2148,7 +2176,13 @@ def gate_old_intake(plan, public_receipt, capture):
     if unknown:
         raise Refused("Old intake stays fenced: " + "; ".join(sorted(unknown)[:2]))
     roles = _readback(_cap(capture, "rolesDeployment"), "roles deployment")
-    for dep in _dispatched_deployments(journal):
+    dispatched = _dispatched_deployments(journal)
+    # Round-6 pre-review M-2: a deployment whose only attempts were reconciled not-sent must not exist in ARM.
+    for dep in _not_sent_deployments(journal) - dispatched:
+        if (dep == _k(plan["deployments"]["roles"]) and roles["httpStatus"] == 200) or \
+                (dep != _k(plan["deployments"]["roles"]) and group_present and dep in (listed or {})):
+            raise Refused(f"Old intake stays fenced: {dep} was reconciled not-sent but exists (M-2)")
+    for dep in dispatched:
         if dep == _k(plan["deployments"]["roles"]):
             if roles["httpStatus"] != 200:
                 raise Refused("Old intake stays fenced: the dispatched roles deployment is not readable (R4-01)")
@@ -2286,6 +2320,13 @@ def verify_restore(plan, snapshot_bytes, capture):
         if not proof or not done or done[-1].get("outcome") != "ok" or done[-1]["seq"] < proof[-1] or \
                 at <= done[-1]["at"]:
             raise Refused("Studio restore is not journaled as completed after the old-path proof (R4-04)")
+        # Round-6 pre-review H-2: nothing but the Studio restore (and reconciles) since the old-path proof, and
+        # nothing in flight or unresolved.
+        _, _, in_flight = _journal(plan, _cap(capture, "journal"))
+        if in_flight or _unresolved(journal) or \
+                any(e["kind"] not in ("studio-restore", "reconcile") for e in journal if e["seq"] > proof[-1]):
+            raise Refused("Since the old-path proof the journal shows other work, a mutation in flight or an"
+                          " unresolved attempt (H-2)")
     else:
         prior = _receipt(plan, _cap(capture, "studioReceipt"), "restore (studio-restored)", "Studio-restore receipt")
         # R4-09: the ACR downgrade follows the teardown it belongs to: the group delete and the ACR restore
