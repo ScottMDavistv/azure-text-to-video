@@ -3,7 +3,7 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B2=$(ls /home/claude/b7/r4-b7-backend-3f1fd18.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
+B2=$(ls /home/claude/b7/r4-b7-backend-d943230.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0

@@ -160,3 +160,11 @@
   - settle pins 42/42; backend 2040 passed, 85 skipped;
   - `test-runners.sh` at the exact head (adds R1–R3);
   - watchers 27/27 and 29/29.
+
+## v15.1 (A20.5 review 4 on ea99a73: no High; three Mediums addressed in the backend)
+- **Shell scripts:** unchanged. 0025 and its harness now pin bundle `r4-b7-backend-d943230.tar.gz`, sha256 `c97c7954bc7a2add530b2c1a813f33566b9e7e5233f6868d18e93e23380670e7`.
+- **Backend `d943230`:**
+  - One cancellable deadline per Fal page (worker thread; the caller waits only the remaining time and closes the response on expiry).
+  - The completion send is bound at dispatch (`raw_request_hook` refuses a late send; connection and read timeouts get the remaining time).
+  - After dispatch only a 412 is a definite rejection; anything else, including a 500 or Ctrl-C, is `finalize: uncertain`.
+- **Offline results:** settle pins 49/49; backend 2047 passed, 85 skipped; `test-runners.sh` 101/101; watcher 27/27.
