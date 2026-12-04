@@ -382,6 +382,23 @@ def test_evaluated_window_profile_requires_owner_ingress():  # D11: never intern
     assert app is None and output(outputs, "studioReachable") is False
 
 
+@pytest.mark.parametrize("override", [{"entraTenantId": "00000000-0000-0000-0000-000000000001"},
+                                      {"apiClientId": "00000000-0000-0000-0000-000000000002"},
+                                      {"windowEndUtc": "2026-12-03 23:00:00Z"}, {"windowEndUtc": "2026-12-03T23:00:00+"},
+                                      {"windowEndUtc": "2026-1x-03T23:00:00Z"}, {"windowEndUtc": "20261203T230000Z...."}])
+def test_r3_07_window_profile_pins_entra_and_the_end_time_shape(override):
+    """R3-07: a window API that trusts another tenant or client, or carries a malformed end time, deploys nothing."""
+    app, outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true", enableStudioJourney="true",
+                           ownerIngressIp=OWNER_IP, **{**PRIVATE, **override})
+    assert app is None and output(outputs, "profileValid") is False
+
+
+def test_r3_07_pinned_window_profile_still_deploys():
+    app, outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true", enableStudioJourney="true",
+                           ownerIngressIp=OWNER_IP, **PRIVATE)
+    assert app is not None and output(outputs, "profileValid") is True
+
+
 def test_evaluated_legacy_profile_refuses_the_window_identity():
     app, _ = api_app(backendImage=PINNED_API, backendIdentityName="id-textvideo-api-win")
     assert app is None

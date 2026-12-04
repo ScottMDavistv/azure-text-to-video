@@ -99,16 +99,18 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 - Every tool PASS carries `runId`, `planSha256` and the digests of its inputs, from bytes read once.
 - **Every receipt the tool consumes must carry the plan's exact `planSha256`** (M4): positional receipts and receipts nested inside a capture (for example `principalRecord`, `quiesceReceipt`). A missing or different digest refuses. The runner keeps the validated chain.
 - Each apply uses the exact template and parameter bytes whose digests the preview PASS recorded; the next verify stage takes those bytes and refuses any difference (M1).
+- **Run journal (round 4, R3-01/02/03).** The runner appends one entry per action to a hash-chained journal (`seq`, `kind`, `phase`, `atUtc`, `outcome`, `detail`, `prevSha256`; the first entry chains from `sha256("a18-journal:" + runId)`). Every mutation is journaled as an `intent` **before** it is sent and a `done` with outcome `ok`, `failed` or `unknown` after its read-back. A restart never guesses: an intent without a `done` is **in flight**, and the runner first reconciles it from a fresh read and journals `done` (usually `unknown`). Stages that decide on recovery or deletion take the journal as capture key `journal`; a broken chain, a reordered time or an open intent refuses or holds.
+- **Stop time (D70).** `plan` records `stopNewWorkUtc` = `windowEndUtc` − 2 hours. Every forward stage (`verify-full`, `verify-smoke`, `verify-public-off`, `verify-probe`) refuses a read-back at or after it; the last 2 hours are reserved for §8.
 
 0. **Snapshot and plan (read-only, then one empty group).**
    1. **Snapshot.** Write `r3-network-prechange.json`: class D/E fields; the old API ingress and its route flag `ENABLE_VIDEO_DOWNLOADS`; the **complete job inventory of `cae-textvideo-dev`** (`oldEnvironmentJobInventory`); every old job's concrete trigger configuration; the Studio origin. Record its sha256.
-   2. **Plan.** `plan SUBSCRIPTION windowEndUtc INPUTS.json`, where `INPUTS.json` holds the snapshot digest, the D11 owner IP (one canonical IPv4), the rollback targets (old API, old environment, **every old job**, Studio origin) and the approved **api, worker and probe** digests. Refuses a window end that isn't a real UTC instant 30 minutes to 24 hours ahead (D32: the window must end within one day). Write `PLAN.json` and `CLEANUP-PENDING.txt` first.
-   3. **Preflight.** `preflight PLAN CAPTURE`. Capture keys: `groups`, `sharedInventory`, `absentReadback` (an exact-ID GET of each of the 11 outside creates), `watchers`, `jobInventory` (`az containerapp job list` across the subscription, full objects). Checks:
+   2. **Plan.** `plan SUBSCRIPTION windowEndUtc INPUTS.json`, where `INPUTS.json` holds the snapshot digest, the D11 owner IP (one canonical IPv4), the rollback targets (old API, old environment, **every old job**, Studio origin) and the approved **api, worker and probe** digests. Refuses a window end that isn't a real UTC instant at least 3 hours (D70: the 2-hour rollback reserve plus 1 hour of work) and at most 24 hours ahead (D32: the window must end within one day). Write `PLAN.json` and `CLEANUP-PENDING.txt` first.
+   3. **Preflight.** `preflight PLAN SNAPSHOT CAPTURE`. The snapshot bytes must match the plan's digest and parse as JSON with concrete values: route flags `"true"` or `"false"`, ingress an object with a boolean `external` and an integer `targetPort` (or null), `publicNetworkAccess` `Enabled` or `Disabled`, a registry SKU and flags; the plan needs approved api, worker and probe digests (R3-04). Capture keys: `groups`, `sharedInventory`, `absentReadback` (an exact-ID GET of each of the 11 outside creates), `watchers`, `jobInventory` (`az containerapp job list` across the subscription, full objects). Checks:
       - the window group and platform group are absent;
       - every protected ID and old job is present, and the jobs in `cae-textvideo-dev` are exactly the plan's old jobs (M3);
       - each data scope reads back 404 with a not-found code, which is recorded and becomes the only code `verify-gone` accepts for it; each grant reads back 404 under the one grant rule.
    4. **Create the empty window group** with tags `release`, `windowEndUtc` and `a18Run`. This is the first mutation.
-   5. **Deployment names are pinned** (`plan.deployments`): the network apply is `az deployment group create -g rg-textvideo-r4-window --name a18-network-<run> …` and the roles apply is `az deployment group create -g rg-textvideo-dev --name a18-roles-<run> …`. Nothing else is deployed into the window group. The teardown's ownership and "never created" proofs read these exact names.
+   5. **Deployment names are pinned** (`plan.deployments`, R3-03/R3-05): in the window group `a18-network-<run>`, `a18-api-<run>`, `a18-worker-<run>` and `a18-probe-<run>`; in `rg-textvideo-dev` `a18-roles-<run>` (for example `az deployment group create -g rg-textvideo-r4-window --name a18-network-<run> --mode Incremental …`). Nothing else is deployed into the window group. Every preview and apply records its request `{deploymentId, mode: Incremental, templateSha256, parametersSha256}`; the teardown's ownership and "never created" proofs read these exact names.
 1. **Network preview (read-only).** `check-whatif-network PLAN WHATIF TEMPLATE PARAMS` passes only if:
    - every row is a `Create`, with no duplicates, of exactly the 28 planned IDs;
    - every created resource carries this run's tags;
@@ -117,9 +119,11 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    - each zone group previews its own zone only;
    - the VNet previews its address space and both subnets (prefix, Container Apps delegation, NAT, NSG, endpoint network policies);
    - both NSGs preview exactly the planned rules (the owner's /32 on 443, the platform exceptions, explicit denies);
-   - the environment previews `snet-cae`, external, with the planned platform group.
+   - the environment previews `snet-cae`, external, with the planned platform group, **only** the Consumption workload profile, and logs to Log Analytics (R3-06);
+   - every regional resource previews `eastus` (DNS zones and links `global`); the NAT gateway is Standard with exactly the planned static Standard IP;
+   - the what-if `request` is the pinned network deployment, `Incremental`, with these exact template and parameter digests.
 
-   The PASS records the template and parameter digests. Scott approves that output.
+   The PASS records the template and parameter digests and the request. Scott approves that output.
 2. **ACR to Premium.** Read back.
 3. **Network apply** with the approved bytes, then **`verify-network PLAN WHATIF_RECEIPT TEMPLATE PARAMS CAPTURE`** (H1: **zero grants expected**). Capture keys:
    - `windowGroup` (ARM GET);
@@ -128,19 +132,22 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    - `children`: `parents` (a read-back of the VNet, the five zones and the five endpoints) and the child lists **keyed by parent**: `subnets`, `links`, `recordSets`, `zoneGroups`;
    - `vnet`, `nsgs`, `environment`, `endpoints`, `nics`, `connections` (listed per target, all three targets);
    - `grantReadback`: an exact-ID GET of all 8 planned grants, each 404 under the grant rule;
-   - `principalInventory`: both lists **empty**.
+   - `principalInventory`: both lists **empty**;
+   - `applyRequest`: the apply's deployment ID, mode and digests, which must equal the preview's request.
 
    The PASS **persists the principals and client IDs** (M5). The runner stores it as the first principal record.
 4. **Roles preview, only now that the identities exist.** `check-whatif-roles PLAN NETWORK_RECEIPT WHATIF TEMPLATE PARAMS` consumes the network PASS:
    - every grant previews the persisted principal ID, `ServicePrincipal`, its role, no condition, and this run in its description;
-   - the container previews `publicAccess: None`; the container and queue carry this run's metadata.
+   - the container previews `publicAccess: None`; the container and queue carry this run's metadata;
+   - any scope a row returns equals the planned scope, and the `request` is the pinned roles deployment, `Incremental`, with these exact digests (R3-06).
 
    Scott approves it.
 5. **Roles apply** with the approved bytes, then **`verify-roles PLAN NETWORK_RECEIPT ROLES_WHATIF_RECEIPT TEMPLATE PARAMS CAPTURE`**. Capture keys:
    - `identities` (unchanged principals and client IDs);
    - `grants` (8 exact-ID GETs: principal, role, scope, no condition, run marker);
    - `dataScopes` (exact-ID read-backs: container private with run metadata, queue with run metadata, table named);
-   - `effective` (each principal's full list equals its four planned grants).
+   - `effective` (each principal's full list equals its four planned grants);
+   - `applyRequest` (equal to the preview's request).
 6. **Apps** from the approved digests (A25 window profile, `a18RunId` = the plan's run ID; the probe job from Lane 1's runner), then **`verify-full PLAN ROLES_RECEIPT CAPTURE`**. Capture keys: `observedAtUtc`, everything `verify-network` reads except `grantReadback` and `principalInventory`, plus `grants`, `effective`, `dataScopes`, `apps`, `apiRevision` (the active revision) and `probeJob`. It checks (H4), for the API, the worker and the probe job:
    - identity type `UserAssigned` only, exactly the window identity (both window identities for the probe), `AZURE_CLIENT_ID` equal to that identity's client ID (API and worker);
    - registry pull by a window identity only, and **no secrets and no `secretRef`**;
@@ -151,13 +158,18 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    - single-revision mode, the latest revision ready, and the active revision running exactly the app's container (image, process and env) with all traffic;
    - external HTTPS-only ingress on 8000, no additional port, whose **only** rule allows the owner's /32 (D11, app level);
    - CORS for the one Studio origin without credentials;
-   - the Entra settings (`REQUIRE_JOB_API_AUTH`, issuer, JWKS, audience; unauthenticated dev off).
+   - the Entra settings (`REQUIRE_JOB_API_AUTH`, issuer, JWKS, audience; unauthenticated dev off);
+   - transport `auto`; CORS methods exactly `GET, POST, PUT`, headers exactly `Authorization, Content-Type`, max age 600; scale 0 to 1 replica (no always-on spend). Jobs time out at 1,200 seconds (R3-07).
+
+   The A25 template refuses (deploys nothing) a window profile whose tenant or API client differs from the pinned platform values, or whose `windowEndUtc` is not shaped `YYYY-MM-DDTHH:MM:SSZ` (R3-07).
 
    The worker is manual with no retries.
 7. **Seed the owner, point Studio at the window API, then `verify-smoke PLAN FULL_RECEIPT SMOKE`, before the old route closes (H3, Q3).** One probe execution first seeds Scott's owner membership in the window table (the journey needs it). Smoke rows, each with the window API host, a canonical IPv4 source address, status and a time later than the `verify-full` read-back:
    - from the owner IP: `/health` 200; an anonymous project route 401; a signed-in owner read 200;
    - the Studio journey: create a job, see it complete, download its video (sha256 and size recorded);
    - from another address: 403 (off-IP denial).
+
+   The Studio switch is journaled (`studio-switch` intent, then done with `{from, to}`), so recovery knows where Studio may point even if the runner stops before it saves the smoke PASS (R3-01). The journey rows are one project's job, created, then completed, then downloaded, in that time order (R3-08). The runner journals `smoke` done with the PASS receipt's `canonical_sha`.
 8. **Close and drain the old path:** old API ingress off; old job triggers manual; no running execution. Settlement (A20.5) and A12 must not be in a window: the runner refuses while any B7 receipt or lock exists. Evidence check 1 must pass before this step.
 9. **Public access off** (each its own approval):
    ```
@@ -165,7 +177,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    az keyvault update -g rg-textvideo-dev -n kv-textvideo-1794671698 --public-network-access Disabled
    az acr update -g rg-textvideo-dev -n acrtextvideo1794671698 --public-network-enabled false --allow-trusted-services false --anonymous-pull-enabled false
    ```
-   Then **`verify-public-off PLAN SMOKE_RECEIPT SNAPSHOT CAPTURE`** (the configuration read-back the outside pairs are timed against, M2; the checker calls it the step-7 read-back after the original step numbering). It refuses unless every smoke row is older than this read-back. Capture keys: `observedAtUtc`, `readback` (class D off, class E unchanged, registry Premium, old API ingress closed and route flags unchanged, old jobs manual) and `executions` (no running old execution). A Premium registry may report its untouched open rule set as `{defaultAction: Allow, ipRules: []}` where Basic reported null; the checker treats those two as the same (to confirm at the first read-only live step). Then the inside probe and the outside pairs, and **`verify-probe PLAN FULL_RECEIPT SMOKE_RECEIPT PUBLIC_OFF_RECEIPT PROBE OUTSIDE`**.
+   Then **`verify-public-off PLAN SMOKE_RECEIPT SNAPSHOT CAPTURE`** (the configuration read-back the outside pairs are timed against, M2; the checker calls it the step-7 read-back after the original step numbering). It refuses unless every smoke row is older than this read-back, and unless the journal's `smoke` done entry names this smoke receipt and comes **before** the first `old-close` intent (R3-08); public-off must be journaled done with nothing in flight and this read-back must be later. Capture keys: `observedAtUtc`, `journal`, `readback` (raw ARM bodies, projected by the checker, R3-10) (class D off, class E unchanged, registry Premium, old API ingress closed and route flags unchanged, old jobs manual) and `executions` (no running old execution). A Premium registry may report its untouched open rule set as `{defaultAction: Allow, ipRules: []}` where Basic reported null; the checker treats those two as the same (to confirm at the first read-only live step). Then the inside probe and the outside pairs, and **`verify-probe PLAN FULL_RECEIPT SMOKE_RECEIPT PUBLIC_OFF_RECEIPT PROBE OUTSIDE`** (R3-09): `PROBE.execution` is the execution's ARM GET, every inside row falls between its `startTime` and `endTime` and names its `principal` and `scope`; the outside pairs use the pinned command, identity and fixture per dependency (blob, table and registry as the owner; queue and vault anonymous).
 10. **Rollback and teardown (§8).** The window ends on the verified old path.
 
 ## 6. Evidence stays recoverable
@@ -194,57 +206,60 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 | **Estimate** | **≤ $6.50** |
 
 - **D32 (Scott, 2026-12-03 ~20:27 MT): the first window is capped at $6.50 all-in, one day.** The estimate uses eastus list prices, to be confirmed at the preview (A18.3). A preview whose confirmed prices exceed the cap stops the window before any apply.
-- **Hard end.** The plan refuses a window that ends more than 24 hours after it is generated. The runner starts §8 at `windowEndUtc` at the latest.
+- **Hard end.** The plan refuses a window that ends more than 24 hours after it is generated. **D70:** forward work stops at `stopNewWorkUtc` (2 hours before `windowEndUtc`) and the runner starts §8 then at the latest, so recovery has a 2-hour reserve. The estimate covers the whole interval from the first mutation (group create) to `verify-gone`, not only the forward stages.
 
 ## 8. Rollback and teardown sequence (exact order; the window ends on the old path)
 `plan` records this order. Each step is read back before the next. It is a **receipt chain** (H3): a later stage refuses without the earlier stage's PASS.
+Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are raw ARM bodies; the checker projects them itself (R3-10).
 1. **Quiesce the departing writer first.**
-   - close `ca-textvideo-api-priv` ingress;
+   - close `ca-textvideo-api-priv` ingress and stop it;
    - set the window worker and probe jobs to manual;
    - drain (no running execution).
 
-   `verify-quiesce PLAN CAPTURE`. Capture keys (the writer read-back): `observedAtUtc`, `windowGroupReadback`, `apps` (read-backs of the API, worker and probe; a 404 counts as fenced, and `ResourceGroupNotFound` counts only when the window group reads back absent) and `executions`. **A failed quiesce never blocks step 2.**
-2. **Restore public access** on storage, vault and registry from the snapshot, **whatever step 1 did**. Then `verify-restore` (stage `public-restored`): class D/E fields equal the snapshot, except the registry SKU, which waits for step 9. This shared-network change is independent and always safe to revert.
-3. **Restore and prove the old route, while the writer is fenced.** This step needs the `public-restored` PASS, the **newest forward receipt** of this run (`forwardReceipt`, required), and a **fresh writer read-back in the same capture** (`writer`, the `verify-quiesce` shape), taken after that forward receipt's time. While the writer is not fenced, old intake stays fenced and the runner holds here (partial-state recovery, Q2):
-   - re-open the old API's ingress from the snapshot;
-   - restore every old job's trigger, and check the old API's route flag is unchanged;
-   - prove the old path's operations: `/health`, a signed-in `GET /projects/{id}/jobs/{job}` (Table), and an owner playback read through the old API (Blob). `n/a-route-off` is accepted only when the snapshot shows `ENABLE_VIDEO_DOWNLOADS` off.
+   `verify-quiesce PLAN CAPTURE`. Capture keys (the writer read-back): `observedAtUtc`, `journal`, `windowGroupReadback`, `apps` (read-backs of the API, worker and probe; a 404 counts as fenced, and `ResourceGroupNotFound` counts only when the window group reads back absent) and `executions`. Fenced means **converged** (R3-02): the API `provisioningState` `Succeeded`, `runningStatus` `Stopped` and ingress absent; jobs `Succeeded` and manual. **A failed quiesce never blocks step 2.**
+2. **Restore public access** on storage, vault and registry from the snapshot, **whatever step 1 did**. Then `verify-restore` (stage `public-restored`): class D/E fields equal the snapshot, except the registry SKU, which waits for step 10. This shared-network change is independent and always safe to revert.
+3. **Gate old intake.** `gate-old-intake PLAN PUBLIC_RESTORED_RECEIPT CAPTURE`, capture keys `journal` and `writer` (the `verify-quiesce` shape). It passes only on a converged, fenced writer read **later than every journaled mutation, with none in flight** (R3-02), and records the journal sequence and head digest. Without that PASS, old intake stays fenced and the runner holds here (partial-state recovery, Q2).
+4. **Restore and prove the old route.** After the gate: re-open the old API's ingress from the snapshot and restore every old job's trigger (journaled `old-reopen`), then prove the old path. `verify-restore` (stage `old-path-proven`) needs `publicReceipt` and `gateReceipt`. It refuses unless the journal is unchanged up to the gate and, after it, holds only the gate, a completed `old-reopen` and `old-path-proof` (no window mutation, no Studio restore). `oldPathProof` rows are structured (`op`, `outcome`, `httpStatus`, `host`, `fixture`, `atUtc`), one each for `health`, `signedInJobRead` (Table) and `ownerBlobRead` (Blob), against the old host, after the gate. `n/a-route-off` is accepted only when the snapshot shows `ENABLE_VIDEO_DOWNLOADS` off and it is unchanged.
 
-   During the proof Studio still points where it did: at the window API if the forward path reached `verify-smoke` (the forward receipt is `verify-smoke`, `verify-public-off` or the probe PASS), otherwise at the old origin. `verify-restore` (stage `old-path-proven`).
+   During the proof Studio still points where the **journal** says (R3-01): no `studio-switch` entry means the old origin; a completed switch means the window API; an open or `unknown` switch allows either.
 
-   **Only then** restore the Studio origin; `verify-restore` (stage `studio-restored`, which needs the `old-path-proven` PASS). **The rehearsal ends here, on the verified old path (Q1).** Switching back to the private path is a separate, later decision. There is no second shutdown in this window.
-4. **Reconcile the window principals** inside `teardown-ready`: each one's full assignment inventory must **equal** its owned planned grants. Any other grant, or an owned grant missing from the inventory, is a HOLD.
-5. **`teardown-ready PLAN PREFLIGHT_RECEIPT RESTORE_RECEIPT CAPTURE`** (the restore receipt must be `studio-restored`). Capture keys:
+   **Only then** restore the Studio origin; `verify-restore` (stage `studio-restored`, which needs the `old-path-proven` PASS and a later `observedAtUtc`). **The rehearsal ends here, on the verified old path (Q1).** Switching back to the private path is a separate, later decision. There is no second shutdown in this window.
+5. **Reconcile the window principals** inside `teardown-ready`: each one's full assignment inventory must **equal** its owned planned grants. Any other grant, or an owned grant missing from the inventory, is a HOLD.
+6. **`teardown-ready PLAN PREFLIGHT_RECEIPT RESTORE_RECEIPT CAPTURE`** (the restore receipt must be `studio-restored`). Capture keys:
+   - `journal` (an open intent is unknown: HOLD);
    - `windowGroupReadback` and `platformGroupReadback`, each an exact-ID GET wrapped as `{httpStatus, errorCode, body}`, bodies bound by ID and type;
    - `identities`: exact-ID GETs of both window identities;
-   - `groupResources`, `nics`, `children` (per parent, as in §5);
+   - `groupResources`, `nics`, `children` (per parent, as in §5). Links must agree **both ways** between the group listing and each zone's listing (R3-03);
    - `outsideReadback`: an exact-ID GET of all 11 outside targets, taken immediately before deletion;
    - `principalInventory`;
+   - `rolesDeployment`: the ARM GET of `a18-roles-<run>`, terminal or `DeploymentNotFound`;
+   - `windowDeployments` (required while the window group exists): its complete deployment listing, only pinned names, **every one terminal**. A deployment still running is a HOLD (R3-03);
    - optional `principalRecord`: this run's `verify-network`, `verify-roles`, `verify-full` or an earlier `teardown-ready` PASS;
-   - optional `tableCreateRecord`: the `verify-roles` PASS or the roles deployment's Create operation for the table;
-   - optional `windowDeployments`: the window group's complete deployment listing, and `networkDeploymentOperations`: the pinned network deployment's complete operation list, both read while the window group exists.
+   - optional `networkDeploymentOperations`: the pinned network deployment's complete operation list, read while the window group exists.
 
    Classification:
    - An identity read that says `ResourceGroupNotFound` counts as absent only when the window group itself reads back absent (M5).
-   - An absent identity takes its principal from the persisted record. With no record, it is `never-created` only if the group has no deployment at all, or its only deployment is the pinned `a18-network-<run>` in a terminal state whose complete operation list never targets that identity. A lone `DeploymentNotFound`, an incomplete listing or any other deployment is not proof: unknown.
+   - An absent identity takes its principal from the persisted record. With no record, it is `never-created` only if the journal has no `group-create`, or the group has no deployment at all, or its only deployment is the pinned `a18-network-<run>` in a terminal state whose complete, typed operation rows (operation, target ID and type, no duplicates) never target that identity (R3-05). A lone `DeploymentNotFound`, an incomplete listing or any other deployment is not proof: unknown.
    - An owned grant needs the exact principal, role, scope, no condition and this run in its description (H2).
+   - **The run's table is held for Scott (D69).** Azure can't tell a recreated table from the original, so the PASS lists it under `heldForOwner` and never in `deleteInOrder`.
    - The PASS persists the identity status, which a restart uses as its `principalRecord` and `verify-gone` uses for the final reconciliation (Q2).
-   - Every target is classified as confirmed absent, owned or unknown. A partial apply is recoverable: an owned group with only some planned resources is fine.
-   - **Any unknown refuses, and nothing is deleted.** Unknown includes an unowned, untagged or misfiled group, an untagged resource at a planned ID, a same-name object without this run's ID, a disagreement between an exact read and the group listing, a 5xx or 403, an unplanned or missing grant, or an unproven principal.
-6. **Delete the owned grants** by exact ID. Each must read back 404 under the one grant-absence rule.
-7. **Delete the owned data scopes** (container, table, queue) by exact ID. Each must read back 404 with its preflight code.
-8. **Delete the owned window group.** Confirm it and the platform group are absent.
-9. **Return ACR to the snapshot SKU** (the endpoint is gone by now). `verify-restore` (stage `acr-sku-restored`, which needs the `studio-restored` PASS).
-10. **`verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE`:**
+   - Every target is classified as confirmed absent, owned, held or unknown. A partial apply is recoverable: an owned group with only some planned resources is fine.
+   - **Any unknown refuses, and nothing is deleted.** Unknown includes an unowned, untagged or misfiled group, an untagged resource at a planned ID, a same-name object without this run's ID, a disagreement between an exact read and the group listing, a 5xx or 403, an unplanned or missing grant, an unproven principal, a deployment still running, or a journaled mutation still in flight.
+7. **Delete the owned grants** by exact ID. Each must read back 404 under the one grant-absence rule.
+8. **Delete the owned data scopes** (container and queue) by exact ID. Each must read back 404 with its preflight code.
+   The table waits for Scott's explicit decision (D69): keep it, or delete it by exact ID himself. The runner journals `owner-table-decision` with `{decision, tableId}`.
+9. **Delete the owned window group.** Confirm it and the platform group are absent.
+10. **Return ACR to the snapshot SKU** (the endpoint is gone by now). `verify-restore` (stage `acr-sku-restored`, which needs the `studio-restored` PASS and a later `observedAtUtc`).
+11. **`verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE`** (capture keys add `observedAtUtc`, `journal`, and the window and platform group read-backs, each 404 `ResourceGroupNotFound`):
     - both groups absent;
     - both identities absent;
-    - 11 outside targets absent (grants under the grant rule, data scopes at their preflight codes);
+    - the outside targets absent (grants under the grant rule, container and queue at their preflight codes); the table absent, or present only with a journaled `owner-table-decision` `keep` for that ID (reported as `tableKeptByOwner`);
     - **empty** principal inventories for every recorded principal;
     - no window connection on any target;
     - every protected resource and old job present;
     - new Network Watchers reported.
 
-    Then evidence check 3, then **`complete`**.
+    Then evidence check 3, then **`complete`**, which needs the evidence receipt's `afterReceiptSha256` to equal this `verify-gone` receipt and the times in order: restore, then verify-gone, then evidence (R3-10).
 
 **Rollback proof (D35).** Steps 1–3 are the rollback proof. Retirement (A18.7) stays held until they pass.
 
@@ -275,7 +290,8 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
   - enforce the deadline and keep the full-hash log headers;
   - keep the validated receipt chain and pass nested receipts with their `planSha256`;
   - host the probe job, the smoke script and the evidence-check script (whose receipt carries `planSha256`);
-  - follow the partial-state recovery in §8 (hold with old intake fenced while the writer is not fenced).
+  - write the hash-chained run journal (intent before every mutation, done after its read-back) and follow the partial-state recovery in §8 (hold with old intake fenced until `gate-old-intake` passes);
+  - stop forward work at `stopNewWorkUtc` (D70).
 - **Integration** (`claude/r4-integration`, Lane 2): `backend/tests/test_r4_integrated_paid_off.py` asserted that `roles-private.bicep` contains `param videoContainerName string = 'videos'`. That parameter no longer exists. On the integration line the assertion becomes "no window grant on `videos`, `VideoJobs`, `oneclip-pilot` or `r3-evidence`".
 
 ## 11. Finding → fix (verdict edf79a4, round 3)
@@ -293,9 +309,26 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 | M6: exact-ID inputs don't bind bodies | Every ARM body is bound to its exact expected ID and type (identities, groups, endpoints, NICs, children, grants, scopes, apps, revisions, executions, connections, operations); duplicate list entries refuse before mapping |
 | L1 (L-06, Fix): grant-absence contract disagrees | One grant-absence rule (`GRANT_GONE`) in preflight, teardown-ready, verify-gone and this runbook |
 
+### Round 4 (verdict on edf7fd9, review 3)
+| Finding | Fix |
+|---|---|
+| **R3-01: a failed first smoke strands Studio** | The Studio switch is journaled intent → done with `{from, to}`. Recovery derives where Studio may point from the journal, not from the newest forward receipt; an open or `unknown` switch allows either origin. Tested with the switch never made, intent only, and done with a failed smoke |
+| **R3-02: the writer fence can give a false PASS** | Fenced means converged (`Succeeded`, `Stopped`, ingress absent; jobs `Succeeded` and manual). New `gate-old-intake` needs a fresh fence later than every journaled mutation with none in flight; `old-path-proven` is bound to the gate's journal head and refuses any window mutation after it |
+| **R3-03: teardown on contradictory or historical evidence** | Links must agree both ways; every deployment (window listing and `a18-roles-<run>`) must be terminal; an open journal intent holds; the run's table is held for Scott (D69) |
+| R3-04: preflight snapshot | `preflight PLAN SNAPSHOT CAPTURE` validates the snapshot bytes and concrete values, and requires the probe digest |
+| R3-05: unstarted path and operation rows | "Never created" accepts a journal without `group-create`; operation rows must be typed and unique; a gone group's deployment history proves nothing |
+| R3-06: preview pins and provenance | Region, Consumption-only profile, log destination, NAT IP and SKU, roles scope; the what-if and apply `request` (pinned deployment, Incremental, digests) |
+| R3-07: app profile and template pins | Transport, CORS methods/headers/max age, scale 0–1, job timeout; the A25 template pins tenant, API client and the end-time shape |
+| R3-08: ordered smoke before cutover | Create < complete < download for one project; the journaled smoke PASS comes before the first `old-close` intent |
+| R3-09: probe binding | Execution ARM GET bounds the rows; each inside row names its principal and scope; outside pairs pinned per dependency |
+| R3-10: restore source and final order | Raw ARM read-backs projected by the checker; per-stage `observedAtUtc`; `complete` checks `afterReceiptSha256` and time order |
+| R3-11: cleanup allowance | D70: `stopNewWorkUtc` = end − 2 h, a 3-hour minimum window, forward stages refuse after the stop time |
+| R3-12–R3-14 (Low) | Queued under D62, not fixed |
+
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.
 - **A18.3 preview.** Confirm prices against the D32 cap.
-- **R4-08 runner (Lane 1, D65).**
+- **R4-08 runner (Lane 1, D65).** Must write the run journal (§5) and follow the recovery contract in `claude/release-4-lane-network.md` (D68).
+- **D69.** Scott decides keep or delete for the run's table after `teardown-ready`.
 
 Sources: [Storage 403 troubleshooting](https://learn.microsoft.com/troubleshoot/azure/azure-storage/blobs/authentication/storage-troubleshoot-403-errors), [Key Vault private link diagnostics](https://learn.microsoft.com/azure/key-vault/general/private-link-diagnostics), [ACR "client with IP is not allowed access"](https://learn.microsoft.com/troubleshoot/azure/azure-container-registry/client-ip-address-not-allowed-access), [Container Apps networking](https://learn.microsoft.com/azure/container-apps/networking), [Container Apps IP restrictions](https://learn.microsoft.com/azure/container-apps/ip-restrictions).
