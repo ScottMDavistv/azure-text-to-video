@@ -17,6 +17,10 @@ class FinalizationBlocked(RuntimeError):
     pass
 
 
+class FinalizationUncertain(RuntimeError):
+    """The bound completion write may or may not have been applied (lost acknowledgement)."""
+
+
 def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, expect=None):
     """Idempotent completion only after both provider and financial evidence.
 
@@ -62,13 +66,20 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, ex
         "billingStatus": "settled",
         "completedAt": datetime.now(timezone.utc).isoformat(),
     }
+    # A20.5 (settle review 3): a bound (expect) completion is sent exactly once: no SDK retry can
+    # re-send it after the window check above. A lost acknowledgement is reported as uncertain.
+    once = {"retry_total": 0} if expect is not None else {}
     try:
         jobs_table.update_entity(
             entity=updated, mode=UpdateMode.REPLACE, etag=etag,
-            match_condition=MatchConditions.IfNotModified,
+            match_condition=MatchConditions.IfNotModified, **once,
         )
     except HttpResponseError as exc:
         raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
+    except Exception as exc:
+        if expect is not None:
+            raise FinalizationUncertain("Completion sent; acknowledgement lost; reconcile read-only") from exc
+        raise
     return {"job_id": job_id, "status": "completed", "replayed": False}
 
 

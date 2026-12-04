@@ -422,7 +422,7 @@ def test_uncertain_ledger_commit_is_reported_as_uncertain(world, monkeypatch):
     args, d, ids, _ = world
     out = cli.settle(*ids, enable_settlement=True, deps=d)
     assert out == {'status': 'held', 'ledger': 'uncertain',
-                   'reason': 'ledger outcome uncertain; reconcile read-only before any retry'}
+                   'reason': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}
 
 
 def test_hold_before_any_write_says_nothing_was_written(world):
@@ -431,3 +431,94 @@ def test_hold_before_any_write_says_nothing_was_written(world):
     d['session'].routes.clear()                       # Fal unreachable: nothing can be verified
     out = cli.settle(*ids, enable_settlement=True, deps=d)
     assert out['status'] == 'held' and out['ledger'] == 'not_written'
+
+
+# --- review 3 Mediums ----------------------------------------------------------------------------------
+def test_a_page_that_finishes_after_the_deadline_is_rejected():
+    """Reproduction: the request starts in time, but the streamed body finishes after the cutoff."""
+    from datetime import datetime, timedelta, timezone
+    import pytest as _p
+    from fal_billing_capture import capture, CaptureFailed
+    from fal_capture_envelope import API
+    t = {'now': datetime(2026, 12, 3, 20, 0, tzinfo=timezone.utc)}
+    deadline = t['now'] + timedelta(seconds=20)
+
+    class Slow:
+        status_code = 200
+
+        def iter_content(self, chunk_size):
+            yield b'{"items": [], "has_more": false, '
+            t['now'] += timedelta(seconds=25)        # the terminal chunk arrives after the cutoff
+            yield b'"next_cursor": null}'
+
+        def close(self):
+            pass
+
+    class S:
+        def request(self, method, url, **kw):
+            return Slow()
+    with _p.raises(CaptureFailed):
+        capture(kind='k', base_url=API + '/x?a=1', items_key='items', session=S(), read_key='k:v',
+                clock=lambda: t['now'], deadline=deadline)
+
+
+def test_bound_finalization_is_sent_once_without_sdk_retries(world, monkeypatch):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    table = args['jobs_table']
+    real = table.update_entity
+    seen = []
+
+    def spy(*a, **kw):
+        if (kw.get('entity') or {}).get('status') == 'completed':
+            seen.append(kw.get('retry_total', 'absent'))
+        return real(*a, **{k: v for k, v in kw.items() if k != 'retry_total'})
+    monkeypatch.setattr(table, 'update_entity', spy)
+    assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'completed'
+    assert seen == [0]
+
+
+def test_lost_finalization_ack_is_reported_uncertain_not_retried(world, monkeypatch):
+    import one_clip_settle_cli as cli
+    from azure.core.exceptions import ServiceResponseError
+    args, d, ids, _ = world
+    table = args['jobs_table']
+    real = table.update_entity
+    sent = []
+
+    def lost_ack(*a, **kw):
+        if (kw.get('entity') or {}).get('status') == 'completed':
+            sent.append(1)
+            real(*a, **{k: v for k, v in kw.items() if k != 'retry_total'})   # applied...
+            raise ServiceResponseError('connection reset')                       # ...ack lost
+        return real(*a, **kw)
+    monkeypatch.setattr(table, 'update_entity', lost_ack)
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held' and out['ledger'] == 'committed' and out['finalize'] == 'uncertain'
+    assert 'never re-run settlement' in out['reason'] and sent == [1]
+
+
+def test_interrupt_during_the_ledger_commit_reports_uncertain(world, monkeypatch):
+    """Ctrl-C while the batch is being sent: never a generic hold; uncertain, reconcile read-only."""
+    import finance_recovery
+    import one_clip_settle_cli as cli
+
+    def interrupted(table, actions, op_id=None):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(finance_recovery, 'commit', interrupted)
+    args, d, ids, _ = world
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held' and out['ledger'] == 'uncertain' and out.get('interrupted') is True
+    assert 'never re-run settlement' in out['reason']
+
+
+def test_interrupt_before_any_write_reports_not_written(world, monkeypatch):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    real = d['session'].request
+
+    def interrupted(*a, **kw):
+        raise KeyboardInterrupt()
+    d['session'].request = interrupted
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held' and out['ledger'] == 'not_written' and out.get('interrupted') is True

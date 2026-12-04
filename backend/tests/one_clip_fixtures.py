@@ -23,7 +23,7 @@ class Table:
             key=(partition_key,row_key)
             if key not in self.rows:raise ResourceNotFoundError('missing')
             return Row(self.rows[key],self.tags[key])
-    def update_entity(self, entity, mode=None, etag=None, match_condition=None):
+    def update_entity(self, entity, mode=None, etag=None, match_condition=None, **request_options):
         with self.lock:
             key=(entity['PartitionKey'],entity['RowKey'])
             if etag=='*' or etag != str(self.tags[key]):raise HttpResponseError('conflict',status_code=412)

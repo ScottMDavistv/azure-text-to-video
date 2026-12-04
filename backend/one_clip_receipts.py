@@ -37,18 +37,22 @@ def settle_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
                     finance_table, submission_table, authorize_job,
                     artifact_writer, source=None, read_keys=None, pin=None, not_after=None,
                     clock=None):
-    progress={'ledger':'not_written'}
+    progress={'ledger':'not_written','finalize':'not_sent'}
     try:
         return _settle(enabled=enabled,job_id=job_id,project_id=project_id,owner_id=owner_id,
             jobs_table=jobs_table,finance_table=finance_table,submission_table=submission_table,
             authorize_job=authorize_job,artifact_writer=artifact_writer,source=source,read_keys=read_keys,
             pin=pin,not_after=not_after,clock=clock,progress=progress)
-    except Exception:
+    except BaseException as exc:
+        # A20.5 (settle reviews 2-3): the write phase is reported, never guessed -- also on Ctrl-C or
+        # any other interruption (BaseException). ledger: not_written (no batch sent, or refused whole),
+        # committed (settled; a later step held), uncertain (a batch may have been sent: reconcile
+        # read-only, never re-run settlement). finalize: not_sent / uncertain (completion sent, ack lost).
         held=OneClipHeld('One-clip billing held; verified evidence required')
-        # A20.5 (settle review 2): whether the ledger batch was written is reported, never guessed:
-        # not_written (no batch sent, or rejected atomically), committed (settled; a later step held),
-        # uncertain (sent; outcome unknown -> reconcile read-only before any retry).
-        held.ledger=progress['ledger']
+        ledger=progress['ledger']
+        held.ledger='uncertain' if ledger=='sending' else ledger
+        held.finalize=progress.get('finalize','not_sent')
+        held.interrupted=not isinstance(exc,Exception)
         raise held from None
 
 
@@ -187,6 +191,10 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
             return False
         require_window(not_after,clock)
         return True
-    result=finalize_paid_job(job_id=job_id,jobs_table=jobs_table,finance_table=finance_table,
-        submission_table=submission_table,expect=expect)
+    from paid_job_finalization import FinalizationUncertain
+    try:
+        result=finalize_paid_job(job_id=job_id,jobs_table=jobs_table,finance_table=finance_table,
+            submission_table=submission_table,expect=expect)
+    except FinalizationUncertain:
+        progress['finalize']='uncertain'; raise
     return {'status':result['status'],'replayed':result['replayed'],'event':'one_clip_completed'}

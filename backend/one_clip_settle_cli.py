@@ -199,10 +199,18 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
                                  pin=d.get('pilot'), not_after=d.get('not_after'), clock=d.get('clock'))
     except OneClipHeld as exc:
         ledger = getattr(exc, 'ledger', 'not_written')
+        if ledger not in ('not_written', 'committed', 'uncertain'):
+            ledger = 'uncertain'
         reason = {'not_written': 'billing pending or held; nothing was written to the ledger',
                   'committed': 'ledger settled; a later step held (re-run settles nothing twice)',
-                  'uncertain': 'ledger outcome uncertain; reconcile read-only before any retry'}.get(ledger, 'held')
-        return {'status': 'held', 'reason': reason, 'ledger': ledger if ledger in ('not_written', 'committed', 'uncertain') else 'uncertain'}
+                  'uncertain': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}[ledger]
+        out = {'status': 'held', 'reason': reason, 'ledger': ledger}
+        if getattr(exc, 'finalize', 'not_sent') == 'uncertain':
+            out['finalize'] = 'uncertain'
+            out['reason'] = 'ledger settled; completion sent but not acknowledged; reconcile read-only, never re-run settlement'
+        if getattr(exc, 'interrupted', False):
+            out['interrupted'] = True
+        return out
     except Exception:
         return {'status': 'held', 'reason': 'unexpected failure', 'ledger': 'uncertain'}
     return {'status': 'completed' if result.get('status') == 'completed' else 'held',

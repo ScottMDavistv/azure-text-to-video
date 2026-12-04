@@ -20,8 +20,9 @@ class CaptureFailed(RuntimeError):
 
 
 def capture(*, kind, base_url, items_key, session, read_key, clock=None, deadline=None):
-    """deadline (A20.5, settle review 2): an aware UTC datetime. Each page request gets only the
-    time remaining before it (at most 30 s); no page is started once it has passed."""
+    """deadline (A20.5, settle reviews 2-3): an aware UTC datetime. Each page request gets only the
+    time remaining before it (at most 30 s); no page is started once it has passed; and the deadline
+    is absolute through body consumption: a page that finishes late is rejected."""
     if not base_url.startswith(API) or not isinstance(read_key, str) or not read_key.strip():
         raise CaptureFailed('Canonical query and read key required')
     clock = clock or (lambda: datetime.now(timezone.utc))
@@ -43,7 +44,11 @@ def capture(*, kind, base_url, items_key, session, read_key, clock=None, deadlin
             for chunk in response.iter_content(chunk_size=16384):
                 if len(body) + len(chunk) > MAX_PAGE_BYTES:
                     raise CaptureFailed('Fal platform page oversized')
+                if deadline is not None and clock() > deadline:      # A20.5 review 3: absolute, through the body
+                    raise CaptureFailed('Fal platform page finished after the read deadline')
                 body.extend(chunk)
+            if deadline is not None and clock() > deadline:
+                raise CaptureFailed('Fal platform page finished after the read deadline')
         finally:
             response.close()
         try:
