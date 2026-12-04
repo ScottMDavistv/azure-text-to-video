@@ -56,6 +56,16 @@ b7_native_az() {
   case "$(readlink -f "$AZ")" in /mnt/*) stop "az resolves to a Windows path; native Linux az required";; esac
 }
 
+# Pre-review M2 (0026 round): an interactive device-code sign-in happens BEFORE a step's time budget starts,
+# so a budget (above all cleanup's) is never spent waiting for the owner. The check itself is bounded (60 s).
+B7_LOGIN_CHECK_SECONDS=60   # the non-interactive sign-in check
+B7_LOGIN_SECONDS=900   # a device code expires after 15 minutes; the login never holds the lock longer
+b7_login_if_needed() {
+  if ! /usr/bin/timeout -k 5 "$B7_LOGIN_CHECK_SECONDS" "$AZ" account show --query tenantId -o tsv 2>/dev/null | grep -qx "$TENANT"; then
+    /usr/bin/timeout -k 5 "$B7_LOGIN_SECONDS" "$AZ" login --tenant "$TENANT" --use-device-code --allow-no-subscriptions >/dev/null \
+      || stop "az login failed or timed out"
+  fi
+}
 b7_sign_in() {  # the device code is shown on screen; the PS wrappers keep it out of saved logs
   if ! "$AZ" account show --query tenantId -o tsv 2>/dev/null | grep -qx "$TENANT"; then
     "$AZ" login --tenant "$TENANT" --use-device-code --allow-no-subscriptions >/dev/null || stop "az login failed"
@@ -176,6 +186,8 @@ b7_get_assignment_settled() {
   for i in 1 2 3; do
     st=$(b7_get_assignment "$1" "$2")
     [ "$st" != unknown ] && { echo "$st"; return 0; }
+    # M-03: no retry wait past the step's budget
+    if [ -n "${B7_POST_GRANT_END:-}" ] && [ $(( B7_POST_GRANT_END - $(date -u +%s) )) -le 5 ]; then break; fi
     sleep 5
   done
   echo unknown
@@ -321,7 +333,11 @@ b7_container_read_ok() {
   for id in $("$PY" -I -c '
 import json,sys
 for r in json.load(open(sys.argv[1])):
-    if r.get("principalId")==sys.argv[2] and not r.get("condition") and (sys.argv[3]+"/").startswith(r.get("scope","")+"/"):
+    sc=str(r.get("scope","")).rstrip("/").lower(); tgt=sys.argv[3].lower()+"/"
+    # L-22: scope IDs compare case-insensitively; root and management-group assignments that
+    # --include-inherited returns for this container are ancestors too.
+    anc = sc=="" or sc.startswith("/providers/microsoft.management/managementgroups/") or tgt.startswith(sc+"/")
+    if r.get("principalId")==sys.argv[2] and not r.get("condition") and anc:
         print(str(r.get("roleDefinitionId","")).rsplit("/",1)[-1])' "$inh" "$OWNER" "$CONTAINER_SCOPE" | sort -u); do
     [[ "$id" =~ ^[0-9a-fA-F-]{36}$ ]] || continue
     "$AZ" role definition list --name "$id" -o json >> "$defs" 2>/dev/null || true
@@ -341,8 +357,17 @@ while i < len(text):
             acts=[a.lower() for a in p.get("actions") or []]; nots=[a.lower() for a in p.get("notActions") or []]
             if any(fnmatch.fnmatchcase(want,a) for a in acts) and not any(fnmatch.fnmatchcase(want,n) for n in nots):
                 ok = ok or d.get("roleName")
-print("yes "+ok if ok else "no")' "$defs"
-  rm -f "$inh" "$defs"
+print("yes "+ok if ok else "no")' "$defs" > "$inh.res"
+  local res; res=$(cat "$inh.res"); rm -f "$inh" "$defs" "$inh.res"
+  # L-22: role metadata can overstate effective access (deny assignments), so prove the effective read
+  # itself, read-only: Get Container (ARM) needs exactly blobServices/containers/read. Runs in the prepare
+  # step, before any grant (v15), so a "no" costs no window.
+  case "$res" in
+    yes*) if "$AZ" storage container-rm show --storage-account sttextvideo1794671698 --resource-group rg-textvideo-dev \
+              --name oneclip-pilot -o json >/dev/null 2>&1; then say "$res (effective read confirmed)"
+          else say "no (the role grants it, but the effective containers/read was refused)"; fi ;;
+    *) say no ;;
+  esac
 }
 
 # --- v15 (A20.5 review 8, Medium): nothing slow runs after the temporary grant ------------------------
@@ -354,21 +379,28 @@ print("yes "+ok if ok else "no")' "$defs"
 B7_PREP_MAX_AGE=3600          # a prepared directory is used within the hour, by the run it was made for
 B7_POST_GRANT_SECONDS=180     # total budget for Azure CLI lookups after the grant
 b7_runid_ok() { [[ "${1:-}" =~ ^[0-9a-f]{8}$ ]]; }
-b7_prep_digest() {  # sha256 over every regular file (content) and link (target) under $1, except READY
+b7_prep_digest() {  # sha256 over every file (content), link (target) and directory under $1, except READY,
+  # each with its owner and mode (L-34: owner or permission drift after the seal is detected too)
   "$PY" -I - "$1" <<'P'
-import hashlib, os, sys
+import hashlib, os, stat, sys
 root = sys.argv[1]; h = hashlib.sha256()
+def meta(p):
+    st = os.lstat(p)
+    return ("%d:%o" % (st.st_uid, stat.S_IMODE(st.st_mode))).encode() + b"\0"
+h.update(b"D.\0" + meta(root))
 for d, ds, fs in os.walk(root, followlinks=False):
     ds.sort()
-    for n in sorted(fs + [x for x in ds if os.path.islink(os.path.join(d, x))]):
+    for n in sorted(fs + ds):
         p = os.path.join(d, n); rel = os.path.relpath(p, root)
         if rel == "READY":
             continue
         if os.path.islink(p):
-            h.update(b"L" + rel.encode() + b"\0" + os.readlink(p).encode() + b"\0")
+            h.update(b"L" + rel.encode() + b"\0" + os.readlink(p).encode() + b"\0" + meta(p))
+        elif os.path.isdir(p):
+            h.update(b"D" + rel.encode() + b"\0" + meta(p))
         elif os.path.isfile(p):
             with open(p, "rb") as f:
-                h.update(b"F" + rel.encode() + b"\0" + hashlib.sha256(f.read()).digest())
+                h.update(b"F" + rel.encode() + b"\0" + hashlib.sha256(f.read()).digest() + meta(p))
         else:
             raise SystemExit("unexpected file type: " + rel)
 print(h.hexdigest())
@@ -410,6 +442,9 @@ b7_use_prepared() {
   RUN=$STATE/prep-$1; BACKEND=$RUN/src/backend
   [ -d "$RUN" ] && [ ! -L "$RUN" ] && [ -f "$RUN/READY" ] || stop "not prepared before the grant (run the prepare step first)"
   trap 'rm -rf "$RUN"' EXIT
+  # L-34: the directory and its seal belong to this user and nobody else can write them
+  [ -O "$RUN" ] && [ "$(stat -c %a "$RUN")" = 700 ] && [ -O "$RUN/READY" ] && [ ! -L "$RUN/READY" ] \
+    && [ "$(stat -c %a "$RUN/READY")" = 600 ] || stop "the prepared directory's owner or permissions changed"
   local field; field() { sed -n "s/^$1=//p" "$RUN/READY" | head -1; }
   [ "$(field runid)" = "$2" ] || stop "the prepared directory belongs to another run"
   [ "$(field sha)" = "$3" ] || stop "the prepared directory holds another bundle"
@@ -418,12 +453,36 @@ b7_use_prepared() {
   [ "$(b7_prep_digest "$RUN")" = "$(field digest)" ] || stop "the prepared directory changed after it was sealed"
   say "prepared directory verified (run $2)"
 }
+# L-34: b7_discard_prepared <name> <runid>: when a run stops after preparing but before using the directory
+# (define or grant failed), it removes ITS OWN prepared directory -- only if the seal names that run ID.
+b7_discard_prepared() {
+  local dir=$STATE/prep-$1
+  b7_runid_ok "$2" || stop "run ID must be 8 lowercase hex characters"
+  [ -d "$dir" ] && [ ! -L "$dir" ] || { say "no prepared directory to discard"; return 0; }
+  [ -O "$dir" ] || stop "the prepared directory is not ours; not removing it"
+  if [ "$(sed -n 's/^runid=//p' "$dir/READY" 2>/dev/null | head -1)" = "$2" ]; then
+    rm -rf "$dir"; say "prepared directory of run $2 discarded"
+  else
+    say "the prepared directory belongs to another run; left in place"
+  fi
+}
 # After the grant: every "$AZ" call goes through a wrapper bounded by the remaining post-grant budget, and
 # the direct ARM read in b7_get_assignment uses the same end time.
-b7_bound_az_after_grant() {
-  local end=$(( $(date -u +%s) + B7_POST_GRANT_SECONDS )) real=$AZ
+b7_bound_az_after_grant() { b7_bound_az "$B7_POST_GRANT_SECONDS" "$RUN" post-grant; }
+
+# M-03 / D88 Q2 (0026 round): every Azure call of a step can be bounded by one total budget, through the same
+# wrapper. b7-role.sh bounds grant (create + exact-ID readback) by B7_GRANT_SECONDS, so a stalled create or
+# readback ends, releases the shared lock and leaves the receipt "planned" for cleanup. remove gets its own
+# RESERVED budget, B7_CLEANUP_SECONDS, whose clock starts only when remove starts: nothing done during the
+# grant or the check (their own budgets included) can use any of it.
+B7_GRANT_SECONDS=150
+B7_CLEANUP_SECONDS=300
+b7_bound_az() {  # <seconds> <private dir for the wrapper> <label>
+  local end=$(( $(date -u +%s) + $1 )) real=$AZ
+  case "$real" in */az-bounded) stop "the Azure CLI is already bounded; not nesting budgets";; esac
+  [ -d "$2" ] && [ -O "$2" ] || stop "no private directory for the bounded Azure CLI"
   B7_POST_GRANT_END=$end       # also bounds the direct ARM read in b7_get_assignment
-  AZ=$RUN/az-bounded
-  printf '#!/bin/bash\nleft=$(( %s - $(date -u +%%s) ))\n[ "$left" -gt 0 ] || { echo "post-grant time budget used up" >&2; exit 124; }\nexec /usr/bin/timeout -k 5 "$left" %s "$@"\n' "$end" "$real" > "$AZ"
+  AZ=$2/az-bounded
+  printf '#!/bin/bash\nleft=$(( %s - $(date -u +%%s) ))\n[ "$left" -gt 0 ] || { echo "%s time budget used up" >&2; exit 124; }\nexec /usr/bin/timeout -k 5 "$left" "%s" "$@"\n' "$end" "$3" "$real" > "$AZ"
   chmod 700 "$AZ"
 }

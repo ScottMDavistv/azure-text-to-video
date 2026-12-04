@@ -56,6 +56,16 @@ b7_native_az() {
   case "$(readlink -f "$AZ")" in /mnt/*) stop "az resolves to a Windows path; native Linux az required";; esac
 }
 
+# Pre-review M2 (0026 round): an interactive device-code sign-in happens BEFORE a step's time budget starts,
+# so a budget (above all cleanup's) is never spent waiting for the owner. The check itself is bounded (60 s).
+B7_LOGIN_CHECK_SECONDS=60   # the non-interactive sign-in check
+B7_LOGIN_SECONDS=900   # a device code expires after 15 minutes; the login never holds the lock longer
+b7_login_if_needed() {
+  if ! /usr/bin/timeout -k 5 "$B7_LOGIN_CHECK_SECONDS" "$AZ" account show --query tenantId -o tsv 2>/dev/null | grep -qx "$TENANT"; then
+    /usr/bin/timeout -k 5 "$B7_LOGIN_SECONDS" "$AZ" login --tenant "$TENANT" --use-device-code --allow-no-subscriptions >/dev/null \
+      || stop "az login failed or timed out"
+  fi
+}
 b7_sign_in() {  # the device code is shown on screen; the PS wrappers keep it out of saved logs
   if ! "$AZ" account show --query tenantId -o tsv 2>/dev/null | grep -qx "$TENANT"; then
     "$AZ" login --tenant "$TENANT" --use-device-code --allow-no-subscriptions >/dev/null || stop "az login failed"

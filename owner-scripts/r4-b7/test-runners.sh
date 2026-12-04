@@ -3,8 +3,8 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B3=/home/claude/b7/r4-b7-backend-a68c1fb.tar.gz; S3=a3d6c98ec26a751adcf127d5781f1915b2c17e5ba4487de9b2b6eb46a75a1f84   # A12 playback bundle (pinned)
-[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned a68c1fb bundle"; exit 1; }
+B3=/home/claude/b7/r4-b7-backend-40b8e94.tar.gz; S3=3f40a28240fbf7aff6bc0f2cd1810e176ead6543100af45ae3f7b783a2233e05   # A12 playback bundle (pinned, 0026 round)
+[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned 40b8e94 bundle"; exit 1; }
 B2=/home/claude/b7/r4-b7-backend-a68c1fb.tar.gz; S2=a3d6c98ec26a751adcf127d5781f1915b2c17e5ba4487de9b2b6eb46a75a1f84   # A20.5 settle bundle (pinned)
 [ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned a68c1fb bundle"; exit 1; }
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
@@ -382,7 +382,7 @@ reset; pbp >/dev/null; out=$(pbr 00000000-0000-4000-8000-000000000000 abcdef01)
 check "Q9 playback run with another run id is refused" '[[ "$out" == *"belongs to another run"* ]] && [[ "$out" != *"== playback check"* ]]'
 # --- 0026 round: M-03 / D88 Q2 (grant and cleanup budgets) and L-34 (seal owner/mode, discard) ---------
 M=/tmp/b7m; rm -rf $M; mkdir -p $M; cp /home/claude/b7/b7-*.sh $M/; chmod 755 $M $M/*.sh
-sed -i 's/^B7_GRANT_SECONDS=150$/B7_GRANT_SECONDS=6/; s/^B7_CLEANUP_SECONDS=300$/B7_CLEANUP_SECONDS=20/' $M/b7-common.sh
+sed -i 's/^B7_GRANT_SECONDS=150$/B7_GRANT_SECONDS=6/; s/^B7_CLEANUP_SECONDS=300$/B7_CLEANUP_SECONDS=20/; s/^B7_LOGIN_SECONDS=900 /B7_LOGIN_SECONDS=5 /; s/^B7_LOGIN_CHECK_SECONDS=60 /B7_LOGIN_CHECK_SECONDS=3 /' $M/b7-common.sh
 mrole() { timeout 120 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc $M/b7-role.sh "$@" 2>&1; echo "rc=$?"; }
 GM=bbbbbbbb-1111-4222-8333-444444444444
 reset; role define-reader >/dev/null; faults create-hang; t0=$(date +%s); out=$(mrole grant-reader $D/e 1 $GM); t1=$(date +%s); faults
@@ -393,7 +393,9 @@ check "M2 (D88 Q2) after a grant used up its budget, cleanup runs on its own fre
 reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; faults az-hang; t0=$(date +%s); out=$(mrole remove-reader $D/e); t1=$(date +%s); faults
 check "M3 (Q2) a stalled cleanup ends within the cleanup budget with the receipt kept (never closed on a guess)" '[[ "$out" != *"rc=0"* ]] && [[ "$out" != *"rc=124"* ]] && [ $((t1 - t0)) -le 60 ] && [ -f $H/r4-b7-reader/role-receipt.json ]'
 role remove-reader >/dev/null
-check "M4 grant and remove are bounded from their first Azure call (the bound comes before sign-in)" 'b=$(grep -n "remove) b7_bound_az" /home/claude/b7/b7-role.sh | cut -d: -f1); g=$(grep -n "grant)  b7_bound_az" /home/claude/b7/b7-role.sh | cut -d: -f1); si=$(grep -n "^b7_sign_in" /home/claude/b7/b7-role.sh | cut -d: -f1); [ -n "$b" ] && [ -n "$g" ] && [ "$si" -gt "$b" ] && [ "$si" -gt "$g" ]'
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; rm -f $D/loggedin; out=$(mrole remove-reader $D/e)
+check "M5 (pre-review M2) a sign-in needed at cleanup happens before the cleanup budget starts; cleanup then completes" '[[ "$out" == *"rc=0"* ]] && [[ "$out" != *"cleanup time budget used up"* ]] && [ ! -f $H/r4-b7-reader/role-receipt.json ]'
+check "M4 grant and remove are bounded from their first Azure call after the interactive sign-in (bound before b7_sign_in, after b7_login_if_needed)" 'b=$(grep -n "remove) b7_bound_az" /home/claude/b7/b7-role.sh | cut -d: -f1); g=$(grep -n "grant)  b7_bound_az" /home/claude/b7/b7-role.sh | cut -d: -f1); si=$(grep -n "^b7_sign_in" /home/claude/b7/b7-role.sh | cut -d: -f1); [ -n "$b" ] && [ -n "$g" ] && [ "$si" -gt "$b" ] && [ "$si" -gt "$g" ] && l=$(grep -n "^b7_login_if_needed" /home/claude/b7/b7-role.sh | cut -d: -f1) && [ -n "$l" ] && [ "$l" -lt "$g" ]'
 reset; pbp >/dev/null; chmod 0705 $H/r4-b7-reader/prep-playback/src; out=$(pbr 00000000-0000-4000-8000-000000000000)
 check "L34a a mode change inside the sealed preparation is detected" '[[ "$out" == *"changed after it was sealed"* ]] && [[ "$out" != *"== playback check"* ]]'
 reset; pbp >/dev/null; chmod 0750 $H/r4-b7-reader/prep-playback; out=$(pbr 00000000-0000-4000-8000-000000000000)

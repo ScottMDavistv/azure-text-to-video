@@ -22,15 +22,15 @@ param([string] $Approve = '', [ValidateRange(1, 2)] [int] $Hours = 1, [switch] $
 # written to CLEANUP-PENDING.txt BEFORE the grant call, and bound through grant, playback, remove, closure.
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Bundle = 'r4-b7\r4-b7-backend-a68c1fb.tar.gz'
+$Bundle = 'r4-b7\r4-b7-backend-40b8e94.tar.gz'
 $CleanupPins = @{
-  'r4-b7\b7-role.sh' = 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88'
-  'r4-b7\b7-common.sh' = '036183cb63eeaee00ae64510bf0f93c348acee6efc1f2a4d94e2ed29645b5bcb'
+  'r4-b7\b7-role.sh' = '2c24c639abb45f56f74e01175edf29fa21612f3cd5dd818023d68c613d778eeb'
+  'r4-b7\b7-common.sh' = '86f00c0032643644165f84e530eca779da025688abc945e47c2831e3117c839d'
 }
 $PilotJob = 'bedab896-f256-52ca-a017-7231c9c48009'
 $CheckPins = @{
-  'r4-b7\b7-playback.sh' = '4a09d09a439886b7d408c38633e578fafe0f1f02484c8addf85bd466d81a899e'
-  'r4-b7\r4-b7-backend-a68c1fb.tar.gz' = 'a3d6c98ec26a751adcf127d5781f1915b2c17e5ba4487de9b2b6eb46a75a1f84'
+  'r4-b7\b7-playback.sh' = '92dffd8a1bdc6ceef8e75ffa83af32f48529447a89f7864230b945cd9ef5e04f'
+  'r4-b7\r4-b7-backend-40b8e94.tar.gz' = '3f40a28240fbf7aff6bc0f2cd1810e176ead6543100af45ae3f7b783a2233e05'
 }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
@@ -100,6 +100,14 @@ function Invoke-Cleanup($guid) {
   Note "closure confirmed for planned assignment $guid"
   return 0
 }
+# L-34: a run that stops after preparing but before the check removes its own prepared directory.
+function Invoke-Discard {
+  $a = $Clean + @((To-Wsl (Join-Path $here 'r4-b7\b7-playback.sh')), 'discard', $runId)
+  $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try { $o = & wsl @a 2>&1; $c = $LASTEXITCODE } finally { $ErrorActionPreference = $old }
+  $o | ForEach-Object { "$_" } | Where-Object { -not (Test-Secret $_) } | ForEach-Object { Note $_ }
+  Note "discard prepared run ${runId}: exit $c"
+}
 function Set-Pending($guid) {
   @("Cleanup of reader assignment $guid is NOT confirmed. Do not run another window before it is removed.",
     'Recover (exact ID, removal only):',
@@ -132,7 +140,7 @@ Note "step 0-prepare (prepare): exit $prep"
 if ($prep -ne 0) { Note "A12 window stopped at prepare (exit $prep); nothing was defined or granted. Evidence: $root"; exit 78 }
 
 $def = Invoke-Role 'define-reader' '1-define' $null
-if ($def -ne 0) { Note "A12 window stopped at define (exit $def); nothing was granted. Evidence: $root"; exit 78 }
+if ($def -ne 0) { Invoke-Discard; Note "A12 window stopped at define (exit $def); nothing was granted. Evidence: $root"; exit 78 }
 $grant = -1; $check = -1
 $planned = [guid]::NewGuid().ToString().ToLowerInvariant()
 Set-Pending $planned                          # recovery record exists BEFORE the grant call (host death included)
@@ -168,6 +176,7 @@ try {
     }
   } else {
     Note "grant did not complete (exit $grant): playback check skipped"
+    Invoke-Discard
   }
 } finally {
   # Always: bound to the GUID recorded before the grant call, whatever happened after it.

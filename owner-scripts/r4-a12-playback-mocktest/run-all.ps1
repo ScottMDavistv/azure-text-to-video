@@ -50,13 +50,13 @@ foreach ($c in $cases) {
   if (Test-Path $work) { Remove-Item -LiteralPath $work -Recurse -Force }
   $ps = Join-Path $work 'Powershell Scripts'; New-Item -ItemType Directory -Path (Join-Path $ps 'r4-b7') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0026-r4-a12-playback-window.ps1') -Destination $ps
-  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-playback.sh', 'r4-b7-backend-a68c1fb.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
+  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-playback.sh', 'r4-b7-backend-40b8e94.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
   switch ($name) {
     'role-tampered'   { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
     'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
     'playback-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') -Value '# extra' }
-    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-a68c1fb.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-a68c1fb.tar.gz'), $b) }
-    'remove-only-no-bundle' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-a68c1fb.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') }
+    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-40b8e94.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-40b8e94.tar.gz'), $b) }
+    'remove-only-no-bundle' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-40b8e94.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') }
   }
   $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Scenario {1} -Work "{2}"' -f (Join-Path $here 'run-scenario.ps1'), $name, $work
   $out = Join-Path $results "$name.txt"
@@ -97,8 +97,8 @@ foreach ($c in $cases) {
         if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca.Count -ne 13 -or $ca[12] -cne $prid -or $ca[12] -notmatch '^[0-9a-f]{8}$') { $problems += "discard args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
       } elseif ($ca[10] -like '*/b7-playback.sh') {
         $sub = '3-playback'; $n = 17; $wm = 'run'; if ($ca[11] -eq 'prepare') { $sub = '0-prepare'; $n = 16; $wm = 'prepare' }
-        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne $wm -or $ca[12] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-a68c1fb.tar.gz" -or
-            $ca[13] -cne 'a3d6c98ec26a751adcf127d5781f1915b2c17e5ba4487de9b2b6eb46a75a1f84' -or
+        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne $wm -or $ca[12] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-40b8e94.tar.gz" -or
+            $ca[13] -cne '3f40a28240fbf7aff6bc0f2cd1810e176ead6543100af45ae3f7b783a2233e05' -or
             $ca[14] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-([0-9a-f]{8})/' + $sub + '$') -or $ca.Count -ne $n -or $ca[$n - 1] -cne $Matches[1]) { $problems += "$m args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
       } else {
         if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-role.sh" -or $ca[12] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-[0-9a-f]{8}/\d-\w+$')) { $problems += "role args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
@@ -110,7 +110,7 @@ foreach ($c in $cases) {
     $root = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Directory -Filter 'a12-playback-*')
     if ($root.Count -ne 1) { $problems += 'evidence root missing' } else {
       $sum = Get-Content -LiteralPath (Join-Path $root[0].FullName 'window-summary.txt') -Raw
-      if ($sum -notmatch ('b7-role.sh=' + 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88')) { $problems += 'summary lacks full pins' }
+      if ($sum -notmatch ('b7-role.sh=' + '2c24c639abb45f56f74e01175edf29fa21612f3cd5dd818023d68c613d778eeb')) { $problems += 'summary lacks full pins' }
       foreach ($lg in @(Get-ChildItem -LiteralPath $root[0].FullName -Recurse -File)) { if ((Get-Content -LiteralPath $lg.FullName -Raw) -match 'FAKE12345|devicelogin') { $problems += "device code saved in $($lg.Name)" } }
     }
     if (-not ((Get-Content -LiteralPath $out -Raw) -match 'FAKE12345')) { $problems += 'device code not shown on screen' }

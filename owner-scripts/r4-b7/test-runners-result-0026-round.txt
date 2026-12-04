@@ -1,0 +1,152 @@
+PASS R1 failed create never adopts another writer's assignment
+PASS R1 remove keeps the planned receipt (RECONCILE-REQUIRED) and leaves the other assignment
+PASS R1 another writer's matching assignment (same role, condition) appearing during a failed create is not adopted
+PASS R1 and is never deleted by remove
+PASS R2 delete that did nothing keeps the receipt open (exit 78)
+PASS R2 failed read keeps the receipt open
+PASS R2 clean remove closes the receipt only when absent
+PASS R2 delete failure keeps the receipt
+PASS R3a lost ack + a read that misses the new grant: receipt KEPT as planned
+PASS R3a remove then finds the grant by exact ID, deletes it, confirms absence, closes
+PASS R3b unparseable read after delete keeps the receipt (no false 'removed')
+PASS R3c transient read errors before delete keep the receipt and delete nothing
+PASS R3c later remove succeeds
+PASS R3d failed create keeps a planned receipt (not closed by grant)
+PASS R3d remove of a never-confirmed planned grant is RECONCILE-REQUIRED before its deadline
+PASS R4a planned grant + reads that miss it: remove says RECONCILE-REQUIRED (exit 75), keeps receipt
+PASS R4a and a new grant stays blocked
+PASS R4a once reads see it, remove deletes it and closes
+PASS R4a planned + absent after its deadline closes (late assignment would be inert)
+PASS R5b after delete, 'get-dup-code' is not proof of absence: same receipt kept
+PASS R5b ... and a new grant stays blocked (get-dup-code)
+PASS R5b after delete, 'get-dup-error' is not proof of absence: same receipt kept
+PASS R5b ... and a new grant stays blocked (get-dup-error)
+PASS R5b after delete, 'get-404-extra' is not proof of absence: same receipt kept
+PASS R5b ... and a new grant stays blocked (get-404-extra)
+PASS R5b after delete, 'get-404-other' is not proof of absence: same receipt kept
+PASS R5b ... and a new grant stays blocked (get-404-other)
+PASS R5b after delete, 'get-400-mention' is not proof of absence: same receipt kept
+PASS R5b ... and a new grant stays blocked (get-400-mention)
+PASS R5b after delete, 'get-404-nan' is not proof of absence: same receipt kept
+PASS R5b ... and a new grant stays blocked (get-404-nan)
+PASS R5a malformed deadline '2026-13-45T99:99:99Z': receipt kept unchanged, exit 78
+PASS R5a malformed deadline 'tomorrow': receipt kept unchanged, exit 78
+PASS R5a malformed deadline '': receipt kept unchanged, exit 78
+PASS R5a malformed deadline '2026-12-03 10:00:00': receipt kept unchanged, exit 78
+PASS R5a ... and a new grant stays blocked
+PASS R5a unknown receipt state: kept, exit 78
+PASS R5 control: a clean 404 RoleAssignmentNotFound after delete closes; every ARM read carried the exact token
+PASS R6a empty ARM token: grant cannot verify (unknown), receipt kept as planned, no ARM call made
+PASS R6a wrong ARM token: server answers 401, grant not verified, receipt kept as planned
+PASS R6b after delete, a redirect to a 404 is not followed and not proof: same receipt kept
+PASS R6b ... and a new grant stays blocked
+PASS R6c receipt with duplicate state keys: kept unchanged, exit 78 (never read as active)
+PASS R6c ... and a new grant stays blocked
+PASS W1 remove writes a closed receipt (same ID, state closed, final readback) to evidence and state; active receipt gone
+PASS R7 non-canonical receipt GUID 'zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz': kept, exit 78, no ARM read
+PASS R7 non-canonical receipt GUID 'ABCDEF01-2345-6789-ABCD-EF0123456789': kept, exit 78, no ARM read
+PASS R7 non-canonical receipt GUID '{abcdef01-2345-6789-abcd-ef0123456789}': kept, exit 78, no ARM read
+PASS define creates the custom role
+PASS define again verifies, no change
+PASS define stops if the created role reads back with extra actions
+PASS define refuses to touch a differing existing role
+PASS grant refuses without the custom role
+PASS reversed time comparison is rejected
+PASS grant creates exact condition (3 h)
+PASS second grant refused while a receipt exists
+PASS existing access at the container refuses grant
+PASS remove never touches baseline
+PASS lost acknowledgement reconciled by the chosen ID
+PASS then removed cleanly
+PASS collect refused without a grant
+PASS collect refused without the table role
+PASS table role for another principal does not count
+PASS collect gate passes with grant + table role (Python step then has no Azure here)
+PASS fresh venv is hash-locked (20 wheels) and the run dir is removed
+PASS an inherited variable (PIP_INDEX_URL) is refused before anything runs
+PASS an inherited B7_CLEAN marker is refused, not trusted
+PASS a different PATH is refused
+PASS concurrent B7 run refused
+PASS bundle hash mismatch stops
+PASS K1 define-reader creates 'R4 B7 pilot blob reader' with blob READ only
+PASS K1 define-reader again only verifies
+PASS K2 grant-reader: receipt in ~/r4-b7-reader, condition names blob read only, writer state untouched
+PASS K2 the reader grant uses the reader role, never the writer
+PASS K3 a writer grant (writer role defined) is refused while the reader window is open
+PASS K4 remove-reader deletes the exact reader ID and writes its closure record
+PASS K4 plain remove does not see reader state
+PASS K5 unknown reader mode refused
+PASS S1 settle without a terminal stops before anything
+PASS S2 settle with no reader window stops before the Python step
+PASS S3 a WRITER window does not satisfy settle
+PASS S4 with the reader window: settle runs the pinned CLI and holds offline (storage unreachable)
+PASS S4 the typed keys appear nowhere: screen, run log, result
+PASS S4 prepare ran before the grant: install and sign-in in prepare, none after the grant
+PASS S4 the run log exists and holds no device-code line
+PASS L1 a reader grant is refused while a WRITER receipt exists
+PASS L2 grant writes the planned GUID before create, equal to the receipt ID
+PASS L3 remove bound to ANOTHER planned GUID never touches the open receipt
+PASS L4 remove bound to the planned GUID removes it and writes the matching closure record
+PASS L5 the same planned GUID again: already closed, closure record re-supplied, exit 0
+PASS L6 a planned GUID never recorded is proven absent by exact ID and closed as never_created
+PASS L7 a malformed planned GUID is refused
+PASS L8 one lock for both kinds: a reader step waits out (refuses) while any B7 step holds it
+PASS L9 settle carries the window deadline into the CLI (--not-after)
+PASS G1 grant uses the caller's planned GUID (receipt, planned file and Azure ID all equal it)
+PASS G2 settle refuses a reader grant that is not the one this window planned
+PASS G3 a malformed planned GUID is refused before anything
+PASS G4 remove takes at most one expected GUID
+PASS G5 a planned GUID is refused for preflight/collect
+PASS R1 recovery first: the never-created GUID is closed and cancelled
+PASS R2 the delayed grant of that GUID is then refused and creates nothing
+PASS R3 a GUID that already has a closure record is never granted again
+PASS P1 playback usage: mode and arguments required
+PASS P2 playback refuses a malformed planned GUID
+PASS P3 playback prepare refuses a bundle whose hash differs and leaves no prepared directory
+PASS P4 playback with no reader window stops before the Python step
+PASS P5 playback refuses a reader grant this window did not plan
+PASS P6 with the planned reader window: the pinned CLI runs and is not a PASS offline (storage unreachable)
+PASS P6 no write by the playback step: the reader receipt is unchanged and no writer state exists
+PASS P7 playback prepare refuses when no existing role gives containers/read (no grant is widened, none made)
+PASS P8 playback reports the owner's existing containers/read role and passes the window deadline to Python
+PASS L10 settle also requires the existing containers/read role
+PASS Q1 settle without a prepared directory stops before any Azure call or Python step
+PASS Q2 a prepared directory from another run is refused (and consumed)
+PASS Q3 a prepared directory changed after sealing is refused
+PASS Q4 a prepared directory older than an hour is refused
+PASS Q5 prepare refuses while a reader grant is already recorded (it must run before the grant)
+PASS Q6 a malformed run id is refused
+PASS Q7 after the grant a hanging Azure CLI call is cut off by the post-grant budget (and later calls refused)
+PASS Q8 settle and playback bound every post-grant Azure CLI call before the grant lookup
+PASS Q10 after the grant a stalled direct ARM read is cut off by the same budget and reads as unknown
+PASS Q11 (L-22) prepare refuses when the role says yes but the effective containers/read is refused (deny assignment)
+PASS Q12 (L-22) scope IDs compare case-insensitively (an Owner assignment with upper-case scope still qualifies)
+PASS Q9 playback run with another run id is refused
+PASS M1 (M-03) a stalled grant create ends within the grant budget, leaves the receipt planned and releases the lock
+PASS M2 (D88 Q2) after a grant used up its budget, cleanup runs on its own fresh budget and settles the planned GUID
+PASS M3 (Q2) a stalled cleanup ends within the cleanup budget with the receipt kept (never closed on a guess)
+PASS M5 (pre-review M2) a sign-in needed at cleanup happens before the cleanup budget starts; cleanup then completes
+PASS M4 grant and remove are bounded from their first Azure call after the interactive sign-in (bound before b7_sign_in, after b7_login_if_needed)
+PASS L34a a mode change inside the sealed preparation is detected
+PASS L34b a permission change on the prepared directory itself is refused
+PASS L34c discard leaves the preparation of another run in place
+PASS L34d discard removes the preparation of this run
+PASS L34e the bounded az path is quoted in the wrapper
+PASS E1 container absent: created with public access off, verified by exact ID
+PASS E2 container present: not changed (no create), still verified
+PASS E3 a public container is refused
+PASS E4 evidence grant: writer role on r3-evidence only, receipt in ~/r4-ev, planned GUID, B7 state untouched
+PASS E5 an evidence grant is refused while a B7 reader receipt is open
+PASS E6 upload without the evidence grant stops before any blob call
+PASS E7 upload refuses a grant this window did not plan
+PASS E8 upload: 69 blobs uploaded with --overwrite false, all read back and matched, PASS
+PASS E8 blob names are the manifest paths with /, plus SHA256SUMS.txt
+PASS E9 a rerun uploads nothing: 69 present and matching, PASS
+PASS E10 an existing blob that differs stops the window and is never overwritten
+PASS E11 a changed local file stops before any upload
+PASS E12 an extra local file stops before any upload
+PASS E13 a blob that reads back differently is a FAIL (exit 78), never a PASS
+PASS E14 remove deletes the exact evidence grant and writes its closure record; B7 state untouched
+PASS E15 ev-role has no define mode (the writer role must already exist)
+TOTAL pass=150 fail=0
+done

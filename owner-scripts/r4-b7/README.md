@@ -229,3 +229,22 @@
   - The rotation test runs on FFmpeg 5.1.9 and asserts that the rotation was written (L-36/L-39).
 - **0028 is retired:** it refuses to run (review 10). Its evidence is kept.
 - Shell scripts are unchanged since v19.
+
+## v22 (A12 / 0026 round, D106)
+- **0025 is done and runs no more.** It settled live (D99). Its pins (`b7-common.sh` `036183cb…`, `b7-role.sh` `e149a4f9…`) no longer match, so it refuses to start.
+- **Bundle:** 0026 pins `r4-b7-backend-40b8e94.tar.gz`, sha256 `3f40a28240fbf7aff6bc0f2cd1810e176ead6543100af45ae3f7b783a2233e05`. The build is deterministic.
+  - **A12 settlement check:** the exact D99 receipt ID (`fal-billing-v1:01a2348b…:3d0d0dc1535f6303c3c4cd9d9e46a6c4`) and 50¢; the provider-request guard row; exactly one `verified_receipt_settled` audit row; all stamps inside the D99 run window (18:23:21Z–18:24:42Z).
+  - **Settlement code** (Lows L-40, L-41, L-47 to L-50; not run again): an allow-listed hold detail; named reads and verifier holds; duplicate JSON keys refused; an explicit evidence policy; the three-read, zero-write acceptance test.
+- **L-22:** the containers/read check compares scopes case-insensitively, follows management-group/root ancestry, and requires an effective `container-rm show` read.
+- **L-34:**
+  - the preparation seal covers the owner and mode of every entry;
+  - the prepared directory (700) and READY (600) are checked at use;
+  - the bounded az path is quoted;
+  - `b7-playback.sh discard <runid>` removes only that run's preparation, and 0026 calls it after a failed define or grant.
+- **M-03 / D88 Q2:**
+  - any interactive sign-in happens first (`b7_login_if_needed`, a 60 s bounded check);
+  - grant is then bounded at `B7_GRANT_SECONDS=150`;
+  - remove has its own reserved `B7_CLEANUP_SECONDS=300`, starting when remove starts;
+  - exact-ID readback retries stop at the budget.
+- **Deferred to Release 5 (D106):** M-01, M-02, M-04, D88 Q1/Q3.
+- **Runners:** new cases M1–M5 and L34a–e. **A12 mock harness:** discard mode; define-fail and grant-fail expect `playback-discard`.

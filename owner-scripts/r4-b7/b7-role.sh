@@ -36,9 +36,11 @@ fi
 mkdir -p "$EVID"
 b7_lock
 b7_native_az
-# M-03 / D88 Q2 (0026 round): grant and remove are bounded from their FIRST Azure call, sign-in check
-# included, so neither can hold the shared lock past its budget. remove's budget is its own (reserved).
-BOUND=$(mktemp -d)
+# M-03 / D88 Q2 (0026 round): grant and remove are bounded from their first Azure call after any interactive
+# sign-in (done first, outside the budget), so neither can hold the shared lock past its budget. remove's
+# budget is its own (reserved): nothing before remove starts can spend it.
+BOUND=$(mktemp -d); trap 'rm -rf "$BOUND"' EXIT
+b7_login_if_needed
 case "$MODE" in
   grant)  b7_bound_az "$B7_GRANT_SECONDS" "$BOUND" grant ;;
   remove) b7_bound_az "$B7_CLEANUP_SECONDS" "$BOUND" cleanup ;;
