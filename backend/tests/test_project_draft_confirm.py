@@ -874,3 +874,52 @@ def test_window_is_measured_from_the_storage_commit_time():
     plain = Row({"createdAtEpoch": 1_800_000_000.0}, 'W/"1"')
     assert r._claim_anchor(plain) == 1_800_000_000.0
     assert r._claim_anchor(Row({"createdAtEpoch": "nan"}, 'W/"1"')) is None
+
+
+def test_route_measures_the_window_from_the_storage_commit_time(api, clock):
+    """Pre-review: drive the route with storage-stamped commit times (the path
+    production takes). The stored createdAtEpoch is made stale on purpose; the
+    window must still run from the durable commit."""
+    from datetime import datetime, timezone
+    client, table, _ = api
+    prompt = "Fog lifting off a canal"
+    commits = {}
+
+    def stamp(operations):
+        for op in operations:
+            commits[(op[1]["PartitionKey"], op[1]["RowKey"])] = clock["t"]
+    table.before_transaction = stamp
+    original = table.get_entity
+
+    def stamped(*, partition_key, row_key):
+        row = original(partition_key=partition_key, row_key=row_key)
+        when = commits.get((partition_key, row_key))
+        if when is not None:
+            row.metadata["timestamp"] = datetime.fromtimestamp(when, tz=timezone.utc)
+        return row
+    table.get_entity = stamped
+    first = create(client, prompt=prompt)
+    claim_key = next(k for k in table.rows if k[0] == "video" and k[1].startswith("~"))
+    table.rows[claim_key]["createdAtEpoch"] = clock["t"] - 1000   # stale writer time
+    clock["t"] += 30
+    again = client.post(f"/projects/{PID}/jobs", json={"prompt": prompt})
+    assert again.status_code == 409 and again.json()["detail"]["job_id"] == first["job_id"]
+    clock["t"] += 31                                              # 61 s after the commit
+    assert client.post(f"/projects/{PID}/jobs", json={"prompt": prompt}).status_code == 201
+
+
+def test_naive_commit_times_are_read_as_utc(monkeypatch):
+    import time as real_time
+    from datetime import datetime
+    import project_video_routes as r
+    monkeypatch.setenv("TZ", "America/Denver")
+    if hasattr(real_time, "tzset"):
+        real_time.tzset()
+    try:
+        row = Row({"createdAtEpoch": 0.0}, 'W/"1"')
+        row.metadata["timestamp"] = datetime(2027, 1, 15, 12, 0, 0)   # naive, UTC by contract
+        assert r._claim_anchor(row) == 1_800_014_400.0
+    finally:
+        monkeypatch.delenv("TZ")
+        if hasattr(real_time, "tzset"):
+            real_time.tzset()

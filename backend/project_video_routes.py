@@ -183,6 +183,9 @@ def _claim_anchor(row):
     stamp = getattr(row, "metadata", None)
     stamp = stamp.get("timestamp") if isinstance(stamp, dict) else None
     if stamp is not None and hasattr(stamp, "timestamp"):
+        if getattr(stamp, "tzinfo", "aware") is None and hasattr(stamp, "replace"):
+            from datetime import timezone
+            stamp = stamp.replace(tzinfo=timezone.utc)  # storage times are UTC
         try:
             value = float(stamp.timestamp())
         except (TypeError, ValueError, OverflowError, OSError):
