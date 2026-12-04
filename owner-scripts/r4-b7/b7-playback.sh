@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 A12 (v1): owner playback check of the settled A10 pilot inside WSL Ubuntu-24.04. READ-ONLY.
+# R4 A12 (v2, review 7): owner playback check of the settled A10 pilot inside WSL Ubuntu-24.04. READ-ONLY.
 # Called only by 0026-r4-a12-playback-window.ps1. Usage:
 #   b7-playback.sh <bundle.tar.gz> <bundle-sha256> <evidence-dir> <planned-guid>
 # Needs the active READ-ONLY window grant ("R4 B7 pilot blob reader", >=10 min left) whose ID is the one
@@ -55,13 +55,18 @@ say "== roles (read-only)"
 "$AZ" role assignment list --assignee "$OWNER" --all \
   --query "[?starts_with(scope, '$ACCOUNT_ID/')]" -o json > "$EVID/b7-role-assignments-child-scopes.json" \
   || stop "child-scope role assignment read failed"
-table_ok=$(b7_table_role_ok)
+table_ok=$(b7_table_read_ok)
+cread=$(b7_container_read_ok)
 grant=$(b7_check_receipt)
-say "table role on VideoJobs (owner, exact scope, unconditional): $table_ok"
+say "table read role on VideoJobs (owner, exact scope, unconditional; Reader or Contributor): $table_ok"
+say "container metadata read on oneclip-pilot (existing unconditional role, not the window grant): $cread"
 say "window grant on oneclip-pilot ($ROLE_NAME; exact ID, role, scope, condition, version): $grant"
-[ "$table_ok" = yes ] || stop "no unconditional Storage Table Data Contributor for the owner on VideoJobs"
+[ "$table_ok" = yes ] || stop "no unconditional Storage Table Data Reader or Contributor for the owner on VideoJobs"
+case "$cread" in yes*) ;; *) stop "no existing role gives the owner containers/read on oneclip-pilot (needed for the private-container check)";; esac
 case "$grant" in
   ok*) left=${grant##* }; [ "$left" -ge 10 ] || stop "window grant has under 10 minutes left"
+       WINDOW_DEADLINE=$(set -- $grant; echo "$2")
+       [[ "$WINDOW_DEADLINE" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || stop "window deadline unreadable"
        [ "$(b7_receipt_field id)" = "$CONTAINER_SCOPE/providers/Microsoft.Authorization/roleAssignments/$PLANNED" ] \
          || stop "the active reader grant is not the one this window planned";;
   *) stop "playback needs the active window grant ($grant)";;
@@ -70,7 +75,7 @@ esac
 say "== playback check (A12, read-only, pinned A10 pilot)"
 set +e
 (cd "$BACKEND" && env -i HOME="$HOME" PATH=/usr/bin:/bin AZURE_STORAGE_ACCOUNT=sttextvideo1794671698 \
-  "$RUN/venv/bin/python" -E -s one_clip_playback_check.py --check-pilot) > "$EVID/b7-playback-result.json"
+  "$RUN/venv/bin/python" -E -s one_clip_playback_check.py --check-pilot --not-after "$WINDOW_DEADLINE") > "$EVID/b7-playback-result.json"
 code=$?
 set -e
 cat "$EVID/b7-playback-result.json"

@@ -3,10 +3,10 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B3=/home/claude/b7/r4-b7-backend-4d5ef7b.tar.gz; S3=090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade   # A12 playback bundle (pinned)
-[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned 4d5ef7b bundle"; exit 1; }
-B2=/home/claude/b7/r4-b7-backend-4d5ef7b.tar.gz; S2=090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade   # A20.5 settle bundle (pinned)
-[ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned 4d5ef7b bundle"; exit 1; }
+B3=/home/claude/b7/r4-b7-backend-de0e048.tar.gz; S3=ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb   # A12 playback bundle (pinned)
+[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned de0e048 bundle"; exit 1; }
+B2=/home/claude/b7/r4-b7-backend-de0e048.tar.gz; S2=ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb   # A20.5 settle bundle (pinned)
+[ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned de0e048 bundle"; exit 1; }
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
@@ -18,9 +18,9 @@ reset() {
   /usr/bin/python3 - "$A" <<'P'
 import json,sys
 A=sys.argv[1]
-json.dump([{"id":A+"/tableServices/default/tables/VideoJobs/providers/Microsoft.Authorization/roleAssignments/t1","name":"t1","principalId":"d707e5a8-c225-40f3-a3c2-978ab90114b7","roleDefinitionId":"/x/roleDefinitions/0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3","scope":A+"/tableServices/default/tables/VideoJobs","condition":None,"roleDefinitionName":"Storage Table Data Contributor"}],open("/tmp/b7w/state.json","w"))
+json.dump([{"id":"/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/providers/Microsoft.Authorization/roleAssignments/own1","name":"own1","principalId":"d707e5a8-c225-40f3-a3c2-978ab90114b7","roleDefinitionId":"/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/providers/Microsoft.Authorization/roleDefinitions/8e3af657-a8ff-443c-a75c-2fe8c4bcb635","scope":"/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c","condition":None,"roleDefinitionName":"Owner"},{"id":A+"/tableServices/default/tables/VideoJobs/providers/Microsoft.Authorization/roleAssignments/t1","name":"t1","principalId":"d707e5a8-c225-40f3-a3c2-978ab90114b7","roleDefinitionId":"/x/roleDefinitions/0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3","scope":A+"/tableServices/default/tables/VideoJobs","condition":None,"roleDefinitionName":"Storage Table Data Contributor"}],open("/tmp/b7w/state.json","w"))
 P
-  echo '[]' > "$D/roles.json"; touch "$D/faults" "$D/calls"; chmod 666 "$D/state.json" "$D/roles.json" "$D/faults" "$D/calls" "$D/loggedin"
+  echo '[{"name":"8e3af657-a8ff-443c-a75c-2fe8c4bcb635","roleName":"Owner","roleType":"BuiltInRole","assignableScopes":["/"],"permissions":[{"actions":["*"],"notActions":[],"dataActions":[],"notDataActions":[]}]}]' > "$D/roles.json"; touch "$D/faults" "$D/calls"; chmod 666 "$D/state.json" "$D/roles.json" "$D/faults" "$D/calls" "$D/loggedin"
 }
 U="runuser -u b7test --"
 role() { $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh "$@" $D/e 2>&1; }
@@ -325,6 +325,15 @@ res=$(cat $D/e/b7-playback-result.json 2>/dev/null)
 check "P6 with the planned reader window: the pinned CLI runs and is not a PASS offline (storage unreachable)" '[[ "$out" == *"== playback check (A12"* ]] && [[ "$res" == *"\"result\": \"UNVERIFIED\""* ]] && [[ "$out" == *"rc=78"* ]]'
 check "P6 no write by the playback step: the reader receipt is unchanged and no writer state exists" '[ -f $H/r4-b7-reader/role-receipt.json ] && [ ! -f $H/r4-b7/role-receipt.json ]'
 role remove-reader >/dev/null
+
+# --- v18 (A20.5 review 7): container-read and table-read prerequisites, A12 deadline -------------------
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); faults no-owner-read; out=$(pb $B3 $S3 $D/e $pg)
+check "P7 playback refuses when no existing role gives containers/read (no grant is widened)" '[[ "$out" == *"containers/read on oneclip-pilot"* ]] && [[ "$out" != *"== playback check"* ]] && [ "$(grep -c "role assignment create" $D/calls)" = 1 ]'
+role remove-reader >/dev/null
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); out=$(pb $B3 $S3 $D/e $pg)
+check "P8 playback reports the owner's existing containers/read role and passes the window deadline to Python" '[[ "$out" == *"container metadata read on oneclip-pilot"*"yes Owner"* ]] && grep -q -- "--not-after \"\$WINDOW_DEADLINE\"" /home/claude/b7/b7-playback.sh'
+role remove-reader >/dev/null
+check "L10 settle also requires the existing containers/read role" 'grep -q "b7_container_read_ok" /home/claude/b7/b7-wsl.sh && grep -q "containers/read on oneclip-pilot" /home/claude/b7/b7-wsl.sh'
 
 # --- D61 (v1): ev-role.sh / ev-upload.sh, the r3-evidence upload window -------------------------------
 EVC=$A/blobServices/default/containers/r3-evidence

@@ -17,6 +17,16 @@ function global:wsl {
     Add-Content -LiteralPath (Join-Path $global:Work 'settle-guid.txt') -Value ([string]$args[14])
     if ($sc -eq 'check-throws') { throw 'mock: WSL died during the playback check' }
     if ($sc -eq 'check-fail') { $code = 78 }
+    $pe = Win $args[13]; $rf = Join-Path $pe 'b7-playback-result.json'
+    $pass = '{"checks": [{"check": "job", "state": "pass"}, {"check": "intent", "state": "pass"}, {"check": "settlement", "state": "pass"}, {"check": "artifact", "state": "pass"}, {"check": "anonymous", "state": "pass"}], "job_id": "bedab896-f256-52ca-a017-7231c9c48009", "result": "PASS", "writes": 0}'
+    switch ($sc) {
+      'receipt-missing'   { }
+      'receipt-malformed' { Set-Content -LiteralPath $rf -Value '{"result": "PASS", ' }
+      'receipt-other-job' { Set-Content -LiteralPath $rf -Value ($pass -replace 'bedab896-f256-52ca-a017-7231c9c48009', '00000000-0000-4000-8000-000000000000') }
+      'receipt-unverified' { Set-Content -LiteralPath $rf -Value ($pass -replace '"result": "PASS"', '"result": "UNVERIFIED"') }
+      'receipt-one-check-short' { Set-Content -LiteralPath $rf -Value ($pass -replace ', \{"check": "anonymous", "state": "pass"\}', '') }
+      default { Set-Content -LiteralPath $rf -Value $pass }
+    }
   } else {
     $evid = Win $args[12]
     if ($mode -eq 'define-reader' -and $sc -eq 'define-fail') { $code = 78 }

@@ -284,3 +284,53 @@ print("yes" if any(r.get("principalId")==owner and str(r.get("roleDefinitionId",
                    and r.get("scope")==scope and not r.get("condition") for r in rows) else "no")' "$live" "$OWNER" "$TABLE_ROLE_ID" "$TABLE_SCOPE"
   rm -f "$live"
 }
+
+# v14 (A20.5 review 7): read access the playback and settle checks need besides the window grant.
+TABLE_READER_ROLE_ID=76199698-9eea-4c19-bc75-cec21354c6b6   # Storage Table Data Reader (built-in)
+# A12: an unconditional Storage Table Data Reader OR Contributor for the owner at exactly VideoJobs.
+b7_table_read_ok() {
+  local live; live=$(mktemp)
+  b7_read_assignments "$TABLE_SCOPE" "$live" || { rm -f "$live"; say no; return 0; }
+  "$PY" -I -c '
+import json,sys
+rows=json.load(open(sys.argv[1])); owner,scope=sys.argv[2:4]; roles=sys.argv[4:]
+print("yes" if any(r.get("principalId")==owner and any(str(r.get("roleDefinitionId","")).endswith("/"+x) for x in roles)
+                   and r.get("scope")==scope and not r.get("condition") for r in rows) else "no")' "$live" "$OWNER" "$TABLE_SCOPE" "$TABLE_ROLE_ID" "$TABLE_READER_ROLE_ID"
+  rm -f "$live"
+}
+# Get Container Properties (the private-container check) needs .../blobServices/containers/read, which the
+# blob-data-only window roles do not grant. It must come from an EXISTING unconditional assignment of the
+# owner at or above the container (Scott: subscription Owner, action "*"). Nothing is granted here.
+# Prints "yes <role name>" or "no".
+b7_container_read_ok() {
+  local inh defs; inh=$(mktemp); defs=$(mktemp)
+  "$AZ" role assignment list --assignee "$OWNER" --scope "$CONTAINER_SCOPE" --include-inherited -o json > "$inh" 2>/dev/null \
+    || { rm -f "$inh" "$defs"; say no; return 0; }
+  : > "$defs"
+  local id
+  for id in $("$PY" -I -c '
+import json,sys
+for r in json.load(open(sys.argv[1])):
+    if r.get("principalId")==sys.argv[2] and not r.get("condition") and (sys.argv[3]+"/").startswith(r.get("scope","")+"/"):
+        print(str(r.get("roleDefinitionId","")).rsplit("/",1)[-1])' "$inh" "$OWNER" "$CONTAINER_SCOPE" | sort -u); do
+    [[ "$id" =~ ^[0-9a-fA-F-]{36}$ ]] || continue
+    "$AZ" role definition list --name "$id" -o json >> "$defs" 2>/dev/null || true
+    echo >> "$defs"
+  done
+  "$PY" -I -c '
+import json,sys,fnmatch
+want="microsoft.storage/storageaccounts/blobservices/containers/read"
+text=open(sys.argv[1]).read(); dec=json.JSONDecoder(); i=0; ok=None
+while i < len(text):
+    while i < len(text) and text[i].isspace(): i+=1
+    if i >= len(text): break
+    try: obj, i = dec.raw_decode(text, i)
+    except ValueError: break
+    for d in (obj if isinstance(obj, list) else [obj]):
+        for p in d.get("permissions") or []:
+            acts=[a.lower() for a in p.get("actions") or []]; nots=[a.lower() for a in p.get("notActions") or []]
+            if any(fnmatch.fnmatchcase(want,a) for a in acts) and not any(fnmatch.fnmatchcase(want,n) for n in nots):
+                ok = ok or d.get("roleName")
+print("yes "+ok if ok else "no")' "$defs"
+  rm -f "$inh" "$defs"
+}

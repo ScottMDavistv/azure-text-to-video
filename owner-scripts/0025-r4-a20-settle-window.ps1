@@ -29,14 +29,14 @@ param([string] $Approve = '', [ValidateRange(1, 2)] [int] $Hours = 1, [switch] $
 # here, written to CLEANUP-PENDING.txt BEFORE the grant call, and bound through grant, settle, remove, closure.
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Bundle = 'r4-b7\r4-b7-backend-4d5ef7b.tar.gz'
+$Bundle = 'r4-b7\r4-b7-backend-de0e048.tar.gz'
 $CleanupPins = @{
   'r4-b7\b7-role.sh' = 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88'
-  'r4-b7\b7-common.sh' = 'f1e99af66efec957d25fb686f15e740b6772341e5239b91b38a752c51dabfc8a'
+  'r4-b7\b7-common.sh' = 'be9a46a1f4b755582db160472dad8ce5a388e6324629075ad847e39ed743a4c6'
 }
 $SettlePins = @{
-  'r4-b7\b7-wsl.sh' = 'ea9a29cbbc09350038d2f8d4be0565c760d71e5fa372157bddc292fc0cc310bc'
-  'r4-b7\r4-b7-backend-4d5ef7b.tar.gz' = '090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade'
+  'r4-b7\b7-wsl.sh' = '880c93dd9f4ec2478ddc0df077c4566153047088c50226dfb27db29cc19b7993'
+  'r4-b7\r4-b7-backend-de0e048.tar.gz' = 'ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963
 $here = $PSScriptRoot

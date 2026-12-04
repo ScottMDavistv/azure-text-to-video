@@ -87,11 +87,14 @@ for f in sys.argv[1:]:
         print(" ", r.get("roleDefinitionName"), "|", r.get("scope"), "| condition" if r.get("condition") else "")' \
   "$EVID/b7-role-assignments.json" "$EVID/b7-role-assignments-child-scopes.json"
 table_ok=$(b7_table_role_ok)
+cread=$(b7_container_read_ok)
 grant=$(b7_check_receipt)
+say "container metadata read on oneclip-pilot (existing unconditional role, not the window grant): $cread"
 say "table write role on VideoJobs (owner, exact scope, unconditional): $table_ok"
 say "window grant on oneclip-pilot ($ROLE_NAME; exact ID, role, scope, condition, version): $grant"
 if [ "$MODE" = collect ] || [ "$MODE" = settle ]; then
   [ "$table_ok" = yes ] || stop "no unconditional Storage Table Data Contributor for the owner on VideoJobs"
+  case "$cread" in yes*) ;; *) stop "no existing role gives the owner containers/read on oneclip-pilot (needed for the private-container check)";; esac
   case "$grant" in
     ok*) left=${grant##* }; [ "$left" -ge 15 ] || stop "window grant has under 15 minutes left"
          WINDOW_DEADLINE=$(set -- $grant; echo "$2")     # v8: carried into settle (--not-after)

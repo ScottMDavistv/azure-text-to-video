@@ -22,14 +22,15 @@ param([string] $Approve = '', [ValidateRange(1, 2)] [int] $Hours = 1, [switch] $
 # written to CLEANUP-PENDING.txt BEFORE the grant call, and bound through grant, playback, remove, closure.
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Bundle = 'r4-b7\r4-b7-backend-4d5ef7b.tar.gz'
+$Bundle = 'r4-b7\r4-b7-backend-de0e048.tar.gz'
 $CleanupPins = @{
   'r4-b7\b7-role.sh' = 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88'
-  'r4-b7\b7-common.sh' = 'f1e99af66efec957d25fb686f15e740b6772341e5239b91b38a752c51dabfc8a'
+  'r4-b7\b7-common.sh' = 'be9a46a1f4b755582db160472dad8ce5a388e6324629075ad847e39ed743a4c6'
 }
+$PilotJob = 'bedab896-f256-52ca-a017-7231c9c48009'
 $CheckPins = @{
-  'r4-b7\b7-playback.sh' = '17b08d9604e709aea7caa50d2cd1d26aa6c79b3c732d6aee6cb381331d9ecf6a'
-  'r4-b7\r4-b7-backend-4d5ef7b.tar.gz' = '090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade'
+  'r4-b7\b7-playback.sh' = 'f7068cd2f5bb6a84604cb946695d985e9269cf7da561170aa54648b44808373d'
+  'r4-b7\r4-b7-backend-de0e048.tar.gz' = 'ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb'
 }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
@@ -135,6 +136,19 @@ try {
     $out | Where-Object { -not (Test-Secret $_) } | Set-Content -LiteralPath $log -Encoding UTF8
     "exit=$check" | Add-Content -LiteralPath $log -Encoding UTF8
     Note "step 3-playback (check): exit $check"
+    # Review 7: exit 0 alone is not enough. The receipt must be a PASS for the pinned job, all five checks.
+    if ($check -eq 0) {
+      $rcpt = Join-Path $evid 'b7-playback-result.json'
+      $okReceipt = $false
+      try {
+        $lines = @(Get-Content -LiteralPath $rcpt -ErrorAction Stop | Where-Object { $_.Trim() -like '{*' })
+        $r = $lines[-1] | ConvertFrom-Json
+        $names = @($r.checks | ForEach-Object { $_.check }) -join ','
+        $states = @($r.checks | Where-Object { $_.state -ne 'pass' }).Count
+        $okReceipt = ($r.result -ceq 'PASS' -and $r.job_id -ceq $PilotJob -and $names -ceq 'job,intent,settlement,artifact,anonymous' -and $states -eq 0 -and $r.writes -eq 0)
+      } catch { $okReceipt = $false }
+      if (-not $okReceipt) { Note 'playback exited 0 but its receipt is missing, malformed or not a PASS for the pinned job: not a PASS'; $check = 78 }
+    }
   } else {
     Note "grant did not complete (exit $grant): playback check skipped"
   }

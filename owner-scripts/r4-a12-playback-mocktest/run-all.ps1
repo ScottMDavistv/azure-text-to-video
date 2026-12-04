@@ -26,6 +26,9 @@ $g = '9db3778e-3f07-45e0-b74d-35b876bf702c'
 $cases = @(
   @('ok', 0, $all, 'planned', $false), @('hours-2', 0, $all, 'planned', $false), @('check-fail', 78, $all, 'planned', $false),
   @('check-throws', 1, $all, 'planned', $false),
+  @('receipt-missing', 78, $all, 'planned', $false), @('receipt-malformed', 78, $all, 'planned', $false),
+  @('receipt-other-job', 78, $all, 'planned', $false), @('receipt-unverified', 78, $all, 'planned', $false),
+  @('receipt-one-check-short', 78, $all, 'planned', $false),
   @('remove-reconcile', 75, $all, 'planned', $true), @('remove-fail', 78, $all, 'planned', $true),
   @('remove-no-closure', 78, $all, 'planned', $true), @('closure-mismatch', 78, $all, 'planned', $true),
   @('define-fail', 78, 'define-reader', '', $false),
@@ -46,13 +49,13 @@ foreach ($c in $cases) {
   if (Test-Path $work) { Remove-Item -LiteralPath $work -Recurse -Force }
   $ps = Join-Path $work 'Powershell Scripts'; New-Item -ItemType Directory -Path (Join-Path $ps 'r4-b7') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0026-r4-a12-playback-window.ps1') -Destination $ps
-  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-playback.sh', 'r4-b7-backend-4d5ef7b.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
+  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-playback.sh', 'r4-b7-backend-de0e048.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
   switch ($name) {
     'role-tampered'   { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
     'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
     'playback-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') -Value '# extra' }
-    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-4d5ef7b.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-4d5ef7b.tar.gz'), $b) }
-    'remove-only-no-bundle' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-4d5ef7b.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') }
+    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-de0e048.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-de0e048.tar.gz'), $b) }
+    'remove-only-no-bundle' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-de0e048.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') }
   }
   $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Scenario {1} -Work "{2}"' -f (Join-Path $here 'run-scenario.ps1'), $name, $work
   $out = Join-Path $results "$name.txt"
@@ -86,8 +89,8 @@ foreach ($c in $cases) {
       $ca = @($call.TrimEnd() -split "\r?\n")
       $m = $ca[11]
       if ($ca[10] -like '*/b7-playback.sh') {
-        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-4d5ef7b.tar.gz" -or
-            $ca[12] -cne '090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade' -or
+        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-de0e048.tar.gz" -or
+            $ca[12] -cne 'ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb' -or
             $ca[13] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-[0-9a-f]{8}/3-playback$') -or $ca.Count -ne 15) { $problems += "playback args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
       } else {
         if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-role.sh" -or $ca[12] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-[0-9a-f]{8}/\d-\w+$')) { $problems += "role args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }

@@ -192,3 +192,14 @@
 - **`ev-role.sh`** is `b7-role.sh` v15 with the scope, state folder and cross-window check overridden after sourcing the unchanged `b7-common.sh`, and no define mode. **`ev-upload.sh`** holds the container and upload modes. Both share `~/.r4-b7-window.lock`. An evidence grant is refused while any B7 receipt is open.
 - **Tests:** `test-runners.sh` E1–E15 (the fake az adds container and blob commands); PC harness `r4-r3-evidence-mocktest` 28/28.
 - **Residual:** `b7-role.sh` (unchanged, pinned) does not look at `~/r4-ev`, so a B7 grant is not refused while an evidence receipt is open. The shared lock still serializes every step, and the windows are run one at a time by Scott.
+
+## v18 (A20.5 review 7 on cdd6ccc: 1 High, 5 Mediums, 2 Lows): round 8
+- **Bundle:** 0025 and 0026 pin `r4-b7-backend-de0e048.tar.gz`, sha256 `ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb`.
+- **`b7-common.sh` v14:**
+  - `b7_container_read_ok`: an existing unconditional role at or above `oneclip-pilot` whose actions cover `blobServices/containers/read`. That covers Get Container Properties; Scott has subscription Owner. Nothing is granted.
+  - `b7_table_read_ok`: Table Data Reader or Contributor.
+- **`b7-wsl.sh`:** settle and collect require container read.
+- **`b7-playback.sh` v2:** container read, table read, and `--not-after` passed through.
+- **0026:** requires a PASS receipt for the pinned job, with all five checks, before exit 0.
+- **Harness:** five receipt cases; 32/32.
+- **Retired:** 0023 and 0024 and the `r4-b7-mocktest` harness still pin `b7-common.sh` v13, so they now refuse to run. They're done and must not be rerun.

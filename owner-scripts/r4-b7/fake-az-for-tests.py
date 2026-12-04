@@ -21,12 +21,12 @@ elif args[:1] == ['login']: open(D + '/loggedin', 'w').close()
 elif args[:2] == ['account', 'set']: pass
 elif args[:3] == ['ad', 'signed-in-user', 'show']: print(OWNER)
 elif args[:3] == ['role', 'definition', 'list']:
-    rows = [r for r in roles if r['roleName'] == opt('--name')]
+    rows = [r for r in roles if r['roleName'] == opt('--name') or r['name'] == opt('--name')]
     if '--query' in args: print(len(rows))
     else: print(json.dumps(rows))
 elif args[:3] == ['role', 'definition', 'create']:
     d = json.load(open(opt('--role-definition')[1:]))
-    name = '11111111-aaaa-4bbb-8ccc-%012d' % (len(roles) + 1)
+    name = '11111111-aaaa-4bbb-8ccc-%012d' % (sum(1 for r in roles if r.get('roleType') == 'CustomRole') + 1)
     if fault('define-wrong'): d['DataActions'] = d['DataActions'] + ['Microsoft.Storage/storageAccounts/blobServices/containers/blobs/delete']
     roles.append({'name': name, 'roleName': d['Name'], 'roleType': 'CustomRole', 'assignableScopes': d['AssignableScopes'],
                   'permissions': [{'actions': d['Actions'], 'notActions': d['NotActions'], 'dataActions': d['DataActions'], 'notDataActions': d['NotDataActions']}]})
@@ -37,6 +37,8 @@ elif args[:3] == ['role', 'assignment', 'list']:
     if '--all' in args: rows = st
     elif '--include-inherited' in args: rows = [r for r in st if r['scope'] == sc or sc.startswith(r['scope'] + '/')]
     else: rows = [r for r in st if r['scope'] == sc]
+    if opt('--assignee'): rows = [r for r in rows if r.get('principalId') == opt('--assignee')]
+    if 'no-owner-read' in faults: rows = [r for r in rows if not r.get('roleDefinitionId', '').endswith('8e3af657-a8ff-443c-a75c-2fe8c4bcb635')]
     print(json.dumps(rows))
 elif args[:3] == ['role', 'assignment', 'create']:
     if fault('create-fail'): sys.exit(1)
