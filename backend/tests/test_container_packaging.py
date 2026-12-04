@@ -43,7 +43,7 @@ def payload(dockerfile):
         *sources, dest = copy.split()
         assert dest in {".", "./"} and sources
         for source in sources:
-            assert source in {"requirements.txt", "worker-requirements.lock", "*.py"} or (
+            assert source in {"requirements.txt", "api-requirements.lock", "worker-requirements.lock", "*.py"} or (
                 source.endswith(".py") and source[:-3].isidentifier())
             matches = sorted(BACKEND.glob(source))
             assert matches, f"{dockerfile.name}: empty COPY source {source}"
@@ -72,7 +72,7 @@ def imports(path):
 def test_runtime_imports_are_in_copy_payload(recipe):
     packaged = payload(BACKEND / recipe)
     entrypoint = "main.py" if recipe == "Dockerfile" else "worker_runtime.py"
-    deps = "requirements.txt" if recipe == "Dockerfile" else "worker-requirements.lock"
+    deps = "api-requirements.lock" if recipe == "Dockerfile" else "worker-requirements.lock"
     assert {deps, entrypoint} <= packaged.keys()
     local_modules = {path.stem for path in BACKEND.glob("*.py")}
     missing = {(path.name, mod) for path in packaged.values() if path.suffix == ".py"
@@ -601,3 +601,31 @@ def test_smoke_script_reaches_the_container_on_stdin_not_a_bind_mount():
     assert "docker run --rm -i --network none --user 10001:10001 --read-only --tmpfs /tmp" in script
     smoke = (BACKEND.parent / "scripts" / "worker_local_smoke.py").read_text()
     assert "__file__" not in smoke and "sys.stdin" not in smoke   # safe to run as `python -`
+
+
+
+def test_api_image_is_pinned_like_the_worker():
+    # R4 A25: same amd64 base manifest digest as the worker, hash-locked wheels only.
+    api = (BACKEND / "Dockerfile").read_text()
+    worker = (BACKEND / "Dockerfile.worker").read_text()
+    base = [l for l in worker.splitlines() if l.startswith("FROM ")]
+    assert [l for l in api.splitlines() if l.startswith("FROM ")] == base
+    assert "--require-hashes --only-binary=:all: --no-deps -r api-requirements.lock" in api
+    assert "requirements.txt" not in "\n".join(instructions(BACKEND / "Dockerfile", "COPY"))
+    lock_text = (BACKEND / "api-requirements.lock").read_text()
+    lock = dict(line.split(" ")[0].split("==") for line in lock_text.splitlines()
+                if line and not line.startswith(("#", " ")))
+    assert all(len(h) == 64 for h in __import__("re").findall(r"--hash=sha256:([0-9a-f]+)", lock_text))
+    assert lock_text.count("--hash=sha256:") == len(lock)
+    pins = {}
+    for line in (BACKEND / "requirements.txt").read_text().split():
+        if "==" in line:
+            name, version = line.split("==")
+            pins[name.lower().replace("_", "-").replace(".", "-")] = version
+    test_only = {"pytest", "pluggy", "iniconfig", "pygments"}
+    assert not test_only & lock.keys()  # test tooling never ships in the API image
+    for name, version in pins.items():
+        if name not in test_only:
+            assert lock.get(name) == version, name
+    assert "USER 10001:10001" in api
+    assert "fal-client" in lock  # range-pinned in requirements.txt, exact in the lock
