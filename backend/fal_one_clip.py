@@ -12,6 +12,7 @@ from fal_safe_submission import submit_once
 from provider_submission_ledger import read_intent
 from fal_budget_guard import verify_job_reservation
 from finance_controls import audit, check_id, commit, create, load, now, replace
+from paid_admission import is_legacy_reservation
 from worker_readiness import require_one_clip_readiness
 
 PROFILE = 'wan26-single-5s-720p-v1'
@@ -58,7 +59,10 @@ def reservation_covers_profile(finance_table, job_id, project_id):
     """Open USD reservation for this exact job and project, covering the pinned cost."""
     row = load(finance_table, 'reservation:' + job_id)
     amount = row.get('reservedCents')
+    # A Studio paid admission (any paid-duration field) never funds a one-clip POST;
+    # same predicate as settlement (ChatGPT a21-a23 round 1, M4).
     return (row.get('currency') == 'USD' and row.get('state') == 'reserved'
+            and is_legacy_reservation(row)
             and type(amount) is int and amount >= PROFILE_COST_CENTS
             and verify_job_reservation(finance_table, job_id, project_id) is True)
 
@@ -75,6 +79,7 @@ def fence_reservation_for_submit(finance_table, job_id, project_id):
     if not (row.get('currency') == 'USD' and row.get('state') == 'reserved'
             and row.get('projectId') == project_id and type(amount) is int
             and amount >= PROFILE_COST_CENTS and not row.get('submissionFence')
+            and is_legacy_reservation(row)
             and verify_job_reservation(finance_table, job_id, project_id) is True):
         return False
     from uuid import uuid4

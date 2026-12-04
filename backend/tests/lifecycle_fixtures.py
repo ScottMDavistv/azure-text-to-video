@@ -16,6 +16,19 @@ class Table:
             key=(entity['PartitionKey'],entity['RowKey'])
             if key in self.rows:raise ResourceExistsError('exists')
             self.rows[key]=copy.deepcopy(entity);self.tags[key]=1
+    def submit_transaction(self,operations):
+        # Entity-group transaction (Studio duplicate-prompt claim + job): all or nothing.
+        from azure.data.tables import TableTransactionError
+        with self.lock:
+            for op in operations:
+                key=(op[1]['PartitionKey'],op[1]['RowKey'])
+                ok = key not in self.rows if op[0]=='create' else (
+                    key in self.rows and str(self.tags[key])==str(op[2]['etag']))
+                if not ok:
+                    error=TableTransactionError(message='conflict');error.status_code=409;raise error
+            for op in operations:
+                key=(op[1]['PartitionKey'],op[1]['RowKey'])
+                self.rows[key]=copy.deepcopy(op[1]);self.tags[key]=self.tags.get(key,0)+1
     def get_entity(self,partition_key,row_key):
         with self.lock:
             key=(partition_key,row_key)
@@ -32,7 +45,7 @@ class Table:
     def query_entities(self,query_filter,**kwargs):
         import re
         cursor=re.search("RowKey gt '([^']+)'",query_filter)
-        return iter([self.get_entity(*key) for key in sorted(self.rows) if key[0]=='video' and self.rows[key]['status']=='queued' and (not cursor or key[1]>cursor.group(1))])
+        return iter([self.get_entity(*key) for key in sorted(self.rows) if key[0]=='video' and self.rows[key].get('status')=='queued' and (not cursor or key[1]>cursor.group(1))])
 
 class Container:
     def __init__(self):self.blobs={};self.public=None;self.lose_upload=False;self.uploads=0

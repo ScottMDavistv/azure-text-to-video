@@ -324,7 +324,8 @@ def journey(ports, worker, directory):
 
         project, owner, member, nonmember = (str(uuid4()) for _ in range(4))
         create_project(table, Project(project, "Packaging fixture", owner))
-        add_membership(table, project, member, ProjectRole.MEMBER)
+        # R4 A21-H1: Studio routes are owner-only, so the fixture caller is an owner.
+        add_membership(table, project, member, ProjectRole.OWNER)
         identities = {"fixture-member": member, "fixture-nonmember": nonmember}
 
         def verify_fixture(token, store):
@@ -341,9 +342,17 @@ def journey(ports, worker, directory):
         with TestClient(app) as client:
             created = client.post(f"/projects/{project}/jobs", headers=member_header,
                                   json={"prompt": "A quiet lake at dawn"})
-            assert created.status_code == 201 and created.json()["status"] == "created"
-            job = created.json()["job_id"]
+            # R4 A22: a new request is a draft; only an exact confirmation makes it queueable.
+            assert created.status_code == 201 and created.json()["status"] == "draft"
+            draft = created.json()
+            job = draft["job_id"]
             route = f"/projects/{project}/jobs/{job}"
+            assert client.post(route + "/queue", headers=member_header).status_code == 409
+            assert len(queue.peek_messages()) == 0
+            confirmed = client.post(route + "/confirm", headers=member_header, json={
+                key: draft[key] for key in ("prompt_sha256", "profile", "duration_s",
+                                            "estimated_cents", "draft_version")})
+            assert confirmed.status_code == 200 and confirmed.json()["status"] == "created"
             queued = client.post(route + "/queue", headers=member_header)
             assert queued.status_code == 200
             assert queued.json() == {"job_id": job, "status": "queued", "dispatched": True}
@@ -360,8 +369,12 @@ def journey(ports, worker, directory):
                                  text=True, timeout=120, check=True)
             assert ran.stdout.strip() == "acknowledged"
             assert len(queue.peek_messages()) == 0
-            assert sum(1 for _ in table.query_entities("PartitionKey eq 'video'")) == 1
-            key = f"renders/{job}.mp4"
+            assert sum(1 for _ in table.query_entities("PartitionKey eq 'video' and RowKey lt '~'")) == 1
+            # Synthetic attempts are fenced (main 9dcd6d7): the artifact lives at the
+            # attempt-scoped name recorded on the job row.
+            done = table.get_entity("video", job)
+            key = f"renders/{job}/attempts/{done['executionAttemptId']}.mp4"
+            assert done["blobName"] == key
             assert list(container.list_blob_names()) == [key]
             stored_blob = container.get_blob_client(key)
 
@@ -400,8 +413,8 @@ def journey(ports, worker, directory):
         subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-nostdin", "-i", str(mp4),
                         "-map", "0:v:0", "-map", "0:a:0", "-f", "null", "-"],
                        check=True, timeout=60)
-        print("member create/queue 201/200; default no consumption; explicit --once acknowledged one job")
-        print("status/metadata/bytes: member 200/200/200, nonmember 403/403/403, signed-out 401/401/401")
+        print("owner create(draft)/confirm/queue 201/200/200; draft queue 409; default no consumption; explicit --once acknowledged one job")
+        print("status/metadata/bytes: owner 200/200/200, nonmember 403/403/403, signed-out 401/401/401")
         print(f"private MP4 {duration:.3f}s, H.264/AAC fully decoded, delivered/stored SHA-256 matched")
 
 

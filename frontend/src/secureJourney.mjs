@@ -1,7 +1,7 @@
 // Entra-backed video API client. No token persistence or service credentials.
 // Caller must acquire a fresh delegated token for each request.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const STATES = new Set(['created', 'queued', 'processing', 'completed', 'failed', 'cancelled'])
+const STATES = new Set(['draft', 'created', 'queued', 'processing', 'completed', 'failed', 'cancelled'])
 
 export class VideoApiError extends Error {
   constructor(status, message) {
@@ -22,6 +22,17 @@ export function validateJob(data) {
   if (!data || !UUID.test(data.job_id) || !STATES.has(data.status) ||
       typeof data.prompt !== 'string' || typeof data.created_at !== 'string') {
     throw new VideoApiError(502, 'Unexpected API job response.')
+  }
+  return data
+}
+
+export function validateDraft(data) {
+  validateJob(data)
+  if (data.status !== 'draft' || !/^[0-9a-f]{64}$/.test(data.prompt_sha256 ?? '') ||
+      !Number.isSafeInteger(data.draft_version) || data.draft_version < 1 ||
+      typeof data.profile !== 'string' || !Number.isSafeInteger(data.duration_s) ||
+      !Number.isSafeInteger(data.estimated_cents) || data.estimated_cents < 0) {
+    throw new VideoApiError(502, 'Unexpected draft response.')
   }
   return data
 }
@@ -61,6 +72,28 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
     if (!response.ok) {
+      // Scott 2026-12-02: a definite "you sent this exact prompt moments ago"
+      // answer. Only the fixed code, an earlier job ID and a seconds count are
+      // read from the body; nothing else is echoed.
+      if (response.status === 409 && method === 'POST') {
+        let detail = null
+        try { detail = (await response.json())?.detail } catch { detail = null }
+        if (detail?.code === 'duplicate_check_contention') {
+          // R4-03: a definite no-write for this request; safe to try again.
+          const contention = new VideoApiError(409, 'Another request for this prompt is in progress. This attempt created nothing; try again.')
+          contention.contention = true
+          throw contention
+        }
+        // R4-16: the guard is 60 s; anything else is not a valid answer.
+        if (detail?.code === 'duplicate_recent_prompt' && UUID.test(detail.job_id ?? '') &&
+            Number.isSafeInteger(detail.seconds_ago) && detail.seconds_ago >= 0 && detail.seconds_ago < 60 &&
+            detail.window_seconds === 60) {
+          const duplicate = new VideoApiError(409,
+            `You sent this exact prompt ${detail.seconds_ago} seconds ago. Nothing new was created.`)
+          duplicate.duplicate = { job_id: detail.job_id, seconds_ago: detail.seconds_ago }
+          throw duplicate
+        }
+      }
       // Do not echo server error bodies that might include sensitive records.
       const messages = {
         401: 'Sign in again to access this project.',
@@ -143,25 +176,35 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     (jobId ? '/' + validateProjectId(jobId) : '')
 
   return {
-    async submit(projectId, prompt, signal, operationId) {
+    // R4: a fresh create must come back as a draft. Only an explicit recovery
+    // replay (recovery: true) may return an already-confirmed job.
+    async submit(projectId, prompt, signal, operationId, { recovery = false, confirmDuplicate = false } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length < 1 ||
-          prompt.trim().length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
+          prompt.length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
       const operation = operationId === undefined ? undefined : validateProjectId(operationId)
       // Reuse an operation only through an explicit caller action, never automatically.
       let dispatched = false
       try {
         const job = validateJob(await request(path(projectId), {
-          method: 'POST', body: { prompt: prompt.trim(),
-            ...(operation === undefined ? {} : { operation_id: operation }) }, signal,
+          // R4 A21/A22: send exactly what the owner wrote; the server stores it unchanged.
+          method: 'POST', body: { prompt,
+            ...(operation === undefined ? {} : { operation_id: operation }),
+            ...(confirmDuplicate === true ? { confirm_duplicate: true } : {}) }, signal,
           onDispatch: () => { dispatched = true },
         }))
-        if (operation !== undefined && job.prompt !== prompt.trim()) {
+        if (!recovery) validateDraft(job)
+        // A recovery replay is matched on the server by the immutable creation
+        // fingerprint, so a draft revised since creation (draft_version > 1)
+        // legitimately carries newer text; the owner reviews it again.
+        const revisedSince = recovery && Number.isSafeInteger(job.draft_version) && job.draft_version > 1
+        if (job.prompt !== prompt && !revisedSince) {
           throw new VideoApiError(502, 'Creation response does not match the submitted prompt.')
         }
         return job
       } catch (error) {
         const refused = error instanceof VideoApiError &&
-          [400, 401, 403, 404, 413, 422].includes(error.status)
+          ([400, 401, 403, 404, 413, 422].includes(error.status) || error.duplicate !== undefined ||
+           error.contention === true)
         if (dispatched && !refused) {
           const unknown = new VideoApiError(error instanceof VideoApiError ? error.status : 0,
             'Creation outcome unknown. A job may have been saved, but no confirmed job ID was received. Do not submit again or reload to retry. Ask an authorized operator to reconcile this project before creating a replacement.')
@@ -170,6 +213,49 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         }
         throw error
       }
+    },
+    // R4 A22: server-side draft revision. Nothing queues.
+    // The current profile and duration are always resent, so a prompt edit can
+    // never silently change them.
+    async reviseDraft(projectId, draft, prompt, signal) {
+      validateDraft(draft)
+      if (typeof prompt !== 'string' || prompt.trim().length < 1 || prompt.length > 2000) {
+        throw new VideoApiError(422, 'Enter 1–2,000 characters.')
+      }
+      const job = validateDraft(await request(path(projectId, draft.job_id) + '/draft', {
+        method: 'PUT', signal, body: { prompt, profile: draft.profile, duration_s: draft.duration_s,
+          expected_draft_version: draft.draft_version } }))
+      if (job.job_id !== draft.job_id || job.prompt !== prompt ||
+          job.profile !== draft.profile || job.duration_s !== draft.duration_s ||
+          job.draft_version !== draft.draft_version + 1) {
+        throw new VideoApiError(502, 'Unexpected draft response.')
+      }
+      return job
+    },
+    // R4 A22: confirm exactly what the owner saw. Confirming never queues.
+    async confirm(projectId, draft, signal) {
+      validateDraft(draft)
+      const job = validateJob(await request(path(projectId, draft.job_id) + '/confirm', {
+        method: 'POST', signal, body: {
+          prompt_sha256: draft.prompt_sha256, profile: draft.profile,
+          duration_s: draft.duration_s, estimated_cents: draft.estimated_cents,
+          draft_version: draft.draft_version } }))
+      if (job.job_id !== draft.job_id || job.status !== 'created' || job.prompt_sha256 !== draft.prompt_sha256 ||
+          job.draft_version !== draft.draft_version || job.profile !== draft.profile ||
+          job.duration_s !== draft.duration_s || job.estimated_cents !== draft.estimated_cents) {
+        throw new VideoApiError(502, 'Unexpected confirmation response.')
+      }
+      return job
+    },
+    // R4 A21 (verdict L7): project-approved vocabulary, read-only, owner-only.
+    async vocabulary(projectId, signal) {
+      const result = await request('/projects/' + validateProjectId(projectId) + '/vocabulary', { signal })
+      if (!result || !Array.isArray(result.terms) || result.terms.length > 200 ||
+          result.terms.some(term => typeof term !== 'string' || !term.trim() || term.length > 80) ||
+          (result.source !== 'project' && result.source !== 'none')) {
+        throw new VideoApiError(502, 'Unexpected vocabulary response.')
+      }
+      return result.terms
     },
     async queue(projectId, jobId, signal) {
       const result = await request(path(projectId, jobId) + '/queue', { method: 'POST', signal })

@@ -28,7 +28,7 @@ def test_same_session_denied_after_exact_membership_removed(monkeypatch, endpoin
     monkeypatch.setenv('VIDEO_RENDER_PROVIDER', 'disabled')
     rows = {
         ('projects', PID): {'RowKey': PID, 'name': 'Fixture', 'ownerId': UID, 'status': 'active'},
-        (f'project-members:{PID}', f'member:{UID}'): {'role': 'member'},
+        (f'project-members:{PID}', f'member:{UID}'): {'role': 'owner'},
         (f'project-members:{OTHER}', f'member:{UID}'): {'role': 'owner'},
         ('video', JID): {'RowKey': JID, 'projectId': PID, 'createdBy': UID,
                         'status': 'completed', 'prompt': 'Test', 'createdAt': '2026-11-27T00:00:00Z'},

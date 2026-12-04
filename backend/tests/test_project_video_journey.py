@@ -1,4 +1,5 @@
 """Regression tests for project- and owner-scoped Entra browser workflow."""
+from project_models import ProjectRole
 from unittest.mock import patch, MagicMock
 from uuid import uuid4
 import pytest
@@ -16,7 +17,11 @@ def record(owner=UID, project=PID, state="completed"):
     return {"PartitionKey": "video", "RowKey": JID, "prompt": "Morning light",
             "createdAt": "2026-11-16T00:00:00Z", "status": state,
             "createdBy": owner, "projectId": project,
-            "dispatchQueueType": "synthetic"}
+            "dispatchQueueType": "synthetic",
+            # R4: a persisted owner confirmation of this exact prompt and plan.
+            "profile": "synthetic-300s", "durationSeconds": 300, "estimatedCents": 0,
+            "promptSha256": __import__("hashlib").sha256(b"Morning light").hexdigest(),
+            "confirmedAt": "2026-11-16T00:00:01Z"}
 
 @pytest.fixture
 def enabled(monkeypatch):
@@ -54,25 +59,29 @@ def test_non_member_cannot_create_or_access_jobs(enabled):
 def test_cross_user_cross_project_or_legacy_jobs_hidden(enabled, owner, project):
     table = MagicMock()
     table.get_entity.return_value = record(owner=owner, project=project)
-    with patch.object(routes, "require_project_role"), \
+    with patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          pytest.raises(HTTPException) as error:
         routes.authorized_job(table, PID, JID, ACTOR)
     assert error.value.status_code == 404
 
 def test_authorized_creation_records_server_identity_not_caller_fields(enabled):
+    from azure.core.exceptions import ResourceNotFoundError
     table = MagicMock()
+    table.get_entity.side_effect = ResourceNotFoundError("no earlier claim")  # duplicate guard
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"):
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER):
         response = routes.create_project_job(
             PID, routes.PromptRequest(prompt="  Morning light  "),
             authorization="Bearer signed")
-    entity = table.create_entity.call_args.kwargs["entity"]
+    [operations] = [c.args[0] for c in table.submit_transaction.call_args_list]
+    [entity] = [op[1] for op in operations if not op[1]["RowKey"].startswith("~")]
     assert entity["createdBy"] == UID
     assert entity["projectId"] == PID
-    assert entity["prompt"] == "Morning light"
+    # R4 A21/A22: exact text stored, starts as a draft.
+    assert entity["prompt"] == "  Morning light  "
     assert entity["dispatchQueueType"] == "synthetic"
-    assert response["status"] == "created"
+    assert response["status"] == "draft"
     assert "createdBy" not in response
 
 def test_queue_requires_synthetic_enabled_and_never_paid(enabled, monkeypatch):
@@ -82,7 +91,7 @@ def test_queue_requires_synthetic_enabled_and_never_paid(enabled, monkeypatch):
     monkeypatch.setenv("VIDEO_RENDER_PROVIDER", "fal")
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"), \
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          patch("jobs.transition_job") as transition:
         with pytest.raises(HTTPException) as e:
             routes.queue_project_job(PID, JID, authorization="Bearer signed")
@@ -95,7 +104,7 @@ def test_download_disabled_even_for_owner(enabled, monkeypatch):
     table.get_entity.return_value = record()
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"), \
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          patch.object(routes, "get_video_resource") as video:
         with pytest.raises(HTTPException) as e:
             routes.project_video_metadata(PID, JID, authorization="Bearer signed")
@@ -108,7 +117,7 @@ def test_cross_owner_download_never_touches_blob(enabled, monkeypatch):
     table.get_entity.return_value = record(owner=OTHER)
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"), \
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          patch.object(routes, "get_video_resource") as video:
         with pytest.raises(HTTPException) as e:
             routes.project_video_download(PID, JID, authorization="Bearer signed")
@@ -121,7 +130,7 @@ def test_owner_metadata_uses_private_project_download_path(enabled, monkeypatch)
     table.get_entity.return_value = record()
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"), \
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          patch.object(routes, "get_video_resource", return_value={"size_bytes": 1024}):
         data = routes.project_video_metadata(PID, JID, authorization="Bearer signed")
     assert data["available"] is True
@@ -143,7 +152,7 @@ def test_private_video_not_exposed_before_completed_even_to_owner(enabled, monke
     table.get_entity.return_value = record(state="processing")
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"), \
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          patch.object(routes, "get_video_resource") as video:
         with pytest.raises(HTTPException) as e:
             routes.project_video_metadata(PID, JID, authorization="Bearer signed")
@@ -174,7 +183,7 @@ def test_revoked_membership_denies_status_queue_and_blob(enabled, monkeypatch):
 def test_noncanonical_or_cross_project_row_not_accessible(enabled):
     table = MagicMock()
     table.get_entity.return_value = record(project=OTHER)
-    with patch.object(routes, "require_project_role"), \
+    with patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          pytest.raises(HTTPException) as error:
         routes.authorized_job(table, PID, JID, ACTOR)
     assert error.value.status_code == 404
@@ -228,7 +237,7 @@ def test_private_download_pins_blob_etag_and_exact_size(
     resource = {"size_bytes": 5, "etag": '"expected-etag"', "blob": blob}
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"), \
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          patch.object(routes, "get_video_resource", return_value=resource):
         response = routes.project_video_download(PID, JID,
                                                  authorization="Bearer signed")
@@ -287,7 +296,7 @@ def test_real_rs256_signed_token_through_project_status_route(enabled, monkeypat
                           headers={"kid": "c42-test"})
     with patch("project_oidc.CACHE.get", return_value=key.public_key()), \
          patch.object(routes, "get_jobs_table_client", return_value=table), \
-         patch.object(routes, "require_project_role"), \
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          TestClient(app) as client:
         url = f"/projects/{PID}/jobs/{JID}"
         good = client.get(url, headers={"Authorization": "Bearer " + sign(claims)})
@@ -334,7 +343,7 @@ def test_queue_rejects_unclassified_job_before_state_mutation(enabled, monkeypat
     table.get_entity.return_value = old_job
     with patch.object(routes, "get_jobs_table_client", return_value=table), \
          patch.object(routes, "verify_project_token", return_value=ACTOR), \
-         patch.object(routes, "require_project_role"), \
+         patch.object(routes, "require_project_role", return_value=ProjectRole.OWNER), \
          patch("jobs.transition_job") as transition:
         with pytest.raises(HTTPException) as error:
             routes.queue_project_job(PID, JID, authorization="Bearer signed")
@@ -390,7 +399,7 @@ def test_authorized_http_download_real_resolver_snapshot_and_etag(
             return {"RowKey": PID, "name": "Synthetic project", "ownerId": UID,
                     "status": "active"}
         if (partition_key, row_key) == (f"project-members:{PID}", f"member:{UID}"):
-            return {"role": "member"}
+            return {"role": "owner"}
         assert (partition_key, row_key) == ("video", JID)
         assert reads.count(("video", JID)) == 1  # no resolver re-fetch after authorization
         return snapshot
