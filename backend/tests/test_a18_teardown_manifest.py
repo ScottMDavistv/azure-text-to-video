@@ -504,10 +504,14 @@ def journal(*steps, run=RUN):
             detail.update(readSha256="e" * 64, readAtUtc=at)
         if phase == "done" and len(step) > 3 and step[3] == "unknown" and kind in m.MUTATIONS:
             unknown_by_target[detail["target"]] = detail["attemptId"]
+            if "operationId" not in detail:  # convenience: recorded as never written unless a test says otherwise
+                detail.setdefault("sendState", "unsent")
         if kind == "reconcile" and "attemptId" not in detail:
             detail["attemptId"] = unknown_by_target.get(detail.get("target"), "none")
         if kind == "reconcile" and detail.get("disposition") == "terminal" and "operationId" not in detail:
             detail["operationId"] = f"op-{detail['attemptId']}"
+        if kind == "reconcile" and detail.get("disposition") == "terminal" and "activityLogSha256" not in detail:
+            detail["activityLogSha256"] = "a" * 64  # convenience: a positive activity-log match (R6-01)
         e = {"seq": i, "kind": kind, "phase": phase, "atUtc": at, "detail": detail, "prevSha256": prev}
         if phase == "done":
             e["outcome"] = step[3] if len(step) > 3 else "ok"
@@ -587,7 +591,7 @@ def rollback_steps(upto="studio-restore", quiesce=True, gate_sha=None, head=None
     if gate_sha is None and upto not in ("writer-quiesce", "public-restore"):
         base = (head if head is not None else forward_steps(PLAN0())) + rollback_steps("public-restore", quiesce)
         gate_sha = m.canonical_sha(r_gate(PLAN0(), r_restore(PLAN0(), "public-restored"), base))
-    seq = []
+    seq = [("rollback-start", [("rollback-start", "done", "2026-12-04T11:59:00Z", "ok", {})])]  # R6-02
     if quiesce:
         seq.append(("writer-quiesce", mut("writer-quiesce", "2026-12-04T12:00:00Z", "2026-12-04T12:01:00Z")))
     seq += [("public-restore", mut("public-restore", "2026-12-04T12:03:00Z", "2026-12-04T12:04:00Z")),
@@ -2615,7 +2619,8 @@ def test_r4_09_acr_downgrade_follows_the_teardown_lineage(plan, pre, studio, mut
 
 def test_r4_10_the_stop_time_gates_dispatch(plan):
     journal_refuses(plan, [("apps-apply", "intent", "2026-12-04T21:00:00Z", None, {})], "R4-10")  # exactly at stop
-    m._journal(plan, journal(*mut("public-restore", "2026-12-04T21:30:00Z", "2026-12-04T21:31:00Z")))  # rollback is fine
+    m._journal(plan, journal(("rollback-start", "done", "2026-12-04T21:29:00Z", "ok", {}),
+                             *mut("public-restore", "2026-12-04T21:30:00Z", "2026-12-04T21:31:00Z")))  # rollback is fine
     cap = full_capture(plan)
     cap["observedAtUtc"] = "2026-12-04T21:00:00Z"  # verdict R4-10 reproduction: exactly at the stop time
     with pytest.raises(m.Refused, match="D74"):
@@ -2726,7 +2731,8 @@ def test_r5_01_a_later_success_does_not_settle_an_earlier_attempt(plan, case):
         extra = mut("public-off", "2026-12-04T11:30:00Z", "2026-12-04T11:31:00Z", outcome="unknown",
                     detail={"target": STORAGE_ID}) + \
             mut("public-restore", "2026-12-04T12:03:00Z", "2026-12-04T12:04:00Z", detail={"target": STORAGE_ID})
-        steps = head + extra[:2] + mut("writer-quiesce", "2026-12-04T12:00:00Z", "2026-12-04T12:01:00Z") + extra[2:]
+        steps = head + extra[:2] + [("rollback-start", "done", "2026-12-04T11:59:00Z", "ok", {})] + \
+            mut("writer-quiesce", "2026-12-04T12:00:00Z", "2026-12-04T12:01:00Z") + extra[2:]
     else:  # an unknown apply, then a successful retry of the same deployment
         dep = plan["deployments"]["api"]
         steps = head + mut("apps-apply", "2026-12-04T11:30:00Z", "2026-12-04T11:40:00Z", outcome="unknown",
@@ -2867,7 +2873,7 @@ def test_prereview6_h1_a_reopen_before_any_gate_is_refused(plan):
     """H-1: an old-intake reopen journaled before the quiesce and gate (two live writers) can't be accepted."""
     steps = forward_steps(plan) + mut("old-reopen", "2026-12-04T11:30:00Z", "2026-12-04T11:31:00Z") + \
         rollback_steps("public-restore")
-    with pytest.raises(m.Refused, match="H-1"):
+    with pytest.raises(m.Refused, match="H-1|R6-02"):
         m.gate_old_intake(plan, r_restore(plan, "public-restored"),
                           {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps), **gate_deps(plan)})
 
@@ -2920,3 +2926,125 @@ def test_prereview6_m2_not_sent_deployment_that_exists_holds_the_gate(plan):
               {"attemptId": "r-ns", "target": roles, "readSha256": "f" * 64, "disposition": "not-sent"})]
     js = m._journal(plan, journal(*steps + extra))[0]
     assert m._k(roles) in m._not_sent_deployments(js)
+
+
+# --- Round 7 (verdict on beaf43e, review 6): R6-01..R6-04 and the pre-dispatch stage (Scott: Q1-Q3 yes) ----------
+
+def _unknown_then(plan, done_detail, reconcile_detail):
+    dep = plan["deployments"]["api"]
+    return [("apps-apply", "intent", "2026-12-04T09:00:00Z", None, {"target": dep, "attemptId": "a1"}),
+            ("apps-apply", "done", "2026-12-04T09:20:00Z", "unknown",
+             {"target": dep, "attemptId": "a1", "readSha256": "e" * 64, "readAtUtc": "2026-12-04T09:19:00Z",
+              **done_detail}),
+            ("reconcile", "done", "2026-12-04T09:30:00Z", "ok",
+             {"attemptId": "a1", "target": dep, "readSha256": "f" * 64, **reconcile_detail})]
+
+
+def test_r6_01_not_sent_needs_an_unwritten_request_and_no_operation(plan):
+    """Verdict R6-01: an attempt Azure accepted (it has an operation ID, or the request was written) can't be
+    cleared as not-sent; a missing activity-log row is not proof."""
+    journal_refuses(plan, _unknown_then(plan, {"operationId": "op-A", "sendState": "sent"},
+                                        {"disposition": "not-sent"}), "R6-01")
+    journal_refuses(plan, _unknown_then(plan, {"sendState": "sent"}, {"disposition": "not-sent"}), "R6-01")
+    journal_refuses(plan, _unknown_then(plan, {"operationId": "op-A", "sendState": "unsent"},
+                                        {"disposition": "not-sent"}), "R6-01")
+    ok = m._journal(plan, journal(*_unknown_then(plan, {"sendState": "unsent"}, {"disposition": "not-sent"})))[0]
+    assert not m._unresolved(ok)
+
+
+def test_r6_01_terminal_evidence_is_bound_to_the_exact_attempt(plan):
+    """Verdict R6-01 second case: an unknown apply borrowing a previous attempt's operation ID."""
+    dep = plan["deployments"]["api"]
+    first = [("apps-apply", "intent", "2026-12-04T08:50:00Z", None, {"target": dep, "attemptId": "a0"}),
+             ("apps-apply", "done", "2026-12-04T08:55:00Z", "ok", {"target": dep, "attemptId": "a0", "operationId": "op-0"})]
+    journal_refuses(plan, first + _unknown_then(plan, {"sendState": "sent"},
+                                                {"disposition": "terminal", "operationId": "op-0",
+                                                 "activityLogSha256": "a" * 64}), "another attempt")
+    # a lost response: the recovered operation needs a positive activity-log match
+    journal_refuses(plan, _unknown_then(plan, {"sendState": "sent"},
+                                        {"disposition": "terminal", "operationId": "op-1", "activityLogSha256": None}),
+                    "activity-log")
+    ok = m._journal(plan, journal(*first + _unknown_then(plan, {"sendState": "sent"}, {
+        "disposition": "terminal", "operationId": "op-1", "activityLogSha256": "a" * 64})))[0]
+    assert not m._unresolved(ok)
+
+
+def test_r6_02_rollback_start_is_one_way_and_comes_first(plan):
+    """Verdict R6-02: a gate on an already-converged writer with no quiesce intent left the forward phase open.
+    Now the gate, every rollback mutation and the gate record need rollback-start, and forward work is refused
+    after it, quiesce or not."""
+    public = r_restore(plan, "public-restored")
+    no_quiesce = forward_steps(plan) + rollback_steps("public-restore", quiesce=False)
+    assert no_quiesce[0 - 3][0] == "rollback-start"
+    journal_refuses(plan, no_quiesce + mut("apps-apply", "2026-12-04T12:05:00Z", "2026-12-04T12:06:00Z"), "R6-02")
+    journal_refuses(plan, forward_steps(plan) + mut("public-restore", "2026-12-04T12:03:00Z", "2026-12-04T12:04:00Z"),
+                    "R6-02")
+    journal_refuses(plan, forward_steps(plan) + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok",
+                                                  {"gateReceiptSha256": "b" * 64})], "R6-02")
+    twice = forward_steps(plan) + [("rollback-start", "done", "2026-12-04T11:58:00Z", "ok", {})] + \
+        rollback_steps("public-restore")
+    journal_refuses(plan, twice, "once")
+    gate = m.gate_old_intake(plan, public, {"journal": journal(*no_quiesce),
+                                            "writer": quiesce_capture(plan, steps=no_quiesce), **gate_deps(plan)})
+    assert gate["result"] == "PASS"
+
+
+def test_r6_03_an_endpoint_nic_the_checker_never_saw_holds_the_group(plan, pre, studio):
+    """Verdict R6-03 reproduction: the endpoint references its planned NIC, but the NIC is in neither the group
+    listing nor the exact NIC reads."""
+    cap = tear_capture(plan)
+    nic = plan["nics"]["blob"]
+    cap["groupResources"] = [r for r in cap["groupResources"] if r["id"] != nic]
+    cap["nics"].pop(nic)
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, studio, cap)
+    out = m.teardown_ready(plan, pre, studio, tear_capture(plan))
+    assert out["deletionSet"] == out["groupMembersReconciled"] and nic.lower() in out["deletionSet"]
+
+
+def test_r6_04_the_gate_record_follows_the_gate_observation(plan):
+    public = r_restore(plan, "public-restored")
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    gate = r_gate(plan, public, steps)  # observed after 12:04
+    early = steps + [("old-intake-gate", "done", "2026-12-04T12:04:30Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate)}),
+                     ("old-route-verified", "done", "2026-12-04T12:12:00Z", "ok", {"readSha256": "d" * 64}),
+                     ("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok",
+                      {"rowsSha256": m.canonical_sha(old_path_rows())})]
+    if m._utc(gate["gateAtUtc"], "g") <= m._utc("2026-12-04T12:04:30Z", "g"):
+        pytest.skip("fixture gate observed before the early record")
+    cap = restore_capture(plan, "old-path-proven", steps=early, publicReceipt=public, gateReceipt=gate)
+    with pytest.raises(m.Refused, match="R6-04"):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+
+
+def test_pre_dispatch_refuses_before_send_and_returns_the_entry_to_persist(plan):
+    """ChatGPT round-6 Q1 (Scott: ship it): the runner calls pre-dispatch before every Azure change."""
+    head = journal(*forward_steps(plan) + rollback_steps("public-restore"))
+    apply = {"kind": "apps-apply", "atUtc": "2026-12-04T12:05:00Z",
+             "detail": {"target": plan["deployments"]["api"], "attemptId": "late-1"}}
+    with pytest.raises(m.Refused, match="R6-02"):  # forward work after rollback-start, refused before it is sent
+        m.pre_dispatch(plan, {"journal": head, "intent": apply})
+    fwd = journal(*forward_steps(plan, "owner-seed"))
+    ok = m.pre_dispatch(plan, {"journal": fwd, "intent": {
+        "kind": "studio-switch", "atUtc": "2026-12-04T09:40:00Z",
+        "detail": {"target": "studio-origin", "attemptId": "sw-1", "from": SNAPSHOT["studioOrigin"],
+                   "to": f"https://{FQDN}"}}})
+    assert ok["entry"]["seq"] == len(fwd["entries"]) + 1 and \
+        ok["entry"]["prevSha256"] == m.canonical_sha(fwd["entries"][-1])
+    pending = journal(*forward_steps(plan, "owner-seed")[:-1] + [
+        ("owner-seed", "done", "2026-12-04T09:36:00Z", "unknown")])
+    with pytest.raises(m.Refused, match="R6-01"):  # forward work waits for every unknown attempt
+        m.pre_dispatch(plan, {"journal": pending, "intent": {
+            "kind": "studio-switch", "atUtc": "2026-12-04T09:40:00Z",
+            "detail": {"target": "studio-origin", "attemptId": "sw-1", "from": SNAPSHOT["studioOrigin"],
+                       "to": f"https://{FQDN}"}}})
+    with pytest.raises(m.Refused, match="exactly"):
+        m.pre_dispatch(plan, {"journal": fwd, "intent": dict(apply, seq=9)})
+
+
+def test_frozen_schema_accepts_every_round7_fixture_journal(plan):
+    jsonschema = pytest.importorskip("jsonschema")
+    v = jsonschema.Draft202012Validator(SCHEMA)
+    for steps in (forward_steps(plan) + rollback_steps(), _unknown_then(plan, {"sendState": "unsent"},
+                                                                         {"disposition": "not-sent"})):
+        v.validate(journal(*steps))
