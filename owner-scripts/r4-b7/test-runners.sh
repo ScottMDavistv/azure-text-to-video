@@ -3,8 +3,10 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B2=/home/claude/b7/r4-b7-backend-399fe73.tar.gz; S2=cb1bf58053b7b51e6542578f7f724e9bf6c1d713eb4d34ad636edbc016e9df16   # A20.5 settle bundle (pinned)
-[ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned 399fe73 bundle"; exit 1; }
+B3=/home/claude/b7/r4-b7-backend-f23e5d4.tar.gz; S3=1447b020f0ab5ac698ed64ec3aa63f0eff08a996ea73eb92405d44660b4d01a2   # A12 playback bundle (pinned)
+[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned f23e5d4 bundle"; exit 1; }
+B2=/home/claude/b7/r4-b7-backend-f23e5d4.tar.gz; S2=1447b020f0ab5ac698ed64ec3aa63f0eff08a996ea73eb92405d44660b4d01a2   # A20.5 settle bundle (pinned)
+[ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned f23e5d4 bundle"; exit 1; }
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
@@ -304,6 +306,25 @@ check "R2 the delayed grant of that GUID is then refused and creates nothing" '[
 reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; g=$(cat $D/e/b7-role-planned.txt); role remove-reader >/dev/null
 out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh grant-reader $D/e 1 $g 2>&1; echo "rc=$?")
 check "R3 a GUID that already has a closure record is never granted again" '[[ "$out" == *"already closed"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(n_assign)" = 0 ]'
+
+# --- A12 (v1): b7-playback.sh, read-only playback check on the reader window this run planned ---
+pb() { timeout 600 runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-playback.sh "$@" </dev/null 2>&1; echo "rc=$?"; }
+reset; out=$(pb $B3 $S3 $D/e)
+check "P1 playback usage: four arguments required" '[[ "$out" == *"usage: bundle sha evidence-dir planned-guid"* ]] && [[ "$out" == *"rc=78"* ]]'
+reset; out=$(pb $B3 $S3 $D/e not-a-guid)
+check "P2 playback refuses a malformed planned GUID" '[[ "$out" == *"needs this window"* ]] && [[ "$out" == *"rc=78"* ]]'
+reset; out=$(pb $B3 $(printf 'c%.0s' {1..64}) $D/e 00000000-0000-4000-8000-000000000000)
+check "P3 playback refuses a bundle whose hash differs" '[[ "$out" == *"bundle hash differs inside Linux"* ]] && [[ "$out" == *"rc=78"* ]] && [ ! -f $D/e/b7-playback-result.json ]'
+reset; out=$(pb $B3 $S3 $D/e 00000000-0000-4000-8000-000000000000)
+check "P4 playback with no reader window stops before the Python step" '[[ "$out" == *"playback needs the active window grant"* ]] && [[ "$out" != *"== playback check"* ]]'
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; out=$(pb $B3 $S3 $D/e 11111111-1111-4111-8111-111111111111)
+check "P5 playback refuses a reader grant this window did not plan" '[[ "$out" == *"not the one this window planned"* ]] && [[ "$out" != *"== playback check"* ]]'
+role remove-reader >/dev/null
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); out=$(pb $B3 $S3 $D/e $pg)
+res=$(cat $D/e/b7-playback-result.json 2>/dev/null)
+check "P6 with the planned reader window: the pinned CLI runs and is not a PASS offline (storage unreachable)" '[[ "$out" == *"== playback check (A12"* ]] && [[ "$res" == *"\"result\": \"UNVERIFIED\""* ]] && [[ "$out" == *"rc=78"* ]]'
+check "P6 no write by the playback step: the reader receipt is unchanged and no writer state exists" '[ -f $H/r4-b7-reader/role-receipt.json ] && [ ! -f $H/r4-b7/role-receipt.json ]'
+role remove-reader >/dev/null
 
 echo "TOTAL pass=$pass fail=$fail"
 [ "$fail" = 0 ]   # Low (review 1): any failed assertion makes the suite exit nonzero

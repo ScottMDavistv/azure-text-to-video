@@ -175,3 +175,10 @@
   - On the page deadline the caller only flags the page abandoned and returns; the reading thread closes the response (a caller-side `close()` waited on the buffered reader's lock). Tested on a real loopback trickle stream with requests 2.34.2 / urllib3 2.8.0.
   - The completion's connection and read timeouts are set inside the dispatch hook, from the time left at that moment, on the request's transport options; under 2 s left the send is refused. Tested through the real azure-data-tables 12.7.0 pipeline.
   - Ctrl-C after an acknowledged completion reports `finalize: applied` with the no-rerun instruction.
+
+## v16 (A20.5 review 6 on 800ccdb: no High; two Mediums and three Lows addressed) + A12 playback window
+- **Bundle:** 0025 and 0026 both pin `r4-b7-backend-f23e5d4.tar.gz`, sha256 `1447b020f0ab5ac698ed64ec3aa63f0eff08a996ea73eb92405d44660b4d01a2`.
+- **Backend `f23e5d4`:** one deadline mechanism (`deadline_send.DeadlineSend`) for the ledger batch and the completion: at most one send, no retries or redirects, never under 2 s left or after the caller gave up, and one total deadline for the caller. Lows: no late Fal GET; a Ctrl-C during output teardown keeps the known result; the 412 message says never repeat the settlement command. Also carries A12's read-only `one_clip_playback_check.py` (`c3f02bc`).
+- **0025:** the hold message says never repeat the settlement command; reconcile read-only.
+- **New: 0026 (A12, read-only)** `0026-r4-a12-playback-window.ps1 -Approve PLAYBACK-A10-WINDOW`: define/verify reader → grant reader (planned GUID) → `b7-playback.sh` (job row, intent, settlement receipt, private download + hash + one-clip validation, anonymous GET refused) → remove always. `b7-wsl.sh` is unchanged.
+- **Harness:** `r4-a12-playback-mocktest` (27 cases); `test-runners.sh` adds P1–P6 for `b7-playback.sh`.

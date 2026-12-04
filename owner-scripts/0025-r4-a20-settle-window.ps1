@@ -29,14 +29,14 @@ param([string] $Approve = '', [ValidateRange(1, 2)] [int] $Hours = 1, [switch] $
 # here, written to CLEANUP-PENDING.txt BEFORE the grant call, and bound through grant, settle, remove, closure.
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Bundle = 'r4-b7\r4-b7-backend-399fe73.tar.gz'
+$Bundle = 'r4-b7\r4-b7-backend-f23e5d4.tar.gz'
 $CleanupPins = @{
   'r4-b7\b7-role.sh' = 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88'
   'r4-b7\b7-common.sh' = 'f1e99af66efec957d25fb686f15e740b6772341e5239b91b38a752c51dabfc8a'
 }
 $SettlePins = @{
   'r4-b7\b7-wsl.sh' = 'ea9a29cbbc09350038d2f8d4be0565c760d71e5fa372157bddc292fc0cc310bc'
-  'r4-b7\r4-b7-backend-399fe73.tar.gz' = 'cb1bf58053b7b51e6542578f7f724e9bf6c1d713eb4d34ad636edbc016e9df16'
+  'r4-b7\r4-b7-backend-f23e5d4.tar.gz' = '1447b020f0ab5ac698ed64ec3aa63f0eff08a996ea73eb92405d44660b4d01a2'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963
 $here = $PSScriptRoot
@@ -160,5 +160,5 @@ if ($rm -eq 75) {
 }
 if ($rm -ne 0) { Note "A20.5 window: settle $settle; CLEANUP PENDING (remove exit $rm). See CLEANUP-PENDING.txt. Do not re-run settlement. Evidence: $root"; exit 78 }
 if ($settle -eq 0) { Note "A20.5 window finished: settled and grant closure confirmed. Evidence: $root"; exit 0 }
-Note "A20.5 window finished with a hold: grant $grant, settle $settle, cleanup confirmed. Do not repeat settle without review. Evidence: $root"
+Note "A20.5 window finished with a hold: grant $grant, settle $settle, cleanup confirmed. Never repeat the settlement command; reconcile read-only (see 3-settle\b7-settle-result.json); any recovery write is a separate decision. Evidence: $root"
 exit 78
