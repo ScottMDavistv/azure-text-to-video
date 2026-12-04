@@ -365,7 +365,11 @@ def create_project_job(project_id: UUID, request: PromptRequest,
                 # draft fields. Match it on that original normalisation and
                 # return it as it is: no confirmation is added and nothing
                 # about it becomes queueable here.
-                matches = prior.get("prompt") == request.prompt.strip()
+                # v3.0.0 had no profile or duration choice: only the default
+                # synthetic request with no duration can be that operation.
+                matches = (prior.get("prompt") == request.prompt.strip()
+                           and request.profile == PromptRequest.model_fields["profile"].default
+                           and request.duration_s is None)
             else:
                 matches = all(prior.get(key) == job[key]
                               for key in ("prompt", "profile", "durationSeconds"))

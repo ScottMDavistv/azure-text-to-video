@@ -85,7 +85,7 @@ def duration_close_actions(table, reservation, *, consumed):
     actions in the same atomic batch that closes the reservation.
     """
     require_single_segment(reservation)  # re-review R4-15: shape checked at close too
-    if "reservedSeconds" not in reservation:
+    if is_legacy_reservation(reservation):
         return []
     seconds = _check_seconds(reservation["reservedSeconds"])
     row = load(table, duration_key(reservation["projectId"]))

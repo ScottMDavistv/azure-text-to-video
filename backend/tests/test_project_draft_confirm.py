@@ -802,3 +802,28 @@ def test_malformed_claim_times_are_not_carried_forward():
     assert r._claim_epoch({"createdAtEpoch": "nan"}) is None
     assert r._claim_epoch({"createdAtEpoch": None}) is None
     assert r._claim_epoch({"createdAtEpoch": 12.5}) == 12.5
+
+
+@pytest.mark.parametrize("offset,kept", [(30.0, True), (61.0, False)])
+def test_a_newer_prior_claim_time_is_carried_not_replaced(offset, kept):
+    """M1 branch: the claim read is newer than this writer's clock (it was read
+    after a newer claim landed). The replacing claim keeps that newer time; a
+    wildly future value (> 60 s) is not carried."""
+    import project_video_routes as r
+    now = 1_800_000_000.0
+    job = {"PartitionKey": "video", "RowKey": "job-b", "promptSha256": "f" * 64}
+    prior = Row({"PartitionKey": "video", "RowKey": r.duplicate_key(PID, UID, "f" * 64),
+                 "jobId": "job-a", "createdAtEpoch": now + offset}, 'W/"1"')
+    written = []
+
+    class Stub:
+        def get_entity(self, *, partition_key, row_key):
+            if row_key == prior["RowKey"]:
+                return prior
+            raise ResourceNotFoundError("absent")
+
+        def submit_transaction(self, operations):
+            written.extend(operations)
+    assert r.create_job_with_claim(Stub(), job, PID, UID, confirmed=True, now=now) == "created"
+    claim = written[1][1]
+    assert claim["createdAtEpoch"] == (now + offset if kept else now)

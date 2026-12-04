@@ -254,3 +254,13 @@ def test_r4_shaped_row_without_fingerprint_still_compares_its_plan(api):
     row=next(iter(table.rows.values()))
     row.pop('creationFingerprint'); row['durationSeconds']=row['durationSeconds']+1
     assert post(client).status_code==409
+
+@pytest.mark.parametrize('changes',[{'profile':'wan26-single-5s-720p-v1','duration_s':5},{'duration_s':300},{'profile':'synthetic-300s','duration_s':300}])
+def test_pre_r4_row_conflicts_when_the_replay_asks_for_another_plan(api,changes):
+    # Pre-review: v3.0.0 had no profile or duration choice, so only the default
+    # request can be that operation.
+    client,table=api
+    post(client)
+    _as_base_row(next(iter(table.rows.values())))
+    assert post(client,**changes).status_code==409
+    assert table.writes==1
