@@ -2498,8 +2498,7 @@ def test_r4_02_r4_04_old_path_is_bound_to_the_journaled_gate_and_reopen(plan, mu
 def test_r4_04_gate_refuses_a_public_receipt_older_than_the_last_shared_change(plan):
     public = r_restore(plan, "public-restored")  # observed 12:05
     steps = forward_steps(plan) + rollback_steps("public-restore") + \
-        mut("public-off", "2026-12-04T12:05:30Z", "2026-12-04T12:05:40Z") + \
-        mut("public-restore", "2026-12-04T12:05:45Z", "2026-12-04T12:05:50Z")
+        mut("public-restore", "2026-12-04T12:05:45Z", "2026-12-04T12:05:50Z")  # a second restore after the receipt
     with pytest.raises(m.Refused, match="R4-04"):
         m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps),
                                          **gate_deps(plan)})
@@ -2860,3 +2859,64 @@ def test_frozen_schema_accepts_every_round6_fixture_journal(plan):
         j = journal(*steps)
         jsonschema.validate(j, SCHEMA)
         m._journal(plan, j)
+
+
+# --- Round-6 pre-review (fresh agent on b2a9cb9): H-1, H-2, M-1, M-2 -------------------------------------------
+
+def test_prereview6_h1_a_reopen_before_any_gate_is_refused(plan):
+    """H-1: an old-intake reopen journaled before the quiesce and gate (two live writers) can't be accepted."""
+    steps = forward_steps(plan) + mut("old-reopen", "2026-12-04T11:30:00Z", "2026-12-04T11:31:00Z") + \
+        rollback_steps("public-restore")
+    with pytest.raises(m.Refused, match="H-1"):
+        m.gate_old_intake(plan, r_restore(plan, "public-restored"),
+                          {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps), **gate_deps(plan)})
+
+
+def test_prereview6_h1_a_reopen_after_other_work_since_the_gate_is_refused(plan):
+    steps = forward_steps(plan) + rollback_steps("old-intake-gate") + \
+        mut("writer-quiesce", "2026-12-04T12:12:00Z", "2026-12-04T12:12:30Z") + \
+        mut("old-reopen", "2026-12-04T12:13:00Z", "2026-12-04T12:14:00Z")
+    with pytest.raises(m.Refused, match="H-1"):
+        m._journal(plan, journal(*steps))
+
+
+def test_prereview6_h2_no_forward_work_after_the_rollback_began(plan):
+    """H-2: a window apply after the old path is proven (window writer redeployed) is refused at ingress, and
+    studio-restored refuses any other work since the old-path proof."""
+    steps = forward_steps(plan) + rollback_steps("old-path-proof") + \
+        mut("apps-apply", "2026-12-04T12:26:00Z", "2026-12-04T12:28:00Z")
+    with pytest.raises(m.Refused, match="H-2"):
+        m._journal(plan, journal(*steps))
+    steps = forward_steps(plan) + rollback_steps("old-path-proof") + \
+        mut("writer-quiesce", "2026-12-04T12:26:00Z", "2026-12-04T12:27:00Z") + rollback_steps()[-2:]
+    cap = restore_capture(plan, "studio-restored", steps=steps, oldPathReceipt=r_restore(plan, "old-path-proven"))
+    with pytest.raises(m.Refused, match="H-2"):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+
+
+def test_prereview6_m1_terminal_reconcile_binds_to_the_attempts_operation(plan):
+    dep = plan["deployments"]["api"]
+    j = [("apps-apply", "intent", "2026-12-04T09:00:00Z", None, {"target": dep, "attemptId": "a1"}),
+         ("apps-apply", "done", "2026-12-04T09:20:00Z", "unknown",
+          {"target": dep, "attemptId": "a1", "operationId": "op-A", "readSha256": "e" * 64,
+           "readAtUtc": "2026-12-04T09:19:00Z"})]
+    bad = j + [("reconcile", "done", "2026-12-04T09:30:00Z", "ok", {"attemptId": "a1", "target": dep,
+                "readSha256": "f" * 64, "disposition": "terminal", "operationId": "op-B"})]
+    with pytest.raises(m.Refused, match="M-1"):
+        m._journal(plan, journal(*bad))
+    good = j + [("reconcile", "done", "2026-12-04T09:30:00Z", "ok", {"attemptId": "a1", "target": dep,
+                 "readSha256": "f" * 64, "disposition": "terminal", "operationId": "op-A"})]
+    assert not m._unresolved(m._journal(plan, journal(*good))[0])
+
+
+def test_prereview6_m2_not_sent_deployment_that_exists_holds_the_gate(plan):
+    roles = plan["deployments"]["roles"]
+    steps = forward_steps(plan)
+    # replace nothing: add an unknown roles attempt reconciled not-sent, while the roles deployment reads 200
+    extra = [("roles-apply", "intent", "2026-12-04T11:25:00Z", None, {"target": roles, "attemptId": "r-ns"}),
+             ("roles-apply", "done", "2026-12-04T11:26:00Z", "unknown",
+              {"target": roles, "attemptId": "r-ns", "readSha256": "e" * 64, "readAtUtc": "2026-12-04T11:25:30Z"}),
+             ("reconcile", "done", "2026-12-04T11:27:00Z", "ok",
+              {"attemptId": "r-ns", "target": roles, "readSha256": "f" * 64, "disposition": "not-sent"})]
+    js = m._journal(plan, journal(*steps + extra))[0]
+    assert m._k(roles) in m._not_sent_deployments(js)

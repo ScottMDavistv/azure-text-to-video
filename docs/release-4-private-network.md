@@ -377,6 +377,10 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | L-44 / R5-09 (Low, Fix by D101) | The checker refuses at ingress the shapes the frozen schema refuses |
 | R5-07 (Medium, partly) | verify-gone refuses while any attempt is unresolved |
 | R5-04, R5-05, R5-06, R5-08 (Medium) | Not fixed this round: accepted as residuals under D93 if this round has no High |
+| Pre-review H-1: a reopen before any gate | `_journal` refuses an `old-reopen` intent unless the newest `old-intake-gate` record has only old-reopen, reconcile and old-route-verified entries after it |
+| Pre-review H-2: forward work after the rollback began | `_journal` refuses every forward mutation after the first `writer-quiesce` intent; studio-restored refuses any entry but studio-restore/reconcile after the old-path proof, anything in flight, or any unresolved attempt |
+| Pre-review M-1 / M-2 | A terminal reconcile must carry the attempt's own `operationId` when its done named one; the gate holds when a deployment reconciled not-sent (and dispatched by no other attempt) exists in ARM |
+| Pre-review L-1 / L-2 (Low) | Queued (D62): bind `old-route-verified.readSha256` to a captured read; require each endpoint-referenced NIC in the listing and NIC reads |
 
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.
