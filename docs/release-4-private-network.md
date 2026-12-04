@@ -100,7 +100,10 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 - **Every receipt the tool consumes must carry the plan's exact `planSha256`** (M4): positional receipts and receipts nested inside a capture (for example `principalRecord`, `quiesceReceipt`). A missing or different digest refuses. The runner keeps the validated chain.
 - Each apply uses the exact template and parameter bytes whose digests the preview PASS recorded; the next verify stage takes those bytes and refuses any difference (M1).
 - **Run journal (round 4, R3-01/02/03).** The runner appends one entry per action to a hash-chained journal (`seq`, `kind`, `phase`, `atUtc`, `outcome`, `detail`, `prevSha256`; the first entry chains from `sha256("a18-journal:" + runId)`). Every mutation is journaled as an `intent` **before** it is sent and a `done` with outcome `ok`, `failed` or `unknown` after its read-back. The runner is serial: **one mutation in flight at a time**, and only mutation kinds have an `intent` (records such as `smoke`, `probe`, `old-intake-gate`, `old-path-proof`, `owner-table-decision`, `evidence-check` are a single `done`). A restart never guesses: an intent without a `done` is **in flight**, and the runner first reconciles it from a fresh read and journals `done` (usually `unknown`). Stages that decide on recovery or deletion take the journal as capture key `journal`; a broken chain, a reordered time or an open intent refuses or holds.
-- **Stop time (D74).** `plan` records `stopNewWorkUtc` = `windowEndUtc` − 2 hours. Every forward stage (`verify-full`, `verify-smoke`, `verify-public-off`, `verify-probe`) refuses a read-back at or after it; the last 2 hours are reserved for §8.
+  - **Round 5 (R4-01, frozen for Lane 1 under D87 Q1: `docs/a18-run-journal.schema.json`).** Every mutation `intent` names its exact dispatch target in `detail.target`: the pinned deployment ID for `network-apply`, `roles-apply` and `apps-apply`; otherwise the exact resource ID, or `studio-origin` for the Studio switch and restore. Its `done` repeats the target.
+  - A `done` with outcome `unknown` must carry the fresh read's digest and time (`detail.readSha256`, `detail.readAtUtc`). It closes the journal transaction, **but not the cloud operation**: the dispatch stays unresolved until a `reconcile` record (`{target, readSha256, disposition: terminal | not-sent}`) or a later `ok`/`failed` done for the same target. The gate and teardown hold while any dispatch is unresolved.
+  - Records (`smoke`, `probe`, `old-intake-gate`, `old-path-proof`, `owner-table-decision`, `evidence-check`, `reconcile`) are a single `done` with outcome `ok`: a failed smoke is never journaled as a smoke record (R4-08).
+- **Stop time (D74).** `plan` records `stopNewWorkUtc` = `windowEndUtc` − 2 hours. Every forward stage (`verify-full`, `verify-smoke`, `verify-public-off`, `verify-probe`) refuses a read-back at or after it, and **the journal refuses a forward mutation intent** (`group-create`, any apply, `acr-premium`, `owner-seed`, `studio-switch`, `old-close`, `public-off`) at or after it (R4-10). The runner checks the stop time before every dispatch and budgets in-flight work against it; the last 2 hours are reserved for §8.
 
 0. **Snapshot and plan (read-only, then one empty group).**
    1. **Snapshot.** Write `r3-network-prechange.json`: class D/E fields; the old API ingress and its route flag `ENABLE_VIDEO_DOWNLOADS`; the **complete job inventory of `cae-textvideo-dev`** (`oldEnvironmentJobInventory`); every old job's concrete trigger configuration; the Studio origin. Record its sha256.
@@ -119,7 +122,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    - each zone group previews its own zone only;
    - the VNet previews its address space and both subnets (prefix, Container Apps delegation, NAT, NSG, endpoint network policies);
    - both NSGs preview exactly the planned rules (the owner's /32 on 443, the platform exceptions, explicit denies);
-   - the environment previews `snet-cae`, external, with the planned platform group, **only** the Consumption workload profile, and logs to Log Analytics (R3-06);
+   - the environment previews `snet-cae`, external, with the planned platform group, **only** the Consumption workload profile, and logs to **the planned workspace**: the what-if capture adds `logAnalytics` (the exact-ID GET of `log-textvideo-dev`), and the previewed `customerId` must equal its `customerId` (R3-06, R4-07). `verify-network` checks the same on read-back with capture key `logAnalytics`;
    - every regional resource previews `eastus` (DNS zones and links `global`); the NAT gateway is Standard with exactly the planned static Standard IP;
    - the what-if `request` is the pinned network deployment, `Incremental`, with these exact template and parameter digests.
 
@@ -218,18 +221,30 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 
    `verify-quiesce PLAN CAPTURE`. Capture keys (the writer read-back): `observedAtUtc`, `journal`, `windowGroupReadback`, `apps` (read-backs of the API, worker and probe; a 404 counts as fenced, and `ResourceGroupNotFound` counts only when the window group reads back absent) and `executions`. Fenced means **converged** (R3-02): the API `provisioningState` `Succeeded`, `runningStatus` `Stopped` and ingress absent; jobs `Succeeded` and manual. **A failed quiesce never blocks step 2.**
 2. **Restore public access** on storage, vault and registry from the snapshot, **whatever step 1 did**. Then `verify-restore` (stage `public-restored`): class D/E fields equal the snapshot, except the registry SKU, which waits for step 10. This shared-network change is independent and always safe to revert.
-3. **Gate old intake.** `gate-old-intake PLAN PUBLIC_RESTORED_RECEIPT CAPTURE`, capture keys `journal` and `writer` (the `verify-quiesce` shape). Further capture keys `rolesDeployment` and (while the window group exists) `windowDeployments`, as in step 6. It passes only on a converged, fenced writer read **later than every journaled mutation, with none in flight** (R3-02), **and every pinned deployment terminal in ARM** (so an apply journaled `done unknown` cannot still be changing the window), and records the journal sequence and head digest. Without that PASS, old intake stays fenced and the runner holds here (partial-state recovery, Q2).
-4. **Restore and prove the old route.** After the gate: re-open the old API's ingress from the snapshot and restore every old job's trigger (journaled `old-reopen`), then prove the old path. `verify-restore PLAN SNAPSHOT CAPTURE` (stage `old-path-proven`) needs `publicReceipt`, `gateReceipt` and, when the journal holds a Studio switch, `fullReceipt` (every switch entry must carry the same `{from: snapshot origin, to: https://<verify-full apiFqdn>}`). It refuses unless the journal is unchanged up to the gate and, after it, holds only the gate, a completed `old-reopen` and `old-path-proof` (no window mutation, no Studio restore). `oldPathProof` rows are structured (`op`, `outcome`, `httpStatus`, `host`, `fixture`, `atUtc`), one each for `health`, `signedInJobRead` (Table) and `ownerBlobRead` (Blob), against the old host, after the gate. `n/a-route-off` is accepted only when the snapshot shows `ENABLE_VIDEO_DOWNLOADS` off and it is unchanged.
+3. **Gate old intake.** `gate-old-intake PLAN PUBLIC_RESTORED_RECEIPT CAPTURE`. Capture keys: `journal`, `writer` (the `verify-quiesce` shape), `rolesDeployment`, `windowDeployments` (while the window group exists, as in step 6) and `deploymentsObservedAtUtc`. It passes only when (R3-02, R4-01, R4-04):
+   - nothing is in flight and **no unknown dispatch is unreconciled**;
+   - the window group reads back 200 or 404 `ResourceGroupNotFound` (anything else is unknown);
+   - every pinned deployment is terminal, and **every deployment the journal dispatched** is in those reads (a dispatched one that is missing is not settled);
+   - the deployment reads are later than the last journal entry, and the converged writer read is later than the deployment reads;
+   - the public-restored receipt is later than the last journaled `public-off`/`public-restore`.
+
+   The receipt records the journal sequence and head digest. **Before any reopen dispatch** the runner journals an `old-intake-gate` record naming the receipt's `canonical_sha` (`detail.gateReceiptSha256`), immediately after that head (R4-02). Without a PASS, old intake stays fenced and the runner holds here.
+4. **Restore and prove the old route.** After the gate: re-open the old API's ingress from the snapshot and restore every old job's trigger (journaled `old-reopen`), then prove the old path. `verify-restore PLAN SNAPSHOT CAPTURE` (stage `old-path-proven`) needs `publicReceipt`, `gateReceipt` and, when the journal holds a Studio switch, `fullReceipt` (every switch entry must carry the same `{from: snapshot origin, to: https://<verify-full apiFqdn>}`). It refuses unless (R4-02, R4-04):
+   - the journal is unchanged up to the gate's head and the next entry is the `old-intake-gate` record naming this gate receipt (a later gate supersedes it);
+   - since then there are only `old-reopen` entries, `reconcile` records and one `old-path-proof` record, last, whose `detail.rowsSha256` is the `canonical_sha` of the `oldPathProof` rows (no window mutation, no Studio restore);
+   - every reopen since the gate finished `ok`.
+
+   **A partial reopen** (a reopen `failed` or `unknown`) is never resumed on the old gate: the runner reconciles it, **re-fences** the window writer (a new `writer-quiesce`), takes a **fresh gate** on the current journal head, journals it, and then completes only the reopen steps still missing (Scott, D87 Q2). `oldPathProof` rows are structured (`op`, `outcome`, `httpStatus`, `host`, `fixture`, `atUtc`), one each for `health`, `signedInJobRead` (Table) and `ownerBlobRead` (Blob), against the old host, timed after the gate **and after the last successful reopen**, and no later than the proof record. `n/a-route-off` is accepted only when the snapshot shows `ENABLE_VIDEO_DOWNLOADS` off and it is unchanged.
 
    During the proof Studio still points where the **journal** says (R3-01): no `studio-switch` entry means the old origin; a completed switch means the window API; an open or `unknown` switch allows either.
 
-   **Only then** restore the Studio origin; `verify-restore` (stage `studio-restored`, which needs the `old-path-proven` PASS and a later `observedAtUtc`). **The rehearsal ends here, on the verified old path (Q1).** Switching back to the private path is a separate, later decision. There is no second shutdown in this window.
+   **Only then** restore the Studio origin; `verify-restore` (stage `studio-restored`, which needs the `old-path-proven` PASS, a `studio-restore` journaled `ok` after the `old-path-proof` record, and a later `observedAtUtc`; R4-04). Its receipt records the journal head, which teardown binds to. **The rehearsal ends here, on the verified old path (Q1).** Switching back to the private path is a separate, later decision. There is no second shutdown in this window.
 5. **Reconcile the window principals** inside `teardown-ready`: each one's full assignment inventory must **equal** its owned planned grants. Any other grant, or an owned grant missing from the inventory, is a HOLD.
-6. **`teardown-ready PLAN PREFLIGHT_RECEIPT RESTORE_RECEIPT CAPTURE`** (the restore receipt must be `studio-restored`). Capture keys:
-   - `journal` (an open intent is unknown: HOLD);
+6. **`teardown-ready PLAN PREFLIGHT_RECEIPT RESTORE_RECEIPT CAPTURE`** (the restore receipt must be `studio-restored`, and the current journal must be unchanged up to that receipt's head and contain its completed Studio restore; R4-03). Capture keys (no `observedAtUtc`):
+   - `journal` (an open intent or an unreconciled unknown dispatch is unknown: HOLD);
    - `windowGroupReadback` and `platformGroupReadback`, each an exact-ID GET wrapped as `{httpStatus, errorCode, body}`, bodies bound by ID and type;
    - `identities`: exact-ID GETs of both window identities;
-   - `groupResources`, `nics`, `children` (per parent, as in §5). Links must agree **both ways** between the group listing and each zone's listing (R3-03);
+   - `groupResources`, `nics`, `children` (per parent, as in §5). Links must agree **both ways** between the group listing and each zone's listing (R3-03), and the VNet GET's own `subnets` must equal its subnet listing (R4-03);
    - `outsideReadback`: an exact-ID GET of all 11 outside targets, taken immediately before deletion;
    - `principalInventory`;
    - `rolesDeployment`: the ARM GET of `a18-roles-<run>`, terminal or `DeploymentNotFound`;
@@ -242,18 +257,20 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
    - An absent identity takes its principal from the persisted record. With no record, it is `never-created` only if the journal has no `group-create` **and the group reads back absent**, or the group has no deployment at all **and the journal has no `network-apply` or `apps-apply`**, or its only deployment is the pinned `a18-network-<run>` (journal without `apps-apply`) in a terminal state whose complete, typed operation rows (operation, target ID and type, no duplicates) never target that identity (R3-05). A lone `DeploymentNotFound`, an incomplete listing or any other deployment is not proof: unknown.
    - An owned grant needs the exact principal, role, scope, no condition and this run in its description (H2).
    - **The run's table is held for Scott (D73).** Azure can't tell a recreated table from the original, so the PASS lists it under `heldForOwner` and never in `deleteInOrder`.
+   - **The container and queue are owned only with the full marker** in their metadata (`release`, `a18Run`, `windowEndUtc`, all this run's). One that reads back but lacks or contradicts any part of it is **held for Scott** too, never deleted (Scott, D87 Q3; R4-03); everything proven is still deleted.
+   - The PASS records the journal head; the ACR downgrade and `verify-gone` follow from it (R4-09).
    - The PASS persists the identity status, which a restart uses as its `principalRecord` and `verify-gone` uses for the final reconciliation (Q2).
    - Every target is classified as confirmed absent, owned, held or unknown. A partial apply is recoverable: an owned group with only some planned resources is fine.
    - **Any unknown refuses, and nothing is deleted.** Unknown includes an unowned, untagged or misfiled group, an untagged resource at a planned ID, a same-name object without this run's ID, a disagreement between an exact read and the group listing, a 5xx or 403, an unplanned or missing grant, an unproven principal, a deployment still running, or a journaled mutation still in flight.
 7. **Delete the owned grants** by exact ID. Each must read back 404 under the one grant-absence rule.
 8. **Delete the owned data scopes** (container and queue) by exact ID. Each must read back 404 with its preflight code.
-   The table waits for Scott's explicit decision (D73): keep it, or delete it by exact ID himself. The runner journals `owner-table-decision` with `{decision, tableId}`.
+   Each held resource (the table, and any container or queue held under D87 Q3) waits for Scott's explicit decision: keep it, or delete it by exact ID himself. The runner journals `owner-table-decision` with `{decision: keep, resourceId}` after the teardown-ready head.
 9. **Delete the owned window group.** Confirm it and the platform group are absent.
-10. **Return ACR to the snapshot SKU** (the endpoint is gone by now). `verify-restore` (stage `acr-sku-restored`, which needs the `studio-restored` PASS and a later `observedAtUtc`).
+10. **Return ACR to the snapshot SKU** (the endpoint is gone by now). `verify-restore` (stage `acr-sku-restored`, which needs the `studio-restored` PASS as `studioReceipt`, the `teardown-ready` PASS as `teardownReceipt`, a journal unchanged up to its head with `delete-group` and `acr-restore` done `ok` after it, a registry read-back with no `privateEndpointConnections`, and a later `observedAtUtc`; R4-09).
 11. **`verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE`** (capture keys: `observedAtUtc`, `journal`, `groups`, `windowGroupReadback` and `platformGroupReadback` (each 404 `ResourceGroupNotFound`), `identities`, `outsideReadback`, `principalInventory`, `connections`, `protectedInventory`, `watchers`):
     - both groups absent;
     - both identities absent;
-    - the outside targets absent (grants under the grant rule, container and queue at their preflight codes); the table absent, or present only with a journaled `owner-table-decision` `keep` for that ID (reported as `tableKeptByOwner`);
+    - the outside targets absent (grants under the grant rule, container and queue at their preflight codes); a held resource absent, or present only with an `owner-table-decision` `keep` for that exact ID journaled after the teardown-ready head, and a read-back of that resource's type (reported as `keptByOwner`; R4-09). The journal must be unchanged up to the teardown-ready head;
     - **empty** principal inventories for every recorded principal;
     - no window connection on any target;
     - every protected resource and old job present;
@@ -329,6 +346,21 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | L-26 / R3-14 (Low, Fix) | Pinned deployment names listed; recovery artifacts listed; the Dockerfile claim corrected (§10) |
 | Fresh pre-review of `e778d38` (Highs/Mediums fixed) | The gate needs every pinned deployment terminal in ARM; the journal is serial (one mutation in flight) and only mutations have intents; the Studio switch is bound to the `verify-full` API FQDN with matching intent/done; "never created" must agree with the journal |
 | Decision IDs | This runbook cites the Tracker's IDs: D73 (recovery contract first; held table) and D74 (2-hour reserve; $8.00 cap) |
+
+### Round 5 (verdict on 440c166, review 4; owner answers D87)
+| Finding | Fix |
+|---|---|
+| **R4-01: the gate passed without proving the writer fenced** | Journal intents name their exact target; `unknown` carries the read digest and stays unresolved until a `reconcile`; the gate refuses unknown group state, any unresolved or missing dispatched deployment, and reads out of order |
+| **R4-02: old intake not reliably gated or restartable** | The gate is journaled (naming its receipt) right after its head, before any reopen; old-path-proven binds to that record and refuses a superseded gate; a partial reopen → re-fence and a fresh gate (D87 Q2) |
+| **R4-03: teardown on incompatible evidence** | The studio-restored receipt must be in the current journal; the VNet GET and subnet listing must agree; container/queue need the full ownership marker, otherwise they are held for Scott (D87 Q3) |
+| R4-04: stale restore evidence | The gate's public receipt follows the last shared-network change; old-path rows follow the last successful reopen; the proof and Studio restore are bound to their journal records |
+| R4-05: unusable recovery baseline | Real cron grammar and ranges; integer port 1–65535 (not boolean); concrete storage/vault/registry rule sets and bypass |
+| R4-06: contradictory journal → never-created | "No group-create" counts only with the group absent and no apply in the journal |
+| R4-07: logging and placement | Preview and read-back bound to the exact `log-textvideo-dev` workspace (`customerId`); every workload in eastus on the Consumption profile |
+| R4-08: failed or premature smoke record | Records are `ok` only; the smoke record must follow smoke's end and precede the first close intent |
+| R4-09: cleanup lineage | Teardown-ready records its journal head; the ACR downgrade needs the group delete and ACR restore after it and no endpoint connections; keep decisions must follow it and match the read-back type |
+| R4-10: stop time as a dispatch gate | The journal refuses forward intents at or after `stopNewWorkUtc`; read-backs exactly at it are refused too |
+| R4-11 (Low) | Deferred by Scott (07:45 MT; queue L-35) |
 
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.

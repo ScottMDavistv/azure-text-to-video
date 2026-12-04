@@ -137,9 +137,17 @@ def subnets(plan):
                 "networkSecurityGroup": {"id": plan["top"]["endpointNsg"]}}}]
 
 
+WS_CID = "dddddddd-0000-0000-0000-00000000000d"
+
+
 def env_props(plan):
     return {"vnetConfiguration": {"infrastructureSubnetId": plan["subnets"]["cae"], "internal": False},
-            "infrastructureResourceGroup": "rg-textvideo-r4-window-infra"}
+            "infrastructureResourceGroup": "rg-textvideo-r4-window-infra",
+            "appLogsConfiguration": {"destination": "log-analytics", "logAnalyticsConfiguration": {"customerId": WS_CID}}}
+
+
+def workspace(plan, cid=WS_CID):
+    return arm(plan["protected"]["logAnalytics"], "Microsoft.OperationalInsights/workspaces", {"customerId": cid}, False)
 
 
 def endpoint_props(plan, g, readback):
@@ -173,8 +181,7 @@ def network_whatif(plan, tpl=None, par=None):
             after["properties"] = {"securityRules": nsg_rules(m._pe_nsg_rules())}
         elif rid == plan["top"]["environment"]:
             after["properties"] = dict(env_props(plan), workloadProfiles=[
-                {"name": "Consumption", "workloadProfileType": "Consumption"}],
-                appLogsConfiguration={"destination": "log-analytics"})
+                {"name": "Consumption", "workloadProfileType": "Consumption"}])
         elif rid == plan["top"]["nat"]:
             after.update(sku={"name": "Standard"}, properties={"publicIpAddresses": [{"id": plan["top"]["natIp"]}]})
         elif rid == plan["top"]["natIp"]:
@@ -187,7 +194,8 @@ def network_whatif(plan, tpl=None, par=None):
             if rid == plan["zoneGroups"][g]:
                 after = {"properties": {"privateDnsZoneConfigs": [{"properties": {"privateDnsZoneId": plan["zones"][g]}}]}}
         changes.append({"changeType": "Create", "resourceId": rid, "after": after})
-    return {"status": "Succeeded", "changes": changes, "request": request(plan, "network", tpl, par)}
+    return {"status": "Succeeded", "changes": changes, "request": request(plan, "network", tpl, par),
+            "logAnalytics": workspace(plan)}
 
 
 def ip(g):
@@ -200,7 +208,7 @@ def record_ip(g, name):
 
 def children(plan):
     out = {"parents": {}, "subnets": {}, "links": {}, "recordSets": {}, "zoneGroups": {}}
-    out["parents"][plan["vnetId"]] = rb(200, body=arm(plan["vnetId"], "vnet", {}))
+    out["parents"][plan["vnetId"]] = rb(200, body=arm(plan["vnetId"], "vnet", {"subnets": subnets(plan)}))
     out["subnets"][plan["vnetId"]] = [arm(s, "subnet", {}, False) for s in plan["subnets"].values()]
     for g in m.ENDPOINT_GROUPS:
         z, e = plan["zones"][g], plan["endpoints"][g]
@@ -276,7 +284,7 @@ def flat(plan, who):
 def data_scope_reads(plan):
     out = {}
     for kind, rid in plan["dataScopes"].items():
-        props = {"metadata": {"a18Run": RUN}}
+        props = {"metadata": tags()}
         if kind == "container":
             props["publicAccess"] = "None"
         if kind == "table":
@@ -302,7 +310,8 @@ def _network_capture(plan, stage="network"):
                     plan["top"]["endpointNsg"]: arm(plan["top"]["endpointNsg"], "nsg",
                                                     {"securityRules": nsg_rules(m._pe_nsg_rules())})},
            "environment": arm(plan["top"]["environment"], "environment", env_props(plan)),
-           "endpoints": endpoints(plan), "nics": nics(plan), "connections": connections(plan)}
+           "endpoints": endpoints(plan), "nics": nics(plan), "connections": connections(plan),
+           "logAnalytics": workspace(plan)}
     if stage == "network":
         cap["grantReadback"] = {g["id"]: rb(404, "RoleAssignmentNotFound") for g in plan["grants"].values()}
         cap["principalInventory"] = {"api": [], "worker": []}
@@ -342,6 +351,7 @@ def apps(plan):
             props["template"]["containers"][0].update(command=["python"], args=["synthetic_worker_cli.py", "--once"])
         item = arm(plan["apps"][who], "containerApp" if who == "api" else "job", props)
         item["identity"] = {"type": "UserAssigned", "userAssignedIdentities": {ident: {}}}
+        item["location"] = "eastus"
         out[plan["apps"][who]] = item
     return out
 
@@ -356,6 +366,7 @@ def probe_job(plan):
                           "registries": [{"server": "acrtextvideo1794671698.azurecr.io", "identity": ids[1]}]},
         "template": {"containers": [{"image": IMG_PROBE, "env": env}]}})
     item["identity"] = {"type": "UserAssigned", "userAssignedIdentities": {i: {} for i in ids}}
+    item["location"] = "eastus"
     return item
 
 
@@ -387,7 +398,7 @@ def roles_whatif(plan, tpl=None, par=None):
         "roleDefinitionId": f"/x/roleDefinitions/{g['roleDefinition']}",
         "description": f"R4 A18 run {RUN} {k}"}}} for k, g in plan["grants"].items()]
     for kind, rid in plan["dataScopes"].items():
-        props = {"metadata": {"a18Run": RUN}} if kind != "table" else {}
+        props = {"metadata": tags()} if kind != "table" else {}
         if kind == "container":
             props["publicAccess"] = "None"
         changes.append({"changeType": "Create", "resourceId": rid, "after": {"properties": props}})
@@ -458,7 +469,8 @@ def raw(plan, proj):
     api_env = [{"name": f, "value": v} for f, v in proj["oldApi"]["routeFlags"].items() if v != "<absent>"]
     out = {"storage": arm(prot["storage"], "Microsoft.Storage/storageAccounts", dict(proj["storage"]), False),
            "vault": arm(prot["vault"], "Microsoft.KeyVault/vaults", dict(proj["vault"]), False),
-           "registry": dict(arm(prot["registry"], "Microsoft.ContainerRegistry/registries", reg, False),
+           "registry": dict(arm(prot["registry"], "Microsoft.ContainerRegistry/registries",
+                                dict(reg, privateEndpointConnections=[]), False),
                             sku={"name": proj["registry"]["sku"]}),
            "oldApi": arm(prot["oldApi"], "containerApp", {"configuration": {"ingress": proj["oldApi"]["ingress"]},
                                                           "template": {"containers": [{"env": api_env}]}}, False),
@@ -480,8 +492,12 @@ def journal(*steps, run=RUN):
     prev, entries = hashlib.sha256(f"a18-journal:{run}".encode()).hexdigest(), []
     for i, step in enumerate(steps, start=1):
         kind, phase, at = step[:3]
-        e = {"seq": i, "kind": kind, "phase": phase, "atUtc": at, "detail": step[4] if len(step) > 4 else {},
-             "prevSha256": prev}
+        detail = dict(step[4]) if len(step) > 4 else {}
+        if kind in m.MUTATIONS and "target" not in detail:  # convenience: the default exact target (R4-01)
+            detail["target"] = target(kind)
+        if phase == "done" and len(step) > 3 and step[3] == "unknown" and "readSha256" not in detail:
+            detail.update(readSha256="e" * 64, readAtUtc=at)
+        e = {"seq": i, "kind": kind, "phase": phase, "atUtc": at, "detail": detail, "prevSha256": prev}
         if phase == "done":
             e["outcome"] = step[3] if len(step) > 3 else "ok"
         prev = m.canonical_sha(e)
@@ -489,8 +505,48 @@ def journal(*steps, run=RUN):
     return {"runId": run, "entries": entries}
 
 
+DEPLOYMENT_FOR = {"network-apply": "network", "roles-apply": "roles", "apps-apply": "api"}
+
+
+def target(kind):
+    """The exact dispatch target a mutation names (R4-01)."""
+    if kind in DEPLOYMENT_FOR:
+        return PLAN0()["deployments"][DEPLOYMENT_FOR[kind]]
+    return "studio-origin" if kind in ("studio-switch", "studio-restore") else f"/target/{kind}"
+
+
+def resync(cap):
+    """Re-point the journal's last gate and old-path-proof records at the capture's gate receipt and proof
+    rows (after a test edits them), and re-chain the journal."""
+    entries = [dict(e, detail=dict(e["detail"])) for e in cap["journal"]["entries"]]
+    for kind, key, value in (("old-intake-gate", "gateReceiptSha256", cap.get("gateReceipt")),
+                             ("old-path-proof", "rowsSha256", cap.get("oldPathProof"))):
+        hits = [e for e in entries if e["kind"] == kind]
+        if hits and value is not None:
+            hits[-1]["detail"][key] = m.canonical_sha(value)
+    prev = hashlib.sha256(f"a18-journal:{cap['journal']['runId']}".encode()).hexdigest()
+    for e in entries:
+        e["prevSha256"] = prev
+        prev = m.canonical_sha(e)
+    cap["journal"] = {"runId": cap["journal"]["runId"], "entries": entries}
+    return cap
+
+
 def mut(kind, at_intent, at_done, outcome="ok", detail=None):
-    return [(kind, "intent", at_intent, None, detail or {}), (kind, "done", at_done, outcome, detail or {})]
+    d = {"target": target(kind), **(detail or {})}
+    done = dict(d)
+    if outcome == "unknown" and "readSha256" not in done:
+        done.update(readSha256="e" * 64, readAtUtc=at_done)
+    return [(kind, "intent", at_intent, None, d), (kind, "done", at_done, outcome, done)]
+
+
+_PLAN0 = {}
+
+
+def PLAN0():
+    if not _PLAN0:
+        _PLAN0["p"] = m.build_plan(SUB, END, inputs(), run_id=RUN, now=NOW)
+    return _PLAN0["p"]
 
 
 def forward_steps(plan, upto="probe"):
@@ -514,14 +570,21 @@ def forward_steps(plan, upto="probe"):
     return out
 
 
-def rollback_steps(upto="studio-restore", quiesce=True):
+def rollback_steps(upto="studio-restore", quiesce=True, gate_sha=None, head=None):
+    """head: the journal before rollback (default: the clean forward run). The gate record names the gate
+    receipt taken on head + quiesce + public-restore (R4-02)."""
+    if gate_sha is None and upto not in ("writer-quiesce", "public-restore"):
+        base = (head if head is not None else forward_steps(PLAN0())) + rollback_steps("public-restore", quiesce)
+        gate_sha = m.canonical_sha(r_gate(PLAN0(), r_restore(PLAN0(), "public-restored"), base))
     seq = []
     if quiesce:
         seq.append(("writer-quiesce", mut("writer-quiesce", "2026-12-04T12:00:00Z", "2026-12-04T12:01:00Z")))
     seq += [("public-restore", mut("public-restore", "2026-12-04T12:03:00Z", "2026-12-04T12:04:00Z")),
-            ("old-intake-gate", [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok")]),
+            ("old-intake-gate", [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok",
+                                  {"gateReceiptSha256": gate_sha})]),
             ("old-reopen", mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z")),
-            ("old-path-proof", [("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok")]),
+            ("old-path-proof", [("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok",
+                                 {"rowsSha256": m.canonical_sha(old_path_rows())})]),
             ("studio-restore", mut("studio-restore", "2026-12-04T12:30:00Z", "2026-12-04T12:31:00Z"))]
     out = []
     for name, part in seq:
@@ -1191,7 +1254,9 @@ def restore_capture(plan, stage, snap=None, steps=None, **receipts):
         now["studioOrigin"] = f"https://{FQDN}"
     if stage == "old-path-proven":
         now["studioOrigin"] = f"https://{FQDN}"
-    steps = steps if steps is not None else forward_steps(plan) + rollback_steps(JOURNAL_UPTO[stage])
+    if steps is None:
+        steps = forward_steps(plan) + rollback_steps(JOURNAL_UPTO[stage]) + \
+            (teardown_steps() if stage == "acr-sku-restored" else [])
     cap = {"stage": stage, "readback": raw(plan, now), "observedAtUtc": OBSERVED_AT[stage],
            "journal": journal(*steps), "oldPathProof": old_path_rows()}
     if stage == "old-path-proven":
@@ -1201,7 +1266,7 @@ def restore_capture(plan, stage, snap=None, steps=None, **receipts):
 
 
 def gate_deps(plan):
-    return {"rolesDeployment": rb(200, body=deployment(plan, "roles")),
+    return {"deploymentsObservedAtUtc": "2026-12-04T12:06:00Z", "rolesDeployment": rb(200, body=deployment(plan, "roles")),
             "windowDeployments": rb(200, body={"value": [deployment(plan, n) for n in ("network", "api", "worker", "probe")]})}
 
 
@@ -1226,6 +1291,8 @@ def r_restore(plan, stage):
         if stage == "studio-restored":
             return studio
         chain["studioReceipt"] = studio
+        pre_r = stamp(m.preflight(plan, SNAP_BYTES, pre_capture(plan)))
+        chain["teardownReceipt"] = stamp(m.teardown_ready(plan, pre_r, studio, tear_capture(plan)))
     return stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, stage, **chain)))
 
 
@@ -1310,13 +1377,15 @@ def test_r3_01_failed_first_smoke_does_not_strand_studio(plan, stop):
     switch = {"from": SNAPSHOT["studioOrigin"], "to": f"https://{FQDN}"}
     if stop == "switch-intent-only":
         full = full + [("studio-switch", "intent", "2026-12-04T09:40:00Z", None, switch),
-                       ("studio-switch", "done", "2026-12-04T09:41:00Z", "unknown", switch)]
+                       ("studio-switch", "done", "2026-12-04T09:41:00Z", "unknown", switch),
+                       ("reconcile", "done", "2026-12-04T11:59:00Z", "ok",  # R4-01: settled from a fresh read
+                        {"target": "studio-origin", "readSha256": "f" * 64, "disposition": "terminal"})]
     elif stop == "switch-done-smoke-failed":
         full = full + mut("studio-switch", "2026-12-04T09:40:00Z", "2026-12-04T09:41:00Z", detail=switch)
     steps = full + rollback_steps("public-restore")
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored", steps=steps)))
     gate = r_gate(plan, public, steps)
-    after = steps + rollback_steps("old-path-proof")[len(rollback_steps("public-restore")):]
+    after = full + rollback_steps("old-path-proof", head=full)
     origins = {"before-switch": [SNAPSHOT["studioOrigin"]],
                "switch-intent-only": [SNAPSHOT["studioOrigin"], f"https://{FQDN}"],
                "switch-done-smoke-failed": [f"https://{FQDN}"]}[stop]
@@ -1360,7 +1429,7 @@ def test_old_path_proof_and_route_flag(plan):  # M3, R3-04
     cap = restore_capture(plan, "old-path-proven", **kw)
     cap["oldPathProof"][2] = {"op": "ownerBlobRead", "outcome": "n/a-route-off"}  # the snapshot shows the route ON
     with pytest.raises(m.Refused, match="ownerBlobRead"):
-        m.verify_restore(plan, SNAP_BYTES, cap)
+        m.verify_restore(plan, SNAP_BYTES, resync(cap))
     off = copy.deepcopy(SNAPSHOT)
     off["oldApi"]["routeFlags"]["ENABLE_VIDEO_DOWNLOADS"] = "false"
     off_bytes = json.dumps(off).encode()
@@ -1368,11 +1437,11 @@ def test_old_path_proof_and_route_flag(plan):  # M3, R3-04
     p2_public = stamp(m.verify_restore(p2, off_bytes, restore_capture(p2, "public-restored", snap=off)))
     cap = restore_capture(p2, "old-path-proven", snap=off, **old_path_kw(p2, p2_public))
     cap["oldPathProof"][2] = {"op": "ownerBlobRead", "outcome": "n/a-route-off"}
-    assert m.verify_restore(p2, off_bytes, cap)["result"] == "PASS"
+    assert m.verify_restore(p2, off_bytes, resync(cap))["result"] == "PASS"
     cap = restore_capture(plan, "old-path-proven", **kw)
     cap["oldPathProof"][1]["outcome"] = "failed"
     with pytest.raises(m.Refused, match="signedInJobRead"):
-        m.verify_restore(plan, SNAP_BYTES, cap)
+        m.verify_restore(plan, SNAP_BYTES, resync(cap))
 
 
 @pytest.mark.parametrize("mutate", ["missing-job", "extra-job", "null-config", "vague-trigger", "inventory-differs",
@@ -1417,6 +1486,13 @@ def deployment(plan, name, state="Succeeded"):
     return arm(plan["deployments"][name], "Microsoft.Resources/deployments", {"provisioningState": state}, False)
 
 
+def teardown_steps():
+    return (mut("delete-grant", "2026-12-04T12:45:00Z", "2026-12-04T12:46:00Z") +
+            mut("delete-scope", "2026-12-04T12:47:00Z", "2026-12-04T12:48:00Z") +
+            mut("delete-group", "2026-12-04T12:50:00Z", "2026-12-04T12:55:00Z") +
+            mut("acr-restore", "2026-12-04T13:00:00Z", "2026-12-04T13:10:00Z"))
+
+
 def tear_capture(plan):
     full = full_capture(plan)
     out = {"windowGroupReadback": rb(200, body=arm(plan["windowGroup"], "group", {})),
@@ -1434,6 +1510,22 @@ def tear_capture(plan):
         out["outsideReadback"][g["id"]] = rb(200, body=grant_get(plan, k))
     out["outsideReadback"].update(data_scope_reads(plan))
     return out
+
+
+def studio_on(plan, head):
+    """A studio-restored receipt and the full journal for a run whose forward part is `head` (R4-03: the
+    teardown binds to the restore receipt's journal)."""
+    public = r_restore(plan, "public-restored")
+    gate = r_gate(plan, public, head + rollback_steps("public-restore", head=head, gate_sha=""))
+    proven = head + rollback_steps("old-path-proof", head=head)
+    cap = restore_capture(plan, "old-path-proven", steps=proven, publicReceipt=public, gateReceipt=gate)
+    if not any(st[0] == "studio-switch" for st in head):
+        cap["readback"]["studioOrigin"] = SNAPSHOT["studioOrigin"]
+    old = stamp(m.verify_restore(plan, SNAP_BYTES, cap))
+    full = head + rollback_steps(head=head)
+    studio = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "studio-restored", steps=full,
+                                                                      oldPathReceipt=old)))
+    return studio, full
 
 
 @pytest.fixture()
@@ -1499,7 +1591,7 @@ def test_teardown_holds_on_unplanned_grant_held_by_window_identity(plan, pre, st
 
 
 @pytest.mark.parametrize("mutate", ["grant-condition", "grant-role", "grant-scope", "grant-description",
-                                    "grant-type", "queue-run", "container-code", "table-no-name",
+                                    "grant-type", "container-code", "table-no-name",
                                     "group-body-id", "group-type", "group-403", "platform-id", "platform-managed",
                                     "grant-500", "nic-owner", "untagged-resource", "identity-other-run"])
 def test_teardown_holds_on_contradictory_ownership(plan, pre, studio, mutate):
@@ -1516,8 +1608,6 @@ def test_teardown_holds_on_contradictory_ownership(plan, pre, studio, mutate):
         gp["description"] = "someone else's grant"
     elif mutate == "grant-type":
         o[plan["grants"]["apiTable"]["id"]]["body"]["type"] = "Microsoft.Authorization/roleDefinitions"
-    elif mutate == "queue-run":
-        o[plan["dataScopes"]["queue"]]["body"]["properties"]["metadata"]["a18Run"] = "ffffffffffff"
     elif mutate == "container-code":
         o[plan["dataScopes"]["container"]] = rb(404, "ResourceNotFound")
     elif mutate == "table-no-name":
@@ -1554,12 +1644,39 @@ def test_d69_the_runs_table_is_held_for_scott(plan, pre, studio):
     gone["outsideReadback"][table] = rb(200, body=arm(table, "table", {"tableName": table.rsplit("/", 1)[1]}, False))
     with pytest.raises(m.Refused, match="D73"):
         m.verify_gone(plan, pre, out, gone)
-    steps = forward_steps(plan) + rollback_steps() + [
-        ("owner-table-decision", "done", "2026-12-04T13:35:00Z", "ok", {"decision": "keep", "tableId": table})]
-    gone["journal"] = journal(*steps)
-    assert m.verify_gone(plan, pre, out, gone)["tableKeptByOwner"] == [table]
+    keep = ("owner-table-decision", "done", "2026-12-04T13:35:00Z", "ok", {"decision": "keep", "resourceId": table})
+    early = forward_steps(plan) + rollback_steps()[:-2] + [keep[:2] + ("2026-12-04T12:29:00Z",) + keep[3:]] + \
+        rollback_steps()[-2:] + teardown_steps()
+    gone["journal"] = journal(*early)  # R4-09: a keep journaled before teardown-ready doesn't count
+    with pytest.raises(m.Refused):
+        m.verify_gone(plan, pre, out, gone)
+    gone["journal"] = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() + [keep])
+    assert m.verify_gone(plan, pre, out, gone)["keptByOwner"] == [table.lower()]
+    gone["outsideReadback"][table] = rb(200, body=arm(plan["dataScopes"]["container"], "container", {}, False))
+    with pytest.raises(m.Refused, match="R4-09"):  # a container body in the table's slot
+        m.verify_gone(plan, pre, out, gone)
     gone["outsideReadback"][table] = rb(404, "TableNotFound")  # Scott deleted it by exact ID instead
-    assert m.verify_gone(plan, pre, out, gone)["tableKeptByOwner"] == []
+    assert m.verify_gone(plan, pre, out, gone)["keptByOwner"] == []
+
+
+@pytest.mark.parametrize("mutate", ["other-run", "other-release", "other-end", "no-metadata"])
+def test_r4_03_container_without_the_full_marker_is_held_not_deleted(plan, pre, studio, mutate):
+    """R4-03 / D87 Q3: a readable container or queue whose ownership marker is incomplete or conflicting is
+    held for Scott, never deleted; the rest of the teardown proceeds."""
+    cap = tear_capture(plan)
+    rid = plan["dataScopes"]["container"]
+    meta = cap["outsideReadback"][rid]["body"]["properties"]["metadata"]
+    if mutate == "other-run":
+        meta["a18Run"] = "ffffffffffff"
+    elif mutate == "other-release":
+        meta["release"] = "r4-other"
+    elif mutate == "other-end":
+        meta["windowEndUtc"] = "2026-12-05T23:00:00Z"
+    else:
+        cap["outsideReadback"][rid]["body"]["properties"].pop("metadata")
+    out = m.teardown_ready(plan, pre, studio, cap)
+    assert rid.lower() in out["heldForOwner"] and rid not in out["deleteInOrder"]
+    assert plan["windowGroup"] in out["deleteInOrder"]
 
 
 def empty_window(plan, cap):
@@ -1582,7 +1699,8 @@ def test_partial_apply_without_identities_needs_proof_they_were_never_created(pl
     with pytest.raises(m.Refused, match="neither its principal"):
         m.teardown_ready(plan, pre, studio, cap)
     # Proof 1: the run created the group and stopped; the group holds no deployment at all (a complete listing).
-    cap["journal"] = journal(*mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z"))
+    studio, full = studio_on(plan, mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z"))
+    cap["journal"] = journal(*full)
     out = m.teardown_ready(plan, pre, studio, cap)
     assert out["deleteInOrder"] == [plan["windowGroup"]] and out["identityStatus"] == {
         "api": "never-created", "worker": "never-created"}
@@ -1595,7 +1713,8 @@ def test_partial_apply_without_identities_needs_proof_they_were_never_created(pl
         with pytest.raises(m.Refused, match="HOLD"):
             m.teardown_ready(plan, pre, studio, cap)
     # Proof 2: only the pinned network deployment, terminal, whose complete, typed operations never target it.
-    cap["journal"] = journal(*forward_steps(plan, "network-apply"))
+    studio, full = studio_on(plan, forward_steps(plan, "network-apply"))
+    cap["journal"] = journal(*full)
     net = plan["deployments"]["network"]
     cap["windowDeployments"] = rb(200, body={"value": [deployment(plan, "network", "Failed")]})
     good = arm(f"{net}/operations/1", "operation", {"provisioningOperation": "Create", "targetResource": {
@@ -1629,12 +1748,16 @@ def test_r3_05_a_run_that_never_created_its_group_finishes_cleanup(plan, pre, st
     cap["identities"] = identities(plan, "absent", code="ResourceGroupNotFound")
     cap["children"]["parents"] = {p: rb(404, "ResourceGroupNotFound") for p in m._parents(plan)}
     cap["rolesDeployment"] = rb(404, "DeploymentNotFound")
-    cap["journal"] = journal()
+    studio, full = studio_on(plan, [])
+    cap["journal"] = journal(*full)
     out = m.teardown_ready(plan, pre, studio, cap)
     assert out["identityStatus"] == {"api": "never-created", "worker": "never-created"} and out["deleteInOrder"] == []
-    cap["journal"] = journal(*mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z"))
-    with pytest.raises(m.Refused, match="neither its principal"):  # the group was created: not proof
-        m.teardown_ready(plan, pre, studio, cap)
+    for head in (mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z"),  # the group was created
+                 mut("network-apply", "2026-12-04T08:10:00Z", "2026-12-04T08:30:00Z")):  # R4-06: an apply ran
+        studio, full = studio_on(plan, head)
+        cap["journal"] = journal(*full)
+        with pytest.raises(m.Refused, match="neither its principal"):
+            m.teardown_ready(plan, pre, studio, cap)
 
 
 @pytest.mark.parametrize("mutate", ["link-only-in-list", "link-only-in-zone", "roles-running", "mutation-in-flight",
@@ -1720,7 +1843,8 @@ def test_teardown_needs_preflight_codes_and_the_studio_restored_receipt(plan, pr
 # ================================================================ gone / complete
 def gone_capture(plan, watchers=()):
     shared = [rid for name, rid in plan["protected"].items() if name != "sharedGroup"] + [OLD_JOB]
-    return {"observedAtUtc": "2026-12-04T13:40:00Z", "journal": journal(*forward_steps(plan) + rollback_steps()),
+    return {"observedAtUtc": "2026-12-04T13:40:00Z",
+            "journal": journal(*forward_steps(plan) + rollback_steps() + teardown_steps()),
             "windowGroupReadback": rb(404, "ResourceGroupNotFound"),
             "platformGroupReadback": rb(404, "ResourceGroupNotFound"),
             "groups": groups("rg-textvideo-dev"), "identities": identities(plan, "absent", "ResourceGroupNotFound"),
@@ -1967,33 +2091,64 @@ def test_premium_registry_rule_set_equals_the_basic_null(plan):  # item 8 (shape
 
 # ================================================================ round 4: one offline transcript (R3-01/02/03/05)
 def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(plan, pre):
-    """One run, end to end, offline: Studio is switched, the first smoke fails, a retried apps apply is
-    interrupted (intent journaled, no outcome), the runner restarts, reconciles, rolls back to the old path,
-    passes teardown-ready, restarts again after the group is deleted, and verify-gone completes."""
+    """The crash-recovery transcript (D87 Q1), one run, offline. Studio is switched and the first smoke
+    fails; a retried apps apply crashes after its intent; the runner restarts, journals the unknown outcome
+    with its read digest, reconciles it once ARM shows the deployment terminal, restores public access and
+    takes a gate; a reopen is interrupted, so it re-fences and takes a fresh gate (D87 Q2); the old path is
+    proven, Studio restored, teardown-ready passes, the runner restarts after the group is deleted, the ACR
+    downgrade and verify-gone complete."""
+    api_dep = plan["deployments"]["api"]
     switch = {"from": SNAPSHOT["studioOrigin"], "to": f"https://{FQDN}"}
     head = forward_steps(plan, "studio-switch")  # smoke never journaled a PASS
-    crashed = head + [("apps-apply", "intent", "2026-12-04T09:50:00Z", None, {})]
-    # 1. Restart with an apply in flight: the runner may not start another mutation, and no gate opens.
+    crashed = head + [("apps-apply", "intent", "2026-12-04T09:50:00Z", None, {"target": api_dep})]
+    # 1. Restart with an apply in flight: no other mutation may start, and no gate opens.
     with pytest.raises(m.Refused, match="in flight"):
         m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored",
                                                            steps=crashed + rollback_steps("public-restore")))
-    public0 = r_restore(plan, "public-restored")
-    with pytest.raises(m.Refused, match="in flight"):
-        m.gate_old_intake(plan, public0, {"journal": journal(*crashed), "writer": quiesce_capture(plan, steps=crashed),
-                                          **gate_deps(plan)})
-    # 2. The runner reconciles the interrupted apply from a fresh read (outcome unknown), then rolls back.
-    healed = crashed + [("apps-apply", "done", "2026-12-04T11:58:00Z", "unknown", {})]
-    steps = healed + rollback_steps("public-restore")
+    # 2. The runner closes the journal transaction as unknown, with the fresh read's digest (R4-01) ...
+    unknown = crashed + [("apps-apply", "done", "2026-12-04T11:57:00Z", "unknown",
+                          {"target": api_dep, "readSha256": "a" * 64, "readAtUtc": "2026-12-04T11:56:30Z"})]
+    steps = unknown + rollback_steps("public-restore")
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored", steps=steps)))
-    gate = r_gate(plan, public, steps)
-    full = healed + rollback_steps()
-    proven = healed + rollback_steps("old-path-proof")
-    cap = restore_capture(plan, "old-path-proven", steps=proven, publicReceipt=public, gateReceipt=gate)
+    with pytest.raises(m.Refused, match="not reconciled"):  # ... but unknown is not terminal: no gate
+        m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps),
+                                         **gate_deps(plan)})
+    # 3. ARM shows the deployment terminal: the runner journals a reconcile, then rolls back.
+    healed = unknown + [("reconcile", "done", "2026-12-04T11:58:00Z", "ok",
+                         {"target": api_dep, "readSha256": "b" * 64, "disposition": "terminal"})]
+    steps = healed + rollback_steps("public-restore")
+    gate1 = r_gate(plan, public, steps)
+    # 4. The first reopen is interrupted (unknown, then reconciled): the old path can't be proven on gate 1.
+    partial = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate1)})] + \
+        mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z", outcome="unknown") + \
+        [("reconcile", "done", "2026-12-04T12:14:00Z", "ok",
+          {"target": target("old-reopen"), "readSha256": "c" * 64, "disposition": "terminal"})]
+    cap = restore_capture(plan, "old-path-proven", steps=partial + [("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok",
+                                                                     {"rowsSha256": m.canonical_sha(old_path_rows())})],
+                          publicReceipt=public, gateReceipt=gate1)
+    cap["readback"]["studioOrigin"] = switch["to"]
+    with pytest.raises(m.Refused, match="re-fence and take a new gate"):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+    # 5. Re-fence (a fresh quiesce), then a fresh gate on the current journal head (D87 Q2).
+    refenced = partial + mut("writer-quiesce", "2026-12-04T12:15:00Z", "2026-12-04T12:16:00Z")
+    gate2 = stamp(m.gate_old_intake(plan, public, {
+        "journal": journal(*refenced), "writer": quiesce_capture(plan, observed="2026-12-04T12:18:00Z", steps=refenced),
+        **dict(gate_deps(plan), deploymentsObservedAtUtc="2026-12-04T12:17:00Z")}))
+    rows = [dict(r, atUtc=f"2026-12-04T12:2{i + 2}:00Z") for i, r in enumerate(old_path_rows())]
+    proven = refenced + [("old-intake-gate", "done", "2026-12-04T12:19:00Z", "ok",
+                          {"gateReceiptSha256": m.canonical_sha(gate2)})] + \
+        mut("old-reopen", "2026-12-04T12:20:00Z", "2026-12-04T12:21:00Z") + \
+        [("old-path-proof", "done", "2026-12-04T12:25:00Z", "ok", {"rowsSha256": m.canonical_sha(rows)})]
+    cap = restore_capture(plan, "old-path-proven", steps=proven, publicReceipt=public, gateReceipt=gate2)
+    cap.update(oldPathProof=rows, observedAtUtc="2026-12-04T12:26:00Z")
     cap["readback"]["studioOrigin"] = switch["to"]  # still where the journal left it
+    with pytest.raises(m.Refused, match="superseded"):  # gate 1 is spent
+        m.verify_restore(plan, SNAP_BYTES, dict(cap, gateReceipt=gate1))
     old = stamp(m.verify_restore(plan, SNAP_BYTES, cap))
+    full = proven + mut("studio-restore", "2026-12-04T12:30:00Z", "2026-12-04T12:31:00Z")
     studio = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "studio-restored", steps=full,
                                                                       oldPathReceipt=old)))
-    # 3. Teardown-ready, then a restart after the group was deleted: principals from the persisted receipt.
+    # 6. Teardown-ready, then a restart after the group was deleted: principals from the persisted receipt.
     tear = tear_capture(plan)
     tear["journal"] = journal(*full)
     first = tear_receipt(plan, pre, studio, tear)
@@ -2004,8 +2159,12 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
     again["children"]["parents"] = {p: rb(404, "ResourceGroupNotFound") for p in m._parents(plan)}
     second = stamp(m.teardown_ready(plan, pre, studio, again))
     assert second["deleteInOrder"] == [] and second["identityStatus"] == PIDS
+    # 7. The ACR downgrade and verify-gone follow the same teardown lineage (R4-09).
+    done = full + teardown_steps()
+    acr = restore_capture(plan, "acr-sku-restored", steps=done, studioReceipt=studio, teardownReceipt=second)
+    assert m.verify_restore(plan, SNAP_BYTES, acr)["result"] == "PASS"
     gone = gone_capture(plan)
-    gone["journal"] = journal(*full)
+    gone["journal"] = journal(*done)
     assert m.verify_gone(plan, pre, second, gone)["result"] == "PASS"
 
 
@@ -2186,8 +2345,14 @@ def test_prereview_h1_gate_waits_for_arm_after_an_unknown_apply(plan):
     """An apps apply journaled `done unknown` (the runner timed out) is settled only when ARM shows every
     pinned deployment terminal; until then old intake stays fenced."""
     public = r_restore(plan, "public-restored")
-    steps = forward_steps(plan, "apps-apply")[:-1] + [
-        ("apps-apply", "done", "2026-12-04T11:41:00Z", "unknown", {})] + rollback_steps("public-restore")
+    unsettled = forward_steps(plan, "apps-apply")[:-1] + [("apps-apply", "done", "2026-12-04T11:41:00Z", "unknown", {})]
+    steps = unsettled + rollback_steps("public-restore")
+    cap = {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps), **gate_deps(plan)}
+    with pytest.raises(m.Refused, match="not reconciled"):  # round 5, R4-01: unknown needs a reconcile
+        m.gate_old_intake(plan, public, cap)
+    steps = unsettled + [("reconcile", "done", "2026-12-04T11:45:00Z", "ok", {
+        "target": plan["deployments"]["api"], "readSha256": "f" * 64, "disposition": "terminal"})] + \
+        rollback_steps("public-restore")
     cap = {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps), **gate_deps(plan)}
     cap["windowDeployments"]["body"]["value"][1]["properties"]["provisioningState"] = "Running"
     with pytest.raises(m.Refused, match="still Running"):
@@ -2241,6 +2406,233 @@ def test_prereview_m4_studio_switch_is_bound_to_the_verified_api(plan, mutate):
 
 def test_prereview_m5_owned_group_contradicts_a_journal_without_group_create(plan, pre, studio):
     cap = empty_window(plan, tear_capture(plan))
-    cap["journal"] = journal()  # the journal says the group was never created, yet it reads back owned
+    studio, full = studio_on(plan, [])
+    cap["journal"] = journal(*full)  # the journal says the group was never created, yet it reads back owned
     with pytest.raises(m.Refused, match="neither its principal"):
         m.teardown_ready(plan, pre, studio, cap)
+
+
+# ================================================================ round 5: one regression per R4 finding
+def journal_refuses(plan, steps, match):
+    with pytest.raises(m.Refused, match=match):
+        m._journal(plan, journal(*steps))
+
+
+def test_r4_01_journal_binds_each_dispatch_to_its_exact_target(plan):
+    api = plan["deployments"]["api"]
+    journal_refuses(plan, [("apps-apply", "intent", "2026-12-04T09:00:00Z", None, {"target": None})], "exact target")
+    journal_refuses(plan, [("apps-apply", "intent", "2026-12-04T09:00:00Z", None,
+                            {"target": f"{plan['windowGroup']}/providers/Microsoft.Resources/deployments/manual"})],
+                    "unpinned deployment")
+    journal_refuses(plan, [("apps-apply", "intent", "2026-12-04T09:00:00Z", None, {"target": api}),
+                           ("apps-apply", "done", "2026-12-04T09:20:00Z", "ok", {"target": plan["deployments"]["worker"]})],
+                    "different target")
+    journal_refuses(plan, [("apps-apply", "intent", "2026-12-04T09:00:00Z", None, {"target": api}),
+                           ("apps-apply", "done", "2026-12-04T09:20:00Z", "unknown", {"target": api, "readSha256": None})],
+                    "fresh read")
+    journal_refuses(plan, [("reconcile", "done", "2026-12-04T09:30:00Z", "ok", {"target": api, "disposition": "maybe",
+                                                                                 "readSha256": "f" * 64})], "reconcile")
+
+
+@pytest.mark.parametrize("mutate", ["group-403", "dispatched-missing", "reads-before-journal", "writer-before-reads"])
+def test_r4_01_gate_proves_every_journaled_dispatch_settled(plan, mutate):
+    public = r_restore(plan, "public-restored")
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    cap = {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps), **gate_deps(plan)}
+    if mutate == "group-403":  # verdict R4-01 reproduction: 403 group, 404 apps, no listing
+        cap["writer"]["windowGroupReadback"] = rb(403, "AuthorizationFailed")
+        cap["writer"]["apps"] = {rid: rb(404, "ResourceNotFound") for rid in cap["writer"]["apps"]}
+        cap.pop("windowDeployments")
+    elif mutate == "dispatched-missing":  # the journaled apps deployment is not in the listing
+        cap["windowDeployments"]["body"]["value"] = [deployment(plan, "network")]
+    elif mutate == "reads-before-journal":
+        cap["deploymentsObservedAtUtc"] = "2026-12-04T12:03:30Z"
+    else:
+        cap["deploymentsObservedAtUtc"] = "2026-12-04T12:10:30Z"
+    with pytest.raises(m.Refused):
+        m.gate_old_intake(plan, public, cap)
+
+
+@pytest.mark.parametrize("mutate", ["reopen-before-gate-record", "no-gate-record", "no-proof-record",
+                                    "proof-names-other-rows", "rows-before-reopen-done"])
+def test_r4_02_r4_04_old_path_is_bound_to_the_journaled_gate_and_reopen(plan, mutate):
+    public = r_restore(plan, "public-restored")
+    cap = restore_capture(plan, "old-path-proven", **old_path_kw(plan, public))
+    steps = forward_steps(plan) + rollback_steps("old-path-proof")
+    gate_at = next(i for i, st in enumerate(steps) if st[0] == "old-intake-gate")
+    if mutate == "reopen-before-gate-record":  # verdict R4-02 reproduction
+        reopen = [st for st in steps if st[0] == "old-reopen"]
+        rest = [st for st in steps[gate_at:] if st[0] != "old-reopen"]
+        steps = steps[:gate_at] + [(r[0], r[1], "2026-12-04T12:10:30Z") + r[3:] for r in reopen] + \
+            [(rest[0][0], rest[0][1], "2026-12-04T12:11:00Z") + rest[0][3:]] + rest[1:]
+    elif mutate == "no-gate-record":
+        steps = [st for st in steps if st[0] != "old-intake-gate"]
+    elif mutate == "no-proof-record":
+        steps = [st for st in steps if st[0] != "old-path-proof"]
+    elif mutate == "proof-names-other-rows":
+        steps = steps[:-1] + [steps[-1][:4] + ({"rowsSha256": "0" * 64},)]
+    cap["journal"] = journal(*steps)
+    if mutate == "rows-before-reopen-done":
+        cap["oldPathProof"][0]["atUtc"] = "2026-12-04T12:12:30Z"  # after the gate, before the reopen finished
+        resync(cap)
+    with pytest.raises(m.Refused):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+
+
+def test_r4_04_gate_refuses_a_public_receipt_older_than_the_last_shared_change(plan):
+    public = r_restore(plan, "public-restored")  # observed 12:05
+    steps = forward_steps(plan) + rollback_steps("public-restore") + \
+        mut("public-off", "2026-12-04T12:05:30Z", "2026-12-04T12:05:40Z") + \
+        mut("public-restore", "2026-12-04T12:05:45Z", "2026-12-04T12:05:50Z")
+    with pytest.raises(m.Refused, match="R4-04"):
+        m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps),
+                                         **gate_deps(plan)})
+
+
+def test_r4_03_r4_04_teardown_and_studio_restore_bind_to_the_journal(plan, pre, studio):
+    cap = tear_capture(plan)
+    cap["journal"] = journal(*forward_steps(plan) + rollback_steps("old-path-proof"))  # no Studio restore in it
+    with pytest.raises(m.Refused):
+        m.teardown_ready(plan, pre, studio, cap)
+    old = r_restore(plan, "old-path-proven")
+    with pytest.raises(m.Refused, match="R4-04"):  # studio-restored without a journaled studio restore
+        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "studio-restored",
+                                                           steps=forward_steps(plan) + rollback_steps("old-path-proof"),
+                                                           oldPathReceipt=old))
+
+
+def test_r4_03_vnet_get_and_subnet_listing_must_agree(plan, pre, studio):
+    cap = tear_capture(plan)
+    vnet = cap["children"]["parents"][plan["vnetId"]]["body"]["properties"]
+    vnet["subnets"] = vnet["subnets"] + [{"id": f"{plan['vnetId']}/subnets/snet-extra", "name": "snet-extra"}]
+    with pytest.raises(m.Refused, match="HOLD"):  # verdict R4-03 reproduction
+        m.teardown_ready(plan, pre, studio, cap)
+
+
+@pytest.mark.parametrize("mutate", ["cron-words", "cron-range", "port-bool", "port-range", "bypass-null",
+                                    "storage-rules-null", "premium-null-rules"])
+def test_r4_05_preflight_snapshot_values_are_restorable(plan, mutate):
+    snap = copy.deepcopy(SNAPSHOT)
+    if mutate.startswith("cron"):
+        snap["oldJobs"] = {OLD_JOB: {"triggerType": "Schedule", "scheduleTriggerConfig": {
+            "cronExpression": "every day at noon please" if mutate == "cron-words" else "0 25 * * *"}}}
+    elif mutate == "port-bool":
+        snap["oldApi"]["ingress"]["targetPort"] = True
+    elif mutate == "port-range":
+        snap["oldApi"]["ingress"]["targetPort"] = 70000
+    elif mutate == "bypass-null":
+        snap["registry"]["networkRuleBypassOptions"] = None
+    elif mutate == "storage-rules-null":
+        snap["storage"]["networkRuleSet"] = None
+    else:
+        snap["registry"]["sku"] = "Premium"
+    data = json.dumps(snap).encode()
+    p = m.build_plan(SUB, END, inputs(snapshot_bytes=data), run_id=RUN, now=NOW)
+    with pytest.raises(m.Refused, match="R4-05"):
+        m.preflight(p, data, pre_capture(p))
+
+
+def test_r4_05_a_real_cron_passes(plan):
+    assert m._cron_ok("*/15 0-6,22 * 1-12 1-5") and not m._cron_ok("60 * * * *") and not m._cron_ok("* * * *")
+
+
+@pytest.mark.parametrize("where", ["whatif", "readback"])
+def test_r4_07_logs_go_to_the_planned_workspace(plan, where):
+    other = "dddddddd-0000-0000-0000-0000000000ff"
+    if where == "whatif":
+        w = network_whatif(plan)
+        w["logAnalytics"] = workspace(plan, other)
+        with pytest.raises(m.Refused, match="R4-07"):
+            m.check_whatif_network(plan, w, TPL, PAR)
+    else:
+        cap = network_capture(plan)
+        cap["logAnalytics"] = arm(plan["protected"]["logAnalytics"].replace("log-textvideo-dev", "log-other"),
+                                  "Microsoft.OperationalInsights/workspaces", {"customerId": WS_CID}, False)
+        with pytest.raises(m.Refused):
+            m.verify_network(plan, r_whatif_network(plan), TPL, PAR, cap)
+
+
+@pytest.mark.parametrize("mutate", ["region", "dedicated-profile"])
+def test_r4_07_jobs_are_placed_in_eastus_consumption(plan, mutate):
+    cap = full_capture(plan)
+    job = cap["apps"][plan["apps"]["worker"]]
+    if mutate == "region":
+        job["location"] = "westus"
+    else:
+        job["properties"]["workloadProfileName"] = "D4"
+    with pytest.raises(m.Refused, match="R4-07"):
+        m.verify_full(plan, r_roles(plan), cap)
+
+
+@pytest.mark.parametrize("mutate", ["failed-smoke-record", "close-before-record", "record-before-smoke-finished"])
+def test_r4_08_only_a_successful_timely_smoke_record_authorizes_cutover(plan, mutate):
+    cap = public_off_capture(plan)
+    steps = forward_steps(plan, "public-off")
+    i = next(n for n, st in enumerate(steps) if st[0] == "smoke")
+    if mutate == "failed-smoke-record":  # verdict R4-08 reproduction
+        steps[i] = steps[i][:3] + ("failed",) + steps[i][4:]
+    elif mutate == "close-before-record":
+        steps[i] = steps[i][:2] + ("2026-12-04T10:30:00Z",) + steps[i][3:]  # same time as the close intent
+    else:
+        steps[i] = steps[i][:2] + ("2026-12-04T09:59:00Z",) + steps[i][3:]
+        steps = sorted(steps, key=lambda st: st[2])
+    cap["journal"] = journal(*steps)
+    with pytest.raises(m.Refused):
+        m.verify_public_off(plan, r_smoke(plan), SNAP_BYTES, cap)
+
+
+@pytest.mark.parametrize("mutate", ["no-group-delete", "no-acr-restore", "connection-left", "other-teardown"])
+def test_r4_09_acr_downgrade_follows_the_teardown_lineage(plan, pre, studio, mutate):
+    teardown = tear_receipt(plan, pre, studio)
+    steps = forward_steps(plan) + rollback_steps() + teardown_steps()
+    if mutate == "no-group-delete":
+        steps = [st for st in steps if st[0] != "delete-group"]
+    elif mutate == "no-acr-restore":
+        steps = [st for st in steps if st[0] != "acr-restore"]
+    cap = restore_capture(plan, "acr-sku-restored", steps=steps, studioReceipt=studio, teardownReceipt=teardown)
+    if mutate == "connection-left":
+        cap["readback"]["registry"]["properties"]["privateEndpointConnections"] = [{"id": "x"}]
+    elif mutate == "other-teardown":
+        cap["teardownReceipt"] = stamp(dict(teardown, journalSeq=teardown["journalSeq"] + 1))
+    with pytest.raises(m.Refused):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+
+
+def test_r4_10_the_stop_time_gates_dispatch(plan):
+    journal_refuses(plan, [("apps-apply", "intent", "2026-12-04T21:00:00Z", None, {})], "R4-10")  # exactly at stop
+    m._journal(plan, journal(*mut("public-restore", "2026-12-04T21:30:00Z", "2026-12-04T21:31:00Z")))  # rollback is fine
+    cap = full_capture(plan)
+    cap["observedAtUtc"] = "2026-12-04T21:00:00Z"  # verdict R4-10 reproduction: exactly at the stop time
+    with pytest.raises(m.Refused, match="D74"):
+        m.verify_full(plan, r_roles(plan), cap)
+
+
+# ================================================================ D87 Q1: the frozen journal schema
+SCHEMA = json.loads((ROOT / "docs" / "a18-run-journal.schema.json").read_text())
+
+
+def test_frozen_schema_names_exactly_the_checkers_kinds():
+    defs = SCHEMA["$defs"]
+    assert set(defs["mutationKind"]["enum"]) == m.MUTATIONS
+    assert set(defs["recordKind"]["enum"]) == m.JOURNAL_KINDS - m.MUTATIONS
+
+
+def test_frozen_schema_accepts_the_transcript_journal_and_refuses_bad_shapes(plan):
+    jsonschema = pytest.importorskip("jsonschema")
+    good = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() + [
+        ("reconcile", "done", "2026-12-04T13:20:00Z", "ok", {"target": "/target/x", "readSha256": "f" * 64,
+                                                            "disposition": "not-sent"})])
+    jsonschema.validate(good, SCHEMA)
+    m._journal(plan, good)  # and the checker accepts the same journal
+    bad = copy.deepcopy(good)
+    bad["entries"][0]["detail"].pop("target")  # an intent without its exact target
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(bad, SCHEMA)
+    bad = copy.deepcopy(good)
+    bad["entries"][1]["outcome"] = "unknown"  # unknown without the read digest
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(bad, SCHEMA)
+    bad = copy.deepcopy(good)
+    bad["entries"].append(dict(bad["entries"][-1], seq=len(bad["entries"]) + 1, phase="intent"))  # record intent
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(bad, SCHEMA)
