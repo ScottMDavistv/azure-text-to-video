@@ -175,8 +175,9 @@ def test_a_late_acknowledgement_is_never_used():
 
     def write(**options):
         emulate_dispatch(options)                         # ungated fake: admission counts as written
+        time.sleep(0.1)                                   # the caller is waiting in join()
         mono.offset += 10.0                               # the acknowledgement completes after the cutoff
-        return {'etag': 'W/"2"'}
+        return {'etag': 'W/"2"'}                          # ... and the worker exits before the caller looks
     with pytest.raises(SentUncertain):
         guard.call(write)
     assert guard.fenced is True
