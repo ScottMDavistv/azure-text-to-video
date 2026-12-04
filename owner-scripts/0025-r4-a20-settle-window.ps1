@@ -12,7 +12,11 @@
 #              before any ledger write it checks the live job row, the intent and the STORED BYTES against
 #              the A10 pin (sha256 a9ab75e4..., 979,963 bytes) in oneclip-pilot, then captures Fal's request
 #              record and billing events with the two READ-ONLY Fal keys (typed at hidden prompts; never
-#              stored, never in the environment or logs), settles once and finalizes. Render stays disabled:
+#              stored, never in the environment or logs), settles once and finalizes.
+#              Keys (round 10, learned live 2026-12-04): the BILLING key must be on Fal's BILLING preset
+#              (a custom key with the three documented permissions got HTTP 403 on billing-events); the
+#              REQUESTS key needs models:requests:read. Both in the workspace that ran request 01a2348b.
+#              Paste the billing key at the FIRST prompt. A hold prints its specific reason ("detail"). Render stays disabled:
 #              no render key, every paid/render switch absent. Pending or conflicting evidence holds.
 #   4 remove   ALWAYS (try/finally), bound to the assignment GUID THIS run chose and recorded (CLEANUP-PENDING.txt)
 #              BEFORE the grant call; never another grant. Success needs a closure record for that exact ID
@@ -29,14 +33,14 @@ param([string] $Approve = '', [ValidateRange(1, 2)] [int] $Hours = 1, [switch] $
 # here, written to CLEANUP-PENDING.txt BEFORE the grant call, and bound through grant, settle, remove, closure.
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Bundle = 'r4-b7\r4-b7-backend-63045a6.tar.gz'
+$Bundle = 'r4-b7\r4-b7-backend-94a6186.tar.gz'
 $CleanupPins = @{
   'r4-b7\b7-role.sh' = 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88'
   'r4-b7\b7-common.sh' = '036183cb63eeaee00ae64510bf0f93c348acee6efc1f2a4d94e2ed29645b5bcb'
 }
 $SettlePins = @{
   'r4-b7\b7-wsl.sh' = '572d226f6c2561d2f0457e4b238e653b37665c423ee3b2e4f27b74b4c09c5a5f'
-  'r4-b7\r4-b7-backend-63045a6.tar.gz' = '9e257e7e084609be0ae024f58e23d39e136524d3555a6e1bd79f1236404227e3'
+  'r4-b7\r4-b7-backend-94a6186.tar.gz' = '23c49d18314e624662a948b012b9e66d754c988a839f78b62de5573eb83efce8'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963
 $here = $PSScriptRoot

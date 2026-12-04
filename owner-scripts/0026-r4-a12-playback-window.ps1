@@ -22,7 +22,7 @@ param([string] $Approve = '', [ValidateRange(1, 2)] [int] $Hours = 1, [switch] $
 # written to CLEANUP-PENDING.txt BEFORE the grant call, and bound through grant, playback, remove, closure.
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Bundle = 'r4-b7\r4-b7-backend-63045a6.tar.gz'
+$Bundle = 'r4-b7\r4-b7-backend-94a6186.tar.gz'
 $CleanupPins = @{
   'r4-b7\b7-role.sh' = 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88'
   'r4-b7\b7-common.sh' = '036183cb63eeaee00ae64510bf0f93c348acee6efc1f2a4d94e2ed29645b5bcb'
@@ -30,7 +30,7 @@ $CleanupPins = @{
 $PilotJob = 'bedab896-f256-52ca-a017-7231c9c48009'
 $CheckPins = @{
   'r4-b7\b7-playback.sh' = '4a09d09a439886b7d408c38633e578fafe0f1f02484c8addf85bd466d81a899e'
-  'r4-b7\r4-b7-backend-63045a6.tar.gz' = '9e257e7e084609be0ae024f58e23d39e136524d3555a6e1bd79f1236404227e3'
+  'r4-b7\r4-b7-backend-94a6186.tar.gz' = '23c49d18314e624662a948b012b9e66d754c988a839f78b62de5573eb83efce8'
 }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here

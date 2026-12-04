@@ -213,3 +213,12 @@
   - **0025 / 0026:** order is now prepare → define → grant → settle/check → remove. A failed prepare stops before define (nothing granted).
 - **`b7-common.sh` v15:** `b7_prepare_bundle`, `b7_seal_prepared`, `b7_use_prepared`, `b7_prep_digest`, `b7_bound_az_after_grant`, `b7_runid_ok`. 0027 is re-pinned to it (its own scripts are unchanged).
 - **Tests:** runner cases S4 (prepare before grant), Q1–Q9; harnesses add `prepare-fail` / `prepare-throws` and check the run id is the same for prepare and the post-grant step.
+
+## v20 (A20.5 round 10, after the live 0025 hold of 2026-12-04 07:44 MT)
+- **Bundle:** 0025 and 0026 pin `r4-b7-backend-94a6186.tar.gz`, sha256 `23c49d18314e624662a948b012b9e66d754c988a839f78b62de5573eb83efce8`.
+  - The backend accepts Fal's real billing unit `seconds`.
+  - Holds print their specific reason (`detail`).
+- **0025 header:** the billing key must be on Fal's BILLING preset (a custom key with the three documented permissions got HTTP 403); the requests key needs `models:requests:read`; paste the billing key first. Shell scripts unchanged since v19.
+- **0028** (new, read-only, Fal only):
+  - six GETs: each key against the request record and the billing events, plus each key's key list;
+  - its answers on 2026-12-04 found both causes of the hold.
