@@ -305,7 +305,7 @@ def _journal(plan, journal):
         raise Refused("Run journal is not this run's, or has extra top-level keys (L-44)")
     prev, last, out, open_intent = hashlib.sha256(f"a18-journal:{plan['runId']}".encode()).hexdigest(), None, [], {}
     stop = _utc(plan["stopNewWorkUtc"], "stopNewWorkUtc")
-    attempts, pending, rollback, op_owner = {}, {}, False, {}
+    attempts, pending, rollback, op_owner, exec_owner = {}, {}, False, {}, {}
     for i, e in enumerate(journal["entries"], start=1):
         _entry_shape(e, i)
         if e["seq"] != i or e["prevSha256"] != prev:
@@ -354,6 +354,9 @@ def _journal(plan, journal):
             if e["kind"] == "job-start" and e["outcome"] == "ok" and \
                     not _k(str(detail.get("executionId") or "")).startswith(_k(plan["probeJob"]) + "/executions/"):
                 raise Refused(f"Run journal entry {i}: a started job names its exact execution (R7-04)")
+            if e["kind"] == "job-start" and "executionId" in detail and \
+                    exec_owner.setdefault(_k(str(detail["executionId"])), detail["attemptId"]) != detail["attemptId"]:
+                raise Refused(f"Run journal entry {i}: that execution belongs to another launch (M-2)")
             if "sendState" in detail and detail["sendState"] not in ("unsent", "sent"):
                 raise Refused(f"Run journal entry {i}: sendState is unsent or sent (R6-01)")
             if e["outcome"] == "unknown":
@@ -389,6 +392,8 @@ def _journal(plan, journal):
                         detail.get("executionStatus") not in TERMINAL_EXECUTION:
                     raise Refused(f"Run journal entry {i}: a job launch is settled only by its exact, terminal"
                                   " execution (R7-04)")
+                if exec_owner.setdefault(_k(detail["executionId"]), aid) != aid:
+                    raise Refused(f"Run journal entry {i}: that execution belongs to another launch (M-2)")
             if disposition == "observed":
                 read_at = detail.get("readAtUtc")
                 if pending[aid]["kind"] not in OBSERVED_KINDS or detail.get("observedState") not in \
@@ -748,6 +753,23 @@ def _by_id(mapping, what):
             raise Refused(f"{what} lists {k} twice")
         out[k] = value
     return out
+
+
+ARM = "https://management.azure.com"
+LIST_SEGMENT = {"subnets": "subnets", "links": "virtualNetworkLinks", "recordSets": "ALL",
+                "zoneGroups": "privateDnsZoneGroups"}
+
+
+def _bound_chain(pages, url, items, what):
+    """Round-8 pre-review H-1: the chain describes THIS listing: page 1 is the exact unfiltered ARM list URL for
+    the parent, and the pages' counts add up to the items captured."""
+    total = _page_chain(pages, what)
+    first = pages[0]["requestUrl"]
+    base, _, query = first.partition("?")
+    if _k(base) != _k(url) or "$filter" in query.lower() or "$top" in query.lower():
+        raise Refused(f"{what}: the first page read is not the unfiltered list URL {url} (R7-03)")
+    if total != (len(items) if isinstance(items, list) else -1):
+        raise Refused(f"{what}: the pages' counts don't add up to the items captured (R7-03)")
 
 
 def _page_chain(pages, what):
@@ -2666,7 +2688,11 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
     if not isinstance(paging, dict):
         raise Refused("listingPages must map each listing to its page chain (R7-03)")
     try:
-        _page_chain(paging.get("groupResources"), "group listing")
+        if group_absent:  # a 404 group has no listing pages; its listing must be empty (checked below)
+            pass
+        else:
+            _bound_chain(paging.get("groupResources"), f"{ARM}{plan['windowGroup']}/resources",
+                         _cap(capture, "groupResources"), "group listing")
     except Refused as exc:
         unknown.append(str(exc))
     if group_absent and listed:
@@ -2721,8 +2747,8 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
     for key in ("subnets", "links", "recordSets", "zoneGroups"):
         for prid, items in (child_lists.get(key) or {}).items():
             try:
-                _page_chain((paging.get(key) or {}).get(prid) or (paging.get(key) or {}).get(_k(prid)),
-                            f"{key} of {prid}")
+                _bound_chain((paging.get(key) or {}).get(prid) or (paging.get(key) or {}).get(_k(prid)),
+                             f"{ARM}{prid}/{LIST_SEGMENT[key]}", items, f"{key} of {prid}")
             except Refused as exc:
                 unknown.append(str(exc))
     for prid in _parents(plan):
@@ -2788,6 +2814,14 @@ def verify_gone(plan, pre_receipt, teardown_receipt, capture):
     full, _, _ = _journal(plan, _cap(capture, "journal"))
     if open_intent or _unresolved(full):
         raise Refused("A journaled mutation is still in flight or an attempt is unresolved (R5-07)")
+    # Round-8 pre-review M-1: every delete journaled since the teardown head was one it authorized.
+    allowed = {_k(x) for x in (teardown.get("deleteInOrder") or []) + (teardown.get("alreadyAbsent") or [])}
+    barred = {_k(x) for x in teardown.get("heldForOwner") or []} | \
+        {_k(x) for x in protected_ids(plan["subscriptionId"]).values()}
+    for e in since:
+        t = _k(e["detail"].get("target") or "")
+        if e["kind"] in DESTRUCTIVE and e["phase"] == "intent" and (t not in allowed or t in barred):
+            raise Refused(f"Journal entry {e['seq']} deletes {t}, which the teardown receipt did not authorize (R7-01)")
     groups = {_k(_check_id(g.get("id") if isinstance(g, dict) else None, "group")) for g in _cap(capture, "groups")}
     for gid in (plan["windowGroup"], plan["platformGroup"]):
         if _k(gid) in groups:
@@ -2917,6 +2951,11 @@ def pre_dispatch(plan, capture):
     if intent["kind"] in DESTRUCTIVE:
         if target in {_k(x) for x in protected_ids(plan["subscriptionId"]).values()}:
             raise Refused("A delete may never target a protected shared resource (R7-01)")
+        if _unresolved(entries):  # round-8 pre-review M-4
+            raise Refused("A delete waits until every unknown attempt is reconciled (R7-01)")
+        if any(e["kind"] in DESTRUCTIVE and e["phase"] == "done" and e.get("outcome") == "ok" and
+               _k(e["detail"].get("target") or "") == target for e in entries):
+            raise Refused("That target was already deleted under this receipt (R7-01)")
         tear = _receipt(plan, capture.get("authorization"), "teardown-ready",
                         "A delete needs its teardown-ready receipt as capture key authorization (R7-01)")
         since, _ = _journal_since(plan, {"journal": journal}, tear)
