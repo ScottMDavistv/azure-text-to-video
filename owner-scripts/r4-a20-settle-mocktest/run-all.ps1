@@ -49,16 +49,16 @@ foreach ($c in $cases) {
   $ps = Join-Path $work 'Powershell Scripts'; New-Item -ItemType Directory -Path (Join-Path $ps 'r4-b7') -Force | Out-Null
   New-Item -ItemType Directory -Path (Join-Path $work 'pilot-output') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0025-r4-a20-settle-window.ps1') -Destination $ps
-  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-wsl.sh', 'r4-b7-backend-94a6186.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
+  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-wsl.sh', 'r4-b7-backend-a68c1fb.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
   $a10 = Join-Path $work 'pilot-output\r3-a10-paid-bedab896.mp4'
   Copy-Item -LiteralPath $a10Real -Destination $a10
   switch ($name) {
     'role-tampered'   { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
     'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
     'wsl-tampered'    { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-wsl.sh') -Value '# extra' }
-    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-94a6186.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-94a6186.tar.gz'), $b) }
+    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-a68c1fb.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-a68c1fb.tar.gz'), $b) }
     'a10-wrong-bytes' { $b = [IO.File]::ReadAllBytes($a10); $b[5000] = $b[5000] -bxor 1; [IO.File]::WriteAllBytes($a10, $b) }
-    'remove-only-no-bundle-no-a10' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-94a6186.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-wsl.sh'); Remove-Item -LiteralPath $a10 }
+    'remove-only-no-bundle-no-a10' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-a68c1fb.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-wsl.sh'); Remove-Item -LiteralPath $a10 }
   }
   $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Scenario {1} -Work "{2}"' -f (Join-Path $here 'run-scenario.ps1'), $name, $work
   $out = Join-Path $results "$name.txt"
@@ -96,8 +96,8 @@ foreach ($c in $cases) {
       $m = $ca[11]
       if ($m -eq 'settle' -or $m -eq 'prepare-settle') {
         $sub = '3-settle'; $n = 18; if ($m -eq 'prepare-settle') { $sub = '0-prepare'; $n = 17 }
-        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-wsl.sh" -or $ca[12] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-94a6186.tar.gz" -or
-            $ca[13] -cne '23c49d18314e624662a948b012b9e66d754c988a839f78b62de5573eb83efce8' -or $ca[14] -cne "$ws/pilot-output/r3-a10-paid-bedab896.mp4" -or
+        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-wsl.sh" -or $ca[12] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-a68c1fb.tar.gz" -or
+            $ca[13] -cne 'a3d6c98ec26a751adcf127d5781f1915b2c17e5ba4487de9b2b6eb46a75a1f84' -or $ca[14] -cne "$ws/pilot-output/r3-a10-paid-bedab896.mp4" -or
             $ca[15] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a20-settle-") + '\d{8}-\d{6}-([0-9a-f]{8})/' + $sub + '$') -or $ca.Count -ne $n -or $ca[$n - 1] -cne $Matches[1]) { $problems += "$m args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
       } else {
         if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-role.sh" -or $ca[12] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a20-settle-") + '\d{8}-\d{6}-[0-9a-f]{8}/\d-\w+$')) { $problems += "role args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }

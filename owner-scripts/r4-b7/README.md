@@ -222,3 +222,10 @@
 - **0028** (new, read-only, Fal only):
   - six GETs: each key against the request record and the billing events, plus each key's key list;
   - its answers on 2026-12-04 found both causes of the hold.
+
+## v21 (A20.5 round 11)
+- **Bundle:** 0025 and 0026 pin `r4-b7-backend-a68c1fb.tar.gz`, sha256 `a3d6c98ec26a751adcf127d5781f1915b2c17e5ba4487de9b2b6eb46a75a1f84`.
+  - The A10 re-run settles only Fal's exact observed billing event: every field, the fingerprint and 50¢.
+  - The rotation test runs on FFmpeg 5.1.9 and asserts that the rotation was written (L-36/L-39).
+- **0028 is retired:** it refuses to run (review 10). Its evidence is kept.
+- Shell scripts are unchanged since v19.
