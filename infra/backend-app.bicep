@@ -231,10 +231,6 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
               value: dataScopes.table
             }
             {
-              name: 'AZURE_JOBS_QUEUE'
-              value: 'textvideo-jobs'
-            }
-            {
               name: 'PROJECT_OIDC_ISSUER'
               value: 'https://login.microsoftonline.com/${entraTenantId}/v2.0'
             }
@@ -261,6 +257,12 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = if (deployApi) {
             {
               name: 'ONE_CLIP_INTAKE_OWNER_ID'
               value: intakeOn ? oneClipIntakeOwnerId : ''
+            }
+          ], windowProfile ? [] : [
+            // L-17: only the legacy profile names the shared jobs queue; the window profile never does.
+            {
+              name: 'AZURE_JOBS_QUEUE'
+              value: 'textvideo-jobs'
             }
           ], journeyOn ? [
             // R4 A25: synthetic-only dispatch and private downloads. Every paid

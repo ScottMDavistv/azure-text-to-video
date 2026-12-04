@@ -418,3 +418,9 @@ def test_evaluated_window_app_runtime_identity_registry_and_secrets():  # H4
     assert env["REQUIRE_JOB_API_AUTH"] == "true" and env["ALLOW_UNAUTHENTICATED_DEV"] == "false"
     assert env["ENABLE_PROJECT_ROUTES"] == "true" and "<secretRef>" not in env.values()
     assert "AZURE_CLIENT_ID" in env
+    assert "AZURE_JOBS_QUEUE" not in env  # L-17: the window never names the shared jobs queue
+
+
+def test_l17_legacy_profile_keeps_the_shared_jobs_queue():
+    app, _ = api_app(backendImage=PINNED_API)
+    assert app is not None and env_of(app)["AZURE_JOBS_QUEUE"] == "textvideo-jobs"

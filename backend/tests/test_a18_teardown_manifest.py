@@ -598,7 +598,7 @@ def test_plan_orders_prove_then_studio(plan):  # H3
     assert text.index("old-path-proven") < text.index("restore the Studio origin")
     assert "studio-restored" in plan["teardownOrder"][5] and "gate-old-intake" in plan["teardownOrder"][2]
     assert "BEFORE the first old-path close" in " ".join(plan["forwardOrder"])
-    assert plan["stopNewWorkUtc"] == "2026-12-04T21:00:00Z"  # D70: 2 hours before windowEndUtc
+    assert plan["stopNewWorkUtc"] == "2026-12-04T21:00:00Z"  # D74: 2 hours before windowEndUtc
 
 
 # ================================================================ preflight
@@ -1443,7 +1443,7 @@ def test_teardown_ready_orders_owned_deletions(plan, pre, studio):
     assert order[-1] == plan["windowGroup"] and len(order) == 11  # 8 grants, container, queue, group
     assert all("/roleAssignments/" in x for x in order[:8])
     assert out["identityStatus"] == PIDS
-    assert out["heldForOwner"] == [plan["dataScopes"]["table"].lower()]  # D69: never deleted on its own authority
+    assert out["heldForOwner"] == [plan["dataScopes"]["table"].lower()]  # D73: never deleted on its own authority
 
 
 def test_teardown_holds_on_grant_assigned_to_another_principal(plan, pre, studio):
@@ -1537,14 +1537,14 @@ def test_teardown_holds_on_contradictory_ownership(plan, pre, studio, mutate):
 
 
 def test_d69_the_runs_table_is_held_for_scott(plan, pre, studio):
-    """D69 / R3-03: Azure can't tell a recreated table from the original, so teardown never deletes it on
+    """D73 / R3-03: Azure can't tell a recreated table from the original, so teardown never deletes it on
     its own authority; verify-gone accepts it only as absent, or kept by Scott's journaled decision."""
     out = stamp(m.teardown_ready(plan, pre, studio, tear_capture(plan)))
     table = plan["dataScopes"]["table"]
     assert out["heldForOwner"] == [table.lower()] and table not in out["deleteInOrder"]
     gone = gone_capture(plan)
     gone["outsideReadback"][table] = rb(200, body=arm(table, "table", {"tableName": table.rsplit("/", 1)[1]}, False))
-    with pytest.raises(m.Refused, match="D69"):
+    with pytest.raises(m.Refused, match="D73"):
         m.verify_gone(plan, pre, out, gone)
     steps = forward_steps(plan) + rollback_steps() + [
         ("owner-table-decision", "done", "2026-12-04T13:35:00Z", "ok", {"decision": "keep", "tableId": table})]
@@ -1801,7 +1801,7 @@ def test_cli_hashes_the_bytes_it_parsed_and_refuses_cleanly(tmp_path, plan):
     fresh = run("plan", SUB, soon, inp)
     early = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2, minutes=30)
              ).strftime("%Y-%m-%dT%H:%M:%SZ")
-    assert run("plan", SUB, early, inp).returncode == 1  # D70: shorter than reserve + 1 h of work
+    assert run("plan", SUB, early, inp).returncode == 1  # D74: shorter than reserve + 1 h of work
     assert fresh.returncode == 0 and len(json.loads(fresh.stdout)["runId"]) == 12
 
 
@@ -2064,7 +2064,7 @@ def test_r3_07_r3_11_full_stage_profile_and_stop_time(plan, mutate):
     elif mutate == "job-timeout":
         job["configuration"]["replicaTimeout"] = 7200
     else:
-        cap["observedAtUtc"] = "2026-12-04T21:30:00Z"  # D70: after stopNewWorkUtc (21:00)
+        cap["observedAtUtc"] = "2026-12-04T21:30:00Z"  # D74: after stopNewWorkUtc (21:00)
     with pytest.raises(m.Refused):
         m.verify_full(plan, r_roles(plan), cap)
 
@@ -2127,3 +2127,40 @@ def test_r3_04_preflight_validates_the_snapshot(plan, mutate):
     with pytest.raises(m.Refused):
         p = m.build_plan(SUB, END, inputs(snapshot_bytes=data), run_id=RUN, now=NOW)
         m.preflight(p, data, pre_capture(p))
+
+
+
+# ================================================================ round 4 Lows marked Fix (D69 of 12-04: L-16, L-17, L-19)
+@pytest.mark.parametrize("where", ["capture", "snapshot", "nested"])
+def test_l16_duplicate_json_keys_refuse(tmp_path, plan, where):
+    plan_file = write(tmp_path, "plan.json", plan)
+    snap = write(tmp_path, "snapshot.json", SNAP_BYTES)
+    cap = json.dumps(pre_capture(plan))
+    if where == "capture":
+        cap = cap[:-1] + ', "groups": []}'
+    elif where == "nested":
+        cap = cap.replace('"watchers": []', '"watchers": [{"id": "a", "id": "b"}]')
+    else:
+        dup = SNAP_BYTES[:-1] + b', "studioOrigin": "https://elsewhere"}'
+        snap = write(tmp_path, "snapshot.json", dup)
+        with pytest.raises(m.Refused, match="L-16"):
+            m.strict_json(dup)
+    cap_file = tmp_path / "cap.json"
+    cap_file.write_text(cap)
+    out = run("preflight", plan_file, snap, str(cap_file))
+    assert out.returncode == 1 and json.loads(out.stdout)["result"] == "REFUSED"
+
+
+def test_l17_full_stage_refuses_the_shared_jobs_queue(plan):
+    cap = full_capture(plan)
+    env = cap["apps"][plan["apps"]["api"]]["properties"]["template"]["containers"][0]["env"]
+    env.append({"name": "AZURE_JOBS_QUEUE", "value": "textvideo-jobs"})
+    with pytest.raises(m.Refused, match="AZURE_JOBS_QUEUE"):
+        m.verify_full(plan, r_roles(plan), cap)
+
+
+def test_l19_outside_baseline_must_follow_the_full_stage(plan):
+    o = outside(plan)
+    o["before"][0]["atUtc"] = "2026-12-04T09:00:00Z"  # before the 09:30 full-stage read-back
+    with pytest.raises(m.Refused, match="older than the full-stage read-back"):
+        m.verify_probe(plan, *probe_args(plan), probe(plan), o)

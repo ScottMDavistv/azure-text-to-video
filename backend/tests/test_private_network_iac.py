@@ -304,7 +304,7 @@ def test_runbook_rollback_ends_on_old_path_in_safe_order(plan):
     assert "A failed quiesce never blocks step 2" in section and "old intake stays fenced" in section  # H3
     order = plan["teardownOrder"]
     assert order[0].startswith("1 quiesce") and order[2].startswith("3 gate-old-intake")  # R3-02
-    assert "Scott, Q1" in order[4] and "D69" in order[5]
+    assert "Scott, Q1" in order[4] and "D73" in order[5]
 
 
 def test_runbook_roles_preview_after_identities_and_completion_rule():

@@ -54,7 +54,7 @@ Status: **OFFLINE DESIGN, TEMPLATES AND CHECK TOOL ONLY.** Nothing here has been
 
 **Endpoint binding (R4-07).** `verify-network` reads each endpoint and its NIC by exact ID and builds an FQDN → IP → NIC map from **the NIC itself** (`ipConfigurations[].properties.privateLinkConnectionProperties.fqdns` and `privateIPAddress`). It never uses the endpoint's `customDnsConfigs`, which can be empty once a zone group is attached. Every planned A record must be present and point at that same NIC address only. That covers all six hosts, including **both ACR hosts**. The inside probe records, for every row, the address the name resolved to **and** the peer address the connection actually used. Both must equal that host's own NIC address. Any address in 10.40.4.x is not enough.
 
-**Inside (probe job `caj-textvideo-r4-probe`, planned by exact ID, runs as each window identity).** Every row carries the probe execution's exact ID. The execution must have succeeded and must have started **after** the step-7 configuration read-back. Each (identity, dependency, operation) appears exactly once. These must succeed with a **2xx**:
+**Inside (probe job `caj-textvideo-r4-probe`, planned by exact ID, runs as each window identity).** Every row carries the probe execution's exact ID. The execution must have succeeded and must have started **after** the `verify-public-off` configuration read-back. Each (identity, dependency, operation) appears exactly once. These must succeed with a **2xx**:
 - worker writes and reads a blob in the window container; API reads it;
 - API and worker write a row in the window table;
 - API sends to the window queue; worker receives it, renews its visibility and deletes it;
@@ -67,9 +67,9 @@ These must be **denied with `AuthorizationPermissionMismatch`** (RBAC, not netwo
 - either identity reads `r3-evidence`;
 - either identity reads `VideoJobs`.
 
-**Outside pairs (Scott's PC; identical command, identity and fixture; the before row is timed before the step-7 read-back and the after row after it):**
+**Outside pairs (Scott's PC; identical command, identity and fixture; the before row is timed after the `verify-full` read-back and before the `verify-public-off` read-back (L-19) and the after row after it):**
 
-| Dependency | Pair | Before | After step 7 (service-specific network error) |
+| Dependency | Pair | Before | After public-off (service-specific network error) |
 |---|---|---|---|
 | Blob | Authenticated (Scott, Blob Data Reader on `r3-evidence`) | Download a manifest-listed blob: 2xx | 403 `AuthorizationFailure` |
 | Table | Authenticated (Scott's existing G10 role on `VideoJobs`) | Read one known entity: 2xx | 403 `AuthorizationFailure` |
@@ -100,11 +100,11 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 - **Every receipt the tool consumes must carry the plan's exact `planSha256`** (M4): positional receipts and receipts nested inside a capture (for example `principalRecord`, `quiesceReceipt`). A missing or different digest refuses. The runner keeps the validated chain.
 - Each apply uses the exact template and parameter bytes whose digests the preview PASS recorded; the next verify stage takes those bytes and refuses any difference (M1).
 - **Run journal (round 4, R3-01/02/03).** The runner appends one entry per action to a hash-chained journal (`seq`, `kind`, `phase`, `atUtc`, `outcome`, `detail`, `prevSha256`; the first entry chains from `sha256("a18-journal:" + runId)`). Every mutation is journaled as an `intent` **before** it is sent and a `done` with outcome `ok`, `failed` or `unknown` after its read-back. A restart never guesses: an intent without a `done` is **in flight**, and the runner first reconciles it from a fresh read and journals `done` (usually `unknown`). Stages that decide on recovery or deletion take the journal as capture key `journal`; a broken chain, a reordered time or an open intent refuses or holds.
-- **Stop time (D70).** `plan` records `stopNewWorkUtc` = `windowEndUtc` − 2 hours. Every forward stage (`verify-full`, `verify-smoke`, `verify-public-off`, `verify-probe`) refuses a read-back at or after it; the last 2 hours are reserved for §8.
+- **Stop time (D74).** `plan` records `stopNewWorkUtc` = `windowEndUtc` − 2 hours. Every forward stage (`verify-full`, `verify-smoke`, `verify-public-off`, `verify-probe`) refuses a read-back at or after it; the last 2 hours are reserved for §8.
 
 0. **Snapshot and plan (read-only, then one empty group).**
    1. **Snapshot.** Write `r3-network-prechange.json`: class D/E fields; the old API ingress and its route flag `ENABLE_VIDEO_DOWNLOADS`; the **complete job inventory of `cae-textvideo-dev`** (`oldEnvironmentJobInventory`); every old job's concrete trigger configuration; the Studio origin. Record its sha256.
-   2. **Plan.** `plan SUBSCRIPTION windowEndUtc INPUTS.json`, where `INPUTS.json` holds the snapshot digest, the D11 owner IP (one canonical IPv4), the rollback targets (old API, old environment, **every old job**, Studio origin) and the approved **api, worker and probe** digests. Refuses a window end that isn't a real UTC instant at least 3 hours (D70: the 2-hour rollback reserve plus 1 hour of work) and at most 24 hours ahead (D32: the window must end within one day). Write `PLAN.json` and `CLEANUP-PENDING.txt` first.
+   2. **Plan.** `plan SUBSCRIPTION windowEndUtc INPUTS.json`, where `INPUTS.json` holds the snapshot digest, the D11 owner IP (one canonical IPv4), the rollback targets (old API, old environment, **every old job**, Studio origin) and the approved **api, worker and probe** digests. Refuses a window end that isn't a real UTC instant at least 3 hours (D74: the 2-hour rollback reserve plus 1 hour of work) and at most 24 hours ahead (D32: the window must end within one day). Write `PLAN.json` and `CLEANUP-PENDING.txt` first.
    3. **Preflight.** `preflight PLAN SNAPSHOT CAPTURE`. The snapshot bytes must match the plan's digest and parse as JSON with concrete values: route flags `"true"` or `"false"`, ingress an object with a boolean `external` and an integer `targetPort` (or null), `publicNetworkAccess` `Enabled` or `Disabled`, a registry SKU and flags; the plan needs approved api, worker and probe digests (R3-04). Capture keys: `groups`, `sharedInventory`, `absentReadback` (an exact-ID GET of each of the 11 outside creates), `watchers`, `jobInventory` (`az containerapp job list` across the subscription, full objects). Checks:
       - the window group and platform group are absent;
       - every protected ID and old job is present, and the jobs in `cae-textvideo-dev` are exactly the plan's old jobs (M3);
@@ -177,7 +177,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    az keyvault update -g rg-textvideo-dev -n kv-textvideo-1794671698 --public-network-access Disabled
    az acr update -g rg-textvideo-dev -n acrtextvideo1794671698 --public-network-enabled false --allow-trusted-services false --anonymous-pull-enabled false
    ```
-   Then **`verify-public-off PLAN SMOKE_RECEIPT SNAPSHOT CAPTURE`** (the configuration read-back the outside pairs are timed against, M2; the checker calls it the step-7 read-back after the original step numbering). It refuses unless every smoke row is older than this read-back, and unless the journal's `smoke` done entry names this smoke receipt and comes **before** the first `old-close` intent (R3-08); public-off must be journaled done with nothing in flight and this read-back must be later. Capture keys: `observedAtUtc`, `journal`, `readback` (raw ARM bodies, projected by the checker, R3-10) (class D off, class E unchanged, registry Premium, old API ingress closed and route flags unchanged, old jobs manual) and `executions` (no running old execution). A Premium registry may report its untouched open rule set as `{defaultAction: Allow, ipRules: []}` where Basic reported null; the checker treats those two as the same (to confirm at the first read-only live step). Then the inside probe and the outside pairs, and **`verify-probe PLAN FULL_RECEIPT SMOKE_RECEIPT PUBLIC_OFF_RECEIPT PROBE OUTSIDE`** (R3-09): `PROBE.execution` is the execution's ARM GET, every inside row falls between its `startTime` and `endTime` and names its `principal` and `scope`; the outside pairs use the pinned command, identity and fixture per dependency (blob, table and registry as the owner; queue and vault anonymous).
+   Then **`verify-public-off PLAN SMOKE_RECEIPT SNAPSHOT CAPTURE`** (the configuration read-back the outside pairs are timed against, M2). It refuses unless every smoke row is older than this read-back, and unless the journal's `smoke` done entry names this smoke receipt and comes **before** the first `old-close` intent (R3-08); public-off must be journaled done with nothing in flight and this read-back must be later. Capture keys: `observedAtUtc`, `journal`, `readback` (raw ARM bodies, projected by the checker, R3-10) (class D off, class E unchanged, registry Premium, old API ingress closed and route flags unchanged, old jobs manual) and `executions` (no running old execution). A Premium registry may report its untouched open rule set as `{defaultAction: Allow, ipRules: []}` where Basic reported null; the checker treats those two as the same (to confirm at the first read-only live step). Then the inside probe and the outside pairs, and **`verify-probe PLAN FULL_RECEIPT SMOKE_RECEIPT PUBLIC_OFF_RECEIPT PROBE OUTSIDE`** (R3-09): `PROBE.execution` is the execution's ARM GET, every inside row falls between its `startTime` and `endTime` and names its `principal` and `scope`; the outside pairs use the pinned command, identity and fixture per dependency (blob, table and registry as the owner; queue and vault anonymous).
 10. **Rollback and teardown (§8).** The window ends on the verified old path.
 
 ## 6. Evidence stays recoverable
@@ -203,10 +203,10 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 | Five private DNS zones (monthly charge, assume billed once) | $2.50 |
 | ACR Premium uplift over Basic | $1.50 |
 | Container Apps, Log Analytics, data processing | ≤ $0.10 |
-| **Estimate** | **≤ $6.50** |
+| **Estimate (forward day)** | **≤ $6.50** |
 
-- **D32 (Scott, 2026-12-03 ~20:27 MT): the first window is capped at $6.50 all-in, one day.** The estimate uses eastus list prices, to be confirmed at the preview (A18.3). A preview whose confirmed prices exceed the cap stops the window before any apply.
-- **Hard end.** The plan refuses a window that ends more than 24 hours after it is generated. **D70:** forward work stops at `stopNewWorkUtc` (2 hours before `windowEndUtc`) and the runner starts §8 then at the latest, so recovery has a 2-hour reserve. The estimate covers the whole interval from the first mutation (group create) to `verify-gone`, not only the forward stages.
+- **D32 (Scott, 2026-12-03 ~20:27 MT): the first window is capped at $6.50 all-in, one day; D74 (Scott, 2026-12-04 04:41 MT) raises the cap to $8.00 all-in** to give a slow cleanup room. The estimate uses eastus list prices, to be confirmed at the preview (A18.3). The preview must price the **whole billable interval**, from the group create through teardown and the ACR downgrade, including billing increments (the DNS zones' monthly charge, hourly NAT/IP/endpoint billing), and stay within $8.00. A preview over the cap stops the window before any apply; the preview itself needs Scott's separate approval.
+- **Hard end.** The plan refuses a window that ends more than 24 hours after it is generated. **D74:** forward work stops at `stopNewWorkUtc` (2 hours before `windowEndUtc`) and the runner starts §8 then at the latest, so recovery has a 2-hour reserve. The estimate covers the whole interval from the first mutation (group create) to `verify-gone`, not only the forward stages.
 
 ## 8. Rollback and teardown sequence (exact order; the window ends on the old path)
 `plan` records this order. Each step is read back before the next. It is a **receipt chain** (H3): a later stage refuses without the earlier stage's PASS.
@@ -241,13 +241,13 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
    - An identity read that says `ResourceGroupNotFound` counts as absent only when the window group itself reads back absent (M5).
    - An absent identity takes its principal from the persisted record. With no record, it is `never-created` only if the journal has no `group-create`, or the group has no deployment at all, or its only deployment is the pinned `a18-network-<run>` in a terminal state whose complete, typed operation rows (operation, target ID and type, no duplicates) never target that identity (R3-05). A lone `DeploymentNotFound`, an incomplete listing or any other deployment is not proof: unknown.
    - An owned grant needs the exact principal, role, scope, no condition and this run in its description (H2).
-   - **The run's table is held for Scott (D69).** Azure can't tell a recreated table from the original, so the PASS lists it under `heldForOwner` and never in `deleteInOrder`.
+   - **The run's table is held for Scott (D73).** Azure can't tell a recreated table from the original, so the PASS lists it under `heldForOwner` and never in `deleteInOrder`.
    - The PASS persists the identity status, which a restart uses as its `principalRecord` and `verify-gone` uses for the final reconciliation (Q2).
    - Every target is classified as confirmed absent, owned, held or unknown. A partial apply is recoverable: an owned group with only some planned resources is fine.
    - **Any unknown refuses, and nothing is deleted.** Unknown includes an unowned, untagged or misfiled group, an untagged resource at a planned ID, a same-name object without this run's ID, a disagreement between an exact read and the group listing, a 5xx or 403, an unplanned or missing grant, an unproven principal, a deployment still running, or a journaled mutation still in flight.
 7. **Delete the owned grants** by exact ID. Each must read back 404 under the one grant-absence rule.
 8. **Delete the owned data scopes** (container and queue) by exact ID. Each must read back 404 with its preflight code.
-   The table waits for Scott's explicit decision (D69): keep it, or delete it by exact ID himself. The runner journals `owner-table-decision` with `{decision, tableId}`.
+   The table waits for Scott's explicit decision (D73): keep it, or delete it by exact ID himself. The runner journals `owner-table-decision` with `{decision, tableId}`.
 9. **Delete the owned window group.** Confirm it and the platform group are absent.
 10. **Return ACR to the snapshot SKU** (the endpoint is gone by now). `verify-restore` (stage `acr-sku-restored`, which needs the `studio-restored` PASS and a later `observedAtUtc`).
 11. **`verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE`** (capture keys add `observedAtUtc`, `journal`, and the window and platform group read-backs, each 404 `ResourceGroupNotFound`):
@@ -282,16 +282,16 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | Retirement (A18.7) | Deletion, after the rollback proof |
 
 ## 10. Single-writer boundaries
-- **In this branch (Lane 2):** the A18 templates, the check tool, this runbook, and since round 3 the **A25 app templates** (`backend-app.bicep` window profile, `synthetic-worker-job.bicep`), merged from `claude/r4-a25-delivery`. Both branches have one writer: Lane 2. The Dockerfile is untouched, so the A23 line `COPY render_request.py duration_policy.py paid_admission.py` survives the combination.
+- **In this branch (Lane 2):** the A18 templates, the check tool, this runbook, and since round 3 the **A25 app templates** (`backend-app.bicep` window profile, `synthetic-worker-job.bicep`), merged from `claude/r4-a25-delivery`. Both branches have one writer: Lane 2. **Dockerfile (L-26):** this branch's `backend/Dockerfile` still has only `COPY render_request.py`; the A23 line `COPY render_request.py duration_policy.py paid_admission.py` comes from the A21–A23 line (merged to `main` at `65200e0`) and is present on `claude/r4-integration`. Images for a window are built only from the integration line, after checking its Dockerfile carries that line; never from this branch alone.
 - **The A18 window runner is the R4-08 hard start gate.** It belongs with the owner scripts on `claude/r4-b7-owner-scripts` (writer: Lane 1; see `claude/release-4-board.md`; D65). It must:
   - reuse the B7 window lock, so A18 and B7 windows never overlap;
   - write the plan before any mutation;
-  - use try/finally with `CLEANUP-PENDING.txt` and a recovery mode that needs only the plan and preflight receipt;
+  - use try/finally with `CLEANUP-PENDING.txt` and a recovery mode. Recovery needs (L-26): `PLAN.json`, the snapshot bytes, the preflight receipt, the run journal, every PASS receipt saved so far (for the principal record), and the pinned deployment names (`a18-network|api|worker|probe-<run>` in the window group, `a18-roles-<run>` in `rg-textvideo-dev`);
   - enforce the deadline and keep the full-hash log headers;
   - keep the validated receipt chain and pass nested receipts with their `planSha256`;
   - host the probe job, the smoke script and the evidence-check script (whose receipt carries `planSha256`);
   - write the hash-chained run journal (intent before every mutation, done after its read-back) and follow the partial-state recovery in §8 (hold with old intake fenced until `gate-old-intake` passes);
-  - stop forward work at `stopNewWorkUtc` (D70).
+  - stop forward work at `stopNewWorkUtc` (D74).
 - **Integration** (`claude/r4-integration`, Lane 2): `backend/tests/test_r4_integrated_paid_off.py` asserted that `roles-private.bicep` contains `param videoContainerName string = 'videos'`. That parameter no longer exists. On the integration line the assertion becomes "no window grant on `videos`, `VideoJobs`, `oneclip-pilot` or `r3-evidence`".
 
 ## 11. Finding → fix (verdict edf79a4, round 3)
@@ -314,7 +314,7 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 |---|---|
 | **R3-01: a failed first smoke strands Studio** | The Studio switch is journaled intent → done with `{from, to}`. Recovery derives where Studio may point from the journal, not from the newest forward receipt; an open or `unknown` switch allows either origin. Tested with the switch never made, intent only, and done with a failed smoke |
 | **R3-02: the writer fence can give a false PASS** | Fenced means converged (`Succeeded`, `Stopped`, ingress absent; jobs `Succeeded` and manual). New `gate-old-intake` needs a fresh fence later than every journaled mutation with none in flight; `old-path-proven` is bound to the gate's journal head and refuses any window mutation after it |
-| **R3-03: teardown on contradictory or historical evidence** | Links must agree both ways; every deployment (window listing and `a18-roles-<run>`) must be terminal; an open journal intent holds; the run's table is held for Scott (D69) |
+| **R3-03: teardown on contradictory or historical evidence** | Links must agree both ways; every deployment (window listing and `a18-roles-<run>`) must be terminal; an open journal intent holds; the run's table is held for Scott (D73) |
 | R3-04: preflight snapshot | `preflight PLAN SNAPSHOT CAPTURE` validates the snapshot bytes and concrete values, and requires the probe digest |
 | R3-05: unstarted path and operation rows | "Never created" accepts a journal without `group-create`; operation rows must be typed and unique; a gone group's deployment history proves nothing |
 | R3-06: preview pins and provenance | Region, Consumption-only profile, log destination, NAT IP and SKU, roles scope; the what-if and apply `request` (pinned deployment, Incremental, digests) |
@@ -322,13 +322,17 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | R3-08: ordered smoke before cutover | Create < complete < download for one project; the journaled smoke PASS comes before the first `old-close` intent |
 | R3-09: probe binding | Execution ARM GET bounds the rows; each inside row names its principal and scope; outside pairs pinned per dependency |
 | R3-10: restore source and final order | Raw ARM read-backs projected by the checker; per-stage `observedAtUtc`; `complete` checks `afterReceiptSha256` and time order |
-| R3-11: cleanup allowance | D70: `stopNewWorkUtc` = end − 2 h, a 3-hour minimum window, forward stages refuse after the stop time |
-| R3-12–R3-14 (Low) | Queued under D62, not fixed |
+| R3-11: cleanup allowance | D74: `stopNewWorkUtc` = end − 2 h, a 3-hour minimum window, forward stages refuse after the stop time |
+| L-16 / R3-12 (Low, Fix by Scott 04:36 MT) | Every JSON input is parsed with duplicate keys refused (`strict_json`), including the snapshot |
+| L-17 / R3-13 (Low, Fix) | The window profile no longer sets `AZURE_JOBS_QUEUE`; `verify-full` refuses it in any window workload |
+| L-19 / R3-14 (Low, Fix) | Stages are named by receipt (`verify-public-off`), not step numbers; outside "before" rows must follow the `verify-full` read-back |
+| L-26 / R3-14 (Low, Fix) | Pinned deployment names listed; recovery artifacts listed; the Dockerfile claim corrected (§10) |
+| Decision IDs | This runbook cites the Tracker's IDs: D73 (recovery contract first; held table) and D74 (2-hour reserve; $8.00 cap) |
 
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.
 - **A18.3 preview.** Confirm prices against the D32 cap.
-- **R4-08 runner (Lane 1, D65).** Must write the run journal (§5) and follow the recovery contract in `claude/release-4-lane-network.md` (D68).
-- **D69.** Scott decides keep or delete for the run's table after `teardown-ready`.
+- **R4-08 runner (Lane 1, D65).** Must write the run journal (§5) and follow the recovery contract in `claude/release-4-lane-network.md` (D73).
+- **D73.** Scott decides keep or delete for the run's table after `teardown-ready`.
 
 Sources: [Storage 403 troubleshooting](https://learn.microsoft.com/troubleshoot/azure/azure-storage/blobs/authentication/storage-troubleshoot-403-errors), [Key Vault private link diagnostics](https://learn.microsoft.com/azure/key-vault/general/private-link-diagnostics), [ACR "client with IP is not allowed access"](https://learn.microsoft.com/troubleshoot/azure/azure-container-registry/client-ip-address-not-allowed-access), [Container Apps networking](https://learn.microsoft.com/azure/container-apps/networking), [Container Apps IP restrictions](https://learn.microsoft.com/azure/container-apps/ip-restrictions).
