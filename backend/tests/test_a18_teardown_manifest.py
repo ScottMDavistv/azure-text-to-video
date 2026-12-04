@@ -84,7 +84,12 @@ def connections(plan, include_window=True, state="Approved"):
     mine = [{"id": f"{plan['endpointTargets'][g]}/privateEndpointConnections/pe-textvideo-{g}.abc",
              "privateEndpoint": {"id": plan["endpoints"][g]},
              "privateLinkServiceConnectionState": {"status": state}} for g in m.ENDPOINT_GROUPS]
-    return [other] + (mine if include_window else [])
+    out = {t: [] for t in {plan["endpointTargets"][g] for g in m.ENDPOINT_GROUPS}}
+    out[plan["protected"]["storage"]].append(other)
+    if include_window:
+        for g, conn in zip(m.ENDPOINT_GROUPS, mine):
+            out[plan["endpointTargets"][g]].append(conn)
+    return out
 
 
 def outputs(plan):
@@ -286,8 +291,16 @@ def test_post_apply_refuses_grant_that_drifts_from_its_plan(plan, field, value):
 
 def test_post_apply_refuses_missing_or_pending_endpoint_connection(plan):
     args = post_args(plan)
-    args[6] = connections(plan)[:-1]
+    conns = connections(plan)
+    conns[plan["protected"]["registry"]] = []
+    args[6] = conns
     with pytest.raises(m.Refused, match="connections"):
+        m.verify_post(*args)
+    args = post_args(plan)
+    conns = connections(plan)
+    del conns[plan["protected"]["vault"]]
+    args[6] = conns
+    with pytest.raises(m.Refused, match="exactly storage, vault and registry"):
         m.verify_post(*args)
     args = post_args(plan)
     args[6] = connections(plan, state="Pending")
@@ -304,6 +317,11 @@ def test_post_apply_refuses_endpoint_target_drift(plan):  # R4-10
 
 
 # ------------------------------------------------------------------ effective roles
+def listing_with_links(plan, stage="full"):
+    """`az resource list` also returns the zone links as their own entries (pre-review H1)."""
+    return post_window(plan, stage) + [tagged(rid) for rid in plan["links"].values()]
+
+
 def effective(plan, who):
     pid = API_PID if who == "api" else WORKER_PID
     return [g for g in grants(plan) if g["principalId"] == pid]
@@ -314,6 +332,8 @@ def test_effective_roles_must_equal_the_plan_exactly(plan):
     assert m.verify_effective(plan, out, effective(plan, "api"), effective(plan, "worker"))["result"] == "PASS"
     inherited = effective(plan, "api") + [{
         "principalId": API_PID, "scope": f"/subscriptions/{SUB}/resourceGroups/rg-textvideo-dev",
+        "id": f"/subscriptions/{SUB}/resourceGroups/rg-textvideo-dev/providers/Microsoft.Authorization/"
+              "roleAssignments/00000000-0000-0000-0000-0000000000aa",
         "roleDefinitionId": "/x/roleDefinitions/b24988ac-6180-42a0-ab88-20f7382dd24c"}]
     with pytest.raises(m.Refused, match="extra"):
         m.verify_effective(plan, out, inherited, effective(plan, "worker"))
@@ -393,3 +413,84 @@ def test_cli_round_trip_and_refusal_exit_codes(tmp_path):
               str(tmp_path / "r.json"))
     assert bad.returncode == 1 and json.loads(bad.stdout)["result"] == "REFUSED"
     assert run("preflight", str(plan_file)).returncode == 2
+
+
+# ------------------------------------------------------------------ pre-review fixes (cec7221)
+def test_listing_that_includes_zone_links_passes_post_and_teardown(plan):  # H1
+    args = post_args(plan, "full")
+    args[2] = listing_with_links(plan)
+    assert m.verify_post(*args)["result"] == "PASS"
+    assert m.teardown_ready(plan, listing_with_links(plan))["result"] == "PASS"
+    stray = listing_with_links(plan) + [tagged(plan["links"]["blob"].replace("link-vnet-textvideo-r4-window",
+                                                                              "link-other"))]
+    with pytest.raises(m.Refused, match="delete nothing"):
+        m.teardown_ready(plan, stray)
+
+
+def test_teardown_order_restores_before_gating_deletions(plan):  # 2
+    order = plan["teardownOrder"]
+    assert order[0].startswith("1 ALWAYS") and order[1].startswith("2 ALWAYS")
+    assert "gates every deletion" in order[2] and "VITE_VIDEO_API_ORIGIN" in order[1]
+
+
+def test_effective_refuses_duplicate_grant_with_another_id(plan):  # 4
+    dup = dict(effective(plan, "api")[0])
+    dup["id"] = dup["id"][:-36] + "00000000-0000-0000-0000-0000000000ff"
+    with pytest.raises(m.Refused, match="differ"):
+        m.verify_effective(plan, outputs(plan), effective(plan, "api") + [dup], effective(plan, "worker"))
+
+
+def test_verify_gone_refuses_missing_rollback_target_or_shared_group(plan):  # 5, mutation survivor
+    args = gone_args(plan)
+    args[5] = [i for i in args[5] if i["id"] != OLD_JOB]
+    with pytest.raises(m.Refused, match="Rollback target"):
+        m.verify_gone(*args)
+    args = gone_args(plan)
+    args[1] = []
+    with pytest.raises(m.Refused, match="rg-textvideo-dev"):
+        m.verify_gone(*args)
+
+
+def test_verify_post_refuses_an_unplanned_zone_group(plan):  # mutation survivor
+    args = post_args(plan)
+    args[4].append({"id": plan["endpoints"]["blob"] + "/privateDnsZoneGroups/extra",
+                    "privateDnsZoneConfigs": [{"privateDnsZoneId": plan["zones"]["blob"]}]})
+    with pytest.raises(m.Refused, match="Unplanned zone group"):
+        m.verify_post(*args)
+
+
+def test_verify_gone_needs_every_target_listed(plan):  # 8
+    args = gone_args(plan)
+    args[4] = {}
+    with pytest.raises(m.Refused, match="exactly storage, vault and registry"):
+        m.verify_gone(*args)
+
+
+def test_queue_gone_codes_are_exact(plan):  # 7
+    args = gone_args(plan)
+    args[3] = {plan["outsideCreates"]["syntheticQueue"].upper(): {"httpStatus": 404, "errorCode": "QueueNotFound"}}
+    assert m.verify_gone(*args)["result"] == "PASS"  # case-insensitive key, exact code
+    args[3] = {plan["outsideCreates"]["syntheticQueue"]: {"httpStatus": 404, "errorCode": "NotFound"}}
+    with pytest.raises(m.Refused, match="Not confirmed absent"):
+        m.verify_gone(*args)
+
+
+def test_network_watcher_is_recorded_not_owned(plan):  # 6
+    out = m.preflight(plan, groups("rg-textvideo-dev", "NetworkWatcherRG"), shared_inventory(plan), [])
+    assert out["networkWatcherGroupPresent"] is True
+    assert plan["networkWatcher"].lower() not in m._all_creates(plan)
+
+
+def test_cli_reports_plan_sha_and_refuses_missing_file(tmp_path):  # 9, 10
+    import hashlib
+    done = run("plan", SUB, END)
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(done.stdout)
+    plan = json.loads(done.stdout)
+    for name, data in {"g.json": groups("rg-textvideo-dev"), "s.json": shared_inventory(plan), "r.json": []}.items():
+        (tmp_path / name).write_text(json.dumps(data))
+    ok = run("preflight", str(plan_file), str(tmp_path / "g.json"), str(tmp_path / "s.json"), str(tmp_path / "r.json"))
+    assert json.loads(ok.stdout)["planSha256"] == hashlib.sha256(plan_file.read_bytes()).hexdigest()
+    gone = run("preflight", str(plan_file), str(tmp_path / "missing.json"), str(tmp_path / "s.json"),
+               str(tmp_path / "r.json"))
+    assert gone.returncode == 1 and json.loads(gone.stdout)["result"] == "REFUSED"

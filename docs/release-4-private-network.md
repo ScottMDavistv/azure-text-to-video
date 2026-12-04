@@ -12,7 +12,7 @@ Status: **OFFLINE DESIGN, TEMPLATES AND CHECK TOOL ONLY.** Nothing here has been
 - **New apps, new IDs.** `ca-textvideo-api-priv` and `caj-textvideo-synthetic-priv` are new resources in the window group. Nothing is moved by a same-name redeploy. The old `ca-textvideo-api-dev` and its jobs are the rollback target, retained unchanged until A18.7.
 - **ACR private endpoints need Premium (D10).** An owner step switches the registry to Premium before apply. After the endpoint is gone, it returns to **the SKU in the starting snapshot** (§5 step 0), never a hard-coded value.
 - **Public network access** on storage, vault and registry is switched by separate PATCH-style owner commands, each reversible. The templates never re-PUT an existing resource.
-- **Five objects outside the window group are still the window's**, and each is planned by exact ID: eight role assignments, the synthetic queue, the environment's platform group `rg-textvideo-r4-window-infra`, and the private endpoint connections that appear on storage, vault and registry. §4 lists them.
+- **Four kinds of object outside the window group are still the window's**, and each is planned or checked by exact ID: eight role assignments, the synthetic queue, the environment's platform group `rg-textvideo-r4-window-infra`, and the private endpoint connections that appear on storage, vault and registry. §4 lists them. Azure may also create `NetworkWatcherRG/NetworkWatcher_eastus` for the first VNet in the region; that is recorded, not owned (Q-E).
 
 ## 2. Dependency map: caller, route and operation for each dependency
 "Effective roles" means `az role assignment list --assignee <principal> --all --include-inherited --include-groups`, plus any custom role definitions those use.
@@ -89,8 +89,9 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    Scott approves the exact output and the cost (§7).
 2. **ACR to Premium** (snapshot SKU recorded in step 0), then read back.
 3. **A18.5 network apply**, then **A18.4 roles apply**.
-   - `verify-post … network` checks the window group's exact IDs and ownership tags; each link's exact ID, VNet binding and `registrationEnabled=false`; each zone group pointing at its own zone; each grant's exact ID, scope, role, principal and no condition; each endpoint connection `Approved` to its pinned target (R4-10).
-   - Then `verify-effective` runs.
+   - `verify-post … network` checks the window group's exact IDs and ownership tags (the listing may include the zone links as their own entries; both shapes are accepted, nothing else); each link's exact ID, VNet binding and `registrationEnabled=false`; each zone group pointing at its own zone; each grant's exact ID, scope, role, principal and no condition; each endpoint connection `Approved` to its pinned target (R4-10).
+   - The grant read-back is **one GET per planned assignment ID**, not a scope listing (a scope listing also returns unrelated grants such as Scott's G10 table role). Endpoint connections are read per target, and all three targets must be present.
+   - Then `verify-effective` runs. It compares assignment **IDs** as well as scope and role, so a duplicate grant under another ID (which teardown would leave behind) is a HOLD.
 4. **Apps** from pinned digests (A25 templates, §10), with journey flags on and paid off. Then `verify-post … full`.
 5. **Inside checks** (§3, inside column), for each dependency.
 6. **Close and drain the old path (H2).** Clients that "public access off" would cut off are moved or finished first:
@@ -112,7 +113,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    - Then the **outside pairs** (§3 last column) and the **inside checks again**, so both halves are proven after cutover.
 8. **Rollback proof (D35)**, the full §8 sequence, before anything is retired.
 9. **Teardown** at the end, or at `windowEndUtc` at the latest, whatever state the checks are in:
-   - `teardown-ready` prints the exact order (§8). The runner follows it.
+   - §8 steps 1–2 (restore public access, re-open the old path) **always run first**. `teardown-ready` then gates only the deletions; if it refuses, nothing is deleted and the window is a HOLD with public access already restored.
    - `verify-gone` runs.
    - Then evidence check 3.
    - `CLEANUP-PENDING.txt` is deleted only after `verify-gone` passes.
@@ -145,7 +146,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 - **Shutdown is verified, not assumed:** `verify-gone` passes, ACR reads back at the snapshot SKU, and the next day's cost view shows no network line items.
 
 ## 8. Rollback and teardown sequence (exact order)
-`teardown-ready` prints this order with the exact IDs from `PLAN.json`. The runner refuses to start it if the window group holds anything unplanned, and then deletes nothing.
+`teardown-ready` prints this order with the exact IDs from `PLAN.json`. Steps 1–2 **always run**, whatever happened before. `teardown-ready` gates steps 3–7: if the window group holds anything unplanned, nothing is deleted and the window is a HOLD (public access is already restored, so the old path works). Every tool PASS carries `planSha256`; the runner refuses one that differs from the value logged at step 0.
 1. **Restore public access** on storage, vault and registry from the snapshot (hash checked); read back class D and E.
 2. **Re-open the old path:**
    - the old API's ingress, from its recorded settings;
@@ -153,7 +154,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    - the old `VITE_VIDEO_API_ORIGIN` in Studio;
    - **close** `ca-textvideo-api-priv` ingress and set the window worker to manual; drain.
 3. **Delete the eight grants by exact ID**; each must read back 404 `RoleAssignmentNotFound`.
-4. **Delete the synthetic queue** by exact ID once it reads back empty; it must read back 404.
+4. **Delete the synthetic queue** by exact ID once it reads back empty; it must read back 404 with an exact not-found code (`ResourceNotFound` or `QueueNotFound`; the real code is pinned at A18.3 from one read-only GET).
 5. **Delete `rg-textvideo-r4-window`**; it must read back absent.
 6. **Confirm** `rg-textvideo-r4-window-infra` is absent and no endpoint connection on storage, vault or registry references the window.
 7. **Return ACR to the snapshot SKU** (the endpoint is gone by now); read back.
@@ -202,6 +203,7 @@ Then public access goes off again (step 7 commands) and the outside denials are 
 ## 11. Finding → fix (re-review 9ff6340)
 | Finding | Fix in this rebuild |
 |---|---|
+| Pre-review of cec7221 (H1 + 11) | Zone links in `az resource list` accepted; restore always before the deletion gate; exact-ID grant read-back; effective check compares IDs; rollback targets checked after; per-target connection lists; plan sha256; Network Watcher recorded (Q-E); exact queue not-found codes |
 | R4-01 High: preflight checked only zone names; existing fixed-name resources could be updated; DNS links accepted by suffix without existence; teardown from raw outputs | The window group must be absent before the window opens, so nothing pre-existing can be adopted (D44). `PLAN.json` lists all 28 creates (children included), the 9 outside creates and the platform objects **before mutation**. What-if must equal the plan exactly. Post-apply reads back each link by exact ID with its VNet binding and tags. Teardown is driven by `PLAN.json` only, in the §8 order. The evidence container is explicitly protected (class F) |
 | R4-07: `dataEndpointEnabled` both untouched and restored; no Key Vault positive | One matrix (§4 classes D/E): `dataEndpointEnabled` is class E only. Per-dependency pairs (§3), with network error codes distinguished from RBAC. Key Vault has no in-path operation; its anonymous reachability pair is reported with that limitation and not counted as a same-identity proof |
 | R4-08: no reviewed reader, deadline or interruption recovery; the rollback proof is one read | Rollback proof covers the old path's operations (§8). Evidence reads are full before and after. The runner (deadline, lock, finally, recovery) is the named remaining start gate (§10). $6.50 is an estimate |
@@ -213,6 +215,7 @@ Then public access goes off again (step 7 commands) and the outside denials are 
 - **Q-B.** Who edits the A25 app templates for the window group (§10)?
 - **Q-C.** Upload the 68 evidence files to `r3-evidence`, which `preflight` requires, as its own approved step before the first window.
 - **Q-D.** The synthetic queue: removed at teardown (recommended, so A18 leaves nothing behind), or kept as an empty permanent queue?
+- **Q-E.** If Azure creates `NetworkWatcherRG` during the window (preflight and verify-gone both record it): leave it (recommended; free, shared by future windows) or delete it as its own approval?
 - **D32** (cost cap) is unchanged, and decided at A18.3.
 
 Sources: [Storage 403 troubleshooting](https://learn.microsoft.com/troubleshoot/azure/azure-storage/blobs/authentication/storage-troubleshoot-403-errors), [Key Vault private link diagnostics](https://learn.microsoft.com/azure/key-vault/general/private-link-diagnostics), [ACR "client with IP is not allowed access"](https://learn.microsoft.com/troubleshoot/azure/azure-container-registry/client-ip-address-not-allowed-access), [Container Apps networking](https://learn.microsoft.com/azure/container-apps/networking).

@@ -30,6 +30,13 @@ Subcommands (all files are JSON):
   verify-post PLAN STAGE POST_WINDOW.json LINKS.json ZONE_GROUPS.json ROLES.json
               PE_CONNECTIONS.json NETWORK_OUTPUTS.json
       STAGE is `network` (before the apps) or `full` (after the two A25 apps).
+      POST_WINDOW: `az resource list -g rg-textvideo-r4-window` (it may list the
+                   zone links; zone groups and subnets never appear there).
+      ROLES:       one GET per planned assignment ID (`az rest --method get --url
+                   https://management.azure.com<id>?api-version=2022-04-01`), not a
+                   scope listing, which also returns unrelated existing grants.
+      PE_CONNECTIONS: {"<target id>": [connections...]} for storage, vault and
+                   registry (`az network private-endpoint-connection list --id <target>`).
   verify-effective PLAN NETWORK_OUTPUTS.json EFFECTIVE_API.json EFFECTIVE_WORKER.json
       `az role assignment list --assignee <principal> --all --include-inherited
       --include-groups -o json` for each window identity.
@@ -38,7 +45,14 @@ Subcommands (all files are JSON):
       Prints the exact, ordered teardown sequence.
   verify-gone PLAN GROUPS.json ROLE_READBACK.json QUEUE_READBACK.json
               PE_CONNECTIONS.json PROTECTED_NOW.json
+      ROLE_READBACK / QUEUE_READBACK: {"<id>": {"httpStatus": 404, "errorCode": "..."}}
+      from an exact-ID GET each.
+
+Every PASS document carries `planSha256`, the sha256 of the PLAN file as read.
+The runner records it at step 0 and refuses any later PASS whose value differs,
+so a plan edited consistently after step 0 is still caught.
 """
+import hashlib
 import json
 import re
 import sys
@@ -174,6 +188,10 @@ def build_plan(sub, window_end, rollback=(), assignment_names=None):
         "windowEndUtc": window_end,
         "windowGroup": _group_id(sub, WINDOW_GROUP),
         "platformGroup": _group_id(sub, PLATFORM_GROUP),
+        # Azure may create this when the first VNet in the region appears. Not
+        # the window's to delete: preflight records whether it pre-existed and
+        # verify-gone reports it if the window caused it (decision Q-E).
+        "networkWatcher": _rid(sub, "NetworkWatcherRG", "Microsoft.Network/networkWatchers/NetworkWatcher_eastus"),
         "vnetId": vnet,
         "assignmentNames": names,
         "endpoints": endpoints,
@@ -188,9 +206,11 @@ def build_plan(sub, window_end, rollback=(), assignment_names=None):
         "protected": prot,
         "rollbackTargets": sorted(rollback),
         "teardownOrder": [
-            "1 restore public access on storage, vault and registry from the step-0 snapshot; read back",
-            "2 switch Studio back to the old API if the window ends early (rollback, docs §8)",
-            "3 teardown-ready: window group holds only planned IDs (else HOLD, delete nothing)",
+            "1 ALWAYS: restore public access on storage, vault and registry from the step-0 snapshot; read back",
+            "2 ALWAYS: re-open the old API ingress and job triggers from their records, restore the old"
+            " VITE_VIDEO_API_ORIGIN, close the window API ingress and set the window worker to manual; drain",
+            "3 teardown-ready gates every deletion below: the window group holds only planned IDs"
+            " (else HOLD and delete nothing; steps 1-2 have already run)",
             "4 delete the eight planned role assignments by exact ID; each reads back 404 RoleAssignmentNotFound",
             "5 delete the synthetic queue by exact ID after it reads back empty; read back 404",
             "6 delete the window group rg-textvideo-r4-window; read back absent",
@@ -274,6 +294,7 @@ def preflight(plan, groups, pre_shared, pre_roles):
         if _k(grant["id"]) in existing_roles:
             raise Refused(f"Planned role assignment already exists ({key})")
     return {"result": "PASS", "check": "preflight", "windowEndUtc": plan["windowEndUtc"],
+            "networkWatcherGroupPresent": _k(plan["networkWatcher"].split("/providers/")[0]) in present_groups,
             "protectedChecked": len(plan["protected"]) - 1,
             "rollbackTargetsChecked": len(plan["rollbackTargets"])}
 
@@ -325,15 +346,22 @@ def _value(outputs, name):
     return item["value"] if isinstance(item, dict) and "value" in item else item
 
 
+def _listing(plan, items, what):
+    """`az resource list` output; zone links may or may not be listed (pre-review H1)."""
+    seen = {}
+    for item in items:
+        seen[_k(_check_id(item.get("id"), what))] = item
+    link_ids = {_k(x) for x in plan["links"].values()}
+    return {rid: item for rid, item in seen.items() if rid not in link_ids}, \
+        {rid: item for rid, item in seen.items() if rid in link_ids}
+
+
 def verify_post(plan, stage, post_window, links, zone_groups, roles, pe_connections, outputs):
     plan = _load_plan(plan)
     if stage not in ("network", "full"):
         raise Refused("Stage must be network or full")
     expected = {_k(x) for x in plan["postApplyWindow"][stage]}
-    seen = {}
-    for item in post_window:
-        rid = _k(_check_id(item.get("id"), "window resource"))
-        seen[rid] = item
+    seen, _listed_links = _listing(plan, post_window, "window resource")
     if set(seen) != expected:
         missing, extra = sorted(expected - set(seen)), sorted(set(seen) - expected)
         raise Refused(f"Window group differs from the plan: missing {missing[:1]}, unplanned {extra[:1]}")
@@ -405,7 +433,23 @@ def _verify_grants(plan, roles, outputs):
             raise Refused(f"Role assignment does not match its plan: {rid}")
 
 
-def _connections(items):
+def _connections(plan, by_target):
+    """{target id: [connections]}; every pinned target must be present (pre-review 8)."""
+    if not isinstance(by_target, dict):
+        raise Refused("Endpoint connections must be an object keyed by target ID")
+    keys = {_k(k): v for k, v in by_target.items()}
+    targets = {_k(t) for t in plan["endpointTargets"].values()}
+    if set(keys) != targets:
+        raise Refused("Endpoint connections must be read from exactly storage, vault and registry")
+    items = []
+    for target, listed in keys.items():
+        if not isinstance(listed, list):
+            raise Refused("Endpoint connections per target must be a list")
+        for item in listed:
+            rid = _k(_check_id(item.get("id"), "endpoint connection"))
+            if not rid.startswith(target + "/privateendpointconnections/"):
+                raise Refused(f"Connection listed under the wrong target: {rid}")
+        items += listed
     out = []
     for item in items:
         rid = _k(_check_id(item.get("id"), "endpoint connection"))
@@ -420,7 +464,7 @@ def _connections(items):
 
 def _verify_connections(plan, items, expect_window):
     window = _k(plan["windowGroup"]) + "/"
-    mine = [(t, pe, s) for t, pe, s in _connections(items) if pe.startswith(window)]
+    mine = [(t, pe, s) for t, pe, s in _connections(plan, items) if pe.startswith(window)]
     if not expect_window:
         if mine:
             raise Refused(f"A target still has a connection from the window: {mine[0][1]}")
@@ -435,16 +479,18 @@ def verify_effective(plan, outputs, effective_api, effective_worker):
     plan = _load_plan(plan)
     principals = _principals(outputs)
     for who, items in (("api", effective_api), ("worker", effective_worker)):
-        want = {(_k(g["scope"]), g["roleDefinition"]) for g in plan["outsideCreates"]["grants"].values()
-                if g["who"] == who}
-        got = set()
+        want = {(_k(g["id"]), _k(g["scope"]), g["roleDefinition"])
+                for g in plan["outsideCreates"]["grants"].values() if g["who"] == who}
+        got = []
         for item in items:
             if (item.get("principalId") or "").lower() != principals[who]:
                 raise Refused(f"Effective list for {who} contains another principal's assignment")
             role = (item.get("roleDefinitionId") or "").rstrip("/").split("/")[-1].lower()
-            got.add((_k(item.get("scope", "")), role))
-        if got != want:
-            extra = sorted(got - want)
+            got.append((_k(_check_id(item.get("id"), "effective assignment")), _k(item.get("scope", "")), role))
+        # IDs too (pre-review 4): a duplicate grant with the same scope and role
+        # but another ID would outlive teardown, which deletes planned IDs only.
+        if len(got) != len(set(got)) or set(got) != want:
+            extra = sorted(set(got) - want)
             raise Refused(f"Effective roles for {who} differ from the plan: extra {extra[:1]}")
     return {"result": "PASS", "check": "effective roles", "api": 4, "worker": 4}
 
@@ -453,7 +499,8 @@ def verify_effective(plan, outputs, effective_api, effective_worker):
 def teardown_ready(plan, window_now):
     plan = _load_plan(plan)
     allowed = {_k(x) for x in plan["postApplyWindow"]["full"]}
-    seen = set(_ids_of(window_now, "window inventory"))
+    listed, _links = _listing(plan, window_now, "window inventory")
+    seen = set(listed)
     extra = sorted(seen - allowed)
     if extra:
         raise Refused(f"Window group holds an unplanned resource; delete nothing: {extra[0]}")
@@ -463,10 +510,18 @@ def teardown_ready(plan, window_now):
             "deleteGroup": plan["windowGroup"], "order": plan["teardownOrder"]}
 
 
-def _gone(readback, rid, code):
-    entry = readback.get(rid) or readback.get(_k(rid))
-    if not isinstance(entry, dict) or entry.get("httpStatus") != 404 or entry.get("errorCode") != code:
-        raise Refused(f"Not confirmed absent (need HTTP 404 {code}): {rid}")
+# Exact not-found codes only. The queue's ARM code is pinned at the A18.3
+# preview from one read-only GET of a name that does not exist (pre-review 7).
+QUEUE_GONE_CODES = ("ResourceNotFound", "QueueNotFound")
+
+
+def _gone(readback, rid, codes):
+    codes = (codes,) if isinstance(codes, str) else codes
+    if not isinstance(readback, dict):
+        raise Refused("Read-back must be an object keyed by resource ID")
+    entry = {_k(k): v for k, v in readback.items()}.get(_k(rid))
+    if not isinstance(entry, dict) or entry.get("httpStatus") != 404 or entry.get("errorCode") not in codes:
+        raise Refused(f"Not confirmed absent (need HTTP 404 {' or '.join(codes)}): {rid}")
 
 
 def verify_gone(plan, groups, role_readback, queue_readback, pe_connections, protected_now):
@@ -477,19 +532,29 @@ def verify_gone(plan, groups, role_readback, queue_readback, pe_connections, pro
             raise Refused(f"Group still exists: {gid}")
     for grant in plan["outsideCreates"]["grants"].values():
         _gone(role_readback, grant["id"], "RoleAssignmentNotFound")
-    _gone(queue_readback, plan["outsideCreates"]["syntheticQueue"], "ResourceNotFound")
+    _gone(queue_readback, plan["outsideCreates"]["syntheticQueue"], QUEUE_GONE_CODES)
     _verify_connections(plan, pe_connections, expect_window=False)
     now = set(_ids_of(protected_now, "protected inventory"))
     for name, rid in plan["protected"].items():
         if name != "sharedGroup" and _k(rid) not in now:
             raise Refused(f"Protected resource missing after teardown ({name}): {rid}")
+    for rid in plan["rollbackTargets"]:
+        if _k(rid) not in now:
+            raise Refused(f"Rollback target missing after teardown: {rid}")
     if _k(plan["protected"]["sharedGroup"]) not in present:
         raise Refused("rg-textvideo-dev missing after teardown")
-    return {"result": "PASS", "check": "verify-gone",
-            "next": "evidence check 3: full download, bytes and sha256 against the pinned manifest"}
+    watcher_now = _k(plan["networkWatcher"].split("/providers/")[0]) in present
+    return {"result": "PASS", "check": "verify-gone", "networkWatcherGroupPresent": watcher_now,
+            "next": "compare networkWatcherGroupPresent with preflight (Q-E); then evidence check 3:"
+                    " full download, bytes and sha256 against the pinned manifest"}
 
 
 # ---------------------------------------------------------------- CLI
+def _sha(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
+
+
 def _load(path):
     with open(path, encoding="utf-8-sig") as handle:
         return json.load(handle)
@@ -512,17 +577,18 @@ def main(argv):
             return 0
         if len(argv) == 10 and argv[1] == "verify-post":
             args = [_load(argv[2]), argv[3]] + [_load(p) for p in argv[4:]]
-            print(json.dumps(verify_post(*args)))
+            print(json.dumps(dict(verify_post(*args), planSha256=_sha(argv[2]))))
             return 0
         if len(argv) >= 2 and argv[1] in COMMANDS and len(argv) == 2 + COMMANDS[argv[1]][0]:
-            print(json.dumps(COMMANDS[argv[1]][1](*[_load(p) for p in argv[2:]])))
+            result = COMMANDS[argv[1]][1](*[_load(p) for p in argv[2:]])
+            print(json.dumps(dict(result, planSha256=_sha(argv[2]))))
             return 0
         print(__doc__, file=sys.stderr)
         return 2
     except Refused as exc:
         print(json.dumps({"result": "REFUSED", "reason": str(exc)}))
         return 1
-    except (KeyError, TypeError, ValueError, AttributeError) as exc:
+    except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
         print(json.dumps({"result": "REFUSED", "reason": f"Malformed input: {type(exc).__name__}"}))
         return 1
 
