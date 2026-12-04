@@ -247,6 +247,7 @@ def _journal(plan, journal):
         raise Refused("Run journal is not this run's")
     prev, last, out, open_intent = hashlib.sha256(f"a18-journal:{plan['runId']}".encode()).hexdigest(), None, [], {}
     stop = _utc(plan["stopNewWorkUtc"], "stopNewWorkUtc")
+    pending = set()
     for i, e in enumerate(journal["entries"], start=1):
         if not isinstance(e, dict) or e.get("seq") != i or e.get("prevSha256") != prev or \
                 e.get("kind") not in JOURNAL_KINDS or e.get("phase") not in ("intent", "done") or \
@@ -277,10 +278,18 @@ def _journal(plan, journal):
                         _utc(detail.get("readAtUtc"), f"journal entry {i} readAtUtc") > at:
                     raise Refused(f"Run journal entry {i}: an unknown outcome must name the fresh read's digest and"
                                   " time (R4-01)")
+                pending.add(_k(detail["target"]))
+            elif e["outcome"] == "ok":
+                pending.discard(_k(detail["target"]))
         elif e["kind"] == "reconcile":
             if not isinstance(detail.get("target"), str) or detail.get("disposition") not in ("terminal", "not-sent") \
-                    or not isinstance(detail.get("readSha256"), str) or not SHA_RE.fullmatch(detail["readSha256"]):
-                raise Refused(f"Run journal entry {i}: a reconcile names its target, read digest and disposition")
+                    or not isinstance(detail.get("readSha256"), str) or not SHA_RE.fullmatch(detail["readSha256"]) \
+                    or e.get("outcome") != "ok":
+                raise Refused(f"Run journal entry {i}: a reconcile names its target, read digest and disposition,"
+                              " with outcome ok")
+            if _k(detail["target"]) not in pending:  # round-5 pre-review: only a pending unknown is reconciled
+                raise Refused(f"Run journal entry {i} reconciles a target with no unknown outcome pending")
+            pending.discard(_k(detail["target"]))
         elif e.get("outcome") != "ok":
             raise Refused(f"Run journal entry {i}: a {e['kind']} record must have outcome ok (R4-08)")
         last, prev = at, canonical_sha(e)
@@ -303,7 +312,7 @@ def _unresolved(journal):
         target = e.get("detail", {}).get("target")
         if e["phase"] != "done" or not isinstance(target, str):
             continue
-        if e["kind"] == "reconcile" or e.get("outcome") in ("ok", "failed"):
+        if e["kind"] == "reconcile" or e.get("outcome") == "ok":  # a fast `failed` retry does not settle it
             out.pop(_k(target), None)
         elif e.get("outcome") == "unknown":
             out[_k(target)] = e["seq"]
@@ -1788,7 +1797,12 @@ def verify_public_off(plan, smoke_receipt, snapshot_bytes, capture):
     # R3-08: the validated smoke receipt was journaled BEFORE the first old-path close mutation, and this
     # read-back follows the journaled public-off.
     entries, _, open_intent = _journal(plan, _cap(capture, "journal"))
-    smoked, close = _first(entries, "smoke", "done"), _first(entries, "old-close", "intent")
+    close = _first(entries, "old-close", "intent")
+    smokes = [e for e in entries if e["kind"] == "smoke" and (close is None or e["seq"] < close["seq"])]
+    smoked = smokes[-1] if smokes else None  # round-5 pre-review: the LAST smoke before the first close
+    if smoked is not None and close is not None and any(
+            e["kind"] in FORWARD_MUTATIONS - {"studio-switch"} for e in entries if smoked["seq"] < e["seq"] < close["seq"]):
+        raise Refused("A window mutation ran after the smoke record and before the first close (R4-08)")
     if smoked is None or smoked["detail"].get("receiptSha256") != canonical_sha(smoke_receipt) or \
             close is None or smoked["seq"] > close["seq"] or \
             not _utc(smoke.get("forwardTimeUtc"), "smoke forwardTimeUtc") <= smoked["at"] < close["at"]:
@@ -2160,6 +2174,7 @@ def verify_restore(plan, snapshot_bytes, capture):
         _receipt(plan, _cap(capture, "publicReceipt"), "restore (public-restored)", "Public-restore receipt")
         gate = _receipt(plan, _cap(capture, "gateReceipt"), "old-intake-gate", "Old-intake gate receipt")
         since, open_intent = _journal_since(plan, capture, gate)
+        gate_at0 = _utc(gate.get("gateAtUtc"), "gateAtUtc")
         # R4-02: the gate is journaled right after the head it saw, before any reopen, and every reopen
         # since then succeeded. A failed or unknown reopen needs a re-fence and a new gate (D87 Q2).
         if not since or since[0]["kind"] != "old-intake-gate" or \
@@ -2170,13 +2185,25 @@ def verify_restore(plan, snapshot_bytes, capture):
         if open_intent or any(e["kind"] not in ("old-reopen", "reconcile", "old-path-proof") for e in since[1:]):
             raise Refused("Since the gate the journal shows other work or a mutation in flight (R4-02)")
         reopens = [e for e in since if e["kind"] == "old-reopen" and e["phase"] == "done"]
-        if not reopens or any(e.get("outcome") != "ok" for e in reopens):
+        if any(e.get("outcome") != "ok" for e in reopens):
             raise Refused("A reopen since the gate did not succeed: re-fence and take a new gate (R4-02, D87 Q2)")
+        if not reopens:
+            # Round-5 pre-review: after a re-gate, the reopen may already be complete. Accept that only when an
+            # earlier reopen finished ok or was reconciled terminal, and nothing is unresolved.
+            full_journal = journal
+            settled = any(e["kind"] == "old-reopen" and e["phase"] == "done" and e.get("outcome") == "ok"
+                          for e in full_journal) or \
+                any(e["kind"] == "reconcile" and e["detail"].get("disposition") == "terminal" and
+                    _k(e["detail"].get("target", "")) in {_k(x["detail"].get("target", "")) for x in full_journal
+                                                          if x["kind"] == "old-reopen"} for e in full_journal)
+            if not settled or _unresolved(full_journal):
+                raise Refused("No completed reopen of the old intake is journaled (R4-02)")
         proofs = [e for e in since if e["kind"] == "old-path-proof"]
-        if len(proofs) != 1 or since[-1] is not proofs[0] or \
-                proofs[0]["detail"].get("rowsSha256") != canonical_sha(_cap(capture, "oldPathProof")):
-            raise Refused("The old-path proof must be journaled once, last, naming these rows (R4-04)")
-        reopened_at, proof_at = reopens[-1]["at"], proofs[0]["at"]
+        if not proofs or since[-1] is not proofs[-1] or \
+                proofs[-1]["detail"].get("rowsSha256") != canonical_sha(_cap(capture, "oldPathProof")):
+            raise Refused("The latest old-path proof must be journaled last, naming these rows (R4-04)")
+        reopened_at = reopens[-1]["at"] if reopens else gate_at0
+        proof_at = proofs[-1]["at"]
         _old_path_equal(snapshot, jobs, now)
         # R3-10: structured proof against the old host, after the gate.
         gate_at = _utc(gate.get("gateAtUtc"), "gateAtUtc")
@@ -2222,9 +2249,18 @@ def verify_restore(plan, snapshot_bytes, capture):
         # are journaled as completed after the teardown-ready head, and no private endpoint is left.
         teardown = _receipt(plan, _cap(capture, "teardownReceipt"), "teardown-ready", "Teardown-ready receipt")
         since, open_intent = _journal_since(plan, capture, teardown)
-        ok = {e["kind"] for e in since if e["phase"] == "done" and e.get("outcome") == "ok"}
-        if open_intent or not {"delete-group", "acr-restore"} <= ok:
-            raise Refused("ACR restore must follow a completed group delete and ACR restore since teardown-ready (R4-09)")
+        # Round-5 pre-review: the group's absence is proven by a fresh read (it may have been deleted before a
+        # restarted teardown-ready, or never created); the ACR restore is journaled ok or reconciled terminal.
+        group = _readback(_cap(capture, "windowGroupReadback"), "window group")
+        if group["httpStatus"] != 404 or group["errorCode"] != "ResourceGroupNotFound":
+            raise Refused("ACR restore needs a fresh read showing the window group gone (R4-09)")
+        acr = [e for e in journal if e["kind"] == "acr-restore" and e["phase"] == "done"]
+        acr_ok = bool(acr) and (acr[-1].get("outcome") == "ok" or any(
+            e["kind"] == "reconcile" and e["detail"].get("disposition") == "terminal" and e["seq"] > acr[-1]["seq"] and
+            _k(e["detail"].get("target", "")) == _k(acr[-1]["detail"].get("target", "")) for e in journal))
+        if open_intent or _unresolved(journal) or not acr_ok or \
+                any(e["kind"] == "acr-premium" and e["seq"] > acr[-1]["seq"] for e in journal):
+            raise Refused("ACR restore must be journaled as completed, with nothing in flight (R4-09)")
         registry = _cap(_cap(capture, "readback"), "registry")
         conns = registry.get("properties", {}).get("privateEndpointConnections") if isinstance(registry, dict) else None
         if conns != []:
@@ -2286,6 +2322,10 @@ def _never_created(plan, capture, who, deployments, journal, group_absent):
       complete operation list (each row bound by ID and type, unique, with a provisioning operation and a
       typed target) never targets this identity."""
     kinds = {e["kind"] for e in journal}
+    if group_absent and not kinds & set(DEPLOYMENT_KINDS):
+        # Round-5 pre-review: the identities are created only by an apply; a gone group with no apply ever
+        # journaled (group-create failed, never sent, or created and deleted) never held them.
+        return True
     if "group-create" not in kinds:
         # pre-review M5: an owned group contradicts a journal that never created it; R4-06: so does a journal
         # that records any apply. Missing history is not affirmative evidence.
