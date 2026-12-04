@@ -217,3 +217,40 @@ def test_ambiguous_error_before_commit_does_not_invent_a_job(api):
     assert table.writes==0
     assert post(client).status_code==201
     assert table.writes==1
+
+# --- ChatGPT a21-a23 round 1, M3: a create replay across the v3.0.0 -> R4 upgrade ---
+R4_FIELDS = ('profile','durationSeconds','estimatedCents','promptSha256','draftVersion','creationFingerprint')
+
+def _as_base_row(row):
+    """Rewrite a row to the exact shape the v3.0.0 create path stored."""
+    for name in R4_FIELDS: row.pop(name)
+    row['prompt'] = row['prompt'].strip()
+    row['status'] = 'created'
+
+def test_pre_r4_row_replays_as_itself_without_new_fields(api):
+    client,table=api
+    first=post(client)
+    row=next(iter(table.rows.values()))
+    _as_base_row(row)
+    before=dict(row)
+    replay=post(client)
+    assert replay.status_code==201
+    assert replay.json()['job_id']==first.json()['job_id']
+    assert replay.json()['status']=='created' and 'profile' not in replay.json()
+    assert row==before                      # nothing added: no confirmation, no plan
+    assert table.writes==1
+
+@pytest.mark.parametrize('changes',[{'prompt':'Different'},{'prompt':'Fixture prompt, edited'}])
+def test_pre_r4_row_still_conflicts_on_a_different_prompt(api,changes):
+    client,table=api
+    post(client)
+    _as_base_row(next(iter(table.rows.values())))
+    assert post(client,**changes).status_code==409
+    assert table.writes==1
+
+def test_r4_shaped_row_without_fingerprint_still_compares_its_plan(api):
+    client,table=api
+    post(client)
+    row=next(iter(table.rows.values()))
+    row.pop('creationFingerprint'); row['durationSeconds']=row['durationSeconds']+1
+    assert post(client).status_code==409

@@ -103,6 +103,16 @@ def duration_close_actions(table, reservation, *, consumed):
 _DURATION_FIELDS = ("reservedSeconds", "segments", "profile")
 
 
+def is_legacy_reservation(reservation):
+    """True only for the R3 one-clip shape: NONE of the paid-duration fields.
+
+    One predicate for every legacy check (ChatGPT a21-a23 round 1, M4): one-clip
+    submission and settlement must agree, so a partial duration row (say
+    profile or segments without reservedSeconds) is never legacy anywhere.
+    """
+    return not any(name in reservation for name in _DURATION_FIELDS)
+
+
 def require_single_segment(reservation):
     """Refuse to settle anything but one verified segment (verdict H2, re-review R4-15).
 
@@ -113,9 +123,9 @@ def require_single_segment(reservation):
       segment length the profile allows.
     A partial or malformed duration row is refused rather than treated as legacy.
     """
-    present = [name for name in _DURATION_FIELDS if name in reservation]
-    if not present:
+    if is_legacy_reservation(reservation):
         return
+    present = [name for name in _DURATION_FIELDS if name in reservation]
     if len(present) != len(_DURATION_FIELDS):
         raise PaidAdmissionDenied("Incomplete paid-duration reservation")
     segments, profile_id = reservation["segments"], reservation["profile"]

@@ -376,6 +376,50 @@ def test_studio_paid_reservation_cannot_fund_a_one_clip_submission(monkeypatch):
     assert "submissionFence" not in table.records["reservation:" + job]
 
 
+# --- ChatGPT a21-a23 round 1, M4: one legacy-shape predicate for submit and settle ---
+def _r3_reservation(project, job, **extra):
+    row = {"PartitionKey": "render-finance-v1", "RowKey": "reservation:" + job,
+           "currency": "USD", "state": "reserved", "projectId": project,
+           "reservedCents": 50}
+    row.update(extra)
+    return row
+
+
+@pytest.mark.parametrize("extra", [
+    {"profile": policy.WAN26_PROFILE},                                    # profile only
+    {"segments": "5"},                                                    # segments only
+    {"profile": policy.WAN26_PROFILE, "segments": "5"},                   # no reservedSeconds
+    {"reservedSeconds": 5},                                               # seconds only
+])
+def test_partial_duration_rows_are_not_legacy_for_submit_or_settle(monkeypatch, extra):
+    import fal_one_clip
+    from paid_admission import is_legacy_reservation
+    project, job = uid(), uid()
+    row = _r3_reservation(project, job, **extra)
+    table = Table({row["RowKey"]: row})
+    monkeypatch.setattr(fal_one_clip, "verify_job_reservation", lambda *a: True)
+    assert is_legacy_reservation(row) is False
+    assert fal_one_clip.reservation_covers_profile(table, job, project) is False
+    assert fal_one_clip.fence_reservation_for_submit(table, job, project) is False
+    assert "submissionFence" not in table.records["reservation:" + job]
+    with pytest.raises(PaidAdmissionDenied):
+        require_single_segment(row)  # settlement refuses the same row: they agree
+
+
+def test_genuine_r3_reservation_is_legacy_for_submit_and_settle(monkeypatch):
+    import fal_one_clip
+    from paid_admission import is_legacy_reservation
+    project, job = uid(), uid()
+    row = _r3_reservation(project, job)
+    table = Table({row["RowKey"]: row})
+    monkeypatch.setattr(fal_one_clip, "verify_job_reservation", lambda *a: True)
+    assert is_legacy_reservation(row) is True
+    assert fal_one_clip.reservation_covers_profile(table, job, project) is True
+    assert require_single_segment(row) is None
+    assert fal_one_clip.fence_reservation_for_submit(table, job, project) is True
+    assert table.records["reservation:" + job]["submissionFence"] == job
+
+
 def test_paid_switch_values_must_be_exactly_true():
     assert policy.paid_requests_enabled({n: " true" for n in policy.PAID_SWITCHES}) is False
     assert policy.paid_requests_enabled({n: "TRUE" for n in policy.PAID_SWITCHES}) is False

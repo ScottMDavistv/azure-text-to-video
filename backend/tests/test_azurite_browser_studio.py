@@ -455,3 +455,72 @@ def test_duplicate_dialog_focuses_the_safe_action(studio):
     expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
     page.get_by_role("button", name="Submit authenticated job").click()
     expect(page.get_by_role("button", name="Open the earlier job")).to_be_focused()
+
+
+def test_confirm_after_a_revision_in_another_tab_reloads_and_requires_review(studio):
+    # ChatGPT a21-a23 round 1, M2: the server refuses the stale confirmation
+    # (409); Studio reloads the draft through the same-session read-back and
+    # requires a renewed review. Nothing is queued.
+    from azure.data.tables import UpdateMode
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("A quiet harbour at noon")
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as created:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    job_id = created.value.json()["job_id"]
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    # Another tab saves a revision: new text, new draft version.
+    row = table.get_entity("video", job_id)
+    revised = "A quiet harbour at dusk"
+    table.update_entity({"PartitionKey": "video", "RowKey": job_id, "prompt": revised,
+                         "promptSha256": project_video_routes.prompt_digest(revised),
+                         "draftVersion": row["draftVersion"] + 1}, mode=UpdateMode.MERGE)
+    queued = []
+    page.on("request", lambda r: queued.append(r.url) if r.url.endswith("/queue") else None)
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/confirm")) as refused:
+        page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
+    assert refused.value.status == 409
+    editor = page.get_by_label("Draft prompt (exactly as it will be used)")
+    expect(editor).to_have_value(revised)
+    expect(page.get_by_text("The draft was reloaded from the server")).to_be_visible()
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_disabled()
+    page.get_by_role("button", name="I have reviewed the reloaded draft").click()
+    with (
+        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/confirm")) as confirmed,
+        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/queue")),
+    ):
+        page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
+    assert confirmed.value.status == 200
+    assert len(queued) == 1   # only the explicit, reviewed confirmation queued
+    assert table.get_entity("video", job_id)["prompt"] == revised
+
+
+def test_lost_confirmation_response_shows_the_confirmed_job_without_queuing(studio):
+    # ChatGPT a21-a23 round 1, M2: the confirmation reached the server but its
+    # response was lost. Studio reads the job back, shows it as confirmed, and
+    # does NOT dispatch it; queuing stays an explicit owner action.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Rain on a tin roof")
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as created:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    job_id = created.value.json()["job_id"]
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+
+    def deliver_then_drop(route):
+        route.fetch()          # the server applies the confirmation
+        route.abort()          # ...but the browser never sees the answer
+    page.route("**/confirm", deliver_then_drop)
+    queued = []
+    page.on("request", lambda r: queued.append(r.url) if r.url.endswith("/queue") else None)
+    page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
+    expect(page.get_by_text("it has not been queued automatically")).to_be_visible()
+    expect(page.get_by_role("heading", name="Review your request")).to_have_count(0)
+    expect(job_status(page)).to_have_text("Status: created")
+    expect(page.get_by_role("button", name="Retry synthetic queue")).to_be_visible()
+    page.wait_for_timeout(500)
+    assert queued == []
+    row = table.get_entity("video", job_id)
+    assert row["status"] == "created" and row.get("dispatchAttempts") is None

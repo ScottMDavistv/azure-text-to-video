@@ -725,3 +725,80 @@ def test_recovery_duplicate_inside_the_window_then_original_commits_outside_it(a
     again = client.post(f"/projects/{PID}/jobs", json=body)
     assert again.status_code == 201 and again.json()["job_id"] == original.json()["job_id"]
     assert len(video_rows(table)) == 2
+
+
+# --- Low L-01 (a21-a23 round 1): ownership is decided before any job lookup ------
+
+@pytest.mark.parametrize("method,suffix,body", [
+    ("get", "", None),
+    ("put", "/draft", "draft"),
+    ("post", "/confirm", "confirm"),
+    ("post", "/queue", None),
+    ("get", "/video/metadata", None),
+])
+def test_non_owner_gets_one_denial_for_stored_and_missing_jobs_without_a_lookup(api, method, suffix, body):
+    from uuid import uuid4
+    client, table, actor = api
+    job = create(client)
+    stored = job["job_id"]
+    body = {"draft": {"prompt": "A revised pan", "profile": job["profile"],
+                      "duration_s": job["duration_s"],
+                      "expected_draft_version": job["draft_version"]},
+            "confirm": confirm_body(job)}.get(body, body)
+    missing = str(uuid4())
+    actor["value"] = Actor(OTHER, True)  # enrolled member, not the owner
+    lookups = []
+    original = table.get_entity
+
+    def recording(*, partition_key, row_key):
+        if partition_key == "video":
+            lookups.append(row_key)
+        return original(partition_key=partition_key, row_key=row_key)
+    table.get_entity = recording
+    answers = []
+    for job_id in (stored, missing):
+        kwargs = {"json": body} if body is not None else {}
+        response = getattr(client, method)(f"/projects/{PID}/jobs/{job_id}{suffix}", **kwargs)
+        answers.append((response.status_code, response.json()))
+    assert answers[0] == answers[1]
+    assert answers[0][0] == 403
+    assert lookups == []
+
+
+# --- ChatGPT a21-a23 round 1, M1: the 60 s window never moves backward -----------
+
+def test_delayed_confirmed_create_cannot_shorten_a_newer_claims_window(api, clock):
+    """B (confirmed) reads the clock at t=900, is overtaken by A at t=1000 while
+    in flight, and then replaces A's claim. A third, unconfirmed create at
+    t=1030 is still inside A's window and must be asked, not let through."""
+    client, table, _ = api
+    prompt = "A lighthouse at dusk"
+    seed = create(client, prompt=prompt)            # t=1e9: an old claim exists
+    clock["t"] = 1_800_000_900.0
+    state = {"fired": False}
+
+    def overtake(operations):
+        if state["fired"]:
+            return
+        state["fired"] = True
+        clock["t"] = 1_800_001_000.0                # A arrives and commits first
+        a = client.post(f"/projects/{PID}/jobs", json={"prompt": prompt, "confirm_duplicate": True})
+        assert a.status_code == 201, a.text
+    table.before_transaction = overtake
+    b = client.post(f"/projects/{PID}/jobs", json={"prompt": prompt, "confirm_duplicate": True})
+    assert b.status_code == 201, b.text
+    table.before_transaction = None
+    claims = [row for key, row in table.rows.items() if key[0] == "video" and key[1].startswith("~")]
+    assert len(claims) == 1 and claims[0]["createdAtEpoch"] >= 1_800_001_000.0
+    clock["t"] = 1_800_001_030.0
+    c = client.post(f"/projects/{PID}/jobs", json={"prompt": prompt})
+    assert c.status_code == 409 and c.json()["detail"]["code"] == "duplicate_recent_prompt"
+    assert c.json()["detail"]["job_id"] == b.json()["job_id"]   # the newest claim holder
+    assert seed["job_id"] != b.json()["job_id"]
+
+
+def test_malformed_claim_times_are_not_carried_forward():
+    import project_video_routes as r
+    assert r._claim_epoch({"createdAtEpoch": "nan"}) is None
+    assert r._claim_epoch({"createdAtEpoch": None}) is None
+    assert r._claim_epoch({"createdAtEpoch": 12.5}) == 12.5

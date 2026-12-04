@@ -116,15 +116,26 @@ def create_job_with_claim(table, job, project_id, user_id, *, confirmed, now=Non
     import time
     from azure.data.tables import TableTransactionError, UpdateMode
     from jobs import JobTransitionConflict, concurrency_etag
-    now = time.time() if now is None else now
+    fixed_now = now
     key = duplicate_key(project_id, user_id, job["promptSha256"])
-    claim = {"PartitionKey": "video", "RowKey": key, "rowKind": "create-dedupe",
-             "jobId": job["RowKey"], "createdAtEpoch": now}
     for _ in range(3):
+        # ChatGPT a21-a23 round 1, M1: read the clock on EVERY attempt, never
+        # reuse a time captured before an earlier conflict or a delay.
+        now = time.time() if fixed_now is None else fixed_now
         try:
             prior = table.get_entity(partition_key="video", row_key=key)
         except ResourceNotFoundError:
             prior = None
+        # The window can only move forward: a replacing claim (for example a
+        # delayed, confirmed create) never carries an earlier time than the
+        # claim it replaces, so a newer create keeps its full 60 s. The replace
+        # stays ETag-conditional on exactly the claim read here.
+        claim_epoch = now
+        prior_epoch = _claim_epoch(prior) if prior is not None else None
+        if prior_epoch is not None and now < prior_epoch <= now + DUPLICATE_WINDOW_SECONDS:
+            claim_epoch = prior_epoch
+        claim = {"PartitionKey": "video", "RowKey": key, "rowKind": "create-dedupe",
+                 "jobId": job["RowKey"], "createdAtEpoch": claim_epoch}
         if prior is not None and prior.get("jobId") != job["RowKey"] and not confirmed:
             try:
                 age = now - float(prior.get("createdAtEpoch", 0))
@@ -164,6 +175,24 @@ def create_job_with_claim(table, job, project_id, user_id, *, confirmed, now=Non
     if _job_exists(table, job["RowKey"]):
         return "exists"  # R4-03: contention never hides this operation's own job
     raise ClaimContention()
+
+
+def _claim_epoch(row):
+    """The claim's stored time as a float, or None when missing or malformed."""
+    try:
+        value = float(row.get("createdAtEpoch"))
+    except (TypeError, ValueError):
+        return None
+    return value if value == value else None  # NaN is malformed
+
+
+_R4_CREATE_FIELDS = ("profile", "durationSeconds", "estimatedCents", "promptSha256",
+                     "draftVersion", "creationFingerprint")
+
+
+def is_pre_r4_create_row(row):
+    """A job row written by the base (v3.0.0) create path: none of the R4 fields."""
+    return not any(name in row for name in _R4_CREATE_FIELDS)
 
 
 def _job_exists(table, row_key):
@@ -212,12 +241,17 @@ def require_studio_owner(role):
 def authorized_job(table, project_id, job_id, actor, action=Action.READ):
     try:
         role = require_project_role(table, actor, project_id, action)
-        job = table.get_entity(partition_key="video", row_key=job_id)
     except ResourceNotFoundError:
         raise HTTPException(404, "Video job not found") from None
     except (AccessDenied, ValueError):
         raise HTTPException(403, "Project access denied") from None
+    # Low L-01 (a21-a23 round 1): decide ownership BEFORE any job lookup, so a
+    # non-owner gets the same 403 for a stored or a missing job ID.
     require_studio_owner(role)
+    try:
+        job = table.get_entity(partition_key="video", row_key=job_id)
+    except ResourceNotFoundError:
+        raise HTTPException(404, "Video job not found") from None
     # Missing ownership fields on legacy jobs are NOT treated as public.
     if (job.get("projectId") != project_id or
             job.get("createdBy") != actor.user_id):
@@ -321,9 +355,21 @@ def create_project_job(project_id: UUID, request: PromptRequest,
             # fingerprint existed are compared on their original fields.
             immutable = ("RowKey", "projectId", "createdBy", "createOperationId",
                          "dispatchQueueType")
-            original = (("creationFingerprint",) if "creationFingerprint" in prior
-                        else ("prompt", "profile", "durationSeconds"))
-            if any(prior.get(key) != job[key] for key in immutable + original):
+            if any(prior.get(key) != job[key] for key in immutable):
+                raise HTTPException(409, "Creation operation conflicts with stored job")
+            if "creationFingerprint" in prior:
+                matches = prior.get("creationFingerprint") == job["creationFingerprint"]
+            elif is_pre_r4_create_row(prior):
+                # ChatGPT a21-a23 round 1, M3: the base (v3.0.0) create path
+                # stored only the stripped prompt, with no profile, duration or
+                # draft fields. Match it on that original normalisation and
+                # return it as it is: no confirmation is added and nothing
+                # about it becomes queueable here.
+                matches = prior.get("prompt") == request.prompt.strip()
+            else:
+                matches = all(prior.get(key) == job[key]
+                              for key in ("prompt", "profile", "durationSeconds"))
+            if not matches:
                 raise HTTPException(409, "Creation operation conflicts with stored job")
             if (not isinstance(prior.get("status"), str)
                     or prior.get("status") not in {
