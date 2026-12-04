@@ -164,20 +164,31 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
     def verifier(jid,request,amount,claimed):
         # Re-fetch at the ledger boundary; changed/delayed/conflicting evidence
         # cannot be replaced by an equality-only verifier.
-        if pin is not None or not_after is not None:
-            # A20.5: pins and the approved window re-checked on fresh reads right before mutation.
-            now_job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
-            require_pin(now_job,read_intent(submission_table,job_id),pin,job_id)
-            require_window(not_after,clock)
+        # L-41 (pre-review M1): EVERY way this verifier refuses records a fixed reason for the hold detail,
+        # because the reconciliation and finance layers re-wrap it (BillingReviewRequired / FinanceDenied).
         try:
+            if pin is not None or not_after is not None:
+                # A20.5: pins and the approved window re-checked on fresh reads right before mutation.
+                now_job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
+                require_pin(now_job,read_intent(submission_table,job_id),pin,job_id)
+                require_window(not_after,clock)
             again=source.fetch_verified(rid)
         except OneClipHeld as exc:
-            progress['verify_hold']=str(exc)      # L-41: kept for the hold detail
+            progress['verify_hold']=str(exc)
+            raise
+        except Exception as exc:
+            progress['verify_hold']=type(exc).__name__
             raise
         if again is None:
             progress['verify_hold']='Missing verified charge: '+str(getattr(source,'last_code',''))
-        return (again==evidence and jid==job_id and request==rid
-                and amount==evidence.amount_cents and claimed==receipt)
+            return False
+        if again!=evidence:
+            progress['verify_hold']='Billing evidence changed between reads'
+            return False
+        ok=(jid==job_id and request==rid and amount==evidence.amount_cents and claimed==receipt)
+        if not ok:
+            progress['verify_hold']='Ledger request does not match the verified charge'
+        return ok
     def binding_check(ledger_reservation,ledger_project):
         # A20.5 (settle review 2, High): the EXACT rows the atomic batch is built from (it writes
         # against their ETags) must belong to this job and project; the window is re-checked
