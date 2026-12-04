@@ -43,25 +43,31 @@ jobs:
       AUTO_MERGE_ENABLED: ${{ vars.AUTO_MERGE_ENABLED }}
       PROTECTED_MAIN_VERIFIED: ${{ vars.PROTECTED_MAIN_VERIFIED }}
       DECISION_INBOX_ENABLED: ${{ vars.DECISION_INBOX_ENABLED }}
-      COPILOT_DISPATCH_TOKEN: ${{ secrets.DM_COPILOT_DISPATCH_TOKEN }}
-      GH_TOKEN: ${{ secrets.DM_AUTO_MERGE_USER_TOKEN }}
+    # D84 packet 4 (D103): the Copilot dispatch token is exposed only to the two steps that use it, and the
+    # auto-merge user token (which stays absent) only to the merge step. No job-level secret.
     steps:
       - name: Use trusted default-branch source only
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: main
           persist-credentials: false
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.12'
       - name: Validate controller policy before any write
         run: python -m unittest discover -s tests/design_management -p 'test_*.py' -v
       - name: Route approved issues (max two concurrent Copilot agents)
+        env:
+          COPILOT_DISPATCH_TOKEN: ${{ secrets.DM_COPILOT_DISPATCH_TOKEN }}
         run: python scripts/autonomous_controller.py --mode dispatch
       - name: Repair failing Copilot PRs with bounded attempts (opt-in)
+        env:
+          COPILOT_DISPATCH_TOKEN: ${{ secrets.DM_COPILOT_DISPATCH_TOKEN }}
         run: python scripts/autonomous_controller.py --mode repair
       - name: Evaluate low-risk PRs for protected auto-merge
+        env:
+          GH_TOKEN: ${{ secrets.DM_AUTO_MERGE_USER_TOKEN }}
         run: python scripts/autonomous_controller.py --mode merge
       - name: Create deduplicated decision-only owner inbox entries
         run: python scripts/autonomous_controller.py --mode decisions
