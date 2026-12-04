@@ -147,3 +147,16 @@
   - backend `test_one_clip_settle_pins.py` 37/37 (the reviewer's reproductions fail on 9e78d98); full backend suite 2035 passed, 85 skipped;
   - `test-runners.sh` 98/98 at the exact head;
   - watchers: `r4-a20-settle-mocktest` 27/27 (adds grant-throws-after-create and remove-only-without-id) and `r4-b7-mocktest` 29/29.
+
+## v15 (A20.5 review 3 on ee9b337: no High left; four Mediums addressed)
+- **Recovery wins the race:**
+  - Closing a never-created GUID writes a tombstone (`~/r4-b7-reader/cancelled-<guid>`) under the shared lock.
+  - Grant refuses a cancelled GUID, and any GUID that already has a closure record.
+- **Backend `3f1fd18`, bundle sha256 `d6d8c60d8773ba9d9bb8fb5e3cf140bb89628f04c7d832730f108f6d561d6506`:**
+  - The Fal read deadline is absolute through body consumption: a page that finishes late is rejected.
+  - The bound finalization write is sent once (`retry_total=0`), and a lost acknowledgement is reported as `finalize: uncertain`.
+  - Ctrl-C or any interruption keeps the tracked write phase: a possibly-sent batch is `ledger: uncertain`, with "reconcile read-only, never re-run settlement".
+- **Offline results:**
+  - settle pins 42/42; backend 2040 passed, 85 skipped;
+  - `test-runners.sh` at the exact head (adds R1–R3);
+  - watchers 27/27 and 29/29.

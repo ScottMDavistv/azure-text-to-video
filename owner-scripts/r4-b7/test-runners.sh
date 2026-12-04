@@ -3,7 +3,7 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B2=$(ls /home/claude/b7/r4-b7-backend-9b3fda7.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
+B2=$(ls /home/claude/b7/r4-b7-backend-3f1fd18.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
@@ -292,6 +292,17 @@ out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --no
 check "G4 remove takes at most one expected GUID" '[[ "$out" == *"at most one expected assignment GUID"* ]] && [[ "$out" == *"rc=78"* ]]'
 out=$(timeout 300 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh preflight $B $S $D/a10.mp4 $D/e $G </dev/null 2>&1; echo "rc=$?")
 check "G5 a planned GUID is refused for preflight/collect" '[[ "$out" == *"only for settle"* ]] && [[ "$out" == *"rc=78"* ]]'
+
+# --- v15 (A20.5 review 3 Medium): recovery winning the race against a delayed grant ---
+reset; role define-reader >/dev/null
+R=fedcba98-7654-4321-8fed-cba987654321
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e $R 2>&1; echo "rc=$?")
+check "R1 recovery first: the never-created GUID is closed and cancelled" '[[ "$out" == *"GUID cancelled"* ]] && [[ "$out" == *"rc=0"* ]] && [ -e $H/r4-b7-reader/cancelled-$R ]'
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh grant-reader $D/e 1 $R 2>&1; echo "rc=$?")
+check "R2 the delayed grant of that GUID is then refused and creates nothing" '[[ "$out" == *"cancelled by recovery"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(n_assign)" = 0 ] && [ ! -f $H/r4-b7-reader/role-receipt.json ]'
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; g=$(cat $D/e/b7-role-planned.txt); role remove-reader >/dev/null
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh grant-reader $D/e 1 $g 2>&1; echo "rc=$?")
+check "R3 a GUID that already has a closure record is never granted again" '[[ "$out" == *"already closed"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(n_assign)" = 0 ]'
 
 echo "TOTAL pass=$pass fail=$fail"
 [ "$fail" = 0 ]   # Low (review 1): any failed assertion makes the suite exit nonzero

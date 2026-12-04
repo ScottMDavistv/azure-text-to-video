@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v14): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v15): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
@@ -98,6 +98,9 @@ P
     n=$("$PY" -I -c 'import json,sys; print(sum(1 for r in json.load(open(sys.argv[1])) if r.get("principalId")==sys.argv[2]))' "$LIVE" "$OWNER")
     [ "$n" = 0 ] || stop "the owner already has $n assignment(s) at the container scope; B7 will not open a window over existing access"
     guid=${PLANNED:-$("$PY" -I -c 'import uuid; print(uuid.uuid4())')}
+    # v15: a GUID that recovery already cancelled or closed is never granted (recovery won the race).
+    [ ! -e "$STATE/cancelled-$guid" ] || stop "planned assignment $guid was cancelled by recovery; not granting it"
+    ! grep -qs "/roleAssignments/$guid\"" "$STATE"/role-receipt-closed-*.json || stop "planned assignment $guid is already closed; not granting it"
     id=$CONTAINER_SCOPE/providers/Microsoft.Authorization/roleAssignments/$guid
     deadline=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
     b7_write_receipt state planned id "$id" deadline "$deadline" role "$roleid"
@@ -135,7 +138,10 @@ r={"state":"closed","prior_state":"never_created","id":sys.argv[2],
    "closed":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
    "final_readback":"HTTP 404 RoleAssignmentNotFound (exact ID); no receipt was ever written"}
 json.dump(r,open(sys.argv[1],"w"))' "$EVID/b7-role-receipt-closed.json" "$want"
-        say "planned assignment $EXPECT was never created (confirmed RoleAssignmentNotFound)"; exit 0
+        # v15 (A20.5 review 3): a tombstone, written under the shared lock, so a delayed grant can never
+        # create this GUID after recovery has closed it.
+        printf '%s\n' "cancelled $(date -u +%FT%TZ)" > "$STATE/cancelled-$EXPECT"
+        say "planned assignment $EXPECT was never created (confirmed RoleAssignmentNotFound); GUID cancelled"; exit 0
       fi
       [ "$(pyfield "$RECEIPT" id)" = "$want" ] || stop "the open receipt is not the planned assignment $EXPECT; not touching it"
     fi
