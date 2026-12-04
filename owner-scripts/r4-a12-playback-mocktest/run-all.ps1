@@ -32,9 +32,9 @@ $cases = @(
   @('remove-reconcile', 75, $all, 'planned', $true), @('remove-fail', 78, $all, 'planned', $true),
   @('remove-no-closure', 78, $all, 'planned', $true), @('closure-mismatch', 78, $all, 'planned', $true),
   @('prepare-fail', 78, 'playback-prepare', '', $false), @('prepare-throws', 1, 'playback-prepare', '', $false),
-  @('define-fail', 78, 'playback-prepare,define-reader', '', $false),
-  @('grant-fail', 78, 'playback-prepare,define-reader,grant-reader,remove-reader', 'planned', $false),
-  @('grant-refused', 78, 'playback-prepare,define-reader,grant-reader,remove-reader', 'planned', $false),
+  @('define-fail', 78, 'playback-prepare,define-reader,playback-discard', '', $false),
+  @('grant-fail', 78, 'playback-prepare,define-reader,grant-reader,playback-discard,remove-reader', 'planned', $false),
+  @('grant-refused', 78, 'playback-prepare,define-reader,grant-reader,playback-discard,remove-reader', 'planned', $false),
   @('grant-throws-after-create', 1, 'playback-prepare,define-reader,grant-reader,remove-reader', 'planned', $false),
   @('remove-only', 0, 'remove-reader', $g, $false), @('remove-only-no-bundle', 0, 'remove-reader', $g, $false),
   @('remove-only-no-approve', 64, '', '', $false), @('remove-only-without-id', 64, '', '', $false),
@@ -91,7 +91,11 @@ foreach ($c in $cases) {
     foreach ($call in $calls) {
       $ca = @($call.TrimEnd() -split "\r?\n")
       $m = $ca[11]
-      if ($ca[10] -like '*/b7-playback.sh') {
+      if ($ca[10] -like '*/b7-playback.sh' -and $ca[11] -eq 'discard') {
+        # L-34: discard names only this run's id (the id the prepare step was given)
+        $prid = ''; $prf = Join-Path $work 'prepare-runid.txt'; if (Test-Path -LiteralPath $prf) { $prid = (Get-Content -LiteralPath $prf -Raw).Trim() }
+        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca.Count -ne 13 -or $ca[12] -cne $prid -or $ca[12] -notmatch '^[0-9a-f]{8}$') { $problems += "discard args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
+      } elseif ($ca[10] -like '*/b7-playback.sh') {
         $sub = '3-playback'; $n = 17; $wm = 'run'; if ($ca[11] -eq 'prepare') { $sub = '0-prepare'; $n = 16; $wm = 'prepare' }
         if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne $wm -or $ca[12] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-a68c1fb.tar.gz" -or
             $ca[13] -cne 'a3d6c98ec26a751adcf127d5781f1915b2c17e5ba4487de9b2b6eb46a75a1f84' -or

@@ -138,7 +138,7 @@ say "table write role on VideoJobs (owner, exact scope, unconditional): $table_o
 say "window grant on oneclip-pilot ($ROLE_NAME; exact ID, role, scope, condition, version): $grant"
 if [ "$MODE" = prepare-settle ]; then
   [ "$table_ok" = yes ] || stop "no unconditional Storage Table Data Contributor for the owner on VideoJobs"
-  case "$cread" in yes*) ;; *) stop "no existing role gives the owner containers/read on oneclip-pilot (needed for the private-container check)";; esac
+  case "$cread" in yes*) ;; *) stop "the owner has no effective containers/read on oneclip-pilot from an existing role ($cread; needed for the private-container check)";; esac
   case "$grant" in
     "no window-owned grant recorded") ;;
     *) stop "prepare runs before the grant, but a reader window grant is already recorded ($grant)";;
@@ -149,7 +149,7 @@ if [ "$MODE" = prepare-settle ]; then
 fi
 if [ "$MODE" = collect ]; then
   [ "$table_ok" = yes ] || stop "no unconditional Storage Table Data Contributor for the owner on VideoJobs"
-  case "$cread" in yes*) ;; *) stop "no existing role gives the owner containers/read on oneclip-pilot (needed for the private-container check)";; esac
+  case "$cread" in yes*) ;; *) stop "the owner has no effective containers/read on oneclip-pilot from an existing role ($cread; needed for the private-container check)";; esac
   case "$grant" in
     ok*) left=${grant##* }; [ "$left" -ge 15 ] || stop "window grant has under 15 minutes left";;
     *) stop "$MODE needs the active window grant ($grant)";;

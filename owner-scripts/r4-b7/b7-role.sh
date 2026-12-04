@@ -36,6 +36,13 @@ fi
 mkdir -p "$EVID"
 b7_lock
 b7_native_az
+# M-03 / D88 Q2 (0026 round): grant and remove are bounded from their FIRST Azure call, sign-in check
+# included, so neither can hold the shared lock past its budget. remove's budget is its own (reserved).
+BOUND=$(mktemp -d)
+case "$MODE" in
+  grant)  b7_bound_az "$B7_GRANT_SECONDS" "$BOUND" grant ;;
+  remove) b7_bound_az "$B7_CLEANUP_SECONDS" "$BOUND" cleanup ;;
+esac
 b7_sign_in
 # Strict field read (duplicate keys anywhere stop with 78; the receipt is never changed here).
 pyfield() { "$PY" -I -c "$B7_PY_STRICT"'
@@ -60,7 +67,7 @@ for path in sys.argv[2:4]:
     || { echo "STOPPED: closure record could not be written; receipt kept" >&2; exit 78; }
   rm -f "$RECEIPT"
 }
-LIVE=$(mktemp); trap 'rm -f "$LIVE"' EXIT
+LIVE=$(mktemp); trap 'rm -f "$LIVE"; rm -rf "$BOUND"' EXIT
 
 case "$MODE" in
   show)

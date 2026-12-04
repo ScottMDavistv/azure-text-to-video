@@ -3,6 +3,7 @@
 # Called only by 0026-r4-a12-playback-window.ps1. Usage:
 #   b7-playback.sh prepare <bundle.tar.gz> <bundle-sha256> <evidence-dir> <run-id>
 #   b7-playback.sh run <bundle.tar.gz> <bundle-sha256> <evidence-dir> <planned-guid> <run-id>
+#   b7-playback.sh discard <run-id>   (L-34: after a failed define/grant, removes only that run's preparation)
 # prepare runs BEFORE the temporary grant: runtime, FRESH private bundle extraction, FRESH venv from
 #   hash-locked wheels (no cache, no Fal client), sign-in and the existing-role checks (table read on
 #   VideoJobs, containers/read on oneclip-pilot); it seals the prepared directory.
@@ -15,11 +16,17 @@ set -euo pipefail
 B7_KIND=reader
 . "$(dirname "$0")/b7-common.sh"   # refuses any inherited environment (B7-02)
 MODE=${1:-}
+if [ "$MODE" = discard ]; then
+  [ $# -eq 2 ] || stop "usage: discard run-id"
+  b7_lock
+  b7_discard_prepared playback "$2"
+  exit 0
+fi
 case "$MODE" in
   prepare) [ $# -eq 5 ] || stop "usage: prepare bundle sha evidence-dir run-id"; RUNID=$5; PLANNED= ;;
   run) [ $# -eq 6 ] || stop "usage: run bundle sha evidence-dir planned-guid run-id"; PLANNED=$5; RUNID=$6
        [[ "$PLANNED" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || stop "playback needs this window's planned assignment GUID" ;;
-  *) stop "usage: prepare bundle sha evidence-dir run-id | run bundle sha evidence-dir planned-guid run-id" ;;
+  *) stop "usage: prepare bundle sha evidence-dir run-id | run bundle sha evidence-dir planned-guid run-id | discard run-id" ;;
 esac
 BUNDLE=$2; BUNDLE_SHA=$3; EVID=$4
 b7_runid_ok "$RUNID" || stop "run id must be 8 lowercase hex characters"
@@ -82,7 +89,7 @@ say "table read role on VideoJobs (owner, exact scope, unconditional; Reader or 
 say "container metadata read on oneclip-pilot (existing unconditional role, not the window grant): $cread"
 say "window grant on oneclip-pilot before the grant step: $grant"
 [ "$table_ok" = yes ] || stop "no unconditional Storage Table Data Reader or Contributor for the owner on VideoJobs"
-case "$cread" in yes*) ;; *) stop "no existing role gives the owner containers/read on oneclip-pilot (needed for the private-container check)";; esac
+case "$cread" in yes*) ;; *) stop "the owner has no effective containers/read on oneclip-pilot from an existing role ($cread; needed for the private-container check)";; esac
 [ "$grant" = "no window-owned grant recorded" ] || stop "prepare runs before the grant, but a reader window grant is already recorded ($grant)"
 b7_seal_prepared "$RUNID" "$BUNDLE_SHA"
 say "exit: 0"

@@ -37,12 +37,14 @@ elif args[:3] == ['role', 'assignment', 'list']:
     if fault('list-fail'): sys.exit(1)
     sc = opt('--scope')
     if '--all' in args: rows = st
-    elif '--include-inherited' in args: rows = [r for r in st if r['scope'] == sc or sc.startswith(r['scope'] + '/')]
+    elif '--include-inherited' in args: rows = [r for r in st if r['scope'].lower() == sc.lower() or sc.lower().startswith(r['scope'].lower() + '/')]   # ARM scope IDs are case-insensitive
     else: rows = [r for r in st if r['scope'] == sc]
     if opt('--assignee'): rows = [r for r in rows if r.get('principalId') == opt('--assignee')]
     if 'no-owner-read' in faults: rows = [r for r in rows if not r.get('roleDefinitionId', '').endswith('8e3af657-a8ff-443c-a75c-2fe8c4bcb635')]
     print(json.dumps(rows))
 elif args[:3] == ['role', 'assignment', 'create']:
+    if 'create-hang' in faults:
+        import time; time.sleep(600)   # 0026 round (M-03): a stalled grant create
     if fault('create-fail'): sys.exit(1)
     if fault('create-fail-other'):
         sc=opt('--scope'); st.append({'id': sc + '/providers/Microsoft.Authorization/roleAssignments/other', 'name': 'other', 'principalId': opt('--assignee-object-id'),
@@ -53,6 +55,8 @@ elif args[:3] == ['role', 'assignment', 'create']:
     if fault('reverse-condition'): r['condition'] = r['condition'].replace('DateTimeLessThan', 'DateTimeGreaterThan')
     st.append(r); save()
     if fault('create-lostack'): sys.exit(1)
+elif args[:3] == ['role', 'assignment', 'delete'] and 'delete-hang' in faults:
+    import time; time.sleep(600)       # 0026 round (Q2): a stalled cleanup delete
 elif args[:3] == ['role', 'assignment', 'delete']:
     if fault('delete-fail'): sys.exit(1)
     if 'post-delete-garbage' in faults: open(D + '/deleted-marker', 'w').close()
@@ -67,6 +71,10 @@ elif args[:3] == ['storage', 'container-rm', 'create']:
     else: pa = 'None' if opt('--public-access') == 'off' else 'Blob'
     json.dump({'id': '/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698/blobServices/default/containers/' + opt('--name'),
                'name': opt('--name'), 'publicAccess': pa}, open(D + '/container.json', 'w')); print('{}')
+elif args[:3] == ['storage', 'container-rm', 'show'] and opt('--name') == 'oneclip-pilot':
+    # v19 (L-22): the effective containers/read on the pilot container (Owner unless faulted)
+    if 'no-owner-read' in faults or 'deny-container-read' in faults: sys.exit(1)
+    print(json.dumps({'name': 'oneclip-pilot', 'publicAccess': 'None'}))
 elif args[:3] == ['storage', 'container-rm', 'show']:
     if not os.path.exists(D + '/container.json'): sys.exit(3)
     print(open(D + '/container.json').read())

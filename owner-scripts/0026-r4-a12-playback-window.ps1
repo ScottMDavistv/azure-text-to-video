@@ -100,6 +100,14 @@ function Invoke-Cleanup($guid) {
   Note "closure confirmed for planned assignment $guid"
   return 0
 }
+# L-34: a run that stops after preparing but before the check removes its own prepared directory.
+function Invoke-Discard {
+  $a = $Clean + @((To-Wsl (Join-Path $here 'r4-b7\b7-playback.sh')), 'discard', $runId)
+  $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+  try { $o = & wsl @a 2>&1; $c = $LASTEXITCODE } finally { $ErrorActionPreference = $old }
+  $o | ForEach-Object { "$_" } | Where-Object { -not (Test-Secret $_) } | ForEach-Object { Note $_ }
+  Note "discard prepared run ${runId}: exit $c"
+}
 function Set-Pending($guid) {
   @("Cleanup of reader assignment $guid is NOT confirmed. Do not run another window before it is removed.",
     'Recover (exact ID, removal only):',
@@ -132,7 +140,7 @@ Note "step 0-prepare (prepare): exit $prep"
 if ($prep -ne 0) { Note "A12 window stopped at prepare (exit $prep); nothing was defined or granted. Evidence: $root"; exit 78 }
 
 $def = Invoke-Role 'define-reader' '1-define' $null
-if ($def -ne 0) { Note "A12 window stopped at define (exit $def); nothing was granted. Evidence: $root"; exit 78 }
+if ($def -ne 0) { Invoke-Discard; Note "A12 window stopped at define (exit $def); nothing was granted. Evidence: $root"; exit 78 }
 $grant = -1; $check = -1
 $planned = [guid]::NewGuid().ToString().ToLowerInvariant()
 Set-Pending $planned                          # recovery record exists BEFORE the grant call (host death included)
@@ -168,6 +176,7 @@ try {
     }
   } else {
     Note "grant did not complete (exit $grant): playback check skipped"
+    Invoke-Discard
   }
 } finally {
   # Always: bound to the GUID recorded before the grant call, whatever happened after it.

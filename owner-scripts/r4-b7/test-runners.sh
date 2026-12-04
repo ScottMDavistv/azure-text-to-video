@@ -366,8 +366,43 @@ t0=$(date +%s)
 out=$($U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc -c '. /home/claude/b7/b7-common.sh; RUN=$(mktemp -d); B7_POST_GRANT_SECONDS=3; b7_bound_az_after_grant; f=$(mktemp); echo "state=$(b7_get_assignment "$CONTAINER_SCOPE/providers/Microsoft.Authorization/roleAssignments/00000000-0000-4000-8000-000000000000" "$f")"; rm -rf "$RUN" "$f"' 2>&1)
 t1=$(date +%s); faults; sleep 14
 check "Q10 after the grant a stalled direct ARM read is cut off by the same budget and reads as unknown" '[[ "$out" == *"state=unknown"* ]] && [ $((t1 - t0)) -le 12 ]'
+reset; faults deny-container-read; out=$(pbp)
+check "Q11 (L-22) prepare refuses when the role says yes but the effective containers/read is refused (deny assignment)" '[[ "$out" == *"effective containers/read was refused"* ]] && [[ "$out" == *"rc=78"* ]] && [ ! -e $H/r4-b7-reader/prep-playback ] && ! grep -q "role assignment create" $D/calls'
+faults
+reset; /usr/bin/python3 - "$A" <<'P'
+import json,sys
+st=json.load(open("/tmp/b7w/state.json"))
+for r in st:
+    if r["name"]=="own1": r["scope"]=r["scope"].upper().replace("SUBSCRIPTIONS","subscriptions")
+json.dump(st,open("/tmp/b7w/state.json","w"))
+P
+out=$(pbp)
+check "Q12 (L-22) scope IDs compare case-insensitively (an Owner assignment with upper-case scope still qualifies)" '[[ "$out" == *"yes Owner (effective read confirmed)"* ]] && [[ "$out" == *"rc=0"* ]]'
 reset; pbp >/dev/null; out=$(pbr 00000000-0000-4000-8000-000000000000 abcdef01)
 check "Q9 playback run with another run id is refused" '[[ "$out" == *"belongs to another run"* ]] && [[ "$out" != *"== playback check"* ]]'
+# --- 0026 round: M-03 / D88 Q2 (grant and cleanup budgets) and L-34 (seal owner/mode, discard) ---------
+M=/tmp/b7m; rm -rf $M; mkdir -p $M; cp /home/claude/b7/b7-*.sh $M/; chmod 755 $M $M/*.sh
+sed -i 's/^B7_GRANT_SECONDS=150$/B7_GRANT_SECONDS=6/; s/^B7_CLEANUP_SECONDS=300$/B7_CLEANUP_SECONDS=20/' $M/b7-common.sh
+mrole() { timeout 120 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc $M/b7-role.sh "$@" 2>&1; echo "rc=$?"; }
+GM=bbbbbbbb-1111-4222-8333-444444444444
+reset; role define-reader >/dev/null; faults create-hang; t0=$(date +%s); out=$(mrole grant-reader $D/e 1 $GM); t1=$(date +%s); faults
+st=$(/usr/bin/python3 -c "import json;print(json.load(open('$H/r4-b7-reader/role-receipt.json'))['state'])" 2>/dev/null)
+check "M1 (M-03) a stalled grant create ends within the grant budget, leaves the receipt planned and releases the lock" '[[ "$out" == *"rc=78"* ]] && [ $((t1 - t0)) -le 40 ] && [ "$st" = planned ] && ( exec 9>$H/.r4-b7-window.lock; flock -n 9 )'
+t0=$(date +%s); out=$(mrole remove-reader $D/e $GM); t1=$(date +%s)
+check "M2 (D88 Q2) after a grant used up its budget, cleanup runs on its own fresh budget and settles the planned GUID" '[[ "$out" != *"cleanup time budget used up"* ]] && { [[ "$out" == *"rc=0"* ]] || [[ "$out" == *"rc=75"* ]]; } && [[ "$out" != *"grant time budget"* ]]'
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; faults az-hang; t0=$(date +%s); out=$(mrole remove-reader $D/e); t1=$(date +%s); faults
+check "M3 (Q2) a stalled cleanup ends within the cleanup budget with the receipt kept (never closed on a guess)" '[[ "$out" != *"rc=0"* ]] && [[ "$out" != *"rc=124"* ]] && [ $((t1 - t0)) -le 60 ] && [ -f $H/r4-b7-reader/role-receipt.json ]'
+role remove-reader >/dev/null
+check "M4 grant and remove are bounded from their first Azure call (the bound comes before sign-in)" 'b=$(grep -n "remove) b7_bound_az" /home/claude/b7/b7-role.sh | cut -d: -f1); g=$(grep -n "grant)  b7_bound_az" /home/claude/b7/b7-role.sh | cut -d: -f1); si=$(grep -n "^b7_sign_in" /home/claude/b7/b7-role.sh | cut -d: -f1); [ -n "$b" ] && [ -n "$g" ] && [ "$si" -gt "$b" ] && [ "$si" -gt "$g" ]'
+reset; pbp >/dev/null; chmod 0705 $H/r4-b7-reader/prep-playback/src; out=$(pbr 00000000-0000-4000-8000-000000000000)
+check "L34a a mode change inside the sealed preparation is detected" '[[ "$out" == *"changed after it was sealed"* ]] && [[ "$out" != *"== playback check"* ]]'
+reset; pbp >/dev/null; chmod 0750 $H/r4-b7-reader/prep-playback; out=$(pbr 00000000-0000-4000-8000-000000000000)
+check "L34b a permission change on the prepared directory itself is refused" '[[ "$out" == *"owner or permissions changed"* ]]'
+reset; pbp >/dev/null; out=$(pb discard abcdef01)
+check "L34c discard leaves the preparation of another run in place" '[[ "$out" == *"belongs to another run; left in place"* ]] && [ -d $H/r4-b7-reader/prep-playback ]'
+out=$(pb discard $RID)
+check "L34d discard removes the preparation of this run" '[[ "$out" == *"discarded"* ]] && [[ "$out" == *"rc=0"* ]] && [ ! -e $H/r4-b7-reader/prep-playback ]'
+check "L34e the bounded az path is quoted in the wrapper" 'grep -qF "\"%s\" \"\$@\"" /home/claude/b7/b7-common.sh'
 
 # --- D61 (v1): ev-role.sh / ev-upload.sh, the r3-evidence upload window -------------------------------
 EVC=$A/blobServices/default/containers/r3-evidence
