@@ -430,6 +430,18 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | Pre-review M-1: the group delete's fresh read checked tags only | `targetRead` for `delete-group` also carries `listingPages`: a fresh, complete, URL-bound page chain of the group whose every member is in the receipt's `deletionSet` |
 | Pre-review M-2 / M-3 | An activity-log event on a reconcile must be this attempt's, for the named operation, with the recorded status; no further reopen under a gate once a reopen there didn't end `ok` |
 
+### Round 10 (D126 scope cut; verdict on e4c72b2)
+**Window one never deletes the window group, automated or manual.** Cleanup is per resource: the owned grants, the owned container and queue, and the five private endpoints (needed before the ACR SKU restore). Each is re-proven at dispatch. The window group, its identities, the platform group and everything else in them are kept and listed in teardown-ready's `keptForLater`, for a later reviewed step. Rollback and cleanup are **operator-assisted** (owner clicks from the checklist), with this checker as the gate before and the proof after.
+
+| Finding | Fix |
+|---|---|
+| R9-01 (per-resource ownership) | Grants: the exact description marker `R4 A18 run <runId> <key>`, and the **current** principal read fresh (`targetRead.principalRead`). Endpoints: an exact read referencing only the planned NIC, plus a fresh, complete, URL-bound page chain of its zone-group children, which must be exactly its planned zone group. `delete-group` is refused outright |
+| R9-04 drain gate | Launch and execution tracked separately. An unknown `job-start` settles only as `execution-terminal` (the exact execution GET `{id, status, endTime}`, digested into `readSha256`; end after the launch; one execution per launch), `rejected` (ARM's Failed event for this attempt's client request ID on the probe job's `start/action`, no execution recorded) or `not-sent`. A `failed` launch done needs that rejection proof or `sendState: unsent`, and no execution. The gate reads **every** launched execution by exact ID (`executionReads`): terminal, with an end time. `Degraded` is not terminal. `verify-probe` requires its execution to come from a journaled launch |
+| R9-03 completeness (executions, deployments) | `writer.executionPages`: each window job's execution listing as a complete, URL-bound page chain matching the captured items. `windowDeploymentsRequestUrl`: the exact unfiltered deployments list URL (only `api-version`); the response has no `nextLink` |
+| R9-02 exact restore | Studio restore pre-dispatch needs the current old-path-proven receipt (only Studio-restore attempts and reconciles since, none unresolved) and the snapshot's origin as payload. A partial restore recovers by retrying under that proof, or by an `observed: applied` reconcile. An `old-reopen` intent carries `payloadSha256` of the snapshot's exact old-route configuration, checked against the plan's snapshot |
+| Mediums | Activity-log events name the target `resourceId` (a failed-delete retry needs attempt- and target-bound evidence plus the fresh read). `deleteInOrder` has no prerequisites among per-resource deletes; the ACR restore needs the registry endpoint read gone |
+| Round-9 Low | Release 5 list (D122) |
+
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.
 - **A18.3 preview.** Confirm prices against the D32 cap.
