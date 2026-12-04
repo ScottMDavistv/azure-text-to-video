@@ -48,7 +48,7 @@ def source_for(args, rid, events, **kw):
     from fal_capture_envelope import utc
     from provider_submission_ledger import read_intent
     STATE['created'] = utc(read_intent(args['submission_table'], args['job_id'])['createdAt'])
-    return CapturedBillingSource(job_id=args['job_id'], project_id=args['project_id'],
+    return CapturedBillingSource(pinned_event=False, job_id=args['job_id'], project_id=args['project_id'],
                                  submission_table=args['submission_table'], finance_table=args['finance_table'],
                                  captures=lambda: captures(rid, events, **kw), clock=lambda: NOW)
 
@@ -90,7 +90,7 @@ def test_source_rejects_other_request_and_scope(monkeypatch, clip):
     src = source_for(args, wire.rid, [event(wire.rid)])
     with pytest.raises(OneClipHeld):
         src.fetch_verified(str(uuid4()))
-    other = CapturedBillingSource(job_id=args['job_id'], project_id=str(uuid4()),
+    other = CapturedBillingSource(pinned_event=False, job_id=args['job_id'], project_id=str(uuid4()),
                                   submission_table=args['submission_table'], finance_table=args['finance_table'],
                                   captures=src.captures, clock=src.clock)
     with pytest.raises(OneClipHeld):
@@ -119,3 +119,47 @@ def test_failed_request_with_explicit_zero_event_settles_zero(monkeypatch, clip)
     bill['source'] = source_for(args, wire.rid, [event(wire.rid, quantity=0)], status=500)
     assert settle_one_clip(**bill)['status'] == 'completed'
     assert load(args['finance_table'], 'reservation:' + args['job_id'])['actualCents'] == 0
+
+
+# --- L-49 (round-11 Q1): a permanent 0025 acceptance test over the full settlement path --------------
+@pytest.mark.parametrize('changed_read', [1, 2, 3])
+def test_a_changed_event_on_any_of_the_three_billing_reads_writes_nothing(monkeypatch, clip, changed_read):
+    """The billing evidence is read three times on the way to the ledger: the first capture, the
+    reconciliation verifier, and the finance verifier at the ledger boundary. A different event on ANY one
+    of them must stop settlement with zero writes (reservation, ledger rows and job row byte-identical)."""
+    import copy
+    args, wire, bill, container = prepared(monkeypatch, clip)
+    good, other = [event(wire.rid)], [event(wire.rid, quantity=4)]
+    src = source_for(args, wire.rid, good)
+    calls = {'n': 0}
+
+    def captures_seq():
+        calls['n'] += 1
+        return captures(wire.rid, other if calls['n'] == changed_read else good)
+    src.captures = captures_seq
+    bill['source'] = src
+    before = (copy.deepcopy(args['finance_table'].rows), copy.deepcopy(args['jobs_table'].rows))
+    with pytest.raises(OneClipHeld) as e:
+        settle_one_clip(**bill)
+    assert (args['finance_table'].rows, args['jobs_table'].rows) == before
+    assert e.value.ledger == 'not_written' and e.value.finalize == 'not_sent'
+    assert calls['n'] == changed_read            # it stopped at the changed read, not later
+    if changed_read > 1:
+        assert e.value.detail.startswith('at the ledger boundary: ')
+
+
+def test_the_three_reads_all_happen_on_a_clean_settlement(monkeypatch, clip):
+    """Guards the test above: a clean settlement really performs three billing reads, so removing a
+    verifier call would make the changed-read cases fail."""
+    args, wire, bill, _ = prepared(monkeypatch, clip)
+    src = source_for(args, wire.rid, [event(wire.rid)])
+    calls = {'n': 0}
+    real = src.captures
+
+    def counted():
+        calls['n'] += 1
+        return real()
+    src.captures = counted
+    bill['source'] = src
+    assert settle_one_clip(**bill)['status'] == 'completed'
+    assert calls['n'] == 3

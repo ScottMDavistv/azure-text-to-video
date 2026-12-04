@@ -143,12 +143,12 @@ def test_real_track_coverage_and_browser_profile(tmp_path,kind,monkeypatch):
 
 
 
-def _ffmpeg_major():
-    out=subprocess.run(['/usr/bin/ffmpeg','-version'],capture_output=True,text=True,timeout=30,env={'PATH':'/usr/bin:/bin'}).stdout
-    import re
-    m=re.match(r'ffmpeg version n?(\d+)\.',out)
-    assert m,'unrecognised ffmpeg version line'
-    return int(m.group(1))
+def _has_display_rotation():
+    """L-50: detect the -display_rotation input option directly (FFmpeg 6+), not by parsing the
+    version string, which Git and nightly builds spell differently."""
+    out=subprocess.run(['/usr/bin/ffmpeg','-hide_banner','-h','long'],capture_output=True,text=True,timeout=30,
+        env={'PATH':'/usr/bin:/bin'}).stdout
+    return '-display_rotation' in out
 
 
 def _written_rotation(path):
@@ -170,7 +170,7 @@ def test_real_rotation_remains_rejected(tmp_path,clip):
     # -display_rotation input option; FFmpeg 5.x writes the same tkhd display matrix from the stream's
     # rotate metadata. The test first proves the rotation was really written, then that it is rejected.
     source=tmp_path/'source.mp4';source.write_bytes(clip);target=tmp_path/'rotated.mp4'
-    if _ffmpeg_major()>=6:
+    if _has_display_rotation():
         args=['-display_rotation','90','-i',str(source),'-c','copy']
     else:
         args=['-i',str(source),'-c','copy','-metadata:s:v:0','rotate=90']

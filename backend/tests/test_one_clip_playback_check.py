@@ -275,3 +275,40 @@ def test_l25_proves_only_on_pass_and_scope_always(world, monkeypatch):
     monkeypatch.setattr(container, 'get_container_properties', lambda **kw: {'public_access': 'blob'})
     out = _check(args, d, container)
     assert out['result'] != 'PASS' and 'proves' not in out and 'not playback through the product' in out['scope']
+
+
+# --- 0026 round (D99): A12 pins the exact settlement 0025 made --------------------------------------
+def test_production_pin_is_the_exact_d99_receipt_and_50_cents():
+    import one_clip_playback_check as m
+    assert m.PILOT_RECEIPT_ID == ('fal-billing-v1:01a2348b-600e-7841-8444-4b142760b780:'
+                                  '3d0d0dc1535f6303c3c4cd9d9e46a6c4')
+    assert m.PILOT_SETTLEMENT == {'receipt_id': m.PILOT_RECEIPT_ID, 'cents': 50}
+
+
+def _pinned_to_actual(args, d):
+    from finance_controls import load
+    res = load(args['finance_table'], 'reservation:' + args['job_id'])
+    receipt = load(args['finance_table'], res['receiptKey'])
+    return dict(d['pilot'], receipt_id=receipt['receiptId'], cents=res['actualCents'])
+
+
+def _check_pin(args, container, pin):
+    from one_clip_playback_check import check_playback
+    return check_playback(jobs_table=args['jobs_table'], finance_table=args['finance_table'],
+                          submission_table=args['submission_table'], container=container, pin=pin,
+                          anonymous_get=lambda url: (409, 'PublicAccessNotPermitted'))
+
+
+def test_the_exact_receipt_and_amount_pass(world):
+    args, d, container = _settled(world)
+    out = _check_pin(args, container, _pinned_to_actual(args, d))
+    assert out['result'] == 'PASS' and 'the pinned receipt' in [c for c in out['checks'] if c['check'] == 'settlement'][0]['detail']
+
+
+@pytest.mark.parametrize('field,value', [('receipt_id', 'fal-billing-v1:01a2348b-600e-7841-8444-4b142760b780:' + '0' * 32),
+                                         ('cents', 49)])
+def test_any_other_receipt_or_amount_fails(world, field, value):
+    args, d, container = _settled(world)
+    pin = dict(_pinned_to_actual(args, d), **{field: value})
+    out = _check_pin(args, container, pin)
+    assert out['result'] == 'FAIL' and _states(out)['settlement'] == 'fail'

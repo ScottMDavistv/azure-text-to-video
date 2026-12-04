@@ -19,13 +19,17 @@ from provider_submission_ledger import read_intent
 
 class CapturedBillingSource(TrustedReceiptSource):
     def __init__(self, *, job_id, project_id, submission_table, finance_table, captures, clock,
-                 pinned_event=False):
+                 pinned_event):
+        # L-48: the evidence policy is required, never defaulted: True (the pinned A10 event, the live
+        # path) or False (the general evaluator, tests and offline tools).
+        if type(pinned_event) is not bool:
+            raise OneClipHeld('Evidence policy required')
         self.job_id, self.project_id = check_id(job_id), check_id(project_id)
         self.submission_table, self.finance_table = submission_table, finance_table
         if not callable(captures) or not callable(clock):
             raise OneClipHeld('Captured evidence source required')
         self.captures, self.clock = captures, clock
-        self.pinned_event = pinned_event is True    # round 11: the A10 re-run accepts only the observed event
+        self.pinned_event = pinned_event
 
     def fetch_verified(self, request_id):
         intent = read_intent(self.submission_table, self.job_id)

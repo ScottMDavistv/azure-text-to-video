@@ -90,7 +90,28 @@ def _read_page_before(session, url, read_key, timeout, deadline, clock):
     return result['body']
 
 
+READ_LABELS = {'fal_request_record': 'request record', 'fal_billing_events': 'billing events'}
+
+
+def _no_duplicate_keys(pairs):
+    """L-47: json.loads keeps the last of duplicate keys; a Fal page with a duplicate key is refused."""
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise ValueError('duplicate JSON key')
+    return dict(pairs)
+
+
 def capture(*, kind, base_url, items_key, session, read_key, clock=None, deadline=None):
+    """L-41: every CaptureFailed names which read failed with a fixed label (request record / billing events)."""
+    label = READ_LABELS.get(kind, 'Fal read')
+    try:
+        return _capture(kind=kind, base_url=base_url, items_key=items_key, session=session,
+                        read_key=read_key, clock=clock, deadline=deadline)
+    except CaptureFailed as exc:
+        raise CaptureFailed(label + ': ' + str(exc)) from None
+
+
+def _capture(*, kind, base_url, items_key, session, read_key, clock=None, deadline=None):
     """deadline (A20.5, settle reviews 2-4): an aware UTC datetime. No page is started once it has
     passed, and each page -- connection, headers and body -- must finish before it: the caller never
     waits past the deadline (on expiry it returns at once; the reading thread closes the response) and a page that finishes late is refused."""
@@ -111,7 +132,7 @@ def capture(*, kind, base_url, items_key, session, read_key, clock=None, deadlin
         else:
             body = _read_page_before(session, url, read_key, timeout, deadline, clock)
         try:
-            page = json.loads(body)
+            page = json.loads(body, object_pairs_hook=_no_duplicate_keys)
         except ValueError:
             raise CaptureFailed('Fal platform page unreadable') from None
         if type(page) is not dict or items_key not in page:

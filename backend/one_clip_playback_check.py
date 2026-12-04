@@ -14,6 +14,13 @@ could not be completed is UNVERIFIED, never PASS. Nothing is written: the storag
 so that only the read calls listed below exist.
 """
 from one_clip_collect import PILOT
+from fal_settlement_evidence import PILOT_CENTS, PILOT_EVENT, PILOT_EVENT_SHA256
+
+# A12 (0026 round, D99): the settlement 0025 made is pinned exactly. The receipt ID is the one the
+# evaluator derives from the pinned Fal event (fal-billing-v1:<request>:<first 32 hex of its SHA-256>),
+# and the charge is the event's 50 cents. A12 passes only for that settlement.
+PILOT_RECEIPT_ID = 'fal-billing-v1:' + PILOT_EVENT['request_id'] + ':' + PILOT_EVENT_SHA256[:32]
+PILOT_SETTLEMENT = {'receipt_id': PILOT_RECEIPT_ID, 'cents': PILOT_CENTS}
 from one_clip_collect_cli import OWNER_COLLECT_TARGET
 
 # Review 7: a status alone proves nothing. Round 9 (L-21): only Azure's own denial answers for an
@@ -92,7 +99,10 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
     from finance_controls import load
     from provider_submission_ledger import read_intent
     from storage import PrivateOneClipWriter
-    pin = dict(PILOT if pin is None else pin)
+    if pin is None:
+        pin = dict(PILOT, **PILOT_SETTLEMENT)
+    else:
+        pin = dict(pin)
     account = account or OWNER_COLLECT_TARGET['account']
     job_id = pin['job_id']
     blob_name = 'renders/%s.mp4' % job_id
@@ -143,6 +153,8 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
             problems.append('actualCents')
         elif type(reserved) is not int or cents > reserved:
             problems.append('actualCents not within reservedCents')
+        if 'cents' in pin and cents != pin['cents']:
+            problems.append('actualCents is not the pinned %d' % pin['cents'])
         if problems:
             return 'fail', 'differs: ' + ', '.join(problems)
         # Review 7: the durable receipt row itself, bound to this job, request and amount.
@@ -162,9 +174,12 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
             canonical = None
         if canonical is None or canonical != key or receipt.get('RowKey', key) != key:
             bad.append('receiptId (key does not derive from the stored provider receipt ID)')
+        if 'receipt_id' in pin and receipt.get('receiptId') != pin['receipt_id']:
+            bad.append('receiptId is not the pinned settlement receipt')
         if bad:
             return 'fail', 'receipt row differs: ' + ', '.join(bad)
-        return 'pass', 'settled at %d cents USD; receipt row %s bound to this job and request' % (cents, key)
+        exact = ' (the pinned receipt %s)' % pin['receipt_id'] if 'receipt_id' in pin else ''
+        return 'pass', 'settled at %d cents USD; receipt row %s bound to this job and request%s' % (cents, key, exact)
 
     def artifact():
         writer = PrivateOneClipWriter(_ReadOnlyContainer(container))

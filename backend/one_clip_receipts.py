@@ -50,23 +50,48 @@ def settle_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
         # committed (settled; a later step held), uncertain (a batch may have been sent: reconcile
         # read-only, never re-run settlement). finalize: not_sent / uncertain (completion sent, ack lost).
         held=OneClipHeld('One-clip billing held; verified evidence required')
-        # Round 10: the specific reason travels with the hold. OneClipHeld messages are fixed strings
-        # written in this code base (plus evaluator codes / HTTP statuses); any other exception is
-        # named by its type only, so no response text, key or secret can reach the result.
-        if isinstance(exc,OneClipHeld):
-            held.detail=str(exc)
-        else:
-            held.detail=type(exc).__name__
-        if held.detail=='Missing verified charge':
-            code=getattr(source,'last_code',None)
-            if isinstance(code,str) and re.fullmatch(r'[A-Z_]{1,64}',code):
-                held.detail+=': '+code
+        # L-40: the write phases are attached FIRST, so nothing below can lose them.
         ledger=progress['ledger']
         held.ledger='uncertain' if ledger=='sending' else ledger
         finalize=progress.get('finalize','not_sent')
         held.finalize='uncertain' if finalize in ('sending','uncertain') else finalize
         held.interrupted=not isinstance(exc,Exception)
+        try:
+            held.detail=hold_detail(exc,source,progress)
+        except Exception:
+            held.detail='detail unavailable'
         raise held from None
+
+
+# L-40: the hold detail is rendered only from an allow-list: a fixed message from this code base (an
+# OneClipHeld / CaptureFailed text, optionally with an evaluator code and an HTTP status), or an
+# exception TYPE name. Anything else -- longer text, other characters, a key-shaped token -- is withheld.
+_DETAIL_OK=re.compile(r'[A-Za-z][A-Za-z0-9 _:;,.()/-]{0,159}')
+# a long token mixing lowercase letters and digits (a key, secret or ID); evaluator codes are upper-case words
+_KEY_SHAPED=re.compile(r'(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[a-z])[A-Za-z0-9_-]{20,}')
+
+
+def safe_detail(text):
+    if (isinstance(text,str) and _DETAIL_OK.fullmatch(text) and not _KEY_SHAPED.search(text)
+            and 'Key ' not in text):
+        return text
+    return 'detail withheld'
+
+
+def hold_detail(exc,source,progress):
+    # L-41: a hold raised by the verifier's re-fetch at the ledger boundary is reported by its own reason
+    # (the reconciliation layer wraps it as BillingReviewRequired / FinanceDenied).
+    verify=progress.get('verify_hold')
+    if isinstance(verify,str):
+        return safe_detail('at the ledger boundary: '+verify)
+    if isinstance(exc,OneClipHeld):
+        text=str(exc)
+        if text=='Missing verified charge':
+            code=getattr(source,'last_code',None)
+            if isinstance(code,str) and re.fullmatch(r'[A-Z_]{1,64}',code):
+                text+=': '+code
+        return safe_detail(text)
+    return safe_detail(type(exc).__name__)
 
 
 # A20.5 (ChatGPT settle review 1, High): when the owner settles the pinned A10 pilot, the pins
@@ -144,7 +169,13 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
             now_job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
             require_pin(now_job,read_intent(submission_table,job_id),pin,job_id)
             require_window(not_after,clock)
-        again=source.fetch_verified(rid)
+        try:
+            again=source.fetch_verified(rid)
+        except OneClipHeld as exc:
+            progress['verify_hold']=str(exc)      # L-41: kept for the hold detail
+            raise
+        if again is None:
+            progress['verify_hold']='Missing verified charge: '+str(getattr(source,'last_code',''))
         return (again==evidence and jid==job_id and request==rid
                 and amount==evidence.amount_cents and claimed==receipt)
     def binding_check(ledger_reservation,ledger_project):
