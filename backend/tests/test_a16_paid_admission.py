@@ -517,8 +517,11 @@ def _settle(table, job):
 def test_settlement_refuses_partial_duration_rows_with_zero_finance_writes(extra):
     project, job = uid(), uid()
     table = _settle_ledger_with(project, job, **extra)
+    if "reservedSeconds" in extra:
+        # Keep the seconds ledger consistent, so only the shape check can refuse.
+        table.records[duration_key(project)]["reservedSeconds"] = extra["reservedSeconds"]
     before = copy.deepcopy(table.records)
-    with pytest.raises((PaidAdmissionDenied, FinanceDenied)):
+    with pytest.raises(PaidAdmissionDenied, match="Incomplete paid-duration"):
         _settle(table, job)
     assert table.transactions == 0
     assert table.records == before
