@@ -267,7 +267,7 @@ def test_runbook_rollback_ends_on_old_path_in_safe_order(plan):
                                          "Restore and prove the old route", "**only then** restore the Studio origin",
                                          "Reconcile the window principals", "teardown-ready", "Delete the owned grants",
                                          "Delete the owned data scopes", "Delete the owned window group",
-                                         "Return ACR to the snapshot SKU", "**`verify-gone`")]
+                                         "Return ACR to the snapshot SKU", "**`verify-gone PLAN")]
     assert points == sorted(points)
     assert "ends here, on the verified old path (Q1)" in section and "no second shutdown" in section
     order = plan["teardownOrder"]
