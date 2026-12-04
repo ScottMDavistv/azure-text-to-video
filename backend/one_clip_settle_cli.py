@@ -201,7 +201,7 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
         ledger = getattr(exc, 'ledger', 'not_written')
         if ledger not in ('not_written', 'committed', 'uncertain'):
             ledger = 'uncertain'
-        reason = {'not_written': 'billing pending or held; nothing was written to the ledger',
+        reason = {'not_written': 'billing pending or held; this run did not write the ledger batch',
                   'committed': 'ledger settled; completion was rejected (not applied); reconcile read-only; never repeat the approved settlement command; any recovery write is a separate decision',
                   'uncertain': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}[ledger]
         out = {'status': 'held', 'reason': reason, 'ledger': ledger}

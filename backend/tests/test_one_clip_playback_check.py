@@ -239,3 +239,39 @@ def test_anonymous_probe_reads_headers_only_even_on_a_redirect():
     status, code = m._anonymous_get('http://127.0.0.1:%d/oneclip-pilot/renders/x.mp4' % srv.getsockname()[1], timeout=4)
     assert status == 302 and time.monotonic() - start < 1.0 and len(seen) == 1
     srv.close()
+
+
+# --- round 9 (Scott's queue decisions L-21 and L-25) ------------------------------------------------
+@pytest.mark.parametrize('answer', [(409, 'ResourceNotFound'), (404, 'PublicAccessNotPermitted'),
+                                    (401, 'AuthorizationFailure'), (403, 'NoAuthenticationInformation')])
+def test_l21_a_mismatched_status_and_denial_code_is_not_a_pass(world, answer):
+    args, d, container = _settled(world)
+    out = _check(args, d, container, anonymous=answer)
+    assert out['result'] == 'UNVERIFIED' and _states(out)['anonymous'] == 'unverified'
+
+
+@pytest.mark.parametrize('answer', [(404, 'ResourceNotFound'), (409, 'PublicAccessNotPermitted'),
+                                    (401, 'NoAuthenticationInformation'), (404, 'BlobNotFound')])
+def test_l21_exact_azure_denial_pairs_pass(world, answer):
+    args, d, container = _settled(world)
+    out = _check(args, d, container, anonymous=answer)
+    assert out['result'] == 'PASS'
+
+
+def test_l25_a_noncanonical_receipt_row_fails(world):
+    """A receipt row whose fields match but whose key does not derive from its stored receipt ID."""
+    from finance_controls import PARTITION, load
+    args, d, container = _settled(world)
+    key = load(args['finance_table'], 'reservation:' + args['job_id'])['receiptKey']
+    args['finance_table'].rows[PARTITION, key]['receiptId'] = 'some-other-receipt'
+    out = _check(args, d, container)
+    assert out['result'] == 'FAIL' and 'receiptId' in [c for c in out['checks'] if c['check'] == 'settlement'][0]['detail']
+
+
+def test_l25_proves_only_on_pass_and_scope_always(world, monkeypatch):
+    args, d, container = _settled(world)
+    out = _check(args, d, container)
+    assert out['result'] == 'PASS' and out['proves'] == out['scope']
+    monkeypatch.setattr(container, 'get_container_properties', lambda **kw: {'public_access': 'blob'})
+    out = _check(args, d, container)
+    assert out['result'] != 'PASS' and 'proves' not in out and 'not playback through the product' in out['scope']

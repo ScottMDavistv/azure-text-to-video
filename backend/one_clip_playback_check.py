@@ -16,10 +16,18 @@ so that only the read calls listed below exist.
 from one_clip_collect import PILOT
 from one_clip_collect_cli import OWNER_COLLECT_TARGET
 
-ANONYMOUS_DENIED = (401, 403, 404, 409)
-# Review 7: a status alone proves nothing; only Azure's own denial codes for an unauthenticated read count.
-DENIAL_CODES = {'PublicAccessNotPermitted', 'NoAuthenticationInformation', 'ResourceNotFound',
-                'AuthenticationFailed', 'AuthorizationFailure', 'BlobNotFound', 'ContainerNotFound'}
+# Review 7: a status alone proves nothing. Round 9 (L-21): only Azure's own denial answers for an
+# unauthenticated read count, as exact (status, x-ms-error-code) pairs -- e.g. 409/ResourceNotFound does not.
+DENIAL_PAIRS = frozenset({
+    (404, 'ResourceNotFound'), (404, 'BlobNotFound'), (404, 'ContainerNotFound'),
+    (409, 'PublicAccessNotPermitted'),
+    (401, 'NoAuthenticationInformation'),
+    (403, 'AuthenticationFailed'), (403, 'AuthorizationFailure'),
+})
+ANONYMOUS_DENIED = tuple(sorted({status for status, _ in DENIAL_PAIRS}))
+DENIAL_CODES = frozenset(code for _, code in DENIAL_PAIRS)
+PROOF_SCOPE = ('owner download, sha256 and one-clip media validation of the stored copy; '
+               'not playback through the product')
 
 
 class ReadOnlyViolation(RuntimeError):
@@ -145,6 +153,15 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
             return 'fail', 'receipt row %s not found' % key
         bad = [k for k, want in (('jobId', job_id), ('providerRequestId', pin['request_id']),
                                  ('actualCents', cents), ('provider', 'fal')) if receipt.get(k) != want]
+        # Round 9 (L-25): the row must be the canonical one -- its key derives from the stored provider
+        # receipt ID exactly as settlement derives it (finance_recovery.receipt_key).
+        from finance_recovery import receipt_key
+        try:
+            canonical = receipt_key('fal', receipt.get('receiptId'))
+        except FinanceDenied:
+            canonical = None
+        if canonical is None or canonical != key or receipt.get('RowKey', key) != key:
+            bad.append('receiptId (key does not derive from the stored provider receipt ID)')
         if bad:
             return 'fail', 'receipt row differs: ' + ', '.join(bad)
         return 'pass', 'settled at %d cents USD; receipt row %s bound to this job and request' % (cents, key)
@@ -159,7 +176,7 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
         status, code = anonymous_get(url)
         if 200 <= status < 400:
             return 'fail', 'anonymous GET returned HTTP %s' % status
-        if status in ANONYMOUS_DENIED and code in DENIAL_CODES:
+        if (status, code) in DENIAL_PAIRS:
             return 'pass', 'anonymous GET refused (HTTP %d %s)' % (status, code)
         return 'unverified', 'anonymous GET answered HTTP %s %s: not a recognized denial' % (status, code)
 
@@ -169,9 +186,11 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
     states = {c['state'] for c in checks}
     # Review 7, Q3: say exactly what was proven.
     overall = 'PASS' if states == {'pass'} else ('FAIL' if 'fail' in states else 'UNVERIFIED')
-    return {'result': overall, 'job_id': job_id, 'checks': checks, 'writes': 0,
-            'proves': 'owner download, sha256 and one-clip media validation of the stored copy; '
-                      'not playback through the product'}
+    # Round 9 (L-25, Q3): the affirmative "proves" statement only when earned; "scope" on every result.
+    out = {'result': overall, 'job_id': job_id, 'checks': checks, 'writes': 0, 'scope': PROOF_SCOPE}
+    if overall == 'PASS':
+        out['proves'] = PROOF_SCOPE
+    return out
 
 
 def container_name(container):
