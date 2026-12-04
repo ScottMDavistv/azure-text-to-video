@@ -67,6 +67,7 @@ The capture keys each subcommand reads are listed in docs/release-4-private-netw
 """
 import datetime
 import hashlib
+import urllib.parse
 import ipaddress
 import json
 import re
@@ -390,6 +391,12 @@ def _journal(plan, journal):
             rejected = isinstance(ev, dict) and ev.get("clientRequestId") == aid and \
                 ev.get("operationId") == detail.get("operationId") and ev.get("status") in ("Failed", "Canceled") and \
                 detail.get("activityLogSha256") == canonical_sha(ev) and "executionId" not in detail
+            known_exec = done.get("executionId")
+            if pending[aid]["kind"] == "job-start" and known_exec is not None and \
+                    (_k(str(detail.get("executionId") or "")) != _k(str(known_exec)) or
+                     detail.get("executionStatus") not in TERMINAL_EXECUTION or disposition != "terminal"):
+                raise Refused(f"Run journal entry {i}: a launch with a recorded execution settles only on that exact"
+                              " execution, terminal (R8-04)")
             if pending[aid]["kind"] == "job-start" and disposition == "terminal" and not rejected:
                 # R7-04: a launch settles only on its execution, read by exact ID and terminal (or, round-8
                 # pre-review, on ARM's terminal rejection of this exact attempt, when no execution exists).
@@ -768,13 +775,22 @@ LIST_SEGMENT = {"subnets": "subnets", "links": "virtualNetworkLinks", "recordSet
 def _bound_chain(pages, url, items, what):
     """Round-8 pre-review H-1: the chain describes THIS listing: page 1 is the exact unfiltered ARM list URL for
     the parent, and the pages' counts add up to the items captured."""
-    total = _page_chain(pages, what)
-    first = pages[0]["requestUrl"]
-    base, _, query = first.partition("?")
-    if _k(base) != _k(url) or any(x in query.lower() for x in ("$filter", "$top", "$skiptoken")):
-        raise Refused(f"{what}: the first page read is not the unfiltered list URL {url} (R7-03)")
-    if total != (len(items) if isinstance(items, list) else -1):
-        raise Refused(f"{what}: the pages' counts don't add up to the items captured (R7-03)")
+    _page_chain(pages, what)
+    parsed = urllib.parse.urlsplit(pages[0]["requestUrl"])
+    params = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+    if f"{parsed.scheme}://{parsed.netloc}{urllib.parse.unquote(parsed.path)}".lower() != url.lower() or \
+            parsed.fragment or [k for k, _ in params] != ["api-version"]:
+        raise Refused(f"{what}: the first page read is not the unfiltered list URL {url} (R7-03, R8-03)")
+    # R8-03: the inventory is what the verified pages held, by exact ID, not a count.
+    seen = []
+    for page in pages:
+        ids = page.get("ids")
+        if not isinstance(ids, list) or len(ids) != page["count"]:
+            raise Refused(f"{what}: each page lists the exact IDs it returned (R8-03)")
+        seen += [_k(str(x)) for x in ids]
+    captured = sorted(_k(str((x or {}).get("id") or "")) for x in items) if isinstance(items, list) else None
+    if len(seen) != len(set(seen)) or sorted(seen) != captured:
+        raise Refused(f"{what}: the captured items are not exactly what the pages returned (R8-03)")
 
 
 def _page_chain(pages, what):
@@ -2380,6 +2396,14 @@ def verify_restore(plan, snapshot_bytes, capture):
         if open_intent or any(e["kind"] not in ("old-reopen", "reconcile", "old-route-verified", "old-path-proof")
                               for e in since[1:]):
             raise Refused("Since the gate the journal shows other work or a mutation in flight (R4-02)")
+        # Round 9 (ChatGPT's answer): every reopen since the gate carries this gate's digest (pre-dispatch ran on it)
+        # and targets the old API or an old job.
+        old = {_k(plan["protected"]["oldApi"])} | {_k(j) for j in plan["rollback"]["oldJobs"]}
+        if any(e["kind"] == "old-reopen" and e["phase"] == "intent" and
+               (e["detail"].get("authorizationSha256") != canonical_sha(gate) or _k(e["detail"]["target"]) not in old)
+               for e in since):
+            raise Refused("A reopen since the gate was not authorized by this gate or targets something other than"
+                          " the old route (R8-02)")
         reopens = [e for e in since if e["kind"] == "old-reopen" and e["phase"] == "done"]
         if any(e.get("outcome") != "ok" for e in reopens):
             raise Refused("A reopen since the gate did not succeed: re-fence and take a new gate (R4-02, D87 Q2)")
@@ -2932,6 +2956,53 @@ def _nested_receipts(value, path):
             yield from _nested_receipts(item, f"{path}[{i}]")
 
 
+def _attempt_failed(journal, aid):
+    """True: the attempt provably did not take effect (done failed, or reconciled not-sent or with a Failed or
+    Canceled event and no execution). False: it took effect (done ok, or terminal with a Succeeded event or a
+    terminal operation of its own). None: unknown or still unresolved."""
+    out = None
+    for e in journal:
+        d = e["detail"]
+        if d.get("attemptId") != aid or e["phase"] != "done":
+            continue
+        if e["kind"] == "reconcile":
+            ev = d.get("activityLogEvent") or {}
+            if d.get("disposition") == "not-sent" or ev.get("status") in ("Failed", "Canceled"):
+                out = True
+            elif d.get("disposition") == "observed":
+                out = d.get("observedState") == "not-applied"
+            else:
+                out = False
+        elif e.get("outcome") == "ok":
+            out = False
+        elif e.get("outcome") == "failed":
+            out = True
+    return out
+
+
+def _target_state(plan, kind, target, readback, tear):
+    """owned | held | absent | unknown for a delete target, by the rules teardown-ready applies."""
+    try:
+        entry = _readback(readback, target)
+    except Refused:
+        return "unknown"
+    if entry["httpStatus"] != 200:
+        return "unknown"
+    principals = {w: v for w, v in (tear.get("identityStatus") or {}).items() if v and v != "never-created"}
+    if kind == "delete-group":
+        try:
+            if _k(target) != _k(plan["windowGroup"]) or _k(str(entry["body"].get("id") or "")) != _k(target):
+                return "unknown"
+            _owned_tags(entry["body"].get("tags"), plan, target)
+            return "owned"
+        except Refused:
+            return "unknown"
+    scopes = {_k(v): k for k, v in plan["dataScopes"].items()}
+    scope_kind = scopes.get(_k(target))
+    return _classify_outside(plan, _k(target), entry, None, "grant" if kind == "delete-grant" else scope_kind,
+                             principals) if (kind == "delete-grant" or scope_kind) else "unknown"
+
+
 def pre_dispatch(plan, capture):
     """Round 7 (ChatGPT round-6 Q1, Scott: ship it): the runner calls this BEFORE every Azure change.
     Capture: journal (as persisted), intent {kind, atUtc, detail} (the entry the runner is about to append).
@@ -2958,9 +3029,9 @@ def pre_dispatch(plan, capture):
             raise Refused("A delete may never target a protected shared resource (R7-01)")
         if _unresolved(entries):  # round-8 pre-review M-4
             raise Refused("A delete waits until every unknown attempt is reconciled (R7-01)")
-        if any(e["kind"] in DESTRUCTIVE and e["phase"] == "done" and e.get("outcome") == "ok" and
-               _k(e["detail"].get("target") or "") == target for e in entries):
-            raise Refused("That target was already deleted under this receipt (R7-01)")
+        if any(e["kind"] in DESTRUCTIVE and e["phase"] == "intent" and _k(e["detail"].get("target") or "") == target and
+               not _attempt_failed(entries, e["detail"]["attemptId"]) for e in entries):
+            raise Refused("That target was already deleted, or a delete of it may have succeeded (R7-01, R8-01)")
         tear = _receipt(plan, capture.get("authorization"), "teardown-ready",
                         "A delete needs its teardown-ready receipt as capture key authorization (R7-01)")
         since, _ = _journal_since(plan, {"journal": journal}, tear)
@@ -2969,7 +3040,17 @@ def pre_dispatch(plan, capture):
         if target not in {_k(x) for x in tear.get("deleteInOrder") or []} or \
                 target in {_k(x) for x in tear.get("heldForOwner") or []}:
             raise Refused("The delete target is not authorized by this teardown receipt, or is held (R7-01)")
+        # R8-01 (Scott: yes): fresh ownership evidence for this exact target, read after the journal head and
+        # before the send, classified owned by the same rules teardown-ready uses.
+        fresh = capture.get("targetRead")
+        if not isinstance(fresh, dict) or not entries or \
+                not entries[-1]["at"] < _utc(fresh.get("observedAtUtc"), "targetRead observedAtUtc") <= at or \
+                _target_state(plan, intent["kind"], target, fresh.get("readback"), tear) != "owned":
+            raise Refused("A delete needs a fresh read showing this exact target is still this run's (R8-01)")
     elif intent["kind"] == "old-reopen":
+        # R8-02: only the snapshot's exact old API and old jobs can be reopened.
+        if target not in {_k(plan["protected"]["oldApi"])} | {_k(j) for j in plan["rollback"]["oldJobs"]}:
+            raise Refused("A reopen may target only the old API or an old job (R8-02)")
         gate = _receipt(plan, capture.get("authorization"), "old-intake-gate",
                         "A reopen needs its gate receipt as capture key authorization (R7-02)")
         since, _ = _journal_since(plan, {"journal": journal}, gate)
@@ -2980,6 +3061,12 @@ def pre_dispatch(plan, capture):
                 at <= gate_at:
             raise Refused("The reopen is not authorized by the current gate: its record must follow the gate's head"
                           " and observation, with only reopen work since (R7-02)")
+        if any(e["kind"] == "old-reopen" and e["phase"] == "intent" and
+               _attempt_failed(since, e["detail"]["attemptId"]) is not False for e in since):
+            raise Refused("A reopen under this gate failed or is unresolved: re-fence and take a new gate (R8-02, D87 Q2)")
+    if intent["kind"] in DESTRUCTIVE | {"old-reopen"} and \
+            intent["detail"].get("authorizationSha256") != canonical_sha(capture.get("authorization")):
+        raise Refused("The intent must carry the digest of the receipt that authorizes it (R8 answer)")
     return {"result": "PASS", "check": "pre-dispatch", "entry": entry}
 
 

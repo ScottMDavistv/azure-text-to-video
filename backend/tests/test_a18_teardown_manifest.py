@@ -528,6 +528,8 @@ def target(kind):
     """The exact dispatch target a mutation names (R4-01)."""
     if kind in DEPLOYMENT_FOR:
         return PLAN0()["deployments"][DEPLOYMENT_FOR[kind]]
+    if kind == "old-reopen":  # R8-02: a reopen targets the old API (or an old job) only
+        return PLAN0()["protected"]["oldApi"]
     return "studio-origin" if kind in ("studio-switch", "studio-restore") else f"/target/{kind}"
 
 
@@ -598,7 +600,8 @@ def rollback_steps(upto="studio-restore", quiesce=True, gate_sha=None, head=None
     seq += [("public-restore", mut("public-restore", "2026-12-04T12:03:00Z", "2026-12-04T12:04:00Z")),
             ("old-intake-gate", [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok",
                                   {"gateReceiptSha256": gate_sha})]),
-            ("old-reopen", mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z")),
+            ("old-reopen", mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z",
+                               detail={"authorizationSha256": gate_sha})),
             ("old-path-proof", [("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok",
                                  {"rowsSha256": m.canonical_sha(old_path_rows())})]),
             ("studio-restore", mut("studio-restore", "2026-12-04T12:30:00Z", "2026-12-04T12:31:00Z"))]
@@ -1537,13 +1540,41 @@ def tear_capture(plan):
 def listing_pages(cap, plan=None):
     """R7-03: one complete page per listing, bound to its exact ARM list URL and item count."""
     plan = plan or PLAN0()
-    one = lambda url, n: [{"requestUrl": url + "?api-version=2024-03-01", "count": n}]
-    pages = {"groupResources": one(f"{m.ARM}{plan['windowGroup']}/resources", len(cap["groupResources"]))}
+    def one(url, items):
+        ids = [x["id"] for x in items]
+        return [{"requestUrl": url + "?api-version=2024-03-01", "count": len(ids), "ids": ids}]
+    pages = {"groupResources": one(f"{m.ARM}{plan['windowGroup']}/resources", cap["groupResources"])}
     for key in ("subnets", "links", "recordSets", "zoneGroups"):
-        pages[key] = {pid: one(f"{m.ARM}{pid}/{m.LIST_SEGMENT[key]}", len(items))
+        pages[key] = {pid: one(f"{m.ARM}{pid}/{m.LIST_SEGMENT[key]}", items)
                       for pid, items in cap["children"][key].items()}
     return pages
 
+
+
+def fresh_read(plan, rid, at="2026-12-04T12:44:30Z"):
+    """R8-01: the runner's fresh exact-ID read of a delete target, as teardown-ready would see it owned."""
+    reads = tear_capture(plan)["outsideReadback"]
+    hit = next((v for k, v in reads.items() if k.lower() == rid.lower()), None)
+    if hit is None:
+        hit = rb(200, body=arm(plan["windowGroup"], "group", {})) if rid.lower() == plan["windowGroup"].lower() \
+            else rb(404, "ResourceNotFound")
+    return {"observedAtUtc": at, "readback": hit}
+
+
+def pre_dispatch_auto(plan, cap):
+    """Calls pre-dispatch as a contract-following runner would: the intent carries its receipt's digest, and a
+    delete comes with a fresh read of its target (unless the test supplies its own)."""
+    cap = dict(cap)
+    intent = cap.get("intent")
+    if isinstance(intent, dict) and intent.get("kind") in m.DESTRUCTIVE | {"old-reopen"} and "authorization" in cap \
+            and isinstance(intent.get("detail"), dict) and "authorizationSha256" not in intent["detail"]:
+        cap["intent"] = dict(intent, detail=dict(intent["detail"], authorizationSha256=m.canonical_sha(cap["authorization"])))
+    if isinstance(intent, dict) and intent.get("kind") in m.DESTRUCTIVE and "targetRead" not in cap:
+        last = cap["journal"]["entries"][-1]["atUtc"] if cap["journal"]["entries"] else "2026-12-04T00:00:00Z"
+        at = max(last, "2026-12-04T12:44:30Z")
+        at = at if at < intent["atUtc"] else intent["atUtc"]
+        cap["targetRead"] = fresh_read(plan, str(intent["detail"].get("target")), at)
+    return m.pre_dispatch(plan, cap)
 
 def repage(cap):
     """After a test edits a listing, re-record the runner's page chain for what it now captured."""
@@ -2163,7 +2194,8 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
     gate1 = r_gate(plan, public, steps)
     # 4. The first reopen is interrupted (unknown, then reconciled): the old path can't be proven on gate 1.
     partial = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate1)})] + \
-        mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z", outcome="unknown") + \
+        mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z", outcome="unknown",
+            detail={"authorizationSha256": m.canonical_sha(gate1), "sendState": "sent"}) + \
         [("reconcile", "done", "2026-12-04T12:14:00Z", "ok",
           {"target": target("old-reopen"), "readSha256": "c" * 64, "disposition": "terminal"})]
     cap = restore_capture(plan, "old-path-proven", steps=partial + [("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok",
@@ -2184,12 +2216,12 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
     reopen = {"kind": "old-reopen", "atUtc": "2026-12-04T12:20:00Z",
               "detail": {"target": target("old-reopen"), "attemptId": "reopen-2"}}
     with pytest.raises(m.Refused, match="R7-02|changed before"):  # gate 1 is stale
-        m.pre_dispatch(plan, {"journal": journal(*gated), "intent": reopen, "authorization": gate1})
-    assert m.pre_dispatch(plan, {"journal": journal(*gated), "intent": reopen,
+        pre_dispatch_auto(plan, {"journal": journal(*gated), "intent": reopen, "authorization": gate1})
+    assert pre_dispatch_auto(plan, {"journal": journal(*gated), "intent": reopen,
                                  "authorization": gate2})["result"] == "PASS"
     proven = refenced + [("old-intake-gate", "done", "2026-12-04T12:19:00Z", "ok",
                           {"gateReceiptSha256": m.canonical_sha(gate2)})] + \
-        mut("old-reopen", "2026-12-04T12:20:00Z", "2026-12-04T12:21:00Z") + \
+        mut("old-reopen", "2026-12-04T12:20:00Z", "2026-12-04T12:21:00Z", detail={"authorizationSha256": m.canonical_sha(gate2)}) + \
         [("old-path-proof", "done", "2026-12-04T12:25:00Z", "ok", {"rowsSha256": m.canonical_sha(rows)})]
     cap = restore_capture(plan, "old-path-proven", steps=proven, publicReceipt=public, gateReceipt=gate2)
     cap.update(oldPathProof=rows, observedAtUtc="2026-12-04T12:26:00Z")
@@ -2209,12 +2241,12 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
     # table held for Scott and the protected shared group are refused before anything is sent.
     def delete(kind, rid):
         return {"kind": kind, "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": rid, "attemptId": "del-1"}}
-    assert m.pre_dispatch(plan, {"journal": journal(*full), "authorization": first,
+    assert pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": first,
                                  "intent": delete("delete-grant", first["deleteInOrder"][0])})["result"] == "PASS"
     for kind, rid in (("delete-scope", plan["dataScopes"]["table"]),
                       ("delete-group", m.protected_ids(SUB)["sharedGroup"])):
         with pytest.raises(m.Refused, match="R7-01"):
-            m.pre_dispatch(plan, {"journal": journal(*full), "authorization": first, "intent": delete(kind, rid)})
+            pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": first, "intent": delete(kind, rid)})
     again = empty_window(plan, tear_capture(plan))
     again.update(journal=journal(*full), principalRecord=first, windowGroupReadback=rb(404, "ResourceGroupNotFound"),
                  identities=identities(plan, "absent", code="ResourceGroupNotFound"))
@@ -3066,9 +3098,9 @@ def test_pre_dispatch_refuses_before_send_and_returns_the_entry_to_persist(plan)
     apply = {"kind": "apps-apply", "atUtc": "2026-12-04T12:05:00Z",
              "detail": {"target": plan["deployments"]["api"], "attemptId": "late-1"}}
     with pytest.raises(m.Refused, match="R6-02"):  # forward work after rollback-start, refused before it is sent
-        m.pre_dispatch(plan, {"journal": head, "intent": apply})
+        pre_dispatch_auto(plan, {"journal": head, "intent": apply})
     fwd = journal(*forward_steps(plan, "owner-seed"))
-    ok = m.pre_dispatch(plan, {"journal": fwd, "intent": {
+    ok = pre_dispatch_auto(plan, {"journal": fwd, "intent": {
         "kind": "studio-switch", "atUtc": "2026-12-04T09:40:00Z",
         "detail": {"target": "studio-origin", "attemptId": "sw-1", "from": SNAPSHOT["studioOrigin"],
                    "to": f"https://{FQDN}"}}})
@@ -3077,12 +3109,12 @@ def test_pre_dispatch_refuses_before_send_and_returns_the_entry_to_persist(plan)
     pending = journal(*forward_steps(plan, "owner-seed")[:-1] + [
         ("owner-seed", "done", "2026-12-04T09:36:00Z", "unknown")])
     with pytest.raises(m.Refused, match="R6-01"):  # forward work waits for every unknown attempt
-        m.pre_dispatch(plan, {"journal": pending, "intent": {
+        pre_dispatch_auto(plan, {"journal": pending, "intent": {
             "kind": "studio-switch", "atUtc": "2026-12-04T09:40:00Z",
             "detail": {"target": "studio-origin", "attemptId": "sw-1", "from": SNAPSHOT["studioOrigin"],
                        "to": f"https://{FQDN}"}}})
     with pytest.raises(m.Refused, match="exactly"):
-        m.pre_dispatch(plan, {"journal": fwd, "intent": dict(apply, seq=9)})
+        pre_dispatch_auto(plan, {"journal": fwd, "intent": dict(apply, seq=9)})
 
 
 def test_frozen_schema_accepts_every_round7_fixture_journal(plan):
@@ -3141,12 +3173,12 @@ def test_r7_01_a_delete_needs_a_current_teardown_receipt(plan, pre, studio):
     grant = receipt["deleteInOrder"][0]
     intent = {"kind": "delete-grant", "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": grant, "attemptId": "d1"}}
     with pytest.raises(m.Refused, match="R7-01"):  # no receipt
-        m.pre_dispatch(plan, {"journal": journal(*full), "intent": intent})
+        pre_dispatch_auto(plan, {"journal": journal(*full), "intent": intent})
     with pytest.raises(m.Refused, match="R7-01|changed before"):  # the journal moved on: a stale receipt
         moved = full + [("evidence-check", "done", "2026-12-04T12:40:00Z", "ok", {})]
-        m.pre_dispatch(plan, {"journal": journal(*moved), "intent": intent, "authorization": receipt})
+        pre_dispatch_auto(plan, {"journal": journal(*moved), "intent": intent, "authorization": receipt})
     with pytest.raises(m.Refused, match="R7-01"):  # not in deleteInOrder
-        m.pre_dispatch(plan, {"journal": journal(*full), "authorization": receipt,
+        pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt,
                               "intent": dict(intent, detail={"target": grant + "x", "attemptId": "d1"})})
 
 
@@ -3157,16 +3189,16 @@ def test_r7_02_a_reopen_needs_the_current_gate_and_follows_its_observation(plan)
     gated = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate)})]
     reopen = {"kind": "old-reopen", "atUtc": "2026-12-04T12:12:00Z",
               "detail": {"target": target("old-reopen"), "attemptId": "r1"}}
-    assert m.pre_dispatch(plan, {"journal": journal(*gated), "intent": reopen, "authorization": gate})["result"] == "PASS"
+    assert pre_dispatch_auto(plan, {"journal": journal(*gated), "intent": reopen, "authorization": gate})["result"] == "PASS"
     with pytest.raises(m.Refused, match="R7-02"):  # no receipt
-        m.pre_dispatch(plan, {"journal": journal(*gated), "intent": reopen})
+        pre_dispatch_auto(plan, {"journal": journal(*gated), "intent": reopen})
     early = steps + [("old-intake-gate", "done", "2026-12-04T12:04:30Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate)})]
     with pytest.raises(m.Refused, match="R7-02"):  # verdict: a reopen before the gate's observation
-        m.pre_dispatch(plan, {"journal": journal(*early), "authorization": gate,
+        pre_dispatch_auto(plan, {"journal": journal(*early), "authorization": gate,
                               "intent": dict(reopen, atUtc="2026-12-04T12:04:40Z")})
     stale = gated + mut("public-restore", "2026-12-04T12:11:30Z", "2026-12-04T12:11:40Z")
     with pytest.raises(m.Refused, match="R7-02|R6-04|gate"):  # verdict: a shared-network change after the gate
-        m.pre_dispatch(plan, {"journal": journal(*stale), "intent": reopen, "authorization": gate})
+        pre_dispatch_auto(plan, {"journal": journal(*stale), "intent": reopen, "authorization": gate})
 
 
 @pytest.mark.parametrize("where", ["group", "child"])
@@ -3182,8 +3214,9 @@ def test_r7_03_a_truncated_listing_holds_the_group(plan, pre, studio, where):
     chained = tear_capture(plan)
     url, n = f"{m.ARM}{plan['windowGroup']}/resources", len(chained["groupResources"])
     chained["listingPages"]["groupResources"] = [
-        {"requestUrl": url, "count": n - 1, "nextLink": url + "?$skiptoken=2"},
-        {"requestUrl": url + "?$skiptoken=2", "count": 1}]
+        {"requestUrl": url + "?api-version=2024-03-01", "count": n - 1, "nextLink": url + "?$skiptoken=2",
+         "ids": [x["id"] for x in chained["groupResources"][:-1]]},
+        {"requestUrl": url + "?$skiptoken=2", "count": 1, "ids": [chained["groupResources"][-1]["id"]]}]
     out = m.teardown_ready(plan, pre, studio, chained)
     assert set(out["cascadingMembers"]) <= set(out["deletionSet"]) and out["cascadingMembers"]
 
@@ -3293,11 +3326,11 @@ def test_prereview8_m4_no_delete_while_unresolved_and_no_second_delete(plan, pre
              "detail": {"target": plan["windowGroup"], "attemptId": "g2"}}
     done = full + mut("delete-group", "2026-12-04T12:50:00Z", "2026-12-04T12:55:00Z", detail={"target": plan["windowGroup"]})
     with pytest.raises(m.Refused, match="already deleted"):
-        m.pre_dispatch(plan, {"journal": journal(*done), "intent": group, "authorization": receipt})
+        pre_dispatch_auto(plan, {"journal": journal(*done), "intent": group, "authorization": receipt})
     pending = full + mut("delete-grant", "2026-12-04T12:45:00Z", "2026-12-04T12:46:00Z", outcome="unknown",
                          detail={"target": receipt["deleteInOrder"][0], "sendState": "sent"})
     with pytest.raises(m.Refused, match="unknown attempt"):
-        m.pre_dispatch(plan, {"journal": journal(*pending), "intent": group, "authorization": receipt})
+        pre_dispatch_auto(plan, {"journal": journal(*pending), "intent": group, "authorization": receipt})
 
 
 def test_prereview8b_a_rejected_launch_settles_on_arms_rejection(plan):
@@ -3323,3 +3356,97 @@ def test_prereview8b_a_chain_cannot_start_mid_listing(plan, pre, studio):
     page["requestUrl"] = page["requestUrl"] + "&$skiptoken=abc"
     with pytest.raises(m.Refused, match="HOLD"):
         m.teardown_ready(plan, pre, studio, cap)
+
+
+# --- Round 9 (verdict on 2cc5c55, review 8; Scott: Q1-Q3 yes) ---------------------------------------------------
+
+def test_transcript_round8_reproductions_are_refused_end_to_end(plan, pre, studio):
+    """ChatGPT round-8 Q3 (Scott: yes): each round-8 reproduction runs through pre-dispatch and the final proof
+    stage and is refused."""
+    public = r_restore(plan, "public-restored")
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    gate = r_gate(plan, public, steps)
+    gated = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate)})]
+    window_api = f"{plan['windowGroup']}/providers/{m.API_APP}"
+    # R8-02: a reopen aimed at the window API, before sending and in the old-path proof.
+    with pytest.raises(m.Refused, match="R8-02"):
+        pre_dispatch_auto(plan, {"journal": journal(*gated), "authorization": gate, "intent": {
+            "kind": "old-reopen", "atUtc": "2026-12-04T12:12:00Z",
+            "detail": {"target": window_api, "attemptId": "r-win"}}})
+    rogue = gated + mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z",
+                        detail={"target": window_api, "authorizationSha256": m.canonical_sha(gate)}) + \
+        [("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok", {"rowsSha256": m.canonical_sha(old_path_rows())})]
+    cap = restore_capture(plan, "old-path-proven", steps=rogue, publicReceipt=public, gateReceipt=gate)
+    with pytest.raises(m.Refused, match="R8-02"):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+    # R8-02: a second reopen under the same gate after a failed one needs a re-fence and a new gate.
+    failed = gated + mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z", outcome="failed",
+                         detail={"authorizationSha256": m.canonical_sha(gate)})
+    with pytest.raises(m.Refused, match="R8-02"):
+        pre_dispatch_auto(plan, {"journal": journal(*failed), "authorization": gate, "intent": {
+            "kind": "old-reopen", "atUtc": "2026-12-04T12:14:00Z",
+            "detail": {"target": target("old-reopen"), "attemptId": "r-2"}}})
+    # R8-01: a replacement container (no run marker) under an older receipt; a repeat delete after a
+    # reconciled success.
+    full = forward_steps(plan) + rollback_steps()
+    tear = tear_capture(plan)
+    tear["journal"] = journal(*full)
+    receipt = tear_receipt(plan, pre, studio, tear)
+    container = plan["dataScopes"]["container"]
+    replacement = fresh_read(plan, container)
+    replacement["readback"] = rb(200, body=arm(container, "container", {"metadata": {}}, False))
+    intent = {"kind": "delete-scope", "atUtc": "2026-12-04T12:47:00Z", "detail": {"target": container, "attemptId": "c1"}}
+    with pytest.raises(m.Refused, match="R8-01"):
+        pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent,
+                                 "targetRead": replacement})
+    healed = full + mut("delete-scope", "2026-12-04T12:47:00Z", "2026-12-04T12:48:00Z", outcome="unknown",
+                        detail={"target": container, "sendState": "sent",
+                                "authorizationSha256": m.canonical_sha(receipt)}) + \
+        [("reconcile", "done", "2026-12-04T12:49:00Z", "ok",
+          {"target": container, "readSha256": "c" * 64, "disposition": "terminal"})]
+    with pytest.raises(m.Refused, match="R8-01"):
+        pre_dispatch_auto(plan, {"journal": journal(*healed), "authorization": receipt,
+                                 "intent": dict(intent, atUtc="2026-12-04T12:50:00Z",
+                                                detail={"target": container, "attemptId": "c2"})})
+    # R8-03: an encoded filter on page 1, and a page whose IDs aren't what was captured -> HOLD.
+    for bad in ("filter", "ids"):
+        cap = tear_capture(plan)
+        page = cap["listingPages"]["groupResources"][0]
+        if bad == "filter":
+            page["requestUrl"] += "&%24filter=resourceType%20eq%20%27x%27"
+        else:
+            page["ids"] = page["ids"][:-1] + [page["ids"][-1] + "-other"]
+        with pytest.raises(m.Refused, match="HOLD"):
+            m.teardown_ready(plan, pre, studio, cap)
+    # R8-04: a launch with a recorded execution can't settle on another execution or on a rejection.
+    job, e1 = plan["probeJob"], plan["probeJob"] + "/executions/e1"
+    launch = forward_steps(plan, "apps-apply") + [
+        ("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"}),
+        ("job-start", "done", "2026-12-04T09:31:00Z", "unknown",
+         {"target": job, "attemptId": "j1", "sendState": "sent", "executionId": e1, "readSha256": "e" * 64,
+          "readAtUtc": "2026-12-04T09:30:50Z"})]
+    base = {"attemptId": "j1", "target": job, "readSha256": "f" * 64, "disposition": "terminal", "operationId": "op-j1"}
+    ev = {"clientRequestId": "j1", "operationId": "op-j1", "status": "Failed"}
+    for rec in (dict(base, executionId=job + "/executions/e2", executionStatus="Succeeded"),
+                dict(base, activityLogEvent=ev, activityLogSha256=m.canonical_sha(ev))):
+        journal_refuses(plan, launch + [("reconcile", "done", "2026-12-04T09:33:00Z", "ok", rec)], "R8-04")
+    ok = launch + [("reconcile", "done", "2026-12-04T09:33:00Z", "ok", dict(base, executionId=e1, executionStatus="Succeeded"))]
+    assert not m._unresolved(m._journal(plan, journal(*ok))[0])
+
+
+def test_r9_intents_carry_their_authorizing_receipt_digest(plan, pre, studio):
+    """ChatGPT's answer to Lane 2's round-8 question: reopen and delete intents carry the digest of the receipt
+    that authorized them, checked at pre-dispatch (and for reopens again at old-path-proven)."""
+    full = forward_steps(plan) + rollback_steps()
+    tear = tear_capture(plan)
+    tear["journal"] = journal(*full)
+    receipt = tear_receipt(plan, pre, studio, tear)
+    grant = receipt["deleteInOrder"][0]
+    intent = {"kind": "delete-grant", "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": grant, "attemptId": "g1"}}
+    with pytest.raises(m.Refused, match="digest"):
+        m.pre_dispatch(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent,
+                              "targetRead": fresh_read(plan, grant)})
+    with pytest.raises(m.Refused, match="R8-01"):  # no fresh read
+        m.pre_dispatch(plan, {"journal": journal(*full), "authorization": receipt, "intent": dict(
+            intent, detail=dict(intent["detail"], authorizationSha256=m.canonical_sha(receipt)))})
+    assert pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent})["result"] == "PASS"
