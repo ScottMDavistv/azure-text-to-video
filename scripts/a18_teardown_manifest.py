@@ -186,6 +186,9 @@ JOURNAL_KINDS = {
     "rollback-start"}
 MUTATIONS = JOURNAL_KINDS - {"smoke", "probe", "old-intake-gate", "old-path-proof", "owner-table-decision",
                              "evidence-check", "reconcile", "old-route-verified", "rollback-start"}
+# Round-7 pre-review H-1: owner configuration and data-plane writes have no ARM operation or activity-log row, so an
+# unknown attempt on them is settled by a fresh read of the target after the attempt (`observed`).
+OBSERVED_KINDS = {"studio-switch", "studio-restore", "owner-seed"}
 # Round 7 (R6-02, Scott: explicit record): rollback work needs the one-way rollback-start record first.
 ROLLBACK_MUTATIONS = {"writer-quiesce", "public-restore", "old-reopen", "studio-restore", "delete-grant",
                       "delete-scope", "delete-group", "acr-restore"}
@@ -285,6 +288,9 @@ def _journal(plan, journal):
       reconcile names the done's own operationId, or, if the response was lost, an operationId recovered by a
       positive activity-log match on the attempt's client request ID (detail.activityLogSha256). An operationId
       belongs to one attempt only.
+    - Round-7 pre-review H-1: an unknown Studio switch/restore or owner seed (no ARM operation, no activity log) is
+      reconciled `observed`: a fresh read of the target taken after the unknown done (detail.readAtUtc), naming
+      detail.observedState applied | not-applied. Not available for ARM kinds.
     - Round-6 pre-review H-1: an old-reopen intent needs a journaled old-intake gate with nothing since it but
       old-reopen, reconcile and old-route-verified entries (so no reopen precedes a gate, and every reopen
       follows the newest gate).
@@ -363,11 +369,18 @@ def _journal(plan, journal):
                                   " match on the attempt's client request ID (R6-01)")
                 if op_owner.setdefault(detail.get("operationId"), aid) != aid:
                     raise Refused(f"Run journal entry {i}: operationId already belongs to another attempt (R6-01)")
+            if disposition == "observed":
+                read_at = detail.get("readAtUtc")
+                if pending[aid]["kind"] not in OBSERVED_KINDS or detail.get("observedState") not in \
+                        ("applied", "not-applied") or not isinstance(read_at, str) or \
+                        not _utc(pending[aid]["atUtc"], "done atUtc") < _utc(read_at, f"journal entry {i} readAtUtc") <= at:
+                    raise Refused(f"Run journal entry {i}: observed is only for owner-configuration and data-plane"
+                                  " attempts, with a fresh read after the attempt and its observed state (H-1)")
             if disposition == "not-sent" and (known_op is not None or done.get("sendState") != "unsent"):
                 raise Refused(f"Run journal entry {i}: not-sent needs the request recorded as never written and no"
                               " operation reference; otherwise the attempt may have reached Azure (R6-01)")
             if e["outcome"] != "ok" or not _sha_ok(detail.get("readSha256")) or \
-                    disposition not in ("terminal", "not-sent") or \
+                    disposition not in ("terminal", "not-sent", "observed") or \
                     (disposition == "terminal" and (not isinstance(detail.get("operationId"), str) or
                                                     not detail["operationId"])):
                 raise Refused(f"Run journal entry {i}: a reconcile names the attempt, its read digest, and either"

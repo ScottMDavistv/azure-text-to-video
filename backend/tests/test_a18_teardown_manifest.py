@@ -504,8 +504,6 @@ def journal(*steps, run=RUN):
             detail.update(readSha256="e" * 64, readAtUtc=at)
         if phase == "done" and len(step) > 3 and step[3] == "unknown" and kind in m.MUTATIONS:
             unknown_by_target[detail["target"]] = detail["attemptId"]
-            if "operationId" not in detail:  # convenience: recorded as never written unless a test says otherwise
-                detail.setdefault("sendState", "unsent")
         if kind == "reconcile" and "attemptId" not in detail:
             detail["attemptId"] = unknown_by_target.get(detail.get("target"), "none")
         if kind == "reconcile" and detail.get("disposition") == "terminal" and "operationId" not in detail:
@@ -2127,7 +2125,8 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
                                                            steps=crashed + rollback_steps("public-restore")))
     # 2. The runner closes the journal transaction as unknown, with the fresh read's digest (R4-01) ...
     unknown = crashed + [("apps-apply", "done", "2026-12-04T11:57:00Z", "unknown",
-                          {"target": api_dep, "readSha256": "a" * 64, "readAtUtc": "2026-12-04T11:56:30Z"})]
+                          {"target": api_dep, "readSha256": "a" * 64, "readAtUtc": "2026-12-04T11:56:30Z",
+                           "sendState": "sent"})]  # after a crash the runner can't prove the request unwritten
     steps = unknown + rollback_steps("public-restore")
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored", steps=steps)))
     with pytest.raises(m.Refused, match="not reconciled"):  # ... but unknown is not terminal: no gate
@@ -2640,7 +2639,8 @@ def test_frozen_schema_names_exactly_the_checkers_kinds():
 def test_frozen_schema_accepts_the_transcript_journal_and_refuses_bad_shapes(plan):
     jsonschema = pytest.importorskip("jsonschema")
     good = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() +
-                   mut("delete-scope", "2026-12-04T13:15:00Z", "2026-12-04T13:16:00Z", outcome="unknown") + [
+                   mut("delete-scope", "2026-12-04T13:15:00Z", "2026-12-04T13:16:00Z", outcome="unknown",
+                       detail={"sendState": "unsent"}) + [
         ("reconcile", "done", "2026-12-04T13:20:00Z", "ok", {"target": target("delete-scope"), "readSha256": "f" * 64,
                                                             "disposition": "not-sent"})])
     jsonschema.validate(good, SCHEMA)
@@ -2921,7 +2921,8 @@ def test_prereview6_m2_not_sent_deployment_that_exists_holds_the_gate(plan):
     # replace nothing: add an unknown roles attempt reconciled not-sent, while the roles deployment reads 200
     extra = [("roles-apply", "intent", "2026-12-04T11:25:00Z", None, {"target": roles, "attemptId": "r-ns"}),
              ("roles-apply", "done", "2026-12-04T11:26:00Z", "unknown",
-              {"target": roles, "attemptId": "r-ns", "readSha256": "e" * 64, "readAtUtc": "2026-12-04T11:25:30Z"}),
+              {"target": roles, "attemptId": "r-ns", "readSha256": "e" * 64, "readAtUtc": "2026-12-04T11:25:30Z",
+               "sendState": "unsent"}),
              ("reconcile", "done", "2026-12-04T11:27:00Z", "ok",
               {"attemptId": "r-ns", "target": roles, "readSha256": "f" * 64, "disposition": "not-sent"})]
     js = m._journal(plan, journal(*steps + extra))[0]
@@ -3048,3 +3049,42 @@ def test_frozen_schema_accepts_every_round7_fixture_journal(plan):
     for steps in (forward_steps(plan) + rollback_steps(), _unknown_then(plan, {"sendState": "unsent"},
                                                                          {"disposition": "not-sent"})):
         v.validate(journal(*steps))
+
+
+# --- Round-7 pre-review (fresh agent on 15c8c4c): H-1 owner-configuration attempts, M-1 honest send state ------
+
+def test_prereview7_h1_an_unknown_studio_switch_is_settled_by_a_fresh_read(plan):
+    """H-1: an unknown Studio switch (owner configuration, no ARM operation, request written) can't be not-sent or
+    terminal; without `observed` the gate would hold forever. A fresh read after the attempt settles it."""
+    sw = {"from": SNAPSHOT["studioOrigin"], "to": f"https://{FQDN}"}
+    head = forward_steps(plan, "owner-seed") + [
+        ("studio-switch", "intent", "2026-12-04T09:40:00Z", None, dict(sw, attemptId="sw-1")),
+        ("studio-switch", "done", "2026-12-04T09:45:00Z", "unknown",
+         dict(sw, attemptId="sw-1", sendState="sent", readSha256="e" * 64, readAtUtc="2026-12-04T09:44:00Z"))]
+    rec = {"attemptId": "sw-1", "target": "studio-origin", "readSha256": "f" * 64, "disposition": "observed",
+           "observedState": "applied", "readAtUtc": "2026-12-04T09:50:00Z"}
+    for bad in ({"disposition": "not-sent"}, {"observedState": "maybe"},
+                {"readAtUtc": "2026-12-04T09:44:00Z"}):  # read not after the attempt
+        journal_refuses(plan, head + [("reconcile", "done", "2026-12-04T09:51:00Z", "ok", dict(rec, **bad))],
+                        "R6-01|H-1")
+    settled = head + [("reconcile", "done", "2026-12-04T09:51:00Z", "ok", rec)]
+    assert not m._unresolved(m._journal(plan, journal(*settled))[0])
+    steps = settled + rollback_steps("public-restore")
+    gate = m.gate_old_intake(plan, r_restore(plan, "public-restored"),
+                             {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps), **gate_deps(plan)})
+    assert gate["result"] == "PASS"
+    # ARM kinds can't use observed: their delayed operation could still land
+    dep = plan["deployments"]["api"]
+    arm_unknown = [("apps-apply", "intent", "2026-12-04T09:00:00Z", None, {"target": dep, "attemptId": "a1"}),
+                   ("apps-apply", "done", "2026-12-04T09:20:00Z", "unknown",
+                    {"target": dep, "attemptId": "a1", "sendState": "sent", "readSha256": "e" * 64,
+                     "readAtUtc": "2026-12-04T09:19:00Z"}),
+                   ("reconcile", "done", "2026-12-04T09:30:00Z", "ok",
+                    {"attemptId": "a1", "target": dep, "readSha256": "f" * 64, "disposition": "observed",
+                     "observedState": "applied", "readAtUtc": "2026-12-04T09:29:00Z"})]
+    journal_refuses(plan, arm_unknown, "H-1")
+
+
+def test_prereview7_m1_an_unknown_done_without_send_state_cannot_be_not_sent(plan):
+    """M-1: the helper no longer assumes `unsent`; a done that doesn't say so can't be reconciled not-sent."""
+    journal_refuses(plan, _unknown_then(plan, {}, {"disposition": "not-sent"}), "R6-01")
