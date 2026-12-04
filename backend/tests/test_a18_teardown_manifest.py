@@ -1194,13 +1194,21 @@ def restore_capture(plan, stage, snap=None, steps=None, **receipts):
     steps = steps if steps is not None else forward_steps(plan) + rollback_steps(JOURNAL_UPTO[stage])
     cap = {"stage": stage, "readback": raw(plan, now), "observedAtUtc": OBSERVED_AT[stage],
            "journal": journal(*steps), "oldPathProof": old_path_rows()}
+    if stage == "old-path-proven":
+        cap["fullReceipt"] = r_full(plan)
     cap.update(receipts)
     return cap
 
 
+def gate_deps(plan):
+    return {"rolesDeployment": rb(200, body=deployment(plan, "roles")),
+            "windowDeployments": rb(200, body={"value": [deployment(plan, n) for n in ("network", "api", "worker", "probe")]})}
+
+
 def r_gate(plan, public, steps=None):
     steps = steps if steps is not None else forward_steps(plan) + rollback_steps("public-restore")
-    return stamp(m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps)}))
+    return stamp(m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps),
+                                                  **gate_deps(plan)}))
 
 
 def old_path_kw(plan, public, steps=None):
@@ -1267,7 +1275,7 @@ def test_gate_needs_a_converged_fresh_fence(plan, mutate):  # R3-02
     else:
         steps = steps + mut("old-reopen", "2026-12-04T12:06:00Z", "2026-12-04T12:07:00Z")
     with pytest.raises(m.Refused):
-        m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": writer})
+        m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": writer, **gate_deps(plan)})
 
 
 @pytest.mark.parametrize("mutate", ["window-mutation-after-gate", "journal-rewritten", "no-reopen", "proof-before-gate",
@@ -1569,8 +1577,12 @@ def test_partial_apply_without_identities_needs_proof_they_were_never_created(pl
     cap = empty_window(plan, tear_capture(plan))
     with pytest.raises(m.Refused, match="neither its principal nor its absence is proven"):
         m.teardown_ready(plan, pre, studio, cap)  # the api/worker/probe deployments ran: identities existed
-    # Proof 1: the window group holds no deployment at all (a complete listing).
+    # Pre-review M5: an empty listing contradicting a journal that applied the network and apps is not proof.
     cap["windowDeployments"] = rb(200, body={"value": []})
+    with pytest.raises(m.Refused, match="neither its principal"):
+        m.teardown_ready(plan, pre, studio, cap)
+    # Proof 1: the run created the group and stopped; the group holds no deployment at all (a complete listing).
+    cap["journal"] = journal(*mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z"))
     out = m.teardown_ready(plan, pre, studio, cap)
     assert out["deleteInOrder"] == [plan["windowGroup"]] and out["identityStatus"] == {
         "api": "never-created", "worker": "never-created"}
@@ -1583,6 +1595,7 @@ def test_partial_apply_without_identities_needs_proof_they_were_never_created(pl
         with pytest.raises(m.Refused, match="HOLD"):
             m.teardown_ready(plan, pre, studio, cap)
     # Proof 2: only the pinned network deployment, terminal, whose complete, typed operations never target it.
+    cap["journal"] = journal(*forward_steps(plan, "network-apply"))
     net = plan["deployments"]["network"]
     cap["windowDeployments"] = rb(200, body={"value": [deployment(plan, "network", "Failed")]})
     good = arm(f"{net}/operations/1", "operation", {"provisioningOperation": "Create", "targetResource": {
@@ -1960,12 +1973,14 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
     switch = {"from": SNAPSHOT["studioOrigin"], "to": f"https://{FQDN}"}
     head = forward_steps(plan, "studio-switch")  # smoke never journaled a PASS
     crashed = head + [("apps-apply", "intent", "2026-12-04T09:50:00Z", None, {})]
-    # 1. Restart with an apply in flight: no gate, so old intake stays fenced.
-    public_steps = crashed + rollback_steps("public-restore")
-    public0 = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored", steps=public_steps)))
-    with pytest.raises(m.Refused, match="in flight|open"):
-        m.gate_old_intake(plan, public0, {"journal": journal(*public_steps),
-                                                     "writer": quiesce_capture(plan, steps=public_steps)})
+    # 1. Restart with an apply in flight: the runner may not start another mutation, and no gate opens.
+    with pytest.raises(m.Refused, match="in flight"):
+        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored",
+                                                           steps=crashed + rollback_steps("public-restore")))
+    public0 = r_restore(plan, "public-restored")
+    with pytest.raises(m.Refused, match="in flight"):
+        m.gate_old_intake(plan, public0, {"journal": journal(*crashed), "writer": quiesce_capture(plan, steps=crashed),
+                                          **gate_deps(plan)})
     # 2. The runner reconciles the interrupted apply from a fresh read (outcome unknown), then rolls back.
     healed = crashed + [("apps-apply", "done", "2026-12-04T11:58:00Z", "unknown", {})]
     steps = healed + rollback_steps("public-restore")
@@ -2164,3 +2179,68 @@ def test_l19_outside_baseline_must_follow_the_full_stage(plan):
     o["before"][0]["atUtc"] = "2026-12-04T09:00:00Z"  # before the 09:30 full-stage read-back
     with pytest.raises(m.Refused, match="older than the full-stage read-back"):
         m.verify_probe(plan, *probe_args(plan), probe(plan), o)
+
+
+# ================================================================ fresh pre-review of round 4 (e778d38): Highs and Mediums
+def test_prereview_h1_gate_waits_for_arm_after_an_unknown_apply(plan):
+    """An apps apply journaled `done unknown` (the runner timed out) is settled only when ARM shows every
+    pinned deployment terminal; until then old intake stays fenced."""
+    public = r_restore(plan, "public-restored")
+    steps = forward_steps(plan, "apps-apply")[:-1] + [
+        ("apps-apply", "done", "2026-12-04T11:41:00Z", "unknown", {})] + rollback_steps("public-restore")
+    cap = {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps), **gate_deps(plan)}
+    cap["windowDeployments"]["body"]["value"][1]["properties"]["provisioningState"] = "Running"
+    with pytest.raises(m.Refused, match="still Running"):
+        m.gate_old_intake(plan, public, cap)
+    cap["rolesDeployment"] = rb(200, body=deployment(plan, "roles", "Accepted"))
+    cap["windowDeployments"] = gate_deps(plan)["windowDeployments"]
+    with pytest.raises(m.Refused, match="roles deployment is still Accepted"):
+        m.gate_old_intake(plan, public, cap)
+    cap["rolesDeployment"] = gate_deps(plan)["rolesDeployment"]
+    assert m.gate_old_intake(plan, public, cap)["result"] == "PASS"
+
+
+@pytest.mark.parametrize("steps", ["overlapping-applies", "record-intent"])
+def test_prereview_h2_m3_one_mutation_in_flight_and_no_record_intents(plan, steps):
+    if steps == "overlapping-applies":  # two applies in flight, one done: the second would be hidden
+        entries = [("apps-apply", "intent", "2026-12-04T09:00:00Z", None, {}),
+                   ("apps-apply", "intent", "2026-12-04T09:01:00Z", None, {}),
+                   ("apps-apply", "done", "2026-12-04T09:20:00Z", "ok", {})]
+    else:  # an intent on a record kind could never close and would strand recovery
+        entries = [("smoke", "intent", "2026-12-04T10:00:00Z", None, {}),
+                   ("smoke", "done", "2026-12-04T10:05:00Z", "ok", {})]
+    with pytest.raises(m.Refused, match="in flight|record"):
+        m._journal(plan, journal(*entries))
+
+
+@pytest.mark.parametrize("mutate", ["other-host", "intent-done-disagree", "no-full-receipt"])
+def test_prereview_m4_studio_switch_is_bound_to_the_verified_api(plan, mutate):
+    public = r_restore(plan, "public-restored")
+    switch = {"from": SNAPSHOT["studioOrigin"], "to": f"https://{FQDN}"}
+    full = forward_steps(plan, "owner-seed")
+    if mutate == "other-host":
+        bad = dict(switch, to="https://ca-textvideo-api-priv.attacker.example")
+        full = full + mut("studio-switch", "2026-12-04T09:40:00Z", "2026-12-04T09:41:00Z", detail=bad)
+    elif mutate == "intent-done-disagree":
+        full = full + [("studio-switch", "intent", "2026-12-04T09:40:00Z", None, switch),
+                       ("studio-switch", "done", "2026-12-04T09:41:00Z", "ok",
+                        dict(switch, to="https://ca-textvideo-api-priv.attacker.example"))]
+    else:
+        full = full + mut("studio-switch", "2026-12-04T09:40:00Z", "2026-12-04T09:41:00Z", detail=switch)
+    steps = full + rollback_steps("public-restore")
+    gate = r_gate(plan, public, steps)
+    cap = restore_capture(plan, "old-path-proven", steps=full + rollback_steps("old-path-proof"),
+                          publicReceipt=public, gateReceipt=gate)
+    if mutate == "other-host":
+        cap["readback"]["studioOrigin"] = "https://ca-textvideo-api-priv.attacker.example"
+    if mutate == "no-full-receipt":
+        del cap["fullReceipt"]
+    with pytest.raises(m.Refused):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+
+
+def test_prereview_m5_owned_group_contradicts_a_journal_without_group_create(plan, pre, studio):
+    cap = empty_window(plan, tear_capture(plan))
+    cap["journal"] = journal()  # the journal says the group was never created, yet it reads back owned
+    with pytest.raises(m.Refused, match="neither its principal"):
+        m.teardown_ready(plan, pre, studio, cap)
