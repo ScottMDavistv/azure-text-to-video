@@ -47,7 +47,7 @@ Subcommands (R = receipt, C = capture, B = raw bytes):
   verify-roles PLAN R_NETWORK R_WHATIF_ROLES B_TEMPLATE B_PARAMS C
   verify-full PLAN R_ROLES C
   verify-smoke PLAN R_FULL C
-  verify-public-off PLAN B_SNAPSHOT C
+  verify-public-off PLAN R_SMOKE B_SNAPSHOT C
   verify-probe PLAN R_FULL R_SMOKE R_PUBLIC_OFF C_PROBE C_OUTSIDE
   verify-quiesce PLAN C
   verify-restore PLAN B_SNAPSHOT C          (stage in C: public-restored | old-path-proven |
@@ -254,8 +254,9 @@ def _inputs(sub, inputs):
     if not isinstance(origin, str) or not re.fullmatch(r"https://[a-z0-9.-]+(:\d+)?", origin):
         raise Refused("studioOrigin must be the old API origin recorded in the snapshot (https://host)")
     images = inputs.get("images") or {}
-    if set(images) - {"api", "worker"} or not all(DIGEST_IMAGE_RE.match(v or "") for v in images.values()):
-        raise Refused("images may hold only api and worker, each a digest-pinned image in the pinned registry")
+    if set(images) - {"api", "worker", "probe"} or \
+            not all(isinstance(v, str) and DIGEST_IMAGE_RE.match(v) for v in images.values()):
+        raise Refused("images may hold only api, worker and probe, each a digest-pinned image in the pinned registry")
     return snap, owner_ip, {"oldApi": rb["oldApi"], "oldEnvironment": rb["oldEnvironment"],
                             "oldJobs": sorted(jobs, key=_k), "studioOrigin": origin}, dict(sorted(images.items()))
 
@@ -968,6 +969,8 @@ def _env(container, what):
     for item in container.get("env") or []:
         item = item if isinstance(item, dict) else {}
         name = item.get("name")
+        if not isinstance(name, str) or not name:
+            raise Refused(f"{what} has an environment row without a name")
         if name in env:
             raise Refused(f"{what} sets {name} twice")
         if "secretRef" in item:
@@ -976,17 +979,22 @@ def _env(container, what):
     return env
 
 
-def _verify_runtime(plan, item, rid, kind, who, client_id):
-    """H4, both apps: identity type, exact identity, registry pull identity, no secrets, provisioning,
-    environment, digest, client ID, data scopes, paid switches, provider."""
+# Exact process each window workload may run (pre-review round 3, item 4). None = the image entrypoint.
+COMMANDS = {"api": (None, None), "worker": (["python"], ["synthetic_worker_cli.py", "--once"]),
+            "probe": (None, None)}
+
+
+def _verify_runtime(plan, item, rid, kind, who, identities, client_id):
+    """H4, every window workload: identity type and exact identities, registry pull by a window identity,
+    no secrets, no init containers, volumes or sidecars, the pinned process, provisioning, environment,
+    digest, client ID, data scopes, paid switches, provider."""
     p = _get(item, rid, kind, f"{who} app")
     _owned_tags(item.get("tags"), plan, f"{who} app")
-    identity_id = plan["top"]["apiIdentity" if who == "api" else "workerIdentity"]
     ident = item.get("identity") or {}
     if ident.get("type") != "UserAssigned":
         raise Refused(f"{who} identity type is not UserAssigned only")
-    if {_k(x) for x in (ident.get("userAssignedIdentities") or {})} != {_k(identity_id)}:
-        raise Refused(f"{who} does not run as exactly its window identity")
+    if {_k(x) for x in (ident.get("userAssignedIdentities") or {})} != {_k(x) for x in identities}:
+        raise Refused(f"{who} does not run as exactly its window identities")
     if p.get("provisioningState") != "Succeeded":
         raise Refused(f"{who} is not provisioned")
     if _k(p.get("environmentId") or p.get("managedEnvironmentId") or "") != _k(plan["top"]["environment"]):
@@ -997,13 +1005,21 @@ def _verify_runtime(plan, item, rid, kind, who, client_id):
     registries = config.get("registries") or []
     if len(registries) != 1 or not isinstance(registries[0], dict) or set(registries[0]) - {"server", "identity"} \
             or registries[0].get("server") != REGISTRY_SERVER \
-            or _k(registries[0].get("identity") or "") != _k(identity_id):
-        raise Refused(f"{who} does not pull from the pinned registry with its own identity only")
-    containers = (p.get("template") or {}).get("containers") or []
-    if len(containers) != 1 or containers[0].get("image") != plan["images"].get(who):
+            or _k(registries[0].get("identity") or "") not in {_k(x) for x in identities}:
+        raise Refused(f"{who} does not pull from the pinned registry with a window identity only")
+    template = p.get("template") or {}
+    if template.get("initContainers") or template.get("volumes"):
+        raise Refused(f"{who} has init containers or volumes (only the approved container may run)")
+    containers = template.get("containers") or []
+    if len(containers) != 1 or not isinstance(containers[0], dict) or containers[0].get("image") != plan["images"].get(who):
         raise Refused(f"{who} image is not the approved digest")
+    if containers[0].get("volumeMounts"):
+        raise Refused(f"{who} mounts a volume")
+    command, args = COMMANDS[who]
+    if (containers[0].get("command") or None) != command or (containers[0].get("args") or None) != args:
+        raise Refused(f"{who} runs another process than the approved one")
     env = _env(containers[0], who)
-    if env.get("AZURE_CLIENT_ID") != client_id:
+    if client_id is not None and env.get("AZURE_CLIENT_ID") != client_id:
         raise Refused(f"{who} AZURE_CLIENT_ID is not its window identity's client ID (H4)")
     data = plan["dataScopes"]
     want = {"AZURE_STORAGE_ACCOUNT": STORAGE, "AZURE_BLOB_CONTAINER": data["container"].rsplit("/", 1)[1],
@@ -1025,23 +1041,27 @@ def _verify_runtime(plan, item, rid, kind, who, client_id):
 
 
 def _verify_api(plan, item, revision, client_id):
-    """H4 / D11: active revision, allow-only owner /32 ingress, Entra settings, one CORS origin."""
-    p, config, env = _verify_runtime(plan, item, plan["apps"]["api"], "containerApp", "api", client_id)
+    """H4 / D11: active revision identical to the app, allow-only owner /32 ingress on one port, Entra
+    settings, one CORS origin."""
+    p, config, env = _verify_runtime(plan, item, plan["apps"]["api"], "containerApp", "api",
+                                     [plan["top"]["apiIdentity"]], client_id)
     if config.get("activeRevisionsMode") != "Single":
         raise Refused("api is not in single-revision mode")
     ready = p.get("latestReadyRevisionName")
     if not isinstance(ready, str) or not ready or p.get("latestRevisionName") != ready:
         raise Refused("api's latest revision is not the ready, active one")
     rp = _get(revision, f"{plan['apps']['api']}/revisions/{ready}", "revision", "api active revision")
-    rc = (rp.get("template") or {}).get("containers") or []
-    if rp.get("active") is not True or rp.get("trafficWeight") != 100 or len(rc) != 1 \
-            or rc[0].get("image") != plan["images"]["api"]:
-        raise Refused("api's active revision is not the approved digest with all traffic")
+    rt = rp.get("template") or {}
+    if rp.get("active") is not True or rp.get("trafficWeight") != 100 \
+            or rt.get("containers") != (p.get("template") or {}).get("containers") \
+            or rt.get("initContainers") or rt.get("volumes"):
+        raise Refused("api's active revision is not the approved container (image, process and env) with all traffic")
     ingress = config.get("ingress") or {}
     rules = ingress.get("ipSecurityRestrictions") or []
     if ingress.get("external") is not True or ingress.get("allowInsecure") is not False \
-            or ingress.get("targetPort") != 8000:
-        raise Refused("api ingress is not external HTTPS-only on 8000")
+            or ingress.get("targetPort") != 8000 or ingress.get("additionalPortMappings") \
+            or ingress.get("exposedPort") not in (None, 0):
+        raise Refused("api ingress is not external HTTPS-only on 8000 with no other port")
     if len(rules) != 1 or not isinstance(rules[0], dict) or rules[0].get("action") != "Allow" \
             or rules[0].get("ipAddressRange") != f"{plan['ownerIp']}/32":
         raise Refused("api ingress is not allow-only for the owner's /32 (D11)")
@@ -1058,10 +1078,14 @@ def _verify_api(plan, item, revision, client_id):
     return fqdn
 
 
-def _verify_worker(plan, item, client_id):
-    _, config, _ = _verify_runtime(plan, item, plan["apps"]["worker"], "job", "worker", client_id)
-    if config.get("triggerType") != "Manual" or config.get("replicaRetryLimit") != 0:
-        raise Refused("Window worker is not manual-trigger without retries")
+def _verify_job(plan, item, who, identities, client_id):
+    rid = plan["apps"]["worker"] if who == "worker" else plan["probeJob"]
+    _, config, _ = _verify_runtime(plan, item, rid, "job", who, identities, client_id)
+    manual = config.get("manualTriggerConfig") or {}
+    if config.get("triggerType") != "Manual" or config.get("replicaRetryLimit") != 0 \
+            or config.get("scheduleTriggerConfig") or config.get("eventTriggerConfig") \
+            or manual.get("parallelism") != 1 or manual.get("replicaCompletionCount") != 1:
+        raise Refused(f"Window {who} is not one manual execution at a time without retries")
 
 
 def _grant_owned(plan, grant, item, principals):
@@ -1089,7 +1113,9 @@ def _inventory(items, principal, what):
 
 def _resources_equal(plan, listed, stage):
     expected = {_k(x) for x in plan["postApplyWindow"][stage]}
-    optional = {_k(x) for x in plan["links"].values()} | ({_k(plan["probeJob"])} if stage == "full" else set())
+    optional = {_k(x) for x in plan["links"].values()}
+    if stage == "full":
+        expected = expected | {_k(plan["probeJob"])}  # pre-review item 5: the probe is verified, not tolerated
     core = {r for r in listed if r not in optional}
     if core != expected:
         missing, extra = sorted(expected - core), sorted(core - expected)
@@ -1214,12 +1240,14 @@ def verify_roles(plan, network_receipt, whatif_receipt, template_bytes, params_b
 
 
 def verify_full(plan, roles_receipt, capture):
-    """H1 stage 3 / H4. Capture: everything verify-network reads (without grantReadback and
-    principalInventory), grants, effective, dataScopes, apps, apiRevision."""
+    """H1 stage 3 / H4. Capture: observedAtUtc, everything verify-network reads (without grantReadback
+    and principalInventory), grants, effective, dataScopes, apps, apiRevision, probeJob."""
     plan = _load_plan(plan)
     principals, clients = _persisted(plan, _receipt(plan, roles_receipt, "verify-roles", "Roles receipt"))
-    if set(plan["images"]) != {"api", "worker"}:
-        raise Refused("The plan has no approved app digests, so the full stage cannot pass")
+    observed = _cap(capture, "observedAtUtc")
+    _utc(observed, "observedAtUtc")
+    if set(plan["images"]) != {"api", "worker", "probe"}:
+        raise Refused("The plan has no approved api, worker and probe digests, so the full stage cannot pass")
     _, binding, count = _network(plan, capture, "full", persisted=(principals, clients))
     _grants_match(plan, capture, principals)
     _verify_data_scopes(plan, capture)
@@ -1228,9 +1256,13 @@ def verify_full(plan, roles_receipt, capture):
     if set(apps) != {_k(x) for x in plan["apps"].values()}:
         raise Refused("App read-backs must cover exactly the API and the worker")
     fqdn = _verify_api(plan, apps[_k(plan["apps"]["api"])], _cap(capture, "apiRevision"), clients["api"])
-    _verify_worker(plan, apps[_k(plan["apps"]["worker"])], clients["worker"])
+    _verify_job(plan, apps[_k(plan["apps"]["worker"])], "worker", [plan["top"]["workerIdentity"]], clients["worker"])
+    # Pre-review item 5: the probe job runs as both window identities, so it is verified like the worker
+    # (it chooses its identity per check, so AZURE_CLIENT_ID is not pinned to one of them).
+    _verify_job(plan, _cap(capture, "probeJob"), "probe",
+                [plan["top"]["apiIdentity"], plan["top"]["workerIdentity"]], None)
     return {"result": "PASS", "check": "verify-full", "principals": principals, "clientIds": clients,
-            "dnsBinding": binding, "apiFqdn": fqdn, "windowResources": count}
+            "dnsBinding": binding, "apiFqdn": fqdn, "windowResources": count, "forwardTimeUtc": observed}
 
 
 # ---------------------------------------------------------------- smoke (H3 forward, H4, Q3)
@@ -1251,7 +1283,8 @@ def verify_smoke(plan, full_receipt, smoke):
     denied from another address, BEFORE the old route is closed.
     smoke = {runId, studioOrigin, rows: [{name, host, sourceIp, httpStatus, atUtc, signedIn, ...}]}."""
     plan = _load_plan(plan)
-    fqdn = _receipt(plan, full_receipt, "verify-full", "Full-stage receipt").get("apiFqdn")
+    full = _receipt(plan, full_receipt, "verify-full", "Full-stage receipt")
+    fqdn, after = full.get("apiFqdn"), _utc(full.get("forwardTimeUtc"), "full-stage forwardTimeUtc")
     if not isinstance(smoke, dict) or smoke.get("runId") != plan["runId"]:
         raise Refused("Smoke results belong to another run")
     if not isinstance(fqdn, str) or smoke.get("studioOrigin") != f"https://{fqdn}":
@@ -1264,13 +1297,21 @@ def verify_smoke(plan, full_receipt, smoke):
         rows[row.get("name")] = row
     if set(rows) != set(SMOKE_ROWS):
         raise Refused(f"Smoke rows must be exactly {sorted(SMOKE_ROWS)}")
+    times = []
     for name, (from_owner, statuses, signed_in) in SMOKE_ROWS.items():
         row = rows[name]
-        _utc(row.get("atUtc"), f"smoke {name} atUtc")
+        at = _utc(row.get("atUtc"), f"smoke {name} atUtc")
+        if at <= after:
+            raise Refused(f"Smoke {name} is older than the full-stage read-back")
+        times.append((at, row["atUtc"]))
         if row.get("host") != fqdn:
             raise Refused(f"Smoke {name} did not call the window API")
         source = row.get("sourceIp")
-        if not isinstance(source, str) or (source == plan["ownerIp"]) is not from_owner:
+        try:
+            canonical = str(ipaddress.IPv4Address(source)) == source
+        except (ipaddress.AddressValueError, TypeError, ValueError):
+            canonical = False
+        if not canonical or (source == plan["ownerIp"]) is not from_owner:
             raise Refused(f"Smoke {name} came from the wrong source address")
         if row.get("httpStatus") not in statuses:
             raise Refused(f"Smoke {name} returned {row.get('httpStatus')}")
@@ -1284,7 +1325,8 @@ def verify_smoke(plan, full_receipt, smoke):
     if dl.get("jobId") != job or not SHA_RE.match(dl.get("sha256") or "") or \
             not isinstance(dl.get("bytes"), int) or dl["bytes"] <= 0:
         raise Refused("The owner download is not the completed job's video")
-    return {"result": "PASS", "check": "verify-smoke", "apiFqdn": fqdn, "windowStudioOrigin": f"https://{fqdn}"}
+    return {"result": "PASS", "check": "verify-smoke", "apiFqdn": fqdn, "windowStudioOrigin": f"https://{fqdn}",
+            "forwardTimeUtc": max(times)[1]}
 
 
 # ---------------------------------------------------------------- snapshot (M3)
@@ -1343,12 +1385,29 @@ def _snapshot(plan, snapshot_bytes):
     return snapshot, jobs
 
 
+def _same(key, field, value, want):
+    """Pre-review item 8: a Basic registry reports networkRuleSet null; once Premium, ARM may report the
+    equivalent open default. Those two are the same rule set; anything else is compared exactly.
+    (To be confirmed at the first read-only live step.)"""
+    if key == "registry" and field == "networkRuleSet":
+        def norm(v):
+            if v is None:
+                return {"defaultAction": "Allow", "ipRules": [], "virtualNetworkRules": []}
+            if isinstance(v, dict):
+                return {"defaultAction": v.get("defaultAction"), "ipRules": v.get("ipRules") or [],
+                        "virtualNetworkRules": v.get("virtualNetworkRules") or [],
+                        **{k: x for k, x in v.items() if k not in ("defaultAction", "ipRules", "virtualNetworkRules")}}
+            return v
+        return norm(value) == norm(want)
+    return value == want
+
+
 def _shared_equal(snapshot, now, with_sku):
     for key in ("storage", "vault", "registry"):
         for field in SNAPSHOT_FIELDS[key]:
             if field == "sku" and not with_sku:
                 continue
-            if _need(_need(now, key, "read-back"), field, key) != snapshot[key][field]:
+            if not _same(key, field, _need(_need(now, key, "read-back"), field, key), snapshot[key][field]):
                 raise Refused(f"{key}.{field} is not back to the snapshot")
 
 
@@ -1378,14 +1437,16 @@ def _no_running(executions, job_ids, what):
                 raise Refused(f"{what} execution still running: {rid} ({status})")
 
 
-def verify_public_off(plan, snapshot_bytes, capture):
+def verify_public_off(plan, smoke_receipt, snapshot_bytes, capture):
     """M2: the step-7 configuration read-back the outside pairs are compared against, with the old path
     closed and drained. Capture: observedAtUtc, readback {storage, vault, registry, oldApi, oldJobs},
     executions {oldJobId: [...]}."""
     plan = _load_plan(plan)
+    smoke = _receipt(plan, smoke_receipt, "verify-smoke", "Smoke receipt")
     snapshot, jobs = _snapshot(plan, snapshot_bytes)
     observed = _cap(capture, "observedAtUtc")
-    _utc(observed, "observedAtUtc")
+    if _utc(smoke.get("forwardTimeUtc"), "smoke forwardTimeUtc") >= _utc(observed, "observedAtUtc"):
+        raise Refused("The smoke check did not finish before the old route was closed (Q3)")
     now = _cap(capture, "readback")
     off = {"storage": {"publicNetworkAccess": "Disabled"}, "vault": {"publicNetworkAccess": "Disabled"},
            "registry": {"publicNetworkAccess": "Disabled", "networkRuleBypassOptions": "None",
@@ -1393,16 +1454,19 @@ def verify_public_off(plan, snapshot_bytes, capture):
     for key, fields in off.items():
         for field in SNAPSHOT_FIELDS[key]:
             value = _need(_need(now, key, "read-back"), field, key)
-            if value != fields.get(field, snapshot[key][field]):
+            if not _same(key, field, value, fields.get(field, snapshot[key][field])):
                 raise Refused(f"{key}.{field} is not as step 7 sets it (class D off, class E untouched)")
     old = _need(now, "oldApi", "read-back")
     if _need(old, "ingress", "oldApi") is not None:
         raise Refused("Old API ingress is not closed")
+    if _need(old, "routeFlags", "oldApi") != snapshot["oldApi"]["routeFlags"]:
+        raise Refused("Old API route flags changed")
     now_jobs = _by_id(_need(now, "oldJobs", "read-back"), "read-back oldJobs")
     if set(now_jobs) != set(jobs) or any(_trigger(c, rid)["triggerType"] != "Manual" for rid, c in now_jobs.items()):
         raise Refused("Every old job must be manual while the old path is closed")
     _no_running(_cap(capture, "executions"), set(jobs), "old job")
-    return {"result": "PASS", "check": "verify-public-off", "observedAtUtc": observed}
+    return {"result": "PASS", "check": "verify-public-off", "observedAtUtc": observed, "forwardTimeUtc": observed,
+            "windowStudioOrigin": smoke.get("windowStudioOrigin")}
 
 
 # ---------------------------------------------------------------- probes (Q2, M2)
@@ -1457,7 +1521,7 @@ def _outside_rows(rows, when, observed):
 def verify_probe(plan, full_receipt, smoke_receipt, public_receipt, probe, outside):
     plan = _load_plan(plan)
     binding = _receipt(plan, full_receipt, "verify-full", "Full-stage receipt").get("dnsBinding") or {}
-    _receipt(plan, smoke_receipt, "verify-smoke", "Smoke receipt")
+    smoke = _receipt(plan, smoke_receipt, "verify-smoke", "Smoke receipt")
     observed = _utc(_receipt(plan, public_receipt, "verify-public-off", "Step-7 receipt").get("observedAtUtc"),
                     "step-7 observedAtUtc")
     if not isinstance(probe, dict) or probe.get("runId") != plan["runId"] or \
@@ -1533,25 +1597,33 @@ def verify_probe(plan, full_receipt, smoke_receipt, public_receipt, probe, outsi
         if not _net_denial(dep, afters[key]):
             raise Refused(f"{dep}: after step 7 the error is not that service's network denial")
         report[dep] = kind
-    return {"result": "PASS", "check": "probes", "outsidePairs": report, "probeExecution": exec_id}
+    last = max([_utc(o.get("atUtc"), "after atUtc") for o in afters.values()] +
+               [_utc(execution.get("startTimeUtc"), "probe start")])
+    return {"result": "PASS", "check": "probes", "outsidePairs": report, "probeExecution": exec_id,
+            "windowStudioOrigin": smoke.get("windowStudioOrigin"),
+            "forwardTimeUtc": last.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
 # ---------------------------------------------------------------- quiesce and restore (H3, M3)
-def verify_quiesce(plan, capture):
-    """H3: the departing writer is fenced. Capture: observedAtUtc, apps {api, worker, probe read-backs},
-    executions {jobId: [...]} for exactly the window jobs that still exist."""
-    plan = _load_plan(plan)
-    observed = _cap(capture, "observedAtUtc")
-    _utc(observed, "observedAtUtc")
-    reads = _by_id(_cap(capture, "apps"), "app read-back")
+def _fenced(plan, writer):
+    """H3: the departing window writer is fenced, read now. writer = {observedAtUtc, windowGroupReadback,
+    apps {api, worker, probe read-backs}, executions {jobId: [...]} for exactly the window jobs that exist}.
+    An app that reads 404 is fenced; ResourceGroupNotFound counts only when the window group itself reads
+    back ResourceGroupNotFound (a run that stopped before or at the group's creation; pre-review item 7)."""
+    observed = _cap(writer, "observedAtUtc")
+    at = _utc(observed, "writer observedAtUtc")
+    group = _readback(_cap(writer, "windowGroupReadback"), "window group")
+    group_absent = group["httpStatus"] == 404 and group["errorCode"] == "ResourceGroupNotFound"
+    reads = _by_id(_cap(writer, "apps"), "app read-back")
     targets = {_k(plan["apps"]["api"]): "containerApp", _k(plan["apps"]["worker"]): "job",
                _k(plan["probeJob"]): "job"}
     if set(reads) != set(targets):
-        raise Refused("Quiesce read-back must cover exactly the window API, worker and probe")
+        raise Refused("Writer read-back must cover exactly the window API, worker and probe")
     present_jobs = set()
     for rid, kind in targets.items():
         entry = _readback(reads[rid], rid)
-        if entry["httpStatus"] == 404 and entry["errorCode"] == "ResourceNotFound":
+        if entry["httpStatus"] == 404 and (entry["errorCode"] == "ResourceNotFound" or
+                                           (entry["errorCode"] == "ResourceGroupNotFound" and group_absent)):
             continue  # gone: fenced
         if entry["httpStatus"] != 200:
             raise Refused(f"Window writer state unknown: {rid}")
@@ -1563,8 +1635,22 @@ def verify_quiesce(plan, capture):
             if (p.get("configuration") or {}).get("triggerType") != "Manual":
                 raise Refused(f"Window job is not manual: {rid}")
             present_jobs.add(rid)
-    _no_running(_cap(capture, "executions"), present_jobs, "window")
+    _no_running(_cap(writer, "executions"), present_jobs, "window")
+    return at, observed
+
+
+def verify_quiesce(plan, capture):
+    """Rollback step 1 receipt. Capture: the writer read-back (see _fenced)."""
+    plan = _load_plan(plan)
+    _, observed = _fenced(plan, capture)
     return {"result": "PASS", "check": "verify-quiesce", "observedAtUtc": observed}
+
+
+# Forward receipts, newest last. The ones from verify-full on carry forwardTimeUtc; the ones from
+# verify-smoke on mean Studio was pointed at the window API.
+FORWARD_CHECKS = ("preflight", "what-if network", "verify-network", "what-if roles", "verify-roles",
+                  "verify-full", "verify-smoke", "verify-public-off", "probes")
+STUDIO_SWITCHED = ("verify-smoke", "verify-public-off", "probes")
 
 
 RESTORE_STAGES = ("public-restored", "old-path-proven", "studio-restored", "acr-sku-restored")
@@ -1582,9 +1668,14 @@ def verify_restore(plan, snapshot_bytes, capture):
     if stage == "public-restored":
         return out  # H3: independent of the quiesce outcome; always safe to revert
     if stage == "old-path-proven":
-        # H3: old intake re-opens only once the writer is fenced and public access is restored.
-        _receipt(plan, _cap(capture, "quiesceReceipt"), "verify-quiesce", "Quiesce receipt")
+        # H3: old intake re-opens only once public access is restored and the writer is fenced, read in
+        # this same capture, after the newest forward stage (pre-review items 1-2).
         _receipt(plan, _cap(capture, "publicReceipt"), "restore (public-restored)", "Public-restore receipt")
+        forward = _receipt(plan, _cap(capture, "forwardReceipt"), FORWARD_CHECKS, "Newest forward receipt")
+        fenced_at, _ = _fenced(plan, _cap(capture, "writer"))
+        if forward.get("forwardTimeUtc") is not None and \
+                fenced_at <= _utc(forward["forwardTimeUtc"], "forward receipt forwardTimeUtc"):
+            raise Refused("The writer read-back is older than the newest forward stage")
         _old_path_equal(snapshot, jobs, now)
         proof = _cap(capture, "oldPathProof")
         route_on = snapshot["oldApi"]["routeFlags"]["ENABLE_VIDEO_DOWNLOADS"] == "true"
@@ -1593,10 +1684,10 @@ def verify_restore(plan, snapshot_bytes, capture):
             if value == "ok" or (op == "ownerBlobRead" and value == "n/a-route-off" and not route_on):
                 continue
             raise Refused(f"Old path operation not proven: {op}")
-        # Studio still points where it did: at the window if the smoke switched it, else at the old origin.
-        smoke = capture.get("smokeReceipt")
-        expected = _receipt(plan, smoke, "verify-smoke", "Smoke receipt").get("windowStudioOrigin") \
-            if smoke is not None else snapshot["studioOrigin"]
+        # Studio still points where it did: at the window if the forward path reached verify-smoke,
+        # else at the old origin. The newest forward receipt is required, so this can't be skipped.
+        expected = forward.get("windowStudioOrigin") if forward["check"] in STUDIO_SWITCHED \
+            else snapshot["studioOrigin"]
         if now.get("studioOrigin") != expected:
             raise Refused("Studio was switched before the old path was proven (H3)")
         return out
@@ -1612,22 +1703,43 @@ def verify_restore(plan, snapshot_bytes, capture):
 
 # ---------------------------------------------------------------- teardown (H2, M5, M6)
 def _never_created(plan, capture, who):
-    """M5: proven only from the network deployment's complete operation list, read while the window
-    group still exists (the deployment lives in it)."""
+    """M5 / pre-review item 6: proven only from the window group's complete deployment history, read
+    while the group still exists (deployments live in it). Deployments must use the pinned names
+    (plan.deployments; runbook §5). Proof is either:
+    - the group has no deployment at all (nothing could have created an identity); or
+    - its only deployment is the pinned network deployment, in a terminal state, and that deployment's
+      complete operation list never targets this identity.
+    A missing listing, a nextLink, a non-terminal or unknown deployment, or DeploymentNotFound is not proof."""
+    listing = capture.get("windowDeployments")
+    if listing is None:
+        return False
+    listing = _readback(listing, "window deployments")
+    body = listing["body"] if isinstance(listing["body"], dict) else {}
+    if listing["httpStatus"] != 200 or not isinstance(body.get("value"), list) or body.get("nextLink"):
+        return False
+    deployments = _list_by_id(body["value"], "window deployments")
+    if not deployments:
+        return True
+    network = _k(plan["deployments"]["network"])
+    if set(deployments) != {network}:
+        return False
+    try:
+        state = _get(deployments[network], network, "Microsoft.Resources/deployments").get("provisioningState")
+    except Refused:
+        return False
+    if state not in ("Succeeded", "Failed", "Canceled"):
+        return False
     entry = capture.get("networkDeploymentOperations")
     if entry is None:
         return False
     entry = _readback(entry, "network deployment operations")
-    if entry["httpStatus"] == 404 and entry["errorCode"] == "DeploymentNotFound":
-        return True
-    body = entry["body"] if isinstance(entry["body"], dict) else {}
-    if entry["httpStatus"] != 200 or not isinstance(body.get("value"), list) or body.get("nextLink"):
-        return False  # incomplete or unreadable: not proof
+    ops = entry["body"] if isinstance(entry["body"], dict) else {}
+    if entry["httpStatus"] != 200 or not isinstance(ops.get("value"), list) or ops.get("nextLink"):
+        return False
     target = _k(plan["top"]["apiIdentity" if who == "api" else "workerIdentity"])
-    prefix = _k(plan["deployments"]["network"]) + "/operations/"
-    for op in body["value"]:
+    for op in ops["value"]:
         op = op if isinstance(op, dict) else {}
-        if not isinstance(op.get("id"), str) or not _k(op["id"]).startswith(prefix):
+        if not isinstance(op.get("id"), str) or not _k(op["id"]).startswith(network + "/operations/"):
             return False
         if _k((((op.get("properties") or {}).get("targetResource") or {}).get("id")) or "") == target:
             return False
@@ -1719,7 +1831,7 @@ def _codes(plan, pre_receipt):
 
 def teardown_ready(plan, pre_receipt, restore_receipt, capture):
     """Capture: windowGroupReadback, platformGroupReadback, identities, groupResources, nics, children,
-    outsideReadback, principalInventory; optional principalRecord, tableCreateRecord,
+    outsideReadback, principalInventory; optional principalRecord, tableCreateRecord, windowDeployments,
     networkDeploymentOperations."""
     plan = _load_plan(plan)
     codes = _codes(plan, pre_receipt)
@@ -1919,7 +2031,7 @@ def _bind_receipts(values, spec, plan_sha):
 
 SPECS = {"preflight": "jj", "check-whatif-network": "jjbb", "verify-network": "jrbbj",
          "check-whatif-roles": "jrjbb", "verify-roles": "jrrbbj", "verify-full": "jrj", "verify-smoke": "jrj",
-         "verify-public-off": "jbj", "verify-probe": "jrrrjj", "verify-quiesce": "jj", "verify-restore": "jbj",
+         "verify-public-off": "jrbj", "verify-probe": "jrrrjj", "verify-quiesce": "jj", "verify-restore": "jbj",
          "teardown-ready": "jrrj", "verify-gone": "jrrj", "complete": "jrrr"}
 FUNCS = {"preflight": preflight, "check-whatif-network": check_whatif_network, "verify-network": verify_network,
          "check-whatif-roles": check_whatif_roles, "verify-roles": verify_roles, "verify-full": verify_full,
