@@ -421,7 +421,7 @@ def test_uncertain_ledger_commit_is_reported_as_uncertain(world, monkeypatch):
     monkeypatch.setattr(finance_recovery, 'commit', ambiguous)
     args, d, ids, _ = world
     out = cli.settle(*ids, enable_settlement=True, deps=d)
-    assert out == {'status': 'held', 'ledger': 'uncertain',
+    assert out == {'status': 'held', 'ledger': 'uncertain', 'detail': 'AmbiguousCommit',   # round 10: the reason
                    'reason': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}
 
 

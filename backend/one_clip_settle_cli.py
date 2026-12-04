@@ -205,6 +205,9 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
                   'committed': 'ledger settled; completion was rejected (not applied); reconcile read-only; never repeat the approved settlement command; any recovery write is a separate decision',
                   'uncertain': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}[ledger]
         out = {'status': 'held', 'reason': reason, 'ledger': ledger}
+        detail = getattr(exc, 'detail', None)
+        if isinstance(detail, str) and detail:
+            out['detail'] = detail[:200]                 # round 10: which check held (fixed text only)
         finalize = getattr(exc, 'finalize', 'not_sent')
         if ledger == 'committed' and finalize == 'not_sent':
             # pre-review (round 7), L2: distinct from a 412 rejection -- the completion was never sent.

@@ -3,6 +3,7 @@
 No implementation of fetch_verified is shipped. Test sources exist only in tests.
 A UI receipt or self-consistent model output cannot authenticate a charge.
 """
+import re
 from dataclasses import dataclass
 from finance_controls import load, check_money
 from finance_recovery import receipt_key
@@ -49,6 +50,17 @@ def settle_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
         # committed (settled; a later step held), uncertain (a batch may have been sent: reconcile
         # read-only, never re-run settlement). finalize: not_sent / uncertain (completion sent, ack lost).
         held=OneClipHeld('One-clip billing held; verified evidence required')
+        # Round 10: the specific reason travels with the hold. OneClipHeld messages are fixed strings
+        # written in this code base (plus evaluator codes / HTTP statuses); any other exception is
+        # named by its type only, so no response text, key or secret can reach the result.
+        if isinstance(exc,OneClipHeld):
+            held.detail=str(exc)
+        else:
+            held.detail=type(exc).__name__
+        if held.detail=='Missing verified charge':
+            code=getattr(source,'last_code',None)
+            if isinstance(code,str) and re.fullmatch(r'[A-Z_]{1,64}',code):
+                held.detail+=': '+code
         ledger=progress['ledger']
         held.ledger='uncertain' if ledger=='sending' else ledger
         finalize=progress.get('finalize','not_sent')

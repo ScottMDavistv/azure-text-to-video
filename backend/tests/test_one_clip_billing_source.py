@@ -39,7 +39,7 @@ STATE = {}
 def event(rid, quantity=5, unit_price=0.10):
     total = round(quantity * unit_price, 9)
     return {'request_id': rid, 'endpoint_id': ONE_CLIP_MODEL, 'timestamp': stamp(-45), 'quantity': quantity,
-            'output_units': quantity, 'unit': 'second', 'unit_price': unit_price, 'percent_discount': None,
+            'output_units': quantity, 'unit': 'seconds', 'unit_price': unit_price, 'percent_discount': None,
             'cost_subtotal': total, 'cost_discount': 0, 'cost_total': total,
             'cost_estimate_nano_usd': int(round(total * 1e9))}
 

@@ -35,7 +35,9 @@ def _read_page(session, url, read_key, timeout, deadline, clock, state):
         if abandoned():
             raise CaptureFailed('Fal platform read abandoned at the deadline')
         if response.status_code != 200:
-            raise CaptureFailed('Fal platform read failed')
+            # Round 10: the HTTP status (an integer, never the body) says which read failed and why.
+            status = response.status_code if type(response.status_code) is int else 0
+            raise CaptureFailed('Fal platform read failed (HTTP %d)' % status)
         body = bytearray()
         for chunk in response.iter_content(chunk_size=1024):
             if abandoned():

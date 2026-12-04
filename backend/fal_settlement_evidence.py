@@ -26,8 +26,9 @@ from fal_provider import ONE_CLIP_MODEL
 
 ENDPOINT = ONE_CLIP_MODEL
 # Pinned Release 3 request: Wan 2.6, 5 s at 720p (profile wan26-single-5s-720p-v1).
-# Rate from the model page: $0.10 per second for 720p.
-PILOT_TERMS = {'unit': 'second', 'quantity': Decimal('5'), 'unit_price': Decimal('0.10')}
+# Rate from the model page: $0.10 per second for 720p. Unit spelled exactly as Fal's billing events
+# report it: "seconds" (live billing-events read for request 01a2348b, 2026-12-04; round 10).
+PILOT_TERMS = {'unit': 'seconds', 'quantity': Decimal('5'), 'unit_price': Decimal('0.10')}
 USAGE_WINDOW = timedelta(hours=24)       # after this, missing usage needs a human
 CLOCK_SKEW = timedelta(minutes=5)
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
