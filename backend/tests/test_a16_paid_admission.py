@@ -483,3 +483,53 @@ def test_non_ascii_or_non_canonical_segment_gets_the_typed_refusal(segments):
 def test_canonical_segment_still_accepted():
     paid_admission.require_single_segment(
         {"reservedSeconds": 5, "segments": "5", "profile": policy.WAN26_PROFILE})
+
+
+# --- L-14 (D69): drive settlement itself with the partial and genuine R3 shapes ---
+import copy
+
+
+def _settle_ledger_with(project, job, **extra):
+    rows = ledger(project, cents=100, seconds=15)
+    for key in (scope_key(project), "global:fal"):
+        rows[key]["reservedCents"] = 50
+    reservation = {"PartitionKey": "render-finance-v1", "RowKey": "reservation:" + job,
+                   "currency": "USD", "state": "reserved", "projectId": project,
+                   "reservedCents": 50}
+    reservation.update(extra)
+    rows["reservation:" + job] = reservation
+    return Table(rows)
+
+
+def _settle(table, job):
+    return settle_unique_receipt(table, job_id=job, actual_cents=50, provider_request_id="req-1",
+                                 receipt_id="rcpt-1", provider_receipt={"ok": True},
+                                 verify_provider_receipt=lambda *a: True,
+                                 submission_table=SubmissionTable(job, "req-1"))
+
+
+@pytest.mark.parametrize("extra", [
+    {"profile": policy.WAN26_PROFILE},
+    {"segments": "5"},
+    {"profile": policy.WAN26_PROFILE, "segments": "5"},
+    {"reservedSeconds": 5},
+])
+def test_settlement_refuses_partial_duration_rows_with_zero_finance_writes(extra):
+    project, job = uid(), uid()
+    table = _settle_ledger_with(project, job, **extra)
+    before = copy.deepcopy(table.records)
+    with pytest.raises((PaidAdmissionDenied, FinanceDenied)):
+        _settle(table, job)
+    assert table.transactions == 0
+    assert table.records == before
+
+
+def test_genuine_r3_row_settles_without_touching_the_seconds_ledger():
+    project, job = uid(), uid()
+    table = _settle_ledger_with(project, job)
+    seconds_before = copy.deepcopy(table.records[duration_key(project)])
+    result = _settle(table, job)
+    assert result["state"] == "settled"
+    assert table.records["reservation:" + job]["state"] == "settled"
+    assert table.records[scope_key(project)]["spentCents"] == 50
+    assert table.records[duration_key(project)] == seconds_before

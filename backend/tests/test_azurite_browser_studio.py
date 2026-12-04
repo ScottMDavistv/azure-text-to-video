@@ -524,3 +524,31 @@ def test_lost_confirmation_response_shows_the_confirmed_job_without_queuing(stud
     assert queued == []
     row = table.get_entity("video", job_id)
     assert row["status"] == "created" and row.get("dispatchAttempts") is None
+
+
+def test_cancelled_draft_is_reported_as_cancelled_without_a_queue_control(studio):
+    # L-13 (D69): a draft cancelled elsewhere was never confirmed. Read-back
+    # reports the real status and offers no queue control.
+    from azure.data.tables import UpdateMode
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Tide pools at low water")
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as created:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    job_id = created.value.json()["job_id"]
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    table.update_entity({"PartitionKey": "video", "RowKey": job_id, "status": "cancelled"},
+                        mode=UpdateMode.MERGE)
+    queued = []
+    page.on("request", lambda r: queued.append(r.url) if r.url.endswith("/queue") else None)
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/confirm")) as refused:
+        page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
+    assert refused.value.status == 409
+    expect(page.get_by_text("The server shows this job was cancelled")).to_be_visible()
+    expect(page.get_by_text("already confirmed")).to_have_count(0)
+    expect(page.get_by_role("button", name="Retry synthetic queue")).to_have_count(0)
+    expect(page.get_by_role("heading", name="Review your request")).to_have_count(0)
+    page.wait_for_timeout(500)
+    assert queued == []
+    assert table.get_entity("video", job_id)["status"] == "cancelled"
