@@ -14,13 +14,17 @@ function global:wsl {
   'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code FAKE12345 to authenticate.'
   $sc = $global:Scenario; $code = 0
   if ($mode -eq 'settle') {
+    Add-Content -LiteralPath (Join-Path $global:Work 'settle-guid.txt') -Value ([string]$args[16])
     if ($sc -eq 'settle-throws') { throw 'mock: WSL died during settle' }
     if ($sc -eq 'settle-held') { $code = 78 }
   } else {
     $evid = Win $args[12]
     if ($mode -eq 'define-reader' -and $sc -eq 'define-fail') { $code = 78 }
     if ($mode -eq 'grant-reader') {
-      if ($sc -ne 'grant-refused') { Set-Content -LiteralPath (Join-Path $evid 'b7-role-planned.txt') -Value $global:Planned }
+      $g = [string]$args[14]
+      Add-Content -LiteralPath (Join-Path $global:Work 'grant-guid.txt') -Value $g
+      if ($sc -ne 'grant-refused') { Set-Content -LiteralPath (Join-Path $evid 'b7-role-planned.txt') -Value $g }
+      if ($sc -eq 'grant-throws-after-create') { throw 'mock: host error after Azure accepted the grant' }
       if ($sc -eq 'grant-fail' -or $sc -eq 'grant-refused') { $code = 78 }
     }
     if ($mode -eq 'remove-reader') {
@@ -30,7 +34,7 @@ function global:wsl {
         'remove-fail'      { $code = 78 }
         'remove-no-closure' { }
         default {
-          $g = $global:Planned; if ($sc -eq 'closure-mismatch') { $g = '00000000-0000-4000-8000-000000000000' }
+          $g = [string]$args[13]; if ($sc -eq 'closure-mismatch') { $g = '00000000-0000-4000-8000-000000000000' }
           Set-Content -LiteralPath (Join-Path $evid 'b7-role-receipt-closed.json') -Value ('{"state": "closed", "id": "/subscriptions/x/providers/Microsoft.Authorization/roleAssignments/' + $g + '", "final_readback": "HTTP 404 RoleAssignmentNotFound (exact ID)"}')
         }
       }

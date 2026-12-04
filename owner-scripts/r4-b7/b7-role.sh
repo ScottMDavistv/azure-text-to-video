@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# R4 B7 (v13): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
+# R4 B7 (v14): the custom role "R4 B7 pilot blob writer" and Scott's deadline-bound grant of it on the
 # oneclip-pilot container ONLY. Called only by 0024-r4-b7-blob-role.ps1.
 #   b7-role.sh <show|define|grant|remove> <evidence-dir> [hours 1-4]
 # define: creates the custom role once (data actions blob read/write/add only; no control-plane
@@ -17,15 +17,20 @@ set -euo pipefail
 # v12: "<mode>-reader" works on the read-only role kind (A20.5/A12); plain modes on the writer.
 case "${1:-}" in *-reader) B7_KIND=reader;; *) B7_KIND=writer;; esac
 . "$(dirname "$0")/b7-common.sh"   # refuses any inherited environment (B7-02)
-[ $# -ge 2 ] && [ $# -le 3 ] || stop "usage: show|define|grant|remove evidence-dir [hours | expected-assignment-guid]"
-MODE=${1%-reader}; EVID=$2; HOURS=2; EXPECT=
+[ $# -ge 2 ] && [ $# -le 4 ] || stop "usage: show|define|grant|remove evidence-dir [hours [planned-guid] | expected-assignment-guid]"
+MODE=${1%-reader}; EVID=$2; HOURS=2; EXPECT=; PLANNED=
+GUID_RE='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
 case "$MODE" in show|define|grant|remove) ;; *) stop "mode must be show, define, grant or remove";; esac
 if [ "$MODE" = remove ]; then
   # v13: remove may be bound to the assignment a particular grant PLANNED; it then never touches any other.
+  [ $# -le 3 ] || stop "remove takes at most one expected assignment GUID"
   EXPECT=${3:-}
-  [ -z "$EXPECT" ] || [[ "$EXPECT" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || stop "expected assignment must be a lowercase GUID"
+  [ -z "$EXPECT" ] || [[ "$EXPECT" =~ $GUID_RE ]] || stop "expected assignment must be a lowercase GUID"
 else
   HOURS=${3:-2}
+  # v14 (A20.5 review 2): the CALLER may choose the GUID and record it for recovery BEFORE this runs.
+  PLANNED=${4:-}
+  [ -z "$PLANNED" ] || { [ "$MODE" = grant ] && [[ "$PLANNED" =~ $GUID_RE ]]; } || stop "planned assignment must be a lowercase GUID (grant only)"
 fi
 [[ "$HOURS" =~ ^[1-4]$ ]] || stop "hours must be 1 to 4"
 mkdir -p "$EVID"
@@ -92,7 +97,7 @@ P
     b7_read_assignments "$CONTAINER_SCOPE" "$LIVE" || stop "assignment read failed"
     n=$("$PY" -I -c 'import json,sys; print(sum(1 for r in json.load(open(sys.argv[1])) if r.get("principalId")==sys.argv[2]))' "$LIVE" "$OWNER")
     [ "$n" = 0 ] || stop "the owner already has $n assignment(s) at the container scope; B7 will not open a window over existing access"
-    guid=$("$PY" -I -c 'import uuid; print(uuid.uuid4())')
+    guid=${PLANNED:-$("$PY" -I -c 'import uuid; print(uuid.uuid4())')}
     id=$CONTAINER_SCOPE/providers/Microsoft.Authorization/roleAssignments/$guid
     deadline=$(date -u -d "+$HOURS hours" +%Y-%m-%dT%H:%M:%SZ)
     b7_write_receipt state planned id "$id" deadline "$deadline" role "$roleid"
@@ -117,9 +122,20 @@ P
       if [ ! -f "$RECEIPT" ]; then
         # Already closed earlier? Only a closure record for exactly this ID counts.
         rec=$(grep -l "\"$want\"" "$STATE"/role-receipt-closed-*.json 2>/dev/null | tail -1 || true)
-        [ -n "$rec" ] || stop "no open receipt and no closure record for the planned assignment $EXPECT"
-        cp "$rec" "$EVID/b7-role-receipt-closed.json"
-        say "planned assignment $EXPECT was already closed: $(basename "$rec")"; exit 0
+        if [ -n "$rec" ]; then
+          cp "$rec" "$EVID/b7-role-receipt-closed.json"
+          say "planned assignment $EXPECT was already closed: $(basename "$rec")"; exit 0
+        fi
+        # v14: never recorded. grant writes its receipt BEFORE create under the shared lock, so the
+        # assignment can exist only if something else made it; prove absence by exact ID.
+        st=$(b7_get_assignment_settled "$want" "$LIVE")
+        [ "$st" = absent ] || stop "planned assignment $EXPECT has no receipt and reads $st by exact ID; reconcile by hand (do not re-run settlement)"
+        "$PY" -I -c 'import json,sys,datetime
+r={"state":"closed","prior_state":"never_created","id":sys.argv[2],
+   "closed":datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+   "final_readback":"HTTP 404 RoleAssignmentNotFound (exact ID); no receipt was ever written"}
+json.dump(r,open(sys.argv[1],"w"))' "$EVID/b7-role-receipt-closed.json" "$want"
+        say "planned assignment $EXPECT was never created (confirmed RoleAssignmentNotFound)"; exit 0
       fi
       [ "$(pyfield "$RECEIPT" id)" = "$want" ] || stop "the open receipt is not the planned assignment $EXPECT; not touching it"
     fi

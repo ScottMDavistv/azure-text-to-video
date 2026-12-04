@@ -3,10 +3,13 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B2=$(ls /home/claude/b7/r4-b7-backend-9e78d98.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
+B2=$(ls /home/claude/b7/r4-b7-backend-9b3fda7.tar.gz); S2=$(sha256sum $B2 | cut -d' ' -f1)   # A20.5 settle bundle
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
+# Sandbox setup is (re)created here, so a restarted machine needs nothing by hand.
+mkdir -p $D; chmod 777 $D
+cp /tmp/b7tls/ca.crt /usr/local/share/ca-certificates/b7-test-ca.crt 2>/dev/null && update-ca-certificates >/dev/null 2>&1
 reset() {
   rm -rf "$H/r4-b7" "$H/r4-b7-reader" "$H/.r4-b7-window.lock" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn" "$D/arm-calls" "$D/after-delete"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
   /usr/bin/python3 - "$A" <<'P'
@@ -233,15 +236,15 @@ settle_tty() {   # types the keys only once the hidden prompt is reached (as Sco
       [ -f $D/settle-done ] && exit 0
       if grep -q "== settle (A20.5" $D/e/b7-run-log.txt 2>/dev/null && pgrep -f one_clip_settle_cli.py >/dev/null; then
         sleep 4; printf '%s\n' 'kbill-id:BILLSECRETxyz'; sleep 1; printf '%s\n' 'kreq-id:REQSECRETxyz'; sleep 2; exit 0; fi
-      sleep 1; done ) | timeout 900 script -qec "runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e; echo rc=\$?; touch $D/settle-done" /dev/null 2>&1
+      sleep 1; done ) | timeout 900 script -qec "runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e ${1:-00000000-0000-4000-8000-000000000000}; echo rc=\$?; touch $D/settle-done" /dev/null 2>&1
 }
-reset; out=$(timeout 300 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e </dev/null 2>&1; echo "rc=$?")
+reset; out=$(timeout 300 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e 00000000-0000-4000-8000-000000000000 </dev/null 2>&1; echo "rc=$?")
 check "S1 settle without a terminal stops before anything" '[[ "$out" == *"needs an interactive console"* ]] && [[ "$out" == *"rc=78"* ]]'
 reset; out=$(settle_tty)
 check "S2 settle with no reader window stops before the Python step" '[[ "$out" == *"settle needs the active window grant"* ]] && [[ "$out" != *"== settle (A20.5"* ]]'
 reset; role define >/dev/null; role grant >/dev/null; role define-reader >/dev/null; out=$(settle_tty)
 check "S3 a WRITER window does not satisfy settle" '[[ "$out" == *"settle needs the active window grant"* ]]'
-reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; out=$(settle_tty)
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); out=$(settle_tty $pg)
 res=$(cat $D/e/b7-settle-result.json 2>/dev/null)
 check "S4 with the reader window: settle runs the pinned CLI and holds offline (storage unreachable)" '[[ "$out" == *"== settle (A20.5"* ]] && [[ "$res" == *"\"status\": \"held\""* ]] && [[ "$out" == *"rc=78"* ]]'
 check "S4 the typed keys appear nowhere: screen, run log, result" '[[ "$out" != *BILLSECRET* ]] && [[ "$out" != *REQSECRET* ]] && ! grep -rq "BILLSECRET\|REQSECRET" $D/e'
@@ -264,7 +267,7 @@ rm -f $D/e/b7-role-receipt-closed.json
 out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e $g 2>&1; echo "rc=$?")
 check "L5 the same planned GUID again: already closed, closure record re-supplied, exit 0" '[[ "$out" == *"already closed"* ]] && [[ "$out" == *"rc=0"* ]] && grep -q "$g" $D/e/b7-role-receipt-closed.json'
 out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e 11111111-2222-4333-8444-555555555555 2>&1; echo "rc=$?")
-check "L6 a planned GUID with no receipt and no closure record is not reported as cleaned" '[[ "$out" == *"no open receipt and no closure record"* ]] && [[ "$out" == *"rc=78"* ]]'
+check "L6 a planned GUID never recorded is proven absent by exact ID and closed as never_created" '[[ "$out" == *"was never created (confirmed RoleAssignmentNotFound)"* ]] && [[ "$out" == *"rc=0"* ]] && grep -q "never_created" $D/e/b7-role-receipt-closed.json && grep -q "11111111-2222-4333-8444-555555555555" $D/e/b7-role-receipt-closed.json'
 out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e NOT-A-GUID 2>&1; echo "rc=$?")
 check "L7 a malformed planned GUID is refused" '[[ "$out" == *"lowercase GUID"* ]] && [[ "$out" == *"rc=78"* ]]'
 reset; role define >/dev/null
@@ -273,6 +276,22 @@ out=$(role define-reader; echo "rc=$?")
 check "L8 one lock for both kinds: a reader step waits out (refuses) while any B7 step holds it" '[[ "$out" == *"another B7 run is in progress"* ]] && [[ "$out" == *"rc=78"* ]]'
 sleep 19
 check "L9 settle carries the window deadline into the CLI (--not-after)" 'grep -q -- "--not-after \"\$WINDOW_DEADLINE\"" /home/claude/b7/b7-wsl.sh'
+
+# --- v14 (A20.5 review 2 Mediums): caller-chosen GUID recorded before grant; settle bound to it ---
+reset; role define-reader >/dev/null
+G=abcdef01-2345-4678-89ab-cdef01234567
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh grant-reader $D/e 1 $G 2>&1; echo "rc=$?")
+rid=$(/usr/bin/python3 -c "import json;print(json.load(open('$H/r4-b7-reader/role-receipt.json'))['id'])" 2>/dev/null)
+check "G1 grant uses the caller's planned GUID (receipt, planned file and Azure ID all equal it)" '[[ "$out" == *"rc=0"* ]] && [ "${rid##*/}" = "$G" ] && [ "$(cat $D/e/b7-role-planned.txt)" = "$G" ] && [ "$(n_assign)" = 1 ]'
+out=$(settle_tty 00000000-0000-4000-8000-000000000000)
+check "G2 settle refuses a reader grant that is not the one this window planned" '[[ "$out" == *"not the one this window planned"* ]] && [[ "$out" != *"== settle (A20.5"* ]]'
+runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e $G >/dev/null 2>&1
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh grant-reader $D/e 1 NOT-A-GUID 2>&1; echo "rc=$?")
+check "G3 a malformed planned GUID is refused before anything" '[[ "$out" == *"planned assignment must be a lowercase GUID"* ]] && [[ "$out" == *"rc=78"* ]] && [ ! -f $H/r4-b7-reader/role-receipt.json ]'
+out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh remove-reader $D/e $G extra 2>&1; echo "rc=$?")
+check "G4 remove takes at most one expected GUID" '[[ "$out" == *"at most one expected assignment GUID"* ]] && [[ "$out" == *"rc=78"* ]]'
+out=$(timeout 300 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh preflight $B $S $D/a10.mp4 $D/e $G </dev/null 2>&1; echo "rc=$?")
+check "G5 a planned GUID is refused for preflight/collect" '[[ "$out" == *"only for settle"* ]] && [[ "$out" == *"rc=78"* ]]'
 
 echo "TOTAL pass=$pass fail=$fail"
 [ "$fail" = 0 ]   # Low (review 1): any failed assertion makes the suite exit nonzero

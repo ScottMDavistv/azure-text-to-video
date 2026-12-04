@@ -129,3 +129,21 @@
   - backend `test_one_clip_settle_pins.py` 30/30, including the reviewer's consistent-drift reproduction, which fails on a9916de; full backend suite 2028 passed, 85 skipped;
   - `test-runners.sh`, full exact-head transcript;
   - watchers: `r4-a20-settle-mocktest` 25/25 and `r4-b7-mocktest` 29/29.
+
+## v14 (A20.5 review 2 on d230cd6: REQUEST CHANGES; all findings addressed)
+- **High, the exact rows of the final writes are bound (backend `9b3fda7`; bundle sha256 `c51815fa4f53982079e7e77b46d98d99b731732579d442dd81311f8df20047bb`):**
+  - `finance_recovery.settle_unique_receipt(binding_check=)` validates the exact reservation and project rows that the atomic batch is built from and writes against (their ETags). It runs immediately before the batch is sent: the reservation must belong to this job and project, the project row must be this project's, and the window is re-checked.
+  - `paid_job_finalization.finalize_paid_job(expect=)` validates the exact job row it completes or replays (and that row's ETag): the pinned artifact and request, this scope, and the settled receipt key, request and amount. The window is re-checked.
+- **Medium, the time budget covers the reads:**
+  - `capture(deadline=)` gives each page only the remaining time (at most 30 seconds) and starts no page after the budget is spent. Reads end before the write margin.
+  - The CLI reports the ledger outcome: `not_written`, `committed` (a later step held) or `uncertain` (reconcile read-only before any retry).
+- **Medium, per-run binding in 0025:**
+  - Each run gets an exclusive evidence folder (`a20-settle-<time>-<random>`, created without -Force).
+  - 0025 chooses the reader assignment GUID and writes it to `CLEANUP-PENDING.txt` before the grant call. It then passes it to grant (`b7-role.sh grant-reader <evid> <hours> <guid>`), to settle (`b7-wsl.sh settle … <guid>`, which refuses any other active reader grant) and to remove and its closure check.
+  - `finally` always cleans up from that GUID. A GUID that was never created is proven absent by exact ID and closed as `never_created`.
+  - `-RemoveOnly` requires `-AssignmentId`.
+- **Low:** the pinned-request test parses both endpoint URLs and requires exactly the pinned `request_id`.
+- **Offline results:**
+  - backend `test_one_clip_settle_pins.py` 37/37 (the reviewer's reproductions fail on 9e78d98); full backend suite 2035 passed, 85 skipped;
+  - `test-runners.sh` 98/98 at the exact head;
+  - watchers: `r4-a20-settle-mocktest` 27/27 (adds grant-throws-after-create and remove-only-without-id) and `r4-b7-mocktest` 29/29.

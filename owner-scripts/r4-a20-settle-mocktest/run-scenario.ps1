@@ -15,6 +15,7 @@ switch ($Scenario) {
   'remove-only-no-approve' { & $script -RemoveOnly -AssignmentId $g }
   'assignment-without-removeonly' { & $script -Approve 'SETTLE-A10-WINDOW' -AssignmentId $g }
   'bad-assignment' { & $script -Approve 'SETTLE-A10-WINDOW' -RemoveOnly -AssignmentId 'NOT-A-GUID' }
+  'remove-only-without-id' { & $script -Approve 'SETTLE-A10-WINDOW' -RemoveOnly }
   default         { & $script -Approve 'SETTLE-A10-WINDOW' }
 }
 exit $LASTEXITCODE

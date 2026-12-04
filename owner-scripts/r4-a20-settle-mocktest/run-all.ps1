@@ -26,15 +26,17 @@ $all = 'define-reader,grant-reader,settle,remove-reader'
 $g = '9db3778e-3f07-45e0-b74d-35b876bf702c'
 # scenario, expected exit, expected wsl modes in order ('' = wsl never called), expected remove binding, CLEANUP-PENDING left?
 $cases = @(
-  @('ok', 0, $all, $g, $false), @('hours-2', 0, $all, $g, $false), @('settle-held', 78, $all, $g, $false),
-  @('settle-throws', 1, 'define-reader,grant-reader,settle,remove-reader', $g, $false),
-  @('remove-reconcile', 75, $all, $g, $true), @('remove-fail', 78, $all, $g, $true),
-  @('remove-no-closure', 78, $all, $g, $true), @('closure-mismatch', 78, $all, $g, $true),
+  @('ok', 0, $all, 'planned', $false), @('hours-2', 0, $all, 'planned', $false), @('settle-held', 78, $all, 'planned', $false),
+  @('settle-throws', 1, $all, 'planned', $false),
+  @('remove-reconcile', 75, $all, 'planned', $true), @('remove-fail', 78, $all, 'planned', $true),
+  @('remove-no-closure', 78, $all, 'planned', $true), @('closure-mismatch', 78, $all, 'planned', $true),
   @('define-fail', 78, 'define-reader', '', $false),
-  @('grant-fail', 78, 'define-reader,grant-reader,remove-reader', $g, $false),
-  @('grant-refused', 78, 'define-reader,grant-reader', '', $false),
+  @('grant-fail', 78, 'define-reader,grant-reader,remove-reader', 'planned', $false),
+  @('grant-refused', 78, 'define-reader,grant-reader,remove-reader', 'planned', $false),
+  @('grant-throws-after-create', 1, 'define-reader,grant-reader,remove-reader', 'planned', $false),
   @('remove-only', 0, 'remove-reader', $g, $false), @('remove-only-no-bundle-no-a10', 0, 'remove-reader', $g, $false),
-  @('remove-only-no-approve', 64, '', '', $false), @('assignment-without-removeonly', 64, '', '', $false), @('bad-assignment', 1, '', '', $false),
+  @('remove-only-no-approve', 64, '', '', $false), @('remove-only-without-id', 64, '', '', $false),
+  @('assignment-without-removeonly', 64, '', '', $false), @('bad-assignment', 1, '', '', $false),
   @('no-approve', 64, '', '', $false), @('wrong-approve', 64, '', '', $false), @('hours-3', 1, '', '', $false),
   @('role-tampered', 78, '', '', $false), @('common-tampered', 78, '', '', $false), @('wsl-tampered', 78, '', '', $false),
   @('bundle-tampered', 78, '', '', $false), @('a10-wrong-bytes', 78, '', '', $false)
@@ -46,16 +48,16 @@ foreach ($c in $cases) {
   $ps = Join-Path $work 'Powershell Scripts'; New-Item -ItemType Directory -Path (Join-Path $ps 'r4-b7') -Force | Out-Null
   New-Item -ItemType Directory -Path (Join-Path $work 'pilot-output') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0025-r4-a20-settle-window.ps1') -Destination $ps
-  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-wsl.sh', 'r4-b7-backend-9e78d98.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
+  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-wsl.sh', 'r4-b7-backend-9b3fda7.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
   $a10 = Join-Path $work 'pilot-output\r3-a10-paid-bedab896.mp4'
   Copy-Item -LiteralPath $a10Real -Destination $a10
   switch ($name) {
     'role-tampered'   { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
     'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
     'wsl-tampered'    { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-wsl.sh') -Value '# extra' }
-    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-9e78d98.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-9e78d98.tar.gz'), $b) }
+    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-9b3fda7.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-9b3fda7.tar.gz'), $b) }
     'a10-wrong-bytes' { $b = [IO.File]::ReadAllBytes($a10); $b[5000] = $b[5000] -bxor 1; [IO.File]::WriteAllBytes($a10, $b) }
-    'remove-only-no-bundle-no-a10' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-9e78d98.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-wsl.sh'); Remove-Item -LiteralPath $a10 }
+    'remove-only-no-bundle-no-a10' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-9b3fda7.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-wsl.sh'); Remove-Item -LiteralPath $a10 }
   }
   $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Scenario {1} -Work "{2}"' -f (Join-Path $here 'run-scenario.ps1'), $name, $work
   $out = Join-Path $results "$name.txt"
@@ -69,7 +71,14 @@ foreach ($c in $cases) {
   if (Test-Path -LiteralPath (Join-Path $work 'az-called.txt')) { $problems += 'az was called' }
   $expFile = Join-Path $work 'remove-expect.txt'
   $exp = ''; if (Test-Path -LiteralPath $expFile) { $exp = (@(Get-Content -LiteralPath $expFile) -join ',').Trim() }
-  if ($exp -ne $wantExpect) { $problems += "remove bound to '$exp', expected '$wantExpect'" }
+  $grantGuid = ''; $gf = Join-Path $work 'grant-guid.txt'; if (Test-Path -LiteralPath $gf) { $grantGuid = (@(Get-Content -LiteralPath $gf) -join ',').Trim() }
+  if ($wantExpect -eq 'planned') {
+    # the run's own GUID: chosen by 0025, passed to grant, and the ONLY one removed (and settled on)
+    if ($grantGuid -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $problems += "grant GUID '$grantGuid'" }
+    if ($exp -ne $grantGuid) { $problems += "remove bound to '$exp', grant planned '$grantGuid'" }
+    $sf = Join-Path $work 'settle-guid.txt'
+    if (Test-Path -LiteralPath $sf) { $sg = (Get-Content -LiteralPath $sf -Raw).Trim(); if ($sg -ne $grantGuid) { $problems += "settle bound to '$sg', grant planned '$grantGuid'" } }
+  } elseif ($exp -ne $wantExpect) { $problems += "remove bound to '$exp', expected '$wantExpect'" }
   $pend = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Recurse -Filter 'CLEANUP-PENDING.txt' -ErrorAction SilentlyContinue).Count -gt 0
   if ($pend -ne $wantPending) { $problems += "CLEANUP-PENDING present=$pend, expected $wantPending" }
   if ($wantModes) {
@@ -82,20 +91,20 @@ foreach ($c in $cases) {
       $ca = @($call.TrimEnd() -split "\r?\n")
       $m = $ca[11]
       if ($m -eq 'settle') {
-        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-wsl.sh" -or $ca[12] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-9e78d98.tar.gz" -or
-            $ca[13] -cne 'b011b4f72b934608d77a98f09a19c9b394e1f76435df87f6f28d11d00ff32faf' -or $ca[14] -cne "$ws/pilot-output/r3-a10-paid-bedab896.mp4" -or
-            $ca[15] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a20-settle-") + '\d{8}-\d{6}/3-settle$') -or $ca.Count -ne 16) { $problems += "settle args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
+        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-wsl.sh" -or $ca[12] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-9b3fda7.tar.gz" -or
+            $ca[13] -cne 'c51815fa4f53982079e7e77b46d98d99b731732579d442dd81311f8df20047bb' -or $ca[14] -cne "$ws/pilot-output/r3-a10-paid-bedab896.mp4" -or
+            $ca[15] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a20-settle-") + '\d{8}-\d{6}-[0-9a-f]{8}/3-settle$') -or $ca.Count -ne 17) { $problems += "settle args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
       } else {
-        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-role.sh" -or $ca[12] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a20-settle-") + '\d{8}-\d{6}/\d-\w+$')) { $problems += "role args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
-        if ($m -eq 'grant-reader') { $h = '1'; if ($name -eq 'hours-2') { $h = '2' }; if ($ca.Count -ne 14 -or $ca[13] -cne $h) { $problems += "grant hours '$($ca[13])' expected '$h'" } }
-        elseif ($m -eq 'remove-reader') { if ($ca.Count -ne 14 -or $ca[13] -cne $g) { $problems += "remove not bound to the planned GUID: '$($ca[13])'" } }
+        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-role.sh" -or $ca[12] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a20-settle-") + '\d{8}-\d{6}-[0-9a-f]{8}/\d-\w+$')) { $problems += "role args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
+        if ($m -eq 'grant-reader') { $h = '1'; if ($name -eq 'hours-2') { $h = '2' }; if ($ca.Count -ne 15 -or $ca[13] -cne $h) { $problems += "grant args: hours '$($ca[13])' expected '$h', count $($ca.Count)" } }
+        elseif ($m -eq 'remove-reader') { $wantG = $g; if ($wantExpect -eq 'planned') { $wantG = $grantGuid }; if ($ca.Count -ne 14 -or $ca[13] -cne $wantG) { $problems += "remove not bound to the planned GUID: '$($ca[13])'" } }
         elseif ($ca.Count -ne 13) { $problems += "$m arg count $($ca.Count)" }
       }
     }
     $root = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Directory -Filter 'a20-settle-*')
     if ($root.Count -ne 1) { $problems += 'evidence root missing' } else {
       $sum = Get-Content -LiteralPath (Join-Path $root[0].FullName 'window-summary.txt') -Raw
-      if ($sum -notmatch ('b7-role.sh=' + '40bb8f7e8ef9ba53a142a6373c09c5dbd85baab91abb2b438d073870fab70db2')) { $problems += 'summary lacks full pins' }
+      if ($sum -notmatch ('b7-role.sh=' + '53ee6e03367d3648ae74cedbc917c79acda2eb4746bd880f4755923f281c2c80')) { $problems += 'summary lacks full pins' }
       foreach ($lg in @(Get-ChildItem -LiteralPath $root[0].FullName -Recurse -File)) { if ((Get-Content -LiteralPath $lg.FullName -Raw) -match 'FAKE12345|devicelogin') { $problems += "device code saved in $($lg.Name)" } }
     }
     if (-not ((Get-Content -LiteralPath $out -Raw) -match 'FAKE12345')) { $problems += 'device code not shown on screen' }
