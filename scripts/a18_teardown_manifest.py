@@ -372,6 +372,18 @@ def _journal(plan, journal):
                 raise Refused(f"Run journal entry {i} reconciles an attempt with no unknown outcome pending (R5-01)")
             done = pending[aid]["detail"]
             known_op = done.get("operationId")
+            # Round-9 pre-review H-1: a terminal reconcile records the operation's terminal status, so a failed
+            # delete can be retried and a succeeded one can't be repeated.
+            if disposition == "terminal" and detail.get("operationStatus") not in TERMINAL_OPERATION:
+                raise Refused(f"Run journal entry {i}: a terminal reconcile records operationStatus"
+                              " Succeeded, Failed or Canceled (H-1)")
+            ev0 = detail.get("activityLogEvent")
+            if ev0 is not None and (not isinstance(ev0, dict) or ev0.get("clientRequestId") != aid or
+                                    ev0.get("operationId") != detail.get("operationId") or
+                                    detail.get("activityLogSha256") != canonical_sha(ev0) or
+                                    ev0.get("status") != detail.get("operationStatus")):
+                raise Refused(f"Run journal entry {i}: the activity-log event must be this attempt's, for the named"
+                              " operation, with the recorded status (M-2)")
             if disposition == "terminal" and known_op is not None and detail.get("operationId") != known_op:
                 raise Refused(f"Run journal entry {i}: a terminal reconcile names a different operation than its"
                               " attempt (M-1)")
@@ -2966,12 +2978,13 @@ def _attempt_failed(journal, aid):
         if d.get("attemptId") != aid or e["phase"] != "done":
             continue
         if e["kind"] == "reconcile":
-            ev = d.get("activityLogEvent") or {}
-            if d.get("disposition") == "not-sent" or ev.get("status") in ("Failed", "Canceled"):
+            if d.get("disposition") == "not-sent":
                 out = True
             elif d.get("disposition") == "observed":
                 out = d.get("observedState") == "not-applied"
-            else:
+            elif d.get("operationStatus") in ("Failed", "Canceled") and "executionId" not in d:
+                out = True
+            elif d.get("operationStatus") == "Succeeded" or "executionId" in d:
                 out = False
         elif e.get("outcome") == "ok":
             out = False
@@ -2980,7 +2993,7 @@ def _attempt_failed(journal, aid):
     return out
 
 
-def _target_state(plan, kind, target, readback, tear):
+def _target_state(plan, kind, target, readback, tear, pages=None):
     """owned | held | absent | unknown for a delete target, by the rules teardown-ready applies."""
     try:
         entry = _readback(readback, target)
@@ -2994,9 +3007,17 @@ def _target_state(plan, kind, target, readback, tear):
             if _k(target) != _k(plan["windowGroup"]) or _k(str(entry["body"].get("id") or "")) != _k(target):
                 return "unknown"
             _owned_tags(entry["body"].get("tags"), plan, target)
-            return "owned"
         except Refused:
             return "unknown"
+        # Round-9 pre-review M-1: the group's members are re-listed right before the delete (a complete page
+        # chain), and every member is one the teardown receipt reconciled.
+        try:
+            members = [{"id": x} for p in pages or [] for x in (p.get("ids") or [])]
+            _bound_chain(pages, f"{ARM}{plan['windowGroup']}/resources", members, "fresh group listing")
+        except Refused:
+            return "unknown"
+        allowed = {_k(x) for x in tear.get("deletionSet") or []}
+        return "owned" if all(_k(x["id"]) in allowed for x in members) else "held"
     scopes = {_k(v): k for k, v in plan["dataScopes"].items()}
     scope_kind = scopes.get(_k(target))
     return _classify_outside(plan, _k(target), entry, None, "grant" if kind == "delete-grant" else scope_kind,
@@ -3045,7 +3066,7 @@ def pre_dispatch(plan, capture):
         fresh = capture.get("targetRead")
         if not isinstance(fresh, dict) or not entries or \
                 not entries[-1]["at"] < _utc(fresh.get("observedAtUtc"), "targetRead observedAtUtc") <= at or \
-                _target_state(plan, intent["kind"], target, fresh.get("readback"), tear) != "owned":
+                _target_state(plan, intent["kind"], target, fresh.get("readback"), tear, fresh.get("listingPages")) != "owned":
             raise Refused("A delete needs a fresh read showing this exact target is still this run's (R8-01)")
     elif intent["kind"] == "old-reopen":
         # R8-02: only the snapshot's exact old API and old jobs can be reopened.
@@ -3062,7 +3083,8 @@ def pre_dispatch(plan, capture):
             raise Refused("The reopen is not authorized by the current gate: its record must follow the gate's head"
                           " and observation, with only reopen work since (R7-02)")
         if any(e["kind"] == "old-reopen" and e["phase"] == "intent" and
-               _attempt_failed(since, e["detail"]["attemptId"]) is not False for e in since):
+               _attempt_failed(since, e["detail"]["attemptId"]) is not False for e in since) or \
+                any(e["kind"] == "old-reopen" and e["phase"] == "done" and e.get("outcome") != "ok" for e in since):
             raise Refused("A reopen under this gate failed or is unresolved: re-fence and take a new gate (R8-02, D87 Q2)")
     if intent["kind"] in DESTRUCTIVE | {"old-reopen"} and \
             intent["detail"].get("authorizationSha256") != canonical_sha(capture.get("authorization")):

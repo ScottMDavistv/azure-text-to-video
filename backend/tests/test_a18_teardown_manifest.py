@@ -508,10 +508,13 @@ def journal(*steps, run=RUN):
             detail["attemptId"] = unknown_by_target.get(detail.get("target"), "none")
         if kind == "reconcile" and detail.get("disposition") == "terminal" and "operationId" not in detail:
             detail["operationId"] = f"op-{detail['attemptId']}"
+        if kind == "reconcile" and detail.get("disposition") == "terminal":
+            ev = detail.get("activityLogEvent")
+            detail.setdefault("operationStatus", ev.get("status") if isinstance(ev, dict) else "Succeeded")
         if kind == "reconcile" and detail.get("disposition") == "terminal" and "activityLogEvent" not in detail \
                 and "activityLogSha256" not in detail:  # convenience: the matching terminal event (R6-01, R7-05)
             detail["activityLogEvent"] = {"clientRequestId": detail["attemptId"],
-                                          "operationId": detail["operationId"], "status": "Succeeded"}
+                                          "operationId": detail["operationId"], "status": detail["operationStatus"]}
             detail["activityLogSha256"] = m.canonical_sha(detail["activityLogEvent"])
         e = {"seq": i, "kind": kind, "phase": phase, "atUtc": at, "detail": detail, "prevSha256": prev}
         if phase == "done":
@@ -1556,8 +1559,12 @@ def fresh_read(plan, rid, at="2026-12-04T12:44:30Z"):
     reads = tear_capture(plan)["outsideReadback"]
     hit = next((v for k, v in reads.items() if k.lower() == rid.lower()), None)
     if hit is None:
-        hit = rb(200, body=arm(plan["windowGroup"], "group", {})) if rid.lower() == plan["windowGroup"].lower() \
-            else rb(404, "ResourceNotFound")
+        if rid.lower() == plan["windowGroup"].lower():
+            cap = tear_capture(plan)
+            return {"observedAtUtc": at, "readback": rb(200, body=arm(plan["windowGroup"], "group", {})),
+                    "listingPages": listing_pages(cap)["groupResources"]}
+        else:
+            hit = rb(404, "ResourceNotFound")
     return {"observedAtUtc": at, "readback": hit}
 
 
@@ -1571,8 +1578,9 @@ def pre_dispatch_auto(plan, cap):
         cap["intent"] = dict(intent, detail=dict(intent["detail"], authorizationSha256=m.canonical_sha(cap["authorization"])))
     if isinstance(intent, dict) and intent.get("kind") in m.DESTRUCTIVE and "targetRead" not in cap:
         last = cap["journal"]["entries"][-1]["atUtc"] if cap["journal"]["entries"] else "2026-12-04T00:00:00Z"
-        at = max(last, "2026-12-04T12:44:30Z")
-        at = at if at < intent["atUtc"] else intent["atUtc"]
+        import datetime as _dt
+        t = _dt.datetime.strptime(max(last, "2026-12-04T12:44:29Z"), "%Y-%m-%dT%H:%M:%SZ") + _dt.timedelta(seconds=1)
+        at = min(t.strftime("%Y-%m-%dT%H:%M:%SZ"), intent["atUtc"])
         cap["targetRead"] = fresh_read(plan, str(intent["detail"].get("target")), at)
     return m.pre_dispatch(plan, cap)
 
@@ -3254,11 +3262,11 @@ def test_r7_05_recovered_operation_evidence_is_the_matching_terminal_event(plan)
     for bad in ({"clientRequestId": "other", "operationId": "op-1", "status": "Succeeded"},
                 {"clientRequestId": "a1", "operationId": "op-2", "status": "Succeeded"},
                 {"clientRequestId": "a1", "operationId": "op-1", "status": "Accepted"}):
-        journal_refuses(plan, case(bad), "R7-05")
+        journal_refuses(plan, case(bad), "R7-05|M-2|H-1")
     ev = {"clientRequestId": "a1", "operationId": "op-1", "status": "Failed"}
     tampered = case(ev)
     tampered[-1][4]["activityLogSha256"] = "0" * 64
-    journal_refuses(plan, tampered, "R7-05")
+    journal_refuses(plan, tampered, "R7-05|M-2")
     assert not m._unresolved(m._journal(plan, journal(*case(ev)))[0])
 
 
@@ -3450,3 +3458,59 @@ def test_r9_intents_carry_their_authorizing_receipt_digest(plan, pre, studio):
         m.pre_dispatch(plan, {"journal": journal(*full), "authorization": receipt, "intent": dict(
             intent, detail=dict(intent["detail"], authorizationSha256=m.canonical_sha(receipt)))})
     assert pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent})["result"] == "PASS"
+
+
+# --- Round-9 pre-review (fresh agent on aebfb36): H-1, M-1, M-2, M-3 ---------------------------------------------
+
+def test_prereview9_h1_a_failed_delete_can_be_retried(plan, pre, studio):
+    full = forward_steps(plan) + rollback_steps()
+    tear = tear_capture(plan)
+    tear["journal"] = journal(*full)
+    receipt = tear_receipt(plan, pre, studio, tear)
+    grant = receipt["deleteInOrder"][0]
+    def after(status):
+        return full + mut("delete-grant", "2026-12-04T12:45:00Z", "2026-12-04T12:46:00Z", outcome="unknown",
+                          detail={"target": grant, "sendState": "sent", "operationId": "op-g1",
+                                  "authorizationSha256": m.canonical_sha(receipt)}) + \
+            [("reconcile", "done", "2026-12-04T12:47:00Z", "ok", {"target": grant, "readSha256": "c" * 64,
+              "disposition": "terminal", "operationId": "op-g1", "operationStatus": status})]
+    retry = {"kind": "delete-grant", "atUtc": "2026-12-04T12:49:00Z", "detail": {"target": grant, "attemptId": "g2"}}
+    assert pre_dispatch_auto(plan, {"journal": journal(*after("Failed")), "authorization": receipt,
+                                    "intent": retry})["result"] == "PASS"
+    with pytest.raises(m.Refused, match="R8-01"):
+        pre_dispatch_auto(plan, {"journal": journal(*after("Succeeded")), "authorization": receipt, "intent": retry})
+    journal_refuses(plan, after(None), "H-1")
+
+
+def test_prereview9_m1_a_group_delete_relists_the_group(plan, pre, studio):
+    full = forward_steps(plan) + rollback_steps()
+    tear = tear_capture(plan)
+    tear["journal"] = journal(*full)
+    receipt = tear_receipt(plan, pre, studio, tear)
+    intent = {"kind": "delete-group", "atUtc": "2026-12-04T12:55:00Z",
+              "detail": {"target": plan["windowGroup"], "attemptId": "grp"}}
+    assert pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent})["result"] == "PASS"
+    stranger = fresh_read(plan, plan["windowGroup"])
+    stranger["listingPages"][0]["ids"].append(plan["windowGroup"] + "/providers/Microsoft.Storage/storageAccounts/foreign")
+    stranger["listingPages"][0]["count"] += 1
+    with pytest.raises(m.Refused, match="R8-01"):
+        pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent, "targetRead": stranger})
+    bare = fresh_read(plan, plan["windowGroup"])
+    del bare["listingPages"]
+    with pytest.raises(m.Refused, match="R8-01"):
+        pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent, "targetRead": bare})
+
+
+def test_prereview9_m3_no_reopen_after_a_reopen_that_did_not_end_ok(plan):
+    public = r_restore(plan, "public-restored")
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    gate = r_gate(plan, public, steps)
+    gated = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate)})] + \
+        mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z", outcome="unknown",
+            detail={"authorizationSha256": m.canonical_sha(gate), "sendState": "sent"}) + \
+        [("reconcile", "done", "2026-12-04T12:14:00Z", "ok",
+          {"target": target("old-reopen"), "readSha256": "c" * 64, "disposition": "terminal"})]
+    with pytest.raises(m.Refused, match="R8-02"):
+        pre_dispatch_auto(plan, {"journal": journal(*gated), "authorization": gate, "intent": {
+            "kind": "old-reopen", "atUtc": "2026-12-04T12:15:00Z",
+            "detail": {"target": plan["rollback"]["oldJobs"][0], "attemptId": "r-2"}}})
