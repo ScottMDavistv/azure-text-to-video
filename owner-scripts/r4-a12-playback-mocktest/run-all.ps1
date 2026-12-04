@@ -46,13 +46,13 @@ foreach ($c in $cases) {
   if (Test-Path $work) { Remove-Item -LiteralPath $work -Recurse -Force }
   $ps = Join-Path $work 'Powershell Scripts'; New-Item -ItemType Directory -Path (Join-Path $ps 'r4-b7') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0026-r4-a12-playback-window.ps1') -Destination $ps
-  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-playback.sh', 'r4-b7-backend-f23e5d4.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
+  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-playback.sh', 'r4-b7-backend-4d5ef7b.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
   switch ($name) {
     'role-tampered'   { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
     'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
     'playback-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') -Value '# extra' }
-    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-f23e5d4.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-f23e5d4.tar.gz'), $b) }
-    'remove-only-no-bundle' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-f23e5d4.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') }
+    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-4d5ef7b.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-4d5ef7b.tar.gz'), $b) }
+    'remove-only-no-bundle' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-4d5ef7b.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') }
   }
   $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Scenario {1} -Work "{2}"' -f (Join-Path $here 'run-scenario.ps1'), $name, $work
   $out = Join-Path $results "$name.txt"
@@ -86,8 +86,8 @@ foreach ($c in $cases) {
       $ca = @($call.TrimEnd() -split "\r?\n")
       $m = $ca[11]
       if ($ca[10] -like '*/b7-playback.sh') {
-        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-f23e5d4.tar.gz" -or
-            $ca[12] -cne '1447b020f0ab5ac698ed64ec3aa63f0eff08a996ea73eb92405d44660b4d01a2' -or
+        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-4d5ef7b.tar.gz" -or
+            $ca[12] -cne '090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade' -or
             $ca[13] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-[0-9a-f]{8}/3-playback$') -or $ca.Count -ne 15) { $problems += "playback args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
       } else {
         if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-role.sh" -or $ca[12] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-[0-9a-f]{8}/\d-\w+$')) { $problems += "role args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }

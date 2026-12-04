@@ -177,7 +177,7 @@
   - Ctrl-C after an acknowledged completion reports `finalize: applied` with the no-rerun instruction.
 
 ## v16 (A20.5 review 6 on 800ccdb: no High; two Mediums and three Lows addressed) + A12 playback window
-- **Bundle:** 0025 and 0026 both pin `r4-b7-backend-f23e5d4.tar.gz`, sha256 `1447b020f0ab5ac698ed64ec3aa63f0eff08a996ea73eb92405d44660b4d01a2`.
+- **Bundle:** 0025 and 0026 both pin `r4-b7-backend-4d5ef7b.tar.gz`, sha256 `090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade` (backend `4d5ef7b` = `f23e5d4` + API Dockerfile `COPY deadline_send.py` + the pre-review fixes: the guard is a per-retry policy checked at every pass, including an auth-challenge resend).
 - **Backend `f23e5d4`:** one deadline mechanism (`deadline_send.DeadlineSend`) for the ledger batch and the completion: at most one send, no retries or redirects, never under 2 s left or after the caller gave up, and one total deadline for the caller. Lows: no late Fal GET; a Ctrl-C during output teardown keeps the known result; the 412 message says never repeat the settlement command. Also carries A12's read-only `one_clip_playback_check.py` (`c3f02bc`).
 - **0025:** the hold message says never repeat the settlement command; reconcile read-only.
 - **New: 0026 (A12, read-only)** `0026-r4-a12-playback-window.ps1 -Approve PLAYBACK-A10-WINDOW`: define/verify reader → grant reader (planned GUID) → `b7-playback.sh` (job row, intent, settlement receipt, private download + hash + one-clip validation, anonymous GET refused) → remove always. `b7-wsl.sh` is unchanged.

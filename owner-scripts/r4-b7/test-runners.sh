@@ -3,10 +3,10 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B3=/home/claude/b7/r4-b7-backend-f23e5d4.tar.gz; S3=1447b020f0ab5ac698ed64ec3aa63f0eff08a996ea73eb92405d44660b4d01a2   # A12 playback bundle (pinned)
-[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned f23e5d4 bundle"; exit 1; }
-B2=/home/claude/b7/r4-b7-backend-f23e5d4.tar.gz; S2=1447b020f0ab5ac698ed64ec3aa63f0eff08a996ea73eb92405d44660b4d01a2   # A20.5 settle bundle (pinned)
-[ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned f23e5d4 bundle"; exit 1; }
+B3=/home/claude/b7/r4-b7-backend-4d5ef7b.tar.gz; S3=090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade   # A12 playback bundle (pinned)
+[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned 4d5ef7b bundle"; exit 1; }
+B2=/home/claude/b7/r4-b7-backend-4d5ef7b.tar.gz; S2=090d9be0d4a29509b6fb0bda53988700d05db8fb464a024ca650f90e60d3fade   # A20.5 settle bundle (pinned)
+[ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned 4d5ef7b bundle"; exit 1; }
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
