@@ -56,7 +56,8 @@ def run_reserved_fal_job(*, enabled, job_id, jobs_table, finance_table,
 
 def settle_verified_charge(*, finance_table, job_id, charge_cents,
                            provider_request_id, provider_receipt,
-                           verify_provider_receipt, submission_table=None):
+                           verify_provider_receipt, submission_table=None,
+                           binding_check=None):
     """Bridge hardened Bulk 02's receipt-aware settlement boundary.
 
     The verifier MUST use independently authenticated provider billing
@@ -96,4 +97,5 @@ def settle_verified_charge(*, finance_table, job_id, charge_cents,
         provider_receipt=provider_receipt,
         verify_provider_receipt=verify_for_ledger,
         submission_table=submission_table,
+        binding_check=binding_check,
     )

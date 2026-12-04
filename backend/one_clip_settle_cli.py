@@ -101,7 +101,8 @@ def read_keys(*, use_stdin=False, stdin=None, prompt=None):
     return keys[0], keys[1]
 
 
-def captures_for(*, job_id, submission_table, session, billing_key, requests_key, pinned_request_id=None):
+def captures_for(*, job_id, submission_table, session, billing_key, requests_key, pinned_request_id=None,
+                 read_deadline=None):
     from fal_billing_capture import capture
     from fal_capture_envelope import utc
     from fal_settlement_evidence import canonical_queries
@@ -114,9 +115,9 @@ def captures_for(*, job_id, submission_table, session, billing_key, requests_key
             raise ValueError('intent is not bound to the pinned request')   # A20.5: no query for another request
         request_url, billing_url = canonical_queries(rid, utc(intent.get('createdAt')))
         return (capture(kind='fal_request_record', base_url=request_url, items_key='items',
-                        session=session, read_key=requests_key),
+                        session=session, read_key=requests_key, deadline=read_deadline),
                 capture(kind='fal_billing_events', base_url=billing_url, items_key='billing_events',
-                        session=session, read_key=billing_key))
+                        session=session, read_key=billing_key, deadline=read_deadline))
     return take
 
 
@@ -149,6 +150,15 @@ def pilot_pin_check(job_id, project_id, owner_id, d, pilot):
         raise PinMismatch('stored bytes are not the pinned artifact')
 
 
+def _read_deadline(not_after):
+    """Fal reads must finish with the write margin still left in the window."""
+    if not_after is None:
+        return None
+    from datetime import timedelta
+    from one_clip_receipts import WINDOW_MARGIN_SECONDS
+    return not_after - timedelta(seconds=WINDOW_MARGIN_SECONDS)
+
+
 def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
     from fal_one_clip import OneClipHeld
     from one_clip_billing_source import CapturedBillingSource
@@ -178,7 +188,8 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
             captures=captures_for(job_id=job_id, submission_table=d['submission_table'],
                                   session=d['session'], billing_key=d['billing_key'],
                                   requests_key=d['requests_key'],
-                                  pinned_request_id=(d.get('pilot') or {}).get('request_id')),
+                                  pinned_request_id=(d.get('pilot') or {}).get('request_id'),
+                                  read_deadline=_read_deadline(d.get('not_after'))),
             clock=d.get('clock') or (lambda: datetime.now(timezone.utc)))
         result = settle_one_clip(enabled=True, job_id=job_id, project_id=project_id, owner_id=owner_id,
                                  jobs_table=d['jobs_table'], finance_table=d['finance_table'],
@@ -186,10 +197,14 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
                                  artifact_writer=d['artifact_writer'], source=source,
                                  read_keys=(d['billing_key'], d['requests_key']),
                                  pin=d.get('pilot'), not_after=d.get('not_after'), clock=d.get('clock'))
-    except OneClipHeld:
-        return {'status': 'held', 'reason': 'billing pending or held'}
+    except OneClipHeld as exc:
+        ledger = getattr(exc, 'ledger', 'not_written')
+        reason = {'not_written': 'billing pending or held; nothing was written to the ledger',
+                  'committed': 'ledger settled; a later step held (re-run settles nothing twice)',
+                  'uncertain': 'ledger outcome uncertain; reconcile read-only before any retry'}.get(ledger, 'held')
+        return {'status': 'held', 'reason': reason, 'ledger': ledger if ledger in ('not_written', 'committed', 'uncertain') else 'uncertain'}
     except Exception:
-        return {'status': 'held', 'reason': 'unexpected failure'}
+        return {'status': 'held', 'reason': 'unexpected failure', 'ledger': 'uncertain'}
     return {'status': 'completed' if result.get('status') == 'completed' else 'held',
             'replayed': result.get('replayed') is True}
 

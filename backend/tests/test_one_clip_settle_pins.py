@@ -227,11 +227,19 @@ def test_drift_before_finalization_does_not_complete(world):
 
 
 def test_pinned_request_is_the_only_one_queried(world):
+    # review 2 Low: parse both endpoint types; each must carry exactly the pinned request ID.
+    from urllib.parse import urlsplit, parse_qs
     import one_clip_settle_cli as cli
     args, d, ids, _ = world
     assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'completed'
     rid = d['pilot']['request_id']
-    assert all(rid in c[1] or 'billing-events' in c[1] for c in d['session'].calls)
+    kinds = set()
+    for method, url, kw in d['session'].calls:
+        parts = urlsplit(url)
+        assert parts.path in ('/v1/models/requests/by-endpoint', '/v1/models/billing-events')
+        kinds.add(parts.path)
+        assert parse_qs(parts.query).get('request_id') == [rid]
+    assert kinds == {'/v1/models/requests/by-endpoint', '/v1/models/billing-events'}
 
 
 # --- review 1 Medium: the approved window bounds the whole settlement ------------------------------
@@ -296,3 +304,130 @@ def test_cli_key_prompt_is_time_limited(monkeypatch, capsys):
         return 'k:v'
     assert cli.main(ids, prompt=slow, deps_factory=lambda *a: pytest.fail('ran')) == cli.EXIT_HELD
     assert 'key entry timed out' in capsys.readouterr().out
+
+
+# --- review 2 Highs: the exact rows used by the final writes are bound --------------------------------
+def test_finalization_never_completes_a_row_changed_after_settlement_checks(world, monkeypatch):
+    """The reviewer's reproduction: the row finalization reads (and writes against) carries a
+    replacement artifact. It must hold, and the job must not be completed."""
+    import one_clip_settle_cli as cli
+    import paid_job_finalization
+    import one_clip_receipts
+    args, d, ids, _ = world
+    real = paid_job_finalization.finalize_paid_job
+
+    def swap_then_finalize(**kw):
+        row = args['jobs_table'].rows['video', args['job_id']]
+        row['artifactSha256'] = 'f' * 64                  # replacement artifact on the very row finalize reads
+        return real(**kw)
+    monkeypatch.setattr(one_clip_receipts, 'finalize_paid_job', swap_then_finalize, raising=False)
+    monkeypatch.setattr(paid_job_finalization, 'finalize_paid_job', swap_then_finalize)
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held' and out['ledger'] == 'committed'
+    assert args['jobs_table'].rows['video', args['job_id']]['status'] == 'processing'
+
+
+def test_replay_of_a_completed_job_checks_the_completed_row(world):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'completed'
+    args['jobs_table'].rows['video', args['job_id']]['artifactSha256'] = 'f' * 64
+    assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'held'
+
+
+def test_ledger_batch_never_debits_another_project(world, monkeypatch):
+    """The reviewer's reproduction: after the final verifier returns, the reservation's project
+    changes; the batch must not be built against the other project."""
+    import copy
+    import finance_recovery
+    import one_clip_settle_cli as cli
+    from finance_controls import load, scope_key
+    args, d, ids, _ = world
+    table = args['finance_table']
+    other = '11111111-2222-4333-8444-555555555555'
+    real = finance_recovery.settle_unique_receipt
+
+    def move_project_then_settle(tbl, **kw):
+        res_key = [k for k in tbl.rows if k[1] == 'reservation:' + args['job_id']][0]
+        proj_key = [k for k in tbl.rows if k[1] == scope_key(args['project_id'])][0]
+        other_row = copy.deepcopy(tbl.rows[proj_key]); other_row['RowKey'] = scope_key(other)
+        tbl.rows[(proj_key[0], scope_key(other))] = other_row; tbl.tags[(proj_key[0], scope_key(other))] = 1
+        tbl.rows[res_key]['projectId'] = other
+        return real(tbl, **kw)
+    monkeypatch.setattr(finance_recovery, 'settle_unique_receipt', move_project_then_settle)
+    before = {p: load(table, scope_key(p)).get('spentCents') for p in (args['project_id'],)}
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held' and out['ledger'] == 'not_written'
+    assert load(table, scope_key(args['project_id'])).get('spentCents') == before[args['project_id']]
+    assert load(table, scope_key(other)).get('spentCents') == before[args['project_id']]
+    assert load(table, 'reservation:' + args['job_id'])['state'] == 'reserved'
+
+
+# --- review 2 Medium: the time budget covers the reads; a re-check precedes each write -----------------
+def test_final_billing_read_crossing_the_window_writes_nothing(world):
+    """Reproduction: the last billing read finishes after the window; no ledger batch may follow."""
+    import one_clip_settle_cli as cli
+    from datetime import timedelta
+    args, d, ids, _ = world
+    from datetime import datetime, timezone
+    d['not_after'] = _at(30)
+    shift = {'m': 0}
+    d['clock'] = lambda: datetime.now(timezone.utc) + timedelta(minutes=shift['m'])
+    real = d['session'].request
+    count = {'n': 0}
+
+    def slow_last_read(method, url, **kw):
+        out = real(method, url, **kw)
+        count['n'] += 1
+        if count['n'] == 6:                           # the ledger-boundary re-fetch's billing read
+            shift['m'] = 27                           # it "took" until 3 minutes before the window ends
+        return out
+    d['session'].request = slow_last_read
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held' and out['ledger'] == 'not_written'
+    assert count['n'] == 6
+    assert reservation(args)['state'] == 'reserved'
+
+
+def test_reads_get_only_the_remaining_budget_and_none_after_it():
+    from datetime import datetime, timedelta, timezone
+    import pytest as _p
+    from fal_billing_capture import capture, CaptureFailed
+    from fal_capture_envelope import API
+    now = datetime(2026, 12, 3, 20, 0, tzinfo=timezone.utc)
+    seen = []
+
+    class S:
+        def request(self, method, url, **kw):
+            seen.append(kw['timeout'])
+            raise RuntimeError('stop after recording the timeout')
+    with _p.raises(RuntimeError):
+        capture(kind='k', base_url=API + '/x?a=1', items_key='items', session=S(), read_key='k:v',
+                clock=lambda: now, deadline=now + timedelta(seconds=12))
+    assert seen == [12.0]
+    with _p.raises(CaptureFailed):
+        capture(kind='k', base_url=API + '/x?a=1', items_key='items', session=S(), read_key='k:v',
+                clock=lambda: now, deadline=now)
+    assert seen == [12.0]                             # no request once the budget is gone
+
+
+def test_uncertain_ledger_commit_is_reported_as_uncertain(world, monkeypatch):
+    import finance_recovery
+    import one_clip_settle_cli as cli
+    from finance_controls import AmbiguousCommit
+
+    def ambiguous(table, actions, op_id=None):
+        raise AmbiguousCommit('outcome unknown')
+    monkeypatch.setattr(finance_recovery, 'commit', ambiguous)
+    args, d, ids, _ = world
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out == {'status': 'held', 'ledger': 'uncertain',
+                   'reason': 'ledger outcome uncertain; reconcile read-only before any retry'}
+
+
+def test_hold_before_any_write_says_nothing_was_written(world):
+    import one_clip_settle_cli as cli
+    args, d, ids, _ = world
+    d['session'].routes.clear()                       # Fal unreachable: nothing can be verified
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held' and out['ledger'] == 'not_written'

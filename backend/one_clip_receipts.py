@@ -37,13 +37,19 @@ def settle_one_clip(*, enabled=False, job_id, project_id, owner_id, jobs_table,
                     finance_table, submission_table, authorize_job,
                     artifact_writer, source=None, read_keys=None, pin=None, not_after=None,
                     clock=None):
+    progress={'ledger':'not_written'}
     try:
         return _settle(enabled=enabled,job_id=job_id,project_id=project_id,owner_id=owner_id,
             jobs_table=jobs_table,finance_table=finance_table,submission_table=submission_table,
             authorize_job=authorize_job,artifact_writer=artifact_writer,source=source,read_keys=read_keys,
-            pin=pin,not_after=not_after,clock=clock)
+            pin=pin,not_after=not_after,clock=clock,progress=progress)
     except Exception:
-        raise OneClipHeld('One-clip billing held; verified evidence required') from None
+        held=OneClipHeld('One-clip billing held; verified evidence required')
+        # A20.5 (settle review 2): whether the ledger batch was written is reported, never guessed:
+        # not_written (no batch sent, or rejected atomically), committed (settled; a later step held),
+        # uncertain (sent; outcome unknown -> reconcile read-only before any retry).
+        held.ledger=progress['ledger']
+        raise held from None
 
 
 # A20.5 (ChatGPT settle review 1, High): when the owner settles the pinned A10 pilot, the pins
@@ -75,7 +81,9 @@ def require_window(not_after, clock):
 
 def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
             submission_table,authorize_job,artifact_writer,source,read_keys=None,
-            pin=None,not_after=None,clock=None):
+            pin=None,not_after=None,clock=None,progress=None):
+    from finance_controls import AmbiguousCommit, FinanceConflict, FinanceDenied, scope_key
+    progress=progress if progress is not None else {}
     import os
     from worker_readiness import require_one_clip_readiness
     from paid_job_finalization import finalize_paid_job
@@ -122,19 +130,63 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
         again=source.fetch_verified(rid)
         return (again==evidence and jid==job_id and request==rid
                 and amount==evidence.amount_cents and claimed==receipt)
+    def binding_check(ledger_reservation,ledger_project):
+        # A20.5 (settle review 2, High): the EXACT rows the atomic batch is built from (it writes
+        # against their ETags) must belong to this job and project; the window is re-checked
+        # immediately before the batch is sent.
+        if (ledger_reservation.get('RowKey')!='reservation:'+job_id
+                or ledger_reservation.get('projectId')!=project_id
+                or ledger_reservation.get('state')!='reserved' or ledger_reservation.get('currency')!='USD'
+                or evidence.amount_cents>ledger_reservation.get('reservedCents',-1)
+                or ledger_project.get('RowKey')!=scope_key(project_id)):
+            return False
+        require_window(not_after,clock)
+        progress['ledger']='sending'
+        return True
     if reservation.get('state')=='reserved':
-        reconcile_verified_fal_charge(finance_table,submission_table,job_id,
-            actual_cents=evidence.amount_cents,provider_receipt=receipt,
-            verify_provider_receipt=verifier)
+        try:
+            reconcile_verified_fal_charge(finance_table,submission_table,job_id,
+                actual_cents=evidence.amount_cents,provider_receipt=receipt,
+                verify_provider_receipt=verifier,binding_check=binding_check)
+        except AmbiguousCommit:
+            progress['ledger']='uncertain'; raise
+        except FinanceConflict:
+            progress['ledger']='not_written'; raise          # ETag precondition failed: batch rejected whole
+        except FinanceDenied:
+            if progress.get('ledger')=='sending':
+                progress['ledger']='not_written'             # the ledger refused the atomic batch
+            raise
+        except Exception:
+            if progress.get('ledger')=='sending':
+                progress['ledger']='uncertain'
+            raise
+        progress['ledger']='committed'
     elif (reservation.get('state')!='settled' or reservation.get('receiptKey')!=key
             or reservation.get('actualCents')!=evidence.amount_cents
             or reservation.get('providerRequestId')!=rid):
         raise OneClipHeld('Conflicting settled evidence')
+    else:
+        progress['ledger']='committed'                   # settled earlier (replay)
     # Reauthorization and scope before finalization, never settle a pending bill.
     latest=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if binding(latest)!=binding(job) or latest.get('artifactSha256')!=job.get('artifactSha256'):
         raise OneClipHeld('Job changed during settlement')
     require_pin(latest,read_intent(submission_table,job_id),pin,job_id);require_window(not_after,clock)
+    def expect(final_job,final_intent,final_reservation):
+        # A20.5 (settle review 2, High): the EXACT row finalization completes (or replays) carries
+        # the pinned artifact and request, this scope, and the settled receipt just verified.
+        require_pin(final_job,final_intent,pin,job_id)
+        if (final_job.get('projectId')!=project_id or final_job.get('createdBy')!=owner_id
+                or final_job.get('blobName')!=job.get('blobName')
+                or final_job.get('artifactSha256')!=job.get('artifactSha256')
+                or final_intent.get('providerRequestId')!=rid
+                or final_reservation.get('state')!='settled' or final_reservation.get('receiptKey')!=key
+                or final_reservation.get('providerRequestId')!=rid
+                or final_reservation.get('actualCents')!=evidence.amount_cents
+                or final_reservation.get('projectId')!=project_id):
+            return False
+        require_window(not_after,clock)
+        return True
     result=finalize_paid_job(job_id=job_id,jobs_table=jobs_table,finance_table=finance_table,
-        submission_table=submission_table)
+        submission_table=submission_table,expect=expect)
     return {'status':result['status'],'replayed':result['replayed'],'event':'one_clip_completed'}

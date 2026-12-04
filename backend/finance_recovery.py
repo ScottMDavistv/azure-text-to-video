@@ -84,7 +84,7 @@ def require_durable_submission(submission_table, job_id, provider_request_id):
 def settle_unique_receipt(table, *, job_id, actual_cents,
                           provider_request_id, receipt_id,
                           provider_receipt, verify_provider_receipt,
-                          submission_table=None):
+                          submission_table=None, binding_check=None):
     """Atomically deduplicate a verified charge and update both ceilings.
 
     ``table`` is the finance ledger; ``submission_table`` is the durable
@@ -136,6 +136,16 @@ def settle_unique_receipt(table, *, job_id, actual_cents,
 
     from paid_admission import duration_close_actions
     seconds = duration_close_actions(table, reservation, consumed=True)
+    # A20.5 (settle review 2, High): an optional caller binding is validated on the EXACT
+    # reservation and project rows this batch is built from (the batch writes against their
+    # ETags), immediately before the batch is sent. It may also re-check a time window.
+    if binding_check is not None:
+        try:
+            ok = binding_check(reservation, project)
+        except Exception as exc:
+            raise FinanceDenied("Settlement binding rejected") from exc
+        if ok is not True:
+            raise FinanceDenied("Settlement binding rejected")
     op_id = str(uuid4())
     commit(table, seconds + [
         replace(project, reservedCents=project["reservedCents"] - amount,

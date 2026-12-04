@@ -19,15 +19,23 @@ class CaptureFailed(RuntimeError):
     pass
 
 
-def capture(*, kind, base_url, items_key, session, read_key, clock=None):
+def capture(*, kind, base_url, items_key, session, read_key, clock=None, deadline=None):
+    """deadline (A20.5, settle review 2): an aware UTC datetime. Each page request gets only the
+    time remaining before it (at most 30 s); no page is started once it has passed."""
     if not base_url.startswith(API) or not isinstance(read_key, str) or not read_key.strip():
         raise CaptureFailed('Canonical query and read key required')
     clock = clock or (lambda: datetime.now(timezone.utc))
     pages, cursor, seen = [], None, set()
     for _ in range(MAX_PAGES):
         url = page_url(base_url, cursor)
+        timeout = 30
+        if deadline is not None:
+            remaining = (deadline - clock()).total_seconds()
+            if remaining <= 1:
+                raise CaptureFailed('Read time budget exhausted')
+            timeout = min(30, remaining)
         response = session.request('GET', url, headers={'Authorization': 'Key ' + read_key},
-                                   timeout=30, allow_redirects=False, stream=True)
+                                   timeout=timeout, allow_redirects=False, stream=True)
         try:
             if response.status_code != 200:
                 raise CaptureFailed('Fal platform read failed')

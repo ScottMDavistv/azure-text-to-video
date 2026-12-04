@@ -17,6 +17,7 @@ class BillingReviewRequired(RuntimeError):
 def reconcile_verified_fal_charge(
     finance_table, submission_table, job_id, *,
     actual_cents, provider_receipt, verify_provider_receipt,
+    binding_check=None,
 ):
     """Confirm exact provider request and ledger before settlement.
 
@@ -59,4 +60,5 @@ def reconcile_verified_fal_charge(
         provider_receipt=provider_receipt,
         verify_provider_receipt=verify_provider_receipt,
         submission_table=submission_table,
+        binding_check=binding_check,
     )

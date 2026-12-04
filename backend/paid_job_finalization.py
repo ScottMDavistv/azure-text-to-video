@@ -17,12 +17,28 @@ class FinalizationBlocked(RuntimeError):
     pass
 
 
-def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table):
-    """Idempotent completion only after both provider and financial evidence."""
+def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, expect=None):
+    """Idempotent completion only after both provider and financial evidence.
+
+    A20.5 (settle review 2, High): an optional caller expectation is checked on the EXACT
+    job row (and the intent and reservation read here) that this call completes or replays;
+    the update is written against that row's ETag."""
     check_id(job_id)
     job = jobs_table.get_entity(partition_key="video", row_key=job_id)
+
+    def expected():
+        if expect is None:
+            return
+        try:
+            ok = expect(job, read_intent(submission_table, job_id), load(finance_table, "reservation:" + job_id))
+        except Exception as exc:
+            raise FinalizationBlocked("Finalization binding rejected") from exc
+        if ok is not True:
+            raise FinalizationBlocked("Finalization binding rejected")
+
     if job.get("status") == "completed":
         if job.get("billingStatus") == "settled" and job.get("blobName"):
+            expected()
             return {"job_id": job_id, "status": "completed", "replayed": True}
         raise FinalizationBlocked("Inconsistent completed job")
     if job.get("status") != "processing" or not job.get("blobName"):
@@ -39,6 +55,7 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table):
     etag = getattr(job, "metadata", {}).get("etag")
     if not etag:
         raise FinalizationBlocked("Job ETag required")
+    expected()                              # same row, immediately before the ETag-bound write
     updated = {
         **dict(job),
         "status": "completed",
