@@ -84,7 +84,10 @@ $all = Json 'role assignment list --all'
 if ($null -eq $all) { Stop-Run 'subscription role assignments unreadable' }
 if (@($all | Where-Object { $_.principalId -eq '873dfdf8-8656-4b27-adee-bdf85b553e12' }).Count -ne 0) { Stop-Run 'an assignment for the deleted pilot principal remains' }
 Note 'preflight: pilot job, identity and its assignments are still gone'
+$AlreadyGone = @()
 foreach ($id in $Roles.Keys) {
+  $st = ArmStatus $id $ApiRd
+  if ($st -eq 404) { $AlreadyGone += $id; Note "preflight: role definition already deleted (exact-ID 404; 0030's delete propagated): $id"; continue }
   $r = Az "rest --method get --url 'https://management.azure.com$($id)?api-version=$ApiRd' -o json"
   if ($r.code -ne 0) { Stop-Run "role definition not readable by exact ID: $id" }
   try { $def = (($r.out -split "`n" | Where-Object { $_ -notmatch '^\s*(WARNING|INFO):' }) -join "`n") | ConvertFrom-Json } catch { Stop-Run "role definition read not JSON: $id" }
@@ -93,7 +96,7 @@ foreach ($id in $Roles.Keys) {
   $u = Json "role assignment list --all --role $g"
   if ($null -eq $u -or @($u).Count -ne 0) { Stop-Run "role $g still has assignments (or the read failed)" }
 }
-Note 'preflight: both custom roles exist by exact ID, have the expected names and no assignments'
+Note 'preflight: each remaining custom role has the expected name and no assignments'
 $claimRoot = Join-Path $env:LOCALAPPDATA 'r3-pilot'
 $claims = @(Get-ChildItem -LiteralPath $claimRoot -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*-job-vr-oneclip-pilot01' })
 if ($claims.Count -ne 1) { Stop-Run "expected exactly one claim folder under $claimRoot, found $($claims.Count)" }
@@ -109,6 +112,7 @@ Note "preflight: claim folder $claim matches r3-evidence\claim (3 files)"
 # ---- 4, 5 role definitions, by exact ARM ID ----
 $n = 4
 foreach ($id in $Roles.Keys) {
+  if ($AlreadyGone -contains $id) { Note "$n already deleted, exact-ID readback 404: $id ($($Roles[$id]))"; $n++; continue }
   $r = Az "rest --method delete --url 'https://management.azure.com$($id)?api-version=$ApiRd' -o none"
   if ($r.code -ne 0) { Stop-Run "role definition delete failed: $id :: $($r.out)" }
   $ok = $false
