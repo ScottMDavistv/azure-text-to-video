@@ -213,7 +213,7 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
             # A20.5 (settle review 5, Low): the completion write was acknowledged before the
             # interruption; say so, and keep the no-rerun instruction.
             out['finalize'] = 'applied'
-            out['reason'] = 'ledger settled; completion applied (acknowledged) before the interruption; never re-run settlement; confirm read-only'
+            out['reason'] = 'ledger settled; completion applied (acknowledged); the run did not finish normally; never re-run settlement; confirm read-only'
         if getattr(exc, 'interrupted', False):
             out['interrupted'] = True
         return out

@@ -33,7 +33,7 @@ def _read_page(session, url, read_key, timeout, deadline, clock, state):
         if response.status_code != 200:
             raise CaptureFailed('Fal platform read failed')
         body = bytearray()
-        for chunk in response.iter_content(chunk_size=16384):
+        for chunk in response.iter_content(chunk_size=1024):
             if abandoned():
                 raise CaptureFailed('Fal platform read abandoned at the deadline')
             if len(body) + len(chunk) > MAX_PAGE_BYTES:
@@ -68,9 +68,10 @@ def _read_page_before(session, url, read_key, timeout, deadline, clock):
     if worker.is_alive():
         # A20.5 (settle review 5, Medium): return at once. The caller does NOT close the response:
         # on a real urllib3 stream close() waits for the worker's in-progress socket read. The worker
-        # sees the flag, stops at its next step and closes the response in its own finally; its
-        # socket read is itself bounded by the per-read timeout (<= the remaining budget). The worker
-        # is a daemon thread, and its late result is never read.
+        # sees the flag at its next chunk (1 KiB) and closes the response in its own finally. A
+        # trickling server can keep that worker (a daemon thread) alive past the deadline -- each
+        # socket read is bounded only by the per-read inactivity timeout -- but the caller has already
+        # returned, the page is refused, and the worker's late result is never read.
         state['abandoned'] = True
         raise CaptureFailed('Fal platform read did not finish before the read deadline')
     if 'error' in result:

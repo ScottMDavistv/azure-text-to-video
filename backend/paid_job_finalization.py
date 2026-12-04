@@ -51,6 +51,8 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, ex
     if job.get("status") == "completed":
         if job.get("billingStatus") == "settled" and job.get("blobName"):
             expected()
+            if callable(send_phase):            # already applied earlier; nothing sent now
+                send_phase("applied")
             return {"job_id": job_id, "status": "completed", "replayed": True}
         raise FinalizationBlocked("Inconsistent completed job")
     if job.get("status") != "processing" or not job.get("blobName"):
@@ -87,7 +89,10 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, ex
     # - no SDK retries (retry_total=0);
     # - the deadline is carried to the transport: a pipeline hook runs at the moment of dispatch and
     #   refuses a late send (definitely not sent) and sets connection and read timeouts to the time left at
-#   that moment (review 5);
+    #   that moment (review 5);
+    # - no redirects (permit_redirects=False): azure-core pops the hook after its first call, so a followed
+    #   307/308 would be a second, unchecked send. A redirect response is a sent-and-unacknowledged
+    #   outcome (uncertain), never followed (review 5 pre-review).
     # - after dispatch, only a definite rejection (412 precondition) counts as "not applied"; any other
     #   HTTP status (e.g. 500 OperationTimedOut), transport error, timeout or interruption is UNCERTAIN.
     clock = clock or (lambda: datetime.now(timezone.utc))
@@ -95,6 +100,8 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, ex
     mark = send_phase if callable(send_phase) else (lambda p: None)
 
     def at_dispatch(request):
+        if phase["sent"]:                       # defensive: never a second dispatch of this write
+            raise FinalizationLateDispatch("Completion already dispatched once")
         # A20.5 (settle review 5, Medium): the remaining time is computed HERE, at dispatch, and
         # written onto this request's transport options. azure-core runs this hook (CustomHookPolicy)
         # after the auth and retry policies and immediately before the transport, which sends with
@@ -112,7 +119,7 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, ex
             options["read_timeout"] = budget
         phase["sent"] = True
         mark("sending")
-    options = {"retry_total": 0, "raw_request_hook": at_dispatch}
+    options = {"retry_total": 0, "permit_redirects": False, "raw_request_hook": at_dispatch}
     if send_deadline is not None:
         remaining = (send_deadline - clock()).total_seconds()
         if remaining < MIN_SEND_SECONDS:

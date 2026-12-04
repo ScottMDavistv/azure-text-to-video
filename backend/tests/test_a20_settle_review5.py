@@ -246,3 +246,51 @@ def test_transport_timeout_after_dispatch_stays_uncertain(monkeypatch):
     assert sent == [19.0] and phases == ['sending', 'uncertain']
 
 
+
+
+def test_a_redirect_is_never_followed_and_is_uncertain(monkeypatch):
+    """Pre-review (round 6): azure-core pops raw_request_hook after its first call, so a followed 307
+    would be a second, unchecked PUT after the deadline. Redirects are off; a 307 is uncertain."""
+    clock = _Clock()
+    sent = []
+    client = _table_with_transport(clock, prep_seconds=1, sent=sent)
+    transport = client._client._client._pipeline._transport
+    original = transport.send
+
+    def redirect_first(request, **kwargs):
+        response = original(request, **kwargs)
+        clock.now += timedelta(seconds=30)                       # past the send deadline
+        response.internal_response.status_code = 307
+        response.status_code = 307
+        response.internal_response.headers['location'] = request.url
+        return response
+    monkeypatch.setattr(transport, 'send', redirect_first)
+    pf = _world_for_real_pipeline(monkeypatch, client)
+    phases = []
+    with pytest.raises(pf.FinalizationUncertain):
+        pf.finalize_paid_job(job_id='j', jobs_table=client, finance_table=None, submission_table=None,
+                             expect=lambda *a: True, send_deadline=clock.now + timedelta(seconds=20),
+                             clock=clock, send_phase=phases.append)
+    assert len(sent) == 1                                         # exactly one PUT, never a second
+    assert phases == ['sending', 'uncertain']
+
+
+def test_replay_of_an_already_completed_job_reports_applied(monkeypatch):
+    import paid_job_finalization as pf
+    job = type('E', (dict,), {})({'PartitionKey': 'video', 'RowKey': 'j', 'status': 'completed',
+                                  'billingStatus': 'settled', 'blobName': 'renders/j.mp4', 'projectId': 'p1'})
+    job.metadata = {'etag': 'W/"2"'}
+
+    class T:
+        def get_entity(self, **kw):
+            return job
+
+        def update_entity(self, **kw):
+            raise AssertionError('no write on replay')
+    monkeypatch.setattr(pf, 'read_intent', lambda t, j: {'state': 'submitted', 'providerRequestId': 'r'})
+    monkeypatch.setattr(pf, 'load', lambda t, k: {'projectId': 'p1', 'state': 'settled'})
+    monkeypatch.setattr(pf, 'check_id', lambda v: v)
+    phases = []
+    out = pf.finalize_paid_job(job_id='j', jobs_table=T(), finance_table=None, submission_table=None,
+                               expect=lambda *a: True, send_phase=phases.append)
+    assert out['replayed'] is True and phases == ['applied']
