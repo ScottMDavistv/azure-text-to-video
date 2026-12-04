@@ -23,6 +23,13 @@ spec.loader.exec_module(manifest)
 pytestmark = pytest.mark.skipif(not shutil.which("bicep"), reason="bicep CLI unavailable")
 SUB = "11111111-2222-3333-4444-555555555555"
 END = "2026-12-04T23:00:00Z"
+RUN = "0123456789ab"
+RG_DEV = f"/subscriptions/{SUB}/resourceGroups/rg-textvideo-dev"
+INPUTS = {"snapshotSha256": "0" * 64,
+          "rollback": {"oldApi": f"{RG_DEV}/providers/Microsoft.App/containerApps/ca-textvideo-api-dev",
+                       "oldEnvironment": f"{RG_DEV}/providers/Microsoft.App/managedEnvironments/cae-textvideo-dev",
+                       "oldJobs": [f"{RG_DEV}/providers/Microsoft.App/jobs/caj-textvideo-worker-dev"],
+                       "studioOrigin": "https://ca-textvideo-api-dev.example.io"}}
 
 
 def compiled(name):
@@ -62,7 +69,7 @@ def roles():
 
 @pytest.fixture(scope="module")
 def plan():
-    return manifest.build_plan(SUB, END)
+    return manifest.build_plan(SUB, END, INPUTS, run_id=RUN)
 
 
 def _source(name):
@@ -72,7 +79,7 @@ def _source(name):
 # ---------------------------------------------------------------- template <-> plan (R4-01)
 def test_snapshot_of_network_template_equals_the_planned_creates(plan):
     snap = snapshot("private-network.bicep", "rg-textvideo-r4-window",
-                    {"windowEndUtc": END, "ownerIngressIp": "203.0.113.7"})
+                    {"windowEndUtc": END, "ownerIngressIp": "203.0.113.7", "runId": RUN})
     predicted = {r["id"].lower() for r in snap["predictedResources"]}
     assert predicted == {x.lower() for x in plan["whatIfNetworkCreates"]}
     window = f"/subscriptions/{SUB}/resourcegroups/rg-textvideo-r4-window/"
@@ -81,16 +88,17 @@ def test_snapshot_of_network_template_equals_the_planned_creates(plan):
 
 def test_snapshot_of_roles_template_equals_the_planned_outside_creates(plan):
     snap = snapshot("roles-private.bicep", "rg-textvideo-dev",
-                    {"windowEndUtc": END, "assignmentNames": plan["assignmentNames"]})
+                    {"windowEndUtc": END, "runId": RUN, "assignmentNames": plan["assignmentNames"]})
     predicted = {r["id"].lower() for r in snap["predictedResources"]}
-    planned = {plan["outsideCreates"]["syntheticQueue"].lower()} | \
-        {g["id"].lower() for g in plan["outsideCreates"]["grants"].values()}
+    planned = {x.lower() for x in plan["dataScopes"].values()} | {g["id"].lower() for g in plan["grants"].values()}
     assert predicted == planned
     by_id = {r["id"].lower(): r for r in snap["predictedResources"]}
-    for grant in plan["outsideCreates"]["grants"].values():
+    for grant in plan["grants"].values():
         props = by_id[grant["id"].lower()]["properties"]
         assert props["roleDefinitionId"].endswith(grant["roleDefinition"])
-        assert "condition" not in props
+        assert "condition" not in props and RUN in props["description"]
+    for kind in ("container", "queue"):
+        assert by_id[plan["dataScopes"][kind].lower()]["properties"]["metadata"]["a18Run"] == RUN
 
 
 def test_every_created_resource_carries_the_window_tags(network):
@@ -130,23 +138,24 @@ def test_network_template_pins_every_existing_target(network):
 
 def test_role_template_pins_targets_and_window_identities(roles):
     params = roles["parameters"]
-    for name, value in (("storageAccountName", "sttextvideo1794671698"), ("videoContainerName", "videos"),
-                        ("jobsTableName", "VideoJobs"), ("syntheticQueueName", "textvideo-synthetic"),
-                        ("registryName", "acrtextvideo1794671698"),
+    for name, value in (("storageAccountName", "sttextvideo1794671698"), ("registryName", "acrtextvideo1794671698"),
                         ("windowResourceGroupName", "rg-textvideo-r4-window"),
                         ("apiIdentityName", "id-textvideo-api-win"),
                         ("workerIdentityName", "id-textvideo-synthetic-worker")):
         assert params[name]["allowedValues"] == [value], name
-    source = _source("roles-private.bicep")
-    assert "id-textvideo-api-dev'" not in source  # the rollback target's identity gets nothing new
-    assert "oneclip-pilot" not in source and "r3-evidence" not in source
+    assert params["runId"]["minLength"] == 12 and params["runId"]["maxLength"] == 12
+    code = "\n".join(l for l in _source("roles-private.bicep").splitlines() if not l.lstrip().startswith("//"))
+    assert "id-textvideo-api-dev" not in code  # the rollback target's identity gets nothing new
+    for shared in ("'videos'", "VideoJobs", "oneclip-pilot", "r3-evidence", "textvideo-jobs"):
+        assert shared not in code, shared  # Q3: disposable window scopes only
+    assert "'r4w-${runId}'" in code and "'R4w${runId}'" in code
 
 
 # ---------------------------------------------------------------- least privilege
 def test_roles_are_scoped_to_one_container_table_queue_or_registry(roles):
     source = _source("roles-private.bicep")
     scopes = re.findall(r"^\s+scope: (\w+)$", source, re.M)
-    assert set(scopes) == {"videoContainer", "jobsTable", "syntheticQueue", "registry"}
+    assert set(scopes) == {"windowContainer", "windowTable", "windowQueue", "registry"}
     for broad in ("scope: storage\n", "scope: resourceGroup()", "scope: vault", "scope: subscription()"):
         assert broad not in source
     allowed = {manifest.BLOB_CONTRIBUTOR, manifest.BLOB_READER, manifest.TABLE_CONTRIBUTOR,
@@ -226,48 +235,55 @@ def test_window_end_is_required(network):  # D29
 
 
 # ---------------------------------------------------------------- runbook
-def test_runbook_has_check_matrix_with_network_error_codes():
+def test_network_template_tags_the_run_id(network):
+    assert network["variables"]["tags"]["a18Run"] == "[parameters('runId')]"
+    assert network["parameters"]["runId"]["minLength"] == 12 and "runId" in network["outputs"]
+
+
+def test_runbook_check_matrix_with_nic_binding_and_q2_labels():
     section = DOC.split("## 3. Checks per dependency")[1].split("## 4.")[0]
     for row in ("| Blob |", "| Table |", "| Queue |", "| Key Vault |", "| ACR |"):
         assert row in section, row
     assert "AuthorizationFailure" in section and "AuthorizationPermissionMismatch" in section
     assert "ForbiddenByFirewall" in section and "is not allowed access" in section
-    assert "same identity and the same command" in section
-    assert "No in-path operation exists" in section and "Limitation (R4-07)" in section
-    assert "verify-effective" in section and "Any extra entry is a HOLD" in section
+    assert "both ACR hosts" in section and "peer address" in section
+    assert section.count("Reachability only (Q2)") == 2
 
 
 def test_runbook_inventory_classes_cover_delete_and_protect():
     section = DOC.split("## 4. Delete / protect inventory")[1].split("## 5.")[0]
-    for label in ("**A. Window-created, in the window group**", "**B. Window-created, outside the group**",
-                  "**C. Platform-created**", "**D. Changed, then restored", "**E. Left intact",
-                  "**F. Protected", "**G. Retirement"):
+    for label in ("**A. Window-created", "**A\u2032. Children", "**B. Window-created, outside", "**C. Platform",
+                  "**C\u2032. Recorded, not owned", "**D. Changed", "**E. Left intact", "**F. Protected",
+                  "**G. Retirement"):
         assert label in section, label
-    assert "**`r3-evidence`**" in section and "RoleAssignmentNotFound" in section
-    assert "`dataEndpointEnabled`" in section.split("**E. Left intact")[1].split("**F.")[0]
-    assert "dataEndpointEnabled" not in section.split("**D. Changed")[1].split("**E.")[0]
+    d = section.split("**D. Changed")[1].split("**E.")[0]
+    assert "every old job's trigger" in d and "Studio origin" in d and "dataEndpointEnabled" not in d
+    assert "same code recorded at preflight" in section and "**`r3-evidence`**" in section
 
 
-def test_runbook_teardown_order_matches_the_tool(plan):
+def test_runbook_rollback_ends_on_old_path_in_safe_order(plan):
     section = DOC.split("## 8. Rollback and teardown sequence")[1].split("## 9.")[0]
-    points = [section.index(s) for s in ("Restore public access", "Delete the eight grants",
-                                         "Delete the synthetic queue", "Delete `rg-textvideo-r4-window`",
-                                         "Return ACR to the snapshot SKU", "`verify-gone`")]
+    points = [section.index(s) for s in ("Quiesce the departing writer", "Restore public access",
+                                         "Restore and prove the old route", "**only then** restore the Studio origin",
+                                         "Reconcile the window principals", "teardown-ready", "Delete the owned grants",
+                                         "Delete the owned data scopes", "Delete the owned window group",
+                                         "Return ACR to the snapshot SKU", "**`verify-gone`")]
     assert points == sorted(points)
-    order = " ".join(plan["teardownOrder"])
-    assert order.index("restore public access") < order.index("role assignments") < order.index("delete the window group")
+    assert "ends here, on the verified old path (Q1)" in section and "no second shutdown" in section
+    order = plan["teardownOrder"]
+    assert order[0].startswith("1 quiesce") and "Scott, Q1" in order[2]
 
 
-def test_runbook_keeps_rollback_proof_evidence_pin_and_start_gate():
-    assert "Retirement stays held until this passes" in DOC
-    assert "9143bb2da8911743cbf3aefec3bc6cc7c56317b7268f72555567badd18ff4e3e" in DOC
-    assert "no window opens until the A18 window runner" in DOC
-    assert "R4-08 hard start gate" in DOC
-    assert "--sku Basic" not in DOC and "This is an estimate, not a limit" in DOC
+def test_runbook_roles_preview_after_identities_and_completion_rule():
+    seq = DOC.split("## 5. Window sequence")[1].split("## 6.")[0]
+    assert seq.index("Network apply") < seq.index("Roles preview, only now that the identities exist")
+    ev = DOC.split("## 6. Evidence")[1].split("## 7.")[0]
+    assert "**`complete`** clears" in ev and "68 of 68" in ev
+    assert "9143bb2da8911743cbf3aefec3bc6cc7c56317b7268f72555567badd18ff4e3e" in ev
 
 
-def test_runbook_names_single_writer_boundaries():
+def test_runbook_names_single_writer_boundaries_and_estimate():
     section = DOC.split("## 10. Not in this branch")[1].split("## 11.")[0]
-    assert "claude/r4-b7-owner-scripts" in section and "infra/backend-app.bicep" in section
-    assert "already fits unchanged" in section
-    assert "This branch does not edit those files" in section
+    assert "claude/r4-b7-owner-scripts" in section and "backend-app.bicep" in section
+    assert "test_r4_integrated_paid_off.py" in section and "This branch does not edit those files" in section
+    assert "This is an estimate, not a limit" in DOC and "--sku Basic" not in DOC
