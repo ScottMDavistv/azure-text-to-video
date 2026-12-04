@@ -59,6 +59,7 @@ COPY operations_cli.py .
 COPY project_models.py project_access.py project_store.py project_security.py .
 COPY project_oidc.py project_api_routes.py project_video_routes.py .
 COPY finance_controls.py fal_budget_guard.py .
+COPY deadline_send.py .
 COPY financial_outbox.py safe_reconciliation.py budget_hold_events.py .
 COPY job_scheduler.py held_jobs.py held_job_dispatch.py held_job_coordinator.py .
 COPY provider_submission_ledger.py fal_safe_submission.py fal_safe_recovery.py .

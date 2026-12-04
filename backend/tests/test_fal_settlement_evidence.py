@@ -49,7 +49,7 @@ def request_capture(status=200, ended=-30, rid=REQ, endpoint=ev.ENDPOINT, retrie
     return chained('fal_request_record', urls()[0], 'items', [items if items is not None else [item]], retrieved)
 
 
-def event(rid=REQ, quantity=5, unit_price=0.10, unit='second', endpoint=ev.ENDPOINT, minutes=-45):
+def event(rid=REQ, quantity=5, unit_price=0.10, unit='seconds', endpoint=ev.ENDPOINT, minutes=-45):
     total = round(quantity * unit_price, 9)
     return {'request_id': rid, 'endpoint_id': endpoint, 'timestamp': stamp(minutes), 'quantity': quantity,
             'output_units': quantity, 'unit': unit, 'unit_price': unit_price, 'percent_discount': None,

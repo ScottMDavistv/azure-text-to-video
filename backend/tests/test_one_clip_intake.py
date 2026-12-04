@@ -3,6 +3,7 @@
 One memory table holds projects, memberships, budgets, jobs and intents, as in
 production. The job and its reservation come only from the intake route.
 """
+from one_clip_fixtures import settlement_env
 from uuid import uuid4
 
 import pytest
@@ -153,6 +154,7 @@ def test_intake_to_worker_to_owner_settlement(monkeypatch, clip):
     args = {'job_id': jid, 'submission_table': table}
     platform = platform_for(args, wire.rid, [billing_event(wire.rid)])
     bill = {'artifact_writer': deps['artifact_writer']}
+    settlement_env(monkeypatch)
     sdeps = settle_deps({'jobs_table': table, 'finance_table': table, 'submission_table': table,
                          'authorize_job': membership_authorizer(table)}, bill, platform)
     assert settle_cli.settle(jid, pid, owner, enable_settlement=True, deps=sdeps)['status'] == 'completed'

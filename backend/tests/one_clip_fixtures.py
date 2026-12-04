@@ -18,17 +18,36 @@ class Table:
             key=(entity['PartitionKey'],entity['RowKey'])
             if key in self.rows:raise ResourceExistsError('exists')
             self.rows[key]=copy.deepcopy(entity);self.tags[key]=1
+    def query_entities(self, query_filter, **kw):
+        # Equality filters joined by 'and' (field eq 'value'), as the A12 audit lookup sends them.
+        import re
+        terms=re.findall(r"(\w+) eq '([^']*)'",query_filter)
+        with self.lock:
+            return [Row(r,self.tags[k]) for k,r in sorted(self.rows.items())
+                    if all(str(({'PartitionKey':k[0],'RowKey':k[1]}|r).get(f))==v for f,v in terms)]
     def get_entity(self, partition_key, row_key):
         with self.lock:
             key=(partition_key,row_key)
             if key not in self.rows:raise ResourceNotFoundError('missing')
             return Row(self.rows[key],self.tags[key])
-    def update_entity(self, entity, mode=None, etag=None, match_condition=None):
+    def update_entity(self, entity, mode=None, etag=None, match_condition=None, **request_options):
+        # Like azure-core's CustomHookPolicy (verified on azure-data-tables 12.7.0): the hook runs at
+        # dispatch, inside the retry policy; an exception from it means nothing was sent.
+        if 'raw_request_hook' in request_options or 'deadline_guard' in request_options:
+            from deadline_send import emulate_dispatch
+            emulate_dispatch(request_options)  # A20.5 reviews 5-7: guard policy + hook, as in the pipeline
+            self.sent_options=dict(request_options)
         with self.lock:
             key=(entity['PartitionKey'],entity['RowKey'])
             if etag=='*' or etag != str(self.tags[key]):raise HttpResponseError('conflict',status_code=412)
             self.rows[key]=copy.deepcopy(dict(entity));self.tags[key]+=1;self.updates+=1
-    def submit_transaction(self, operations, retry_total=0):
+    def submit_transaction(self, operations, retry_total=0, **request_options):
+        # A20.5 review 6: like the real pipeline, the dispatch hook (if any) runs before the send.
+        if 'raw_request_hook' in request_options or 'deadline_guard' in request_options:
+            from deadline_send import emulate_dispatch
+            options=dict(request_options, retry_total=retry_total)
+            emulate_dispatch(options)
+            self.batch_options=options
         with self.lock:
             old=(copy.deepcopy(self.rows),self.tags.copy(),self.updates)
             try:
@@ -75,3 +94,12 @@ def context(monkeypatch):
     reserve(fin,pid,jid,100,currency="USD")
     wire=Wire();client=FalQueueClient(model_id='wan/v2.6/text-to-video',api_key='offline-fixture-not-a-key',session=wire,one_clip=True)
     return dict(enabled=True,job_id=jid,project_id=pid,owner_id=oid,jobs_table=jobs,finance_table=fin,submission_table=intents,client=client,authorize_job=lambda *args:True),wire
+
+
+def settlement_env(monkeypatch):
+    """R4: settlement runs with its own switch and every render/paid switch off."""
+    monkeypatch.setenv('ENABLE_ONE_CLIP_SETTLEMENT', 'true')
+    from worker_readiness import (SETTLEMENT_PROHIBITED_CREDENTIALS, SETTLEMENT_PROHIBITED_SWITCHES,
+                                  SETTLEMENT_PROVIDER_SETTINGS)
+    for name in SETTLEMENT_PROHIBITED_SWITCHES + SETTLEMENT_PROHIBITED_CREDENTIALS + SETTLEMENT_PROVIDER_SETTINGS:
+        monkeypatch.delenv(name, raising=False)

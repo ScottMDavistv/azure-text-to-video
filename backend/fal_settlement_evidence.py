@@ -26,8 +26,19 @@ from fal_provider import ONE_CLIP_MODEL
 
 ENDPOINT = ONE_CLIP_MODEL
 # Pinned Release 3 request: Wan 2.6, 5 s at 720p (profile wan26-single-5s-720p-v1).
-# Rate from the model page: $0.10 per second for 720p.
-PILOT_TERMS = {'unit': 'second', 'quantity': Decimal('5'), 'unit_price': Decimal('0.10')}
+# Rate from the model page: $0.10 per second for 720p. Unit spelled exactly as Fal's billing events
+# report it: "seconds" (live billing-events read for request 01a2348b, 2026-12-04; round 10).
+PILOT_TERMS = {'unit': 'seconds', 'quantity': Decimal('5'), 'unit_price': Decimal('0.10')}
+# Round 11 (settle review 10, Medium): for the ONE A10 re-run, settlement accepts only the exact billing
+# event Fal reported for request 01a2348b (0028 read, 2026-12-04 16:24Z): 5 seconds billed and output at
+# $0.10, no discount, $0.50 total -- every field and the canonical fingerprint. Any other event for the same
+# request (fewer output units, a discount, an explicit zero, a changed amount) holds HOLD_PILOT_EVENT_MISMATCH.
+PILOT_EVENT = {'request_id': '01a2348b-600e-7841-8444-4b142760b780', 'endpoint_id': 'wan/v2.6/text-to-video',
+               'timestamp': '2026-12-02T02:18:52.494321000Z', 'quantity': 5, 'output_units': 5,
+               'unit': 'seconds', 'unit_price': 0.1, 'percent_discount': 0, 'cost_subtotal': 0.5,
+               'cost_discount': 0, 'cost_total': 0.5, 'cost_estimate_nano_usd': 500000000}
+PILOT_EVENT_SHA256 = '3d0d0dc1535f6303c3c4cd9d9e46a6c4df879e80b83f31727f94a5b2f8383955'
+PILOT_CENTS = 50
 USAGE_WINDOW = timedelta(hours=24)       # after this, missing usage needs a human
 CLOCK_SKEW = timedelta(minutes=5)
 REQUEST_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
@@ -127,8 +138,18 @@ def canonical_queries(request_id, created):
                                              ('start', window_start(created))]))
 
 
+def pilot_event_ok(event):
+    """Exactly the observed A10 event: same keys, same values, same JSON types, same fingerprint."""
+    if type(event) is not dict or set(event) != set(PILOT_EVENT):
+        return False
+    if any(type(event[k]) is not type(v) or event[k] != v for k, v in PILOT_EVENT.items()):
+        return False
+    canonical = json.dumps(event, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(canonical.encode()).hexdigest() == PILOT_EVENT_SHA256
+
+
 def evaluate(intent, reservation, request_capture, billing_capture, *, now, terms=PILOT_TERMS,
-             ledger_state_checked=True):
+             ledger_state_checked=True, pinned_event=False):
     """Return one decision. Never raises; never resubmits; never releases funds.
 
     ledger_state_checked=False is for the receipt source used by settle_one_clip,
@@ -174,10 +195,15 @@ def evaluate(intent, reservation, request_capture, billing_capture, *, now, term
             need(type(e) is dict and e.get('request_id') == request_id, 'HOLD_WRONG_REQUEST_USAGE')
         need(len(events) == 1, 'HOLD_DUPLICATE_USAGE')
         event = events[0]
+        if pinned_event:
+            # Round 11: before any amount logic (also before the explicit-zero branch).
+            need(request_id == PILOT_EVENT['request_id'] and pilot_event_ok(event), 'HOLD_PILOT_EVENT_MISMATCH')
         when = utc(event.get('timestamp'))
         need(created - CLOCK_SKEW <= when <= bill_time + CLOCK_SKEW, 'HOLD_STALE_EVIDENCE')
         cents, nano = event_charge(event, request_id, terms)
         need(cents <= reservation['reservedCents'], 'HOLD_OVER_RESERVATION')
+        if pinned_event:
+            need(cents == PILOT_CENTS and nano == PILOT_EVENT['cost_estimate_nano_usd'], 'HOLD_PILOT_EVENT_MISMATCH')
         canonical = json.dumps(event, sort_keys=True, separators=(',', ':'))
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         receipt = {'provider': 'fal', 'job_id': job_id, 'request_id': request_id,
