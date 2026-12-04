@@ -23,7 +23,25 @@ function displayError(error: unknown): string {
 }
 
 
-const NOT_DRAFT_NOTICE = ' Nothing was queued by this page. The server shows this job is no longer a draft (it was already confirmed); it has not been queued automatically. Use the job status below to queue it explicitly if you still want it.'
+// L-13 (D69): say what the server actually holds. Only a job the server shows
+// as "created" (confirmed, not yet queued) is offered for explicit queueing.
+function notDraftNotice(status: string): string {
+  switch (status) {
+    case 'created':
+      return ' Nothing was queued by this page. The server shows this job was already confirmed but not queued; it has not been queued automatically. Use the job status below to queue it explicitly if you still want it.'
+    case 'queued':
+    case 'processing':
+      return ' Nothing was queued by this page. The server shows this job is already ' + status + '; there is nothing more to confirm or queue. Follow its status below.'
+    case 'completed':
+      return ' Nothing was queued by this page. The server shows this job is already completed; there is nothing more to confirm or queue.'
+    case 'cancelled':
+      return ' Nothing was confirmed or queued by this page. The server shows this job was cancelled; create a new request if you still want a video.'
+    case 'failed':
+      return ' Nothing was confirmed or queued by this page. The server shows this job failed; review it before creating a new request.'
+    default:
+      return ' Nothing was confirmed or queued by this page. The server shows this job is no longer a draft; check its status below.'
+  }
+}
 
 export default function SecureStudio({ accountIdentity }: { accountIdentity: string | null }) {
   const [projectId, setProjectId] = useState(initialProject)
@@ -67,6 +85,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   // same-session read moves 'readback' to 'review'.
   const [reviewState, setReviewState] = useState<null | 'readback' | 'review'>(null)
   const attempt = useRef<{ jobId: string; text: string; startText: string } | null>(null)
+  const readBackStatus = useRef('')   // L-13: the status a 'not-draft' read-back found
   const needsReview = reviewState !== null
   const errorSummary = useRef<HTMLParagraphElement | null>(null)
   const jobStatusHeading = useRef<HTMLHeadingElement | null>(null)
@@ -426,7 +445,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         setError(displayError(cause) + ' The save outcome was not confirmed, so the draft was reloaded from the server.' +
           ' Review the draft (any edit the server lacks is shown below as unsaved) and answer the questions again before confirming.')
       } else if (outcome === 'not-draft') {
-        setError(displayError(cause) + NOT_DRAFT_NOTICE)
+        setError(displayError(cause) + notDraftNotice(readBackStatus.current))
       } else {
         setError(displayError(cause) + ' The save outcome is unknown and the draft could not be reloaded. Reload it before reviewing or confirming.')
       }
@@ -439,8 +458,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   // Editor rule: newer typing is kept; otherwise the attempted edit is shown
   // (as unsaved text) when the server lacks it, or the server copy when it has it.
   // Round 1 M2: 'not-draft' = the server already moved this job on (for
-  // example a confirmation whose response was lost). It is shown as it is and
-  // never queued automatically; the owner queues it explicitly or leaves it.
+  // example a confirmation whose response was lost, or a cancellation). It is
+  // shown as it is and never queued automatically; only a "created" job keeps
+  // the explicit queue control (L-13).
   async function readBackDraft(project: string, jobId: string, task: { controller: AbortController; current: () => boolean }): Promise<'reloaded' | 'not-draft' | 'failed'> {
     const account = accountIdentity
     let readBack: VideoJob | null
@@ -454,6 +474,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     const tried = attempt.current && attempt.current.jobId === jobId ? attempt.current : null
     setJob(readBack)
     if (readBack.status !== 'draft') {
+      readBackStatus.current = readBack.status
       attempt.current = null
       setAnswers({ key: '', responses: new Map() })
       setReviewState(null)
@@ -479,7 +500,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (!task.current()) return
       setError(outcome === 'reloaded'
         ? 'The draft was reloaded from the server. Review it (any edit the server lacks is shown as unsaved) and answer the questions again before confirming.'
-        : outcome === 'not-draft' ? NOT_DRAFT_NOTICE.trim()
+        : outcome === 'not-draft' ? notDraftNotice(readBackStatus.current).trim()
         : 'The draft could not be reloaded; try again.')
     } catch (cause) {
       if (task.current()) setError(displayError(cause) + ' The draft could not be reloaded; try again.')
@@ -513,7 +534,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (outcome === 'reloaded') {
         setError(displayError(cause) + ' Nothing was queued. The draft was reloaded from the server; review it and answer the questions again before confirming.')
       } else if (outcome === 'not-draft') {
-        setError(displayError(cause) + NOT_DRAFT_NOTICE)
+        setError(displayError(cause) + notDraftNotice(readBackStatus.current))
       } else {
         setError(displayError(cause) + ' Nothing was queued, and the draft could not be reloaded. Reload it before reviewing or confirming.')
       }
