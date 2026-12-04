@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/ScottMDavistv/azure-text-to-video/docs/a18-run-journal.schema.json",
   "title": "A18 run journal (frozen for R4-08, D87 Q1; round 6: per-attempt IDs, D100)",
-  "description": "The window runner's append-only, hash-chained journal. Shape only: the cross-entry rules (seq order, hash chain, time order, one mutation in flight, intent/done pairing by attemptId, unique attemptIds, targets, the stop time, unresolved attempts and their reconciliation) are enforced by scripts/a18_teardown_manifest.py _journal, which also checks this shape (L-44), and listed in docs/release-4-private-network.md section 5. Entry 1 chains from sha256('a18-journal:' + runId); entry n's prevSha256 is sha256 of entry n-1 as sorted, compact JSON (canonical_sha). Every dispatch is an attempt: detail.attemptId is unique per intent and is sent to Azure as the client request ID; detail.operationId is the operation or polling reference Azure returned for that attempt. Round 7: rollback work starts with one rollback-start record (R6-02); an unknown done may say detail.sendState unsent|sent, and only an unsent done with no operationId can be reconciled not-sent; a terminal reconcile without the done's operationId names detail.activityLogSha256 (R6-01). Round-7 pre-review: an unknown studio-switch, studio-restore or owner-seed attempt (no ARM operation) is reconciled 'observed' with a fresh read after the attempt (readAtUtc) and observedState.",
+  "description": "The window runner's append-only, hash-chained journal. Shape only: the cross-entry rules (seq order, hash chain, time order, one mutation in flight, intent/done pairing by attemptId, unique attemptIds, targets, the stop time, unresolved attempts and their reconciliation) are enforced by scripts/a18_teardown_manifest.py _journal, which also checks this shape (L-44), and listed in docs/release-4-private-network.md section 5. Entry 1 chains from sha256('a18-journal:' + runId); entry n's prevSha256 is sha256 of entry n-1 as sorted, compact JSON (canonical_sha). Every dispatch is an attempt: detail.attemptId is unique per intent and is sent to Azure as the client request ID; detail.operationId is the operation or polling reference Azure returned for that attempt. Round 7: rollback work starts with one rollback-start record (R6-02); an unknown done may say detail.sendState unsent|sent, and only an unsent done with no operationId can be reconciled not-sent; a terminal reconcile without the done's operationId names detail.activityLogSha256 (R6-01). Round-7 pre-review: an unknown studio-switch, studio-restore or owner-seed attempt (no ARM operation) is reconciled 'observed' with a fresh read after the attempt (readAtUtc) and observedState. Round 8: job-start is its own forward attempt on the planned probe job (its ok done names executionId; an unknown one is settled only by a terminal reconcile naming executionId and executionStatus); a recovered operationId carries the matching activityLogEvent {clientRequestId = attemptId, operationId, terminal status} and activityLogSha256 = its canonical digest (R7-04, R7-05).",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -38,6 +38,7 @@
         "roles-apply",
         "apps-apply",
         "owner-seed",
+        "job-start",
         "studio-switch",
         "old-close",
         "public-off",
@@ -190,6 +191,10 @@
                       "unsent",
                       "sent"
                     ]
+                  },
+                  "executionId": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 }
               }
@@ -390,6 +395,41 @@
                   },
                   "readAtUtc": {
                     "$ref": "#/$defs/utc"
+                  },
+                  "activityLogEvent": {
+                    "type": "object",
+                    "required": [
+                      "clientRequestId",
+                      "operationId",
+                      "status"
+                    ],
+                    "properties": {
+                      "clientRequestId": {
+                        "type": "string"
+                      },
+                      "operationId": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "enum": [
+                          "Succeeded",
+                          "Failed",
+                          "Canceled"
+                        ]
+                      }
+                    }
+                  },
+                  "executionId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "executionStatus": {
+                    "enum": [
+                      "Succeeded",
+                      "Failed",
+                      "Stopped",
+                      "Degraded"
+                    ]
                   }
                 },
                 "if": {

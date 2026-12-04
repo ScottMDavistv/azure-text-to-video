@@ -508,8 +508,11 @@ def journal(*steps, run=RUN):
             detail["attemptId"] = unknown_by_target.get(detail.get("target"), "none")
         if kind == "reconcile" and detail.get("disposition") == "terminal" and "operationId" not in detail:
             detail["operationId"] = f"op-{detail['attemptId']}"
-        if kind == "reconcile" and detail.get("disposition") == "terminal" and "activityLogSha256" not in detail:
-            detail["activityLogSha256"] = "a" * 64  # convenience: a positive activity-log match (R6-01)
+        if kind == "reconcile" and detail.get("disposition") == "terminal" and "activityLogEvent" not in detail \
+                and "activityLogSha256" not in detail:  # convenience: the matching terminal event (R6-01, R7-05)
+            detail["activityLogEvent"] = {"clientRequestId": detail["attemptId"],
+                                          "operationId": detail["operationId"], "status": "Succeeded"}
+            detail["activityLogSha256"] = m.canonical_sha(detail["activityLogEvent"])
         e = {"seq": i, "kind": kind, "phase": phase, "atUtc": at, "detail": detail, "prevSha256": prev}
         if phase == "done":
             e["outcome"] = step[3] if len(step) > 3 else "ok"
@@ -1524,7 +1527,17 @@ def tear_capture(plan):
     for k, g in plan["grants"].items():
         out["outsideReadback"][g["id"]] = rb(200, body=grant_get(plan, k))
     out["outsideReadback"].update(data_scope_reads(plan))
+    out["listingPages"] = listing_pages(out)  # R7-03: one complete page per listing
     return out
+
+
+def listing_pages(cap):
+    one = lambda url, n: [{"requestUrl": url, "count": n}]
+    pages = {"groupResources": one("https://management.azure.com/group/resources", len(cap["groupResources"]))}
+    for key in ("subnets", "links", "recordSets", "zoneGroups"):
+        pages[key] = {pid: one(f"https://management.azure.com{pid}/{key}", len(items))
+                      for pid, items in cap["children"][key].items()}
+    return pages
 
 
 def studio_on(plan, head):
@@ -2154,6 +2167,15 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
         "journal": journal(*refenced), "writer": quiesce_capture(plan, observed="2026-12-04T12:18:00Z", steps=refenced),
         **dict(gate_deps(plan), deploymentsObservedAtUtc="2026-12-04T12:17:00Z")}))
     rows = [dict(r, atUtc=f"2026-12-04T12:2{i + 2}:00Z") for i, r in enumerate(old_path_rows())]
+    gated = refenced + [("old-intake-gate", "done", "2026-12-04T12:19:00Z", "ok",
+                         {"gateReceiptSha256": m.canonical_sha(gate2)})]
+    # D107 Q1 / R7-02: the runner's pre-dispatch for the reopen consumes the current gate receipt.
+    reopen = {"kind": "old-reopen", "atUtc": "2026-12-04T12:20:00Z",
+              "detail": {"target": target("old-reopen"), "attemptId": "reopen-2"}}
+    with pytest.raises(m.Refused, match="R7-02|changed before"):  # gate 1 is stale
+        m.pre_dispatch(plan, {"journal": journal(*gated), "intent": reopen, "authorization": gate1})
+    assert m.pre_dispatch(plan, {"journal": journal(*gated), "intent": reopen,
+                                 "authorization": gate2})["result"] == "PASS"
     proven = refenced + [("old-intake-gate", "done", "2026-12-04T12:19:00Z", "ok",
                           {"gateReceiptSha256": m.canonical_sha(gate2)})] + \
         mut("old-reopen", "2026-12-04T12:20:00Z", "2026-12-04T12:21:00Z") + \
@@ -2172,6 +2194,16 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
     tear["journal"] = journal(*full)
     first = tear_receipt(plan, pre, studio, tear)
     assert first["identityStatus"] == PIDS and first["heldForOwner"]
+    # D107 Q1 / R7-01: each delete's pre-dispatch consumes the teardown receipt: authorized targets pass, the
+    # table held for Scott and the protected shared group are refused before anything is sent.
+    def delete(kind, rid):
+        return {"kind": kind, "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": rid, "attemptId": "del-1"}}
+    assert m.pre_dispatch(plan, {"journal": journal(*full), "authorization": first,
+                                 "intent": delete("delete-grant", first["deleteInOrder"][0])})["result"] == "PASS"
+    for kind, rid in (("delete-scope", plan["dataScopes"]["table"]),
+                      ("delete-group", m.protected_ids(SUB)["sharedGroup"])):
+        with pytest.raises(m.Refused, match="R7-01"):
+            m.pre_dispatch(plan, {"journal": journal(*full), "authorization": first, "intent": delete(kind, rid)})
     again = empty_window(plan, tear_capture(plan))
     again.update(journal=journal(*full), principalRecord=first, windowGroupReadback=rb(404, "ResourceGroupNotFound"),
                  identities=identities(plan, "absent", code="ResourceGroupNotFound"))
@@ -2959,14 +2991,13 @@ def test_r6_01_terminal_evidence_is_bound_to_the_exact_attempt(plan):
     first = [("apps-apply", "intent", "2026-12-04T08:50:00Z", None, {"target": dep, "attemptId": "a0"}),
              ("apps-apply", "done", "2026-12-04T08:55:00Z", "ok", {"target": dep, "attemptId": "a0", "operationId": "op-0"})]
     journal_refuses(plan, first + _unknown_then(plan, {"sendState": "sent"},
-                                                {"disposition": "terminal", "operationId": "op-0",
-                                                 "activityLogSha256": "a" * 64}), "another attempt")
+                                                {"disposition": "terminal", "operationId": "op-0"}), "another attempt")
     # a lost response: the recovered operation needs a positive activity-log match
     journal_refuses(plan, _unknown_then(plan, {"sendState": "sent"},
                                         {"disposition": "terminal", "operationId": "op-1", "activityLogSha256": None}),
                     "activity-log")
     ok = m._journal(plan, journal(*first + _unknown_then(plan, {"sendState": "sent"}, {
-        "disposition": "terminal", "operationId": "op-1", "activityLogSha256": "a" * 64})))[0]
+        "disposition": "terminal", "operationId": "op-1"})))[0]
     assert not m._unresolved(ok)
 
 
@@ -3000,7 +3031,7 @@ def test_r6_03_an_endpoint_nic_the_checker_never_saw_holds_the_group(plan, pre, 
     with pytest.raises(m.Refused, match="HOLD"):
         m.teardown_ready(plan, pre, studio, cap)
     out = m.teardown_ready(plan, pre, studio, tear_capture(plan))
-    assert out["deletionSet"] == out["groupMembersReconciled"] and nic.lower() in out["deletionSet"]
+    assert set(out["groupMembersReconciled"]) <= set(out["deletionSet"]) and nic.lower() in out["deletionSet"]
 
 
 def test_r6_04_the_gate_record_follows_the_gate_observation(plan):
@@ -3088,3 +3119,110 @@ def test_prereview7_h1_an_unknown_studio_switch_is_settled_by_a_fresh_read(plan)
 def test_prereview7_m1_an_unknown_done_without_send_state_cannot_be_not_sent(plan):
     """M-1: the helper no longer assumes `unsent`; a done that doesn't say so can't be reconciled not-sent."""
     journal_refuses(plan, _unknown_then(plan, {}, {"disposition": "not-sent"}), "R6-01")
+
+
+# --- Round 8 (verdict on 38c1901, review 7; D107: Q1-Q3 yes) -------------------------------------------------------
+
+def test_r7_01_a_delete_needs_a_current_teardown_receipt(plan, pre, studio):
+    full = forward_steps(plan) + rollback_steps()
+    tear = tear_capture(plan)
+    receipt = tear_receipt(plan, pre, studio, tear)
+    grant = receipt["deleteInOrder"][0]
+    intent = {"kind": "delete-grant", "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": grant, "attemptId": "d1"}}
+    with pytest.raises(m.Refused, match="R7-01"):  # no receipt
+        m.pre_dispatch(plan, {"journal": journal(*full), "intent": intent})
+    with pytest.raises(m.Refused, match="R7-01|changed before"):  # the journal moved on: a stale receipt
+        moved = full + [("evidence-check", "done", "2026-12-04T12:40:00Z", "ok", {})]
+        m.pre_dispatch(plan, {"journal": journal(*moved), "intent": intent, "authorization": receipt})
+    with pytest.raises(m.Refused, match="R7-01"):  # not in deleteInOrder
+        m.pre_dispatch(plan, {"journal": journal(*full), "authorization": receipt,
+                              "intent": dict(intent, detail={"target": grant + "x", "attemptId": "d1"})})
+
+
+def test_r7_02_a_reopen_needs_the_current_gate_and_follows_its_observation(plan):
+    public = r_restore(plan, "public-restored")
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    gate = r_gate(plan, public, steps)
+    gated = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate)})]
+    reopen = {"kind": "old-reopen", "atUtc": "2026-12-04T12:12:00Z",
+              "detail": {"target": target("old-reopen"), "attemptId": "r1"}}
+    assert m.pre_dispatch(plan, {"journal": journal(*gated), "intent": reopen, "authorization": gate})["result"] == "PASS"
+    with pytest.raises(m.Refused, match="R7-02"):  # no receipt
+        m.pre_dispatch(plan, {"journal": journal(*gated), "intent": reopen})
+    early = steps + [("old-intake-gate", "done", "2026-12-04T12:04:30Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate)})]
+    with pytest.raises(m.Refused, match="R7-02"):  # verdict: a reopen before the gate's observation
+        m.pre_dispatch(plan, {"journal": journal(*early), "authorization": gate,
+                              "intent": dict(reopen, atUtc="2026-12-04T12:04:40Z")})
+    stale = gated + mut("public-restore", "2026-12-04T12:11:30Z", "2026-12-04T12:11:40Z")
+    with pytest.raises(m.Refused, match="R7-02|R6-04|gate"):  # verdict: a shared-network change after the gate
+        m.pre_dispatch(plan, {"journal": journal(*stale), "intent": reopen, "authorization": gate})
+
+
+@pytest.mark.parametrize("where", ["group", "child"])
+def test_r7_03_a_truncated_listing_holds_the_group(plan, pre, studio, where):
+    cap = tear_capture(plan)
+    if where == "group":  # verdict: the first page read still points at a continuation page
+        cap["listingPages"]["groupResources"][0]["nextLink"] = "https://management.azure.com/group/resources?page=2"
+    else:
+        vnet = next(iter(cap["listingPages"]["subnets"]))
+        cap["listingPages"]["subnets"][vnet] = []
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, studio, cap)
+    chained = tear_capture(plan)
+    chained["listingPages"]["groupResources"] = [
+        {"requestUrl": "u1", "count": 10, "nextLink": "u2"}, {"requestUrl": "u2", "count": 5}]
+    out = m.teardown_ready(plan, pre, studio, chained)
+    assert set(out["cascadingMembers"]) <= set(out["deletionSet"]) and out["cascadingMembers"]
+
+
+def test_r7_04_a_probe_launch_is_its_own_attempt_settled_by_its_execution(plan):
+    job = plan["probeJob"]
+    launch = [("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"}),
+              ("job-start", "done", "2026-12-04T09:31:00Z", "unknown",
+               {"target": job, "attemptId": "j1", "sendState": "sent", "readSha256": "e" * 64,
+                "readAtUtc": "2026-12-04T09:30:50Z"})]
+    head = forward_steps(plan, "apps-apply")
+    observed = {"attemptId": "j1", "target": job, "readSha256": "f" * 64, "disposition": "observed",
+                "observedState": "not-applied", "readAtUtc": "2026-12-04T09:32:00Z"}
+    journal_refuses(plan, head + launch + [("reconcile", "done", "2026-12-04T09:33:00Z", "ok", observed)], "H-1")
+    term = {"attemptId": "j1", "target": job, "readSha256": "f" * 64, "disposition": "terminal", "operationId": "op-j1"}
+    journal_refuses(plan, head + launch + [("reconcile", "done", "2026-12-04T09:33:00Z", "ok", term)], "R7-04")
+    good = head + launch + [("reconcile", "done", "2026-12-04T09:33:00Z", "ok", dict(
+        term, executionId=job + "/executions/e1", executionStatus="Succeeded"))]
+    assert not m._unresolved(m._journal(plan, journal(*good))[0])
+    journal_refuses(plan, head + [("job-start", "intent", "2026-12-04T09:30:00Z", None,
+                                   {"target": job + "-other", "attemptId": "j2"})], "R7-04")
+    journal_refuses(plan, head + [("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j3"}),
+                                  ("job-start", "done", "2026-12-04T09:31:00Z", "ok", {"target": job, "attemptId": "j3"})],
+                    "R7-04")
+    after = forward_steps(plan) + rollback_steps("public-restore")
+    journal_refuses(plan, after + [("job-start", "intent", "2026-12-04T12:05:00Z", None,
+                                    {"target": job, "attemptId": "j4"})], "R6-02")
+
+
+def test_r7_05_recovered_operation_evidence_is_the_matching_terminal_event(plan):
+    def case(event):
+        return _unknown_then(plan, {"sendState": "sent"}, {
+            "disposition": "terminal", "operationId": "op-1", "activityLogEvent": event,
+            "activityLogSha256": m.canonical_sha(event)})
+    for bad in ({"clientRequestId": "other", "operationId": "op-1", "status": "Succeeded"},
+                {"clientRequestId": "a1", "operationId": "op-2", "status": "Succeeded"},
+                {"clientRequestId": "a1", "operationId": "op-1", "status": "Accepted"}):
+        journal_refuses(plan, case(bad), "R7-05")
+    ev = {"clientRequestId": "a1", "operationId": "op-1", "status": "Failed"}
+    tampered = case(ev)
+    tampered[-1][4]["activityLogSha256"] = "0" * 64
+    journal_refuses(plan, tampered, "R7-05")
+    assert not m._unresolved(m._journal(plan, journal(*case(ev)))[0])
+
+
+def test_frozen_schema_accepts_every_round8_fixture_journal(plan):
+    jsonschema = pytest.importorskip("jsonschema")
+    job = plan["probeJob"]
+    steps = forward_steps(plan, "apps-apply") + [
+        ("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"}),
+        ("job-start", "done", "2026-12-04T09:31:00Z", "ok", {"target": job, "attemptId": "j1",
+                                                             "executionId": job + "/executions/e1"})]
+    j = journal(*steps)
+    jsonschema.validate(j, SCHEMA)
+    m._journal(plan, j)
