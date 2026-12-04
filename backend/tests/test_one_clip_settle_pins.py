@@ -297,6 +297,10 @@ def test_cli_key_prompt_is_time_limited(monkeypatch, capsys):
     import one_clip_settle_cli as cli
     from one_clip_collect import PILOT
     monkeypatch.setattr(cli, 'KEY_PROMPT_SECONDS', 1)
+    # CI's backend-tests.yml sets FAL_KEY='' (and FAL_API_KEY=''); read_keys correctly refuses any Fal key
+    # variable, even empty, so this test clears them to reach the prompt it is testing.
+    for name in cli.KEY_ENV + ('FAL_KEY', 'FAL_API_KEY'):
+        monkeypatch.delenv(name, raising=False)
     ids = ['--job-id', PILOT['job_id'], '--project-id', PILOT['project_id'], '--owner-id', PILOT['owner_id'], '--enable-settlement']
 
     def slow(p):
