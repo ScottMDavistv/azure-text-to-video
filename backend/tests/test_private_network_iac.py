@@ -291,7 +291,7 @@ def test_runbook_check_matrix_with_nic_binding_and_q2_labels():
 
 
 def test_runbook_inventory_classes_cover_delete_and_protect():
-    section = DOC.split("## 4. Delete / protect inventory")[1].split("## 5.")[0]
+    section = DOC.split("## 4. Keep / protect inventory")[1].split("## 5.")[0]
     for label in ("**A. Window-created", "**A\u2032. Children", "**B. Window-created, outside", "**C. Platform",
                   "**C\u2032. Recorded, not owned", "**D. Changed", "**E. Left intact", "**F. Protected",
                   "**G. Retirement"):
@@ -306,9 +306,8 @@ def test_runbook_rollback_ends_on_old_path_in_safe_order(plan):
     points = [section.index(s) for s in ("Quiesce the departing writer", "Restore public access",
                                          "Restore and prove the old route", "**Only then** restore the Studio origin",
                                          "Reconcile the window principals", "**`teardown-ready PLAN",
-                                         "Delete the owned grants",
-                                         "Delete the owned data scopes", "Delete the owned window group",
-                                         "Return ACR to the snapshot SKU", "**`verify-gone PLAN")]
+                                         "Remove the temporary role grants",  # D130: window one
+                                         "Nothing else is deleted in window one", "**`verify-gone PLAN")]
     assert points == sorted(points)
     assert "ends here, on the verified old path (Q1)" in section and "no second shutdown" in section
     assert "A failed quiesce never blocks step 2" in section and "old intake stays fenced" in section  # H3
@@ -337,6 +336,6 @@ def test_runbook_names_single_writer_boundaries_and_estimate():
 def test_runbook_states_one_grant_absence_rule():  # L1 / L-06
     rule = "`RoleAssignmentNotFound`, `ResourceNotFound` or `ParentResourceNotFound`"
     assert rule in DOC and "one grant-absence rule" in DOC
-    assert "Each must read back 404 with its preflight code.\n" in DOC.split("Delete the owned grants")[1].split(
-        "Delete the owned window group")[0].split("Delete the owned data scopes")[1]
+    assert "Each must read back 404 under the one grant-absence rule" in \
+        DOC.split("Remove the temporary role grants")[1].split("Nothing else is deleted")[0]  # D130
     assert manifest.GRANT_GONE == {"RoleAssignmentNotFound", "ResourceNotFound", "ParentResourceNotFound"}

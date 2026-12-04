@@ -81,10 +81,10 @@ These must be **denied with `AuthorizationPermissionMismatch`** (RBAC, not netwo
 - **Queue and Key Vault are reported as "reachability only", not as same-identity proof (Q2).**
 - **Effective roles (least privilege).** `verify-roles` and `verify-full` compare each window principal's full assignment list (`--assignee-object-id … --all`) with its four planned grant IDs. Any extra or missing entry refuses.
 
-## 4. Delete / protect inventory
+## 4. Keep / protect inventory (D130: window one removes only the role grants)
 | Class | What | How it goes | Verified by |
 |---|---|---|---|
-| **A. Window-created, in the window group** | 2 identities, NAT IP, NAT gateway, 2 NSGs, VNet, environment, 5 endpoints, 5 NICs (fixed names), 5 private DNS zones, the two A25 apps and the probe job | Deleting the **owned** window group | `teardown-ready` (the group body is bound by ID and type and carries this run's tags; every listed resource carries them; each NIC belongs to its planned endpoint; the exact identity reads agree with the group listing); `verify-gone` (group absent) |
+| **A. Window-created, in the window group** | 2 identities, NAT IP, NAT gateway, 2 NSGs, VNet, environment, 5 endpoints, 5 NICs (fixed names), 5 private DNS zones, the two A25 apps and the probe job | **Kept** in window one (D130); removed later in A18.7 | `teardown-ready` (the group body is bound by ID and type and carries this run's tags; every listed resource carries them; each NIC belongs to its planned endpoint; the exact identity reads agree with the group listing); `verify-gone` (group absent) |
 | **A′. Children (provider APIs, per parent)** | 2 subnets, 5 VNet links (bound to this VNet, no auto-registration), 5 zone groups (each to its own zone), the SOA record and the A records the zone groups create (only the planned host names) | With their parents | `verify-network` (every parent present, every planned child present) and `teardown-ready` (each present parent needs its complete child listing; children under an absent parent, or a present parent without a listing, are unknown) |
 | **B. Window-created, outside the group** | 8 grants (planned GUIDs, run ID in the description); window container, table and queue (run-named; container and queue carry run metadata). The table carries no metadata and Azure can't tell a recreated table from the run's original, so it is **held for Scott (D73)**: listed under `heldForOwner`, never deleted by the runner | By exact ID, **before** the group: grants, then the container and queue. The table only by Scott's explicit decision (journaled `owner-table-decision`) | The container and queue must read back 404 with **the same code recorded at preflight**; the table must read back absent, or present with Scott's journaled keep. Grants follow the **one grant-absence rule** (L1): a 404 with `RoleAssignmentNotFound`, `ResourceNotFound` or `ParentResourceNotFound`, everywhere (preflight, teardown, verify-gone and the runner), because the code can change once the parent scope is gone |
 | **C. Platform-created** | The environment group `rg-textvideo-r4-window-infra`; endpoint connections on storage (3), vault (1) and registry (1) | Removed by Azure with the environment or endpoint | `teardown-ready` (absent, or exactly this group, managed by this run's environment); `verify-gone`: the group is absent, and no connection on any target references the window |
@@ -188,7 +188,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
    az acr update -g rg-textvideo-dev -n acrtextvideo1794671698 --public-network-enabled false --allow-trusted-services false --anonymous-pull-enabled false
    ```
    Then **`verify-public-off PLAN SMOKE_RECEIPT SNAPSHOT CAPTURE`** (the configuration read-back the outside pairs are timed against, M2). It refuses unless every smoke row is older than this read-back, and unless the journal's `smoke` done entry names this smoke receipt and comes **before** the first `old-close` intent (R3-08); public-off must be journaled done with nothing in flight and this read-back must be later. Capture keys: `observedAtUtc`, `journal`, `readback` (raw ARM bodies, projected by the checker, R3-10) (class D off, class E unchanged, registry Premium, old API ingress closed and route flags unchanged, old jobs manual) and `executions` (no running old execution). A Premium registry may report its untouched open rule set as `{defaultAction: Allow, ipRules: []}` where Basic reported null; the checker treats those two as the same (to confirm at the first read-only live step). Then the inside probe and the outside pairs, and **`verify-probe PLAN FULL_RECEIPT SMOKE_RECEIPT PUBLIC_OFF_RECEIPT PROBE OUTSIDE`** (R3-09): `PROBE.execution` is the execution's ARM GET, every inside row falls between its `startTime` and `endTime` and names its `principal` and `scope`; the outside pairs use the pinned command, identity and fixture per dependency (blob, table and registry as the owner; queue and vault anonymous).
-10. **Rollback and teardown (§8).** The window ends on the verified old path.
+10. **Rollback (§8).** The window ends on the verified old path; window one removes only the temporary role grants and keeps everything else for A18.7 (D130).
 
 ## 6. Evidence stays recoverable
 - **Location:** container `r3-evidence`. Class F; no window grant names it.
@@ -217,6 +217,8 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 
 - **D32 (Scott, 2026-12-03 ~20:27 MT): the first window is capped at $6.50 all-in, one day; D74 (Scott, 2026-12-04 04:41 MT) raises the cap to $8.00 all-in** to give a slow cleanup room. The estimate uses eastus list prices, to be confirmed at the preview (A18.3). The preview must price the **whole billable interval**, from the group create through teardown and the ACR downgrade, including billing increments (the DNS zones' monthly charge, hourly NAT/IP/endpoint billing), and stay within $8.00. A preview over the cap stops the window before any apply; the preview itself needs Scott's separate approval.
 - **Hard end.** The plan refuses a window that ends more than 24 hours after it is generated. **D74:** forward work stops at `stopNewWorkUtc` (2 hours before `windowEndUtc`) and the runner starts §8 then at the latest, so recovery has a 2-hour reserve. The estimate covers the whole interval from the first mutation (group create) to `verify-gone`, not only the forward stages.
+
+- **D130 (zero-delete window one):** the kept resources keep billing after the window: the five private endpoints, the NAT gateway and its IP, and ACR Premium while its endpoint exists, plus anything idle in the environment. The A18.3 preview must price **window one plus every kept resource until the A18.7 cleanup**, all inside the $8.00 cap. Lane 2's rough reading (not a price; the preview decides) is that the kept set costs a few dollars per day, so A18.7 has to follow within about a day of the window. **If the preview can't fit window one and the kept interval under $8.00, the window doesn't open.**
 
 ## 8. Rollback and teardown sequence (exact order; the window ends on the old path)
 `plan` records this order. Each step is read back before the next. It is a **receipt chain** (H3): a later stage refuses without the earlier stage's PASS.
@@ -272,21 +274,16 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
    - The PASS persists the identity status, which a restart uses as its `principalRecord` and `verify-gone` uses for the final reconciliation (Q2).
    - Every target is classified as confirmed absent, owned, held or unknown. A partial apply is recoverable: an owned group with only some planned resources is fine.
    - **Any unknown refuses, and nothing is deleted.** Unknown includes an unowned, untagged or misfiled group, an untagged resource at a planned ID, a same-name object without this run's ID, a disagreement between an exact read and the group listing, a 5xx or 403, an unplanned or missing grant, an unproven principal, a deployment still running, or a journaled mutation still in flight.
-7. **Delete the owned grants** by exact ID. Each must read back 404 under the one grant-absence rule.
-8. **Delete the owned data scopes** (container and queue) by exact ID. Each must read back 404 with its preflight code.
-   Each held resource (the table, and any container or queue held under D87 Q3) waits for Scott's explicit decision: keep it, or delete it by exact ID himself. The runner journals `owner-table-decision` with `{decision: keep, resourceId}` after the teardown-ready head.
-9. **Delete the owned window group.** Confirm it and the platform group are absent.
-10. **Return ACR to the snapshot SKU** (the endpoint is gone by now). `verify-restore` (stage `acr-sku-restored`, which needs the `studio-restored` PASS as `studioReceipt`, the latest `teardown-ready` PASS as `teardownReceipt` with the journal unchanged up to its head, a fresh `windowGroupReadback` of 404 `ResourceGroupNotFound`, the `acr-restore` journaled `ok` (or reconciled terminal) with nothing in flight or unresolved, a registry read-back with no `privateEndpointConnections`, and a later `observedAtUtc`; R4-09).
-11. **`verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE`** (capture keys: `observedAtUtc`, `journal`, `groups`, `windowGroupReadback` and `platformGroupReadback` (each 404 `ResourceGroupNotFound`), `identities`, `outsideReadback`, `principalInventory`, `connections`, `protectedInventory`, `watchers`):
-    - both groups absent;
-    - both identities absent;
-    - the outside targets absent (grants under the grant rule, container and queue at their preflight codes); a held resource absent, or present only with an `owner-table-decision` `keep` for that exact ID journaled after the teardown-ready head, and a read-back of that resource's type (reported as `keptByOwner`; R4-09). The journal must be unchanged up to the teardown-ready head;
-    - **empty** principal inventories for every recorded principal;
-    - no window connection on any target;
+7. **Remove the temporary role grants** (D130) by exact ID, one at a time, each sent as the request `pre-dispatch` approved (with its fresh ownership read). Each must read back 404 under the one grant-absence rule. A removal that can't be confirmed is held and reported to Scott.
+8. **Nothing else is deleted in window one (D130).** The container, queue and table, the five private endpoints, the window group with everything in it (identities, VNet, NAT, environment, apps, DNS zones) and the platform group are **kept** and listed in teardown-ready's `keptForLater`. ACR **stays Premium** while its endpoint exists. Removing them is the later A18.7 step, with its own approval and its own ownership review. `pre-dispatch` refuses `delete-scope`, `delete-endpoint`, `delete-group` and `acr-restore` outright.
+9. **`verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE`** (window one; capture keys: `observedAtUtc`, `journal`, `groups`, `identities`, `outsideReadback`, `principalInventory`, `connections`, `protectedInventory`, `watchers`):
+    - every planned grant reads back absent under the grant rule; the journal is unchanged up to the teardown-ready head, and every delete since it removed a grant the receipt listed;
+    - **empty** principal inventories for both window identities (no grant left on them);
+    - the kept endpoints' connections are still exactly the planned ones on their targets;
     - every protected resource and old job present;
-    - new Network Watchers reported.
+    - new Network Watchers reported; the PASS repeats `keptForLater`.
 
-    Then evidence check 3, then **`complete PLAN RESTORE_RECEIPT GONE_RECEIPT EVIDENCE_RECEIPT`**, which needs the evidence receipt's `afterReceiptSha256` to equal this `verify-gone` receipt and the times in order: restore, then verify-gone, then evidence (R3-10).
+    Then evidence check 3, then **`complete PLAN RESTORE_RECEIPT GONE_RECEIPT EVIDENCE_RECEIPT`**, where the restore receipt is the `studio-restored` PASS (D130: no ACR restore in window one). The evidence receipt's `afterReceiptSha256` must equal this `verify-gone` receipt, and the times must be in order: restore, then verify-gone, then evidence (R3-10).
 
 **Rollback proof (D35).** Steps 1–3 are the rollback proof. Retirement (A18.7) stays held until they pass.
 
@@ -442,6 +439,19 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | Mediums | Activity-log events name the target `resourceId` (a failed-delete retry needs attempt- and target-bound evidence plus the fresh read). `deleteInOrder` has no prerequisites among per-resource deletes; the ACR restore needs the registry endpoint read gone |
 | Round-9 Low | Release 5 list (D122) |
 | Pre-review (fresh agent on 8d3d676) | H1: the old-path-proven receipt now carries its journal head, so a Studio restore can be authorized. H2/M1: an `execution-terminal` read must have started at or after the launch intent and ended (not "ended after the done"), so a crash-late done still settles. M3: an endpoint's zone-group listing must be exactly its planned zone group (an empty listing is not owned). The gate's execution reads must be 200. **Residual Medium:** `verify-probe`'s launch journal is not bound to the run journal's head |
+
+### Round 11 (D130: zero-delete window one; drain gate and exact restore; verdict on f9e782d)
+| Finding (round 10) | Fix |
+|---|---|
+| Ownership Highs (2) | Out of scope: window one deletes no resource (D130). Only the temporary grants are removed (exact ID, fresh ownership and current principal, 404 read-back); `delete-scope`, `delete-endpoint`, `delete-group` and `acr-restore` are refused |
+| Drain: contradictory launch evidence | Gate execution reads need intent ≤ start ≤ end ≤ gate observation; an `execution-terminal` reconcile needs intent ≤ start ≤ end ≤ the reconcile; a `failed` launch marked unsent with an operation ID is refused; a rejection needs the exact `Microsoft.App/jobs/start/action` operation name and the done's own operation ID. **Correlation:** every probe execution in the complete listing that started at or after the run's first launch must be claimed by a journaled launch |
+| Drain: inventory can miss a writer | Page chains refuse a repeated page or a continuation from another collection; execution page chains must cover exactly the jobs that exist; each dispatched deployment's terminal row must be timestamped after its latest dispatch |
+| Drain: strand on an unlistable record | An execution already proven terminal by an `execution-terminal` reconcile may read 404 once it's no longer listed; a deployment apply rejected before creation (`failed` with `sendState: unsent`, or a 4xx `rejection {httpStatus, errorCode}`) doesn't count as dispatched |
+| Restore: request not bound | `rollback-request PLAN SNAPSHOT {kind, target}` builds the exact request; `pre-dispatch` requires the intent's `request` to equal it (reopen and Studio). The Studio restore targets `studio-origin` only |
+| Restore: stopped old API | Read-back projections carry `oldRuntime`; old-path-proven and studio-restored need the old API `Running` and `Succeeded` and the old jobs `Succeeded`; the Studio pre-dispatch needs a fresh `oldApiRead` between the proof and the switch showing it running |
+| Restore: same-tick and BOM | The Studio dispatch must be strictly later than the old-path proof (the same rule studio-restored applies); pre-dispatch loads the snapshot with the same byte-level loader as preflight (UTF-8 with or without a BOM, the digest over the exact bytes) |
+| Medium: checklist | §8 is one checklist with no resource-delete step |
+| Q3 | `test_transcript_round11_strand_cases` |
 
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.

@@ -363,8 +363,10 @@ def _journal(plan, journal):
             if "sendState" in detail and detail["sendState"] not in ("unsent", "sent"):
                 raise Refused(f"Run journal entry {i}: sendState is unsent or sent (R6-01)")
             if e["kind"] == "job-start" and e["outcome"] == "failed" and \
-                    ("executionId" in detail or not (detail.get("sendState") == "unsent" or
-                                                     _launch_rejected(plan, detail["attemptId"], detail))):
+                    ("executionId" in detail or
+                     (detail.get("sendState") == "unsent" and "operationId" in detail) or
+                     not (detail.get("sendState") == "unsent" or
+                          _launch_rejected(plan, detail["attemptId"], detail, detail.get("operationId")))):
                 raise Refused(f"Run journal entry {i}: a failed launch needs proof it was never sent or that ARM"
                               " rejected this exact start with no execution; otherwise journal it unknown (R9-04)")
             if e["outcome"] == "unknown":
@@ -390,13 +392,13 @@ def _journal(plan, journal):
                         (done.get("executionId") is not None and _k(str(done["executionId"])) != eid) or \
                         not _utc(attempts[aid]["atUtc"], "launch atUtc") <= \
                         _arm_time(ex.get("startTime"), "execution startTime") <= \
-                        _arm_time(ex.get("endTime"), "execution endTime"):
+                        _arm_time(ex.get("endTime"), "execution endTime") <= at:
                     raise Refused(f"Run journal entry {i}: a launch settles on its own execution's exact terminal"
                                   " read, started at or after the launch and ended (R9-04)")
                 if exec_owner.setdefault(eid, aid) != aid:
                     raise Refused(f"Run journal entry {i}: that execution belongs to another launch (M-2)")
             elif disposition == "rejected":
-                if done.get("executionId") is not None or not _launch_rejected(plan, aid, detail):
+                if done.get("executionId") is not None or not _launch_rejected(plan, aid, detail, done.get("operationId")):
                     raise Refused(f"Run journal entry {i}: a rejection settles a launch only with ARM's rejection of"
                                   " this exact start and no recorded execution (R9-04)")
             elif disposition == "not-sent":
@@ -513,6 +515,11 @@ def _dispatched_deployments(journal):
             sent[d["attemptId"]] = _k(d["target"])
         elif e["kind"] == "reconcile" and d.get("disposition") == "not-sent":
             not_sent.add(d.get("attemptId"))
+        elif e["kind"] in DEPLOYMENT_KINDS and e["phase"] == "done" and e.get("outcome") == "failed" and \
+                (d.get("sendState") == "unsent" or
+                 (isinstance(d.get("rejection"), dict) and isinstance(d["rejection"].get("httpStatus"), int) and
+                  400 <= d["rejection"]["httpStatus"] < 500 and d["rejection"].get("errorCode"))):
+            not_sent.add(d.get("attemptId"))  # round 11: pre-send rejection, evidence-backed; nothing was created
     return {target for aid, target in sent.items() if aid not in not_sent}
 
 
@@ -618,12 +625,12 @@ TEARDOWN_ORDER = [
     "6 teardown-ready (needs studio-restored; every deployment terminal, nothing in flight): every target "
     "classified absent / owned / held / unknown, principals persisted; any unknown = HOLD, delete nothing; the "
     "run's table is held for Scott's explicit decision (D73)",
-    "7 delete the owned grants by exact ID; each reads back 404 with a grant not-found code (GRANT_GONE)",
-    "8 delete the owned container and queue by exact ID; each reads back 404 with its preflight code",
-    "9 delete the owned window group; confirm it and the platform group absent",
-    "10 return ACR to the snapshot SKU (endpoint gone first); verify-restore (acr-sku-restored)",
-    "11 verify-gone, then evidence check 3 naming the verify-gone receipt; complete clears CLEANUP-PENDING only "
-    "when all three pass in that order. Rollback and teardown finish by windowEndUtc (D74)",
+    "7 remove the temporary role grants by exact ID, each sent as pre-dispatch approved it; each reads back 404 "
+    "with a grant not-found code (GRANT_GONE); an unconfirmed removal is held and reported (D130)",
+    "8 nothing else is deleted in window one: the container, queue, table, endpoints, window group and platform "
+    "group are kept (keptForLater) for the later A18.7 step; ACR stays Premium (D130)",
+    "9 verify-gone (window one): grants absent, no grant left on either identity, kept endpoints' connections "
+    "intact, protected resources and old jobs present; then evidence check 3 and complete",
 ]
 
 
@@ -840,6 +847,12 @@ def _page_chain(pages, what):
                 not isinstance(page.get("count"), int) or isinstance(page.get("count"), bool) or page["count"] < 0:
             raise Refused(f"{what}: page {n + 1} is not {{requestUrl, count, nextLink?}}")
         nxt = page.get("nextLink")
+        base = urllib.parse.urlsplit(page["requestUrl"])
+        first = urllib.parse.urlsplit(pages[0]["requestUrl"])
+        if (base.scheme, base.netloc, urllib.parse.unquote(base.path).lower()) != \
+                (first.scheme, first.netloc, urllib.parse.unquote(first.path).lower()) or \
+                [p_["requestUrl"] for p_ in pages].count(page["requestUrl"]) != 1:
+            raise Refused(f"{what}: page {n + 1} repeats a page or belongs to another listing (round 11)")
         if n + 1 < len(pages):
             if nxt != pages[n + 1].get("requestUrl"):
                 raise Refused(f"{what}: page {n + 1}'s nextLink is not the next page read (R7-03)")
@@ -1886,9 +1899,12 @@ def _project(plan, raw):
     api = _get(_need(raw, "oldApi", "read-back"), prot["oldApi"], "containerApp", "old API")
     containers = (api.get("template") or {}).get("containers") or []
     env = {e.get("name"): e.get("value") for e in (containers[0].get("env") or [])} if len(containers) == 1 else {}
-    jobs = {}
+    jobs, runtime = {}, {"api": {"runningStatus": api.get("runningStatus"),
+                                  "provisioningState": api.get("provisioningState")}, "jobs": {}}
     for rid, item in _by_id(_need(raw, "oldJobs", "read-back"), "read-back oldJobs").items():
-        cfg = _get(item, rid, "job", f"old job {rid}").get("configuration") or {}
+        jp = _get(item, rid, "job", f"old job {rid}")
+        runtime["jobs"][rid] = jp.get("provisioningState")
+        cfg = jp.get("configuration") or {}
         kind = cfg.get("triggerType")
         key = {"Manual": "manualTriggerConfig", "Schedule": "scheduleTriggerConfig",
                "Event": "eventTriggerConfig"}.get(kind)
@@ -1903,7 +1919,16 @@ def _project(plan, raw):
                          "dataEndpointEnabled": reg.get("dataEndpointEnabled")},
             "oldApi": {"ingress": (api.get("configuration") or {}).get("ingress"),
                        "routeFlags": {f: env.get(f, "<absent>") for f in ROUTE_FLAGS}},
-            "oldJobs": jobs, "studioOrigin": _need(raw, "studioOrigin", "read-back")}
+            "oldJobs": jobs, "studioOrigin": _need(raw, "studioOrigin", "read-back"), "oldRuntime": runtime}
+
+
+def _old_route_running(now):
+    """Round 11 (R10 restore): the old route is converged and running, not merely configured."""
+    rt = now.get("oldRuntime") or {}
+    if (rt.get("api") or {}).get("runningStatus") != "Running" or \
+            (rt.get("api") or {}).get("provisioningState") != "Succeeded" or \
+            any(v != "Succeeded" for v in (rt.get("jobs") or {}).values()):
+        raise Refused("The old API is not running, or the old route is not converged (round 11)")
 
 
 def _no_duplicate_keys(pairs):
@@ -2311,6 +2336,8 @@ def _fenced(plan, writer, entries=None):
     # executions URL whose pages hold exactly the executions captured.
     listings = _by_id(_cap(writer, "executions"), "window executions")
     pages = _by_id(_cap(writer, "executionPages"), "window execution pages")
+    if set(pages) != set(present_jobs):  # round 11: no paging evidence for a job that reads absent, or missing
+        raise Refused("Execution page chains must cover exactly the window jobs that exist (round 11)")
     for job in present_jobs:
         _bound_chain(pages.get(job), f"{ARM}{job}/executions", listings[job], f"executions of {job}")
     return at, observed
@@ -2374,18 +2401,54 @@ def gate_old_intake(plan, public_receipt, capture):
                 if e["kind"] == "job-start" and e["phase"] == "done" and e["detail"].get("executionId")} | \
         {_k(str(e["detail"]["executionRead"]["id"])) for e in journal if e["kind"] == "reconcile" and
          e["detail"].get("disposition") == "execution-terminal"}
+    proven = {_k(str(e["detail"]["executionRead"]["id"])) for e in journal if e["kind"] == "reconcile" and
+              e["detail"].get("disposition") == "execution-terminal"}
+    intents = {e["detail"]["attemptId"]: e["at"] for e in journal if e["kind"] == "job-start" and e["phase"] == "intent"}
+    launch_at = {_k(str(e["detail"]["executionId"])): intents.get(e["detail"]["attemptId"]) for e in journal
+                 if e["kind"] == "job-start" and e["phase"] == "done" and e["detail"].get("executionId")}
+    probe_list = _list_by_id((_cap(writer, "executions") or {}).get(plan["probeJob"], []) if
+                             isinstance(_cap(writer, "executions"), dict) else [], "probe executions")
     reads = _by_id(_cap(capture, "executionReads"), "execution reads") if launched else {}
     for eid in launched:
         try:
             rd = _readback(reads.get(eid), eid)
+            if rd["httpStatus"] == 404 and eid in proven and eid not in probe_list:
+                continue  # round 11: kept terminal proof when the execution record is no longer listable
             if rd["httpStatus"] != 200:
                 raise Refused("not readable")
             ex = _get(rd["body"], eid, "execution")
-            _arm_time(ex.get("endTime"), "execution endTime")
-            if ex.get("status") not in TERMINAL_EXECUTION:
-                raise Refused("not terminal")
+            start = _arm_time(ex.get("startTime"), "execution startTime")
+            end = _arm_time(ex.get("endTime"), "execution endTime")
+            # round 11: intent <= start <= end <= observation
+            if ex.get("status") not in TERMINAL_EXECUTION or not start <= end <= at or \
+                    (launch_at.get(eid) is not None and start < launch_at[eid]):
+                raise Refused("not terminal or out of order")
         except Refused:
             raise Refused(f"Old intake stays fenced: launched execution {eid} has no exact terminal read (R9-04)")
+    # Round 11 (launch <-> execution correlation): every probe execution that started at or after the run's
+    # first launch is claimed by exactly one journaled launch; an unclaimed one may be a lost launch's.
+    if intents:
+        first = min(intents.values())
+        for eid, item in probe_list.items():
+            try:
+                started = _arm_time(_get(item, eid, "execution").get("startTime"), "execution startTime")
+            except Refused:
+                raise Refused(f"Old intake stays fenced: probe execution {eid} has no start time (round 11)")
+            if started >= first and eid not in launched:
+                raise Refused(f"Old intake stays fenced: probe execution {eid} is not claimed by a launch (round 11)")
+    latest = {}
+    for e in journal:
+        if e["kind"] in DEPLOYMENT_KINDS and e["phase"] == "intent" and _k(e["detail"]["target"]) in dispatched:
+            latest[_k(e["detail"]["target"])] = e["at"]
+    rows = {}
+    for src in ([roles["body"]] if roles["httpStatus"] == 200 else []) + \
+            (((_readback(_cap(capture, "windowDeployments"), "window deployments")["body"] or {}).get("value") or [])
+             if group_present else []):
+        if isinstance(src, dict) and isinstance(src.get("id"), str):
+            rows[_k(src["id"])] = (src.get("properties") or {}).get("timestamp")
+    for dep, at_ in latest.items():
+        if dep in rows and (not isinstance(rows[dep], str) or _arm_time(rows[dep], "deployment timestamp") < at_):
+            raise Refused(f"Old intake stays fenced: {dep}'s terminal row predates its latest dispatch (round 11)")
     for dep in dispatched:
         if dep == _k(plan["deployments"]["roles"]):
             if roles["httpStatus"] != 200:
@@ -2516,6 +2579,7 @@ def verify_restore(plan, snapshot_bytes, capture):
                     not max(gate_at, reopened_at) < _utc(row.get("atUtc"), f"old-path {op} atUtc") <= proof_at or \
                     proof_at > at:
                 raise Refused(f"Old path operation not proven: {op}")
+        _old_route_running(now)
         # R3-01: Studio still points where the journal says it may, and was not restored yet.
         if any(e["kind"] == "studio-restore" for e in journal):
             raise Refused("Studio was restored before the old path was proven (H3)")
@@ -2538,6 +2602,7 @@ def verify_restore(plan, snapshot_bytes, capture):
         if done and done[-1].get("outcome") == "unknown" and \
                 _attempt_failed(journal, done[-1]["detail"]["attemptId"]) is False:
             done[-1] = dict(done[-1], outcome="ok")
+        _old_route_running(now)  # round 11: verify the old route again after the switch
         if not proof or not done or done[-1].get("outcome") != "ok" or done[-1]["seq"] < proof[-1] or \
                 at <= max(e["at"] for e in journal if e["seq"] >= done[-1]["seq"]):
             raise Refused("Studio restore is not journaled as completed after the old-path proof (R4-04)")
@@ -2913,9 +2978,12 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
     # D126: window one deletes per resource only: the owned grants, the owned container and queue, and the
     # window's private endpoints (each re-proven at dispatch, with its children). The window group and
     # everything else in it are kept and recorded for a later, separately reviewed step.
-    order = [g["id"] for g in plan["grants"].values() if _k(g["id"]) in owned_keys] + \
-        [plan["dataScopes"][k] for k in ("container", "queue") if _k(plan["dataScopes"][k]) in owned_keys] + \
+    # Owner decision (16:27 MT, after round 10): window one deletes NOTHING. Every owned or held window
+    # resource is kept and listed for a later, separately reviewed cleanup; ACR stays Premium until then.
+    # D130: temporary role grants are still removed by exact ID (a grant removal, not a resource delete).
+    kept = [plan["dataScopes"][k] for k in ("container", "queue") if _k(plan["dataScopes"][k]) in owned_keys] + \
         (present_endpoints if group_owned else [])
+    order = [g["id"] for g in plan["grants"].values() if _k(g["id"]) in owned_keys]
     return {"result": "PASS", "check": "teardown-ready", "deleteInOrder": order, "identityStatus": status,
             "heldForOwner": sorted(held), "order": plan["teardownOrder"],
             # D126: with the group gone (never created, or removed before this run's teardown), its endpoints are too.
@@ -2924,7 +2992,7 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
             "journalSeq": journal[-1]["seq"] if journal else 0, "journalHeadSha256": head,
             "groupMembersReconciled": sorted(listed) if group_owned else [],
             "deletionSet": [_k(x) for x in order],
-            "keptForLater": ([plan["windowGroup"]] if not group_absent else []),
+            "keptForLater": kept + sorted(held) + ([plan["windowGroup"]] if not group_absent else []),
             "cascadingMembers": []}
 
 
@@ -2957,13 +3025,8 @@ def verify_gone(plan, pre_receipt, teardown_receipt, capture):
     groups = {_k(_check_id(g.get("id") if isinstance(g, dict) else None, "group")) for g in _cap(capture, "groups")}
     if _k(plan["protected"]["sharedGroup"]) not in groups:
         raise Refused("rg-textvideo-dev missing after teardown")
-    # D126: the window group, its identities and the platform group stay for a later reviewed step; every
-    # private endpoint the teardown receipt listed must now read gone.
-    endpoints = _by_id(_cap(capture, "endpointReadbacks"), "endpoint read-back")
-    for rid in [_k(x) for x in teardown.get("deleteInOrder") or [] if "/privateendpoints/" in _k(x)]:
-        entry = _readback(endpoints.get(rid), rid)
-        if entry["httpStatus"] != 404:
-            raise Refused(f"Private endpoint still exists or its state is unknown: {rid} (D126)")
+    # D130: everything the window created stays for A18.7 except the temporary role grants, which must read
+    # back gone by exact ID; the kept list is the teardown receipt's keptForLater.
     outside = _by_id(_cap(capture, "outsideReadback"), "outside read-back")
     planned = {_k(g["id"]): "grant" for g in plan["grants"].values()}
     planned.update({_k(v): "data" for v in plan["dataScopes"].values()})
@@ -2974,6 +3037,8 @@ def verify_gone(plan, pre_receipt, teardown_receipt, capture):
     kept = []
     for rid, kind in planned.items():
         entry = _readback(outside[rid], rid)
+        if kind == "data":  # D130: data scopes are kept (or held) for A18.7
+            continue
         if rid in held and entry["httpStatus"] == 200:
             # D73 / D87 Q3 / R4-09: a held resource may remain only by Scott's keep decision, journaled after
             # the teardown-ready head, for this exact ID, and the read-back is that resource's type.
@@ -2994,8 +3059,8 @@ def verify_gone(plan, pre_receipt, teardown_receipt, capture):
     for who in ("api", "worker"):
         if status[who] != "never-created" and \
                 _inventory(_need(after, who, "principal inventory"), status[who], f"inventory {who}"):
-            raise Refused(f"An assignment for the deleted {who} identity remains")
-    _verify_connections(plan, _cap(capture, "connections"), expect_window=False)
+            raise Refused(f"An assignment for the {who} identity remains (D130: every grant is removed)")
+    _verify_connections(plan, _cap(capture, "connections"), expect_window=True)  # D130: endpoints are kept
     now = {_k(_check_id(x, "protected inventory")) for x in _cap(capture, "protectedInventory")}
     for name, rid in plan["protected"].items():
         if name != "sharedGroup" and _k(rid) not in now:
@@ -3009,15 +3074,18 @@ def verify_gone(plan, pre_receipt, teardown_receipt, capture):
     created = sorted(set(watchers) - set(pre_receipt.get("watcherIds") or []))
     return {"result": "PASS", "check": "verify-gone", "observedAtUtc": observed,
             "networkWatchersCreatedDuringWindow": created, "keptByOwner": kept,
+            "keptForLater": teardown.get("keptForLater") or [],
             "identitiesNeverCreated": sorted(k for k, v in status.items() if v == "never-created"),
             "next": "evidence check 3, then complete"}
 
 
 def complete(plan, restore, gone, evidence):
     """R3-10: the final ACR restore, verify-gone and evidence check 3 are this run's, in that order, and
-    the evidence receipt names the verify-gone receipt it followed by canonical digest."""
+    the evidence receipt names the verify-gone receipt it followed by canonical digest.
+    D130: window one keeps ACR Premium; the restore receipt is studio-restored."""
     plan = _load_plan(plan)
-    r = _receipt(plan, restore, "restore (acr-sku-restored)", "restore receipt")
+    # D130: window one keeps ACR Premium, so the final restore receipt is studio-restored.
+    r = _receipt(plan, restore, "restore (studio-restored)", "restore receipt")
     g = _receipt(plan, gone, "verify-gone", "verify-gone receipt")
     if not isinstance(evidence, dict) or evidence.get("result") != "PASS" or evidence.get("runId") != plan["runId"] \
             or evidence.get("manifestSha256") != EVIDENCE_MANIFEST \
@@ -3056,14 +3124,15 @@ def _nested_receipts(value, path):
             yield from _nested_receipts(item, f"{path}[{i}]")
 
 
-def _launch_rejected(plan, aid, src):
+def _launch_rejected(plan, aid, src, known_op=None):
     """Round 10 (R9-04): ARM rejected this exact start (Failed), so no execution was created: the activity-log
     event names this attempt's client request ID, the planned probe job and the start action."""
     ev = src.get("activityLogEvent")
     return isinstance(ev, dict) and ev.get("clientRequestId") == aid and \
         _k(str(ev.get("resourceId") or "")) == _k(plan["probeJob"]) and \
-        str(ev.get("operationName") or "").lower().endswith("microsoft.app/jobs/start/action") and \
-        ev.get("status") == "Failed" and src.get("activityLogSha256") == canonical_sha(ev)
+        str(ev.get("operationName") or "").lower() == "microsoft.app/jobs/start/action" and \
+        ev.get("status") == "Failed" and src.get("activityLogSha256") == canonical_sha(ev) and \
+        (known_op is None or ev.get("operationId") == known_op)
 
 
 def _attempt_failed(journal, aid):
@@ -3153,6 +3222,47 @@ def _target_state(plan, kind, target, readback, tear, pages=None, fresh=None):
                              principals) if (kind == "delete-grant" or scope_kind) else "unknown"
 
 
+OLD_API_VERSION = "2024-03-01"
+
+
+def _snapshot_from_capture(plan, capture):
+    """Round 11 (R10: BOM): the same byte-level loader as preflight; the capture holds the snapshot text."""
+    text = capture.get("snapshot")
+    if not isinstance(text, str):
+        raise Refused("A rollback dispatch needs the plan's snapshot as capture key snapshot (R9-02)")
+    return _snapshot(plan, text.encode("utf-8"))[0]
+
+
+def _rollback_request(plan, snapshot, kind, target):
+    """Round 11 (ChatGPT round-10 Q1, Scott: yes): the exact request the operator or runner sends for a reopen or
+    the Studio restore, built from the snapshot. It is sent as-is, never re-typed; pre-dispatch checks the
+    intent carries exactly this request."""
+    if kind == "studio-restore":
+        if target != "studio-origin":
+            raise Refused("A Studio restore targets studio-origin (round 11)")
+        return {"action": "set-studio-origin", "target": "studio-origin", "body": {"origin": snapshot["studioOrigin"]}}
+    if kind != "old-reopen":
+        raise Refused(f"No rollback request for {kind}")
+    url = f"{ARM}{target}?api-version={OLD_API_VERSION}"
+    if _k(target) == _k(plan["protected"]["oldApi"]):
+        return {"action": "patch-old-api", "method": "PATCH", "url": url, "target": plan["protected"]["oldApi"],
+                "body": {"ingress": snapshot["oldApi"]["ingress"], "routeFlags": snapshot["oldApi"]["routeFlags"]}}
+    job = next((j for j in plan["rollback"]["oldJobs"] if _k(j) == _k(target)), None)
+    if job is None:
+        raise Refused("A reopen may target only the old API or an old job (R8-02)")
+    want = next(v for k_, v in snapshot["oldJobs"].items() if _k(k_) == _k(job))
+    return {"action": "patch-old-job", "method": "PATCH", "url": f"{ARM}{job}?api-version={OLD_API_VERSION}",
+            "target": job, "body": {"trigger": want}}
+
+
+def rollback_request(plan, snapshot_bytes, capture):
+    """CLI stage: print the exact rollback request for {kind, target} (round 11, Q1)."""
+    plan = _load_plan(plan)
+    snapshot, _ = _snapshot(plan, snapshot_bytes)
+    return {"result": "PASS", "check": "rollback-request",
+            "request": _rollback_request(plan, snapshot, _cap(capture, "kind"), _cap(capture, "target"))}
+
+
 def pre_dispatch(plan, capture):
     """Round 7 (ChatGPT round-6 Q1, Scott: ship it): the runner calls this BEFORE every Azure change.
     Capture: journal (as persisted), intent {kind, atUtc, detail} (the entry the runner is about to append).
@@ -3174,8 +3284,8 @@ def pre_dispatch(plan, capture):
     at = _utc(intent["atUtc"], "intent atUtc")
     target = _k(str(intent["detail"].get("target") or ""))
     # R7-01 / R7-02 (Scott: the transcript runs these): a reopen or a delete consumes the receipt that authorizes it.
-    if intent["kind"] == "delete-group":
-        raise Refused("Window one never deletes the window group; cleanup is per resource (D126)")
+    if intent["kind"] in (DESTRUCTIVE - {"delete-grant"}) | {"acr-restore"}:
+        raise Refused("Window one deletes no resource and keeps ACR Premium; cleanup is the later A18.7 step (D130)")
     if intent["kind"] in DESTRUCTIVE:
         if target in {_k(x) for x in protected_ids(plan["subscriptionId"]).values()}:
             raise Refused("A delete may never target a protected shared resource (R7-01)")
@@ -3228,17 +3338,28 @@ def pre_dispatch(plan, capture):
                 intent["detail"].get("to") != plan["rollback"]["studioOrigin"]:
             raise Refused("The Studio restore is not authorized by the current old-path proof, or its payload is not"
                           " the snapshot's origin (R9-02)")
+        snap = _snapshot_from_capture(plan, capture)
+        proven_at = _utc(proven.get("observedAtUtc"), "old-path observedAtUtc")
+        if at <= proven_at or \
+                intent["detail"].get("request") != _rollback_request(plan, snap, "studio-restore",
+                                                                     intent["detail"].get("target")):
+            raise Refused("The Studio restore must follow the old-path proof (strictly later) and carry the exact"
+                          " snapshot-derived request (round 11)")
+        # Round 11: the old API read fresh, right before the switch, is converged and running.
+        fresh_api = capture.get("oldApiRead")
+        try:
+            body = _get((fresh_api or {}).get("body"), plan["protected"]["oldApi"], "containerApp", "old API")
+            read_at = _utc((fresh_api or {}).get("observedAtUtc"), "oldApiRead observedAtUtc")
+        except Refused:
+            body, read_at = None, None
+        if not body or not proven_at < read_at <= at or body.get("runningStatus") != "Running" or \
+                body.get("provisioningState") != "Succeeded":
+            raise Refused("A fresh read must show the old API running right before the Studio switch (round 11)")
     if intent["kind"] == "old-reopen":
         # Round 10 (R9-02): the reopen carries the digest of the exact snapshot-derived payload it will apply.
-        snap_text = capture.get("snapshot")
-        if not isinstance(snap_text, str) or \
-                hashlib.sha256(snap_text.encode()).hexdigest() != plan["snapshotSha256"]:
-            raise Refused("A reopen needs the plan's snapshot as capture key snapshot (R9-02)")
-        snap = json.loads(snap_text)
-        want = snap["oldApi"] if target == _k(plan["protected"]["oldApi"]) else \
-            next((v for k_, v in (snap.get("oldJobs") or {}).items() if _k(k_) == target), None)
-        if want is None or intent["detail"].get("payloadSha256") != canonical_sha(want):
-            raise Refused("The reopen payload is not the snapshot's exact old-route configuration (R9-02)")
+        snap = _snapshot_from_capture(plan, capture)
+        if intent["detail"].get("request") != _rollback_request(plan, snap, "old-reopen", intent["detail"]["target"]):
+            raise Refused("The reopen request is not the exact snapshot-derived request (R9-02, round 11)")
     if intent["kind"] in DESTRUCTIVE | {"old-reopen", "studio-restore"} and \
             intent["detail"].get("authorizationSha256") != canonical_sha(capture.get("authorization")):
         raise Refused("The intent must carry the digest of the receipt that authorizes it (R8 answer)")
@@ -3259,12 +3380,14 @@ def _bind_receipts(values, spec, plan_sha):
 SPECS = {"preflight": "jbj", "gate-old-intake": "jrj", "check-whatif-network": "jjbb", "verify-network": "jrbbj",
          "check-whatif-roles": "jrjbb", "verify-roles": "jrrbbj", "verify-full": "jrj", "verify-smoke": "jrj",
          "verify-public-off": "jrbj", "verify-probe": "jrrrjj", "verify-quiesce": "jj", "verify-restore": "jbj",
-         "teardown-ready": "jrrj", "verify-gone": "jrrj", "complete": "jrrr", "pre-dispatch": "jj"}
+         "teardown-ready": "jrrj", "verify-gone": "jrrj", "complete": "jrrr", "pre-dispatch": "jj",
+         "rollback-request": "jbj"}
 FUNCS = {"preflight": preflight, "gate-old-intake": gate_old_intake, "check-whatif-network": check_whatif_network, "verify-network": verify_network,
          "check-whatif-roles": check_whatif_roles, "verify-roles": verify_roles, "verify-full": verify_full,
          "verify-smoke": verify_smoke, "verify-public-off": verify_public_off, "verify-probe": verify_probe,
          "verify-quiesce": verify_quiesce, "verify-restore": verify_restore, "teardown-ready": teardown_ready,
-         "verify-gone": verify_gone, "complete": complete, "pre-dispatch": pre_dispatch}
+         "verify-gone": verify_gone, "complete": complete, "pre-dispatch": pre_dispatch,
+         "rollback-request": rollback_request}
 
 
 def run(argv):

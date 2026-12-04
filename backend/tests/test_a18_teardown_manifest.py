@@ -473,8 +473,10 @@ def raw(plan, proj):
                                 dict(reg, privateEndpointConnections=[]), False),
                             sku={"name": proj["registry"]["sku"]}),
            "oldApi": arm(prot["oldApi"], "containerApp", {"configuration": {"ingress": proj["oldApi"]["ingress"]},
-                                                          "template": {"containers": [{"env": api_env}]}}, False),
-           "oldJobs": {rid: arm(rid, "job", {"configuration": copy.deepcopy(cfg)}, False)
+                                                          "template": {"containers": [{"env": api_env}]},
+                                                          "runningStatus": "Running",  # round 11: converged runtime
+                                                          "provisioningState": "Succeeded"}, False),
+           "oldJobs": {rid: arm(rid, "job", {"configuration": copy.deepcopy(cfg), "provisioningState": "Succeeded"}, False)
                        for rid, cfg in proj["oldJobs"].items()},
            "studioOrigin": proj["studioOrigin"]}
     return out
@@ -1251,7 +1253,8 @@ def quiesce_capture(plan, running=False, ingress=None, observed="2026-12-04T12:1
     reads = {plan["apps"]["api"]: rb(200, body=api)}
     reads.update({rid: rb(200, body=body) for rid, body in jobs.items()})
     status = "Running" if running else "Succeeded"
-    executions = {rid: [arm(f"{rid}/executions/e1", "execution", {"status": status}, False)] for rid in jobs}
+    executions = {rid: [arm(f"{rid}/executions/e1", "execution", {"status": status, "startTime": "2026-12-04T08:00:00Z"},
+                            False)] for rid in jobs}
     steps = steps if steps is not None else forward_steps(plan) + rollback_steps("public-restore")
     return {"observedAtUtc": observed, "apps": reads, "executions": executions,
             "executionPages": execution_pages(executions),
@@ -1461,7 +1464,7 @@ def test_studio_cannot_be_restored_before_the_old_path_is_proven(plan):  # H3
 
 def test_recovery_finishes_when_the_window_group_was_never_created(plan):  # pre-review item 7
     gone = {rid: rb(404, "ResourceGroupNotFound") for rid in quiesce_capture(plan)["apps"]}
-    cap = dict(quiesce_capture(plan), apps=gone, executions={})
+    cap = dict(quiesce_capture(plan), apps=gone, executions={}, executionPages={})
     with pytest.raises(m.Refused, match="state unknown"):  # the group still exists: not proof
         m.verify_quiesce(plan, cap)
     cap["windowGroupReadback"] = rb(404, "ResourceGroupNotFound")
@@ -1527,18 +1530,17 @@ def test_restore_refuses_tampered_snapshot(plan):
 
 
 # ================================================================ teardown (H2, M5)
-def deployment(plan, name, state="Succeeded"):
-    return arm(plan["deployments"][name], "Microsoft.Resources/deployments", {"provisioningState": state}, False)
+def deployment(plan, name, state="Succeeded", timestamp="2026-12-04T11:59:00Z"):
+    # round 11: the row's timestamp follows the latest dispatch of that deployment
+    return arm(plan["deployments"][name], "Microsoft.Resources/deployments",
+               {"provisioningState": state, "timestamp": timestamp}, False)
 
 
 def teardown_steps(p=None):
     p = p or PLAN0()  # round-8 pre-review M-1: the deletes are ones the teardown receipt authorizes
     grant = next(g["id"] for g in p["grants"].values() if "/tables/" not in g["id"])  # table grants go with D73
+    # D130: window one removes only the temporary grants; everything else is kept for A18.7
     return (mut("delete-grant", "2026-12-04T12:45:00Z", "2026-12-04T12:46:00Z", detail={"target": grant}) +
-            mut("delete-scope", "2026-12-04T12:47:00Z", "2026-12-04T12:48:00Z",
-                detail={"target": p["dataScopes"]["container"]}) +
-            mut("delete-endpoint", "2026-12-04T12:50:00Z", "2026-12-04T12:55:00Z",
-                detail={"target": p["endpoints"]["registry"]}) +  # D126: per resource, no group delete
             mut("acr-restore", "2026-12-04T13:00:00Z", "2026-12-04T13:10:00Z"))
 
 
@@ -1612,15 +1614,19 @@ def pre_dispatch_auto(plan, cap):
     if isinstance(intent, dict) and intent.get("kind") in m.DESTRUCTIVE | {"old-reopen", "studio-restore"} and "authorization" in cap \
             and isinstance(intent.get("detail"), dict) and "authorizationSha256" not in intent["detail"]:
         cap["intent"] = dict(intent, detail=dict(intent["detail"], authorizationSha256=m.canonical_sha(cap["authorization"])))
-    if isinstance(intent, dict) and intent.get("kind") == "old-reopen" and "snapshot" not in cap:
-        snap_text = SNAP_BYTES.decode() if isinstance(SNAP_BYTES, bytes) else SNAP_BYTES
-        cap["snapshot"] = snap_text
-        snap = json.loads(snap_text)
-        tgt = str(intent["detail"].get("target")).lower()
-        want = snap["oldApi"] if tgt == plan["protected"]["oldApi"].lower() else \
-            next((v for k, v in snap["oldJobs"].items() if k.lower() == tgt), None)
-        if want is not None and "payloadSha256" not in cap["intent"]["detail"]:
-            cap["intent"] = dict(cap["intent"], detail=dict(cap["intent"]["detail"], payloadSha256=m.canonical_sha(want)))
+    if isinstance(intent, dict) and intent.get("kind") in ("old-reopen", "studio-restore"):
+        # round 11 (Q1): the runner carries the exact request the checker built, and the plan's snapshot
+        cap.setdefault("snapshot", SNAP_BYTES.decode() if isinstance(SNAP_BYTES, bytes) else SNAP_BYTES)
+        try:
+            snap = m._snapshot(plan, cap["snapshot"].encode("utf-8"))[0]
+            req = m._rollback_request(plan, snap, intent["kind"], cap["intent"]["detail"].get("target"))
+        except m.Refused:
+            req = None
+        if req is not None and "request" not in cap["intent"]["detail"]:
+            cap["intent"] = dict(cap["intent"], detail=dict(cap["intent"]["detail"], request=req))
+    if isinstance(intent, dict) and intent.get("kind") == "studio-restore" and "oldApiRead" not in cap:
+        cap["oldApiRead"] = {"observedAtUtc": intent["atUtc"], "body": arm(
+            plan["protected"]["oldApi"], "containerApp", {"runningStatus": "Running", "provisioningState": "Succeeded"})}
     if isinstance(intent, dict) and intent.get("kind") in m.DESTRUCTIVE and "targetRead" not in cap:
         last = cap["journal"]["entries"][-1]["atUtc"] if cap["journal"]["entries"] else "2026-12-04T00:00:00Z"
         import datetime as _dt
@@ -1676,9 +1682,9 @@ def tear_receipt(plan, pre, studio, cap=None):
 def test_teardown_ready_orders_owned_deletions(plan, pre, studio):
     out = m.teardown_ready(plan, pre, studio, tear_capture(plan))
     order = out["deleteInOrder"]
-    # D126: 8 grants, container, queue, then the five private endpoints; the window group is kept for later
-    assert order[-5:] == [plan["endpoints"][g] for g in m.ENDPOINT_GROUPS] and len(order) == 15
-    assert out["keptForLater"] == [plan["windowGroup"]]
+    # D130: only the 8 grants are removed; the container, queue, five endpoints and the group are kept
+    assert len(order) == 8 and out["keptForLater"] == [plan["dataScopes"]["container"], plan["dataScopes"]["queue"]] + \
+        [plan["endpoints"][g] for g in m.ENDPOINT_GROUPS] + [plan["dataScopes"]["table"].lower(), plan["windowGroup"]]
     assert all("/roleAssignments/" in x for x in order[:8])
     assert out["identityStatus"] == PIDS
     assert out["heldForOwner"] == [plan["dataScopes"]["table"].lower()]  # D73: never deleted on its own authority
@@ -1773,28 +1779,15 @@ def test_teardown_holds_on_contradictory_ownership(plan, pre, studio, mutate):
 
 
 def test_d69_the_runs_table_is_held_for_scott(plan, pre, studio):
-    """D73 / R3-03: Azure can't tell a recreated table from the original, so teardown never deletes it on
-    its own authority; verify-gone accepts it only as absent, or kept by Scott's journaled decision."""
+    """D73 / R3-03: Azure can't tell a recreated table from the original, so it is never deleted on the run's
+    authority. D130: window one keeps every data scope (and the held table) for the A18.7 cleanup."""
     out = stamp(m.teardown_ready(plan, pre, studio, tear_capture(plan)))
     table = plan["dataScopes"]["table"]
     assert out["heldForOwner"] == [table.lower()] and table not in out["deleteInOrder"]
+    assert table.lower() in out["keptForLater"]
     gone = gone_capture(plan)
     gone["outsideReadback"][table] = rb(200, body=arm(table, "table", {"tableName": table.rsplit("/", 1)[1]}, False))
-    with pytest.raises(m.Refused, match="D73"):
-        m.verify_gone(plan, pre, out, gone)
-    keep = ("owner-table-decision", "done", "2026-12-04T13:35:00Z", "ok", {"decision": "keep", "resourceId": table})
-    early = forward_steps(plan) + rollback_steps()[:-2] + [keep[:2] + ("2026-12-04T12:29:00Z",) + keep[3:]] + \
-        rollback_steps()[-2:] + teardown_steps(plan)
-    gone["journal"] = journal(*early)  # R4-09: a keep journaled before teardown-ready doesn't count
-    with pytest.raises(m.Refused):
-        m.verify_gone(plan, pre, out, gone)
-    gone["journal"] = journal(*forward_steps(plan) + rollback_steps() + teardown_steps(plan) + [keep])
-    assert m.verify_gone(plan, pre, out, gone)["keptByOwner"] == [table.lower()]
-    gone["outsideReadback"][table] = rb(200, body=arm(plan["dataScopes"]["container"], "container", {}, False))
-    with pytest.raises(m.Refused, match="R4-09"):  # a container body in the table's slot
-        m.verify_gone(plan, pre, out, gone)
-    gone["outsideReadback"][table] = rb(404, "TableNotFound")  # Scott deleted it by exact ID instead
-    assert m.verify_gone(plan, pre, out, gone)["keptByOwner"] == []
+    assert table.lower() in m.verify_gone(plan, pre, out, gone)["keptForLater"]
 
 
 @pytest.mark.parametrize("mutate", ["other-run", "other-release", "other-end", "no-metadata"])
@@ -1991,7 +1984,7 @@ def gone_capture(plan, watchers=()):
             "groups": groups("rg-textvideo-dev"), "identities": identities(plan, "absent", "ResourceGroupNotFound"),
             "outsideReadback": {rid: rb(404, code_for(rid)) for rid in outside_ids(plan)},
             "principalInventory": {"api": [], "worker": []},
-            "connections": connections(plan, include_window=False), "protectedInventory": shared,
+            "connections": connections(plan), "protectedInventory": shared,  # D130: endpoints are kept
             "watchers": [{"id": w, "location": "eastus"} for w in watchers],
             "endpointReadbacks": {plan["endpoints"][g]: rb(404, "ResourceNotFound") for g in m.ENDPOINT_GROUPS}}
 
@@ -2002,8 +1995,7 @@ def test_verify_gone_passes_and_reports_new_watchers(plan, pre, studio):
     assert out["networkWatchersCreatedDuringWindow"] == [w.lower()]
 
 
-@pytest.mark.parametrize("mutate", ["endpoint", "code", "grant-code", "inventory", "connection", "protected",
-                                    "rollback", "shared"])  # D126: the group and identities stay
+@pytest.mark.parametrize("mutate", ["grant-code", "inventory", "connection", "protected", "rollback", "shared"])  # D130
 def test_verify_gone_refuses_each_leftover(plan, pre, studio, mutate):
     cap = gone_capture(plan)
     if mutate == "endpoint":
@@ -2014,8 +2006,8 @@ def test_verify_gone_refuses_each_leftover(plan, pre, studio, mutate):
         cap["outsideReadback"][plan["grants"]["apiTable"]["id"]] = rb(404, "TableNotFound")
     elif mutate == "inventory":
         cap["principalInventory"]["api"] = flat(plan, "api")[:1]
-    elif mutate == "connection":
-        cap["connections"] = connections(plan)
+    elif mutate == "connection":  # D130: the kept endpoints' connections must still be there
+        cap["connections"] = connections(plan, include_window=False)
     elif mutate == "protected":
         cap["protectedInventory"] = [x for x in cap["protectedInventory"] if "r3-evidence" not in x]
     elif mutate == "rollback":
@@ -2030,7 +2022,7 @@ def test_verify_gone_refuses_each_leftover(plan, pre, studio, mutate):
 
 def final_receipts(plan_sha=None):
     extra = {"planSha256": plan_sha} if plan_sha else {}
-    restore = stamp({"result": "PASS", "check": "restore (acr-sku-restored)", "observedAtUtc": "2026-12-04T13:30:00Z",
+    restore = stamp({"result": "PASS", "check": "restore (studio-restored)", "observedAtUtc": "2026-12-04T13:30:00Z",
                      **extra})
     gone = stamp({"result": "PASS", "check": "verify-gone", "observedAtUtc": "2026-12-04T13:40:00Z", **extra})
     evidence = {"result": "PASS", "runId": RUN, "stage": "after-teardown", "filesMatched": 68,
@@ -2049,7 +2041,7 @@ def test_complete_needs_restore_gone_and_full_evidence(plan):
     with pytest.raises(m.Refused, match="Evidence"):
         m.complete(plan, restore, gone, dict(evidence, filesMatched=67))
     with pytest.raises(m.Refused, match="restore"):
-        m.complete(plan, dict(restore, check="restore (studio-restored)"), gone, evidence)
+        m.complete(plan, dict(restore, check="restore (acr-sku-restored)"), gone, evidence)  # D130: ACR stays Premium
 
 
 # ================================================================ CLI (M4)
@@ -2314,7 +2306,7 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
                                  "intent": delete("delete-grant", first["deleteInOrder"][0])})["result"] == "PASS"
     for kind, rid in (("delete-scope", plan["dataScopes"]["table"]),
                       ("delete-group", m.protected_ids(SUB)["sharedGroup"])):
-        with pytest.raises(m.Refused, match="R7-01|D126"):
+        with pytest.raises(m.Refused, match="R7-01|D126|D130"):
             pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": first, "intent": delete(kind, rid)})
     again = empty_window(plan, tear_capture(plan))
     again.update(journal=journal(*full), principalRecord=first, windowGroupReadback=rb(404, "ResourceGroupNotFound"),
@@ -3393,11 +3385,11 @@ def test_prereview8_m4_no_delete_while_unresolved_and_no_second_delete(plan, pre
              "detail": {"target": plan["endpoints"]["registry"], "attemptId": "g2"}}
     done = full + mut("delete-endpoint", "2026-12-04T12:50:00Z", "2026-12-04T12:55:00Z",
                       detail={"target": plan["endpoints"]["registry"]})
-    with pytest.raises(m.Refused, match="already deleted"):
+    with pytest.raises(m.Refused, match="already deleted|D130"):
         pre_dispatch_auto(plan, {"journal": journal(*done), "intent": group, "authorization": receipt})
     pending = full + mut("delete-grant", "2026-12-04T12:45:00Z", "2026-12-04T12:46:00Z", outcome="unknown",
                          detail={"target": receipt["deleteInOrder"][0], "sendState": "sent"})
-    with pytest.raises(m.Refused, match="unknown attempt"):
+    with pytest.raises(m.Refused, match="unknown attempt|D130"):
         pre_dispatch_auto(plan, {"journal": journal(*pending), "intent": group, "authorization": receipt})
 
 
@@ -3464,7 +3456,7 @@ def test_transcript_round8_reproductions_are_refused_end_to_end(plan, pre, studi
     replacement = fresh_read(plan, container)
     replacement["readback"] = rb(200, body=arm(container, "container", {"metadata": {}}, False))
     intent = {"kind": "delete-scope", "atUtc": "2026-12-04T12:47:00Z", "detail": {"target": container, "attemptId": "c1"}}
-    with pytest.raises(m.Refused, match="R8-01"):
+    with pytest.raises(m.Refused, match="R8-01|D130"):
         pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent,
                                  "targetRead": replacement})
     healed = full + mut("delete-scope", "2026-12-04T12:47:00Z", "2026-12-04T12:48:00Z", outcome="unknown",
@@ -3472,7 +3464,7 @@ def test_transcript_round8_reproductions_are_refused_end_to_end(plan, pre, studi
                                 "authorizationSha256": m.canonical_sha(receipt)}) + \
         [("reconcile", "done", "2026-12-04T12:49:00Z", "ok",
           {"target": container, "readSha256": "c" * 64, "disposition": "terminal"})]
-    with pytest.raises(m.Refused, match="R8-01"):
+    with pytest.raises(m.Refused, match="R8-01|D130"):
         pre_dispatch_auto(plan, {"journal": journal(*healed), "authorization": receipt,
                                  "intent": dict(intent, atUtc="2026-12-04T12:50:00Z",
                                                 detail={"target": container, "attemptId": "c2"})})
@@ -3549,7 +3541,7 @@ def test_prereview9_m1_a_group_delete_relists_the_group(plan, pre, studio):
     receipt = tear_receipt(plan, pre, studio, tear)
     intent = {"kind": "delete-group", "atUtc": "2026-12-04T12:55:00Z",
               "detail": {"target": plan["windowGroup"], "attemptId": "grp"}}
-    with pytest.raises(m.Refused, match="D126"):
+    with pytest.raises(m.Refused, match="D126|D130"):
         pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": intent})
 
 def test_prereview9_m3_no_reopen_after_a_reopen_that_did_not_end_ok(plan):
@@ -3586,7 +3578,7 @@ def test_r10_drain_gate_reads_every_launched_execution(plan):
     steps = steps + [st for st in forward_steps(plan) if st not in forward_steps(plan, "apps-apply")] + \
         rollback_steps("public-restore")
     def read(status, end="2026-12-04T09:40:00Z"):
-        props = {"status": status}
+        props = {"status": status, "startTime": "2026-12-04T09:30:30Z"}
         if end:
             props["endTime"] = end
         return {e1: rb(200, body=arm(e1, "execution", props, False))}
@@ -3665,17 +3657,23 @@ def test_r10_studio_restore_needs_the_old_path_proof_and_the_snapshot_origin(pla
 
 
 def test_r10_reopen_payload_is_the_snapshots_exact_old_route(plan):
+    """Round 11 (Q1): the reopen carries exactly the snapshot-derived request the checker built."""
     public = r_restore(plan, "public-restored")
     steps = forward_steps(plan) + rollback_steps("public-restore")
     gate = r_gate(plan, public, steps)
     gated = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate)})]
-    intent = {"kind": "old-reopen", "atUtc": "2026-12-04T12:12:00Z",
-              "detail": {"target": target("old-reopen"), "attemptId": "r1", "payloadSha256": "0" * 64}}
-    with pytest.raises(m.Refused, match="R9-02"):  # verdict: a body that leaves ingress closed
-        pre_dispatch_auto(plan, {"journal": journal(*gated), "authorization": gate, "intent": intent})
-    with pytest.raises(m.Refused, match="snapshot"):
-        pre_dispatch_auto(plan, {"journal": journal(*gated), "authorization": gate, "snapshot": "{}", "intent": intent})
-
+    snap = m._snapshot(plan, SNAP_BYTES)[0]
+    good = m._rollback_request(plan, snap, "old-reopen", target("old-reopen"))
+    def intent(req):
+        return {"kind": "old-reopen", "atUtc": "2026-12-04T12:12:00Z",
+                "detail": {"target": target("old-reopen"), "attemptId": "r1", "request": req}}
+    assert pre_dispatch_auto(plan, {"journal": journal(*gated), "authorization": gate, "intent": intent(good)})["result"] == "PASS"
+    for bad in (dict(good, url=good["url"].replace("ca-textvideo-api-dev", "ca-textvideo-api-priv")),
+                dict(good, body=dict(good["body"], ingress=None))):  # verdict: another target or a closed-ingress body
+        with pytest.raises(m.Refused, match="exact snapshot-derived request"):
+            pre_dispatch_auto(plan, {"journal": journal(*gated), "authorization": gate, "intent": intent(bad)})
+    with pytest.raises(m.Refused, match="Snapshot"):
+        pre_dispatch_auto(plan, {"journal": journal(*gated), "authorization": gate, "snapshot": "{}", "intent": intent(good)})
 
 def test_r10_probe_evidence_joins_the_launch_journal(plan):
     data = probe(plan)
@@ -3694,15 +3692,16 @@ def test_r10_per_resource_delete_proves_current_ownership(plan, pre, studio):
     g_intent = {"kind": "delete-grant", "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": grant, "attemptId": "g1"}}
     moved = fresh_read(plan, grant)
     moved["principalRead"]["body"]["properties"]["principalId"] = "eeeeeeee-0000-0000-0000-000000000009"
-    with pytest.raises(m.Refused, match="R8-01"):
+    with pytest.raises(m.Refused, match="R8-01|D130"):
         pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": g_intent, "targetRead": moved})
     ep = plan["endpoints"]["blob"]
     e_intent = {"kind": "delete-endpoint", "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": ep, "attemptId": "e1"}}
-    assert pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": e_intent})["result"] == "PASS"
+    with pytest.raises(m.Refused, match="D130"):  # D130: window one keeps the endpoints
+        pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": e_intent})
     foreign = fresh_read(plan, ep)
     foreign["listingPages"][0]["ids"].append(ep + "/privateDnsZoneGroups/foreign")
     foreign["listingPages"][0]["count"] += 1
-    with pytest.raises(m.Refused, match="R8-01"):
+    with pytest.raises(m.Refused, match="R8-01|D130"):
         pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": e_intent, "targetRead": foreign})
     # the grant marker must be exact, not a substring
     p = plan["grants"]["apiTable"]
@@ -3735,6 +3734,150 @@ def test_prereview10_m3_an_endpoint_without_its_zone_group_is_not_owned(plan, pr
     ep = plan["endpoints"]["blob"]
     empty = fresh_read(plan, ep)
     empty["listingPages"] = [dict(empty["listingPages"][0], count=0, ids=[])]
-    with pytest.raises(m.Refused, match="R8-01"):
+    with pytest.raises(m.Refused, match="R8-01|D130"):
         pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "targetRead": empty, "intent": {
             "kind": "delete-endpoint", "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": ep, "attemptId": "e1"}}})
+
+
+# --- Round 11 (D130: zero-delete window one; drain gate and exact restore) ---------------------------------------
+
+def _launched_steps(plan, done=("ok", None)):
+    job, e1 = plan["probeJob"], plan["probeJob"] + "/executions/e9"
+    outcome, extra = done
+    detail = {"target": job, "attemptId": "j1", "executionId": e1}
+    detail.update(extra or {})
+    steps = forward_steps(plan, "apps-apply") + [
+        ("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"}),
+        ("job-start", "done", "2026-12-04T09:31:00Z", outcome, detail)]
+    return steps + [st for st in forward_steps(plan) if st not in forward_steps(plan, "apps-apply")] + \
+        rollback_steps("public-restore"), e1
+
+
+def _exec(e1, status="Succeeded", start="2026-12-04T09:30:30Z", end="2026-12-04T09:40:00Z"):
+    return rb(200, body=arm(e1, "execution", {"status": status, "startTime": start, "endTime": end}, False))
+
+
+def test_r11_drain_gate_correlates_executions_to_launches(plan):
+    steps, e1 = _launched_steps(plan)
+    gate, cap = _gate_with(plan, steps, executionReads={e1: _exec(e1)})
+    assert gate()["result"] == "PASS"
+    for bad in (_exec(e1, start="2026-12-04T09:00:00Z"),            # started before its launch
+                _exec(e1, start="2026-12-04T09:41:00Z"),            # end before start
+                _exec(e1, end="2026-12-04T12:30:00Z")):             # ended after the gate's observation
+        gate, _ = _gate_with(plan, steps, executionReads={e1: bad})
+        with pytest.raises(m.Refused, match="R9-04"):
+            gate()
+    # an unclaimed probe execution started after the run's first launch (a lost launch's execution)
+    gate, cap = _gate_with(plan, steps, executionReads={e1: _exec(e1)})
+    stray = arm(plan["probeJob"] + "/executions/lost", "execution",
+                {"status": "Succeeded", "startTime": "2026-12-04T09:35:00Z"}, False)
+    cap["writer"]["executions"][plan["probeJob"]].append(stray)
+    cap["writer"]["executionPages"] = execution_pages(cap["writer"]["executions"])
+    with pytest.raises(m.Refused, match="not claimed"):
+        gate()
+
+
+def test_r11_failed_launch_and_rejection_are_attempt_bound(plan):
+    job = plan["probeJob"]
+    head = forward_steps(plan, "apps-apply")
+    intent = ("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"})
+    journal_refuses(plan, head + [intent, ("job-start", "done", "2026-12-04T09:31:00Z", "failed",
+                                           {"target": job, "attemptId": "j1", "sendState": "unsent",
+                                            "operationId": "op-1"})], "R9-04")  # contradictory transport record
+    rej = launch_rejection(plan, "j1")
+    for ev in (dict(rej["activityLogEvent"], operationName="Microsoft.App/jobs/stop/action/Microsoft.App/jobs/start/action"),
+               dict(rej["activityLogEvent"], operationId="op-other")):
+        bad = {"activityLogEvent": ev, "activityLogSha256": m.canonical_sha(ev)}
+        journal_refuses(plan, head + [intent, ("job-start", "done", "2026-12-04T09:31:00Z", "failed",
+                                               {"target": job, "attemptId": "j1", "operationId": "op-1", **bad})], "R9-04")
+
+
+def test_r11_listings_are_bound_to_their_collection(plan):
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    gate, cap = _gate_with(plan, steps)
+    job = plan["probeJob"]
+    page = cap["writer"]["executionPages"][job][0]
+    cap["writer"]["executionPages"][job] = [dict(page, nextLink=page["requestUrl"], count=1), dict(page, count=0, ids=[])]
+    with pytest.raises(m.Refused, match="repeats|another listing|R7-03"):
+        gate()
+    gate, cap = _gate_with(plan, steps)
+    other = cap["writer"]["executionPages"][plan["apps"]["worker"]][0]
+    page = cap["writer"]["executionPages"][job][0]
+    cap["writer"]["executionPages"][job] = [dict(page, nextLink=other["requestUrl"], count=1),
+                                            dict(other, count=0, ids=[])]
+    with pytest.raises(m.Refused, match="repeats|another listing"):
+        gate()
+    gate, cap = _gate_with(plan, steps)
+    cap["writer"]["apps"][plan["apps"]["worker"]] = rb(404, "ResourceNotFound")
+    cap["writer"]["executions"].pop(plan["apps"]["worker"])
+    with pytest.raises(m.Refused, match="cover exactly"):  # paging evidence for a job that reads absent
+        gate()
+
+
+def test_r11_deployments_terminal_for_the_latest_dispatch_and_pre_send_rejection(plan):
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    gate, cap = _gate_with(plan, steps)
+    cap["windowDeployments"]["body"]["value"] = [
+        deployment(plan, n, timestamp="2026-12-04T07:00:00Z") if n == "api" else deployment(plan, n)
+        for n in ("network", "api", "worker", "probe")]
+    with pytest.raises(m.Refused, match="predates its latest dispatch"):
+        gate()
+    journal_ = m._journal(plan, journal(*forward_steps(plan, "apps-apply")[:-1] + [
+        ("apps-apply", "done", "2026-12-04T09:30:00Z", "failed",
+         {"target": target("apps-apply"), "rejection": {"httpStatus": 400, "errorCode": "InvalidTemplate"}})]))[0]
+    assert m._k(target("apps-apply")) not in m._dispatched_deployments(journal_)
+
+
+def test_r11_window_one_deletes_no_resource(plan, pre, studio):
+    full = forward_steps(plan) + rollback_steps()
+    tear = tear_capture(plan)
+    tear["journal"] = journal(*full)
+    receipt = tear_receipt(plan, pre, studio, tear)
+    assert all("/roleAssignments/" in x for x in receipt["deleteInOrder"]) and receipt["keptForLater"]
+    for kind, rid in (("delete-scope", plan["dataScopes"]["container"]), ("delete-endpoint", plan["endpoints"]["blob"]),
+                      ("delete-group", plan["windowGroup"]), ("acr-restore", plan["protected"]["registry"])):
+        with pytest.raises(m.Refused, match="D130"):
+            pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": {
+                "kind": kind, "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": rid, "attemptId": "x1"}}})
+    grant = receipt["deleteInOrder"][0]
+    assert pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "intent": {
+        "kind": "delete-grant", "atUtc": "2026-12-04T12:45:00Z",
+        "detail": {"target": grant, "attemptId": "g1"}}})["result"] == "PASS"
+
+
+def test_transcript_round11_strand_cases(plan):
+    """ChatGPT round-10 Q3 (D130: yes): a same-tick Studio dispatch, an execution record that becomes unavailable
+    after its terminal proof, and a snapshot with a BOM."""
+    # 1. Same-tick Studio dispatch: refused before it is sent, so it can't strand the later proof.
+    steps = forward_steps(plan) + rollback_steps("old-path-proof")
+    proven = r_restore(plan, "old-path-proven")
+    intent = {"kind": "studio-restore", "atUtc": proven["observedAtUtc"],
+              "detail": {"target": "studio-origin", "attemptId": "s1", "to": plan["rollback"]["studioOrigin"]}}
+    with pytest.raises(m.Refused, match="strictly later|R9-02"):
+        pre_dispatch_auto(plan, {"journal": journal(*steps), "authorization": proven, "intent": intent})
+    # ...and a fresh read showing the old API stopped also refuses the switch.
+    later = dict(intent, atUtc="2026-12-04T12:31:00Z")
+    stopped = {"observedAtUtc": "2026-12-04T12:30:59Z", "body": arm(plan["protected"]["oldApi"], "containerApp",
+                                                                    {"runningStatus": "Stopped", "provisioningState": "Succeeded"})}
+    with pytest.raises(m.Refused, match="running"):
+        pre_dispatch_auto(plan, {"journal": journal(*steps), "authorization": proven, "intent": later, "oldApiRead": stopped})
+    with pytest.raises(m.Refused, match="studio-origin"):  # the request must target studio-origin
+        pre_dispatch_auto(plan, {"journal": journal(*steps), "authorization": proven,
+                                 "intent": dict(later, detail=dict(later["detail"], target="other"))})
+    # 2. Execution record gone after its terminal proof: the kept proof stands when it is no longer listed.
+    job = plan["probeJob"]
+    e1 = job + "/executions/e9"
+    lost = forward_steps(plan, "apps-apply") + [
+        ("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"}),
+        ("job-start", "done", "2026-12-04T09:31:00Z", "unknown", {"target": job, "attemptId": "j1", "sendState": "sent",
+                                                                 "readSha256": "e" * 64, "readAtUtc": "2026-12-04T09:30:50Z"}),
+        ("reconcile", "done", "2026-12-04T09:31:40Z", "ok",
+         exec_terminal("j1", job, e1, start="2026-12-04T09:30:30Z", end="2026-12-04T09:31:30Z"))]
+    lost = lost + [st for st in forward_steps(plan) if st not in forward_steps(plan, "apps-apply")] + \
+        rollback_steps("public-restore")
+    gate, _ = _gate_with(plan, lost, executionReads={e1: rb(404, "ResourceNotFound")})
+    assert gate()["result"] == "PASS"
+    # 3. A BOM-bearing snapshot: preflight and rollback load it with the same byte-level loader and digest.
+    bom = b"\xef\xbb\xbf" + (SNAP_BYTES if isinstance(SNAP_BYTES, bytes) else SNAP_BYTES.encode())
+    bom_plan = dict(plan, snapshotSha256=hashlib.sha256(bom).hexdigest())
+    assert m._snapshot(bom_plan, bom)[0] == m._snapshot_from_capture(bom_plan, {"snapshot": bom.decode("utf-8")})
