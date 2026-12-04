@@ -25,7 +25,7 @@ SUB = "11111111-2222-3333-4444-555555555555"
 END = "2026-12-04T23:00:00Z"
 RUN = "0123456789ab"
 RG_DEV = f"/subscriptions/{SUB}/resourceGroups/rg-textvideo-dev"
-INPUTS = {"snapshotSha256": "0" * 64,
+INPUTS = {"snapshotSha256": "0" * 64, "ownerIp": "203.0.113.7",
           "rollback": {"oldApi": f"{RG_DEV}/providers/Microsoft.App/containerApps/ca-textvideo-api-dev",
                        "oldEnvironment": f"{RG_DEV}/providers/Microsoft.App/managedEnvironments/cae-textvideo-dev",
                        "oldJobs": [f"{RG_DEV}/providers/Microsoft.App/jobs/caj-textvideo-worker-dev"],
@@ -84,6 +84,32 @@ def test_snapshot_of_network_template_equals_the_planned_creates(plan):
     assert predicted == {x.lower() for x in plan["whatIfNetworkCreates"]}
     window = f"/subscriptions/{SUB}/resourcegroups/rg-textvideo-r4-window/"
     assert all(rid.startswith(window) for rid in predicted)  # nothing outside the window group
+
+
+def test_evaluated_network_template_passes_the_what_if_checker(plan):
+    """M1: the real template, evaluated offline, satisfies every material check the network what-if
+    applies (endpoint subnet, NIC name, zone-group target, subnets, NSG rules, environment), so the
+    checker's expectations and the template cannot drift apart."""
+    snap = snapshot("private-network.bicep", "rg-textvideo-r4-window",
+                    {"windowEndUtc": END, "ownerIngressIp": "203.0.113.7", "runId": RUN})
+    changes = [{"changeType": "Create", "resourceId": r["id"], "after": r} for r in snap["predictedResources"]]
+    out = manifest.check_whatif_network(plan, {"status": "Succeeded", "changes": changes}, b"t", b"p")
+    assert out["result"] == "PASS" and out["creates"] == 28
+    other = dict(INPUTS, ownerIp="198.51.100.1")  # a preview for another owner IP never passes
+    with pytest.raises(manifest.Refused, match="Environment NSG"):
+        manifest.check_whatif_network(manifest.build_plan(SUB, END, other, run_id=RUN),
+                                      {"status": "Succeeded", "changes": changes}, b"t", b"p")
+
+
+def test_evaluated_roles_template_scopes_pass_the_roles_checks(plan):
+    """M1: the evaluated container is publicAccess None with the run's metadata; the queue carries it too."""
+    snap = snapshot("roles-private.bicep", "rg-textvideo-dev",
+                    {"windowEndUtc": END, "runId": RUN, "assignmentNames": plan["assignmentNames"]})
+    by_id = {r["id"].lower(): r for r in snap["predictedResources"]}
+    container = by_id[plan["dataScopes"]["container"].lower()]["properties"]
+    assert container["publicAccess"] == "None" and container["metadata"]["a18Run"] == RUN
+    for grant in plan["grants"].values():
+        assert by_id[grant["id"].lower()]["properties"]["principalType"] == "ServicePrincipal"
 
 
 def test_snapshot_of_roles_template_equals_the_planned_outside_creates(plan):
@@ -264,26 +290,38 @@ def test_runbook_inventory_classes_cover_delete_and_protect():
 def test_runbook_rollback_ends_on_old_path_in_safe_order(plan):
     section = DOC.split("## 8. Rollback and teardown sequence")[1].split("## 9.")[0]
     points = [section.index(s) for s in ("Quiesce the departing writer", "Restore public access",
-                                         "Restore and prove the old route", "**only then** restore the Studio origin",
-                                         "Reconcile the window principals", "teardown-ready", "Delete the owned grants",
+                                         "Restore and prove the old route", "**Only then** restore the Studio origin",
+                                         "Reconcile the window principals", "**`teardown-ready PLAN",
+                                         "Delete the owned grants",
                                          "Delete the owned data scopes", "Delete the owned window group",
                                          "Return ACR to the snapshot SKU", "**`verify-gone PLAN")]
     assert points == sorted(points)
     assert "ends here, on the verified old path (Q1)" in section and "no second shutdown" in section
+    assert "A failed quiesce never blocks step 2" in section and "old intake stays fenced" in section  # H3
     order = plan["teardownOrder"]
-    assert order[0].startswith("1 quiesce") and "Scott, Q1" in order[2]
+    assert order[0].startswith("1 quiesce") and "Scott, Q1" in order[3]
 
 
 def test_runbook_roles_preview_after_identities_and_completion_rule():
     seq = DOC.split("## 5. Window sequence")[1].split("## 6.")[0]
     assert seq.index("Network apply") < seq.index("Roles preview, only now that the identities exist")
+    assert seq.index("**zero grants expected**") < seq.index("Roles preview")  # H1
+    assert seq.index("verify-smoke") < seq.index("Close and drain the old path")  # H3, Q3
     ev = DOC.split("## 6. Evidence")[1].split("## 7.")[0]
     assert "**`complete`** clears" in ev and "68 of 68" in ev
     assert "9143bb2da8911743cbf3aefec3bc6cc7c56317b7268f72555567badd18ff4e3e" in ev
 
 
 def test_runbook_names_single_writer_boundaries_and_estimate():
-    section = DOC.split("## 10. Not in this branch")[1].split("## 11.")[0]
+    section = DOC.split("## 10. Single-writer boundaries")[1].split("## 11.")[0]
     assert "claude/r4-b7-owner-scripts" in section and "backend-app.bicep" in section
-    assert "test_r4_integrated_paid_off.py" in section and "This branch does not edit those files" in section
-    assert "This is an estimate, not a limit" in DOC and "--sku Basic" not in DOC
+    assert "test_r4_integrated_paid_off.py" in section and "COPY render_request.py duration_policy.py" in section
+    assert "capped at $6.50 all-in, one day" in DOC and "--sku Basic" not in DOC  # D32
+
+
+def test_runbook_states_one_grant_absence_rule():  # L1 / L-06
+    rule = "`RoleAssignmentNotFound`, `ResourceNotFound` or `ParentResourceNotFound`"
+    assert rule in DOC and "one grant-absence rule" in DOC
+    assert "Each must read back 404 with its preflight code.\n" in DOC.split("Delete the owned grants")[1].split(
+        "Delete the owned window group")[0].split("Delete the owned data scopes")[1]
+    assert manifest.GRANT_GONE == {"RoleAssignmentNotFound", "ResourceNotFound", "ParentResourceNotFound"}

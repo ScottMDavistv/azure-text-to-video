@@ -389,8 +389,10 @@ resource privateEndpoints 'Microsoft.Network/privateEndpoints@2023-11-01' = [for
     // Fixed NIC name, so the NIC is a planned exact ID (R4-01), not a
     // platform-generated one.
     customNetworkInterfaceName: 'nic-pe-textvideo-${item.name}'
+    // Round 3 (M1): the subnet by exact, deterministic ID (by name, not list position), so the
+    // what-if preview shows the real ID and the checker can bind it to snet-pe.
     subnet: {
-      id: vnet.properties.subnets[1].id
+      id: resourceId('Microsoft.Network/virtualNetworks/subnets', names.vnet, 'snet-pe')
     }
     privateLinkServiceConnections: [
       {
@@ -404,6 +406,9 @@ resource privateEndpoints 'Microsoft.Network/privateEndpoints@2023-11-01' = [for
       }
     ]
   }
+  dependsOn: [
+    vnet
+  ]
 }]
 
 resource zoneGroups 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2023-11-01' = [for (item, i) in endpoints: {
@@ -428,13 +433,16 @@ resource zoneGroups 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@202
 // the API can keep an IP-restricted ingress for Scott's browser (D11); every
 // backend dependency is reached through the private endpoints above.
 resource privateEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  dependsOn: [
+    vnet
+  ]
   name: names.environment
   location: location
   tags: tags
   properties: {
     infrastructureResourceGroup: names.environmentInfrastructureGroup
     vnetConfiguration: {
-      infrastructureSubnetId: vnet.properties.subnets[0].id
+      infrastructureSubnetId: resourceId('Microsoft.Network/virtualNetworks/subnets', names.vnet, 'snet-cae')
       internal: false
     }
     workloadProfiles: [
