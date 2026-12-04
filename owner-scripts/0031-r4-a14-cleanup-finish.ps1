@@ -71,8 +71,18 @@ $null = Az "account set --subscription $Sub"
 $m = (Get-FileHash -LiteralPath (Join-Path $Evidence 'SHA256SUMS.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($m -ne $Manifest) { Stop-Run "evidence manifest is $m, not the pinned $Manifest" }
 foreach ($d in $Done) { if ((ArmStatus $d[0] $d[1]) -ne 404) { Stop-Run "expected already deleted (0030 step 1-3), but not 404: $($d[0])" } }
-$ra = Json 'role assignment list --assignee 873dfdf8-8656-4b27-adee-bdf85b553e12 --all'
-if ($null -eq $ra -or @($ra).Count -ne 0) { Stop-Run 'pilot identity assignments are not empty (or unreadable)' }
+# The identity is deleted, so "--assignee <principal>" can no longer be resolved. Check the 4 deleted
+# assignments by exact ID (404), and scan every assignment in the subscription by principal ID (none).
+$Gone = @(
+  "$Rg/providers/Microsoft.KeyVault/vaults/kv-textvideo-1794671698/secrets/fal-api-key/providers/Microsoft.Authorization/roleAssignments/3eba59ff-879d-406d-802b-23a775f2ff21",
+  "$Rg/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698/tableServices/default/tables/VideoJobs/providers/Microsoft.Authorization/roleAssignments/8cc0bc8f-d13a-4928-bd31-8b8d7d86e956",
+  "$Rg/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698/blobServices/default/containers/oneclip-pilot/providers/Microsoft.Authorization/roleAssignments/90f86b01-5214-40a7-862f-5ce590ae2895",
+  "$Rg/providers/Microsoft.ContainerRegistry/registries/acrtextvideo1794671698/providers/Microsoft.Authorization/roleAssignments/61b1bae8-ac5a-4420-8be4-353b48d069a8"
+)
+foreach ($id in $Gone) { if ((ArmStatus $id '2022-04-01') -ne 404) { Stop-Run "deleted assignment does not read back 404: $id" } }
+$all = Json 'role assignment list --all'
+if ($null -eq $all) { Stop-Run 'subscription role assignments unreadable' }
+if (@($all | Where-Object { $_.principalId -eq '873dfdf8-8656-4b27-adee-bdf85b553e12' }).Count -ne 0) { Stop-Run 'an assignment for the deleted pilot principal remains' }
 Note 'preflight: pilot job, identity and its assignments are still gone'
 foreach ($id in $Roles.Keys) {
   $r = Az "rest --method get --url 'https://management.azure.com$($id)?api-version=$ApiRd' -o json"
