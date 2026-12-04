@@ -119,28 +119,28 @@ def create_job_with_claim(table, job, project_id, user_id, *, confirmed, now=Non
     fixed_now = now
     key = duplicate_key(project_id, user_id, job["promptSha256"])
     for _ in range(3):
-        # ChatGPT a21-a23 round 1, M1: read the clock on EVERY attempt, never
-        # reuse a time captured before an earlier conflict or a delay.
-        now = time.time() if fixed_now is None else fixed_now
         try:
             prior = table.get_entity(partition_key="video", row_key=key)
         except ResourceNotFoundError:
             prior = None
-        # The window can only move forward: a replacing claim (for example a
-        # delayed, confirmed create) never carries an earlier time than the
-        # claim it replaces, so a newer create keeps its full 60 s. The replace
-        # stays ETag-conditional on exactly the claim read here.
+        # ChatGPT a21-a23 rounds 1-2, M1 (Scott 2026-12-03: the window starts at
+        # the durable commit). Read the clock AFTER the claim read, on every
+        # attempt, so a claim another writer committed while this read waited is
+        # never mistaken for a "future" value. The prior claim's age is measured
+        # from its storage-assigned commit time when storage reports one.
+        now = time.time() if fixed_now is None else fixed_now
+        anchor = _claim_anchor(prior) if prior is not None else None
+        # The stored time can only move forward: a replacing claim never
+        # carries an earlier time than the claim it replaces (within the skew
+        # allowance). The replace stays ETag-conditional on exactly this read.
         claim_epoch = now
-        prior_epoch = _claim_epoch(prior) if prior is not None else None
-        if prior_epoch is not None and now < prior_epoch <= now + DUPLICATE_WINDOW_SECONDS:
-            claim_epoch = prior_epoch
+        if anchor is not None and now < anchor <= now + DUPLICATE_WINDOW_SECONDS:
+            claim_epoch = anchor
         claim = {"PartitionKey": "video", "RowKey": key, "rowKind": "create-dedupe",
                  "jobId": job["RowKey"], "createdAtEpoch": claim_epoch}
         if prior is not None and prior.get("jobId") != job["RowKey"] and not confirmed:
-            try:
-                age = now - float(prior.get("createdAtEpoch", 0))
-            except (TypeError, ValueError):
-                age = DUPLICATE_WINDOW_SECONDS  # malformed claim: treat as expired, not a 500
+            # A claim with no usable time is treated as expired, not a 500.
+            age = DUPLICATE_WINDOW_SECONDS if anchor is None else now - anchor
             # Clock skew: a claim that appears to be from the near future is
             # still recent (R4-02); only a wildly future value is ignored.
             if -DUPLICATE_WINDOW_SECONDS <= age < DUPLICATE_WINDOW_SECONDS:
@@ -175,6 +175,21 @@ def create_job_with_claim(table, job, project_id, user_id, *, confirmed, now=Non
     if _job_exists(table, job["RowKey"]):
         return "exists"  # R4-03: contention never hides this operation's own job
     raise ClaimContention()
+
+
+def _claim_anchor(row):
+    """When the claim's window starts: its storage commit time (the durable
+    commit) when storage reports one, otherwise the time the writer stored."""
+    stamp = getattr(row, "metadata", None)
+    stamp = stamp.get("timestamp") if isinstance(stamp, dict) else None
+    if stamp is not None and hasattr(stamp, "timestamp"):
+        try:
+            value = float(stamp.timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            value = None
+        if value is not None and value == value:
+            return value
+    return _claim_epoch(row)
 
 
 def _claim_epoch(row):

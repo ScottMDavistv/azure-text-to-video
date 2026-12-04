@@ -827,3 +827,50 @@ def test_a_newer_prior_claim_time_is_carried_not_replaced(offset, kept):
     assert r.create_job_with_claim(Stub(), job, PID, UID, confirmed=True, now=now) == "created"
     claim = written[1][1]
     assert claim["createdAtEpoch"] == (now + offset if kept else now)
+
+
+# --- ChatGPT a21-a23 round 2, M1: a delayed claim read never shortens a window ----
+
+def test_claim_read_delayed_past_a_newer_commit_keeps_the_newer_window(api, clock):
+    """Round-2 reproduction: B (confirmed) starts at T+1000; its claim read waits
+    while A commits a newer claim at T+1061. B must not overwrite A's time with
+    its stale clock, so an unconfirmed create at T+1070 is still asked."""
+    client, table, _ = api
+    prompt = "Snow over a pine ridge"
+    T = clock["t"]
+    create(client, prompt=prompt)                    # claim at T
+    clock["t"] = T + 1000
+    original = table.get_entity
+    state = {"fired": False}
+
+    def delayed_read(*, partition_key, row_key):
+        if partition_key == "video" and row_key.startswith("~") and not state["fired"]:
+            state["fired"] = True
+            clock["t"] = T + 1061                    # A arrives while B's read waits
+            a = client.post(f"/projects/{PID}/jobs", json={"prompt": prompt})
+            assert a.status_code == 201, a.text      # T's claim is long expired
+        return original(partition_key=partition_key, row_key=row_key)
+    table.get_entity = delayed_read
+    b = client.post(f"/projects/{PID}/jobs", json={"prompt": prompt, "confirm_duplicate": True})
+    table.get_entity = original
+    assert b.status_code == 201, b.text
+    claims = [row for key, row in table.rows.items() if key[0] == "video" and key[1].startswith("~")]
+    assert len(claims) == 1 and claims[0]["createdAtEpoch"] >= T + 1061
+    clock["t"] = T + 1070
+    c = client.post(f"/projects/{PID}/jobs", json={"prompt": prompt})
+    assert c.status_code == 409 and c.json()["detail"]["code"] == "duplicate_recent_prompt"
+
+
+def test_window_is_measured_from_the_storage_commit_time():
+    """Scott 2026-12-03 (ChatGPT Q1): the window starts at the durable commit.
+    When storage reports a commit time it anchors the age, whatever time the
+    writer stored."""
+    from datetime import datetime, timezone
+    import project_video_routes as r
+    committed = 1_800_000_050.0
+    row = Row({"createdAtEpoch": 1_800_000_000.0}, 'W/"1"')
+    row.metadata["timestamp"] = datetime.fromtimestamp(committed, tz=timezone.utc)
+    assert r._claim_anchor(row) == committed
+    plain = Row({"createdAtEpoch": 1_800_000_000.0}, 'W/"1"')
+    assert r._claim_anchor(plain) == 1_800_000_000.0
+    assert r._claim_anchor(Row({"createdAtEpoch": "nan"}, 'W/"1"')) is None
