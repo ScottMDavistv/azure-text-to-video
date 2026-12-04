@@ -2,13 +2,23 @@
 // Used exclusively by the e2e Vite alias; not bundled in the production build.
 export function isAuthConfigured() { return true }
 export async function initializeAuth() { return {} }
-export async function getSignedInAccount() { return window.__raceAccount ?? null }
+export async function getSignedInAccount() {
+  // Re-review 3, R4-04: the harness can hold the account lookup open.
+  // Optional __raceGateWhen() limits the hold to calls made after some event.
+  if (window.__raceAccountGate && (!window.__raceGateWhen || window.__raceGateWhen())) {
+    window.__raceAccountWaiting = true
+    await window.__raceAccountGate
+    window.__raceAccountWaiting = false
+  }
+  return window.__raceAccount ?? null
+}
 export async function signIn() {
   window.__raceAccount = { homeAccountId: 'account-A', name: 'Account A', username: 'a@example.test' }
 }
 export async function signOut() { window.__raceAccount = null }
 export async function acquireApiToken() {
-  const account = await getSignedInAccount()
+  // Token acquisition is never held by the harness's account gate.
+  const account = window.__raceAccount ?? null
   if (!account) throw new Error('Authentication session changed')
   return { accessToken: 'offline-mocked-' + account.homeAccountId }
 }

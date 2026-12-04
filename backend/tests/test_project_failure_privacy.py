@@ -25,7 +25,7 @@ def test_status_route_has_fixed_failure_category(monkeypatch, diagnostic):
     }
     with patch.object(routes, 'get_jobs_table_client', return_value=table), \
          patch.object(routes, 'verify_project_token', return_value=Actor(UID, True)), \
-         patch.object(routes, 'require_project_role'), TestClient(app) as client:
+         patch.object(routes, 'require_project_role', return_value=__import__('project_models').ProjectRole.OWNER), TestClient(app) as client:
         result = client.get(f'/projects/{PID}/jobs/{JID}',
                             headers={'Authorization': 'Bearer synthetic'})
     assert result.status_code == 200

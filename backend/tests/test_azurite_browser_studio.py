@@ -102,7 +102,7 @@ def studio(journey, monkeypatch):
 
 
 def job_status(page):
-    return page.get_by_role("region", name="Live job status").get_by_role("status")
+    return page.get_by_role("region", name="Last confirmed job status").get_by_role("status")
 
 
 def submit_prompt(page, base, table, *, queue_status=200):
@@ -110,15 +110,21 @@ def submit_prompt(page, base, table, *, queue_status=200):
 
     prompt = "Morning light over a lake"
     page.get_by_label("Video prompt").fill(prompt)
-    with (
-        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as created,
-        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/queue")) as queued,
-    ):
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as created:
         page.get_by_role("button", name="Submit authenticated job").click()
     assert created.value.status == 201
-    assert queued.value.status == queue_status
     job = created.value.json()
-    assert job["prompt"] == prompt
+    assert job["prompt"] == prompt and job["status"] == "draft"
+    # R4 A22: the draft is reviewed and confirmed before anything is queued.
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    assert table.get_entity("video", job["job_id"]).get("dispatchAttempts") is None
+    with (
+        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/confirm")) as confirmed,
+        page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith("/queue")) as queued,
+    ):
+        page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
+    assert confirmed.value.status == 200
+    assert queued.value.status == queue_status
     expect(job_status(page)).to_have_text("Status: queued")
     row = table.get_entity("video", job["job_id"])
     assert row["createdBy"] == USER_ID
@@ -172,7 +178,10 @@ def test_studio_plays_and_downloads_private_worker_artifact(studio, tmp_path):
     assert download.value.suggested_filename == f"{job_id}.mp4"
     path = tmp_path / "download.mp4"
     download.value.save_as(path)
-    blob = container.get_blob_client(f"renders/{job_id}.mp4")
+    # Synthetic attempts write an attempt-specific name recorded on the job
+    # row (video_routes.get_video_resource uses the same manifest name).
+    blob_name = table.get_entity("video", job_id)["blobName"]
+    blob = container.get_blob_client(blob_name)
     assert path.read_bytes() == blob.download_blob().readall()
     print(f"Browser played a {duration:.3f}s private MP4 and downloaded identical bytes")
 
@@ -187,9 +196,13 @@ def test_studio_shows_safe_worker_failure_without_video(studio):
         assert args[0] == "ffmpeg"
         return subprocess.run(["ffmpeg", "-invalid-studio-test-option"], **kwargs)
 
-    with pytest.raises(SyntheticRenderError):
+    # The attempt-based worker records a render failure as RenderFailed and
+    # raises AttemptHeld (worker.process_attempted_synthetic_job).
+    from synthetic_attempts import AttemptHeld
+    with pytest.raises((SyntheticRenderError, AttemptHeld)):
         synthetic_worker_cli.run_once(renderer=partial(render_scene_plan, runner=fail_ffmpeg))
-    assert table.get_entity("video", job_id)["errorType"] == "SyntheticRenderError"
+    row = table.get_entity("video", job_id)
+    assert row["status"] == "failed" and row["errorType"] == "RenderFailed"
     expect(job_status(page)).to_have_text("Status: failed", timeout=12000)
     expect(page.get_by_role("alert")).to_have_text("The job failed. Review server-side evidence before retrying.")
     expect(page.get_by_text("SyntheticRenderError")).to_have_count(0)
@@ -255,6 +268,7 @@ def install_status_fixture(page, terminal=None):
 def start_polling(page):
     page.get_by_label("Video prompt").fill("Exercise status polling")
     page.get_by_role("button", name="Submit authenticated job").click()
+    page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
     page.wait_for_function("window.statusFixture.calls === 1")
 
 
@@ -272,7 +286,8 @@ def test_stalled_status_times_out_then_recovers_without_overlap(studio):
     assert page.evaluate("window.statusFixture.aborted") == 1
     assert page.evaluate("window.statusFixture.active") == 0
     expect(job_status(page)).to_have_text("Status: queued", timeout=6000)
-    assert page.evaluate("window.statusFixture.calls") >= 2
+    # The queue response already shows "queued"; wait for the next real poll.
+    page.wait_for_function("window.statusFixture.calls >= 2", timeout=12000)
     assert not page.evaluate("window.statusFixture.overlap")
     expect(page.get_by_text("The status check timed out. The studio will try again.")).to_have_count(0)
     page.evaluate("window.statusFixture.finish()")
@@ -287,7 +302,7 @@ def test_polling_stops_on_terminal_status(studio, code):
     page, *_ = studio
     install_status_fixture(page, terminal=code)
     start_polling(page)
-    expect(page.get_by_role("region", name="Live job status").get_by_role("alert")).to_be_visible()
+    expect(page.get_by_role("region", name="Last confirmed job status").get_by_role("alert")).to_be_visible()
     expect(page.get_by_text("internal fixture detail")).to_have_count(0)
     page.wait_for_timeout(3500)
     assert page.evaluate("window.statusFixture.calls") == 1
@@ -304,3 +319,139 @@ def test_project_change_aborts_status_and_ignores_late_result(studio):
     page.evaluate("window.statusFixture.finish()")
     expect(page.get_by_text("No authorized job in this session.")).to_be_visible()
     expect(page.get_by_role("button", name="Retrieve private MP4")).to_have_count(0)
+
+
+def test_accepted_spelling_suggestion_updates_the_editor_and_allows_confirm(studio):
+    # Pre-review M-C: after "Use suggestion" saves, the editor shows the saved
+    # text (not the old wording as unsaved) and Confirm is enabled.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Morning lihgt over a lake")
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/draft")) as saved:
+        page.get_by_role("button", name="Use “light”").click()
+    assert saved.value.status == 200 and saved.value.json()["draft_version"] == 2
+    editor = page.get_by_label("Draft prompt (exactly as it will be used)")
+    expect(editor).to_have_value("Morning light over a lake")
+    expect(page.get_by_role("button", name="Save changes to draft")).to_have_count(0)
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_enabled()
+
+
+def test_same_prompt_within_a_minute_asks_before_creating_another(studio):
+    # Scott 2026-12-02: same user, exact same prompt within 60 s -> ask first.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    prompt = "Duplicate guard prompt"
+    page.get_by_label("Video prompt").fill(prompt)
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as first:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    first_id = first.value.json()["job_id"]
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as asked:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    assert asked.value.status == 409
+    dialog = page.get_by_role("alertdialog", name="Run the same prompt again?")
+    expect(dialog).to_contain_text("You submitted this exact prompt")
+    jobs = [e for e in table.query_entities("PartitionKey eq 'video'") if e.get("prompt") == prompt]
+    assert len(jobs) == 1  # nothing new was stored
+
+    dialog.get_by_role("button", name="Open the earlier job").click()
+    expect(page.get_by_role("alertdialog")).to_have_count(0)
+    expect(page.get_by_text(first_id)).to_be_visible()
+
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as asked_again:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    assert asked_again.value.status == 409
+    expect(page.get_by_role("alertdialog")).to_be_visible()
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as again:
+        page.get_by_role("alertdialog").get_by_role("button", name="Yes, create another").click()
+    assert again.value.status == 201 and again.value.json()["job_id"] != first_id
+    jobs = [e for e in table.query_entities("PartitionKey eq 'video'") if e.get("prompt") == prompt]
+    assert len(jobs) == 2
+
+
+def test_failed_save_and_failed_readback_cannot_be_acknowledged(studio):
+    # ChatGPT R4-04: only a successful same-session read unlocks review.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Morning lihgt over a lake")
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    block = {"reads": True}
+    page.route("**/draft", lambda route: route.abort())
+    page.route("**/jobs/*", lambda route: route.abort() if block["reads"] and route.request.method == "GET"
+               else route.continue_())
+    page.get_by_role("button", name="Use “light”").click()
+    expect(page.get_by_role("button", name="Reload the draft from the server")).to_be_visible()
+    expect(page.get_by_role("button", name="I have reviewed the reloaded draft")).to_have_count(0)
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_disabled()
+    block["reads"] = False
+    page.get_by_role("button", name="Reload the draft from the server").click()
+    # Re-review 2, R4-04: the server never got the suggestion, so the editor
+    # shows the attempted correction as unsaved text (not the old prompt).
+    editor = page.get_by_label("Draft prompt (exactly as it will be used)")
+    expect(editor).to_have_value("Morning light over a lake")
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_disabled()
+    page.unroute("**/draft")
+    page.get_by_role("button", name="Save changes to draft").click()
+    expect(editor).to_have_value("Morning light over a lake")
+    expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_enabled()
+
+
+def test_stale_readback_after_the_account_wait_changes_nothing(studio):
+    # ChatGPT re-review 3, R4-04: the read-back is invalidated (project change)
+    # while it waits for the account lookup; it must not touch state afterwards.
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Evening lihgt over a lake")
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    page.route("**/draft", lambda route: route.abort())
+    # Hold only the account lookups made after the read-back GET has answered,
+    # i.e. the read-back's final account check.
+    page.evaluate("""() => {
+      const realFetch = window.fetch
+      window.fetch = async (url, options) => {
+        let response
+        try { response = await realFetch(url, options) } catch (error) {
+          if (String(url).endsWith('/draft')) window.__raceDraftFailed = true
+          throw error
+        }
+        if (window.__raceDraftFailed && (options?.method ?? 'GET') === 'GET' && /[/]jobs[/][^/]+$/.test(String(url))) {
+          const body = await response.clone().json()   // the read-back has its answer
+          window.__raceReadBackDone = true
+          return new Response(JSON.stringify(body), {status: response.status, headers: response.headers})
+        }
+        return response
+      }
+      // The first lookup after the GET is the API fetcher's own response
+      // check; the next one is the read-back's final account check.
+      let skip = 1
+      window.__raceGateWhen = () => window.__raceReadBackDone === true && skip-- <= 0
+      window.__raceAccountGate = new Promise(r => { window.__raceReleaseAccount = r })
+    }""")
+    page.get_by_role("button", name="Use “light”").click()
+    page.wait_for_function("window.__raceAccountWaiting === true")
+    page.get_by_label("Authorized project ID").fill("33333333-3333-4333-8333-333333333333")
+    page.evaluate("window.__raceReleaseAccount(); window.__raceAccountGate = null")
+    page.wait_for_timeout(500)
+    expect(page.get_by_role("heading", name="Review your request")).to_have_count(0)
+    expect(page.get_by_text("reloaded from the server")).to_have_count(0)
+    expect(page.get_by_role("button", name="I have reviewed the reloaded draft")).to_have_count(0)
+
+
+def test_duplicate_dialog_focuses_the_safe_action(studio):
+    from playwright.sync_api import expect
+
+    page, base, table, _, _ = studio
+    page.get_by_label("Video prompt").fill("Focus check prompt")
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("heading", name="Review your request")).to_be_visible()
+    page.get_by_role("button", name="Submit authenticated job").click()
+    expect(page.get_by_role("button", name="Open the earlier job")).to_be_focused()

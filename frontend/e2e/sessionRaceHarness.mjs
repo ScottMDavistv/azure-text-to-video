@@ -1,7 +1,7 @@
 // Executes inside a real headless Chromium page against the React UI.
 // All authentication and API responses are in-memory mocks; no Azure or Entra.
 // Fixed phase codes only: never serialize the caught error or page content.
-const checkpointCodes = new Set(['C42_MOUNT', 'C42_FOCUS', 'C42_ACCOUNT_SWITCH', 'C42_PROJECT_SWITCH', 'C42_PRIVATE_MEDIA', 'C42_LOGOUT', 'C42_POLL_PAUSE', 'C42_POLL_RESUME', 'C42_CANCELLED', 'C42_CREATE_HOLD', 'C42_CREATE_RECOVERY', 'C42_QUEUE_RECOVERY', 'C42_QUEUE_FAILURE', 'C42_DENIED_RECOVERY', 'C42_FINAL_ACCOUNT'])
+const checkpointCodes = new Set(['C42_MOUNT', 'C42_FOCUS', 'C42_ACCOUNT_SWITCH', 'C42_PROJECT_SWITCH', 'C42_PRIVATE_MEDIA', 'C42_LOGOUT', 'C42_POLL_PAUSE', 'C42_POLL_RESUME', 'C42_CANCELLED', 'C42_CREATE_HOLD', 'C42_CREATE_RECOVERY', 'C42_QUEUE_RECOVERY', 'C42_QUEUE_FAILURE', 'C42_RECOVERY_CONTENTION', 'C42_DENIED_RECOVERY', 'C42_FINAL_ACCOUNT'])
 let checkpoint = 'C42_UNKNOWN'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const assert = (condition, message) => { if (!condition) throw new Error(message) }
@@ -78,6 +78,8 @@ async function run() {
   window.__raceMode = 'immediate'
   changeText('#secure-video-prompt', 'offline browser test')
   click('Submit authenticated job')
+  await until(() => document.body.textContent.includes('Review your request'), 'B draft review')
+  click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('Status: completed'), 'B completed job')
   click('Retrieve private MP4')
   await until(() => document.querySelector('video[src^="blob:"]'), 'B private MP4 URL')
@@ -107,6 +109,12 @@ async function run() {
   await until(() => document.querySelector('#secure-video-prompt') && document.body.textContent.includes('Signed in:'), 'new fixture session')
   changeText('#secure-video-prompt', 'offline bounded polling test')
   click('Submit authenticated job')
+  // R4 A22: the request is a draft; nothing queues until the owner confirms.
+  const queuedBeforeReview = window.__raceQueueTargets.length
+  await until(() => document.body.textContent.includes('Review your request'), 'draft review shown')
+  await sleep(200)
+  assert(window.__raceQueueTargets.length === queuedBeforeReview, 'Draft was queued before confirmation')
+  click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('Automatic status checks paused'), 'bounded poll failure', 10000)
   const pausedRequests = window.__raceRequests.length
   const mutations = window.__raceRequests.filter(r => r.method === 'POST').length
@@ -156,6 +164,8 @@ async function run() {
   checkpoint = 'C42_CANCELLED'
   window.__raceMode = 'cancelled'
   click('Submit authenticated job')
+  await until(() => document.body.textContent.includes('Review your request'), 'cancelled draft review')
+  click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('Status: cancelled'), 'cancelled job visible')
   assert(document.body.textContent.includes('No video is available for this job.'), 'Cancellation guidance absent')
   assert(!document.querySelector('video'), 'Cancelled job retained preview')
@@ -189,7 +199,7 @@ async function run() {
   const queueCount = window.__raceQueueTargets.length
   const retry = [...document.querySelectorAll('button')].find(b => b.textContent === 'Retry original creation once')
   retry.click(); retry.click()
-  await until(() => document.body.textContent.includes('Status: created') && !document.body.textContent.includes('Creation is paused for this project'), 'explicit original creation recovery')
+  await until(() => document.body.textContent.includes('Status: draft') && !document.body.textContent.includes('Creation is paused for this project'), 'explicit original creation recovery')
   assert(window.__raceDurableRows.length === 1, 'Replay inserted a second row')
   const stored = window.__raceDurableRows[0]
   const attempts = window.__raceRequests.filter(r => r.body && JSON.parse(r.body).operation_id === stored.operation_id)
@@ -197,11 +207,13 @@ async function run() {
   assert(document.body.textContent.includes(stored.job_id), 'Recovered ID not shown')
   assert(window.__raceQueueTargets.length === queueCount, 'Recovery auto-queued')
   checkpoint = 'C42_QUEUE_RECOVERY'
-  const queueButton = [...document.querySelectorAll('button')].find(b => b.textContent === 'Retry synthetic queue')
+  // The recovered draft is queued only through the owner's explicit confirmation.
+  const queueButton = [...document.querySelectorAll('button')].find(b => b.textContent === 'Confirm prompt, duration and estimate')
   queueButton.click(); queueButton.click()
   await until(() => document.body.textContent.includes('Status: queued'), 'explicit recovered-ID queue')
   await sleep(100)
   assert(window.__raceQueueTargets.length === queueCount + 1 && window.__raceQueueTargets.at(-1) === stored.job_id, 'Recovered job queued twice or wrong ID')
+  assert(window.__raceConfirms.filter(id => id === stored.job_id).length === 1, 'Recovered draft confirmed twice')
   window.__raceAccount = {homeAccountId:'account-D', name:'Account D', username:'d@example.test'}
   await until(() => document.body.textContent.includes('Signed in: Account D'), 'new account after uncertain create')
   assert(!document.body.textContent.includes('Creation is paused for this project'), 'Old pending state carried into another account')
@@ -211,6 +223,8 @@ async function run() {
   window.__raceMode = 'queue-failure'
   changeText('#secure-video-prompt', 'Known job queue failure')
   click('Submit authenticated job')
+  await until(() => document.body.textContent.includes('Review your request'), 'queue-failure draft review')
+  click('Confirm prompt, duration and estimate')
   await until(() => document.body.textContent.includes('The job was saved.'), 'known queue failure')
   assert(document.body.textContent.includes(window.__raceUuid), 'Known job ID lost on queue failure')
   assert(!document.body.textContent.includes('Creation is paused for this project'), 'Queue failure misclassified as unknown creation')
@@ -219,6 +233,31 @@ async function run() {
   window.__raceMode = 'create-uncertain-fast'
   click('Submit authenticated job')
   await until(() => document.body.textContent.includes('Creation is paused for this project'), 'negative recovery fixture')
+  // Re-review 3, R4-03: contention during recovery keeps the hold and offers
+  // recovery again (the original may still commit); a later recovery then
+  // returns the original, committed draft.
+  checkpoint = 'C42_RECOVERY_CONTENTION'
+  window.__raceMode = 'recover-contention'
+  click('Retry original creation once')
+  await until(() => document.body.textContent.includes('the project stays on hold'), 'recovery contention')
+  assert(document.body.textContent.includes('Creation is paused for this project'), 'Contention released the uncertain hold')
+  const againRetry = [...document.querySelectorAll('button')].find(b => b.textContent === 'Retry original creation once')
+  assert(againRetry && !againRetry.disabled, 'Recovery not offered again after contention')
+  // Re-review 4: a duplicate answer during recovery is attempt-level too.
+  window.__raceMode = 'recover-duplicate'
+  againRetry.click()
+  await until(() => document.body.textContent.includes('matched an earlier job'), 'recovery duplicate')
+  assert(document.body.textContent.includes('Creation is paused for this project'), 'Duplicate released the uncertain hold')
+  assert(!document.querySelector('[role="alertdialog"]'), 'Recovery duplicate opened the create-another dialog')
+  await until(() => { const b = [...document.querySelectorAll('button')].find(x => x.textContent === 'Retry original creation once'); return b && !b.disabled }, 'recovery offered again after duplicate')
+  window.__raceMode = 'create-recover'
+  againRetry.click()
+  await until(() => document.body.textContent.includes('Status: draft') && !document.body.textContent.includes('Creation is paused for this project'), 'recovery after contention')
+  checkpoint = 'C42_DENIED_RECOVERY'
+  window.__raceMode = 'create-uncertain-fast'
+  changeText('#secure-video-prompt', 'Second uncertain create for denial')
+  click('Submit authenticated job')
+  await until(() => document.body.textContent.includes('Creation is paused for this project'), 'negative recovery fixture 2')
   window.__raceMode = 'recover-denied'
   click('Retry original creation once')
   await until(() => document.body.textContent.includes('You do not have permission'), 'recovery denial')

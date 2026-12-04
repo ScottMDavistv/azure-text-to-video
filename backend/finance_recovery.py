@@ -123,6 +123,8 @@ def settle_unique_receipt(table, *, job_id, actual_cents,
     reservation = load(table, "reservation:" + job_id)
     if reservation["state"] != "reserved":
         raise FinanceDenied("Reservation is not open")
+    from paid_admission import require_single_segment
+    require_single_segment(reservation)
     if actual > reservation["reservedCents"]:
         raise FinanceDenied("Overrun requires independent reconciliation")
     project = load(table, scope_key(reservation["projectId"]))
@@ -132,8 +134,10 @@ def settle_unique_receipt(table, *, job_id, actual_cents,
         if limit["reservedCents"] < amount:
             raise FinanceDenied("Inconsistent reserved funds")
 
+    from paid_admission import duration_close_actions
+    seconds = duration_close_actions(table, reservation, consumed=True)
     op_id = str(uuid4())
-    commit(table, [
+    commit(table, seconds + [
         replace(project, reservedCents=project["reservedCents"] - amount,
                 spentCents=project["spentCents"] + actual),
         replace(global_limit, reservedCents=global_limit["reservedCents"] - amount,
@@ -235,8 +239,10 @@ def approve_unsubmitted_release(table, *, release_id, second_admin,
         if limit["reservedCents"] < amount:
             raise FinanceDenied("Inconsistent held funds")
 
+    from paid_admission import duration_close_actions
+    seconds = duration_close_actions(table, reservation, consumed=False)
     op_id = str(uuid4())
-    commit(table, [
+    commit(table, seconds + [
         replace(project, reservedCents=project["reservedCents"] - amount),
         replace(global_limit, reservedCents=global_limit["reservedCents"] - amount),
         replace(reservation, state="released_unsubmitted",

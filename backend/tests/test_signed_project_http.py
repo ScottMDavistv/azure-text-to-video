@@ -25,6 +25,9 @@ class Table:
         row=TableEntity(deepcopy(self.rows[partition_key,row_key]));row._metadata={'etag':'specific-fixture-etag'};return row
     def create_entity(self,entity):self.writes+=1;self.rows[entity['PartitionKey'],entity['RowKey']]=deepcopy(entity)
     def update_entity(self,entity,**kwargs):self.writes+=1;self.rows[entity['PartitionKey'],entity['RowKey']].update(entity)
+    def submit_transaction(self,operations):
+        # Studio create: the job row and its duplicate-prompt claim commit together.
+        for op in operations:self.create_entity(op[1]) if op[0]=='create' else self.update_entity(op[1])
 
 @pytest.fixture(params=[APPLICATION,AUDIENCE],ids=["guid-audience","legacy-uri-audience"])
 def http(configured,signing_key,monkeypatch,request):
@@ -76,6 +79,9 @@ def test_signed_authorized_create_queue_status_metadata_private_download(http):
     client,table,pid,uid,jid,mapping,headers,send,media=http
     assert request(client,'POST',f'/projects/{pid}/jobs',headers).status_code==201
     table.rows['video',jid]['status']='created'
+    # R4: a persisted owner confirmation of this exact prompt and plan.
+    table.rows['video',jid].update(confirmedAt='2026-12-01T00:00:00Z',profile='synthetic-300s',
+        durationSeconds=300,estimatedCents=0,promptSha256=__import__('hashlib').sha256(b'Fixture').hexdigest())
     response=request(client,'POST',f'/projects/{pid}/jobs/{jid}/queue',headers)
     assert response.status_code==200,response.text
     send.assert_called_once_with(jid)

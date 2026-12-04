@@ -24,6 +24,7 @@ from storage import get_jobs_table_client
 
 
 ALLOWED_STATUSES = frozenset({
+    "draft",
     "created",
     "queued",
     "processing",
@@ -33,6 +34,7 @@ ALLOWED_STATUSES = frozenset({
 })
 
 CANCELLABLE_STATUSES = frozenset({
+    "draft",
     "created",
     "queued",
 })
@@ -111,7 +113,9 @@ def list_jobs(
 
     # RowKey is a UUID. Azure Table query results are
     # ordered by PartitionKey and RowKey.
-    filters = ["PartitionKey eq 'video'"]
+    # Duplicate-prompt claim rows share the partition with RowKeys starting
+    # with "~", after every UUID; listings stop before them.
+    filters = ["PartitionKey eq 'video'", "RowKey lt '~'"]
 
     if status is not None:
         filters.append(f"status eq '{status}'")
@@ -192,7 +196,7 @@ def cancel_job(
 
     if status not in CANCELLABLE_STATUSES:
         raise JobConflictError(
-            "Only created or queued jobs can be cancelled"
+            "Only draft, created or queued jobs can be cancelled"
         )
 
     from jobs import concurrency_etag, JobTransitionConflict

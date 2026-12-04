@@ -360,7 +360,7 @@ def journey(ports, worker, directory):
                                  text=True, timeout=120, check=True)
             assert ran.stdout.strip() == "acknowledged"
             assert len(queue.peek_messages()) == 0
-            assert sum(1 for _ in table.query_entities("PartitionKey eq 'video'")) == 1
+            assert sum(1 for _ in table.query_entities("PartitionKey eq 'video' and RowKey lt '~'")) == 1
             key = f"renders/{job}.mp4"
             assert list(container.list_blob_names()) == [key]
             stored_blob = container.get_blob_client(key)
