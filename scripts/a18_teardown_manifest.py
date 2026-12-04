@@ -386,8 +386,13 @@ def _journal(plan, journal):
                                   " activity-log event for this attempt's client request ID (R6-01, R7-05)")
                 if op_owner.setdefault(detail.get("operationId"), aid) != aid:
                     raise Refused(f"Run journal entry {i}: operationId already belongs to another attempt (R6-01)")
-            if pending[aid]["kind"] == "job-start" and disposition == "terminal":
-                # R7-04: a launch settles only on its execution, read by exact ID and terminal.
+            ev = detail.get("activityLogEvent")
+            rejected = isinstance(ev, dict) and ev.get("clientRequestId") == aid and \
+                ev.get("operationId") == detail.get("operationId") and ev.get("status") in ("Failed", "Canceled") and \
+                detail.get("activityLogSha256") == canonical_sha(ev) and "executionId" not in detail
+            if pending[aid]["kind"] == "job-start" and disposition == "terminal" and not rejected:
+                # R7-04: a launch settles only on its execution, read by exact ID and terminal (or, round-8
+                # pre-review, on ARM's terminal rejection of this exact attempt, when no execution exists).
                 if not _k(str(detail.get("executionId") or "")).startswith(_k(plan["probeJob"]) + "/executions/") or \
                         detail.get("executionStatus") not in TERMINAL_EXECUTION:
                     raise Refused(f"Run journal entry {i}: a job launch is settled only by its exact, terminal"
@@ -766,7 +771,7 @@ def _bound_chain(pages, url, items, what):
     total = _page_chain(pages, what)
     first = pages[0]["requestUrl"]
     base, _, query = first.partition("?")
-    if _k(base) != _k(url) or "$filter" in query.lower() or "$top" in query.lower():
+    if _k(base) != _k(url) or any(x in query.lower() for x in ("$filter", "$top", "$skiptoken")):
         raise Refused(f"{what}: the first page read is not the unfiltered list URL {url} (R7-03)")
     if total != (len(items) if isinstance(items, list) else -1):
         raise Refused(f"{what}: the pages' counts don't add up to the items captured (R7-03)")
