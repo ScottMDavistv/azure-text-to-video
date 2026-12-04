@@ -426,6 +426,9 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | **R8-04: a known execution discarded** | Once a launch's done records an `executionId`, only a terminal reconcile naming that exact execution settles it; the rejection route applies only when no execution was ever recorded (Q2) |
 | ChatGPT's answer to our question | Reopen and delete intents carry `authorizationSha256` (the digest of the receipt that authorized them), checked at pre-dispatch; old-path-proven checks every reopen since the gate carries the gate's digest |
 | Q3 | `test_transcript_round8_reproductions_are_refused_end_to_end` replays all four reproductions through pre-dispatch and the final stages |
+| Pre-review H-1: a failed delete with a known operation could never be retried | A terminal reconcile records `operationStatus` (Succeeded, Failed or Canceled); a retry is allowed only when every earlier attempt provably failed |
+| Pre-review M-1: the group delete's fresh read checked tags only | `targetRead` for `delete-group` also carries `listingPages`: a fresh, complete, URL-bound page chain of the group whose every member is in the receipt's `deletionSet` |
+| Pre-review M-2 / M-3 | An activity-log event on a reconcile must be this attempt's, for the named operation, with the recorded status; no further reopen under a gate once a reopen there didn't end `ok` |
 
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.
