@@ -26,11 +26,9 @@ class Table:
     def update_entity(self, entity, mode=None, etag=None, match_condition=None, **request_options):
         # Like azure-core's CustomHookPolicy (verified on azure-data-tables 12.7.0): the hook runs at
         # dispatch, inside the retry policy; an exception from it means nothing was sent.
-        hook=request_options.get('raw_request_hook')
-        if hook is not None:
-            import types
-            req=types.SimpleNamespace(context=types.SimpleNamespace(options=request_options))
-            hook(req)                       # A20.5 review 5: the hook sets the transport timeouts here
+        if 'raw_request_hook' in request_options or 'deadline_guard' in request_options:
+            from deadline_send import emulate_dispatch
+            emulate_dispatch(request_options)  # A20.5 reviews 5-7: guard policy + hook, as in the pipeline
             self.sent_options=dict(request_options)
         with self.lock:
             key=(entity['PartitionKey'],entity['RowKey'])
@@ -38,11 +36,10 @@ class Table:
             self.rows[key]=copy.deepcopy(dict(entity));self.tags[key]+=1;self.updates+=1
     def submit_transaction(self, operations, retry_total=0, **request_options):
         # A20.5 review 6: like the real pipeline, the dispatch hook (if any) runs before the send.
-        hook=request_options.get('raw_request_hook')
-        if hook is not None:
-            import types
+        if 'raw_request_hook' in request_options or 'deadline_guard' in request_options:
+            from deadline_send import emulate_dispatch
             options=dict(request_options, retry_total=retry_total)
-            hook(types.SimpleNamespace(context=types.SimpleNamespace(options=options)))
+            emulate_dispatch(options)
             self.batch_options=options
         with self.lock:
             old=(copy.deepcopy(self.rows),self.tags.copy(),self.updates)

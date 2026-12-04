@@ -504,8 +504,8 @@ def test_interrupt_during_the_ledger_commit_reports_uncertain(world, monkeypatch
     import one_clip_settle_cli as cli
 
     def interrupted(table, actions, op_id=None, send_guard=None):
-        import types
-        send_guard._hook(types.SimpleNamespace(context=types.SimpleNamespace(options={})))   # dispatched
+        from deadline_send import emulate_dispatch
+        emulate_dispatch(send_guard.options())                                  # dispatched
         raise KeyboardInterrupt()
     monkeypatch.setattr(finance_recovery, 'commit', interrupted)
     args, d, ids, _ = world
@@ -618,8 +618,8 @@ def _completion_failure(world, monkeypatch, failure):
 
     def fail_after_dispatch(*a, **kw):
         if (kw.get('entity') or {}).get('status') == 'completed':
-            import types
-            kw['raw_request_hook'](types.SimpleNamespace(context=types.SimpleNamespace(options=kw)))  # dispatched
+            from deadline_send import emulate_dispatch
+            emulate_dispatch(kw)                                                    # dispatched
             raise failure()
         return real(*a, **kw)
     monkeypatch.setattr(table, 'update_entity', fail_after_dispatch)

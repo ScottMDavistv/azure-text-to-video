@@ -179,8 +179,9 @@ def _table_with_transport(clock, prep_seconds, sent):
             r.url = request.url
             return RequestsTransportResponse(request, r)
 
+    from deadline_send import guard_policies
     return TableClient(endpoint='https://acct.table.core.windows.net', table_name='VideoJobs',
-                       credential=SlowCredential(), transport=Recorder())
+                       credential=SlowCredential(), transport=Recorder(), per_retry_policies=guard_policies())
 
 
 def _world_for_real_pipeline(monkeypatch, client):

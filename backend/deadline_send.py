@@ -3,8 +3,11 @@
 
 DeadlineSend.call(fn) runs one Azure SDK write so that:
   - it is sent at most once: no SDK retries (retry_total=0), no redirects (permit_redirects=False), and a
-    one-shot dispatch hook (azure-core CustomHookPolicy: after auth and retry, immediately before the
-    transport) that refuses any second dispatch;
+    one-shot check at EVERY pass toward the transport: DeadlineGuardPolicy, installed on the client as a
+    per-retry policy (after auth, redirect and retry; immediately before the transport). azure-core's
+    raw_request_hook runs only on the first pass (it is popped), so an auth-challenge resend by
+    BearerTokenChallengePolicy would bypass it; the policy sees that resend too and refuses it. The
+    raw_request_hook only verifies that the policy ran: a client without the policy sends nothing;
   - nothing is sent at or after the cutoff: the hook refuses unless at least MIN_SEND_SECONDS remain, and
     refuses for good once the caller has given up (fenced under a lock, so a late worker can never send);
   - the caller's wait is ONE total deadline across connection, write and acknowledgement: the SDK call
@@ -19,6 +22,8 @@ Outcomes, reported through on_phase: 'sending' at dispatch, then the caller clas
 import threading
 import time
 from datetime import datetime, timezone
+
+from azure.core.pipeline.policies import SansIOHTTPPolicy
 
 MIN_SEND_SECONDS = 2.0
 
@@ -54,6 +59,7 @@ class DeadlineSend:
         return (self.deadline - self.clock()).total_seconds()
 
     def _hook(self, request):
+        """The check at each pass toward the transport (called by DeadlineGuardPolicy)."""
         with self._lock:
             self.dispatches += 1
             if self.fenced:
@@ -71,10 +77,16 @@ class DeadlineSend:
                 options['connection_timeout'] = budget
                 options['read_timeout'] = budget
             self.sent = True
-        self.on_phase('sending')
+            self.on_phase('sending')              # inside the lock: never "sent" without the phase
+
+    def _policy_ran(self, request):
+        context = getattr(request, 'context', None)
+        if context is None or context.get('deadline_guard') is not self:
+            raise _Refused('deadline guard policy is not installed on this client')
 
     def options(self):
-        return {'retry_total': 0, 'permit_redirects': False, 'raw_request_hook': self._hook}
+        return {'retry_total': 0, 'permit_redirects': False, 'deadline_guard': self,
+                'raw_request_hook': self._policy_ran}
 
     def call(self, fn):
         """fn(**options) performs the one SDK write. Returns its result, or raises NotSent /
@@ -104,7 +116,7 @@ class DeadlineSend:
         except BaseException:
             with self._lock:
                 self.fenced = True
-            raise                                 # the caller reports the tracked phase
+            raise                                 # the caller reports the tracked phase ('sending' if sent)
         if worker.is_alive():                     # only with a deadline
             with self._lock:
                 self.fenced = True
@@ -125,6 +137,25 @@ class DeadlineSend:
         raise error
 
 
+class DeadlineGuardPolicy(SansIOHTTPPolicy):
+    """azure-core per-retry policy: runs on every pass toward the transport, including an auth-challenge
+    resend. On the first pass it takes the DeadlineSend from the call's options (so it never reaches the
+    transport) and keeps it in the request context; on every pass it calls the guard's one-shot check."""
+    def on_request(self, request):
+        guard = request.context.options.pop('deadline_guard', None)
+        if guard is not None:
+            request.context['deadline_guard'] = guard
+        else:
+            guard = request.context.get('deadline_guard')
+        if guard is not None:
+            guard._hook(request)
+
+
+def guard_policies():
+    """per_retry_policies for clients that may carry a DeadlineSend write."""
+    return [DeadlineGuardPolicy()]
+
+
 def _find(exc, kind):
     seen = set()
     while exc is not None and id(exc) not in seen:
@@ -133,3 +164,21 @@ def _find(exc, kind):
         seen.add(id(exc))
         exc = exc.__cause__ or exc.__context__
     return None
+
+
+class _Context(dict):
+    def __init__(self, options):
+        super().__init__()
+        self.options = options
+
+
+def emulate_dispatch(options):
+    """For test fakes only: what the real pipeline does at one pass toward the transport --
+    DeadlineGuardPolicy, then CustomHookPolicy's raw_request_hook. Returns the request stand-in."""
+    import types
+    request = types.SimpleNamespace(context=_Context(options))
+    DeadlineGuardPolicy().on_request(request)
+    hook = options.pop('raw_request_hook', None)
+    if hook is not None:
+        hook(request)
+    return request

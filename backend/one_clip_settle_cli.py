@@ -206,6 +206,10 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
                   'uncertain': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}[ledger]
         out = {'status': 'held', 'reason': reason, 'ledger': ledger}
         finalize = getattr(exc, 'finalize', 'not_sent')
+        if ledger == 'committed' and finalize == 'not_sent':
+            # pre-review (round 7), L2: distinct from a 412 rejection -- the completion was never sent.
+            out['reason'] = ('ledger settled; completion was not sent (held before the write); reconcile read-only; '
+                             'never repeat the approved settlement command; any recovery write is a separate decision')
         if finalize == 'uncertain':
             out['finalize'] = 'uncertain'
             out['reason'] = 'ledger settled; completion may have been applied; reconcile read-only, never re-run settlement'
@@ -412,6 +416,12 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
                 late_interrupt = True       # A20.5 (settle review 6, Low): keep the known result
         finally:
             billing = requests_key = deps = None
+        if failure == 'unexpected failure':
+            # pre-review (round 7), L3: a failure after settle() may have run gives no ledger certainty.
+            _emit(json.dumps({'status': 'held', 'ledger': 'uncertain',
+                              'reason': 'unexpected failure; ledger outcome unknown; reconcile read-only, '
+                                        'never re-run settlement'}, sort_keys=True), receipt)
+            return EXIT_HELD
         if failure is not None:
             _emit(json.dumps({'status': 'held', 'reason': failure}), receipt)
             return EXIT_HELD

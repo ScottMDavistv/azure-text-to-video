@@ -103,7 +103,10 @@ def test_failures_give_a_fixed_hold_and_never_the_key(monkeypatch, capfd, where)
         code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=boom)
     out = capfd.readouterr()
     assert code == cli.EXIT_HELD
-    assert json.loads(out.out) == {'status': 'held', 'reason': 'unexpected failure' if where == 'settle' else 'settlement setup failed'}
+    want = ({'status': 'held', 'ledger': 'uncertain', 'reason': 'unexpected failure; ledger outcome unknown; '
+             'reconcile read-only, never re-run settlement'} if where == 'settle'
+            else {'status': 'held', 'reason': 'settlement setup failed'})
+    assert json.loads(out.out) == want
     assert out.err == '' and no_secret(out, BILL, REQ)
     assert 'FAL_BILLING_KEY' not in os.environ and 'FAL_REQUESTS_KEY' not in os.environ
 
@@ -131,7 +134,10 @@ def test_diagnostics_emitted_before_a_failure_never_reach_the_screen(monkeypatch
         code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=noisy)
     out = capfd.readouterr()
     assert code == cli.EXIT_HELD
-    assert out.out.strip() == json.dumps({'status': 'held', 'reason': 'unexpected failure' if where == 'settle' else 'settlement setup failed'})
+    want = ({'status': 'held', 'ledger': 'uncertain', 'reason': 'unexpected failure; ledger outcome unknown; '
+             'reconcile read-only, never re-run settlement'} if where == 'settle'
+            else {'status': 'held', 'reason': 'settlement setup failed'})
+    assert json.loads(out.out.strip()) == want
     assert out.err == ''
     assert 'diag' not in out.out and 'child' not in out.out
 

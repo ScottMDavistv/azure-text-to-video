@@ -74,8 +74,10 @@ class _Server:
 def _client(server):
     from azure.core.credentials import AzureNamedKeyCredential
     from azure.data.tables import TableClient
+    from deadline_send import guard_policies
     return TableClient(endpoint='http://127.0.0.1:%d/devstoreaccount1' % server.port, table_name='VideoJobs',
-                       credential=AzureNamedKeyCredential('devstoreaccount1', KEY))
+                       credential=AzureNamedKeyCredential('devstoreaccount1', KEY),
+                       per_retry_policies=guard_policies())
 
 
 class _SkewClock:
@@ -267,8 +269,9 @@ def test_a_worker_fenced_at_the_deadline_can_never_dispatch_later():
     guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.5))
 
     def slow_prepare(**options):
+        from deadline_send import emulate_dispatch
         release.wait(5)                                   # still preparing when the caller gives up
-        options['raw_request_hook'](types.SimpleNamespace(context=types.SimpleNamespace(options={})))
+        emulate_dispatch(dict(options))
         dispatched.append(1)
     start = time.monotonic()
     with pytest.raises(NotSent):
@@ -283,11 +286,11 @@ def test_a_second_dispatch_is_refused():
     import types
     from deadline_send import DeadlineSend
     guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=20))
-    req = types.SimpleNamespace(context=types.SimpleNamespace(options={}))
+    from deadline_send import emulate_dispatch
 
     def twice(**options):
-        options['raw_request_hook'](req)
-        options['raw_request_hook'](req)
+        emulate_dispatch(dict(options))
+        emulate_dispatch(dict(options))
     with pytest.raises(Exception) as info:
         guard.call(twice)
     assert getattr(info.value, 'dispatched', None) is True and guard.dispatches == 2
@@ -308,3 +311,105 @@ def test_a_worker_resuming_after_its_caller_gave_up_never_starts_the_get():
     with pytest.raises(CaptureFailed):
         _read_page(S(), 'https://x', 'k:v', 5, now - timedelta(seconds=1), lambda: now, {})
     assert calls == []
+
+
+# --- pre-review (round 7), M1: an auth-challenge resend is checked too ----------------------------
+def test_auth_challenge_resend_after_the_cutoff_never_reaches_the_server():
+    """BearerTokenChallengePolicy resends after a 401 challenge; azure-core pops raw_request_hook after
+    its first call, so only DeadlineGuardPolicy (per-retry) sees that resend. A slow re-auth crosses the
+    cutoff: the caller reports uncertain at the cutoff and NO second request ever arrives."""
+    from azure.core.credentials import AccessToken
+    from azure.core.pipeline.transport import RequestsTransport
+    from azure.data.tables import TableClient, UpdateMode
+    from deadline_send import DeadlineSend, SentUncertain, guard_policies
+    reqs = []
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(5)
+    port = srv.getsockname()[1]
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            data = b''
+            c.settimeout(5)
+            while b'\r\n\r\n' not in data:
+                data += c.recv(65536)
+            reqs.append(time.monotonic())
+            if len(reqs) == 1:
+                c.sendall(b'HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer authorization_uri='
+                          b'"https://login.microsoftonline.com/othertenant", resource="https://storage.azure.com"'
+                          b'\r\nContent-Length: 0\r\n\r\n')
+            else:
+                c.sendall(b'HTTP/1.1 204 No Content\r\nETag: W/"x"\r\nContent-Length: 0\r\n\r\n')
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+
+    class Cred:
+        def get_token(self, *scopes, **kw):
+            if kw.get('tenant_id'):
+                time.sleep(3.0)                           # slow re-auth crosses the cutoff
+            return AccessToken('t', int(time.time()) + 3600)
+
+    class T(RequestsTransport):
+        def send(self, request, **kw):
+            request.url = request.url.replace('https://acct.table.core.windows.net', 'http://127.0.0.1:%d' % port)
+            return super().send(request, **kw)
+    try:
+        tc = TableClient(endpoint='https://acct.table.core.windows.net', table_name='VideoJobs', credential=Cred(),
+                         transport=T(), per_retry_policies=guard_policies())
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.6))
+        start = time.monotonic()
+        with pytest.raises(SentUncertain):
+            guard.call(lambda **o: tc.update_entity({'PartitionKey': 'p', 'RowKey': 'r'}, mode=UpdateMode.REPLACE, **o))
+        assert time.monotonic() - start < 2.6 + 0.3
+        time.sleep(3.5)                                   # let the re-auth finish and the resend be attempted
+        assert len(reqs) == 1                             # the resend was refused before the transport
+        assert guard.dispatches == 2 and guard.fenced is True
+    finally:
+        srv.close()
+
+
+def test_a_client_without_the_guard_policy_sends_nothing():
+    from deadline_send import DeadlineSend, NotSent
+    from azure.core.credentials import AzureNamedKeyCredential
+    from azure.data.tables import TableClient, UpdateMode
+    server = _Server('stall')
+    try:
+        bare = TableClient(endpoint='http://127.0.0.1:%d/devstoreaccount1' % server.port, table_name='VideoJobs',
+                           credential=AzureNamedKeyCredential('devstoreaccount1', KEY))
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=20))
+        with pytest.raises(NotSent):
+            guard.call(lambda **o: bare.update_entity({'PartitionKey': 'p', 'RowKey': 'r'}, mode=UpdateMode.REPLACE, **o))
+        time.sleep(0.2)
+        assert server.requests == [] and guard.sent is False
+    finally:
+        server.close()
+
+
+def test_production_owner_clients_carry_the_guard_policy(monkeypatch):
+    import one_clip_collect_cli as cc
+    from deadline_send import DeadlineGuardPolicy
+    from azure.core.credentials import AccessToken
+    captured = {}
+    import azure.data.tables as adt
+    real = adt.TableServiceClient
+
+    def spy(*a, **kw):
+        captured.update(kw)
+        return real(*a, **kw)
+    monkeypatch.setattr(adt, 'TableServiceClient', spy)
+
+    class Cred:
+        def get_token(self, *a, **k):
+            return AccessToken('t', int(time.time()) + 3600)
+    monkeypatch.setattr(cc, '_OwnerBoundCredential', lambda inner, oid: inner)
+    from one_clip_collect import APPROVED_OWNER_OID
+    try:
+        cc.owner_file_deps(APPROVED_OWNER_OID, environ={}, credential=Cred())
+    except Exception:
+        pass
+    assert any(isinstance(p, DeadlineGuardPolicy) for p in captured.get('per_retry_policies', []))
