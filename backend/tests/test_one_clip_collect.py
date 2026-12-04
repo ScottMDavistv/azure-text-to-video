@@ -591,6 +591,10 @@ def test_clients_receive_the_bound_credential_and_every_token_is_rechecked(monke
     import azure.storage.blob as _b
     monkeypatch.setattr(_t, "TableServiceClient", _Svc)
     monkeypatch.setattr(_b, "BlobServiceClient", _Svc)
+    import deadline_send                          # A20.5 review 7: the Tables client is built by the guard factory
+    monkeypatch.setattr(deadline_send, "guarded_table_client",
+                        lambda *, endpoint, table_name, credential, inner_transport=None:
+                        seen.setdefault("creds", []).append(credential) or object())
     monkeypatch.setattr(_cli, "membership_authorizer", lambda jobs: None, raising=False)
     import one_clip_pilot_cli
     monkeypatch.setattr(one_clip_pilot_cli, "membership_authorizer", lambda jobs: None)
