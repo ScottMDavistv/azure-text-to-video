@@ -388,9 +388,11 @@ def _journal(plan, journal):
                         ex.get("status") not in TERMINAL_EXECUTION or \
                         detail.get("readSha256") != canonical_sha(ex) or \
                         (done.get("executionId") is not None and _k(str(done["executionId"])) != eid) or \
-                        _arm_time(ex.get("endTime"), "execution endTime") <= _utc(pending[aid]["atUtc"], "launch atUtc"):
+                        not _utc(attempts[aid]["atUtc"], "launch atUtc") <= \
+                        _arm_time(ex.get("startTime"), "execution startTime") <= \
+                        _arm_time(ex.get("endTime"), "execution endTime"):
                     raise Refused(f"Run journal entry {i}: a launch settles on its own execution's exact terminal"
-                                  " read, with an end time after the launch (R9-04)")
+                                  " read, started at or after the launch and ended (R9-04)")
                 if exec_owner.setdefault(eid, aid) != aid:
                     raise Refused(f"Run journal entry {i}: that execution belongs to another launch (M-2)")
             elif disposition == "rejected":
@@ -2375,7 +2377,10 @@ def gate_old_intake(plan, public_receipt, capture):
     reads = _by_id(_cap(capture, "executionReads"), "execution reads") if launched else {}
     for eid in launched:
         try:
-            ex = _get(_readback(reads.get(eid), eid)["body"], eid, "execution")
+            rd = _readback(reads.get(eid), eid)
+            if rd["httpStatus"] != 200:
+                raise Refused("not readable")
+            ex = _get(rd["body"], eid, "execution")
             _arm_time(ex.get("endTime"), "execution endTime")
             if ex.get("status") not in TERMINAL_EXECUTION:
                 raise Refused("not terminal")
@@ -2517,6 +2522,8 @@ def verify_restore(plan, snapshot_bytes, capture):
         if now["studioOrigin"] not in _studio_expected(plan, snapshot, journal, capture.get("fullReceipt")):
             raise Refused("Studio was switched before the old path was proven (H3)")
         out["provenAtUtc"] = observed
+        # Round-10 pre-review H1: the Studio restore's pre-dispatch binds to this receipt's journal head.
+        out["journalSeq"], out["journalHeadSha256"] = _head(plan, journal)
         return out
     if stage == "studio-restored":
         prior = _receipt(plan, _cap(capture, "oldPathReceipt"), "restore (old-path-proven)", "Old-path receipt")
@@ -3121,7 +3128,7 @@ def _target_state(plan, kind, target, readback, tear, pages=None, fresh=None):
             _bound_chain(pages, f"{ARM}{target}/privateDnsZoneGroups", kids, "endpoint zone groups")
         except Refused:
             return "unknown"
-        if refs != [_k(plan["nics"][g])] or any(_k(x["id"]) != _k(plan["zoneGroups"][g]) for x in kids):
+        if refs != [_k(plan["nics"][g])] or [_k(x["id"]) for x in kids] != [_k(plan["zoneGroups"][g])]:
             return "held"
         return "owned"
     if kind == "delete-group":

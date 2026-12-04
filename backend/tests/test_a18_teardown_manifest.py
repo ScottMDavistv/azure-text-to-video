@@ -1630,9 +1630,9 @@ def pre_dispatch_auto(plan, cap):
     return m.pre_dispatch(plan, cap)
 
 
-def exec_terminal(attempt, job, eid, status="Succeeded", end="2026-12-04T09:32:30Z"):
-    """R9-04: a launch settled on its own execution's exact terminal GET, with its end time."""
-    read = {"id": eid, "status": status, "endTime": end}
+def exec_terminal(attempt, job, eid, status="Succeeded", end="2026-12-04T09:32:30Z", start="2026-12-04T09:30:10Z"):
+    """R9-04: a launch settled on its own execution's exact terminal GET: started at or after the launch, ended."""
+    read = {"id": eid, "status": status, "startTime": start, "endTime": end}
     return {"attemptId": attempt, "target": job, "disposition": "execution-terminal", "executionRead": read,
             "readSha256": m.canonical_sha(read)}
 
@@ -3644,9 +3644,7 @@ def test_r10_execution_and_deployment_listings_are_complete(plan):
 
 def test_r10_studio_restore_needs_the_old_path_proof_and_the_snapshot_origin(plan):
     steps = forward_steps(plan) + rollback_steps("old-path-proof")
-    proven = r_restore(plan, "old-path-proven")
-    proven = stamp(dict(proven, journalSeq=len(journal(*steps)["entries"]),
-                        journalHeadSha256=m._head(plan, m._journal(plan, journal(*steps))[0])[1]))
+    proven = r_restore(plan, "old-path-proven")  # pre-review H1: the receipt itself carries its journal head
     intent = {"kind": "studio-restore", "atUtc": "2026-12-04T12:31:00Z",
               "detail": {"target": "studio-origin", "attemptId": "s1", "to": plan["rollback"]["studioOrigin"]}}
     early = forward_steps(plan) + rollback_steps("public-restore")
@@ -3711,3 +3709,32 @@ def test_r10_per_resource_delete_proves_current_ownership(plan, pre, studio):
     body = grant_get(plan, "apiTable")
     body["properties"]["description"] = "x " + body["properties"]["description"]
     assert not m._grant_owned(plan, p, body, PIDS)
+
+
+def test_prereview10_h2_a_launch_journaled_late_still_settles_on_its_execution(plan):
+    """Round-10 pre-review H2: crash between intent and done; the execution ended before the late unknown done."""
+    job = plan["probeJob"]
+    steps = forward_steps(plan, "apps-apply") + [
+        ("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"}),
+        ("job-start", "done", "2026-12-04T09:50:00Z", "unknown", {"target": job, "attemptId": "j1", "sendState": "sent",
+                                                                 "readSha256": "e" * 64, "readAtUtc": "2026-12-04T09:49:00Z"}),
+        ("reconcile", "done", "2026-12-04T09:51:00Z", "ok",
+         exec_terminal("j1", job, job + "/executions/e1", end="2026-12-04T09:45:00Z"))]
+    assert not m._unresolved(m._journal(plan, journal(*steps))[0])
+    early = steps[:-1] + [("reconcile", "done", "2026-12-04T09:51:00Z", "ok",
+                           exec_terminal("j1", job, job + "/executions/e0", start="2026-12-04T09:20:00Z",
+                                         end="2026-12-04T09:25:00Z"))]
+    journal_refuses(plan, early, "R9-04")  # pre-review M1: started before this launch, so not its execution
+
+
+def test_prereview10_m3_an_endpoint_without_its_zone_group_is_not_owned(plan, pre, studio):
+    full = forward_steps(plan) + rollback_steps()
+    tear = tear_capture(plan)
+    tear["journal"] = journal(*full)
+    receipt = tear_receipt(plan, pre, studio, tear)
+    ep = plan["endpoints"]["blob"]
+    empty = fresh_read(plan, ep)
+    empty["listingPages"] = [dict(empty["listingPages"][0], count=0, ids=[])]
+    with pytest.raises(m.Refused, match="R8-01"):
+        pre_dispatch_auto(plan, {"journal": journal(*full), "authorization": receipt, "targetRead": empty, "intent": {
+            "kind": "delete-endpoint", "atUtc": "2026-12-04T12:45:00Z", "detail": {"target": ep, "attemptId": "e1"}}})

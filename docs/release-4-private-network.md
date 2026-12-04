@@ -441,6 +441,7 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | R9-02 exact restore | Studio restore pre-dispatch needs the current old-path-proven receipt (only Studio-restore attempts and reconciles since, none unresolved) and the snapshot's origin as payload. A partial restore recovers by retrying under that proof, or by an `observed: applied` reconcile. An `old-reopen` intent carries `payloadSha256` of the snapshot's exact old-route configuration, checked against the plan's snapshot |
 | Mediums | Activity-log events name the target `resourceId` (a failed-delete retry needs attempt- and target-bound evidence plus the fresh read). `deleteInOrder` has no prerequisites among per-resource deletes; the ACR restore needs the registry endpoint read gone |
 | Round-9 Low | Release 5 list (D122) |
+| Pre-review (fresh agent on 8d3d676) | H1: the old-path-proven receipt now carries its journal head, so a Studio restore can be authorized. H2/M1: an `execution-terminal` read must have started at or after the launch intent and ended (not "ended after the done"), so a crash-late done still settles. M3: an endpoint's zone-group listing must be exactly its planned zone group (an empty listing is not owned). The gate's execution reads must be 200. **Residual Medium:** `verify-probe`'s launch journal is not bound to the run journal's head |
 
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.
