@@ -2,6 +2,7 @@
 # Replaced: wsl (a global function, found before wsl.exe) and az (must never be called by 0025).
 # Any unmocked web call goes to a dead proxy and fails. Nothing contacts Azure, Entra, WSL or Fal.
 # The wsl mock plays b7-role.sh / b7-wsl.sh: grant writes b7-role-planned.txt, remove writes the closure record.
+# v2 (review 8): b7-wsl.sh prepare-settle runs first, before define and grant; settle carries the same run id.
 [System.Net.WebRequest]::DefaultWebProxy = New-Object System.Net.WebProxy('http://127.0.0.1:9')
 function global:az { Add-Content -LiteralPath (Join-Path $global:Work 'az-called.txt') -Value ($args -join ' '); $global:LASTEXITCODE = 99 }
 function global:Win($w) { if ($w -match '^/mnt/([a-z])/(.*)$') { return ($Matches[1].ToUpperInvariant() + ':\' + ($Matches[2] -replace '/', '\')) } else { return $w } }
@@ -13,8 +14,13 @@ function global:wsl {
   Add-Content -LiteralPath (Join-Path $global:Work 'wsl-modes.txt') -Value $mode
   'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code FAKE12345 to authenticate.'
   $sc = $global:Scenario; $code = 0
-  if ($mode -eq 'settle') {
+  if ($mode -eq 'prepare-settle') {
+    Add-Content -LiteralPath (Join-Path $global:Work 'prepare-runid.txt') -Value ([string]$args[16])
+    if ($sc -eq 'prepare-fail') { $code = 78 }
+    if ($sc -eq 'prepare-throws') { throw 'mock: WSL died during prepare' }
+  } elseif ($mode -eq 'settle') {
     Add-Content -LiteralPath (Join-Path $global:Work 'settle-guid.txt') -Value ([string]$args[16])
+    Add-Content -LiteralPath (Join-Path $global:Work 'settle-runid.txt') -Value ([string]$args[17])
     if ($sc -eq 'settle-throws') { throw 'mock: WSL died during settle' }
     if ($sc -eq 'settle-held') { $code = 78 }
   } else {

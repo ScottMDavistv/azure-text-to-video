@@ -203,3 +203,13 @@
 - **0026:** requires a PASS receipt for the pinned job, with all five checks, before exit 0.
 - **Harness:** five receipt cases; 32/32.
 - **Retired:** 0023 and 0024 and the `r4-b7-mocktest` harness still pin `b7-common.sh` v13, so they now refuse to run. They're done and must not be rerun.
+
+## v19 (A20.5 review 8 on 9b892be: 4 Mediums): round 9
+- **Bundle:** 0025 and 0026 pin `r4-b7-backend-63045a6.tar.gz`, sha256 `9e257e7e084609be0ae024f58e23d39e136524d3555a6e1bd79f1236404227e3` (backend round 9: the first-write gate, fence on every exit, late results rejected).
+- **Nothing slow runs after the temporary grant (Medium 4):**
+  - `b7-wsl.sh` v10 adds `prepare-settle`; `b7-playback.sh` v3 has `prepare` and `run`.
+  - **Before the grant (`0-prepare`):** runtime, fresh private bundle extraction, fresh hash-locked venv, owner-file check, sign-in, and the existing-role checks. The prepared directory (`~/r4-b7-reader/prep-settle` or `prep-playback`) is sealed with a sha256 over every file and link, the window's run id and the bundle sha. Prepare refuses if a reader grant is already recorded.
+  - **After the grant:** local seal check only (same run id, same bundle, sealed under an hour ago, digest unchanged; the directory is consumed), then the grant lookup, then the Python step. Every Azure CLI call after the grant goes through a wrapper bounded by `B7_POST_GRANT_SECONDS` (180 s in total), so the wrapper always reaches exact-ID cleanup.
+  - **0025 / 0026:** order is now prepare → define → grant → settle/check → remove. A failed prepare stops before define (nothing granted).
+- **`b7-common.sh` v15:** `b7_prepare_bundle`, `b7_seal_prepared`, `b7_use_prepared`, `b7_prep_digest`, `b7_bound_az_after_grant`, `b7_runid_ok`. 0027 is re-pinned to it (its own scripts are unchanged).
+- **Tests:** runner cases S4 (prepare before grant), Q1–Q9; harnesses add `prepare-fail` / `prepare-throws` and check the run id is the same for prepare and the post-grant step.

@@ -5,6 +5,8 @@ st = json.load(open(S)) if os.path.exists(S) else []
 roles = json.load(open(R)) if os.path.exists(R) else []
 faults = open(F).read().split() if os.path.exists(F) else []
 open(D + '/calls', 'a').write(' '.join(args) + '\n')
+if 'az-hang' in faults:
+    import time; time.sleep(600)   # v19: a stalled Azure CLI call (never consumed)
 def opt(n): return args[args.index(n) + 1] if n in args else None
 def save(): json.dump(st, open(S, 'w')); json.dump(roles, open(R, 'w'))
 def fault(name):

@@ -26,7 +26,7 @@ $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
 $CleanupPins = @{
   'r4-b7\ev-role.sh' = 'a6dcb359bc8281035a26650f34611ba690328bfd9225aee06605161e34af6da8'
-  'r4-b7\b7-common.sh' = 'be9a46a1f4b755582db160472dad8ce5a388e6324629075ad847e39ed743a4c6'
+  'r4-b7\b7-common.sh' = '036183cb63eeaee00ae64510bf0f93c348acee6efc1f2a4d94e2ed29645b5bcb'
 }
 $CheckPins = @{
   'r4-b7\ev-upload.sh' = 'f7fab111ef3662f969056330fa85fc82354a016b5326e236eb1832c5c4b4a215'

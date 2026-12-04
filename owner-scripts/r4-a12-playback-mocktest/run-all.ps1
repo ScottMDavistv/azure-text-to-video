@@ -20,7 +20,7 @@ $pass = 0; $fail = 0
 $tokens = $null; $errs = $null
 [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $here 'pkg\0026-r4-a12-playback-window.ps1'), [ref]$tokens, [ref]$errs)
 if (@($errs).Count) { $fail++; $lines += "FAIL parse 0026: $(@($errs | ForEach-Object { $_.Message }) -join ' / ')" } else { $pass++; $lines += 'PASS parse 0026' }
-$all = 'define-reader,grant-reader,playback,remove-reader'
+$all = 'playback-prepare,define-reader,grant-reader,playback,remove-reader'
 $g = '9db3778e-3f07-45e0-b74d-35b876bf702c'
 # scenario, expected exit, expected wsl modes in order ('' = wsl never called), expected remove binding, CLEANUP-PENDING left?
 $cases = @(
@@ -31,10 +31,11 @@ $cases = @(
   @('receipt-one-check-short', 78, $all, 'planned', $false),
   @('remove-reconcile', 75, $all, 'planned', $true), @('remove-fail', 78, $all, 'planned', $true),
   @('remove-no-closure', 78, $all, 'planned', $true), @('closure-mismatch', 78, $all, 'planned', $true),
-  @('define-fail', 78, 'define-reader', '', $false),
-  @('grant-fail', 78, 'define-reader,grant-reader,remove-reader', 'planned', $false),
-  @('grant-refused', 78, 'define-reader,grant-reader,remove-reader', 'planned', $false),
-  @('grant-throws-after-create', 1, 'define-reader,grant-reader,remove-reader', 'planned', $false),
+  @('prepare-fail', 78, 'playback-prepare', '', $false), @('prepare-throws', 1, 'playback-prepare', '', $false),
+  @('define-fail', 78, 'playback-prepare,define-reader', '', $false),
+  @('grant-fail', 78, 'playback-prepare,define-reader,grant-reader,remove-reader', 'planned', $false),
+  @('grant-refused', 78, 'playback-prepare,define-reader,grant-reader,remove-reader', 'planned', $false),
+  @('grant-throws-after-create', 1, 'playback-prepare,define-reader,grant-reader,remove-reader', 'planned', $false),
   @('remove-only', 0, 'remove-reader', $g, $false), @('remove-only-no-bundle', 0, 'remove-reader', $g, $false),
   @('remove-only-no-approve', 64, '', '', $false), @('remove-only-without-id', 64, '', '', $false),
   @('assignment-without-removeonly', 64, '', '', $false), @('bad-assignment', 1, '', '', $false),
@@ -49,13 +50,13 @@ foreach ($c in $cases) {
   if (Test-Path $work) { Remove-Item -LiteralPath $work -Recurse -Force }
   $ps = Join-Path $work 'Powershell Scripts'; New-Item -ItemType Directory -Path (Join-Path $ps 'r4-b7') -Force | Out-Null
   Copy-Item -LiteralPath (Join-Path $here 'pkg\0026-r4-a12-playback-window.ps1') -Destination $ps
-  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-playback.sh', 'r4-b7-backend-de0e048.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
+  foreach ($f in 'b7-role.sh', 'b7-common.sh', 'b7-playback.sh', 'r4-b7-backend-63045a6.tar.gz') { Copy-Item -LiteralPath (Join-Path $here "pkg\r4-b7\$f") -Destination (Join-Path $ps 'r4-b7') }
   switch ($name) {
     'role-tampered'   { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-role.sh') -Value '# extra' }
     'common-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-common.sh') -Value '# extra' }
     'playback-tampered' { Add-Content -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') -Value '# extra' }
-    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-de0e048.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-de0e048.tar.gz'), $b) }
-    'remove-only-no-bundle' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-de0e048.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') }
+    'bundle-tampered' { $b = [IO.File]::ReadAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-63045a6.tar.gz')); $b[100] = $b[100] -bxor 1; [IO.File]::WriteAllBytes((Join-Path $ps 'r4-b7\r4-b7-backend-63045a6.tar.gz'), $b) }
+    'remove-only-no-bundle' { Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\r4-b7-backend-63045a6.tar.gz'); Remove-Item -LiteralPath (Join-Path $ps 'r4-b7\b7-playback.sh') }
   }
   $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Scenario {1} -Work "{2}"' -f (Join-Path $here 'run-scenario.ps1'), $name, $work
   $out = Join-Path $results "$name.txt"
@@ -75,6 +76,8 @@ foreach ($c in $cases) {
     if ($grantGuid -notmatch '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$') { $problems += "grant GUID '$grantGuid'" }
     if ($exp -ne $grantGuid) { $problems += "remove bound to '$exp', grant planned '$grantGuid'" }
     $sf = Join-Path $work 'settle-guid.txt'
+    $pr = Join-Path $work 'prepare-runid.txt'; $rr = Join-Path $work 'run-runid.txt'
+    if (Test-Path -LiteralPath $rr) { if (-not (Test-Path -LiteralPath $pr) -or (Get-Content -LiteralPath $pr -Raw).Trim() -cne (Get-Content -LiteralPath $rr -Raw).Trim()) { $problems += 'run id differs from the prepared run id' } }
     if (Test-Path -LiteralPath $sf) { $sg = (Get-Content -LiteralPath $sf -Raw).Trim(); if ($sg -ne $grantGuid) { $problems += "playback bound to '$sg', grant planned '$grantGuid'" } }
   } elseif ($exp -ne $wantExpect) { $problems += "remove bound to '$exp', expected '$wantExpect'" }
   $pend = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Recurse -Filter 'CLEANUP-PENDING.txt' -ErrorAction SilentlyContinue).Count -gt 0
@@ -89,9 +92,10 @@ foreach ($c in $cases) {
       $ca = @($call.TrimEnd() -split "\r?\n")
       $m = $ca[11]
       if ($ca[10] -like '*/b7-playback.sh') {
-        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-de0e048.tar.gz" -or
-            $ca[12] -cne 'ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb' -or
-            $ca[13] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-[0-9a-f]{8}/3-playback$') -or $ca.Count -ne 15) { $problems += "playback args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
+        $sub = '3-playback'; $n = 17; $wm = 'run'; if ($ca[11] -eq 'prepare') { $sub = '0-prepare'; $n = 16; $wm = 'prepare' }
+        if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-playback.sh" -or $ca[11] -cne $wm -or $ca[12] -cne "$ws/Powershell Scripts/r4-b7/r4-b7-backend-63045a6.tar.gz" -or
+            $ca[13] -cne '9e257e7e084609be0ae024f58e23d39e136524d3555a6e1bd79f1236404227e3' -or
+            $ca[14] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-([0-9a-f]{8})/' + $sub + '$') -or $ca.Count -ne $n -or $ca[$n - 1] -cne $Matches[1]) { $problems += "$m args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
       } else {
         if ($ca[10] -cne "$ws/Powershell Scripts/r4-b7/b7-role.sh" -or $ca[12] -notmatch ('^' + [regex]::Escape("$ws/Powershell Scripts/r4-evidence/a12-playback-") + '\d{8}-\d{6}-[0-9a-f]{8}/\d-\w+$')) { $problems += "role args wrong: $($ca[10..($ca.Count-1)] -join ' | ')" }
         if ($m -eq 'grant-reader') { $h = '1'; if ($name -eq 'hours-2') { $h = '2' }; if ($ca.Count -ne 15 -or $ca[13] -cne $h) { $problems += "grant args: hours '$($ca[13])' expected '$h', count $($ca.Count)" } }

@@ -3,10 +3,10 @@
 # Sandbox only. Each case resets state. Prints PASS/FAIL per case.
 set -u
 D=/tmp/b7w; H=$D/home; B=/home/claude/b7/r4-b7-backend-e83bade.tar.gz; S=$(sha256sum $B | cut -d' ' -f1)
-B3=/home/claude/b7/r4-b7-backend-de0e048.tar.gz; S3=ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb   # A12 playback bundle (pinned)
-[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned de0e048 bundle"; exit 1; }
-B2=/home/claude/b7/r4-b7-backend-de0e048.tar.gz; S2=ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb   # A20.5 settle bundle (pinned)
-[ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned de0e048 bundle"; exit 1; }
+B3=/home/claude/b7/r4-b7-backend-63045a6.tar.gz; S3=9e257e7e084609be0ae024f58e23d39e136524d3555a6e1bd79f1236404227e3   # A12 playback bundle (pinned)
+[ "$(sha256sum $B3 | cut -d' ' -f1)" = "$S3" ] || { echo "FAIL playback bundle is not the pinned 63045a6 bundle"; exit 1; }
+B2=/home/claude/b7/r4-b7-backend-63045a6.tar.gz; S2=9e257e7e084609be0ae024f58e23d39e136524d3555a6e1bd79f1236404227e3   # A20.5 settle bundle (pinned)
+[ "$(sha256sum $B2 | cut -d' ' -f1)" = "$S2" ] || { echo "FAIL settle bundle is not the pinned 63045a6 bundle"; exit 1; }
 A=/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698
 C=$A/blobServices/default/containers/oneclip-pilot
 pass=0; fail=0
@@ -233,24 +233,27 @@ out=$(role remove; echo "rc=$?"); check "K4 plain remove does not see reader sta
 out=$(role bogus-reader; echo "rc=$?"); check "K5 unknown reader mode refused" '[[ "$out" == *"rc=78"* ]]'
 
 # --- v12: A20.5 settle mode (needs a terminal; keys typed at hidden prompts; never logged) ---
+RID=0a1b2c3d
+prep_settle() { timeout 600 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh prepare-settle $B2 $S2 $D/a10.mp4 $D/e ${1:-$RID} </dev/null 2>&1; echo "rc=$?"; }
 settle_tty() {   # types the keys only once the hidden prompt is reached (as Scott would)
   rm -f $D/settle-done
   ( for _ in $(seq 1 600); do
       [ -f $D/settle-done ] && exit 0
       if grep -q "== settle (A20.5" $D/e/b7-run-log.txt 2>/dev/null && pgrep -f one_clip_settle_cli.py >/dev/null; then
         sleep 4; printf '%s\n' 'kbill-id:BILLSECRETxyz'; sleep 1; printf '%s\n' 'kreq-id:REQSECRETxyz'; sleep 2; exit 0; fi
-      sleep 1; done ) | timeout 900 script -qec "runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e ${1:-00000000-0000-4000-8000-000000000000}; echo rc=\$?; touch $D/settle-done" /dev/null 2>&1
+      sleep 1; done ) | timeout 900 script -qec "runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e ${1:-00000000-0000-4000-8000-000000000000} ${2:-$RID}; echo rc=\$?; touch $D/settle-done" /dev/null 2>&1
 }
-reset; out=$(timeout 300 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e 00000000-0000-4000-8000-000000000000 </dev/null 2>&1; echo "rc=$?")
+reset; out=$(timeout 300 $U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-wsl.sh settle $B2 $S2 $D/a10.mp4 $D/e 00000000-0000-4000-8000-000000000000 $RID </dev/null 2>&1; echo "rc=$?")
 check "S1 settle without a terminal stops before anything" '[[ "$out" == *"needs an interactive console"* ]] && [[ "$out" == *"rc=78"* ]]'
-reset; out=$(settle_tty)
+reset; prep_settle >/dev/null; out=$(settle_tty)
 check "S2 settle with no reader window stops before the Python step" '[[ "$out" == *"settle needs the active window grant"* ]] && [[ "$out" != *"== settle (A20.5"* ]]'
-reset; role define >/dev/null; role grant >/dev/null; role define-reader >/dev/null; out=$(settle_tty)
+reset; prep_settle >/dev/null; role define >/dev/null; role grant >/dev/null; role define-reader >/dev/null; out=$(settle_tty)
 check "S3 a WRITER window does not satisfy settle" '[[ "$out" == *"settle needs the active window grant"* ]]'
-reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); out=$(settle_tty $pg)
+reset; pout=$(prep_settle); role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); out=$(settle_tty $pg)
 res=$(cat $D/e/b7-settle-result.json 2>/dev/null)
 check "S4 with the reader window: settle runs the pinned CLI and holds offline (storage unreachable)" '[[ "$out" == *"== settle (A20.5"* ]] && [[ "$res" == *"\"status\": \"held\""* ]] && [[ "$out" == *"rc=78"* ]]'
 check "S4 the typed keys appear nowhere: screen, run log, result" '[[ "$out" != *BILLSECRET* ]] && [[ "$out" != *REQSECRET* ]] && ! grep -rq "BILLSECRET\|REQSECRET" $D/e'
+check "S4 prepare ran before the grant: install and sign-in in prepare, none after the grant" '[[ "$pout" == *"venv: fresh, hash-locked"* ]] && [[ "$pout" == *"prepared: run $RID"* ]] && [[ "$out" == *"prepared directory verified (run $RID)"* ]] && [[ "$out" != *"venv: fresh"* ]] && [[ "$out" != *"== sign-in"* ]] && [ ! -d $H/r4-b7-reader/prep-settle ]'
 check "S4 the run log exists and holds no device-code line" '[ -s $D/e/b7-run-log.txt ] && ! grep -qi "devicelogin\|enter the code" $D/e/b7-run-log.txt'
 role remove-reader >/dev/null
 
@@ -281,7 +284,7 @@ sleep 19
 check "L9 settle carries the window deadline into the CLI (--not-after)" 'grep -q -- "--not-after \"\$WINDOW_DEADLINE\"" /home/claude/b7/b7-wsl.sh'
 
 # --- v14 (A20.5 review 2 Mediums): caller-chosen GUID recorded before grant; settle bound to it ---
-reset; role define-reader >/dev/null
+reset; prep_settle >/dev/null; role define-reader >/dev/null
 G=abcdef01-2345-4678-89ab-cdef01234567
 out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-role.sh grant-reader $D/e 1 $G 2>&1; echo "rc=$?")
 rid=$(/usr/bin/python3 -c "import json;print(json.load(open('$H/r4-b7-reader/role-receipt.json'))['id'])" 2>/dev/null)
@@ -308,32 +311,63 @@ out=$(runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --no
 check "R3 a GUID that already has a closure record is never granted again" '[[ "$out" == *"already closed"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(n_assign)" = 0 ]'
 
 # --- A12 (v1): b7-playback.sh, read-only playback check on the reader window this run planned ---
+pbp() { timeout 600 runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-playback.sh prepare $B3 $S3 $D/e ${1:-$RID} </dev/null 2>&1; echo "rc=$?"; }
+pbr() { timeout 600 runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-playback.sh run $B3 $S3 $D/e "$1" ${2:-$RID} </dev/null 2>&1; echo "rc=$?"; }
 pb() { timeout 600 runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/b7-playback.sh "$@" </dev/null 2>&1; echo "rc=$?"; }
-reset; out=$(pb $B3 $S3 $D/e)
-check "P1 playback usage: four arguments required" '[[ "$out" == *"usage: bundle sha evidence-dir planned-guid"* ]] && [[ "$out" == *"rc=78"* ]]'
-reset; out=$(pb $B3 $S3 $D/e not-a-guid)
+reset; out=$(pb run $B3 $S3 $D/e)
+check "P1 playback usage: mode and arguments required" '[[ "$out" == *"usage: run bundle sha evidence-dir planned-guid run-id"* ]] && [[ "$out" == *"rc=78"* ]]'
+reset; out=$(pbr not-a-guid)
 check "P2 playback refuses a malformed planned GUID" '[[ "$out" == *"needs this window"* ]] && [[ "$out" == *"rc=78"* ]]'
-reset; out=$(pb $B3 $(printf 'c%.0s' {1..64}) $D/e 00000000-0000-4000-8000-000000000000)
-check "P3 playback refuses a bundle whose hash differs" '[[ "$out" == *"bundle hash differs inside Linux"* ]] && [[ "$out" == *"rc=78"* ]] && [ ! -f $D/e/b7-playback-result.json ]'
-reset; out=$(pb $B3 $S3 $D/e 00000000-0000-4000-8000-000000000000)
+reset; out=$(pb prepare $B3 $(printf 'c%.0s' {1..64}) $D/e $RID)
+check "P3 playback prepare refuses a bundle whose hash differs and leaves no prepared directory" '[[ "$out" == *"bundle hash differs inside Linux"* ]] && [[ "$out" == *"rc=78"* ]] && [ ! -e $H/r4-b7-reader/prep-playback ]'
+reset; pbp >/dev/null; out=$(pbr 00000000-0000-4000-8000-000000000000)
 check "P4 playback with no reader window stops before the Python step" '[[ "$out" == *"playback needs the active window grant"* ]] && [[ "$out" != *"== playback check"* ]]'
-reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; out=$(pb $B3 $S3 $D/e 11111111-1111-4111-8111-111111111111)
+reset; pbp >/dev/null; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; out=$(pbr 11111111-1111-4111-8111-111111111111)
 check "P5 playback refuses a reader grant this window did not plan" '[[ "$out" == *"not the one this window planned"* ]] && [[ "$out" != *"== playback check"* ]]'
 role remove-reader >/dev/null
-reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); out=$(pb $B3 $S3 $D/e $pg)
+reset; pout=$(pbp); role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); out=$(pbr $pg)
 res=$(cat $D/e/b7-playback-result.json 2>/dev/null)
 check "P6 with the planned reader window: the pinned CLI runs and is not a PASS offline (storage unreachable)" '[[ "$out" == *"== playback check (A12"* ]] && [[ "$res" == *"\"result\": \"UNVERIFIED\""* ]] && [[ "$out" == *"rc=78"* ]]'
 check "P6 no write by the playback step: the reader receipt is unchanged and no writer state exists" '[ -f $H/r4-b7-reader/role-receipt.json ] && [ ! -f $H/r4-b7/role-receipt.json ]'
 role remove-reader >/dev/null
 
 # --- v18 (A20.5 review 7): container-read and table-read prerequisites, A12 deadline -------------------
-reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); faults no-owner-read; out=$(pb $B3 $S3 $D/e $pg)
-check "P7 playback refuses when no existing role gives containers/read (no grant is widened)" '[[ "$out" == *"containers/read on oneclip-pilot"* ]] && [[ "$out" != *"== playback check"* ]] && [ "$(grep -c "role assignment create" $D/calls)" = 1 ]'
-role remove-reader >/dev/null
-reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; pg=$(cat $D/e/b7-role-planned.txt); out=$(pb $B3 $S3 $D/e $pg)
+reset; faults no-owner-read; out=$(pbp)
+check "P7 playback prepare refuses when no existing role gives containers/read (no grant is widened, none made)" '[[ "$out" == *"containers/read on oneclip-pilot"* ]] && [[ "$out" == *"rc=78"* ]] && ! grep -q "role assignment create" $D/calls && [ ! -e $H/r4-b7-reader/prep-playback ]'
+reset; out=$(pbp)
 check "P8 playback reports the owner's existing containers/read role and passes the window deadline to Python" '[[ "$out" == *"container metadata read on oneclip-pilot"*"yes Owner"* ]] && grep -q -- "--not-after \"\$WINDOW_DEADLINE\"" /home/claude/b7/b7-playback.sh'
 role remove-reader >/dev/null
 check "L10 settle also requires the existing containers/read role" 'grep -q "b7_container_read_ok" /home/claude/b7/b7-wsl.sh && grep -q "containers/read on oneclip-pilot" /home/claude/b7/b7-wsl.sh'
+
+# --- v19 (A20.5 review 8, Medium): prepare before the grant; nothing slow after it ---------------------
+reset; out=$(settle_tty 00000000-0000-4000-8000-000000000000)
+check "Q1 settle without a prepared directory stops before any Azure call or Python step" '[[ "$out" == *"not prepared before the grant"* ]] && [[ "$out" != *"== settle (A20.5"* ]] && [ ! -s $D/calls ]'
+reset; prep_settle 99999999 >/dev/null; out=$(settle_tty 00000000-0000-4000-8000-000000000000)
+check "Q2 a prepared directory from another run is refused (and consumed)" '[[ "$out" == *"belongs to another run"* ]] && [ ! -e $H/r4-b7-reader/prep-settle ]'
+reset; prep_settle >/dev/null; echo "# tampered" >> $H/r4-b7-reader/prep-settle/src/backend/one_clip_settle_cli.py; out=$(settle_tty 00000000-0000-4000-8000-000000000000)
+check "Q3 a prepared directory changed after sealing is refused" '[[ "$out" == *"changed after it was sealed"* ]] && [[ "$out" != *"== settle (A20.5"* ]]'
+reset; prep_settle >/dev/null; sed -i "s/^at=.*/at=$(( $(date -u +%s) - 4000 ))/" $H/r4-b7-reader/prep-settle/READY; out=$(settle_tty 00000000-0000-4000-8000-000000000000)
+check "Q4 a prepared directory older than an hour is refused" '[[ "$out" == *"older than an hour"* ]]'
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; out=$(prep_settle)
+check "Q5 prepare refuses while a reader grant is already recorded (it must run before the grant)" '[[ "$out" == *"prepare runs before the grant"* ]] && [[ "$out" == *"rc=78"* ]] && [ ! -e $H/r4-b7-reader/prep-settle ]'
+role remove-reader >/dev/null
+reset; out=$(prep_settle zz)
+check "Q6 a malformed run id is refused" '[[ "$out" == *"run id must be 8 lowercase hex"* ]] && [[ "$out" == *"rc=78"* ]]'
+reset; mkdir -p $H/r4-b7-reader; chown b7test $H/r4-b7-reader; faults az-hang
+t0=$(date +%s)
+out=$($U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc -c '. /home/claude/b7/b7-common.sh; RUN=$(mktemp -d); B7_POST_GRANT_SECONDS=3; b7_bound_az_after_grant; "$AZ" account show; echo "rc=$?"; "$AZ" account show; echo "rc2=$?"; rm -rf "$RUN"' 2>&1)
+t1=$(date +%s)
+check "Q7 after the grant a hanging Azure CLI call is cut off by the post-grant budget (and later calls refused)" '[[ "$out" == *"rc=124"* ]] && [[ "$out" == *"rc2=124"* ]] && [ $((t1 - t0)) -le 12 ]'
+faults
+order_ok() { local f=$1 u b g; u=$(grep -n "b7_use_prepared" $f | head -1 | cut -d: -f1); b=$(grep -n "b7_bound_az_after_grant" $f | head -1 | cut -d: -f1); g=$(grep -nF 'grant=$(b7_check_receipt)' $f | head -1 | cut -d: -f1); [ -n "$u" ] && [ -n "$b" ] && [ -n "$g" ] && [ "$b" -gt "$u" ] && [ "$g" -gt "$b" ]; }
+check "Q8 settle and playback bound every post-grant Azure CLI call before the grant lookup" 'order_ok /home/claude/b7/b7-wsl.sh && order_ok /home/claude/b7/b7-playback.sh'
+reset; mkdir -p $H/r4-b7-reader; chown b7test $H/r4-b7-reader; faults arm-hang
+t0=$(date +%s)
+out=$($U env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc -c '. /home/claude/b7/b7-common.sh; RUN=$(mktemp -d); B7_POST_GRANT_SECONDS=3; b7_bound_az_after_grant; f=$(mktemp); echo "state=$(b7_get_assignment "$CONTAINER_SCOPE/providers/Microsoft.Authorization/roleAssignments/00000000-0000-4000-8000-000000000000" "$f")"; rm -rf "$RUN" "$f"' 2>&1)
+t1=$(date +%s); faults; sleep 14
+check "Q10 after the grant a stalled direct ARM read is cut off by the same budget and reads as unknown" '[[ "$out" == *"state=unknown"* ]] && [ $((t1 - t0)) -le 12 ]'
+reset; pbp >/dev/null; out=$(pbr 00000000-0000-4000-8000-000000000000 abcdef01)
+check "Q9 playback run with another run id is refused" '[[ "$out" == *"belongs to another run"* ]] && [[ "$out" != *"== playback check"* ]]'
 
 # --- D61 (v1): ev-role.sh / ev-upload.sh, the r3-evidence upload window -------------------------------
 EVC=$A/blobServices/default/containers/r3-evidence

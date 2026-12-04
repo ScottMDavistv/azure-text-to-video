@@ -29,14 +29,14 @@ param([string] $Approve = '', [ValidateRange(1, 2)] [int] $Hours = 1, [switch] $
 # here, written to CLEANUP-PENDING.txt BEFORE the grant call, and bound through grant, settle, remove, closure.
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Bundle = 'r4-b7\r4-b7-backend-de0e048.tar.gz'
+$Bundle = 'r4-b7\r4-b7-backend-63045a6.tar.gz'
 $CleanupPins = @{
   'r4-b7\b7-role.sh' = 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88'
-  'r4-b7\b7-common.sh' = 'be9a46a1f4b755582db160472dad8ce5a388e6324629075ad847e39ed743a4c6'
+  'r4-b7\b7-common.sh' = '036183cb63eeaee00ae64510bf0f93c348acee6efc1f2a4d94e2ed29645b5bcb'
 }
 $SettlePins = @{
-  'r4-b7\b7-wsl.sh' = '880c93dd9f4ec2478ddc0df077c4566153047088c50226dfb27db29cc19b7993'
-  'r4-b7\r4-b7-backend-de0e048.tar.gz' = 'ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb'
+  'r4-b7\b7-wsl.sh' = '572d226f6c2561d2f0457e4b238e653b37665c423ee3b2e4f27b74b4c09c5a5f'
+  'r4-b7\r4-b7-backend-63045a6.tar.gz' = '9e257e7e084609be0ae024f58e23d39e136524d3555a6e1bd79f1236404227e3'
 }
 $A10Sha = 'a9ab75e4b8f2df079b2f1f05bb3f32da8f66e9454ef45027b305b721d3a9d88f'; $A10Bytes = 979963
 $here = $PSScriptRoot
@@ -128,6 +128,23 @@ if ($RemoveOnly) {
   exit $rm
 }
 
+# Review 8: everything that does not need the grant -- fresh bundle extraction, the hash-locked install,
+# the owner-file check, sign-in and the existing-role checks -- runs BEFORE it, in 0-prepare. After the
+# grant, settle only verifies the sealed preparation, looks up the grant (bounded) and runs the CLI.
+$pevid = Join-Path $root '0-prepare'; New-Item -ItemType Directory -Path $pevid | Out-Null
+$plog = Join-Path $pevid 'b7-prepare-log.txt'
+$a = $Clean + @((To-Wsl (Join-Path $here 'r4-b7\b7-wsl.sh')), 'prepare-settle', (To-Wsl (Join-Path $here $Bundle)),
+                $SettlePins[$Bundle], (To-Wsl $a10), (To-Wsl $pevid), $runId)
+Write-Host 'Prepare (before any grant): if a device code appears, open the link and enter it.'
+$old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+$out = New-Object System.Collections.ArrayList
+try { & wsl @a 2>&1 | ForEach-Object { $line = "$_"; Write-Host $line; [void]$out.Add($line) }; $prep = $LASTEXITCODE }
+finally { $ErrorActionPreference = $old }
+$out | Where-Object { -not (Test-Secret $_) } | Set-Content -LiteralPath $plog -Encoding UTF8
+"exit=$prep" | Add-Content -LiteralPath $plog -Encoding UTF8
+Note "step 0-prepare (prepare-settle): exit $prep"
+if ($prep -ne 0) { Note "A20.5 window stopped at prepare (exit $prep); nothing was defined or granted. Evidence: $root"; exit 78 }
+
 $def = Invoke-Role 'define-reader' '1-define' $null
 if ($def -ne 0) { Note "A20.5 window stopped at define (exit $def); nothing was granted. Evidence: $root"; exit 78 }
 $grant = -1; $settle = -1
@@ -141,8 +158,8 @@ try {
     # the reader grant whose ID is $planned.
     $evid = Join-Path $root '3-settle'; New-Item -ItemType Directory -Path $evid | Out-Null
     $a = $Clean + @((To-Wsl (Join-Path $here 'r4-b7\b7-wsl.sh')), 'settle', (To-Wsl (Join-Path $here $Bundle)),
-                    $SettlePins[$Bundle], (To-Wsl $a10), (To-Wsl $evid), $planned)
-    Write-Host 'Settle: if a device code appears, open the link and enter it. Then type the two READ-ONLY Fal keys at the hidden prompts.'
+                    $SettlePins[$Bundle], (To-Wsl $a10), (To-Wsl $evid), $planned, $runId)
+    Write-Host 'Settle (prepared before the grant): type the two READ-ONLY Fal keys at the hidden prompts.'
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     try { & wsl @a; $settle = $LASTEXITCODE } finally { $ErrorActionPreference = $old }
     Note "step 3-settle (settle): exit $settle"

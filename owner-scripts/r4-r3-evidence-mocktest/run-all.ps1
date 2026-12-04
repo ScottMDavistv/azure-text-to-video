@@ -107,7 +107,7 @@ foreach ($c in $cases) {
     $root = @(Get-ChildItem -LiteralPath (Join-Path $ps 'r4-evidence') -Directory -Filter 'r3-evidence-upload-*')
     if ($root.Count -ne 1) { $problems += 'evidence root missing' } else {
       $sum = Get-Content -LiteralPath (Join-Path $root[0].FullName 'window-summary.txt') -Raw
-      if ($sum -notmatch ('b7-common.sh=' + 'be9a46a1f4b755582db160472dad8ce5a388e6324629075ad847e39ed743a4c6')) { $problems += 'summary lacks full pins' }
+      if ($sum -notmatch ('b7-common.sh=' + '036183cb63eeaee00ae64510bf0f93c348acee6efc1f2a4d94e2ed29645b5bcb')) { $problems += 'summary lacks full pins' }
       foreach ($lg in @(Get-ChildItem -LiteralPath $root[0].FullName -Recurse -File)) { if ((Get-Content -LiteralPath $lg.FullName -Raw) -match 'FAKE12345|devicelogin') { $problems += "device code saved in $($lg.Name)" } }
     }
     if (-not ((Get-Content -LiteralPath $out -Raw) -match 'FAKE12345')) { $problems += 'device code not shown on screen' }

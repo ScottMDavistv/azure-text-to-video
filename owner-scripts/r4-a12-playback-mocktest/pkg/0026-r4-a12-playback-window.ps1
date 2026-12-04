@@ -22,15 +22,15 @@ param([string] $Approve = '', [ValidateRange(1, 2)] [int] $Hours = 1, [switch] $
 # written to CLEANUP-PENDING.txt BEFORE the grant call, and bound through grant, playback, remove, closure.
 $ErrorActionPreference = 'Stop'
 $Distro = 'Ubuntu-24.04'
-$Bundle = 'r4-b7\r4-b7-backend-de0e048.tar.gz'
+$Bundle = 'r4-b7\r4-b7-backend-63045a6.tar.gz'
 $CleanupPins = @{
   'r4-b7\b7-role.sh' = 'e149a4f91d127852f46241ce83a6d04b72e6922c33aa1b929896256c8e47de88'
-  'r4-b7\b7-common.sh' = 'be9a46a1f4b755582db160472dad8ce5a388e6324629075ad847e39ed743a4c6'
+  'r4-b7\b7-common.sh' = '036183cb63eeaee00ae64510bf0f93c348acee6efc1f2a4d94e2ed29645b5bcb'
 }
 $PilotJob = 'bedab896-f256-52ca-a017-7231c9c48009'
 $CheckPins = @{
-  'r4-b7\b7-playback.sh' = 'f7068cd2f5bb6a84604cb946695d985e9269cf7da561170aa54648b44808373d'
-  'r4-b7\r4-b7-backend-de0e048.tar.gz' = 'ade4539552aada325ca07a3ae1e76ef0632cc837d3217c15cd1716b633411fdb'
+  'r4-b7\b7-playback.sh' = '4a09d09a439886b7d408c38633e578fafe0f1f02484c8addf85bd466d81a899e'
+  'r4-b7\r4-b7-backend-63045a6.tar.gz' = '9e257e7e084609be0ae024f58e23d39e136524d3555a6e1bd79f1236404227e3'
 }
 $here = $PSScriptRoot
 $repo = Split-Path -Parent $here
@@ -114,6 +114,23 @@ if ($RemoveOnly) {
   exit $rm
 }
 
+# Review 8: everything that does not need the grant -- fresh bundle extraction, the hash-locked install,
+# sign-in and the existing-role checks -- runs BEFORE it, in 0-prepare. After the grant the check only
+# verifies the sealed preparation, looks up the grant (bounded) and runs the read-only Python step.
+$pevid = Join-Path $root '0-prepare'; New-Item -ItemType Directory -Path $pevid | Out-Null
+$plog = Join-Path $pevid 'b7-prepare-log.txt'
+$a = $Clean + @((To-Wsl (Join-Path $here 'r4-b7\b7-playback.sh')), 'prepare', (To-Wsl (Join-Path $here $Bundle)),
+                $CheckPins[$Bundle], (To-Wsl $pevid), $runId)
+Write-Host 'Prepare (before any grant): if a device code appears, open the link and enter it.'
+$old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+$out = New-Object System.Collections.ArrayList
+try { & wsl @a 2>&1 | ForEach-Object { $line = "$_"; Write-Host $line; [void]$out.Add($line) }; $prep = $LASTEXITCODE }
+finally { $ErrorActionPreference = $old }
+$out | Where-Object { -not (Test-Secret $_) } | Set-Content -LiteralPath $plog -Encoding UTF8
+"exit=$prep" | Add-Content -LiteralPath $plog -Encoding UTF8
+Note "step 0-prepare (prepare): exit $prep"
+if ($prep -ne 0) { Note "A12 window stopped at prepare (exit $prep); nothing was defined or granted. Evidence: $root"; exit 78 }
+
 $def = Invoke-Role 'define-reader' '1-define' $null
 if ($def -ne 0) { Note "A12 window stopped at define (exit $def); nothing was granted. Evidence: $root"; exit 78 }
 $grant = -1; $check = -1
@@ -126,9 +143,9 @@ try {
     # in 3-playback\b7-playback-result.json. It runs only on the reader grant whose ID is $planned.
     $evid = Join-Path $root '3-playback'; New-Item -ItemType Directory -Path $evid | Out-Null
     $log = Join-Path $evid 'b7-playback-log.txt'
-    $a = $Clean + @((To-Wsl (Join-Path $here 'r4-b7\b7-playback.sh')), (To-Wsl (Join-Path $here $Bundle)),
-                    $CheckPins[$Bundle], (To-Wsl $evid), $planned)
-    Write-Host 'Playback check: if a device code appears, open the link and enter it.'
+    $a = $Clean + @((To-Wsl (Join-Path $here 'r4-b7\b7-playback.sh')), 'run', (To-Wsl (Join-Path $here $Bundle)),
+                    $CheckPins[$Bundle], (To-Wsl $evid), $planned, $runId)
+    Write-Host 'Playback check (prepared before the grant; nothing is installed now).'
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
     $out = New-Object System.Collections.ArrayList
     try { & wsl @a 2>&1 | ForEach-Object { $line = "$_"; Write-Host $line; [void]$out.Add($line) }; $check = $LASTEXITCODE }

@@ -1,4 +1,4 @@
-# R4 B7 shared settings and checks (v13). Sourced by b7-wsl.sh and b7-role.sh; all three are
+# R4 B7 shared settings and checks (v15; v13 base). Sourced by b7-wsl.sh and b7-role.sh; all three are
 # hash-pinned by the PowerShell wrappers. Production paths only: no test overrides.
 TENANT=773e9051-c546-4b75-9432-90f4f8242660
 OWNER=d707e5a8-c225-40f3-a3c2-978ab90114b7
@@ -157,7 +157,17 @@ b7_get_assignment() {
   local token
   token=$("$AZ" account get-access-token --resource "$ARM/" --query accessToken -o tsv 2>/dev/null) || { echo unknown; return 0; }
   [ -n "$token" ] || { echo unknown; return 0; }
-  printf '%s' "$token" | "$PY" -I -c "$B7_ARM_READ" "$ARM$1?api-version=2022-04-01" "$2" "$1"
+  # v15 (review 8 pre-review): after the grant this direct ARM read is bounded by the same post-grant
+  # budget as the Azure CLI (name resolution included); a cut-off read is "unknown", never "present".
+  local out left
+  if [ -n "${B7_POST_GRANT_END:-}" ]; then
+    left=$(( B7_POST_GRANT_END - $(date -u +%s) ))
+    [ "$left" -gt 0 ] || { echo unknown; return 0; }
+    out=$(printf '%s' "$token" | /usr/bin/timeout -k 5 "$left" "$PY" -I -c "$B7_ARM_READ" "$ARM$1?api-version=2022-04-01" "$2" "$1") || out=
+  else
+    out=$(printf '%s' "$token" | "$PY" -I -c "$B7_ARM_READ" "$ARM$1?api-version=2022-04-01" "$2" "$1") || out=
+  fi
+  case "$out" in present|absent|unknown) echo "$out";; *) echo unknown;; esac
 }
 
 # Exact-ID read with a few retries for a definite answer (present or absent). Prints the last state.
@@ -333,4 +343,87 @@ while i < len(text):
                 ok = ok or d.get("roleName")
 print("yes "+ok if ok else "no")' "$defs"
   rm -f "$inh" "$defs"
+}
+
+# --- v15 (A20.5 review 8, Medium): nothing slow runs after the temporary grant ------------------------
+# The window runners PREPARE before the grant (runtime, fresh private bundle extraction, fresh hash-locked
+# venv, owner checks, sign-in, the existing-role checks) and seal the prepared directory with a digest of
+# every file and link in it. After the grant they only verify the seal (local, no network), check the grant,
+# and run the Python step. Every Azure CLI call after the grant is bounded by B7_POST_GRANT_SECONDS in total,
+# so the wrapper always reaches its exact-ID cleanup well before the grant expires.
+B7_PREP_MAX_AGE=3600          # a prepared directory is used within the hour, by the run it was made for
+B7_POST_GRANT_SECONDS=180     # total budget for Azure CLI lookups after the grant
+b7_runid_ok() { [[ "${1:-}" =~ ^[0-9a-f]{8}$ ]]; }
+b7_prep_digest() {  # sha256 over every regular file (content) and link (target) under $1, except READY
+  "$PY" -I - "$1" <<'P'
+import hashlib, os, sys
+root = sys.argv[1]; h = hashlib.sha256()
+for d, ds, fs in os.walk(root, followlinks=False):
+    ds.sort()
+    for n in sorted(fs + [x for x in ds if os.path.islink(os.path.join(d, x))]):
+        p = os.path.join(d, n); rel = os.path.relpath(p, root)
+        if rel == "READY":
+            continue
+        if os.path.islink(p):
+            h.update(b"L" + rel.encode() + b"\0" + os.readlink(p).encode() + b"\0")
+        elif os.path.isfile(p):
+            with open(p, "rb") as f:
+                h.update(b"F" + rel.encode() + b"\0" + hashlib.sha256(f.read()).digest())
+        else:
+            raise SystemExit("unexpected file type: " + rel)
+print(h.hexdigest())
+P
+}
+# b7_prepare_bundle <name> <bundle> <sha> <required file under backend/>...: a FRESH prepared directory
+# (any older one of that name is removed first), deleted again if preparation stops. Sets RUN and BACKEND.
+b7_prepare_bundle() {
+  local name=$1 bundle=$2 sha=$3; shift 3
+  RUN=$STATE/prep-$name
+  rm -rf "$RUN"; mkdir -m 700 "$RUN"
+  trap 'rm -rf "$RUN"' EXIT
+  cp "$bundle" "$RUN/bundle.tar.gz"
+  local got; got=$(sha256sum "$RUN/bundle.tar.gz" | cut -d' ' -f1)
+  [ "$got" = "$sha" ] || stop "bundle hash differs inside Linux ($got)"
+  mkdir "$RUN/src"; tar -xzf "$RUN/bundle.tar.gz" -C "$RUN/src" --no-same-owner --no-same-permissions
+  BACKEND=$RUN/src/backend
+  local f; for f in "$@"; do [ -f "$BACKEND/$f" ] || stop "bundle layout unexpected"; done
+  [ -f "$RUN/src/requirements-b7.lock" ] || stop "bundle layout unexpected"
+  "$PY" -I -m venv "$RUN/venv"
+  PIP_CONFIG_FILE=/dev/null PYTHONNOUSERSITE=1 "$RUN/venv/bin/python" -I -m pip install --quiet \
+    --disable-pip-version-check --no-cache-dir --no-input \
+    --require-hashes --only-binary=:all: --no-deps -r "$RUN/src/requirements-b7.lock" \
+    || stop "hash-locked install failed"
+  PIP_CONFIG_FILE=/dev/null "$RUN/venv/bin/python" -I -m pip check >/dev/null || stop "installed dependencies are inconsistent"
+  if "$RUN/venv/bin/python" -I -c 'import fal_client' 2>/dev/null; then stop "a Fal client is importable"; fi
+  say "venv: fresh, hash-locked ($(grep -c -- '--hash=' "$RUN/src/requirements-b7.lock") wheels)"
+}
+# b7_seal_prepared <runid> <sha>: the last step of preparation; the directory is kept for the run.
+b7_seal_prepared() {
+  local digest; digest=$(b7_prep_digest "$RUN") || stop "prepared directory could not be sealed"
+  printf 'runid=%s\nsha=%s\ndigest=%s\nat=%s\n' "$1" "$2" "$digest" "$(date -u +%s)" > "$RUN/READY"
+  chmod 600 "$RUN/READY"
+  trap - EXIT
+  say "prepared: run $1, sealed $digest"
+}
+# b7_use_prepared <name> <runid> <sha>: local checks only. The directory is consumed (removed at exit).
+b7_use_prepared() {
+  RUN=$STATE/prep-$1; BACKEND=$RUN/src/backend
+  [ -d "$RUN" ] && [ ! -L "$RUN" ] && [ -f "$RUN/READY" ] || stop "not prepared before the grant (run the prepare step first)"
+  trap 'rm -rf "$RUN"' EXIT
+  local field; field() { sed -n "s/^$1=//p" "$RUN/READY" | head -1; }
+  [ "$(field runid)" = "$2" ] || stop "the prepared directory belongs to another run"
+  [ "$(field sha)" = "$3" ] || stop "the prepared directory holds another bundle"
+  local at; at=$(field at); [[ "$at" =~ ^[0-9]+$ ]] || stop "prepared directory seal unreadable"
+  [ $(( $(date -u +%s) - at )) -le "$B7_PREP_MAX_AGE" ] || stop "the prepared directory is older than an hour; prepare again"
+  [ "$(b7_prep_digest "$RUN")" = "$(field digest)" ] || stop "the prepared directory changed after it was sealed"
+  say "prepared directory verified (run $2)"
+}
+# After the grant: every "$AZ" call goes through a wrapper bounded by the remaining post-grant budget, and
+# the direct ARM read in b7_get_assignment uses the same end time.
+b7_bound_az_after_grant() {
+  local end=$(( $(date -u +%s) + B7_POST_GRANT_SECONDS )) real=$AZ
+  B7_POST_GRANT_END=$end       # also bounds the direct ARM read in b7_get_assignment
+  AZ=$RUN/az-bounded
+  printf '#!/bin/bash\nleft=$(( %s - $(date -u +%%s) ))\n[ "$left" -gt 0 ] || { echo "post-grant time budget used up" >&2; exit 124; }\nexec /usr/bin/timeout -k 5 "$left" %s "$@"\n' "$end" "$real" > "$AZ"
+  chmod 700 "$AZ"
 }

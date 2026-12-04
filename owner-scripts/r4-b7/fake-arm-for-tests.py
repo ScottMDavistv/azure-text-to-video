@@ -21,6 +21,8 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         exact = self.headers.get('Authorization', '') == 'Bearer ' + TOKEN
         open(D + '/arm-calls', 'a').write(self.path + ' auth=' + ('exact' if exact else 'WRONG') + '\n')
+        if 'arm-hang' in faults():
+            import time; time.sleep(15)   # v19: a stalled ARM read (never consumed)
         if not exact:
             return self.send(401, '{"error":{"code":"InvalidAuthenticationToken"}}')
         i = self.path.split('?')[0]
