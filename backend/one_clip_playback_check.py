@@ -13,6 +13,9 @@ Every check reports pass / fail / unverified. The result is PASS only if all fiv
 could not be completed is UNVERIFIED, never PASS. Nothing is written: the storage clients are wrapped
 so that only the read calls listed below exist.
 """
+import re
+from datetime import datetime
+
 from one_clip_collect import PILOT
 from fal_settlement_evidence import PILOT_CENTS, PILOT_EVENT, PILOT_EVENT_SHA256
 
@@ -20,7 +23,12 @@ from fal_settlement_evidence import PILOT_CENTS, PILOT_EVENT, PILOT_EVENT_SHA256
 # evaluator derives from the pinned Fal event (fal-billing-v1:<request>:<first 32 hex of its SHA-256>),
 # and the charge is the event's 50 cents. A12 passes only for that settlement.
 PILOT_RECEIPT_ID = 'fal-billing-v1:' + PILOT_EVENT['request_id'] + ':' + PILOT_EVENT_SHA256[:32]
-PILOT_SETTLEMENT = {'receipt_id': PILOT_RECEIPT_ID, 'cents': PILOT_CENTS}
+# ChatGPT live-evidence review (Medium): A12 also binds the provider-request guard row and the single
+# verified_receipt_settled audit row, and attributes the ledger write to the D99 run: the audit row, the
+# reservation's settledAt and the receipt row are all stamped inside that run's window (evidence folder
+# a20-settle-20261204-182321-b3aebfc5, started 18:23:21Z; its reader grant was closed 18:24:42Z).
+PILOT_SETTLED_WINDOW = ('2026-12-04T18:23:21+00:00', '2026-12-04T18:24:42+00:00')
+PILOT_SETTLEMENT = {'receipt_id': PILOT_RECEIPT_ID, 'cents': PILOT_CENTS, 'settled_window': PILOT_SETTLED_WINDOW}
 from one_clip_collect_cli import OWNER_COLLECT_TARGET
 
 # Review 7: a status alone proves nothing. Round 9 (L-21): only Azure's own denial answers for an
@@ -47,6 +55,9 @@ class _ReadOnlyTable:
 
     def get_entity(self, partition_key, row_key, **kw):
         return self._t.get_entity(partition_key=partition_key, row_key=row_key, **kw)
+
+    def query_entities(self, query_filter, **kw):      # a read; used only for the settlement audit row
+        return self._t.query_entities(query_filter=query_filter, **kw)
 
     def __getattr__(self, name):
         raise ReadOnlyViolation('table call %s is not allowed in the playback check' % name)
@@ -178,7 +189,39 @@ def check_playback(*, jobs_table, container, finance_table=None, submission_tabl
             bad.append('receiptId is not the pinned settlement receipt')
         if bad:
             return 'fail', 'receipt row differs: ' + ', '.join(bad)
+        # The provider-request guard row: one per Fal request, pointing at this receipt and job.
+        from finance_controls import PARTITION
+        from finance_recovery import provider_request_key
+        try:
+            guard = load(finance, provider_request_key('fal', pin['request_id']))
+        except FinanceDenied:
+            return 'fail', 'provider-request guard row not found'
+        gbad = [k for k, want in (('jobId', job_id), ('providerRequestId', pin['request_id']), ('receiptKey', key),
+                                  ('provider', 'fal')) if guard.get(k) != want]
+        if gbad:
+            return 'fail', 'provider-request guard row differs: ' + ', '.join(gbad)
+        # The audit row written in the same atomic batch: exactly one for this receipt.
+        if not re.fullmatch(r'receipt:[0-9a-f]{64}', key):
+            return 'fail', 'receiptKey is not canonical'
+        audits = list(finance.query_entities(query_filter="PartitionKey eq '%s' and eventType eq 'verified_receipt_settled' "
+                                                          "and receiptKey eq '%s'" % (PARTITION, key)))
+        if len(audits) != 1:
+            return 'fail', 'expected exactly one verified_receipt_settled audit row, found %d' % len(audits)
+        audit = audits[0]
+        if audit.get('jobId') != job_id or audit.get('amountCents') != cents or not str(audit.get('RowKey', '')).startswith('audit:'):
+            return 'fail', 'audit row differs from the settlement'
+        if 'settled_window' in pin:
+            lo, hi = (datetime.fromisoformat(x) for x in pin['settled_window'])
+            for name, stamp in (('audit createdAt', audit.get('createdAt')), ('reservation settledAt', res.get('settledAt')),
+                                ('receipt createdAt', receipt.get('createdAt')), ('guard createdAt', guard.get('createdAt'))):
+                try:
+                    at = datetime.fromisoformat(stamp)
+                except (TypeError, ValueError):
+                    return 'fail', '%s unreadable' % name
+                if at.tzinfo is None or not lo <= at <= hi:
+                    return 'fail', '%s %s is outside the D99 run window' % (name, stamp)
         exact = ' (the pinned receipt %s)' % pin['receipt_id'] if 'receipt_id' in pin else ''
+        exact += '; guard and audit rows bound' + (' inside the D99 window' if 'settled_window' in pin else '')
         return 'pass', 'settled at %d cents USD; receipt row %s bound to this job and request%s' % (cents, key, exact)
 
     def artifact():

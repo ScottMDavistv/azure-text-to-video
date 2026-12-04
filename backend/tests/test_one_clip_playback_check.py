@@ -126,6 +126,9 @@ def test_cli_one_line_and_exit_codes(world, capfd):
                     continue
             from azure.core.exceptions import ResourceNotFoundError
             raise ResourceNotFoundError('missing')
+
+        def query_entities(self, query_filter, **kw):
+            return args['finance_table'].query_entities(query_filter=query_filter, **kw)
     import one_clip_playback_check
     real = one_clip_playback_check.check_playback
 
@@ -282,7 +285,8 @@ def test_production_pin_is_the_exact_d99_receipt_and_50_cents():
     import one_clip_playback_check as m
     assert m.PILOT_RECEIPT_ID == ('fal-billing-v1:01a2348b-600e-7841-8444-4b142760b780:'
                                   '3d0d0dc1535f6303c3c4cd9d9e46a6c4')
-    assert m.PILOT_SETTLEMENT == {'receipt_id': m.PILOT_RECEIPT_ID, 'cents': 50}
+    assert m.PILOT_SETTLEMENT == {'receipt_id': m.PILOT_RECEIPT_ID, 'cents': 50,
+                                  'settled_window': ('2026-12-04T18:23:21+00:00', '2026-12-04T18:24:42+00:00')}
 
 
 def _pinned_to_actual(args, d):
@@ -312,3 +316,62 @@ def test_any_other_receipt_or_amount_fails(world, field, value):
     pin = dict(_pinned_to_actual(args, d), **{field: value})
     out = _check_pin(args, container, pin)
     assert out['result'] == 'FAIL' and _states(out)['settlement'] == 'fail'
+
+
+# --- ChatGPT live-evidence review (Medium): guard row, audit row and the D99 window ----------------------
+def _row(args, prefix):
+    from finance_controls import PARTITION
+    keys = [k for k in args['finance_table'].rows if k[0] == PARTITION and k[1].startswith(prefix)]
+    return keys
+
+
+def test_a_missing_or_foreign_guard_row_fails(world):
+    args, d, container = _settled(world)
+    (key,) = _row(args, 'provider-request:')
+    args['finance_table'].rows[key]['receiptKey'] = 'receipt:' + '0' * 64
+    out = _check_pin(args, container, _pinned_to_actual(args, d))
+    assert out['result'] == 'FAIL' and 'guard' in [c for c in out['checks'] if c['check'] == 'settlement'][0]['detail']
+    del args['finance_table'].rows[key]
+    out = _check_pin(args, container, _pinned_to_actual(args, d))
+    assert out['result'] == 'FAIL'
+
+
+@pytest.mark.parametrize('how', ['missing', 'duplicate', 'other_amount'])
+def test_the_audit_row_must_be_exactly_one_and_match(world, how):
+    import copy
+    args, d, container = _settled(world)
+    rows = args['finance_table'].rows
+    (key,) = [k for k in rows if rows[k].get('eventType') == 'verified_receipt_settled']
+    if how == 'missing':
+        del rows[key]
+    elif how == 'duplicate':
+        rows[(key[0], 'audit:dup')] = dict(copy.deepcopy(rows[key]), RowKey='audit:dup'); args['finance_table'].tags[(key[0], 'audit:dup')] = 1
+    else:
+        rows[key]['amountCents'] = 49
+    out = _check_pin(args, container, _pinned_to_actual(args, d))
+    assert out['result'] == 'FAIL' and _states(out)['settlement'] == 'fail'
+
+
+def test_a_settlement_outside_the_pinned_window_fails_and_inside_passes(world):
+    from datetime import datetime, timedelta, timezone
+    args, d, container = _settled(world)
+    pin = _pinned_to_actual(args, d)
+    now = datetime.now(timezone.utc)
+    inside = ((now - timedelta(minutes=5)).isoformat(), (now + timedelta(minutes=5)).isoformat())
+    assert _check_pin(args, container, dict(pin, settled_window=inside))['result'] == 'PASS'
+    earlier = ('2026-12-04T18:23:21+00:00', '2026-12-04T18:24:42+00:00')
+    out = _check_pin(args, container, dict(pin, settled_window=earlier))
+    assert out['result'] == 'FAIL' and 'outside the D99 run window' in [c for c in out['checks'] if c['check'] == 'settlement'][0]['detail']
+
+
+def test_the_audit_lookup_is_the_only_query_and_reads_only():
+    import one_clip_playback_check as m
+
+    class T:
+        def query_entities(self, query_filter, **kw):
+            return ['ok', query_filter]
+    ro = m._ReadOnlyTable(T())
+    assert ro.query_entities("x")[0] == 'ok'
+    for name in ('upsert_entity', 'update_entity', 'delete_entity', 'submit_transaction', 'create_entity'):
+        with pytest.raises(m.ReadOnlyViolation):
+            getattr(ro, name)

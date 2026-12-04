@@ -18,6 +18,13 @@ class Table:
             key=(entity['PartitionKey'],entity['RowKey'])
             if key in self.rows:raise ResourceExistsError('exists')
             self.rows[key]=copy.deepcopy(entity);self.tags[key]=1
+    def query_entities(self, query_filter, **kw):
+        # Equality filters joined by 'and' (field eq 'value'), as the A12 audit lookup sends them.
+        import re
+        terms=re.findall(r"(\w+) eq '([^']*)'",query_filter)
+        with self.lock:
+            return [Row(r,self.tags[k]) for k,r in sorted(self.rows.items())
+                    if all(str(({'PartitionKey':k[0],'RowKey':k[1]}|r).get(f))==v for f,v in terms)]
     def get_entity(self, partition_key, row_key):
         with self.lock:
             key=(partition_key,row_key)
