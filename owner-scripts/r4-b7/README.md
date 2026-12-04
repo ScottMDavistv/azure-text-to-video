@@ -162,9 +162,16 @@
   - watchers 27/27 and 29/29.
 
 ## v15.1 (A20.5 review 4 on ea99a73: no High; three Mediums addressed in the backend)
-- **Shell scripts:** unchanged. 0025 and its harness now pin bundle `r4-b7-backend-d943230.tar.gz`, sha256 `c97c7954bc7a2add530b2c1a813f33566b9e7e5233f6868d18e93e23380670e7`.
+- **Shell scripts:** unchanged. (At v15.1) 0025 and its harness pinned bundle `r4-b7-backend-d943230.tar.gz`, sha256 `c97c7954bc7a2add530b2c1a813f33566b9e7e5233f6868d18e93e23380670e7`.
 - **Backend `d943230`:**
   - One cancellable deadline per Fal page (worker thread; the caller waits only the remaining time and closes the response on expiry).
   - The completion send is bound at dispatch (`raw_request_hook` refuses a late send; connection and read timeouts get the remaining time).
   - After dispatch only a 412 is a definite rejection; anything else, including a 500 or Ctrl-C, is `finalize: uncertain`.
 - **Offline results:** settle pins 49/49; backend 2047 passed, 85 skipped; `test-runners.sh` 101/101; watcher 27/27.
+
+## v15.2 (A20.5 review 5 on 9bdc465: no High; two Mediums and one Low addressed in the backend)
+- **Shell scripts:** unchanged. 0025 and its harness now pin bundle `r4-b7-backend-c3d8e74.tar.gz`, sha256 `f2572eca33846edc999521a4fa317d73a98c3e45c5fbef85c7e95e28ef155384`.
+- **Backend `c3d8e74`:**
+  - On the page deadline the caller only flags the page abandoned and returns; the reading thread closes the response (a caller-side `close()` waited on the buffered reader's lock). Tested on a real loopback trickle stream with requests 2.34.2 / urllib3 2.8.0.
+  - The completion's connection and read timeouts are set inside the dispatch hook, from the time left at that moment, on the request's transport options; under 2 s left the send is refused. Tested through the real azure-data-tables 12.7.0 pipeline.
+  - Ctrl-C after an acknowledged completion reports `finalize: applied` with the no-rerun instruction.
