@@ -508,6 +508,12 @@ def _settled_after(journal, kinds):
 
 def _dispatched_deployments(journal):
     """R4-01 / R5-01: every pinned deployment some attempt dispatched, less attempts reconciled not-sent."""
+    sent, not_sent = _deployment_attempts(journal)
+    return {target for aid, target in sent.items() if aid not in not_sent}
+
+
+def _deployment_attempts(journal):
+    """Round-11 pre-review H1: (attemptId -> target, attempts that provably sent nothing)."""
     sent, not_sent = {}, set()
     for e in journal:
         d = e.get("detail", {})
@@ -520,7 +526,7 @@ def _dispatched_deployments(journal):
                  (isinstance(d.get("rejection"), dict) and isinstance(d["rejection"].get("httpStatus"), int) and
                   400 <= d["rejection"]["httpStatus"] < 500 and d["rejection"].get("errorCode"))):
             not_sent.add(d.get("attemptId"))  # round 11: pre-send rejection, evidence-backed; nothing was created
-    return {target for aid, target in sent.items() if aid not in not_sent}
+    return sent, not_sent
 
 
 def _not_sent_deployments(journal):
@@ -1386,14 +1392,16 @@ def _connections(plan, by_target):
     return out
 
 
-def _verify_connections(plan, by_target, expect_window):
+def _verify_connections(plan, by_target, expect_window, kept=None):
     window = _k(plan["windowGroup"]) + "/"
     mine = [(t, pe, s) for t, pe, s in _connections(plan, by_target) if pe.startswith(window)]
     if not expect_window:
         if mine:
             raise Refused(f"A target still has a connection from the window: {mine[0][1]}")
         return
-    expected = {(_k(plan["endpointTargets"][g]), _k(plan["endpoints"][g])) for g in ENDPOINT_GROUPS}
+    # Pre-review H2: with `kept`, expect exactly the endpoints teardown-ready kept (none when it kept none).
+    expected = {(_k(plan["endpointTargets"][g]), _k(plan["endpoints"][g])) for g in ENDPOINT_GROUPS
+                if kept is None or _k(plan["endpoints"][g]) in kept}
     if {(t, pe) for t, pe, _ in mine} != expected or len(mine) != len(expected) \
             or any(s != "Approved" for _, _, s in mine):
         raise Refused("Private endpoint connections on the targets differ from the plan")
@@ -2406,8 +2414,12 @@ def gate_old_intake(plan, public_receipt, capture):
     intents = {e["detail"]["attemptId"]: e["at"] for e in journal if e["kind"] == "job-start" and e["phase"] == "intent"}
     launch_at = {_k(str(e["detail"]["executionId"])): intents.get(e["detail"]["attemptId"]) for e in journal
                  if e["kind"] == "job-start" and e["phase"] == "done" and e["detail"].get("executionId")}
-    probe_list = _list_by_id((_cap(writer, "executions") or {}).get(plan["probeJob"], []) if
-                             isinstance(_cap(writer, "executions"), dict) else [], "probe executions")
+    # Pre-review M1: the probe job's listing is looked up case-insensitively, and must exist if the job does.
+    execs = _by_id(_cap(writer, "executions"), "executions")
+    probe_read = _readback(_by_id(_cap(writer, "apps"), "app read-back")[_k(plan["probeJob"])], plan["probeJob"])
+    if probe_read["httpStatus"] == 200 and _k(plan["probeJob"]) not in execs:
+        raise Refused("Old intake stays fenced: the probe job is present but its executions are not listed (round 11)")
+    probe_list = _list_by_id(execs.get(_k(plan["probeJob"]), []), "probe executions")
     reads = _by_id(_cap(capture, "executionReads"), "execution reads") if launched else {}
     for eid in launched:
         try:
@@ -2437,8 +2449,10 @@ def gate_old_intake(plan, public_receipt, capture):
             if started >= first and eid not in launched:
                 raise Refused(f"Old intake stays fenced: probe execution {eid} is not claimed by a launch (round 11)")
     latest = {}
+    _, unsent = _deployment_attempts(journal)  # pre-review H1: an unsent or rejected retry is not a dispatch
     for e in journal:
-        if e["kind"] in DEPLOYMENT_KINDS and e["phase"] == "intent" and _k(e["detail"]["target"]) in dispatched:
+        if e["kind"] in DEPLOYMENT_KINDS and e["phase"] == "intent" and _k(e["detail"]["target"]) in dispatched \
+                and e["detail"]["attemptId"] not in unsent:
             latest[_k(e["detail"]["target"])] = e["at"]
     rows = {}
     for src in ([roles["body"]] if roles["httpStatus"] == 200 else []) + \
@@ -3060,7 +3074,8 @@ def verify_gone(plan, pre_receipt, teardown_receipt, capture):
         if status[who] != "never-created" and \
                 _inventory(_need(after, who, "principal inventory"), status[who], f"inventory {who}"):
             raise Refused(f"An assignment for the {who} identity remains (D130: every grant is removed)")
-    _verify_connections(plan, _cap(capture, "connections"), expect_window=True)  # D130: endpoints are kept
+    _verify_connections(plan, _cap(capture, "connections"), expect_window=True,  # D130: endpoints are kept
+                        kept={_k(x) for x in teardown.get("keptForLater") or []})
     now = {_k(_check_id(x, "protected inventory")) for x in _cap(capture, "protectedInventory")}
     for name, rid in plan["protected"].items():
         if name != "sharedGroup" and _k(rid) not in now:

@@ -1935,7 +1935,11 @@ def test_q2b_restart_after_identity_deletion(plan, pre, studio):
     cap["principalRecord"] = first
     second = stamp(m.teardown_ready(plan, pre, studio, cap))
     assert second["deleteInOrder"] == [] and second["identityStatus"] == PIDS
-    assert m.verify_gone(plan, pre, second, gone_capture(plan))["result"] == "PASS"
+    gone = gone_capture(plan)
+    with pytest.raises(m.Refused, match="differ from the plan"):  # pre-review H2: nothing kept, none expected
+        m.verify_gone(plan, pre, second, gone)
+    gone["connections"] = connections(plan, include_window=False)
+    assert m.verify_gone(plan, pre, second, gone)["result"] == "PASS"
     cap["principalInventory"]["api"] = flat(plan, "api")[:1]  # a grant survived somewhere else: HOLD
     with pytest.raises(m.Refused, match="HOLD"):
         m.teardown_ready(plan, pre, studio, cap)
@@ -2320,6 +2324,7 @@ def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(p
     assert m.verify_restore(plan, SNAP_BYTES, acr)["result"] == "PASS"
     gone = gone_capture(plan)
     gone["journal"] = journal(*done)
+    gone["connections"] = connections(plan, include_window=False)  # pre-review H2: the group is gone, none kept
     assert m.verify_gone(plan, pre, second, gone)["result"] == "PASS"
 
 
@@ -3881,3 +3886,60 @@ def test_transcript_round11_strand_cases(plan):
     bom = b"\xef\xbb\xbf" + (SNAP_BYTES if isinstance(SNAP_BYTES, bytes) else SNAP_BYTES.encode())
     bom_plan = dict(plan, snapshotSha256=hashlib.sha256(bom).hexdigest())
     assert m._snapshot(bom_plan, bom)[0] == m._snapshot_from_capture(bom_plan, {"snapshot": bom.decode("utf-8")})
+
+
+# ================================================================ round 11 pre-review (H1, H2, M1)
+def _retry_gate(plan, kind, idx_kind, retry_done, rows):
+    fs = forward_steps(plan)
+    i = next(n for n, s in enumerate(fs) if s[0] == idx_kind and s[1] == "done")
+    if kind == "failed-first":
+        fs[i] = (idx_kind, "done", fs[i][2], "failed", dict(fs[i][4]))
+    at = "2026-12-04T09:25:00Z" if idx_kind == "apps-apply" else "2026-12-04T08:35:00Z"
+    retry = [(idx_kind, "intent", at, None, {"target": target(idx_kind), "attemptId": "retry-1"}),
+             (idx_kind, "done", at[:-3] + "30Z", "failed", dict({"target": target(idx_kind), "attemptId": "retry-1"},
+                                                                 **retry_done))]
+    gate, cap = _gate_with(plan, fs[:i + 1] + retry + fs[i + 1:] + rollback_steps("public-restore"))
+    cap["windowDeployments"]["body"]["value"] = [deployment(plan, n, timestamp=rows.get(n, "2026-12-04T09:20:00Z"))
+                                                 for n in ("network", "api", "worker", "probe")]
+    cap["rolesDeployment"] = rb(200, body=deployment(plan, "roles", timestamp="2026-12-04T08:45:00Z"))
+    return gate
+
+
+def test_r11_pre_h1_rejected_or_unsent_retry_does_not_strand_the_gate(plan):
+    gate = _retry_gate(plan, "failed-first", "apps-apply",
+                       {"rejection": {"httpStatus": 400, "errorCode": "InvalidTemplate"}},
+                       {"network": "2026-12-04T08:30:00Z"})
+    assert gate()["result"] == "PASS"
+    gate = _retry_gate(plan, "ok-first", "network-apply", {"sendState": "unsent"}, {"network": "2026-12-04T08:30:00Z"})
+    assert gate()["result"] == "PASS"
+
+
+def test_r11_pre_h2_verify_gone_expects_only_kept_endpoints(plan, pre):
+    cap = empty_window(plan, tear_capture(plan))
+    cap["windowGroupReadback"] = rb(404, "ResourceGroupNotFound")
+    cap["identities"] = identities(plan, "absent", code="ResourceGroupNotFound")
+    cap["children"]["parents"] = {p: rb(404, "ResourceGroupNotFound") for p in m._parents(plan)}
+    cap["rolesDeployment"] = rb(404, "DeploymentNotFound")
+    studio, full = studio_on(plan, [])
+    cap["journal"] = journal(*full)
+    tr = stamp(m.teardown_ready(plan, pre, studio, cap))
+    assert tr["deleteInOrder"] == [] and tr["keptForLater"] == []
+    g = gone_capture(plan)
+    g["journal"] = journal(*full)
+    with pytest.raises(m.Refused, match="differ from the plan"):  # a window connection with nothing kept
+        m.verify_gone(plan, pre, tr, g)
+    g["connections"] = connections(plan, include_window=False)
+    assert m.verify_gone(plan, pre, tr, g)["result"] == "PASS"
+
+
+def test_r11_pre_m1_probe_listing_lookup_ignores_case(plan):
+    steps, e1 = _launched_steps(plan)
+    gate, cap = _gate_with(plan, steps, executionReads={e1: _exec(e1)})
+    stray = arm(plan["probeJob"] + "/executions/lost", "execution",
+                {"status": "Succeeded", "startTime": "2026-12-04T09:35:00Z"}, False)
+    ex = cap["writer"]["executions"]
+    ex[plan["probeJob"]].append(stray)
+    cap["writer"]["executions"] = {k.lower(): v for k, v in ex.items()}
+    cap["writer"]["executionPages"] = {k.lower(): v for k, v in execution_pages(ex).items()}
+    with pytest.raises(m.Refused, match="not claimed by a launch"):
+        gate()
