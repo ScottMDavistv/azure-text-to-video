@@ -1261,6 +1261,8 @@ def restore_capture(plan, stage, snap=None, steps=None, **receipts):
            "journal": journal(*steps), "oldPathProof": old_path_rows()}
     if stage == "old-path-proven":
         cap["fullReceipt"] = r_full(plan)
+    if stage == "acr-sku-restored":
+        cap["windowGroupReadback"] = rb(404, "ResourceGroupNotFound")
     cap.update(receipts)
     return cap
 
@@ -1752,12 +1754,14 @@ def test_r3_05_a_run_that_never_created_its_group_finishes_cleanup(plan, pre, st
     cap["journal"] = journal(*full)
     out = m.teardown_ready(plan, pre, studio, cap)
     assert out["identityStatus"] == {"api": "never-created", "worker": "never-created"} and out["deleteInOrder"] == []
-    for head in (mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z"),  # the group was created
-                 mut("network-apply", "2026-12-04T08:10:00Z", "2026-12-04T08:30:00Z")):  # R4-06: an apply ran
-        studio, full = studio_on(plan, head)
-        cap["journal"] = journal(*full)
-        with pytest.raises(m.Refused, match="neither its principal"):
-            m.teardown_ready(plan, pre, studio, cap)
+    # Round-5 pre-review: a group created (or whose create failed) and now gone, with no apply, never held them.
+    studio, full = studio_on(plan, mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z", outcome="failed"))
+    cap["journal"] = journal(*full)
+    assert m.teardown_ready(plan, pre, studio, cap)["identityStatus"]["api"] == "never-created"
+    studio, full = studio_on(plan, mut("network-apply", "2026-12-04T08:10:00Z", "2026-12-04T08:30:00Z"))
+    cap["journal"] = journal(*full)  # R4-06: an apply ran, so the identities may have existed
+    with pytest.raises(m.Refused, match="neither its principal"):
+        m.teardown_ready(plan, pre, studio, cap)
 
 
 @pytest.mark.parametrize("mutate", ["link-only-in-list", "link-only-in-zone", "roles-running", "mutation-in-flight",
@@ -2581,16 +2585,16 @@ def test_r4_08_only_a_successful_timely_smoke_record_authorizes_cutover(plan, mu
         m.verify_public_off(plan, r_smoke(plan), SNAP_BYTES, cap)
 
 
-@pytest.mark.parametrize("mutate", ["no-group-delete", "no-acr-restore", "connection-left", "other-teardown"])
+@pytest.mark.parametrize("mutate", ["group-still-there", "no-acr-restore", "connection-left", "other-teardown"])
 def test_r4_09_acr_downgrade_follows_the_teardown_lineage(plan, pre, studio, mutate):
     teardown = tear_receipt(plan, pre, studio)
     steps = forward_steps(plan) + rollback_steps() + teardown_steps()
-    if mutate == "no-group-delete":
-        steps = [st for st in steps if st[0] != "delete-group"]
-    elif mutate == "no-acr-restore":
+    if mutate == "no-acr-restore":
         steps = [st for st in steps if st[0] != "acr-restore"]
     cap = restore_capture(plan, "acr-sku-restored", steps=steps, studioReceipt=studio, teardownReceipt=teardown)
-    if mutate == "connection-left":
+    if mutate == "group-still-there":
+        cap["windowGroupReadback"] = rb(200, body=arm(plan["windowGroup"], "group", {}))
+    elif mutate == "connection-left":
         cap["readback"]["registry"]["properties"]["privateEndpointConnections"] = [{"id": "x"}]
     elif mutate == "other-teardown":
         cap["teardownReceipt"] = stamp(dict(teardown, journalSeq=teardown["journalSeq"] + 1))
@@ -2619,8 +2623,9 @@ def test_frozen_schema_names_exactly_the_checkers_kinds():
 
 def test_frozen_schema_accepts_the_transcript_journal_and_refuses_bad_shapes(plan):
     jsonschema = pytest.importorskip("jsonschema")
-    good = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() + [
-        ("reconcile", "done", "2026-12-04T13:20:00Z", "ok", {"target": "/target/x", "readSha256": "f" * 64,
+    good = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() +
+                   mut("delete-scope", "2026-12-04T13:15:00Z", "2026-12-04T13:16:00Z", outcome="unknown") + [
+        ("reconcile", "done", "2026-12-04T13:20:00Z", "ok", {"target": target("delete-scope"), "readSha256": "f" * 64,
                                                             "disposition": "not-sent"})])
     jsonschema.validate(good, SCHEMA)
     m._journal(plan, good)  # and the checker accepts the same journal
@@ -2636,3 +2641,62 @@ def test_frozen_schema_accepts_the_transcript_journal_and_refuses_bad_shapes(pla
     bad["entries"].append(dict(bad["entries"][-1], seq=len(bad["entries"]) + 1, phase="intent"))  # record intent
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate(bad, SCHEMA)
+
+
+# ================================================================ fresh pre-review of round 5 (22082cf): Mediums
+def test_prereview5_f1_no_window_change_between_smoke_and_cutover(plan):
+    cap = public_off_capture(plan)
+    steps = forward_steps(plan, "public-off")
+    i = next(n for n, st in enumerate(steps) if st[0] == "old-close")
+    steps = steps[:i] + mut("apps-apply", "2026-12-04T10:10:00Z", "2026-12-04T10:20:00Z") + steps[i:]
+    cap["journal"] = journal(*steps)
+    with pytest.raises(m.Refused, match="after the smoke record"):
+        m.verify_public_off(plan, r_smoke(plan), SNAP_BYTES, cap)
+
+
+def test_prereview5_f2_f8_reconcile_rules(plan):
+    api = plan["deployments"]["api"]
+    unknown = mut("apps-apply", "2026-12-04T09:00:00Z", "2026-12-04T09:20:00Z", outcome="unknown")
+    rec = ("reconcile", "done", "2026-12-04T09:30:00Z", "failed", {"target": api, "readSha256": "f" * 64,
+                                                                    "disposition": "terminal"})
+    journal_refuses(plan, unknown + [rec], "outcome ok")  # a failed reconcile settles nothing
+    journal_refuses(plan, [rec[:3] + ("ok",) + rec[4:]], "no unknown outcome pending")
+    retried = unknown + mut("apps-apply", "2026-12-04T09:25:00Z", "2026-12-04T09:26:00Z", outcome="failed")
+    entries, _, _ = m._journal(plan, journal(*retried))
+    assert m._unresolved(entries)  # a fast failed retry does not settle the earlier unknown
+
+
+def test_prereview5_f3_regate_without_a_second_reopen_and_a_superseding_proof(plan):
+    public = r_restore(plan, "public-restored")
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    gate1 = r_gate(plan, public, steps)
+    reopened = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate1)})] + \
+        mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z", outcome="unknown") + \
+        [("reconcile", "done", "2026-12-04T12:14:00Z", "ok",
+          {"target": target("old-reopen"), "readSha256": "c" * 64, "disposition": "terminal"})] + \
+        mut("writer-quiesce", "2026-12-04T12:15:00Z", "2026-12-04T12:16:00Z")
+    gate2 = stamp(m.gate_old_intake(plan, public, {
+        "journal": journal(*reopened), "writer": quiesce_capture(plan, observed="2026-12-04T12:18:00Z", steps=reopened),
+        **dict(gate_deps(plan), deploymentsObservedAtUtc="2026-12-04T12:17:00Z")}))
+    first_rows = [dict(r, atUtc="2026-12-04T12:20:00Z", outcome="failed", httpStatus=503) for r in old_path_rows()]
+    rows = [dict(r, atUtc=f"2026-12-04T12:2{i + 2}:00Z") for i, r in enumerate(old_path_rows())]
+    proven = reopened + [("old-intake-gate", "done", "2026-12-04T12:19:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate2)}),
+                         ("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok", {"rowsSha256": m.canonical_sha(first_rows)}),
+                         ("old-path-proof", "done", "2026-12-04T12:25:00Z", "ok", {"rowsSha256": m.canonical_sha(rows)})]
+    cap = restore_capture(plan, "old-path-proven", steps=proven, publicReceipt=public, gateReceipt=gate2)
+    cap.update(oldPathProof=rows, observedAtUtc="2026-12-04T12:26:00Z")
+    assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
+
+
+def test_prereview5_f4_acr_after_a_restarted_teardown(plan, pre, studio):
+    full = forward_steps(plan) + rollback_steps()
+    deleted = full + teardown_steps()[:6]  # grants, scope and group deleted; the runner restarts
+    again = empty_window(plan, tear_capture(plan))
+    again.update(journal=journal(*deleted), windowGroupReadback=rb(404, "ResourceGroupNotFound"),
+                 identities=identities(plan, "absent", code="ResourceGroupNotFound"),
+                 principalRecord=tear_receipt(plan, pre, studio))
+    again["children"]["parents"] = {p: rb(404, "ResourceGroupNotFound") for p in m._parents(plan)}
+    second = stamp(m.teardown_ready(plan, pre, studio, again))
+    done = deleted + teardown_steps()[6:]
+    cap = restore_capture(plan, "acr-sku-restored", steps=done, studioReceipt=studio, teardownReceipt=second)
+    assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
