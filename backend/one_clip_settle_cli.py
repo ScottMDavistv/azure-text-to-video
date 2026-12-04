@@ -205,9 +205,15 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
                   'committed': 'ledger settled; completion was not applied; reconcile read-only before any re-run',
                   'uncertain': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}[ledger]
         out = {'status': 'held', 'reason': reason, 'ledger': ledger}
-        if getattr(exc, 'finalize', 'not_sent') == 'uncertain':
+        finalize = getattr(exc, 'finalize', 'not_sent')
+        if finalize == 'uncertain':
             out['finalize'] = 'uncertain'
             out['reason'] = 'ledger settled; completion may have been applied; reconcile read-only, never re-run settlement'
+        elif finalize == 'applied' and ledger == 'committed':
+            # A20.5 (settle review 5, Low): the completion write was acknowledged before the
+            # interruption; say so, and keep the no-rerun instruction.
+            out['finalize'] = 'applied'
+            out['reason'] = 'ledger settled; completion applied (acknowledged) before the interruption; never re-run settlement; confirm read-only'
         if getattr(exc, 'interrupted', False):
             out['interrupted'] = True
         return out

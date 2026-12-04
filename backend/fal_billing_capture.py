@@ -20,20 +20,22 @@ class CaptureFailed(RuntimeError):
 
 
 def _read_page(session, url, read_key, timeout, deadline, clock, state):
-    """One GET and its body. With a deadline, state carries the live response so the waiting
-    caller can close it the moment the deadline passes."""
+    """One GET and its body. The response is always closed HERE, on the thread that reads it
+    (A20.5 settle review 5): a caller that has given up only sets state['abandoned']; it never
+    calls close() itself, because close() can block behind this thread's socket read."""
     response = session.request('GET', url, headers={'Authorization': 'Key ' + read_key},
                                timeout=timeout, allow_redirects=False, stream=True)
-    if state is not None:
-        state['response'] = response
-        if state.get('abandoned'):
-            response.close()
-            raise CaptureFailed('Fal platform read abandoned at the deadline')
+    def abandoned():
+        return state is not None and state.get('abandoned')
     try:
+        if abandoned():
+            raise CaptureFailed('Fal platform read abandoned at the deadline')
         if response.status_code != 200:
             raise CaptureFailed('Fal platform read failed')
         body = bytearray()
         for chunk in response.iter_content(chunk_size=16384):
+            if abandoned():
+                raise CaptureFailed('Fal platform read abandoned at the deadline')
             if len(body) + len(chunk) > MAX_PAGE_BYTES:
                 raise CaptureFailed('Fal platform page oversized')
             if deadline is not None and clock() > deadline:
@@ -49,8 +51,9 @@ def _read_page(session, url, read_key, timeout, deadline, clock, state):
 def _read_page_before(session, url, read_key, timeout, deadline, clock):
     """A20.5 (settle review 4): ONE cancellable deadline over the whole page -- connection, response
     headers and body. requests' timeout is only an inactivity timeout, so the page is read on a worker
-    thread and the caller waits no longer than the remaining time; on expiry the response is closed
-    and the page is refused. A late result from the worker is never used."""
+    thread and the caller waits no longer than the remaining time; on expiry the caller flags the page
+    abandoned and returns immediately (the worker closes the response), and the page is refused.
+    A late result from the worker is never used."""
     import threading
     state, result = {}, {}
 
@@ -63,13 +66,12 @@ def _read_page_before(session, url, read_key, timeout, deadline, clock):
     worker.start()
     worker.join(max(0.0, (deadline - clock()).total_seconds()))
     if worker.is_alive():
+        # A20.5 (settle review 5, Medium): return at once. The caller does NOT close the response:
+        # on a real urllib3 stream close() waits for the worker's in-progress socket read. The worker
+        # sees the flag, stops at its next step and closes the response in its own finally; its
+        # socket read is itself bounded by the per-read timeout (<= the remaining budget). The worker
+        # is a daemon thread, and its late result is never read.
         state['abandoned'] = True
-        response = state.get('response')
-        if response is not None:
-            try:
-                response.close()
-            except Exception:
-                pass
         raise CaptureFailed('Fal platform read did not finish before the read deadline')
     if 'error' in result:
         error = result['error']
@@ -84,7 +86,7 @@ def _read_page_before(session, url, read_key, timeout, deadline, clock):
 def capture(*, kind, base_url, items_key, session, read_key, clock=None, deadline=None):
     """deadline (A20.5, settle reviews 2-4): an aware UTC datetime. No page is started once it has
     passed, and each page -- connection, headers and body -- must finish before it: the caller never
-    waits past the deadline (the response is closed on expiry) and a page that finishes late is refused."""
+    waits past the deadline (on expiry it returns at once; the reading thread closes the response) and a page that finishes late is refused."""
     if not base_url.startswith(API) or not isinstance(read_key, str) or not read_key.strip():
         raise CaptureFailed('Canonical query and read key required')
     clock = clock or (lambda: datetime.now(timezone.utc))

@@ -556,7 +556,10 @@ def test_a_stalled_page_returns_at_the_deadline_and_is_closed():
                 deadline=datetime.now(timezone.utc) + timedelta(seconds=1.1))
     took = time.monotonic() - start
     assert took < 1.4, took
-    time.sleep(0.5)
+    for _ in range(40):                               # review 5: the reading thread closes it, not the caller
+        if closed:
+            break
+        time.sleep(0.1)
     assert closed
 
 
@@ -613,7 +616,8 @@ def _completion_failure(world, monkeypatch, failure):
 
     def fail_after_dispatch(*a, **kw):
         if (kw.get('entity') or {}).get('status') == 'completed':
-            kw['raw_request_hook'](None)              # dispatched
+            import types
+            kw['raw_request_hook'](types.SimpleNamespace(context=types.SimpleNamespace(options=kw)))  # dispatched
             raise failure()
         return real(*a, **kw)
     monkeypatch.setattr(table, 'update_entity', fail_after_dispatch)
@@ -646,9 +650,11 @@ def test_completion_send_carries_the_remaining_time(world, monkeypatch):
     seen = {}
 
     def spy(*a, **kw):
+        out = real(*a, **kw)
         if (kw.get('entity') or {}).get('status') == 'completed':
-            seen.update({k: kw.get(k) for k in ('retry_total', 'connection_timeout', 'read_timeout')})
-        return real(*a, **kw)
+            sent = table.sent_options                 # what the dispatch hook left for the transport
+            seen.update({k: sent.get(k) for k in ('retry_total', 'connection_timeout', 'read_timeout')})
+        return out
     monkeypatch.setattr(table, 'update_entity', spy)
     assert cli.settle(*ids, enable_settlement=True, deps=d)['status'] == 'completed'
     assert seen['retry_total'] == 0 and 0 < seen['connection_timeout'] <= 30 and 0 < seen['read_timeout'] <= 30
@@ -659,3 +665,20 @@ def _http(status):
     e = HttpResponseError('status %d' % status)
     e.status_code = status
     return e
+
+
+# --- review 5 Low: Ctrl-C after an acknowledged completion -------------------------------------------------
+def test_ctrl_c_after_acknowledged_completion_reports_applied(world, monkeypatch):
+    import one_clip_settle_cli as cli
+    import paid_job_finalization as pf
+    args, d, ids, _ = world
+    real = pf.finalize_paid_job
+
+    def applied_then_interrupted(**kw):
+        real(**kw)                                    # marks 'applied'
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(pf, 'finalize_paid_job', applied_then_interrupted)
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['ledger'] == 'committed' and out['finalize'] == 'applied' and out.get('interrupted') is True
+    assert 'not applied' not in out['reason']
+    assert 'never re-run settlement' in out['reason']

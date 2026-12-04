@@ -27,7 +27,11 @@ class Table:
         # Like azure-core's CustomHookPolicy (verified on azure-data-tables 12.7.0): the hook runs at
         # dispatch, inside the retry policy; an exception from it means nothing was sent.
         hook=request_options.get('raw_request_hook')
-        if hook is not None: hook(None)
+        if hook is not None:
+            import types
+            req=types.SimpleNamespace(context=types.SimpleNamespace(options=request_options))
+            hook(req)                       # A20.5 review 5: the hook sets the transport timeouts here
+            self.sent_options=dict(request_options)
         with self.lock:
             key=(entity['PartitionKey'],entity['RowKey'])
             if etag=='*' or etag != str(self.tags[key]):raise HttpResponseError('conflict',status_code=412)
