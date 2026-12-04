@@ -13,16 +13,42 @@ from finance_controls import check_id, load
 from provider_submission_ledger import read_intent
 
 
+from deadline_send import MIN_SEND_SECONDS  # noqa: E402,F401  (A20.5: shared with the ledger batch)
+
+
 class FinalizationBlocked(RuntimeError):
     pass
 
 
-def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table):
-    """Idempotent completion only after both provider and financial evidence."""
+class FinalizationUncertain(RuntimeError):
+    """The bound completion write may or may not have been applied (lost acknowledgement)."""
+
+
+def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, expect=None,
+                      send_deadline=None, clock=None, send_phase=None):
+    """Idempotent completion only after both provider and financial evidence.
+
+    A20.5 (settle review 2, High): an optional caller expectation is checked on the EXACT
+    job row (and the intent and reservation read here) that this call completes or replays;
+    the update is written against that row's ETag."""
     check_id(job_id)
     job = jobs_table.get_entity(partition_key="video", row_key=job_id)
+
+    def expected():
+        if expect is None:
+            return
+        try:
+            ok = expect(job, read_intent(submission_table, job_id), load(finance_table, "reservation:" + job_id))
+        except Exception as exc:
+            raise FinalizationBlocked("Finalization binding rejected") from exc
+        if ok is not True:
+            raise FinalizationBlocked("Finalization binding rejected")
+
     if job.get("status") == "completed":
         if job.get("billingStatus") == "settled" and job.get("blobName"):
+            expected()
+            if callable(send_phase):            # already applied earlier; nothing sent now
+                send_phase("applied")
             return {"job_id": job_id, "status": "completed", "replayed": True}
         raise FinalizationBlocked("Inconsistent completed job")
     if job.get("status") != "processing" or not job.get("blobName"):
@@ -39,19 +65,64 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table):
     etag = getattr(job, "metadata", {}).get("etag")
     if not etag:
         raise FinalizationBlocked("Job ETag required")
+    expected()                              # same row, immediately before the ETag-bound write
     updated = {
         **dict(job),
         "status": "completed",
         "billingStatus": "settled",
         "completedAt": datetime.now(timezone.utc).isoformat(),
     }
-    try:
-        jobs_table.update_entity(
+    if expect is None:
+        try:
+            jobs_table.update_entity(
+                entity=updated, mode=UpdateMode.REPLACE, etag=etag,
+                match_condition=MatchConditions.IfNotModified,
+            )
+        except HttpResponseError as exc:
+            raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
+        return {"job_id": job_id, "status": "completed", "replayed": False}
+    # A20.5 (settle reviews 3-6): the bound completion is sent at most once, inside the approved window,
+    # through the same deadline mechanism as the ledger batch (deadline_send.DeadlineSend): no retries,
+    # no redirects, a one-shot dispatch hook that refuses with under MIN_SEND_SECONDS left, and ONE total
+    # deadline for the caller across connection, write and acknowledgement. After dispatch only a definite
+    # rejection (412) is "not applied"; any other status, error, timeout or interruption is UNCERTAIN.
+    from deadline_send import DeadlineSend, NotSent, SentUncertain
+    mark = send_phase if callable(send_phase) else (lambda p: None)
+    guard = DeadlineSend(send_deadline, clock=clock, on_phase=mark)
+
+    def send(**options):
+        return jobs_table.update_entity(
             entity=updated, mode=UpdateMode.REPLACE, etag=etag,
-            match_condition=MatchConditions.IfNotModified,
+            match_condition=MatchConditions.IfNotModified, **options,
         )
+    try:
+        guard.call(send)
+    except NotSent as exc:
+        mark("not_sent")
+        raise FinalizationBlocked("Completion not sent") from exc
+    except SentUncertain as exc:
+        mark("uncertain")
+        raise FinalizationUncertain("Completion sent; outcome unknown at the deadline; reconcile read-only") from exc
     except HttpResponseError as exc:
-        raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
+        if guard.written and getattr(exc, "status_code", None) == 412:
+            mark("rejected")
+            raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
+        if not guard.written:
+            mark("not_sent")
+            raise FinalizationBlocked("Completion not sent") from exc
+        mark("uncertain")
+        raise FinalizationUncertain("Completion sent; outcome ambiguous; reconcile read-only") from exc
+    except BaseException as exc:
+        if guard.written:
+            mark("uncertain")
+            if isinstance(exc, Exception):
+                raise FinalizationUncertain("Completion sent; acknowledgement lost; reconcile read-only") from exc
+            raise                                   # interruption: the caller reports the tracked phase
+        mark("not_sent")
+        if isinstance(exc, Exception):
+            raise FinalizationBlocked("Completion not sent") from exc
+        raise
+    mark("applied")
     return {"job_id": job_id, "status": "completed", "replayed": False}
 
 

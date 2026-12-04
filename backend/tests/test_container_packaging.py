@@ -88,7 +88,8 @@ def test_worker_default_cannot_consume():
 
 
 DIST = {"azure.core": "azure-core", "azure.data": "azure-data-tables", "azure.identity": "azure-identity",
-        "azure.storage": None, "requests": "requests"}
+        "azure.storage": None, "requests": "requests",
+        "urllib3": "urllib3"}   # A20.5 round 9: deadline_send's first-write gate subclasses urllib3 connections
 
 
 def worker_lock():
@@ -123,7 +124,7 @@ def test_worker_lock_covers_worker_imports_and_matches_api_pins():
     for module in third:
         assert module in DIST, f"worker imports unlocked third-party module {module}"
     for dist in ("azure-core", "azure-data-tables", "azure-identity", "azure-storage-blob",
-                 "azure-storage-queue", "requests"):
+                 "azure-storage-queue", "requests", "urllib3"):
         assert dist in locked
     api = dict(line.split("==") for line in (BACKEND / "requirements.txt").read_text().split()
                if "==" in line)

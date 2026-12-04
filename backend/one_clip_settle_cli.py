@@ -38,6 +38,30 @@ class KeyEntryError(ValueError):
     """Fixed, non-secret reason."""
 
 
+KEY_PROMPT_SECONDS = 300      # A20.5: the hidden prompts give up after 5 minutes (window time is finite)
+
+
+@contextlib.contextmanager
+def _prompt_time_limit(seconds):
+    """Bounds key entry. Where SIGALRM is unavailable (or in a non-main thread) no limit is set;
+    the window deadline is still re-checked before every Fal read and ledger mutation."""
+    import signal
+    import threading
+    if not hasattr(signal, 'SIGALRM') or threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def expired(signum, frame):
+        raise KeyEntryError('key entry timed out')
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def _bounded_two_lines(stdin):
     """Exactly two complete lines ('\n'-terminated, optional '\r'), nothing after them."""
     limit = 2 * (MAX_KEY_CHARS + 2)
@@ -77,7 +101,8 @@ def read_keys(*, use_stdin=False, stdin=None, prompt=None):
     return keys[0], keys[1]
 
 
-def captures_for(*, job_id, submission_table, session, billing_key, requests_key):
+def captures_for(*, job_id, submission_table, session, billing_key, requests_key, pinned_request_id=None,
+                 read_deadline=None):
     from fal_billing_capture import capture
     from fal_capture_envelope import utc
     from fal_settlement_evidence import canonical_queries
@@ -85,12 +110,53 @@ def captures_for(*, job_id, submission_table, session, billing_key, requests_key
 
     def take():
         intent = read_intent(submission_table, job_id)
-        request_url, billing_url = canonical_queries(intent.get('providerRequestId'), utc(intent.get('createdAt')))
+        rid = intent.get('providerRequestId')
+        if pinned_request_id is not None and rid != pinned_request_id:
+            raise ValueError('intent is not bound to the pinned request')   # A20.5: no query for another request
+        request_url, billing_url = canonical_queries(rid, utc(intent.get('createdAt')))
         return (capture(kind='fal_request_record', base_url=request_url, items_key='items',
-                        session=session, read_key=requests_key),
+                        session=session, read_key=requests_key, deadline=read_deadline),
                 capture(kind='fal_billing_events', base_url=billing_url, items_key='billing_events',
-                        session=session, read_key=billing_key))
+                        session=session, read_key=billing_key, deadline=read_deadline))
     return take
+
+
+class PinMismatch(Exception):
+    """A20.5: the live job, intent or stored bytes differ from the pinned A10 pilot."""
+
+
+def pilot_pin_check(job_id, project_id, owner_id, d, pilot):
+    """A20.5 (ChatGPT collect-window review, Medium): before any ledger write, prove the
+    live job row, the submission intent and the STORED BYTES are exactly the pinned A10
+    pilot, in the oneclip-pilot container. Read-only. Any difference raises PinMismatch."""
+    from fal_one_clip import authorized_job
+    from provider_submission_ledger import read_intent
+    if (job_id, project_id, owner_id) != (pilot['job_id'], pilot['project_id'], pilot['owner_id']):
+        raise PinMismatch('not the pinned pilot job')
+    writer = d['artifact_writer']
+    if getattr(getattr(writer, 'container', None), 'container_name', None) != 'oneclip-pilot':
+        raise PinMismatch('settlement reads only the oneclip-pilot container')
+    job = authorized_job(d['jobs_table'], job_id, project_id, owner_id, d['authorize_job'])
+    blob = 'renders/%s.mp4' % job_id
+    if (job.get('artifactSha256') != pilot['sha256'] or job.get('artifactBytes') != pilot['bytes']
+            or job.get('blobName') != blob):
+        raise PinMismatch('job row does not carry the pinned artifact')
+    state = (job.get('status'), job.get('billingStatus'))
+    if state not in {('processing', 'awaiting_verified_charge'), ('completed', 'settled')}:
+        raise PinMismatch('job is not awaiting settlement (or already settled)')
+    if read_intent(d['submission_table'], job_id).get('providerRequestId') != pilot['request_id']:
+        raise PinMismatch('intent is not bound to the pinned Fal request')
+    if writer.verify(job_id, {'sha256': pilot['sha256'], 'bytes': pilot['bytes']}) != blob:
+        raise PinMismatch('stored bytes are not the pinned artifact')
+
+
+def _read_deadline(not_after):
+    """Fal reads must finish with the write margin still left in the window."""
+    if not_after is None:
+        return None
+    from datetime import timedelta
+    from one_clip_receipts import WINDOW_MARGIN_SECONDS
+    return not_after - timedelta(seconds=WINDOW_MARGIN_SECONDS)
 
 
 def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
@@ -103,42 +169,93 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
         if deps is None:
             return {'status': 'held', 'reason': 'read keys not supplied'}   # keys come only via main()
         d = deps
+        if d.get('not_after') is not None:           # A20.5: the approved read window, checked first
+            from one_clip_receipts import require_window
+            try:
+                require_window(d['not_after'], d.get('clock'))
+            except OneClipHeld:
+                return {'status': 'held', 'reason': 'approved window ending'}
+        if d.get('pilot') is not None:               # production always pins (production_deps)
+            try:
+                pilot_pin_check(job_id, project_id, owner_id, d, d['pilot'])
+            except PinMismatch:
+                return {'status': 'held', 'reason': 'pilot pin mismatch'}
+            except Exception:
+                return {'status': 'held', 'reason': 'pilot pin check failed'}
         source = CapturedBillingSource(
             job_id=job_id, project_id=project_id, submission_table=d['submission_table'],
             finance_table=d['finance_table'],
             captures=captures_for(job_id=job_id, submission_table=d['submission_table'],
                                   session=d['session'], billing_key=d['billing_key'],
-                                  requests_key=d['requests_key']),
-            clock=d.get('clock') or (lambda: datetime.now(timezone.utc)))
+                                  requests_key=d['requests_key'],
+                                  pinned_request_id=(d.get('pilot') or {}).get('request_id'),
+                                  read_deadline=_read_deadline(d.get('not_after'))),
+            clock=d.get('clock') or (lambda: datetime.now(timezone.utc)),
+            # Round 11: the pinned A10 pilot settles only Fal's exact observed billing event.
+            pinned_event=d.get('pinned_event') is True)
         result = settle_one_clip(enabled=True, job_id=job_id, project_id=project_id, owner_id=owner_id,
                                  jobs_table=d['jobs_table'], finance_table=d['finance_table'],
                                  submission_table=d['submission_table'], authorize_job=d['authorize_job'],
                                  artifact_writer=d['artifact_writer'], source=source,
-                                 read_keys=(d['billing_key'], d['requests_key']))
-    except OneClipHeld:
-        return {'status': 'held', 'reason': 'billing pending or held'}
+                                 read_keys=(d['billing_key'], d['requests_key']),
+                                 pin=d.get('pilot'), not_after=d.get('not_after'), clock=d.get('clock'))
+    except OneClipHeld as exc:
+        ledger = getattr(exc, 'ledger', 'not_written')
+        if ledger not in ('not_written', 'committed', 'uncertain'):
+            ledger = 'uncertain'
+        reason = {'not_written': 'billing pending or held; this run did not write the ledger batch',
+                  'committed': 'ledger settled; completion was rejected (not applied); reconcile read-only; never repeat the approved settlement command; any recovery write is a separate decision',
+                  'uncertain': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}[ledger]
+        out = {'status': 'held', 'reason': reason, 'ledger': ledger}
+        detail = getattr(exc, 'detail', None)
+        if isinstance(detail, str) and detail:
+            out['detail'] = detail[:200]                 # round 10: which check held (fixed text only)
+        finalize = getattr(exc, 'finalize', 'not_sent')
+        if ledger == 'committed' and finalize == 'not_sent':
+            # pre-review (round 7), L2: distinct from a 412 rejection -- the completion was never sent.
+            out['reason'] = ('ledger settled; completion was not sent (held before the write); reconcile read-only; '
+                             'never repeat the approved settlement command; any recovery write is a separate decision')
+        if finalize == 'uncertain':
+            out['finalize'] = 'uncertain'
+            out['reason'] = 'ledger settled; completion may have been applied; reconcile read-only, never re-run settlement'
+        elif finalize == 'applied' and ledger == 'committed':
+            # A20.5 (settle review 5, Low): the completion write was acknowledged before the
+            # interruption; say so, and keep the no-rerun instruction.
+            out['finalize'] = 'applied'
+            out['reason'] = 'ledger settled; completion applied (acknowledged); the run did not finish normally; never re-run settlement; confirm read-only'
+        if getattr(exc, 'interrupted', False):
+            out['interrupted'] = True
+        return out
     except Exception:
-        return {'status': 'held', 'reason': 'unexpected failure'}
+        return {'status': 'held', 'reason': 'unexpected failure', 'ledger': 'uncertain'}
     return {'status': 'completed' if result.get('status') == 'completed' else 'held',
             'replayed': result.get('replayed') is True}
 
 
 def production_deps(billing_key, requests_key):
     """Keys come from read_keys() and stay in memory: they go into the returned deps only,
-    never into os.environ, so the storage credential's child processes cannot inherit them."""
+    never into os.environ, so the storage credential's child processes cannot inherit them.
+
+    A20.5 (ChatGPT collect-window review, Medium): storage is the owner-collected target
+    only, through the same owner- and tenant-bound Azure CLI credential as collect:
+    account sttextvideo1794671698, table VideoJobs, container oneclip-pilot. Environment
+    overrides pointing anywhere else are refused (never the 'videos' default). The A10
+    pilot pins are always enforced before any ledger write."""
     import requests
-    from one_clip_pilot_cli import membership_authorizer
-    from storage import PrivateOneClipWriter, get_blob_container_client, get_jobs_table_client
+    from one_clip_collect import APPROVED_OWNER_OID, PILOT
+    from one_clip_collect_cli import owner_file_deps
     if (not isinstance(billing_key, str) or not isinstance(requests_key, str) or not billing_key
             or not requests_key or billing_key != billing_key.strip() or requests_key != requests_key.strip()
             or billing_key == requests_key):
         raise RuntimeError('Two distinct Fal read keys required')
+    deps = owner_file_deps(APPROVED_OWNER_OID)
     session = requests.Session()
     session.trust_env = False
-    jobs = get_jobs_table_client()
-    return {'jobs_table': jobs, 'finance_table': jobs, 'submission_table': jobs, 'session': session,
-            'billing_key': billing_key, 'requests_key': requests_key, 'authorize_job': membership_authorizer(jobs),
-            'artifact_writer': PrivateOneClipWriter(get_blob_container_client())}
+    deps.update({'session': session, 'billing_key': billing_key, 'requests_key': requests_key,
+                 'pilot': dict(PILOT),
+                 # Round 11: the live A10 re-run settles only Fal's exact observed billing event.
+                 'pinned_event': True})
+    return deps
 
 
 class _Discard(io.TextIOBase):
@@ -241,7 +358,17 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     parser.add_argument('--owner-id')
     parser.add_argument('--enable-settlement', action='store_true')
     parser.add_argument('--keys-stdin', action='store_true')
+    parser.add_argument('--not-after')                 # A20.5: the reader window's deadline (UTC, ...Z)
     args = parser.parse_args(argv)
+    not_after = None
+    if args.not_after is not None:
+        try:
+            if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z', args.not_after):
+                raise ValueError()
+            not_after = datetime.strptime(args.not_after, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+        except ValueError:
+            print(json.dumps({'status': 'held', 'reason': 'window deadline must be YYYY-MM-DDTHH:MM:SSZ'}))
+            return EXIT_USAGE
     try:
         ids = [v for v in (args.job_id, args.project_id, args.owner_id) if str(UUID(v)) == v]
         if len(ids) != 3:
@@ -253,13 +380,23 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
         result = settle(*ids, enable_settlement=False)
     else:
         billing = requests_key = deps = None
+        if not_after is not None:                    # no key prompt at all if the window is already ending
+            from one_clip_receipts import require_window
+            from fal_one_clip import OneClipHeld
+            try:
+                require_window(not_after, None)
+            except OneClipHeld:
+                return _held('approved window ending')
         try:
-            billing, requests_key = read_keys(use_stdin=args.keys_stdin, stdin=stdin, prompt=prompt)
+            with _prompt_time_limit(KEY_PROMPT_SECONDS):
+                billing, requests_key = read_keys(use_stdin=args.keys_stdin, stdin=stdin, prompt=prompt)
         except KeyEntryError as exc:
             return _held(str(exc))                   # fixed reasons only; never the input
         except BaseException:                        # includes KeyboardInterrupt/EOF at the prompt
             return _held('key entry failed')
         failure = None
+        result = None
+        late_interrupt = False
         receipt = _receipt_fd()
         if receipt is None:                          # no separate channel for the result: run nothing
             billing = requests_key = None
@@ -268,6 +405,8 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
             with _quiet():                           # dependency diagnostics never reach the screen
                 try:
                     deps = deps_factory(billing, requests_key) if deps_factory else production_deps(billing, requests_key)
+                    if not_after is not None:
+                        deps['not_after'] = not_after
                 except BaseException:
                     failure = 'settlement setup failed'
                 if failure is None:
@@ -278,11 +417,27 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
         except ContainmentUnavailable:
             failure = 'output containment unavailable'    # nothing ran
         except BaseException:
-            failure = failure or 'unexpected failure'
+            if result is None:
+                failure = failure or 'unexpected failure'
+            else:
+                late_interrupt = True       # A20.5 (settle review 6, Low): keep the known result
         finally:
             billing = requests_key = deps = None
+        if failure == 'unexpected failure':
+            # pre-review (round 7), L3: a failure after settle() may have run gives no ledger certainty.
+            _emit(json.dumps({'status': 'held', 'ledger': 'uncertain',
+                              'reason': 'unexpected failure; ledger outcome unknown; reconcile read-only, '
+                                        'never re-run settlement'}, sort_keys=True), receipt)
+            return EXIT_HELD
         if failure is not None:
             _emit(json.dumps({'status': 'held', 'reason': failure}), receipt)
+            return EXIT_HELD
+        if late_interrupt:
+            result = dict(result, interrupted=True)
+            if result.get('status') == 'completed':
+                result.update(finalize='applied', reason='settled and completed (acknowledged); interrupted while '
+                              'reporting; never re-run settlement; confirm read-only')
+            _emit(json.dumps(result, sort_keys=True), receipt)
             return EXIT_HELD
         _emit(json.dumps(result, sort_keys=True), receipt)
         return EXIT_OK if result['status'] == 'completed' else EXIT_HELD

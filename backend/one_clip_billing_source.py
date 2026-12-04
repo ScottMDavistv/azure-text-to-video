@@ -18,12 +18,18 @@ from provider_submission_ledger import read_intent
 
 
 class CapturedBillingSource(TrustedReceiptSource):
-    def __init__(self, *, job_id, project_id, submission_table, finance_table, captures, clock):
+    def __init__(self, *, job_id, project_id, submission_table, finance_table, captures, clock,
+                 pinned_event):
+        # L-48: the evidence policy is required, never defaulted: True (the pinned A10 event, the live
+        # path) or False (the general evaluator, tests and offline tools).
+        if type(pinned_event) is not bool:
+            raise OneClipHeld('Evidence policy required')
         self.job_id, self.project_id = check_id(job_id), check_id(project_id)
         self.submission_table, self.finance_table = submission_table, finance_table
         if not callable(captures) or not callable(clock):
             raise OneClipHeld('Captured evidence source required')
         self.captures, self.clock = captures, clock
+        self.pinned_event = pinned_event
 
     def fetch_verified(self, request_id):
         intent = read_intent(self.submission_table, self.job_id)
@@ -32,14 +38,24 @@ class CapturedBillingSource(TrustedReceiptSource):
         reservation = load(self.finance_table, 'reservation:' + self.job_id)
         if reservation.get('projectId') != self.project_id:
             raise OneClipHeld('Receipt scope mismatch')
-        request_capture, billing_capture = self.captures()
+        try:
+            request_capture, billing_capture = self.captures()
+        except OneClipHeld:
+            raise
+        except Exception as exc:
+            # Round 10: a failed Fal read holds with a fixed reason (CaptureFailed messages are fixed
+            # strings plus an HTTP status; anything else is named by its type only).
+            from fal_billing_capture import CaptureFailed
+            detail = str(exc) if isinstance(exc, CaptureFailed) else type(exc).__name__
+            raise OneClipHeld('Fal read failed: ' + detail) from None
         # settle_one_clip enforces reservation state; the amount bound stays here.
         result = evaluate(intent, reservation, request_capture, billing_capture,
-                          now=self.clock(), ledger_state_checked=False)
+                          now=self.clock(), ledger_state_checked=False, pinned_event=self.pinned_event)
+        self.last_code = result['code']      # round 10: the evaluator's decision code, for the hold reason
         if result['code'].startswith('PENDING'):
             return None
         if result['code'] != SETTLE_READY:
-            raise OneClipHeld('Billing evidence held')
+            raise OneClipHeld('Billing evidence held: ' + result['code'])
         r = result['receipt']
         return VerifiedCharge(job_id=self.job_id, project_id=self.project_id,
                               reservation_id='reservation:' + self.job_id, request_id=request_id,

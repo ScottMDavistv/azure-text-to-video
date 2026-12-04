@@ -82,14 +82,27 @@ def test_hidden_prompt_keys_stay_in_memory_never_in_env(monkeypatch, capfd):
 
 
 def test_production_deps_never_touch_the_environment(monkeypatch):
-    import storage
-    monkeypatch.setattr(storage, 'get_jobs_table_client', lambda: 'TABLE')
-    monkeypatch.setattr(storage, 'get_blob_container_client', lambda: 'CONTAINER')
-    monkeypatch.setattr(storage, 'PrivateOneClipWriter', lambda c: ('WRITER', c))
+    """D117: this test never reaches a real Azure sign-in. GitHub runners have an az that isn't signed in,
+    so the owner-file dependencies are replaced, and any child process (az included) fails the test."""
+    import subprocess
+    import one_clip_collect_cli
+    seen = []
+
+    def fake_owner_file_deps(expected):
+        seen.append(expected)
+        return {'jobs_table': 'TABLE', 'finance_table': 'FINANCE', 'container': 'CONTAINER'}
+
+    def no_child(*a, **k):
+        raise AssertionError('production_deps started a child process: ' + repr(a[:1]))
+    monkeypatch.setattr(one_clip_collect_cli, 'owner_file_deps', fake_owner_file_deps)
+    monkeypatch.setattr(subprocess, 'Popen', no_child)
     before = dict(os.environ)
     d = cli.production_deps(BILL, REQ)
     assert dict(os.environ) == before
     assert (d['billing_key'], d['requests_key']) == (BILL, REQ)
+    from one_clip_collect import APPROVED_OWNER_OID
+    assert seen == [APPROVED_OWNER_OID]
+    assert d['pinned_event'] is True and d['session'].trust_env is False
 
 
 @pytest.mark.parametrize('where', ['settle', 'deps'])
@@ -103,7 +116,10 @@ def test_failures_give_a_fixed_hold_and_never_the_key(monkeypatch, capfd, where)
         code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=boom)
     out = capfd.readouterr()
     assert code == cli.EXIT_HELD
-    assert json.loads(out.out) == {'status': 'held', 'reason': 'unexpected failure' if where == 'settle' else 'settlement setup failed'}
+    want = ({'status': 'held', 'ledger': 'uncertain', 'reason': 'unexpected failure; ledger outcome unknown; '
+             'reconcile read-only, never re-run settlement'} if where == 'settle'
+            else {'status': 'held', 'reason': 'settlement setup failed'})
+    assert json.loads(out.out) == want
     assert out.err == '' and no_secret(out, BILL, REQ)
     assert 'FAL_BILLING_KEY' not in os.environ and 'FAL_REQUESTS_KEY' not in os.environ
 
@@ -131,7 +147,10 @@ def test_diagnostics_emitted_before_a_failure_never_reach_the_screen(monkeypatch
         code = cli.main(ARGV, prompt=prompts(BILL, REQ), deps_factory=noisy)
     out = capfd.readouterr()
     assert code == cli.EXIT_HELD
-    assert out.out.strip() == json.dumps({'status': 'held', 'reason': 'unexpected failure' if where == 'settle' else 'settlement setup failed'})
+    want = ({'status': 'held', 'ledger': 'uncertain', 'reason': 'unexpected failure; ledger outcome unknown; '
+             'reconcile read-only, never re-run settlement'} if where == 'settle'
+            else {'status': 'held', 'reason': 'settlement setup failed'})
+    assert json.loads(out.out.strip()) == want
     assert out.err == ''
     assert 'diag' not in out.out and 'child' not in out.out
 
@@ -316,3 +335,24 @@ def test_as_a_script_containment_faults(tmp_path, fault, reason):
     assert json.loads(proc.stdout) == {'status': 'held', 'reason': reason}
     assert proc.stderr == '' and 'STUB RAN' not in proc.stdout
     assert BILL not in proc.stdout + proc.stderr and REQ not in proc.stdout + proc.stderr
+
+
+def test_ctrl_c_during_containment_teardown_keeps_the_known_result(monkeypatch, capfd):
+    """Settle review 6 (Low): settle() returned success, then Ctrl-C arrives while output containment is
+    being restored. The known result is kept: finalize applied, interrupted, never re-run."""
+    import contextlib
+    import json
+    real_quiet = cli._quiet
+
+    @contextlib.contextmanager
+    def quiet_then_interrupt():
+        with real_quiet():
+            yield
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(cli, '_quiet', quiet_then_interrupt)
+    code, seen, out = main_with(monkeypatch, capfd, prompt=prompts(BILL, REQ))
+    line = json.loads(out.out.strip().splitlines()[-1])
+    assert code == cli.EXIT_HELD
+    assert line['status'] == 'completed' and line['finalize'] == 'applied' and line['interrupted'] is True
+    assert 'never re-run settlement' in line['reason'] and 'unexpected failure' not in out.out
+    assert no_secret(out, BILL, REQ)

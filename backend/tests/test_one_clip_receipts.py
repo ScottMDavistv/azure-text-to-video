@@ -1,3 +1,4 @@
+from one_clip_fixtures import settlement_env
 from dataclasses import replace
 from uuid import uuid4
 import pytest
@@ -26,6 +27,7 @@ def prepared(monkeypatch,clip):
     evidence=VerifiedCharge(args['job_id'],args['project_id'],'reservation:'+args['job_id'],wire.rid,'wan/v2.6/text-to-video','fixture-receipt-1',75,'USD')
     bill={k:v for k,v in args.items() if k not in {'client','media_session'}}
     bill['source']=FixtureSource(evidence)
+    settlement_env(monkeypatch)
     return args,wire,bill,container
 
 

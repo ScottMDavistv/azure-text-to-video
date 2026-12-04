@@ -139,12 +139,36 @@ def operation_applied(table, op_id):
         raise error from exc
 
 
-def commit(table, actions, op_id=None):
+def commit(table, actions, op_id=None, send_guard=None):
+    """send_guard (A20.5 settle review 6): a deadline_send.DeadlineSend. With it the batch is sent at
+    most once and never at or after the window cutoff, and the caller waits no longer than the cutoff:
+    not sent -> FinanceDenied (nothing written); possibly sent with no answer -> AmbiguousCommit."""
+    from deadline_send import NotSent, SentUncertain
+    sent = lambda: True if send_guard is None else send_guard.written  # noqa: E731  (round 9: bytes may have left)
     try:
         # The Tables SDK may resend a POST after the first batch committed.
         # An atomic audit row differentiates that scenario from a real 409/412.
-        table.submit_transaction(actions, retry_total=0)
+        if send_guard is None:
+            table.submit_transaction(actions, retry_total=0)
+        else:
+            send_guard.call(lambda **options: table.submit_transaction(actions, **options))
+    except NotSent as exc:
+        raise FinanceDenied("Atomic financial write not sent") from exc
+    except SentUncertain as exc:
+        error = AmbiguousCommit(
+            "Financial write outcome uncertain at the deadline; reconcile read-only")
+        error.op_id = op_id
+        raise error from exc
     except HttpResponseError as exc:
+        if not sent():
+            raise FinanceDenied("Atomic financial write not sent") from exc
+        if send_guard is not None and exc.status_code in (409, 412):
+            # A20.5 (settle review 7): with the guard the batch is transmitted exactly once (no SDK retry,
+            # no redirect, no challenge resend), so a 409/412 answers THIS transmission: a definite whole-
+            # batch rejection. No audit read here (it could outlive the cutoff); reconciliation is read-only.
+            if exc.status_code == 412:
+                raise FinanceConflict("Concurrent financial update; batch rejected") from exc
+            raise FinanceDenied("Atomic financial write rejected") from exc
         if exc.status_code in (409, 412) and operation_applied(table, op_id):
             return
         if exc.status_code == 412:
@@ -156,6 +180,8 @@ def commit(table, actions, op_id=None):
         error.op_id = op_id
         raise error from exc
     except AzureError as exc:
+        if not sent():
+            raise FinanceDenied("Atomic financial write not sent") from exc
         error = AmbiguousCommit(
             "Financial write outcome uncertain; reconcile before retry")
         error.op_id = op_id

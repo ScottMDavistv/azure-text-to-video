@@ -140,6 +140,39 @@ ONE_CLIP_PILOT_FLAG = "ENABLE_ONE_CLIP_PILOT_READINESS"
 ONE_CLIP_ROLES = {"worker": ("FAL_KEY",), "settlement": ("FAL_BILLING_KEY", "FAL_REQUESTS_KEY")}
 
 
+# Re-review R4-13: every paid or render switch that must be OFF for the
+# settlement-only process. The integrated tree tests that duration_policy's
+# Studio PAID_SWITCHES are all listed here.
+SETTLEMENT_PROHIBITED_SWITCHES = (
+    "ENABLE_FAL_ONE_CLIP",
+    "ENABLE_PAID_FAL_WORKER",
+    "ENABLE_ONE_CLIP_PILOT_READINESS",
+    "ACKNOWLEDGE_PROVIDER_BILLING_RISK",
+    "ENABLE_WORKER_CONSUMPTION",
+    "ENABLE_LIVE_VIDEO_RENDERING",
+    "ENABLE_PAID_STUDIO_REQUESTS",
+    "ENABLE_ONE_CLIP_INTAKE",
+)
+SETTLEMENT_PROHIBITED_CREDENTIALS = ("FAL_KEY", "FAL_API_KEY")
+SETTLEMENT_PROVIDER_SETTINGS = ("VIDEO_PROVIDER", "VIDEO_RENDER_PROVIDER")
+
+
+def paid_off_violations(environ=None):
+    """Re-review 2, R4-13: the ONE paid-off predicate.
+
+    Used by settlement readiness, collect preflight and the collect CLI check.
+    Returns the names that break "paid off" (empty list = paid off):
+    - a switch is off only when absent, empty or exactly "false";
+    - a render credential breaks it when present at all, even empty;
+    - a provider setting breaks it unless absent, empty or "disabled".
+    """
+    env = os.environ if environ is None else environ
+    bad = [n for n in SETTLEMENT_PROHIBITED_SWITCHES if env.get(n) not in (None, "", "false")]
+    bad += [n for n in SETTLEMENT_PROHIBITED_CREDENTIALS if n in env]
+    bad += [n for n in SETTLEMENT_PROVIDER_SETTINGS if env.get(n) not in (None, "", "disabled")]
+    return bad
+
+
 def one_clip_readiness(role="worker", read_keys=None):
     """Readiness for the single-job one-clip pilot lane ONLY.
 
@@ -161,15 +194,32 @@ def one_clip_readiness(role="worker", read_keys=None):
         raise ValueError("Unknown one-clip readiness role")
     exact = lambda name: os.getenv(name) == "true"
     value = lambda name: os.getenv(name, "").strip()
-    checks = {
-        "one_clip_pilot_readiness_enabled": exact(ONE_CLIP_PILOT_FLAG),
-        "one_clip_enabled": exact("ENABLE_FAL_ONE_CLIP"),
-        "paid_worker_enabled": exact("ENABLE_PAID_FAL_WORKER"),
-        "billing_risk_acknowledged": exact("ACKNOWLEDGE_PROVIDER_BILLING_RISK"),
-        "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
-        "generic_queue_consumption_off": not env_enabled("ENABLE_WORKER_CONSUMPTION"),
-        "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
-    }
+    if role == "settlement":
+        # R4 (ChatGPT cross-branch High): settlement readiness is separate from
+        # submit readiness. Settling the original request needs only its own
+        # switch and the two read keys; every render/paid switch must be OFF
+        # and no render credential may be present in the process.
+        # Re-review R4-13: one explicit inventory, each switch checked on its own.
+        bad = set(paid_off_violations())
+        checks = {
+            "settlement_enabled": exact("ENABLE_ONE_CLIP_SETTLEMENT"),
+            "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
+            # Present at all (even empty) counts, matching collect preflight.
+            "render_credential_absent": not bad & set(SETTLEMENT_PROHIBITED_CREDENTIALS),
+            "render_provider_disabled": not bad & set(SETTLEMENT_PROVIDER_SETTINGS),
+        }
+        for name in SETTLEMENT_PROHIBITED_SWITCHES:
+            checks[name.lower() + "_off"] = name not in bad
+    else:
+        checks = {
+            "one_clip_pilot_readiness_enabled": exact(ONE_CLIP_PILOT_FLAG),
+            "one_clip_enabled": exact("ENABLE_FAL_ONE_CLIP"),
+            "paid_worker_enabled": exact("ENABLE_PAID_FAL_WORKER"),
+            "billing_risk_acknowledged": exact("ACKNOWLEDGE_PROVIDER_BILLING_RISK"),
+            "azure_storage_account_configured": bool(os.getenv("AZURE_STORAGE_ACCOUNT", "").strip()),
+            "generic_queue_consumption_off": not env_enabled("ENABLE_WORKER_CONSUMPTION"),
+            "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
+        }
     if role == "worker":
         checks["fal_credential_present"] = credential_is_configured("fal")
     else:

@@ -207,7 +207,7 @@ def billing_event(rid):
     from fal_provider import ONE_CLIP_MODEL
     ts = (datetime.now(timezone.utc) - timedelta(seconds=45)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
     return {'request_id': rid, 'endpoint_id': ONE_CLIP_MODEL, 'timestamp': ts, 'quantity': 5,
-            'output_units': 5, 'unit': 'second', 'unit_price': 0.10, 'percent_discount': None,
+            'output_units': 5, 'unit': 'seconds', 'unit_price': 0.10, 'percent_discount': None,
             'cost_subtotal': 0.5, 'cost_discount': 0, 'cost_total': 0.5, 'cost_estimate_nano_usd': 500000000}
 
 
@@ -299,7 +299,7 @@ def test_reservation_change_during_claim_sends_zero_posts(monkeypatch, change):
         import fal_one_clip
         real_commit = fal_one_clip.commit
 
-        def release_first(table, actions, op_id=None):
+        def release_first(table, actions, op_id=None, send_guard=None):
             mutate()  # another writer changes the row after the fence read
             return real_commit(table, actions, op_id=op_id)
         monkeypatch.setattr(fal_one_clip, 'commit', release_first)
