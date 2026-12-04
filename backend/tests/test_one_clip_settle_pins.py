@@ -416,7 +416,7 @@ def test_uncertain_ledger_commit_is_reported_as_uncertain(world, monkeypatch):
     import one_clip_settle_cli as cli
     from finance_controls import AmbiguousCommit
 
-    def ambiguous(table, actions, op_id=None):
+    def ambiguous(table, actions, op_id=None, send_guard=None):
         raise AmbiguousCommit('outcome unknown')
     monkeypatch.setattr(finance_recovery, 'commit', ambiguous)
     args, d, ids, _ = world
@@ -503,7 +503,9 @@ def test_interrupt_during_the_ledger_commit_reports_uncertain(world, monkeypatch
     import finance_recovery
     import one_clip_settle_cli as cli
 
-    def interrupted(table, actions, op_id=None):
+    def interrupted(table, actions, op_id=None, send_guard=None):
+        import types
+        send_guard._hook(types.SimpleNamespace(context=types.SimpleNamespace(options={})))   # dispatched
         raise KeyboardInterrupt()
     monkeypatch.setattr(finance_recovery, 'commit', interrupted)
     args, d, ids, _ = world
@@ -639,7 +641,8 @@ def test_ctrl_c_after_dispatch_is_uncertain(world, monkeypatch):
 def test_412_after_dispatch_is_a_definite_rejection(world, monkeypatch):
     out = _completion_failure(world, monkeypatch, lambda: _http(412))
     assert out['ledger'] == 'committed' and 'finalize' not in out
-    assert out['reason'] == 'ledger settled; completion was not applied; reconcile read-only before any re-run'
+    assert out['reason'] == 'ledger settled; completion was rejected (not applied); reconcile read-only; never repeat the approved settlement command; any recovery write is a separate decision'
+    assert 're-run' not in out['reason'] or 'never' in out['reason']
 
 
 def test_completion_send_carries_the_remaining_time(world, monkeypatch):
@@ -682,3 +685,16 @@ def test_ctrl_c_after_acknowledged_completion_reports_applied(world, monkeypatch
     assert out['ledger'] == 'committed' and out['finalize'] == 'applied' and out.get('interrupted') is True
     assert 'not applied' not in out['reason']
     assert 'never re-run settlement' in out['reason']
+
+
+def test_interrupt_before_the_batch_dispatch_reports_not_written(world, monkeypatch):
+    """Review 6: 'sending' is recorded only at the real dispatch; Ctrl-C before it wrote nothing."""
+    import finance_recovery
+    import one_clip_settle_cli as cli
+
+    def interrupted(table, actions, op_id=None, send_guard=None):
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(finance_recovery, 'commit', interrupted)
+    args, d, ids, _ = world
+    out = cli.settle(*ids, enable_settlement=True, deps=d)
+    assert out['status'] == 'held' and out['ledger'] == 'not_written' and out.get('interrupted') is True

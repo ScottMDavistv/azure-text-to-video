@@ -13,7 +13,7 @@ from finance_controls import check_id, load
 from provider_submission_ledger import read_intent
 
 
-MIN_SEND_SECONDS = 2.0   # A20.5 (settle review 5): no completion is sent with less time than this
+from deadline_send import MIN_SEND_SECONDS  # noqa: E402,F401  (A20.5: shared with the ledger batch)
 
 
 class FinalizationBlocked(RuntimeError):
@@ -22,10 +22,6 @@ class FinalizationBlocked(RuntimeError):
 
 class FinalizationUncertain(RuntimeError):
     """The bound completion write may or may not have been applied (lost acknowledgement)."""
-
-
-class FinalizationLateDispatch(RuntimeError):
-    """Raised by the dispatch hook: the completion was NOT sent (window ended)."""
 
 
 def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, expect=None,
@@ -85,64 +81,39 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, ex
         except HttpResponseError as exc:
             raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
         return {"job_id": job_id, "status": "completed", "replayed": False}
-    # A20.5 (settle reviews 3-4): the bound completion is sent at most once, inside the approved window.
-    # - no SDK retries (retry_total=0);
-    # - the deadline is carried to the transport: a pipeline hook runs at the moment of dispatch and
-    #   refuses a late send (definitely not sent) and sets connection and read timeouts to the time left at
-    #   that moment (review 5);
-    # - no redirects (permit_redirects=False): azure-core pops the hook after its first call, so a followed
-    #   307/308 would be a second, unchecked send. A redirect response is a sent-and-unacknowledged
-    #   outcome (uncertain), never followed (review 5 pre-review).
-    # - after dispatch, only a definite rejection (412 precondition) counts as "not applied"; any other
-    #   HTTP status (e.g. 500 OperationTimedOut), transport error, timeout or interruption is UNCERTAIN.
-    clock = clock or (lambda: datetime.now(timezone.utc))
-    phase = {"sent": False}
+    # A20.5 (settle reviews 3-6): the bound completion is sent at most once, inside the approved window,
+    # through the same deadline mechanism as the ledger batch (deadline_send.DeadlineSend): no retries,
+    # no redirects, a one-shot dispatch hook that refuses with under MIN_SEND_SECONDS left, and ONE total
+    # deadline for the caller across connection, write and acknowledgement. After dispatch only a definite
+    # rejection (412) is "not applied"; any other status, error, timeout or interruption is UNCERTAIN.
+    from deadline_send import DeadlineSend, NotSent, SentUncertain
     mark = send_phase if callable(send_phase) else (lambda p: None)
+    guard = DeadlineSend(send_deadline, clock=clock, on_phase=mark)
 
-    def at_dispatch(request):
-        if phase["sent"]:                       # defensive: never a second dispatch of this write
-            raise FinalizationLateDispatch("Completion already dispatched once")
-        # A20.5 (settle review 5, Medium): the remaining time is computed HERE, at dispatch, and
-        # written onto this request's transport options. azure-core runs this hook (CustomHookPolicy)
-        # after the auth and retry policies and immediately before the transport, which sends with
-        # request.context.options; so time spent in SDK preparation (token, signing) shrinks the
-        # actual connection and read timeouts. Under MIN_SEND_SECONDS left: refused, not sent.
-        if send_deadline is not None:
-            remaining = (send_deadline - clock()).total_seconds()
-            if remaining < MIN_SEND_SECONDS:
-                raise FinalizationLateDispatch("Completion not sent: the approved window has ended")
-            options = getattr(getattr(request, "context", None), "options", None)
-            if not isinstance(options, dict):
-                raise FinalizationLateDispatch("Completion not sent: transport options unavailable")
-            budget = min(30.0, remaining)
-            options["connection_timeout"] = budget
-            options["read_timeout"] = budget
-        phase["sent"] = True
-        mark("sending")
-    options = {"retry_total": 0, "permit_redirects": False, "raw_request_hook": at_dispatch}
-    if send_deadline is not None:
-        remaining = (send_deadline - clock()).total_seconds()
-        if remaining < MIN_SEND_SECONDS:
-            raise FinalizationBlocked("Completion not sent: the approved window has ended")
-    try:
-        jobs_table.update_entity(
+    def send(**options):
+        return jobs_table.update_entity(
             entity=updated, mode=UpdateMode.REPLACE, etag=etag,
             match_condition=MatchConditions.IfNotModified, **options,
         )
-    except FinalizationLateDispatch as exc:
+    try:
+        guard.call(send)
+    except NotSent as exc:
         mark("not_sent")
-        raise FinalizationBlocked(str(exc)) from exc
+        raise FinalizationBlocked("Completion not sent") from exc
+    except SentUncertain as exc:
+        mark("uncertain")
+        raise FinalizationUncertain("Completion sent; outcome unknown at the deadline; reconcile read-only") from exc
     except HttpResponseError as exc:
-        if phase["sent"] and getattr(exc, "status_code", None) == 412:
+        if guard.sent and getattr(exc, "status_code", None) == 412:
             mark("rejected")
             raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
-        if not phase["sent"]:
+        if not guard.sent:
             mark("not_sent")
             raise FinalizationBlocked("Completion not sent") from exc
         mark("uncertain")
         raise FinalizationUncertain("Completion sent; outcome ambiguous; reconcile read-only") from exc
     except BaseException as exc:
-        if phase["sent"]:
+        if guard.sent:
             mark("uncertain")
             if isinstance(exc, Exception):
                 raise FinalizationUncertain("Completion sent; acknowledgement lost; reconcile read-only") from exc

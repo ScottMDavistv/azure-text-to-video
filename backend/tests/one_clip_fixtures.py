@@ -36,7 +36,14 @@ class Table:
             key=(entity['PartitionKey'],entity['RowKey'])
             if etag=='*' or etag != str(self.tags[key]):raise HttpResponseError('conflict',status_code=412)
             self.rows[key]=copy.deepcopy(dict(entity));self.tags[key]+=1;self.updates+=1
-    def submit_transaction(self, operations, retry_total=0):
+    def submit_transaction(self, operations, retry_total=0, **request_options):
+        # A20.5 review 6: like the real pipeline, the dispatch hook (if any) runs before the send.
+        hook=request_options.get('raw_request_hook')
+        if hook is not None:
+            import types
+            options=dict(request_options, retry_total=retry_total)
+            hook(types.SimpleNamespace(context=types.SimpleNamespace(options=options)))
+            self.batch_options=options
         with self.lock:
             old=(copy.deepcopy(self.rows),self.tags.copy(),self.updates)
             try:

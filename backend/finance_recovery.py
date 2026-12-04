@@ -84,7 +84,7 @@ def require_durable_submission(submission_table, job_id, provider_request_id):
 def settle_unique_receipt(table, *, job_id, actual_cents,
                           provider_request_id, receipt_id,
                           provider_receipt, verify_provider_receipt,
-                          submission_table=None, binding_check=None):
+                          submission_table=None, binding_check=None, send_guard=None):
     """Atomically deduplicate a verified charge and update both ceilings.
 
     ``table`` is the finance ledger; ``submission_table`` is the durable
@@ -165,7 +165,7 @@ def settle_unique_receipt(table, *, job_id, actual_cents,
                 "createdAt": now()}),
         create(audit("verified_receipt_settled", op_id=op_id, jobId=job_id,
                      receiptKey=key, amountCents=actual)),
-    ], op_id=op_id)
+    ], op_id=op_id, send_guard=send_guard)
     return {"job_id": job_id, "state": "settled",
             "receipt_key": key, "actual_cents": actual}
 

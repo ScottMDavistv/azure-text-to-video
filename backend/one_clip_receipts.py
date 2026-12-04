@@ -146,13 +146,19 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
                 or ledger_project.get('RowKey')!=scope_key(project_id)):
             return False
         require_window(not_after,clock)
-        progress['ledger']='sending'
         return True
     if reservation.get('state')=='reserved':
+        # A20.5 (settle review 6, Medium): the batch goes through the same deadline mechanism as the
+        # completion -- sent at most once, never at or after the cutoff, and the wait ends at the cutoff.
+        # 'sending' is recorded only at the real dispatch.
+        from datetime import timedelta
+        from deadline_send import DeadlineSend
+        cutoff=None if not_after is None else not_after-timedelta(seconds=WINDOW_MARGIN_SECONDS)
+        guard=DeadlineSend(cutoff,clock=clock,on_phase=lambda phase: progress.__setitem__('ledger','sending'))
         try:
             reconcile_verified_fal_charge(finance_table,submission_table,job_id,
                 actual_cents=evidence.amount_cents,provider_receipt=receipt,
-                verify_provider_receipt=verifier,binding_check=binding_check)
+                verify_provider_receipt=verifier,binding_check=binding_check,send_guard=guard)
         except AmbiguousCommit:
             progress['ledger']='uncertain'; raise
         except FinanceConflict:

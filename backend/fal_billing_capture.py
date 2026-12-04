@@ -23,10 +23,14 @@ def _read_page(session, url, read_key, timeout, deadline, clock, state):
     """One GET and its body. The response is always closed HERE, on the thread that reads it
     (A20.5 settle review 5): a caller that has given up only sets state['abandoned']; it never
     calls close() itself, because close() can block behind this thread's socket read."""
-    response = session.request('GET', url, headers={'Authorization': 'Key ' + read_key},
-                               timeout=timeout, allow_redirects=False, stream=True)
     def abandoned():
         return state is not None and state.get('abandoned')
+    # A20.5 (settle review 6, Low): a worker that resumes after its caller gave up (or after the
+    # deadline) never starts the GET.
+    if abandoned() or (deadline is not None and clock() >= deadline):
+        raise CaptureFailed('Fal platform read abandoned at the deadline')
+    response = session.request('GET', url, headers={'Authorization': 'Key ' + read_key},
+                               timeout=timeout, allow_redirects=False, stream=True)
     try:
         if abandoned():
             raise CaptureFailed('Fal platform read abandoned at the deadline')

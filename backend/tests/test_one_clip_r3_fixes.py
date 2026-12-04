@@ -299,7 +299,7 @@ def test_reservation_change_during_claim_sends_zero_posts(monkeypatch, change):
         import fal_one_clip
         real_commit = fal_one_clip.commit
 
-        def release_first(table, actions, op_id=None):
+        def release_first(table, actions, op_id=None, send_guard=None):
             mutate()  # another writer changes the row after the fence read
             return real_commit(table, actions, op_id=op_id)
         monkeypatch.setattr(fal_one_clip, 'commit', release_first)

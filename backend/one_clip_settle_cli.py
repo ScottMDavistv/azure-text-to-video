@@ -202,7 +202,7 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
         if ledger not in ('not_written', 'committed', 'uncertain'):
             ledger = 'uncertain'
         reason = {'not_written': 'billing pending or held; nothing was written to the ledger',
-                  'committed': 'ledger settled; completion was not applied; reconcile read-only before any re-run',
+                  'committed': 'ledger settled; completion was rejected (not applied); reconcile read-only; never repeat the approved settlement command; any recovery write is a separate decision',
                   'uncertain': 'ledger outcome uncertain; reconcile read-only, never re-run settlement'}[ledger]
         out = {'status': 'held', 'reason': reason, 'ledger': ledger}
         finalize = getattr(exc, 'finalize', 'not_sent')
@@ -384,6 +384,8 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
         except BaseException:                        # includes KeyboardInterrupt/EOF at the prompt
             return _held('key entry failed')
         failure = None
+        result = None
+        late_interrupt = False
         receipt = _receipt_fd()
         if receipt is None:                          # no separate channel for the result: run nothing
             billing = requests_key = None
@@ -404,11 +406,21 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
         except ContainmentUnavailable:
             failure = 'output containment unavailable'    # nothing ran
         except BaseException:
-            failure = failure or 'unexpected failure'
+            if result is None:
+                failure = failure or 'unexpected failure'
+            else:
+                late_interrupt = True       # A20.5 (settle review 6, Low): keep the known result
         finally:
             billing = requests_key = deps = None
         if failure is not None:
             _emit(json.dumps({'status': 'held', 'reason': failure}), receipt)
+            return EXIT_HELD
+        if late_interrupt:
+            result = dict(result, interrupted=True)
+            if result.get('status') == 'completed':
+                result.update(finalize='applied', reason='settled and completed (acknowledged); interrupted while '
+                              'reporting; never re-run settlement; confirm read-only')
+            _emit(json.dumps(result, sort_keys=True), receipt)
             return EXIT_HELD
         _emit(json.dumps(result, sort_keys=True), receipt)
         return EXIT_OK if result['status'] == 'completed' else EXIT_HELD

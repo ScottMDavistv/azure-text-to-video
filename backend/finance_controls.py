@@ -139,12 +139,29 @@ def operation_applied(table, op_id):
         raise error from exc
 
 
-def commit(table, actions, op_id=None):
+def commit(table, actions, op_id=None, send_guard=None):
+    """send_guard (A20.5 settle review 6): a deadline_send.DeadlineSend. With it the batch is sent at
+    most once and never at or after the window cutoff, and the caller waits no longer than the cutoff:
+    not sent -> FinanceDenied (nothing written); possibly sent with no answer -> AmbiguousCommit."""
+    from deadline_send import NotSent, SentUncertain
+    sent = lambda: True if send_guard is None else send_guard.sent  # noqa: E731
     try:
         # The Tables SDK may resend a POST after the first batch committed.
         # An atomic audit row differentiates that scenario from a real 409/412.
-        table.submit_transaction(actions, retry_total=0)
+        if send_guard is None:
+            table.submit_transaction(actions, retry_total=0)
+        else:
+            send_guard.call(lambda **options: table.submit_transaction(actions, **options))
+    except NotSent as exc:
+        raise FinanceDenied("Atomic financial write not sent") from exc
+    except SentUncertain as exc:
+        error = AmbiguousCommit(
+            "Financial write outcome uncertain at the deadline; reconcile read-only")
+        error.op_id = op_id
+        raise error from exc
     except HttpResponseError as exc:
+        if not sent():
+            raise FinanceDenied("Atomic financial write not sent") from exc
         if exc.status_code in (409, 412) and operation_applied(table, op_id):
             return
         if exc.status_code == 412:
@@ -156,6 +173,8 @@ def commit(table, actions, op_id=None):
         error.op_id = op_id
         raise error from exc
     except AzureError as exc:
+        if not sent():
+            raise FinanceDenied("Atomic financial write not sent") from exc
         error = AmbiguousCommit(
             "Financial write outcome uncertain; reconcile before retry")
         error.op_id = op_id

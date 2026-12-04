@@ -316,3 +316,24 @@ def test_as_a_script_containment_faults(tmp_path, fault, reason):
     assert json.loads(proc.stdout) == {'status': 'held', 'reason': reason}
     assert proc.stderr == '' and 'STUB RAN' not in proc.stdout
     assert BILL not in proc.stdout + proc.stderr and REQ not in proc.stdout + proc.stderr
+
+
+def test_ctrl_c_during_containment_teardown_keeps_the_known_result(monkeypatch, capfd):
+    """Settle review 6 (Low): settle() returned success, then Ctrl-C arrives while output containment is
+    being restored. The known result is kept: finalize applied, interrupted, never re-run."""
+    import contextlib
+    import json
+    real_quiet = cli._quiet
+
+    @contextlib.contextmanager
+    def quiet_then_interrupt():
+        with real_quiet():
+            yield
+        raise KeyboardInterrupt()
+    monkeypatch.setattr(cli, '_quiet', quiet_then_interrupt)
+    code, seen, out = main_with(monkeypatch, capfd, prompt=prompts(BILL, REQ))
+    line = json.loads(out.out.strip().splitlines()[-1])
+    assert code == cli.EXIT_HELD
+    assert line['status'] == 'completed' and line['finalize'] == 'applied' and line['interrupted'] is True
+    assert 'never re-run settlement' in line['reason'] and 'unexpected failure' not in out.out
+    assert no_secret(out, BILL, REQ)
