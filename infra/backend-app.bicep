@@ -111,7 +111,15 @@ var journeyConflict = enableStudioJourney == 'true' && (enableOneClipIntake == '
 // and no secret of any kind (journeyConflict refuses the legacy token whenever
 // the journey is on). The legacy profile keeps the old identity. Any
 // mix deploys nothing.
-var windowProfileValid = runIdValid && backendIdentityName == 'id-textvideo-api-win' && containerAppsEnvironmentName == 'cae-textvideo-priv' && backendAppName == 'ca-textvideo-api-priv' && journeyOn && externalIngress && length(windowEndUtc) == 20
+// R3-07: the window API is pinned to the platform tenant and API client, and windowEndUtc must be shaped
+// YYYY-MM-DDTHH:MM:SSZ (padded so a short value fails the positions instead of failing the deployment).
+var pinnedTenantId = '773e9051-c546-4b75-9432-90f4f8242660'
+var pinnedApiClientId = 'a5a09b74-aead-455f-9de7-9b844c8a8465'
+var endPadded = '${windowEndUtc}????????????????????'
+var endDigits = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace('${substring(endPadded, 0, 4)}${substring(endPadded, 5, 2)}${substring(endPadded, 8, 2)}${substring(endPadded, 11, 2)}${substring(endPadded, 14, 2)}${substring(endPadded, 17, 2)}', '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', '')
+var endShapeValid = length(windowEndUtc) == 20 && empty(endDigits) && substring(endPadded, 4, 1) == '-' && substring(endPadded, 7, 1) == '-' && substring(endPadded, 10, 1) == 'T' && substring(endPadded, 13, 1) == ':' && substring(endPadded, 16, 1) == ':' && substring(endPadded, 19, 1) == 'Z'
+var entraPinned = entraTenantId == pinnedTenantId && apiClientId == pinnedApiClientId
+var windowProfileValid = endShapeValid && entraPinned && runIdValid && backendIdentityName == 'id-textvideo-api-win' && containerAppsEnvironmentName == 'cae-textvideo-priv' && backendAppName == 'ca-textvideo-api-priv' && journeyOn && externalIngress && length(windowEndUtc) == 20
 var profileValid = windowProfile ? windowProfileValid : backendIdentityName == 'id-textvideo-api-dev'
 var deployApi = apiImageIsPinned && !journeyConflict && profileValid
 

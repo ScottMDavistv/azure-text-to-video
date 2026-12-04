@@ -1,3 +1,4 @@
+import hashlib
 """R4 A18 rebuild (D44): offline checks that the templates, the plan tool and the runbook agree.
 
 Compiles the Bicep and predicts resources with the real CLI (`bicep build`,
@@ -93,12 +94,15 @@ def test_evaluated_network_template_passes_the_what_if_checker(plan):
     snap = snapshot("private-network.bicep", "rg-textvideo-r4-window",
                     {"windowEndUtc": END, "ownerIngressIp": "203.0.113.7", "runId": RUN})
     changes = [{"changeType": "Create", "resourceId": r["id"], "after": r} for r in snap["predictedResources"]]
-    out = manifest.check_whatif_network(plan, {"status": "Succeeded", "changes": changes}, b"t", b"p")
+    req = {"deploymentId": plan["deployments"]["network"], "mode": "Incremental",
+           "templateSha256": hashlib.sha256(b"t").hexdigest(), "parametersSha256": hashlib.sha256(b"p").hexdigest()}
+    out = manifest.check_whatif_network(plan, {"status": "Succeeded", "changes": changes, "request": req}, b"t", b"p")
     assert out["result"] == "PASS" and out["creates"] == 28
     other = dict(INPUTS, ownerIp="198.51.100.1")  # a preview for another owner IP never passes
     with pytest.raises(manifest.Refused, match="Environment NSG"):
-        manifest.check_whatif_network(manifest.build_plan(SUB, END, other, run_id=RUN),
-                                      {"status": "Succeeded", "changes": changes}, b"t", b"p")
+        p2 = manifest.build_plan(SUB, END, other, run_id=RUN)
+        manifest.check_whatif_network(p2, {"status": "Succeeded", "changes": changes,
+                                           "request": dict(req, deploymentId=p2["deployments"]["network"])}, b"t", b"p")
 
 
 def test_evaluated_roles_template_scopes_pass_the_roles_checks(plan):
@@ -299,7 +303,8 @@ def test_runbook_rollback_ends_on_old_path_in_safe_order(plan):
     assert "ends here, on the verified old path (Q1)" in section and "no second shutdown" in section
     assert "A failed quiesce never blocks step 2" in section and "old intake stays fenced" in section  # H3
     order = plan["teardownOrder"]
-    assert order[0].startswith("1 quiesce") and "Scott, Q1" in order[3]
+    assert order[0].startswith("1 quiesce") and order[2].startswith("3 gate-old-intake")  # R3-02
+    assert "Scott, Q1" in order[4] and "D69" in order[5]
 
 
 def test_runbook_roles_preview_after_identities_and_completion_rule():

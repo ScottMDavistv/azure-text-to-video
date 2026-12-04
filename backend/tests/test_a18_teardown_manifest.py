@@ -120,7 +120,7 @@ def stamp(receipt):
 
 @pytest.fixture()
 def pre(plan):
-    return stamp(m.preflight(plan, pre_capture(plan)))
+    return stamp(m.preflight(plan, SNAP_BYTES, pre_capture(plan)))
 
 
 # ---------------------------------------------------------------- network shape fixtures
@@ -154,10 +154,17 @@ def endpoint_props(plan, g, readback):
     return props
 
 
-def network_whatif(plan):
+def request(plan, name, tpl, par):
+    return {"deploymentId": plan["deployments"][name], "mode": "Incremental",
+            "templateSha256": hashlib.sha256(tpl).hexdigest(), "parametersSha256": hashlib.sha256(par).hexdigest()}
+
+
+def network_whatif(plan, tpl=None, par=None):
+    tpl, par = tpl if tpl is not None else TPL, par if par is not None else PAR
     changes = []
     for rid in plan["whatIfNetworkCreates"]:
-        after = {"tags": tags(), "properties": {}}
+        regional = "/privateDnsZones/" not in rid
+        after = {"tags": tags(), "properties": {}, "location": "eastus" if regional else "global"}
         if rid == plan["vnetId"]:
             after["properties"] = {"addressSpace": {"addressPrefixes": [m.ADDRESS_SPACE]}, "subnets": subnets(plan)}
         elif rid == plan["top"]["environmentNsg"]:
@@ -165,7 +172,13 @@ def network_whatif(plan):
         elif rid == plan["top"]["endpointNsg"]:
             after["properties"] = {"securityRules": nsg_rules(m._pe_nsg_rules())}
         elif rid == plan["top"]["environment"]:
-            after["properties"] = env_props(plan)
+            after["properties"] = dict(env_props(plan), workloadProfiles=[
+                {"name": "Consumption", "workloadProfileType": "Consumption"}],
+                appLogsConfiguration={"destination": "log-analytics"})
+        elif rid == plan["top"]["nat"]:
+            after.update(sku={"name": "Standard"}, properties={"publicIpAddresses": [{"id": plan["top"]["natIp"]}]})
+        elif rid == plan["top"]["natIp"]:
+            after.update(sku={"name": "Standard"}, properties={"publicIPAllocationMethod": "Static"})
         for g in m.ENDPOINT_GROUPS:
             if rid == plan["endpoints"][g]:
                 after["properties"] = endpoint_props(plan, g, readback=False)
@@ -174,7 +187,7 @@ def network_whatif(plan):
             if rid == plan["zoneGroups"][g]:
                 after = {"properties": {"privateDnsZoneConfigs": [{"properties": {"privateDnsZoneId": plan["zones"][g]}}]}}
         changes.append({"changeType": "Create", "resourceId": rid, "after": after})
-    return {"status": "Succeeded", "changes": changes}
+    return {"status": "Succeeded", "changes": changes, "request": request(plan, "network", tpl, par)}
 
 
 def ip(g):
@@ -273,6 +286,11 @@ def data_scope_reads(plan):
 
 
 def network_capture(plan, stage="network"):
+    return dict(_network_capture(plan, stage), **({"applyRequest": request(plan, "network", TPL, PAR)}
+                                                  if stage == "network" else {}))
+
+
+def _network_capture(plan, stage="network"):
     resources = [({"id": r} if "/networkInterfaces/" in r else {"id": r, "tags": tags()})
                  for r in plan["postApplyWindow"][stage]]
     cap = {"windowGroup": arm(plan["windowGroup"], "group", {}) | {"location": "eastus"},
@@ -311,12 +329,15 @@ def apps(plan):
                  "configuration": config, "template": {"containers": [{"image": image, "env": env_vars(plan, who)}]}}
         if who == "api":
             config.update(activeRevisionsMode="Single", ingress={
-                "external": True, "targetPort": 8000, "allowInsecure": False, "fqdn": FQDN,
+                "external": True, "targetPort": 8000, "allowInsecure": False, "fqdn": FQDN, "transport": "Auto",
                 "ipSecurityRestrictions": [{"name": "owner-only", "action": "Allow", "ipAddressRange": f"{OWNER_IP}/32"}],
-                "corsPolicy": {"allowedOrigins": ["http://localhost:5173"], "allowCredentials": False}})
+                "corsPolicy": {"allowedOrigins": ["http://localhost:5173"], "allowCredentials": False,
+                               "allowedMethods": ["GET", "POST", "PUT"],
+                               "allowedHeaders": ["Authorization", "Content-Type"], "maxAge": 600}})
+            props["template"]["scale"] = {"minReplicas": 0, "maxReplicas": 1}
             props.update(latestRevisionName="ca-textvideo-api-priv--r1", latestReadyRevisionName="ca-textvideo-api-priv--r1")
         else:
-            config.update(triggerType="Manual", replicaRetryLimit=0,
+            config.update(triggerType="Manual", replicaRetryLimit=0, replicaTimeout=1200,
                           manualTriggerConfig={"parallelism": 1, "replicaCompletionCount": 1})
             props["template"]["containers"][0].update(command=["python"], args=["synthetic_worker_cli.py", "--once"])
         item = arm(plan["apps"][who], "containerApp" if who == "api" else "job", props)
@@ -330,7 +351,7 @@ def probe_job(plan):
     env = [e for e in env_vars(plan, "worker") if e["name"] != "AZURE_CLIENT_ID"]
     item = arm(plan["probeJob"], "job", {
         "environmentId": plan["top"]["environment"], "provisioningState": "Succeeded",
-        "configuration": {"secrets": [], "triggerType": "Manual", "replicaRetryLimit": 0,
+        "configuration": {"secrets": [], "triggerType": "Manual", "replicaRetryLimit": 0, "replicaTimeout": 1200,
                           "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
                           "registries": [{"server": "acrtextvideo1794671698.azurecr.io", "identity": ids[1]}]},
         "template": {"containers": [{"image": IMG_PROBE, "env": env}]}})
@@ -359,7 +380,8 @@ def full_capture(plan):
     return cap
 
 
-def roles_whatif(plan):
+def roles_whatif(plan, tpl=None, par=None):
+    tpl, par = tpl if tpl is not None else RTPL, par if par is not None else RPAR
     changes = [{"changeType": "Create", "resourceId": g["id"], "after": {"properties": {
         "principalId": PIDS[g["who"]], "principalType": "ServicePrincipal",
         "roleDefinitionId": f"/x/roleDefinitions/{g['roleDefinition']}",
@@ -370,12 +392,13 @@ def roles_whatif(plan):
             props["publicAccess"] = "None"
         changes.append({"changeType": "Create", "resourceId": rid, "after": {"properties": props}})
     changes.append({"changeType": "Ignore", "resourceId": OLD_JOB})
-    return {"status": "Succeeded", "changes": changes}
+    return {"status": "Succeeded", "changes": changes, "request": request(plan, "roles", tpl, par)}
 
 
 def roles_capture(plan):
     return {"identities": identities(plan), "grants": {g["id"]: grant_get(plan, k) for k, g in plan["grants"].items()},
-            "dataScopes": data_scope_reads(plan), "effective": {"api": flat(plan, "api"), "worker": flat(plan, "worker")}}
+            "dataScopes": data_scope_reads(plan), "effective": {"api": flat(plan, "api"), "worker": flat(plan, "worker")},
+            "applyRequest": request(plan, "roles", RTPL, RPAR)}
 
 
 # ---------------------------------------------------------------- receipt chain helpers
@@ -409,7 +432,9 @@ def smoke(plan):
         row = {"name": name, "host": FQDN, "sourceIp": OWNER_IP if from_owner else "198.51.100.9",
                "httpStatus": min(statuses), "atUtc": "2026-12-04T10:00:00Z", "signedIn": signed_in}
         if name.startswith("studio-"):
-            row["jobId"] = "job-1"
+            row.update(jobId="job-1", projectId="project-1",
+                       atUtc={"studio-job-create": "2026-12-04T10:00:00Z", "studio-job-complete": "2026-12-04T10:01:00Z",
+                              "studio-download": "2026-12-04T10:02:00Z"}[name])
         rows.append(row)
     rows[[r["name"] for r in rows].index("studio-job-complete")]["jobState"] = "completed"
     rows[[r["name"] for r in rows].index("studio-download")].update(sha256="d" * 64, bytes=1234)
@@ -423,14 +448,98 @@ def r_smoke(plan):
 OBSERVED = "2026-12-04T11:00:00Z"
 
 
-def public_off_capture(plan):
+MANUAL = {"triggerType": "Manual", "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1}}
+
+
+def raw(plan, proj):
+    """Raw exact-ID ARM GETs that project to `proj` (the snapshot shape)."""
+    prot = plan["protected"]
+    reg = {k: v for k, v in proj["registry"].items() if k != "sku"}
+    api_env = [{"name": f, "value": v} for f, v in proj["oldApi"]["routeFlags"].items() if v != "<absent>"]
+    out = {"storage": arm(prot["storage"], "Microsoft.Storage/storageAccounts", dict(proj["storage"]), False),
+           "vault": arm(prot["vault"], "Microsoft.KeyVault/vaults", dict(proj["vault"]), False),
+           "registry": dict(arm(prot["registry"], "Microsoft.ContainerRegistry/registries", reg, False),
+                            sku={"name": proj["registry"]["sku"]}),
+           "oldApi": arm(prot["oldApi"], "containerApp", {"configuration": {"ingress": proj["oldApi"]["ingress"]},
+                                                          "template": {"containers": [{"env": api_env}]}}, False),
+           "oldJobs": {rid: arm(rid, "job", {"configuration": copy.deepcopy(cfg)}, False)
+                       for rid, cfg in proj["oldJobs"].items()},
+           "studioOrigin": proj["studioOrigin"]}
+    return out
+
+
+def snapshot_now():
     now = copy.deepcopy(SNAPSHOT)
+    del now["oldEnvironmentJobInventory"]
+    return now
+
+
+# ---------------------------------------------------------------- run journal
+def journal(*steps, run=RUN):
+    """steps: (kind, phase, atUtc[, outcome[, detail]]). Builds the hash chain the runner keeps."""
+    prev, entries = hashlib.sha256(f"a18-journal:{run}".encode()).hexdigest(), []
+    for i, step in enumerate(steps, start=1):
+        kind, phase, at = step[:3]
+        e = {"seq": i, "kind": kind, "phase": phase, "atUtc": at, "detail": step[4] if len(step) > 4 else {},
+             "prevSha256": prev}
+        if phase == "done":
+            e["outcome"] = step[3] if len(step) > 3 else "ok"
+        prev = m.canonical_sha(e)
+        entries.append(e)
+    return {"runId": run, "entries": entries}
+
+
+def mut(kind, at_intent, at_done, outcome="ok", detail=None):
+    return [(kind, "intent", at_intent, None, detail or {}), (kind, "done", at_done, outcome, detail or {})]
+
+
+def forward_steps(plan, upto="probe"):
+    """The journal of a clean forward run, up to and including `upto`."""
+    switch = {"from": SNAPSHOT["studioOrigin"], "to": f"https://{FQDN}"}
+    seq = [("group-create", mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z")),
+           ("network-apply", mut("network-apply", "2026-12-04T08:10:00Z", "2026-12-04T08:30:00Z")),
+           ("roles-apply", mut("roles-apply", "2026-12-04T08:40:00Z", "2026-12-04T08:45:00Z")),
+           ("apps-apply", mut("apps-apply", "2026-12-04T09:00:00Z", "2026-12-04T09:20:00Z")),
+           ("owner-seed", mut("owner-seed", "2026-12-04T09:35:00Z", "2026-12-04T09:36:00Z")),
+           ("studio-switch", mut("studio-switch", "2026-12-04T09:40:00Z", "2026-12-04T09:41:00Z", detail=switch)),
+           ("smoke", [("smoke", "done", "2026-12-04T10:05:00Z", "ok", {"receiptSha256": m.canonical_sha(r_smoke(plan))})]),
+           ("old-close", mut("old-close", "2026-12-04T10:30:00Z", "2026-12-04T10:35:00Z")),
+           ("public-off", mut("public-off", "2026-12-04T10:50:00Z", "2026-12-04T10:55:00Z")),
+           ("probe", [("probe", "done", "2026-12-04T11:20:00Z", "ok")])]
+    out = []
+    for name, part in seq:
+        out += part
+        if name == upto:
+            break
+    return out
+
+
+def rollback_steps(upto="studio-restore", quiesce=True):
+    seq = []
+    if quiesce:
+        seq.append(("writer-quiesce", mut("writer-quiesce", "2026-12-04T12:00:00Z", "2026-12-04T12:01:00Z")))
+    seq += [("public-restore", mut("public-restore", "2026-12-04T12:03:00Z", "2026-12-04T12:04:00Z")),
+            ("old-intake-gate", [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok")]),
+            ("old-reopen", mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z")),
+            ("old-path-proof", [("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok")]),
+            ("studio-restore", mut("studio-restore", "2026-12-04T12:30:00Z", "2026-12-04T12:31:00Z"))]
+    out = []
+    for name, part in seq:
+        out += part
+        if name == upto:
+            break
+    return out
+
+
+def public_off_capture(plan):
+    now = snapshot_now()
     now["storage"]["publicNetworkAccess"] = "Disabled"
     now["vault"]["publicNetworkAccess"] = "Disabled"
     now["registry"].update(publicNetworkAccess="Disabled", networkRuleBypassOptions="None", sku="Premium")
     now["oldApi"]["ingress"] = None
-    now["oldJobs"] = {OLD_JOB: {"triggerType": "Manual", "manualTriggerConfig": {}}}
-    return {"observedAtUtc": OBSERVED, "readback": now,
+    now["oldJobs"] = {OLD_JOB: copy.deepcopy(MANUAL)}
+    return {"observedAtUtc": OBSERVED, "readback": raw(plan, now),
+            "journal": journal(*forward_steps(plan, "public-off")),
             "executions": {OLD_JOB: [arm(f"{OLD_JOB}/executions/e1", "execution", {"status": "Succeeded"}, False)]}}
 
 
@@ -479,7 +588,7 @@ def test_plan_tamper_is_refused(plan):
     edited = copy.deepcopy(plan)
     edited["grants"]["apiTable"]["scope"] = plan["protected"]["jobsTable"]
     with pytest.raises(m.Refused, match="edited"):
-        m.preflight(edited, pre_capture(plan))
+        m.preflight(edited, SNAP_BYTES, pre_capture(plan))
     # A changed INPUT (such as ownerIp) rebuilds consistently but is new plan bytes: every receipt from
     # the original plan then refuses on planSha256 (see the M4 CLI tests).
 
@@ -487,13 +596,14 @@ def test_plan_tamper_is_refused(plan):
 def test_plan_orders_prove_then_studio(plan):  # H3
     text = " ".join(plan["teardownOrder"])
     assert text.index("old-path-proven") < text.index("restore the Studio origin")
-    assert "studio-restored" in plan["teardownOrder"][4]
-    assert "BEFORE the old route is closed" in " ".join(plan["forwardOrder"])
+    assert "studio-restored" in plan["teardownOrder"][5] and "gate-old-intake" in plan["teardownOrder"][2]
+    assert "BEFORE the first old-path close" in " ".join(plan["forwardOrder"])
+    assert plan["stopNewWorkUtc"] == "2026-12-04T21:00:00Z"  # D70: 2 hours before windowEndUtc
 
 
 # ================================================================ preflight
 def test_preflight_records_codes_and_watchers(plan):
-    out = m.preflight(plan, pre_capture(plan, watchers=["/subscriptions/x/resourceGroups/NetworkWatcherRG/"
+    out = m.preflight(plan, SNAP_BYTES, pre_capture(plan, watchers=["/subscriptions/x/resourceGroups/NetworkWatcherRG/"
                                                           "providers/Microsoft.Network/networkWatchers/NW_eastus"]))
     assert len(out["notFoundCodes"]) == 11 and len(out["watcherIds"]) == 1
 
@@ -502,29 +612,29 @@ def test_preflight_refuses_existing_group_or_outside_target(plan):
     cap = pre_capture(plan)
     cap["groups"] += groups("rg-textvideo-r4-window")
     with pytest.raises(m.Refused, match="exists before"):
-        m.preflight(plan, cap)
+        m.preflight(plan, SNAP_BYTES, cap)
     cap = pre_capture(plan)
     cap["absentReadback"][plan["dataScopes"]["container"]] = rb(200, body={})
     with pytest.raises(m.Refused, match="not confirmed absent"):
-        m.preflight(plan, cap)
+        m.preflight(plan, SNAP_BYTES, cap)
 
 
 def test_preflight_grant_absence_uses_the_one_grant_rule(plan):  # L1
     cap = pre_capture(plan)
     cap["absentReadback"][plan["grants"]["apiTable"]["id"]] = rb(404, "TableNotFound")
     with pytest.raises(m.Refused, match="not confirmed absent"):
-        m.preflight(plan, cap)
+        m.preflight(plan, SNAP_BYTES, cap)
 
 
 def test_preflight_refuses_missing_evidence_or_rollback_target(plan):
     cap = pre_capture(plan)
     cap["sharedInventory"] = [x for x in cap["sharedInventory"] if "r3-evidence" not in x]
     with pytest.raises(m.Refused, match="evidenceContainer"):
-        m.preflight(plan, cap)
+        m.preflight(plan, SNAP_BYTES, cap)
     cap = pre_capture(plan)
     cap["sharedInventory"].remove(OLD_JOB)
     with pytest.raises(m.Refused, match="Rollback target"):
-        m.preflight(plan, cap)
+        m.preflight(plan, SNAP_BYTES, cap)
 
 
 def test_preflight_refuses_an_old_environment_job_missing_from_the_plan(plan):  # M3
@@ -532,12 +642,12 @@ def test_preflight_refuses_an_old_environment_job_missing_from_the_plan(plan):  
     cap = pre_capture(plan)
     cap["jobInventory"] = job_inventory([extra])
     with pytest.raises(m.Refused, match="complete job inventory"):
-        m.preflight(plan, cap)
+        m.preflight(plan, SNAP_BYTES, cap)
 
 
 # ================================================================ what-if network (M1)
 def test_whatif_network_passes_and_binds_template_bytes(plan):
-    out = m.check_whatif_network(plan, network_whatif(plan), b"tpl", b"par")
+    out = m.check_whatif_network(plan, network_whatif(plan, b"tpl", b"par"), b"tpl", b"par")
     assert out["templateSha256"] == hashlib.sha256(b"tpl").hexdigest()
 
 
@@ -545,7 +655,7 @@ def test_whatif_refuses_duplicate_rows(plan):
     w = network_whatif(plan)
     w["changes"].append(copy.deepcopy(w["changes"][0]))
     with pytest.raises(m.Refused, match="twice"):
-        m.check_whatif_network(plan, w, b"", b"")
+        m.check_whatif_network(plan, w, TPL, PAR)
 
 
 @pytest.mark.parametrize("mutate", ["target", "group", "vnet", "tags", "modify", "zone-group", "endpoint-subnet",
@@ -596,13 +706,13 @@ def test_whatif_network_checks_material_after_properties(plan, mutate):
     else:
         p(plan["vnetId"])["addressSpace"]["addressPrefixes"] = ["10.0.0.0/8"]
     with pytest.raises(m.Refused):
-        m.check_whatif_network(plan, w, b"", b"")
+        m.check_whatif_network(plan, w, TPL, PAR)
 
 
 # ================================================================ H1: stage sequence from zero grants (Q1)
 def test_q1_one_transcript_from_zero_grants_through_full(plan):
     """Q1: the documented sequence passes stage by stage, with zero grants at the network stage."""
-    pre = stamp(m.preflight(plan, pre_capture(plan)))
+    pre = stamp(m.preflight(plan, SNAP_BYTES, pre_capture(plan)))
     wn = r_whatif_network(plan)
     net = stamp(m.verify_network(plan, wn, TPL, PAR, network_capture(plan)))
     assert net["principals"] == PIDS and net["clientIds"] == CIDS
@@ -887,59 +997,88 @@ def test_smoke_proves_private_journey_and_off_ip_denial(plan, mutate):
 # ================================================================ public off and probes (M2)
 def test_public_off_needs_disabled_access_and_a_closed_old_path(plan):
     assert r_public_off(plan)["observedAtUtc"] == OBSERVED
-    for mutate in ("storage", "bypass", "classE", "ingress", "trigger", "running"):
+    for mutate in ("storage", "bypass", "classE", "ingress", "trigger", "running", "route-flag", "misfiled-body",
+                   "smoke-journaled-late", "smoke-other-receipt", "public-off-in-flight"):
         cap = public_off_capture(plan)
         now = cap["readback"]
         if mutate == "storage":
-            now["storage"]["publicNetworkAccess"] = "Enabled"
+            now["storage"]["properties"]["publicNetworkAccess"] = "Enabled"
         elif mutate == "bypass":
-            now["registry"]["networkRuleBypassOptions"] = "AzureServices"
+            now["registry"]["properties"]["networkRuleBypassOptions"] = "AzureServices"
         elif mutate == "classE":
-            now["storage"]["networkRuleSet"] = {"defaultAction": "Deny"}
+            now["storage"]["properties"]["networkRuleSet"] = {"defaultAction": "Deny"}
         elif mutate == "ingress":
-            now["oldApi"]["ingress"] = {"external": True}
+            now["oldApi"]["properties"]["configuration"]["ingress"] = {"external": True}
         elif mutate == "trigger":
-            now["oldJobs"][OLD_JOB] = EVENT_TRIGGER
-        else:
+            now["oldJobs"][OLD_JOB]["properties"]["configuration"] = copy.deepcopy(EVENT_TRIGGER)
+        elif mutate == "running":
             cap["executions"][OLD_JOB][0]["properties"]["status"] = "Running"
+        elif mutate == "route-flag":
+            now["oldApi"]["properties"]["template"]["containers"][0]["env"] = []
+        elif mutate == "misfiled-body":  # R3-10: a value read from another resource
+            now["vault"]["id"] = plan["protected"]["storage"]
+        else:
+            steps = forward_steps(plan, "public-off")
+            if mutate == "smoke-journaled-late":  # R3-08: smoke after the first close
+                smoke_step = next(x for x in steps if x[0] == "smoke")
+                steps.remove(smoke_step)
+                steps.insert(steps.index(next(x for x in steps if x[0] == "old-close")) + 2,
+                             ("smoke", "done", "2026-12-04T10:36:00Z", "ok", smoke_step[4]))
+                steps = [x for x in steps]
+                steps.sort(key=lambda x: x[2])
+            elif mutate == "smoke-other-receipt":
+                steps = [x if x[0] != "smoke" else x[:4] + ({"receiptSha256": "0" * 64},) for x in steps]
+            else:
+                steps = steps[:-1]
+            cap["journal"] = journal(*steps)
         with pytest.raises(m.Refused):
             m.verify_public_off(plan, r_smoke(plan), SNAP_BYTES, cap)
 
 
-PROBE_EXEC = None
-
-
 def probe(plan):
     exec_id = plan["probeJob"] + "/executions/caj-textvideo-r4-probe-abc"
+    full = r_full(plan)
     rows = []
     for g in m.ENDPOINT_GROUPS:
         for f in m.FQDNS[g]:
-            rows.append({"kind": "dns", "dependency": g, "fqdn": f, "resolvedIp": ip(g), "execution": exec_id})
-    for who, dep, op in m.REQUIRED_INSIDE:
-        rows.append({"kind": "op", "outcome": "ok", "identity": who, "dependency": dep, "operation": op,
-                     "fqdn": m._probe_host(dep, op), "resolvedIp": ip(dep), "peerIp": ip(dep),
-                     "httpStatus": 401 if dep == "vault" else 200, "execution": exec_id})
-    for who, dep, op in m.REQUIRED_DENIED:
-        rows.append({"kind": "op", "outcome": "denied", "identity": who, "dependency": dep, "operation": op,
-                     "fqdn": m._probe_host(dep, op), "resolvedIp": ip(dep), "peerIp": ip(dep), "httpStatus": 403,
-                     "errorCode": "AuthorizationPermissionMismatch", "execution": exec_id})
-    return {"runId": RUN, "results": rows, "execution": {"id": exec_id, "status": "Succeeded",
-                                                         "startTimeUtc": "2026-12-04T11:05:00Z"}}
+            rows.append({"kind": "dns", "dependency": g, "fqdn": f, "resolvedIp": ip(g), "execution": exec_id,
+                         "atUtc": "2026-12-04T11:06:00Z"})
+
+    def op(who, dep, opn, **extra):
+        return dict({"kind": "op", "identity": who, "dependency": dep, "operation": opn,
+                     "fqdn": m._probe_host(dep, opn), "resolvedIp": ip(dep), "peerIp": ip(dep), "execution": exec_id,
+                     "atUtc": "2026-12-04T11:07:00Z", "principal": full["principals"].get(who),
+                     "scope": m._inside_scope(plan, dep, opn)}, **extra)
+    for who, dep, opn in m.REQUIRED_INSIDE:
+        rows.append(op(who, dep, opn, outcome="ok", httpStatus=401 if dep == "vault" else 200))
+    for who, dep, opn in m.REQUIRED_DENIED:
+        rows.append(op(who, dep, opn, outcome="denied", httpStatus=403, errorCode="AuthorizationPermissionMismatch"))
+    execution = arm(exec_id, "execution", {"status": "Succeeded", "startTime": "2026-12-04T11:05:00.123+00:00",
+                                           "endTime": "2026-12-04T11:15:00Z"}, False)
+    return {"runId": RUN, "results": rows, "execution": execution}
 
 
-def outside():
-    deny = {"blob": {"httpStatus": 403, "errorCode": "AuthorizationFailure"},
-            "table": {"httpStatus": 403, "errorCode": "AuthorizationFailure"},
-            "queue": {"httpStatus": 403, "errorCode": "AuthorizationFailure"},
-            "vault": {"httpStatus": 403, "innerErrorCode": "ForbiddenByFirewall"},
-            "registry": {"errorCode": "DENIED", "message": "client with IP '1.2.3.4' is not allowed access"}}
+def outside(plan):
+    prot = plan["protected"]
+    pins = {"blob": ("az storage blob download", "owner", f"{prot['evidenceContainer']}/SHA256SUMS.txt",
+                     {"outcome": "ok", "httpStatus": 200}, {"httpStatus": 403, "errorCode": "AuthorizationFailure"}),
+            "table": ("az storage entity show", "owner", f"{prot['jobsTable']}/pk/rk",
+                      {"outcome": "ok", "httpStatus": 200}, {"httpStatus": 403, "errorCode": "AuthorizationFailure"}),
+            "registry": ("az acr manifest list-metadata", "owner", f"{prot['registry']}/repositories/textvideo-api",
+                         {"outcome": "ok", "httpStatus": 200},
+                         {"httpStatus": 403, "errorCode": "DENIED",
+                          "message": "client with IP '1.2.3.4' is not allowed access"}),
+            "queue": ("GET queue service properties", "anonymous", f"{prot['storage']}/queueServices/default",
+                      {"outcome": "reached", "httpStatus": 401, "errorCode": "NoAuthenticationInformation"},
+                      {"httpStatus": 403, "errorCode": "AuthorizationFailure"}),
+            "vault": ("GET vault secrets list", "anonymous", prot["vault"], {"outcome": "reached", "httpStatus": 401},
+                      {"httpStatus": 403, "innerErrorCode": "ForbiddenByFirewall"})}
     before, after = [], []
     for dep in m.ENDPOINT_GROUPS:
-        ident = "anonymous" if dep in ("queue", "vault") else "scott"
-        base = {"dependency": dep, "command": f"cmd-{dep}", "identity": ident, "fixture": f"fixture-{dep}"}
-        before.append(dict(base, outcome="reached" if ident == "anonymous" else "ok",
-                           httpStatus=401 if ident == "anonymous" else 200, atUtc="2026-12-04T10:30:00Z"))
-        after.append(dict(base, outcome="denied", atUtc="2026-12-04T11:10:00Z", **deny[dep]))
+        command, ident, fixture, b, a = pins[dep]
+        base = {"dependency": dep, "command": command, "identity": ident, "fixture": fixture}
+        before.append(dict(base, atUtc="2026-12-04T10:20:00Z", **b))
+        after.append(dict(base, outcome="denied", atUtc="2026-12-04T11:10:00Z", **a))
     return {"runId": RUN, "before": before, "after": after}
 
 
@@ -948,7 +1087,7 @@ def probe_args(plan):
 
 
 def test_probe_passes_and_labels_reachability_only_pairs(plan):
-    out = m.verify_probe(plan, *probe_args(plan), probe(plan), outside())
+    out = m.verify_probe(plan, *probe_args(plan), probe(plan), outside(plan))
     assert out["outsidePairs"]["queue"].startswith("reachability only")
     assert out["outsidePairs"]["blob"] == "authenticated network denial"
 
@@ -959,7 +1098,7 @@ def test_probe_passes_and_labels_reachability_only_pairs(plan):
                                     "missing-dns", "rbac-as-network", "registry-no-ip-text", "command-differs",
                                     "extra-inside"])
 def test_probe_refuses(plan, mutate):
-    p, o = probe(plan), outside()
+    p, o = probe(plan), outside(plan)
     rows = p["results"]
     if mutate == "401-baseline":  # verdict M2 reproduction: an authenticated 401 is not a baseline success
         o["before"][0]["httpStatus"] = 401
@@ -973,15 +1112,15 @@ def test_probe_refuses(plan, mutate):
     elif mutate == "other-execution":
         rows[-1]["execution"] = plan["probeJob"] + "/executions/other"
     elif mutate == "probe-before-step7":
-        p["execution"]["startTimeUtc"] = "2026-12-04T10:55:00Z"
+        p["execution"]["properties"]["startTime"] = "2026-12-04T10:55:00Z"
     elif mutate == "probe-failed":
-        p["execution"]["status"] = "Failed"
+        p["execution"]["properties"]["status"] = "Failed"
     elif mutate == "after-before-step7":
         o["after"][0]["atUtc"] = "2026-12-04T10:59:00Z"
     elif mutate == "before-after-step7":
         o["before"][0]["atUtc"] = "2026-12-04T11:01:00Z"
     elif mutate == "fixture-differs":
-        o["after"][0]["fixture"] = "another-blob"
+        o["after"][0]["fixture"] = o["before"][0]["fixture"] = plan["protected"]["pilotContainer"] + "/x"
     elif mutate == "inside-401":
         next(r for r in rows if r.get("operation") == "send")["httpStatus"] = 401
     elif mutate == "peer-other-nic":
@@ -1003,48 +1142,69 @@ def test_probe_refuses(plan, mutate):
 def test_probe_needs_full_smoke_and_step7_receipts(plan):
     full, sm, off = probe_args(plan)
     with pytest.raises(m.Refused, match="verify-full"):
-        m.verify_probe(plan, r_network(plan), sm, off, probe(plan), outside())
+        m.verify_probe(plan, r_network(plan), sm, off, probe(plan), outside(plan))
     with pytest.raises(m.Refused, match="verify-smoke"):
-        m.verify_probe(plan, full, full, off, probe(plan), outside())
+        m.verify_probe(plan, full, full, off, probe(plan), outside(plan))
     with pytest.raises(m.Refused, match="verify-public-off"):
-        m.verify_probe(plan, full, sm, sm, probe(plan), outside())
+        m.verify_probe(plan, full, sm, sm, probe(plan), outside(plan))
 
 
 # ================================================================ H3: quiesce and restore chain
-def quiesce_capture(plan, running=False, ingress=None):
-    api = arm(plan["apps"]["api"], "containerApp", {"configuration": {"ingress": ingress}})
-    jobs = {rid: arm(rid, "job", {"configuration": {"triggerType": "Manual"}})
+def quiesce_capture(plan, running=False, ingress=None, observed="2026-12-04T12:10:00Z", steps=None):
+    api = arm(plan["apps"]["api"], "containerApp", {"configuration": {"ingress": ingress}, "runningStatus": "Stopped",
+                                                    "provisioningState": "Succeeded"})
+    jobs = {rid: arm(rid, "job", {"configuration": {"triggerType": "Manual"}, "provisioningState": "Succeeded"})
             for rid in (plan["apps"]["worker"], plan["probeJob"])}
     reads = {plan["apps"]["api"]: rb(200, body=api)}
     reads.update({rid: rb(200, body=body) for rid, body in jobs.items()})
     status = "Running" if running else "Succeeded"
     executions = {rid: [arm(f"{rid}/executions/e1", "execution", {"status": status}, False)] for rid in jobs}
-    return {"observedAtUtc": "2026-12-04T12:00:00Z", "apps": reads, "executions": executions,
-            "windowGroupReadback": rb(200, body=arm(plan["windowGroup"], "group", {}))}
+    steps = steps if steps is not None else forward_steps(plan) + rollback_steps("public-restore")
+    return {"observedAtUtc": observed, "apps": reads, "executions": executions,
+            "windowGroupReadback": rb(200, body=arm(plan["windowGroup"], "group", {})), "journal": journal(*steps)}
 
 
 def r_quiesce(plan):
     return stamp(m.verify_quiesce(plan, quiesce_capture(plan)))
 
 
-def restore_capture(plan, stage, **receipts):
-    now = copy.deepcopy(SNAPSHOT)
-    del now["oldEnvironmentJobInventory"]
+OBSERVED_AT = {"public-restored": "2026-12-04T12:05:00Z", "old-path-proven": "2026-12-04T12:25:00Z",
+               "studio-restored": "2026-12-04T12:35:00Z", "acr-sku-restored": "2026-12-04T13:30:00Z"}
+JOURNAL_UPTO = {"public-restored": "public-restore", "old-path-proven": "old-path-proof",
+                "studio-restored": "studio-restore", "acr-sku-restored": "studio-restore"}
+
+
+def old_path_rows(host=None):
+    host = host or SNAPSHOT["studioOrigin"].split("://", 1)[1]
+    return [{"op": op, "outcome": "ok", "httpStatus": 200, "host": host, "fixture": f"fixture-{op}",
+             "atUtc": f"2026-12-04T12:1{i + 5}:00Z"} for i, op in enumerate(m.OLD_PATH_OPS)]
+
+
+def restore_capture(plan, stage, snap=None, steps=None, **receipts):
+    now = copy.deepcopy(snap) if snap is not None else snapshot_now()
+    now.pop("oldEnvironmentJobInventory", None)
     if stage in ("public-restored", "old-path-proven", "studio-restored"):
         now["registry"]["sku"] = "Premium"
-    cap = {"stage": stage, "readback": now,
-           "oldPathProof": {"health": "ok", "signedInJobRead": "ok", "ownerBlobRead": "ok"}}
     if stage == "public-restored":
         now["oldApi"]["ingress"] = None
+        now["oldJobs"] = {OLD_JOB: copy.deepcopy(MANUAL)}
+        now["studioOrigin"] = f"https://{FQDN}"
     if stage == "old-path-proven":
         now["studioOrigin"] = f"https://{FQDN}"
+    steps = steps if steps is not None else forward_steps(plan) + rollback_steps(JOURNAL_UPTO[stage])
+    cap = {"stage": stage, "readback": raw(plan, now), "observedAtUtc": OBSERVED_AT[stage],
+           "journal": journal(*steps), "oldPathProof": old_path_rows()}
     cap.update(receipts)
     return cap
 
 
-def old_path_kw(plan, public, forward=None):
-    return {"writer": quiesce_capture(plan), "publicReceipt": public,
-            "forwardReceipt": forward if forward is not None else r_public_off(plan)}
+def r_gate(plan, public, steps=None):
+    steps = steps if steps is not None else forward_steps(plan) + rollback_steps("public-restore")
+    return stamp(m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps)}))
+
+
+def old_path_kw(plan, public, steps=None):
+    return {"publicReceipt": public, "gateReceipt": r_gate(plan, public, steps)}
 
 
 def r_restore(plan, stage):
@@ -1067,50 +1227,112 @@ def test_restore_passes_per_stage_through_the_chain(plan, stage):
 
 
 def test_q2a_quiesce_fails_after_public_access_closed(plan):
-    """Q2 (a): a writer that can't be fenced never blocks restoring public access, keeps old intake fenced,
-    and blocks teardown; once it is fenced, recovery continues to the old path."""
+    """Q2 (a): a writer that can't be fenced never blocks restoring public access, keeps old intake fenced
+    (no gate), and blocks teardown; once it is fenced, the gate opens and recovery reaches the old path."""
     with pytest.raises(m.Refused, match="still running"):
         m.verify_quiesce(plan, quiesce_capture(plan, running=True))
-    with pytest.raises(m.Refused, match="ingress is not closed"):
+    with pytest.raises(m.Refused, match="ingress closed"):
         m.verify_quiesce(plan, quiesce_capture(plan, ingress={"external": True}))
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
     assert public["result"] == "PASS"  # shared network restored independently of quiesce
-    kw = old_path_kw(plan, public)
-    kw["writer"] = quiesce_capture(plan, running=True)  # old intake stays fenced while the writer runs
-    with pytest.raises(m.Refused, match="still running"):
-        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **kw))
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    with pytest.raises(m.Refused, match="still running"):  # no gate while the writer runs
+        m.gate_old_intake(plan, public, {"journal": journal(*steps),
+                                         "writer": quiesce_capture(plan, running=True, steps=steps)})
+    with pytest.raises(m.Refused, match="gateReceipt"):  # and old-path-proven needs the gate
+        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", publicReceipt=public))
     with pytest.raises(m.Refused, match="studio-restored"):  # teardown cannot start
-        m.teardown_ready(plan, stamp(m.preflight(plan, pre_capture(plan))), public, tear_capture(plan))
+        m.teardown_ready(plan, stamp(m.preflight(plan, SNAP_BYTES, pre_capture(plan))), public, tear_capture(plan))
     old = m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **old_path_kw(plan, public)))
     assert old["result"] == "PASS"
 
 
-def test_old_path_rereads_the_writer_after_the_newest_forward_stage(plan):  # pre-review item 1
-    """A quiesce read taken before the apps existed (all 404) can't stand in for a fence of the live writer."""
+@pytest.mark.parametrize("mutate", ["updating", "no-config", "running-api", "older-than-last-mutation",
+                                    "mutation-in-flight", "reopened-before-gate"])
+def test_gate_needs_a_converged_fresh_fence(plan, mutate):  # R3-02
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
-    kw = old_path_kw(plan, public)
-    kw["writer"] = dict(quiesce_capture(plan), observedAtUtc="2026-12-04T08:30:00Z",
-                        apps={rid: rb(404, "ResourceNotFound") for rid in quiesce_capture(plan)["apps"]},
-                        executions={})
-    with pytest.raises(m.Refused, match="older than the newest forward stage"):
-        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **kw))
-    kw = old_path_kw(plan, public)
-    del kw["forwardReceipt"]  # the newest forward receipt is required (item 2)
-    with pytest.raises(m.Refused, match="forwardReceipt"):
-        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **kw))
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    writer = quiesce_capture(plan, steps=steps)
+    api = writer["apps"][plan["apps"]["api"]]["body"]["properties"]
+    if mutate == "updating":  # verdict R3-02 reproduction
+        api["provisioningState"] = "Updating"
+    elif mutate == "no-config":
+        del api["configuration"]
+    elif mutate == "running-api":
+        api["runningStatus"] = "Running"
+    elif mutate == "older-than-last-mutation":
+        writer["observedAtUtc"] = "2026-12-04T12:02:00Z"  # public-restore finished at 12:04
+    elif mutate == "mutation-in-flight":
+        steps = steps + [("delete-group", "intent", "2026-12-04T12:06:00Z", None, {})]
+    else:
+        steps = steps + mut("old-reopen", "2026-12-04T12:06:00Z", "2026-12-04T12:07:00Z")
+    with pytest.raises(m.Refused):
+        m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": writer})
 
 
-def test_studio_cannot_be_restored_before_the_old_path_is_proven(plan):  # H3, pre-review item 2
+@pytest.mark.parametrize("mutate", ["window-mutation-after-gate", "journal-rewritten", "no-reopen", "proof-before-gate",
+                                    "proof-other-host", "stale-preflight-style-gate"])
+def test_old_path_proven_is_bound_to_the_gate(plan, mutate):  # R3-02, R3-10
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
-    for forward in (r_smoke(plan), r_public_off(plan)):
-        cap = restore_capture(plan, "old-path-proven", **old_path_kw(plan, public, forward))
-        cap["readback"]["studioOrigin"] = SNAPSHOT["studioOrigin"]  # switched back before the proof
+    kw = old_path_kw(plan, public)
+    steps = forward_steps(plan) + rollback_steps("old-path-proof")
+    cap = restore_capture(plan, "old-path-proven", steps=steps, **kw)
+    if mutate == "window-mutation-after-gate":
+        cap["journal"] = journal(*steps[:-1] + mut("apps-apply", "2026-12-04T12:14:00Z", "2026-12-04T12:14:30Z") + steps[-1:])
+    elif mutate == "journal-rewritten":
+        tampered = [s if s[0] != "owner-seed" else s[:2] + ("2026-12-04T09:35:30Z",) + s[3:] for s in steps]
+        cap["journal"] = journal(*tampered)
+    elif mutate == "no-reopen":
+        cap["journal"] = journal(*[s for s in steps if s[0] != "old-reopen"])
+    elif mutate == "proof-before-gate":
+        cap["oldPathProof"][0]["atUtc"] = "2026-12-04T12:09:00Z"
+    elif mutate == "proof-other-host":
+        cap["oldPathProof"][1]["host"] = FQDN
+    else:
+        cap["gateReceipt"] = stamp({"result": "PASS", "check": "preflight"})
+    with pytest.raises(m.Refused):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+
+
+@pytest.mark.parametrize("stop", ["before-switch", "switch-intent-only", "switch-done-smoke-failed"])
+def test_r3_01_failed_first_smoke_does_not_strand_studio(plan, stop):
+    """R3-01: the runner switched Studio (or only journaled the intent) and smoke failed or the runner
+    stopped before saving its PASS. Rollback reconciles Studio from the journal and a fresh read."""
+    full = forward_steps(plan, "apps-apply") + mut("owner-seed", "2026-12-04T09:35:00Z", "2026-12-04T09:36:00Z")
+    switch = {"from": SNAPSHOT["studioOrigin"], "to": f"https://{FQDN}"}
+    if stop == "switch-intent-only":
+        full = full + [("studio-switch", "intent", "2026-12-04T09:40:00Z", None, switch),
+                       ("studio-switch", "done", "2026-12-04T09:41:00Z", "unknown", switch)]
+    elif stop == "switch-done-smoke-failed":
+        full = full + mut("studio-switch", "2026-12-04T09:40:00Z", "2026-12-04T09:41:00Z", detail=switch)
+    steps = full + rollback_steps("public-restore")
+    public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored", steps=steps)))
+    gate = r_gate(plan, public, steps)
+    after = steps + rollback_steps("old-path-proof")[len(rollback_steps("public-restore")):]
+    origins = {"before-switch": [SNAPSHOT["studioOrigin"]],
+               "switch-intent-only": [SNAPSHOT["studioOrigin"], f"https://{FQDN}"],
+               "switch-done-smoke-failed": [f"https://{FQDN}"]}[stop]
+    for origin in origins:
+        cap = restore_capture(plan, "old-path-proven", steps=after, publicReceipt=public, gateReceipt=gate)
+        cap["readback"]["studioOrigin"] = origin
+        assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS", (stop, origin)
+    if stop == "switch-done-smoke-failed":  # Studio switched back early: still refused
+        cap["readback"]["studioOrigin"] = SNAPSHOT["studioOrigin"]
         with pytest.raises(m.Refused, match="before the old path was proven"):
             m.verify_restore(plan, SNAP_BYTES, cap)
-    # A run that stopped before verify-smoke never switched Studio: the old origin is expected.
-    cap = restore_capture(plan, "old-path-proven", **old_path_kw(plan, public, r_roles(plan)))
-    cap["readback"]["studioOrigin"] = SNAPSHOT["studioOrigin"]
-    assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
+
+
+def test_studio_cannot_be_restored_before_the_old_path_is_proven(plan):  # H3
+    public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
+    cap = restore_capture(plan, "old-path-proven", **old_path_kw(plan, public))
+    cap["readback"]["studioOrigin"] = SNAPSHOT["studioOrigin"]  # switched back before the proof
+    with pytest.raises(m.Refused, match="before the old path was proven"):
+        m.verify_restore(plan, SNAP_BYTES, cap)
+    steps = forward_steps(plan) + rollback_steps("old-path-proof")
+    early = steps[:-1] + mut("studio-restore", "2026-12-04T12:19:00Z", "2026-12-04T12:19:30Z") + steps[-1:]
+    cap = restore_capture(plan, "old-path-proven", steps=early, **old_path_kw(plan, public))
+    with pytest.raises(m.Refused):
+        m.verify_restore(plan, SNAP_BYTES, cap)
     with pytest.raises(m.Refused, match="oldPathReceipt"):
         m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "studio-restored"))
 
@@ -1124,24 +1346,23 @@ def test_recovery_finishes_when_the_window_group_was_never_created(plan):  # pre
     assert m.verify_quiesce(plan, cap)["result"] == "PASS"
 
 
-def test_old_path_proof_and_route_flag(plan):  # M3
+def test_old_path_proof_and_route_flag(plan):  # M3, R3-04
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
     kw = old_path_kw(plan, public)
     cap = restore_capture(plan, "old-path-proven", **kw)
-    cap["oldPathProof"]["ownerBlobRead"] = "n/a-route-off"  # the snapshot shows the route ON
+    cap["oldPathProof"][2] = {"op": "ownerBlobRead", "outcome": "n/a-route-off"}  # the snapshot shows the route ON
     with pytest.raises(m.Refused, match="ownerBlobRead"):
         m.verify_restore(plan, SNAP_BYTES, cap)
     off = copy.deepcopy(SNAPSHOT)
     off["oldApi"]["routeFlags"]["ENABLE_VIDEO_DOWNLOADS"] = "false"
     off_bytes = json.dumps(off).encode()
     p2 = m.build_plan(SUB, END, inputs(snapshot_bytes=off_bytes), run_id=RUN, now=NOW)
-    p2_public = stamp(m.verify_restore(p2, off_bytes, restore_capture(p2, "public-restored")))
-    cap = restore_capture(p2, "old-path-proven", **old_path_kw(p2, p2_public, r_smoke(p2)))
-    cap["readback"]["oldApi"]["routeFlags"]["ENABLE_VIDEO_DOWNLOADS"] = "false"
-    cap["oldPathProof"]["ownerBlobRead"] = "n/a-route-off"
+    p2_public = stamp(m.verify_restore(p2, off_bytes, restore_capture(p2, "public-restored", snap=off)))
+    cap = restore_capture(p2, "old-path-proven", snap=off, **old_path_kw(p2, p2_public))
+    cap["oldPathProof"][2] = {"op": "ownerBlobRead", "outcome": "n/a-route-off"}
     assert m.verify_restore(p2, off_bytes, cap)["result"] == "PASS"
     cap = restore_capture(plan, "old-path-proven", **kw)
-    cap["oldPathProof"]["signedInJobRead"] = "failed"
+    cap["oldPathProof"][1]["outcome"] = "failed"
     with pytest.raises(m.Refused, match="signedInJobRead"):
         m.verify_restore(plan, SNAP_BYTES, cap)
 
@@ -1169,7 +1390,7 @@ def test_restore_refuses_missing_or_unproven_state(plan, mutate):  # M3
     elif mutate == "extra-job":
         cap = restore_capture(p, "studio-restored", oldPathReceipt=stamp({"result": "PASS",
                                                                            "check": "restore (old-path-proven)"}))
-        cap["readback"]["oldJobs"][other] = EVENT_TRIGGER
+        cap["readback"]["oldJobs"][other] = arm(other, "job", {"configuration": copy.deepcopy(EVENT_TRIGGER)}, False)
     with pytest.raises(m.Refused):
         m.verify_restore(p, sb, cap)
 
@@ -1178,12 +1399,16 @@ def test_restore_refuses_tampered_snapshot(plan):
     with pytest.raises(m.Refused, match="digest"):
         m.verify_restore(plan, SNAP_BYTES + b" ", restore_capture(plan, "public-restored"))
     cap = restore_capture(plan, "public-restored")
-    cap["readback"]["storage"]["publicNetworkAccess"] = "Disabled"
+    cap["readback"]["storage"]["properties"]["publicNetworkAccess"] = "Disabled"
     with pytest.raises(m.Refused, match="storage.publicNetworkAccess"):
         m.verify_restore(plan, SNAP_BYTES, cap)
 
 
 # ================================================================ teardown (H2, M5)
+def deployment(plan, name, state="Succeeded"):
+    return arm(plan["deployments"][name], "Microsoft.Resources/deployments", {"provisioningState": state}, False)
+
+
 def tear_capture(plan):
     full = full_capture(plan)
     out = {"windowGroupReadback": rb(200, body=arm(plan["windowGroup"], "group", {})),
@@ -1193,7 +1418,10 @@ def tear_capture(plan):
            "groupResources": full["groupResources"] + [{"id": l, "tags": tags()} for l in plan["links"].values()],
            "nics": full["nics"], "children": full["children"],
            "principalInventory": {"api": flat(plan, "api"), "worker": flat(plan, "worker")},
-           "tableCreateRecord": r_roles(plan), "outsideReadback": {}}
+           "journal": journal(*forward_steps(plan) + rollback_steps()),
+           "rolesDeployment": rb(200, body=deployment(plan, "roles")),
+           "windowDeployments": rb(200, body={"value": [deployment(plan, n) for n in ("network", "api", "worker", "probe")]}),
+           "outsideReadback": {}}
     for k, g in plan["grants"].items():
         out["outsideReadback"][g["id"]] = rb(200, body=grant_get(plan, k))
     out["outsideReadback"].update(data_scope_reads(plan))
@@ -1212,9 +1440,10 @@ def tear_receipt(plan, pre, studio, cap=None):
 def test_teardown_ready_orders_owned_deletions(plan, pre, studio):
     out = m.teardown_ready(plan, pre, studio, tear_capture(plan))
     order = out["deleteInOrder"]
-    assert order[-1] == plan["windowGroup"] and len(order) == 12
+    assert order[-1] == plan["windowGroup"] and len(order) == 11  # 8 grants, container, queue, group
     assert all("/roleAssignments/" in x for x in order[:8])
     assert out["identityStatus"] == PIDS
+    assert out["heldForOwner"] == [plan["dataScopes"]["table"].lower()]  # D69: never deleted on its own authority
 
 
 def test_teardown_holds_on_grant_assigned_to_another_principal(plan, pre, studio):
@@ -1262,7 +1491,7 @@ def test_teardown_holds_on_unplanned_grant_held_by_window_identity(plan, pre, st
 
 
 @pytest.mark.parametrize("mutate", ["grant-condition", "grant-role", "grant-scope", "grant-description",
-                                    "grant-type", "queue-run", "container-code", "table-no-record", "table-no-name",
+                                    "grant-type", "queue-run", "container-code", "table-no-name",
                                     "group-body-id", "group-type", "group-403", "platform-id", "platform-managed",
                                     "grant-500", "nic-owner", "untagged-resource", "identity-other-run"])
 def test_teardown_holds_on_contradictory_ownership(plan, pre, studio, mutate):
@@ -1283,8 +1512,6 @@ def test_teardown_holds_on_contradictory_ownership(plan, pre, studio, mutate):
         o[plan["dataScopes"]["queue"]]["body"]["properties"]["metadata"]["a18Run"] = "ffffffffffff"
     elif mutate == "container-code":
         o[plan["dataScopes"]["container"]] = rb(404, "ResourceNotFound")
-    elif mutate == "table-no-record":  # verdict H2: the metadata-free table needs an exact-ID create record
-        del cap["tableCreateRecord"]
     elif mutate == "table-no-name":
         o[plan["dataScopes"]["table"]]["body"]["properties"] = {}
     elif mutate == "group-body-id":
@@ -1309,19 +1536,25 @@ def test_teardown_holds_on_contradictory_ownership(plan, pre, studio, mutate):
         m.teardown_ready(plan, pre, studio, cap)
 
 
-def test_table_owned_by_the_roles_deployment_create_operation(plan, pre, studio):  # H2
-    cap = tear_capture(plan)
-    op = f"{plan['deployments']['roles']}/operations/0A1B"
-    cap["tableCreateRecord"] = arm(op, "operation", {"provisioningOperation": "Create", "provisioningState": "Succeeded",
-                                                     "targetResource": {"id": plan["dataScopes"]["table"]}}, False)
-    assert m.teardown_ready(plan, pre, studio, cap)["result"] == "PASS"
-    cap["tableCreateRecord"]["properties"]["targetResource"]["id"] = plan["protected"]["jobsTable"]
-    with pytest.raises(m.Refused, match="HOLD"):
-        m.teardown_ready(plan, pre, studio, cap)
+def test_d69_the_runs_table_is_held_for_scott(plan, pre, studio):
+    """D69 / R3-03: Azure can't tell a recreated table from the original, so teardown never deletes it on
+    its own authority; verify-gone accepts it only as absent, or kept by Scott's journaled decision."""
+    out = stamp(m.teardown_ready(plan, pre, studio, tear_capture(plan)))
+    table = plan["dataScopes"]["table"]
+    assert out["heldForOwner"] == [table.lower()] and table not in out["deleteInOrder"]
+    gone = gone_capture(plan)
+    gone["outsideReadback"][table] = rb(200, body=arm(table, "table", {"tableName": table.rsplit("/", 1)[1]}, False))
+    with pytest.raises(m.Refused, match="D69"):
+        m.verify_gone(plan, pre, out, gone)
+    steps = forward_steps(plan) + rollback_steps() + [
+        ("owner-table-decision", "done", "2026-12-04T13:35:00Z", "ok", {"decision": "keep", "tableId": table})]
+    gone["journal"] = journal(*steps)
+    assert m.verify_gone(plan, pre, out, gone)["tableKeptByOwner"] == [table]
+    gone["outsideReadback"][table] = rb(404, "TableNotFound")  # Scott deleted it by exact ID instead
+    assert m.verify_gone(plan, pre, out, gone)["tableKeptByOwner"] == []
 
 
-def test_partial_apply_without_identities_needs_proof_they_were_never_created(plan, pre, studio):  # M5
-    cap = tear_capture(plan)
+def empty_window(plan, cap):
     cap["groupResources"] = []
     cap["children"] = {"parents": {p: rb(404, "ResourceNotFound") for p in m._parents(plan)},
                        "subnets": {}, "links": {}, "recordSets": {}, "zoneGroups": {}}
@@ -1329,16 +1562,19 @@ def test_partial_apply_without_identities_needs_proof_they_were_never_created(pl
     cap["identities"] = identities(plan, "absent")
     cap["platformGroupReadback"] = rb(404, "ResourceGroupNotFound")
     cap["outsideReadback"] = {rid: rb(404, code_for(rid)) for rid in outside_ids(plan)}
-    del cap["tableCreateRecord"]
+    return cap
+
+
+def test_partial_apply_without_identities_needs_proof_they_were_never_created(plan, pre, studio):  # M5, R3-05
+    cap = empty_window(plan, tear_capture(plan))
     with pytest.raises(m.Refused, match="neither its principal nor its absence is proven"):
-        m.teardown_ready(plan, pre, studio, cap)
+        m.teardown_ready(plan, pre, studio, cap)  # the api/worker/probe deployments ran: identities existed
     # Proof 1: the window group holds no deployment at all (a complete listing).
     cap["windowDeployments"] = rb(200, body={"value": []})
     out = m.teardown_ready(plan, pre, studio, cap)
     assert out["deleteInOrder"] == [plan["windowGroup"]] and out["identityStatus"] == {
         "api": "never-created", "worker": "never-created"}
-    # Pre-review item 6: a lone DeploymentNotFound, an incomplete listing, or a deployment under
-    # another name is not proof.
+    # A lone DeploymentNotFound, an incomplete listing, or a deployment under another name is not proof.
     for listing in (rb(404, "DeploymentNotFound"), rb(200, body={"value": [], "nextLink": "https://more"}),
                     rb(200, body={"value": [arm(f"{plan['windowGroup']}/providers/Microsoft.Resources/deployments/"
                                                 "private-network", "Microsoft.Resources/deployments",
@@ -1346,20 +1582,67 @@ def test_partial_apply_without_identities_needs_proof_they_were_never_created(pl
         cap["windowDeployments"] = listing
         with pytest.raises(m.Refused, match="HOLD"):
             m.teardown_ready(plan, pre, studio, cap)
-    # Proof 2: only the pinned network deployment, terminal, whose complete operations never target it.
+    # Proof 2: only the pinned network deployment, terminal, whose complete, typed operations never target it.
     net = plan["deployments"]["network"]
-    cap["windowDeployments"] = rb(200, body={"value": [arm(net, "Microsoft.Resources/deployments",
-                                                           {"provisioningState": "Failed"}, False)]})
-    cap["networkDeploymentOperations"] = rb(200, body={"value": [arm(
-        f"{net}/operations/1", "operation", {"targetResource": {"id": plan["top"]["nat"]}}, False)]})
+    cap["windowDeployments"] = rb(200, body={"value": [deployment(plan, "network", "Failed")]})
+    good = arm(f"{net}/operations/1", "operation", {"provisioningOperation": "Create", "targetResource": {
+        "id": plan["top"]["nat"], "resourceType": "Microsoft.Network/natGateways"}}, False)
+    cap["networkDeploymentOperations"] = rb(200, body={"value": [good]})
     assert m.teardown_ready(plan, pre, studio, cap)["identityStatus"]["api"] == "never-created"
-    cap["networkDeploymentOperations"]["body"]["value"].append(arm(
-        f"{net}/operations/2", "operation", {"targetResource": {"id": plan["top"]["apiIdentity"]}}, False))
+    # R3-05 reproduction: a row with only a correctly prefixed ID is not proof.
+    cap["networkDeploymentOperations"] = rb(200, body={"value": [{"id": f"{net}/operations/1"}]})
     with pytest.raises(m.Refused, match="api: absent"):
         m.teardown_ready(plan, pre, studio, cap)
+    cap["networkDeploymentOperations"] = rb(200, body={"value": [good, copy.deepcopy(good)]})  # duplicate rows
+    with pytest.raises(m.Refused):
+        m.teardown_ready(plan, pre, studio, cap)
+    cap["networkDeploymentOperations"] = rb(200, body={"value": [good, arm(
+        f"{net}/operations/2", "operation", {"provisioningOperation": "Create", "targetResource": {
+            "id": plan["top"]["apiIdentity"], "resourceType": "Microsoft.ManagedIdentity/userAssignedIdentities"}},
+        False)]})
+    with pytest.raises(m.Refused, match="api: absent"):
+        m.teardown_ready(plan, pre, studio, cap)
+    cap["networkDeploymentOperations"] = rb(200, body={"value": [good]})
     cap["windowDeployments"]["body"]["value"][0]["properties"]["provisioningState"] = "Running"
-    cap["networkDeploymentOperations"]["body"]["value"].pop()
-    with pytest.raises(m.Refused, match="HOLD"):  # still running: not proof
+    with pytest.raises(m.Refused, match="still Running"):  # R3-03: an apply still in flight
+        m.teardown_ready(plan, pre, studio, cap)
+
+
+def test_r3_05_a_run_that_never_created_its_group_finishes_cleanup(plan, pre, studio):
+    """R3-05: the runner stopped before the window group was created. The journal has no group-create, the
+    group and identities read ResourceGroupNotFound, and teardown-ready classifies both identities."""
+    cap = empty_window(plan, tear_capture(plan))
+    cap["windowGroupReadback"] = rb(404, "ResourceGroupNotFound")
+    cap["identities"] = identities(plan, "absent", code="ResourceGroupNotFound")
+    cap["children"]["parents"] = {p: rb(404, "ResourceGroupNotFound") for p in m._parents(plan)}
+    cap["rolesDeployment"] = rb(404, "DeploymentNotFound")
+    cap["journal"] = journal()
+    out = m.teardown_ready(plan, pre, studio, cap)
+    assert out["identityStatus"] == {"api": "never-created", "worker": "never-created"} and out["deleteInOrder"] == []
+    cap["journal"] = journal(*mut("group-create", "2026-12-04T08:05:00Z", "2026-12-04T08:06:00Z"))
+    with pytest.raises(m.Refused, match="neither its principal"):  # the group was created: not proof
+        m.teardown_ready(plan, pre, studio, cap)
+
+
+@pytest.mark.parametrize("mutate", ["link-only-in-list", "link-only-in-zone", "roles-running", "mutation-in-flight",
+                                    "unpinned-deployment"])
+def test_r3_03_teardown_needs_agreeing_listings_and_finished_applies(plan, pre, studio, mutate):
+    cap = tear_capture(plan)
+    zone = plan["zones"]["blob"]
+    if mutate == "link-only-in-list":  # verdict R3-03 reproduction: link in the group list, empty zone list
+        cap["children"]["links"][zone] = []
+    elif mutate == "link-only-in-zone":
+        cap["groupResources"] = [r for r in cap["groupResources"] if r["id"] != plan["links"]["blob"]]
+    elif mutate == "roles-running":
+        cap["rolesDeployment"] = rb(200, body=deployment(plan, "roles", "Running"))
+    elif mutate == "mutation-in-flight":
+        cap["journal"] = journal(*forward_steps(plan) + rollback_steps() +
+                                 [("delete-grant", "intent", "2026-12-04T12:40:00Z", None, {})])
+    else:
+        cap["windowDeployments"]["body"]["value"].append(arm(
+            f"{plan['windowGroup']}/providers/Microsoft.Resources/deployments/manual", "Microsoft.Resources/deployments",
+            {"provisioningState": "Succeeded"}, False))
+    with pytest.raises(m.Refused, match="HOLD"):
         m.teardown_ready(plan, pre, studio, cap)
 
 
@@ -1424,7 +1707,10 @@ def test_teardown_needs_preflight_codes_and_the_studio_restored_receipt(plan, pr
 # ================================================================ gone / complete
 def gone_capture(plan, watchers=()):
     shared = [rid for name, rid in plan["protected"].items() if name != "sharedGroup"] + [OLD_JOB]
-    return {"groups": groups("rg-textvideo-dev"), "identities": identities(plan, "absent", "ResourceGroupNotFound"),
+    return {"observedAtUtc": "2026-12-04T13:40:00Z", "journal": journal(*forward_steps(plan) + rollback_steps()),
+            "windowGroupReadback": rb(404, "ResourceGroupNotFound"),
+            "platformGroupReadback": rb(404, "ResourceGroupNotFound"),
+            "groups": groups("rg-textvideo-dev"), "identities": identities(plan, "absent", "ResourceGroupNotFound"),
             "outsideReadback": {rid: rb(404, code_for(rid)) for rid in outside_ids(plan)},
             "principalInventory": {"api": [], "worker": []},
             "connections": connections(plan, include_window=False), "protectedInventory": shared,
@@ -1463,12 +1749,24 @@ def test_verify_gone_refuses_each_leftover(plan, pre, studio, mutate):
         m.verify_gone(plan, pre, tear_receipt(plan, pre, studio), cap)
 
 
-def test_complete_needs_restore_gone_and_full_evidence(plan):
-    restore = stamp({"result": "PASS", "check": "restore (acr-sku-restored)"})
-    gone = stamp({"result": "PASS", "check": "verify-gone"})
+def final_receipts(plan_sha=None):
+    extra = {"planSha256": plan_sha} if plan_sha else {}
+    restore = stamp({"result": "PASS", "check": "restore (acr-sku-restored)", "observedAtUtc": "2026-12-04T13:30:00Z",
+                     **extra})
+    gone = stamp({"result": "PASS", "check": "verify-gone", "observedAtUtc": "2026-12-04T13:40:00Z", **extra})
     evidence = {"result": "PASS", "runId": RUN, "stage": "after-teardown", "filesMatched": 68,
-                "manifestSha256": m.EVIDENCE_MANIFEST}
+                "manifestSha256": m.EVIDENCE_MANIFEST, "observedAtUtc": "2026-12-04T13:50:00Z",
+                "afterReceiptSha256": m.canonical_sha(gone)}
+    return restore, gone, evidence
+
+
+def test_complete_needs_restore_gone_and_full_evidence(plan):
+    restore, gone, evidence = final_receipts()
     assert m.complete(plan, restore, gone, evidence)["clear"] == "CLEANUP-PENDING.txt"
+    with pytest.raises(m.Refused, match="R3-10"):  # names another verify-gone receipt
+        m.complete(plan, restore, gone, dict(evidence, afterReceiptSha256="0" * 64))
+    with pytest.raises(m.Refused, match="out of order"):  # evidence read before verify-gone
+        m.complete(plan, restore, gone, dict(evidence, observedAtUtc="2026-12-04T13:35:00Z"))
     with pytest.raises(m.Refused, match="Evidence"):
         m.complete(plan, restore, gone, dict(evidence, filesMatched=67))
     with pytest.raises(m.Refused, match="restore"):
@@ -1489,16 +1787,21 @@ def write(tmp_path, name, value):
 def test_cli_hashes_the_bytes_it_parsed_and_refuses_cleanly(tmp_path, plan):
     plan_file = write(tmp_path, "plan.json", plan)
     cap = write(tmp_path, "cap.json", pre_capture(plan))
-    ok = run("preflight", plan_file, cap)
+    snap = write(tmp_path, "snapshot.json", SNAP_BYTES)
+    ok = run("preflight", plan_file, snap, cap)
     out = json.loads(ok.stdout)
     assert ok.returncode == 0 and out["planSha256"] == hashlib.sha256(pathlib.Path(plan_file).read_bytes()).hexdigest()
-    assert out["inputSha256"] == [hashlib.sha256(pathlib.Path(cap).read_bytes()).hexdigest()] and out["runId"] == RUN
-    missing = run("preflight", plan_file, str(tmp_path / "missing.json"))
+    assert out["inputSha256"] == [hashlib.sha256(SNAP_BYTES).hexdigest(),
+                                  hashlib.sha256(pathlib.Path(cap).read_bytes()).hexdigest()] and out["runId"] == RUN
+    missing = run("preflight", plan_file, snap, str(tmp_path / "missing.json"))
     assert missing.returncode == 1 and json.loads(missing.stdout)["result"] == "REFUSED"
     assert run("preflight", plan_file).returncode == 2
     inp = write(tmp_path, "inputs.json", inputs())
-    soon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    soon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
     fresh = run("plan", SUB, soon, inp)
+    early = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2, minutes=30)
+             ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert run("plan", SUB, early, inp).returncode == 1  # D70: shorter than reserve + 1 h of work
     assert fresh.returncode == 0 and len(json.loads(fresh.stdout)["runId"]) == 12
 
 
@@ -1524,10 +1827,9 @@ def test_cli_walks_the_stages_and_chains_receipts(tmp_path, plan):
 def test_cli_requires_plan_digest_on_every_receipt(tmp_path, plan, case):  # M4
     plan_file = write(tmp_path, "plan.json", plan)
     sha = hashlib.sha256(pathlib.Path(plan_file).read_bytes()).hexdigest()
-    pre = dict(stamp(m.preflight(plan, pre_capture(plan))), planSha256=sha)
+    pre = dict(stamp(m.preflight(plan, SNAP_BYTES, pre_capture(plan))), planSha256=sha)
     studio = dict(r_restore(plan, "studio-restored"), planSha256=sha)
     cap = tear_capture(plan)
-    cap["tableCreateRecord"] = dict(cap["tableCreateRecord"], planSha256=sha)
     if case == "missing":  # verdict M4 reproduction: a receipt without planSha256
         del pre["planSha256"]
     elif case == "mismatched":
@@ -1535,7 +1837,7 @@ def test_cli_requires_plan_digest_on_every_receipt(tmp_path, plan, case):  # M4
     elif case == "nested-missing":  # verdict M4: a nested principalRecord was outside the check
         cap["principalRecord"] = r_network(plan)
     else:
-        cap["tableCreateRecord"]["planSha256"] = "f" * 64
+        cap["principalRecord"] = dict(r_network(plan), planSha256="f" * 64)
     out = run("teardown-ready", plan_file, write(tmp_path, "pre.json", pre), write(tmp_path, "studio.json", studio),
               write(tmp_path, "cap.json", cap))
     assert out.returncode == 1 and "planSha256" in out.stdout
@@ -1549,10 +1851,8 @@ def test_cli_requires_plan_digest_on_every_receipt(tmp_path, plan, case):  # M4
 def test_cli_complete_needs_the_digest_on_the_evidence_receipt(tmp_path, plan):  # M4
     plan_file = write(tmp_path, "plan.json", plan)
     sha = hashlib.sha256(pathlib.Path(plan_file).read_bytes()).hexdigest()
-    restore = write(tmp_path, "r.json", stamp({"result": "PASS", "check": "restore (acr-sku-restored)", "planSha256": sha}))
-    gone = write(tmp_path, "g.json", stamp({"result": "PASS", "check": "verify-gone", "planSha256": sha}))
-    evidence = {"result": "PASS", "runId": RUN, "stage": "after-teardown", "filesMatched": 68,
-                "manifestSha256": m.EVIDENCE_MANIFEST}
+    r, g, evidence = final_receipts(sha)
+    restore, gone = write(tmp_path, "r.json", r), write(tmp_path, "g.json", g)
     assert run("complete", plan_file, restore, gone, write(tmp_path, "e.json", evidence)).returncode == 1
     assert run("complete", plan_file, restore, gone, write(tmp_path, "e.json", dict(evidence, planSha256=sha))
                ).returncode == 0
@@ -1563,8 +1863,8 @@ def test_cli_complete_needs_the_digest_on_the_evidence_receipt(tmp_path, plan): 
 def test_smoke_is_bounded_by_full_and_precedes_closing_the_old_route(plan, mutate):  # item 3
     if mutate == "smoke-after-step7":
         s = smoke(plan)
-        for row in s["rows"]:
-            row["atUtc"] = "2026-12-04T13:00:00Z"  # after the 11:00 step-7 read-back
+        for row in s["rows"]:  # after the 11:00 step-7 read-back, still in journey order
+            row["atUtc"] = row["atUtc"].replace("T10:", "T13:")
         late = stamp(m.verify_smoke(plan, r_full(plan), s))
         with pytest.raises(m.Refused, match="before the old route was closed"):
             m.verify_public_off(plan, late, SNAP_BYTES, public_off_capture(plan))
@@ -1642,11 +1942,188 @@ def test_full_stage_verifies_the_probe_job(plan, mutate):  # item 5
 def test_premium_registry_rule_set_equals_the_basic_null(plan):  # item 8 (shape to confirm live)
     premium_default = {"defaultAction": "Allow", "ipRules": []}
     cap = public_off_capture(plan)
-    cap["readback"]["registry"]["networkRuleSet"] = premium_default
+    cap["readback"]["registry"]["properties"]["networkRuleSet"] = premium_default
     assert m.verify_public_off(plan, r_smoke(plan), SNAP_BYTES, cap)["result"] == "PASS"
     cap = restore_capture(plan, "public-restored")
-    cap["readback"]["registry"]["networkRuleSet"] = premium_default
+    cap["readback"]["registry"]["properties"]["networkRuleSet"] = premium_default
     assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
-    cap["readback"]["registry"]["networkRuleSet"] = {"defaultAction": "Deny", "ipRules": []}
+    cap["readback"]["registry"]["properties"]["networkRuleSet"] = {"defaultAction": "Deny", "ipRules": []}
     with pytest.raises(m.Refused, match="networkRuleSet"):
         m.verify_restore(plan, SNAP_BYTES, cap)
+
+
+# ================================================================ round 4: one offline transcript (R3-01/02/03/05)
+def test_transcript_failed_smoke_interrupted_apply_and_restart_during_teardown(plan, pre):
+    """One run, end to end, offline: Studio is switched, the first smoke fails, a retried apps apply is
+    interrupted (intent journaled, no outcome), the runner restarts, reconciles, rolls back to the old path,
+    passes teardown-ready, restarts again after the group is deleted, and verify-gone completes."""
+    switch = {"from": SNAPSHOT["studioOrigin"], "to": f"https://{FQDN}"}
+    head = forward_steps(plan, "studio-switch")  # smoke never journaled a PASS
+    crashed = head + [("apps-apply", "intent", "2026-12-04T09:50:00Z", None, {})]
+    # 1. Restart with an apply in flight: no gate, so old intake stays fenced.
+    public_steps = crashed + rollback_steps("public-restore")
+    public0 = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored", steps=public_steps)))
+    with pytest.raises(m.Refused, match="in flight|open"):
+        m.gate_old_intake(plan, public0, {"journal": journal(*public_steps),
+                                                     "writer": quiesce_capture(plan, steps=public_steps)})
+    # 2. The runner reconciles the interrupted apply from a fresh read (outcome unknown), then rolls back.
+    healed = crashed + [("apps-apply", "done", "2026-12-04T11:58:00Z", "unknown", {})]
+    steps = healed + rollback_steps("public-restore")
+    public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored", steps=steps)))
+    gate = r_gate(plan, public, steps)
+    full = healed + rollback_steps()
+    proven = healed + rollback_steps("old-path-proof")
+    cap = restore_capture(plan, "old-path-proven", steps=proven, publicReceipt=public, gateReceipt=gate)
+    cap["readback"]["studioOrigin"] = switch["to"]  # still where the journal left it
+    old = stamp(m.verify_restore(plan, SNAP_BYTES, cap))
+    studio = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "studio-restored", steps=full,
+                                                                      oldPathReceipt=old)))
+    # 3. Teardown-ready, then a restart after the group was deleted: principals from the persisted receipt.
+    tear = tear_capture(plan)
+    tear["journal"] = journal(*full)
+    first = tear_receipt(plan, pre, studio, tear)
+    assert first["identityStatus"] == PIDS and first["heldForOwner"]
+    again = empty_window(plan, tear_capture(plan))
+    again.update(journal=journal(*full), principalRecord=first, windowGroupReadback=rb(404, "ResourceGroupNotFound"),
+                 identities=identities(plan, "absent", code="ResourceGroupNotFound"))
+    again["children"]["parents"] = {p: rb(404, "ResourceGroupNotFound") for p in m._parents(plan)}
+    second = stamp(m.teardown_ready(plan, pre, studio, again))
+    assert second["deleteInOrder"] == [] and second["identityStatus"] == PIDS
+    gone = gone_capture(plan)
+    gone["journal"] = journal(*full)
+    assert m.verify_gone(plan, pre, second, gone)["result"] == "PASS"
+
+
+# ================================================================ round 4: one mutation per R3 Medium
+def _network_case(plan, mutate):
+    w = network_whatif(plan)
+    rows = {c["resourceId"]: c for c in w["changes"]}
+    if mutate == "region":
+        rows[plan["top"]["nat"]]["after"]["location"] = "westus"
+    elif mutate == "dns-zone-regional":
+        rows[plan["zones"]["blob"]]["after"]["location"] = "eastus"
+    elif mutate == "dedicated-profile":
+        rows[plan["top"]["environment"]]["after"]["properties"]["workloadProfiles"].append(
+            {"name": "D4", "workloadProfileType": "D4"})
+    elif mutate == "logs-elsewhere":
+        rows[plan["top"]["environment"]]["after"]["properties"]["appLogsConfiguration"] = {"destination": "azure-monitor"}
+    elif mutate == "nat-other-ip":
+        rows[plan["top"]["nat"]]["after"]["properties"]["publicIpAddresses"] = [{"id": plan["top"]["natIp"] + "x"}]
+    elif mutate == "ip-dynamic":
+        rows[plan["top"]["natIp"]]["after"]["properties"]["publicIPAllocationMethod"] = "Dynamic"
+    elif mutate == "complete-mode":
+        w["request"]["mode"] = "Complete"
+    elif mutate == "other-deployment":
+        w["request"]["deploymentId"] = w["request"]["deploymentId"] + "-2"
+    elif mutate == "no-request":
+        del w["request"]
+    return w
+
+
+@pytest.mark.parametrize("mutate", ["region", "dns-zone-regional", "dedicated-profile", "logs-elsewhere",
+                                    "nat-other-ip", "ip-dynamic", "complete-mode", "other-deployment", "no-request"])
+def test_r3_06_network_preview_pins_and_provenance(plan, mutate):
+    with pytest.raises(m.Refused):
+        m.check_whatif_network(plan, _network_case(plan, mutate), TPL, PAR)
+
+
+@pytest.mark.parametrize("mutate", ["scope-elsewhere", "other-bytes", "apply-other-request"])
+def test_r3_06_roles_preview_scope_and_apply_request(plan, mutate):
+    w = roles_whatif(plan)
+    if mutate == "scope-elsewhere":
+        w["changes"][0]["after"]["properties"]["scope"] = f"/subscriptions/{SUB}/resourceGroups/rg-other"
+    elif mutate == "other-bytes":
+        w["request"]["templateSha256"] = "0" * 64
+    if mutate != "apply-other-request":
+        with pytest.raises(m.Refused):
+            m.check_whatif_roles(plan, r_network(plan), w, RTPL, RPAR)
+        return
+    cap = roles_capture(plan)
+    cap["applyRequest"] = dict(cap["applyRequest"], mode="Complete")
+    with pytest.raises(m.Refused):
+        m.verify_roles(plan, r_network(plan), r_whatif_roles(plan), RTPL, RPAR, cap)
+
+
+@pytest.mark.parametrize("mutate", ["transport-http2", "cors-methods", "cors-max-age", "min-replicas", "max-replicas",
+                                    "job-timeout", "after-stop-time"])
+def test_r3_07_r3_11_full_stage_profile_and_stop_time(plan, mutate):
+    cap = full_capture(plan)
+    api = cap["apps"][plan["apps"]["api"]]["properties"]
+    job = cap["apps"][plan["apps"]["worker"]]["properties"]
+    ingress = api["configuration"]["ingress"]
+    if mutate == "transport-http2":
+        ingress["transport"] = "http2"
+    elif mutate == "cors-methods":
+        ingress["corsPolicy"]["allowedMethods"].append("DELETE")
+    elif mutate == "cors-max-age":
+        ingress["corsPolicy"]["maxAge"] = 86400
+    elif mutate == "min-replicas":
+        api["template"]["scale"]["minReplicas"] = 1  # always-on spend under D32
+    elif mutate == "max-replicas":
+        api["template"]["scale"]["maxReplicas"] = 5
+    elif mutate == "job-timeout":
+        job["configuration"]["replicaTimeout"] = 7200
+    else:
+        cap["observedAtUtc"] = "2026-12-04T21:30:00Z"  # D70: after stopNewWorkUtc (21:00)
+    with pytest.raises(m.Refused):
+        m.verify_full(plan, r_roles(plan), cap)
+
+
+@pytest.mark.parametrize("mutate", ["download-before-complete", "complete-before-create", "two-projects"])
+def test_r3_08_smoke_journey_is_ordered(plan, mutate):
+    s = smoke(plan)
+    by = {r["name"]: r for r in s["rows"]}
+    if mutate == "download-before-complete":
+        by["studio-download"]["atUtc"] = "2026-12-04T10:00:30Z"
+    elif mutate == "complete-before-create":
+        by["studio-job-complete"]["atUtc"] = "2026-12-04T09:59:00Z"
+    else:
+        by["studio-download"]["projectId"] = "project-2"
+    with pytest.raises(m.Refused):
+        m.verify_smoke(plan, r_full(plan), s)
+
+
+@pytest.mark.parametrize("mutate", ["row-outside-execution", "execution-running", "wrong-principal", "wrong-scope",
+                                    "vault-404", "acr-200-with-denial-text", "outside-other-fixture",
+                                    "outside-other-identity"])
+def test_r3_09_probe_binding(plan, mutate):
+    p, o = probe(plan), outside(plan)
+    inside = next(r for r in p["results"] if r["kind"] == "op" and r["outcome"] == "ok" and r["dependency"] != "vault")
+    if mutate == "row-outside-execution":
+        inside["atUtc"] = "2026-12-04T11:20:00Z"
+    elif mutate == "execution-running":
+        p["execution"]["properties"]["status"] = "Running"
+    elif mutate == "wrong-principal":
+        inside["principal"] = "bbbbbbbb-0000-0000-0000-000000000009"
+    elif mutate == "wrong-scope":
+        inside["scope"] = plan["protected"]["storage"]
+    elif mutate == "vault-404":
+        next(r for r in o["before"] if r["dependency"] == "vault")["httpStatus"] = 404
+    elif mutate == "acr-200-with-denial-text":
+        next(r for r in o["after"] if r["dependency"] == "registry")["httpStatus"] = 200
+    elif mutate == "outside-other-fixture":
+        next(r for r in o["after"] if r["dependency"] == "blob")["fixture"] = "other/blob.txt"
+    else:
+        next(r for r in o["before"] if r["dependency"] == "table")["identity"] = "anonymous"
+    with pytest.raises(m.Refused):
+        m.verify_probe(plan, *probe_args(plan), p, o)
+
+
+@pytest.mark.parametrize("mutate", ["non-json", "route-flag-yes", "ingress-not-dict", "pna-odd", "sku-missing"])
+def test_r3_04_preflight_validates_the_snapshot(plan, mutate):
+    snap = copy.deepcopy(SNAPSHOT)
+    if mutate == "non-json":
+        data = b"not json"
+    else:
+        if mutate == "route-flag-yes":
+            snap["oldApi"]["routeFlags"]["ENABLE_VIDEO_DOWNLOADS"] = "yes"
+        elif mutate == "ingress-not-dict":
+            snap["oldApi"]["ingress"] = "external"
+        elif mutate == "pna-odd":
+            snap["storage"]["publicNetworkAccess"] = "SecuredByPerimeter"
+        else:
+            del snap["registry"]["sku"]
+        data = json.dumps(snap).encode()
+    with pytest.raises(m.Refused):
+        p = m.build_plan(SUB, END, inputs(snapshot_bytes=data), run_id=RUN, now=NOW)
+        m.preflight(p, data, pre_capture(p))
