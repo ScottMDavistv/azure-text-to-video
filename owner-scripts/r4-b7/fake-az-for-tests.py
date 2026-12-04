@@ -56,6 +56,32 @@ elif args[:3] == ['role', 'assignment', 'delete']:
         if f.startswith('arm-after-delete='): open(D + '/after-delete', 'w').write(f.split('=', 1)[1])
     if not fault('delete-noop'):
         st = [r for r in st if r['id'] != opt('--ids')]; save()
+elif args[:3] == ['storage', 'container-rm', 'exists']:
+    print('true' if os.path.exists(D + '/container.json') else 'false')
+elif args[:3] == ['storage', 'container-rm', 'create']:
+    if fault('container-public'): pa = 'Blob'
+    else: pa = 'None' if opt('--public-access') == 'off' else 'Blob'
+    json.dump({'id': '/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/sttextvideo1794671698/blobServices/default/containers/' + opt('--name'),
+               'name': opt('--name'), 'publicAccess': pa}, open(D + '/container.json', 'w')); print('{}')
+elif args[:3] == ['storage', 'container-rm', 'show']:
+    if not os.path.exists(D + '/container.json'): sys.exit(3)
+    print(open(D + '/container.json').read())
+elif args[:2] == ['storage', 'blob']:
+    B = D + '/blobs'; os.makedirs(B, exist_ok=True)
+    key = opt('--name').replace('/', '%2F'); path = B + '/' + key
+    if args[2] == 'exists': print('true' if os.path.exists(path) else 'false')
+    elif args[2] == 'upload':
+        if fault('upload-fail'): sys.exit(1)
+        if os.path.exists(path) and opt('--overwrite') != 'true': sys.exit(4)
+        data = open(opt('--file'), 'rb').read()
+        if fault('upload-corrupt'): data = data + b'x'
+        open(path, 'wb').write(data); open(D + '/uploads', 'a').write(opt('--name') + '\n')
+    elif args[2] == 'download':
+        if not os.path.exists(path): sys.exit(5)
+        open(opt('--file'), 'wb').write(open(path, 'rb').read())
+    elif args[2] == 'delete':
+        open(D + '/blob-deleted', 'a').write(opt('--name') + '\n'); sys.exit(6)
+    else: sys.exit(2)
 elif args[:2] == ['account', 'get-access-token']:
     b = lambda d: base64.urlsafe_b64encode(json.dumps(d).encode()).decode().rstrip('=')
     t = b({'alg': 'none'}) + '.' + b({'oid': OWNER, 'tid': T}) + '.sig'

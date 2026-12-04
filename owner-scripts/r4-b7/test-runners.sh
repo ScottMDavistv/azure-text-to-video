@@ -14,7 +14,7 @@ pass=0; fail=0
 mkdir -p $D; chmod 777 $D
 cp /tmp/b7tls/ca.crt /usr/local/share/ca-certificates/b7-test-ca.crt 2>/dev/null && update-ca-certificates >/dev/null 2>&1
 reset() {
-  rm -rf "$H/r4-b7" "$H/r4-b7-reader" "$H/.r4-b7-window.lock" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn" "$D/arm-calls" "$D/after-delete"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
+  rm -rf "$H/r4-b7" "$H/r4-b7-reader" "$H/r4-ev" "$D/container.json" "$D/blobs" "$D/uploads" "$D/blob-deleted" "$H/.r4-b7-window.lock" "$D/state.json" "$D/roles.json" "$D/faults" "$D/loggedin" "$D/e" "$D/calls" "$D/deleted-marker" "$D/warn" "$D/arm-calls" "$D/after-delete"; mkdir -p "$H" "$D/e"; chown b7test "$H" "$D/e"; touch "$D/loggedin"
   /usr/bin/python3 - "$A" <<'P'
 import json,sys
 A=sys.argv[1]
@@ -325,6 +325,51 @@ res=$(cat $D/e/b7-playback-result.json 2>/dev/null)
 check "P6 with the planned reader window: the pinned CLI runs and is not a PASS offline (storage unreachable)" '[[ "$out" == *"== playback check (A12"* ]] && [[ "$res" == *"\"result\": \"UNVERIFIED\""* ]] && [[ "$out" == *"rc=78"* ]]'
 check "P6 no write by the playback step: the reader receipt is unchanged and no writer state exists" '[ -f $H/r4-b7-reader/role-receipt.json ] && [ ! -f $H/r4-b7/role-receipt.json ]'
 role remove-reader >/dev/null
+
+# --- D61 (v1): ev-role.sh / ev-upload.sh, the r3-evidence upload window -------------------------------
+EVC=$A/blobServices/default/containers/r3-evidence
+rm -rf $D/r3ev && cp -r /home/claude/r3ev $D/r3ev && chown -R b7test $D/r3ev
+evrole() { timeout 300 runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/ev-role.sh "$@" 2>&1; echo "rc=$?"; }
+ev() { timeout 600 runuser -u b7test -- env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /bin/bash --noprofile --norc /home/claude/b7/ev-upload.sh "$@" </dev/null 2>&1; echo "rc=$?"; }
+n_blobs() { ls $D/blobs 2>/dev/null | wc -l; }
+n_up() { [ -f $D/uploads ] && wc -l < $D/uploads || echo 0; }
+evgrant() { role define >/dev/null; evrole grant $D/e 1 "$1" >/dev/null; }
+G1=aaaaaaaa-1111-4222-8333-444444444444
+reset; out=$(ev container $D/e)
+check "E1 container absent: created with public access off, verified by exact ID" '[[ "$out" == *"container created"* ]] && [[ "$out" == *"container: private, exact ID"* ]] && [[ "$out" == *"rc=0"* ]] && grep -q "container-rm create.*--public-access off" $D/calls'
+out=$(ev container $D/e)
+check "E2 container present: not changed (no create), still verified" '[[ "$out" == *"not changed"* ]] && [[ "$out" == *"rc=0"* ]] && [ "$(grep -c "container-rm create" $D/calls)" = 1 ]'
+reset; faults container-public; out=$(ev container $D/e)
+check "E3 a public container is refused" '[[ "$out" == *"not the private r3-evidence container"* ]] && [[ "$out" == *"rc=78"* ]]'
+reset; ev container $D/e >/dev/null; role define >/dev/null; out=$(evrole grant $D/e 1 $G1)
+rid=$(/usr/bin/python3 -c "import json;print(json.load(open('$H/r4-ev/role-receipt.json'))['id'])" 2>/dev/null)
+check "E4 evidence grant: writer role on r3-evidence only, receipt in ~/r4-ev, planned GUID, B7 state untouched" '[[ "$out" == *"rc=0"* ]] && [ "$rid" = "$EVC/providers/Microsoft.Authorization/roleAssignments/$G1" ] && [ ! -f $H/r4-b7/role-receipt.json ] && [ ! -f $H/r4-b7-reader/role-receipt.json ]'
+reset; role define-reader >/dev/null; roleh grant-reader 1 >/dev/null; ev container $D/e >/dev/null; role define >/dev/null; out=$(evrole grant $D/e 1 $G1)
+check "E5 an evidence grant is refused while a B7 reader receipt is open" '[[ "$out" == *"unresolved window receipt exists"* ]] && [[ "$out" == *"rc=78"* ]] && [ ! -f $H/r4-ev/role-receipt.json ]'
+role remove-reader >/dev/null
+reset; ev container $D/e >/dev/null; out=$(ev upload $D/r3ev $D/e $G1)
+check "E6 upload without the evidence grant stops before any blob call" '[[ "$out" == *"needs the active evidence window grant"* ]] && [ "$(n_blobs)" = 0 ] && ! grep -q "storage blob" $D/calls'
+reset; ev container $D/e >/dev/null; evgrant $G1; out=$(ev upload $D/r3ev $D/e 11111111-1111-4111-8111-111111111111)
+check "E7 upload refuses a grant this window did not plan" '[[ "$out" == *"not the one this window planned"* ]] && [ "$(n_blobs)" = 0 ]'
+out=$(ev upload $D/r3ev $D/e $G1); res=$(cat $D/e/ev-upload-result.json 2>/dev/null)
+check "E8 upload: 69 blobs uploaded with --overwrite false, all read back and matched, PASS" '[[ "$out" == *"rc=0"* ]] && [ "$(n_blobs)" = 69 ] && [ "$(n_up)" = 69 ] && [[ "$res" == *"\"result\": \"PASS\""* ]] && [ "$(grep -c "storage blob upload.*--overwrite false" $D/calls)" = 69 ] && [ ! -f $D/blob-deleted ]'
+check "E8 blob names are the manifest paths with /, plus SHA256SUMS.txt" '[ -f "$D/blobs/claim%2Fa10-paid-attempt.json" ] && [ -f $D/blobs/SHA256SUMS.txt ] && [ -f $D/blobs/r3-a10-paid-bedab896.mp4 ]'
+out=$(ev upload $D/r3ev $D/e $G1); res=$(cat $D/e/ev-upload-result.json)
+check "E9 a rerun uploads nothing: 69 present and matching, PASS" '[[ "$out" == *"rc=0"* ]] && [ "$(n_up)" = 69 ] && [[ "$res" == *"\"presentMatching\": 69"* ]]'
+printf 'x' >> "$D/blobs/table-job.json"; before=$(sha256sum "$D/blobs/table-job.json"); out=$(ev upload $D/r3ev $D/e $G1)
+check "E10 an existing blob that differs stops the window and is never overwritten" '[[ "$out" == *"differs from the manifest; nothing overwritten"* ]] && [[ "$out" == *"rc=78"* ]] && [ "$(sha256sum "$D/blobs/table-job.json")" = "$before" ]'
+reset; ev container $D/e >/dev/null; evgrant $G1; printf 'x' >> $D/r3ev/table-job.json; out=$(ev upload $D/r3ev $D/e $G1)
+check "E11 a changed local file stops before any upload" '[[ "$out" == *"does not match the manifest"* ]] && [ "$(n_blobs)" = 0 ]'
+rm -rf $D/r3ev && cp -r /home/claude/r3ev $D/r3ev && chown -R b7test $D/r3ev
+reset; ev container $D/e >/dev/null; evgrant $G1; echo extra > $D/r3ev/extra.txt; chown b7test $D/r3ev/extra.txt; out=$(ev upload $D/r3ev $D/e $G1)
+check "E12 an extra local file stops before any upload" '[[ "$out" == *"extra: ['"'"'extra.txt'"'"']"* ]] && [ "$(n_blobs)" = 0 ]'
+rm -f $D/r3ev/extra.txt
+reset; ev container $D/e >/dev/null; evgrant $G1; faults upload-corrupt; out=$(ev upload $D/r3ev $D/e $G1); res=$(cat $D/e/ev-upload-result.json 2>/dev/null)
+check "E13 a blob that reads back differently is a FAIL (exit 78), never a PASS" '[[ "$out" == *"rc=78"* ]] && [[ "$res" == *"\"result\": \"FAIL\""* ]] && [[ "$res" == *"DIFFERS"* ]]'
+reset; ev container $D/e >/dev/null; evgrant $G1; out=$(evrole remove $D/e $G1)
+check "E14 remove deletes the exact evidence grant and writes its closure record; B7 state untouched" '[[ "$out" == *"rc=0"* ]] && [ ! -f $H/r4-ev/role-receipt.json ] && [ -f $D/e/b7-role-receipt-closed.json ] && [ ! -f $H/r4-b7-reader/role-receipt.json ]'
+out=$(evrole define $D/e)
+check "E15 ev-role has no define mode (the writer role must already exist)" '[[ "$out" == *"mode must be show, grant or remove"* ]] && [[ "$out" == *"rc=78"* ]]'
 
 echo "TOTAL pass=$pass fail=$fail"
 [ "$fail" = 0 ]   # Low (review 1): any failed assertion makes the suite exit nonzero

@@ -182,3 +182,13 @@
 - **0025:** the hold message says never repeat the settlement command; reconcile read-only.
 - **New: 0026 (A12, read-only)** `0026-r4-a12-playback-window.ps1 -Approve PLAYBACK-A10-WINDOW`: define/verify reader → grant reader (planned GUID) → `b7-playback.sh` (job row, intent, settlement receipt, private download + hash + one-clip validation, anonymous GET refused) → remove always. `b7-wsl.sh` is unchanged.
 - **Harness:** `r4-a12-playback-mocktest` (27 cases); `test-runners.sh` adds P1–P6 for `b7-playback.sh`.
+
+## v17: D61 / Q-C evidence upload window (0027), built, not run
+- **`0027-r4-r3-evidence-upload-window.ps1 -Approve UPLOAD-R3-EVIDENCE-WINDOW`** (one command):
+  1. **container:** `r3-evidence` is created with public access off only if absent, then verified private by exact ID. It is never changed or deleted.
+  2. **grant:** the existing writer role (blob read/write/add, no delete) on `r3-evidence` only, deadline-conditioned, with the planned GUID recorded before the grant.
+  3. **upload:** the local set must match the A18-pinned manifest (`9143bb2d…4e3e`, 68 files, nothing extra). The upload uses `--overwrite false`, and an existing blob must already match. All 69 blobs are then read back in full and compared.
+  4. **remove:** always, by exact ID.
+- **`ev-role.sh`** is `b7-role.sh` v15 with the scope, state folder and cross-window check overridden after sourcing the unchanged `b7-common.sh`, and no define mode. **`ev-upload.sh`** holds the container and upload modes. Both share `~/.r4-b7-window.lock`. An evidence grant is refused while any B7 receipt is open.
+- **Tests:** `test-runners.sh` E1–E15 (the fake az adds container and blob commands); PC harness `r4-r3-evidence-mocktest` 28/28.
+- **Residual:** `b7-role.sh` (unchanged, pinned) does not look at `~/r4-ev`, so a B7 grant is not refused while an evidence receipt is open. The shared lock still serializes every step, and the windows are run one at a time by Scott.
