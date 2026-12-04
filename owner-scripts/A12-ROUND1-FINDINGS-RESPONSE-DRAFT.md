@@ -1,6 +1,6 @@
 # Release 4 · A12 (0026) round 1: findings response (Lane 1)
 
-Backend `claude/r4-a20-settle` **40b8e94**; owner scripts `claude/r4-b7-owner-scripts` **SCRIPTS_SHA**; bundle `r4-b7-backend-40b8e94.tar.gz` sha256 `3f40a28240fbf7aff6bc0f2cd1810e176ead6543100af45ae3f7b783a2233e05`.
+Backend `claude/r4-a20-settle` **233b8db** (code as at `40b8e94`; `233b8db` adds only the D117 test fix below); owner scripts `claude/r4-b7-owner-scripts` **f937899** (scripts reviewed; later commits touch only this document); bundle `r4-b7-backend-40b8e94.tar.gz` sha256 `3f40a28240fbf7aff6bc0f2cd1810e176ead6543100af45ae3f7b783a2233e05`. A bundle built from `233b8db` is byte-identical (it carries no tests), so the 0026 pins are unchanged.
 
 ## Where things stand
 - 0025 has settled live once (D99, run `a20-settle-20261204-182321-b3aebfc5`) and **will not run again**. Its pinned shell scripts changed in this round, so it now refuses to start.
@@ -87,10 +87,17 @@ Q1 (where the D99 check lives): **in 0026**, in the reviewed check, so the readb
 
 ## Evidence in this packet
 - Backend full suite at `40b8e94`: see `evidence/backend-full-suite-40b8e94.txt`. The one environment-dependent test, which shells out to `/usr/bin/az`, is run separately because the runner sandbox replaces az.
-- `evidence/test-runners-SCRIPTS_SHA.txt`.
+- `evidence/test-runners-f937899.txt` (150/150).
 - PC A12 harness (Windows PowerShell 5.1, via the watcher): `evidence/a12-harness-40b8e94.txt`.
 
 ## Questions
 1. Is the D99 attribution (four stamps inside the run window, with one audit row and one guard row) sufficient to call the D99 ledger write independently verified, once 0026 PASSes live?
 2. Does any change in this round reach a write, a Fal call or a grant left behind in 0026?
 3. Is 0026 at this pin acceptable to offer Scott for its single live run?
+
+## Added on resume (D117, 15:20 MT)
+- `test_settle_key_entry.py::test_production_deps_never_touch_the_environment` no longer reaches a real Azure sign-in.
+  - It replaces `one_clip_collect_cli.owner_file_deps` and makes any `subprocess.Popen` fail the test.
+  - It checks that the approved owner OID was requested, `pinned_event is True` and `session.trust_env is False`.
+  - It passes with no `az` on PATH (38/38 in the file).
+- The full backend suite at `40b8e94` was 2183 passed, 85 skipped. This test was deselected there and now passes on its own.
