@@ -396,8 +396,9 @@ class _Rewrite:
     """Inner transport for the production client: rewrites the account URL to the loopback server."""
 
     def __init__(self, port):
-        from azure.core.pipeline.transport import RequestsTransport
-        self.real = RequestsTransport()
+        from deadline_send import GatedRequestsTransport
+        self.real = GatedRequestsTransport()      # round 9: the production inner transport (first-write gate)
+        self.gated_inner = self.real
         self.port = port
 
     def __enter__(self):
@@ -544,9 +545,9 @@ def test_a_transmission_paused_before_admission_never_sends_after_the_fence(monk
         table = _client(server)
         real = ds.DeadlineSend._transmit
 
-        def late(self, send, kwargs):
+        def late(self, send, kwargs, *rest):
             time.sleep(3.0)                               # the worker is still before admission at the cutoff
-            return real(self, send, kwargs)
+            return real(self, send, kwargs, *rest)
         monkeypatch.setattr(ds.DeadlineSend, '_transmit', late)
         guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.5))
         start = time.monotonic()
@@ -559,8 +560,11 @@ def test_a_transmission_paused_before_admission_never_sends_after_the_fence(monk
         server.close()
 
 
-def test_a_transmission_admitted_before_the_fence_is_uncertain(monkeypatch):
-    from deadline_send import DeadlineSend, SentUncertain
+def test_a_transmission_admitted_but_not_yet_writing_at_the_fence_is_not_sent(monkeypatch):
+    """Round 9 (review 8): admission is no longer the write boundary for the production transport. A write
+    admitted but stalled before its first request byte at the cutoff is NOT SENT, and when it resumes the
+    first-write gate refuses it (round 8 reported this case conservatively uncertain)."""
+    from deadline_send import DeadlineSend, NotSent
     from azure.data.tables import UpdateMode
     server = _Server('stall')
     try:
@@ -569,13 +573,15 @@ def test_a_transmission_admitted_before_the_fence_is_uncertain(monkeypatch):
         real = inner.send
 
         def slow_connect(request, **kw):
-            time.sleep(3.0)                               # admitted, then slow before bytes leave
+            time.sleep(3.0)                               # admitted, then slow before any byte leaves
             return real(request, **kw)
         monkeypatch.setattr(inner, 'send', slow_connect)
         guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.5))
-        with pytest.raises(SentUncertain):
+        with pytest.raises(NotSent):
             guard.call(lambda **o: table.update_entity({'PartitionKey': 'p', 'RowKey': 'r'}, mode=UpdateMode.REPLACE, **o))
-        assert guard.sent is True
+        assert guard.sent is True and guard.written is False and guard.fenced is True
+        time.sleep(1.5)
+        assert server.requests == []                      # the resumed write was refused at its first byte
     finally:
         server.close()
 

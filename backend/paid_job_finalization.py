@@ -104,16 +104,16 @@ def finalize_paid_job(*, job_id, jobs_table, finance_table, submission_table, ex
         mark("uncertain")
         raise FinalizationUncertain("Completion sent; outcome unknown at the deadline; reconcile read-only") from exc
     except HttpResponseError as exc:
-        if guard.sent and getattr(exc, "status_code", None) == 412:
+        if guard.written and getattr(exc, "status_code", None) == 412:
             mark("rejected")
             raise FinalizationBlocked("Concurrent completion; reread before retry") from exc
-        if not guard.sent:
+        if not guard.written:
             mark("not_sent")
             raise FinalizationBlocked("Completion not sent") from exc
         mark("uncertain")
         raise FinalizationUncertain("Completion sent; outcome ambiguous; reconcile read-only") from exc
     except BaseException as exc:
-        if guard.sent:
+        if guard.written:
             mark("uncertain")
             if isinstance(exc, Exception):
                 raise FinalizationUncertain("Completion sent; acknowledgement lost; reconcile read-only") from exc

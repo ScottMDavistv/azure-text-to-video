@@ -21,9 +21,20 @@ Outcomes (on_phase reports 'sending' at admission, inside the state lock):
   NotSent         definitely not sent (refused, fenced first, or failed before admission);
   SentUncertain   the deadline passed after a possible send -- the worker's late outcome is never used;
   any other exception after admission is re-raised with .dispatched = True for the caller to classify.
-Residual (stated): an admitted send needs at least MIN_SEND_SECONDS left and connects within the time left
-minus CONNECT_MARGIN_SECONDS; its first byte could follow the cutoff only if the sending thread stalls for
-more than that margin between connecting and writing. Such a send is reported uncertain, never applied.
+Round 9 (review 8):
+  - THE FIRST-WRITE GATE. The production transport (GatedRequestsTransport) sends through urllib3 connections
+    whose send() -- the one path every request byte takes -- re-checks the guard AFTER name resolution and
+    connection setup and immediately before the first request byte: under the state lock it refuses if the
+    caller has fenced, if another connection already carried this write, or if fewer than MIN_WRITE_SECONDS
+    remain on the monotonic deadline; otherwise it marks the write `written` (on_phase('sending')) and writes.
+    A DNS or connect stall therefore can never be followed by a write after the fence or the cutoff.
+  - `written` (bytes may have left) is what decides uncertain; `sent` only means admitted (one admission,
+    ever). A transport without the gate (test fakes, a custom inner transport) is treated conservatively:
+    admission counts as written.
+  - fence on EVERY exceptional exit, from worker start through result collection (Ctrl-C included); the
+    fence is taken under the state lock, so after it `written` is final and no later write can start.
+  - late results are rejected: the worker records its completion on the monotonic clock; a result (value or
+    error) that completed after the cutoff is never used -- uncertain if written, otherwise not sent.
 """
 import threading
 import time
@@ -34,6 +45,9 @@ from azure.core.pipeline.transport import HttpTransport
 
 MIN_SEND_SECONDS = 2.0
 CONNECT_MARGIN_SECONDS = 1.0
+MIN_WRITE_SECONDS = 1.0       # round 9: time that must remain at the first request byte
+
+_ACTIVE = threading.local()   # the guard whose admitted transmission runs on this thread
 
 
 class NotSent(RuntimeError):
@@ -58,16 +72,19 @@ class DeadlineSend:
         self.on_phase = on_phase if callable(on_phase) else (lambda phase: None)
         self._lock = threading.Lock()             # state
         self._io = threading.Lock()               # held for the whole admitted transmission
-        self.sent = False
+        self.sent = False                         # admitted (at most once)
+        self.written = False                      # request bytes may have left (decides uncertain)
         self.fenced = False
         self.dispatches = 0
+        self._gated = False
+        self._end = None                          # monotonic cutoff, set by call()
 
     def remaining(self):
         if self.deadline is None:
             return float('inf')                   # no approved window: single send, SDK timeouts
         return (self.deadline - self.clock()).total_seconds()
 
-    def _admit(self, kwargs):
+    def _admit(self, kwargs, gated=False):
         """Under the state lock: the one admission decision. Sets the transport timeouts in kwargs."""
         with self._lock:
             self.dispatches += 1
@@ -82,17 +99,44 @@ class DeadlineSend:
                 kwargs['connection_timeout'] = min(30.0, left - CONNECT_MARGIN_SECONDS)
                 kwargs['read_timeout'] = min(30.0, left)
             self.sent = True
-            self.on_phase('sending')              # inside the lock: never "sent" without the phase
+            self._gated = gated
+            if not gated:                         # no first-write gate: admission is the write boundary
+                self.written = True
+                self.on_phase('sending')          # inside the lock: never "written" without the phase
 
-    def _transmit(self, send, kwargs):
-        """Called by GuardTransport: admission and transmission under the I/O lock."""
+    def _left_monotonic(self):
+        return float('inf') if self._end is None else self._end - self.monotonic()
+
+    def first_write(self):
+        """Called by a gated connection immediately before its first request byte (after DNS, TCP and TLS).
+        Raises _Refused unless the write may start now; otherwise marks it written under the state lock."""
+        with self._lock:
+            if self.fenced:
+                raise _Refused('fenced before the first request byte; nothing written')
+            if self.written:
+                raise _Refused('a second connection for this write refused')
+            if not self.sent:
+                raise _Refused('write gate reached without admission')
+            if min(self.remaining(), self._left_monotonic()) < MIN_WRITE_SECONDS:
+                raise _Refused('not enough time left to write; nothing written')
+            self.written = True
+            self.on_phase('sending')
+
+    def _transmit(self, send, kwargs, gated=False):
+        """Called by GuardTransport: admission and transmission under the I/O lock. With a gated transport
+        the connection's first-write gate finds this guard through a thread-local."""
         if not self._io.acquire(blocking=False):
             with self._lock:
                 self.dispatches += 1
-            raise _Refused('another transmission or the fence holds this write')
+            raise _Refused('another transmission holds this write')
         try:
-            self._admit(kwargs)
-            return send(kwargs)
+            self._admit(kwargs, gated)
+            previous = getattr(_ACTIVE, 'guard', None)
+            _ACTIVE.guard = self if gated else None
+            try:
+                return send(kwargs)
+            finally:
+                _ACTIVE.guard = previous
         finally:
             self._io.release()
 
@@ -108,23 +152,20 @@ class DeadlineSend:
                 'raw_request_hook': self._policy_ran}
 
     def _fence(self):
-        """At the cutoff (or on interruption): True if a transmission may be in progress or done."""
-        got = self._io.acquire(blocking=False)
-        try:
-            with self._lock:
-                self.fenced = True
-                return self.sent or not got
-        finally:
-            if got:
-                self._io.release()
+        """At the cutoff, on a late result, or on any interruption: after this no admission and no first
+        write can start. Returns True if request bytes may have left (decided under the state lock)."""
+        with self._lock:
+            self.fenced = True
+            return self.written
 
     def call(self, fn):
         """fn(**options) performs the one SDK write. Returns its result, or raises NotSent /
-        SentUncertain / the SDK's exception (with .dispatched set)."""
+        SentUncertain / the SDK's exception (with .dispatched = whether bytes may have left)."""
         left = self.remaining()
         if left < MIN_SEND_SECONDS:
             raise NotSent('not enough time left to send')
         end = None if self.deadline is None else self.monotonic() + left
+        self._end = end
         result = {}
 
         def work():
@@ -132,9 +173,12 @@ class DeadlineSend:
                 result['value'] = fn(**self.options())
             except BaseException as exc:          # surfaced to the caller below
                 result['error'] = exc
-        worker = threading.Thread(target=work, name='deadline-send', daemon=True)
-        worker.start()
+            finally:
+                result['done'] = self.monotonic()
+        late = False
         try:
+            worker = threading.Thread(target=work, name='deadline-send', daemon=True)
+            worker.start()
             while worker.is_alive():
                 if end is None:
                     worker.join(0.25)
@@ -143,21 +187,26 @@ class DeadlineSend:
                 if wait <= 0:
                     break
                 worker.join(min(wait, 0.25))      # short slices keep Ctrl-C responsive
+            late = worker.is_alive() or (end is not None and result.get('done', end + 1) > end)
+            if late:
+                if self._fence():
+                    raise SentUncertain('deadline passed after a possible send; a late result is never used')
+                raise NotSent('deadline passed before any request byte; fenced')
+        except (NotSent, SentUncertain):
+            raise
         except BaseException:
-            self._fence()
-            raise                                 # the caller reports the tracked phase ('sending' if sent)
-        if worker.is_alive():                     # only with a deadline
-            if self._fence():
-                raise SentUncertain('deadline passed after a possible send')
-            raise NotSent('deadline passed before admission; fenced')
+            self._fence()                         # any interruption: fence first, then report the tracked phase
+            raise
         error = result.get('error')
         if error is None:
             return result.get('value')
         refused = _find(error, _Refused)
-        if refused is not None and not self.sent:
+        if refused is not None and not self.written:
             raise NotSent(str(refused)) from None
+        if not self.written:
+            raise NotSent('failed before any request byte: %s' % type(error).__name__) from error
         try:
-            error.dispatched = self.sent
+            error.dispatched = True
         except Exception:
             pass
         raise error
@@ -183,10 +232,7 @@ class GuardTransport(HttpTransport):
     network I/O, and sent while the guard's I/O lock is held. Other requests pass through unchanged."""
 
     def __init__(self, inner=None):
-        if inner is None:
-            from azure.core.pipeline.transport import RequestsTransport
-            inner = RequestsTransport()
-        self._inner = inner
+        self._inner = GatedRequestsTransport() if inner is None else inner
 
     def __enter__(self):
         self._inner.__enter__()
@@ -205,7 +251,125 @@ class GuardTransport(HttpTransport):
         guard = kwargs.pop('deadline_guard', None)
         if guard is None:
             return self._inner.send(request, **kwargs)
-        return guard._transmit(lambda kw: self._inner.send(request, **kw), kwargs)
+        return guard._transmit(lambda kw: self._inner.send(request, **kw), kwargs, _is_gated(self._inner))
+
+
+# --- round 9 (review 8): the first-write gate in the production transport ---------------------------------
+class _GateMixin:
+    """urllib3 connection: every request byte goes through send(). The first send() of an admitted guarded
+    transmission connects (name resolution, TCP, TLS -- no request bytes) and then asks the guard whether the
+    first request byte may go out. Later send() calls of the same request on the same connection pass."""
+    _gate_guard = None
+
+    def send(self, data):
+        guard = getattr(_ACTIVE, 'guard', None)
+        if guard is not None and self._gate_guard is not guard:
+            if getattr(self, 'sock', None) is None:
+                self.connect()
+            guard.first_write()
+            self._gate_guard = guard
+        return super().send(data)
+
+
+def _gated_pool_classes():
+    from urllib3.connection import HTTPConnection, HTTPSConnection
+    from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
+
+    class GatedHTTPConnection(_GateMixin, HTTPConnection):
+        pass
+
+    class GatedHTTPSConnection(_GateMixin, HTTPSConnection):
+        pass
+
+    class GatedHTTPConnectionPool(HTTPConnectionPool):
+        ConnectionCls = GatedHTTPConnection
+
+    class GatedHTTPSConnectionPool(HTTPSConnectionPool):
+        ConnectionCls = GatedHTTPSConnection
+    return {'http': GatedHTTPConnectionPool, 'https': GatedHTTPSConnectionPool}
+
+
+_POOLS = None
+
+
+def _pools():
+    global _POOLS
+    if _POOLS is None:
+        _POOLS = _gated_pool_classes()
+    return _POOLS
+
+
+def _gated_adapter_class():
+    from requests.adapters import HTTPAdapter
+
+    class GatedAdapter(HTTPAdapter):
+        """Every pool this adapter hands out (direct or through an HTTP(S) proxy) uses gated connections;
+        anything else (a SOCKS proxy, a replaced pool manager) is refused before any network I/O."""
+
+        def init_poolmanager(self, *a, **k):
+            super().init_poolmanager(*a, **k)
+            self.poolmanager.pool_classes_by_scheme = dict(_pools())
+
+        def proxy_manager_for(self, proxy, **kw):
+            manager = super().proxy_manager_for(proxy, **kw)
+            manager.pool_classes_by_scheme = dict(_pools())
+            return manager
+
+        def get_connection_with_tls_context(self, *a, **k):
+            pool = super().get_connection_with_tls_context(*a, **k)
+            if getattr(_ACTIVE, 'guard', None) is not None and not issubclass(pool.ConnectionCls, _GateMixin):
+                raise _Refused('connection pool without the first-write gate')
+            return pool
+    return GatedAdapter
+
+
+def _make_gated_transport_class():
+    from azure.core.pipeline.transport import RequestsTransport
+    from urllib3 import Retry
+    adapter_cls = _gated_adapter_class()
+
+    class GatedRequestsTransport(RequestsTransport):
+        """azure-core's RequestsTransport, but every session it creates (also after close()/open()) mounts
+        only the gated adapter, with retries and redirects disabled exactly as azure-core does. A caller-
+        supplied session is not accepted (it could carry ungated adapters)."""
+
+        def __init__(self, **kwargs):
+            if 'session' in kwargs:
+                raise ValueError('GatedRequestsTransport builds its own session')
+            super().__init__(**kwargs)
+
+        def _init_session(self, session):
+            session.trust_env = self._use_env_settings
+            adapter = adapter_cls(max_retries=Retry(total=False, redirect=False, raise_on_status=False))
+            for scheme in self._protocols:
+                session.mount(scheme, adapter)
+
+        def gated(self):
+            if self.session is None:
+                return True                       # open() will build a gated session
+            adapters = getattr(self.session, 'adapters', {})
+            return bool(adapters) and all(isinstance(a, adapter_cls) for a in adapters.values())
+    return GatedRequestsTransport
+
+
+class _LazyTransportClass:
+    cls = None
+
+
+def GatedRequestsTransport(**kwargs):  # noqa: N802 (a factory that reads like the class)
+    if _LazyTransportClass.cls is None:
+        _LazyTransportClass.cls = _make_gated_transport_class()
+    return _LazyTransportClass.cls(**kwargs)
+
+
+def _is_gated(inner):
+    """True only for a GatedRequestsTransport whose session mounts only gated adapters, or a wrapper that
+    names one as `gated_inner` (test rewrites). Anything else is treated as ungated (conservative)."""
+    cls = _LazyTransportClass.cls
+    if cls is not None and isinstance(inner, cls):
+        return inner.gated()
+    nested = getattr(inner, 'gated_inner', None)
+    return nested is not None and nested is not inner and _is_gated(nested)
 
 
 def guarded_table_client(*, endpoint, table_name, credential, inner_transport=None):

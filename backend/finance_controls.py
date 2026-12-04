@@ -144,7 +144,7 @@ def commit(table, actions, op_id=None, send_guard=None):
     most once and never at or after the window cutoff, and the caller waits no longer than the cutoff:
     not sent -> FinanceDenied (nothing written); possibly sent with no answer -> AmbiguousCommit."""
     from deadline_send import NotSent, SentUncertain
-    sent = lambda: True if send_guard is None else send_guard.sent  # noqa: E731
+    sent = lambda: True if send_guard is None else send_guard.written  # noqa: E731  (round 9: bytes may have left)
     try:
         # The Tables SDK may resend a POST after the first batch committed.
         # An atomic audit row differentiates that scenario from a real 409/412.

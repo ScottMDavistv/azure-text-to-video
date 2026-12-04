@@ -196,11 +196,17 @@ def production_clients():
 READ_MARGIN_SECONDS = 120     # review 7: the read phase ends this long before the grant expires
 
 
-def bounded(fn, until, now=None):
-    """Run fn on a daemon thread; wait no longer than `until` (aware UTC). Late results are never used."""
+def bounded(fn, until, now=None, monotonic=None):
+    """Run fn on a daemon thread; wait no longer than `until` (aware UTC). A result that is not complete by
+    the cutoff is never used (review 8): the worker records its completion on the monotonic clock, and a
+    result (PASS, FAIL or error) that completed after the cutoff is UNVERIFIED, even if the worker has
+    already exited by the time the caller looks."""
     import threading
+    import time
     from datetime import datetime, timezone
     now = now or (lambda: datetime.now(timezone.utc))
+    monotonic = monotonic or time.monotonic
+    end = monotonic() + max(0.0, (until - now()).total_seconds())
     box = {}
 
     def work():
@@ -208,10 +214,16 @@ def bounded(fn, until, now=None):
             box['value'] = fn()
         except BaseException as exc:
             box['error'] = exc
+        finally:
+            box['done'] = monotonic()
     worker = threading.Thread(target=work, name='a12-read-phase', daemon=True)
     worker.start()
-    worker.join(max(0.0, (until - now()).total_seconds()))
-    if worker.is_alive():
+    while worker.is_alive():
+        wait = end - monotonic()
+        if wait <= 0:
+            break
+        worker.join(min(wait, 0.25))
+    if worker.is_alive() or box.get('done', end + 1) > end:
         return {'result': 'UNVERIFIED', 'reason': 'read phase did not finish before the window deadline'}
     if 'error' in box:
         raise box['error']
