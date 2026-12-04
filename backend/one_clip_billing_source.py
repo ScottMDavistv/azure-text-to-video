@@ -18,12 +18,14 @@ from provider_submission_ledger import read_intent
 
 
 class CapturedBillingSource(TrustedReceiptSource):
-    def __init__(self, *, job_id, project_id, submission_table, finance_table, captures, clock):
+    def __init__(self, *, job_id, project_id, submission_table, finance_table, captures, clock,
+                 pinned_event=False):
         self.job_id, self.project_id = check_id(job_id), check_id(project_id)
         self.submission_table, self.finance_table = submission_table, finance_table
         if not callable(captures) or not callable(clock):
             raise OneClipHeld('Captured evidence source required')
         self.captures, self.clock = captures, clock
+        self.pinned_event = pinned_event is True    # round 11: the A10 re-run accepts only the observed event
 
     def fetch_verified(self, request_id):
         intent = read_intent(self.submission_table, self.job_id)
@@ -44,7 +46,7 @@ class CapturedBillingSource(TrustedReceiptSource):
             raise OneClipHeld('Fal read failed: ' + detail) from None
         # settle_one_clip enforces reservation state; the amount bound stays here.
         result = evaluate(intent, reservation, request_capture, billing_capture,
-                          now=self.clock(), ledger_state_checked=False)
+                          now=self.clock(), ledger_state_checked=False, pinned_event=self.pinned_event)
         self.last_code = result['code']      # round 10: the evaluator's decision code, for the hold reason
         if result['code'].startswith('PENDING'):
             return None

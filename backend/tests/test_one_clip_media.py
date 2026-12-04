@@ -143,9 +143,40 @@ def test_real_track_coverage_and_browser_profile(tmp_path,kind,monkeypatch):
 
 
 
+def _ffmpeg_major():
+    out=subprocess.run(['/usr/bin/ffmpeg','-version'],capture_output=True,text=True,timeout=30,env={'PATH':'/usr/bin:/bin'}).stdout
+    import re
+    m=re.match(r'ffmpeg version n?(\d+)\.',out)
+    assert m,'unrecognised ffmpeg version line'
+    return int(m.group(1))
+
+
+def _written_rotation(path):
+    """ffprobe's view of the rotation actually stored in the file (display matrix or rotate tag), in degrees."""
+    import json
+    out=subprocess.run(['/usr/bin/ffprobe','-v','error','-select_streams','v:0','-show_entries',
+        'stream_side_data=rotation:stream_tags=rotate','-of','json',str(path)],check=True,timeout=30,
+        capture_output=True,text=True,env={'PATH':'/usr/bin:/bin'}).stdout
+    stream=(json.loads(out).get('streams') or [{}])[0]
+    for side in stream.get('side_data_list') or []:
+        if 'rotation' in side:
+            return abs(int(float(side['rotation'])))%360
+    tag=(stream.get('tags') or {}).get('rotate')
+    return abs(int(tag))%360 if tag is not None else 0
+
+
 def test_real_rotation_remains_rejected(tmp_path,clip):
+    # L-36 / L-39 (D90, D96): runs on the pinned FFmpeg 5.1.9 as well as 6+. FFmpeg 6 added the
+    # -display_rotation input option; FFmpeg 5.x writes the same tkhd display matrix from the stream's
+    # rotate metadata. The test first proves the rotation was really written, then that it is rejected.
     source=tmp_path/'source.mp4';source.write_bytes(clip);target=tmp_path/'rotated.mp4'
-    subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin','-display_rotation','90','-i',str(source),'-c','copy',str(target)],check=True,timeout=30,capture_output=True,env={'PATH':'/usr/bin:/bin'})
+    if _ffmpeg_major()>=6:
+        args=['-display_rotation','90','-i',str(source),'-c','copy']
+    else:
+        args=['-i',str(source),'-c','copy','-metadata:s:v:0','rotate=90']
+    subprocess.run(['/usr/bin/ffmpeg','-v','error','-nostdin',*args,str(target)],check=True,timeout=30,capture_output=True,env={'PATH':'/usr/bin:/bin'})
+    assert _written_rotation(target)==90,'the fixture did not write a 90-degree rotation'
+    assert _written_rotation(source)==0
     with pytest.raises(ClipMediaRejected):validate_one_clip(target.read_bytes())
 
 

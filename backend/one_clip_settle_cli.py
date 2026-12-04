@@ -190,7 +190,9 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
                                   requests_key=d['requests_key'],
                                   pinned_request_id=(d.get('pilot') or {}).get('request_id'),
                                   read_deadline=_read_deadline(d.get('not_after'))),
-            clock=d.get('clock') or (lambda: datetime.now(timezone.utc)))
+            clock=d.get('clock') or (lambda: datetime.now(timezone.utc)),
+            # Round 11: the pinned A10 pilot settles only Fal's exact observed billing event.
+            pinned_event=d.get('pinned_event') is True)
         result = settle_one_clip(enabled=True, job_id=job_id, project_id=project_id, owner_id=owner_id,
                                  jobs_table=d['jobs_table'], finance_table=d['finance_table'],
                                  submission_table=d['submission_table'], authorize_job=d['authorize_job'],
@@ -250,7 +252,9 @@ def production_deps(billing_key, requests_key):
     session = requests.Session()
     session.trust_env = False
     deps.update({'session': session, 'billing_key': billing_key, 'requests_key': requests_key,
-                 'pilot': dict(PILOT)})
+                 'pilot': dict(PILOT),
+                 # Round 11: the live A10 re-run settles only Fal's exact observed billing event.
+                 'pinned_event': True})
     return deps
 
 
