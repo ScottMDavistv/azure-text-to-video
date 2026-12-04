@@ -252,3 +252,64 @@ def test_ungated_inner_transport_is_conservative():
     guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=20))
     emulate_dispatch(guard.options())
     assert guard.written is True and guard._fence() is True
+
+
+# --- round 9 pre-review (Medium): a proxy CONNECT tunnel must not spend the gate before TLS -------------
+def test_proxy_tunnel_stalled_tls_past_the_cutoff_is_not_sent(monkeypatch):
+    """HTTPS through an HTTP proxy (trust_env picks HTTPS_PROXY): the CONNECT line is connection setup. The
+    proxy accepts the tunnel and then stalls the TLS handshake (the handshake times out inside the window,
+    because the connect timeout is the time left minus the margin): nothing was marked written, so the
+    outcome is not sent -- not "may have been written" -- and no phase was recorded. Before the fix the
+    CONNECT line spent the gate, so any later stall or failure was uncertain and later bytes went ungated."""
+    from azure.core.credentials import AccessToken
+    from azure.data.tables import UpdateMode
+    from deadline_send import DeadlineSend, NotSent, guarded_table_client
+    seen = []
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(4)
+
+    def serve():
+        while True:
+            try:
+                c, _ = srv.accept()
+            except OSError:
+                return
+            data = b''
+            c.settimeout(10)
+            while b'\r\n\r\n' not in data:
+                chunk = c.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+            seen.append(data.split(b'\r\n', 1)[0].decode('latin-1'))
+            c.sendall(b'HTTP/1.1 200 Connection established\r\n\r\n')
+            try:
+                more = c.recv(65536)               # the TLS ClientHello: never answered (stall)
+                if more:
+                    seen.append('tls-bytes')
+                time.sleep(6)
+            except OSError:
+                pass
+            c.close()
+    threading.Thread(target=serve, daemon=True).start()
+    for name in ('NO_PROXY', 'no_proxy', 'ALL_PROXY', 'all_proxy'):
+        monkeypatch.delenv(name, raising=False)
+    for name in ('HTTPS_PROXY', 'https_proxy'):
+        monkeypatch.setenv(name, 'http://127.0.0.1:%d' % srv.getsockname()[1])
+
+    class Cred:
+        def get_token(self, *a, **k):
+            return AccessToken('t', int(time.time()) + 3600)
+    try:
+        tc = guarded_table_client(endpoint='https://acct.table.core.windows.net', table_name='VideoJobs',
+                                  credential=Cred())
+        phases = []
+        guard = DeadlineSend(datetime.now(timezone.utc) + timedelta(seconds=2.5), on_phase=phases.append)
+        with pytest.raises(NotSent):
+            guard.call(lambda **o: tc.update_entity({'PartitionKey': 'p', 'RowKey': 'r'}, mode=UpdateMode.REPLACE, **o))
+        assert guard.sent is True and guard.written is False and phases == []
+        assert seen[:2] == ['CONNECT acct.table.core.windows.net:443 HTTP/1.1', 'tls-bytes']
+        time.sleep(1.0)
+    finally:
+        srv.close()

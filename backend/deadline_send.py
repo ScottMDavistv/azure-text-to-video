@@ -257,13 +257,24 @@ class GuardTransport(HttpTransport):
 # --- round 9 (review 8): the first-write gate in the production transport ---------------------------------
 class _GateMixin:
     """urllib3 connection: every request byte goes through send(). The first send() of an admitted guarded
-    transmission connects (name resolution, TCP, TLS -- no request bytes) and then asks the guard whether the
-    first request byte may go out. Later send() calls of the same request on the same connection pass."""
+    transmission connects (name resolution, TCP, any proxy CONNECT tunnel and TLS -- no request bytes) and
+    then asks the guard whether the first request byte may go out. Later send() calls of the same request on
+    the same connection pass. While connect() runs, send() is connection setup (the proxy CONNECT line goes
+    to the proxy, not to the service) and is passed through ungated, so the gate is never spent before the
+    TLS handshake (round 9 pre-review)."""
     _gate_guard = None
+    _connecting = False
+
+    def connect(self):
+        self._connecting = True
+        try:
+            return super().connect()
+        finally:
+            self._connecting = False
 
     def send(self, data):
         guard = getattr(_ACTIVE, 'guard', None)
-        if guard is not None and self._gate_guard is not guard:
+        if guard is not None and not self._connecting and self._gate_guard is not guard:
             if getattr(self, 'sock', None) is None:
                 self.connect()
             guard.first_write()
