@@ -170,8 +170,8 @@
 - **Offline results:** settle pins 49/49; backend 2047 passed, 85 skipped; `test-runners.sh` 101/101; watcher 27/27.
 
 ## v15.2 (A20.5 review 5 on 9bdc465: no High; two Mediums and one Low addressed in the backend)
-- **Shell scripts:** unchanged. 0025 and its harness now pin bundle `r4-b7-backend-c3d8e74.tar.gz`, sha256 `f2572eca33846edc999521a4fa317d73a98c3e45c5fbef85c7e95e28ef155384`.
-- **Backend `c3d8e74`:**
+- **Shell scripts:** unchanged except `test-runners.sh` now checks the settle bundle against its fixed hash. 0025 and its harness pin bundle `r4-b7-backend-399fe73.tar.gz`, sha256 `cb1bf58053b7b51e6542578f7f724e9bf6c1d713eb4d34ad636edbc016e9df16`.
+- **Backend `c3d8e74` + pre-review fixes `399fe73`** (the completion never follows a redirect; a replay reports applied; 1 KiB Fal chunks):
   - On the page deadline the caller only flags the page abandoned and returns; the reading thread closes the response (a caller-side `close()` waited on the buffered reader's lock). Tested on a real loopback trickle stream with requests 2.34.2 / urllib3 2.8.0.
   - The completion's connection and read timeouts are set inside the dispatch hook, from the time left at that moment, on the request's transport options; under 2 s left the send is refused. Tested through the real azure-data-tables 12.7.0 pipeline.
   - Ctrl-C after an acknowledged completion reports `finalize: applied` with the no-rerun instruction.
