@@ -213,7 +213,7 @@ def children(plan):
     for g in m.ENDPOINT_GROUPS:
         z, e = plan["zones"][g], plan["endpoints"][g]
         out["parents"][z] = rb(200, body=arm(z, "zone", {}))
-        out["parents"][e] = rb(200, body=arm(e, "endpoint", {}))
+        out["parents"][e] = rb(200, body=arm(e, "endpoint", {"networkInterfaces": [{"id": plan["nics"][g]}]}))
         out["links"][z] = [arm(plan["links"][g], "link", {"virtualNetwork": {"id": plan["vnetId"]},
                                                          "registrationEnabled": False})]
         out["recordSets"][z] = [arm(f"{z}/SOA/@", "recordSOA", {}, False)] + [
@@ -490,13 +490,24 @@ def snapshot_now():
 def journal(*steps, run=RUN):
     """steps: (kind, phase, atUtc[, outcome[, detail]]). Builds the hash chain the runner keeps."""
     prev, entries = hashlib.sha256(f"a18-journal:{run}".encode()).hexdigest(), []
+    open_attempt, unknown_by_target = {}, {}
     for i, step in enumerate(steps, start=1):
         kind, phase, at = step[:3]
         detail = dict(step[4]) if len(step) > 4 else {}
         if kind in m.MUTATIONS and "target" not in detail:  # convenience: the default exact target (R4-01)
             detail["target"] = target(kind)
+        if kind in m.MUTATIONS and "attemptId" not in detail:  # convenience: a unique attempt per dispatch (R5-01)
+            detail["attemptId"] = f"attempt-{i:03d}" if phase == "intent" else open_attempt.get(kind, "none")
+        if kind in m.MUTATIONS and phase == "intent":
+            open_attempt[kind] = detail["attemptId"]
         if phase == "done" and len(step) > 3 and step[3] == "unknown" and "readSha256" not in detail:
             detail.update(readSha256="e" * 64, readAtUtc=at)
+        if phase == "done" and len(step) > 3 and step[3] == "unknown" and kind in m.MUTATIONS:
+            unknown_by_target[detail["target"]] = detail["attemptId"]
+        if kind == "reconcile" and "attemptId" not in detail:
+            detail["attemptId"] = unknown_by_target.get(detail.get("target"), "none")
+        if kind == "reconcile" and detail.get("disposition") == "terminal" and "operationId" not in detail:
+            detail["operationId"] = f"op-{detail['attemptId']}"
         e = {"seq": i, "kind": kind, "phase": phase, "atUtc": at, "detail": detail, "prevSha256": prev}
         if phase == "done":
             e["outcome"] = step[3] if len(step) > 3 else "ok"
@@ -1562,7 +1573,7 @@ def test_teardown_holds_on_grant_assigned_to_another_principal(plan, pre, studio
 def test_teardown_holds_on_empty_lists_while_identities_are_present(plan, pre, studio):
     """Verdict H2 reproduction: empty resource and child lists despite exact GETs showing both identities."""
     cap = tear_capture(plan)
-    cap["groupResources"] = []
+    cap["groupResources"], cap["nics"] = [], {}
     cap["children"] = {"parents": {p: rb(404, "ResourceNotFound") for p in m._parents(plan)},
                        "subnets": {}, "links": {}, "recordSets": {}, "zoneGroups": {}}
     with pytest.raises(m.Refused, match="listing disagree"):
@@ -1683,6 +1694,7 @@ def test_r4_03_container_without_the_full_marker_is_held_not_deleted(plan, pre, 
 
 def empty_window(plan, cap):
     cap["groupResources"] = []
+    cap["nics"] = {}
     cap["children"] = {"parents": {p: rb(404, "ResourceNotFound") for p in m._parents(plan)},
                        "subnets": {}, "links": {}, "recordSets": {}, "zoneGroups": {}}
     cap["principalInventory"] = {"api": [], "worker": []}
@@ -1795,7 +1807,7 @@ def test_q2b_restart_after_identity_deletion(plan, pre, studio):
     cap["windowGroupReadback"] = rb(404, "ResourceGroupNotFound")
     cap["platformGroupReadback"] = rb(404, "ResourceGroupNotFound")
     cap["identities"] = identities(plan, "absent", code="ResourceGroupNotFound")
-    cap["groupResources"] = []
+    cap["groupResources"], cap["nics"] = [], {}
     cap["children"] = {"parents": {p: rb(404, "ResourceGroupNotFound") for p in m._parents(plan)},
                        "subnets": {}, "links": {}, "recordSets": {}, "zoneGroups": {}}
     cap["outsideReadback"] = {rid: rb(404, code_for(rid)) for rid in outside_ids(plan)}
@@ -2376,8 +2388,8 @@ def test_prereview_h2_m3_one_mutation_in_flight_and_no_record_intents(plan, step
                    ("apps-apply", "intent", "2026-12-04T09:01:00Z", None, {}),
                    ("apps-apply", "done", "2026-12-04T09:20:00Z", "ok", {})]
     else:  # an intent on a record kind could never close and would strand recovery
-        entries = [("smoke", "intent", "2026-12-04T10:00:00Z", None, {}),
-                   ("smoke", "done", "2026-12-04T10:05:00Z", "ok", {})]
+        entries = [("smoke", "intent", "2026-12-04T10:00:00Z", None, {"receiptSha256": "f" * 64}),
+                   ("smoke", "done", "2026-12-04T10:05:00Z", "ok", {"receiptSha256": "f" * 64})]
     with pytest.raises(m.Refused, match="in flight|record"):
         m._journal(plan, journal(*entries))
 
@@ -2659,7 +2671,7 @@ def test_prereview5_f2_f8_reconcile_rules(plan):
     unknown = mut("apps-apply", "2026-12-04T09:00:00Z", "2026-12-04T09:20:00Z", outcome="unknown")
     rec = ("reconcile", "done", "2026-12-04T09:30:00Z", "failed", {"target": api, "readSha256": "f" * 64,
                                                                     "disposition": "terminal"})
-    journal_refuses(plan, unknown + [rec], "outcome ok")  # a failed reconcile settles nothing
+    journal_refuses(plan, unknown + [rec], "R5-01")  # a failed reconcile settles nothing
     journal_refuses(plan, [rec[:3] + ("ok",) + rec[4:]], "no unknown outcome pending")
     retried = unknown + mut("apps-apply", "2026-12-04T09:25:00Z", "2026-12-04T09:26:00Z", outcome="failed")
     entries, _, _ = m._journal(plan, journal(*retried))
@@ -2681,6 +2693,7 @@ def test_prereview5_f3_regate_without_a_second_reopen_and_a_superseding_proof(pl
     first_rows = [dict(r, atUtc="2026-12-04T12:20:00Z", outcome="failed", httpStatus=503) for r in old_path_rows()]
     rows = [dict(r, atUtc=f"2026-12-04T12:2{i + 2}:00Z") for i, r in enumerate(old_path_rows())]
     proven = reopened + [("old-intake-gate", "done", "2026-12-04T12:19:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate2)}),
+                         ("old-route-verified", "done", "2026-12-04T12:19:30Z", "ok", {"readSha256": "d" * 64}),
                          ("old-path-proof", "done", "2026-12-04T12:21:00Z", "ok", {"rowsSha256": m.canonical_sha(first_rows)}),
                          ("old-path-proof", "done", "2026-12-04T12:25:00Z", "ok", {"rowsSha256": m.canonical_sha(rows)})]
     cap = restore_capture(plan, "old-path-proven", steps=proven, publicReceipt=public, gateReceipt=gate2)
@@ -2700,3 +2713,150 @@ def test_prereview5_f4_acr_after_a_restarted_teardown(plan, pre, studio):
     done = deleted + teardown_steps()[6:]
     cap = restore_capture(plan, "acr-sku-restored", steps=done, studioReceipt=studio, teardownReceipt=second)
     assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
+
+
+# ================================================================ round 6: one regression per R5 High, L-44
+STORAGE_ID = "/subscriptions/x/resourceGroups/rg-textvideo-dev/providers/Microsoft.Storage/storageAccounts/s"
+
+
+@pytest.mark.parametrize("case", ["public-off-hidden-by-restore", "apply-hidden-by-retry"])
+def test_r5_01_a_later_success_does_not_settle_an_earlier_attempt(plan, case):
+    public = r_restore(plan, "public-restored")
+    head = forward_steps(plan)
+    if case == "public-off-hidden-by-restore":  # verdict R5-01 reproduction: same storage ID, different operation
+        extra = mut("public-off", "2026-12-04T11:30:00Z", "2026-12-04T11:31:00Z", outcome="unknown",
+                    detail={"target": STORAGE_ID}) + \
+            mut("public-restore", "2026-12-04T12:03:00Z", "2026-12-04T12:04:00Z", detail={"target": STORAGE_ID})
+        steps = head + extra[:2] + mut("writer-quiesce", "2026-12-04T12:00:00Z", "2026-12-04T12:01:00Z") + extra[2:]
+    else:  # an unknown apply, then a successful retry of the same deployment
+        dep = plan["deployments"]["api"]
+        steps = head + mut("apps-apply", "2026-12-04T11:30:00Z", "2026-12-04T11:40:00Z", outcome="unknown",
+                           detail={"target": dep}) + \
+            mut("apps-apply", "2026-12-04T11:41:00Z", "2026-12-04T11:50:00Z", detail={"target": dep}) + \
+            rollback_steps("public-restore")
+    cap = {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps), **gate_deps(plan)}
+    with pytest.raises(m.Refused, match="not reconciled"):
+        m.gate_old_intake(plan, public, cap)
+
+
+def test_r5_01_reconcile_binds_to_the_attempt_and_its_operation(plan):
+    dep = plan["deployments"]["api"]
+    unknown = [("apps-apply", "intent", "2026-12-04T09:00:00Z", None, {"target": dep, "attemptId": "a1"}),
+               ("apps-apply", "done", "2026-12-04T09:20:00Z", "unknown",
+                {"target": dep, "attemptId": "a1", "readSha256": "e" * 64, "readAtUtc": "2026-12-04T09:19:00Z"})]
+    rec = {"attemptId": "a1", "target": dep, "readSha256": "f" * 64, "disposition": "terminal"}
+    journal_refuses(plan, unknown + [("reconcile", "done", "2026-12-04T09:30:00Z", "ok", dict(rec, operationId=""))],
+                    "operationId")
+    journal_refuses(plan, unknown + [("reconcile", "done", "2026-12-04T09:30:00Z", "ok",
+                                      dict(rec, attemptId="a2", operationId="op"))], "no unknown outcome pending")
+    journal_refuses(plan, unknown[:1] + [unknown[1][:4] + (dict(unknown[1][4], attemptId="a9"),)], "different target or attempt")
+    journal_refuses(plan, unknown + [("apps-apply", "intent", "2026-12-04T09:40:00Z", None, {"target": dep, "attemptId": "a1"})],
+                    "unique attemptId")
+    ok = m._journal(plan, journal(*unknown + [("reconcile", "done", "2026-12-04T09:30:00Z", "ok", dict(rec, operationId="op-1"))]))
+    assert not m._unresolved(ok[0])
+
+
+def test_r5_01_gate_needs_the_public_receipt_after_a_shared_reconcile(plan):
+    public = r_restore(plan, "public-restored")  # observed 12:05
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    i = next(n for n, st in enumerate(steps) if st[0] == "public-restore" and st[1] == "done")
+    steps = steps[:i] + [steps[i][:3] + ("unknown",) + steps[i][4:]] + \
+        [("reconcile", "done", "2026-12-04T12:05:30Z", "ok", {"target": target("public-restore"), "readSha256": "f" * 64,
+                                                             "disposition": "terminal"})] + steps[i + 1:]
+    with pytest.raises(m.Refused, match="R4-04"):
+        m.gate_old_intake(plan, public, {"journal": journal(*steps), "writer": quiesce_capture(plan, steps=steps),
+                                         **dict(gate_deps(plan), deploymentsObservedAtUtc="2026-12-04T12:06:00Z")})
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_r5_02_an_already_restored_old_route_is_proven_read_only(plan, verified):
+    """Verdict R5-02 reproduction: Studio on the stopped window API, an earlier reopen failed, a re-fence and a
+    fresh gate, and the old route already matches the snapshot. With an old-route-verified record (fresh
+    read-only proof) and the old-path rows, the old path is proven without a redundant write."""
+    public = r_restore(plan, "public-restored")
+    steps = forward_steps(plan) + rollback_steps("public-restore")
+    gate1 = r_gate(plan, public, steps)
+    failed = steps + [("old-intake-gate", "done", "2026-12-04T12:11:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate1)})] + \
+        mut("old-reopen", "2026-12-04T12:12:00Z", "2026-12-04T12:13:00Z", outcome="failed") + \
+        mut("writer-quiesce", "2026-12-04T12:15:00Z", "2026-12-04T12:16:00Z")
+    gate2 = stamp(m.gate_old_intake(plan, public, {
+        "journal": journal(*failed), "writer": quiesce_capture(plan, observed="2026-12-04T12:18:00Z", steps=failed),
+        **dict(gate_deps(plan), deploymentsObservedAtUtc="2026-12-04T12:17:00Z")}))
+    rows = [dict(r, atUtc=f"2026-12-04T12:2{i + 2}:00Z") for i, r in enumerate(old_path_rows())]
+    tail = [("old-intake-gate", "done", "2026-12-04T12:19:00Z", "ok", {"gateReceiptSha256": m.canonical_sha(gate2)})]
+    if verified:
+        tail.append(("old-route-verified", "done", "2026-12-04T12:20:00Z", "ok", {"readSha256": "d" * 64}))
+    tail.append(("old-path-proof", "done", "2026-12-04T12:25:00Z", "ok", {"rowsSha256": m.canonical_sha(rows)}))
+    cap = restore_capture(plan, "old-path-proven", steps=failed + tail, publicReceipt=public, gateReceipt=gate2)
+    cap.update(oldPathProof=rows, observedAtUtc="2026-12-04T12:26:00Z")
+    if verified:
+        assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
+    else:
+        with pytest.raises(m.Refused, match="R5-02"):
+            m.verify_restore(plan, SNAP_BYTES, cap)
+
+
+@pytest.mark.parametrize("mutate", ["nic-read-not-listed", "unplanned-nic-read", "endpoint-other-nic"])
+def test_r5_03_every_group_member_is_reconciled_before_the_group_delete(plan, pre, studio, mutate):
+    cap = tear_capture(plan)
+    nic = plan["nics"]["blob"]
+    if mutate == "nic-read-not-listed":  # verdict R5-03 reproduction
+        cap["groupResources"] = [r for r in cap["groupResources"] if r["id"] != nic]
+        cap["nics"][nic]["properties"]["privateEndpoint"] = {"id": plan["endpoints"]["blob"] + "-other"}
+    elif mutate == "unplanned-nic-read":
+        other = nic + "-2"
+        cap["nics"][other] = arm(other, "nic", {"privateEndpoint": {"id": plan["endpoints"]["blob"]}}, False)
+    else:
+        ep = cap["children"]["parents"][plan["endpoints"]["blob"]]["body"]["properties"]
+        ep["networkInterfaces"] = [{"id": nic}, {"id": nic + "-2"}]
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, studio, cap)
+
+
+def test_r5_03_receipt_lists_the_reconciled_group_members(plan, pre, studio):
+    out = m.teardown_ready(plan, pre, studio, tear_capture(plan))
+    assert plan["nics"]["blob"].lower() in out["groupMembersReconciled"] and \
+        plan["vnetId"].lower() in out["groupMembersReconciled"]
+
+
+@pytest.mark.parametrize("bad", ["intent-with-outcome", "extra-top-key", "no-detail", "keep-without-id",
+                                 "gate-record-without-digest"])
+def test_l44_journal_shape_matches_the_frozen_schema(plan, bad):
+    j = journal(*forward_steps(plan, "group-create") + [
+        ("owner-table-decision", "done", "2026-12-04T08:07:00Z", "ok",
+         {"decision": "keep", "resourceId": plan["dataScopes"]["table"]})])
+    m._journal(plan, j)
+    e = j["entries"]
+    if bad == "intent-with-outcome":
+        e[0]["outcome"] = "ok"
+    elif bad == "extra-top-key":
+        j["note"] = "x"
+    elif bad == "no-detail":
+        del e[0]["detail"]
+    elif bad == "keep-without-id":
+        e[2]["detail"]["resourceId"] = "table"
+    else:
+        e[2].update(kind="old-intake-gate", detail={})
+    with pytest.raises(m.Refused):
+        m._journal(plan, j)
+
+
+def test_r5_07_verify_gone_refuses_an_unresolved_delete(plan, pre, studio):
+    out = tear_receipt(plan, pre, studio)
+    gone = gone_capture(plan)
+    gone["journal"] = journal(*forward_steps(plan) + rollback_steps() + teardown_steps() +
+                              mut("delete-scope", "2026-12-04T13:12:00Z", "2026-12-04T13:13:00Z", outcome="unknown"))
+    with pytest.raises(m.Refused, match="unresolved"):
+        m.verify_gone(plan, pre, out, gone)
+
+
+def test_frozen_schema_accepts_every_round6_fixture_journal(plan):
+    jsonschema = pytest.importorskip("jsonschema")
+    for steps in (forward_steps(plan) + rollback_steps() + teardown_steps(),
+                  forward_steps(plan) + mut("apps-apply", "2026-12-04T11:30:00Z", "2026-12-04T11:40:00Z", outcome="unknown") +
+                  [("reconcile", "done", "2026-12-04T11:45:00Z", "ok", {"target": target("apps-apply"),
+                                                                       "readSha256": "f" * 64, "disposition": "terminal"})] +
+                  [("old-route-verified", "done", "2026-12-04T11:50:00Z", "ok", {"readSha256": "d" * 64})]):
+        j = journal(*steps)
+        jsonschema.validate(j, SCHEMA)
+        m._journal(plan, j)

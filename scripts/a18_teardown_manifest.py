@@ -182,9 +182,9 @@ JOURNAL_KINDS = {
     "group-create", "network-apply", "acr-premium", "roles-apply", "apps-apply", "owner-seed",
     "studio-switch", "smoke", "old-close", "public-off", "probe", "writer-quiesce", "public-restore",
     "old-intake-gate", "old-reopen", "old-path-proof", "studio-restore", "delete-grant", "delete-scope",
-    "delete-group", "acr-restore", "owner-table-decision", "evidence-check", "reconcile"}
+    "delete-group", "acr-restore", "owner-table-decision", "evidence-check", "reconcile", "old-route-verified"}
 MUTATIONS = JOURNAL_KINDS - {"smoke", "probe", "old-intake-gate", "old-path-proof", "owner-table-decision",
-                             "evidence-check", "reconcile"}
+                             "evidence-check", "reconcile", "old-route-verified"}
 # Round 5 (R4-10): forward mutations may not be dispatched at or after stopNewWorkUtc.
 FORWARD_MUTATIONS = {"group-create", "network-apply", "acr-premium", "roles-apply", "apps-apply", "owner-seed",
                      "studio-switch", "old-close", "public-off"}
@@ -230,33 +230,63 @@ def canonical_sha(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+ENTRY_KEYS = {"seq", "kind", "phase", "atUtc", "detail", "prevSha256"}
+RECORD_DETAIL_SHA = {"smoke": "receiptSha256", "old-intake-gate": "gateReceiptSha256", "old-path-proof": "rowsSha256",
+                     "old-route-verified": "readSha256"}
+
+
+def _sha_ok(value):
+    return isinstance(value, str) and bool(SHA_RE.fullmatch(value))
+
+
+def _entry_shape(e, i):
+    """L-44 / R5-09: the same shape rules as docs/a18-run-journal.schema.json, checked at checker ingress."""
+    if not isinstance(e, dict) or not ENTRY_KEYS <= set(e) or set(e) - ENTRY_KEYS - {"outcome"} or \
+            not isinstance(e["detail"], dict) or not isinstance(e["seq"], int) or isinstance(e["seq"], bool):
+        raise Refused(f"Run journal entry {i} does not have the frozen entry shape (L-44)")
+    if e["kind"] not in JOURNAL_KINDS or e["phase"] not in ("intent", "done"):
+        raise Refused(f"Run journal entry {i} has an unknown kind or phase")
+    if (e["phase"] == "intent") == ("outcome" in e):
+        raise Refused(f"Run journal entry {i}: an intent has no outcome and a done always has one (L-44)")
+    d, kind = e["detail"], e["kind"]
+    if kind in RECORD_DETAIL_SHA and not _sha_ok(d.get(RECORD_DETAIL_SHA[kind])):
+        raise Refused(f"Run journal entry {i}: {kind} must name {RECORD_DETAIL_SHA[kind]} (L-44)")
+    if kind == "owner-table-decision" and (d.get("decision") != "keep" or not isinstance(d.get("resourceId"), str)
+                                           or not d["resourceId"].startswith("/subscriptions/")):
+        raise Refused(f"Run journal entry {i}: an owner decision is keep for an exact resource ID (L-44)")
+    if kind == "studio-switch" and not ({"from", "to"} <= set(d)):
+        raise Refused(f"Run journal entry {i}: a Studio switch names from and to (L-44)")
+
+
 def _journal(plan, journal):
     """The runner's hash-chained run journal (frozen schema: docs/a18-run-journal.schema.json).
-    - Entry n has seq n, a UTC time not earlier than entry n-1, a known kind, phase intent|done, and
-      prevSha256 = canonical_sha(entry n-1) (entry 1: sha256("a18-journal:" + runId)).
-    - Serial: one mutation in flight at a time. Only mutations have an intent; records are a single done.
-    - R4-01: a mutation intent names its exact dispatch target (detail.target): a pinned deployment ID for
-      network/roles/apps applies, otherwise the exact resource ID or "studio-origin". Its done repeats it.
-    - R4-01: a done with outcome unknown carries the fresh read's digest (detail.readSha256) and time
-      (detail.readAtUtc). It closes the journal transaction but leaves the dispatch unresolved until a
-      later `reconcile` record (detail {target, readSha256, disposition: terminal|not-sent}) or a later
-      done ok/failed for the same target clears it (see _unresolved).
+    - Top level exactly {runId, entries}. Entry n has seq n, a UTC time not earlier than entry n-1, a known
+      kind, phase intent|done, and prevSha256 = canonical_sha(entry n-1) (entry 1: sha256("a18-journal:" +
+      runId)). Shapes as in the schema (L-44).
+    - Serial: one mutation in flight at a time. Only mutations have an intent; records are a single done
+      with outcome ok.
+    - Round 6 (R5-01): every dispatch is an ATTEMPT. Its intent names a unique detail.attemptId (sent to
+      Azure as the client request ID) and its exact detail.target (a pinned deployment ID for applies,
+      otherwise the exact resource ID or "studio-origin"); its done repeats both and may add the returned
+      detail.operationId. A done `unknown` carries the fresh read's digest and time; THAT ATTEMPT stays
+      unresolved until a `reconcile` for the same attemptId and target: disposition `terminal` with the
+      attempt's operationId, or `not-sent` with the read digest of the evidence that it never reached Azure.
+      A later success on the same resource does not settle an earlier attempt.
     - R4-10: a forward mutation intent at or after stopNewWorkUtc is refused."""
-    if not isinstance(journal, dict) or journal.get("runId") != plan["runId"] or \
-            not isinstance(journal.get("entries"), list):
-        raise Refused("Run journal is not this run's")
+    if not isinstance(journal, dict) or set(journal) != {"runId", "entries"} or journal["runId"] != plan["runId"] or \
+            not isinstance(journal["entries"], list):
+        raise Refused("Run journal is not this run's, or has extra top-level keys (L-44)")
     prev, last, out, open_intent = hashlib.sha256(f"a18-journal:{plan['runId']}".encode()).hexdigest(), None, [], {}
     stop = _utc(plan["stopNewWorkUtc"], "stopNewWorkUtc")
-    pending = set()
+    attempts, pending = {}, {}
     for i, e in enumerate(journal["entries"], start=1):
-        if not isinstance(e, dict) or e.get("seq") != i or e.get("prevSha256") != prev or \
-                e.get("kind") not in JOURNAL_KINDS or e.get("phase") not in ("intent", "done") or \
-                not isinstance(e.get("detail", {}), dict):
-            raise Refused(f"Run journal entry {i} is out of sequence, unchained or unknown")
+        _entry_shape(e, i)
+        if e["seq"] != i or e["prevSha256"] != prev:
+            raise Refused(f"Run journal entry {i} is out of sequence or unchained")
         at = _utc(e.get("atUtc"), f"journal entry {i} atUtc")
         if last is not None and at < last:
             raise Refused(f"Run journal entry {i} goes back in time")
-        detail = e.get("detail", {})
+        detail = e["detail"]
         if e["phase"] == "intent":
             if e["kind"] not in MUTATIONS:  # pre-review M3: records never have an intent that could stay open
                 raise Refused(f"Run journal entry {i}: {e['kind']} is a record, not a mutation; it has no intent")
@@ -264,33 +294,40 @@ def _journal(plan, journal):
                 raise Refused(f"Run journal entry {i} starts {e['kind']} while {sorted(open_intent)[0]} is in flight;"
                               " reconcile it first")
             _dispatch_target(plan, e["kind"], detail.get("target"), i)
+            aid = detail.get("attemptId")
+            if not isinstance(aid, str) or not aid or aid in attempts:
+                raise Refused(f"Run journal entry {i}: every dispatch needs its own unique attemptId (R5-01)")
             if e["kind"] in FORWARD_MUTATIONS and at >= stop:
                 raise Refused(f"Run journal entry {i} dispatches forward work at or after stopNewWorkUtc (R4-10)")
+            attempts[aid] = e
             open_intent[e["kind"]] = e
         elif e["kind"] in MUTATIONS:
             intent = open_intent.pop(e["kind"], None)
-            if intent is None or e.get("outcome") not in ("ok", "failed", "unknown"):
+            if intent is None or e["outcome"] not in ("ok", "failed", "unknown"):
                 raise Refused(f"Run journal entry {i} completes a mutation that was never journaled as intent")
-            if detail.get("target") != intent.get("detail", {}).get("target"):
-                raise Refused(f"Run journal entry {i} completes a different target than its intent (R4-01)")
+            if detail.get("target") != intent["detail"].get("target") or \
+                    detail.get("attemptId") != intent["detail"].get("attemptId"):
+                raise Refused(f"Run journal entry {i} completes a different target or attempt than its intent (R5-01)")
+            if "operationId" in detail and (not isinstance(detail["operationId"], str) or not detail["operationId"]):
+                raise Refused(f"Run journal entry {i}: operationId must be the attempt's operation reference")
             if e["outcome"] == "unknown":
-                if not isinstance(detail.get("readSha256"), str) or not SHA_RE.fullmatch(detail["readSha256"]) or \
+                if not _sha_ok(detail.get("readSha256")) or \
                         _utc(detail.get("readAtUtc"), f"journal entry {i} readAtUtc") > at:
                     raise Refused(f"Run journal entry {i}: an unknown outcome must name the fresh read's digest and"
                                   " time (R4-01)")
-                pending.add(_k(detail["target"]))
-            elif e["outcome"] == "ok":
-                pending.discard(_k(detail["target"]))
+                pending[detail["attemptId"]] = e
         elif e["kind"] == "reconcile":
-            if not isinstance(detail.get("target"), str) or detail.get("disposition") not in ("terminal", "not-sent") \
-                    or not isinstance(detail.get("readSha256"), str) or not SHA_RE.fullmatch(detail["readSha256"]) \
-                    or e.get("outcome") != "ok":
-                raise Refused(f"Run journal entry {i}: a reconcile names its target, read digest and disposition,"
-                              " with outcome ok")
-            if _k(detail["target"]) not in pending:  # round-5 pre-review: only a pending unknown is reconciled
-                raise Refused(f"Run journal entry {i} reconciles a target with no unknown outcome pending")
-            pending.discard(_k(detail["target"]))
-        elif e.get("outcome") != "ok":
+            aid, disposition = detail.get("attemptId"), detail.get("disposition")
+            if aid not in pending or detail.get("target") != pending[aid]["detail"]["target"]:
+                raise Refused(f"Run journal entry {i} reconciles an attempt with no unknown outcome pending (R5-01)")
+            if e["outcome"] != "ok" or not _sha_ok(detail.get("readSha256")) or \
+                    disposition not in ("terminal", "not-sent") or \
+                    (disposition == "terminal" and (not isinstance(detail.get("operationId"), str) or
+                                                    not detail["operationId"])):
+                raise Refused(f"Run journal entry {i}: a reconcile names the attempt, its read digest, and either"
+                              " terminal with the attempt's operationId or not-sent (R5-01)")
+            del pending[aid]
+        elif e["outcome"] != "ok":
             raise Refused(f"Run journal entry {i}: a {e['kind']} record must have outcome ok (R4-08)")
         last, prev = at, canonical_sha(e)
         out.append(dict(e, at=at))
@@ -305,32 +342,38 @@ def _dispatch_target(plan, kind, target, i):
 
 
 def _unresolved(journal):
-    """R4-01: dispatch targets whose latest outcome is unknown and that no later reconcile or definite
-    outcome has settled. {target: seq}."""
+    """R5-01: ATTEMPTS whose outcome is unknown and that no reconcile for that attempt has settled.
+    {attemptId: seq}. A later success on the same resource is not evidence about an earlier attempt."""
     out = {}
     for e in journal:
-        target = e.get("detail", {}).get("target")
-        if e["phase"] != "done" or not isinstance(target, str):
+        aid = e.get("detail", {}).get("attemptId")
+        if e["phase"] != "done" or not isinstance(aid, str):
             continue
-        if e["kind"] == "reconcile" or e.get("outcome") == "ok":  # a fast `failed` retry does not settle it
-            out.pop(_k(target), None)
+        if e["kind"] == "reconcile":
+            out.pop(aid, None)
         elif e.get("outcome") == "unknown":
-            out[_k(target)] = e["seq"]
+            out[aid] = e["seq"]
     return out
 
 
+def _settled_after(journal, kinds):
+    """The time of the last journal entry about any attempt of these kinds (its done or its reconcile)."""
+    ids = {e["detail"].get("attemptId") for e in journal if e["kind"] in kinds and e["phase"] == "intent"}
+    times = [e["at"] for e in journal if (e["kind"] in kinds and e["phase"] == "done") or
+             (e["kind"] == "reconcile" and e["detail"].get("attemptId") in ids)]
+    return max(times) if times else None
+
+
 def _dispatched_deployments(journal):
-    """R4-01: every pinned deployment the journal says was dispatched (an intent), with whether a
-    reconcile later recorded it as never sent."""
-    sent, not_sent = set(), set()
+    """R4-01 / R5-01: every pinned deployment some attempt dispatched, less attempts reconciled not-sent."""
+    sent, not_sent = {}, set()
     for e in journal:
-        target = e.get("detail", {}).get("target")
+        d = e.get("detail", {})
         if e["kind"] in DEPLOYMENT_KINDS and e["phase"] == "intent":
-            sent.add(_k(target))
-            not_sent.discard(_k(target))
-        elif e["kind"] == "reconcile" and e["detail"].get("disposition") == "not-sent":
-            not_sent.add(_k(target))
-    return sent - not_sent
+            sent[d["attemptId"]] = _k(d["target"])
+        elif e["kind"] == "reconcile" and d.get("disposition") == "not-sent":
+            not_sent.add(d.get("attemptId"))
+    return {target for aid, target in sent.items() if aid not in not_sent}
 
 
 def _owner_ip(value):
@@ -2089,9 +2132,10 @@ def gate_old_intake(plan, public_receipt, capture):
     at, observed = _fenced(plan, writer, entries)
     if any(e["kind"] == "studio-restore" for e in journal):
         raise Refused("Studio was touched before the gate (R3-02)")
-    shared = [e for e in journal if e["kind"] in ("public-off", "public-restore") and e["phase"] == "done"]
-    if shared and _utc(public.get("observedAtUtc"), "public-restored observedAtUtc") <= shared[-1]["at"]:
-        raise Refused("The public-restored receipt is older than the last shared-network change (R4-04)")
+    shared_at = _settled_after(journal, {"public-off", "public-restore"})  # R5-01: incl. their reconciles
+    if shared_at and _utc(public.get("observedAtUtc"), "public-restored observedAtUtc") <= shared_at:
+        raise Refused("The public-restored receipt is older than the last shared-network change or its"
+                      " reconciliation (R4-04, R5-01)")
     group = _readback(_cap(writer, "windowGroupReadback"), "window group")
     group_present = group["httpStatus"] == 200
     if not group_present and not (group["httpStatus"] == 404 and group["errorCode"] == "ResourceGroupNotFound"):
@@ -2182,27 +2226,26 @@ def verify_restore(plan, snapshot_bytes, capture):
             raise Refused("The gate receipt is not journaled immediately after the head it was taken on (R4-02)")
         if any(e["kind"] == "old-intake-gate" for e in since[1:]):
             raise Refused("This gate was superseded by a newer gate (R4-02)")
-        if open_intent or any(e["kind"] not in ("old-reopen", "reconcile", "old-path-proof") for e in since[1:]):
+        if open_intent or any(e["kind"] not in ("old-reopen", "reconcile", "old-route-verified", "old-path-proof")
+                              for e in since[1:]):
             raise Refused("Since the gate the journal shows other work or a mutation in flight (R4-02)")
         reopens = [e for e in since if e["kind"] == "old-reopen" and e["phase"] == "done"]
         if any(e.get("outcome") != "ok" for e in reopens):
             raise Refused("A reopen since the gate did not succeed: re-fence and take a new gate (R4-02, D87 Q2)")
-        if not reopens:
-            # Round-5 pre-review: after a re-gate, the reopen may already be complete. Accept that only when an
-            # earlier reopen finished ok or was reconciled terminal, and nothing is unresolved.
-            full_journal = journal
-            settled = any(e["kind"] == "old-reopen" and e["phase"] == "done" and e.get("outcome") == "ok"
-                          for e in full_journal) or \
-                any(e["kind"] == "reconcile" and e["detail"].get("disposition") == "terminal" and
-                    _k(e["detail"].get("target", "")) in {_k(x["detail"].get("target", "")) for x in full_journal
-                                                          if x["kind"] == "old-reopen"} for e in full_journal)
-            if not settled or _unresolved(full_journal):
-                raise Refused("No completed reopen of the old intake is journaled (R4-02)")
+        if _unresolved(journal):
+            raise Refused("An attempt with an unknown outcome is not reconciled (R5-01)")
+        verified = [e for e in since if e["kind"] == "old-route-verified"]
+        if not reopens and not verified:
+            # R5-02 (D100 Q2): after a fresh gate, an old route that is already restored is proven read-only: the
+            # runner journals `old-route-verified` naming the digest of its fresh per-target reads, instead of
+            # sending a redundant reopen. This read-back must also equal the snapshot (checked below).
+            raise Refused("Since the gate there is neither a completed reopen nor an old-route-verified record"
+                          " (R4-02, R5-02)")
         proofs = [e for e in since if e["kind"] == "old-path-proof"]
         if not proofs or since[-1] is not proofs[-1] or \
                 proofs[-1]["detail"].get("rowsSha256") != canonical_sha(_cap(capture, "oldPathProof")):
             raise Refused("The latest old-path proof must be journaled last, naming these rows (R4-04)")
-        reopened_at = reopens[-1]["at"] if reopens else gate_at0
+        reopened_at = max([e["at"] for e in reopens + verified] or [gate_at0])
         proof_at = proofs[-1]["at"]
         _old_path_equal(snapshot, jobs, now)
         # R3-10: structured proof against the old host, after the gate.
@@ -2256,8 +2299,8 @@ def verify_restore(plan, snapshot_bytes, capture):
             raise Refused("ACR restore needs a fresh read showing the window group gone (R4-09)")
         acr = [e for e in journal if e["kind"] == "acr-restore" and e["phase"] == "done"]
         acr_ok = bool(acr) and (acr[-1].get("outcome") == "ok" or any(
-            e["kind"] == "reconcile" and e["detail"].get("disposition") == "terminal" and e["seq"] > acr[-1]["seq"] and
-            _k(e["detail"].get("target", "")) == _k(acr[-1]["detail"].get("target", "")) for e in journal))
+            e["kind"] == "reconcile" and e["detail"].get("disposition") == "terminal" and
+            e["detail"].get("attemptId") == acr[-1]["detail"].get("attemptId") for e in journal))
         if open_intent or _unresolved(journal) or not acr_ok or \
                 any(e["kind"] == "acr-premium" and e["seq"] > acr[-1]["seq"] for e in journal):
             raise Refused("ACR restore must be journaled as completed, with nothing in flight (R4-09)")
@@ -2509,6 +2552,24 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
         for who, key in (("api", "apiIdentity"), ("worker", "workerIdentity")):
             if (ids[who]["state"] == "owned") != (_k(plan["top"][key]) in listed):
                 unknown.append(f"identity {who}: exact read and group listing disagree")
+    # R5-03 (D100 Q3): the group delete removes every member, so every NIC read, listing entry and endpoint
+    # NIC reference must agree both ways; anything unresolved holds the group (any unknown refuses below).
+    nic_reads = _by_id(capture.get("nics") or {}, "nics")
+    planned_nics = {_k(plan["nics"][g]): g for g in ENDPOINT_GROUPS}
+    for rid in nic_reads:
+        if rid not in planned_nics:
+            unknown.append(f"an exact NIC read names an unplanned NIC: {rid} (R5-03)")
+        elif rid not in listed:
+            unknown.append(f"NIC {rid}: exact read present but not in the group listing (R5-03)")
+    parents = _by_id((_cap(capture, "children") or {}).get("parents") or {}, "child parents")
+    for g in ENDPOINT_GROUPS:
+        entry = parents.get(_k(plan["endpoints"][g]))
+        if entry is None or (entry.get("httpStatus") if isinstance(entry, dict) else None) != 200:
+            continue
+        body = entry.get("body") if isinstance(entry.get("body"), dict) else {}
+        refs = [_k((n or {}).get("id") or "") for n in (body.get("properties") or {}).get("networkInterfaces") or []]
+        if refs != [_k(plan["nics"][g])]:
+            unknown.append(f"endpoint {g}: its NIC references are not exactly the planned NIC (R5-03)")
     _, child_unknown, present, children = _children(plan, _cap(capture, "children"), group_absent, strict=False)
     unknown.extend(child_unknown)
     for prid in _parents(plan):
@@ -2549,7 +2610,8 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
         ([plan["windowGroup"]] if group_owned else [])
     return {"result": "PASS", "check": "teardown-ready", "deleteInOrder": order, "identityStatus": status,
             "heldForOwner": sorted(held), "alreadyAbsent": sorted(absent_keys), "order": plan["teardownOrder"],
-            "journalSeq": journal[-1]["seq"] if journal else 0, "journalHeadSha256": head}
+            "journalSeq": journal[-1]["seq"] if journal else 0, "journalHeadSha256": head,
+            "groupMembersReconciled": sorted(listed) if group_owned else []}
 
 
 def verify_gone(plan, pre_receipt, teardown_receipt, capture):
@@ -2567,8 +2629,9 @@ def verify_gone(plan, pre_receipt, teardown_receipt, capture):
     observed = _cap(capture, "observedAtUtc")
     _utc(observed, "observedAtUtc")
     since, open_intent = _journal_since(plan, capture, teardown)  # R4-09: the same teardown lineage
-    if open_intent:
-        raise Refused("A journaled mutation is still in flight")
+    full, _, _ = _journal(plan, _cap(capture, "journal"))
+    if open_intent or _unresolved(full):
+        raise Refused("A journaled mutation is still in flight or an attempt is unresolved (R5-07)")
     groups = {_k(_check_id(g.get("id") if isinstance(g, dict) else None, "group")) for g in _cap(capture, "groups")}
     for gid in (plan["windowGroup"], plan["platformGroup"]):
         if _k(gid) in groups:
