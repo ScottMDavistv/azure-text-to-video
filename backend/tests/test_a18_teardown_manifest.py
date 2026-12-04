@@ -37,6 +37,7 @@ OLD_ENV = f"{RG_DEV}/providers/Microsoft.App/managedEnvironments/cae-textvideo-d
 OLD_JOB = f"{RG_DEV}/providers/Microsoft.App/jobs/caj-textvideo-worker-dev"
 IMG_API = "acrtextvideo1794671698.azurecr.io/textvideo-api@sha256:" + "a" * 64
 IMG_WORKER = "acrtextvideo1794671698.azurecr.io/textvideo-worker@sha256:" + "b" * 64
+IMG_PROBE = "acrtextvideo1794671698.azurecr.io/textvideo-r4-probe@sha256:" + "c" * 64
 FQDN = "ca-textvideo-api-priv.happyrock-1a2b3c4d.eastus.azurecontainerapps.io"
 EVENT_TRIGGER = {"triggerType": "Event", "eventTriggerConfig": {"scale": {"rules": [{"name": "queue"}]}}}
 SNAPSHOT = {
@@ -59,7 +60,7 @@ def inputs(images=True, snapshot_bytes=SNAP_BYTES):
            "rollback": {"oldApi": f"{RG_DEV}/providers/Microsoft.App/containerApps/ca-textvideo-api-dev",
                         "oldEnvironment": OLD_ENV, "oldJobs": [OLD_JOB], "studioOrigin": SNAPSHOT["studioOrigin"]}}
     if images:
-        out["images"] = {"api": IMG_API, "worker": IMG_WORKER}
+        out["images"] = {"api": IMG_API, "worker": IMG_WORKER, "probe": IMG_PROBE}
     return out
 
 
@@ -315,24 +316,46 @@ def apps(plan):
                 "corsPolicy": {"allowedOrigins": ["http://localhost:5173"], "allowCredentials": False}})
             props.update(latestRevisionName="ca-textvideo-api-priv--r1", latestReadyRevisionName="ca-textvideo-api-priv--r1")
         else:
-            config.update(triggerType="Manual", replicaRetryLimit=0)
+            config.update(triggerType="Manual", replicaRetryLimit=0,
+                          manualTriggerConfig={"parallelism": 1, "replicaCompletionCount": 1})
+            props["template"]["containers"][0].update(command=["python"], args=["synthetic_worker_cli.py", "--once"])
         item = arm(plan["apps"][who], "containerApp" if who == "api" else "job", props)
         item["identity"] = {"type": "UserAssigned", "userAssignedIdentities": {ident: {}}}
         out[plan["apps"][who]] = item
     return out
 
 
+def probe_job(plan):
+    ids = [plan["top"]["apiIdentity"], plan["top"]["workerIdentity"]]
+    env = [e for e in env_vars(plan, "worker") if e["name"] != "AZURE_CLIENT_ID"]
+    item = arm(plan["probeJob"], "job", {
+        "environmentId": plan["top"]["environment"], "provisioningState": "Succeeded",
+        "configuration": {"secrets": [], "triggerType": "Manual", "replicaRetryLimit": 0,
+                          "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
+                          "registries": [{"server": "acrtextvideo1794671698.azurecr.io", "identity": ids[1]}]},
+        "template": {"containers": [{"image": IMG_PROBE, "env": env}]}})
+    item["identity"] = {"type": "UserAssigned", "userAssignedIdentities": {i: {} for i in ids}}
+    return item
+
+
 def revision(plan):
     rid = f"{plan['apps']['api']}/revisions/ca-textvideo-api-priv--r1"
+    api = apps(plan)[plan["apps"]["api"]]
     return arm(rid, "revision", {"active": True, "trafficWeight": 100,
-                                 "template": {"containers": [{"image": IMG_API}]}}, False)
+                                 "template": {"containers": copy.deepcopy(api["properties"]["template"]["containers"])}},
+               False)
+
+
+FULL_AT = "2026-12-04T09:30:00Z"
 
 
 def full_capture(plan):
     cap = network_capture(plan, "full")
+    cap["groupResources"].append({"id": plan["probeJob"], "tags": tags()})
     cap.update(grants={g["id"]: grant_get(plan, k) for k, g in plan["grants"].items()},
                effective={"api": flat(plan, "api"), "worker": flat(plan, "worker")},
-               dataScopes=data_scope_reads(plan), apps=apps(plan), apiRevision=revision(plan))
+               dataScopes=data_scope_reads(plan), apps=apps(plan), apiRevision=revision(plan),
+               probeJob=probe_job(plan), observedAtUtc=FULL_AT)
     return cap
 
 
@@ -412,7 +435,7 @@ def public_off_capture(plan):
 
 
 def r_public_off(plan):
-    return stamp(m.verify_public_off(plan, SNAP_BYTES, public_off_capture(plan)))
+    return stamp(m.verify_public_off(plan, r_smoke(plan), SNAP_BYTES, public_off_capture(plan)))
 
 
 # ================================================================ plan
@@ -666,7 +689,7 @@ def test_full_stage_needs_the_roles_pass_and_approved_images(plan):
     with pytest.raises(m.Refused, match="verify-roles"):
         m.verify_full(plan, r_network(plan), full_capture(plan))
     p = m.build_plan(SUB, END, inputs(images=False), run_id=RUN, now=NOW)
-    with pytest.raises(m.Refused, match="approved app digests"):
+    with pytest.raises(m.Refused, match="probe digests"):
         m.verify_full(p, r_roles(p), full_capture(p))
 
 
@@ -880,7 +903,7 @@ def test_public_off_needs_disabled_access_and_a_closed_old_path(plan):
         else:
             cap["executions"][OLD_JOB][0]["properties"]["status"] = "Running"
         with pytest.raises(m.Refused):
-            m.verify_public_off(plan, SNAP_BYTES, cap)
+            m.verify_public_off(plan, r_smoke(plan), SNAP_BYTES, cap)
 
 
 PROBE_EXEC = None
@@ -996,7 +1019,8 @@ def quiesce_capture(plan, running=False, ingress=None):
     reads.update({rid: rb(200, body=body) for rid, body in jobs.items()})
     status = "Running" if running else "Succeeded"
     executions = {rid: [arm(f"{rid}/executions/e1", "execution", {"status": status}, False)] for rid in jobs}
-    return {"observedAtUtc": "2026-12-04T12:00:00Z", "apps": reads, "executions": executions}
+    return {"observedAtUtc": "2026-12-04T12:00:00Z", "apps": reads, "executions": executions,
+            "windowGroupReadback": rb(200, body=arm(plan["windowGroup"], "group", {}))}
 
 
 def r_quiesce(plan):
@@ -1018,12 +1042,16 @@ def restore_capture(plan, stage, **receipts):
     return cap
 
 
+def old_path_kw(plan, public, forward=None):
+    return {"writer": quiesce_capture(plan), "publicReceipt": public,
+            "forwardReceipt": forward if forward is not None else r_public_off(plan)}
+
+
 def r_restore(plan, stage):
     chain = {}
     if stage in ("old-path-proven", "studio-restored", "acr-sku-restored"):
         public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
-        old = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(
-            plan, "old-path-proven", quiesceReceipt=r_quiesce(plan), publicReceipt=public, smokeReceipt=r_smoke(plan))))
+        old = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **old_path_kw(plan, public))))
         if stage == "old-path-proven":
             return old
         studio = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "studio-restored", oldPathReceipt=old)))
@@ -1047,31 +1075,58 @@ def test_q2a_quiesce_fails_after_public_access_closed(plan):
         m.verify_quiesce(plan, quiesce_capture(plan, ingress={"external": True}))
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
     assert public["result"] == "PASS"  # shared network restored independently of quiesce
-    with pytest.raises(m.Refused, match="quiesceReceipt"):  # old intake stays fenced
-        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", publicReceipt=public,
-                                                            smokeReceipt=r_smoke(plan)))
+    kw = old_path_kw(plan, public)
+    kw["writer"] = quiesce_capture(plan, running=True)  # old intake stays fenced while the writer runs
+    with pytest.raises(m.Refused, match="still running"):
+        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **kw))
     with pytest.raises(m.Refused, match="studio-restored"):  # teardown cannot start
         m.teardown_ready(plan, stamp(m.preflight(plan, pre_capture(plan))), public, tear_capture(plan))
-    fenced = stamp(m.verify_quiesce(plan, quiesce_capture(plan)))
-    old = m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", quiesceReceipt=fenced,
-                                                             publicReceipt=public, smokeReceipt=r_smoke(plan)))
+    old = m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **old_path_kw(plan, public)))
     assert old["result"] == "PASS"
 
 
-def test_studio_cannot_be_restored_before_the_old_path_is_proven(plan):  # H3
+def test_old_path_rereads_the_writer_after_the_newest_forward_stage(plan):  # pre-review item 1
+    """A quiesce read taken before the apps existed (all 404) can't stand in for a fence of the live writer."""
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
-    cap = restore_capture(plan, "old-path-proven", quiesceReceipt=r_quiesce(plan), publicReceipt=public,
-                          smokeReceipt=r_smoke(plan))
-    cap["readback"]["studioOrigin"] = SNAPSHOT["studioOrigin"]  # switched back before the proof
-    with pytest.raises(m.Refused, match="before the old path was proven"):
-        m.verify_restore(plan, SNAP_BYTES, cap)
+    kw = old_path_kw(plan, public)
+    kw["writer"] = dict(quiesce_capture(plan), observedAtUtc="2026-12-04T08:30:00Z",
+                        apps={rid: rb(404, "ResourceNotFound") for rid in quiesce_capture(plan)["apps"]},
+                        executions={})
+    with pytest.raises(m.Refused, match="older than the newest forward stage"):
+        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **kw))
+    kw = old_path_kw(plan, public)
+    del kw["forwardReceipt"]  # the newest forward receipt is required (item 2)
+    with pytest.raises(m.Refused, match="forwardReceipt"):
+        m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "old-path-proven", **kw))
+
+
+def test_studio_cannot_be_restored_before_the_old_path_is_proven(plan):  # H3, pre-review item 2
+    public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
+    for forward in (r_smoke(plan), r_public_off(plan)):
+        cap = restore_capture(plan, "old-path-proven", **old_path_kw(plan, public, forward))
+        cap["readback"]["studioOrigin"] = SNAPSHOT["studioOrigin"]  # switched back before the proof
+        with pytest.raises(m.Refused, match="before the old path was proven"):
+            m.verify_restore(plan, SNAP_BYTES, cap)
+    # A run that stopped before verify-smoke never switched Studio: the old origin is expected.
+    cap = restore_capture(plan, "old-path-proven", **old_path_kw(plan, public, r_roles(plan)))
+    cap["readback"]["studioOrigin"] = SNAPSHOT["studioOrigin"]
+    assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
     with pytest.raises(m.Refused, match="oldPathReceipt"):
         m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "studio-restored"))
 
 
+def test_recovery_finishes_when_the_window_group_was_never_created(plan):  # pre-review item 7
+    gone = {rid: rb(404, "ResourceGroupNotFound") for rid in quiesce_capture(plan)["apps"]}
+    cap = dict(quiesce_capture(plan), apps=gone, executions={})
+    with pytest.raises(m.Refused, match="state unknown"):  # the group still exists: not proof
+        m.verify_quiesce(plan, cap)
+    cap["windowGroupReadback"] = rb(404, "ResourceGroupNotFound")
+    assert m.verify_quiesce(plan, cap)["result"] == "PASS"
+
+
 def test_old_path_proof_and_route_flag(plan):  # M3
     public = stamp(m.verify_restore(plan, SNAP_BYTES, restore_capture(plan, "public-restored")))
-    kw = dict(quiesceReceipt=r_quiesce(plan), publicReceipt=public, smokeReceipt=r_smoke(plan))
+    kw = old_path_kw(plan, public)
     cap = restore_capture(plan, "old-path-proven", **kw)
     cap["oldPathProof"]["ownerBlobRead"] = "n/a-route-off"  # the snapshot shows the route ON
     with pytest.raises(m.Refused, match="ownerBlobRead"):
@@ -1080,10 +1135,8 @@ def test_old_path_proof_and_route_flag(plan):  # M3
     off["oldApi"]["routeFlags"]["ENABLE_VIDEO_DOWNLOADS"] = "false"
     off_bytes = json.dumps(off).encode()
     p2 = m.build_plan(SUB, END, inputs(snapshot_bytes=off_bytes), run_id=RUN, now=NOW)
-    cap = restore_capture(p2, "old-path-proven", quiesceReceipt=r_quiesce(p2),
-                          publicReceipt=stamp(m.verify_restore(p2, off_bytes, dict(
-                              restore_capture(p2, "public-restored")))),
-                          smokeReceipt=r_smoke(p2))
+    p2_public = stamp(m.verify_restore(p2, off_bytes, restore_capture(p2, "public-restored")))
+    cap = restore_capture(p2, "old-path-proven", **old_path_kw(p2, p2_public, r_smoke(p2)))
     cap["readback"]["oldApi"]["routeFlags"]["ENABLE_VIDEO_DOWNLOADS"] = "false"
     cap["oldPathProof"]["ownerBlobRead"] = "n/a-route-off"
     assert m.verify_restore(p2, off_bytes, cap)["result"] == "PASS"
@@ -1279,17 +1332,34 @@ def test_partial_apply_without_identities_needs_proof_they_were_never_created(pl
     del cap["tableCreateRecord"]
     with pytest.raises(m.Refused, match="neither its principal nor its absence is proven"):
         m.teardown_ready(plan, pre, studio, cap)
-    cap["networkDeploymentOperations"] = rb(404, "DeploymentNotFound")
+    # Proof 1: the window group holds no deployment at all (a complete listing).
+    cap["windowDeployments"] = rb(200, body={"value": []})
     out = m.teardown_ready(plan, pre, studio, cap)
     assert out["deleteInOrder"] == [plan["windowGroup"]] and out["identityStatus"] == {
         "api": "never-created", "worker": "never-created"}
+    # Pre-review item 6: a lone DeploymentNotFound, an incomplete listing, or a deployment under
+    # another name is not proof.
+    for listing in (rb(404, "DeploymentNotFound"), rb(200, body={"value": [], "nextLink": "https://more"}),
+                    rb(200, body={"value": [arm(f"{plan['windowGroup']}/providers/Microsoft.Resources/deployments/"
+                                                "private-network", "Microsoft.Resources/deployments",
+                                                {"provisioningState": "Succeeded"}, False)]})):
+        cap["windowDeployments"] = listing
+        with pytest.raises(m.Refused, match="HOLD"):
+            m.teardown_ready(plan, pre, studio, cap)
+    # Proof 2: only the pinned network deployment, terminal, whose complete operations never target it.
+    net = plan["deployments"]["network"]
+    cap["windowDeployments"] = rb(200, body={"value": [arm(net, "Microsoft.Resources/deployments",
+                                                           {"provisioningState": "Failed"}, False)]})
     cap["networkDeploymentOperations"] = rb(200, body={"value": [arm(
-        f"{plan['deployments']['network']}/operations/1", "operation",
-        {"targetResource": {"id": plan["top"]["apiIdentity"]}}, False)]})
+        f"{net}/operations/1", "operation", {"targetResource": {"id": plan["top"]["nat"]}}, False)]})
+    assert m.teardown_ready(plan, pre, studio, cap)["identityStatus"]["api"] == "never-created"
+    cap["networkDeploymentOperations"]["body"]["value"].append(arm(
+        f"{net}/operations/2", "operation", {"targetResource": {"id": plan["top"]["apiIdentity"]}}, False))
     with pytest.raises(m.Refused, match="api: absent"):
         m.teardown_ready(plan, pre, studio, cap)
-    cap["networkDeploymentOperations"] = rb(200, body={"value": [], "nextLink": "https://more"})
-    with pytest.raises(m.Refused, match="HOLD"):  # an incomplete list is not proof
+    cap["windowDeployments"]["body"]["value"][0]["properties"]["provisioningState"] = "Running"
+    cap["networkDeploymentOperations"]["body"]["value"].pop()
+    with pytest.raises(m.Refused, match="HOLD"):  # still running: not proof
         m.teardown_ready(plan, pre, studio, cap)
 
 
@@ -1486,3 +1556,97 @@ def test_cli_complete_needs_the_digest_on_the_evidence_receipt(tmp_path, plan): 
     assert run("complete", plan_file, restore, gone, write(tmp_path, "e.json", evidence)).returncode == 1
     assert run("complete", plan_file, restore, gone, write(tmp_path, "e.json", dict(evidence, planSha256=sha))
                ).returncode == 0
+
+
+# ================================================================ pre-review of 138fe5e (round 3) regressions
+@pytest.mark.parametrize("mutate", ["smoke-after-step7", "smoke-before-full", "bad-source-ip"])
+def test_smoke_is_bounded_by_full_and_precedes_closing_the_old_route(plan, mutate):  # item 3
+    if mutate == "smoke-after-step7":
+        s = smoke(plan)
+        for row in s["rows"]:
+            row["atUtc"] = "2026-12-04T13:00:00Z"  # after the 11:00 step-7 read-back
+        late = stamp(m.verify_smoke(plan, r_full(plan), s))
+        with pytest.raises(m.Refused, match="before the old route was closed"):
+            m.verify_public_off(plan, late, SNAP_BYTES, public_off_capture(plan))
+        return
+    s = smoke(plan)
+    row = next(r for r in s["rows"] if r["name"] == "off-ip-denied")
+    if mutate == "smoke-before-full":
+        row["atUtc"] = "2026-12-04T09:00:00Z"
+    else:
+        row["sourceIp"] = "not-an-ip"
+    with pytest.raises(m.Refused):
+        m.verify_smoke(plan, r_full(plan), s)
+
+
+@pytest.mark.parametrize("mutate", ["init-container", "volumes", "volume-mount", "extra-port", "worker-command",
+                                    "worker-schedule-left", "worker-parallelism", "env-no-name", "revision-env",
+                                    "revision-init", "api-command"])
+def test_full_stage_closes_app_config_gaps(plan, mutate):  # item 4
+    cap = full_capture(plan)
+    api, worker = cap["apps"][plan["apps"]["api"]]["properties"], cap["apps"][plan["apps"]["worker"]]["properties"]
+    if mutate == "init-container":
+        api["template"]["initContainers"] = [{"image": "docker.io/evil/x:latest", "env": [{"name": "FAL_KEY", "value": "x"}]}]
+    elif mutate == "volumes":
+        api["template"]["volumes"] = [{"name": "v", "storageType": "EmptyDir"}]
+    elif mutate == "volume-mount":
+        api["template"]["containers"][0]["volumeMounts"] = [{"volumeName": "v", "mountPath": "/x"}]
+    elif mutate == "extra-port":
+        api["configuration"]["ingress"]["additionalPortMappings"] = [{"external": True, "targetPort": 9000}]
+    elif mutate == "worker-command":
+        worker["template"]["containers"][0]["command"] = ["sh", "-c", "curl http://example"]
+    elif mutate == "worker-schedule-left":
+        worker["configuration"]["scheduleTriggerConfig"] = {"cronExpression": "* * * * *"}
+    elif mutate == "worker-parallelism":
+        worker["configuration"]["manualTriggerConfig"]["parallelism"] = 5
+    elif mutate == "env-no-name":
+        api["template"]["containers"][0]["env"].append({"name": None, "value": "x"})
+    elif mutate == "revision-env":
+        cap["apiRevision"]["properties"]["template"]["containers"][0]["env"].append({"name": "X", "value": "y"})
+    elif mutate == "revision-init":
+        cap["apiRevision"]["properties"]["template"]["initContainers"] = [{"image": IMG_WORKER}]
+    else:
+        api["template"]["containers"][0]["command"] = ["sh"]
+    with pytest.raises(m.Refused):
+        m.verify_full(plan, r_roles(plan), cap)
+
+
+@pytest.mark.parametrize("mutate", ["missing", "image", "system-identity", "one-identity", "secret", "trigger",
+                                    "foreign-registry-identity", "fal-key", "untagged"])
+def test_full_stage_verifies_the_probe_job(plan, mutate):  # item 5
+    cap = full_capture(plan)
+    probe_item = cap["probeJob"]
+    pp = probe_item["properties"]
+    if mutate == "missing":
+        cap["groupResources"] = [r for r in cap["groupResources"] if r["id"] != plan["probeJob"]]
+    elif mutate == "image":
+        pp["template"]["containers"][0]["image"] = IMG_WORKER
+    elif mutate == "system-identity":
+        probe_item["identity"]["type"] = "SystemAssigned, UserAssigned"
+    elif mutate == "one-identity":
+        probe_item["identity"]["userAssignedIdentities"] = {plan["top"]["apiIdentity"]: {}}
+    elif mutate == "secret":
+        pp["configuration"]["secrets"] = [{"name": "s"}]
+    elif mutate == "trigger":
+        pp["configuration"]["triggerType"] = "Schedule"
+    elif mutate == "foreign-registry-identity":
+        pp["configuration"]["registries"][0]["identity"] = plan["protected"]["oldApiIdentity"]
+    elif mutate == "fal-key":
+        pp["template"]["containers"][0]["env"].append({"name": "FAL_KEY", "value": "x"})
+    else:
+        probe_item["tags"] = {}
+    with pytest.raises(m.Refused):
+        m.verify_full(plan, r_roles(plan), cap)
+
+
+def test_premium_registry_rule_set_equals_the_basic_null(plan):  # item 8 (shape to confirm live)
+    premium_default = {"defaultAction": "Allow", "ipRules": []}
+    cap = public_off_capture(plan)
+    cap["readback"]["registry"]["networkRuleSet"] = premium_default
+    assert m.verify_public_off(plan, r_smoke(plan), SNAP_BYTES, cap)["result"] == "PASS"
+    cap = restore_capture(plan, "public-restored")
+    cap["readback"]["registry"]["networkRuleSet"] = premium_default
+    assert m.verify_restore(plan, SNAP_BYTES, cap)["result"] == "PASS"
+    cap["readback"]["registry"]["networkRuleSet"] = {"defaultAction": "Deny", "ipRules": []}
+    with pytest.raises(m.Refused, match="networkRuleSet"):
+        m.verify_restore(plan, SNAP_BYTES, cap)
