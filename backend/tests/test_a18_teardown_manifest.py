@@ -3298,3 +3298,28 @@ def test_prereview8_m4_no_delete_while_unresolved_and_no_second_delete(plan, pre
                          detail={"target": receipt["deleteInOrder"][0], "sendState": "sent"})
     with pytest.raises(m.Refused, match="unknown attempt"):
         m.pre_dispatch(plan, {"journal": journal(*pending), "intent": group, "authorization": receipt})
+
+
+def test_prereview8b_a_rejected_launch_settles_on_arms_rejection(plan):
+    """Second round-8 pre-review: ARM rejected the start (activity log Failed) and the response was lost; no
+    execution exists, so the launch settles on the attempt's own terminal rejection event."""
+    job = plan["probeJob"]
+    head = forward_steps(plan, "apps-apply") + [
+        ("job-start", "intent", "2026-12-04T09:30:00Z", None, {"target": job, "attemptId": "j1"}),
+        ("job-start", "done", "2026-12-04T09:31:00Z", "unknown", {"target": job, "attemptId": "j1", "sendState": "sent",
+                                                                 "readSha256": "e" * 64, "readAtUtc": "2026-12-04T09:30:50Z"})]
+    def rec(status):
+        ev = {"clientRequestId": "j1", "operationId": "op-j1", "status": status}
+        return [("reconcile", "done", "2026-12-04T09:33:00Z", "ok", {
+            "attemptId": "j1", "target": job, "readSha256": "f" * 64, "disposition": "terminal", "operationId": "op-j1",
+            "activityLogEvent": ev, "activityLogSha256": m.canonical_sha(ev)})]
+    assert not m._unresolved(m._journal(plan, journal(*head + rec("Failed")))[0])
+    journal_refuses(plan, head + rec("Succeeded"), "R7-04")  # a started job still needs its execution
+
+
+def test_prereview8b_a_chain_cannot_start_mid_listing(plan, pre, studio):
+    cap = tear_capture(plan)
+    page = cap["listingPages"]["groupResources"][0]
+    page["requestUrl"] = page["requestUrl"] + "&$skiptoken=abc"
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, studio, cap)

@@ -414,6 +414,7 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | Pre-review H-1: the page chain wasn't tied to its listing | Page 1 must be the exact unfiltered ARM list URL (`{group}/resources`; children: `{parent}/subnets`, `/virtualNetworkLinks`, `/ALL`, `/privateDnsZoneGroups`; no `$filter`/`$top`), and the pages' `count`s must add up to the items captured. A group that reads 404 has no pages to record (its listing must be empty) |
 | Pre-review M-1 / M-2 / M-4 | verify-gone refuses a journaled delete the teardown receipt didn't authorize (or that is held or protected); an `executionId` belongs to one launch; pre-dispatch refuses a delete while any attempt is unresolved, or a second delete of a target already deleted |
 | Pre-review M-3 (Medium, not fixed) | `verify-probe` doesn't yet bind its execution to a journaled `job-start`; residual under D93 (overlaps R5-08) |
+| Second pre-review: a rejected launch could never settle (gate stranded) | An unknown `job-start` also settles `terminal` on ARM's own rejection of that attempt: the matching activity-log event (`clientRequestId` = attemptId, status Failed or Canceled) and no `executionId`. A Succeeded event still needs the exact terminal execution. Page 1 of a chain may not carry `$skiptoken` |
 | Pre-review L-1..L-3 (Low) | Queued: delete kind vs target and order; a reopen retry under the same gate refused at pre-dispatch; `listingPages` in §8's capture list (done below) |
 
 ## 12. Open items
