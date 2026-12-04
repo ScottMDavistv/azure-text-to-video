@@ -417,6 +417,16 @@ Every §8 stage takes `observedAtUtc` and the run journal (§5). Read-backs are 
 | Second pre-review: a rejected launch could never settle (gate stranded) | An unknown `job-start` also settles `terminal` on ARM's own rejection of that attempt: the matching activity-log event (`clientRequestId` = attemptId, status Failed or Canceled) and no `executionId`. A Succeeded event still needs the exact terminal execution. Page 1 of a chain may not carry `$skiptoken` |
 | Pre-review L-1..L-3 (Low) | Queued: delete kind vs target and order; a reopen retry under the same gate refused at pre-dispatch; `listingPages` in §8's capture list (done below) |
 
+### Round 9 (verdict on 2cc5c55, review 8; Scott answered ChatGPT's round-8 Q1–Q3 yes in the Lane 2 chat, 13:28–13:30 MT)
+| Finding | Fix |
+|---|---|
+| **R8-01: a stale receipt authorized deleting a replacement; a repeat delete after a reconciled success** | A delete's pre-dispatch also needs `targetRead {observedAtUtc, readback}`: a read of that exact target after the journal head and not after the intent, classified **owned** by teardown-ready's own rules (grants by principal, container/queue by the full run marker, the group by its tags). A second delete of a target is refused unless every earlier attempt on it provably failed (Q1) |
+| **R8-02: a valid gate authorized reopening the window API** | A reopen may target only the old API or an old job from the plan's snapshot (pre-dispatch, the journal's later proof, old-path-proven); after a failed or unresolved reopen under a gate, another needs a re-fence and a new gate |
+| **R8-03: percent-encoded `$filter`/`$skiptoken`** | Page 1's URL is parsed and decoded; the only query parameter allowed is `api-version`; each page lists the exact `ids` it returned, and the captured inventory must equal their union, no duplicates |
+| **R8-04: a known execution discarded** | Once a launch's done records an `executionId`, only a terminal reconcile naming that exact execution settles it; the rejection route applies only when no execution was ever recorded (Q2) |
+| ChatGPT's answer to our question | Reopen and delete intents carry `authorizationSha256` (the digest of the receipt that authorized them), checked at pre-dispatch; old-path-proven checks every reopen since the gate carries the gate's digest |
+| Q3 | `test_transcript_round8_reproductions_are_refused_end_to_end` replays all four reproductions through pre-dispatch and the final stages |
+
 ## 12. Open items
 - **Q-C / D61.** Upload the 68 evidence files to `r3-evidence` (Lane 1's one-command window; Scott's click). `preflight` requires the container to exist.
 - **A18.3 preview.** Confirm prices against the D32 cap.
