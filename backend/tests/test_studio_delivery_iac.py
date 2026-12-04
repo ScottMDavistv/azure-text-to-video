@@ -44,12 +44,17 @@ def test_api_image_must_be_digest_pinned_and_journey_excludes_paid_intake():
     assert "enableOneClipIntake == 'true' || legacyJobsAuth" in source
 
 
-def test_synthetic_queue_name_agrees_across_templates():
-    import re
+def test_window_scope_names_agree_across_templates():
+    # A18 round 3 (A25 §5): the API, the worker and the roles template all derive the
+    # window's container, table and queue from the one run ID, the same way.
+    for name in ("backend-app.bicep", "synthetic-worker-job.bicep", "roles-private.bicep"):
+        if not (INFRA / name).exists():  # roles-private.bicep arrives with A18 on the combined branch
+            continue
+        text = (INFRA / name).read_text()
+        for pattern in ("'r4w-${", "'R4w${"):
+            assert pattern in text, (name, pattern)
     api = (INFRA / "backend-app.bicep").read_text()
-    worker = (INFRA / "synthetic-worker-job.bicep").read_text()
-    names = {re.search(r"param syntheticQueueName string = '([^']+)'", t).group(1) for t in (api, worker)}
-    assert names == {"textvideo-synthetic"}
+    assert "param syntheticQueueName string = 'textvideo-synthetic'" in api  # legacy profile only
 
 
 # --- ChatGPT verdict A25-M4/M5: evaluated combinations ------------------------
@@ -62,8 +67,11 @@ import tempfile
 PINNED_API = "acrtextvideo1794671698.azurecr.io/textvideo-api@sha256:" + "a" * 64
 PINNED_WORKER = "acrtextvideo1794671698.azurecr.io/textvideo-worker@sha256:" + "b" * 64
 WINDOW_END = "2026-12-03T23:00:00Z"
+RUN = "0123456789ab"
 PRIVATE = {"containerAppsEnvironmentName": "cae-textvideo-priv", "backendAppName": "ca-textvideo-api-priv",
-           "windowEndUtc": WINDOW_END}
+           "windowEndUtc": WINDOW_END, "a18RunId": RUN, "backendIdentityName": "id-textvideo-api-win"}
+WINDOW_SCOPES = {"account": "sttextvideo1794671698", "table": f"R4w{RUN}", "videoContainer": f"r4w-{RUN}",
+                 "syntheticQueue": f"r4w-{RUN}"}
 OWNER_IP = "203.0.113.7"
 
 
@@ -71,6 +79,7 @@ def snapshot(template, **params):
     """Return (resources, outputs) or raise CalledProcessError if parameters are refused."""
     if template == "synthetic-worker-job.bicep":
         params.setdefault("windowEndUtc", WINDOW_END)
+        params.setdefault("a18RunId", RUN)
     with tempfile.TemporaryDirectory() as directory:
         work = pathlib.Path(directory)
         shutil.copy(INFRA / template, work / template)
@@ -133,7 +142,13 @@ def api_app(**params):
     apps = [r for r in resources if r["type"] == "Microsoft.App/containerApps"]
     assert len(apps) <= 1
     if apps and isinstance(apps[0].get("condition"), str):
-        if not evaluate_condition(apps[0]["condition"], params):
+        # A @secure parameter leaves a residual expression that can name template variables. Their
+        # values come from evaluating the same parameters without the secure one (the template
+        # exposes them as outputs), so the test never re-implements template logic.
+        plain = {k: v for k, v in params.items() if k != "jobsApiTokenSecretUri"}
+        _, plain_outputs = snapshot("backend-app.bicep", **plain)
+        variables = {name: output(plain_outputs, name) for name in ("windowProfile", "profileValid")}
+        if not evaluate_condition(apps[0]["condition"], params, variables):
             return None, outputs
     return (apps[0] if apps else None), outputs
 
@@ -159,14 +174,14 @@ def test_evaluated_studio_journey_on_private_environment():
     assert ingress["corsPolicy"]["allowedOrigins"] == ["http://localhost:5173"]
     assert ingress["corsPolicy"]["allowCredentials"] is False
     env = env_of(app)
-    assert env["AZURE_SYNTHETIC_JOBS_QUEUE"] == "textvideo-synthetic"
+    assert env["AZURE_SYNTHETIC_JOBS_QUEUE"] == f"r4w-{RUN}"
     assert env["ENABLE_SYNTHETIC_VIDEO_DISPATCH"] == "true" and env["ENABLE_VIDEO_DOWNLOADS"] == "true"
     assert env["ENABLE_ONE_CLIP_INTAKE"] == "false" and env["ONE_CLIP_INTAKE_OWNER_ID"] == ""
     assert "API_ACCESS_TOKEN" not in env and not app["properties"]["configuration"]["secrets"]
     assert not any(k.startswith(("ENABLE_PAID", "FAL", "ENABLE_LIVE", "ENABLE_FAL")) for k in env)
     assert app["properties"]["template"]["scale"]["maxReplicas"] == 1
     assert output(outputs, "studioReachable") is True
-    assert output(outputs, "syntheticQueueName") == "textvideo-synthetic"
+    assert output(outputs, "syntheticQueueName") == f"r4w-{RUN}"
 
 
 def test_evaluated_journey_off_is_internal_without_cors_or_synthetic_dispatch():
@@ -186,7 +201,10 @@ def test_evaluated_journey_off_is_internal_without_cors_or_synthetic_dispatch():
     {"containerAppsEnvironmentName": "cae-textvideo-dev", "backendAppName": "ca-textvideo-api-priv"},
     {"containerAppsEnvironmentName": "cae-textvideo-priv", "backendAppName": "ca-textvideo-api-dev"},
     {"containerAppsEnvironmentName": "cae-textvideo-priv", "backendAppName": "ca-textvideo-api-other"},
-], ids=["paid-intake", "legacy-token", "old-environment", "same-name-as-rollback-target", "unexpected-name"])
+    {**PRIVATE, "a18RunId": ""},
+    {**PRIVATE, "backendIdentityName": "id-textvideo-api-dev"},
+], ids=["paid-intake", "legacy-token", "old-environment", "same-name-as-rollback-target", "unexpected-name",
+        "journey-without-window-run", "window-with-old-identity"])
 def test_evaluated_journey_conflicts_deploy_nothing(params):
     app, outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
                            enableStudioJourney="true", ownerIngressIp=OWNER_IP, **params)
@@ -195,8 +213,12 @@ def test_evaluated_journey_conflicts_deploy_nothing(params):
     # though these inputs make the journey and the owner ingress valid.
     reachable = output(outputs, "studioReachable")
     if isinstance(reachable, str):
+        plain = {k: v for k, v in params.items() if k != "jobsApiTokenSecretUri"}
+        _, plain_outputs = snapshot("backend-app.bicep", backendImage=PINNED_API, enableProjectRoutes="true",
+                                    enableStudioJourney="true", ownerIngressIp=OWNER_IP, **plain)
         reachable = evaluate_condition(reachable, {**params, "ownerIngressIp": OWNER_IP},
-                                       {"journeyOn": True, "externalIngress": True})
+                                       {"journeyOn": True, "externalIngress": True,
+                                        **{n: output(plain_outputs, n) for n in ("windowProfile", "profileValid")}})
     assert reachable is False
     backend_id = output(outputs, "backendAppId")
     # A residual expression (secure parameter) still names the not-deployed reason.
@@ -223,15 +245,14 @@ def test_evaluated_journey_without_a_canonical_owner_ip_is_unreachable(ip):
                                enableStudioJourney="true", ownerIngressIp=ip, **PRIVATE)
     except subprocess.CalledProcessError:
         return  # parseCidr refused the malformed value: nothing deploys
-    ingress = app["properties"]["configuration"]["ingress"]
-    assert ingress["external"] is False and ingress.get("corsPolicy") is None
-    assert output(outputs, "studioReachable") is False
+    # A18 round 3 (D11, H4): the window app is the owner-only external app or nothing at all.
+    assert app is None and output(outputs, "studioReachable") is False
 
 
 def test_evaluated_queue_name_cannot_drift():
     with pytest.raises(subprocess.CalledProcessError):
         api_app(backendImage=PINNED_API, syntheticQueueName="textvideo-jobs")
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(subprocess.CalledProcessError):  # the worker has no queue parameter at all
         snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER, syntheticQueueName="other")
 
 
@@ -246,7 +267,7 @@ def test_evaluated_worker_is_manual_bounded_and_bound_to_the_same_queue():
     assert config["replicaRetryLimit"] == 0 and config["replicaTimeout"] == 1200
     assert config["secrets"] == []
     env = env_of(job)
-    assert env["AZURE_SYNTHETIC_JOBS_QUEUE"] == "textvideo-synthetic"
+    assert env["AZURE_SYNTHETIC_JOBS_QUEUE"] == f"r4w-{RUN}"
     assert env["VIDEO_RENDER_PROVIDER"] == "disabled" and env["VIDEO_PROVIDER"] == "disabled"
     assert not any(k.startswith(("ENABLE_PAID", "FAL", "ENABLE_LIVE", "ENABLE_FAL")) for k in env)
     api, api_outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
@@ -285,10 +306,8 @@ def test_evaluated_api_and_worker_bind_the_same_storage_target():
     _, api_outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
                              enableStudioJourney="true", ownerIngressIp=OWNER_IP, **PRIVATE)
     _, worker_outputs = snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER)
-    expected = {"account": "sttextvideo1794671698", "table": "VideoJobs", "videoContainer": "videos",
-                "syntheticQueue": "textvideo-synthetic"}
-    assert output(api_outputs, "storageTarget") == expected
-    assert output(worker_outputs, "storageTarget") == expected
+    assert output(api_outputs, "storageTarget") == WINDOW_SCOPES
+    assert output(worker_outputs, "storageTarget") == WINDOW_SCOPES
 
 
 @pytest.mark.parametrize("override", [
@@ -310,7 +329,7 @@ def test_api_storage_env_matches_the_bound_target():
                      enableStudioJourney="true", ownerIngressIp=OWNER_IP, **PRIVATE)
     env = env_of(app)
     assert (env["AZURE_STORAGE_ACCOUNT"], env["AZURE_JOBS_TABLE"], env["AZURE_BLOB_CONTAINER"]) == (
-        "sttextvideo1794671698", "VideoJobs", "videos")
+        "sttextvideo1794671698", f"R4w{RUN}", f"r4w-{RUN}")
 
 
 
@@ -319,13 +338,13 @@ def test_api_storage_env_matches_the_bound_target():
 def test_evaluated_window_apps_carry_ownership_tags_and_created_ids():
     app, api_outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true",
                                enableStudioJourney="true", ownerIngressIp=OWNER_IP, **PRIVATE)
-    assert app["tags"] == {"release": "r4-a18", "windowEndUtc": WINDOW_END}
+    assert app["tags"] == {"release": "r4-a18", "windowEndUtc": WINDOW_END, "a18Run": RUN}
     created = output(api_outputs, "createdResourceIds")
     assert len(created) == 1 and "ca-textvideo-api-priv" in json.dumps(created)
     assert output(api_outputs, "windowEndUtc") == WINDOW_END
     resources, worker_outputs = snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER)
     [job] = [r for r in resources if r["type"] == "Microsoft.App/jobs"]
-    assert job["tags"] == {"release": "r4-a18", "windowEndUtc": WINDOW_END}
+    assert job["tags"] == {"release": "r4-a18", "windowEndUtc": WINDOW_END, "a18Run": RUN}
     assert "caj-textvideo-synthetic-priv" in json.dumps(output(worker_outputs, "createdResourceIds"))
 
 
@@ -340,3 +359,45 @@ def test_evaluated_journey_without_a_window_end_deploys_nothing():
 def test_worker_requires_a_window_end():
     with pytest.raises(subprocess.CalledProcessError):
         snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER, windowEndUtc="")
+
+
+# --- A18 round 3 (A25 §5, ChatGPT H4): the window profile --------------------------
+
+@pytest.mark.parametrize("run", ["0123456789AB", "0123456789", "0123456789xz"])
+def test_evaluated_window_profile_with_a_bad_run_id_deploys_nothing(run):
+    try:
+        app, _ = api_app(backendImage=PINNED_API, enableProjectRoutes="true", enableStudioJourney="true",
+                         ownerIngressIp=OWNER_IP, **{**PRIVATE, "a18RunId": run})
+    except subprocess.CalledProcessError:
+        return
+    assert app is None
+    resources, _ = snapshot("synthetic-worker-job.bicep", workerImage=PINNED_WORKER, a18RunId=run) \
+        if len(run) == 12 else ([], {})
+    assert not [r for r in resources if r["type"] == "Microsoft.App/jobs"]
+
+
+def test_evaluated_window_profile_requires_owner_ingress():  # D11: never internal-only or open
+    app, outputs = api_app(backendImage=PINNED_API, enableProjectRoutes="true", enableStudioJourney="true",
+                           **PRIVATE)
+    assert app is None and output(outputs, "studioReachable") is False
+
+
+def test_evaluated_legacy_profile_refuses_the_window_identity():
+    app, _ = api_app(backendImage=PINNED_API, backendIdentityName="id-textvideo-api-win")
+    assert app is None
+
+
+def test_evaluated_window_app_runtime_identity_registry_and_secrets():  # H4
+    app, _ = api_app(backendImage=PINNED_API, enableProjectRoutes="true", enableStudioJourney="true",
+                     ownerIngressIp=OWNER_IP, **PRIVATE)
+    assert app["identity"]["type"] == "UserAssigned"
+    [ident] = list(app["identity"]["userAssignedIdentities"])
+    assert "id-textvideo-api-win" in ident
+    config = app["properties"]["configuration"]
+    assert config["secrets"] == [] and config["activeRevisionsMode"] == "Single"
+    assert [r["server"] for r in config["registries"]] == ["acrtextvideo1794671698.azurecr.io"]
+    assert "id-textvideo-api-win" in config["registries"][0]["identity"]
+    env = env_of(app)
+    assert env["REQUIRE_JOB_API_AUTH"] == "true" and env["ALLOW_UNAUTHENTICATED_DEV"] == "false"
+    assert env["ENABLE_PROJECT_ROUTES"] == "true" and "<secretRef>" not in env.values()
+    assert "AZURE_CLIENT_ID" in env
