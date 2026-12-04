@@ -28,7 +28,7 @@ Round 3 answers ChatGPT verdict edf79a4 (H1-H4, M1-M6, L1, Q1-Q3):
   identity's client ID, registry pull by that identity, no secrets or secretRefs,
   the active revision, allow-only owner /32 ingress, the Entra settings, CORS.
 - M2 probes: authenticated baselines must be 2xx; both ACR hosts are connected to;
-  rows are unique and bound to one probe execution that started after the step-7
+  rows are unique and bound to one probe execution that started after the public-off
   configuration read-back (verify-public-off).
 - M3 restore: the old job set equals a complete inventory of the old environment;
   triggers must be concrete; `n/a-route-off` only when the snapshot shows the route off.
@@ -57,7 +57,7 @@ Subcommands (R = receipt, C = capture, B = raw bytes):
   verify-gone PLAN R_PREFLIGHT R_TEARDOWN C
   complete PLAN R_RESTORE R_GONE R_EVIDENCE
 
-Round 4 answers ChatGPT verdict edf7fd9 (R3-01..R3-11) and Scott's D68-D70: a hash-chained run
+Round 4 answers ChatGPT verdict edf7fd9 (R3-01..R3-11) and Scott's D73/D74: a hash-chained run
 journal binds the Studio switch, the smoke receipt and the writer fence to the mutations around them;
 old intake reopens only behind a gate receipt; teardown needs every deployment terminal, agreeing
 listings, and holds the run's table for Scott; restore evidence is projected from raw ARM reads; forward
@@ -106,7 +106,8 @@ PROBE_JOB = "Microsoft.App/jobs/caj-textvideo-r4-probe"
 PAID_SWITCHES = ("ENABLE_FAL_ONE_CLIP", "ENABLE_LIVE_VIDEO_RENDERING", "ENABLE_ONE_CLIP_INTAKE",
                  "ENABLE_ONE_CLIP_PILOT_READINESS", "ENABLE_ONE_CLIP_SETTLEMENT", "ENABLE_PAID_FAL_WORKER",
                  "ENABLE_PAID_STUDIO_REQUESTS")
-FORBIDDEN_ENV = ("FAL_API_KEY", "FAL_BILLING_KEY", "FAL_KEY", "API_ACCESS_TOKEN")
+FORBIDDEN_ENV = ("FAL_API_KEY", "FAL_BILLING_KEY", "FAL_KEY", "API_ACCESS_TOKEN",
+                 "AZURE_JOBS_QUEUE")  # L-17: the protected shared queue is never named in the window
 # D11 / Entra, pinned identically in infra/backend-app.bicep.
 ENTRA_TENANT = "773e9051-c546-4b75-9432-90f4f8242660"
 API_CLIENT_ID = "a5a09b74-aead-455f-9de7-9b844c8a8465"
@@ -170,7 +171,7 @@ NOT_FOUND = {"RoleAssignmentNotFound", "ResourceNotFound", "ContainerNotFound", 
 GRANT_GONE = frozenset({"RoleAssignmentNotFound", "ResourceNotFound", "ParentResourceNotFound"})
 TERMINAL_EXECUTION = {"Succeeded", "Failed", "Stopped"}
 MAX_WINDOW = datetime.timedelta(hours=24)
-# D70 (Scott, 2026-12-04): forward work stops 2 hours before windowEndUtc so rollback and teardown
+# D74 (Scott, 2026-12-04): forward work stops 2 hours before windowEndUtc so rollback and teardown
 # finish inside the window; a window must therefore leave at least 1 hour of forward time.
 ROLLBACK_RESERVE = datetime.timedelta(hours=2)
 MIN_WINDOW = ROLLBACK_RESERVE + datetime.timedelta(hours=1)
@@ -326,7 +327,7 @@ FORWARD_ORDER = [
     "and downloaded, signed in from the owner IP; off-IP denial); journal the smoke receipt BEFORE the first "
     "old-path close",
     "8 close and drain the old path; public access off; verify-public-off; inside probe and outside pairs; "
-    "verify-probe. All forward work stops at stopNewWorkUtc, 2 hours before windowEndUtc (D70)",
+    "verify-probe. All forward work stops at stopNewWorkUtc, 2 hours before windowEndUtc (D74)",
 ]
 TEARDOWN_ORDER = [
     "1 quiesce the window writer: stop ca-textvideo-api-priv and close its ingress, set the window worker and probe "
@@ -342,13 +343,13 @@ TEARDOWN_ORDER = [
     "here on the verified old path (Scott, Q1)",
     "6 teardown-ready (needs studio-restored; every deployment terminal, nothing in flight): every target "
     "classified absent / owned / held / unknown, principals persisted; any unknown = HOLD, delete nothing; the "
-    "run's table is held for Scott's explicit decision (D69)",
+    "run's table is held for Scott's explicit decision (D73)",
     "7 delete the owned grants by exact ID; each reads back 404 with a grant not-found code (GRANT_GONE)",
     "8 delete the owned container and queue by exact ID; each reads back 404 with its preflight code",
     "9 delete the owned window group; confirm it and the platform group absent",
     "10 return ACR to the snapshot SKU (endpoint gone first); verify-restore (acr-sku-restored)",
     "11 verify-gone, then evidence check 3 naming the verify-gone receipt; complete clears CLEANUP-PENDING only "
-    "when all three pass in that order. Rollback and teardown finish by windowEndUtc (D70)",
+    "when all three pass in that order. Rollback and teardown finish by windowEndUtc (D74)",
 ]
 
 
@@ -358,7 +359,7 @@ def build_plan(sub, window_end, inputs, run_id=None, assignment_names=None, now=
     end = _utc(window_end, "windowEndUtc")
     if now is not None:  # only when generating; a re-check of a saved plan skips the clock
         if not (now + MIN_WINDOW <= end <= now + MAX_WINDOW):
-            raise Refused("windowEndUtc must be at least 3 hours (D70: 2-hour rollback reserve plus 1 hour of work) and at most 24 hours from now")
+            raise Refused("windowEndUtc must be at least 3 hours (D74: 2-hour rollback reserve plus 1 hour of work) and at most 24 hours from now")
     run_id = run_id or uuid.uuid4().hex[:12]
     if not RUN_RE.match(run_id):
         raise Refused("runId must be 12 lower-case hex characters")
@@ -567,9 +568,9 @@ def _request(plan, request, name, template_bytes, params_bytes, what):
 
 
 def _before_stop(plan, at, what):
-    """D70 / R3-11: forward work stops ROLLBACK_RESERVE before windowEndUtc."""
+    """D74 / R3-11: forward work stops ROLLBACK_RESERVE before windowEndUtc."""
     if at > _utc(plan["stopNewWorkUtc"], "stopNewWorkUtc"):
-        raise Refused(f"{what} is after the stop-new-work time {plan['stopNewWorkUtc']} (D70)")
+        raise Refused(f"{what} is after the stop-new-work time {plan['stopNewWorkUtc']} (D74)")
 
 
 def _first(entries, kind, phase=None):
@@ -1528,11 +1529,25 @@ def _project(plan, raw):
             "oldJobs": jobs, "studioOrigin": _need(raw, "studioOrigin", "read-back")}
 
 
+def _no_duplicate_keys(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise Refused(f"JSON input repeats the key {key!r} (L-16: duplicate keys are never collapsed)")
+        out[key] = value
+    return out
+
+
+def strict_json(data):
+    """Parse JSON bytes, refusing duplicate object keys anywhere (L-16)."""
+    return json.loads(data.decode("utf-8-sig"), object_pairs_hook=_no_duplicate_keys)
+
+
 def _snapshot(plan, snapshot_bytes):
     if hashlib.sha256(snapshot_bytes).hexdigest() != plan["snapshotSha256"]:
         raise Refused("Snapshot bytes do not match the digest recorded in the plan")
     try:
-        snapshot = json.loads(snapshot_bytes.decode("utf-8-sig"))
+        snapshot = strict_json(snapshot_bytes)
     except (UnicodeDecodeError, ValueError):
         raise Refused("Snapshot bytes are not JSON (R3-04)") from None
     if not isinstance(snapshot, dict) or set(snapshot) != set(SNAPSHOT_FIELDS) | {
@@ -1625,7 +1640,7 @@ def _no_running(executions, job_ids, what):
 
 
 def verify_public_off(plan, smoke_receipt, snapshot_bytes, capture):
-    """M2: the step-7 configuration read-back the outside pairs are compared against, with the old path
+    """M2: the public-off configuration read-back the outside pairs are compared against, with the old path
     closed and drained. Capture: observedAtUtc, readback {storage, vault, registry, oldApi, oldJobs},
     executions {oldJobId: [...]}."""
     plan = _load_plan(plan)
@@ -1633,7 +1648,7 @@ def verify_public_off(plan, smoke_receipt, snapshot_bytes, capture):
     snapshot, jobs = _snapshot(plan, snapshot_bytes)
     observed = _cap(capture, "observedAtUtc")
     at = _utc(observed, "observedAtUtc")
-    _before_stop(plan, at, "The step-7 read-back")
+    _before_stop(plan, at, "The public-off read-back")
     if _utc(smoke.get("forwardTimeUtc"), "smoke forwardTimeUtc") >= at:
         raise Refused("The smoke check did not finish before the old route was closed (Q3)")
     # R3-08: the validated smoke receipt was journaled BEFORE the first old-path close mutation, and this
@@ -1645,7 +1660,7 @@ def verify_public_off(plan, smoke_receipt, snapshot_bytes, capture):
         raise Refused("The smoke receipt was not journaled before the first old-path close (R3-08)")
     done = [e for e in entries if e["kind"] == "public-off" and e["phase"] == "done" and e.get("outcome") == "ok"]
     if not done or open_intent or at <= done[-1]["at"]:
-        raise Refused("The step-7 read-back does not follow a completed public-off with nothing in flight")
+        raise Refused("The public-off read-back does not follow a completed public-off with nothing in flight")
     now = _project(plan, _cap(capture, "readback"))
     off = {"storage": {"publicNetworkAccess": "Disabled"}, "vault": {"publicNetworkAccess": "Disabled"},
            "registry": {"publicNetworkAccess": "Disabled", "networkRuleBypassOptions": "None",
@@ -1654,7 +1669,7 @@ def verify_public_off(plan, smoke_receipt, snapshot_bytes, capture):
         for field in SNAPSHOT_FIELDS[key]:
             value = _need(_need(now, key, "read-back"), field, key)
             if not _same(key, field, value, fields.get(field, snapshot[key][field])):
-                raise Refused(f"{key}.{field} is not as step 7 sets it (class D off, class E untouched)")
+                raise Refused(f"{key}.{field} is not as the public-off step sets it (class D off, class E untouched)")
     old = _need(now, "oldApi", "read-back")
     if _need(old, "ingress", "oldApi") is not None:
         raise Refused("Old API ingress is not closed")
@@ -1726,7 +1741,7 @@ def _outside_pins(plan):
     }
 
 
-def _outside_rows(rows, when, observed):
+def _outside_rows(rows, when, observed, floor):
     out = {}
     for o in rows or []:
         o = o if isinstance(o, dict) else {}
@@ -1735,7 +1750,9 @@ def _outside_rows(rows, when, observed):
             raise Refused(f"Outside {when} rows must name each dependency exactly once")
         at = _utc(o.get("atUtc"), f"outside {when} atUtc")
         if (when == "before" and at >= observed) or (when == "after" and at <= observed):
-            raise Refused(f"Outside {when} row {dep} is on the wrong side of the step-7 read-back")
+            raise Refused(f"Outside {when} row {dep} is on the wrong side of the public-off read-back")
+        if at <= floor:  # L-19: a baseline older than the window's full-stage read-back is stale
+            raise Refused(f"Outside {when} row {dep} is older than the full-stage read-back")
         out[dep] = o
     if set(out) != set(ENDPOINT_GROUPS):
         raise Refused(f"Outside {when} rows must cover all five dependencies")
@@ -1758,12 +1775,12 @@ def verify_probe(plan, full_receipt, smoke_receipt, public_receipt, probe, outsi
     full = _receipt(plan, full_receipt, "verify-full", "Full-stage receipt")
     binding, principals = full.get("dnsBinding") or {}, full.get("principals") or {}
     smoke = _receipt(plan, smoke_receipt, "verify-smoke", "Smoke receipt")
-    observed = _utc(_receipt(plan, public_receipt, "verify-public-off", "Step-7 receipt").get("observedAtUtc"),
-                    "step-7 observedAtUtc")
+    observed = _utc(_receipt(plan, public_receipt, "verify-public-off", "Public-off receipt").get("observedAtUtc"),
+                    "public-off observedAtUtc")
     if not isinstance(probe, dict) or probe.get("runId") != plan["runId"] or \
             not isinstance(outside, dict) or outside.get("runId") != plan["runId"]:
         raise Refused("Probe results belong to another run")
-    # R3-09: the exact execution GET, completed, after the step-7 read-back and before the stop time.
+    # R3-09: the exact execution GET, completed, after the public-off read-back and before the stop time.
     execution = probe.get("execution")
     exec_id = execution.get("id") if isinstance(execution, dict) and isinstance(execution.get("id"), str) else ""
     if not _k(exec_id).startswith(_k(plan["probeJob"]) + "/executions/"):
@@ -1771,7 +1788,7 @@ def verify_probe(plan, full_receipt, smoke_receipt, public_receipt, probe, outsi
     ep = _get(execution, exec_id, "execution", "probe execution")
     started, ended = _arm_time(ep.get("startTime"), "probe startTime"), _arm_time(ep.get("endTime"), "probe endTime")
     if ep.get("status") != "Succeeded" or started <= observed or ended < started:
-        raise Refused("The probe execution did not succeed after the step-7 configuration read-back")
+        raise Refused("The probe execution did not succeed after the public-off configuration read-back")
     _before_stop(plan, ended, "The probe execution")
     rows = probe.get("results")
     if not isinstance(rows, list):
@@ -1822,9 +1839,10 @@ def verify_probe(plan, full_receipt, smoke_receipt, public_receipt, probe, outsi
         missing = sorted((REQUIRED_INSIDE - seen_ok) | (REQUIRED_DENIED - seen_denied))
         extra = sorted((seen_ok - REQUIRED_INSIDE) | (seen_denied - REQUIRED_DENIED))
         raise Refused(f"Inside checks differ from the required set: missing {missing[:1]}, unexpected {extra[:1]}")
-    # Outside: the pinned command, identity and fixture, before and after the step-7 read-back (R3-09).
-    befores = _outside_rows(outside.get("before"), "before", observed)
-    afters = _outside_rows(outside.get("after"), "after", observed)
+    # Outside: the pinned command, identity and fixture, before and after the public-off read-back (R3-09).
+    floor = _utc(full.get("forwardTimeUtc"), "full-stage forwardTimeUtc")
+    befores = _outside_rows(outside.get("before"), "before", observed, floor)
+    afters = _outside_rows(outside.get("after"), "after", observed, floor)
     report = {}
     for dep, (command, identity, fixture_ok, before_ok, after_ok) in _outside_pins(plan).items():
         before, after = befores[dep], afters[dep]
@@ -1836,7 +1854,7 @@ def verify_probe(plan, full_receipt, smoke_receipt, public_receipt, probe, outsi
         if not before_ok(before):
             raise Refused(f"{dep}: the before row is not that service's expected baseline (R3-09)")
         if not after_ok(after):
-            raise Refused(f"{dep}: after step 7 the error is not that service's network denial")
+            raise Refused(f"{dep}: after public-off the error is not that service's network denial")
         report[dep] = "authenticated network denial" if identity == "owner" else \
             "reachability only (anonymous; not a same-identity proof)"
     last = max([_utc(o.get("atUtc"), "after atUtc") for o in afters.values()] + [ended])
@@ -2126,7 +2144,7 @@ def _identity_status(plan, capture, ids, group_owned, group_absent, deployments,
 
 
 def _classify_outside(plan, rid, entry, code, kind, principals):
-    """absent | owned | held (D69: the run's table, which Azure can't tell from a replacement) | unknown."""
+    """absent | owned | held (D73: the run's table, which Azure can't tell from a replacement) | unknown."""
     entry = _readback(entry, rid)
     if entry["httpStatus"] == 404:
         if kind == "grant":
@@ -2271,7 +2289,7 @@ def teardown_ready(plan, pre_receipt, restore_receipt, capture):
 def verify_gone(plan, pre_receipt, teardown_receipt, capture):
     """Capture: observedAtUtc, journal, groups, windowGroupReadback, platformGroupReadback, identities,
     outsideReadback, principalInventory, connections, protectedInventory, watchers. Identity status comes
-    from this run's teardown-ready PASS. D69: the run's table is absent, or kept by Scott's journaled
+    from this run's teardown-ready PASS. D73: the run's table is absent, or kept by Scott's journaled
     decision."""
     plan = _load_plan(plan)
     codes = _codes(plan, pre_receipt)
@@ -2309,7 +2327,7 @@ def verify_gone(plan, pre_receipt, teardown_receipt, capture):
             decision = [e for e in journal if e["kind"] == "owner-table-decision" and e["phase"] == "done"]
             if not decision or decision[-1]["detail"].get("decision") != "keep" or \
                     _k(str(decision[-1]["detail"].get("tableId") or "")) != table:
-                raise Refused("The run's table still exists without Scott's journaled decision to keep it (D69)")
+                raise Refused("The run's table still exists without Scott's journaled decision to keep it (D73)")
             kept.append(plan["dataScopes"]["table"])
             continue
         ok = entry["errorCode"] in GRANT_GONE if kind == "grant" else entry["errorCode"] == codes[rid]
@@ -2366,7 +2384,7 @@ class Input:
         self.sha = hashlib.sha256(self.raw).hexdigest()
 
     def json(self):
-        return json.loads(self.raw.decode("utf-8-sig"))
+        return strict_json(self.raw)
 
 
 def _nested_receipts(value, path):
