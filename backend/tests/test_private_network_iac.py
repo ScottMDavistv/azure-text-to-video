@@ -93,15 +93,25 @@ def test_evaluated_network_template_passes_the_what_if_checker(plan):
     checker's expectations and the template cannot drift apart."""
     snap = snapshot("private-network.bicep", "rg-textvideo-r4-window",
                     {"windowEndUtc": END, "ownerIngressIp": "203.0.113.7", "runId": RUN})
+    cid = "dddddddd-0000-0000-0000-00000000000d"
+    for r in snap["predictedResources"]:  # R4-07: the compiled template reads exactly the planned workspace
+        logs = r.get("properties", {}).get("appLogsConfiguration")
+        if logs:
+            assert logs["logAnalyticsConfiguration"]["customerId"] == \
+                f"[reference('{plan['protected']['logAnalytics']}', '2023-09-01').customerId]"
+            logs["logAnalyticsConfiguration"]["customerId"] = cid  # what-if resolves the existing workspace
+    workspace = {"id": plan["protected"]["logAnalytics"], "type": "Microsoft.OperationalInsights/workspaces",
+                 "properties": {"customerId": cid}}
     changes = [{"changeType": "Create", "resourceId": r["id"], "after": r} for r in snap["predictedResources"]]
     req = {"deploymentId": plan["deployments"]["network"], "mode": "Incremental",
            "templateSha256": hashlib.sha256(b"t").hexdigest(), "parametersSha256": hashlib.sha256(b"p").hexdigest()}
-    out = manifest.check_whatif_network(plan, {"status": "Succeeded", "changes": changes, "request": req}, b"t", b"p")
+    out = manifest.check_whatif_network(plan, {"status": "Succeeded", "changes": changes, "request": req,
+                                               "logAnalytics": workspace}, b"t", b"p")
     assert out["result"] == "PASS" and out["creates"] == 28
     other = dict(INPUTS, ownerIp="198.51.100.1")  # a preview for another owner IP never passes
     with pytest.raises(manifest.Refused, match="Environment NSG"):
         p2 = manifest.build_plan(SUB, END, other, run_id=RUN)
-        manifest.check_whatif_network(p2, {"status": "Succeeded", "changes": changes,
+        manifest.check_whatif_network(p2, {"status": "Succeeded", "changes": changes, "logAnalytics": workspace,
                                            "request": dict(req, deploymentId=p2["deployments"]["network"])}, b"t", b"p")
 
 
