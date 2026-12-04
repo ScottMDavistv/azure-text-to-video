@@ -241,8 +241,13 @@ def _journal(plan, journal):
         if last is not None and at < last:
             raise Refused(f"Run journal entry {i} goes back in time")
         if e["phase"] == "intent":
+            if e["kind"] not in MUTATIONS:  # pre-review M3: records never have an intent that could stay open
+                raise Refused(f"Run journal entry {i}: {e['kind']} is a record, not a mutation; it has no intent")
+            if open_intent:  # pre-review H2: the runner is serial; one mutation in flight at a time
+                raise Refused(f"Run journal entry {i} starts {e['kind']} while {sorted(open_intent)[0]} is in flight;"
+                              " reconcile it first")
             open_intent[e["kind"]] = i
-        elif e["kind"] in MUTATIONS:
+        elif e["kind"] in MUTATIONS or e.get("outcome") is None:
             if open_intent.pop(e["kind"], None) is None or e.get("outcome") not in ("ok", "failed", "unknown"):
                 raise Refused(f"Run journal entry {i} completes a mutation that was never journaled as intent")
         last, prev = at, canonical_sha(e)
@@ -1926,9 +1931,18 @@ def gate_old_intake(plan, public_receipt, capture):
     _receipt(plan, public_receipt, "restore (public-restored)", "Public-restore receipt")
     entries = _journal(plan, _cap(capture, "journal"))
     journal, head, _ = entries
-    at, observed = _fenced(plan, _cap(capture, "writer"), entries)
+    writer = _cap(capture, "writer")
+    at, observed = _fenced(plan, writer, entries)
     if any(e["kind"] in ("old-reopen", "studio-restore") for e in journal):
         raise Refused("Old intake or Studio was touched before the gate (R3-02)")
+    # Pre-review H1: a journaled `done unknown` (or a timed-out apply) is settled only when ARM says so. Every
+    # pinned deployment must be terminal: the roles deployment, and the window group's complete listing while
+    # the group exists.
+    group = _readback(_cap(writer, "windowGroupReadback"), "window group")
+    unknown = []
+    _deployments(plan, capture, group["httpStatus"] == 200, unknown)
+    if unknown:
+        raise Refused("Old intake stays fenced: " + "; ".join(sorted(unknown)[:2]))
     return {"result": "PASS", "check": "old-intake-gate", "gateAtUtc": observed,
             "journalSeq": journal[-1]["seq"] if journal else 0, "journalHeadSha256": head}
 
@@ -1950,16 +1964,19 @@ def _journal_since(plan, capture, gate):
     return journal[seq:], open_intent
 
 
-def _studio_expected(plan, snapshot, journal):
+def _studio_expected(plan, snapshot, journal, full_receipt):
     """R3-01: where Studio may point now, from the journaled switch (a stop between intent and done is
-    reconciled by the fresh read: either side of the switch is accepted)."""
+    reconciled by the fresh read: either side of the switch is accepted). Pre-review M4: every switch entry
+    carries the same {from, to}, from the snapshot origin to https://<the verify-full API FQDN>."""
     switches = [e for e in journal if e["kind"] == "studio-switch"]
     if not switches:
         return {snapshot["studioOrigin"]}
+    full = _receipt(plan, full_receipt, "verify-full", "Full-stage receipt (fullReceipt)")
+    want = {"from": snapshot["studioOrigin"], "to": f"https://{full.get('apiFqdn')}"}
+    if any({k: e["detail"].get(k) for k in ("from", "to")} != want for e in switches):
+        raise Refused("The journaled Studio switch is not from the old origin to the verified window API")
     last = switches[-1]
-    frm, to = last["detail"].get("from"), last["detail"].get("to")
-    if frm != snapshot["studioOrigin"] or not isinstance(to, str) or not to.startswith("https://ca-textvideo-api-priv."):
-        raise Refused("The journaled Studio switch is not from the old origin to the window API")
+    frm, to = want["from"], want["to"]
     if last["phase"] == "done" and last.get("outcome") == "ok":
         return {to}
     return {frm, to}
@@ -2010,7 +2027,7 @@ def verify_restore(plan, snapshot_bytes, capture):
         # R3-01: Studio still points where the journal says it may, and was not restored yet.
         if any(e["kind"] == "studio-restore" for e in journal):
             raise Refused("Studio was restored before the old path was proven (H3)")
-        if now["studioOrigin"] not in _studio_expected(plan, snapshot, journal):
+        if now["studioOrigin"] not in _studio_expected(plan, snapshot, journal, capture.get("fullReceipt")):
             raise Refused("Studio was switched before the old path was proven (H3)")
         out["provenAtUtc"] = observed
         return out
@@ -2070,20 +2087,21 @@ def _deployments(plan, capture, group_owned, unknown):
     return out
 
 
-def _never_created(plan, capture, who, deployments, journal):
+def _never_created(plan, capture, who, deployments, journal, group_absent):
     """M5 / R3-05: an absent identity with no persisted principal is "never created" only when
     - the journal shows the window group was never created (the run stopped before it), or
     - the group's terminal deployments are none at all, or only the pinned network deployment, whose
       complete operation list (each row bound by ID and type, unique, with a provisioning operation and a
       typed target) never targets this identity."""
-    if not any(e["kind"] == "group-create" for e in journal):
-        return True
+    kinds = {e["kind"] for e in journal}
+    if "group-create" not in kinds:
+        return group_absent  # pre-review M5: an owned group contradicts a journal that never created it
     if deployments is None:
         return False
     if not deployments:
-        return True
+        return not kinds & {"network-apply", "apps-apply"}  # an emptied history contradicting the journal
     network = _k(plan["deployments"]["network"])
-    if set(deployments) != {network}:
+    if set(deployments) != {network} or "apps-apply" in kinds:
         return False
     entry = capture.get("networkDeploymentOperations")
     if entry is None:
@@ -2134,7 +2152,7 @@ def _identity_status(plan, capture, ids, group_owned, group_absent, deployments,
         elif state == "absent":
             if persisted[who]:
                 status[who] = persisted[who]
-            elif (group_owned or group_absent) and _never_created(plan, capture, who, deployments, journal):
+            elif (group_owned or group_absent) and _never_created(plan, capture, who, deployments, journal, group_absent):
                 status[who] = "never-created"
             else:
                 unknown.append(f"identity {who}: absent, and neither its principal nor its absence is proven")
