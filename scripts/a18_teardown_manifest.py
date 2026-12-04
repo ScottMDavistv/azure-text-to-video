@@ -39,7 +39,7 @@ Subcommands:
   verify-probe PLAN POST_RECEIPT PROBE OUTSIDE
   verify-restore PLAN SNAPSHOT CAPTURE
   teardown-ready PLAN PREFLIGHT_RECEIPT CAPTURE
-  verify-gone PLAN PREFLIGHT_RECEIPT CAPTURE
+  verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE
   complete PLAN RESTORE_RECEIPT GONE_RECEIPT EVIDENCE_RECEIPT
 
 The capture keys each subcommand reads are listed in docs/release-4-private-network.md §5.
@@ -104,7 +104,11 @@ RUN_RE = re.compile(r"^[0-9a-f]{12}$")
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 DIGEST_IMAGE_RE = re.compile(rf"^{REGISTRY}\.azurecr\.io/[a-z0-9-]+@sha256:[0-9a-f]{{64}}$")
 NOT_FOUND = {"RoleAssignmentNotFound", "ResourceNotFound", "ContainerNotFound", "QueueNotFound",
-             "TableNotFound", "ResourceGroupNotFound"}
+             "TableNotFound", "ResourceGroupNotFound", "ParentResourceNotFound"}
+# A grant's 404 code can depend on whether its parent scope still exists (pre-review round 2,
+# item 4), so any of these Authorization/ARM not-found codes counts for a grant. Data scopes and
+# groups stay pinned to their exact preflight code.
+GRANT_GONE = {"RoleAssignmentNotFound", "ResourceNotFound", "ParentResourceNotFound"}
 MAX_WINDOW = datetime.timedelta(hours=24)
 MIN_WINDOW = datetime.timedelta(minutes=30)
 
@@ -469,10 +473,35 @@ def _principals(outputs):
     return {"api": api.lower(), "worker": worker.lower()}, val
 
 
+def _window_identities(plan, capture, require_owned):
+    """Principal IDs from exact-ID GETs of the two planned identities (pre-review round 2, High):
+    never from deployment outputs, which a failed apply lacks and another run could supply.
+    Returns {who: principalId or None}; None means confirmed absent (404 ResourceNotFound)."""
+    reads = _by_id(_cap(capture, "identities"), "identity read-back")
+    want = {"api": plan["top"]["apiIdentity"], "worker": plan["top"]["workerIdentity"]}
+    if set(reads) != {_k(v) for v in want.values()}:
+        raise Refused("Identity read-back must cover exactly the two planned window identities")
+    out = {}
+    for who, rid in want.items():
+        entry = _readback(reads[_k(rid)], rid)
+        if entry["httpStatus"] == 404 and entry["errorCode"] == "ResourceNotFound" and not require_owned:
+            out[who] = None
+            continue
+        body = entry["body"] if entry["httpStatus"] == 200 and isinstance(entry["body"], dict) else {}
+        pid = ((body.get("properties") or {}).get("principalId") or "").lower()
+        if _k(body.get("id") or "") != _k(rid) or not GUID_RE.match(pid):
+            raise Refused(f"Window identity {who} is not owned by this run or its state is unknown")
+        _owned_tags(body.get("tags"), plan, f"identity {who}")
+        out[who] = pid
+    if out["api"] and out["api"] == out["worker"]:
+        raise Refused("Window identities share a principal ID")
+    return out
+
+
 def check_whatif_roles(plan, whatif, template_bytes, params_bytes, network_outputs):
     plan = _load_plan(plan)
     principals, val = _principals(network_outputs)
-    if val("runId") not in (None, plan["runId"]) or val("windowEndUtc") != plan["windowEndUtc"]:
+    if val("runId") != plan["runId"] or val("windowEndUtc") != plan["windowEndUtc"]:
         raise Refused("Network outputs belong to another run")
     grants = {_k(g["id"]): g for g in plan["grants"].values()}
     data = {_k(v): k for k, v in plan["dataScopes"].items()}
@@ -606,13 +635,37 @@ def _verify_endpoints(plan, endpoints, nics):
             except (TypeError, ValueError):
                 raise Refused(f"NIC {g} has an address outside snet-pe") from None
             ips.append(ip)
-        dns = {(c.get("fqdn") or "").lower(): c.get("ipAddresses") or [] for c in p.get("customDnsConfigs") or []}
+        # Bind from the NIC itself (pre-review round 2, item 3): customDnsConfigs on the endpoint
+        # may be empty once a zone group is attached, so it is never the source of truth.
+        dns = {}
+        for cfg in nic.get("ipConfigurations") or []:
+            cp = cfg.get("properties") or {}
+            for fqdn in ((cp.get("privateLinkConnectionProperties") or {}).get("fqdns") or []):
+                dns.setdefault(fqdn.lower(), []).append(cp.get("privateIPAddress"))
         for fqdn in FQDNS[g]:
             addresses = dns.get(fqdn)
             if not addresses or len(addresses) != 1 or addresses[0] not in ips:
                 raise Refused(f"{fqdn} is not bound to exactly one address on NIC {g}")
             binding[fqdn] = {"ip": addresses[0], "nic": plan["nics"][g], "dependency": g}
     return binding
+
+
+def _cross_check_records(binding, records):
+    """Each planned A record, where the read-back carries its addresses, must point at its NIC."""
+    for rid, record in records.items():
+        if "/a/" not in rid:
+            continue
+        addrs = [a.get("ipv4Address") for a in ((record.get("properties") or {}).get("aRecords") or [])]
+        if not addrs:
+            continue
+        name = rid.rsplit("/", 1)[-1]
+        zone = rid.split("/privatednszones/")[1].split("/")[0]
+        fqdn = f"{name}.{zone.replace('privatelink.', '', 1)}"
+        if fqdn.endswith(".vaultcore.azure.net"):
+            fqdn = fqdn.replace(".vaultcore.azure.net", ".vault.azure.net")
+        want = (binding.get(fqdn) or {}).get("ip")
+        if addrs != [want]:
+            raise Refused(f"A record {rid} does not point at its endpoint NIC only")
 
 
 def _env(container, what):
@@ -696,7 +749,8 @@ def verify_post(plan, stage, capture):
         if "/networkinterfaces/" not in rid:
             _owned_tags(item.get("tags"), plan, rid)
     outputs = _cap(capture, "networkOutputs")
-    principals, val = _principals(outputs)
+    _, val = _principals(outputs)
+    principals = _window_identities(plan, capture, require_owned=True)
     if val("windowEndUtc") != plan["windowEndUtc"] or val("runId") != plan["runId"] \
             or val("environmentInfrastructureGroup") != PLATFORM_GROUP:
         raise Refused("Network outputs belong to another run or platform group")
@@ -704,8 +758,13 @@ def verify_post(plan, stage, capture):
     for name, target in plan["endpointTargets"].items():
         if _k(targets.get(name, "")) != _k(target):
             raise Refused(f"Endpoint {name} output targets something other than the pinned resource (R4-10)")
-    _children(plan, _cap(capture, "children"), partial=False)
+    named = {"api": (val("apiIdentityPrincipalId") or "").lower(),
+             "worker": (val("workerIdentityPrincipalId") or "").lower()}
+    if named != principals:
+        raise Refused("Network outputs name other principals than the planned identities")
+    records = _children(plan, _cap(capture, "children"), partial=False)
     binding = _verify_endpoints(plan, _cap(capture, "endpoints"), _cap(capture, "nics"))
+    _cross_check_records(binding, records)
     _verify_grants(plan, _cap(capture, "grants"), principals)
     _verify_connections(plan, _cap(capture, "connections"), expect_window=True)
     if stage == "full":
@@ -733,7 +792,7 @@ def _inventory(items, principal, what):
 
 def verify_effective(plan, capture):
     plan = _load_plan(plan)
-    principals, _ = _principals(_cap(capture, "networkOutputs"))
+    principals = _window_identities(plan, capture, require_owned=True)
     effective = _cap(capture, "effective")
     for who in ("api", "worker"):
         want = {_k(g["id"]) for g in plan["grants"].values() if g["who"] == who}
@@ -771,8 +830,9 @@ def _net_denial(dep, result):
 
 def verify_probe(plan, post_receipt, probe, outside):
     plan = _load_plan(plan)
-    if post_receipt.get("result") != "PASS" or post_receipt.get("runId") != plan["runId"]:
-        raise Refused("Probe needs this run's post-apply PASS")
+    if post_receipt.get("result") != "PASS" or post_receipt.get("runId") != plan["runId"] \
+            or post_receipt.get("check") != "post-apply (full)":
+        raise Refused("Probe needs this run's full-stage post-apply PASS")
     binding = post_receipt.get("dnsBinding") or {}
     if probe.get("runId") != plan["runId"] or outside.get("runId") != plan["runId"]:
         raise Refused("Probe results belong to another run")
@@ -791,6 +851,8 @@ def verify_probe(plan, post_receipt, probe, outside):
         if r.get("kind") == "dns":
             dns.add(fqdn)
         elif r.get("kind") == "op" and r.get("outcome") == "ok":
+            if key == ("anonymous", "vault", "reach") and r.get("httpStatus") != 401:
+                raise Refused("Vault reachability must be the anonymous 401 challenge")
             seen_ok.add(key)
         elif r.get("kind") == "op" and r.get("outcome") == "denied":
             if r.get("errorCode") != "AuthorizationPermissionMismatch" or r.get("httpStatus") != 403:
@@ -819,7 +881,8 @@ def verify_probe(plan, post_receipt, probe, outside):
                 raise Refused(f"{dep}: authenticated pair needs a signed-in success before step 7")
             kind = "authenticated network denial"
         else:
-            if identity != "anonymous" or before.get("outcome") != "reached" or _net_denial(dep, before):
+            if identity != "anonymous" or before.get("outcome") != "reached" or _net_denial(dep, before) \
+                    or before.get("httpStatus") not in (400, 401, 403, 404):
                 raise Refused(f"{dep}: reachability pair needs an anonymous request that reached the service")
             kind = "reachability only (anonymous; not a same-identity proof)"
         if not _net_denial(dep, after):
@@ -885,9 +948,9 @@ def verify_restore(plan, snapshot_bytes, capture):
 def _classify_outside(plan, rid, entry, code, kind):
     entry = _readback(entry, rid)
     if entry["httpStatus"] == 404:
-        if entry["errorCode"] != code:
-            return "unknown"
-        return "absent"
+        if kind == "grant":
+            return "absent" if entry["errorCode"] in GRANT_GONE else "unknown"
+        return "absent" if entry["errorCode"] == code else "unknown"
     if entry["httpStatus"] != 200 or not isinstance(entry["body"], dict):
         return "unknown"
     body = entry["body"]
@@ -903,34 +966,80 @@ def _classify_outside(plan, rid, entry, code, kind):
     if kind in ("container", "queue"):
         return "owned" if (p.get("metadata") or {}).get("a18Run") == plan["runId"] else "unknown"
     # Tables carry no metadata: owned by the run ID in the name plus confirmed absence at preflight.
+    # Tables carry no metadata. Ownership rests on the run-unique name (random run ID, in the plan)
+    # plus its confirmed absence at preflight; the read-back must still name the table.
     name = rid.rsplit("/", 1)[-1]  # rid is lower-cased; ARM table names are case-insensitive
-    return "owned" if str(p.get("tableName", name)).lower() == name and plan["runId"] in name else "unknown"
+    return "owned" if isinstance(p.get("tableName"), str) and p["tableName"].lower() == name else "unknown"
+
+
+def _codes(plan, pre_receipt):
+    """Not-found codes pinned at preflight; every outside target must have one (pre-review round 2, item 8)."""
+    if not isinstance(pre_receipt, dict) or pre_receipt.get("result") != "PASS" \
+            or pre_receipt.get("check") != "preflight" or pre_receipt.get("runId") != plan["runId"]:
+        raise Refused("Needs this run's preflight PASS")
+    codes = pre_receipt.get("notFoundCodes")
+    outside = [g["id"] for g in plan["grants"].values()] + list(plan["dataScopes"].values())
+    if not isinstance(codes, dict) or {_k(x) for x in codes} != {_k(x) for x in outside} \
+            or any(c not in NOT_FOUND for c in codes.values()):
+        raise Refused("Preflight receipt lacks a pinned not-found code for some outside target")
+    return {_k(k): v for k, v in codes.items()}
+
+
+def _record_principals(plan, record):
+    """Principal IDs persisted by a post-apply PASS of this run, for recovery after identities are gone."""
+    if record is None:
+        return {"api": None, "worker": None}
+    if not isinstance(record, dict) or record.get("result") != "PASS" or record.get("runId") != plan["runId"] \
+            or record.get("check") not in ("post-apply (network)", "post-apply (full)"):
+        raise Refused("Principal record is not this run's post-apply PASS")
+    pr = record.get("principals") or {}
+    if set(pr) != {"api", "worker"} or not all(GUID_RE.match(v or "") for v in pr.values()):
+        raise Refused("Principal record lacks both window principal IDs")
+    return pr
 
 
 def teardown_ready(plan, pre_receipt, capture):
+    """Capture: windowGroupReadback, platformGroupReadback, identities (exact-ID GETs), groupResources,
+    nics, children, outsideReadback, principalInventory, optional principalRecord (post-apply PASS)."""
     plan = _load_plan(plan)
-    if pre_receipt.get("result") != "PASS" or pre_receipt.get("runId") != plan["runId"]:
-        raise Refused("teardown-ready needs this run's preflight PASS")
-    codes = pre_receipt.get("notFoundCodes") or {}
+    codes = _codes(plan, pre_receipt)
     unknown, owned, absent = [], [], []
     # The window group.
-    group = _readback(_cap(capture, "windowGroup"), "window group")
+    group = _readback(_cap(capture, "windowGroupReadback"), "window group")
     group_owned = False
     if group["httpStatus"] == 404:
-        if group["errorCode"] != "ResourceGroupNotFound":
-            unknown.append(plan["windowGroup"])
-        else:
-            absent.append(plan["windowGroup"])
+        (absent if group["errorCode"] == "ResourceGroupNotFound" else unknown).append(plan["windowGroup"])
     else:
-        body = group["body"] if isinstance(group["body"], dict) else {}
+        body = group["body"] if group["httpStatus"] == 200 and isinstance(group["body"], dict) else {}
         try:
-            _owned_tags(body.get("tags"), plan, "window group")
             if _k(body.get("id") or "") != _k(plan["windowGroup"]):
                 raise Refused("id")
+            _owned_tags(body.get("tags"), plan, "window group")
             group_owned = True
             owned.append(plan["windowGroup"])
         except Refused:
             unknown.append(plan["windowGroup"])
+    # The environment's platform group: absent, or managed by this run's environment.
+    platform = _readback(_cap(capture, "platformGroupReadback"), "platform group")
+    if platform["httpStatus"] == 404:
+        if platform["errorCode"] != "ResourceGroupNotFound":
+            unknown.append(plan["platformGroup"])
+    else:
+        body = platform["body"] if platform["httpStatus"] == 200 and isinstance(platform["body"], dict) else {}
+        if _k(body.get("managedBy") or "") != _k(plan["top"]["environment"]) or not group_owned:
+            unknown.append(plan["platformGroup"])
+    # Identities: owned (principal from the GET), confirmed absent, or unknown.
+    try:
+        principals = _window_identities(plan, capture, require_owned=False)
+    except Refused as exc:
+        unknown.append(f"identities: {exc}")
+        principals = {"api": None, "worker": None}
+    record = _record_principals(plan, capture.get("principalRecord"))
+    for who in ("api", "worker"):
+        if principals[who] is None:
+            principals[who] = record[who]
+        elif record[who] and record[who] != principals[who]:
+            unknown.append(f"identity {who}: principal differs from the post-apply record")
     if group_owned:
         allowed = {_k(x) for x in plan["postApplyWindow"]["full"]} | {_k(plan["probeJob"])} | \
             {_k(x) for x in plan["links"].values()}
@@ -962,49 +1071,62 @@ def teardown_ready(plan, pre_receipt, capture):
     if set(outside) != set(kinds):
         raise Refused("Outside read-back must cover exactly the planned grants and data scopes")
     for rid, kind in kinds.items():
-        state = _classify_outside(plan, rid, outside[rid], codes.get(rid), kind)
+        state = _classify_outside(plan, rid, outside[rid], codes[rid], kind)
         {"owned": owned, "absent": absent, "unknown": unknown}[state].append(rid)
     # Principal inventory reconciled before identities go (verdict: extra or late grants).
-    principals, _ = _principals(_cap(capture, "networkOutputs"))
+    owned_keys = {_k(x) for x in owned}
     inventory = _cap(capture, "principalInventory")
     for who in ("api", "worker"):
+        mine = {_k(g["id"]) for g in plan["grants"].values() if g["who"] == who}
+        if principals[who] is None:
+            if mine & owned_keys:
+                unknown.append(f"{who}: grants exist but the principal is unknown")
+            continue
         got = _inventory(_need(inventory, who, "principal inventory"), principals[who], f"inventory {who}")
-        planned_owned = {_k(g["id"]) for g in plan["grants"].values() if g["who"] == who} & {_k(x) for x in owned}
-        for extra in sorted(got - planned_owned):
+        for extra in sorted(got - (mine & owned_keys)):
             unknown.append(f"unplanned grant held by {who}: {extra}")
     if unknown:
         raise Refused(f"HOLD, delete nothing. Unknown state: {sorted(set(unknown))[:5]}")
-    owned_keys = {_k(x) for x in owned}
     order = [g["id"] for g in plan["grants"].values() if _k(g["id"]) in owned_keys] + \
         [plan["dataScopes"][k] for k in ("container", "table", "queue") if _k(plan["dataScopes"][k]) in owned_keys] + \
         ([plan["windowGroup"]] if group_owned else [])
-    return {"result": "PASS", "check": "teardown-ready", "deleteInOrder": order,
+    return {"result": "PASS", "check": "teardown-ready", "deleteInOrder": order, "principals": principals,
             "alreadyAbsent": sorted(absent), "order": plan["teardownOrder"]}
 
 
-def verify_gone(plan, pre_receipt, capture):
+def verify_gone(plan, pre_receipt, teardown_receipt, capture):
+    """Capture: groups, identities, outsideReadback, principalInventory, connections,
+    protectedInventory, watchers. Principal IDs come from this run's teardown-ready PASS."""
     plan = _load_plan(plan)
-    if pre_receipt.get("result") != "PASS" or pre_receipt.get("runId") != plan["runId"]:
-        raise Refused("verify-gone needs this run's preflight PASS")
+    codes = _codes(plan, pre_receipt)
+    if not isinstance(teardown_receipt, dict) or teardown_receipt.get("result") != "PASS" \
+            or teardown_receipt.get("check") != "teardown-ready" or teardown_receipt.get("runId") != plan["runId"]:
+        raise Refused("verify-gone needs this run's teardown-ready PASS")
+    principals = teardown_receipt.get("principals") or {}
+    if set(principals) != {"api", "worker"} or not all(v is None or GUID_RE.match(v) for v in principals.values()):
+        raise Refused("teardown-ready receipt lacks the window principals")
     groups = {_k(_check_id(g.get("id"), "group")) for g in _cap(capture, "groups")}
     for gid in (plan["windowGroup"], plan["platformGroup"]):
         if _k(gid) in groups:
             raise Refused(f"Group still exists: {gid}")
     if _k(plan["protected"]["sharedGroup"]) not in groups:
         raise Refused("rg-textvideo-dev missing after teardown")
-    codes = pre_receipt.get("notFoundCodes") or {}
+    if any(_window_identities(plan, capture, require_owned=False).values()):
+        raise Refused("A window identity still exists")
     outside = _by_id(_cap(capture, "outsideReadback"), "outside read-back")
-    planned = [g["id"] for g in plan["grants"].values()] + list(plan["dataScopes"].values())
-    if set(outside) != {_k(x) for x in planned}:
+    planned = {_k(g["id"]): "grant" for g in plan["grants"].values()}
+    planned.update({_k(v): "data" for v in plan["dataScopes"].values()})
+    if set(outside) != set(planned):
         raise Refused("Outside read-back must cover exactly the planned grants and data scopes")
-    for rid in planned:
-        entry = _readback(outside[_k(rid)], rid)
-        if entry["httpStatus"] != 404 or entry["errorCode"] != codes.get(_k(rid)):
-            raise Refused(f"Not confirmed absent with its preflight code: {rid}")
-    principals, _ = _principals(_cap(capture, "networkOutputs"))
+    for rid, kind in planned.items():
+        entry = _readback(outside[rid], rid)
+        ok = entry["errorCode"] in GRANT_GONE if kind == "grant" else entry["errorCode"] == codes[rid]
+        if entry["httpStatus"] != 404 or not ok:
+            raise Refused(f"Not confirmed absent with an exact not-found code: {rid}")
     after = _cap(capture, "principalInventory")
     for who in ("api", "worker"):
-        if _inventory(_need(after, who, "principal inventory"), principals[who], f"inventory {who}"):
+        if principals[who] and _inventory(_need(after, who, "principal inventory"), principals[who],
+                                          f"inventory {who}"):
             raise Refused(f"An assignment for the deleted {who} identity remains")
     _verify_connections(plan, _cap(capture, "connections"), expect_window=False)
     now = {_k(_check_id(x, "protected inventory")) for x in _cap(capture, "protectedInventory")}
@@ -1018,6 +1140,7 @@ def verify_gone(plan, pre_receipt, capture):
                       if (w.get("location") or "").lower() == LOCATION)
     created = sorted(set(watchers) - set(pre_receipt.get("watcherIds") or []))
     return {"result": "PASS", "check": "verify-gone", "networkWatchersCreatedDuringWindow": created,
+            "principalsNeverCreated": sorted(k for k, v in principals.items() if v is None),
             "next": "evidence check 3, then complete"}
 
 
@@ -1056,7 +1179,7 @@ def run(argv):
         return build_plan(args[0], args[1], inputs.json(), now=now), None
     spec = {"preflight": "jj", "check-whatif-network": "jjbb", "check-whatif-roles": "jjbbj",
             "verify-post": "jsj", "verify-effective": "jj", "verify-probe": "jjjj", "verify-restore": "jbj",
-            "teardown-ready": "jjj", "verify-gone": "jjj", "complete": "jjjj"}.get(cmd)
+            "teardown-ready": "jjj", "verify-gone": "jjjj", "complete": "jjjj"}.get(cmd)
     if spec is None or len(args) != len(spec):
         return None, None
     files, values = [], []
@@ -1071,6 +1194,9 @@ def run(argv):
             "check-whatif-roles": check_whatif_roles, "verify-post": verify_post,
             "verify-effective": verify_effective, "verify-probe": verify_probe, "verify-restore": verify_restore,
             "teardown-ready": teardown_ready, "verify-gone": verify_gone, "complete": complete}[cmd]
+    for value in values[1:]:  # stage receipts must belong to these exact plan bytes (pre-review round 2, item 6)
+        if isinstance(value, dict) and "planSha256" in value and value["planSha256"] != files[0].sha:
+            raise Refused("A receipt was produced against different plan bytes")
     result = func(*values)
     result.update(runId=values[0]["runId"], planSha256=files[0].sha, inputSha256=[f.sha for f in files[1:]])
     return result, files

@@ -49,7 +49,7 @@ Status: **OFFLINE DESIGN, TEMPLATES AND CHECK TOOL ONLY.** Nothing here has been
 ## 3. Checks per dependency: DNS, connectivity and least privilege
 `verify-probe` checks these. Each dependency is checked **separately**.
 
-**Endpoint binding (R4-07).** `verify-post` reads each endpoint and its NIC by exact ID and builds an FQDN → IP → NIC map from the endpoint's `customDnsConfigs` and the NIC's `ipConfigurations`. That covers all six hosts, including **both ACR hosts**. The inside probe records, for every row, the address the name resolved to **and** the peer address the connection actually used. Both must equal that host's own NIC address. Any address in 10.40.4.x is not enough.
+**Endpoint binding (R4-07).** `verify-post` reads each endpoint and its NIC by exact ID and builds an FQDN → IP → NIC map from **the NIC itself** (`ipConfigurations[].properties.privateLinkConnectionProperties.fqdns` and `privateIPAddress`). It never uses the endpoint's `customDnsConfigs`, which can be empty once a zone group is attached. Where a record-set read-back carries `aRecords`, each planned A record must point at that same NIC address. That covers all six hosts, including **both ACR hosts**. The inside probe records, for every row, the address the name resolved to **and** the peer address the connection actually used. Both must equal that host's own NIC address. Any address in 10.40.4.x is not enough.
 
 **Inside (probe job `caj-textvideo-r4-probe`, planned by exact ID, runs as each window identity).** These must succeed:
 - worker writes and reads a blob in the window container; API reads it;
@@ -83,7 +83,7 @@ These must be **denied with `AuthorizationPermissionMismatch`** (RBAC, not netwo
 |---|---|---|---|
 | **A. Window-created, in the window group** | 2 identities, NAT IP, NAT gateway, 2 NSGs, VNet, environment, 5 endpoints, 5 NICs (fixed names), 5 private DNS zones, the two A25 apps and the probe job | Deleting the **owned** window group | `teardown-ready` (the group and every listed resource carry this run's tags; each NIC belongs to its planned endpoint); `verify-gone` (group absent) |
 | **A′. Children (provider APIs, not the group list)** | 2 subnets, 5 VNet links (bound to this VNet, no auto-registration), 5 zone groups (each to its own zone), the SOA record and the A records the zone groups create (only the planned host names) | With their parents | `verify-post` and `teardown-ready`: anything unplanned refuses |
-| **B. Window-created, outside the group** | 8 grants (planned GUIDs, run ID in the description); window container, table and queue (run-named; container and queue carry run metadata) | By exact ID, **before** the group: grants, then the data scopes | Each must read back 404 with **the same code recorded at preflight** |
+| **B. Window-created, outside the group** | 8 grants (planned GUIDs, run ID in the description); window container, table and queue (run-named; container and queue carry run metadata). The table carries no metadata, so its ownership rests on the run-unique name, its absence at preflight, and a read-back that names it | By exact ID, **before** the group: grants, then the data scopes | Data scopes must read back 404 with **the same code recorded at preflight**. Grants must read back 404 with a not-found code (`RoleAssignmentNotFound`, `ResourceNotFound` or `ParentResourceNotFound`), because the code can change once the parent scope is gone |
 | **C. Platform-created** | The environment group `rg-textvideo-r4-window-infra`; endpoint connections on storage (3), vault (1) and registry (1) | Removed by Azure with the environment or endpoint | `verify-gone`: the group is absent, and no connection on any target references the window (a connection without its `privateEndpoint` field refuses) |
 | **C′. Recorded, not owned** | Network Watcher in eastus, if Azure creates one | Never deleted by the window | Preflight records the exact watcher IDs; `verify-gone` reports any new one |
 | **D. Changed, then restored** | Storage `publicNetworkAccess`; vault `publicNetworkAccess`; registry `publicNetworkAccess`, `networkRuleBypassOptions`, `anonymousPullEnabled`, `sku`; old API ingress; **every old job's trigger**; **the Studio origin** | From the step-0 snapshot (digest pinned in the plan) | `verify-restore`, field by field, per stage |
@@ -92,7 +92,7 @@ These must be **denied with `AuthorizationPermissionMismatch`** (RBAC, not netwo
 | **G. Retirement (A18.7)** | Deferred R3 pilot items; the old API identity's vault-wide Secrets User | Separate approval each, after the rollback proof | Exact-ID read-back |
 
 ## 5. Window sequence
-Under D-speed-1, one runner (§10) does each approved stage in order. It stops at the first refusal and always runs the bound recovery in a `finally` block. Every tool PASS carries `runId`, `planSha256` and the digests of its inputs, from bytes read once. The runner refuses a PASS whose `planSha256` differs from the one logged at step 0.
+Under D-speed-1, one runner (§10) does each approved stage in order. It stops at the first refusal and always runs the bound recovery in a `finally` block. Every tool PASS carries `runId`, `planSha256` and the digests of its inputs, from bytes read once. The runner refuses a PASS whose `planSha256` differs from the one logged at step 0. The tool also refuses any receipt given to it that was produced against different plan bytes, and requires a pinned not-found code in the preflight receipt for every outside target.
 
 0. **Snapshot and plan (read-only, then one empty group).**
    1. **Snapshot.** Write `r3-network-prechange.json`: class D/E fields, the old API ingress, every old job's trigger, the Studio origin. Record its sha256.
@@ -110,7 +110,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
      - each link previews this VNet without auto-registration.
    - The PASS records the template and parameter digests. Scott approves that output; the apply must use the same bytes.
 2. **ACR to Premium.** Read back.
-3. **Network apply, then `verify-post … network`.** Capture keys: `windowGroup`, `groupResources`, `children` (`subnets`, `links`, `zoneGroups`, `recordSets`), `endpoints`, `nics`, `grants`, `connections`, `networkOutputs`. Grants are **exact-ID ARM GETs** (fields under `properties`); connections are listed **per target** (all three targets).
+3. **Network apply, then `verify-post … network`.** Capture keys: `windowGroup`, `identities` (exact-ID GETs of both window identities; **principal IDs come only from these**, never from deployment outputs, and the outputs must name the same IDs), `groupResources`, `children` (`subnets`, `links`, `zoneGroups`, `recordSets`), `endpoints`, `nics`, `grants`, `connections`, `networkOutputs`. Grants are **exact-ID ARM GETs** (fields under `properties`); connections are listed **per target** (all three targets).
 4. **Roles preview, only now that the identities exist.** `check-whatif-roles PLAN WHATIF TEMPLATE PARAMS NETWORK_OUTPUTS`:
    - every grant previews the recorded principal ID, its role, no condition, and this run in its description;
    - the container and queue carry this run's metadata.
@@ -177,14 +177,22 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 
    `verify-restore` (stage `old-path-restored`). **The rehearsal ends here, on the verified old path (Q1).** Switching back to the private path is a separate, later decision. There is no second shutdown in this window.
 4. **Reconcile the window principals.** Each one's full assignment inventory must equal its planned grants that still exist. Any other grant is a HOLD, surfaced for review.
-5. **`teardown-ready PLAN PREFLIGHT_RECEIPT CAPTURE`.** Capture keys: `windowGroup` (exact-ID GET), `groupResources`, `nics`, `children`, `outsideReadback` (exact-ID GET of all 11 outside targets, taken immediately before deletion), `principalInventory`, `networkOutputs`.
+5. **`teardown-ready PLAN PREFLIGHT_RECEIPT CAPTURE`.** Capture keys:
+   - `windowGroupReadback` and `platformGroupReadback`, each an exact-ID GET wrapped as `{httpStatus, errorCode, body}`. The platform group must be absent, or managed by this run's environment.
+   - `identities`: exact-ID GETs of both window identities.
+   - `groupResources`, `nics`, `children`.
+   - `outsideReadback`: an exact-ID GET of all 11 outside targets, taken immediately before deletion.
+   - `principalInventory`.
+   - Optionally `principalRecord`: this run's post-apply PASS.
+
+   Deployment outputs are not needed, so a failed apply that never produced any is still recoverable. If an identity is already gone, its principal comes from the post-apply record. If neither exists while a grant still does, that is a HOLD. The PASS records the principals, which `verify-gone` uses.
    - Every target is classified as confirmed absent, owned or unknown. A partial apply is recoverable: an owned group with only some planned resources is fine.
    - **Any unknown refuses, and nothing is deleted.** Unknown includes an unowned or untagged group, an untagged resource at a planned ID, a same-name object without this run's ID, a 5xx or 403, or an unplanned grant.
 6. **Delete the owned grants** by exact ID. Each must read back 404 with its preflight code.
 7. **Delete the owned data scopes** (container, table, queue) by exact ID. Each must read back 404 with its preflight code.
 8. **Delete the owned window group.** Confirm it and the platform group are absent.
 9. **Return ACR to the snapshot SKU** (the endpoint is gone by now). `verify-restore` (stage `acr-sku-restored`).
-10. **`verify-gone`:**
+10. **`verify-gone PLAN PREFLIGHT_RECEIPT TEARDOWN_RECEIPT CAPTURE`:**
     - both groups absent;
     - 11 outside targets at their preflight 404 codes;
     - **empty** principal inventories;
@@ -233,6 +241,7 @@ Under D-speed-1, one runner (§10) does each approved stage in order. It stops a
 |---|---|
 | **High: deletion not bound to this run's ownership** | Run ID from `plan`, tagged on the group and every resource, in every grant description, and in data-scope names and metadata. `teardown-ready` classifies each target as absent, owned or unknown from fresh exact-ID read-backs; any unknown is a HOLD, delete nothing. Partial creation is recoverable; an empty or untagged inventory without group ownership is not |
 | **High: rollback can strand traffic or overlap writers** | §8: quiesce the window writer → restore public access → restore and prove the old route → switch Studio. The rehearsal ends on the old path (Q1); no second shutdown in this window |
+| Pre-review of 27dbf3f (1 High, 3 Medium, 5 Low) | Principals from exact-ID identity GETs (owned / absent / unknown), never from outputs; recovery without deployment outputs via the post-apply record; DNS bound from the NIC, with an A-record cross-check; grant not-found code set for missing parents; table read-back must name the table; probe needs the full-stage receipt and the vault 401; receipts bound to the plan bytes; pinned codes required; platform group classified. Each surviving mutation now fails a test |
 | Read-back shape | ARM GET shapes pinned (fields under `properties`); a flat role row refuses; a connection without `privateEndpoint` refuses; connections are listed per target |
 | Inventory can't see children | Subnets, links, zone groups and record sets via provider APIs; only planned host-name A records allowed; probe job planned by exact ID |
 | What-if matches names only | Duplicate rows refuse; endpoint target and subresource, link VNet, tags, grant principal, role and run are checked in `after`; roles previewed after the identities exist; the PASS carries the template and parameter digests |

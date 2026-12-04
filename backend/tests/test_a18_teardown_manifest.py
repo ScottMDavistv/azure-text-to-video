@@ -154,21 +154,30 @@ def ip(g):
 def endpoints(plan):
     out = {}
     for g in m.ENDPOINT_GROUPS:
-        dns = [{"fqdn": f, "ipAddresses": [ip(g)]} for f in m.FQDNS[g]]
         out[plan["endpoints"][g]] = arm(plan["endpoints"][g], {
             "privateLinkServiceConnections": [{"properties": {
                 "privateLinkServiceId": plan["endpointTargets"][g], "groupIds": [g],
                 "privateLinkServiceConnectionState": {"status": "Approved"}}}],
             "subnet": {"id": plan["subnets"]["pe"]},
-            "networkInterfaces": [{"id": plan["nics"][g]}], "customDnsConfigs": dns})
+            "networkInterfaces": [{"id": plan["nics"][g]}], "customDnsConfigs": []})
     return out
 
 
 def nics(plan):
     return {plan["nics"][g]: arm(plan["nics"][g], {
         "privateEndpoint": {"id": plan["endpoints"][g]},
-        "ipConfigurations": [{"properties": {"privateIPAddress": ip(g)}}]}, with_tags=False)
-        for g in m.ENDPOINT_GROUPS}
+        "ipConfigurations": [{"properties": {"privateIPAddress": ip(g),
+                                             "privateLinkConnectionProperties": {"fqdns": list(m.FQDNS[g])}}}]},
+        with_tags=False) for g in m.ENDPOINT_GROUPS}
+
+
+def identities(plan, state="owned"):
+    out = {}
+    for who, key, pid in (("api", "apiIdentity", API_PID), ("worker", "workerIdentity", WORKER_PID)):
+        rid = plan["top"][key]
+        out[rid] = rb(404, "ResourceNotFound") if state == "absent" else \
+            rb(200, body=arm(rid, {"principalId": pid}))
+    return out
 
 
 def children(plan):
@@ -229,7 +238,7 @@ def post_capture(plan, stage="network"):
            "groupResources": resources, "networkOutputs": net_outputs(plan), "children": children(plan),
            "endpoints": endpoints(plan), "nics": nics(plan),
            "grants": {plan["grants"][k]["id"]: grant_get(plan, k) for k in plan["grants"]},
-           "connections": connections(plan)}
+           "connections": connections(plan), "identities": identities(plan)}
     if stage == "full":
         cap["apps"] = apps(plan)
     return cap
@@ -243,7 +252,10 @@ def flat(plan, who):
 
 def tear_capture(plan):
     cap = post_capture(plan, "full")
-    out = {"windowGroup": rb(200, body={"id": plan["windowGroup"], "tags": tags()}),
+    out = {"windowGroupReadback": rb(200, body={"id": plan["windowGroup"], "tags": tags()}),
+           "platformGroupReadback": rb(200, body={"id": "/subscriptions/x/resourceGroups/rg-textvideo-r4-window-infra",
+                                                  "managedBy": plan["top"]["environment"]}),
+           "identities": identities(plan),
            "groupResources": cap["groupResources"] + [{"id": l, "tags": tags()} for l in plan["links"].values()],
            "nics": cap["nics"], "children": cap["children"], "networkOutputs": net_outputs(plan),
            "principalInventory": {"api": flat(plan, "api"), "worker": flat(plan, "worker")},
@@ -256,9 +268,13 @@ def tear_capture(plan):
     return out
 
 
+def tear_receipt(plan, pre):
+    return dict(m.teardown_ready(plan, pre, tear_capture(plan)), runId=RUN)
+
+
 def gone_capture(plan, watchers=()):
     shared = [rid for name, rid in plan["protected"].items() if name != "sharedGroup"] + [OLD_JOB]
-    return {"groups": groups("rg-textvideo-dev"), "networkOutputs": net_outputs(plan),
+    return {"groups": groups("rg-textvideo-dev"), "identities": identities(plan, "absent"),
             "outsideReadback": {rid: rb(404, code_for(rid)) for rid in outside_ids(plan)},
             "principalInventory": {"api": [], "worker": []},
             "connections": connections(plan, include_window=False), "protectedInventory": shared,
@@ -407,7 +423,7 @@ def test_connection_without_private_endpoint_field_refuses(plan):  # verdict: ne
     del gone["connections"][t][0]["properties"]["privateEndpoint"]
     pre = dict(m.preflight(plan, pre_capture(plan)), runId=RUN)
     with pytest.raises(m.Refused, match="missing privateEndpoint"):
-        m.verify_gone(plan, pre, gone)
+        m.verify_gone(plan, pre, tear_receipt(plan, pre), gone)
 
 
 @pytest.mark.parametrize("child", ["subnet", "zoneGroup", "record", "link"])
@@ -433,7 +449,8 @@ def test_post_apply_refuses_wrong_subresource_or_nic(plan):  # R4-10 network sid
     with pytest.raises(m.Refused, match="subresource"):
         m.verify_post(plan, "network", cap)
     cap = post_capture(plan)
-    cap["endpoints"][plan["endpoints"]["vault"]]["properties"]["customDnsConfigs"][0]["ipAddresses"] = ["10.40.4.99"]
+    cap["nics"][plan["nics"]["vault"]]["properties"]["ipConfigurations"][0]["properties"][
+        "privateLinkConnectionProperties"]["fqdns"] = []
     with pytest.raises(m.Refused, match="exactly one address"):
         m.verify_post(plan, "network", cap)
 
@@ -469,7 +486,7 @@ def test_full_stage_refuses_without_approved_images():
 
 
 def test_effective_inventory_must_equal_planned_ids(plan):
-    cap = {"networkOutputs": net_outputs(plan), "effective": {"api": flat(plan, "api"), "worker": flat(plan, "worker")}}
+    cap = {"identities": identities(plan), "effective": {"api": flat(plan, "api"), "worker": flat(plan, "worker")}}
     assert m.verify_effective(plan, cap)["result"] == "PASS"
     cap["effective"]["api"].append({"id": plan["protected"]["videosContainer"] +
                                     "/providers/Microsoft.Authorization/roleAssignments/x", "principalId": API_PID})
@@ -479,7 +496,7 @@ def test_effective_inventory_must_equal_planned_ids(plan):
 
 # ================================================================ probes
 def post_receipt(plan):
-    return dict(m.verify_post(plan, "network", post_capture(plan)), runId=RUN)
+    return dict(m.verify_post(plan, "full", post_capture(plan, "full")), runId=RUN)
 
 
 def probe(plan):
@@ -490,7 +507,8 @@ def probe(plan):
     fqdn = {g: m.FQDNS[g][0] for g in m.ENDPOINT_GROUPS}
     for who, dep, op in m.REQUIRED_INSIDE:
         rows.append({"kind": "op", "outcome": "ok", "identity": who, "dependency": dep, "operation": op,
-                     "fqdn": fqdn[dep], "resolvedIp": ip(dep), "peerIp": ip(dep)})
+                     "fqdn": fqdn[dep], "resolvedIp": ip(dep), "peerIp": ip(dep),
+                     "httpStatus": 401 if dep == "vault" else 200})
     for who, dep, op in m.REQUIRED_DENIED:
         rows.append({"kind": "op", "outcome": "denied", "identity": who, "dependency": dep, "operation": op,
                      "fqdn": fqdn[dep], "resolvedIp": ip(dep), "peerIp": ip(dep), "httpStatus": 403,
@@ -600,7 +618,7 @@ def test_teardown_refuses_untagged_resource_at_a_planned_id(plan, pre):  # verdi
 def test_teardown_refuses_unowned_group_even_when_empty(plan, pre):  # verdict High 1 reproduction
     cap = tear_capture(plan)
     cap["groupResources"] = []
-    cap["windowGroup"] = rb(200, body={"id": plan["windowGroup"], "tags": {"release": "r4-a18"}})
+    cap["windowGroupReadback"] = rb(200, body={"id": plan["windowGroup"], "tags": {"release": "r4-a18"}})
     with pytest.raises(m.Refused, match="HOLD"):
         m.teardown_ready(plan, pre, cap)
 
@@ -609,6 +627,9 @@ def test_teardown_deletes_empty_owned_group_after_partial_apply(plan, pre):  # r
     cap = tear_capture(plan)
     cap["groupResources"], cap["children"] = [], {"subnets": [], "links": [], "zoneGroups": [], "recordSets": []}
     cap["principalInventory"] = {"api": [], "worker": []}
+    cap["identities"] = identities(plan, "absent")  # failed apply: no identities, no deployment outputs
+    cap["platformGroupReadback"] = rb(404, "ResourceGroupNotFound")
+    del cap["networkOutputs"]
     for rid in outside_ids(plan):
         cap["outsideReadback"][rid] = rb(404, code_for(rid))
     out = m.teardown_ready(plan, pre, cap)
@@ -626,7 +647,7 @@ def test_teardown_treats_foreign_same_name_targets_as_unknown(plan, pre):
     with pytest.raises(m.Refused, match="HOLD"):
         m.teardown_ready(plan, pre, cap)
     cap = tear_capture(plan)
-    cap["windowGroup"] = rb(403, "AuthorizationFailed")
+    cap["windowGroupReadback"] = rb(403, "AuthorizationFailed")
     with pytest.raises(m.Refused, match="HOLD"):
         m.teardown_ready(plan, pre, cap)
 
@@ -650,7 +671,7 @@ def test_teardown_refuses_nic_not_owned_by_its_endpoint(plan, pre):
 # ================================================================ gone / complete
 def test_verify_gone_passes_and_reports_new_watchers(plan, pre):
     w = "/subscriptions/x/resourceGroups/NetworkWatcherRG/providers/Microsoft.Network/networkWatchers/NW_eastus"
-    out = m.verify_gone(plan, pre, gone_capture(plan, watchers=[w]))
+    out = m.verify_gone(plan, pre, tear_receipt(plan, pre), gone_capture(plan, watchers=[w]))
     assert out["networkWatchersCreatedDuringWindow"] == [w.lower()]
 
 
@@ -672,7 +693,7 @@ def test_verify_gone_refuses_each_leftover(plan, pre, mutate):
     else:
         cap["groups"] = []
     with pytest.raises(m.Refused):
-        m.verify_gone(plan, pre, cap)
+        m.verify_gone(plan, pre, tear_receipt(plan, pre), cap)
 
 
 def test_complete_needs_restore_gone_and_full_evidence(plan):
@@ -709,3 +730,133 @@ def test_cli_hashes_the_bytes_it_parsed_and_refuses_cleanly(tmp_path, plan):
     soon = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
     fresh = run("plan", SUB, soon, str(inp))
     assert fresh.returncode == 0 and len(json.loads(fresh.stdout)["runId"]) == 12
+
+
+# ================================================================ pre-review round 2 (27dbf3f) regressions
+def test_teardown_holds_on_grant_without_this_run_in_description(plan, pre):  # mutation survivor
+    cap = tear_capture(plan)
+    body = cap["outsideReadback"][plan["grants"]["apiTable"]["id"]]["body"]
+    body["properties"]["description"] = "someone else's grant"
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, cap)
+
+
+def test_teardown_holds_on_data_scope_404_with_other_code(plan, pre):  # mutation survivor
+    cap = tear_capture(plan)
+    cap["outsideReadback"][plan["dataScopes"]["container"]] = rb(404, "ResourceNotFound")
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, cap)
+
+
+def test_teardown_holds_on_group_body_with_another_id(plan, pre):  # mutation survivor
+    cap = tear_capture(plan)
+    cap["windowGroupReadback"]["body"]["id"] = "/subscriptions/x/resourceGroups/rg-textvideo-r4-window-copy"
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, cap)
+
+
+def test_post_refuses_zone_group_pointing_at_another_zone(plan):  # mutation survivor
+    cap = post_capture(plan)
+    cap["children"]["zoneGroups"][0]["properties"]["privateDnsZoneConfigs"][0]["properties"][
+        "privateDnsZoneId"] = plan["zones"]["vault"]
+    with pytest.raises(m.Refused, match="planned zone"):
+        m.verify_post(plan, "network", cap)
+
+
+def test_post_refuses_pending_endpoint_connection(plan):  # mutation survivor
+    cap = post_capture(plan)
+    cap["connections"] = connections(plan, state="Pending")
+    with pytest.raises(m.Refused, match="connections"):
+        m.verify_post(plan, "network", cap)
+
+
+def test_roles_whatif_refuses_grant_without_run_in_description(plan):  # mutation survivor
+    w = roles_whatif(plan)
+    w["changes"][0]["after"]["properties"]["description"] = "R4 A18"
+    with pytest.raises(m.Refused, match="grant differs"):
+        m.check_whatif_roles(plan, w, b"", b"", net_outputs(plan))
+    with pytest.raises(m.Refused, match="another run"):
+        m.check_whatif_roles(plan, roles_whatif(plan), b"", b"", {**net_outputs(plan), "runId": {"value": None}})
+
+
+def test_teardown_holds_on_table_readback_without_name(plan, pre):  # mutation survivor
+    cap = tear_capture(plan)
+    cap["outsideReadback"][plan["dataScopes"]["table"]]["body"]["properties"] = {}
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, cap)
+
+
+def test_principals_come_from_planned_identities_not_outputs(plan, pre):  # High
+    cap = post_capture(plan)
+    cap["networkOutputs"]["apiIdentityPrincipalId"] = {"value": "bbbbbbbb-0000-0000-0000-000000000009"}
+    with pytest.raises(m.Refused, match="other principals"):
+        m.verify_post(plan, "network", cap)
+    cap = tear_capture(plan)
+    rid = plan["top"]["apiIdentity"]
+    cap["identities"][rid]["body"]["tags"] = tags(run="ffffffffffff")
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, cap)
+
+
+def test_recovery_after_identities_gone_uses_post_apply_record(plan, pre):  # item 2
+    cap = tear_capture(plan)
+    cap["identities"] = identities(plan, "absent")
+    with pytest.raises(m.Refused, match="principal is unknown"):  # grants exist, no principal: HOLD
+        m.teardown_ready(plan, pre, cap)
+    cap["principalRecord"] = dict(m.verify_post(plan, "network", post_capture(plan)), runId=RUN)
+    out = m.teardown_ready(plan, pre, cap)
+    assert out["principals"] == {"api": API_PID, "worker": WORKER_PID}
+
+
+def test_grant_gone_under_missing_parent_is_absent(plan, pre):  # item 4
+    cap = tear_capture(plan)
+    rid = plan["grants"]["apiTable"]["id"]
+    cap["outsideReadback"][rid] = rb(404, "ParentResourceNotFound")
+    cap["principalInventory"]["api"] = [x for x in cap["principalInventory"]["api"] if x["id"] != rid]
+    out = m.teardown_ready(plan, pre, cap)
+    assert plan["grants"]["apiTable"]["id"].lower() in out["alreadyAbsent"]
+
+
+def test_receipt_without_pinned_codes_refuses(plan, pre):  # item 8
+    bad = dict(pre)
+    bad["notFoundCodes"] = {k: v for k, v in list(pre["notFoundCodes"].items())[1:]}
+    with pytest.raises(m.Refused, match="pinned not-found code"):
+        m.teardown_ready(plan, bad, tear_capture(plan))
+
+
+def test_probe_needs_full_stage_receipt_and_vault_401(plan):  # item 6
+    network_receipt = dict(m.verify_post(plan, "network", post_capture(plan)), runId=RUN)
+    with pytest.raises(m.Refused, match="full-stage"):
+        m.verify_probe(plan, network_receipt, probe(plan), outside())
+    p = probe(plan)
+    next(r for r in p["results"] if r.get("operation") == "reach")["httpStatus"] = 200
+    with pytest.raises(m.Refused, match="401"):
+        m.verify_probe(plan, post_receipt(plan), p, outside())
+
+
+def test_a_record_cross_check(plan):  # item 3
+    cap = post_capture(plan)
+    rec = next(r for r in cap["children"]["recordSets"] if r["id"].endswith("/A/kv-textvideo-1794671698"))
+    rec["properties"] = {"aRecords": [{"ipv4Address": ip("blob")}]}
+    with pytest.raises(m.Refused, match="A record"):
+        m.verify_post(plan, "network", cap)
+    rec["properties"] = {"aRecords": [{"ipv4Address": ip("vault")}]}
+    assert m.verify_post(plan, "network", cap)["result"] == "PASS"
+
+
+def test_platform_group_managed_by_another_environment_holds(plan, pre):  # item 9
+    cap = tear_capture(plan)
+    cap["platformGroupReadback"]["body"]["managedBy"] = "/subscriptions/x/other-env"
+    with pytest.raises(m.Refused, match="HOLD"):
+        m.teardown_ready(plan, pre, cap)
+
+
+def test_cli_refuses_receipt_from_other_plan_bytes(tmp_path, plan, pre):  # item 6
+    plan_file = tmp_path / "plan.json"
+    plan_file.write_text(json.dumps(plan))
+    receipt = tmp_path / "pre.json"
+    receipt.write_text(json.dumps(dict(pre, planSha256="0" * 64)))
+    cap = tmp_path / "cap.json"
+    cap.write_text(json.dumps(tear_capture(plan)))
+    out = run("teardown-ready", str(plan_file), str(receipt), str(cap))
+    assert out.returncode == 1 and "different plan bytes" in out.stdout
