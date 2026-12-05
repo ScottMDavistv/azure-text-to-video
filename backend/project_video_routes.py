@@ -318,6 +318,8 @@ def response_job(job):
         response["error_type"] = "RenderFailed"
     if job.get("studioLane") == studio.MARKER and job.get("billingStatus") == "awaiting_verified_charge":
         response["billing_status"] = "awaiting_verified_charge"
+    if job.get("studioLane") == studio.MARKER and studio.has_recorded_artifact(job):
+        response["artifact_status"] = "recorded"
     return response
 
 @router.post("/{project_id}/jobs", status_code=201)
@@ -642,7 +644,7 @@ def audit_studio_access(table, actor, project_id, job_id, action):
 
 
 @router.get("/{project_id}/studio-admin/access")
-def studio_admin_access(project_id: UUID, response: HTTPResponse,
+def studio_admin_access(project_id: UUID, response: HTTPResponse, http: Request,
                         authorization: str | None = Header(default=None)):
     try:
         from project_store import get_project
@@ -652,8 +654,13 @@ def studio_admin_access(project_id: UUID, response: HTTPResponse,
         if record is None or record.project_id != project or record.status.value != "active":
             raise HTTPException(403, "Studio Admin project access denied")
         response.headers["Cache-Control"] = "private, no-store"
-        return {"admin": True, "project_read": True, "downloads_enabled": downloads_enabled(),
-                "project_name": record.name}
+        result = {"admin": True, "project_read": True, "downloads_enabled": downloads_enabled(),
+                  "project_name": record.name}
+        if (os.getenv("ENABLE_STUDIO_VAULT_READINESS") == "true"
+                and studio.loopback_request(http) and studio.allowed(project)):
+            from studio_runtime_readiness import read_public
+            result["vault_readiness"] = read_public(table, project)
+        return result
     except (KeyError, ValueError):
         raise HTTPException(503, "Studio Admin project unavailable") from None
     except AzureError:
@@ -685,11 +692,68 @@ def open_admin_job(project_id: UUID, job_id: UUID, http: Request, response: HTTP
             raise HTTPException(409, "Stored prompt unavailable")
         result = {"job_id": job, "status": row["status"], "prompt": prompt,
                   **admin_summary(table, row, project, job)}
+        if row.get("studioLane") == studio.MARKER and studio.has_recorded_artifact(row):
+            result["artifact_status"] = "recorded"
         audit_studio_access(table, actor, project, job, "open")
         response.headers["Cache-Control"] = "private, no-store"
         return result
     except AzureError:
         raise HTTPException(503, "Studio Admin storage unavailable") from None
+
+
+@router.get("/{project_id}/studio-admin/jobs/{job_id}/settlement")
+def admin_settlement_status(project_id: UUID, job_id: UUID, http: Request, response: HTTPResponse,
+                            authorization: str | None = Header(default=None)):
+    from studio_settlement_status import snapshot
+    try:
+        project, job = str(project_id), str(job_id)
+        table, actor = studio_admin_context(project, authorization)
+        row = studio_admin_job(table, project, job, http)
+        if row.get("studioLane") != studio.MARKER:
+            raise HTTPException(404, "Studio settlement unavailable")
+        try:
+            result = snapshot(table, row, admin_enabled=(
+                os.getenv("ENABLE_STUDIO_ADMIN_SETTLEMENT") == "true" and actor.user_id == row.get("createdBy")))
+        except AzureError:
+            raise
+        except Exception:
+            raise HTTPException(409, "Bound settlement evidence unavailable") from None
+        if result is None:
+            raise HTTPException(409, "Verified artifact record unavailable")
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except AzureError:
+        raise HTTPException(503, "Studio Admin storage unavailable") from None
+
+
+class AdminSettlementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: StrictStr = Field(min_length=36, max_length=36)
+
+
+@router.post("/{project_id}/studio-admin/jobs/{job_id}/settlement", status_code=202)
+def request_admin_settlement(project_id: UUID, job_id: UUID, body: AdminSettlementRequest,
+                             http: Request, response: HTTPResponse, authorization: str | None = Header(default=None)):
+    from studio_settlement_status import request_manual
+    try:
+        project, job = str(project_id), str(job_id)
+        table, actor = studio_admin_context(project, authorization)
+        row = studio_admin_job(table, project, job, http)
+        if (os.getenv("ENABLE_STUDIO_ADMIN_SETTLEMENT") != "true" or row.get("studioLane") != studio.MARKER
+                or actor.user_id != row.get("createdBy")):
+            raise HTTPException(403, "Admin settlement request unavailable")
+        try:
+            request_manual(table, row, actor.user_id, body.request_id)
+        except (ResourceExistsError, ValueError):
+            raise HTTPException(409, "Settlement request held. Check the timeline.") from None
+        except AzureError:
+            raise
+        except Exception:
+            raise HTTPException(409, "Bound settlement evidence unavailable") from None
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"job_id": job, "status": "queued"}
+    except AzureError:
+        raise HTTPException(503, "Settlement request uncertain. Check the timeline.") from None
 
 
 @router.get("/{project_id}/jobs/{job_id}")
@@ -941,8 +1005,6 @@ def authorized_video(project_id, job_id, authorization, http=None):
 
 
 def verified_job_video(table, project_id, job_id, job, http):
-    if job.get("status") != "completed":
-        raise HTTPException(409, "Video generation is not completed")
     if "studioLane" in job:
         studio_access(http, str(project_id), job.get("createdBy"))
         try:
@@ -950,8 +1012,10 @@ def verified_job_video(table, project_id, job_id, job, http):
         except AzureError:
             raise
         except Exception:
-            raise HTTPException(409, "Studio video or verified charge unavailable") from None
+            raise HTTPException(409, "Verified Studio video unavailable") from None
         return {"data": data, "size_bytes": len(data)}
+    if job.get("status") != "completed":
+        raise HTTPException(409, "Video generation is not completed")
     return get_video_resource(str(job_id), authorized_job=job)
 
 @router.get("/{project_id}/jobs/{job_id}/video/metadata")

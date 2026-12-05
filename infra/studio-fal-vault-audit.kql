@@ -1,0 +1,17 @@
+// Rule draft, not activated. Replace four placeholders with approved IDs first.
+// Do not publish results to a public or general-purpose workspace.
+let Vault = '<approved vault resource ID>';
+let RenderPrincipal = '<render principal object ID>';
+let SettlementPrincipal = '<settlement principal object ID>';
+let ApprovedOperator = '<approved operator object ID>';
+AZKVAuditLogs
+| where TimeGenerated >= ago(15m) and _ResourceId =~ Vault
+| where OperationName =~ 'SecretGet'
+| extend SecretName = tolower(extract(@"(?i)/secrets/([a-z0-9-]+)(?:/|\?|$)", 1, RequestUri)),
+         Version = tolower(extract(@"(?i)/secrets/[a-z0-9-]+/([0-9a-f]{32})(?:\?|$)", 1, RequestUri)),
+         Principal = tolower(extract(@"(?i)^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$", 1, tostring(Identity.claim.oid)))
+| where isempty(SecretName) or SecretName in ('fal-render', 'fal-billing-read', 'fal-requests-read')
+| extend Expected = iff(SecretName == 'fal-render', RenderPrincipal, SettlementPrincipal)
+| where isempty(SecretName) or HttpStatusCode in (401, 403) or (HttpStatusCode between (200 .. 299)
+        and Principal !~ Expected and Principal !~ ApprovedOperator)
+| project TimeGenerated, SecretName, Version, Principal, HttpStatusCode

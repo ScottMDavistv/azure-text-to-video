@@ -224,7 +224,22 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           typeof result.project_name !== 'string' || !result.project_name.trim() || result.project_name.length > 120) {
         throw new VideoApiError(502, 'Unexpected Studio Admin access response.')
       }
-      return { downloads_enabled: result.downloads_enabled, project_name: result.project_name }
+      const access = { downloads_enabled: result.downloads_enabled, project_name: result.project_name }
+      if (result.vault_readiness !== undefined) {
+        const readiness = {}
+        const date = value => typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
+        for (const role of ['render', 'settlement']) {
+          const row = result.vault_readiness?.[role]
+          if (!row || !['verified', 'unavailable', 'unverified'].includes(row.state) ||
+              (row.state === 'unverified' ? row.checked_at !== null : !date(row.checked_at)) ||
+              (row.state === 'verified' ? (!date(row.expires_at) || Date.parse(row.expires_at) <= Date.parse(row.checked_at)) : row.expires_at !== null)) {
+            throw new VideoApiError(502, 'Unexpected Vault readiness response.')
+          }
+          readiness[role] = { state: row.state, checked_at: row.checked_at, expires_at: row.expires_at }
+        }
+        access.vault_readiness = readiness
+      }
+      return access
     },
     async adminJobs(projectId, signal, after = null) {
       return history(projectId, signal, after, true)
@@ -235,7 +250,37 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           typeof row.prompt !== 'string' || row.prompt.length > 2000) {
         throw new VideoApiError(502, 'Unexpected Studio Admin job response.')
       }
-      return { job_id: row.job_id, status: row.status, prompt: row.prompt, ...adminFields(row) }
+      return { job_id: row.job_id, status: row.status, prompt: row.prompt,
+        ...(row.artifact_status === 'recorded' ? { artifact_status: 'recorded' } : {}),
+        ...adminFields(row) }
+    },
+    async adminSettlement(projectId, jobId, signal) {
+      const row = await request(adminPath(projectId, jobId) + '/settlement', { signal, interactive: false })
+      const cents = value => Number.isSafeInteger(value) && value >= 0 && value <= 2147483647
+      if (row?.job_id !== validateProjectId(jobId) ||
+          typeof row.request_id !== 'string' || !UUID.test(row.request_id) || row.request_id.toLowerCase() !== row.request_id ||
+          (row.artifact_verified_at !== null && (typeof row.artifact_verified_at !== 'string' ||
+            row.artifact_verified_at.length > 40 || !Number.isFinite(Date.parse(row.artifact_verified_at)))) ||
+          !cents(row.reserved_cents) ||
+          !['not_written', 'committed', 'uncertain'].includes(row.ledger) ||
+          !['not_started', 'in_progress_or_uncertain', 'finished'].includes(row.billing_check) ||
+          !['not_requested', 'queued', 'in_progress_or_uncertain', 'finished'].includes(row.admin_check) ||
+          typeof row.can_verify_and_settle !== 'boolean' ||
+          (row.can_verify_and_settle && (row.ledger !== 'not_written' || row.admin_check !== 'not_requested' || row.billing_check !== 'finished')) ||
+          (row.ledger === 'committed' ? (!cents(row.actual_cents) || row.actual_cents > row.reserved_cents) : row.actual_cents !== null)) {
+        throw new VideoApiError(502, 'Unexpected Studio settlement response.')
+      }
+      return { job_id: row.job_id, request_id: row.request_id, artifact_verified_at: row.artifact_verified_at,
+        reserved_cents: row.reserved_cents, actual_cents: row.actual_cents, ledger: row.ledger,
+        billing_check: row.billing_check, admin_check: row.admin_check, can_verify_and_settle: row.can_verify_and_settle }
+    },
+    async requestAdminSettlement(projectId, jobId, requestId, signal) {
+      const result = await request(adminPath(projectId, jobId) + '/settlement', {
+        method: 'POST', body: { request_id: validateProjectId(requestId) }, signal, interactive: false,
+      })
+      if (result?.job_id !== validateProjectId(jobId) || result.status !== 'queued') {
+        throw new VideoApiError(502, 'Settlement request outcome unknown. Check the timeline.')
+      }
     },
     async adminVideo(projectId, jobId, action, signal) {
       if (action !== 'preview' && action !== 'download') throw new VideoApiError(0, 'Invalid media action.')

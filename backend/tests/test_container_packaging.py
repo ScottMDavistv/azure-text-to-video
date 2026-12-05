@@ -88,6 +88,7 @@ def test_worker_default_cannot_consume():
 
 
 DIST = {"azure.core": "azure-core", "azure.data": "azure-data-tables", "azure.identity": "azure-identity",
+        "azure.keyvault": "azure-keyvault-secrets",
         "azure.storage": None, "requests": "requests",
         "urllib3": "urllib3"}   # A20.5 round 9: deadline_send's first-write gate subclasses urllib3 connections
 
@@ -104,7 +105,8 @@ def test_worker_lock_covers_worker_imports_and_matches_api_pins():
     third, seen = set(), set()
     # Import closure of the worker's entrypoints, including imports inside functions.
     stack = ["worker_runtime", "synthetic_worker_cli", "budgeted_worker_service", "fal_auth_diagnostic",
-             "one_clip_pilot_cli"]
+             "one_clip_pilot_cli", "studio_vault_credentials", "studio_settlement_attempt",
+             "studio_settlement_worker", "studio_vault_probe"]
     while stack:
         module = stack.pop()
         if module in seen:
@@ -123,6 +125,8 @@ def test_worker_lock_covers_worker_imports_and_matches_api_pins():
     locked = worker_lock()
     for module in third:
         assert module in DIST, f"worker imports unlocked third-party module {module}"
+        if DIST[module] is not None:
+            assert DIST[module] in locked, f"worker lock is missing {DIST[module]}"
     for dist in ("azure-core", "azure-data-tables", "azure-identity", "azure-storage-blob",
                  "azure-storage-queue", "requests", "urllib3"):
         assert dist in locked

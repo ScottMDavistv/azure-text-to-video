@@ -156,9 +156,12 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
              submission_table, client, authorize_job, artifact_writer, media_session, remaining=None):
     if enabled is not True or os.getenv('ENABLE_FAL_ONE_CLIP') != 'true' or os.getenv('ENABLE_PAID_FAL_WORKER') != 'true':
         raise OneClipHeld('One-clip disabled')
-    require_one_clip_readiness('worker')  # lane-only; default off; general readiness stays hard-blocked
     if type(client) is not FalQueueClient or client.one_clip is not True or client.model_id != ONE_CLIP_MODEL:
         raise OneClipHeld('Fixed REST profile required')
+    if "ENABLE_STUDIO_VAULT_RENDER" in os.environ:
+        require_one_clip_readiness("worker", vault_key=client.api_key)
+    else:
+        require_one_clip_readiness("worker")  # legacy lane; general readiness stays hard-blocked
     job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
     studio = 'studioLane' in job
     if os.getenv("ENABLE_LOCAL_STUDIO_ONE_CLIP") == "true" and not studio:

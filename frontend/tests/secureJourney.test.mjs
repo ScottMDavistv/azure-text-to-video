@@ -64,6 +64,39 @@ test('Admin preview and download call separate audited media routes', async () =
   }
 })
 
+test('Admin reads redacted evidence and explicitly queues only one bound settlement request', async () => {
+  const calls = []
+  const timeline = { job_id: JOB, request_id: PROJECT, artifact_verified_at: sample.created_at,
+    reserved_cents: 50, actual_cents: null, ledger: 'not_written', billing_check: 'finished',
+    admin_check: 'not_requested', can_verify_and_settle: true }
+  const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([
+    { json: { ...timeline, raw_payload: 'internal', signed_url: 'omit' } },
+    { json: { job_id: JOB, status: 'queued' } },
+  ], calls) })
+  assert.deepEqual(await api.adminSettlement(PROJECT, JOB), timeline)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].init.method, 'GET')
+  await api.requestAdminSettlement(PROJECT, JOB, timeline.request_id)
+  assert.deepEqual(calls.map(c => c.url), Array(2).fill('/projects/' + PROJECT + '/studio-admin/jobs/' + JOB + '/settlement'))
+  assert.equal(calls[1].init.method, 'POST')
+  assert.deepEqual(JSON.parse(calls[1].init.body), { request_id: PROJECT })
+})
+
+test('Admin refuses a misleading verify affordance or contradictory ledger result', async () => {
+  const timeline = { job_id: JOB, request_id: PROJECT, artifact_verified_at: null, reserved_cents: 50,
+    actual_cents: null, ledger: 'uncertain', billing_check: 'finished',
+    admin_check: 'not_requested', can_verify_and_settle: false }
+  for (const row of [
+    { ...timeline, can_verify_and_settle: true },
+    { ...timeline, ledger: 'committed' },
+    { ...timeline, ledger: 'committed', actual_cents: 51 },
+    { ...timeline, artifact_verified_at: 'unparseable' },
+  ]) {
+    const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([{ json: row }], []) })
+    await assert.rejects(api.adminSettlement(PROJECT, JOB), VideoApiError)
+  }
+})
+
 function createFetch(steps, calls) {
   return async (url, init) => {
     calls.push({ url, init })

@@ -621,8 +621,11 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
   }
+  const canRetrieveVideo = job?.status === 'completed' ||
+    (job?.status === 'processing' && job.artifact_status === 'recorded')
+
   async function retrieveVideo() {
-    if (inFlight.current || !job || job.status !== 'completed') return
+    if (inFlight.current || !job || !canRetrieveVideo) return
     const project = projectId
     const jobId = job.job_id
     const task = begin()
@@ -738,7 +741,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           <p><strong>{job.job_id}</strong></p>
           <p role="status">Status: <strong>{job.status}</strong></p>
           {studioOneClip && job.status === 'queued' ? <p>Ready for the separately approved render.</p> : null}
-          {job.billing_status === 'awaiting_verified_charge' ? <p role="status">Video stored privately. Waiting for the verified Fal charge before playback.</p> : null}
+          {job.billing_status === 'awaiting_verified_charge' ? <p role="status">Billing is awaiting a verified Fal charge. Video access is checked separately.</p> : null}
           {job.settlement_evidence ? <dl>
             <dt>Fal request ID</dt><dd>{job.settlement_evidence.request_id}</dd>
             <dt>Artifact SHA-256</dt><dd>{job.settlement_evidence.sha256}</dd>
@@ -772,10 +775,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       <section className="panel full" aria-labelledby="secure-video-heading">
         <h2 id="secure-video-heading">Authorized preview and download</h2>
         <div className="preview">
-          {job?.status === 'completed' ?
+          {canRetrieveVideo ?
             <button type="button" className="primary" disabled={busy} onClick={retrieveVideo}>{videoUrl ? 'Refresh authorized video' : 'Retrieve private MP4'}</button> :
-            <p>Available only when a backend job is completed and the private artifact is authorized.</p>}
-          {videoUrl && job?.status === 'completed' ? <>
+            <p>Available once a private video is saved and the server can verify access and integrity.</p>}
+          {videoUrl && job && canRetrieveVideo ? <>
             <video controls src={videoUrl} style={{ width: '100%', maxHeight: 450, marginTop: 20 }} />
             <p><a href={videoUrl} download={job.job_id + '.mp4'}>Download authorized MP4</a></p>
           </> : null}

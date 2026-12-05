@@ -452,6 +452,9 @@ def persist_verified_bytes(*,job_id,project_id,owner_id,expected,jobs_table,auth
     row={**dict(current),'blobName':blob,'artifactSha256':metadata['sha256'],
         'artifactBytes':metadata['bytes'],'artifactProfile':PROFILE,
         'artifactPixelAspect':metadata['pixel_aspect'],'billingStatus':'awaiting_verified_charge'}
+    if 'studioLane' in current:
+        from datetime import datetime, timezone
+        row['artifactVerifiedAt'] = datetime.now(timezone.utc).isoformat()
     if artifact_source is not None:
         if artifact_source not in ('fal-cdn','owner-collected'):
             raise OneClipHeld('Unknown artifact source')

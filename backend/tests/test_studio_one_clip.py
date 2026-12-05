@@ -69,7 +69,16 @@ class StudioTable(Table):
     def create_entity(self, entity, **kw):
         if entity["PartitionKey"] == "studio-admin-access":
             assert kw == {"retry_total": 0}
+        if entity["PartitionKey"] in {"studio-vault-readiness", "studio-auto-settlement", "studio-auto-settlement-outcome",
+                                      "studio-admin-settlement-request", "studio-admin-settlement",
+                                      "studio-admin-settlement-outcome"}:
+            assert kw == {"retry_total": 0, "permit_redirects": False}
         return super().create_entity(entity)
+
+    def get_entity(self, partition_key, row_key, **kw):
+        if kw:
+            assert kw == {"retry_total": 0, "permit_redirects": False}
+        return super().get_entity(partition_key, row_key)
 
     def query_entities(self, query_filter, **kw):
         if "parameters" not in kw:
@@ -240,6 +249,42 @@ def admin_app(owner_app, monkeypatch):
     return a
 
 
+def test_admin_diagnostics_read_redacted_readiness_without_vault_calls(admin_app, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from studio_runtime_readiness import config_hash, publish
+
+    a = admin_app
+    render, settle = (str(uuid4()) for _ in range(2))
+    scope = {
+        "STUDIO_FAL_VAULT_NAME": "offline-vault",
+        "STUDIO_FAL_RENDER_CLIENT_ID": render, "STUDIO_FAL_SETTLEMENT_CLIENT_ID": settle,
+        "STUDIO_FAL_RENDER_SECRET_VERSION": "1" * 32,
+        "STUDIO_FAL_BILLING_SECRET_VERSION": "2" * 32,
+        "STUDIO_FAL_REQUESTS_SECRET_VERSION": "3" * 32,
+    }
+    for k, v in scope.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("ENABLE_STUDIO_VAULT_READINESS", "true")
+    now = datetime.now(timezone.utc)
+    expiration = now + timedelta(hours=2)
+    publish(a.jobs, project=a.pid, role="render", client_id=render, checked=now, expires=expiration,
+            config=config_hash(scope, "render"))
+    before = dict(a.jobs.rows)
+    url = a.admin + "/access"
+    assert a.http.get(url, headers={"Authorization": "Bearer member"}).status_code == 403
+    checked = a.http.get(url, headers=a.headers).json()
+    assert checked["vault_readiness"] == {
+        "render": {"state": "verified", "checked_at": now.isoformat(), "expires_at": expiration.isoformat()},
+        "settlement": {"state": "unverified", "checked_at": None, "expires_at": None},
+    }
+    assert render not in str(checked) and scope["STUDIO_FAL_RENDER_SECRET_VERSION"] not in str(checked)
+    assert a.jobs.rows == before
+    monkeypatch.setenv("STUDIO_FAL_RENDER_SECRET_VERSION", "f" * 32)
+    assert a.http.get(url, headers=a.headers).json()["vault_readiness"]["render"]["state"] == "unverified"
+    with TestClient(app, base_url="http://localhost", client=("192.0.2.9", 8001)) as http:
+        assert "vault_readiness" not in http.get(url, headers=a.headers).json()
+
+
 def test_admin_is_default_off_and_denies_direct_calls(admin_app, monkeypatch):
     a = admin_app
     job = str(uuid4())
@@ -370,11 +415,19 @@ def test_prompt_to_verified_private_download(owner_app, clip, monkeypatch):
     posts = [call for call in wire.calls if call[0] == "POST"]
     assert len(posts) == 1 and posts[0][2]["json"]["prompt"] == draft["prompt"]
     assert posts[0][2]["json"]["enable_safety_checker"] is True
-    assert a.http.get(target + "/video", headers=a.headers).status_code == 409
     details = a.http.get(target, headers=a.headers).json()
+    assert details["status"] == "processing"
+    assert details["artifact_status"] == "recorded"
     assert details["billing_status"] == "awaiting_verified_charge"
     assert details["settlement_evidence"] == {"request_id": wire.rid, "sha256": hashlib.sha256(clip).hexdigest(),
                                               "bytes": len(clip)}
+    before_media = dict(a.jobs.rows)
+    assert a.http.get(target + "/video").status_code == 401
+    assert a.http.get(target + "/video", headers={"Authorization": "Bearer member"}).status_code == 403
+    assert a.http.get(target + "/video/metadata", headers=a.headers).json()["size_bytes"] == len(clip)
+    early = a.http.get(target + "/video", headers=a.headers)
+    assert (early.status_code, early.headers["cache-control"], early.content) == (200, "private, no-store", clip)
+    assert a.jobs.rows == before_media
     from datetime import datetime, timedelta, timezone
     from provider_submission_ledger import PARTITION as INTENT_PARTITION
     from test_one_clip_billing_source import stamp
@@ -392,7 +445,8 @@ def test_prompt_to_verified_private_download(owner_app, clip, monkeypatch):
     bill["source"] = source_for(args, wire.rid, [])
     with pytest.raises(OneClipHeld):
         settle_one_clip(**bill)
-    assert a.http.get(target + "/video", headers=a.headers).status_code == 409
+    assert a.http.get(target + "/video", headers=a.headers).content == clip
+    assert load(a.jobs, "global:fal")["spentCents"] == 0
     bill["source"] = source_for(args, wire.rid, [event(wire.rid)])
     assert settle_one_clip(**bill)["status"] == "completed"
     assert load(a.jobs, duration_key(a.pid))["usedSeconds"] == 5
@@ -423,6 +477,175 @@ def test_lost_provider_reply_never_posts_again(owner_app, clip, monkeypatch):
             process_one_clip_job(**args)
     assert [call[0] for call in wire.calls] == ["POST"]
     assert a.container.writes == 0
+
+
+def test_vault_render_worker_never_falls_back_to_the_historical_credential(owner_app, clip, monkeypatch):
+    from contextlib import contextmanager
+    import one_clip_pilot_cli as cli
+
+    a = owner_app
+    draft, _ = ready(a)
+    deps, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    calls = []
+
+    @contextmanager
+    def missing():
+        calls.append("vault")
+        raise RuntimeError("vault failure with fixture details")
+        yield  # pragma: no cover
+
+    def forbidden():
+        pytest.fail("Historical credential path cannot be used in Vault mode")
+
+    monkeypatch.setenv("ENABLE_STUDIO_VAULT_RENDER", "true")
+    for name in ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "vault_dependencies", missing)
+    monkeypatch.setattr(cli, "production_deps", forbidden)
+    ids = draft["job_id"], a.pid, a.owner
+    assert cli.run(*ids, enable_paid_run=False)["status"] == "held"
+    assert calls == []
+    monkeypatch.setenv("ENABLE_STUDIO_VAULT_RENDER", "TRUE")
+    assert cli.run(*ids, enable_paid_run=True)["status"] == "held"
+    assert calls == []
+    monkeypatch.setenv("ENABLE_STUDIO_VAULT_RENDER", "true")
+    assert cli.run(*ids, enable_paid_run=True) == {"status": "held", "reason": "unexpected failure"}
+    assert calls == ["vault"] and wire.calls == []
+    assert a.jobs.rows["video", ids[0]]["status"] == "queued"
+
+    @contextmanager
+    def configured():
+        calls.append("vault")
+        yield deps
+
+    monkeypatch.setattr(cli, "vault_dependencies", configured)
+    assert cli.run(*ids, enable_paid_run=True)["status"] == "awaiting_verified_charge"
+    assert len([call for call in wire.calls if call[0] == "POST"]) == 1
+
+
+def test_pending_media_preserves_admin_gates_and_fails_on_drift(admin_app, clip, monkeypatch):
+    a = admin_app
+    draft, target = ready(a)
+    admin_media = f"{a.admin}/jobs/{draft['job_id']}/media"
+    assert a.http.get(target + "/video", headers=a.headers).status_code == 409
+    args, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
+    job = a.jobs.rows["video", draft["job_id"]]
+    assert a.http.get(admin_media + "/preview").status_code == 401
+    assert a.http.get(admin_media + "/preview", headers={"Authorization": "Bearer member"}).status_code == 403
+    assert a.http.get(admin_media, headers=a.headers).json()["size_bytes"] == len(clip)
+    for action in ("preview", "download"):
+        assert a.http.get(admin_media + "/" + action, headers=a.headers).content == clip
+    audit = {r["action"] for (partition, _), r in a.jobs.rows.items() if partition == "studio-admin-access"}
+    assert audit == {"preview", "download"}
+    assert job["status"] == "processing"
+    assert job["billingStatus"] == "awaiting_verified_charge"
+    assert load(a.jobs, "global:fal")["reservedCents"] == 50
+    assert len([call for call in wire.calls if call[0] == "POST"]) == 1
+
+    a.container.data = bytes([a.container.data[0] ^ 1]) + a.container.data[1:]
+    assert a.http.get(target + "/video", headers=a.headers).status_code == 409
+    before = dict(a.jobs.rows)
+    assert a.http.get(admin_media + "/download", headers=a.headers).status_code == 409
+    assert a.jobs.rows == before
+
+    a.container.data = clip
+    job["status"] = "failed"
+    assert a.http.get(target, headers=a.headers).json().get("artifact_status") is None
+    assert a.http.get(target + "/video", headers=a.headers).status_code == 409
+    assert a.http.get(admin_media + "/download", headers=a.headers).status_code == 409
+
+
+@pytest.mark.parametrize("billed", [False, True])
+def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypatch, billed):
+    from contextlib import contextmanager
+    from datetime import timedelta
+    from provider_submission_ledger import PARTITION as INTENT
+    from studio_settlement_worker import execute
+    from test_one_clip_billing_source import NOW, stamp
+
+    a = admin_app
+    draft, _ = ready(a)
+    jid = draft["job_id"]
+    args, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
+    a.jobs.rows[INTENT, jid]["createdAt"] = stamp(-61)
+    settlement_env(monkeypatch)
+    timeline = f"{a.admin}/jobs/{jid}/settlement"
+    before = a.http.get(timeline, headers=a.headers)
+    assert before.status_code == 200 and before.headers["cache-control"] == "private, no-store"
+    assert before.json()["request_id"] == wire.rid and before.json()["artifact_verified_at"]
+    assert before.json()["billing_check"] == "not_started"
+    assert a.http.get(timeline).status_code == 401
+    for token in ("member", "wrong-oid", "wrong-tenant"):
+        assert a.http.get(timeline, headers={"Authorization": f"Bearer {token}"}).status_code == 403
+    calls = []
+
+    @contextmanager
+    def clients():
+        yield a.jobs, args["artifact_writer"], object(), args["authorize_job"]
+
+    def keys():
+        calls.append("key-read")
+        assert ("studio-auto-settlement", jid) in a.jobs.rows
+        return "fixture-billing:offline", "fixture-requests:offline"
+
+    source = source_for(args, wire.rid, [event(wire.rid)] if billed else [])
+    def capture_factory(**kw):
+        assert (kw["pinned_request_id"], kw["billing_key"], kw["requests_key"]) == (
+            wire.rid, "fixture-billing:offline", "fixture-requests:offline")
+        calls.append("billing-attempt")
+        return source.captures
+
+    monkeypatch.setattr("one_clip_settle_cli.captures_for", capture_factory)
+    deadline = NOW + timedelta(minutes=20)
+    options = {"clients": clients, "key_reader": keys, "clock": lambda: NOW}
+    assert execute(jid, a.pid, a.owner, deadline, **options) == "disabled"
+    assert not calls
+    monkeypatch.setenv("ENABLE_STUDIO_AUTO_SETTLEMENT", "true")
+    assert execute(jid, a.pid, a.owner, deadline, **options) == ("settled" if billed else "admin_review")
+    assert execute(jid, a.pid, a.owner, deadline, **options) in {"already_claimed", "not_ready"}
+    assert calls == ["key-read", "billing-attempt"]
+    facts = a.http.get(timeline, headers=a.headers).json()
+    assert set(facts) == {"job_id", "request_id", "artifact_verified_at", "reserved_cents",
+                          "ledger", "billing_check", "actual_cents", "admin_check", "can_verify_and_settle"}
+    assert facts["billing_check"] == "finished"
+    assert facts["ledger"] == ("committed" if billed else "not_written")
+    assert facts["actual_cents"] == (50 if billed else None)
+    assert load(a.jobs, "global:fal")["reservedCents"] == (0 if billed else 50)
+    assert load(a.jobs, "global:fal")["spentCents"] == (50 if billed else 0)
+    assert facts["can_verify_and_settle"] is False
+    assert a.http.post(timeline, headers=a.headers, json={"request_id": wire.rid}).status_code == 403
+    monkeypatch.setenv("ENABLE_STUDIO_ADMIN_SETTLEMENT", "true")
+    monkeypatch.setattr("studio_settlement_status._now", lambda: NOW)
+    assert a.http.post(timeline, headers={"Authorization": "Bearer member"},
+                       json={"request_id": wire.rid}).status_code == 403
+    if billed:
+        assert a.http.post(timeline, headers=a.headers, json={"request_id": wire.rid}).status_code == 409
+    else:
+        assert execute(jid, a.pid, a.owner, deadline, manual=True, **options) == "not_ready"
+        assert a.http.get(timeline, headers=a.headers).json()["can_verify_and_settle"] is True
+        outcome_key = "studio-auto-settlement-outcome", jid
+        outcome = a.jobs.rows[outcome_key]
+        outcome["ledger"] = "uncertain"
+        assert a.http.post(timeline, headers=a.headers, json={"request_id": wire.rid}).status_code == 409
+        outcome["ledger"] = "not_written"
+        assert a.http.post(timeline, headers=a.headers, json={"request_id": str(uuid4())}).status_code == 409
+        assert a.http.post(timeline, headers=a.headers, json={"request_id": wire.rid}).status_code == 202
+        assert a.http.post(timeline, headers=a.headers, json={"request_id": wire.rid}).status_code == 409
+        assert a.http.get(timeline, headers=a.headers).json()["admin_check"] == "queued"
+        assert calls == ["key-read", "billing-attempt"]
+        assert load(a.jobs, "global:fal")["reservedCents"] == 50
+        source = source_for(args, wire.rid, [event(wire.rid)])
+        assert execute(jid, a.pid, a.owner, deadline, manual=True, **options) == "settled"
+        assert execute(jid, a.pid, a.owner, deadline, manual=True, **options) == "already_claimed"
+        assert calls == ["key-read", "billing-attempt"] * 2
+        after = a.http.get(timeline, headers=a.headers).json()
+        assert (after["ledger"], after["admin_check"], after["actual_cents"]) == ("committed", "finished", 50)
+    assert len([call for call in wire.calls if call[0] == "POST"]) == 1
 
 
 def test_local_and_profile_limits(owner_app):
@@ -507,8 +730,8 @@ def test_owner_can_play_and_download_in_real_studio(admin_app, clip, monkeypatch
                             args, wire = worker(a, draft, clip, monkeypatch)
                             approve(draft, monkeypatch)
                             assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
-                            expect(page.get_by_text("Waiting for the verified Fal charge", exact=False)).to_be_visible()
-                            expect(page.get_by_role("button", name="Retrieve private MP4")).to_have_count(0)
+                            expect(page.get_by_text("Billing is awaiting a verified Fal charge", exact=False)).to_be_visible()
+                            expect(page.get_by_role("button", name="Retrieve private MP4")).to_be_visible()
                             writes = []
                             page.on("request", lambda req: writes.append(req.method)
                                     if "/projects/" in req.url and req.method != "GET" else None)
@@ -522,8 +745,9 @@ def test_owner_can_play_and_download_in_real_studio(admin_app, clip, monkeypatch
                             with page.expect_response(lambda r: r.url.endswith(job_url) and r.request.method == "GET") as reopened:
                                 page.get_by_role("button", name=re.compile(draft["job_id"])).click()
                             assert reopened.value.json()["job_id"] == draft["job_id"]
-                            expect(page.get_by_text("Waiting for the verified Fal charge", exact=False)).to_be_visible()
-                            expect(page.get_by_role("button", name="Retrieve private MP4")).to_have_count(0)
+                            expect(page.get_by_text("Billing is awaiting a verified Fal charge", exact=False)).to_be_visible()
+                            page.get_by_role("button", name="Retrieve private MP4").click()
+                            expect(page.locator("video")).to_have_attribute("src", re.compile(r"^blob:"))
                             settlement_env(monkeypatch)
                             a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
                             deps = {k: v for k, v in args.items() if k not in {"client", "media_session"}}
@@ -533,7 +757,6 @@ def test_owner_can_play_and_download_in_real_studio(admin_app, clip, monkeypatch
                                              "bytes": len(clip)},
                                         not_after=datetime.now(timezone.utc) + timedelta(minutes=10))
                             assert settle_one_clip(**deps)["status"] == "completed"
-                            page.get_by_role("button", name="Retrieve private MP4").click()
                             video = page.locator("video")
                             expect(video).to_have_attribute("src", re.compile(r"^blob:"))
                             video.evaluate("(video) => { video.muted = true; return video.play(); }")
