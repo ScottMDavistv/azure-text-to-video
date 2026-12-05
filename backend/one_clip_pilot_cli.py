@@ -17,6 +17,8 @@ import os
 import sys
 from uuid import UUID
 
+from project_access import membership_authorizer
+
 EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
 POLL_INTERVAL, POLL_BUDGET = 10, 900
 STATUSES = {'awaiting_private_validation', 'provider_pending', 'awaiting_verified_charge', 'completed'}
@@ -26,26 +28,6 @@ def canonical(value):
     if str(UUID(value)) != value:
         raise ValueError('noncanonical')
     return value
-
-
-def membership_authorizer(project_table):
-    """Current creator membership read from backend tables, never from input.
-
-    The job row and the creator's membership exist only if the job was created
-    through the authenticated project API; this check does not replace that.
-    """
-    from project_access import Action, PERMISSIONS
-    from project_models import ProjectRole
-    from project_store import get_membership_role, get_project
-
-    def authorize(job_id, project_id, owner_id):
-        project = get_project(project_table, project_id)
-        if project is None or project.status.value != 'active':
-            return False
-        role = get_membership_role(project_table, project_id, owner_id)
-        # The paid pilot is owner-only at intake; the worker re-checks the same role.
-        return role == ProjectRole.OWNER and Action.REQUEST_BUDGET in PERMISSIONS.get(role, set())
-    return authorize
 
 
 def check():

@@ -98,7 +98,7 @@ def require_storage():
 def settlement_dependencies(billing_key, requests_key, ids, pin):
     """Owner-operated settlement for the one explicitly approved 4.1 job."""
     import requests
-    from one_clip_pilot_cli import membership_authorizer
+    from project_access import membership_authorizer
     from deadline_send import guarded_table_client
     from storage import (JOBS_TABLE, STORAGE_ACCOUNT, PrivateOneClipWriter,
                          get_blob_container_client, get_credential)

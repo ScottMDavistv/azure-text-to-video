@@ -99,3 +99,21 @@ def distinct_admin_approvals(requester_id, approver_ids):
         len(set(approver_ids)) >= 2
         and requester_id not in approver_ids
     )
+
+
+def membership_authorizer(project_table):
+    """Current creator membership read from backend tables, never from input.
+
+    The job row and the creator's membership exist only if the job was created
+    through the authenticated project API; this check does not replace that.
+    """
+    from project_store import get_membership_role, get_project
+
+    def authorize(job_id, project_id, owner_id):
+        project = get_project(project_table, project_id)
+        if project is None or project.status.value != 'active':
+            return False
+        role = get_membership_role(project_table, project_id, owner_id)
+        # The paid pilot is owner-only at intake; the worker re-checks the same role.
+        return role == ProjectRole.OWNER and Action.REQUEST_BUDGET in PERMISSIONS.get(role, set())
+    return authorize
