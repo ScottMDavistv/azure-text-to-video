@@ -56,8 +56,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     origin = url.origin
   }
-  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, onDispatch } = {}) {
-    const token = await tokenProvider()
+  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, onDispatch, interactive = true } = {}) {
+    const token = await tokenProvider(interactive)
     if (typeof token !== 'string' || !token.trim()) {
       throw new VideoApiError(401, 'Microsoft API permission is required.')
     }
@@ -175,31 +175,78 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
   const path = (projectId, jobId = '') =>
     '/projects/' + validateProjectId(projectId) + '/jobs' +
     (jobId ? '/' + validateProjectId(jobId) : '')
+  const adminPath = (projectId, jobId = '') =>
+    '/projects/' + validateProjectId(projectId) + '/studio-admin/jobs' +
+    (jobId ? '/' + validateProjectId(jobId) : '')
+  const nullableInt = n => n === null || (Number.isSafeInteger(n) && n >= 0 && n <= 2 ** 31 - 1)
+  function adminFields(row) {
+    if (typeof row.owner_id !== 'string' || !UUID.test(row.owner_id) || row.owner_id.toLowerCase() !== row.owner_id ||
+        ![row.duration_s, row.estimated_cents, row.actual_cents].every(nullableInt)) {
+      throw new VideoApiError(502, 'Unexpected Studio Admin response.')
+    }
+    return { owner_id: row.owner_id, duration_s: row.duration_s, estimated_cents: row.estimated_cents, actual_cents: row.actual_cents }
+  }
+  async function history(projectId, signal, after, admin) {
+    const cursor = after === null ? '' : validateProjectId(after)
+    const prefix = admin ? adminPath(projectId) : path(projectId)
+    const result = await request(prefix + (cursor ? '?after=' + cursor : ''), { signal, interactive: false })
+    if (!result || !Array.isArray(result.jobs) || result.jobs.length > HISTORY_SIZE) {
+      throw new VideoApiError(502, 'Unexpected job history response.')
+    }
+    let previous = cursor
+    const jobs = result.jobs.map(row => {
+      if (!row || typeof row.job_id !== 'string' || !UUID.test(row.job_id) ||
+          row.job_id.toLowerCase() !== row.job_id || row.job_id <= previous ||
+          !STATES.has(row.status) || (!admin && row.status === 'draft') ||
+          !(row.created_at === null || (typeof row.created_at === 'string' &&
+            row.created_at.length <= 40 && Number.isFinite(Date.parse(row.created_at))))) {
+        throw new VideoApiError(502, 'Unexpected job history response.')
+      }
+      previous = row.job_id
+      const summary = { job_id: row.job_id, status: row.status, created_at: row.created_at }
+      return admin ? { ...summary, ...adminFields(row) } : summary
+    })
+    if (result.next_after !== null &&
+        (jobs.length !== HISTORY_SIZE || result.next_after !== previous)) {
+      throw new VideoApiError(502, 'Unexpected job history response.')
+    }
+    return { jobs, next_after: result.next_after }
+  }
 
   return {
     async myJobs(projectId, signal, after = null) {
-      const cursor = after === null ? '' : validateProjectId(after)
-      const result = await request(path(projectId) + (cursor ? '?after=' + cursor : ''), { signal })
-      if (!result || !Array.isArray(result.jobs) || result.jobs.length > HISTORY_SIZE) {
-        throw new VideoApiError(502, 'Unexpected job history response.')
+      return history(projectId, signal, after, false)
+    },
+    async adminAccess(projectId, signal) {
+      const result = await request('/projects/' + validateProjectId(projectId) + '/studio-admin/access',
+        { signal, interactive: false })
+      if (result?.admin !== true || result.project_read !== true || typeof result.downloads_enabled !== 'boolean' ||
+          typeof result.project_name !== 'string' || !result.project_name.trim() || result.project_name.length > 120) {
+        throw new VideoApiError(502, 'Unexpected Studio Admin access response.')
       }
-      let previous = cursor
-      const jobs = result.jobs.map(row => {
-        if (!row || typeof row.job_id !== 'string' || !UUID.test(row.job_id) ||
-            row.job_id.toLowerCase() !== row.job_id || row.job_id <= previous ||
-            !STATES.has(row.status) || row.status === 'draft' ||
-            !(row.created_at === null || (typeof row.created_at === 'string' &&
-              row.created_at.length <= 40 && Number.isFinite(Date.parse(row.created_at))))) {
-          throw new VideoApiError(502, 'Unexpected job history response.')
-        }
-        previous = row.job_id
-        return { job_id: row.job_id, status: row.status, created_at: row.created_at }
-      })
-      if (result.next_after !== null &&
-          (jobs.length !== HISTORY_SIZE || result.next_after !== previous)) {
-        throw new VideoApiError(502, 'Unexpected job history response.')
+      return { downloads_enabled: result.downloads_enabled, project_name: result.project_name }
+    },
+    async adminJobs(projectId, signal, after = null) {
+      return history(projectId, signal, after, true)
+    },
+    async adminJob(projectId, jobId, signal) {
+      const row = await request(adminPath(projectId, jobId), { signal, interactive: false })
+      if (row?.job_id !== validateProjectId(jobId) || !STATES.has(row.status) ||
+          typeof row.prompt !== 'string' || row.prompt.length > 2000) {
+        throw new VideoApiError(502, 'Unexpected Studio Admin job response.')
       }
-      return { jobs, next_after: result.next_after }
+      return { job_id: row.job_id, status: row.status, prompt: row.prompt, ...adminFields(row) }
+    },
+    async adminVideo(projectId, jobId, action, signal) {
+      if (action !== 'preview' && action !== 'download') throw new VideoApiError(0, 'Invalid media action.')
+      const prefix = adminPath(projectId, jobId) + '/media'
+      const data = await request(prefix, { signal, interactive: false })
+      if (data?.job_id !== validateProjectId(jobId) || data.status !== 'completed' || data.available !== true ||
+          data.content_type !== 'video/mp4' || !Number.isSafeInteger(data.size_bytes) ||
+          data.size_bytes <= 0 || data.size_bytes > 100 * 1024 * 1024) {
+        throw new VideoApiError(502, 'Untrusted Studio Admin media metadata.')
+      }
+      return request(prefix + '/' + action, { video: data.size_bytes, signal, interactive: false })
     },
     // R4: a fresh create must come back as a draft. Only an explicit recovery
     // replay (recovery: true) may return an already-confirmed job.

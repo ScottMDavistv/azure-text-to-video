@@ -3,7 +3,7 @@
 These are policy primitives, not authenticated API routes.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 
 from project_models import ProjectRole, validate_id
@@ -27,6 +27,10 @@ class Actor:
     user_id: str
     authenticated: bool
     system_admin: bool = False
+    # Verified token evidence for explicit Studio Admin checks. These claims
+    # do not redefine the internal principal's equality or appear in its repr.
+    entra_tenant_id: str | None = field(default=None, compare=False, repr=False)
+    entra_object_id: str | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         validate_id(self.user_id)

@@ -33,6 +33,37 @@ test('My Jobs refuses malformed entries, repeated IDs and invalid cursor', async
   }
 })
 
+test('Admin list projects job metadata without accepting prompts or media URLs', async () => {
+  const calls = [], interactive = []
+  const row = { job_id: JOB, status: 'draft', created_at: null, owner_id: JOB,
+    duration_s: 5, estimated_cents: 50, actual_cents: null }
+  const api = createVideoApi({ tokenProvider: async value => { interactive.push(value); return 'fixture' }, fetcher: createFetch([
+    { json: { admin: true, project_read: true, downloads_enabled: true, project_name: 'Fixture project' } },
+    { json: { jobs: [{ ...row, prompt: 'not in list', videoUrl: 'https://private.invalid' }], next_after: null } },
+    { json: { ...row, prompt: 'only in opened job' } },
+  ], calls) })
+  assert.deepEqual(await api.adminAccess(PROJECT), { downloads_enabled: true, project_name: 'Fixture project' })
+  assert.deepEqual(await api.adminJobs(PROJECT), { jobs: [row], next_after: null })
+  assert.equal((await api.adminJob(PROJECT, JOB)).prompt, 'only in opened job')
+  assert.deepEqual(interactive, [false, false, false])
+  assert.ok(calls.every(call => call.init.method === 'GET' && call.url.includes('/studio-admin/')))
+})
+
+test('Admin preview and download call separate audited media routes', async () => {
+  for (const action of ['preview', 'download']) {
+    const calls = []
+    const blob = new Blob(['fake mp4'], { type: 'video/mp4' })
+    const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([
+      { json: { job_id: JOB, status: 'completed', available: true, content_type: 'video/mp4',
+        size_bytes: blob.size, url: 'https://private.invalid' } },
+      { blob },
+    ], calls) })
+    assert.equal(await (await api.adminVideo(PROJECT, JOB, action)).text(), 'fake mp4')
+    assert.deepEqual(calls.map(call => call.url), ['/projects/' + PROJECT + '/studio-admin/jobs/' + JOB + '/media',
+      '/projects/' + PROJECT + '/studio-admin/jobs/' + JOB + '/media/' + action])
+  }
+})
+
 function createFetch(steps, calls) {
   return async (url, init) => {
     calls.push({ url, init })

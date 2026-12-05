@@ -170,6 +170,34 @@ def test_azurite_double_settlement_never_double_charges(table, subs):
     assert entity(table, "global:fal")["reservedCents"] == 0
 
 
+def test_studio_history_uses_real_sdk_projection_and_pagination(table):
+    from project_video_routes import job_history
+    project, owner, other = uid(), uid(), uid()
+    own_ids = sorted(uid() for _ in range(27))
+    other_id = uid()
+    def write(key, *, target=project, creator=owner, status="completed"):
+        table.create_entity({"PartitionKey": "video", "RowKey": key,
+                             "projectId": target, "createdBy": creator, "status": status,
+                             "createdAt": "2026-12-05T15:35:00Z", "prompt": "fixture private prompt",
+                             "estimatedCents": 50, "durationSeconds": 5})
+    for key in own_ids:
+        write(key)
+    write(other_id, creator=other)
+    write(uid(), target=uid())
+    draft = uid()
+    write(draft, status="draft")
+    write("~dedupe:fixture")
+    first = job_history(table, project, owner, None, studio_visible=False)
+    following = job_history(table, project, owner, first["next_after"], studio_visible=False)
+    assert [item["job_id"] for item in first["jobs"] + following["jobs"]] == own_ids
+    assert first["next_after"] == own_ids[24] and following["next_after"] is None
+    assert all(set(item) == {"job_id", "status", "created_at"} for item in first["jobs"] + following["jobs"])
+    everyone = job_history(table, project, None, None, studio_visible=False)
+    remainder = job_history(table, project, None, everyone["next_after"], studio_visible=False)
+    assert [item["job_id"] for item in everyone["jobs"] + remainder["jobs"]] == sorted(own_ids + [other_id, draft])
+    assert all("prompt" not in item and item["estimated_cents"] == 50 for item in everyone["jobs"])
+
+
 def test_azurite_receipt_mismatch_refuses_settlement(table, subs):
     project, job = uid(), uid()
     seed(table, project, 100)

@@ -5,6 +5,7 @@
 window.__raceAccount = null;
 window.__raceMode = 'held';
 window.__raceRequests = [];
+window.__raceHistoryReads = [];
 window.__racePending = [];
 window.__raceRevoked = [];
 window.__raceDurableRows = [];
@@ -17,6 +18,13 @@ const revoke = URL.revokeObjectURL.bind(URL);
 URL.revokeObjectURL = url => { window.__raceRevoked.push(url); return revoke(url); };
 window.__raceUuid = '14588b13-6c3b-4dd0-8e8b-0d22d3e26f2c';
 window.fetch = async (url, options) => {
+  const path = String(url);
+  if (options?.method === 'GET' && (/\/jobs(?:\?after=[0-9a-f-]+)?$/.test(path) || path.endsWith('/studio-admin/access'))) {
+    window.__raceHistoryReads.push({url:path, auth:options.headers?.Authorization});
+    if (options?.signal?.aborted) throw new DOMException('Aborted','AbortError');
+    if (path.endsWith('/studio-admin/access')) return new Response('', {status:403});
+    return new Response(JSON.stringify({jobs:[],next_after:null}), {headers:{'Content-Type':'application/json'}});
+  }
   window.__raceRequests.push({url: String(url), signal: options?.signal, method: options?.method, body: options?.body, auth: options?.headers?.Authorization});
   if (options?.signal?.aborted) throw new DOMException('Aborted','AbortError');
   if (window.__raceMode === 'held') {
@@ -26,7 +34,6 @@ window.fetch = async (url, options) => {
       window.__racePending.push({resolve, reject, onAbort});
     });
   }
-  const path = String(url);
   // R4 A21 (verdict L7): the project's approved vocabulary; none in this fixture.
   if (path.endsWith('/vocabulary')) {
     return new Response(JSON.stringify({project_id: path.split('/').at(-2), terms: [], source: 'none'}),

@@ -101,7 +101,15 @@ def verify_entra_access_claims(token, *, jwks_client_factory=None):
     subject = claims.get("sub")
     if not isinstance(subject, str) or not 1 <= len(subject) <= 256:
         raise ProjectIdentityError("Invalid identity subject")
-    return {"issuer": issuer, "subject": subject, "tenant": expected_tenant}
+    # Only an immutable object ID from the already verified token can be used
+    # for Studio Admin. Older tokens without this optional claim still support
+    # the ordinary identity mapping, but cannot authorize that Admin surface.
+    try:
+        object_id = validate_id(claims.get("oid"))
+    except ValueError:
+        object_id = None
+    return {"issuer": issuer, "subject": subject, "tenant": expected_tenant,
+            "object_id": object_id}
 
 
 def verify_project_token(token, table, *, jwks_client_factory=None):
@@ -123,4 +131,5 @@ def verify_project_token(token, table, *, jwks_client_factory=None):
         internal_id = validate_id(mapping.get("userId"))
     except ValueError as exc:
         raise ProjectScopeDenied("Invalid registered user identity") from exc
-    return Actor(user_id=internal_id, authenticated=True)
+    return Actor(user_id=internal_id, authenticated=True,
+                 entra_tenant_id=identity["tenant"], entra_object_id=identity.get("object_id"))

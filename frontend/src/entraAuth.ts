@@ -42,6 +42,6 @@ export async function signOut(): Promise<void> {
   return auth.signOut()
 }
 
-export async function acquireApiToken(): Promise<AuthenticationResult | null> {
-  return auth.acquireApiToken()
+export async function acquireApiToken(interactive = true): Promise<AuthenticationResult | null> {
+  return auth.acquireApiToken(interactive)
 }

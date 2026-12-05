@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from azure.core.exceptions import AzureError
 from fastapi.testclient import TestClient
 
 import project_video_routes as routes
@@ -65,17 +66,24 @@ class HistoryPages:
 
 
 class StudioTable(Table):
+    def create_entity(self, entity, **kw):
+        if entity["PartitionKey"] == "studio-admin-access":
+            assert kw == {"retry_total": 0}
+        return super().create_entity(entity)
+
     def query_entities(self, query_filter, **kw):
         if "parameters" not in kw:
             return super().query_entities(query_filter, **kw)
         parameters = kw["parameters"]
         assert "PartitionKey eq @partition" in query_filter and "projectId eq @project" in query_filter
-        assert "status ne @draft" in query_filter and "RowKey lt @claim" in query_filter
+        assert ("status ne @draft" in query_filter) == ("draft" in parameters)
+        assert "RowKey lt @claim" in query_filter
         assert ("createdBy eq @owner" in query_filter) == ("owner" in parameters)
         assert ("RowKey gt @after" in query_filter) == ("after" in parameters)
         rows = [row for (partition, key), row in sorted(self.rows.items())
                 if partition == parameters["partition"] and row.get("projectId") == parameters["project"]
-                and row.get("status") != parameters["draft"] and key < parameters["claim"]
+                and ("draft" not in parameters or row.get("status") != parameters["draft"])
+                and key < parameters["claim"]
                 and ("owner" not in parameters or row.get("createdBy") == parameters["owner"])
                 and key > parameters.get("after", "")]
         return HistoryPages([{key: row[key] for key in kw["select"] if key in row} for row in rows],
@@ -166,7 +174,7 @@ def test_my_jobs_filters_server_side_and_rechecks_owner_project(owner_app, monke
     assert response.status_code == 200
     assert response.headers["cache-control"] == "private, no-store"
     assert response.json() == {"jobs": [{"job_id": own_id, "status": "completed",
-                                        "created_at": "2026-12-05T15:35:00Z"}], "next_after": None}
+                                        "created_at": "2026-12-05T15:35:00+00:00"}], "next_after": None}
     def storage_ignored_projection(*_args, **_kwargs):
         return HistoryPages([row for _, row in sorted(a.jobs.rows.items())], 100)
     monkeypatch.setattr(a.jobs, "query_entities", storage_ignored_projection)
@@ -188,12 +196,109 @@ def test_my_jobs_cursor_finishes_without_duplicates(owner_app):
     assert second["next_after"] is None
 
 
+def test_my_jobs_holds_on_nonterminal_pages_that_cannot_be_completed(owner_app, monkeypatch):
+    a = owner_app
+    class EmptyContinuation:
+        continuation_token = "internal"
+        pages = 0
+        def by_page(self):
+            return self
+        def __next__(self):
+            self.pages += 1
+            return iter([])
+    pager = EmptyContinuation()
+    monkeypatch.setattr(a.jobs, "query_entities", lambda *_a, **_kw: pager)
+    assert a.http.get(a.url, headers=a.headers).status_code == 503
+    assert pager.pages == routes.JOB_HISTORY_STORAGE_PAGES
+
+
 def test_my_jobs_local_lane_respects_existing_gate(owner_app, monkeypatch):
     a = owner_app
     history_row(a, str(uuid4()), studioLane="studio-one-clip-v1")
     assert len(a.http.get(a.url, headers=a.headers).json()["jobs"]) == 1
     monkeypatch.setenv("ENABLE_LOCAL_STUDIO_ONE_CLIP", "false")
     assert a.http.get(a.url, headers=a.headers).json()["jobs"] == []
+
+
+@pytest.fixture
+def admin_app(owner_app, monkeypatch):
+    a = owner_app
+    tenant, oid, clone_oid = (str(uuid4()) for _ in range(3))
+    a.admin = f"/projects/{a.pid}/studio-admin"
+    def identity(token, _table):
+        if token in ("owner", "offline-mocked-account-A"):
+            return Actor(a.owner, True, entra_tenant_id=tenant, entra_object_id=oid)
+        if token == "wrong-oid":
+            return Actor(a.owner, True, entra_tenant_id=tenant, entra_object_id=clone_oid)
+        if token == "wrong-tenant":
+            return Actor(a.owner, True, entra_tenant_id=clone_oid, entra_object_id=oid)
+        return Actor(a.other, True, system_admin=True)
+    monkeypatch.setattr(routes, "verify_project_token", identity)
+    for k, v in {"ENABLE_STUDIO_ADMIN": "true", "STUDIO_ADMIN_TENANT_ID": tenant,
+                 "STUDIO_ADMIN_OBJECT_ID": oid}.items():
+        monkeypatch.setenv(k, v)
+    return a
+
+
+def test_admin_is_default_off_and_denies_direct_calls(admin_app, monkeypatch):
+    a = admin_app
+    job = str(uuid4())
+    for suffix in ["access", "jobs", f"jobs/{job}", f"jobs/{job}/media",
+                   f"jobs/{job}/media/preview", f"jobs/{job}/media/download"]:
+        assert a.http.get(f"{a.admin}/{suffix}").status_code == 401
+        for token in ("member", "wrong-oid", "wrong-tenant"):
+            assert a.http.get(f"{a.admin}/{suffix}",
+                              headers={"Authorization": f"Bearer {token}"}).status_code == 403
+    monkeypatch.delenv("ENABLE_STUDIO_ADMIN")
+    assert a.http.get(a.admin + "/access", headers=a.headers).status_code == 403
+    assert not any(k[0] == "studio-admin-access" for k in a.jobs.rows)
+
+
+def test_admin_list_is_project_scoped_and_open_creates_minimal_audit(admin_app):
+    a = admin_app
+    own, other, other_project = (str(uuid4()) for _ in range(3))
+    history_row(a, own, status="draft", durationSeconds=5, estimatedCents=50)
+    history_row(a, other, createdBy=a.other, durationSeconds=10, estimatedCents=100)
+    history_row(a, other_project, projectId=str(uuid4()), createdBy=a.other)
+    response = a.http.get(a.admin + "/access", headers=a.headers)
+    assert response.json() == {"admin": True, "project_read": True, "downloads_enabled": True,
+                               "project_name": "Offline Studio"}
+    before = dict(a.jobs.rows)
+    listed = a.http.get(a.admin + "/jobs", headers=a.headers)
+    assert listed.status_code == 200 and listed.headers["cache-control"] == "private, no-store"
+    assert {row["job_id"] for row in listed.json()["jobs"]} == {own, other}
+    assert "prompt" not in listed.text and "private.invalid" not in listed.text
+    assert a.jobs.rows == before
+    assert a.http.get(a.url + "/" + other, headers=a.headers).status_code == 404
+    assert a.http.get(a.admin + "/jobs/" + other_project, headers=a.headers).status_code == 404
+    denial = a.http.get(f"/projects/{uuid4()}/studio-admin/jobs", headers=a.headers)
+    assert denial.status_code == 403
+    opened = a.http.get(a.admin + "/jobs/" + other, headers=a.headers)
+    assert opened.status_code == 200 and opened.json()["prompt"] == "private fixture prompt"
+    assert opened.json()["estimated_cents"] == 100
+    [audit] = [value for key, value in a.jobs.rows.items() if key[0] == "studio-admin-access"]
+    assert set(audit) == {"PartitionKey", "RowKey", "actorId", "projectId", "jobId", "action", "atUtc"}
+    assert (audit["actorId"], audit["projectId"], audit["jobId"], audit["action"]) == (a.owner, a.pid, other, "open")
+
+
+def test_admin_preview_and_download_recheck_and_audit_before_bytes(admin_app, monkeypatch):
+    a = admin_app
+    key = str(uuid4())
+    history_row(a, key, createdBy=a.other)
+    media = a.admin + f"/jobs/{key}/media"
+    payload = b"synthetic video data"
+    monkeypatch.setattr(routes, "verified_job_video", lambda *_: {"size_bytes": len(payload), "data": payload})
+    assert a.http.get(media, headers=a.headers).json()["size_bytes"] == len(payload)
+    for action in ("preview", "download"):
+        response = a.http.get(media + "/" + action, headers=a.headers)
+        assert response.status_code == 200 and response.content == payload
+        assert response.headers["cache-control"] == "private, no-store"
+    assert {value["action"] for k, value in a.jobs.rows.items() if k[0] == "studio-admin-access"} == {"preview", "download"}
+    monkeypatch.setattr(a.jobs, "create_entity", lambda *_args, **_kwargs: (_ for _ in ()).throw(AzureError("redact")))
+    assert a.http.get(a.admin + "/jobs/" + key, headers=a.headers).status_code == 503
+    held = a.http.get(media + "/download", headers=a.headers)
+    assert held.status_code == 503 and payload not in held.content and "redact" not in held.text
+    assert a.jobs.updates == 0
 
 
 def worker(a, draft, clip, monkeypatch):
@@ -315,7 +420,7 @@ def test_duration_provisioning_is_check_only_then_create_only(owner_app, monkeyp
 
 
 @pytest.mark.skipif(not os.getenv("STUDIO_TEST_CHROME"), reason="Optional local Chromium path")
-def test_owner_can_play_and_download_in_real_studio(owner_app, clip, monkeypatch, tmp_path):
+def test_owner_can_play_and_download_in_real_studio(admin_app, clip, monkeypatch, tmp_path):
     """Existing test Vite entrypoint, real browser and API, fake identity/provider."""
     import re
     import select
@@ -329,7 +434,7 @@ def test_owner_can_play_and_download_in_real_studio(owner_app, clip, monkeypatch
     from provider_submission_ledger import PARTITION as INTENT_PARTITION
     from test_one_clip_billing_source import stamp
 
-    a = owner_app
+    a = admin_app
     frontend = Path(__file__).resolve().parents[2] / "frontend"
     monkeypatch.setenv("VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP", "true")
     with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
@@ -347,6 +452,10 @@ def test_owner_can_play_and_download_in_real_studio(owner_app, clip, monkeypatch
                         browser = pw.chromium.launch(executable_path=os.environ["STUDIO_TEST_CHROME"])
                         try:
                             page = browser.new_page(accept_downloads=True)
+                            allowed_origins = {f"http://localhost:{port}", f"http://127.0.0.1:{port}"}
+                            page.route("**/*", lambda route: route.continue_()
+                                       if any(route.request.url.startswith(origin + "/") for origin in allowed_origins)
+                                       else route.abort())
                             page.goto(f"http://localhost:{port}")
                             page.get_by_role("button", name="Sign in with Microsoft").click()
                             page.get_by_text("Signed in: Account A").wait_for()
@@ -401,6 +510,33 @@ def test_owner_can_play_and_download_in_real_studio(owner_app, clip, monkeypatch
                             saved = tmp_path / "studio.mp4"
                             download.value.save_as(saved)
                             assert saved.read_bytes() == clip
+                            expect(page.get_by_role("button", name="Offline Demo")).to_have_count(0)
+                            expect(page.get_by_role("button", name="Check API permission")).to_have_count(0)
+                            page.get_by_role("button", name="Open Studio Admin").click()
+                            expect(page.get_by_text("Selected project:", exact=False)).to_contain_text("Offline Studio")
+                            expect(page.get_by_text("$0.50 settled", exact=False)).to_be_visible()
+                            expect(page.get_by_text(draft["prompt"], exact=True)).to_have_count(0)
+                            page.get_by_role("button", name=re.compile("Open Admin job " + draft["job_id"])).click()
+                            expect(page.get_by_text(draft["prompt"], exact=True)).to_be_visible()
+                            page.get_by_role("button", name="Preview private video").click()
+                            expect(page.locator("video")).to_have_attribute("src", re.compile(r"^blob:"))
+                            with page.expect_download() as admin_download:
+                                page.get_by_role("button", name="Download private video").click()
+                            admin_saved = tmp_path / "studio-admin.mp4"
+                            admin_download.value.save_as(admin_saved)
+                            assert admin_saved.read_bytes() == clip
+                            page.get_by_role("button", name="API permission diagnostics").click()
+                            page.get_by_role("button", name="Run access check").click()
+                            expect(page.get_by_text("Admin project read: allowed.", exact=False)).to_be_visible()
+                            before_demo = dict(a.jobs.rows)
+                            page.get_by_role("button", name="Offline Demo").click()
+                            page.get_by_role("button", name="Create mock job").click()
+                            expect(page.get_by_text("Mock status:", exact=False)).to_be_visible()
+                            assert a.jobs.rows == before_demo
+                            page.get_by_label("Authorized project ID").fill(str(uuid4()))
+                            expect(page.get_by_role("button", name="Offline Demo")).to_have_count(0)
+                            assert {row["action"] for key, row in a.jobs.rows.items()
+                                    if key[0] == "studio-admin-access"} == {"open", "preview", "download"}
                             assert sum(c[0] == "POST" for c in wire.calls) == 1
                             assert writes == []
                         finally:
