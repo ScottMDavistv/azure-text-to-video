@@ -243,14 +243,17 @@ def admin_app(owner_app, monkeypatch):
 def test_admin_is_default_off_and_denies_direct_calls(admin_app, monkeypatch):
     a = admin_app
     job = str(uuid4())
-    for suffix in ["access", "jobs", f"jobs/{job}", f"jobs/{job}/media",
-                   f"jobs/{job}/media/preview", f"jobs/{job}/media/download"]:
+    history_row(a, job, createdBy=a.other)
+    suffixes = ("access", "jobs", f"jobs/{job}", f"jobs/{job}/media",
+                f"jobs/{job}/media/preview", f"jobs/{job}/media/download")
+    for suffix in suffixes:
         assert a.http.get(f"{a.admin}/{suffix}").status_code == 401
         for token in ("member", "wrong-oid", "wrong-tenant"):
             assert a.http.get(f"{a.admin}/{suffix}",
                               headers={"Authorization": f"Bearer {token}"}).status_code == 403
     monkeypatch.delenv("ENABLE_STUDIO_ADMIN")
-    assert a.http.get(a.admin + "/access", headers=a.headers).status_code == 403
+    for suffix in suffixes:
+        assert a.http.get(f"{a.admin}/{suffix}", headers=a.headers).status_code == 403, suffix
     assert not any(k[0] == "studio-admin-access" for k in a.jobs.rows)
 
 
@@ -279,6 +282,37 @@ def test_admin_list_is_project_scoped_and_open_creates_minimal_audit(admin_app):
     [audit] = [value for key, value in a.jobs.rows.items() if key[0] == "studio-admin-access"]
     assert set(audit) == {"PartitionKey", "RowKey", "actorId", "projectId", "jobId", "action", "atUtc"}
     assert (audit["actorId"], audit["projectId"], audit["jobId"], audit["action"]) == (a.owner, a.pid, other, "open")
+
+
+@pytest.mark.parametrize("client_ip, studio_enabled", [("192.0.2.9", True), ("127.0.0.1", False)])
+def test_admin_studio_lane_denied_outside_enabled_local_studio(
+    admin_app, monkeypatch, client_ip, studio_enabled,
+):
+    a = admin_app
+    studio_job, ordinary_job = (str(uuid4()) for _ in range(2))
+    history_row(a, studio_job, studioLane="studio-one-clip-v1")
+    history_row(a, ordinary_job, createdBy=a.other)
+    # Confirm the same pinned admin can see the seeded Studio job on loopback.
+    allowed = a.http.get(a.admin + "/jobs", headers=a.headers)
+    assert allowed.status_code == 200
+    assert {row["job_id"] for row in allowed.json()["jobs"]} == {studio_job, ordinary_job}
+
+    monkeypatch.setenv("ENABLE_LOCAL_STUDIO_ONE_CLIP", "true" if studio_enabled else "false")
+
+    def unexpected_media_read(*_args, **_kwargs):
+        pytest.fail("Denied Studio media must never reach blob verification")
+
+    monkeypatch.setattr(routes, "verified_job_video", unexpected_media_read)
+    before = dict(a.jobs.rows)
+    with TestClient(app, base_url="http://localhost", client=(client_ip, 8001)) as http:
+        listed = http.get(a.admin + "/jobs", headers=a.headers)
+        assert listed.status_code == 200
+        assert [row["job_id"] for row in listed.json()["jobs"]] == [ordinary_job]
+        for suffix in ("", "/media", "/media/preview", "/media/download"):
+            denied = http.get(f"{a.admin}/jobs/{studio_job}{suffix}", headers=a.headers)
+            assert denied.status_code == 403, suffix
+            assert "private fixture prompt" not in denied.text
+    assert a.jobs.rows == before  # including the Admin audit partition
 
 
 def test_admin_preview_and_download_recheck_and_audit_before_bytes(admin_app, monkeypatch):
