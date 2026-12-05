@@ -6,6 +6,33 @@ const PROJECT = 'c7e6a845-cb0c-468c-9a18-1e9df0b20545'
 const JOB = '14588b13-6c3b-4dd0-8e8b-0d22d3e26f2c'
 const sample = { job_id: JOB, prompt: 'Morning light', status: 'created', created_at: '2026-11-16T00:00:00Z' }
 
+test('My Jobs reads one project with no mutation or prompt metadata', async () => {
+  const calls = []
+  const row = { job_id: JOB, status: 'completed', created_at: sample.created_at }
+  const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([
+    { json: { jobs: [{ ...row, prompt: 'do not display', url: 'https://private.invalid' }], next_after: null } },
+    { json: { jobs: [], next_after: null } },
+  ], calls) })
+  assert.deepEqual(await api.myJobs(PROJECT), { jobs: [row], next_after: null })
+  assert.deepEqual(await api.myJobs(PROJECT, undefined, JOB), { jobs: [], next_after: null })
+  assert.equal(calls[0].url, '/projects/' + PROJECT + '/jobs')
+  assert.equal(calls[1].url, calls[0].url + '?after=' + JOB)
+  assert.ok(calls.every(x => x.init.method === 'GET' && x.init.body === undefined && x.init.cache === 'no-store'))
+})
+
+test('My Jobs refuses malformed entries, repeated IDs and invalid cursor', async () => {
+  const row = { job_id: JOB, status: 'completed', created_at: null }
+  for (const payload of [
+    { jobs: [{ ...row, status: 'draft' }], next_after: null },
+    { jobs: [row, row], next_after: null },
+    { jobs: [row], next_after: JOB },
+    { jobs: [{ ...row, created_at: 'not a date' }], next_after: null },
+  ]) {
+    const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([{ json: payload }], []) })
+    await assert.rejects(api.myJobs(PROJECT), VideoApiError)
+  }
+})
+
 function createFetch(steps, calls) {
   return async (url, init) => {
     calls.push({ url, init })

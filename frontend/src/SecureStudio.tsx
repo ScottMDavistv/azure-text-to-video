@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { acquireApiToken, getSignedInAccount } from './entraAuth'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import { createVideoApi, validateProjectId, type VideoJob } from './secureJourney.mjs'
@@ -7,6 +7,7 @@ import { shouldPauseStatusPolling } from './statusPolling.mjs'
 import type { SpellingItem } from './composer/spelling.mjs'
 import { answersKey, focusedQuestions, readyToConfirm, type QuestionResponse } from './composer/questions.mjs'
 import { DEFAULT_BRAND_TERMS } from './composer/brandTerms.mjs'
+import { StudioJobList } from './StudioJobList'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
@@ -136,6 +137,14 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       return response
     },
   }), [accountIdentity])
+  const loadMyJobs = useCallback(async (signal: AbortSignal, after: string | null) => {
+    const result = await api.myJobs(projectId, signal, after)
+    if ((await getSignedInAccount())?.homeAccountId !== accountIdentity) {
+      throw new Error('Authentication session changed')
+    }
+    return result
+  }, [api, projectId, accountIdentity])
+  const validHistoryProject = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(projectId)
   useEffect(() => () => { if (videoUrl) URL.revokeObjectURL(videoUrl) }, [videoUrl])
   useEffect(() => () => { generation.current += 1; inFlight.current?.abort() }, [])
 
@@ -250,17 +259,21 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   }
   async function reopenJob(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!studioOneClip || !accountIdentity || inFlight.current) return
+    if (!studioOneClip) return
+    await openSavedJob(jobToReopen.trim(), true)
+  }
+  async function openSavedJob(jobId: string, onlyOneClip = false) {
+    if (!accountIdentity || inFlight.current) return
     const task = begin()
     setBusy(true)
     setError(null)
     try {
       const project = validateProjectId(projectId)
-      const id = validateProjectId(jobToReopen.trim())
+      const id = validateProjectId(jobId)
       const found = await api.status(project, id, task.controller.signal)
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || !task.current()) return
-      if (found.profile !== 'wan26-single-5s-720p-v1' || found.status === 'draft') {
-        setError('Enter the ID of a confirmed 4.1 job in this project.')
+      if ((onlyOneClip && found.profile !== 'wan26-single-5s-720p-v1') || found.status === 'draft') {
+        setError('Choose a confirmed job in this project.')
         return
       }
       // Reopen is an authenticated status read, not a create or queue action.
@@ -664,6 +677,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         {reviewState === 'review' ? <button type="button" className="secondary" disabled={busy || draftText !== draft.prompt} onClick={() => setReviewState(null)}>I have reviewed the reloaded draft</button> : null}
         <button type="button" className="primary" disabled={busy || needsReview || !questionsReady || draftText !== draft.prompt} onClick={confirmAndQueue}>Confirm prompt, duration and estimate</button>
       </section> : null}
+      {accountIdentity && validHistoryProject ? <StudioJobList
+        key={JSON.stringify([accountIdentity, projectId])}
+        load={loadMyJobs} open={id => void openSavedJob(id)} busy={busy}
+        refreshKey={JSON.stringify([job?.job_id, job?.status])} /> : null}
       <section className="panel" aria-labelledby="secure-job-heading">
         <h2 id="secure-job-heading" ref={jobStatusHeading} tabIndex={-1}>Last confirmed job status</h2>
         {studioOneClip ? <form onSubmit={reopenJob} aria-busy={busy}>

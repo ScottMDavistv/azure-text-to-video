@@ -47,10 +47,45 @@ class PrivateContainer(Container):
         return self
 
 
+class HistoryPages:
+    def __init__(self, rows, size):
+        self.remaining = list(rows)
+        self.size = size
+        self.continuation_token = None
+
+    def by_page(self):
+        return self
+
+    def __next__(self):
+        if not self.remaining:
+            raise StopIteration
+        page, self.remaining = self.remaining[:self.size], self.remaining[self.size:]
+        self.continuation_token = "internal" if self.remaining else None
+        return iter(page)
+
+
+class StudioTable(Table):
+    def query_entities(self, query_filter, **kw):
+        if "parameters" not in kw:
+            return super().query_entities(query_filter, **kw)
+        parameters = kw["parameters"]
+        assert "PartitionKey eq @partition" in query_filter and "projectId eq @project" in query_filter
+        assert "status ne @draft" in query_filter and "RowKey lt @claim" in query_filter
+        assert ("createdBy eq @owner" in query_filter) == ("owner" in parameters)
+        assert ("RowKey gt @after" in query_filter) == ("after" in parameters)
+        rows = [row for (partition, key), row in sorted(self.rows.items())
+                if partition == parameters["partition"] and row.get("projectId") == parameters["project"]
+                and row.get("status") != parameters["draft"] and key < parameters["claim"]
+                and ("owner" not in parameters or row.get("createdBy") == parameters["owner"])
+                and key > parameters.get("after", "")]
+        return HistoryPages([{key: row[key] for key in kw["select"] if key in row} for row in rows],
+                            kw["results_per_page"])
+
+
 @pytest.fixture
 def owner_app(monkeypatch):
     import storage
-    jobs = Table()
+    jobs = StudioTable()
     pid, owner, other = (str(uuid4()) for _ in range(3))
     create_project(jobs, Project(pid, "Offline Studio", owner))
     add_membership(jobs, pid, owner, ProjectRole.OWNER)
@@ -79,7 +114,7 @@ def owner_app(monkeypatch):
     container = PrivateContainer()
     monkeypatch.setattr(storage, "get_blob_container_client", lambda: container)
     with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 8001)) as http:
-        yield SimpleNamespace(http=http, owner=owner, pid=pid, jobs=jobs, container=container,
+        yield SimpleNamespace(http=http, owner=owner, other=other, pid=pid, jobs=jobs, container=container,
                               url=f"/projects/{pid}/jobs", headers={"Authorization": "Bearer owner"})
 
 
@@ -105,6 +140,60 @@ def ready(a):
     assert load(a.jobs, duration_key(a.pid))["reservedSeconds"] == 5
     assert load(a.jobs, "global:fal")["reservedCents"] == 50
     return draft, target
+
+
+def history_row(a, key, **overrides):
+    a.jobs.create_entity({"PartitionKey": "video", "RowKey": key,
+                          "projectId": a.pid, "createdBy": a.owner, "status": "completed",
+                          "createdAt": "2026-12-05T15:35:00Z", "prompt": "private fixture prompt",
+                          "internalUrl": "https://private.invalid/never-list", **overrides})
+
+
+def test_my_jobs_filters_server_side_and_rechecks_owner_project(owner_app, monkeypatch):
+    a = owner_app
+    own_id = str(uuid4())
+    history_row(a, own_id)
+    history_row(a, str(uuid4()), projectId=str(uuid4()))
+    history_row(a, str(uuid4()), createdBy=a.other)
+    history_row(a, str(uuid4()), status="draft")
+    history_row(a, "~dedupe:fixture")
+    history_row(a, str(uuid4()), createdBy=None)
+    before = dict(a.jobs.rows)
+    assert a.http.get(a.url).status_code == 401
+    assert a.http.get(a.url, headers={"Authorization": "Bearer member"}).status_code == 403
+    assert a.http.get(a.url, params={"after": "../bad"}, headers=a.headers).status_code == 422
+    response = a.http.get(a.url, headers=a.headers)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "private, no-store"
+    assert response.json() == {"jobs": [{"job_id": own_id, "status": "completed",
+                                        "created_at": "2026-12-05T15:35:00Z"}], "next_after": None}
+    def storage_ignored_projection(*_args, **_kwargs):
+        return HistoryPages([row for _, row in sorted(a.jobs.rows.items())], 100)
+    monkeypatch.setattr(a.jobs, "query_entities", storage_ignored_projection)
+    assert a.http.get(a.url, headers=a.headers).json() == response.json()
+    assert a.jobs.rows == before
+    assert a.jobs.updates == 0
+
+
+def test_my_jobs_cursor_finishes_without_duplicates(owner_app):
+    a = owner_app
+    ids = sorted(str(uuid4()) for _ in range(27))
+    for key in ids:
+        history_row(a, key)
+    first = a.http.get(a.url, headers=a.headers).json()
+    second = a.http.get(a.url, params={"after": first["next_after"]}, headers=a.headers).json()
+    assert [job["job_id"] for job in first["jobs"]] == ids[:25]
+    assert first["next_after"] == ids[24]
+    assert [job["job_id"] for job in second["jobs"]] == ids[25:]
+    assert second["next_after"] is None
+
+
+def test_my_jobs_local_lane_respects_existing_gate(owner_app, monkeypatch):
+    a = owner_app
+    history_row(a, str(uuid4()), studioLane="studio-one-clip-v1")
+    assert len(a.http.get(a.url, headers=a.headers).json()["jobs"]) == 1
+    monkeypatch.setenv("ENABLE_LOCAL_STUDIO_ONE_CLIP", "false")
+    assert a.http.get(a.url, headers=a.headers).json()["jobs"] == []
 
 
 def worker(a, draft, clip, monkeypatch):
@@ -286,10 +375,9 @@ def test_owner_can_play_and_download_in_real_studio(owner_app, clip, monkeypatch
                                 sign_in.click()
                             page.get_by_text("Signed in: Account A").wait_for()
                             page.get_by_label("Authorized project ID").fill(a.pid)
-                            page.get_by_label("Existing job ID").fill(draft["job_id"])
                             job_url = f"{a.url}/{draft['job_id']}"
                             with page.expect_response(lambda r: r.url.endswith(job_url) and r.request.method == "GET") as reopened:
-                                page.get_by_role("button", name="Reopen job").click()
+                                page.get_by_role("button", name=re.compile(draft["job_id"])).click()
                             assert reopened.value.json()["job_id"] == draft["job_id"]
                             expect(page.get_by_text("Waiting for the verified Fal charge", exact=False)).to_be_visible()
                             expect(page.get_by_role("button", name="Retrieve private MP4")).to_have_count(0)

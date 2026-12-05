@@ -10,7 +10,7 @@ from uuid import UUID, uuid4, uuid5
 
 from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ResourceExistsError
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Request, Response as HTTPResponse
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
@@ -497,6 +497,76 @@ def read_project_vocabulary(project_id: UUID,
         raise HTTPException(404, "Project not found") from None
     except AzureError:
         raise HTTPException(503, "Project storage unavailable") from None
+
+JOB_HISTORY_SIZE = 25
+JOB_HISTORY_STORAGE_PAGES = 4
+JOB_HISTORY_STATES = frozenset({"created", "queued", "processing", "completed", "failed", "cancelled"})
+JOB_HISTORY_FIELDS = ["PartitionKey", "RowKey", "projectId", "createdBy", "status", "createdAt",
+                      "profile", "durationSeconds", "estimatedCents", "studioLane"]
+
+
+def job_history(table, project_id, owner_id, after, *, studio_visible):
+    """'video' rows only. Stable RowKey order, with Azure continuations bounded per request."""
+    conditions = ["PartitionKey eq @partition", "projectId eq @project",
+                  "status ne @draft", "RowKey lt @claim"]
+    parameters = {"partition": "video", "project": project_id, "draft": "draft", "claim": "~"}
+    if owner_id is not None:
+        conditions.append("createdBy eq @owner")
+        parameters["owner"] = owner_id
+    if after is not None:
+        conditions.append("RowKey gt @after")
+        parameters["after"] = after
+    pages = table.query_entities(" and ".join(conditions), parameters=parameters,
+                                 results_per_page=JOB_HISTORY_SIZE + 1,
+                                 select=JOB_HISTORY_FIELDS).by_page()
+    items = []
+    previous = after or ""
+    for _ in range(JOB_HISTORY_STORAGE_PAGES):
+        try:
+            page = next(pages)
+        except StopIteration:
+            return {"jobs": items, "next_after": None}
+        for row in page:
+            key = row.get("RowKey")
+            if (row.get("PartitionKey") != "video" or row.get("projectId") != project_id
+                    or (owner_id is not None and row.get("createdBy") != owner_id)
+                    or not studio.canonical(row.get("createdBy")) or not studio.canonical(key)
+                    or not isinstance(row.get("status"), str)
+                    or row["status"] not in JOB_HISTORY_STATES
+                    or ("studioLane" in row and not studio_visible)):
+                continue
+            if key <= previous:
+                raise HTTPException(503, "Job history order unavailable")
+            previous = key
+            if len(items) == JOB_HISTORY_SIZE:
+                return {"jobs": items, "next_after": items[-1]["job_id"]}
+            created_at = row.get("createdAt")
+            try:
+                if not isinstance(created_at, str) or len(created_at) > 40:
+                    raise ValueError
+                if datetime.fromisoformat(created_at).utcoffset() is None:
+                    raise ValueError
+            except ValueError:
+                created_at = None
+            item = {"job_id": key, "status": row["status"], "created_at": created_at}
+            items.append(item)
+        if pages.continuation_token is None:
+            return {"jobs": items, "next_after": None}
+    raise HTTPException(503, "Job history page could not be completed")
+
+
+@router.get("/{project_id}/jobs")
+def list_my_jobs(project_id: UUID, http: Request, response: HTTPResponse,
+                 after: UUID | None = None, authorization: str | None = Header(default=None)):
+    try:
+        project = str(project_id)
+        table, actor = get_context(project, authorization, Action.READ)
+        response.headers["Cache-Control"] = "private, no-store"
+        return job_history(table, project, actor.user_id, str(after) if after else None,
+                           studio_visible=studio.loopback_request(http) and studio.allowed(project, actor.user_id))
+    except AzureError:
+        raise HTTPException(503, "Project job storage unavailable") from None
+
 
 @router.get("/{project_id}/jobs/{job_id}")
 def read_project_job(project_id: UUID, job_id: UUID,

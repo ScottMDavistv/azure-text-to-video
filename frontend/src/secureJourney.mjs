@@ -2,6 +2,7 @@
 // Caller must acquire a fresh delegated token for each request.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const STATES = new Set(['draft', 'created', 'queued', 'processing', 'completed', 'failed', 'cancelled'])
+const HISTORY_SIZE = 25
 
 export class VideoApiError extends Error {
   constructor(status, message) {
@@ -176,6 +177,30 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     (jobId ? '/' + validateProjectId(jobId) : '')
 
   return {
+    async myJobs(projectId, signal, after = null) {
+      const cursor = after === null ? '' : validateProjectId(after)
+      const result = await request(path(projectId) + (cursor ? '?after=' + cursor : ''), { signal })
+      if (!result || !Array.isArray(result.jobs) || result.jobs.length > HISTORY_SIZE) {
+        throw new VideoApiError(502, 'Unexpected job history response.')
+      }
+      let previous = cursor
+      const jobs = result.jobs.map(row => {
+        if (!row || typeof row.job_id !== 'string' || !UUID.test(row.job_id) ||
+            row.job_id.toLowerCase() !== row.job_id || row.job_id <= previous ||
+            !STATES.has(row.status) || row.status === 'draft' ||
+            !(row.created_at === null || (typeof row.created_at === 'string' &&
+              row.created_at.length <= 40 && Number.isFinite(Date.parse(row.created_at))))) {
+          throw new VideoApiError(502, 'Unexpected job history response.')
+        }
+        previous = row.job_id
+        return { job_id: row.job_id, status: row.status, created_at: row.created_at }
+      })
+      if (result.next_after !== null &&
+          (jobs.length !== HISTORY_SIZE || result.next_after !== previous)) {
+        throw new VideoApiError(502, 'Unexpected job history response.')
+      }
+      return { jobs, next_after: result.next_after }
+    },
     // R4: a fresh create must come back as a draft. Only an explicit recovery
     // replay (recovery: true) may return an already-confirmed job.
     async submit(projectId, prompt, signal, operationId, { recovery = false, confirmDuplicate = false, durationSeconds = 5 } = {}) {
