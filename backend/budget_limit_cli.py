@@ -127,6 +127,17 @@ def run(args, *, token, table):
     if project is None or project.status.value != "active":
         raise Blocked("Pilot project not found or not active")
 
+    if getattr(args, "studio_limits", False):
+        from project_models import ProjectRole
+        from project_store import get_membership_role
+        if (project.owner_id != actor.user_id
+                or get_membership_role(table, project_id, actor.user_id) != ProjectRole.OWNER):
+            raise Blocked("Verified preview project owner required")
+        return configure_studio_limits(table, actor, project_id, args)
+
+    if getattr(args, "studio_duration", False):
+        return studio_duration_limit(table, actor, project_id, args.execute_writes)
+
     scopes = ("global:fal", "project:" + project_id)
     states = {scope: limit_state(table, scope) for scope in scopes}
     for scope in scopes:
@@ -165,6 +176,125 @@ def run(args, *, token, table):
     return EXIT_OK
 
 
+def studio_duration_limit(table, actor, project_id, write):
+    """Check the configured project allowance; create only the legacy default on first setup."""
+    from azure.core.exceptions import ResourceNotFoundError
+    from finance_controls import audit, commit, create
+    from paid_admission import duration_key
+    from studio_one_clip import require_scope, require_storage
+    from uuid import uuid4
+    try:
+        require_scope(project_id)
+        require_storage()
+        if (os.getenv("STUDIO_ONE_CLIP_STORAGE_ACCOUNT"), os.getenv("STUDIO_ONE_CLIP_TABLE")) != (ACCOUNT, TABLE):
+            raise ValueError()
+    except ValueError:
+        raise Blocked("Exact Studio scope and storage are required") from None
+    key = duration_key(project_id)
+
+    def read():
+        try:
+            row = table.get_entity(partition_key=PARTITION, row_key=key)
+        except ResourceNotFoundError:
+            return "absent"
+        ceiling, reserved, used = (row.get(k) for k in ("ceilingSeconds", "reservedSeconds", "usedSeconds"))
+        if (type(ceiling) is int and ceiling > 0 and type(reserved) is int
+                and type(used) is int and min(reserved, used) >= 0 and reserved + used <= ceiling):
+            return "matching"
+        return "conflict"
+
+    state = read()
+    if write and state == "absent":
+        op = str(uuid4())
+        row = {"PartitionKey": PARTITION, "RowKey": key, "ceilingSeconds": 5,
+               "reservedSeconds": 0, "usedSeconds": 0}
+        try:
+            commit(table, [create(row), create(audit("studio_duration_provisioned", op_id=op,
+                                                       actorId=actor.user_id, projectId=project_id))], op_id=op)
+        except FinanceDenied:
+            pass  # never retry an uncertain write; decide by fresh read-back
+        state = read()
+    print(json.dumps({"studio_duration": state, "write_requested": write}, sort_keys=True))
+    return EXIT_HOLD if state == "conflict" or (write and state != "matching") else EXIT_OK
+
+
+def configure_studio_limits(table, actor, project_id, args):
+    """Explicit owner/finance-admin operation for this local preview only.
+
+    Unlike legacy provisioning, this replaces ceilings on existing rows only.
+    Never releases, settles, or resets a reservation.
+    """
+    from finance_controls import audit, commit, create, load, replace
+    from paid_admission import duration_key
+    from studio_one_clip import require_scope, require_storage
+    from uuid import uuid4
+    try:
+        require_scope(project_id, actor.user_id)
+        require_storage()
+        if (os.getenv("STUDIO_ONE_CLIP_STORAGE_ACCOUNT"), os.getenv("STUDIO_ONE_CLIP_TABLE")) != (ACCOUNT, TABLE):
+            raise ValueError()
+    except ValueError:
+        raise Blocked("Exact Studio scope and storage are required") from None
+    keys = ("global:fal", "project:" + project_id, duration_key(project_id))
+    names = ("ceilingCents", "ceilingCents", "ceilingSeconds")
+    counters = (("reservedCents", "spentCents"), ("reservedCents", "spentCents"),
+                ("reservedSeconds", "usedSeconds"))
+    requested = (None, args.studio_project_cents, args.studio_project_seconds)
+
+    def valid(value):
+        return type(value) is int and 0 <= value <= 2**31 - 1
+
+    def read():
+        rows = tuple(load(table, key) for key in keys)
+        for i, (row, key, name, fields) in enumerate(zip(rows, keys, names, counters)):
+            vals = tuple(row.get(k) for k in (name, *fields))
+            tag = row.metadata.get("etag")
+            if (row.get("RowKey") != key or row.get("PartitionKey") != PARTITION
+                    or type(tag) is not str or not tag.strip() or tag.strip() == "*"
+                    or (i < 2 and row.get("currency") != "USD")
+                    or not all(valid(value) for value in vals)
+                    or sum(vals[1:]) > vals[0]):
+                raise Blocked("Existing Studio limit is inconsistent")
+        return rows
+
+    before = read()
+    old = tuple(row[name] for row, name in zip(before, names))
+    final = tuple(prior if new is None else new for prior, new in zip(old, requested))
+    for row, fields, limit in zip(before, counters, final):
+        if not valid(limit) or limit < sum(row[k] for k in fields):
+            raise Blocked("Limit cannot undercut reserved or used capacity")
+    print(json.dumps({"current": old, "proposed": final, "fields": ["global_cents", "project_cents", "project_seconds"]}))
+    if not args.execute_writes:
+        return EXIT_OK
+    if args.studio_expect != ":".join(map(str, old)) or all(v is None for v in requested):
+        raise Blocked("Exact current Studio limits and requested changes required")
+    if old == final:
+        print("PASS: already at requested limits; nothing written")
+        return EXIT_OK
+    op = str(uuid4())
+    marker = audit("studio_owner_limits_changed", op_id=op, actorId=actor.user_id, projectId=project_id,
+                   oldLimits=":".join(map(str, old)), newLimits=":".join(map(str, final)))
+    # Update only the project rows in one ETag-conditional batch. The
+    # existing global budget approval path remains unchanged.
+    try:
+        commit(table, [replace(row, **{name: limit}) for row, name, limit in zip(before[1:], names[1:], final[1:])]
+               + [create(marker)], op_id=op)
+    except FinanceDenied:
+        # May have committed. Only the exact audit record and readback can prove it.
+        pass
+    try:
+        observed = read()
+        saved = load(table, marker["RowKey"])
+        expected_rows = [{**dict(row), name: limit} for row, name, limit in zip(before, names, final)]
+        if [dict(row) for row in observed] != expected_rows or any(saved.get(k) != v for k, v in marker.items()):
+            raise ValueError()
+    except Exception:
+        print("HOLD: change not verified; check current limits before any retry")
+        return EXIT_HOLD
+    print("PASS: new limits and unchanged counters verified")
+    return EXIT_OK
+
+
 def single_writer_lock(path=None):
     """Exclusive, non-blocking lock so only one budget CLI run provisions at a time on this host."""
     path = path or os.path.join(tempfile.gettempdir(), "r3-budget-limit-cli.lock")
@@ -183,9 +313,21 @@ def main(argv=None, *, prompt=None, stdin=None, table_factory=None, lock_path=No
     parser.add_argument("--project-id", required=True, help="Active pilot project UUID")
     parser.add_argument("--execute-writes", action="store_true",
                         help="Create missing limits (never overwrites)")
+    parser.add_argument("--studio-duration", action="store_true",
+                        help="Check or create only the local Studio five-second cap")
+    parser.add_argument("--studio-limits", action="store_true",
+                        help="Review limits or adjust the existing local Studio project limits")
+    parser.add_argument("--studio-project-cents", type=int)
+    parser.add_argument("--studio-project-seconds", type=int)
+    parser.add_argument("--studio-expect", help="Current global_cents:project_cents:project_seconds")
     parser.add_argument("--token-stdin", action="store_true",
                         help="Read the access token from piped stdin instead of the prompt")
     args = parser.parse_args(argv)
+    if ((args.studio_duration and args.studio_limits)
+            or (not args.studio_limits and any(v is not None for v in (
+                args.studio_project_cents,
+                args.studio_project_seconds, args.studio_expect)))):
+        parser.error("Studio limit options require --studio-limits")
     try:
         token = read_token(args.token_stdin, stdin or sys.stdin, prompt or getpass.getpass)
         if table_factory is None:

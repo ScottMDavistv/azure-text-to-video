@@ -69,6 +69,15 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
     from fal_one_clip import OneClipHeld
     if enable_paid_run is not True:
         return {'status': 'held', 'reason': 'paid run not enabled'}
+    if os.getenv("ENABLE_LOCAL_STUDIO_ONE_CLIP") == "true":
+        from studio_one_clip import approved_cents, approved_job, require_storage
+        if not approved_job(job_id, project_id, owner_id):
+            return {'status': 'held', 'reason': 'exact Studio job approval required'}
+        try:
+            approved_cents()
+            require_storage()
+        except ValueError:
+            return {'status': 'held', 'reason': 'Studio storage is not configured'}
     clock, sleep = clock or time.monotonic, sleep or time.sleep
     if not (type(interval) in (int, float) and type(budget) in (int, float) and 0 < interval <= budget <= 900):
         return {'status': 'held', 'reason': 'invalid polling bounds'}

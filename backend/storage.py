@@ -94,7 +94,7 @@ class PrivateOneClipWriter:
         except ClipMediaRejected:
             return 'conflict'
 
-    def verify(self, job_id, metadata):
+    def verify(self, job_id, metadata, *, duration_s=5):
         from one_clip_media import validate_one_clip, MAX_BYTES, ClipMediaRejected
         blob = self._blob(job_id)
         data = bytearray()
@@ -102,16 +102,16 @@ class PrivateOneClipWriter:
             if len(data)+len(chunk)>MAX_BYTES:
                 raise ClipMediaRejected("Stored artifact oversized")
             data.extend(chunk)
-        actual = validate_one_clip(bytes(data))
+        actual = validate_one_clip(bytes(data), duration_s=duration_s)
         if actual['sha256'] != metadata['sha256'] or actual['bytes'] != metadata['bytes']:
             raise ClipMediaRejected("Stored artifact integrity mismatch")
         return f"renders/{job_id}.mp4"
 
-    def __call__(self, job_id, data, metadata):
+    def __call__(self, job_id, data, metadata, *, duration_s=5):
         from azure.core.exceptions import ResourceExistsError
         from azure.storage.blob import ContentSettings
         from one_clip_media import validate_one_clip, ClipMediaRejected
-        actual = validate_one_clip(data)
+        actual = validate_one_clip(data, duration_s=duration_s)
         if actual != metadata:
             raise ClipMediaRejected("Artifact metadata mismatch")
         blob = self._blob(job_id)
@@ -121,4 +121,4 @@ class PrivateOneClipWriter:
                 metadata={'sha256':actual['sha256']}, retry_total=0)
         except ResourceExistsError:
             pass  # Compare actual persisted bytes; never trust metadata alone.
-        return self.verify(job_id, actual)
+        return self.verify(job_id, actual, duration_s=duration_s)

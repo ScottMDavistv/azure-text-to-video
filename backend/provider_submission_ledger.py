@@ -40,8 +40,14 @@ def create_intent(table, job_id, *, binding=None):
     }
 
     if binding is not None:
-        if type(binding) is not dict or set(binding) != {"modelId", "projectId", "ownerId", "profile", "promptHash"}:
+        required = {"modelId", "projectId", "ownerId", "profile", "promptHash"}
+        if type(binding) is not dict or set(binding) not in (required, required | {"durationSeconds"}):
             raise SubmissionBlocked("Invalid submission binding")
+        if "durationSeconds" in binding:
+            from duration_policy import STUDIO_DURATIONS
+            seconds = binding["durationSeconds"]
+            if type(seconds) is not int or seconds not in STUDIO_DURATIONS:
+                raise SubmissionBlocked("Invalid submission duration")
         entity.update(binding)
 
     try:

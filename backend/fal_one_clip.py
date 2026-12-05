@@ -34,10 +34,19 @@ def etag(row):
 
 
 def binding(job):
-    body = one_clip_body(job.get('prompt'))
-    return {'modelId': ONE_CLIP_MODEL, 'projectId': job['projectId'],
+    studio = 'studioLane' in job
+    if studio:
+        from studio_one_clip import matches_job
+        if not matches_job(job):
+            raise OneClipHeld('Invalid Studio job plan')
+    seconds = job.get('durationSeconds') if studio else None
+    body = one_clip_body(job.get('prompt'), seconds)
+    result = {'modelId': ONE_CLIP_MODEL, 'projectId': job['projectId'],
             'ownerId': job['createdBy'], 'profile': PROFILE,
             'promptHash': hashlib.sha256(body['prompt'].encode()).hexdigest()}
+    if studio and seconds != 5:  # keep old five-second intent records readable
+        result['durationSeconds'] = seconds
+    return result
 
 
 def authorized_job(jobs, job_id, project_id, owner_id, authorize):
@@ -55,19 +64,33 @@ def authorized_job(jobs, job_id, project_id, owner_id, authorize):
     return job
 
 
-def reservation_covers_profile(finance_table, job_id, project_id):
+def reservation_covers_profile(finance_table, job_id, project_id, *, studio_job=None):
     """Open USD reservation for this exact job and project, covering the pinned cost."""
     row = load(finance_table, 'reservation:' + job_id)
     amount = row.get('reservedCents')
     # A Studio paid admission (any paid-duration field) never funds a one-clip POST;
     # same predicate as settlement (ChatGPT a21-a23 round 1, M4).
     return (row.get('currency') == 'USD' and row.get('state') == 'reserved'
-            and is_legacy_reservation(row)
-            and type(amount) is int and amount >= PROFILE_COST_CENTS
+            and reservation_shape(finance_table, row, project_id, studio_job)
+            and type(amount) is int and amount >= (PROFILE_COST_CENTS if studio_job is None else studio_job["estimatedCents"])
             and verify_job_reservation(finance_table, job_id, project_id) is True)
 
 
-def fence_reservation_for_submit(finance_table, job_id, project_id):
+def reservation_shape(table, row, project_id, studio_job):
+    if studio_job is None:
+        return is_legacy_reservation(row)
+    from studio_one_clip import studio_reservation
+    from paid_admission import duration_key
+    if not studio_reservation(row, studio_job):
+        return False
+    seconds = load(table, duration_key(project_id))
+    ceiling, used, reserved = (seconds.get(k) for k in
+                                ("ceilingSeconds", "usedSeconds", "reservedSeconds"))
+    return (all(type(n) is int and n >= 0 for n in (ceiling, used, reserved))
+            and reserved >= row["reservedSeconds"] and used + reserved <= ceiling)
+
+
+def fence_reservation_for_submit(finance_table, job_id, project_id, *, studio_job=None):
     """Mark this job's covering reservation as fenced by its claimed submission.
 
     One atomic, ETag-conditional batch on the exact row just checked: a release or
@@ -78,8 +101,8 @@ def fence_reservation_for_submit(finance_table, job_id, project_id):
     amount = row.get('reservedCents')
     if not (row.get('currency') == 'USD' and row.get('state') == 'reserved'
             and row.get('projectId') == project_id and type(amount) is int
-            and amount >= PROFILE_COST_CENTS and not row.get('submissionFence')
-            and is_legacy_reservation(row)
+            and amount >= (PROFILE_COST_CENTS if studio_job is None else studio_job["estimatedCents"]) and not row.get('submissionFence')
+            and reservation_shape(finance_table, row, project_id, studio_job)
             and verify_job_reservation(finance_table, job_id, project_id) is True):
         return False
     from uuid import uuid4
@@ -90,7 +113,8 @@ def fence_reservation_for_submit(finance_table, job_id, project_id):
 
 
 def require_binding(intent, expected):
-    if any(intent.get(k) != v for k, v in expected.items()):
+    if (any(intent.get(k) != v for k, v in expected.items())
+            or ("durationSeconds" in intent) != ("durationSeconds" in expected)):
         raise OneClipHeld('Stored submission binding mismatch')
     if intent.get('state') != 'submitted':
         raise OneClipHeld('Submission unresolved; no repeat POST')
@@ -136,10 +160,23 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
     if type(client) is not FalQueueClient or client.one_clip is not True or client.model_id != ONE_CLIP_MODEL:
         raise OneClipHeld('Fixed REST profile required')
     job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
+    studio = 'studioLane' in job
+    if os.getenv("ENABLE_LOCAL_STUDIO_ONE_CLIP") == "true" and not studio:
+        raise OneClipHeld('Studio worker cannot run a legacy job')
+    if studio:
+        from studio_one_clip import approved_cents, approved_job, matches_job, require_storage
+        from storage import PrivateOneClipWriter
+        name = require_storage()
+        if (not approved_job(job_id, project_id, owner_id) or not matches_job(job)
+                or approved_cents() != job["estimatedCents"]
+                or type(artifact_writer) is not PrivateOneClipWriter
+                or getattr(artifact_writer.container, "container_name", None) != name
+                or not artifact_writer.private_container_ok()):
+            raise OneClipHeld('Studio job not approved')
     expected = binding(job)
     if job.get('status') not in {'queued', 'processing'}:
         raise OneClipHeld('Job not eligible')
-    if reservation_covers_profile(finance_table, job_id, project_id) is not True:
+    if reservation_covers_profile(finance_table, job_id, project_id, studio_job=job if studio else None) is not True:
         raise OneClipHeld('Reservation required')
     if job['status'] == 'queued':
         from budgeted_worker_service import _claim_on_table
@@ -147,20 +184,23 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
             raise OneClipHeld('Concurrent claim')
         # Reauthorize and re-read before intent/POST. Crash here holds safely.
         latest = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
-        if latest.get('status') != 'processing' or binding(latest) != expected:
+        if (latest.get('status') != 'processing' or binding(latest) != expected
+                or ('studioLane' in latest) != studio or (studio and not matches_job(latest))):
             raise OneClipHeld('Claimed scope changed')
         submit_once(submission_table, job_id, job['prompt'], client,
             # Re-read immediately before the POST: amount, currency and scope.
-            verify_reservation=lambda jid: reservation_covers_profile(finance_table, jid, project_id),
-            fence_reservation=lambda jid: fence_reservation_for_submit(finance_table, jid, project_id),
-            intent_binding=expected)
+            verify_reservation=lambda jid: reservation_covers_profile(finance_table, jid, project_id, studio_job=job if studio else None),
+            fence_reservation=lambda jid: fence_reservation_for_submit(finance_table, jid, project_id, studio_job=job if studio else None),
+            intent_binding=expected,
+            duration_s=job["durationSeconds"] if studio else None)
     intent = read_intent(submission_table, job_id)
     status_url, result_url = require_binding(intent, expected)
     if job.get('blobName'):
         from storage import PrivateOneClipWriter
         if (type(artifact_writer) is not PrivateOneClipWriter or job.get('artifactProfile') != PROFILE
                 or job.get('billingStatus') != 'awaiting_verified_charge'
-                or artifact_writer.verify(job_id, {'sha256':job.get('artifactSha256'), 'bytes':job.get('artifactBytes')}) != job['blobName']):
+                or artifact_writer.verify(job_id, {'sha256':job.get('artifactSha256'), 'bytes':job.get('artifactBytes')},
+                                           **({'duration_s': job['durationSeconds']} if studio and 'durationSeconds' in expected else {})) != job['blobName']):
             raise OneClipHeld('Stored media verification required')
         return {'status':'awaiting_verified_charge','event':'one_clip_artifact_verified'}
     # One bounded GET per invocation, checked against the run budget at the call

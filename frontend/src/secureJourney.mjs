@@ -37,7 +37,7 @@ export function validateDraft(data) {
   return data
 }
 
-export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000 }) {
+export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false }) {
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 120000) {
     throw new Error('Request deadline must be between 1 and 120000 milliseconds')
   }
@@ -178,9 +178,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
   return {
     // R4: a fresh create must come back as a draft. Only an explicit recovery
     // replay (recovery: true) may return an already-confirmed job.
-    async submit(projectId, prompt, signal, operationId, { recovery = false, confirmDuplicate = false } = {}) {
+    async submit(projectId, prompt, signal, operationId, { recovery = false, confirmDuplicate = false, durationSeconds = 5 } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length < 1 ||
           prompt.length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
+      if (studioOneClip && ![5, 10, 15].includes(durationSeconds)) {
+        throw new VideoApiError(422, 'Choose a duration supported by the model.')
+      }
       const operation = operationId === undefined ? undefined : validateProjectId(operationId)
       // Reuse an operation only through an explicit caller action, never automatically.
       let dispatched = false
@@ -188,11 +191,16 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         const job = validateJob(await request(path(projectId), {
           // R4 A21/A22: send exactly what the owner wrote; the server stores it unchanged.
           method: 'POST', body: { prompt,
+            ...(studioOneClip ? { profile: 'wan26-single-5s-720p-v1', duration_s: durationSeconds } : {}),
             ...(operation === undefined ? {} : { operation_id: operation }),
             ...(confirmDuplicate === true ? { confirm_duplicate: true } : {}) }, signal,
           onDispatch: () => { dispatched = true },
         }))
         if (!recovery) validateDraft(job)
+        if (studioOneClip && (job.profile !== 'wan26-single-5s-720p-v1' ||
+            job.duration_s !== durationSeconds || !Number.isSafeInteger(job.estimated_cents) || job.estimated_cents < 1)) {
+          throw new VideoApiError(502, 'The local paid profile or estimate did not match.')
+        }
         // A recovery replay is matched on the server by the immutable creation
         // fingerprint, so a draft revised since creation (draft_version > 1)
         // legitimately carries newer text; the owner reviews it again.

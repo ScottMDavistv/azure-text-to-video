@@ -64,6 +64,20 @@ test('never calls network without an Entra API token', async () => {
   assert.equal(invoked, false)
 })
 
+test('local paid Studio sends only the exact prompt and single-clip draft profile', async () => {
+  const calls = []
+  const profile = 'wan26-single-5s-720p-v1'
+  const draft = { ...sample, status: 'draft', profile, duration_s: 5, estimated_cents: 50,
+    prompt_sha256: 'b'.repeat(64), draft_version: 1 }
+  const api = createVideoApi({ studioOneClip: true, tokenProvider: async () => 'fixture',
+    fetcher: createFetch([{ json: draft }, { json: { ...draft, estimated_cents: 0 } }], calls) })
+  assert.equal((await api.submit(PROJECT, sample.prompt, undefined, JOB)).status, 'draft')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { prompt: sample.prompt, profile,
+    duration_s: 5, operation_id: JOB })
+  await assert.rejects(api.submit(PROJECT, sample.prompt, undefined, JOB), { outcomeUnknown: true })
+  assert.ok(calls.every(call => call.url.endsWith('/jobs')))
+})
+
 test('blocks unavailable backend rather than pretending completion', async () => {
   const api = createVideoApi({
     tokenProvider: async () => 'signed-token',
@@ -532,4 +546,17 @@ test('a recovery replay carries the approved duplicate choice', async () => {
   const api = createVideoApi({ tokenProvider: async () => 't', fetcher: createFetch([{ json: draftJob }], calls) })
   await api.submit(PROJECT, '  Morning light ', new AbortController().signal, JOB, { recovery: true, confirmDuplicate: true })
   assert.equal(JSON.parse(calls[0].init.body).confirm_duplicate, true)
+})
+
+test('Studio sends the chosen duration, shows the positive server quote and rejects duration drift', async () => {
+  const calls = []
+  const draft = { ...sample, status: 'draft', profile: 'wan26-single-5s-720p-v1',
+    duration_s: 10, estimated_cents: 100, prompt_sha256: 'b'.repeat(64), draft_version: 1 }
+  const api = createVideoApi({ studioOneClip: true, tokenProvider: async () => 'fixture',
+    fetcher: createFetch([{ json: draft }, { json: { ...draft, duration_s: 5 } }], calls) })
+  assert.equal((await api.submit(PROJECT, sample.prompt, undefined, JOB, { durationSeconds: 10 })).estimated_cents, 100)
+  assert.equal(JSON.parse(calls[0].init.body).duration_s, 10)
+  await assert.rejects(api.submit(PROJECT, sample.prompt, undefined, JOB, { durationSeconds: 10 }), { outcomeUnknown: true })
+  await assert.rejects(api.submit(PROJECT, sample.prompt, undefined, JOB, { durationSeconds: 7 }), { status: 422 })
+  assert.equal(calls.length, 2)
 })

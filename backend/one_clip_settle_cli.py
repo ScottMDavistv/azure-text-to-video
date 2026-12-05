@@ -134,19 +134,29 @@ def pilot_pin_check(job_id, project_id, owner_id, d, pilot):
     if (job_id, project_id, owner_id) != (pilot['job_id'], pilot['project_id'], pilot['owner_id']):
         raise PinMismatch('not the pinned pilot job')
     writer = d['artifact_writer']
-    if getattr(getattr(writer, 'container', None), 'container_name', None) != 'oneclip-pilot':
-        raise PinMismatch('settlement reads only the oneclip-pilot container')
+    if d.get('studio') is True:
+        from studio_one_clip import approved_job, matches_job, require_storage
+        if not approved_job(job_id, project_id, owner_id):
+            raise PinMismatch('Studio scope not approved')
+        container_name = require_storage()
+    else:
+        container_name = 'oneclip-pilot'
+    if getattr(getattr(writer, 'container', None), 'container_name', None) != container_name:
+        raise PinMismatch('Settlement container mismatch')
     job = authorized_job(d['jobs_table'], job_id, project_id, owner_id, d['authorize_job'])
     blob = 'renders/%s.mp4' % job_id
-    if (job.get('artifactSha256') != pilot['sha256'] or job.get('artifactBytes') != pilot['bytes']
+    if ((d.get('studio') is True and not matches_job(job))
+            or job.get('artifactSha256') != pilot['sha256'] or job.get('artifactBytes') != pilot['bytes']
             or job.get('blobName') != blob):
         raise PinMismatch('job row does not carry the pinned artifact')
     state = (job.get('status'), job.get('billingStatus'))
     if state not in {('processing', 'awaiting_verified_charge'), ('completed', 'settled')}:
         raise PinMismatch('job is not awaiting settlement (or already settled)')
-    if read_intent(d['submission_table'], job_id).get('providerRequestId') != pilot['request_id']:
+    intent = read_intent(d['submission_table'], job_id)
+    if intent.get('providerRequestId') != pilot['request_id']:
         raise PinMismatch('intent is not bound to the pinned Fal request')
-    if writer.verify(job_id, {'sha256': pilot['sha256'], 'bytes': pilot['bytes']}) != blob:
+    if writer.verify(job_id, {'sha256': pilot['sha256'], 'bytes': pilot['bytes']},
+                     **({'duration_s': job['durationSeconds']} if d.get('studio') is True and 'durationSeconds' in intent else {})) != blob:
         raise PinMismatch('stored bytes are not the pinned artifact')
 
 
@@ -192,7 +202,8 @@ def settle(job_id, project_id, owner_id, *, enable_settlement, deps=None):
                                   read_deadline=_read_deadline(d.get('not_after'))),
             clock=d.get('clock') or (lambda: datetime.now(timezone.utc)),
             # Round 11: the pinned A10 pilot settles only Fal's exact observed billing event.
-            pinned_event=d.get('pinned_event') is True)
+            pinned_event=d.get('pinned_event') is True,
+            require_success=d.get('studio') is True)
         result = settle_one_clip(enabled=True, job_id=job_id, project_id=project_id, owner_id=owner_id,
                                  jobs_table=d['jobs_table'], finance_table=d['finance_table'],
                                  submission_table=d['submission_table'], authorize_job=d['authorize_job'],
@@ -358,6 +369,10 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     parser.add_argument('--owner-id')
     parser.add_argument('--enable-settlement', action='store_true')
     parser.add_argument('--keys-stdin', action='store_true')
+    parser.add_argument('--studio', action='store_true')
+    parser.add_argument('--request-id')
+    parser.add_argument('--artifact-sha256')
+    parser.add_argument('--artifact-bytes', type=int)
     parser.add_argument('--not-after')                 # A20.5: the reader window's deadline (UTC, ...Z)
     args = parser.parse_args(argv)
     not_after = None
@@ -376,6 +391,19 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     except (TypeError, ValueError, AttributeError):
         print(json.dumps({'status': 'held', 'reason': 'job, project and owner IDs required'}))
         return EXIT_USAGE
+    pin = None
+    if args.studio:
+        from fal_settlement_evidence import REQUEST_ID
+        from one_clip_media import MAX_BYTES
+        from studio_one_clip import approved_job
+        if (not_after is None or not approved_job(*ids) or not REQUEST_ID.fullmatch(args.request_id or '')
+                or not re.fullmatch(r'[0-9a-f]{64}', args.artifact_sha256 or '')
+                or args.artifact_bytes is None or not 0 < args.artifact_bytes <= MAX_BYTES):
+            return _held('Studio settlement requires the approved job, request, artifact and deadline')
+        pin = dict(zip(('job_id', 'project_id', 'owner_id'), ids))
+        pin.update(request_id=args.request_id, sha256=args.artifact_sha256, bytes=args.artifact_bytes)
+    elif any(v is not None for v in (args.request_id, args.artifact_sha256, args.artifact_bytes)):
+        return _held('Studio evidence arguments require --studio')
     if args.enable_settlement is not True:
         result = settle(*ids, enable_settlement=False)
     else:
@@ -404,7 +432,13 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
         try:
             with _quiet():                           # dependency diagnostics never reach the screen
                 try:
-                    deps = deps_factory(billing, requests_key) if deps_factory else production_deps(billing, requests_key)
+                    if deps_factory:
+                        deps = deps_factory(billing, requests_key)
+                    elif args.studio:
+                        from studio_one_clip import settlement_dependencies
+                        deps = settlement_dependencies(billing, requests_key, ids, pin)
+                    else:
+                        deps = production_deps(billing, requests_key)
                     if not_after is not None:
                         deps['not_after'] = not_after
                 except BaseException:

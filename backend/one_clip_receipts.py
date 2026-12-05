@@ -139,12 +139,22 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
     job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if job.get('status') not in {'processing','completed'} or job.get('artifactProfile')!=PROFILE:
         raise OneClipHeld('Validated artifact required')
+    studio_job = 'studioLane' in job
+    if studio_job:
+        from studio_one_clip import approved_job, matches_job, require_storage, studio_reservation
+        if (pin is None or not_after is None or not matches_job(job)
+                or not approved_job(job_id, project_id, owner_id)
+                or getattr(artifact_writer.container, 'container_name', None) != require_storage()):
+            raise OneClipHeld('Bound Studio settlement required')
     intent=read_intent(submission_table,job_id);require_binding(intent,binding(job))
     require_pin(job,intent,pin,job_id);require_window(not_after,clock)
     rid=intent['providerRequestId'] if pin is None else pin['request_id']
-    if artifact_writer.verify(job_id,{'sha256':job.get('artifactSha256'),'bytes':job.get('artifactBytes')})!=job.get('blobName'):
+    if artifact_writer.verify(job_id,{'sha256':job.get('artifactSha256'),'bytes':job.get('artifactBytes')},
+                              **({'duration_s': job['durationSeconds']} if studio_job and 'durationSeconds' in intent else {}))!=job.get('blobName'):
         raise OneClipHeld('Artifact mismatch')
     reservation=load(finance_table,'reservation:'+job_id)
+    if studio_job and not studio_reservation(reservation, job):
+        raise OneClipHeld('Studio reservation mismatch')
     # Existing ledger is integer cents. Explicit USD denomination must be
     # supplied by trusted configuration, never inferred from a provider result.
     if reservation.get('currency')!='USD' or job.get('oneClipCurrency')!='USD':
@@ -170,6 +180,8 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
             if pin is not None or not_after is not None:
                 # A20.5: pins and the approved window re-checked on fresh reads right before mutation.
                 now_job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
+                if studio_job and (not matches_job(now_job) or binding(now_job) != binding(job)):
+                    raise OneClipHeld('Studio job changed')
                 require_pin(now_job,read_intent(submission_table,job_id),pin,job_id)
                 require_window(not_after,clock)
             again=source.fetch_verified(rid)
@@ -198,6 +210,8 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
                 or ledger_reservation.get('state')!='reserved' or ledger_reservation.get('currency')!='USD'
                 or evidence.amount_cents>ledger_reservation.get('reservedCents',-1)
                 or ledger_project.get('RowKey')!=scope_key(project_id)):
+            return False
+        if studio_job and not studio_reservation(ledger_reservation, job):
             return False
         require_window(not_after,clock)
         return True
@@ -241,6 +255,8 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
         # A20.5 (settle review 2, High): the EXACT row finalization completes (or replays) carries
         # the pinned artifact and request, this scope, and the settled receipt just verified.
         require_pin(final_job,final_intent,pin,job_id)
+        if studio_job and (not matches_job(final_job) or not studio_reservation(final_reservation, final_job)):
+            return False
         if (final_job.get('projectId')!=project_id or final_job.get('createdBy')!=owner_id
                 or final_job.get('blobName')!=job.get('blobName')
                 or final_job.get('artifactSha256')!=job.get('artifactSha256')

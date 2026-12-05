@@ -23,7 +23,7 @@ class PaidSubmissionBlocked(SubmissionBlocked):
 
 
 def submit_once(table, job_id, prompt, client, *, verify_reservation, intent_binding=None,
-                fence_reservation=None):
+                fence_reservation=None, duration_s=None):
     """Persist intent before contacting FAL; never retry ambiguous submissions.
 
     verify_reservation must be a trusted, server-side callback that
@@ -68,7 +68,8 @@ def submit_once(table, job_id, prompt, client, *, verify_reservation, intent_bin
     # Every failure below is potentially billable and MUST leave the
     # intent non-retriable until provider reconciliation.
     if getattr(client, 'one_clip', False) is True:
-        response = client.submit(prompt, operation_id=job_id)
+        response = client.submit(prompt, operation_id=job_id, **(
+            {} if duration_s is None else {"duration_s": duration_s}))
     else:
         response = client.submit(prompt)
     if not isinstance(response, dict):
