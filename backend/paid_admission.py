@@ -136,15 +136,16 @@ def require_single_segment(reservation):
     if not (1 <= len(segments) <= 4 and segments.isascii() and segments.isdigit()
             and (segments == "0" or segments[0] != "0")):
         raise PaidAdmissionDenied("Malformed paid segment")
-    from duration_policy import get_profile
+    from duration_policy import STUDIO_DURATIONS, WAN26_PROFILE, get_profile
     try:
         profile = get_profile(profile_id)
     except DurationPolicyError:
         raise PaidAdmissionDenied("Unknown paid profile") from None
     seconds = int(segments)
     if (not profile.paid or seconds != _check_seconds(reservation["reservedSeconds"])
-            or seconds not in profile.allowed_segment_seconds
-            or seconds > profile.per_request_max_seconds):
+            or not ((seconds in profile.allowed_segment_seconds
+                     and seconds <= profile.per_request_max_seconds)
+                    or (profile_id == WAN26_PROFILE and seconds in STUDIO_DURATIONS))):
         raise PaidAdmissionDenied("Paid segment does not match its reservation")
 
 
@@ -156,12 +157,27 @@ def admit_paid_request(table, project_id, job_id, profile_id, duration_s, *,
             "Paid admission is deferred in Release 4 (no admin seconds path)")
     if not paid_requests_enabled(environ):
         raise PaidAdmissionDenied("Paid requests are disabled")
+    return _admit_reserved_request(table, project_id, job_id, profile_id, duration_s, sleep=sleep)
+
+
+def admit_studio_one_clip(table, project_id, job_id, duration_s, estimated_cents):
+    """Local 4.1 intake only. No provider client and no generic paid activation."""
+    from studio_one_clip import require_scope
+    from duration_policy import WAN26_PROFILE
+    require_scope(project_id)
+    return _admit_reserved_request(table, project_id, job_id, WAN26_PROFILE, duration_s,
+                                   studio=True, confirmed_cents=estimated_cents)
+
+
+def _admit_reserved_request(table, project_id, job_id, profile_id, duration_s, *, sleep=time.sleep, studio=False, confirmed_cents=None):
     check_id(project_id)
     check_id(job_id)
     try:
-        plan = plan_request(profile_id, duration_s)
+        plan = plan_request(profile_id, duration_s, studio=studio)
     except DurationPolicyError as exc:
         raise PaidAdmissionDenied(str(exc)) from None
+    if studio and (type(confirmed_cents) is not int or confirmed_cents != plan.estimated_cents):
+        raise PaidAdmissionDenied("Confirmed estimate mismatch")
     if not plan.paid:
         raise PaidAdmissionDenied("Profile is not a paid profile")
     if plan.estimated_cents <= 0:
@@ -178,7 +194,7 @@ def admit_paid_request(table, project_id, job_id, profile_id, duration_s, *,
         except FinanceDenied:
             # No admin-provisioned duration limit means no paid duration at all.
             raise PaidAdmissionDenied("Project paid-duration limit not provisioned") from None
-        for limit, cap in ((project, PROJECT_PAID_LIMIT_CENTS), (global_limit, None)):
+        for limit, cap in ((project, None if studio else PROJECT_PAID_LIMIT_CENTS), (global_limit, None)):
             if available_cents(limit, cap=cap) < plan.estimated_cents:
                 raise PaidAdmissionDenied("Insufficient spending capacity")
         ceiling = _check_seconds(seconds.get("ceilingSeconds"))

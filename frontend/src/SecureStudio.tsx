@@ -9,10 +9,12 @@ import { answersKey, focusedQuestions, readyToConfirm, type QuestionResponse } f
 import { DEFAULT_BRAND_TERMS } from './composer/brandTerms.mjs'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
+const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
+  window.location.hostname === 'localhost'
 const initialProject = import.meta.env.VITE_VIDEO_PROJECT_ID?.trim() || ''
 const pollInterval = 3000
 const statusDeadline = 10000
-type PendingCreation = Readonly<{ project: string; account: string; prompt: string; operationId: string; retried: boolean; confirmDuplicate: boolean }>
+type PendingCreation = Readonly<{ project: string; account: string; prompt: string; operationId: string; retried: boolean; confirmDuplicate: boolean; durationSeconds: number }>
 
 function displayError(error: unknown): string {
   if (error instanceof Error && (
@@ -65,7 +67,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   }
   const creationUncertain = uncertainProjects.has(projectId.toLowerCase())
   const [prompt, setPrompt] = useState('')
+  const [durationSeconds, setDurationSeconds] = useState(5)
   const [job, setJob] = useState<VideoJob | null>(null)
+  const [jobToReopen, setJobToReopen] = useState('')
+  const [readOnlyJobId, setReadOnlyJobId] = useState<string | null>(null)
   const [selectedScene, setSelectedScene] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -109,6 +114,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
 
   const api = useMemo(() => createVideoApi({
     baseUrl: apiOrigin,
+    studioOneClip,
     tokenProvider: async () => {
       const before = await getSignedInAccount()
       if (!accountIdentity || before?.homeAccountId !== accountIdentity) {
@@ -242,6 +248,38 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
   }
+  async function reopenJob(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!studioOneClip || !accountIdentity || inFlight.current) return
+    const task = begin()
+    setBusy(true)
+    setError(null)
+    try {
+      const project = validateProjectId(projectId)
+      const id = validateProjectId(jobToReopen.trim())
+      const found = await api.status(project, id, task.controller.signal)
+      if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || !task.current()) return
+      if (found.profile !== 'wan26-single-5s-720p-v1' || found.status === 'draft') {
+        setError('Enter the ID of a confirmed 4.1 job in this project.')
+        return
+      }
+      // Reopen is an authenticated status read, not a create or queue action.
+      setVideoUrl(null)
+      setDuplicate(null)
+      setQueueError(null)
+      setPollError(null)
+      setPollPaused(false)
+      setReviewState(null)
+      terminalPoll.current = null
+      setReadOnlyJobId(found.job_id)
+      setJob(found)
+      jobStatusHeading.current?.focus()
+    } catch (cause) {
+      if (task.current()) setError(displayError(cause))
+    } finally {
+      if (task.current()) { setBusy(false); inFlight.current = null }
+    }
+  }
   async function startCreation(confirmDuplicate: boolean) {
     if (inFlight.current || creationUncertain || pendingCreations.current.has(projectId.toLowerCase())) return
     const promptError = validatePrompt(prompt)
@@ -252,7 +290,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     } catch (cause) { setError(displayError(cause)); return }
     const project = validateProjectId(projectId)
     const pending: PendingCreation = Object.freeze({ project, account: accountIdentity!,
-      prompt, operationId: crypto.randomUUID(), retried: false, confirmDuplicate })
+      prompt, operationId: crypto.randomUUID(), retried: false, confirmDuplicate, durationSeconds })
     rememberCreation(pending)
     const task = begin()
     setBusy(true)
@@ -262,7 +300,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     setVideoUrl(null)
     try {
       const created = await api.submit(project, pending.prompt, task.controller.signal, pending.operationId,
-        { confirmDuplicate })
+        { confirmDuplicate, durationSeconds: pending.durationSeconds })
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || !task.current()) {
         setUncertainProjects(previous => new Set([...previous, project]))
         return
@@ -314,7 +352,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         throw new Error('Authentication session changed')
       }
       const recovered = await api.submit(pending.project, pending.prompt,
-        task.controller.signal, pending.operationId, { recovery: true, confirmDuplicate: pending.confirmDuplicate })
+        task.controller.signal, pending.operationId, { recovery: true, confirmDuplicate: pending.confirmDuplicate, durationSeconds: pending.durationSeconds })
       if (!task.current() || (await getSignedInAccount())?.homeAccountId !== pending.account) return
       forgetCreation(pending)
       setUncertainProjects(previous => {
@@ -351,7 +389,8 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
   }
-  const canRetryQueue = !creationUncertain && (job?.status === 'created' || (job?.status === 'queued' && queueError !== null))
+  const canRetryQueue = !creationUncertain && job?.job_id !== readOnlyJobId &&
+    (job?.status === 'created' || (job?.status === 'queued' && queueError !== null))
   async function queueAgain() {
     if (inFlight.current || !job || !canRetryQueue) return
     const project = projectId
@@ -563,13 +602,17 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     <div className="dashboard">
       <section className="panel" aria-labelledby="secure-prompt-heading">
         <h2 id="secure-prompt-heading">Authenticated video request</h2>
-        <p className="muted">Microsoft Entra identity and project membership are verified by the backend. Paid rendering remains disabled.</p>
+        <p className="muted">{studioOneClip ? 'Owner-only single-clip render. A separate approved run is required after confirmation.' : 'Microsoft Entra identity and project membership are verified by the backend. Paid rendering remains disabled.'}</p>
         <p className="muted">{accountIdentity ? 'Microsoft session selected; project access is checked by the backend.' : 'Sign in using the account controls above before submitting.'}</p>
         <form onSubmit={create} aria-busy={busy} aria-describedby={error ? "secure-request-error" : undefined}>
           <label htmlFor="project-id" className="eyebrow">Authorized project ID</label>
-          <input className="project-input" id="project-id" value={projectId} onChange={e => { invalidate(); setProjectId(e.target.value); setJob(null); setVideoUrl(null); setBusy(false); setError(null); setPollError(null); setQueueError(null) }} placeholder="Project UUID" />
+          <input className="project-input" id="project-id" value={projectId} onChange={e => { invalidate(); setProjectId(e.target.value); setJob(null); setJobToReopen(''); setReadOnlyJobId(null); setVideoUrl(null); setBusy(false); setError(null); setPollError(null); setQueueError(null) }} placeholder="Project UUID" />
           <label htmlFor="secure-video-prompt" className="eyebrow">Video prompt</label>
           <textarea id="secure-video-prompt" aria-describedby="secure-prompt-limit" maxLength={2000} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="Describe your video..." />
+          {studioOneClip ? <label>Video duration <select value={durationSeconds} disabled={busy || creationUncertain}
+            onChange={e => setDurationSeconds(Number(e.target.value))}>
+            {[5, 10, 15].map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
+          </select></label> : null}
           <div className="actions"><span id="secure-prompt-limit" className="muted">{prompt.length}/2,000 characters</span><button className="primary" type="submit" disabled={!accountIdentity || busy || creationUncertain}>{busy ? 'Working…' : creationUncertain ? 'Creation outcome unknown' : 'Submit authenticated job'}</button></div>
         </form>
         {creationUncertain ? <p role="alert">Creation is paused for this project in this session. No confirmed ID was returned for the uncertain request. You may explicitly retry the original creation once using its unchanged operation ID and submitted prompt. Recovery only restores the job reference; it does not queue automatically. If recovery fails, ask an authorized operator to reconcile it before creating a replacement. Changing projects or reloading does not resolve the server outcome.</p> : null}
@@ -581,7 +624,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           <p>You submitted this exact prompt {duplicate.seconds_ago} seconds ago. Nothing new was created.</p>
           <div className="actions">
             <button type="button" className="primary" autoFocus disabled={busy} onClick={openEarlierJob}>Open the earlier job</button>
-            <button type="button" className="secondary" disabled={busy || !accountIdentity} onClick={() => void startCreation(true)}>Yes, create another</button>
+            {!studioOneClip ? <button type="button" className="secondary" disabled={busy || !accountIdentity} onClick={() => void startCreation(true)}>Yes, create another</button> : null}
             <button type="button" className="secondary" disabled={busy} onClick={() => setDuplicate(null)}>Cancel</button>
           </div>
         </div> : null}
@@ -623,10 +666,24 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       </section> : null}
       <section className="panel" aria-labelledby="secure-job-heading">
         <h2 id="secure-job-heading" ref={jobStatusHeading} tabIndex={-1}>Last confirmed job status</h2>
+        {studioOneClip ? <form onSubmit={reopenJob} aria-busy={busy}>
+          <label htmlFor="studio-job-id" className="eyebrow">Existing job ID</label>
+          <input className="project-input" id="studio-job-id" value={jobToReopen}
+            onChange={e => setJobToReopen(e.target.value)} maxLength={48} placeholder="Job UUID" />
+          <button type="submit" className="secondary" disabled={!accountIdentity || busy || !jobToReopen.trim()}>Reopen job</button>
+          <p className="muted">Save the job ID to return after a refresh. Reopening never starts a render.</p>
+        </form> : null}
         {creationUncertain ? <p className="muted">Any job shown below is the last confirmed job, not the uncertain creation request.</p> : null}
         {job ? <>
           <p><strong>{job.job_id}</strong></p>
           <p role="status">Status: <strong>{job.status}</strong></p>
+          {studioOneClip && job.status === 'queued' ? <p>Ready for the separately approved render.</p> : null}
+          {job.billing_status === 'awaiting_verified_charge' ? <p role="status">Video stored privately. Waiting for the verified Fal charge before playback.</p> : null}
+          {job.settlement_evidence ? <dl>
+            <dt>Fal request ID</dt><dd>{job.settlement_evidence.request_id}</dd>
+            <dt>Artifact SHA-256</dt><dd>{job.settlement_evidence.sha256}</dd>
+            <dt>Artifact size</dt><dd>{job.settlement_evidence.bytes} bytes</dd>
+          </dl> : null}
           <p className="muted">Status is polled from the backend. No percentage is inferred.</p>
           {pollError ? <p role="alert" className="field-error">{pollError}</p> : null}
           {pollPaused && activeJobId ? <button className="secondary" type="button" disabled={busy} onClick={() => {
@@ -637,11 +694,11 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
             setPollEpoch(value => value + 1)
           }}>Resume status checks</button> : null}
           {canRetryQueue && queueError ? <p role="alert" className="field-error">{queueError}</p> : null}
-          {canRetryQueue ? <button className="secondary" type="button" disabled={busy} onClick={queueAgain}>Retry synthetic queue</button> : null}
+          {canRetryQueue ? <button className="secondary" type="button" disabled={busy} onClick={queueAgain}>{studioOneClip ? 'Prepare this job for the approved render' : 'Retry synthetic queue'}</button> : null}
           {job.status === 'cancelled' ? <p role="status">The job was cancelled. No video is available for this job.</p> : null}
           {job.status === 'failed' ? <p role="alert">The job failed. Review server-side evidence before retrying.</p> : null}
         </> : <div className="empty">No authorized job in this session.</div>}
-        <div className="stats"><div className="stat"><span className="muted">Synthetic target</span><strong>05:00</strong></div><div className="stat"><span className="muted">Paid requests</span><strong>Disabled</strong></div></div>
+        <div className="stats"><div className="stat"><span className="muted">{studioOneClip ? 'Video duration' : 'Synthetic target'}</span><strong>{studioOneClip ? (job?.duration_s ?? durationSeconds) + ' seconds' : '05:00'}</strong></div><div className="stat"><span className="muted">Paid requests</span><strong>{studioOneClip ? 'Owner approval required' : 'Disabled'}</strong></div></div>
       </section>
       <section className="panel full" aria-labelledby="secure-scenes-heading">
         <div className="panel-heading"><h2 id="secure-scenes-heading">Storyboard reference</h2><span className="muted">{SCENES.length} scenes · {TOTAL_SECONDS}s</span></div>

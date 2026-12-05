@@ -1,0 +1,433 @@
+"""The real Studio HTTP, claim, provider adapter, settlement and delivery path.
+
+Only token verification and external transports are replaced. The MP4 goes
+through real FFmpeg. An offline wire counts the exact provider operations.
+"""
+import hashlib
+import os
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+import project_video_routes as routes
+from budgeted_worker_service import process_one_clip_job
+from duration_policy import WAN26_PROFILE
+from fal_one_clip import OneClipHeld
+from fal_provider import FalQueueClient
+from finance_controls import PARTITION, load
+from main import app
+from one_clip_fixtures import Table, Wire, settlement_env
+from one_clip_pilot_cli import membership_authorizer
+from one_clip_receipts import settle_one_clip
+from paid_admission import duration_key
+from project_access import Actor
+from project_models import Project, ProjectRole
+from project_store import add_membership, create_project
+from storage import PrivateOneClipWriter
+from test_one_clip_billing_source import event, source_for
+from test_one_clip_media import Container, Download, clip  # noqa: F401
+from test_project_draft_confirm import confirm_body
+
+
+class PrivateContainer(Container):
+    container_name = "studio-private"
+
+    def upload_blob(self, data, **options):
+        self.metadata = options["metadata"]
+        super().upload_blob(data, **options)
+
+    def get_blob_properties(self):
+        return SimpleNamespace(size=len(self.data), etag='"fixture-artifact"', metadata=self.metadata)
+
+    def download_blob(self, **options):
+        if options:
+            assert options["etag"] == '"fixture-artifact"'
+        return self
+
+
+@pytest.fixture
+def owner_app(monkeypatch):
+    import storage
+    jobs = Table()
+    pid, owner, other = (str(uuid4()) for _ in range(3))
+    create_project(jobs, Project(pid, "Offline Studio", owner))
+    add_membership(jobs, pid, owner, ProjectRole.OWNER)
+    add_membership(jobs, pid, other, ProjectRole.MEMBER)
+    for k, v in {
+        "ENABLE_AUTHENTICATED_VIDEO_JOBS": "true", "ENABLE_PROJECT_ROUTES": "true",
+        "ENABLE_VIDEO_DOWNLOADS": "true", "ENABLE_LOCAL_STUDIO_ONE_CLIP": "true",
+        "STUDIO_ONE_CLIP_OWNER_ID": owner, "STUDIO_ONE_CLIP_PROJECT_ID": pid,
+        "STUDIO_ONE_CLIP_STORAGE_ACCOUNT": "stoffline",
+        "STUDIO_ONE_CLIP_TABLE": "StudioJobs",
+        "STUDIO_ONE_CLIP_CONTAINER": "studio-private",
+        "AZURE_STORAGE_ACCOUNT": "stoffline",
+    }.items():
+        monkeypatch.setenv(k, v)
+    for name, value in (("STORAGE_ACCOUNT", "stoffline"), ("JOBS_TABLE", "StudioJobs"),
+                        ("BLOB_CONTAINER", "studio-private")):
+        monkeypatch.setattr(storage, name, value)
+    for key in ("global:fal", f"project:{pid}"):
+        jobs.create_entity({"PartitionKey": PARTITION, "RowKey": key, "currency": "USD",
+                            "ceilingCents": 100, "reservedCents": 0, "spentCents": 0})
+    jobs.create_entity({"PartitionKey": PARTITION, "RowKey": duration_key(pid),
+                        "ceilingSeconds": 5, "reservedSeconds": 0, "usedSeconds": 0})
+    monkeypatch.setattr(routes, "get_jobs_table_client", lambda: jobs)
+    monkeypatch.setattr(routes, "verify_project_token",
+                        lambda token, table: Actor(owner if token in {"owner", "offline-mocked-account-A"} else other, True))
+    container = PrivateContainer()
+    monkeypatch.setattr(storage, "get_blob_container_client", lambda: container)
+    with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 8001)) as http:
+        yield SimpleNamespace(http=http, owner=owner, pid=pid, jobs=jobs, container=container,
+                              url=f"/projects/{pid}/jobs", headers={"Authorization": "Bearer owner"})
+
+
+def create(a, text="A blue cube on a grey floor", **extra):
+    body = {"prompt": text, "profile": WAN26_PROFILE, "duration_s": 5,
+            "operation_id": str(uuid4()), **extra}
+    return a.http.post(a.url, json=body, headers=a.headers)
+
+
+def ready(a):
+    draft = create(a).json()
+    target = f"{a.url}/{draft['job_id']}"
+    assert a.http.post(target + "/queue", headers=a.headers).status_code == 409
+    assert a.http.post(target + "/confirm", headers=a.headers,
+                       json=confirm_body(draft, estimated_cents=49)).status_code == 409
+    assert a.http.post(target + "/confirm", headers=a.headers,
+                       json=confirm_body(draft)).json()["status"] == "created"
+    assert load(a.jobs, duration_key(a.pid))["reservedSeconds"] == 0
+    for _ in range(2):
+        r = a.http.post(target + "/queue", headers=a.headers)
+        assert r.status_code == 200, r.text
+        assert r.json() == {"job_id": draft["job_id"], "status": "queued", "dispatched": False}
+    assert load(a.jobs, duration_key(a.pid))["reservedSeconds"] == 5
+    assert load(a.jobs, "global:fal")["reservedCents"] == 50
+    return draft, target
+
+
+def worker(a, draft, clip, monkeypatch):
+    wire = Wire()
+    for k in ("ENABLE_ONE_CLIP_PILOT_READINESS", "ENABLE_FAL_ONE_CLIP", "ENABLE_PAID_FAL_WORKER",
+              "ACKNOWLEDGE_PROVIDER_BILLING_RISK"):
+        monkeypatch.setenv(k, "true")
+    from worker_readiness import ONE_CLIP_PILOT_FLAG
+    monkeypatch.setenv(ONE_CLIP_PILOT_FLAG, "true")
+    monkeypatch.setenv("FAL_KEY", "offline-fixture-not-a-key")
+    args = dict(enabled=True, job_id=draft["job_id"], project_id=a.pid, owner_id=a.owner,
+                jobs_table=a.jobs, finance_table=a.jobs, submission_table=a.jobs,
+                client=FalQueueClient(one_clip=True, model_id="wan/v2.6/text-to-video",
+                                     api_key="offline-fixture-not-a-key", session=wire),
+                artifact_writer=PrivateOneClipWriter(a.container), media_session=Download(clip),
+                authorize_job=membership_authorizer(a.jobs))
+    return args, wire
+
+
+def approve(draft, monkeypatch):
+    monkeypatch.setenv("STUDIO_ONE_CLIP_APPROVED_JOB_ID", draft["job_id"])
+    monkeypatch.setenv("STUDIO_ONE_CLIP_APPROVED_CENTS", "50")
+
+
+def test_prompt_to_verified_private_download(owner_app, clip, monkeypatch):
+    a = owner_app
+    draft, target = ready(a)
+    args, wire = worker(a, draft, clip, monkeypatch)
+    with pytest.raises(OneClipHeld):
+        process_one_clip_job(**args)
+    assert wire.calls == []
+    approve(draft, monkeypatch)
+    assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
+    assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
+    posts = [call for call in wire.calls if call[0] == "POST"]
+    assert len(posts) == 1 and posts[0][2]["json"]["prompt"] == draft["prompt"]
+    assert posts[0][2]["json"]["enable_safety_checker"] is True
+    assert a.http.get(target + "/video", headers=a.headers).status_code == 409
+    details = a.http.get(target, headers=a.headers).json()
+    assert details["billing_status"] == "awaiting_verified_charge"
+    assert details["settlement_evidence"] == {"request_id": wire.rid, "sha256": hashlib.sha256(clip).hexdigest(),
+                                              "bytes": len(clip)}
+    from datetime import datetime, timedelta, timezone
+    from provider_submission_ledger import PARTITION as INTENT_PARTITION
+    from test_one_clip_billing_source import stamp
+    # Synthetic time facts match the captured fixture, not the wall clock.
+    a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
+    settlement_env(monkeypatch)
+    bill = {k: v for k, v in args.items() if k not in {"client", "media_session"}}
+    bill["read_keys"] = ("offline-billing-key", "offline-requests-key")
+    bill["pin"] = details["settlement_evidence"]
+    bill["not_after"] = datetime.now(timezone.utc) + timedelta(minutes=10)
+    bill["source"] = source_for(args, wire.rid, [event(wire.rid)])
+    with pytest.raises(OneClipHeld):
+        settle_one_clip(**{**bill, "pin": {**bill["pin"], "request_id": str(uuid4())}})
+    assert load(a.jobs, "global:fal")["spentCents"] == 0
+    bill["source"] = source_for(args, wire.rid, [])
+    with pytest.raises(OneClipHeld):
+        settle_one_clip(**bill)
+    assert a.http.get(target + "/video", headers=a.headers).status_code == 409
+    bill["source"] = source_for(args, wire.rid, [event(wire.rid)])
+    assert settle_one_clip(**bill)["status"] == "completed"
+    assert load(a.jobs, duration_key(a.pid))["usedSeconds"] == 5
+    assert load(a.jobs, "global:fal")["spentCents"] == 50
+    assert a.http.get(target + "/video").status_code == 401
+    assert a.http.get(target + "/video", headers={"Authorization": "Bearer member"}).status_code == 403
+    metadata = a.http.get(target + "/video/metadata", headers=a.headers)
+    assert metadata.json()["size_bytes"] == len(clip)
+    video = a.http.get(target + "/video", headers=a.headers)
+    assert (video.status_code, video.headers["cache-control"], video.content) == (200, "private, no-store", clip)
+    a.container.data = bytes([a.container.data[0] ^ 1]) + a.container.data[1:]
+    assert a.http.get(target + "/video", headers=a.headers).status_code == 409
+    later = create(a, text="Another prompt").json()
+    later_target = f"{a.url}/{later['job_id']}"
+    assert a.http.post(later_target + "/confirm", headers=a.headers, json=confirm_body(later)).status_code == 200
+    assert a.http.post(later_target + "/queue", headers=a.headers).status_code == 409
+    assert len([call for call in wire.calls if call[0] == "POST"]) == 1
+
+
+def test_lost_provider_reply_never_posts_again(owner_app, clip, monkeypatch):
+    a = owner_app
+    draft, _ = ready(a)
+    args, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    wire.lost = True
+    for _ in range(2):
+        with pytest.raises(OneClipHeld):
+            process_one_clip_job(**args)
+    assert [call[0] for call in wire.calls] == ["POST"]
+    assert a.container.writes == 0
+
+
+def test_local_and_profile_limits(owner_app):
+    a = owner_app
+    assert create(a, duration_s=7).status_code == 422
+    assert create(a, text=" no silent trim ").status_code == 422
+    with TestClient(app, base_url="http://localhost", client=("192.0.2.9", 8001)) as http:
+        reply = http.post(a.url, headers=a.headers, json={"profile": WAN26_PROFILE,
+                          "duration_s": 5, "operation_id": str(uuid4()), "prompt": "Locked"})
+        assert reply.status_code == 403
+    assert not any(key[0] == "video" for key in a.jobs.rows)
+
+
+def test_duration_provisioning_is_check_only_then_create_only(owner_app, monkeypatch):
+    from budget_limit_cli import studio_duration_limit
+    a = owner_app
+    monkeypatch.setattr("budget_limit_cli.ACCOUNT", "stoffline")
+    monkeypatch.setattr("budget_limit_cli.TABLE", "StudioJobs")
+    key = (PARTITION, duration_key(a.pid))
+    del a.jobs.rows[key]  # unprovisioned fixture
+    owner = Actor(a.owner, True)
+    assert studio_duration_limit(a.jobs, owner, a.pid, False) == 0
+    assert key not in a.jobs.rows
+    assert studio_duration_limit(a.jobs, owner, a.pid, True) == 0
+    assert a.jobs.rows[key]["ceilingSeconds"] == 5
+    a.jobs.rows[key]["usedSeconds"] = 5
+    assert studio_duration_limit(a.jobs, owner, a.pid, True) == 0
+    assert a.jobs.rows[key]["usedSeconds"] == 5
+
+
+@pytest.mark.skipif(not os.getenv("STUDIO_TEST_CHROME"), reason="Optional local Chromium path")
+def test_owner_can_play_and_download_in_real_studio(owner_app, clip, monkeypatch, tmp_path):
+    """Existing test Vite entrypoint, real browser and API, fake identity/provider."""
+    import re
+    import select
+    import socket
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path
+    import uvicorn
+    from playwright.sync_api import expect, sync_playwright
+    from provider_submission_ledger import PARTITION as INTENT_PARTITION
+    from test_one_clip_billing_source import stamp
+
+    a = owner_app
+    frontend = Path(__file__).resolve().parents[2] / "frontend"
+    monkeypatch.setenv("VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP", "true")
+    with socket.socket() as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind(("127.0.0.1", 0))
+        api = uvicorn.Server(uvicorn.Config(app, log_level="error", access_log=False,
+                                            proxy_headers=False))
+        running = pool.submit(api.run, sockets=[listener])
+        try:
+            with subprocess.Popen(["node", "e2e/serve-synthetic-studio.mjs", str(listener.getsockname()[1])],
+                                  cwd=frontend, stdout=subprocess.PIPE, text=True) as vite:
+                try:
+                    assert select.select([vite.stdout], [], [], 20)[0], "Vite did not start"
+                    port = int(vite.stdout.readline())
+                    with sync_playwright() as pw:
+                        browser = pw.chromium.launch(executable_path=os.environ["STUDIO_TEST_CHROME"])
+                        try:
+                            page = browser.new_page(accept_downloads=True)
+                            page.goto(f"http://localhost:{port}")
+                            page.get_by_role("button", name="Sign in with Microsoft").click()
+                            page.get_by_text("Signed in: Account A").wait_for()
+                            page.get_by_label("Authorized project ID").fill(a.pid)
+                            page.get_by_label("Video prompt").fill("A blue cube on a grey floor")
+                            with page.expect_response(lambda r: r.url.endswith(a.url) and r.request.method == "POST") as created:
+                                page.get_by_role("button", name="Submit authenticated job").click()
+                            assert created.value.status == 201
+                            draft = created.value.json()
+                            expect(page.get_by_text("$0.50", exact=True)).to_be_visible()
+                            page.get_by_role("button", name="Keep 5 seconds").click()
+                            with page.expect_response(lambda r: r.url.endswith("/queue")) as queued:
+                                page.get_by_role("button", name="Confirm prompt, duration and estimate").click()
+                            assert queued.value.status == 200
+                            args, wire = worker(a, draft, clip, monkeypatch)
+                            approve(draft, monkeypatch)
+                            assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
+                            expect(page.get_by_text("Waiting for the verified Fal charge", exact=False)).to_be_visible()
+                            expect(page.get_by_role("button", name="Retrieve private MP4")).to_have_count(0)
+                            writes = []
+                            page.on("request", lambda req: writes.append(req.method)
+                                    if "/projects/" in req.url and req.method != "GET" else None)
+                            page.reload()
+                            sign_in = page.get_by_role("button", name="Sign in with Microsoft")
+                            if sign_in.is_visible():
+                                sign_in.click()
+                            page.get_by_text("Signed in: Account A").wait_for()
+                            page.get_by_label("Authorized project ID").fill(a.pid)
+                            page.get_by_label("Existing job ID").fill(draft["job_id"])
+                            job_url = f"{a.url}/{draft['job_id']}"
+                            with page.expect_response(lambda r: r.url.endswith(job_url) and r.request.method == "GET") as reopened:
+                                page.get_by_role("button", name="Reopen job").click()
+                            assert reopened.value.json()["job_id"] == draft["job_id"]
+                            expect(page.get_by_text("Waiting for the verified Fal charge", exact=False)).to_be_visible()
+                            expect(page.get_by_role("button", name="Retrieve private MP4")).to_have_count(0)
+                            settlement_env(monkeypatch)
+                            a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
+                            deps = {k: v for k, v in args.items() if k not in {"client", "media_session"}}
+                            deps.update(source=source_for(args, wire.rid, [event(wire.rid)]),
+                                        read_keys=("offline-billing-key", "offline-requests-key"),
+                                        pin={"request_id": wire.rid, "sha256": hashlib.sha256(clip).hexdigest(),
+                                             "bytes": len(clip)},
+                                        not_after=datetime.now(timezone.utc) + timedelta(minutes=10))
+                            assert settle_one_clip(**deps)["status"] == "completed"
+                            page.get_by_role("button", name="Retrieve private MP4").click()
+                            video = page.locator("video")
+                            expect(video).to_have_attribute("src", re.compile(r"^blob:"))
+                            video.evaluate("(video) => { video.muted = true; return video.play(); }")
+                            page.wait_for_function("document.querySelector('video').currentTime > 0")
+                            assert abs(video.evaluate("(video) => video.duration") - 5) <= 0.1
+                            with page.expect_download() as download:
+                                page.get_by_role("link", name="Download authorized MP4").click()
+                            saved = tmp_path / "studio.mp4"
+                            download.value.save_as(saved)
+                            assert saved.read_bytes() == clip
+                            assert sum(c[0] == "POST" for c in wire.calls) == 1
+                            assert writes == []
+                        finally:
+                            browser.close()
+                finally:
+                    vite.terminate()
+                    vite.wait(timeout=10)
+        finally:
+            api.should_exit = True
+            running.result(timeout=10)
+
+
+def test_configured_ten_second_render_preserves_old_hold(owner_app, tmp_path, monkeypatch):
+    import subprocess
+    from datetime import datetime, timedelta, timezone
+    from provider_submission_ledger import PARTITION as INTENT_PARTITION
+    from test_one_clip_billing_source import stamp
+    from budget_limit_cli import configure_studio_limits, Blocked
+    from one_clip_settle_cli import pilot_pin_check
+
+    a = owner_app
+    a.jobs.rows[PARTITION, "global:fal"]["ceilingCents"] = 180
+    prior, _ = ready(a)
+    old_key = (PARTITION, "reservation:" + prior["job_id"])
+    a.jobs.rows[old_key]["submissionFence"] = prior["job_id"]
+    original = dict(a.jobs.rows[old_key])
+    actor = Actor(a.owner, True)
+    monkeypatch.setattr("budget_limit_cli.ACCOUNT", "stoffline")
+    monkeypatch.setattr("budget_limit_cli.TABLE", "StudioJobs")
+    setup = SimpleNamespace(studio_project_cents=150,
+                            studio_project_seconds=15, studio_expect="180:100:5",
+                            execute_writes=False)
+    assert configure_studio_limits(a.jobs, actor, a.pid, setup) == 0
+    assert load(a.jobs, "global:fal")["ceilingCents"] == 180
+    assert load(a.jobs, "project:" + a.pid)["ceilingCents"] == 100
+    setup.execute_writes = True
+    setup.studio_expect = "99:100:5"
+    with pytest.raises(Blocked):
+        configure_studio_limits(a.jobs, actor, a.pid, setup)
+    setup.studio_expect = "180:100:5"
+    assert configure_studio_limits(a.jobs, actor, a.pid, setup) == 0
+    assert dict(a.jobs.rows[old_key]) == original
+
+    draft = create(a, text="A red cube on a grey floor", duration_s=10).json()
+    target = f"{a.url}/{draft['job_id']}"
+    assert (draft["duration_s"], draft["estimated_cents"]) == (10, 100)
+    assert a.http.post(target + "/confirm", headers=a.headers,
+                       json=confirm_body(draft, estimated_cents=50)).status_code == 409
+    assert a.http.post(target + "/confirm", headers=a.headers,
+                       json=confirm_body(draft)).status_code == 200
+    assert a.http.post(target + "/queue", headers=a.headers).status_code == 200
+    assert a.http.post(target + "/queue", headers=a.headers).status_code == 200
+    assert load(a.jobs, duration_key(a.pid))["reservedSeconds"] == 15
+    assert load(a.jobs, "global:fal")["reservedCents"] == 150
+
+    path = tmp_path / "ten.mp4"
+    subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi",
+                    "-i", "color=c=blue:s=1280x720:r=24", "-t", "10", "-c:v",
+                    "libx264", "-threads", "1", "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart", str(path)], check=True, timeout=30,
+                   capture_output=True, env={"PATH": "/usr/bin:/bin"})
+    data = path.read_bytes()
+    args, wire = worker(a, draft, data, monkeypatch)
+    approve(draft, monkeypatch)
+    with pytest.raises(OneClipHeld):
+        process_one_clip_job(**args)
+    assert not wire.calls
+    monkeypatch.setenv("STUDIO_ONE_CLIP_APPROVED_CENTS", "100")
+    assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
+    assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
+    posts = [x for x in wire.calls if x[0] == "POST"]
+    assert len(posts) == 1 and posts[0][2]["json"]["duration"] == "10"
+    assert a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["durationSeconds"] == 10
+    a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
+
+    details = a.http.get(target, headers=a.headers).json()
+    settlement_env(monkeypatch)
+    bill = {k: v for k, v in args.items() if k not in {"client", "media_session"}}
+    bill.update(read_keys=("offline-billing-key", "offline-requests-key"),
+                pin=details["settlement_evidence"],
+                not_after=datetime.now(timezone.utc) + timedelta(minutes=10))
+    pin = {**bill["pin"], "job_id": draft["job_id"], "project_id": a.pid, "owner_id": a.owner}
+    pilot_pin_check(draft["job_id"], a.pid, a.owner, {**bill, "studio": True}, pin)
+    for seconds in (5, 10):
+        source = source_for(args, wire.rid, [event(wire.rid, quantity=seconds)])
+        source.require_success = True
+        bill["source"] = source
+        if seconds == 5:
+            with pytest.raises(OneClipHeld):
+                settle_one_clip(**bill)
+            assert load(a.jobs, "global:fal")["spentCents"] == 0
+        else:
+            assert settle_one_clip(**bill)["status"] == "completed"
+    assert a.http.get(target + "/video", headers=a.headers).content == data
+    assert load(a.jobs, duration_key(a.pid))["usedSeconds"] == 10
+    assert load(a.jobs, "global:fal")["spentCents"] == 100
+    assert dict(a.jobs.rows[old_key]) == original
+
+
+def test_studio_production_settlement_uses_guarded_table(owner_app, monkeypatch):
+    from azure.data.tables import TableClient
+    from azure.identity import AzureCliCredential
+    from deadline_send import has_guard
+    from studio_one_clip import settlement_dependencies
+    import storage
+    a = owner_app
+    job_id = str(uuid4())
+    monkeypatch.setenv("STUDIO_ONE_CLIP_APPROVED_JOB_ID", job_id)
+    credential = AzureCliCredential()
+    # Construction is offline. Neither Azure credential acquisition nor
+    # a provider request is made; exercise the production dependency factory.
+    monkeypatch.setattr(storage, "get_credential", lambda: credential)
+    monkeypatch.setattr(storage, "get_jobs_table_client",
+                        lambda: TableClient("https://stoffline.table.core.windows.net", "StudioJobs",
+                                            credential=credential))
+    deps = settlement_dependencies("fixture-billing", "fixture-requests", (job_id, a.pid, a.owner), {})
+    assert deps["jobs_table"] is deps["finance_table"] is deps["submission_table"]
+    assert has_guard(deps["finance_table"])

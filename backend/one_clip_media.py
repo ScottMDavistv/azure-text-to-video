@@ -39,22 +39,22 @@ def _aspect(entry, key):
     return value
 
 
-def _limits():
+def _limits(output_cap=65536):
     resource.setrlimit(resource.RLIMIT_CPU, (15, 15))
-    resource.setrlimit(resource.RLIMIT_FSIZE, (65536, 65536))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (output_cap, output_cap))
     resource.setrlimit(resource.RLIMIT_AS, (1024*1024*1024, 1024*1024*1024))
 
 
-def _tool(args, directory, *, stdin=subprocess.DEVNULL):
+def _tool(args, directory, *, stdin=subprocess.DEVNULL, output_cap=65536):
     # Fixed executable arguments, local file protocol only, no inherited creds.
     with tempfile.TemporaryFile(dir=directory) as out, tempfile.TemporaryFile(dir=directory) as err:
         try:
             result = subprocess.run(args, stdin=stdin, stdout=out, stderr=err,
-                timeout=20, env={'PATH':os.defpath}, preexec_fn=_limits, check=False)
+                timeout=20, env={'PATH':os.defpath}, preexec_fn=lambda: _limits(output_cap), check=False)
             if result.returncode != 0:
                 raise ClipMediaRejected('Media decode rejected')
-            out.seek(0); data=out.read(65537)
-            if len(data)>65536:raise ClipMediaRejected('Media metadata oversized')
+            out.seek(0); data=out.read(output_cap + 1)
+            if len(data)>output_cap:raise ClipMediaRejected('Media metadata oversized')
             return data
         except (OSError, subprocess.SubprocessError):
             raise ClipMediaRejected('Local media validator unavailable or bounded out') from None
@@ -283,7 +283,12 @@ def _check_audio_entry(data, entry, eb, et):
         raise ClipMediaRejected('MP4 audio sample description rejected')
 
 
-def validate_one_clip(data):
+def validate_one_clip(data, *, duration_s=5):
+    from duration_policy import STUDIO_DURATIONS
+    if type(duration_s) is not int or duration_s not in STUDIO_DURATIONS:
+        raise ClipMediaRejected("Media duration policy rejected")
+    minimum, maximum = duration_s - 0.2, duration_s + 0.2
+    frame_output_cap = 65536 * duration_s // 5
     try:
         if type(data) is not bytes or not 12 <= len(data) <= MAX_BYTES:
             raise ClipMediaRejected('Media size rejected')
@@ -317,7 +322,7 @@ def validate_one_clip(data):
                     or video[0].get('codec_name')!='h264' or video[0].get('width')!=1280
                     or video[0].get('height')!=720 or any(s.get('codec_name')!='aac' for s in audio)
                     or 'mp4' not in probe['format']['format_name'].split(',')
-                    or not math.isfinite(duration) or not 4.8<=duration<=5.2):
+                    or not math.isfinite(duration) or not minimum<=duration<=maximum):
                 raise ClipMediaRejected('Media profile rejected')
             v = video[0]
             video_duration = float(v['duration'])
@@ -331,14 +336,14 @@ def validate_one_clip(data):
             # square allows only an absent or exactly equal-spacing pasp.
             if pasp is not None and (unsignalled or pasp[0] == 0 or pasp[0] != pasp[1]):
                 raise ClipMediaRejected('MP4 pixel aspect box rejected')
-            if (not math.isfinite(video_duration) or not 4.8 <= video_duration <= 5.2
+            if (not math.isfinite(video_duration) or not minimum <= video_duration <= maximum
                     or v.get('pix_fmt') != 'yuv420p'
                     or not (square or unsignalled)
                     or any(float(side.get('rotation', 0)) != 0 for side in v.get('side_data_list', []))):
                 raise ClipMediaRejected('Video track profile rejected')
             for stream in audio:
                 audio_duration = float(stream['duration'])
-                if not math.isfinite(audio_duration) or not 4.8 <= audio_duration <= 5.2:
+                if not math.isfinite(audio_duration) or not minimum <= audio_duration <= maximum:
                     raise ClipMediaRejected('Audio track duration rejected')
                 rate = int(stream['sample_rate'])
                 if not 8000 <= rate <= 96000:
@@ -346,9 +351,9 @@ def validate_one_clip(data):
                 audio_frames = json.loads(_tool(['/usr/bin/ffprobe','-v','error',
                     '-threads','1','-protocol_whitelist','file,pipe','-select_streams','a:0',
                     '-show_frames','-show_entries','frame=best_effort_timestamp_time,nb_samples',
-                    '-of','json',str(path)],temp))['frames']
+                    '-of','json',str(path)],temp,output_cap=frame_output_cap))['frames']
                 audio_end = 0.0
-                if not 1 <= len(audio_frames) <= 512:
+                if not 1 <= len(audio_frames) <= 512 * duration_s // 5:
                     raise ClipMediaRejected('Decoded audio coverage rejected')
                 for frame in audio_frames:
                     start = float(frame['best_effort_timestamp_time'])
@@ -357,15 +362,15 @@ def validate_one_clip(data):
                             or not 0 < samples <= 4096 or abs(start-audio_end) > 0.002):
                         raise ClipMediaRejected('Decoded audio timeline rejected')
                     audio_end = start + samples/rate
-                if not 4.8 <= audio_end <= 5.2 or abs(audio_end-audio_duration) > 0.15:
+                if not minimum <= audio_end <= maximum or abs(audio_end-audio_duration) > 0.15:
                     raise ClipMediaRejected('Decoded audio duration rejected')
 
             # show_frames decodes the video, unlike nb_frames/container metadata.
             decoded = json.loads(_tool(['/usr/bin/ffprobe','-v','error',
                 '-threads','1','-protocol_whitelist','file,pipe','-select_streams','v:0',
                 '-show_frames','-show_entries','frame=best_effort_timestamp_time,pkt_duration_time,duration_time',
-                '-of','json',str(path)],temp))['frames']
-            if not 72 <= len(decoded) <= 312:
+                '-of','json',str(path)],temp,output_cap=frame_output_cap))['frames']
+            if not 72 * duration_s // 5 <= len(decoded) <= 312 * duration_s // 5:
                 raise ClipMediaRejected('Decoded video coverage rejected')
             end = 0.0
             for frame in decoded:
@@ -376,7 +381,7 @@ def validate_one_clip(data):
                         or abs(start - end) > 0.002):
                     raise ClipMediaRejected('Decoded video timeline rejected')
                 end = start + span
-            if not 4.8 <= end <= 5.2 or abs(end - video_duration) > 0.05:
+            if not minimum <= end <= maximum or abs(end - video_duration) > 0.05:
                 raise ClipMediaRejected('Decoded video duration rejected')
             _h264_square_pixels(path, temp, len(decoded), allow_unspecified=unsignalled)
             _tool(['/usr/bin/ffmpeg','-v','error','-xerror','-nostdin','-threads','1',
@@ -422,7 +427,8 @@ def persist_verified_bytes(*,job_id,project_id,owner_id,expected,jobs_table,auth
     from azure.data.tables import UpdateMode
     if type(writer) is not PrivateOneClipWriter:
         raise OneClipHeld('Reviewed private writer required')
-    metadata=validate_one_clip(data)
+    duration_args = {"duration_s": expected["durationSeconds"]} if "durationSeconds" in expected else {}
+    metadata=validate_one_clip(data, **duration_args)
     if provider_file_size is not _ABSENT and (type(provider_file_size) is not int or provider_file_size!=len(data)):
         raise OneClipHeld('Provider size mismatch')
     current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
@@ -431,10 +437,10 @@ def persist_verified_bytes(*,job_id,project_id,owner_id,expected,jobs_table,auth
     # B7 round 2, B7-06: an identical artifact already committed is verified read-only
     # and returned; no second upload is attempted.
     if _already_recorded(current,metadata,PROFILE):
-        if writer.verify(job_id,{'sha256':metadata['sha256'],'bytes':metadata['bytes']})!=current['blobName']:
+        if writer.verify(job_id,{'sha256':metadata['sha256'],'bytes':metadata['bytes']}, **duration_args)!=current['blobName']:
             raise OneClipHeld('Recorded artifact does not verify')
         return {'status':'awaiting_verified_charge','event':'one_clip_artifact_already_recorded'}
-    blob=writer(job_id,data,metadata)
+    blob=writer(job_id,data,metadata, **duration_args)
     current=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if current.get('status')!='processing' or binding(current)!=expected:
         raise OneClipHeld('Job changed after persistence')

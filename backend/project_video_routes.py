@@ -10,8 +10,8 @@ from uuid import UUID, uuid4, uuid5
 
 from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ResourceExistsError
-from fastapi import APIRouter, Header, HTTPException
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from project_access import Action, AccessDenied
@@ -19,6 +19,18 @@ from project_oidc import KeyDependencyError, ProjectIdentityError, ProjectScopeD
 from project_security import require_project_role
 from storage import get_jobs_table_client
 from video_routes import downloads_enabled, get_video_resource, MAX_DELIVERY_BYTES
+import studio_one_clip as studio
+
+
+def studio_access(http, project_id, owner_id):
+    if not studio.loopback_request(http) or not studio.allowed(project_id, owner_id):
+        raise HTTPException(403, "Local Studio paid lane unavailable")
+
+
+def studio_draft_input(http, project_id, owner_id, plan, prompt):
+    studio_access(http, project_id, owner_id)
+    if not studio.exact_plan(plan) or not studio.exact_prompt(prompt):
+        raise HTTPException(422, "Use one supported Studio clip and a prompt with no outer whitespace") from None
 
 router = APIRouter(prefix="/projects", tags=["project-video"])
 
@@ -67,11 +79,11 @@ def creation_fingerprint(prompt, profile, duration_s):
                       sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
-def draft_plan(profile, duration_s):
+def draft_plan(profile, duration_s, *, studio_enabled=False):
     """Server-computed plan; never adjusts the owner's numbers silently."""
     from duration_policy import DurationPolicyError, plan_request
     try:
-        return plan_request(profile, duration_s)
+        return plan_request(profile, duration_s, studio=studio_enabled)
     except DurationPolicyError as exc:
         raise HTTPException(422, str(exc)) from None
 
@@ -304,11 +316,13 @@ def response_job(job):
         # Storage is not a public error vocabulary. Never return arbitrary
         # exception names/messages, even from legacy or malformed records.
         response["error_type"] = "RenderFailed"
+    if job.get("studioLane") == studio.MARKER and job.get("billingStatus") == "awaiting_verified_charge":
+        response["billing_status"] = "awaiting_verified_charge"
     return response
 
 @router.post("/{project_id}/jobs", status_code=201)
 def create_project_job(project_id: UUID, request: PromptRequest,
-                       authorization: str | None = Header(default=None)):
+                       authorization: str | None = Header(default=None), http: Request = None):
     pid = str(project_id)
     try:
         table, actor = get_context(pid, authorization, Action.CREATE_JOB)
@@ -318,7 +332,14 @@ def create_project_job(project_id: UUID, request: PromptRequest,
                        f"{pid}:{actor.user_id}:{operation_id}")
                   if operation_id is not None else uuid4())
         prompt = exact_prompt(request.prompt)
-        plan = draft_plan(request.profile, request.duration_s)
+        plan = draft_plan(request.profile, request.duration_s, studio_enabled=studio.allowed(pid))
+        paid_studio = plan.paid and studio.allowed(pid)
+        if paid_studio:
+            studio_draft_input(http, pid, actor.user_id, plan, prompt)
+            if not studio.canonical(operation_id):
+                raise HTTPException(422, "Paid Studio requires an operation ID")
+            if request.confirm_duplicate:
+                raise HTTPException(409, "Paid Studio cannot override a recent duplicate")
         # R4 A22: every new Studio request starts as a draft. A draft cannot be
         # queued and never reaches a provider; only /confirm makes it "created".
         job = {
@@ -335,6 +356,9 @@ def create_project_job(project_id: UUID, request: PromptRequest,
         }
         if operation_id is not None:
             job["createOperationId"] = operation_id
+        if paid_studio:
+            job.update(studioLane=studio.MARKER, dispatchQueueType=studio.LANE,
+                       oneClipProfile=studio.WAN26_PROFILE, oneClipCurrency="USD")
         existing = None
         if operation_id is not None:
             try:
@@ -412,7 +436,7 @@ class EstimateRequest(BaseModel):
 
 @router.post("/{project_id}/estimates")
 def estimate_project_request(project_id: UUID, request: EstimateRequest,
-                             authorization: str | None = Header(default=None)):
+                             authorization: str | None = Header(default=None), http: Request = None):
     """R4 A23: read-only, server-computed duration plan and cost estimate.
 
     Creates nothing, reserves nothing and never touches a provider. Paid
@@ -421,17 +445,19 @@ def estimate_project_request(project_id: UUID, request: EstimateRequest,
     """
     from duration_policy import DurationPolicyError, plan_request
     try:
-        get_context(str(project_id), authorization, Action.CREATE_JOB)
+        _, actor = get_context(str(project_id), authorization, Action.CREATE_JOB)
     except AzureError:
         raise HTTPException(503, "Project storage unavailable") from None
     try:
-        plan = plan_request(request.profile, request.duration_s)
+        plan = plan_request(request.profile, request.duration_s,
+                            studio=studio.allowed(str(project_id), actor.user_id) and studio.loopback_request(http))
     except DurationPolicyError as exc:
         raise HTTPException(422, str(exc)) from None
     result = plan.to_dict()
-    # Release 4: paid execution is unavailable whatever the switches say.
-    result["paid_enabled"] = False
-    result["paid_available"] = False
+    enabled = (studio.exact_plan(plan) and studio.allowed(str(project_id), actor.user_id)
+               and studio.loopback_request(http))
+    result["paid_enabled"] = enabled
+    result["paid_available"] = enabled
     return result
 
 MAX_APPROVED_TERMS = 200
@@ -474,12 +500,23 @@ def read_project_vocabulary(project_id: UUID,
 
 @router.get("/{project_id}/jobs/{job_id}")
 def read_project_job(project_id: UUID, job_id: UUID,
-                     authorization: str | None = Header(default=None)):
+                     authorization: str | None = Header(default=None), http: Request = None):
     try:
         table = get_jobs_table_client()
         actor = verified_actor(table, authorization)
         job = authorized_job(table, str(project_id), str(job_id), actor)
-        return response_job(job)
+        if "studioLane" in job:
+            studio_access(http, str(project_id), actor.user_id)
+        result = response_job(job)
+        if result.get("billing_status") == "awaiting_verified_charge":
+            try:
+                intent = studio.submitted_intent(table, job)
+                result["settlement_evidence"] = {"request_id": intent["providerRequestId"],
+                                                 "sha256": job["artifactSha256"],
+                                                 "bytes": job["artifactBytes"]}
+            except Exception:
+                raise HTTPException(409, "Studio settlement evidence unavailable") from None
+        return result
     except AzureError:
         raise HTTPException(503, "Project job storage unavailable") from None
 
@@ -505,7 +542,7 @@ def _conditional_replace(table, current, **changes):
 
 @router.put("/{project_id}/jobs/{job_id}/draft")
 def revise_project_draft(project_id: UUID, job_id: UUID, request: DraftUpdate,
-                         authorization: str | None = Header(default=None)):
+                         authorization: str | None = Header(default=None), http: Request = None):
     """R4 A22: the owner revises a draft (prompt, profile, duration). Nothing queues."""
     try:
         table = get_jobs_table_client()
@@ -519,7 +556,11 @@ def revise_project_draft(project_id: UUID, job_id: UUID, request: DraftUpdate,
         if version != request.expected_draft_version:
             raise HTTPException(409, "Draft changed since it was loaded; refresh")
         prompt = exact_prompt(request.prompt)
-        plan = draft_plan(request.profile, request.duration_s)
+        plan = draft_plan(request.profile, request.duration_s, studio_enabled=job.get("studioLane") == studio.MARKER)
+        if "studioLane" in job:
+            if job.get("studioLane") != studio.MARKER:
+                raise HTTPException(409, "Job lane mismatch")
+            studio_draft_input(http, str(project_id), actor.user_id, plan, prompt)
         # The table ETag still guards the write; the version makes every
         # change (prompt or plan) visible to the client that saw the draft.
         updated = _conditional_replace(
@@ -533,7 +574,7 @@ def revise_project_draft(project_id: UUID, job_id: UUID, request: DraftUpdate,
 
 @router.post("/{project_id}/jobs/{job_id}/confirm")
 def confirm_project_draft(project_id: UUID, job_id: UUID, request: ConfirmRequest,
-                          authorization: str | None = Header(default=None)):
+                          authorization: str | None = Header(default=None), http: Request = None):
     """R4 A22: the owner confirms the revised prompt, duration and estimate.
 
     Every value must equal both the stored draft and a freshly computed server
@@ -552,18 +593,24 @@ def confirm_project_draft(project_id: UUID, job_id: UUID, request: ConfirmReques
         supplied = (request.prompt_sha256, request.profile,
                     request.duration_s, request.estimated_cents,
                     request.draft_version)
+        if "studioLane" in job:
+            if job.get("studioLane") != studio.MARKER:
+                raise HTTPException(409, "Job lane mismatch")
+            studio_draft_input(http, str(project_id), actor.user_id,
+                               draft_plan(job.get("profile"), job.get("durationSeconds"), studio_enabled=True),
+                               job.get("prompt"))
         if status == "created" and stored == supplied and job.get("confirmedAt"):
             return response_job(job)  # idempotent replay of the same confirmation
         if status != "draft":
             raise HTTPException(409, "Only drafts can be confirmed")
         if not isinstance(job.get("prompt"), str) or prompt_digest(job["prompt"]) != job.get("promptSha256"):
             raise HTTPException(409, "Stored draft is inconsistent; refresh")
-        plan = draft_plan(job.get("profile"), job.get("durationSeconds"))
+        plan = draft_plan(job.get("profile"), job.get("durationSeconds"), studio_enabled=job.get("studioLane") == studio.MARKER)
         fresh = (prompt_digest(job["prompt"]), plan.profile_id,
                  plan.total_seconds, plan.estimated_cents, job.get("draftVersion"))
         if supplied != stored or supplied != fresh:
             raise HTTPException(409, "Confirmation does not match the current draft or estimate")
-        if plan.paid:
+        if plan.paid and job.get("studioLane") != studio.MARKER:
             raise HTTPException(409, "Paid requests are not available in this release")
         updated = _conditional_replace(
             table, job, status="created",
@@ -611,7 +658,7 @@ def synthetic_dispatch_enabled():
 
 @router.post("/{project_id}/jobs/{job_id}/queue")
 def queue_project_job(project_id: UUID, job_id: UUID,
-                      authorization: str | None = Header(default=None)):
+                      authorization: str | None = Header(default=None), http: Request = None):
     from jobs import transition_job
     from job_queue import enqueue_synthetic_job
     from dispatch_recovery import (DispatchConflict, DispatchUncertain,
@@ -623,6 +670,9 @@ def queue_project_job(project_id: UUID, job_id: UUID,
         if job.get("status") == "draft":
             # R4 A22: never queue a draft, whatever the dispatch configuration.
             raise HTTPException(409, "Confirm the draft before queuing")
+        if "studioLane" in job:
+            studio_access(http, str(project_id), actor.user_id)
+            return queue_studio_one_clip(table, str(project_id), str(job_id), actor, job)
         require_recorded_confirmation(job)
         if job.get("dispatchQueueType") != "synthetic":
             raise HTTPException(409, "Synthetic queue ownership marker required")
@@ -644,7 +694,50 @@ def queue_project_job(project_id: UUID, job_id: UUID,
     except AzureError:
         raise HTTPException(503, "Job storage unavailable") from None
 
-def authorized_video(project_id, job_id, authorization):
+
+def queue_studio_one_clip(table, project_id, job_id, actor, job):
+    from finance_controls import AmbiguousCommit, FinanceDenied, load
+    if (not studio.matches_job(job) or job.get("dispatchQueueType") != studio.LANE
+            or job.get("oneClipProfile") != studio.WAN26_PROFILE or job.get("oneClipCurrency") != "USD"
+            or job.get("status") not in {"created", "queued"}):
+        raise HTTPException(409, "Confirmed Studio job required")
+    try:
+        studio.require_storage()
+    except ValueError:
+        raise HTTPException(503, "Studio storage is not configured") from None
+    key = "reservation:" + job_id
+    try:
+        reserved = load(table, key)
+    except FinanceDenied:
+        reserved = None
+    if reserved is None and job["status"] == "created":
+        try:
+            studio.reserve(table, project_id, job_id, job)
+        except AmbiguousCommit:
+            raise HTTPException(503, "Reservation outcome uncertain; reconcile by job ID") from None
+        except FinanceDenied:
+            # A concurrent attempt can win the create-only transaction.
+            pass
+        try:
+            reserved = load(table, key)
+        except FinanceDenied:
+            raise HTTPException(409, "Paid budget or duration reservation unavailable") from None
+    if reserved is None or reserved.get("state") != "reserved" or not studio.studio_reservation(reserved, job):
+        raise HTTPException(409, "Matching reservation required")
+    latest = authorized_job(table, project_id, job_id, actor, Action.CREATE_JOB)
+    if not studio.matches_job(latest) or any(latest.get(k) != job.get(k) for k in
+            ("promptSha256", "createOperationId", "dispatchQueueType", "oneClipProfile", "oneClipCurrency",
+             "durationSeconds", "estimatedCents")):
+        raise HTTPException(409, "Confirmed Studio job changed")
+    if latest["status"] == "created":
+        _conditional_replace(table, latest, status="queued")
+    elif latest["status"] != "queued":
+        raise HTTPException(409, "Studio job already started; check its status")
+    # No queue message and no provider call. A separately approved owner run
+    # must opt in to this exact job ID using the existing one-clip worker.
+    return {"job_id": job_id, "status": "queued", "dispatched": False}
+
+def authorized_video(project_id, job_id, authorization, http=None):
     table = get_jobs_table_client()
     actor = verified_actor(table, authorization)
     if not downloads_enabled():
@@ -652,13 +745,22 @@ def authorized_video(project_id, job_id, authorization):
     job = authorized_job(table, str(project_id), str(job_id), actor)
     if job.get("status") != "completed":
         raise HTTPException(409, "Video generation is not completed")
+    if "studioLane" in job:
+        studio_access(http, str(project_id), actor.user_id)
+        try:
+            data = studio.verified_media(job, table)
+        except AzureError:
+            raise
+        except Exception:
+            raise HTTPException(409, "Studio video or verified charge unavailable") from None
+        return {"data": data, "size_bytes": len(data)}
     return get_video_resource(str(job_id), authorized_job=job)
 
 @router.get("/{project_id}/jobs/{job_id}/video/metadata")
 def project_video_metadata(project_id: UUID, job_id: UUID,
-                           authorization: str | None = Header(default=None)):
+                           authorization: str | None = Header(default=None), http: Request = None):
     try:
-        video = authorized_video(project_id, job_id, authorization)
+        video = authorized_video(project_id, job_id, authorization, http)
         return {"job_id": str(job_id), "status": "completed",
                 "available": True, "content_type": "video/mp4",
                 "size_bytes": video["size_bytes"],
@@ -668,9 +770,9 @@ def project_video_metadata(project_id: UUID, job_id: UUID,
 
 @router.get("/{project_id}/jobs/{job_id}/video")
 def project_video_download(project_id: UUID, job_id: UUID,
-                           authorization: str | None = Header(default=None)):
+                           authorization: str | None = Header(default=None), http: Request = None):
     try:
-        video = authorized_video(project_id, job_id, authorization)
+        video = authorized_video(project_id, job_id, authorization, http)
     except AzureError:
         raise HTTPException(503, "Video storage unavailable") from None
     def chunks():
@@ -684,11 +786,13 @@ def project_video_download(project_id: UUID, job_id: UUID,
             yield chunk
         if total != video["size_bytes"]:
             raise RuntimeError("Video shorter than verified content length")
-    return StreamingResponse(
-        chunks(), media_type="video/mp4", headers={
+    headers = {
             "Content-Length": str(video["size_bytes"]),
             "Content-Disposition": f'inline; filename="{job_id}.mp4"',
             "Cache-Control": "private, no-store",
             "X-Content-Type-Options": "nosniff",
             "Accept-Ranges": "none",
-        })
+        }
+    if "data" in video:
+        return Response(video["data"], media_type="video/mp4", headers=headers)
+    return StreamingResponse(chunks(), media_type="video/mp4", headers=headers)

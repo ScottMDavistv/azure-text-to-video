@@ -31,7 +31,8 @@ class ProfilePolicy:
 
 
 SYNTHETIC_PROFILE = "synthetic-300s"
-WAN26_PROFILE = "wan26-single-5s-720p-v1"
+WAN26_PROFILE = "wan26-single-5s-720p-v1"  # persisted compatibility ID
+STUDIO_DURATIONS = (5, 10, 15)  # supported by this Fal endpoint
 
 # Frozen allowlist. Adding a paid model is out of R4 scope (R44).
 PROFILES = {
@@ -75,7 +76,7 @@ def get_profile(profile_id):
     return PROFILES[profile_id]
 
 
-def plan_request(profile_id, duration_s=None):
+def plan_request(profile_id, duration_s=None, *, studio=False):
     """Turn a requested total duration into a capped, priced segment plan.
 
     Synthetic: the plan is fixed; any other requested duration is rejected
@@ -84,6 +85,12 @@ def plan_request(profile_id, duration_s=None):
     segment.
     """
     profile = get_profile(profile_id)
+    if studio and profile_id == WAN26_PROFILE:
+        if type(duration_s) is not int or duration_s not in STUDIO_DURATIONS:
+            raise DurationPolicyError("Choose a duration supported by the Studio model")
+        RenderRequest(prompt="duration policy check", duration_seconds=duration_s)
+        return DurationPlan(profile_id, True, (duration_s,), duration_s,
+                            duration_s * profile.cents_per_second)
     if profile.fixed_segments is not None:
         total = sum(profile.fixed_segments)
         if duration_s is not None and (

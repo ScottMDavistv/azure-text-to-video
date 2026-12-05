@@ -181,7 +181,7 @@ class FalQueueClient:
 
         return result
 
-    def submit(self, prompt, *, operation_id=None):
+    def submit(self, prompt, *, operation_id=None, duration_s=None):
         prompt = validate_prompt(prompt)
 
         url = f"https://{QUEUE_HOST}/{self.model_id}"
@@ -192,13 +192,13 @@ class FalQueueClient:
             # tag, so an accepted request whose ID was never recorded can later
             # be found in Fal's tagged billing records. Never a retry key.
             extra = {"X-Fal-Tags": one_clip_tag(operation_id)}
-        elif operation_id is not None:
+        elif operation_id is not None or duration_s is not None:
             raise ValueError("Operation tagging is one-clip only")
         result = self._request(
             "POST",
             url,
             extra_headers=extra,
-            json=one_clip_body(prompt) if self.one_clip else {"prompt": prompt},
+            json=one_clip_body(prompt, duration_s) if self.one_clip else {"prompt": prompt},
         )
 
         if not result.get("request_id"):
@@ -275,11 +275,15 @@ def extract_video_url(result):
 ONE_CLIP_MODEL = "wan/v2.6/text-to-video"
 
 
-def one_clip_body(prompt):
+def one_clip_body(prompt, duration_s=None):
+    from duration_policy import STUDIO_DURATIONS
+    seconds = 5 if duration_s is None else duration_s  # legacy pilot only
+    if type(seconds) is not int or seconds not in STUDIO_DURATIONS:
+        raise ValueError("Unsupported one-clip duration")
     prompt = validate_prompt(prompt)
     if len(prompt) > 1500:
         raise ValueError("One-clip prompt exceeds profile")
-    return {"prompt": prompt, "duration": "5", "resolution": "720p",
+    return {"prompt": prompt, "duration": str(seconds), "resolution": "720p",
             "aspect_ratio": "16:9", "enable_safety_checker": True,
             "enable_prompt_expansion": False, "multi_shots": False}
 
