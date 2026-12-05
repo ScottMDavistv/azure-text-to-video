@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { createServer } from 'node:http'
-import { requireFreshPermission, requireMicrosoftPopupOrigin } from './c1-operation-evidence.mjs'
+import { mountPermissionProbe, requireFreshPermission, requireMicrosoftPopupOrigin } from './c1-operation-evidence.mjs'
 import { loadSources, sourceViolations } from './c1-source-policy.mjs'
 import {
   live, sha, checkoutDirty, allowedHmrOrigins, allowedRequest,
@@ -349,11 +349,8 @@ test('LIVE: popup login, validated claims, silent acquisition and verified local
   expect(result).toEqual({ ok: true, silent: true })
   // A popup on repeat acquisition means silent behavior is broken.
   const beforeRepeat = popups.length
-  await requireFreshPermission(
-    page.getByRole('button', { name: 'Check API permission' }),
-    page.getByRole('status').first(),
-    expect,
-  )
+  const permission = await mountPermissionProbe(page)
+  await requireFreshPermission(permission.button, permission.status, expect)
   expect(popups.length).toBe(beforeRepeat)
   await assertMemoryOnly(page, context)
   await page.getByRole('button', { name: 'Sign out' }).click()

@@ -129,7 +129,7 @@ export function createEntraAuth(options: EntraAuthOptions) {
     auth.setActiveAccount(null)
   }
 
-  async function acquireApiToken(): Promise<AuthenticationResult> {
+  async function acquireApiToken(interactive = true): Promise<AuthenticationResult> {
     const auth = await initializeAuth()
     const account = await getSignedInAccount()
     if (!account) throw new Error('Sign in with Microsoft before requesting API permission')
@@ -137,6 +137,7 @@ export function createEntraAuth(options: EntraAuthOptions) {
       return await auth.acquireTokenSilent({ account, scopes: options.apiScopes })
     } catch (error) {
       if (options.isInteractionRequired(error)) {
+        if (!interactive) throw error
         // Consent or re-authentication: interactive popup only, never redirect.
         return await auth.acquireTokenPopup({ account, scopes: options.apiScopes })
       }

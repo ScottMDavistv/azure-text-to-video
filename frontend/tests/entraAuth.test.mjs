@@ -204,6 +204,16 @@ test('interaction-required error drives popup consent and returns its token', as
   assert.ok(!names(client).some((n) => /Redirect/.test(n)))
 })
 
+test('passive Studio reads never open a consent popup', async () => {
+  const client = mockMsal({
+    accounts: [ACCOUNT],
+    acquireTokenSilent: async () => { throw new InteractionRequired('consent_required') },
+  })
+  const { auth } = setup({ clients: [client] })
+  await assert.rejects(auth.acquireApiToken(false), InteractionRequired)
+  assert.ok(!names(client).includes('acquireTokenPopup'))
+})
+
 test('declined or blocked consent popup propagates and does not retry', async () => {
   const client = mockMsal({
     accounts: [ACCOUNT],

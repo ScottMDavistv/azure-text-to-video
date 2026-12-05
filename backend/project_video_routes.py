@@ -10,7 +10,7 @@ from uuid import UUID, uuid4, uuid5
 
 from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceNotFoundError, ResourceExistsError
-from fastapi import APIRouter, Header, HTTPException, Request
+from fastapi import APIRouter, Header, HTTPException, Request, Response as HTTPResponse
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
@@ -498,6 +498,200 @@ def read_project_vocabulary(project_id: UUID,
     except AzureError:
         raise HTTPException(503, "Project storage unavailable") from None
 
+JOB_HISTORY_SIZE = 25
+JOB_HISTORY_STORAGE_PAGES = 4
+JOB_HISTORY_STATES = frozenset({"created", "queued", "processing", "completed", "failed", "cancelled"})
+JOB_HISTORY_FIELDS = ["PartitionKey", "RowKey", "projectId", "createdBy", "status", "createdAt",
+                      "profile", "durationSeconds", "estimatedCents", "billingStatus", "studioLane"]
+
+
+def job_history(table, project_id, owner_id, after, *, studio_visible):
+    """'video' rows only. Stable RowKey order, with Azure continuations bounded per request."""
+    conditions = ["PartitionKey eq @partition", "projectId eq @project", "RowKey lt @claim"]
+    parameters = {"partition": "video", "project": project_id, "claim": "~"}
+    allowed_states = JOB_HISTORY_STATES
+    if owner_id is not None:
+        conditions.extend(["createdBy eq @owner", "status ne @draft"])
+        parameters["owner"] = owner_id
+        parameters["draft"] = "draft"
+    else:
+        allowed_states = JOB_HISTORY_STATES | {"draft"}
+    if after is not None:
+        conditions.append("RowKey gt @after")
+        parameters["after"] = after
+    pages = table.query_entities(" and ".join(conditions), parameters=parameters,
+                                 results_per_page=JOB_HISTORY_SIZE + 1,
+                                 select=JOB_HISTORY_FIELDS).by_page()
+    items = []
+    previous = after or ""
+    for _ in range(JOB_HISTORY_STORAGE_PAGES):
+        try:
+            page = next(pages)
+        except StopIteration:
+            return {"jobs": items, "next_after": None}
+        for row in page:
+            key = row.get("RowKey")
+            if (row.get("PartitionKey") != "video" or row.get("projectId") != project_id
+                    or (owner_id is not None and row.get("createdBy") != owner_id)
+                    or not studio.canonical(row.get("createdBy")) or not studio.canonical(key)
+                    or not isinstance(row.get("status"), str)
+                    or row["status"] not in allowed_states
+                    or ("studioLane" in row and not studio_visible)):
+                continue
+            if key <= previous:
+                raise HTTPException(503, "Job history order unavailable")
+            previous = key
+            if len(items) == JOB_HISTORY_SIZE:
+                return {"jobs": items, "next_after": items[-1]["job_id"]}
+            created_at = row.get("createdAt")
+            try:
+                if not isinstance(created_at, str) or len(created_at) > 40:
+                    raise ValueError
+                timestamp = datetime.fromisoformat(created_at)
+                if timestamp.utcoffset() is None:
+                    raise ValueError
+                created_at = timestamp.astimezone(timezone.utc).isoformat()
+            except (ValueError, OverflowError):
+                created_at = None
+            item = {"job_id": key, "status": row["status"], "created_at": created_at}
+            if owner_id is None:
+                item.update(admin_summary(table, row, project_id, key))
+            items.append(item)
+        if pages.continuation_token is None:
+            return {"jobs": items, "next_after": None}
+    raise HTTPException(503, "Job history page could not be completed")
+
+
+@router.get("/{project_id}/jobs")
+def list_my_jobs(project_id: UUID, http: Request, response: HTTPResponse,
+                 after: UUID | None = None, authorization: str | None = Header(default=None)):
+    try:
+        project = str(project_id)
+        table, actor = get_context(project, authorization, Action.READ)
+        response.headers["Cache-Control"] = "private, no-store"
+        return job_history(table, project, actor.user_id, str(after) if after else None,
+                           studio_visible=studio.loopback_request(http) and studio.allowed(project, actor.user_id))
+    except AzureError:
+        raise HTTPException(503, "Project job storage unavailable") from None
+
+
+def admin_summary(table, row, project_id, job_id):
+    def bounded_int(value):
+        return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+
+    actual = None
+    estimate = bounded_int(row.get("estimatedCents"))
+    if row.get("studioLane") == studio.MARKER and row.get("billingStatus") == "settled":
+        from finance_controls import PARTITION
+        try:
+            charge = table.get_entity(partition_key=PARTITION, row_key="reservation:" + job_id)
+        except ResourceNotFoundError:
+            charge = {}
+        cents = bounded_int(charge.get("actualCents"))
+        if (charge.get("RowKey") == "reservation:" + job_id and charge.get("projectId") == project_id
+                and charge.get("state") == "settled" and charge.get("currency") == "USD"
+                and charge.get("profile") == row.get("profile") and charge.get("receiptKey")
+                and type(charge.get("reservedCents")) is int and estimate == charge["reservedCents"]
+                and type(charge.get("reservedSeconds")) is int
+                and charge["reservedSeconds"] == bounded_int(row.get("durationSeconds"))
+                and cents is not None and cents <= estimate):
+            actual = cents
+    return {"owner_id": row["createdBy"], "duration_s": bounded_int(row.get("durationSeconds")),
+            "estimated_cents": estimate, "actual_cents": actual}
+
+
+def studio_admin_context(project_id, authorization):
+    if os.getenv("ENABLE_STUDIO_ADMIN") != "true":
+        raise HTTPException(403, "Studio Admin unavailable")
+    tenant = os.getenv("STUDIO_ADMIN_TENANT_ID")
+    subject = os.getenv("STUDIO_ADMIN_OBJECT_ID")
+    if not studio.canonical(tenant) or not studio.canonical(subject):
+        raise HTTPException(403, "Studio Admin unavailable")
+    table = get_jobs_table_client()
+    actor = verified_actor(table, authorization)
+    if (actor.entra_tenant_id, actor.entra_object_id) != (tenant, subject):
+        raise HTTPException(403, "Studio Admin unavailable")
+    try:
+        require_project_role(table, actor, project_id, Action.READ)
+    except (AccessDenied, ValueError, ResourceNotFoundError):
+        raise HTTPException(403, "Studio Admin project access denied") from None
+    return table, actor
+
+
+def studio_admin_job(table, project_id, job_id, http):
+    try:
+        row = table.get_entity(partition_key="video", row_key=job_id)
+    except ResourceNotFoundError:
+        raise HTTPException(404, "Video job not found") from None
+    if (row.get("projectId") != project_id or row.get("RowKey") != job_id
+            or not studio.canonical(row.get("createdBy")) or not isinstance(row.get("status"), str)
+            or row["status"] not in JOB_HISTORY_STATES | {"draft"}):
+        raise HTTPException(404, "Video job not found")
+    if "studioLane" in row:
+        studio_access(http, project_id, row["createdBy"])
+    return row
+
+
+def audit_studio_access(table, actor, project_id, job_id, action):
+    # Audit must be acknowledged before a prompt or media response is released.
+    # Do not record prompts, credential material, video pointers or provider URLs.
+    table.create_entity({"PartitionKey": "studio-admin-access", "RowKey": str(uuid4()),
+                         "actorId": actor.user_id, "projectId": project_id, "jobId": job_id,
+                         "action": action, "atUtc": datetime.now(timezone.utc).isoformat()},
+                        retry_total=0)
+
+
+@router.get("/{project_id}/studio-admin/access")
+def studio_admin_access(project_id: UUID, response: HTTPResponse,
+                        authorization: str | None = Header(default=None)):
+    try:
+        from project_store import get_project
+        project = str(project_id)
+        table, _ = studio_admin_context(project, authorization)
+        record = get_project(table, project)
+        if record is None or record.project_id != project or record.status.value != "active":
+            raise HTTPException(403, "Studio Admin project access denied")
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"admin": True, "project_read": True, "downloads_enabled": downloads_enabled(),
+                "project_name": record.name}
+    except (KeyError, ValueError):
+        raise HTTPException(503, "Studio Admin project unavailable") from None
+    except AzureError:
+        raise HTTPException(503, "Studio Admin storage unavailable") from None
+
+
+@router.get("/{project_id}/studio-admin/jobs")
+def list_admin_jobs(project_id: UUID, http: Request, response: HTTPResponse,
+                    after: UUID | None = None, authorization: str | None = Header(default=None)):
+    try:
+        project = str(project_id)
+        table, _ = studio_admin_context(project, authorization)
+        response.headers["Cache-Control"] = "private, no-store"
+        return job_history(table, project, None, str(after) if after else None,
+                           studio_visible=studio.loopback_request(http) and studio.allowed(project))
+    except AzureError:
+        raise HTTPException(503, "Studio Admin storage unavailable") from None
+
+
+@router.get("/{project_id}/studio-admin/jobs/{job_id}")
+def open_admin_job(project_id: UUID, job_id: UUID, http: Request, response: HTTPResponse,
+                   authorization: str | None = Header(default=None)):
+    try:
+        project, job = str(project_id), str(job_id)
+        table, actor = studio_admin_context(project, authorization)
+        row = studio_admin_job(table, project, job, http)
+        prompt = row.get("prompt")
+        if not isinstance(prompt, str) or len(prompt) > 2000:
+            raise HTTPException(409, "Stored prompt unavailable")
+        result = {"job_id": job, "status": row["status"], "prompt": prompt,
+                  **admin_summary(table, row, project, job)}
+        audit_studio_access(table, actor, project, job, "open")
+        response.headers["Cache-Control"] = "private, no-store"
+        return result
+    except AzureError:
+        raise HTTPException(503, "Studio Admin storage unavailable") from None
+
+
 @router.get("/{project_id}/jobs/{job_id}")
 def read_project_job(project_id: UUID, job_id: UUID,
                      authorization: str | None = Header(default=None), http: Request = None):
@@ -743,10 +937,14 @@ def authorized_video(project_id, job_id, authorization, http=None):
     if not downloads_enabled():
         raise HTTPException(503, "Video downloads are disabled")
     job = authorized_job(table, str(project_id), str(job_id), actor)
+    return verified_job_video(table, project_id, job_id, job, http)
+
+
+def verified_job_video(table, project_id, job_id, job, http):
     if job.get("status") != "completed":
         raise HTTPException(409, "Video generation is not completed")
     if "studioLane" in job:
-        studio_access(http, str(project_id), actor.user_id)
+        studio_access(http, str(project_id), job.get("createdBy"))
         try:
             data = studio.verified_media(job, table)
         except AzureError:
@@ -775,6 +973,10 @@ def project_video_download(project_id: UUID, job_id: UUID,
         video = authorized_video(project_id, job_id, authorization, http)
     except AzureError:
         raise HTTPException(503, "Video storage unavailable") from None
+    return private_video_response(job_id, video)
+
+
+def private_video_response(job_id, video):
     def chunks():
         total = 0
         for chunk in video["blob"].download_blob(
@@ -796,3 +998,42 @@ def project_video_download(project_id: UUID, job_id: UUID,
     if "data" in video:
         return Response(video["data"], media_type="video/mp4", headers=headers)
     return StreamingResponse(chunks(), media_type="video/mp4", headers=headers)
+
+
+def admin_video_context(project_id, job_id, authorization, http):
+    project, job = str(project_id), str(job_id)
+    table, actor = studio_admin_context(project, authorization)
+    if not downloads_enabled():
+        raise HTTPException(503, "Video downloads are disabled")
+    row = studio_admin_job(table, project, job, http)
+    return table, actor, verified_job_video(table, project_id, job_id, row, http)
+
+
+@router.get("/{project_id}/studio-admin/jobs/{job_id}/media")
+def admin_video_metadata(project_id: UUID, job_id: UUID, http: Request, response: HTTPResponse,
+                         authorization: str | None = Header(default=None)):
+    try:
+        _, _, video = admin_video_context(project_id, job_id, authorization, http)
+        response.headers["Cache-Control"] = "private, no-store"
+        return {"job_id": str(job_id), "status": "completed", "available": True,
+                "content_type": "video/mp4", "size_bytes": video["size_bytes"]}
+    except AzureError:
+        raise HTTPException(503, "Studio Admin video unavailable") from None
+
+
+@router.get("/{project_id}/studio-admin/jobs/{job_id}/media/{action}")
+def admin_video_download(project_id: UUID, job_id: UUID, action: str, http: Request,
+                         authorization: str | None = Header(default=None)):
+    try:
+        # Even unsupported Admin actions are answered only after checking identity and project.
+        table, actor = studio_admin_context(str(project_id), authorization)
+        if action not in ("preview", "download"):
+            raise HTTPException(404, "Video action not found")
+        if not downloads_enabled():
+            raise HTTPException(503, "Video downloads are disabled")
+        row = studio_admin_job(table, str(project_id), str(job_id), http)
+        video = verified_job_video(table, project_id, job_id, row, http)
+        audit_studio_access(table, actor, str(project_id), str(job_id), action)
+        return private_video_response(job_id, video)
+    except AzureError:
+        raise HTTPException(503, "Studio Admin video unavailable") from None

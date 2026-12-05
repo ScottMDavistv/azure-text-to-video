@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test'
+import { mountPermissionProbe } from './c1-operation-evidence.mjs'
 
 // This suite exercises real React UI + real entraAuth.ts, with the initialized
 // MSAL client stubbed in the browser. No Microsoft calls, tokens, identities,
@@ -96,8 +97,9 @@ test('Tier1 synthetic sign-in, delegated scope, silent token and logout UI', asy
   await page.getByRole('button', { name: 'Sign in with Microsoft' }).click()
   await expect(page.getByText('Signed in: Tier 1 Synthetic Account')).toBeVisible()
   await expect(page.getByRole('status').first()).toContainText('backend authorization is not verified')
-  await page.getByRole('button', { name: 'Check API permission' }).click()
-  await expect(page.getByRole('status').first()).toContainText('Delegated API permission acquired')
+  const permission = await mountPermissionProbe(page)
+  await permission.button.click()
+  await expect(permission.status).toContainText('Delegated API permission acquired')
   const scopes = await page.evaluate(() => ({
     login: window.__tier1.loginScopes,
     token: window.__tier1.tokenScopes,
@@ -132,9 +134,10 @@ test('Tier1 delegated API permission failure is never reported as granted', asyn
   await installSyntheticAccount(page, { deniedApi: true })
   await page.getByRole('button', { name: 'Sign in with Microsoft' }).click()
   await expect(page.getByText(/^Signed in:/)).toBeVisible()
-  await page.getByRole('button', { name: 'Check API permission' }).click()
-  await expect(page.getByRole('status').first()).toContainText('API permission request failed')
-  await expect(page.getByRole('status').first()).not.toContainText('Delegated API permission acquired')
+  const permission = await mountPermissionProbe(page)
+  await permission.button.click()
+  await expect(permission.status).toContainText('API permission request failed')
+  await expect(permission.status).not.toContainText('Delegated API permission acquired')
   await assertNoCredentialMaterial(page, context)
   expect(unexpected).toEqual([])
 })
@@ -169,8 +172,9 @@ test('Tier1 interaction-required fallback and denied popup consent fails closed'
     return true
   })
   expect(prepared).toBe(true)
-  await page.getByRole('button', { name: 'Check API permission' }).click()
-  await expect(page.getByRole('status').first()).toContainText('API permission request failed')
+  const permission = await mountPermissionProbe(page)
+  await permission.button.click()
+  await expect(permission.status).toContainText('API permission request failed')
   const observed = await page.evaluate(() => ({ popupScopes: window.__tier1.popupScopes, redirects: window.__tier1.redirectCalls }))
   expect(observed).toEqual({ popupScopes: [scope], redirects: 0 })
   await assertNoCredentialMaterial(page, context)

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { acquireApiToken, getSignedInAccount } from './entraAuth'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import { createVideoApi, validateProjectId, type VideoJob } from './secureJourney.mjs'
@@ -7,6 +7,8 @@ import { shouldPauseStatusPolling } from './statusPolling.mjs'
 import type { SpellingItem } from './composer/spelling.mjs'
 import { answersKey, focusedQuestions, readyToConfirm, type QuestionResponse } from './composer/questions.mjs'
 import { DEFAULT_BRAND_TERMS } from './composer/brandTerms.mjs'
+import { StudioJobList } from './StudioJobList'
+import { StudioAdmin } from './StudioAdmin'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
@@ -70,6 +72,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [durationSeconds, setDurationSeconds] = useState(5)
   const [job, setJob] = useState<VideoJob | null>(null)
   const [jobToReopen, setJobToReopen] = useState('')
+  const [adminProject, setAdminProject] = useState<{ id: string; name: string } | null>(null)
+  const [adminView, setAdminView] = useState(false)
+  const [accessRevision, setAccessRevision] = useState(0)
   const [readOnlyJobId, setReadOnlyJobId] = useState<string | null>(null)
   const [selectedScene, setSelectedScene] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -115,12 +120,12 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const api = useMemo(() => createVideoApi({
     baseUrl: apiOrigin,
     studioOneClip,
-    tokenProvider: async () => {
+    tokenProvider: async (interactive = true) => {
       const before = await getSignedInAccount()
       if (!accountIdentity || before?.homeAccountId !== accountIdentity) {
         throw new Error('Authentication session changed')
       }
-      const result = await acquireApiToken()
+      const result = await acquireApiToken(interactive)
       const after = await getSignedInAccount()
       if (after?.homeAccountId !== accountIdentity || !result?.accessToken) {
         throw new Error('Authentication session changed')
@@ -136,10 +141,41 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       return response
     },
   }), [accountIdentity])
+  const loadMyJobs = useCallback(async (signal: AbortSignal, after: string | null) => {
+    const result = await api.myJobs(projectId, signal, after)
+    if ((await getSignedInAccount())?.homeAccountId !== accountIdentity) {
+      throw new Error('Authentication session changed')
+    }
+    return result
+  }, [api, projectId, accountIdentity])
+  const validHistoryProject = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(projectId)
+  useEffect(() => {
+    if (!accountIdentity || !validHistoryProject) return
+    const task = new AbortController()
+    void api.adminAccess(projectId, task.signal).then(async result => {
+      if ((await getSignedInAccount())?.homeAccountId === accountIdentity && !task.signal.aborted) {
+        setAdminProject({ id: projectId, name: result.project_name })
+      }
+    }).catch(() => { if (!task.signal.aborted) setAdminProject(current => current?.id === projectId ? null : current) })
+    return () => task.abort()
+  }, [api, accountIdentity, projectId, validHistoryProject, accessRevision])
+  async function refreshHistoryAccess() {
+    const before = await getSignedInAccount()
+    if (!accountIdentity || before?.homeAccountId !== accountIdentity) return
+    await acquireApiToken()
+    if ((await getSignedInAccount())?.homeAccountId === accountIdentity) setAccessRevision(n => n + 1)
+  }
+  function selectProject(value: string) {
+    invalidate()
+    setAdminProject(null)
+    setProjectId(value)
+    setJob(null); setJobToReopen(''); setReadOnlyJobId(null); setVideoUrl(null)
+    setBusy(false); setError(null); setPollError(null); setQueueError(null)
+  }
   useEffect(() => () => { if (videoUrl) URL.revokeObjectURL(videoUrl) }, [videoUrl])
   useEffect(() => () => { generation.current += 1; inFlight.current?.abort() }, [])
 
-  const activeJobId = job && job.status !== 'draft' && job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled' ? job.job_id : null
+  const activeJobId = !adminView && job && job.status !== 'draft' && job.status !== 'completed' && job.status !== 'failed' && job.status !== 'cancelled' ? job.job_id : null
   useEffect(() => {
     if (!accountIdentity || !activeJobId || busy) return
     const sessionKey = JSON.stringify([accountIdentity, projectId, activeJobId])
@@ -250,17 +286,21 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   }
   async function reopenJob(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (!studioOneClip || !accountIdentity || inFlight.current) return
+    if (!studioOneClip) return
+    await openSavedJob(jobToReopen.trim(), true)
+  }
+  async function openSavedJob(jobId: string, onlyOneClip = false) {
+    if (!accountIdentity || inFlight.current) return
     const task = begin()
     setBusy(true)
     setError(null)
     try {
       const project = validateProjectId(projectId)
-      const id = validateProjectId(jobToReopen.trim())
+      const id = validateProjectId(jobId)
       const found = await api.status(project, id, task.controller.signal)
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || !task.current()) return
-      if (found.profile !== 'wan26-single-5s-720p-v1' || found.status === 'draft') {
-        setError('Enter the ID of a confirmed 4.1 job in this project.')
+      if ((onlyOneClip && found.profile !== 'wan26-single-5s-720p-v1') || found.status === 'draft') {
+        setError('Choose a confirmed job in this project.')
         return
       }
       // Reopen is an authenticated status read, not a create or queue action.
@@ -598,15 +638,30 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
   }
+  if (adminView && accountIdentity) return <div>
+    <div className="actions">
+      <button type="button" onClick={() => setAdminView(false)}>Back to Studio</button>
+      <label htmlFor="admin-project-id">Authorized project ID</label>
+      <input id="admin-project-id" value={projectId} onChange={event => selectProject(event.target.value)} />
+    </div>
+    {adminProject && adminProject.id === projectId && validHistoryProject ?
+      <StudioAdmin key={JSON.stringify([accountIdentity, projectId])} api={api}
+        accountIdentity={accountIdentity} project={projectId} projectName={adminProject.name} /> :
+      <p role="status">Admin access is not verified for this project.</p>}
+  </div>
+
   return (
     <div className="dashboard">
+      {accountIdentity && adminProject?.id === projectId && validHistoryProject ?
+        <div className="panel full"><button type="button" className="secondary" disabled={busy}
+          onClick={() => { setVideoUrl(null); setAdminView(true) }}>Open Studio Admin</button></div> : null}
       <section className="panel" aria-labelledby="secure-prompt-heading">
         <h2 id="secure-prompt-heading">Authenticated video request</h2>
         <p className="muted">{studioOneClip ? 'Owner-only single-clip render. A separate approved run is required after confirmation.' : 'Microsoft Entra identity and project membership are verified by the backend. Paid rendering remains disabled.'}</p>
         <p className="muted">{accountIdentity ? 'Microsoft session selected; project access is checked by the backend.' : 'Sign in using the account controls above before submitting.'}</p>
         <form onSubmit={create} aria-busy={busy} aria-describedby={error ? "secure-request-error" : undefined}>
           <label htmlFor="project-id" className="eyebrow">Authorized project ID</label>
-          <input className="project-input" id="project-id" value={projectId} onChange={e => { invalidate(); setProjectId(e.target.value); setJob(null); setJobToReopen(''); setReadOnlyJobId(null); setVideoUrl(null); setBusy(false); setError(null); setPollError(null); setQueueError(null) }} placeholder="Project UUID" />
+          <input className="project-input" id="project-id" value={projectId} onChange={e => selectProject(e.target.value)} placeholder="Project UUID" />
           <label htmlFor="secure-video-prompt" className="eyebrow">Video prompt</label>
           <textarea id="secure-video-prompt" aria-describedby="secure-prompt-limit" maxLength={2000} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="Describe your video..." />
           {studioOneClip ? <label>Video duration <select value={durationSeconds} disabled={busy || creationUncertain}
@@ -664,6 +719,11 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         {reviewState === 'review' ? <button type="button" className="secondary" disabled={busy || draftText !== draft.prompt} onClick={() => setReviewState(null)}>I have reviewed the reloaded draft</button> : null}
         <button type="button" className="primary" disabled={busy || needsReview || !questionsReady || draftText !== draft.prompt} onClick={confirmAndQueue}>Confirm prompt, duration and estimate</button>
       </section> : null}
+      {accountIdentity && validHistoryProject ? <StudioJobList
+        key={JSON.stringify([accountIdentity, projectId])}
+        load={loadMyJobs} open={id => void openSavedJob(id)} busy={busy}
+        refreshAccess={refreshHistoryAccess}
+        refreshKey={JSON.stringify([job?.job_id, job?.status])} /> : null}
       <section className="panel" aria-labelledby="secure-job-heading">
         <h2 id="secure-job-heading" ref={jobStatusHeading} tabIndex={-1}>Last confirmed job status</h2>
         {studioOneClip ? <form onSubmit={reopenJob} aria-busy={busy}>
@@ -701,7 +761,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         <div className="stats"><div className="stat"><span className="muted">{studioOneClip ? 'Video duration' : 'Synthetic target'}</span><strong>{studioOneClip ? (job?.duration_s ?? durationSeconds) + ' seconds' : '05:00'}</strong></div><div className="stat"><span className="muted">Paid requests</span><strong>{studioOneClip ? 'Owner approval required' : 'Disabled'}</strong></div></div>
       </section>
       <section className="panel full" aria-labelledby="secure-scenes-heading">
-        <div className="panel-heading"><h2 id="secure-scenes-heading">Storyboard reference</h2><span className="muted">{SCENES.length} scenes · {TOTAL_SECONDS}s</span></div>
+        <div className="panel-heading"><h2 id="secure-scenes-heading">Scene plan preview</h2><span className="muted">{SCENES.length} scenes · {TOTAL_SECONDS}s</span></div>
         <div className="scene-grid">
           {SCENES.map((scene, index) => <button className="scene" type="button" key={scene.title} aria-pressed={selectedScene === index} onClick={() => setSelectedScene(index)}>
             <div className="scene-visual">{String(index + 1).padStart(2, '0')}</div><strong>{scene.title}</strong><p>{scene.duration}s · reference only</p>

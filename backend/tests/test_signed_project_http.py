@@ -108,3 +108,22 @@ def test_existing_job_not_disclosed_through_second_member_project(http,method,su
     assert ('video',jid) in table.reads # membership passed and the existing A job was checked
     assert table.rows==before and table.writes==0
     send.assert_not_called();media.assert_not_called()
+
+
+def test_admin_uses_signed_tenant_and_object_not_email_or_mapping_alone(http, signing_key, monkeypatch):
+    client,table,pid,uid,jid,mapping,old_headers,send,media=http
+    tenant=ISSUER.split("/")[3]
+    oid=str(uuid4())
+    monkeypatch.setenv("ENABLE_STUDIO_ADMIN","true")
+    monkeypatch.setenv("STUDIO_ADMIN_TENANT_ID",tenant)
+    monkeypatch.setenv("STUDIO_ADMIN_OBJECT_ID",oid)
+    url=f"/projects/{pid}/studio-admin/access"
+    current=project_oidc.oidc_config()[1]
+    def signed(**overrides):
+        return {"Authorization":"Bearer "+signed_token(signing_key,claims(aud=current,**overrides))}
+    assert client.get(url,headers=old_headers).status_code==403
+    assert client.get(url,headers=signed(oid=str(uuid4()),preferred_username="owner@example.test")).status_code==403
+    assert client.get(url,headers=signed(oid=oid,preferred_username="another-name@example.test")).status_code==200
+    del table.rows["project-members:"+pid,"member:"+uid]
+    assert client.get(url,headers=signed(oid=oid)).status_code==403
+    assert table.writes==0

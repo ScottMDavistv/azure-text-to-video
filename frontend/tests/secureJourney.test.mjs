@@ -6,6 +6,64 @@ const PROJECT = 'c7e6a845-cb0c-468c-9a18-1e9df0b20545'
 const JOB = '14588b13-6c3b-4dd0-8e8b-0d22d3e26f2c'
 const sample = { job_id: JOB, prompt: 'Morning light', status: 'created', created_at: '2026-11-16T00:00:00Z' }
 
+test('My Jobs reads one project with no mutation or prompt metadata', async () => {
+  const calls = []
+  const row = { job_id: JOB, status: 'completed', created_at: sample.created_at }
+  const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([
+    { json: { jobs: [{ ...row, prompt: 'do not display', url: 'https://private.invalid' }], next_after: null } },
+    { json: { jobs: [], next_after: null } },
+  ], calls) })
+  assert.deepEqual(await api.myJobs(PROJECT), { jobs: [row], next_after: null })
+  assert.deepEqual(await api.myJobs(PROJECT, undefined, JOB), { jobs: [], next_after: null })
+  assert.equal(calls[0].url, '/projects/' + PROJECT + '/jobs')
+  assert.equal(calls[1].url, calls[0].url + '?after=' + JOB)
+  assert.ok(calls.every(x => x.init.method === 'GET' && x.init.body === undefined && x.init.cache === 'no-store'))
+})
+
+test('My Jobs refuses malformed entries, repeated IDs and invalid cursor', async () => {
+  const row = { job_id: JOB, status: 'completed', created_at: null }
+  for (const payload of [
+    { jobs: [{ ...row, status: 'draft' }], next_after: null },
+    { jobs: [row, row], next_after: null },
+    { jobs: [row], next_after: JOB },
+    { jobs: [{ ...row, created_at: 'not a date' }], next_after: null },
+  ]) {
+    const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([{ json: payload }], []) })
+    await assert.rejects(api.myJobs(PROJECT), VideoApiError)
+  }
+})
+
+test('Admin list projects job metadata without accepting prompts or media URLs', async () => {
+  const calls = [], interactive = []
+  const row = { job_id: JOB, status: 'draft', created_at: null, owner_id: JOB,
+    duration_s: 5, estimated_cents: 50, actual_cents: null }
+  const api = createVideoApi({ tokenProvider: async value => { interactive.push(value); return 'fixture' }, fetcher: createFetch([
+    { json: { admin: true, project_read: true, downloads_enabled: true, project_name: 'Fixture project' } },
+    { json: { jobs: [{ ...row, prompt: 'not in list', videoUrl: 'https://private.invalid' }], next_after: null } },
+    { json: { ...row, prompt: 'only in opened job' } },
+  ], calls) })
+  assert.deepEqual(await api.adminAccess(PROJECT), { downloads_enabled: true, project_name: 'Fixture project' })
+  assert.deepEqual(await api.adminJobs(PROJECT), { jobs: [row], next_after: null })
+  assert.equal((await api.adminJob(PROJECT, JOB)).prompt, 'only in opened job')
+  assert.deepEqual(interactive, [false, false, false])
+  assert.ok(calls.every(call => call.init.method === 'GET' && call.url.includes('/studio-admin/')))
+})
+
+test('Admin preview and download call separate audited media routes', async () => {
+  for (const action of ['preview', 'download']) {
+    const calls = []
+    const blob = new Blob(['fake mp4'], { type: 'video/mp4' })
+    const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([
+      { json: { job_id: JOB, status: 'completed', available: true, content_type: 'video/mp4',
+        size_bytes: blob.size, url: 'https://private.invalid' } },
+      { blob },
+    ], calls) })
+    assert.equal(await (await api.adminVideo(PROJECT, JOB, action)).text(), 'fake mp4')
+    assert.deepEqual(calls.map(call => call.url), ['/projects/' + PROJECT + '/studio-admin/jobs/' + JOB + '/media',
+      '/projects/' + PROJECT + '/studio-admin/jobs/' + JOB + '/media/' + action])
+  }
+})
+
 function createFetch(steps, calls) {
   return async (url, init) => {
     calls.push({ url, init })
