@@ -90,6 +90,22 @@ https://learn.microsoft.com/en-us/azure/container-registry/container-registry-re
 and [ACR Private Link](
 https://learn.microsoft.com/en-us/azure/container-registry/container-registry-private-endpoints).
 
+The publisher job definition in `infra/a18-publisher-job.bicep` is default off,
+manual only, and consumes a digest-pinned tool image from the isolated staging
+repository. Its platform image pull secret is distinct from the source-only
+auth file mounted for the publisher. The destination uses only the A18
+publisher identity. No password is in arguments, environment variables or
+outputs. Starting the job with an override is not supported by this runbook;
+treat Azure job start permission as privileged and use only an approved exact
+start request. Do not treat a deployed job as permission to start it.
+
+The isolated template tests use synthetic secret values. Before approval,
+verify a safe parameter handoff with no values in git, evidence, process
+arguments, or logs. Bind the exact non-secret preview and read-back plus the
+secret names and secure delivery method; never use a real token in a saved
+snapshot. The immutable tool image, runtime copy adapter, and a live private
+read-back are separate deliverables. Do not start until all three are pinned.
+
 The isolated Table needs the minimum verified existing project, membership and
 identity mapping before Studio lists projects. The read-only planner rejects
 partial or conflicting copies. Do not write the source table or invite anyone.
