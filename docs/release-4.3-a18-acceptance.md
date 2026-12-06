@@ -132,9 +132,15 @@ and exact grants plan still need to be wired and independently verified.
 
 The old grant checker requires unconditioned legacy ACR grants. It intentionally
 cannot authorize removal of the three new conditioned A18 registry assignments.
-Do not use it for those grants. Before any live apply, pin and rehearse a v4.3
-closure path with fresh ownership, the exact condition and marker, and exact-ID
-404 read-back. Failed, ambiguous or incomplete grant closure must hold.
+Do not use it for those grants. The offline `v43_grant_closeout` verifier now
+matches all ten expected destination grants for a fully staged window: six
+storage grants, three registry grants and one canary secret grant. It requires
+independently pinned opening evidence and exact absence before create, the
+same restore attempt, fresh ownership (including the condition and marker),
+and exact-ID 404 read-back. It cannot remove anything or emit the
+`grants_gone` event by itself. Trusted live collection, proof of grants never
+created when staging stops early, and closure of temporary source-registry
+tokens remain separate. Failed, ambiguous or incomplete closure must hold.
 
 ## Cutover and synthetic Studio walkthrough
 
