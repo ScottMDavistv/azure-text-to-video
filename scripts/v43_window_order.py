@@ -4,10 +4,11 @@ Callers must verify each referenced receipt, including the owner's approvals,
 before recording that event. Hashes bind the recorded evidence; they do not
 authenticate an arbitrary transcript. A green result is never permission.
 """
+import hashlib
 import re
 from datetime import timedelta
 
-from v43_restore_gate import RestoreHeld, _time
+from v43_restore_gate import RestoreHeld, _object, _time, verify_local_fenced_restore
 
 
 FORWARD = (
@@ -81,3 +82,26 @@ def next_checkpoint(*, plan_sha, events, stop_forward_at_utc, now, failed=False)
         next_gate = FORWARD[fi]
     return {"nextGate": next_gate, "restoreEvidenceSha256": restore_evidence_sha,
             "liveAuthorized": False, "reopenAuthorized": False}
+
+
+def verify_local_restore_checkpoint(*, plan_raw, evidence_raw, rehearsal_raw,
+                                    verified_drain_sha256, events, stop_forward_at_utc, now):
+    """Bind verified local read-back to recovery order without dispatching or reopening."""
+    _object(plan_raw)
+    plan_sha = hashlib.sha256(plan_raw).hexdigest()
+    args = dict(plan_sha=plan_sha, stop_forward_at_utc=stop_forward_at_utc, now=now)
+    if next_checkpoint(events=events, **args)["nextGate"] != "restore_fenced_verified":
+        raise RestoreHeld("restore verification is not the next recovery step")
+    drain = events[-1]
+    if drain["name"] != "a18_drained" or drain["receiptSha256"] != verified_drain_sha256:
+        raise RestoreHeld("verified drain is not the drain for this recovery attempt")
+    report = _object(evidence_raw)
+    if _time(report.get("switchedAtUtc")) <= _time(drain["atUtc"]):
+        raise RestoreHeld("local route was switched before or at the verified drain")
+    receipt = verify_local_fenced_restore(plan_raw, evidence_raw, now=now,
+                                          rehearsal_raw=rehearsal_raw,
+                                          verified_drain_sha256=verified_drain_sha256)
+    event = {"name": "restore_fenced_verified", "planSha256": plan_sha,
+             "receiptSha256": receipt["evidenceSha256"], "atUtc": receipt["capturedAtUtc"]}
+    return {"event": event, "receipt": receipt,
+            **next_checkpoint(events=[*events, event], **args)}

@@ -135,11 +135,47 @@ _LOCAL_FLAGS = {
     "ENABLE_AUTHENTICATED_VIDEO_JOBS": "false",
     "ENABLE_PROJECT_ROUTES": "false",
     "ENABLE_ONE_CLIP_INTAKE": "false",
+    "ENABLE_LOCAL_STUDIO_ONE_CLIP": "false",
+    "ENABLE_SYNTHETIC_VIDEO_DISPATCH": "false",
 }
 _LOCAL_UNSET = {"API_ACCESS_TOKEN", "FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY"}
+_LOCAL_PROJECT_REFUSAL = "Authenticated video jobs are disabled"
+_LOCAL_LEGACY_REFUSAL = "Job API authentication is not configured"
+LOCAL_INTAKE_PROBES = {
+    "legacyCreate": _LOCAL_LEGACY_REFUSAL,
+    "legacyQueue": _LOCAL_LEGACY_REFUSAL,
+    "legacyRetry": _LOCAL_LEGACY_REFUSAL,
+    "projectCreate": _LOCAL_PROJECT_REFUSAL,
+    "projectRevise": _LOCAL_PROJECT_REFUSAL,
+    "projectConfirm": _LOCAL_PROJECT_REFUSAL,
+    "projectQueue": _LOCAL_PROJECT_REFUSAL,
+    "oneClipIntake": "One-clip intake is disabled",
+}
 
 
-def verify_local_fenced_restore(plan_raw: bytes, evidence_raw: bytes, *, now: datetime) -> dict:
+def local_fence_environment(baseline: dict[str, str]) -> dict[str, str]:
+    """Closed launch settings; never mutate the supplied baseline or reopen it."""
+    return {k: v for k, v in (baseline | _LOCAL_FLAGS).items() if k not in _LOCAL_UNSET}
+
+
+def verify_local_intake_rehearsal(raw: bytes, *, tree: str) -> str:
+    rehearsal = _object(raw)
+    if (set(rehearsal) != {"sourceTree", "networkIsolated", "healthStatus", "fenceFlags",
+                          "unsetCredentialNames", "refusals", "positiveControls", "fencedWrites"} or
+            not isinstance(tree, str) or not _TREE.fullmatch(tree) or rehearsal["sourceTree"] != tree or
+            rehearsal["networkIsolated"] is not True or rehearsal["healthStatus"] != 200 or
+            rehearsal["fenceFlags"] != _LOCAL_FLAGS or
+            rehearsal["unsetCredentialNames"] != sorted(_LOCAL_UNSET) or
+            type(rehearsal["fencedWrites"]) is not int or rehearsal["fencedWrites"] != 0 or
+            rehearsal["positiveControls"] != ["projectAuthReached", "legacyFakeWrite"] or
+            rehearsal["refusals"] != {name: {"status": 503, "detail": detail}
+                                      for name, detail in LOCAL_INTAKE_PROBES.items()}):
+        raise RestoreHeld("exact offline local intake rehearsal is incomplete")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def verify_local_fenced_restore(plan_raw: bytes, evidence_raw: bytes, *, now: datetime,
+                                rehearsal_raw: bytes, verified_drain_sha256: str) -> dict:
     """Local 4.1 keeps its source tree; its existing closed flags are the fence."""
     plan, row = _object(plan_raw), _object(evidence_raw)
     digest = hashlib.sha256(plan_raw).hexdigest()
@@ -156,19 +192,22 @@ def verify_local_fenced_restore(plan_raw: bytes, evidence_raw: bytes, *, now: da
     if (not isinstance(tree, str) or not _TREE.fullmatch(tree) or row.get("loadedTree") != tree or
             row.get("workspacePristine") is not True or row.get("processInventory") != "complete"):
         raise RestoreHeld("local API build or process identity is unverified")
+    rehearsal = verify_local_intake_rehearsal(rehearsal_raw, tree=tree)
+    if plan.get("offlineRehearsalSha256") != rehearsal or row.get("offlineRehearsalSha256") != rehearsal:
+        raise RestoreHeld("local restore is not bound to its offline intake rehearsal")
     if (row.get("fenceFlags") != _LOCAL_FLAGS or row.get("unsetCredentialNames") != sorted(_LOCAL_UNSET) or
             type(row.get("localWorkerCount")) is not int or row["localWorkerCount"] != 0):
         raise RestoreHeld("local intake is not demonstrably closed")
     probe = row.get("studioRouteProbe")
     if (type(probe) is not dict or not switched < _time(probe.get("observedAtUtc")) <= captured or
             probe.get("healthStatus") != 200 or probe.get("projectReadStatus") != 503 or
-            probe.get("projectReadDetail") != "Authenticated video jobs are disabled" or
+            probe.get("projectReadDetail") != _LOCAL_PROJECT_REFUSAL or
             probe.get("legacyReadStatus") != 503 or
-            probe.get("legacyReadDetail") != "Job API authentication is not configured"):
+            probe.get("legacyReadDetail") != _LOCAL_LEGACY_REFUSAL):
         raise RestoreHeld("local health and the closed route guards are not proven")
     # This must come from the current A18 drain gate, not from a listing guess.
     drained = row.get("drainReceiptSha256")
-    if not isinstance(drained, str) or not _SHA.fullmatch(drained):
+    if not isinstance(drained, str) or not _SHA.fullmatch(drained) or drained != verified_drain_sha256:
         raise RestoreHeld("attempt-bound A18 drain evidence is missing")
     return {"status": "restored_fenced_owner_decision_pending", "reopenAuthorized": False,
             "planSha256": digest, "evidenceSha256": hashlib.sha256(evidence_raw).hexdigest(),

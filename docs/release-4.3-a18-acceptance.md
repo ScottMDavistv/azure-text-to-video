@@ -106,10 +106,20 @@ denial evidence privately. A missing result is a hold, never a resubmit.
    the server intake fence still on and the job triggers fenced. This is
    **Restore**, not **Reopen**. A 4.1 image without a separately tested,
    effective server-side fence cannot pass this procedure.
+   For the local WSL fallback, set the six closed launch flags in
+   `local_fence_environment` and remove the legacy API token and all Fal
+   credentials. This keeps health available but intentionally disables project
+   browsing while fenced. Do not use the A18 pause flag alone on 4.1.
 3. Verify fresh origin and workload read-back, health, and a definite
    server-side intake refusal from the expected origin without sending a
    real job. Verify exact, complete writer inventories and no unresolved
    dispatches. The restore receipt always returns no reopen permission.
+   The local collector checks the process snapshot on both sides of three
+   fixed loopback GETs: API health, project refusal through the Studio proxy,
+   and legacy refusal directly at the API. Bind the actual offline mutation
+   rehearsal, the exact source tree, and the verified drain for this attempt.
+   The collector does not start or stop services. Its process reader and the
+   actual switch/restore actions still require an integrated rehearsal.
 4. Verify private evidence is recoverable before closing temporary access.
    Remove only the exact temporary role assignments authorized for the
    window, with fresh ownership proof and exact-ID not-found read-back.

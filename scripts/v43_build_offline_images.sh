@@ -27,7 +27,9 @@ cleanup() {
   rm -rf -- "$work"
 }
 trap cleanup EXIT
-git archive "$expected" backend scripts | tar -x -C "$work"
+# The surrounding scratch path stays private; runtime files retain their
+# tracked archive modes so the worker's non-root UID can read the scripts.
+git -c tar.umask=0022 archive "$expected" backend scripts | tar --same-permissions -x -C "$work"
 docker buildx create --driver docker-container --name "$builder" >/dev/null
 created=1
 
