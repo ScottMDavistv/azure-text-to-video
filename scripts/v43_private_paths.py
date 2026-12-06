@@ -29,6 +29,52 @@ REQUIRED = (
     | {(*k, "wrong-identity") for k in INSIDE}
 )
 _IMAGE_SHA = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
+_PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def _private_ip(value):
+    if type(value) is not str:
+        raise ValueError("expected an IPv4 address in dotted format")
+    address = ipaddress.IPv4Address(value)
+    if not any(address in x for x in _PRIVATE_NETWORKS):
+        raise ValueError("expected an RFC 1918 address")
+    return address
+
+
+def _acr_pull(approved, row, *, staged, completed):
+    digest = approved.get("imageDigest")
+    mode = approved.get("authorizationMode")
+    if (not isinstance(digest, str) or not _IMAGE_SHA.fullmatch(digest) or row.get("imageDigest") != digest or
+            mode not in ("rbac", "rbac-abac") or row.get("authorizationMode") != mode or
+            row.get("armAudienceEnabled") is not True):
+        raise RestoreHeld("registry image or managed-identity authorization evidence is incomplete")
+    registry = approved["host"]
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}\.azurecr\.io", registry, re.ASCII):
+        raise RestoreHeld("registry hostname is not the approved ACR REST endpoint")
+    data_pins, endpoints = approved.get("dataEndpoints"), row.get("dataEndpoints")
+    if type(data_pins) is not dict or not data_pins or type(endpoints) is not dict or endpoints.keys() != data_pins.keys():
+        raise RestoreHeld("dedicated registry endpoint evidence is missing")
+    label = registry.removesuffix(".azurecr.io")
+    data_host = re.compile(re.escape(label) + r"\.[a-z0-9]+\.data\.azurecr\.io", re.ASCII)
+    for host, value in data_pins.items():
+        actual = endpoints[host]
+        try:
+            peer = str(_private_ip(value))
+        except ValueError as exc:
+            raise RestoreHeld("registry data endpoint has no pinned private address") from exc
+        if (not data_host.fullmatch(host) or type(actual) is not dict or
+                set(actual) != {"resolvedIp", "peerIp", "atUtc"} or actual["resolvedIp"] != peer or
+                actual["peerIp"] != peer or not staged < _time(actual["atUtc"]) <= completed):
+            raise RestoreHeld("registry data endpoint did not match its pinned private route")
+    transfer = row.get("layerTransfer")
+    layer = approved.get("sampleLayerDigest")
+    if (type(layer) is not str or not _IMAGE_SHA.fullmatch(layer) or type(transfer) is not dict or
+            set(transfer) != {"host", "layerDigest", "bytesTransferred", "atUtc"} or
+            not isinstance(transfer["host"], str) or transfer["host"] not in endpoints or
+            transfer["layerDigest"] != layer or type(transfer["bytesTransferred"]) is not int or
+            transfer["bytesTransferred"] <= 0 or
+            not _time(endpoints[transfer["host"]]["atUtc"]) <= _time(transfer["atUtc"]) <= completed):
+        raise RestoreHeld("registry login or manifest alone is not proof of a layer transfer")
 
 
 def _key(row):
@@ -69,7 +115,8 @@ def verify_private_paths(plan_raw, evidence_raw, *, now):
         bind = ("host", "fixtureId", "principalId", "sourceId")
         if not all(isinstance(approved.get(k), str) and approved[k] and approved[k] == row.get(k) for k in bind):
             raise RestoreHeld(f"wrong target, fixture or identity for {dep}/{who}/{op}/{path}")
-        if not pin_at < _time(row.get("atUtc")) <= observed:
+        operation_time = _time(row.get("atUtc"))
+        if not pin_at < operation_time <= observed:
             raise RestoreHeld(f"private proof operation is outside the capture window: {dep}")
         same_operation = want[(dep, who, op, "inside")]
         if path != "inside" and any(approved[k] != same_operation[k] for k in ("host", "fixtureId")):
@@ -80,9 +127,7 @@ def verify_private_paths(plan_raw, evidence_raw, *, now):
         if (approved["sourceId"] == same_operation["sourceId"]) != (path != "outside"):
             raise RestoreHeld("inside and outside captures are not from the expected distinct sources")
         try:
-            endpoint = ipaddress.IPv4Address(same_operation.get("endpointIp"))
-            if not endpoint.is_private or endpoint.is_loopback or endpoint.is_link_local or endpoint.is_unspecified:
-                raise ValueError
+            endpoint = _private_ip(same_operation.get("endpointIp"))
         except (TypeError, ValueError) as exc:
             raise RestoreHeld("invalid planned private endpoint") from exc
         if path in {"inside", "wrong-identity"} and (
@@ -102,9 +147,7 @@ def verify_private_paths(plan_raw, evidence_raw, *, now):
             if not 200 <= status < 300:
                 raise RestoreHeld(f"{dep} private operation did not succeed")
             if dep == "acr":
-                digest = approved.get("imageDigest")
-                if not isinstance(digest, str) or not _IMAGE_SHA.fullmatch(digest) or row.get("imageDigest") != digest:
-                    raise RestoreHeld("registry pull does not match the pinned image")
+                _acr_pull(approved, row, staged=pin_at, completed=operation_time)
             if dep == "vault" and row.get("versionId") != approved.get("versionId"):
                 raise RestoreHeld("the expected disposable secret version was not proven")
             if dep == "vault" and (not isinstance(approved.get("versionId"), str) or not approved["versionId"]):

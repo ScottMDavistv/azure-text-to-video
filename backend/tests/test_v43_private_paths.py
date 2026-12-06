@@ -16,7 +16,7 @@ def packet():
     planned, results = [], []
     for dep, workload, action, path in sorted(REQUIRED):
         row = {"dependency": dep, "workload": workload, "operation": action, "path": path,
-               "host": dep + ".test", "fixtureId": dep + "-this-run",
+               "host": "v43-demo.azurecr.io" if dep == "acr" else dep + ".test", "fixtureId": dep + "-this-run",
                "principalId": "outside-scope" if path == "wrong-identity" else workload,
                "sourceId": "approved-outside-host" if path == "outside" else "private-probe"}
         expected = dict(row, denyCode="FixtureForbidden", endpointIp="10.31.2.5")
@@ -29,6 +29,16 @@ def packet():
             result.update(resolvedIp="4.2.2.2", peerIp="4.2.2.2")
         if dep == "acr":
             expected["imageDigest"] = result["imageDigest"] = "sha256:" + "a" * 64
+            if path == "inside":
+                host = "v43-demo.eastus.data.azurecr.io"
+                layer = "sha256:" + "b" * 64
+                expected.update(authorizationMode="rbac-abac", dataEndpoints={host: "10.31.2.6"},
+                                sampleLayerDigest=layer)
+                result.update(authorizationMode="rbac-abac", armAudienceEnabled=True,
+                              dataEndpoints={host: {"resolvedIp": "10.31.2.6", "peerIp": "10.31.2.6",
+                                                    "atUtc": "2026-12-06T15:00:20Z"}},
+                              layerTransfer={"host": host, "layerDigest": layer, "bytesTransferred": 32,
+                                             "atUtc": "2026-12-06T15:00:25Z"})
         if dep == "vault":
             expected["versionId"] = result["versionId"] = "one-test-version"
         planned.append(expected)
@@ -50,6 +60,13 @@ def test_all_five_paths_do_not_approve_cutover():
 
 @pytest.mark.parametrize("target,change", [
     (("acr", "api", "pull-pinned-image", "inside"), {"imageDigest": "sha256:" + "b" * 64}),
+    (("acr", "api", "pull-pinned-image", "inside"), {"authorizationMode": "rbac"}),
+    (("acr", "api", "pull-pinned-image", "inside"), {"armAudienceEnabled": False}),
+    (("acr", "worker", "pull-pinned-image", "inside"), {"dataEndpoints": {}}),
+    (("acr", "worker", "pull-pinned-image", "inside"), {"layerTransfer": None}),
+    (("acr", "worker", "pull-pinned-image", "inside"), {"layerTransfer": {
+        "host": "v43-demo.eastus.data.azurecr.io", "layerDigest": "sha256:" + "b" * 64,
+        "bytesTransferred": 0, "atUtc": "2026-12-06T15:00:25Z"}}),
     (("blob", "api", "read", "inside"), {"peerIp": "203.0.113.7"}),
     (("blob", "api", "read", "outside"), {"status": 401}),
     (("blob", "api", "read", "outside"), {"peerIp": "10.31.2.5", "resolvedIp": "10.31.2.5"}),
