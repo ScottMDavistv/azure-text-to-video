@@ -15,6 +15,7 @@ from v43_private_arm_readback import (RegistryStart, StartAnchor, _APP_VERSION, 
     _id, _match_registry_start, _registry_plan_policy, _time_from_arm, _verify_job_definition,
     get_args, make_registry_reader)
 from v43_private_collect import _index
+from v43_private_delayed_ack import DirectReply, resolve_delayed_start
 from v43_private_named import JobPin, _PHASES, _schedule
 from v43_restore_gate import RestoreHeld, _object
 
@@ -33,6 +34,7 @@ class LaunchPermit:
     not_after: datetime
     journal_identity: tuple[int, int]
     registry_id: str
+    region: str = "eastus"
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,12 +43,6 @@ class Preflight:
     job: JobPin
     tenant_id: str
     observed_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
-class DirectReply:
-    status: int
-    body: bytes
 
 
 def _encode(data):
@@ -160,6 +156,19 @@ class LaunchJournal:
             raise RestoreHeld("invalid opening registry journal record")
         return RegistryStart(**{**row, "observed_at": _time_from_arm(row["observed_at"])})
 
+    def record_operation(self, permit, results_url, status_url):
+        dirfd = self._open()
+        key = self._key(permit.job_id)
+        try:
+            intent = self._read(dirfd, key + ".intent")
+            if (intent.get("job_id") != permit.job_id or intent.get("plan_sha256") != permit.plan_sha256 or
+                    intent.get("schedule_sha256") != permit.schedule_sha256):
+                raise RestoreHeld("delayed operation differs from the first intent")
+            self._write(dirfd, key + ".operation", {**intent, "results_url":results_url, "status_url":status_url})
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+
     def acknowledge(self, anchor):
         dirfd = self._open()
         key = self._key(anchor.job_id)
@@ -236,19 +245,20 @@ def make_preflight_reader(*, tenant, api_principal_id, plan_sha256, schedule_sha
 
 def launch_once(plan_raw, *, approved_plan_sha256, jobs, approved_schedule_sha256, job,
                 api_principal_id, expected_tenant_id, permit, journal,
-                read_preflight, verified_completed, call_registry_json, send_start, clock):
+                read_preflight, verified_completed, call_registry_json, send_start, clock,
+                get_operation=None, wait=None):
     """One dispatch through an injected client; this repository only supplies simulations.
 
     The caller supplies independently verified tenant/preflight/completion facts.
     The transport must enforce the deadline, no redirects/retries, and return
-    the direct response only. An ambiguous response (including generic 202)
-    remains held; no execution-list inference or repeat POST is allowed.
+    the direct response only. A delayed response can only be polled using the
+    first Azure operation URL; unknown responses hold without another POST.
     """
     index, opened, stop = _index(plan_raw, approved_plan_sha256, api_principal_id)
     pins = _schedule(jobs, index, approved_schedule_sha256)
     if (job not in pins or not isinstance(permit, LaunchPermit) or
             permit.plan_sha256 != approved_plan_sha256 or permit.schedule_sha256 != approved_schedule_sha256 or
-            permit.job_id != job.job_id or permit.tenant_id != expected_tenant_id or
+            permit.job_id != job.job_id or permit.tenant_id != expected_tenant_id or permit.region != "eastus" or
             not isinstance(journal, LaunchJournal) or permit.journal_identity != journal.identity or
             not isinstance(expected_tenant_id, str) or
             not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", expected_tenant_id) or
@@ -303,14 +313,28 @@ def launch_once(plan_raw, *, approved_plan_sha256, jobs, approved_schedule_sha25
     try:
         guard()
         response = send_start(url, {"Content-Type": "application/json"}, until)
+        guard()
+
+        def parse_ack(doc):
+            if set(doc) != {"name", "id"} or type(doc["name"]) is not str:
+                raise RestoreHeld("no exact execution acknowledgment")
+            return _execution(doc["id"], job.job_id, name=doc["name"])
+
+        if (not isinstance(response, DirectReply) or not isinstance(response.body, bytes)
+                or len(response.body) > 4096):
+            raise RestoreHeld("no bounded acknowledgment")
+        if response.status == 200 and response.body:
+            execution = parse_ack(_object(response.body))
+        elif response.status == 202 and not response.body:
+            execution = resolve_delayed_start(
+                response, job_id=job.job_id, location=permit.region, deadline=until,
+                guard=guard, parse_ack=parse_ack, get_operation=get_operation, wait=wait,
+                record_pending=lambda result,status:journal.record_operation(permit,result,status))
+        else:
+            raise RestoreHeld("no exact original acknowledgment")
         acked_at = guard()
-        if (not isinstance(response, DirectReply) or response.status != 200 or
-                not isinstance(response.body, bytes) or not 1 <= len(response.body) <= 4096 or acked_at < sent_at):
-            raise RestoreHeld("no exact direct acknowledgment")
-        ack = _object(response.body)
-        if set(ack) != {"name", "id"} or type(ack["name"]) is not str:
-            raise RestoreHeld("no exact direct acknowledgment")
-        execution = _execution(ack["id"], job.job_id, name=ack["name"])
+        if acked_at < sent_at:
+            raise RestoreHeld("acknowledgment time drift")
         anchor = StartAnchor(job.job_id, execution, approved_plan_sha256, approved_schedule_sha256, sent_at, acked_at)
         journal.acknowledge(anchor)
         return anchor

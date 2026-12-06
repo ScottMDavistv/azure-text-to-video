@@ -30,6 +30,8 @@ client or launching CLI is supplied.
   intent and reconcile the exact execution independently without another start.
 - The exact JSON 200 response with matching execution name and full resource ID
   can become a durable acknowledgment consumed by the existing readback tool.
+  A documented-shaped delayed response persists its original operation URL before
+  any bounded GET. Only an exact result for the original job can become an ACK.
   Before any start verify zero records; after it verify exactly one in complete job history.
   Older runs are never filtered out, and the newest execution cannot stand in for the original response.
 
@@ -40,8 +42,12 @@ exact reviewed topology, and a single operator for the whole window. Confirm
 the body/execution and original headers from the Azure start transport while
 logging no token. The [Azure 2025-01-01 API](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/jobs/start?view=rest-resource-manager-containerapps-2025-01-01)
 documents a 202 with a Location header but does not promise an execution ID in
-that response. This offline version deliberately holds on 202. A verified
-GET-only acknowledgment chain from the original response can be added in a
-separate reviewed pass if needed. Never guess an execution ID from a listing.
+that response. The local adapter accepts only pinned, same-subscription East US
+Container Apps Job operation routes with the exact API version. At most six
+GETs are made on the original result/status URLs; conflicting headers, redirects
+and opaque success without a matching execution ID all hold. The transport must
+honor the deadline and use no automatic POST retry. Confirm actual operation URL
+and response shapes in a separately approved job; this is not a live transport.
+Never guess an execution ID from a listing.
 Independently prove the outside cohort and its registry bootstrap, and preview
 physical changes/cost before the owner approves any launch.

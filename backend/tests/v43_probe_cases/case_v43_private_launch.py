@@ -229,6 +229,117 @@ class LauncherTests(unittest.TestCase):
                        call_registry_json=lambda *_:self.fail("later wave cannot replace missing observation"))
         self.assertFalse(self.calls)
 
+    def operation_url(self, kind="containerappsjoboperationresults", op="test-id_1"):
+        sub=self.job.job_id.split("/")[2]
+        return f"https://management.azure.com/subscriptions/{sub}/providers/Microsoft.App/locations/eastus/{kind}/{op}?api-version=2025-01-01"
+
+    def wait_for_operation(self, delay):
+        self.now += timedelta(seconds=delay)
+
+    def never_send_twice(self):
+        with self.assertRaisesRegex(RestoreHeld, "never resubmit"):
+            self.start()
+        self.assertEqual(len(self.calls),1)
+
+    def test_delayed_first_location_is_saved_before_get_and_never_reposted(self):
+        url=self.operation_url()
+        self.ok=DirectReply(202,b"",(("Location",url),("Retry-After","2")))
+        expected_name = self.run.execution
+        expected_id = self.job.job_id + "/executions/" + expected_name
+        responses = iter((DirectReply(202,b""), DirectReply(200,json.dumps(
+            {"id":expected_id,"name":expected_name}).encode())))
+        requests=[]
+        def get(target,until):
+            self.assertEqual(target,url)
+            self.assertEqual(until,self.permit.not_after)
+            self.assertEqual(len(list(self.root.glob("*.operation"))),1)
+            requests.append(target)
+            return next(responses)
+        anchor=self.start(get_operation=get,wait=self.wait_for_operation)
+        self.assertEqual(anchor.execution_id,expected_id)
+        self.assertEqual(anchor.acknowledged_at-anchor.sent_at,timedelta(seconds=3))
+        self.assertEqual(requests,[url,url])
+        self.never_send_twice()
+
+    def test_matching_status_then_result_uses_original_two_urls(self):
+        result=self.operation_url()
+        status=self.operation_url("containerappsjoboperationstatuses")
+        acknowledged=self.ok
+        self.ok=DirectReply(202,b"",(("Location",result),("Azure-AsyncOperation",status)))
+        requests=[]
+        def get(target,_):
+            requests.append(target)
+            if target==status:
+                return DirectReply(200,b'{"status":"Succeeded"}')
+            return acknowledged
+        self.start(get_operation=get,wait=self.wait_for_operation)
+        self.assertEqual(requests,[status,result])
+
+    def test_untrusted_or_ambiguous_operation_url_never_gets(self):
+        url=self.operation_url()
+        headers=(
+            (("Location",url.replace("management.azure.com","other.invalid")),),
+            (("Location",url.replace("/eastus/","/westus/")),),
+            (("Location",url.replace(self.job.job_id.split("/")[2],"other")),),
+            (("Location",url+"#fragment"),),
+            (("Location",url),("location",url)),
+            (("Location",url),("Azure-AsyncOperation",self.operation_url("containerappsjoboperationstatuses","different"))),
+        )
+        for fields in headers:
+            with self.subTest(fields=fields), tempfile.TemporaryDirectory() as directory:
+                journal=LaunchJournal(Path(directory))
+                permit=replace(self.permit,journal_identity=journal.identity)
+                self.ok=DirectReply(202,b"",fields)
+                with self.assertRaisesRegex(RestoreHeld,"do not resubmit"):
+                    self.start(journal=journal,permit=permit,wait=self.wait_for_operation,
+                               get_operation=lambda *_:self.fail("untrusted URL reached read transport"))
+                self.assertIsNone(journal.read_original_start(self.job.job_id))
+
+    def test_changed_operation_header_during_poll_never_followed(self):
+        url=self.operation_url()
+        self.ok=DirectReply(202,b"",(("Location",url),))
+        calls=[]
+        def get(target, _):
+            calls.append(target)
+            return DirectReply(202,b"",(("Location",self.operation_url(op="replacement")),))
+        with self.assertRaisesRegex(RestoreHeld,"do not resubmit"):
+            self.start(get_operation=get,wait=self.wait_for_operation)
+        self.assertEqual(calls,[url])
+        self.assertIsNone(self.journal.read_original_start(self.job.job_id))
+        self.never_send_twice()
+
+    def test_generic_success_or_wrong_execution_does_not_confirm_start(self):
+        url=self.operation_url()
+        for body in (b'{"status":"Succeeded"}', b'{"name":"other","id":"/other/executions/other"}'):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
+                journal=LaunchJournal(Path(directory))
+                permit=replace(self.permit,journal_identity=journal.identity)
+                self.ok=DirectReply(202,b"",(("Location",url),))
+                with self.assertRaisesRegex(RestoreHeld,"do not resubmit"):
+                    self.start(journal=journal,permit=permit,wait=self.wait_for_operation,
+                               get_operation=lambda *_:DirectReply(200,body))
+                self.assertIsNone(journal.read_original_start(self.job.job_id))
+
+    def test_delayed_202_poll_and_time_budget_hold_without_second_start(self):
+        url=self.operation_url()
+        self.ok=DirectReply(202,b"",(("Location",url),))
+        requests=[]
+        def endless(target,_):
+            requests.append(target)
+            return DirectReply(202,b"")
+        with self.assertRaisesRegex(RestoreHeld,"do not resubmit"):
+            self.start(wait=self.wait_for_operation,get_operation=endless)
+        self.assertEqual(requests,[url]*6)
+        self.assertIsNone(self.journal.read_original_start(self.job.job_id))
+        self.never_send_twice()
+
+    def test_retry_after_beyond_deadline_stops_before_get(self):
+        self.ok=DirectReply(202,b"",(("Location",self.operation_url()),("Retry-After","999")))
+        with self.assertRaisesRegex(RestoreHeld,"do not resubmit"):
+            self.start(wait=self.wait_for_operation,get_operation=lambda *_:self.fail("past cutoff"))
+        self.assertEqual(len(list(self.root.glob("*.operation"))),1)
+        self.assertIsNone(self.journal.read_original_start(self.job.job_id))
+
     def test_missing_durable_claim_never_dispatches(self):
         class BrokenJournal(LaunchJournal):
             def claim(self, *_):
