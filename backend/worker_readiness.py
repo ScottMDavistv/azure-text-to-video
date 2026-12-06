@@ -135,6 +135,20 @@ def require_worker_readiness():
 
 
 ONE_CLIP_PILOT_FLAG = "ENABLE_ONE_CLIP_PILOT_READINESS"
+STUDIO_VAULT_RENDER_FLAG = "ENABLE_STUDIO_VAULT_RENDER"
+STUDIO_RENDER_FLAG = "ENABLE_LOCAL_STUDIO_ONE_CLIP"
+
+
+def studio_vault_render_requested():
+    """Treat partial Studio configuration as Studio, never as legacy."""
+    return (os.getenv(STUDIO_RENDER_FLAG) not in (None, "", "false")
+            or any(name.upper().startswith(("STUDIO_FAL_", "ENABLE_STUDIO_VAULT_"))
+                   for name in os.environ))
+
+
+def studio_vault_render_enabled():
+    return (os.getenv(STUDIO_RENDER_FLAG) == "true"
+            and os.getenv(STUDIO_VAULT_RENDER_FLAG) == "true")
 
 
 ONE_CLIP_ROLES = {"worker": ("FAL_KEY",), "settlement": ("FAL_BILLING_KEY", "FAL_REQUESTS_KEY")}
@@ -145,6 +159,7 @@ ONE_CLIP_ROLES = {"worker": ("FAL_KEY",), "settlement": ("FAL_BILLING_KEY", "FAL
 # Studio PAID_SWITCHES are all listed here.
 SETTLEMENT_PROHIBITED_SWITCHES = (
     "ENABLE_FAL_ONE_CLIP",
+    "ENABLE_STUDIO_VAULT_RENDER",
     "ENABLE_PAID_FAL_WORKER",
     "ENABLE_ONE_CLIP_PILOT_READINESS",
     "ACKNOWLEDGE_PROVIDER_BILLING_RISK",
@@ -173,7 +188,7 @@ def paid_off_violations(environ=None):
     return bad
 
 
-def one_clip_readiness(role="worker", read_keys=None):
+def one_clip_readiness(role="worker", read_keys=None, *, vault_key=None):
     """Readiness for the single-job one-clip pilot lane ONLY.
 
     role selects the credentials that role uses: the worker needs the render key
@@ -221,7 +236,13 @@ def one_clip_readiness(role="worker", read_keys=None):
             "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
         }
     if role == "worker":
-        checks["fal_credential_present"] = credential_is_configured("fal")
+        if studio_vault_render_requested():
+            checks["studio_vault_render_only"] = (studio_vault_render_enabled() and not any(
+                name in os.environ for name in ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY"))
+            )
+            checks["fal_credential_present"] = type(vault_key) is str and bool(vault_key)
+        else:
+            checks["fal_credential_present"] = credential_is_configured("fal")
     else:
         pair = read_keys if isinstance(read_keys, tuple) and len(read_keys) == 2 else ("", "")
         billing, requests_key = (k.strip() if isinstance(k, str) else "" for k in pair)
@@ -240,8 +261,9 @@ def one_clip_readiness(role="worker", read_keys=None):
     }
 
 
-def require_one_clip_readiness(role="worker", read_keys=None):
-    status = one_clip_readiness(role, read_keys)
+def require_one_clip_readiness(role="worker", read_keys=None, *, vault_key=None):
+    status = (one_clip_readiness(role, read_keys) if vault_key is None else
+              one_clip_readiness(role, read_keys, vault_key=vault_key))
     if not status["ready_for_live_execution"]:
         missing = sorted(key for key, passed in status["checks"].items() if passed is not True)
         raise WorkerNotReadyError("One-clip pilot blocked by configuration: " + ", ".join(missing))

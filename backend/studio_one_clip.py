@@ -95,59 +95,33 @@ def require_storage():
     return BLOB_CONTAINER
 
 
-def settlement_dependencies(billing_key, requests_key, ids, pin):
-    """Owner-operated settlement for the one explicitly approved 4.1 job."""
-    import requests
-    from project_access import membership_authorizer
-    from deadline_send import guarded_table_client
-    from storage import (JOBS_TABLE, STORAGE_ACCOUNT, PrivateOneClipWriter,
-                         get_blob_container_client, get_credential)
-    require_storage()
-    if not approved_job(*ids):
-        raise ValueError('Studio scope not approved')
-    # Both settlement writes must use the reviewed one-transmission guard.
-    jobs = guarded_table_client(
-        endpoint=f"https://{STORAGE_ACCOUNT}.table.core.windows.net",
-        table_name=JOBS_TABLE, credential=get_credential())
-    owner = membership_authorizer(jobs)
+def has_recorded_artifact(job):
+    """Recognize the saved-artifact record, not proof the blob is still intact."""
+    from one_clip_media import MAX_BYTES
 
-    def authorize(job_id, project_id, owner_id):
-        return ((job_id, project_id, owner_id) == tuple(ids)
-                and approved_job(job_id, project_id, owner_id)
-                and owner(job_id, project_id, owner_id)
-                and matches_job(jobs.get_entity(partition_key='video', row_key=job_id)))
-
-    session = requests.Session()
-    session.trust_env = False
-    return {'jobs_table': jobs, 'finance_table': jobs, 'submission_table': jobs,
-            'authorize_job': authorize, 'artifact_writer': PrivateOneClipWriter(get_blob_container_client()),
-            'session': session, 'billing_key': billing_key, 'requests_key': requests_key,
-            'pilot': pin, 'pinned_event': False, 'studio': True}
+    job_id = job.get("RowKey")
+    size, digest = job.get("artifactBytes"), job.get("artifactSha256")
+    return (matches_job(job) and canonical(job_id)
+            and job.get("status") in ("processing", "completed")
+            and job.get("blobName") == f"renders/{job_id}.mp4"
+            and job.get("artifactProfile") == WAN26_PROFILE
+            and type(size) is int and 0 < size <= MAX_BYTES
+            and type(digest) is str and re.fullmatch("[0-9a-f]{64}", digest) is not None)
 
 
 def verified_media(job, table):
-    """Return only exact settled bytes, after private-container and ETag checks."""
+    """Verify exact private bytes without making a billing or ledger decision."""
     import hashlib
     from azure.core import MatchConditions
-    from finance_controls import load
-    from one_clip_media import MAX_BYTES
     from storage import get_blob_container_client
+    if not has_recorded_artifact(job):
+        raise ValueError("Recorded Studio artifact required")
+    # Bind the persisted artifact's job to its submitted render, not to a charge.
+    submitted_intent(table, job)
     name = require_storage()
     job_id = job["RowKey"]
     expected = f"renders/{job_id}.mp4"
-    size, digest = job.get("artifactBytes"), job.get("artifactSha256")
-    if (not matches_job(job) or job.get("status") != "completed" or job.get("billingStatus") != "settled"
-            or job.get("blobName") != expected or job.get("artifactProfile") != WAN26_PROFILE
-            or type(size) is not int or not 0 < size <= MAX_BYTES
-            or type(digest) is not str or not re.fullmatch("[0-9a-f]{64}", digest)):
-        raise ValueError("Completed Studio artifact required")
-    intent = submitted_intent(table, job)
-    charge = load(table, "reservation:" + job_id)
-    if (not studio_reservation(charge, job) or charge.get("state") != "settled"
-            or charge.get("providerRequestId") != intent["providerRequestId"]
-            or not charge.get("receiptKey") or type(charge.get("actualCents")) is not int
-            or not 0 <= charge["actualCents"] <= charge["reservedCents"]):
-        raise ValueError("Verified Studio charge required")
+    size, digest = job["artifactBytes"], job["artifactSha256"]
     container = get_blob_container_client()
     props = container.get_container_properties()
     if container.container_name != name or "public_access" not in props or props["public_access"] is not None:

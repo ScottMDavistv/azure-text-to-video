@@ -8,16 +8,19 @@ Every live gate stays in force: both opt-in flags, the explicit --enable-paid-ru
 argument, and worker readiness, which remains hard-blocked in this candidate
 (durable_cost_enforcement is False), so no real run can start.
 
-The Fal key arrives only as FAL_KEY from a Key Vault secret reference on the job;
-it is never logged, echoed or accepted as an argument. Output is one fixed line.
+The historical lane uses its existing FAL_KEY reference. The dedicated Studio
+lane fetches its exact version into memory using its render identity.
+Neither path logs or accepts the key as an argument.
 """
 import argparse
+from contextlib import contextmanager, nullcontext
 import json
 import os
 import sys
 from uuid import UUID
 
 from project_access import membership_authorizer
+from worker_readiness import studio_vault_render_enabled, studio_vault_render_requested
 
 EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
 POLL_INTERVAL, POLL_BUDGET = 10, 900
@@ -51,7 +54,10 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
     from fal_one_clip import OneClipHeld
     if enable_paid_run is not True:
         return {'status': 'held', 'reason': 'paid run not enabled'}
-    if os.getenv("ENABLE_LOCAL_STUDIO_ONE_CLIP") == "true":
+    vault = studio_vault_render_requested()
+    if vault:
+        if not studio_vault_render_enabled():
+            return {'status': 'held', 'reason': 'dedicated Studio render scope required'}
         from studio_one_clip import approved_cents, approved_job, require_storage
         if not approved_job(job_id, project_id, owner_id):
             return {'status': 'held', 'reason': 'exact Studio job approval required'}
@@ -64,28 +70,30 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
     if not (type(interval) in (int, float) and type(budget) in (int, float) and 0 < interval <= budget <= 900):
         return {'status': 'held', 'reason': 'invalid polling bounds'}
     try:
-        d = deps if deps is not None else production_deps()
-        deadline = clock() + budget
-        while True:
-            # Every pass, including the first, starts only inside the budget.
-            if clock() > deadline:
-                return {'status': 'provider_pending'}
-            result = process_one_clip_job(enabled=True, job_id=job_id, project_id=project_id,
-                                          owner_id=owner_id, jobs_table=d['jobs_table'],
-                                          finance_table=d['finance_table'],
-                                          submission_table=d['submission_table'], client=d['client'],
-                                          authorize_job=d['authorize_job'],
-                                          artifact_writer=d['artifact_writer'],
-                                          media_session=d.get('media_session'),
-                                          remaining=lambda: deadline - clock())
-            if result.get('status') != 'provider_pending':
-                break
-            remaining = deadline - clock()
-            if remaining < interval:
-                break
-            sleep(min(interval, remaining))
-            if clock() > deadline:  # sleep overran: no further status GET
-                break
+        dependencies = (nullcontext(deps) if deps is not None else
+                        vault_dependencies() if vault else nullcontext(production_deps()))
+        with dependencies as d:
+            deadline = clock() + budget
+            while True:
+                # Every pass, including the first, starts only inside the budget.
+                if clock() > deadline:
+                    return {'status': 'provider_pending'}
+                result = process_one_clip_job(enabled=True, job_id=job_id, project_id=project_id,
+                                              owner_id=owner_id, jobs_table=d['jobs_table'],
+                                              finance_table=d['finance_table'],
+                                              submission_table=d['submission_table'], client=d['client'],
+                                              authorize_job=d['authorize_job'],
+                                              artifact_writer=d['artifact_writer'],
+                                              media_session=d.get('media_session'),
+                                              remaining=lambda: deadline - clock())
+                if result.get('status') != 'provider_pending':
+                    break
+                remaining = deadline - clock()
+                if remaining < interval:
+                    break
+                sleep(min(interval, remaining))
+                if clock() > deadline:  # sleep overran: no further status GET
+                    break
     except OneClipHeld:
         return {'status': 'held', 'reason': 'reconcile existing evidence'}
     except Exception:
@@ -107,6 +115,39 @@ def production_deps():
             'client': FalQueueClient(model_id=ONE_CLIP_MODEL, api_key=key, one_clip=True, timeout=30),
             'authorize_job': membership_authorizer(jobs),
             'artifact_writer': PrivateOneClipWriter(get_blob_container_client())}
+
+
+@contextmanager
+def vault_dependencies():
+    import requests
+    from azure.data.tables import TableClient
+    from azure.identity import ManagedIdentityCredential
+    from azure.storage.blob import BlobServiceClient
+    from fal_provider import FalQueueClient, ONE_CLIP_MODEL
+    from storage import JOBS_TABLE, STORAGE_ACCOUNT, PrivateOneClipWriter
+    from studio_one_clip import require_storage
+    from studio_vault_credentials import read_render_key
+    from worker_readiness import one_clip_readiness, require_one_clip_readiness
+
+    container = require_storage()
+    checks = one_clip_readiness("worker")["checks"]
+    if ("studio_vault_render_only" not in checks
+            or any(ok is not True for name, ok in checks.items() if name != "fal_credential_present")):
+        raise ValueError("Dedicated Studio render not ready")
+    key = read_render_key()
+    require_one_clip_readiness("worker", vault_key=key)
+    # The credential reader validated this identity as the dedicated render identity.
+    client_id = os.environ["AZURE_CLIENT_ID"]
+    with ManagedIdentityCredential(client_id=client_id) as credential, requests.Session() as session:
+        session.trust_env = False
+        with TableClient(endpoint=f"https://{STORAGE_ACCOUNT}.table.core.windows.net",
+                         table_name=JOBS_TABLE, credential=credential) as jobs:
+            with BlobServiceClient(account_url=f"https://{STORAGE_ACCOUNT}.blob.core.windows.net",
+                                   credential=credential, permit_redirects=False) as blobs:
+                yield {'jobs_table': jobs, 'finance_table': jobs, 'submission_table': jobs,
+                       'client': FalQueueClient(model_id=ONE_CLIP_MODEL, api_key=key, session=session, one_clip=True),
+                       'authorize_job': membership_authorizer(jobs),
+                       'artifact_writer': PrivateOneClipWriter(blobs.get_container_client(container))}
 
 
 class FixedParser(argparse.ArgumentParser):
@@ -135,8 +176,21 @@ def main(argv=None):
     except (TypeError, ValueError, AttributeError):
         print(json.dumps({'status': 'held', 'reason': 'job, project and owner IDs required'}))
         return EXIT_USAGE
-    result = run(*ids, enable_paid_run=args.enable_paid_run)
-    print(json.dumps(result, sort_keys=True))
+    if studio_vault_render_requested():
+        from one_clip_output import _emit, _quiet, _receipt_fd
+        receipt = _receipt_fd()
+        if receipt is None:
+            print('{"status":"held","reason":"output containment unavailable"}')
+            return EXIT_HELD
+        try:
+            with _quiet():
+                result = run(*ids, enable_paid_run=args.enable_paid_run)
+        except Exception:
+            result = {"status": "held", "reason": "unexpected failure"}
+        _emit(json.dumps(result, sort_keys=True), receipt)
+    else:
+        result = run(*ids, enable_paid_run=args.enable_paid_run)
+        print(json.dumps(result, sort_keys=True))
     return EXIT_OK if result['status'] != 'held' else EXIT_HELD
 
 

@@ -19,15 +19,15 @@ traceback, diagnostic, input or key text reaches the screen.
 """
 import contextlib
 import getpass
-import io
 import json
-import logging
 import os
 import re
 import sys
 import warnings
 from datetime import datetime, timezone
 from uuid import UUID
+
+from one_clip_output import ContainmentUnavailable, _emit, _quiet, _receipt_fd
 
 EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
 KEY_ENV = ('FAL_BILLING_KEY', 'FAL_REQUESTS_KEY')
@@ -269,93 +269,6 @@ def production_deps(billing_key, requests_key):
     return deps
 
 
-class _Discard(io.TextIOBase):
-    def writable(self):
-        return True
-
-    def write(self, text):
-        return len(text)
-
-
-class ContainmentUnavailable(RuntimeError):
-    """Output could not be fully redirected; nothing may run."""
-
-
-@contextlib.contextmanager
-def _quiet():
-    """Nothing reaches stdout or stderr while dependencies run: Python-level writes,
-    logging (including the Azure SDK's credential diagnostics), warnings, and raw writes
-    to file descriptors 1 and 2 by native code or child processes all go to a sink.
-    Fails closed: if the sink cannot be opened or either descriptor cannot be redirected,
-    everything done so far is undone and ContainmentUnavailable is raised before the
-    caller's block runs. The caller prints its one fixed line through a separate receipt
-    descriptor, so a failed restoration cannot hide that line."""
-    saved_streams = (sys.stdout, sys.stderr)
-    saved_disable = logging.root.manager.disable
-    saved_fds = []
-    for stream in saved_streams:
-        with contextlib.suppress(Exception):
-            stream.flush()
-    devnull = None
-
-    def restore():
-        for fd, copy in reversed(saved_fds):
-            with contextlib.suppress(OSError):
-                os.dup2(copy, fd)
-            with contextlib.suppress(OSError):
-                os.close(copy)
-        saved_fds.clear()
-        if devnull is not None:
-            with contextlib.suppress(OSError):
-                os.close(devnull)
-
-    try:
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        for fd in (1, 2):
-            copy = os.dup(fd)
-            saved_fds.append((fd, copy))
-            os.dup2(devnull, fd)
-    except OSError:
-        restore()
-        raise ContainmentUnavailable('output containment unavailable') from None
-    sys.stdout = sys.stderr = _Discard()
-    logging.disable(logging.CRITICAL)
-    try:
-        with warnings.catch_warnings():
-            warnings.simplefilter('ignore')
-            yield
-    finally:
-        logging.disable(saved_disable)
-        sys.stdout, sys.stderr = saved_streams
-        restore()
-
-
-def _receipt_fd():
-    """A private duplicate of the original stdout, taken before containment, for the one
-    fixed result line. None if it cannot be made (then nothing may run)."""
-    try:
-        with contextlib.suppress(Exception):
-            sys.stdout.flush()
-        return os.dup(sys.stdout.fileno())
-    except (OSError, AttributeError, ValueError, io.UnsupportedOperation):
-        return None
-
-
-def _emit(line, receipt):
-    """Write the one result line: through the receipt descriptor when there is one (so it
-    survives a failed restoration), else through sys.stdout."""
-    if receipt is not None:
-        try:
-            os.write(receipt, (line + '\n').encode('utf-8'))
-            return
-        except OSError:
-            pass
-        finally:
-            with contextlib.suppress(OSError):
-                os.close(receipt)
-    print(line)
-
-
 def _held(reason):
     print(json.dumps({'status': 'held', 'reason': reason}))
     return EXIT_HELD
@@ -375,6 +288,11 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     parser.add_argument('--artifact-bytes', type=int)
     parser.add_argument('--not-after')                 # A20.5: the reader window's deadline (UTC, ...Z)
     args = parser.parse_args(argv)
+    # Recognize the retired options only to stop stale runbooks before any
+    # key prompt, client construction, or settlement action.
+    if args.studio or any(v is not None for v in (
+            args.request_id, args.artifact_sha256, args.artifact_bytes)):
+        return _held('Studio settlement CLI retired; use Studio Admin reconciliation')
     not_after = None
     if args.not_after is not None:
         try:
@@ -391,19 +309,6 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     except (TypeError, ValueError, AttributeError):
         print(json.dumps({'status': 'held', 'reason': 'job, project and owner IDs required'}))
         return EXIT_USAGE
-    pin = None
-    if args.studio:
-        from fal_settlement_evidence import REQUEST_ID
-        from one_clip_media import MAX_BYTES
-        from studio_one_clip import approved_job
-        if (not_after is None or not approved_job(*ids) or not REQUEST_ID.fullmatch(args.request_id or '')
-                or not re.fullmatch(r'[0-9a-f]{64}', args.artifact_sha256 or '')
-                or args.artifact_bytes is None or not 0 < args.artifact_bytes <= MAX_BYTES):
-            return _held('Studio settlement requires the approved job, request, artifact and deadline')
-        pin = dict(zip(('job_id', 'project_id', 'owner_id'), ids))
-        pin.update(request_id=args.request_id, sha256=args.artifact_sha256, bytes=args.artifact_bytes)
-    elif any(v is not None for v in (args.request_id, args.artifact_sha256, args.artifact_bytes)):
-        return _held('Studio evidence arguments require --studio')
     if args.enable_settlement is not True:
         result = settle(*ids, enable_settlement=False)
     else:
@@ -434,9 +339,6 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
                 try:
                     if deps_factory:
                         deps = deps_factory(billing, requests_key)
-                    elif args.studio:
-                        from studio_one_clip import settlement_dependencies
-                        deps = settlement_dependencies(billing, requests_key, ids, pin)
                     else:
                         deps = production_deps(billing, requests_key)
                     if not_after is not None:

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { createVideoApi, type AdminJob, type AdminJobHistory, type AdminJobFields } from './secureJourney.mjs'
+import { createVideoApi, type AdminJob, type AdminJobHistory, type AdminJobFields, type AdminSettlement } from './secureJourney.mjs'
 import { getSignedInAccount } from './entraAuth'
 import { advanceMockJob, createMockJob, MOCK_STAGES, SCENES, validatePrompt, type MockJob } from './mockJourney.mjs'
 
@@ -60,22 +60,30 @@ export function StudioAdmin({ api, accountIdentity, project, projectName }: Prop
 function AdminDiagnostics({ api, accountIdentity, project }: Props) {
   const request = useRef<AbortController | null>(null)
   const [message, setMessage] = useState('Run a read-only check for this project.')
+  const [vault, setVault] = useState<Awaited<ReturnType<Api['adminAccess']>>['vault_readiness']>()
   useEffect(() => () => { request.current?.abort() }, [])
   async function check() {
     request.current?.abort()
     const task = new AbortController()
     request.current = task
     setMessage('Checking access…')
+    setVault(undefined)
     try {
       const result = await api.adminAccess(project, task.signal)
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || task.signal.aborted) return
       setMessage('Admin project read: allowed. Video delivery: ' + (result.downloads_enabled ? 'enabled, subject to job checks.' : 'disabled.'))
+      setVault(result.vault_readiness)
     } catch {
       if (!task.signal.aborted) setMessage('This project’s Admin access could not be verified.')
     }
   }
   return <section className="panel"><h3>API permission diagnostics</h3>
     <button type="button" onClick={() => void check()}>Run access check</button><p role="status">{message}</p>
+    {vault ? <dl>{(['render', 'settlement'] as const).map(role => <div key={role}>
+      <dt>{role === 'render' ? 'Render Vault access' : 'Settlement Vault access'}</dt>
+      <dd>{vault[role].state}{vault[role].checked_at ? ' at ' + vault[role].checked_at : ''}
+        {vault[role].expires_at ? '. Earliest expiry: ' + vault[role].expires_at : ''}</dd>
+    </div>)}</dl> : null}
   </section>
 }
 
@@ -87,6 +95,7 @@ function AdminJobs({ api, accountIdentity, project }: Props) {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const [preview, setPreview] = useState<string | null>(null)
+  const [settlement, setSettlement] = useState<AdminSettlement | null>(null)
   const active = useRef<AbortController | null>(null)
   const downloads = useRef(new Map<string, number>())
   const key = JSON.stringify([after, revision])
@@ -114,9 +123,11 @@ function AdminJobs({ api, accountIdentity, project }: Props) {
     setBusy(false)
     setJob(null)
     setPreview(null)
+    setSettlement(null)
     setMessage('')
   }
-  async function operation<T>(run: (signal: AbortSignal) => Promise<T>, show: (data: T) => void) {
+  async function operation<T>(run: (signal: AbortSignal) => Promise<T>, show: (data: T) => void,
+                              failure = 'Couldn’t verify access to that job or video.') {
     if (active.current) return
     const task = new AbortController()
     active.current = task
@@ -126,7 +137,7 @@ function AdminJobs({ api, accountIdentity, project }: Props) {
       const data = await run(task.signal)
       if ((await getSignedInAccount())?.homeAccountId === accountIdentity && !task.signal.aborted) show(data)
     } catch {
-      if (!task.signal.aborted) setMessage('Couldn’t verify access to that job or video.')
+      if (!task.signal.aborted) setMessage(failure)
     } finally {
       if (active.current === task) { active.current = null; setBusy(false) }
     }
@@ -135,8 +146,10 @@ function AdminJobs({ api, accountIdentity, project }: Props) {
     clearDetail()
     void operation(signal => api.adminJob(project, id, signal), setJob)
   }
+  const canReadMedia = job?.status === 'completed' ||
+    (job?.status === 'processing' && job.artifact_status === 'recorded')
   function media(action: 'preview' | 'download') {
-    if (!job || job.status !== 'completed') return
+    if (!job || !canReadMedia) return
     const id = job.job_id
     void operation(signal => api.adminVideo(project, id, action, signal), blob => {
       const url = URL.createObjectURL(blob)
@@ -150,6 +163,20 @@ function AdminJobs({ api, accountIdentity, project }: Props) {
         downloads.current.delete(url)
       }, 1000))
     })
+  }
+  function readSettlement() {
+    if (!job || job.artifact_status !== 'recorded') return
+    const id = job.job_id
+    setSettlement(null)
+    void operation(signal => api.adminSettlement(project, id, signal), setSettlement)
+  }
+  function verifyAndSettle() {
+    if (active.current || !job || settlement?.job_id !== job.job_id || !settlement.can_verify_and_settle) return
+    const { job_id: id, request_id: request } = settlement
+    setSettlement(null)
+    void operation(signal => api.requestAdminSettlement(project, id, request, signal),
+      () => setMessage('Request queued for the settlement worker. Refresh the timeline to check the result.'),
+      'Settlement request not confirmed. Read the timeline before taking another action.')
   }
   const visible = page?.key === key ? page : null
   return <section className="panel">
@@ -168,10 +195,26 @@ function AdminJobs({ api, accountIdentity, project }: Props) {
     {job ? <section aria-labelledby="admin-job-heading">
       <h4 id="admin-job-heading">Job details</h4>
       <p>{job.status} · {cost(job)}</p><p>{job.prompt}</p>
-      {job.status === 'completed' ? <div className="actions">
+      {canReadMedia ? <div className="actions">
         <button type="button" disabled={busy} onClick={() => media('preview')}>Preview private video</button>
         <button type="button" disabled={busy} onClick={() => media('download')}>Download private video</button>
       </div> : null}
+      {job.artifact_status === 'recorded' ? <button type="button" disabled={busy} onClick={readSettlement}>
+        Read settlement timeline
+      </button> : null}
+      {settlement?.job_id === job.job_id ? <dl>
+        <dt>Fal request</dt><dd>{settlement.request_id}</dd>
+        <dt>Artifact verified (UTC)</dt><dd>{settlement.artifact_verified_at ?? 'Not recorded'}</dd>
+        <dt>Reserved amount</dt><dd>{money(settlement.reserved_cents)}</dd>
+        <dt>Billing check</dt><dd>{{ not_started: 'Not started', in_progress_or_uncertain: 'In progress or uncertain', finished: 'Finished' }[settlement.billing_check]}</dd>
+        <dt>Admin check</dt><dd>{{ not_requested: 'Not requested', queued: 'Queued', expired: 'Expired', in_progress_or_uncertain: 'In progress or uncertain', finished: 'Finished' }[settlement.admin_check]}</dd>
+        <dt>Ledger</dt><dd>{settlement.ledger === 'committed' && settlement.actual_cents !== null ? money(settlement.actual_cents) + ' settled' :
+          settlement.ledger === 'uncertain' ? 'Uncertain. Do not repeat settlement.' : 'No verified ledger write'}</dd>
+      </dl> : null}
+      {settlement?.job_id === job.job_id && settlement.admin_check === 'expired' ?
+        <p>This request expired. Review the request ID and ledger evidence above without repeating settlement.</p> : null}
+      {settlement?.job_id === job.job_id && settlement.can_verify_and_settle ?
+        <button type="button" disabled={busy} onClick={verifyAndSettle}>Verify and settle this job</button> : null}
       {preview ? <video controls controlsList="nodownload" disablePictureInPicture src={preview} style={{ width: '100%' }} /> : null}
     </section> : null}
   </section>

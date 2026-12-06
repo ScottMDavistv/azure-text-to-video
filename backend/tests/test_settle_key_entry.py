@@ -72,6 +72,38 @@ def no_secret(out, *keys):
     return all(k not in text for k in keys + ('FAKESECRET',)) and 'Traceback' not in text
 
 
+@pytest.mark.parametrize("studio_args", [
+    ["--studio"],
+    ["--studio", "--request-id", "offline-request", "--artifact-sha256", "a" * 64,
+     "--artifact-bytes", "100"],
+    ["--request-id", "offline-request"],
+    ["--artifact-sha256", "a" * 64],
+    ["--artifact-bytes", "100"],
+])
+def test_retired_studio_command_holds_before_keys_or_dependencies(monkeypatch, capfd, studio_args):
+    from datetime import datetime, timedelta, timezone
+
+    deadline = (datetime.now(timezone.utc) + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    monkeypatch.setattr("studio_one_clip.approved_job", lambda *_: True)
+    attempts = []
+
+    def forbidden(*_args, **_kwargs):
+        attempts.append("unexpected")
+        raise AssertionError("Retired Studio path must not ask for keys or open dependencies")
+
+    monkeypatch.setattr(cli, "read_keys", forbidden)
+    monkeypatch.setattr(cli, "settle", forbidden)
+    code = cli.main(ARGV + ["--not-after", deadline, *studio_args], deps_factory=forbidden)
+    out = capfd.readouterr()
+    assert code == cli.EXIT_HELD
+    assert attempts == []
+    assert json.loads(out.out) == {
+        "status": "held",
+        "reason": "Studio settlement CLI retired; use Studio Admin reconciliation",
+    }
+    assert out.err == ""
+
+
 def test_hidden_prompt_keys_stay_in_memory_never_in_env(monkeypatch, capfd):
     code, seen, out = main_with(monkeypatch, capfd, prompt=prompts(BILL, REQ))
     assert code == cli.EXIT_OK and seen['args'] == (BILL, REQ)
