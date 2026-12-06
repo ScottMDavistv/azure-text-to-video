@@ -102,12 +102,12 @@ class StartAnchor:
     acknowledged_at: datetime
 
 
-def _exact_execution_census(raw, job_id, opened, checked_at):
-    """Reject incomplete history and return the one execution in this window."""
+def _execution_history(raw, job_id, checked_at):
+    """Reject incomplete history; never discard older executions for fresh job IDs."""
     if (not isinstance(raw, dict) or raw.get("nextLink") not in ("", None) or
             type(raw.get("value")) is not list or len(raw["value"]) > 1000):
         raise RestoreHeld("execution history is incomplete or paginated")
-    window = []
+    history = []
     seen = set()
     for item in raw["value"]:
         props = _properties(item)
@@ -122,11 +122,56 @@ def _exact_execution_census(raw, job_id, opened, checked_at):
         if (started > checked_at or
                 (ended is not None and not started <= ended <= checked_at)):
             raise RestoreHeld("execution history is not temporally consistent")
-        if ended is None or ended >= opened:
-            window.append((name, started, ended, props.get("status")))
-    if len(window) != 1:
-        raise RestoreHeld("window must contain exactly one execution")
-    return window[0]
+        history.append((name, started, ended, props.get("status")))
+    return history
+
+
+def _exact_execution_census(raw, job_id, checked_at):
+    history = _execution_history(raw, job_id, checked_at)
+    if len(history) != 1:
+        raise RestoreHeld("complete job history must contain exactly one execution")
+    return history[0]
+
+
+def _verify_job_definition(j, *, expected_tenant_id, api_principal_id, plan_sha256, schedule_sha256, json_call):
+    """Shared authoritative readback of the exact staged job before or after start."""
+    job = json_call(get_args(j.job_id, _APP_VERSION))
+    _require_id(job, j.job_id)
+    prop = _properties(job)
+    identity = job.get("identity")
+    attachments = identity.get("userAssignedIdentities") if isinstance(identity, dict) else None
+    if (prop.get("provisioningState") != "Succeeded" or not _id(prop.get("environmentId"), j.environment_id) or
+            not isinstance(attachments, dict) or len(attachments) != 1 or identity.get("type") != "UserAssigned"):
+        raise RestoreHeld("runner job environment or identity attachment is not exact")
+    k, attached = next(iter(attachments.items()))
+    if (not _id(k, j.identity_resource_id) or not isinstance(attached, dict) or
+            attached.get("principalId") != j.principal_id or attached.get("clientId") != j.client_id):
+        raise RestoreHeld("actual attached identity did not match")
+    config = prop.get("configuration")
+    manual = config.get("manualTriggerConfig") if isinstance(config, dict) else None
+    if (not isinstance(manual, dict) or config.get("triggerType") != "Manual" or
+            type(config.get("replicaRetryLimit")) is not int or config["replicaRetryLimit"] != 0 or
+            config.get("replicaTimeout") != j.replica_timeout_seconds or
+            any(type(manual.get(field)) is not int or manual[field] != 1 for field in
+                ("parallelism", "replicaCompletionCount"))):
+        raise RestoreHeld("runner is not manual, one-replica, zero-retry, and bounded")
+    _container(prop.get("template"), j, expected_tenant_id, api_principal_id, j.package_sha256, plan_sha256, schedule_sha256)
+
+    env = json_call(get_args(j.environment_id, _APP_VERSION))
+    _require_id(env, j.environment_id)
+    env_prop = _properties(env)
+    vnet = env_prop.get("vnetConfiguration")
+    if (env_prop.get("provisioningState") != "Succeeded" or not isinstance(vnet, dict) or
+            not _id(vnet.get("infrastructureSubnetId"), j.subnet_id)):
+        raise RestoreHeld("actual environment subnet did not match")
+
+    managed = json_call(get_args(j.identity_resource_id, _ID_VERSION))
+    _require_id(managed, j.identity_resource_id)
+    managed_prop = _properties(managed)
+    if (managed_prop.get("tenantId") != expected_tenant_id or managed_prop.get("clientId") != j.client_id or
+            managed_prop.get("principalId") != j.principal_id):
+        raise RestoreHeld("managed identity resource readback did not match")
+
 
 
 def make_named_reader(*, expected_tenant_id, api_principal_id, plan_sha256, schedule_sha256,
@@ -175,45 +220,11 @@ def make_named_reader(*, expected_tenant_id, api_principal_id, plan_sha256, sche
                 not window_open_at <= original.sent_at <= original.acknowledged_at <= now):
             raise RestoreHeld("execution is not the original approved start acknowledgment")
         census_args = get_args(j.job_id + "/executions", _APP_VERSION)
-        first = _exact_execution_census(json_call(census_args), j.job_id, window_open_at, guard())
+        first = _exact_execution_census(json_call(census_args), j.job_id, guard())
         if first[0] != run.execution or first[1] < original.sent_at:
             raise RestoreHeld("execution does not match the original window start")
-        job = json_call(get_args(j.job_id, _APP_VERSION))
-        _require_id(job, j.job_id)
-        prop = _properties(job)
-        identity = job.get("identity")
-        attachments = identity.get("userAssignedIdentities") if isinstance(identity, dict) else None
-        if (prop.get("provisioningState") != "Succeeded" or not _id(prop.get("environmentId"), j.environment_id) or
-                not isinstance(attachments, dict) or len(attachments) != 1 or identity.get("type") != "UserAssigned"):
-            raise RestoreHeld("runner job environment or identity attachment is not exact")
-        k, attached = next(iter(attachments.items()))
-        if (not _id(k, j.identity_resource_id) or not isinstance(attached, dict) or
-                attached.get("principalId") != j.principal_id or attached.get("clientId") != j.client_id):
-            raise RestoreHeld("actual attached identity did not match")
-        config = prop.get("configuration")
-        manual = config.get("manualTriggerConfig") if isinstance(config, dict) else None
-        if (not isinstance(manual, dict) or config.get("triggerType") != "Manual" or
-                type(config.get("replicaRetryLimit")) is not int or config["replicaRetryLimit"] != 0 or
-                config.get("replicaTimeout") != j.replica_timeout_seconds or
-                any(type(manual.get(field)) is not int or manual[field] != 1 for field in
-                    ("parallelism", "replicaCompletionCount"))):
-            raise RestoreHeld("runner is not manual, one-replica, zero-retry, and bounded")
-        _container(prop.get("template"), j, expected_tenant_id, api_principal_id, j.package_sha256, plan_sha256, schedule_sha256)
-
-        env = json_call(get_args(j.environment_id, _APP_VERSION))
-        _require_id(env, j.environment_id)
-        env_prop = _properties(env)
-        vnet = env_prop.get("vnetConfiguration")
-        if (env_prop.get("provisioningState") != "Succeeded" or not isinstance(vnet, dict) or
-                not _id(vnet.get("infrastructureSubnetId"), j.subnet_id)):
-            raise RestoreHeld("actual environment subnet did not match")
-
-        managed = json_call(get_args(j.identity_resource_id, _ID_VERSION))
-        _require_id(managed, j.identity_resource_id)
-        managed_prop = _properties(managed)
-        if (managed_prop.get("tenantId") != expected_tenant_id or managed_prop.get("clientId") != j.client_id or
-                managed_prop.get("principalId") != j.principal_id):
-            raise RestoreHeld("managed identity resource readback did not match")
+        _verify_job_definition(j, expected_tenant_id=expected_tenant_id, api_principal_id=api_principal_id,
+                               plan_sha256=plan_sha256, schedule_sha256=schedule_sha256, json_call=json_call)
 
         exe = json_call(get_args(exec_id, _APP_VERSION))
         _require_id(exe, exec_id)
@@ -236,7 +247,7 @@ def make_named_reader(*, expected_tenant_id, api_principal_id, plan_sha256, sche
         guard()
         stdout = call_text(named_log_args(run), stop_at)
         guard()
-        if _exact_execution_census(json_call(census_args), j.job_id, window_open_at, guard()) != first:
+        if _exact_execution_census(json_call(census_args), j.job_id, guard()) != first:
             raise RestoreHeld("named execution history changed during readback")
         return NamedReadback(j.job_id, j.environment_id, j.subnet_id, j.container,
                              j.image, j.package_sha256, j.identity_resource_id, j.client_id,

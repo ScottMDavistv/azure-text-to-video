@@ -1,0 +1,41 @@
+# v4.3 one-start coordinator: offline candidate, no live transport
+
+Run with `PYTHONPATH=backend python -m pytest -q backend/tests/test_v43_private_collector_harness.py`.
+The launcher is coordinator-only. The tested API and worker OCI payloads and
+their hashes are unchanged. This delta modifies only the control-side readback
+helper and adds the local launch gate plus its tests. No Azure, GitHub, or Fal
+client or launching CLI is supplied.
+
+## Invariants
+
+- An exact approval binds the job, tenant, plan, wave schedule, deadline and the
+  identity of the pre-existing private journal directory. Parent directory
+  selection must be trusted by the launcher owner. The job ID is the claim key
+  even if someone changes the plan hash.
+- Immediately before the start, read tenant/subscription, the exact job and
+  container settings, attached managed identity, environment subnet, independent
+  topology evidence and the complete exact job execution listing. Reject drift,
+  pagination, any active or completed execution anywhere in the fresh job's history, and an unfinished
+  preceding wave. The runtime independently rechecks the original execution.
+- Persist an exclusive first intent and sync its directory before invoking a
+  single injected start. A timeout, malformed/ambiguous response, deadline or
+  missing journal receipt holds permanently for that slot; never replay a start
+  to get a better response. If disk fails after dispatch, keep the original
+  intent and reconcile the exact execution independently without another start.
+- The exact JSON 200 response with matching execution name and full resource ID
+  can become a durable acknowledgment consumed by the existing readback tool.
+  Before any start verify zero records; after it verify exactly one in complete job history.
+  Older runs are never filtered out, and the newest execution cannot stand in for the original response.
+
+## Before live use
+
+Bind real, reviewed CLI/REST transports, an approved budget and dates, the
+exact reviewed topology, and a single operator for the whole window. Confirm
+the body/execution and original headers from the Azure start transport while
+logging no token. The [Azure 2025-01-01 API](https://learn.microsoft.com/en-us/rest/api/resource-manager/containerapps/jobs/start?view=rest-resource-manager-containerapps-2025-01-01)
+documents a 202 with a Location header but does not promise an execution ID in
+that response. This offline version deliberately holds on 202. A verified
+GET-only acknowledgment chain from the original response can be added in a
+separate reviewed pass if needed. Never guess an execution ID from a listing.
+Independently prove the outside cohort and its registry bootstrap, and preview
+physical changes/cost before the owner approves any launch.

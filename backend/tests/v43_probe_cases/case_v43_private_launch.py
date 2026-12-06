@@ -1,0 +1,208 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import timedelta
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from case_v43_private_arm_readback import FakeAzure, TENANT
+from case_v43_private_named import Coordinator, START
+from v43_private_launch import (DirectReply, LaunchJournal, LaunchPermit, Preflight,
+    launch_once, make_preflight_reader)
+from v43_restore_gate import RestoreHeld
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.journal = LaunchJournal(self.root)
+        self.c = Coordinator()
+        self.run = next(r for r in self.c.runs if r.job.phase == "seed")
+        self.job = self.run.job
+        self.now = START + timedelta(milliseconds=300)
+        self.calls = []
+        self.permit = self.make_permit(self.job)
+        self.ok = DirectReply(200, json.dumps({"name": self.run.execution,
+                              "id": self.job.job_id + "/executions/" + self.run.execution}).encode())
+
+    def make_permit(self, job):
+        return LaunchPermit(self.c.sha, self.c.schedule, job.job_id, TENANT,
+                            START + timedelta(seconds=30), self.journal.identity)
+
+    def start(self, **kwargs):
+        values = dict(
+            approved_plan_sha256=self.c.sha, jobs=self.c.jobs,
+            approved_schedule_sha256=self.c.schedule, job=self.job,
+            api_principal_id=self.c.api, expected_tenant_id=TENANT, permit=self.permit,
+            journal=self.journal, read_preflight=lambda j, _: Preflight(j, TENANT, self.now),
+            verified_completed=lambda *_: False, send_start=self.send_start, clock=lambda: self.now)
+        return launch_once(self.c.raw, **{**values, **kwargs})
+
+    def send_start(self, url, headers, deadline):
+        self.calls.append((url, headers, deadline))
+        return self.ok
+
+    def test_durable_original_ack_can_be_read_after_restarting(self):
+        anchor = self.start()
+        self.assertEqual(LaunchJournal(self.root).read_original_start(self.job.job_id), anchor)
+        self.assertEqual(self.calls, [("https://management.azure.com" + self.job.job_id +
+                        "/start?api-version=2025-01-01", {"Content-Type": "application/json"},
+                        self.permit.not_after)])
+        files = list(self.root.iterdir())
+        self.assertEqual({p.suffix for p in files}, {".intent", ".ack"})
+        self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in files))
+        arm = FakeAzure(self.c)
+        arm.starts[self.job.job_id] = anchor
+        self.assertTrue(arm.reader()(self.run).execution_succeeded)
+        with self.assertRaisesRegex(RestoreHeld, "never resubmit"):
+            self.start()
+        self.assertEqual(len(self.calls), 1)
+
+    def test_timeout_or_ack_loss_is_held_across_coordinator_restart(self):
+        def timeout(*args):
+            self.calls.append(args)
+            raise TimeoutError("do not log this input")
+        with self.assertRaisesRegex(RestoreHeld, "do not resubmit") as failure:
+            self.start(send_start=timeout)
+        self.assertNotIn("log this", str(failure.exception))
+        self.assertEqual(len(self.calls), 1)
+        self.assertIsNone(self.journal.read_original_start(self.job.job_id))
+        with self.assertRaisesRegex(RestoreHeld, "never resubmit"):
+            self.start(journal=LaunchJournal(self.root))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unbound_replies_are_not_acks_and_never_permit_retry(self):
+        for response in (DirectReply(202, b""), DirectReply(200, b"{}"),
+            DirectReply(200, b'{"id":"wrong","name":"wrong"}'),
+            DirectReply(200, b'{"id":"a","id":"b","name":"n"}')):
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as directory:
+                journal = LaunchJournal(Path(directory))
+                permit = replace(self.permit, journal_identity=journal.identity)
+                hits = []
+                def send(*_):
+                    hits.append(1)
+                    return response
+                with self.assertRaisesRegex(RestoreHeld, "do not resubmit"):
+                    self.start(send_start=send, journal=journal, permit=permit)
+                self.assertIsNone(journal.read_original_start(self.job.job_id))
+                with self.assertRaisesRegex(RestoreHeld, "never resubmit"):
+                    self.start(send_start=send, journal=journal, permit=permit)
+                self.assertEqual(hits, [1])
+
+    def test_concurrent_operators_dispatch_once(self):
+        def run():
+            try:
+                return self.start()
+            except RestoreHeld:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            a,b = executor.submit(run), executor.submit(run)
+            self.assertEqual(sum(value is not None for value in (a.result(),b.result())),1)
+        self.assertEqual(len(self.calls),1)
+
+    def test_stale_changed_preflight_and_new_journal_never_dispatch(self):
+        for observed in (
+            Preflight(self.job, "wrong", self.now),
+            Preflight(replace(self.job, image=self.job.image[:-1]+"4"), TENANT, self.now),
+            Preflight(self.job, TENANT, START-timedelta(seconds=31)),
+            Preflight(self.job, TENANT, self.now + timedelta(seconds=1)),
+        ):
+            with self.subTest(observed=observed), self.assertRaisesRegex(RestoreHeld, "preflight"):
+                self.start(read_preflight=lambda *_: observed)
+        with tempfile.TemporaryDirectory() as other:
+            with self.assertRaisesRegex(RestoreHeld, "approval"):
+                self.start(journal=LaunchJournal(Path(other)))
+        self.assertFalse(self.calls)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_unfinished_earlier_wave_and_deadline_never_dispatch(self):
+        late = next(j for j in self.c.jobs if j.phase == "inside")
+        with self.assertRaisesRegex(RestoreHeld, "earlier wave"):
+            self.start(job=late, permit=self.make_permit(late))
+        self.now = self.permit.not_after
+        with self.assertRaisesRegex(RestoreHeld, "deadline"):
+            self.start()
+        self.assertFalse(self.calls)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_late_direct_response_keeps_intent_not_ack(self):
+        def late(*args):
+            self.now = self.permit.not_after
+            return self.send_start(*args)
+        with self.assertRaisesRegex(RestoreHeld, "do not resubmit"):
+            self.start(send_start=late)
+        self.assertEqual(len(self.calls),1)
+        self.assertIsNone(self.journal.read_original_start(self.job.job_id))
+        self.assertEqual([p.suffix for p in self.root.iterdir()], [".intent"])
+
+    def arm_preflight(self, arm, **overrides):
+        args = dict(tenant=TENANT, api_principal_id=self.c.api, plan_sha256=self.c.sha,
+                    schedule_sha256=self.c.schedule, opened=START, call_json=arm.read,
+                    read_account=lambda sub, _: {"id":sub,"tenantId":TENANT},
+                    prove_topology=lambda j,_:j==self.job, clock=lambda:self.now)
+        return make_preflight_reader(**{**args,**overrides})
+
+    def test_preflight_reads_exact_azure_shape_before_dispatch(self):
+        arm = FakeAzure(self.c)
+        arm.arm[self.job.job_id + "/executions"] = {"value":[]}
+        def send(*args):
+            self.assertEqual(len(arm.read_calls),4)
+            self.assertFalse(arm.log_calls)
+            return self.send_start(*args)
+        anchor = self.start(send_start=send,read_preflight=self.arm_preflight(arm))
+        self.assertEqual(anchor.execution_id.rsplit("/",1)[-1], self.run.execution)
+
+    def test_actual_metadata_drift_or_existing_execution_blocks_before_claim(self):
+        for which in ("digest", "command", "identity", "topology", "execution", "paged", "tenant"):
+            with self.subTest(which=which):
+                arm = FakeAzure(self.c)
+                executions = self.job.job_id+"/executions"
+                if which != "execution":
+                    arm.arm[executions] = {"value":[]}
+                else:
+                    self.now = START+timedelta(seconds=6)
+                job = arm.arm[self.job.job_id]
+                container = job["properties"]["template"]["containers"][0]
+                options = {}
+                if which == "digest":
+                    container["image"] = container["image"][:-1]+"3"
+                if which == "command":
+                    container["command"] = ["different-command"]
+                if which == "identity":
+                    job["identity"]["userAssignedIdentities"] = {}
+                if which == "topology":
+                    options["prove_topology"] = lambda *_:False
+                if which == "paged":
+                    arm.arm[executions]["nextLink"] = "unexpected"
+                if which == "tenant":
+                    options["read_account"] = lambda sub,_:{"id":sub,"tenantId":"wrong"}
+                with self.assertRaises(RestoreHeld):
+                    self.start(read_preflight=self.arm_preflight(arm,**options))
+        self.assertFalse(self.calls)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_failed_run_before_the_window_still_blocks_start(self):
+        arm = FakeAzure(self.c)
+        old = arm.arm[self.job.job_id+"/executions"]["value"][0]
+        old["properties"].update(status="Failed",
+             startTime=(START-timedelta(hours=1)).isoformat(),
+             endTime=(START-timedelta(minutes=59)).isoformat())
+        with self.assertRaisesRegex(RestoreHeld, "complete history"):
+            self.start(read_preflight=self.arm_preflight(arm))
+        self.assertFalse(self.calls)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_missing_durable_claim_never_dispatches(self):
+        class BrokenJournal(LaunchJournal):
+            def claim(self, *_):
+                raise OSError("disk full")
+        with self.assertRaisesRegex(RestoreHeld, "could not durably reserve"):
+            self.start(journal=BrokenJournal(self.root))
+        self.assertFalse(self.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

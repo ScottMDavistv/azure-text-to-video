@@ -1,0 +1,267 @@
+"""Coordinator start contract. No credentials, CLI, network transport, or live entry point."""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+from uuid import uuid4
+
+from v43_private_arm_readback import (StartAnchor, _APP_VERSION, _execution_history, _id,
+    _time_from_arm, _verify_job_definition, get_args)
+from v43_private_collect import _index
+from v43_private_named import JobPin, _PHASES, _schedule
+from v43_restore_gate import RestoreHeld, _object
+
+_ACK_KEYS = {"job_id", "execution_id", "plan_sha256", "schedule_sha256", "sent_at", "acknowledged_at"}
+_HEX = re.compile(r"[0-9a-f]{64}")
+_EXEC = re.compile(r"[a-z0-9][a-z0-9-]{0,127}")
+
+
+@dataclass(frozen=True, slots=True)
+class LaunchPermit:
+    """Copy from the verified operator approval; never construct from runner logs."""
+    plan_sha256: str
+    schedule_sha256: str
+    job_id: str
+    tenant_id: str
+    not_after: datetime
+    journal_identity: tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class Preflight:
+    """Trusted readback: exact job including template/identity, network, no prior run."""
+    job: JobPin
+    tenant_id: str
+    observed_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class DirectReply:
+    status: int
+    body: bytes
+
+
+def _encode(data):
+    return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+
+
+def _utc(value):
+    return isinstance(value, datetime) and value.utcoffset() == timedelta(0)
+
+
+def _execution(value, job_id, name=None):
+    if not isinstance(value, str) or "/" not in value:
+        raise RestoreHeld("start acknowledgment lacks the exact execution ID")
+    leaf = value.rsplit("/", 1)[-1]
+    if (not _EXEC.fullmatch(leaf) or not leaf.startswith(job_id.rsplit("/", 1)[-1] + "-") or
+            not _id(value, job_id + "/executions/" + leaf) or (name is not None and leaf != name)):
+        raise RestoreHeld("start response is not bound to the exact job execution")
+    return job_id + "/executions/" + leaf
+
+
+class LaunchJournal:
+    """Use a private, o+rw directory on a durable local filesystem, not a share.
+
+    The trusted coordinator pins the directory for the window. The job ID
+    is the lock key, independent of any version of the plan/schedule.
+    """
+
+    def __init__(self, root: Path):
+        if not root.is_absolute():
+            raise RestoreHeld("launcher journal needs an absolute private directory")
+        self.root = root
+        self.identity = None
+        fd = self._open()
+        try:
+            info = os.fstat(fd)
+            self.identity = info.st_dev, info.st_ino
+        finally:
+            os.close(fd)
+
+    def _open(self):
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        info = os.fstat(fd)
+        if (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700 or
+                (self.identity is not None and self.identity != (info.st_dev, info.st_ino))):
+            os.close(fd)
+            raise RestoreHeld("launcher journal must be owned by the coordinator and private")
+        return fd
+
+    @staticmethod
+    def _key(job_id):
+        return hashlib.sha256(job_id.casefold().encode("ascii")).hexdigest()
+
+    @staticmethod
+    def _write(dirfd, name, data):
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=dirfd)
+        with os.fdopen(fd, "wb") as out:
+            out.write(_encode(data))
+            out.flush()
+            os.fsync(out.fileno())
+
+    @staticmethod
+    def _read(dirfd, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_size > 4096:
+                raise RestoreHeld("launcher journal entry is unsafe")
+            raw = stream.read(4097)
+            if len(raw) > 4096:
+                raise RestoreHeld("launcher journal entry is too large")
+            return _object(raw)
+
+    def claim(self, permit, sent_at):
+        dirfd = self._open()
+        try:
+            self._write(dirfd, self._key(permit.job_id) + ".intent", {
+                "job_id": permit.job_id, "plan_sha256": permit.plan_sha256,
+                "schedule_sha256": permit.schedule_sha256, "sent_at": sent_at.isoformat(),
+            })
+            os.fsync(dirfd)
+        except FileExistsError:
+            raise RestoreHeld("a first start is already recorded; never resubmit") from None
+        finally:
+            os.close(dirfd)
+
+    def acknowledge(self, anchor):
+        dirfd = self._open()
+        key = self._key(anchor.job_id)
+        pending = key + "." + uuid4().hex + ".pending"
+        try:
+            data = {**asdict(anchor), "sent_at": anchor.sent_at.isoformat(),
+                    "acknowledged_at": anchor.acknowledged_at.isoformat()}
+            intent = self._read(dirfd, key + ".intent")
+            if intent != {k: data[k] for k in _ACK_KEYS - {"execution_id", "acknowledged_at"}}:
+                raise RestoreHeld("start acknowledgment conflicts with first intent")
+            self._write(dirfd, pending, data)
+            os.link(pending, key + ".ack", src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
+            os.fsync(dirfd)
+            os.unlink(pending, dir_fd=dirfd)
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+
+    def read_original_start(self, job_id):
+        dirfd = self._open()
+        key = self._key(job_id)
+        try:
+            row = self._read(dirfd, key + ".ack")
+            intent = self._read(dirfd, key + ".intent")
+        except FileNotFoundError:
+            return None
+        finally:
+            os.close(dirfd)
+        if (set(row) != _ACK_KEYS or not _id(row["job_id"], job_id) or
+                any(type(row[k]) is not str or not _HEX.fullmatch(row[k])
+                    for k in ("plan_sha256", "schedule_sha256")) or
+                intent != {k: row[k] for k in _ACK_KEYS - {"execution_id", "acknowledged_at"}}):
+            raise RestoreHeld("launcher journal acknowledgment not bound to intent")
+        sent, ack = _time_from_arm(row["sent_at"]), _time_from_arm(row["acknowledged_at"])
+        if ack < sent:
+            raise RestoreHeld("launcher journal times out of order")
+        return StartAnchor(row["job_id"], _execution(row["execution_id"], job_id),
+                           row["plan_sha256"], row["schedule_sha256"], sent, ack)
+
+
+def make_preflight_reader(*, tenant, api_principal_id, plan_sha256, schedule_sha256,
+                          opened, read_account, prove_topology, call_json, clock):
+    """Exact reusable prestart readback; injected read-only transports, no live binding."""
+    def preflight(job, deadline):
+        def now():
+            when = clock()
+            if not all(_utc(t) for t in (when, opened, deadline)) or not opened < when < deadline:
+                raise RestoreHeld("preflight deadline reached")
+            return when
+
+        def json_call(command):
+            now()
+            result = call_json(command, deadline)
+            now()
+            return result
+
+        sub = job.job_id.split("/")[2]
+        now()
+        account = read_account(sub, deadline)
+        if not isinstance(account, dict) or not _id(account.get("id"), sub) or account.get("tenantId") != tenant:
+            raise RestoreHeld("preflight Azure tenant or subscription drifted")
+        _verify_job_definition(job, expected_tenant_id=tenant, api_principal_id=api_principal_id,
+                               plan_sha256=plan_sha256, schedule_sha256=schedule_sha256, json_call=json_call)
+        if prove_topology(job, deadline) is not True:
+            raise RestoreHeld("independent source topology proof missing")
+        executions = json_call(get_args(job.job_id + "/executions", _APP_VERSION))
+        checked = now()
+        if _execution_history(executions, job.job_id, checked):
+            raise RestoreHeld("exact job already has an execution in its complete history")
+        return Preflight(job, tenant, checked)
+
+    return preflight
+
+
+def launch_once(plan_raw, *, approved_plan_sha256, jobs, approved_schedule_sha256, job,
+                api_principal_id, expected_tenant_id, permit, journal,
+                read_preflight, verified_completed, send_start, clock):
+    """One dispatch through an injected client; this repository only supplies simulations.
+
+    The caller supplies independently verified tenant/preflight/completion facts.
+    The transport must enforce the deadline, no redirects/retries, and return
+    the direct response only. An ambiguous response (including generic 202)
+    remains held; no execution-list inference or repeat POST is allowed.
+    """
+    index, opened, stop = _index(plan_raw, approved_plan_sha256, api_principal_id)
+    pins = _schedule(jobs, index, approved_schedule_sha256)
+    if (job not in pins or not isinstance(permit, LaunchPermit) or
+            permit.plan_sha256 != approved_plan_sha256 or permit.schedule_sha256 != approved_schedule_sha256 or
+            permit.job_id != job.job_id or permit.tenant_id != expected_tenant_id or
+            not isinstance(journal, LaunchJournal) or permit.journal_identity != journal.identity or
+            not isinstance(expected_tenant_id, str) or
+            not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", expected_tenant_id) or
+            not _utc(permit.not_after) or not opened < permit.not_after <= stop):
+        raise RestoreHeld("no exact, in-window start approval")
+    until = permit.not_after
+
+    def guard():
+        t = clock()
+        if not _utc(t) or not opened < t < until:
+            raise RestoreHeld("start deadline reached")
+        return t
+
+    guard()
+    for prior in pins:
+        if _PHASES[prior.phase] < _PHASES[job.phase] and verified_completed(prior, until) is not True:
+            raise RestoreHeld("earlier wave has not been independently verified")
+    observed = read_preflight(job, until)
+    sent_at = guard()
+    if (not isinstance(observed, Preflight) or observed.job != job or
+            observed.tenant_id != expected_tenant_id or not _utc(observed.observed_at) or
+            not opened < observed.observed_at <= sent_at or sent_at - observed.observed_at > timedelta(seconds=30)):
+        raise RestoreHeld("exact job preflight missing, stale, or changed")
+    try:
+        journal.claim(permit, sent_at)
+    except OSError:
+        raise RestoreHeld("could not durably reserve the first start") from None
+    # No override body. Never let the transport select the target or execution.
+    url = "https://management.azure.com" + job.job_id + "/start?api-version=" + _APP_VERSION
+    try:
+        guard()
+        response = send_start(url, {"Content-Type": "application/json"}, until)
+        acked_at = guard()
+        if (not isinstance(response, DirectReply) or response.status != 200 or
+                not isinstance(response.body, bytes) or not 1 <= len(response.body) <= 4096 or acked_at < sent_at):
+            raise RestoreHeld("no exact direct acknowledgment")
+        ack = _object(response.body)
+        if set(ack) != {"name", "id"} or type(ack["name"]) is not str:
+            raise RestoreHeld("no exact direct acknowledgment")
+        execution = _execution(ack["id"], job.job_id, name=ack["name"])
+        anchor = StartAnchor(job.job_id, execution, approved_plan_sha256, approved_schedule_sha256, sent_at, acked_at)
+        journal.acknowledge(anchor)
+        return anchor
+    except Exception:
+        raise RestoreHeld("first start uncertain or not recorded; do not resubmit") from None
