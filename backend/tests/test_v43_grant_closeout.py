@@ -2,11 +2,15 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+from pathlib import Path
 import shutil
+import sys
 from uuid import UUID
 
 import pytest
 
+# CI puts only backend on PYTHONPATH; the offline checkers live in scripts.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from v43_grant_closeout import expected_window_grants, verify_grant_closeout_checkpoint
 from v43_restore_gate import RestoreHeld
 from v43_window_order import FORWARD
