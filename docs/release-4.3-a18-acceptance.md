@@ -118,8 +118,12 @@ denial evidence privately. A missing result is a hold, never a resubmit.
    fixed loopback GETs: API health, project refusal through the Studio proxy,
    and legacy refusal directly at the API. Bind the actual offline mutation
    rehearsal, the exact source tree, and the verified drain for this attempt.
-   The collector does not start or stop services. Its process reader and the
-   actual switch/restore actions still require an integrated rehearsal.
+   The read-only WSL reader ties both listening sockets to the launcher’s
+   exact process pins and independently checks the tracked source bytes. It
+   refuses an extra/non-loopback listener, identity drift, unverified local
+   writer inventory or a configuration override. Its disposable Linux
+   integration test does not certify the real Windows/WSL launcher, actual
+   route switch, or live writer inventory. Rehearse those separately.
 4. Verify private evidence is recoverable before closing temporary access.
    Remove only the exact temporary role assignments authorized for the
    window, with fresh ownership proof and exact-ID not-found read-back.
