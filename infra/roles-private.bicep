@@ -35,7 +35,8 @@ param assignmentNames object
 var windowContainerName = 'r4w-${runId}'
 var windowTableName = 'R4w${runId}'
 var windowQueueName = 'r4w-${runId}'
-var isWindow = resourceGroup().name == windowResourceGroupName
+func stripHex(text string) string => reduce(range(0, 16), text, (acc, i) => replace(acc, substring('0123456789abcdef', i, 1), ''))
+var isWindow = resourceGroup().name == windowResourceGroupName && empty(stripHex(runId))
 
 // Built-in role definition IDs.
 var blobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
@@ -45,7 +46,8 @@ var queueMessageSender = 'c6a89b2d-59bc-44d0-9896-0f6e12d7b80a'
 // The worker renews message visibility (update_message) while rendering, which
 // needs messages/write; Message Processor lacks it. Scoped to the window queue.
 var queueDataContributor = '974c5e8b-45b9-4653-ba55-5f855dd0fb88'
-var acrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+var repositoryReader = 'b93aa761-3e63-49ed-ac28-beffa264f7ac'
+func readCondition(repo string) string => '((!(ActionMatches{\'Microsoft.ContainerRegistry/registries/repositories/content/read\'}) AND !(ActionMatches{\'Microsoft.ContainerRegistry/registries/repositories/metadata/read\'})) OR (@Request[Microsoft.ContainerRegistry/registries/repositories:name] StringEqualsIgnoreCase \'${repo}\'))'
 
 resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = {
   name: registryName
@@ -149,7 +151,9 @@ resource apiPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (isWi
   properties: {
     principalId: apiIdentity.properties.principalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', repositoryReader)
+    conditionVersion: '2.0'
+    condition: readCondition('v43/${runId}/api')
     description: 'R4 A18 run ${runId} apiAcrPull'
   }
 }
@@ -160,7 +164,9 @@ resource workerPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (i
   properties: {
     principalId: workerIdentity.properties.principalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', repositoryReader)
+    conditionVersion: '2.0'
+    condition: readCondition('v43/${runId}/worker')
     description: 'R4 A18 run ${runId} workerAcrPull'
   }
 }

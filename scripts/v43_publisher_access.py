@@ -1,9 +1,10 @@
 """Plan and compare A18 registry access offline. Does not grant or revoke access."""
 import hashlib
 import re
+from datetime import timedelta
 from uuid import UUID
 
-from v43_restore_gate import RestoreHeld, _object
+from v43_restore_gate import RestoreHeld, _object, _time
 from v43_window_target import parse_target
 
 _READ = "b93aa761-3e63-49ed-ac28-beffa264f7ac"
@@ -68,10 +69,12 @@ def plan_publisher_access(target_raw, plan_raw):
         aid, pid = _id(item["assignmentId"]), _id(item["principalId"])
         writer = purpose == "publisher"
         repositories = (names["api"], names["worker"]) if writer else (names[purpose],)
+        key = "publisherAcrWrite" if writer else f"{purpose}AcrPull"
         grants.append({"id": f"{scope}/providers/Microsoft.Authorization/roleAssignments/{aid}",
                        "scope": scope, "principalId": pid,
                        "roleDefinitionId": role_prefix + (_WRITE if writer else _READ),
-                       "conditionVersion": "2.0", "condition": _condition(repositories, writer=writer)})
+                       "conditionVersion": "2.0", "condition": _condition(repositories, writer=writer),
+                       "description": f"R4 A18 run {run} {key}"})
     if any(len({g[k] for g in grants}) != len(grants) for k in ("id", "principalId")):
         raise RestoreHeld("the publisher, API and worker cannot share a principal or assignment")
     return {"status": "offline_publisher_access_plan", "registryId": scope,
@@ -103,3 +106,32 @@ def verify_publisher_access(target_raw, plan_raw, capture_raw):
         raise RestoreHeld("effective registry grants include missing, broad or unrelated access")
     return {"status": "publisher_access_evidence_matched_offline", "writesAuthorized": False,
             "evidenceSha256": hashlib.sha256(capture_raw).hexdigest()}
+
+
+def verify_registry_grant_closeout(target_raw, plan_raw, capture_raw, *, now):
+    """Match fresh ownership and per-ID 404 responses from a trusted collector.
+
+    This reducer does not remove anything. It covers only the publisher/API/
+    worker ACR grant subset, not all A18 roles or staging registry tokens.
+    """
+    expected = plan_publisher_access(target_raw, plan_raw)["expectedAssignments"]
+    report = _object(capture_raw)
+    rows = report.get("closures")
+    if (report.get("planSha256") != hashlib.sha256(plan_raw).hexdigest() or
+            now.utcoffset() != timedelta(0) or type(rows) is not list or len(rows) != len(expected)):
+        raise RestoreHeld("registry grant closeout is missing or from another window")
+    for grant in expected:
+        matches = [row for row in rows if type(row) is dict and row.get("id") == grant["id"]]
+        if len(matches) != 1:
+            raise RestoreHeld("each exact registry assignment needs one closure")
+        row = matches[0]
+        if (row.get("ownership") != grant or row.get("ownershipStatus") != 200 or
+                row.get("finalStatus") != 404 or row.get("finalCode") != "RoleAssignmentNotFound"):
+            raise RestoreHeld("fresh exact ownership and role-assignment 404 are both required")
+        owned, sent, seen = (_time(row.get(key)) for key in
+                             ("ownershipAtUtc", "removalDispatchedAtUtc", "finalObservedAtUtc"))
+        freshness = timedelta(seconds=60)
+        if not owned < sent < seen <= now or sent - owned > freshness or now - seen > freshness:
+            raise RestoreHeld("registry grant closeout is out of sequence or stale")
+    return {"status": "registry_grant_subset_closed_offline", "writesAuthorized": False,
+            "reopenAuthorized": False, "evidenceSha256": hashlib.sha256(capture_raw).hexdigest()}

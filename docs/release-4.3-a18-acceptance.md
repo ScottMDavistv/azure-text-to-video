@@ -103,6 +103,12 @@ new private-path reducer consumes validated captures, not self-reported
 assertions. The live capture adapter, full route switch/restore coordinator,
 and exact grants plan still need to be wired and independently verified.
 
+The old grant checker requires unconditioned legacy ACR grants. It intentionally
+cannot authorize removal of the three new conditioned A18 registry assignments.
+Do not use it for those grants. Before any live apply, pin and rehearse a v4.3
+closure path with fresh ownership, the exact condition and marker, and exact-ID
+404 read-back. Failed, ambiguous or incomplete grant closure must hold.
+
 ## Cutover and synthetic Studio walkthrough
 
 After all five pre-cutover checks pass, fence the 4.1 writers and account for

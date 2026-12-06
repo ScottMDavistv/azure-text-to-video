@@ -25,7 +25,7 @@ var scope = 'r4w-${runId}'
 func nonHex(v string) string => reduce(range(0, 16), v, (acc, idx) => replace(acc, substring('0123456789abcdef', idx, 1), ''))
 var parts = split(apiImage, '@sha256:')
 var digest = last(parts)
-var digestValid = length(digest) == 64 && length(parts) == 2 && first(parts) == '${registryServer}/textvideo-api'
+var digestValid = length(digest) == 64 && length(parts) == 2 && first(parts) == '${registryServer}/v43/${runId}/api'
 var scopeBound = resourceGroup().name == 'rg-textvideo-r4-window'
 var inputOk = scopeBound && length(runId) == 12 && empty(nonHex(runId)) && digestValid && empty(nonHex(digest))
 var ownerForCheck = empty(ownerIngressIp) ? '192.0.2.1' : ownerIngressIp

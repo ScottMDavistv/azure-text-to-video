@@ -62,3 +62,31 @@ class TestPublisherAccess(unittest.TestCase):
         for change in changes:
             with self.subTest(change=change), self.assertRaises(RestoreHeld):
                 verify_publisher_access(self.target, raw(self.plan), raw(self.capture | change))
+
+    def test_closeout_matches_only_exact_fresh_owned_ids_and_never_reopens(self):
+        from datetime import datetime, timezone
+        from v43_publisher_access import verify_registry_grant_closeout
+
+        now = datetime(2026, 12, 6, 15, 1, tzinfo=timezone.utc)
+        closures = [
+            {"id": grant["id"], "ownership": grant, "ownershipStatus": 200,
+             "ownershipAtUtc": "2026-12-06T15:00:40Z",
+             "removalDispatchedAtUtc": "2026-12-06T15:00:45Z",
+             "finalObservedAtUtc": "2026-12-06T15:00:50Z",
+             "finalStatus": 404, "finalCode": "RoleAssignmentNotFound"}
+            for grant in self.planned["expectedAssignments"]
+        ]
+        report = {"planSha256": self.capture["planSha256"], "closures": closures}
+
+        def verify_capture(packet):
+            return verify_registry_grant_closeout(self.target, raw(self.plan), raw(packet), now=now)
+
+        result = verify_capture(report)
+        self.assertEqual(result["status"], "registry_grant_subset_closed_offline")
+        self.assertFalse(result["reopenAuthorized"])
+        for change in ({"id": "/wrong"}, {"ownership": closures[0]["ownership"] | {"description": "other"}},
+                       {"finalStatus": 403}, {"finalCode": "ResourceGroupNotFound"},
+                       {"ownershipAtUtc": "2026-12-06T14:00:00Z"},
+                       {"finalObservedAtUtc": "2026-12-06T15:00:44Z"}):
+            with self.subTest(change=change), self.assertRaises(RestoreHeld):
+                verify_capture(report | {"closures": [closures[0] | change, *closures[1:]]})

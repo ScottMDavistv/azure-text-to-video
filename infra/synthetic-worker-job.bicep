@@ -24,11 +24,11 @@ param windowEndUtc string
 @allowed(['caj-textvideo-synthetic-priv'])
 param workerJobName string = 'caj-textvideo-synthetic-priv'
 
-@description('Synthetic worker identity from roles-private.bicep (queue processor, video blob, jobs table, AcrPull only)')
+@description('Synthetic worker identity from roles-private.bicep (queue processor, video blob, jobs table, and repository-scoped registry read)')
 @allowed(['id-textvideo-synthetic-worker'])
 param identityName string = 'id-textvideo-synthetic-worker'
 
-@description('Worker image pinned by digest: <registry>/textvideo-worker@sha256:<64 hex>')
+@description('Worker image pinned by digest: <registry>/v43/<run-id>/worker@sha256:<64 hex>')
 param workerImage string
 
 @description('Registry login server holding workerImage')
@@ -53,7 +53,7 @@ var videoContainerName = 'r4w-${a18RunId}'
 var syntheticQueueName = 'r4w-${a18RunId}'
 
 
-var imagePrefix = '${registryServer}/textvideo-worker@sha256:'
+var imagePrefix = '${registryServer}/v43/${a18RunId}/worker@sha256:'
 var imageDigest = last(split(workerImage, '@sha256:'))
 var imageDigestNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(imageDigest, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
 var imageIsPinned = resourceGroup().name == 'rg-textvideo-r4-window' && endsWith(registryServer, '.azurecr.io') && workerImage == '${imagePrefix}${imageDigest}' && length(imageDigest) == 64 && empty(imageDigestNonHex)

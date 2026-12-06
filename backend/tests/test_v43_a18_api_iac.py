@@ -8,12 +8,13 @@ import pytest
 INFRA = Path(__file__).resolve().parents[2] / "infra"
 pytestmark = pytest.mark.skipif(not shutil.which("bicep"), reason="Bicep CLI unavailable")
 REGISTRY = "acrtextvideo1794671698.azurecr.io"
+RUN = "0123456789ab"
 PARAM = {
-    "runId": "0123456789ab",
+    "runId": RUN,
     "windowEndUtc": "2026-12-06T21:00:00Z",
     "storageAccountName": "sttextvideo1794671698",
     "registryServer": REGISTRY,
-    "apiImage": REGISTRY + "/textvideo-api@sha256:" + "f" * 64,
+    "apiImage": REGISTRY + f"/v43/{RUN}/api@sha256:" + "f" * 64,
     "entraTenantId": "11111111-1111-4111-8111-111111111111",
     "apiClientId": "22222222-2222-4222-8222-222222222222",
 }

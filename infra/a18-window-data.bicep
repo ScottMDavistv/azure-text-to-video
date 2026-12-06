@@ -73,14 +73,16 @@ resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = if (validWindow) {
   }
 }
 
-resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = if (validWindow) {
+resource registry 'Microsoft.ContainerRegistry/registries@2025-11-01' = if (validWindow) {
   name: registryName
   location: location
   tags: tags
   sku: { name: 'Premium' }
   properties: {
     adminUserEnabled: false
-    // Anonymous pull must read back disabled; no public network route is configured.
+    anonymousPullEnabled: false
+    roleAssignmentMode: 'AbacRepositoryPermissions'
+    policies: { azureADAuthenticationAsArmPolicy: { status: 'enabled' } }
     publicNetworkAccess: 'Disabled'
     networkRuleBypassOptions: 'None'
     dataEndpointEnabled: true
