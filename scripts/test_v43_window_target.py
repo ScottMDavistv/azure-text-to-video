@@ -14,6 +14,7 @@ VALID = {
     "subscriptionId": "22222222-2222-4222-8222-222222222222",
     "location": "eastus",
     "baselineResourceGroup": "rg-old",
+    "baselineKind": "azure-app",
     "windowResourceGroup": "rg-window",
     "baselineApi": "api-old",
     "baselineEnvironment": "env-old",
@@ -42,6 +43,21 @@ class TestWindowTarget(unittest.TestCase):
                             ("", VALID["subscriptionId"])):
             with self.subTest(tenant=tenant, sub=sub), self.assertRaises(TargetError):
                 verify_account(target, tenant_id=tenant, subscription_id=sub)
+
+    def test_local_rollback_is_explicit_and_never_substitutes_an_azure_app(self):
+        local = {k: v for k, v in VALID.items() if k not in {"baselineApi", "baselineEnvironment"}}
+        local.update(baselineKind="local-wsl", baselineApiOrigin="http://127.0.0.1:8000",
+                     baselineStudioOrigin="http://localhost:5173", baselineTree="a" * 40)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "target.json"
+            path.write_text(json.dumps(local))
+            receipt = target_receipt(path)
+        self.assertNotIn("baselineApiId", receipt)
+        self.assertEqual(receipt["baselineTree"], "a" * 40)
+        for changes in ({"baselineApi": "old-azure-api"}, {"baselineApiOrigin": "http://localhost:8000"},
+                        {"baselineTree": "main"}, {"baselineKind": "implicit"}):
+            with self.assertRaises(TargetError):
+                parse_target(json.dumps(local | changes).encode())
 
     def test_invalid_values_hold(self):
         for changes in (

@@ -18,10 +18,13 @@ class TargetError(ValueError):
     """An incomplete, ambiguous or mismatched target must hold the window."""
 
 
-_FIELDS = {
+_COMMON_FIELDS = {
     "tenantId", "subscriptionId", "location", "baselineResourceGroup",
-    "windowResourceGroup", "baselineApi", "baselineEnvironment",
-    "windowEnvironment", "studioProjectId",
+    "windowResourceGroup", "baselineKind", "windowEnvironment", "studioProjectId",
+}
+_BASELINE_FIELDS = {
+    "azure-app": {"baselineApi", "baselineEnvironment"},
+    "local-wsl": {"baselineApiOrigin", "baselineStudioOrigin", "baselineTree"},
 }
 _RG = re.compile(r"[a-z0-9][a-z0-9_.()-]{0,89}", re.ASCII)
 _APP = re.compile(r"[a-z][a-z0-9-]{0,30}[a-z0-9]", re.ASCII)
@@ -53,7 +56,10 @@ def parse_target(raw: bytes) -> dict[str, str]:
         target = json.loads(raw.decode("utf-8"), object_pairs_hook=_object)
     except (UnicodeError, json.JSONDecodeError, RecursionError) as exc:
         raise TargetError("invalid target JSON") from exc
-    if type(target) is not dict or set(target) != _FIELDS:
+    if type(target) is not dict or type(target.get("baselineKind")) is not str:
+        raise TargetError("explicit rollback target is required")
+    baseline = _BASELINE_FIELDS.get(target["baselineKind"])
+    if baseline is None or set(target) != _COMMON_FIELDS | baseline:
         raise TargetError("unexpected or missing target fields")
     if not all(type(value) is str for value in target.values()):
         raise TargetError("target fields must be strings")
@@ -68,12 +74,18 @@ def parse_target(raw: bytes) -> dict[str, str]:
             raise TargetError("invalid resource group")
     if target["baselineResourceGroup"] == target["windowResourceGroup"]:
         raise TargetError("baseline and window resource groups must differ")
-    for field in ("baselineApi", "baselineEnvironment", "windowEnvironment"):
+    app_fields = ("baselineApi", "baselineEnvironment", "windowEnvironment") if target["baselineKind"] == "azure-app" else ("windowEnvironment",)
+    for field in app_fields:
         value = target[field]
         if not _APP.fullmatch(value) or "--" in value:
             raise TargetError("invalid workload or environment name")
-    if target["baselineEnvironment"] == target["windowEnvironment"]:
-        raise TargetError("baseline and window environments must differ")
+    if target["baselineKind"] == "azure-app":
+        if target["baselineEnvironment"] == target["windowEnvironment"]:
+            raise TargetError("baseline and window environments must differ")
+    elif (target["baselineApiOrigin"] != "http://127.0.0.1:8000" or
+          target["baselineStudioOrigin"] != "http://localhost:5173" or
+          not re.fullmatch(r"[0-9a-f]{40}", target["baselineTree"], re.ASCII)):
+        raise TargetError("local rollback route or source tree is not pinned")
     return target
 
 
@@ -89,10 +101,15 @@ def target_receipt(path: Path) -> dict[str, str]:
     scope = "/subscriptions/" + target["subscriptionId"] + "/resourceGroups/"
     old = scope + target["baselineResourceGroup"] + "/providers/Microsoft.App/"
     new = scope + target["windowResourceGroup"] + "/providers/Microsoft.App/"
-    return {
+    receipt = {
         "status": "offline_target_parsed",
         "targetSha256": hashlib.sha256(raw).hexdigest(),
-        "baselineApiId": old + "containerApps/" + target["baselineApi"],
-        "baselineEnvironmentId": old + "managedEnvironments/" + target["baselineEnvironment"],
+        "baselineKind": target["baselineKind"],
         "windowEnvironmentId": new + "managedEnvironments/" + target["windowEnvironment"],
     }
+    if target["baselineKind"] == "azure-app":
+        receipt["baselineApiId"] = old + "containerApps/" + target["baselineApi"]
+        receipt["baselineEnvironmentId"] = old + "managedEnvironments/" + target["baselineEnvironment"]
+    else:
+        receipt.update({field: target[field] for field in _BASELINE_FIELDS["local-wsl"]})
+    return receipt
