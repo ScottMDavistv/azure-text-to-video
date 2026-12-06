@@ -58,6 +58,17 @@ credential-free. Use distinct identities and a new set of data fixtures.
 | ACR | Intended identities pull the approved digest through the private path; bind manifest and layer evidence | Same access outside the permitted path and using a wrong identity |
 
 Prove DNS and the actual peer against the linked endpoint, not just a lookup.
+Blob, Table and Queue each need their own normal service hostname and
+separate private endpoint evidence from the workload. On each negative, change
+only one thing: origin with the same verified identity, or verified identity
+while remaining inside. Retain the service status and bounded sanitized
+denial reason, never a token, raw response body, or secret value. A bare
+403 does not distinguish network denial from missing permission, and
+unrecognized reason codes hold. The negative ACR and Vault probes must still
+address the same requested digest or exact dummy-secret version as the
+positive. Do not export a managed-identity token to emulate the outside
+source; hold if the authorized outside context cannot prove the same identity.
+
 Do not change network access on shared storage, Key Vault, or ACR if it could
 break 4.1 while staging. Separate test rows are not a network boundary by
 themselves. If the dependency cannot demonstrate an outside denial without

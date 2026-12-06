@@ -8,23 +8,27 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from v43_private_paths import REQUIRED, verify_private_paths
+from v43_private_paths import REQUIRED, denial_evidence, verify_private_paths
 from v43_restore_gate import RestoreHeld
 
 
 def packet():
     planned, results = [], []
     for dep, workload, action, path in sorted(REQUIRED):
+        endpoint = {"blob": "10.31.2.11", "table": "10.31.2.12", "queue": "10.31.2.13"}.get(dep, "10.31.2.5")
+        storage_host = f"a18testaccount.{dep}.core.windows.net" if dep in {"blob", "table", "queue"} else dep + ".test"
         row = {"dependency": dep, "workload": workload, "operation": action, "path": path,
-               "host": "v43-demo.azurecr.io" if dep == "acr" else dep + ".test", "fixtureId": dep + "-this-run",
+               "host": "v43-demo.azurecr.io" if dep == "acr" else storage_host, "fixtureId": dep + "-this-run",
                "principalId": "outside-scope" if path == "wrong-identity" else workload,
                "sourceId": "approved-outside-host" if path == "outside" else "private-probe"}
-        expected = dict(row, denyCode="FixtureForbidden", endpointIp="10.31.2.5")
-        result = dict(row, atUtc="2026-12-06T15:00:30Z", status=200 if path == "inside" else 403)
+        expected = dict(row, endpointIp=endpoint)
+        result = dict(row, atUtc="2026-12-06T15:00:30Z", status=200 if path == "inside" else 403,
+                      bearerPrincipalVerified=True)
         if path != "inside":
-            result["code"] = "FixtureForbidden"
+            result["code"], result["denialReasonCode"] = denial_evidence(dep, path)
+            expected["denyCode"], expected["denyReasonCode"] = denial_evidence(dep, path)
         if path != "outside":
-            result.update(resolvedIp="10.31.2.5", peerIp="10.31.2.5")
+            result.update(resolvedIp=endpoint, peerIp=endpoint)
         else:
             result.update(resolvedIp="4.2.2.2", peerIp="4.2.2.2")
         if dep == "acr":
@@ -40,7 +44,9 @@ def packet():
                               layerTransfer={"host": host, "layerDigest": layer, "bytesTransferred": 32,
                                              "atUtc": "2026-12-06T15:00:25Z"})
         if dep == "vault":
-            expected["versionId"] = result["versionId"] = "one-test-version"
+            expected["versionId"] = result["requestedVersionId"] = "one-test-version"
+            if path == "inside":
+                result["versionId"] = "one-test-version"
         planned.append(expected)
         results.append(result)
     plan = json.dumps({"stagedAtUtc": "2026-12-06T14:59:00Z", "stopForwardAtUtc": "2026-12-06T16:00:00Z",
@@ -75,6 +81,12 @@ def test_all_five_paths_do_not_approve_cutover():
     (("queue", "worker", "receive", "inside"), {"fixtureId": "old-work"}),
     (("vault", "probe", "get-test-secret", "inside"), {"versionId": None}),
     (("vault", "probe", "get-test-secret", "inside"), {"secretValue": "synthetic-canary"}),
+    (("vault", "probe", "get-test-secret", "outside"), {"requestedVersionId": "wrong-version"}),
+    (("vault", "probe", "get-test-secret", "wrong-identity"), {"denialReasonCode": "ForbiddenByConnection"}),
+    (("acr", "api", "pull-pinned-image", "outside"), {"denialReasonCode": "insufficient_repository_scope"}),
+    (("acr", "worker", "pull-pinned-image", "wrong-identity"), {"imageDigest": "sha256:" + "b" * 64}),
+    (("blob", "api", "read", "outside"), {"bearerPrincipalVerified": False}),
+    (("table", "worker", "read", "wrong-identity"), {"denialReasonCode": None}),
 ])
 def test_drift_is_not_a_valid_private_probe(target, change):
     plan, evidence = packet()
@@ -149,3 +161,17 @@ def test_checkpoint_holds_on_unbound_evidence(change):
         args["evidence_raw"] = json.dumps(evidence).encode()
     with pytest.raises(RestoreHeld):
         verify_private_checkpoint(**args)
+
+
+def test_storage_routes_cannot_share_one_endpoint_even_if_plan_and_readback_agree():
+    plan_raw, capture = packet()
+    plan = json.loads(plan_raw)
+    for row in (*plan["operations"], *capture["operations"]):
+        if row["dependency"] == "queue":
+            for field in ("endpointIp", "resolvedIp", "peerIp"):
+                if row.get(field) == "10.31.2.13":
+                    row[field] = "10.31.2.11"
+    plan_raw = json.dumps(plan).encode()
+    capture["planSha256"] = hashlib.sha256(plan_raw).hexdigest()
+    with pytest.raises(RestoreHeld, match="distinct private endpoints"):
+        verify_private_paths(plan_raw, json.dumps(capture).encode(), now=NOW)

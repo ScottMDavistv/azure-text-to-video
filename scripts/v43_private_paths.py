@@ -32,6 +32,37 @@ _IMAGE_SHA = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)
 _PRIVATE_NETWORKS = tuple(ipaddress.IPv4Network(x) for x in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 
+# Codes and bounded reason markers are captured by the service-specific
+# collector, not invented from HTTP status. An unrecognized response holds.
+def denial_evidence(dependency, path):
+    network = path == "outside"
+    if dependency in {"blob", "table", "queue"}:
+        return (("AuthorizationFailure", "public_network_denied") if network else
+                ("AuthorizationPermissionMismatch", "operation_permission_denied"))
+    if dependency == "vault":
+        return ("Forbidden", "ForbiddenByConnection" if network else "ForbiddenByRbac")
+    return "DENIED", "client_ip_not_allowed" if network else "insufficient_repository_scope"
+
+
+def _check_independent_storage_routes(expected):
+    storage_account = None
+    addresses = set()
+    for dep in ("blob", "table", "queue"):
+        rows = [r for k, r in expected.items() if k[0] == dep and k[-1] == "inside"]
+        host, peer = rows[0].get("host"), rows[0].get("endpointIp")
+        match = re.fullmatch(r"([a-z0-9]{3,24})\." + dep + r"\.core\.windows\.net", host, re.ASCII) if type(host) is str else None
+        if (not match or (storage_account is not None and match[1] != storage_account) or
+                any((r.get("host"), r.get("endpointIp")) != (host, peer) for r in rows)):
+            raise RestoreHeld("Blob, Table and Queue each need their own canonical service route")
+        storage_account = match[1]
+        try:
+            addresses.add(_private_ip(peer))
+        except ValueError as exc:
+            raise RestoreHeld("invalid planned storage private endpoint") from exc
+    if len(addresses) != 3:
+        raise RestoreHeld("Blob, Table and Queue require distinct private endpoints")
+
+
 def _private_ip(value):
     if type(value) is not str:
         raise ValueError("expected an IPv4 address in dotted format")
@@ -109,12 +140,15 @@ def verify_private_paths(plan_raw, evidence_raw, *, now):
     if now.utcoffset() != timedelta(0) or not pin_at < observed <= now < stop or now - observed > timedelta(minutes=2):
         raise RestoreHeld("private proof is stale or outside the window")
     want, rows = _index(plan.get("operations")), _index(captured.get("operations"))
+    _check_independent_storage_routes(want)
     for dep, who, op, path in sorted(REQUIRED):
         key = (dep, who, op, path)
         approved, row = want[key], rows[key]
         bind = ("host", "fixtureId", "principalId", "sourceId")
         if not all(isinstance(approved.get(k), str) and approved[k] and approved[k] == row.get(k) for k in bind):
             raise RestoreHeld(f"wrong target, fixture or identity for {dep}/{who}/{op}/{path}")
+        if row.get("bearerPrincipalVerified") is not True:
+            raise RestoreHeld("the exact request principal was not verified")
         operation_time = _time(row.get("atUtc"))
         if not pin_at < operation_time <= observed:
             raise RestoreHeld(f"private proof operation is outside the capture window: {dep}")
@@ -140,6 +174,16 @@ def verify_private_paths(plan_raw, evidence_raw, *, now):
                     raise ValueError
             except (TypeError, ValueError) as exc:
                 raise RestoreHeld("outside denial did not reach the public endpoint") from exc
+        if dep == "acr" and (not isinstance(same_operation.get("imageDigest"), str) or
+                             not _IMAGE_SHA.fullmatch(same_operation["imageDigest"]) or
+                             approved.get("imageDigest") != same_operation["imageDigest"] or
+                             row.get("imageDigest") != same_operation["imageDigest"]):
+            raise RestoreHeld("registry image proof did not address the same pinned image")
+        if dep == "vault" and (not isinstance(same_operation.get("versionId"), str) or
+                               not same_operation["versionId"] or
+                               approved.get("versionId") != same_operation["versionId"] or
+                               row.get("requestedVersionId") != same_operation["versionId"]):
+            raise RestoreHeld("Vault proof did not address the same pinned disposable version")
         status = row.get("status")
         if type(status) is not int:
             raise RestoreHeld(f"{dep} lacks an HTTP response")
@@ -154,9 +198,10 @@ def verify_private_paths(plan_raw, evidence_raw, *, now):
                 raise RestoreHeld("the disposable secret version is not pinned")
         else:
             # A DNS error, timeout, or authentication challenge is not an access denial result.
-            if (status != 403 or row.get("code") != approved.get("denyCode") or
-                    not isinstance(approved.get("denyCode"), str) or not approved["denyCode"]):
-                raise RestoreHeld(f"{dep} did not prove the specified {path} denial")
+            pair = (row.get("code"), row.get("denialReasonCode"))
+            if (status != 403 or pair != (approved.get("denyCode"), approved.get("denyReasonCode")) or
+                    pair != denial_evidence(dep, path)):
+                raise RestoreHeld(f"{dep} did not prove the specified {path} denial reason")
         if "secretValue" in row or "authorization" in row or "token" in row:
             raise RestoreHeld("private evidence must not contain a secret")
     return {"status": "private_path_proof_verified_offline", "planSha256": plan_sha,
