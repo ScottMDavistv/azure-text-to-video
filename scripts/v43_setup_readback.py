@@ -62,8 +62,10 @@ def check_setup(plan_raw, target_raw, expected_plan_sha, *, read=azure_read, dat
 
     def registration(key):
         client = plan[key]
+        fields = ("appId:appId,signInAudience:signInAudience,spa:spa.redirectUris,"
+                  "uris:identifierUris,scopes:api.oauth2PermissionScopes[].{id:id,value:value,isEnabled:isEnabled}")
         result = read(["ad", "app", "show", "--id", client,
-                       "--query", "{appId:appId,signInAudience:signInAudience,spa:spa.redirectUris,uris:identifierUris}"])
+                       "--query", "{" + fields + "}"])
         if result.get("appId") != client or result.get("signInAudience") != "AzureADMyOrg":
             raise SetupHeld("Entra registration did not match the approved application")
         return result
@@ -73,6 +75,13 @@ def check_setup(plan_raw, target_raw, expected_plan_sha, *, read=azure_read, dat
         raise SetupHeld("Studio registration does not have the exact loopback redirect")
     if api.get("uris") != ["api://" + plan["apiClientId"]]:
         raise SetupHeld("API application URI did not match")
+    scopes = api.get("scopes")
+    if type(scopes) is not list or any(type(scope) is not dict for scope in scopes):
+        raise SetupHeld("API delegated permission read-back is missing or malformed")
+    matches = [scope for scope in scopes if scope.get("value") == "access_as_user"]
+    if (len(matches) != 1 or matches[0].get("isEnabled") is not True or
+            not isinstance(matches[0].get("id"), str) or not _uuid(matches[0]["id"])):
+        raise SetupHeld("API delegated access_as_user permission is not uniquely enabled")
 
     scope = ("/subscriptions/" + target["subscriptionId"] + "/resourceGroups/" +
              target["baselineResourceGroup"] + "/providers/Microsoft.Storage/storageAccounts/" +
@@ -89,7 +98,8 @@ def check_setup(plan_raw, target_raw, expected_plan_sha, *, read=azure_read, dat
         raise SetupHeld("Azure account changed during the check")
     return {"status": "baseline_setup_readback", "planSha256": expected_plan_sha,
             "targetSha256": plan["targetSha256"], "writes": 0,
-            "checks": ["account", "registrations", "private-container", "table-read"],
+            "checks": ["account", "registrations", "delegated-scope-configured", "private-container", "table-read"],
+            "effectiveAccessVerified": False, "interactiveSignInVerified": False,
             "liveAccepted": False}
 
 

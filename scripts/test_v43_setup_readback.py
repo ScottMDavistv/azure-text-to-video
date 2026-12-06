@@ -24,7 +24,9 @@ class TestSetupReadback(unittest.TestCase):
         self.spa = {"appId": parsed["studioClientId"], "signInAudience": "AzureADMyOrg",
                     "spa": ["http://localhost:5173"]}
         self.api = {"appId": parsed["apiClientId"], "signInAudience": "AzureADMyOrg",
-                    "uris": ["api://" + parsed["apiClientId"]]}
+                    "uris": ["api://" + parsed["apiClientId"]],
+                    "scopes": [{"id": "99999999-9999-4999-8999-999999999999",
+                                "value": "access_as_user", "isEnabled": True}]}
         scope = "/subscriptions/" + VALID["subscriptionId"] + "/resourceGroups/" + VALID["baselineResourceGroup"]
         self.store = {"id": scope + "/providers/Microsoft.Storage/storageAccounts/demov43", "location": "eastus"}
 
@@ -39,6 +41,8 @@ class TestSetupReadback(unittest.TestCase):
         status = self.check(self.account, self.spa, self.api, self.store, self.account)
         self.assertEqual(status["writes"], 0)
         self.assertFalse(status["liveAccepted"])
+        self.assertFalse(status["effectiveAccessVerified"])
+        self.assertFalse(status["interactiveSignInVerified"])
         self.assertEqual([x.args[0][:2] for x in self.calls],
                          [["account", "show"], ["ad", "app"], ["ad", "app"],
                           ["storage", "account"], ["account", "show"]])
@@ -59,3 +63,12 @@ class TestSetupReadback(unittest.TestCase):
         with self.assertRaises(SetupHeld):
             self.check(sha="0" * 64)
         self.assertEqual(self.calls, [])
+
+    def test_malformed_disabled_or_ambiguous_scope_blocks_storage_reads(self):
+        scope = self.api["scopes"][0]
+        for observed in (None, [None], [], [dict(scope, id="not-a-uuid")],
+                         [dict(scope, isEnabled=1)], [dict(scope, isEnabled=False)], [scope, scope]):
+            with self.subTest(observed=observed), self.assertRaises(SetupHeld):
+                self.check(self.account, self.spa, dict(self.api, scopes=observed))
+            self.assertEqual(len(self.calls), 3)
+            self.data.assert_not_called()
