@@ -28,6 +28,8 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian
 # Do not copy local virtual environments, tests, or secrets.
 COPY *.py ./
 
+COPY v43_private_probe/ /app/v43_private_probe/
+
 USER 10001:10001
 
 # Safe default: configuration inspection only.

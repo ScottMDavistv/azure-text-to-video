@@ -41,6 +41,16 @@ def payload(dockerfile):
     result = {}
     for copy in instructions(dockerfile, "COPY"):
         *sources, dest = copy.split()
+        if copy == "v43_private_probe/ /app/v43_private_probe/":
+            probe = BACKEND / "v43_private_probe"
+            assert probe.is_dir() and not probe.is_symlink()
+            for path in sorted(probe.iterdir()):
+                if path.name == "__pycache__":
+                    continue  # excluded by .dockerignore
+                assert path.is_file() and not path.is_symlink()
+                assert path.name == "SHA256SUMS" or path.name.endswith(".py")
+                result[f"v43_private_probe/{path.name}"] = path
+            continue
         assert dest in {".", "./"} and sources
         for source in sources:
             assert source in {"requirements.txt", "worker-requirements.lock", "*.py"} or (
@@ -141,11 +151,11 @@ def test_worker_build_input_checker_accepts_committed_pins_and_refuses_drift(tmp
     checker = runpy.run_path(str(BACKEND.parent / "scripts" / "check_worker_build_inputs.py"))
     lock = BACKEND / "worker-requirements.lock"
     pinned = (BACKEND / "Dockerfile.worker").read_text()
-    # Committed pins: the exact values the A4 Codespace build resolved and smoke-tested.
+    # Preserve the A4 base/dependency pins; the recipe also copies the opt-in v4.3 probe.
     assert "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d" in pinned
     assert pinned.count("/20261127T000000Z ") == 2 and "ffmpeg=7:5.1.9-0+deb12u1" in pinned
     assert hashlib.sha256(pinned.encode()).hexdigest() == \
-        "bf0a68c1e03625c55b944b38db8258ca459b1444c2f627bbfe55a43588ea0166"
+        "0e7efbbeb77a17b4fdefbd8a802dc933c3c429f6198baa118022a5e196465001"
     assert checker["problems"](BACKEND / "Dockerfile.worker", lock) == []
     bad_file = tmp_path / "Dockerfile.worker"
     digest = "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d"
@@ -170,8 +180,27 @@ def test_worker_image_runs_as_non_root():
 def stage(recipe, path):
     path.mkdir()
     for name, source in payload(BACKEND / recipe).items():
-        shutil.copyfile(source, path / name)
+        dest = path / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, dest)
     return path
+
+
+@pytest.mark.parametrize("recipe", ["Dockerfile", "Dockerfile.worker"])
+def test_staged_private_probe_holds_without_approved_runner(recipe, tmp_path):
+    p = stage(recipe, tmp_path / "staged") / "v43_private_probe"
+    raw = (p / "SHA256SUMS").read_bytes()
+    for line in raw.decode("ascii").splitlines():
+        expected, name = line.split("  ")
+        assert hashlib.sha256((p / name).read_bytes()).hexdigest() == expected
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", str(p / "v43_private_entrypoint.py")],
+        env={"V43_CAPTURE_ENABLED": "true",
+             "V43_CAPTURE_PACKAGE_SHA256": hashlib.sha256(raw).hexdigest()},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 2 and not result.stdout
+    assert result.stderr.strip() == "HOLD: approved private-path capture did not complete"
 
 
 @contextmanager

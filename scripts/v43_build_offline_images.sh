@@ -59,6 +59,16 @@ for kind in api worker; do
       docker run --rm --network none --read-only --tmpfs /tmp "$id" ffmpeg -hide_banner -version
     } >"$output/$kind-smoke.txt"
   fi
+  # Execute the same alternate command used by the named Azure capture job.
+  # An unconfigured capture must not open credentials or start either workload.
+  set +e
+  docker run --rm --network none --read-only --tmpfs /tmp "$id" \
+    /usr/local/bin/python -I -B /app/v43_private_probe/v43_private_entrypoint.py \
+    >"$output/$kind-probe-hold.txt" 2>&1
+  probe_rc=$?
+  set -e
+  [[ $probe_rc -eq 2 && $(cat "$output/$kind-probe-hold.txt") == \
+    'HOLD: approved private-path capture did not complete' ]] || hold "$kind probe did not hold safely."
   printf '%s\n' "$id" >"$output/$kind-tested-id.txt"
 done
 [[ $(git rev-parse HEAD) == "$expected" && -z "$(git status --porcelain --untracked-files=no)" ]] || hold 'Source changed during build.'
