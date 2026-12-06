@@ -9,6 +9,7 @@ cffi==2.1.1
 charset-normalizer==3.5.2
 click==8.5.1
 cryptography==50.0.2
+defusedxml==0.7.1
 fastapi==0.162.7
 h11==0.16.0
 httpcore2==2.16.0

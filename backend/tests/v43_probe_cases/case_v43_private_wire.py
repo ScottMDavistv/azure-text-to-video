@@ -6,7 +6,7 @@ import unittest
 
 from v43_private_collect import Connection, Operation
 from v43_private_https import direct_https
-from v43_private_wire import Fixture, NativeBearer, WireReply, acr_observe, storage_vault_observe
+from v43_private_wire import Fixture, NativeBearer, WireReply, acr_observe, storage_vault_observe, _xml
 from v43_restore_gate import RestoreHeld
 
 RUN = "7adb5497afca"
@@ -46,6 +46,15 @@ def reply(status=200, headers=(), body=b"", ip="10.40.4.8"):
 
 
 class StorageTests(unittest.TestCase):
+    def test_queue_xml_allows_normal_body_but_rejects_document_types(self):
+        xml = "<QueueMessagesList><QueueMessage /></QueueMessagesList>"
+        self.assertEqual(_xml(xml.encode("utf-8")).tag, "QueueMessagesList")
+        for encoding in ("utf-8","utf-16"):
+            with self.subTest(encoding=encoding), self.assertRaisesRegex(RestoreHeld,"invalid (service|bounded) XML"):
+                _xml(("<!DOCTYPE QueueMessagesList>" + xml).encode(encoding))
+        with self.assertRaisesRegex(RestoreHeld,"invalid bounded XML"):
+            _xml(b" " * 64001)
+
     def capture(self, op, wire):
         calls = []
         def request(*args):

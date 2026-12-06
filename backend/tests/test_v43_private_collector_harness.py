@@ -21,4 +21,4 @@ def test_v43_offline_collector_and_launcher():
     # unittest treats zero cases (or unexpected skips) as successful. Fail
     # explicitly if CI is no longer exercising the approved case set.
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "Ran 77 tests" in result.stderr and result.stderr.rstrip().endswith("\nOK"), result.stderr
+    assert "Ran 78 tests" in result.stderr and result.stderr.rstrip().endswith("\nOK"), result.stderr

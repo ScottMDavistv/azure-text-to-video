@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
-from xml.etree import ElementTree
+from defusedxml import DefusedXmlException, ElementTree
 
 from v43_private_collect import Connection, Operation, Response, _route
 from v43_restore_gate import RestoreHeld, _object
@@ -48,11 +48,11 @@ def _hold(text):
 
 
 def _xml(body):
-    if len(body) > 64_000 or b"<!" in body:
+    if type(body) is not bytes or not 1 <= len(body) <= 64_000 or b"<!" in body:
         _hold("invalid bounded XML reply")
     try:
-        return ElementTree.fromstring(body)
-    except ElementTree.ParseError:
+        return ElementTree.fromstring(body, forbid_dtd=True, forbid_entities=True, forbid_external=True)
+    except (ElementTree.ParseError, DefusedXmlException):
         _hold("invalid service XML")
 
 
