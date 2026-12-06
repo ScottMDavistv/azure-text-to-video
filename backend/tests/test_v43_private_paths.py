@@ -94,3 +94,57 @@ def test_missing_or_duplicated_private_operation_is_not_pass():
             tampered["operations"].append(tampered["operations"][0])
         with pytest.raises(RestoreHeld):
             verify_private_paths(plan, json.dumps(tampered).encode(), now=NOW)
+
+
+def checkpoint_packet():
+    from v43_window_order import FORWARD
+
+    cutoff = "2026-12-06T16:00:00Z"
+    overall = json.dumps({"stopForwardAtUtc": cutoff}).encode()
+    overall_sha = hashlib.sha256(overall).hexdigest()
+    private_raw, evidence = packet()
+    private_raw = json.dumps(dict(json.loads(private_raw), stagedAtUtc="2026-12-06T15:00:04Z")).encode()
+    evidence["planSha256"] = hashlib.sha256(private_raw).hexdigest()
+    all_events = [
+        {"planSha256": overall_sha, "receiptSha256": f"{i:064x}", "name": name,
+         "atUtc": f"2026-12-06T15:00:{i:02d}Z"} for i, name in enumerate(FORWARD[:6], 1)
+    ]
+    fixture_raw = json.dumps({
+        "windowPlanSha256": overall_sha, "stageReceiptSha256": all_events[3]["receiptSha256"],
+        "imagesReceiptSha256": all_events[4]["receiptSha256"], "privateProofPlanSha256": evidence["planSha256"],
+    }).encode()
+    all_events[-1]["receiptSha256"] = hashlib.sha256(fixture_raw).hexdigest()
+    return dict(plan_raw=overall, fixture_receipt_raw=fixture_raw, private_plan_raw=private_raw,
+                evidence_raw=json.dumps(evidence).encode(), events=all_events, now=NOW)
+
+
+def test_checkpoint_derives_event_but_not_permission():
+    from v43_window_order import verify_private_checkpoint
+
+    result = verify_private_checkpoint(**checkpoint_packet())
+    assert result["event"]["name"] == "private_dependencies_verified"
+    assert result["nextGate"] == "rollback_rehearsal_verified"
+    assert result["liveAuthorized"] is False
+    assert result["receipt"]["cutoverAuthorized"] is False
+
+
+@pytest.mark.parametrize("change", ["missing-step", "other-image", "other-fixture", "old-probe", "old-layer"])
+def test_checkpoint_holds_on_unbound_evidence(change):
+    from v43_window_order import verify_private_checkpoint
+
+    args = checkpoint_packet()
+    if change == "missing-step":
+        args["events"].pop()
+    elif change in {"other-image", "other-fixture"}:
+        args["events"][4 if change == "other-image" else 5]["receiptSha256"] = "e"*64
+    else:
+        evidence = json.loads(args["evidence_raw"])
+        if change == "old-probe":
+            next(row for row in evidence["operations"] if row["dependency"] == "blob")["atUtc"] = "2026-12-06T15:00:05Z"
+        else:
+            row = next(row for row in evidence["operations"] if row["dependency"] == "acr" and row["path"] == "inside")
+            next(iter(row["dataEndpoints"].values()))["atUtc"] = "2026-12-06T15:00:05Z"
+            row["layerTransfer"]["atUtc"] = "2026-12-06T15:00:05Z"
+        args["evidence_raw"] = json.dumps(evidence).encode()
+    with pytest.raises(RestoreHeld):
+        verify_private_checkpoint(**args)

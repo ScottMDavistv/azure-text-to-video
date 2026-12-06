@@ -105,3 +105,48 @@ def verify_local_restore_checkpoint(*, plan_raw, evidence_raw, rehearsal_raw,
              "receiptSha256": receipt["evidenceSha256"], "atUtc": receipt["capturedAtUtc"]}
     return {"event": event, "receipt": receipt,
             **next_checkpoint(events=[*events, event], **args)}
+
+
+def verify_private_checkpoint(*, plan_raw, fixture_receipt_raw, private_plan_raw,
+                              evidence_raw, events, now):
+    """Derive the next event from verified observations, not a typed PASS.
+
+    The independently verified fixture receipt pins the private proof plan
+    after staging. This function never captures cloud evidence or switches routes.
+    """
+    from v43_private_paths import verify_private_paths
+
+    plan = _object(plan_raw)
+    cutoff = plan.get("stopForwardAtUtc")
+    plan_sha = hashlib.sha256(plan_raw).hexdigest()
+    args = dict(plan_sha=plan_sha, stop_forward_at_utc=cutoff, now=now)
+    if next_checkpoint(events=events, **args)["nextGate"] != "private_dependencies_verified":
+        raise RestoreHeld("private dependency verification is not the next window step")
+    by_name = {event["name"]: event for event in events}
+    stage = by_name["staged_dark"]
+    images = by_name["images_readback"]
+    fixtures = by_name["fixtures_readback"]
+    fixture = _object(fixture_receipt_raw)
+    private = _object(private_plan_raw)
+    if (hashlib.sha256(fixture_receipt_raw).hexdigest() != fixtures["receiptSha256"] or
+            fixture.get("windowPlanSha256") != plan_sha or
+            fixture.get("stageReceiptSha256") != stage["receiptSha256"] or
+            fixture.get("imagesReceiptSha256") != images["receiptSha256"] or
+            fixture.get("privateProofPlanSha256") != hashlib.sha256(private_plan_raw).hexdigest() or
+            _time(private.get("stagedAtUtc")) != _time(stage["atUtc"]) or
+            _time(private.get("stopForwardAtUtc")) != _time(cutoff)):
+        raise RestoreHeld("private proof plan is not pinned to this staging and fixture receipt")
+
+    receipt = verify_private_paths(private_plan_raw, evidence_raw, now=now)
+    report = _object(evidence_raw)
+    after_fixtures = _time(fixtures["atUtc"])
+    for row in report["operations"]:
+        if _time(row["atUtc"]) <= after_fixtures:
+            raise RestoreHeld("private proof predates verified fixtures")
+        if row["dependency"] == "acr" and row["path"] == "inside":
+            timings = (*row["dataEndpoints"].values(), row["layerTransfer"])
+            if any(_time(timing["atUtc"]) <= after_fixtures for timing in timings):
+                raise RestoreHeld("registry transfer predates verified fixtures")
+    event = {"name": "private_dependencies_verified", "planSha256": plan_sha,
+             "receiptSha256": receipt["evidenceSha256"], "atUtc": report["observedAtUtc"]}
+    return {"event": event, "receipt": receipt, **next_checkpoint(events=[*events, event], **args)}
