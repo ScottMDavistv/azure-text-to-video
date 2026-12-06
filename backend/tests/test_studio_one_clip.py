@@ -388,6 +388,10 @@ def worker(a, draft, clip, monkeypatch):
     from worker_readiness import ONE_CLIP_PILOT_FLAG
     monkeypatch.setenv(ONE_CLIP_PILOT_FLAG, "true")
     monkeypatch.setenv("ENABLE_STUDIO_VAULT_RENDER", "true")
+    # Model the dedicated Vault worker independently of blank keys inherited
+    # from the CI job. Tests of the refusal reintroduce each variable below.
+    for key in ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY"):
+        monkeypatch.delenv(key, raising=False)
     args = dict(enabled=True, job_id=draft["job_id"], project_id=a.pid, owner_id=a.owner,
                 jobs_table=a.jobs, finance_table=a.jobs, submission_table=a.jobs,
                 client=FalQueueClient(one_clip=True, model_id="wan/v2.6/text-to-video",
@@ -539,6 +543,22 @@ def test_stored_studio_job_cannot_render_as_a_legacy_job(owner_app, clip, monkey
     with pytest.raises(OneClipHeld):
         process_one_clip_job(**args)
     assert wire.calls == [] and a.container.writes == 0 and a.jobs.rows == before
+
+
+@pytest.mark.parametrize("key", ["FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY"])
+def test_vault_worker_refuses_even_an_empty_key_variable(owner_app, clip, monkeypatch, key):
+    from copy import deepcopy
+
+    a = owner_app
+    draft, _ = ready(a)
+    args, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    monkeypatch.setenv(key, "")
+    before = deepcopy(a.jobs.rows)
+    with pytest.raises(OneClipHeld):
+        process_one_clip_job(**args)
+    assert wire.calls == [] and a.container.writes == 0
+    assert a.jobs.rows == before
 
 
 def test_vault_render_worker_never_falls_back_to_the_historical_credential(owner_app, clip, monkeypatch):
