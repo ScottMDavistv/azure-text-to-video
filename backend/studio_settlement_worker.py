@@ -176,7 +176,7 @@ def main(argv=None):
         cutoff = datetime.fromisoformat(args.not_after)
         # Existing reviewed console containment boundary; never emit Azure/Fal
         # library diagnostics even on an exception or pipe error.
-        from one_clip_settle_cli import _emit, _quiet, _receipt_fd
+        from one_clip_output import _emit, _quiet, _receipt_fd
         receipt = _receipt_fd()
         if receipt is None:
             return _report("not_ready")

@@ -13,7 +13,8 @@ from provider_submission_ledger import read_intent
 from fal_budget_guard import verify_job_reservation
 from finance_controls import audit, check_id, commit, create, load, now, replace
 from paid_admission import is_legacy_reservation
-from worker_readiness import require_one_clip_readiness
+from worker_readiness import (require_one_clip_readiness, studio_vault_render_enabled,
+                              studio_vault_render_requested)
 
 PROFILE = 'wan26-single-5s-720p-v1'
 # Pinned profile cost: 5 s x $0.10 per second at 720p (Fal model page). The
@@ -158,15 +159,20 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
         raise OneClipHeld('One-clip disabled')
     if type(client) is not FalQueueClient or client.one_clip is not True or client.model_id != ONE_CLIP_MODEL:
         raise OneClipHeld('Fixed REST profile required')
-    if "ENABLE_STUDIO_VAULT_RENDER" in os.environ:
+    vault = studio_vault_render_requested()
+    if vault:
+        if not studio_vault_render_enabled():
+            raise OneClipHeld('Dedicated Studio render scope required')
         require_one_clip_readiness("worker", vault_key=client.api_key)
     else:
         require_one_clip_readiness("worker")  # legacy lane; general readiness stays hard-blocked
     job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
     studio = 'studioLane' in job
-    if os.getenv("ENABLE_LOCAL_STUDIO_ONE_CLIP") == "true" and not studio:
+    if vault and not studio:
         raise OneClipHeld('Studio worker cannot run a legacy job')
     if studio:
+        if not vault:
+            raise OneClipHeld('Studio job requires the Vault render worker')
         from studio_one_clip import approved_cents, approved_job, matches_job, require_storage
         from storage import PrivateOneClipWriter
         name = require_storage()

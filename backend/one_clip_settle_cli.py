@@ -288,6 +288,11 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     parser.add_argument('--artifact-bytes', type=int)
     parser.add_argument('--not-after')                 # A20.5: the reader window's deadline (UTC, ...Z)
     args = parser.parse_args(argv)
+    # Recognize the retired options only to stop stale runbooks before any
+    # key prompt, client construction, or settlement action.
+    if args.studio or any(v is not None for v in (
+            args.request_id, args.artifact_sha256, args.artifact_bytes)):
+        return _held('Studio settlement CLI retired; use Studio Admin reconciliation')
     not_after = None
     if args.not_after is not None:
         try:
@@ -304,19 +309,6 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
     except (TypeError, ValueError, AttributeError):
         print(json.dumps({'status': 'held', 'reason': 'job, project and owner IDs required'}))
         return EXIT_USAGE
-    pin = None
-    if args.studio:
-        from fal_settlement_evidence import REQUEST_ID
-        from one_clip_media import MAX_BYTES
-        from studio_one_clip import approved_job
-        if (not_after is None or not approved_job(*ids) or not REQUEST_ID.fullmatch(args.request_id or '')
-                or not re.fullmatch(r'[0-9a-f]{64}', args.artifact_sha256 or '')
-                or args.artifact_bytes is None or not 0 < args.artifact_bytes <= MAX_BYTES):
-            return _held('Studio settlement requires the approved job, request, artifact and deadline')
-        pin = dict(zip(('job_id', 'project_id', 'owner_id'), ids))
-        pin.update(request_id=args.request_id, sha256=args.artifact_sha256, bytes=args.artifact_bytes)
-    elif any(v is not None for v in (args.request_id, args.artifact_sha256, args.artifact_bytes)):
-        return _held('Studio evidence arguments require --studio')
     if args.enable_settlement is not True:
         result = settle(*ids, enable_settlement=False)
     else:
@@ -347,9 +339,6 @@ def main(argv=None, *, stdin=None, prompt=None, deps_factory=None):
                 try:
                     if deps_factory:
                         deps = deps_factory(billing, requests_key)
-                    elif args.studio:
-                        from studio_one_clip import settlement_dependencies
-                        deps = settlement_dependencies(billing, requests_key, ids, pin)
                     else:
                         deps = production_deps(billing, requests_key)
                     if not_after is not None:

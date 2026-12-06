@@ -7,7 +7,7 @@ export type JobHistory = { jobs: JobHistoryItem[]; next_after: string | null }
 export type AdminJobFields = { owner_id: string; duration_s: number | null; estimated_cents: number | null; actual_cents: number | null }
 export type AdminJobSummary = Omit<JobHistoryItem, 'status'> & { status: VideoJob['status'] } & AdminJobFields
 export type AdminJob = { job_id: string; status: VideoJob['status']; prompt: string; artifact_status?: 'recorded' } & AdminJobFields
-export type AdminSettlement = { job_id: string; request_id: string; artifact_verified_at: string | null; reserved_cents: number; actual_cents: number | null; ledger: 'not_written' | 'committed' | 'uncertain'; billing_check: 'not_started' | 'in_progress_or_uncertain' | 'finished'; admin_check: 'not_requested' | 'queued' | 'in_progress_or_uncertain' | 'finished'; can_verify_and_settle: boolean }
+export type AdminSettlement = { job_id: string; request_id: string; artifact_verified_at: string | null; reserved_cents: number; actual_cents: number | null; ledger: 'not_written' | 'committed' | 'uncertain'; billing_check: 'not_started' | 'in_progress_or_uncertain' | 'finished'; admin_check: 'not_requested' | 'queued' | 'expired' | 'in_progress_or_uncertain' | 'finished'; can_verify_and_settle: boolean }
 export type VaultReadiness = { state: 'verified' | 'unavailable' | 'unverified'; checked_at: string | null; expires_at: string | null }
 export type AdminJobHistory = { jobs: AdminJobSummary[]; next_after: string | null }
 export function validateProjectId(value: string): string

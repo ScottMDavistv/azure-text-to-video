@@ -14,6 +14,9 @@ from studio_settlement_records import (
 )
 
 
+MANUAL_REQUEST_TTL = timedelta(hours=1)
+
+
 def _maybe(table, partition, key):
     try:
         return table.get_entity(partition_key=partition, row_key=key)
@@ -121,7 +124,7 @@ def _manual_request(table, job_id, basis, now=None):
             or not canonical(row.get("actorId"))
             or (basis is not None and any(row.get(k) != v for k, v in basis.items()))):
         raise ValueError("Unbound Admin settlement request")
-    if now is not None and not now - timedelta(hours=1) <= when <= now:
+    if now is not None and not now - MANUAL_REQUEST_TTL <= when <= now:
         raise ValueError("Admin settlement request window expired")
     return row
 
@@ -152,8 +155,15 @@ def snapshot(table, job, *, admin_enabled=False):
     if result["ledger"] != "committed" and (claim is not None and
             (outcome is None or outcome["ledger"] != "not_written")):
         result["ledger"] = "uncertain"
-    result["admin_check"] = ("finished" if outcome is not None else "in_progress_or_uncertain" if claim is not None
-                             else "queued" if manual is not None else "not_requested")
+    if outcome is not None:
+        result["admin_check"] = "finished"
+    elif claim is not None:
+        result["admin_check"] = "in_progress_or_uncertain"
+    elif manual is not None:
+        expired = _timestamp(manual["requestedAt"]) < _now() - MANUAL_REQUEST_TTL
+        result["admin_check"] = "expired" if expired else "queued"
+    else:
+        result["admin_check"] = "not_requested"
     result["can_verify_and_settle"] = admin_enabled is True and basis is not None and manual is None
     return result
 

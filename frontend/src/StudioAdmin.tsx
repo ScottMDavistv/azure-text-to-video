@@ -207,10 +207,12 @@ function AdminJobs({ api, accountIdentity, project }: Props) {
         <dt>Artifact verified (UTC)</dt><dd>{settlement.artifact_verified_at ?? 'Not recorded'}</dd>
         <dt>Reserved amount</dt><dd>{money(settlement.reserved_cents)}</dd>
         <dt>Billing check</dt><dd>{{ not_started: 'Not started', in_progress_or_uncertain: 'In progress or uncertain', finished: 'Finished' }[settlement.billing_check]}</dd>
-        <dt>Admin check</dt><dd>{{ not_requested: 'Not requested', queued: 'Queued', in_progress_or_uncertain: 'In progress or uncertain', finished: 'Finished' }[settlement.admin_check]}</dd>
+        <dt>Admin check</dt><dd>{{ not_requested: 'Not requested', queued: 'Queued', expired: 'Expired', in_progress_or_uncertain: 'In progress or uncertain', finished: 'Finished' }[settlement.admin_check]}</dd>
         <dt>Ledger</dt><dd>{settlement.ledger === 'committed' && settlement.actual_cents !== null ? money(settlement.actual_cents) + ' settled' :
           settlement.ledger === 'uncertain' ? 'Uncertain. Do not repeat settlement.' : 'No verified ledger write'}</dd>
       </dl> : null}
+      {settlement?.job_id === job.job_id && settlement.admin_check === 'expired' ?
+        <p>This request expired. Review the request ID and ledger evidence above without repeating settlement.</p> : null}
       {settlement?.job_id === job.job_id && settlement.can_verify_and_settle ?
         <button type="button" disabled={busy} onClick={verifyAndSettle}>Verify and settle this job</button> : null}
       {preview ? <video controls controlsList="nodownload" disablePictureInPicture src={preview} style={{ width: '100%' }} /> : null}

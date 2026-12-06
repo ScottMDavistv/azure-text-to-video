@@ -264,7 +264,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           !cents(row.reserved_cents) ||
           !['not_written', 'committed', 'uncertain'].includes(row.ledger) ||
           !['not_started', 'in_progress_or_uncertain', 'finished'].includes(row.billing_check) ||
-          !['not_requested', 'queued', 'in_progress_or_uncertain', 'finished'].includes(row.admin_check) ||
+          !['not_requested', 'queued', 'expired', 'in_progress_or_uncertain', 'finished'].includes(row.admin_check) ||
           typeof row.can_verify_and_settle !== 'boolean' ||
           (row.can_verify_and_settle && (row.ledger !== 'not_written' || row.admin_check !== 'not_requested' || row.billing_check !== 'finished')) ||
           (row.ledger === 'committed' ? (!cents(row.actual_cents) || row.actual_cents > row.reserved_cents) : row.actual_cents !== null)) {
@@ -286,7 +286,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       if (action !== 'preview' && action !== 'download') throw new VideoApiError(0, 'Invalid media action.')
       const prefix = adminPath(projectId, jobId) + '/media'
       const data = await request(prefix, { signal, interactive: false })
-      if (data?.job_id !== validateProjectId(jobId) || data.status !== 'completed' || data.available !== true ||
+      if (data?.job_id !== validateProjectId(jobId) || !['processing', 'completed'].includes(data.status) || data.available !== true ||
           data.content_type !== 'video/mp4' || !Number.isSafeInteger(data.size_bytes) ||
           data.size_bytes <= 0 || data.size_bytes > 100 * 1024 * 1024) {
         throw new VideoApiError(502, 'Untrusted Studio Admin media metadata.')

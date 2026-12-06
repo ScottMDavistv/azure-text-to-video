@@ -32,11 +32,39 @@ def test_single_scheduler_tick_is_pinned_and_never_blindly_retries(monkeypatch, 
 def test_worker_cli_default_and_invalid_modes_do_not_request_a_receipt(monkeypatch, capsys):
     def fail():
         pytest.fail("No execution should be attempted")
-    monkeypatch.setattr("one_clip_settle_cli._receipt_fd", fail)
+    monkeypatch.setattr("one_clip_output._receipt_fd", fail)
     assert main([]) == 0
     assert main(["--scan-approved", "--not-after", "2026-12-05T12:00:00+00:00",
                  "--job-id", str(UUID(int=1))]) == 78
     assert capsys.readouterr().out.splitlines() == ['{"status": "inspection_only"}', '{"status": "not_ready"}']
+
+
+@pytest.mark.parametrize("tool, argv, expected", [
+    ("studio_vault_probe", ["--record-readiness", "render"], "held"),
+    ("studio_settlement_worker", ["--scan-approved", "--not-after", "2026-12-05T12:00:00+00:00"], "not_ready"),
+])
+def test_worker_tools_use_shared_output_containment(tool, argv, expected, monkeypatch, capsys):
+    from importlib import import_module
+    import json
+
+    entry = import_module(tool)
+    calls = []
+
+    def missing_receipt():
+        calls.append("shared")
+        return None
+
+    def forbidden(*_args):
+        pytest.fail("Legacy output helper or worker execution reached")
+
+    monkeypatch.setattr("one_clip_output._receipt_fd", missing_receipt)
+    monkeypatch.setattr("one_clip_settle_cli._receipt_fd", forbidden)
+    monkeypatch.setattr(entry, "record" if tool == "studio_vault_probe" else "scan_approved", forbidden)
+    assert entry.main(argv) == 78
+    assert calls == ["shared"]
+    out = capsys.readouterr()
+    assert json.loads(out.out) == {"status": expected}
+    assert out.err == ""
 
 
 def test_watch_waits_for_artifact_then_exits_on_settlement(monkeypatch):

@@ -42,7 +42,7 @@ def record(role, *, clock=None):
 
 
 def main(argv=None):
-    from one_clip_settle_cli import _emit, _quiet, _receipt_fd
+    from one_clip_output import _emit, _quiet, _receipt_fd
 
     argv = sys.argv[1:] if argv is None else argv
     if not argv:

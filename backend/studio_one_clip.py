@@ -95,36 +95,6 @@ def require_storage():
     return BLOB_CONTAINER
 
 
-def settlement_dependencies(billing_key, requests_key, ids, pin):
-    """Owner-operated settlement for the one explicitly approved 4.1 job."""
-    import requests
-    from project_access import membership_authorizer
-    from deadline_send import guarded_table_client
-    from storage import (JOBS_TABLE, STORAGE_ACCOUNT, PrivateOneClipWriter,
-                         get_blob_container_client, get_credential)
-    require_storage()
-    if not approved_job(*ids):
-        raise ValueError('Studio scope not approved')
-    # Both settlement writes must use the reviewed one-transmission guard.
-    jobs = guarded_table_client(
-        endpoint=f"https://{STORAGE_ACCOUNT}.table.core.windows.net",
-        table_name=JOBS_TABLE, credential=get_credential())
-    owner = membership_authorizer(jobs)
-
-    def authorize(job_id, project_id, owner_id):
-        return ((job_id, project_id, owner_id) == tuple(ids)
-                and approved_job(job_id, project_id, owner_id)
-                and owner(job_id, project_id, owner_id)
-                and matches_job(jobs.get_entity(partition_key='video', row_key=job_id)))
-
-    session = requests.Session()
-    session.trust_env = False
-    return {'jobs_table': jobs, 'finance_table': jobs, 'submission_table': jobs,
-            'authorize_job': authorize, 'artifact_writer': PrivateOneClipWriter(get_blob_container_client()),
-            'session': session, 'billing_key': billing_key, 'requests_key': requests_key,
-            'pilot': pin, 'pinned_event': False, 'studio': True}
-
-
 def has_recorded_artifact(job):
     """Recognize the saved-artifact record, not proof the blob is still intact."""
     from one_clip_media import MAX_BYTES

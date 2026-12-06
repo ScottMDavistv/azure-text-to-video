@@ -20,6 +20,7 @@ import sys
 from uuid import UUID
 
 from project_access import membership_authorizer
+from worker_readiness import studio_vault_render_enabled, studio_vault_render_requested
 
 EXIT_OK, EXIT_HELD, EXIT_USAGE = 0, 78, 64
 POLL_INTERVAL, POLL_BUDGET = 10, 900
@@ -53,7 +54,10 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
     from fal_one_clip import OneClipHeld
     if enable_paid_run is not True:
         return {'status': 'held', 'reason': 'paid run not enabled'}
-    if os.getenv("ENABLE_LOCAL_STUDIO_ONE_CLIP") == "true":
+    vault = studio_vault_render_requested()
+    if vault:
+        if not studio_vault_render_enabled():
+            return {'status': 'held', 'reason': 'dedicated Studio render scope required'}
         from studio_one_clip import approved_cents, approved_job, require_storage
         if not approved_job(job_id, project_id, owner_id):
             return {'status': 'held', 'reason': 'exact Studio job approval required'}
@@ -66,10 +70,6 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
     if not (type(interval) in (int, float) and type(budget) in (int, float) and 0 < interval <= budget <= 900):
         return {'status': 'held', 'reason': 'invalid polling bounds'}
     try:
-        vault = "ENABLE_STUDIO_VAULT_RENDER" in os.environ
-        if vault and (os.getenv("ENABLE_STUDIO_VAULT_RENDER") != "true"
-                      or os.getenv("ENABLE_LOCAL_STUDIO_ONE_CLIP") != "true"):
-            return {'status': 'held', 'reason': 'dedicated Studio render scope required'}
         dependencies = (nullcontext(deps) if deps is not None else
                         vault_dependencies() if vault else nullcontext(production_deps()))
         with dependencies as d:
@@ -176,7 +176,7 @@ def main(argv=None):
     except (TypeError, ValueError, AttributeError):
         print(json.dumps({'status': 'held', 'reason': 'job, project and owner IDs required'}))
         return EXIT_USAGE
-    if "ENABLE_STUDIO_VAULT_RENDER" in os.environ:
+    if studio_vault_render_requested():
         from one_clip_output import _emit, _quiet, _receipt_fd
         receipt = _receipt_fd()
         if receipt is None:

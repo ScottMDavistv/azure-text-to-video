@@ -387,7 +387,7 @@ def worker(a, draft, clip, monkeypatch):
         monkeypatch.setenv(k, "true")
     from worker_readiness import ONE_CLIP_PILOT_FLAG
     monkeypatch.setenv(ONE_CLIP_PILOT_FLAG, "true")
-    monkeypatch.setenv("FAL_KEY", "offline-fixture-not-a-key")
+    monkeypatch.setenv("ENABLE_STUDIO_VAULT_RENDER", "true")
     args = dict(enabled=True, job_id=draft["job_id"], project_id=a.pid, owner_id=a.owner,
                 jobs_table=a.jobs, finance_table=a.jobs, submission_table=a.jobs,
                 client=FalQueueClient(one_clip=True, model_id="wan/v2.6/text-to-video",
@@ -479,6 +479,68 @@ def test_lost_provider_reply_never_posts_again(owner_app, clip, monkeypatch):
     assert a.container.writes == 0
 
 
+@pytest.mark.parametrize("studio_flag, studio_setting, typo", [
+    (True, False, False),
+    (True, False, True),
+    (False, True, False),
+    (False, False, True),
+])
+def test_studio_render_rejects_missing_exact_vault_switch_before_dependencies(
+    owner_app, clip, monkeypatch, studio_flag, studio_setting, typo,
+):
+    import one_clip_pilot_cli as cli
+
+    a = owner_app
+    draft, _ = ready(a)
+    _, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    monkeypatch.delenv("ENABLE_STUDIO_VAULT_RENDER", raising=False)
+    if not studio_flag:
+        monkeypatch.delenv("ENABLE_LOCAL_STUDIO_ONE_CLIP", raising=False)
+        for name in tuple(os.environ):
+            if name.startswith("STUDIO_ONE_CLIP_"):
+                monkeypatch.delenv(name)
+    if studio_setting:
+        monkeypatch.setenv("STUDIO_FAL_VAULT_NAME", "offline-studio-vault")
+    if typo:
+        monkeypatch.setenv("ENABLE_STUDIO_VAULT_RENDR", "true")
+    monkeypatch.setenv("FAL_KEY", "offline-legacy-credential")
+
+    def forbidden():
+        pytest.fail("No dependency construction with incomplete Vault configuration")
+
+    monkeypatch.setattr(cli, "production_deps", forbidden)
+    monkeypatch.setattr(cli, "vault_dependencies", forbidden)
+    assert cli.run(draft["job_id"], a.pid, a.owner, enable_paid_run=True)["status"] == "held"
+    assert wire.calls == [] and a.container.writes == 0
+    assert a.jobs.rows["video", draft["job_id"]]["status"] == "queued"
+
+
+def test_stored_studio_job_cannot_render_as_a_legacy_job(owner_app, clip, monkeypatch):
+    from copy import deepcopy
+
+    a = owner_app
+    draft, _ = ready(a)
+    args, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    # Simulate a direct worker caller that presents a valid legacy credential
+    # and no Studio activation flag. The durable Studio job is still decisive.
+    monkeypatch.delenv("ENABLE_STUDIO_VAULT_RENDER", raising=False)
+    monkeypatch.delenv("ENABLE_LOCAL_STUDIO_ONE_CLIP", raising=False)
+    for name in tuple(os.environ):
+        if name.startswith(("STUDIO_FAL_", "STUDIO_ONE_CLIP_")):
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("FAL_KEY", "offline-legacy-credential")
+    def forbidden():
+        pytest.fail("Legacy mode must not reach Studio storage or reservation checks")
+
+    monkeypatch.setattr("studio_one_clip.require_storage", forbidden)
+    before = deepcopy(a.jobs.rows)
+    with pytest.raises(OneClipHeld):
+        process_one_clip_job(**args)
+    assert wire.calls == [] and a.container.writes == 0 and a.jobs.rows == before
+
+
 def test_vault_render_worker_never_falls_back_to_the_historical_credential(owner_app, clip, monkeypatch):
     from contextlib import contextmanager
     import one_clip_pilot_cli as cli
@@ -535,7 +597,10 @@ def test_pending_media_preserves_admin_gates_and_fails_on_drift(admin_app, clip,
     job = a.jobs.rows["video", draft["job_id"]]
     assert a.http.get(admin_media + "/preview").status_code == 401
     assert a.http.get(admin_media + "/preview", headers={"Authorization": "Bearer member"}).status_code == 403
-    assert a.http.get(admin_media, headers=a.headers).json()["size_bytes"] == len(clip)
+    meta = a.http.get(admin_media, headers=a.headers)
+    assert meta.status_code == 200 and meta.headers["cache-control"] == "private, no-store"
+    assert meta.json() == {"job_id": draft["job_id"], "status": "processing", "available": True,
+                           "content_type": "video/mp4", "size_bytes": len(clip)}
     for action in ("preview", "download"):
         assert a.http.get(admin_media + "/" + action, headers=a.headers).content == clip
     audit = {r["action"] for (partition, _), r in a.jobs.rows.items() if partition == "studio-admin-access"}
@@ -548,6 +613,7 @@ def test_pending_media_preserves_admin_gates_and_fails_on_drift(admin_app, clip,
     a.container.data = bytes([a.container.data[0] ^ 1]) + a.container.data[1:]
     assert a.http.get(target + "/video", headers=a.headers).status_code == 409
     before = dict(a.jobs.rows)
+    assert a.http.get(admin_media, headers=a.headers).status_code == 409
     assert a.http.get(admin_media + "/download", headers=a.headers).status_code == 409
     assert a.jobs.rows == before
 
@@ -555,11 +621,12 @@ def test_pending_media_preserves_admin_gates_and_fails_on_drift(admin_app, clip,
     job["status"] = "failed"
     assert a.http.get(target, headers=a.headers).json().get("artifact_status") is None
     assert a.http.get(target + "/video", headers=a.headers).status_code == 409
+    assert a.http.get(admin_media, headers=a.headers).status_code == 409
     assert a.http.get(admin_media + "/download", headers=a.headers).status_code == 409
 
 
-@pytest.mark.parametrize("billed", [False, True])
-def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypatch, billed):
+@pytest.mark.parametrize("billed, expire", [(False, False), (True, False), (False, True)])
+def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypatch, billed, expire):
     from contextlib import contextmanager
     from datetime import timedelta
     from provider_submission_ledger import PARTITION as INTENT
@@ -639,10 +706,29 @@ def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypat
         assert a.http.get(timeline, headers=a.headers).json()["admin_check"] == "queued"
         assert calls == ["key-read", "billing-attempt"]
         assert load(a.jobs, "global:fal")["reservedCents"] == 50
+        if expire:
+            from copy import deepcopy
+            at_boundary = NOW + timedelta(hours=1)
+            expired = at_boundary + timedelta(microseconds=1)
+            monkeypatch.setattr("studio_settlement_status._now", lambda: at_boundary)
+            assert a.http.get(timeline, headers=a.headers).json()["admin_check"] == "queued"
+            monkeypatch.setattr("studio_settlement_status._now", lambda: expired)
+            before = deepcopy(a.jobs.rows)
+            result = a.http.get(timeline, headers=a.headers).json()
+            assert (result["admin_check"], result["can_verify_and_settle"], result["ledger"]) == (
+                "expired", False, "not_written")
+            assert a.http.post(timeline, headers=a.headers, json={"request_id": wire.rid}).status_code == 409
+            assert execute(jid, a.pid, a.owner, expired + timedelta(minutes=20), manual=True,
+                           **{**options, "clock": lambda: expired}) == "not_ready"
+            assert a.jobs.rows == before
+            assert calls == ["key-read", "billing-attempt"]
+            assert [call[0] for call in wire.calls].count("POST") == 1
+            return
         source = source_for(args, wire.rid, [event(wire.rid)])
         assert execute(jid, a.pid, a.owner, deadline, manual=True, **options) == "settled"
         assert execute(jid, a.pid, a.owner, deadline, manual=True, **options) == "already_claimed"
         assert calls == ["key-read", "billing-attempt"] * 2
+        monkeypatch.setattr("studio_settlement_status._now", lambda: NOW + timedelta(hours=2))
         after = a.http.get(timeline, headers=a.headers).json()
         assert (after["ledger"], after["admin_check"], after["actual_cents"]) == ("committed", "finished", 50)
     assert len([call for call in wire.calls if call[0] == "POST"]) == 1
@@ -894,21 +980,25 @@ def test_configured_ten_second_render_preserves_old_hold(owner_app, tmp_path, mo
 
 
 def test_studio_production_settlement_uses_guarded_table(owner_app, monkeypatch):
-    from azure.data.tables import TableClient
     from azure.identity import AzureCliCredential
     from deadline_send import has_guard
-    from studio_one_clip import settlement_dependencies
-    import storage
-    a = owner_app
-    job_id = str(uuid4())
-    monkeypatch.setenv("STUDIO_ONE_CLIP_APPROVED_JOB_ID", job_id)
-    credential = AzureCliCredential()
-    # Construction is offline. Neither Azure credential acquisition nor
-    # a provider request is made; exercise the production dependency factory.
-    monkeypatch.setattr(storage, "get_credential", lambda: credential)
-    monkeypatch.setattr(storage, "get_jobs_table_client",
-                        lambda: TableClient("https://stoffline.table.core.windows.net", "StudioJobs",
-                                            credential=credential))
-    deps = settlement_dependencies("fixture-billing", "fixture-requests", (job_id, a.pid, a.owner), {})
-    assert deps["jobs_table"] is deps["finance_table"] is deps["submission_table"]
-    assert has_guard(deps["finance_table"])
+    from studio_settlement_worker import _production_clients
+
+    render_id, settle_id = (str(uuid4()) for _ in range(2))
+    monkeypatch.setenv("STUDIO_FAL_RENDER_CLIENT_ID", render_id)
+    monkeypatch.setenv("STUDIO_FAL_SETTLEMENT_CLIENT_ID", settle_id)
+    monkeypatch.setenv("AZURE_CLIENT_ID", settle_id)
+
+    def credential(*, client_id):
+        assert client_id == settle_id
+        # Construction is offline; any token request signals a regression.
+        cred = AzureCliCredential()
+        monkeypatch.setattr(cred, "get_token", lambda *_a, **_kw: pytest.fail("Unexpected Azure call"))
+        return cred
+
+    monkeypatch.setattr("azure.identity.ManagedIdentityCredential", credential)
+    with _production_clients() as (table, writer, session, authorize):
+        assert has_guard(table)
+        assert writer.container.container_name == "studio-private"
+        assert session.trust_env is False
+        assert callable(authorize)

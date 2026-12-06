@@ -1066,20 +1066,20 @@ def private_video_response(job_id, video):
 
 def admin_video_context(project_id, job_id, authorization, http):
     project, job = str(project_id), str(job_id)
-    table, actor = studio_admin_context(project, authorization)
+    table, _ = studio_admin_context(project, authorization)
     if not downloads_enabled():
         raise HTTPException(503, "Video downloads are disabled")
     row = studio_admin_job(table, project, job, http)
-    return table, actor, verified_job_video(table, project_id, job_id, row, http)
+    return row["status"], verified_job_video(table, project_id, job_id, row, http)
 
 
 @router.get("/{project_id}/studio-admin/jobs/{job_id}/media")
 def admin_video_metadata(project_id: UUID, job_id: UUID, http: Request, response: HTTPResponse,
                          authorization: str | None = Header(default=None)):
     try:
-        _, _, video = admin_video_context(project_id, job_id, authorization, http)
+        status, video = admin_video_context(project_id, job_id, authorization, http)
         response.headers["Cache-Control"] = "private, no-store"
-        return {"job_id": str(job_id), "status": "completed", "available": True,
+        return {"job_id": str(job_id), "status": status, "available": True,
                 "content_type": "video/mp4", "size_bytes": video["size_bytes"]}
     except AzureError:
         raise HTTPException(503, "Studio Admin video unavailable") from None

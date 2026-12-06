@@ -64,6 +64,24 @@ test('Admin preview and download call separate audited media routes', async () =
   }
 })
 
+test('Admin retrieves verified media while processing but refuses other incomplete states', async () => {
+  const blob = new Blob(['private fixture'], { type: 'video/mp4' })
+  for (const status of ['processing', 'draft', 'failed']) {
+    const calls = []
+    const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([
+      { json: { job_id: JOB, status, available: true, content_type: 'video/mp4', size_bytes: blob.size } },
+      { blob },
+    ], calls) })
+    if (status === 'processing') {
+      assert.equal(await (await api.adminVideo(PROJECT, JOB, 'preview')).text(), 'private fixture')
+      assert.equal(calls.length, 2)
+    } else {
+      await assert.rejects(api.adminVideo(PROJECT, JOB, 'preview'), VideoApiError)
+      assert.equal(calls.length, 1)
+    }
+  }
+})
+
 test('Admin reads redacted evidence and explicitly queues only one bound settlement request', async () => {
   const calls = []
   const timeline = { job_id: JOB, request_id: PROJECT, artifact_verified_at: sample.created_at,
@@ -80,6 +98,20 @@ test('Admin reads redacted evidence and explicitly queues only one bound settlem
   assert.deepEqual(calls.map(c => c.url), Array(2).fill('/projects/' + PROJECT + '/studio-admin/jobs/' + JOB + '/settlement'))
   assert.equal(calls[1].init.method, 'POST')
   assert.deepEqual(JSON.parse(calls[1].init.body), { request_id: PROJECT })
+})
+
+test('Admin displays expired evidence only, never a settlement action', async () => {
+  const timeline = { job_id: JOB, request_id: PROJECT, artifact_verified_at: sample.created_at,
+    reserved_cents: 50, actual_cents: null, ledger: 'not_written', billing_check: 'finished',
+    admin_check: 'expired', can_verify_and_settle: false }
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: createFetch([
+    { json: { ...timeline, raw_payload: 'omit' } },
+    { json: { ...timeline, can_verify_and_settle: true } },
+  ], calls) })
+  assert.deepEqual(await api.adminSettlement(PROJECT, JOB), timeline)
+  await assert.rejects(api.adminSettlement(PROJECT, JOB), VideoApiError)
+  assert.deepEqual(calls.map(call => call.init.method), ['GET', 'GET'])
 })
 
 test('Admin refuses a misleading verify affordance or contradictory ledger result', async () => {

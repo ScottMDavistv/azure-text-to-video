@@ -1,5 +1,8 @@
 # Owner-only Studio 4.1
 
+> Historical 4.1 runbook. Do not use its render-credential or manual Studio
+> settlement commands on 4.2.2. See the [4.2.2 Vault and settlement guide](release-4.2.2-fal-credentials.md).
+
 The local preview uses the existing Entra-backed Studio and one fixed Wan 2.6
 profile (selectable duration, 720p, content safety on). Do not expose the app on a public
 listener or behind a public proxy. Keep the Vite server and API bound to

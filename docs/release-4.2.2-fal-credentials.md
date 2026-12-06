@@ -28,9 +28,12 @@ uses `STUDIO_FAL_RENDER_SECRET_VERSION`. Settlement uses
 Never set Fal credential values as environment variables on this path.
 
 The dedicated render path uses `ENABLE_STUDIO_VAULT_RENDER=true` with the
-existing one-job approval and paid gates. It holds if its version cannot be read;
-it never falls back to the historical credential, even if that flag is misspelled
-or false. The historical job omits the new setting. The settlement-only worker
+existing one-job approval and paid gates. Studio render activation and the exact
+Vault switch must both be `true`; partial Studio/Vault settings do not select the
+historical key path. The worker also rejects any stored Studio job presented as a
+legacy job before claiming it or contacting Fal. The historical lane remains for
+non-Studio jobs without Studio render activation or Vault settings. An unreadable
+Vault secret still holds without fallback. The settlement-only worker
 uses `studio_settlement_worker.py` and its own identity and permissions. All
 render switches and credentials must be off in that process. Neither worker runs
 by default.
@@ -43,6 +46,12 @@ does not report a stale, expired, different-identity or different-version probe
 as verified.
 
 ## One automatic settlement attempt
+
+The historical 4.1 Studio operator command `one_clip_settle_cli --studio`
+is retired in 4.2.2. It and its Studio evidence options hold before asking
+for keys or opening clients. Studio settlement uses the dedicated worker
+and the guarded Admin reconciliation flow below. The separately pinned
+non-Studio R3 settlement command is unchanged.
 
 After a dedicated settlement worker verifies the saved artifact, it must create
 and read back the claim for the exact job, Fal request and artifact before
@@ -64,7 +73,9 @@ attempt ended with a definitive no-write and the current ledger still proves
 that fact, the owner can request one manual check from the job's Admin timeline.
 The API only records the request. The dedicated worker reads it, rechecks the
 scope, verifies the media and writes only through the existing receipt
-verifier. A queued request is not proof of settlement. Unknown writes are a
+verifier. A queued request is not proof of settlement. If an unused request
+expires after one hour, Admin shows Expired with read-only guidance; expiry
+does not clear the request or allow another attempt. Unknown writes are a
 read-only investigation, not a reason to retry.
 
 ## Rollout and rotation gates

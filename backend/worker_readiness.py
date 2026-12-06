@@ -135,6 +135,20 @@ def require_worker_readiness():
 
 
 ONE_CLIP_PILOT_FLAG = "ENABLE_ONE_CLIP_PILOT_READINESS"
+STUDIO_VAULT_RENDER_FLAG = "ENABLE_STUDIO_VAULT_RENDER"
+STUDIO_RENDER_FLAG = "ENABLE_LOCAL_STUDIO_ONE_CLIP"
+
+
+def studio_vault_render_requested():
+    """Treat partial Studio configuration as Studio, never as legacy."""
+    return (os.getenv(STUDIO_RENDER_FLAG) not in (None, "", "false")
+            or any(name.upper().startswith(("STUDIO_FAL_", "ENABLE_STUDIO_VAULT_"))
+                   for name in os.environ))
+
+
+def studio_vault_render_enabled():
+    return (os.getenv(STUDIO_RENDER_FLAG) == "true"
+            and os.getenv(STUDIO_VAULT_RENDER_FLAG) == "true")
 
 
 ONE_CLIP_ROLES = {"worker": ("FAL_KEY",), "settlement": ("FAL_BILLING_KEY", "FAL_REQUESTS_KEY")}
@@ -222,9 +236,8 @@ def one_clip_readiness(role="worker", read_keys=None, *, vault_key=None):
             "generic_live_rendering_off": not env_enabled("ENABLE_LIVE_VIDEO_RENDERING"),
         }
     if role == "worker":
-        if "ENABLE_STUDIO_VAULT_RENDER" in os.environ:
-            checks["studio_vault_render_only"] = (exact("ENABLE_STUDIO_VAULT_RENDER")
-                and exact("ENABLE_LOCAL_STUDIO_ONE_CLIP") and not any(
+        if studio_vault_render_requested():
+            checks["studio_vault_render_only"] = (studio_vault_render_enabled() and not any(
                 name in os.environ for name in ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY"))
             )
             checks["fal_credential_present"] = type(vault_key) is str and bool(vault_key)
