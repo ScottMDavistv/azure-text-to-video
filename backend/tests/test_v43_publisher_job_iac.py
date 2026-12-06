@@ -10,7 +10,7 @@ from test_v43_a18_data_iac import GROUP, RUN, END, INFRA, predict
 
 pytestmark = pytest.mark.skipif(not shutil.which("bicep"), reason="Bicep CLI unavailable")
 TEMPLATE = "a18-publisher-job.bicep"
-PARAMS = dict(runId=RUN, windowEndUtc=END, stagePublisher=True, sourceRegistryName="devstaging",
+PARAMS = dict(runId=RUN, windowEndUtc=END, stopForwardAtUtc="2026-12-06T19:00:00Z", stagePublisher=True, sourceRegistryName="devstaging",
               destinationRegistryName="privatea18", publisherDigestHex="a" * 64, apiDigestHex="b" * 64,
               workerDigestHex="c" * 64, releaseSha256="d" * 64,
               bootstrapPullPassword="SYNTHETIC-TOOL", workloadReadAuthFile="SYNTHETIC-WORKLOAD")

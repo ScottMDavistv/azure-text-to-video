@@ -10,6 +10,9 @@ param runId string
 @minLength(20)
 @maxLength(20)
 param windowEndUtc string
+@minLength(20)
+@maxLength(20)
+param stopForwardAtUtc string
 
 param stagePublisher bool = false
 param sourceRegistryName string
@@ -96,6 +99,8 @@ resource job 'Microsoft.App/jobs@2025-07-01' = if (createsJob) {
           runId
           '--release-sha256'
           releaseSha256
+          '--stop-forward-at-utc'
+          stopForwardAtUtc
           '--source-server'
           sourceServer
           '--destination-server'
