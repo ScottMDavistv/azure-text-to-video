@@ -3,7 +3,7 @@ from datetime import timedelta
 import unittest
 
 from case_v43_private_named import Coordinator, START
-from v43_private_arm_readback import StartAnchor, make_named_reader, make_registry_reader
+from v43_private_arm_readback import StartAnchor, make_named_reader, make_registry_reader, verify_named_batch
 from v43_private_envelope import encode_envelope
 from v43_private_entrypoint import PROBE_COMMAND
 from v43_restore_gate import RestoreHeld
@@ -165,6 +165,53 @@ class ArmReadbackTests(unittest.TestCase):
         with self.assertRaisesRegex(RestoreHeld,"exactly one"):
             arm.reader()(run)
         self.assertEqual(len(arm.log_calls),1)
+
+    def _final(self, c, arm, clock=None, count=None):
+        if clock is None:
+            clock = lambda: START + timedelta(seconds=45)
+        return verify_named_batch(c.raw, approved_plan_sha256=c.sha, jobs=c.jobs,
+            approved_schedule_sha256=c.schedule, runs=c.runs, api_principal_id=c.api,
+            read_named=arm.reader(clock), read_registry_authorization=lambda _: ("rbac-abac",True),
+            call_json=count or arm.read, clock=clock)
+
+    def test_final_batch_checks_every_job_after_all_named_logs(self):
+        c=Coordinator(); arm=FakeAzure(c)
+        def read(args, deadline):
+            self.assertEqual(len(arm.log_calls),len(c.runs))
+            self.assertIn("/executions?",args[args.index("--url")+1])
+            return arm.read(args, deadline)
+        _,result = self._final(c,arm,count=read)
+        self.assertFalse(result["cutoverAuthorized"])
+        self.assertEqual(len(arm.read_calls),8*len(c.runs))
+
+    def test_final_batch_holds_if_job_reruns_after_its_logs_were_checked(self):
+        c=Coordinator(); arm=FakeAzure(c)
+        first = c.runs[0]
+        logs = arm.logs
+        def inject(args,deadline):
+            out = logs(args,deadline)
+            if len(arm.log_calls)==len(c.runs):
+                history=arm.arm[first.job.job_id+"/executions"]["value"]
+                other=deepcopy(history[0])
+                other["name"]=first.job.job_id.rsplit("/",1)[-1]+"-later"
+                other["id"]=first.job.job_id+"/executions/"+other["name"]
+                history.append(other)
+            return out
+        arm.logs=inject
+        with self.assertRaisesRegex(RestoreHeld,"complete job history"):
+            self._final(c,arm)
+
+    def test_final_batch_checks_freshness_again_after_census(self):
+        c=Coordinator(); arm=FakeAzure(c)
+        time = START + timedelta(seconds=45)
+        def clock():
+            return time
+        def slow_read(args, deadline):
+            nonlocal time
+            time = START + timedelta(seconds=130)
+            return arm.read(args,deadline)
+        with self.assertRaisesRegex(RestoreHeld,"became stale"):
+            self._final(c,arm,clock,count=slow_read)
 
     def test_cutoff_no_read(self):
         c=Coordinator(); arm=FakeAzure(c)

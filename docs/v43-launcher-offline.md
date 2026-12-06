@@ -16,7 +16,9 @@ client or launching CLI is supplied.
   container settings, attached managed identity, environment subnet, independent
   topology evidence and the complete exact job execution listing. Reject drift,
   pagination, any active or completed execution anywhere in the fresh job's history, and an unfinished
-  preceding wave. The runtime independently rechecks the original execution.
+  preceding wave. The runtime independently rechecks the original execution. Final acceptance
+  must use the coordinator's batch wrapper, which rechecks every job's entire
+  history after the final log and rechecks freshness before returning evidence.
 - Persist an exclusive first intent and sync its directory before invoking a
   single injected start. A timeout, malformed/ambiguous response, deadline or
   missing journal receipt holds permanently for that slot; never replay a start

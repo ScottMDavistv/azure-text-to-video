@@ -12,8 +12,9 @@ import re
 
 from v43_private_envelope import _ENV_PUBLIC, decode_envelope
 from v43_private_entrypoint import PROBE_COMMAND
-from v43_private_named import NamedReadback, _run_ids, named_log_args
-from v43_restore_gate import RestoreHeld
+from v43_private_collect import _MAX_EVIDENCE_AGE, _at, _index, _now
+from v43_private_named import NamedReadback, _run_ids, named_log_args, verify_named_receipts
+from v43_restore_gate import RestoreHeld, _object
 
 _APP_VERSION = "2025-01-01"
 _ID_VERSION = "2023-01-31"
@@ -284,3 +285,41 @@ def make_registry_reader(*, registry_id, approved_host, stop_at, call_json,
             raise RestoreHeld("registry role mode or ARM audience is unverified")
         return mode, True
     return read
+
+def verify_named_batch(plan_raw, *, approved_plan_sha256, jobs, approved_schedule_sha256, runs,
+                       api_principal_id, read_named, read_registry_authorization, call_json,
+                       clock=lambda: datetime.now(timezone.utc)):
+    """Outer, coordinator-only gate before releasing the result of the whole batch."""
+    _, opened, stop = _index(plan_raw, approved_plan_sha256, api_principal_id)
+    verified_runs = {}
+
+    def read_and_record(run):
+        observed = read_named(run)
+        verified_runs[run] = observed
+        return observed
+
+    evidence, result = verify_named_receipts(
+        plan_raw, approved_plan_sha256=approved_plan_sha256, jobs=jobs,
+        approved_schedule_sha256=approved_schedule_sha256, runs=runs,
+        api_principal_id=api_principal_id, read_named=read_and_record,
+        read_registry_authorization=read_registry_authorization, clock=clock)
+
+    def guard():
+        now = _now(clock)
+        if not opened < now < stop:
+            raise RestoreHeld("final batch verification passed the cutoff")
+        return now
+
+    for run in runs:
+        guard()
+        obs = verified_runs[run]
+        job_id = run.job.job_id
+        expected = (run.execution, obs.started_at, obs.finished_at, "Succeeded")
+        reply = call_json(get_args(job_id + "/executions", _APP_VERSION), stop)
+        if _exact_execution_census(reply, job_id, guard()) != expected:
+            raise RestoreHeld("final batch execution history changed")
+
+    oldest = min(_at(row["atUtc"]) for row in _object(evidence)["operations"])
+    if guard() - oldest > _MAX_EVIDENCE_AGE:
+        raise RestoreHeld("final batch evidence became stale")
+    return evidence, result
