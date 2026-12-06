@@ -22,6 +22,10 @@ out of scope. Record actuals separately from forecasts.
 - Confirm the Windows browser handoff works before cutting over. The thin
   launcher opens only the existing loopback Studio URL; it never installs
   dependencies, starts the stack, enrolls a user, or reads a secret.
+- Pin one browser artifact independently of the A18 host. Keep the browser on
+  the registered loopback origin, with an explicit run-local proxy target.
+  A18 mode accepts only the exact approved HTTPS app origin; it refuses drift
+  instead of falling back. This mechanism is not an approval or a route switch.
 - No preview against Azure before pins exist. The narrowly approved read-only
   preflight should record the exact Azure what-if for all intended scopes and
   report current inventory, budget for the window, and carry cost for retained
@@ -52,6 +56,22 @@ break 4.1 while staging. Separate test rows are not a network boundary by
 themselves. If the dependency cannot demonstrate an outside denial without
 changing a shared setting, HOLD and preview an isolated dependency or a
 different ordered plan for Scott. Do not reuse a real Fal secret as a probe.
+
+The dedicated foundation and network templates support the isolated route. Before
+apply, identify a publisher that can reach the registry privately, without the
+admin account or a public opening. Prefer an already-approved publisher on the
+private network if one exists; do not assume GitHub-hosted CI has that path.
+Privately read back the exact image digests under the scoped identity. See
+[Microsoft's private-endpoint guide](https://learn.microsoft.com/en-us/azure/container-registry/container-registry-private-endpoints).
+An Azure-native import into a restricted registry may require a separately
+approved trusted-service network exception; this plan does not enable it.
+See [Microsoft's ACR import requirements](https://learn.microsoft.com/en-us/azure/container-registry/container-registry-import-images).
+
+The isolated Table needs the minimum verified existing project, membership and
+identity mapping before Studio lists projects. The read-only planner rejects
+partial or conflicting copies. Do not write the source table or invite anyone.
+The Vault canary has a separate identity and one versioned disposable secret;
+its read receipt proves the version, not the peer address or the denial cases.
 
 The imported A18 verifier is from the older design (public-off before
 probes, anonymous Vault challenge, and old intake restored before the Studio

@@ -1,0 +1,83 @@
+"""Offline order checker for v4.3's window steps. It dispatches nothing.
+
+Callers must verify each referenced receipt, including the owner's approvals,
+before recording that event. Hashes bind the recorded evidence; they do not
+authenticate an arbitrary transcript. A green result is never permission.
+"""
+import re
+from datetime import timedelta
+
+from v43_restore_gate import RestoreHeld, _time
+
+
+FORWARD = (
+    "targets_and_artifacts_pinned",
+    "preview_and_budget_verified",
+    "live_plan_approved",
+    "staged_dark",
+    "images_readback",
+    "fixtures_readback",
+    "private_dependencies_verified",
+    "rollback_rehearsal_verified",
+    "baseline_fenced",
+    "cutover_approved",
+    "studio_switched",
+    "synthetic_dispatch_claimed",
+    "synthetic_journey_verified",
+)
+RECOVERY = ("restore_started", "a18_drained", "restore_fenced_verified", "grants_gone")
+_HEX = re.compile(r"[a-f0-9]{64}", re.ASCII)
+
+
+def _sha(value):
+    return type(value) is str and _HEX.fullmatch(value) is not None
+
+
+def next_checkpoint(*, plan_sha, events, stop_forward_at_utc, now, failed=False):
+    """Suggest the next gate; restoring and reopening are intentionally distinct."""
+    if not _sha(plan_sha) or type(events) is not list or type(failed) is not bool or now.utcoffset() != timedelta(0):
+        raise RestoreHeld("invalid window transcript")
+    cutoff = _time(stop_forward_at_utc)
+    fi, ri, recovery, previous = 0, 0, False, None
+    restore_evidence_sha, restore_evidence_at = None, None
+    halted = False
+    for evt in events:
+        if type(evt) is not dict or evt.get("planSha256") != plan_sha or not _sha(evt.get("receiptSha256")):
+            raise RestoreHeld("event is not bound to this window and its evidence")
+        name = evt.get("name")
+        at = _time(evt.get("atUtc"))
+        if at > now or (previous is not None and previous >= at):
+            raise RestoreHeld("window events must be strictly ordered and observed")
+        previous = at
+        if name == "forward_halted":
+            if halted or recovery:
+                raise RestoreHeld("forward halt must be recorded once before recovery")
+            halted = True
+            continue
+        if name == "restore_started" and not recovery:
+            if fi < 3:
+                raise RestoreHeld("no approved live window to restore")
+            recovery = True
+        if recovery:
+            if ri >= len(RECOVERY) or name != RECOVERY[ri]:
+                raise RestoreHeld("forward or reopen action appears after restore began")
+            ri += 1
+            if name == "restore_fenced_verified":
+                restore_evidence_sha = evt["receiptSha256"]
+                restore_evidence_at = at
+        else:
+            if halted or fi >= len(FORWARD) or name != FORWARD[fi] or (fi >= 3 and at >= cutoff):
+                raise RestoreHeld("forward steps out of order, duplicated, or after the cutoff")
+            fi += 1
+    if recovery:
+        if ri < len(RECOVERY):
+            next_gate = RECOVERY[ri]
+        else:
+            next_gate = ("ask_owner_separately_to_reopen" if now - restore_evidence_at <= timedelta(seconds=60)
+                         else "refresh_fenced_readback_before_asking_owner")
+    elif halted or failed or now >= cutoff or fi == len(FORWARD):
+        next_gate = "restore_started" if fi >= 3 else "hold_no_live_changes"
+    else:
+        next_gate = FORWARD[fi]
+    return {"nextGate": next_gate, "restoreEvidenceSha256": restore_evidence_sha,
+            "liveAuthorized": False, "reopenAuthorized": False}

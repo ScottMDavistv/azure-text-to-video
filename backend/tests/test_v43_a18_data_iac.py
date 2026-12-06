@@ -67,3 +67,30 @@ def test_every_private_endpoint_targets_only_the_fresh_group(tmp_path):
     assert {x["groupIds"][0] for x in links} == {"blob", "table", "queue", "vault", "registry"}
     assert all(f"/resourceGroups/{GROUP}/" in x["privateLinkServiceId"] for x in links)
     assert not predict(tmp_path, "private-network.bicep", params, "rg-textvideo-dev")
+
+
+def test_vault_canary_role_only_scopes_to_the_disposable_secret(tmp_path):
+    params = {"runId": RUN, "vaultName": TARGETS["vaultName"],
+              "assignmentName": "11111111-1111-4111-8111-111111111111"}
+    rows = predict(tmp_path, "a18-vault-canary-access.bicep", params)
+    grants = [r for r in rows if r["type"].endswith("/roleAssignments")]
+    [grant] = grants
+    assert f"/vaults/{TARGETS['vaultName']}/secrets/a18-proof-{RUN}/" in grant["id"]
+    assert grant["properties"]["roleDefinitionId"].endswith("/4633458b-17de-408a-b874-0445c86b69e6")
+    assert "id-textvideo-a18-vault-probe" in grant["properties"]["principalId"]
+    assert not predict(tmp_path, "a18-vault-canary-access.bicep", params, "rg-textvideo-dev")
+
+
+def test_signed_in_api_and_worker_roles_do_not_touch_historical_data(tmp_path):
+    roles = ["apiTable", "apiQueueSend", "apiBlobRead", "apiAcrPull",
+             "workerQueue", "workerBlob", "workerTable", "workerAcrPull"]
+    from uuid import UUID
+    names = {r: str(UUID(int=i)) for i, r in enumerate(roles, 1)}
+    params = {"runId": RUN, "windowEndUtc": END, "registryName": TARGETS["registryName"],
+              "storageAccountName": TARGETS["storageAccountName"], "assignmentNames": names}
+    rows = predict(tmp_path, "roles-private.bicep", params)
+    assert len(rows) == 8
+    assert all(r["type"].endswith("/roleAssignments") and f"/resourceGroups/{GROUP}/" in r["id"] for r in rows)
+    blob = [r for r in rows if "/containers/" in r["id"]]
+    assert len(blob) == 2 and all(f"/containers/r4w-{RUN}/" in r["id"] for r in blob)
+    assert not predict(tmp_path, "roles-private.bicep", params, "rg-textvideo-dev")
