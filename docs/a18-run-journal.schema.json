@@ -1,0 +1,560 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ScottMDavistv/azure-text-to-video/docs/a18-run-journal.schema.json",
+  "title": "A18 run journal (frozen for R4-08, D87 Q1; round 6: per-attempt IDs, D100)",
+  "description": "The window runner's append-only, hash-chained journal. Shape only: the cross-entry rules (seq order, hash chain, time order, one mutation in flight, intent/done pairing by attemptId, unique attemptIds, targets, the stop time, unresolved attempts and their reconciliation) are enforced by scripts/a18_teardown_manifest.py _journal, which also checks this shape (L-44), and listed in docs/release-4-private-network.md section 5. Entry 1 chains from sha256('a18-journal:' + runId); entry n's prevSha256 is sha256 of entry n-1 as sorted, compact JSON (canonical_sha). Every dispatch is an attempt: detail.attemptId is unique per intent and is sent to Azure as the client request ID; detail.operationId is the operation or polling reference Azure returned for that attempt. Round 7: rollback work starts with one rollback-start record (R6-02); an unknown done may say detail.sendState unsent|sent, and only an unsent done with no operationId can be reconciled not-sent; a terminal reconcile without the done's operationId names detail.activityLogSha256 (R6-01). Round-7 pre-review: an unknown studio-switch, studio-restore or owner-seed attempt (no ARM operation) is reconciled 'observed' with a fresh read after the attempt (readAtUtc) and observedState. Round 8: job-start is its own forward attempt on the planned probe job (its ok done names executionId; an unknown one is settled only by a terminal reconcile naming executionId and executionStatus); a recovered operationId carries the matching activityLogEvent {clientRequestId = attemptId, operationId, terminal status} and activityLogSha256 = its canonical digest (R7-04, R7-05). Round 9: a terminal reconcile records operationStatus; a group delete's fresh read carries listingPages of the group. Round 10 (D126): delete-endpoint is a per-resource delete; the window group is never deleted in window one. A launch reconciles as execution-terminal (executionRead {id, status, endTime}, readSha256 = its digest), rejected (ARM rejection event for the probe job's start action) or not-sent. Activity-log events name the target resourceId.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "runId",
+    "entries"
+  ],
+  "properties": {
+    "runId": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{12}$"
+    },
+    "entries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "utc": {
+      "type": "string",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "mutationKind": {
+      "enum": [
+        "group-create",
+        "network-apply",
+        "acr-premium",
+        "roles-apply",
+        "apps-apply",
+        "owner-seed",
+        "job-start",
+        "studio-switch",
+        "old-close",
+        "public-off",
+        "writer-quiesce",
+        "public-restore",
+        "old-reopen",
+        "studio-restore",
+        "delete-grant",
+        "delete-scope",
+        "delete-group",
+        "acr-restore",
+        "delete-endpoint"
+      ]
+    },
+    "recordKind": {
+      "enum": [
+        "smoke",
+        "probe",
+        "old-intake-gate",
+        "old-path-proof",
+        "owner-table-decision",
+        "evidence-check",
+        "reconcile",
+        "old-route-verified",
+        "rollback-start"
+      ]
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seq",
+        "kind",
+        "phase",
+        "atUtc",
+        "detail",
+        "prevSha256"
+      ],
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/mutationKind"
+            },
+            {
+              "$ref": "#/$defs/recordKind"
+            }
+          ]
+        },
+        "phase": {
+          "enum": [
+            "intent",
+            "done"
+          ]
+        },
+        "atUtc": {
+          "$ref": "#/$defs/utc"
+        },
+        "outcome": {
+          "enum": [
+            "ok",
+            "failed",
+            "unknown"
+          ]
+        },
+        "detail": {
+          "type": "object"
+        },
+        "prevSha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "phase": {
+                "const": "intent"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "outcome"
+              ]
+            },
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/mutationKind"
+              },
+              "detail": {
+                "required": [
+                  "target",
+                  "attemptId"
+                ],
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "attemptId": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "phase": {
+                "const": "done"
+              },
+              "kind": {
+                "$ref": "#/$defs/mutationKind"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "detail": {
+                "required": [
+                  "target",
+                  "attemptId"
+                ],
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "attemptId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "operationId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "sendState": {
+                    "enum": [
+                      "unsent",
+                      "sent"
+                    ]
+                  },
+                  "executionId": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "phase": {
+                "const": "done"
+              },
+              "outcome": {
+                "const": "unknown"
+              }
+            },
+            "required": [
+              "outcome"
+            ]
+          },
+          "then": {
+            "properties": {
+              "detail": {
+                "required": [
+                  "readSha256",
+                  "readAtUtc"
+                ],
+                "properties": {
+                  "readSha256": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "readAtUtc": {
+                    "$ref": "#/$defs/utc"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "$ref": "#/$defs/recordKind"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "phase": {
+                "const": "done"
+              },
+              "outcome": {
+                "const": "ok"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "studio-switch"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "detail": {
+                "required": [
+                  "from",
+                  "to"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "smoke"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "detail": {
+                "required": [
+                  "receiptSha256"
+                ],
+                "properties": {
+                  "receiptSha256": {
+                    "$ref": "#/$defs/sha256"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "old-intake-gate"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "detail": {
+                "required": [
+                  "gateReceiptSha256"
+                ],
+                "properties": {
+                  "gateReceiptSha256": {
+                    "$ref": "#/$defs/sha256"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "old-path-proof"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "detail": {
+                "required": [
+                  "rowsSha256"
+                ],
+                "properties": {
+                  "rowsSha256": {
+                    "$ref": "#/$defs/sha256"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "reconcile"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "detail": {
+                "required": [
+                  "attemptId",
+                  "target",
+                  "readSha256",
+                  "disposition"
+                ],
+                "properties": {
+                  "attemptId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "target": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "readSha256": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "disposition": {
+                    "enum": [
+                      "terminal",
+                      "not-sent",
+                      "observed",
+                      "execution-terminal",
+                      "rejected"
+                    ]
+                  },
+                  "operationId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "activityLogSha256": {
+                    "$ref": "#/$defs/sha256"
+                  },
+                  "observedState": {
+                    "enum": [
+                      "applied",
+                      "not-applied"
+                    ]
+                  },
+                  "readAtUtc": {
+                    "$ref": "#/$defs/utc"
+                  },
+                  "activityLogEvent": {
+                    "type": "object",
+                    "required": [
+                      "clientRequestId",
+                      "resourceId",
+                      "status"
+                    ],
+                    "properties": {
+                      "clientRequestId": {
+                        "type": "string"
+                      },
+                      "operationId": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "enum": [
+                          "Succeeded",
+                          "Failed",
+                          "Canceled"
+                        ]
+                      },
+                      "resourceId": {
+                        "type": "string"
+                      },
+                      "operationName": {
+                        "type": "string"
+                      }
+                    }
+                  },
+                  "executionId": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "executionStatus": {
+                    "enum": [
+                      "Succeeded",
+                      "Failed",
+                      "Stopped",
+                      "Degraded"
+                    ]
+                  },
+                  "operationStatus": {
+                    "enum": [
+                      "Succeeded",
+                      "Failed",
+                      "Canceled"
+                    ]
+                  },
+                  "executionRead": {
+                    "type": "object",
+                    "required": [
+                      "id",
+                      "status",
+                      "endTime"
+                    ]
+                  }
+                },
+                "if": {
+                  "properties": {
+                    "disposition": {
+                      "const": "terminal"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "operationId"
+                  ]
+                },
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {
+                        "disposition": {
+                          "const": "observed"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "observedState",
+                        "readAtUtc"
+                      ]
+                    }
+                  },
+                  {
+                    "if": {
+                      "properties": {
+                        "disposition": {
+                          "const": "terminal"
+                        }
+                      }
+                    },
+                    "then": {
+                      "required": [
+                        "operationStatus"
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "owner-table-decision"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "detail": {
+                "required": [
+                  "decision",
+                  "resourceId"
+                ],
+                "properties": {
+                  "decision": {
+                    "const": "keep"
+                  },
+                  "resourceId": {
+                    "type": "string",
+                    "pattern": "^/subscriptions/"
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "old-route-verified"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "detail": {
+                "required": [
+                  "readSha256"
+                ],
+                "properties": {
+                  "readSha256": {
+                    "$ref": "#/$defs/sha256"
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

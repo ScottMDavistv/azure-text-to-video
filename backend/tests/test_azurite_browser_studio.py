@@ -35,11 +35,12 @@ USER_ID = "c7e6a845-cb0c-468c-9a18-1e9df0b20545"
 
 
 @pytest.fixture
-def studio(journey, monkeypatch):
+def studio(journey, monkeypatch, request):
     from playwright.sync_api import sync_playwright
 
     _, base, table, queue, container = journey
     project_id = base.split("/")[2]
+    use_picker = bool(getattr(request, "param", False))
     create_project(table, Project(project_id, "Local test project", USER_ID))
     add_membership(table, project_id, USER_ID, ProjectRole.OWNER)
 
@@ -53,6 +54,7 @@ def studio(journey, monkeypatch):
     monkeypatch.setattr(storage, "get_jobs_table_client", lambda: table)
     monkeypatch.setattr(storage, "get_credential", lambda: None)
     monkeypatch.setenv("ENABLE_VIDEO_DOWNLOADS", "true")
+    monkeypatch.setenv("ENABLE_STUDIO_PROJECT_PICKER", str(use_picker).lower())
 
     class LocalBlobService:
         def __init__(self, **_kwargs):
@@ -77,6 +79,7 @@ def studio(journey, monkeypatch):
             with subprocess.Popen(
                 ["node", "e2e/serve-synthetic-studio.mjs", str(port)],
                 cwd=FRONTEND, stdout=subprocess.PIPE, text=True,
+                env=dict(os.environ, VITE_ENABLE_STUDIO_PROJECT_PICKER=str(use_picker).lower()),
             ) as frontend:
                 try:
                     assert select.select([frontend.stdout], [], [], 20)[0], "Vite did not start"
@@ -89,7 +92,11 @@ def studio(journey, monkeypatch):
                             page.goto(f"http://127.0.0.1:{frontend_port}")
                             page.get_by_role("button", name="Sign in with Microsoft").click()
                             page.get_by_text("Signed in: Account A").wait_for()
-                            page.get_by_label("Authorized project ID").fill(project_id)
+                            if use_picker:
+                                page.get_by_role("combobox", name="Project", exact=True).select_option(label="Local test project")
+                                assert page.get_by_label("Authorized project ID").count() == 0
+                            else:
+                                page.get_by_label("Authorized project ID").fill(project_id)
                             yield page, base, table, queue, container
                         finally:
                             browser.close()
@@ -133,6 +140,7 @@ def submit_prompt(page, base, table, *, queue_status=200):
     return job["job_id"]
 
 
+@pytest.mark.parametrize("studio", [False, True], indirect=True, ids=["legacy-project", "project-picker"])
 def test_studio_plays_and_downloads_private_worker_artifact(studio, tmp_path):
     from playwright.sync_api import expect
 
@@ -337,6 +345,34 @@ def test_accepted_spelling_suggestion_updates_the_editor_and_allows_confirm(stud
     expect(editor).to_have_value("Morning light over a lake")
     expect(page.get_by_role("button", name="Save changes to draft")).to_have_count(0)
     expect(page.get_by_role("button", name="Confirm prompt, duration and estimate")).to_be_enabled()
+
+
+@pytest.mark.parametrize("studio", [True], indirect=True, ids=["project-picker"])
+def test_picker_studio_preserves_project_brand_and_saves_only_accepted_spelling(studio):
+    from playwright.sync_api import expect
+
+    page, base, table, queue, _ = studio
+    project_id = base.split("/")[2]
+    table.update_entity({"PartitionKey": "projects", "RowKey": project_id, "approvedTerms": '["lihgt"]'})
+    original = "Morning lihgt near teh lake"
+    page.get_by_label("Video prompt").fill(original)
+    with page.expect_response(lambda r: r.request.method == "POST" and r.url.endswith(base)) as created, \
+            page.expect_response(lambda r: r.url.endswith("/vocabulary")) as vocabulary:
+        page.get_by_role("button", name="Submit authenticated job").click()
+    assert vocabulary.value.json()["terms"] == ["lihgt"]
+    job = created.value.json()["job_id"]
+    editor = page.get_by_label("Draft prompt (exactly as it will be used)")
+    suggestion = page.get_by_role("button", name="Use “the”")
+    expect(suggestion).to_be_visible()
+    expect(editor).to_have_value(original)
+    expect(page.get_by_role("button", name="Use “light”")).to_have_count(0)
+    assert table.get_entity("video", job)["prompt"] == original
+    with page.expect_response(lambda r: r.request.method == "PUT" and r.url.endswith("/draft")) as saved:
+        suggestion.click()
+    assert saved.value.status == 200
+    expect(editor).to_have_value("Morning lihgt near the lake")
+    assert table.get_entity("video", job)["prompt"] == "Morning lihgt near the lake"
+    assert not list(queue.peek_messages())
 
 
 def test_same_prompt_within_a_minute_asks_before_creating_another(studio):

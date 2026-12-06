@@ -1,0 +1,107 @@
+# v4.3 acceptance runbook draft
+
+**Status: offline candidate. Not an execution plan or permission to run it.**
+
+The goal is one signed-in synthetic prompt-to-download with private Azure
+dependencies, then return Studio to the previously approved 4.1 route. Fal,
+manual provider replay, new invitations, and Azure resource deletion are
+out of scope. Record actuals separately from forecasts.
+
+## Before bringing up a window
+
+- Pin current source, immutable API and worker digests, Studio build, and the
+  non-secret target record. Record the working 4.1 route before changing
+  anything. The last verified workflow used a Windows/WSL Studio and API with
+  Azure data services. Do not assume the historical Azure app is running 4.1.
+- Identify both routes by actual origin, exact serving build, configuration,
+  identity, jobs, and data boundaries. An Azure route has ARM ID, revision and
+  digest; a local route needs independently verified process/build pins and
+  the local admission fence. The Azure-specific restore reducer does not
+  certify a local rollback target. Use the separate local check with captured
+  WSL process, source-tree and closed-config evidence.
+- Confirm the Windows browser handoff works before cutting over. The thin
+  launcher opens only the existing loopback Studio URL; it never installs
+  dependencies, starts the stack, enrolls a user, or reads a secret.
+- No preview against Azure before pins exist. The narrowly approved read-only
+  preflight should record the exact Azure what-if for all intended scopes and
+  report current inventory, budget for the window, and carry cost for retained
+  resources. Reject any unexpected resource, digest, role, delete, tenant or
+  subscription. Preview permission does not allow applying.
+- Get an independent exact-candidate review and standard CI before live work.
+  Share the full plan, cost, forward cutoff and rollback reserve with Scott.
+  A live window and spend require separate approval. No automatic resubmit.
+
+## Stage dark; prove each dependency
+
+A18 must not take Studio traffic yet. Deploy the exact approved image and
+scope. The API accepts mutations only when the permitted owner route and the
+server fence are both explicitly open. The synthetic worker is manual and
+credential-free. Use distinct identities and a new set of data fixtures.
+
+| Dependency | Inside proof | Denials |
+| --- | --- | --- |
+| Blob | Worker writes and verifies the isolated artifact; API reads it over the pinned private endpoint | Same fixture via unapproved network; wrong-identity role |
+| Table | API and worker read/write only an isolated run table | Same fixture via unapproved network; wrong-identity role |
+| Queue | API sends; worker receives only the isolated test message | Same fixture via unapproved network; wrong-identity role |
+| Key Vault | Dedicated probe reads the exact version of a disposable secret; never save its value | Same version via unapproved network; wrong identity including the API |
+| ACR | Intended identities pull the approved digest through the private path; bind manifest and layer evidence | Same access outside the permitted path and using a wrong identity |
+
+Prove DNS and the actual peer against the linked endpoint, not just a lookup.
+Do not change network access on shared storage, Key Vault, or ACR if it could
+break 4.1 while staging. Separate test rows are not a network boundary by
+themselves. If the dependency cannot demonstrate an outside denial without
+changing a shared setting, HOLD and preview an isolated dependency or a
+different ordered plan for Scott. Do not reuse a real Fal secret as a probe.
+
+The imported A18 verifier is from the older design (public-off before
+probes, anonymous Vault challenge, and old intake restored before the Studio
+origin). Its passing legacy receipts **do not** certify the v4.3 order. The
+new private-path reducer consumes validated captures, not self-reported
+assertions. The live capture adapter, full route switch/restore coordinator,
+and exact grants plan still need to be wired and independently verified.
+
+## Cutover and synthetic Studio walkthrough
+
+After all five pre-cutover checks pass, fence the 4.1 writers and account for
+every in-flight job and deployment. A conflict or ambiguous acknowledgement
+is not evidence of no dispatch. Do not cut over with incomplete inventories.
+Show Scott the fresh read-back and exact A18 origin. Switch only after his
+live approval. A failed gate or the cutoff ends forward work.
+
+Scott signs in with Microsoft and completes MFA. With verified browser
+control, WorkSpace selects an existing allowed project, checks that spelling
+only changes on acceptance and that an approved brand term stays intact, and
+confirms one synthetic job. Observe one dispatch, one terminal job, private
+playback and byte-identical download. Scott confirms playback/download.
+Verify signed-out and unauthorized access separately, with test identities
+approved in advance. Save the job ID, artifact digest, no-Fal evidence and
+denial evidence privately. A missing result is a hold, never a resubmit.
+
+## Restore 4.1, then ask to reopen
+
+1. Follow only the preapproved restore steps at completion, a failed gate,
+   or the cutoff. Stop A18 intake, settle execution evidence, and show that
+   its writers cannot take new work. Never replay provider work.
+2. Restore the exact old Studio route and required supporting settings with
+   the server intake fence still on and the job triggers fenced. This is
+   **Restore**, not **Reopen**. A 4.1 image without a separately tested,
+   effective server-side fence cannot pass this procedure.
+3. Verify fresh origin and workload read-back, health, and a definite
+   server-side intake refusal from the expected origin without sending a
+   real job. Verify exact, complete writer inventories and no unresolved
+   dispatches. The restore receipt always returns no reopen permission.
+4. Verify private evidence is recoverable before closing temporary access.
+   Remove only the exact temporary role assignments authorized for the
+   window, with fresh ownership proof and exact-ID not-found read-back.
+   Record retained resources and their estimated carry cost. No resource
+   deletion or ACR downgrade in this window.
+5. Show the fresh evidence to Scott. **Reopen** is a separate approval and
+   separately checked action. Stale or ambiguous evidence keeps intake closed.
+
+## Readiness remaining
+
+This is a checkpoint, not a v4.3 live candidate. Outstanding: capture and
+verify both actual target bindings; isolate the five negative checks without
+disrupting 4.1; implement the trusted capture/rollback coordinator against
+the chosen rollback target; build and pin the three release artifacts; meet
+exact-head CI and independent review; and get the live decisions above.

@@ -3,6 +3,7 @@ export type VideoJob = { job_id: string; prompt: string; status: 'draft' | 'crea
 export function validateDraft(data: unknown): VideoJob
 export type VideoMetadata = { job_id: string; status: string; available: true; content_type: 'video/mp4'; size_bytes: number; download_endpoint: string }
 export type JobHistoryItem = { job_id: string; status: Exclude<VideoJob['status'], 'draft'>; created_at: string | null }
+export type StudioProject = { id: string; name: string }
 export type JobHistory = { jobs: JobHistoryItem[]; next_after: string | null }
 export type AdminJobFields = { owner_id: string; duration_s: number | null; estimated_cents: number | null; actual_cents: number | null }
 export type AdminJobSummary = Omit<JobHistoryItem, 'status'> & { status: VideoJob['status'] } & AdminJobFields
@@ -19,6 +20,7 @@ export function createVideoApi(options: {
   requestTimeoutMs?: number
   studioOneClip?: boolean
 }): {
+  myProjects(signal?: AbortSignal, interactive?: boolean): Promise<StudioProject[]>
   myJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<JobHistory>
   adminAccess(projectId: string, signal?: AbortSignal): Promise<{ downloads_enabled: boolean; project_name: string; vault_readiness?: Record<'render' | 'settlement', VaultReadiness> }>
   adminJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<AdminJobHistory>

@@ -214,6 +214,22 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
   }
 
   return {
+    async myProjects(signal, interactive = false) {
+      const result = await request('/projects/studio-projects', { signal, interactive })
+      if (!Array.isArray(result?.projects) || result.projects.length > 100) {
+        throw new VideoApiError(502, 'Unexpected Studio project list.')
+      }
+      let previous = ''
+      return result.projects.map(row => {
+        if (!row || typeof row.id !== 'string' || row.id.length !== 36 ||
+            !UUID.test(row.id) || row.id.toLowerCase() !== row.id || row.id <= previous ||
+            typeof row.name !== 'string' || !row.name.trim() || row.name.length > 120) {
+          throw new VideoApiError(502, 'Unexpected Studio project list.')
+        }
+        previous = row.id
+        return { id: row.id, name: row.name }
+      })
+    },
     async myJobs(projectId, signal, after = null) {
       return history(projectId, signal, after, false)
     },

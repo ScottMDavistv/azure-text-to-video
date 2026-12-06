@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { acquireApiToken, getSignedInAccount } from './entraAuth'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
-import { createVideoApi, validateProjectId, type VideoJob } from './secureJourney.mjs'
+import { createVideoApi, validateProjectId, type StudioProject, type VideoJob } from './secureJourney.mjs'
 
 import { shouldPauseStatusPolling } from './statusPolling.mjs'
 import type { SpellingItem } from './composer/spelling.mjs'
@@ -13,7 +13,8 @@ import { StudioAdmin } from './StudioAdmin'
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
   window.location.hostname === 'localhost'
-const initialProject = import.meta.env.VITE_VIDEO_PROJECT_ID?.trim() || ''
+const projectPicker = import.meta.env.VITE_ENABLE_STUDIO_PROJECT_PICKER === 'true'
+const initialProject = projectPicker ? '' : import.meta.env.VITE_VIDEO_PROJECT_ID?.trim() || ''
 const pollInterval = 3000
 const statusDeadline = 10000
 type PendingCreation = Readonly<{ project: string; account: string; prompt: string; operationId: string; retried: boolean; confirmDuplicate: boolean; durationSeconds: number }>
@@ -49,6 +50,9 @@ function notDraftNotice(status: string): string {
 
 export default function SecureStudio({ accountIdentity }: { accountIdentity: string | null }) {
   const [projectId, setProjectId] = useState(initialProject)
+  const [projects, setProjects] = useState<StudioProject[] | null>(null)
+  const [projectListError, setProjectListError] = useState(false)
+  const [projectListRevision, setProjectListRevision] = useState(0)
   const projectRef = useRef(initialProject)
   projectRef.current = projectId
   const [uncertainProjects, setUncertainProjects] = useState<ReadonlySet<string>>(() => new Set())
@@ -141,6 +145,15 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       return response
     },
   }), [accountIdentity])
+  useEffect(() => {
+    if (!projectPicker || !accountIdentity) return
+    const task = new AbortController()
+    void api.myProjects(task.signal, projectListRevision > 0).then(list => {
+      if (!task.signal.aborted) setProjects(list)
+    }).catch(() => { if (!task.signal.aborted) setProjectListError(true) })
+    return () => task.abort()
+  }, [api, accountIdentity, projectListRevision])
+  const projectAllowed = !projectPicker || !!projects?.some(project => project.id === projectId)
   const loadMyJobs = useCallback(async (signal: AbortSignal, after: string | null) => {
     const result = await api.myJobs(projectId, signal, after)
     if ((await getSignedInAccount())?.homeAccountId !== accountIdentity) {
@@ -321,7 +334,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     }
   }
   async function startCreation(confirmDuplicate: boolean) {
-    if (inFlight.current || creationUncertain || pendingCreations.current.has(projectId.toLowerCase())) return
+    if (!projectAllowed || inFlight.current || creationUncertain || pendingCreations.current.has(projectId.toLowerCase())) return
     const promptError = validatePrompt(prompt)
     if (promptError) { setError(promptError); return }
     try {
@@ -644,8 +657,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   if (adminView && accountIdentity) return <div>
     <div className="actions">
       <button type="button" onClick={() => setAdminView(false)}>Back to Studio</button>
-      <label htmlFor="admin-project-id">Authorized project ID</label>
-      <input id="admin-project-id" value={projectId} onChange={event => selectProject(event.target.value)} />
+      {!projectPicker ? <>
+        <label htmlFor="admin-project-id">Authorized project ID</label>
+        <input id="admin-project-id" value={projectId} onChange={event => selectProject(event.target.value)} />
+      </> : null}
     </div>
     {adminProject && adminProject.id === projectId && validHistoryProject ?
       <StudioAdmin key={JSON.stringify([accountIdentity, projectId])} api={api}
@@ -663,15 +678,36 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         <p className="muted">{studioOneClip ? 'Owner-only single-clip render. A separate approved run is required after confirmation.' : 'Microsoft Entra identity and project membership are verified by the backend. Paid rendering remains disabled.'}</p>
         <p className="muted">{accountIdentity ? 'Microsoft session selected; project access is checked by the backend.' : 'Sign in using the account controls above before submitting.'}</p>
         <form onSubmit={create} aria-busy={busy} aria-describedby={error ? "secure-request-error" : undefined}>
-          <label htmlFor="project-id" className="eyebrow">Authorized project ID</label>
-          <input className="project-input" id="project-id" value={projectId} onChange={e => selectProject(e.target.value)} placeholder="Project UUID" />
+          {projectPicker ? <>
+            <label htmlFor="project-id" className="eyebrow">Project</label>
+            <select id="project-id" value={projectId} disabled={!accountIdentity || !projects?.length || busy}
+              onChange={event => {
+                const id = event.target.value
+                if (!id || projects?.some(project => project.id === id)) selectProject(id)
+              }}>
+              <option value="">{!accountIdentity ? 'Sign in to select a project' :
+                projects === null ? 'Projects not yet loaded' :
+                projects.length ? 'Select a project' : 'No accessible projects'}</option>
+              {projects?.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+            </select>
+            {projectListError ? <p role="status">
+              Could not load your projects.{' '}
+              <button type="button" onClick={() => {
+                setProjectListError(false)
+                setProjectListRevision(n => n + 1)
+              }}>Connect and try again</button>
+            </p> : null}
+          </> : <>
+            <label htmlFor="project-id" className="eyebrow">Authorized project ID</label>
+            <input className="project-input" id="project-id" value={projectId} onChange={e => selectProject(e.target.value)} placeholder="Project UUID" />
+          </>}
           <label htmlFor="secure-video-prompt" className="eyebrow">Video prompt</label>
           <textarea id="secure-video-prompt" aria-describedby="secure-prompt-limit" maxLength={2000} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="Describe your video..." />
           {studioOneClip ? <label>Video duration <select value={durationSeconds} disabled={busy || creationUncertain}
             onChange={e => setDurationSeconds(Number(e.target.value))}>
             {[5, 10, 15].map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
           </select></label> : null}
-          <div className="actions"><span id="secure-prompt-limit" className="muted">{prompt.length}/2,000 characters</span><button className="primary" type="submit" disabled={!accountIdentity || busy || creationUncertain}>{busy ? 'Working…' : creationUncertain ? 'Creation outcome unknown' : 'Submit authenticated job'}</button></div>
+          <div className="actions"><span id="secure-prompt-limit" className="muted">{prompt.length}/2,000 characters</span><button className="primary" type="submit" disabled={!accountIdentity || !projectAllowed || busy || creationUncertain}>{busy ? 'Working…' : creationUncertain ? 'Creation outcome unknown' : 'Submit authenticated job'}</button></div>
         </form>
         {creationUncertain ? <p role="alert">Creation is paused for this project in this session. No confirmed ID was returned for the uncertain request. You may explicitly retry the original creation once using its unchanged operation ID and submitted prompt. Recovery only restores the job reference; it does not queue automatically. If recovery fails, ask an authorized operator to reconcile it before creating a replacement. Changing projects or reloading does not resolve the server outcome.</p> : null}
         {creationUncertain ? <button type="button" className="secondary" disabled={busy ||

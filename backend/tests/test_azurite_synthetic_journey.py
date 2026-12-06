@@ -141,7 +141,7 @@ def test_prompt_to_private_mp4_and_retries(journey, tmp_path, monkeypatch):
     blob = container.get_blob_client(blob_name)
     properties = blob.get_blob_properties()
     assert properties.content_settings.content_type == "video/mp4"
-    with BlobClient.from_blob_url(blob.url, retry_total=0) as anonymous:
+    with BlobClient.from_blob_url(blob.url, api_version="2023-11-03", retry_total=0) as anonymous:
         with pytest.raises(HttpResponseError) as denied:
             anonymous.download_blob()
     assert denied.value.status_code in {401, 403, 404}

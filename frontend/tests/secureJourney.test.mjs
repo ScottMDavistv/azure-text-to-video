@@ -683,3 +683,34 @@ test('Studio sends the chosen duration, shows the positive server quote and reje
   await assert.rejects(api.submit(PROJECT, sample.prompt, undefined, JOB, { durationSeconds: 7 }), { status: 422 })
   assert.equal(calls.length, 2)
 })
+
+test('Studio discovery is read-only and uses the delegated identity', async () => {
+  const id = '01234567-0123-4123-8123-0123456789ab'
+  const requests = []
+  const api = createVideoApi({
+    tokenProvider: async interactive => { assert.equal(interactive, false); return 'fixture-token' },
+    fetcher: async (url, options) => {
+      requests.push([url, options.method, options.headers.Authorization])
+      return new Response(JSON.stringify({ projects: [{ id, name: 'Preview project', unexpected: 'not exposed' }] }))
+    },
+  })
+  assert.deepEqual(await api.myProjects(), [{ id, name: 'Preview project' }])
+  assert.deepEqual(requests, [['/projects/studio-projects', 'GET', 'Bearer fixture-token']])
+})
+
+test('Studio discovery refuses ambiguous or malformed records', async () => {
+  const id = '01234567-0123-4123-8123-0123456789ab'
+  for (const projects of [
+    [{ id, name: 'One' }, { id, name: 'Two' }],
+    [{ id: id + '\n', name: 'Extra character' }],
+    [{ id, name: '' }],
+    [{ id: id.toUpperCase(), name: 'Noncanonical' }],
+    null,
+  ]) {
+    const api = createVideoApi({
+      tokenProvider: async () => 'fixture-token',
+      fetcher: async () => new Response(JSON.stringify({ projects })),
+    })
+    await assert.rejects(api.myProjects(), error => error.status === 502)
+  }
+})

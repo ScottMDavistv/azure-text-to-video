@@ -60,8 +60,21 @@ def check_api_authorization(authorization):
     return hmac.compare_digest(supplied.encode('utf-8'), expected.encode('utf-8'))
 
 
+def intake_paused():
+    """A deployment can keep the API readable while withholding every mutation."""
+    return os.getenv("STUDIO_INTAKE_PAUSED", "false") != "false"
+
+
 class JobApiAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
+        # Enforce this on the server, including legacy and administrative routes.
+        # Neither a trusted address nor an already-issued token can bypass it.
+        if intake_paused() and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            return JSONResponse(
+                status_code=503,
+                content={"detail": {"code": "studio_intake_paused"}},
+                headers={"Cache-Control": "no-store"},
+            )
         if not protected_job_path(request.url.path):
             return await call_next(request)
 
