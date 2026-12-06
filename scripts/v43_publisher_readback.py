@@ -88,3 +88,42 @@ def verify_publisher_readback(*, target_raw, access_raw, release_raw, capture_ra
     return {"status": "publisher_execution_and_digest_receipt_verified_offline",
             "evidenceSha256": hashlib.sha256(capture_raw).hexdigest(), "executionId": row["id"],
             "privatePullProven": False, "retryAuthorized": False, "intakeAuthorized": False}
+
+
+def verify_publisher_checkpoint(*, window_plan_raw, stage_evidence_raw, target_raw, access_raw,
+                                release_raw, capture_raw, events, now):
+    """Derive the image checkpoint only from the same dark-stage execution.
+
+    The stage and execution records must come from trusted collectors. This
+    advances evidence validation, not the actual rollout or worker pulls.
+    """
+    from v43_window_order import next_checkpoint
+
+    plan, stage = _object(window_plan_raw), _object(stage_evidence_raw)
+    window_sha = hashlib.sha256(window_plan_raw).hexdigest()
+    cutoff = plan.get("stopForwardAtUtc")
+    args = dict(plan_sha=window_sha, stop_forward_at_utc=cutoff, now=now)
+    if next_checkpoint(events=events, **args)["nextGate"] != "images_readback":
+        raise RestoreHeld("publisher read-back is not the next checkpoint")
+    staged = events[-1]
+    pins = {
+        "targetSha256": hashlib.sha256(target_raw).hexdigest(),
+        "publisherAccessSha256": hashlib.sha256(access_raw).hexdigest(),
+        "publisherReleaseSha256": hashlib.sha256(release_raw).hexdigest(),
+    }
+    if (any(plan.get(key) != value for key, value in pins.items()) or
+            hashlib.sha256(stage_evidence_raw).hexdigest() != staged["receiptSha256"] or
+            stage.get("windowPlanSha256") != window_sha or stage.get("status") != "staged_dark_verified" or
+            _time(stage.get("observedAtUtc")) != _time(staged["atUtc"]) or
+            any(stage.get(key) != value for key, value in pins.items())):
+        raise RestoreHeld("image read-back is not bound to this window's exact stage and artifact pins")
+    client_id = stage.get("publisherClientId")
+    capture = _object(capture_raw)
+    receipt = verify_publisher_readback(target_raw=target_raw, access_raw=access_raw, release_raw=release_raw,
+                                        capture_raw=capture_raw, stop_forward_at_utc=cutoff,
+                                        publisher_client_id=client_id, now=now)
+    if _time(capture["dispatch"]["sentAtUtc"]) <= _time(staged["atUtc"]):
+        raise RestoreHeld("publisher dispatch must follow verified dark staging")
+    event = {"name": "images_readback", "planSha256": window_sha,
+             "receiptSha256": receipt["evidenceSha256"], "atUtc": capture["observedAtUtc"]}
+    return {"event": event, "receipt": receipt, **next_checkpoint(events=[*events, event], **args)}

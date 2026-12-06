@@ -66,3 +66,47 @@ class TestPublisherReadback(unittest.TestCase):
             mutate(packet)
             with self.assertRaises(RestoreHeld):
                 self.verify(packet)
+
+    def checkpoint(self, *, change=None):
+        import hashlib
+
+        from v43_publisher_readback import verify_publisher_checkpoint
+        from v43_window_order import FORWARD
+
+        fixture = self.fixture
+        digest = lambda x: hashlib.sha256(x).hexdigest()
+        pins = {"targetSha256": digest(fixture.target), "publisherAccessSha256": digest(fixture.access),
+                "publisherReleaseSha256": digest(fixture.release)}
+        window = raw(pins | {"stopForwardAtUtc": CUTOFF})
+        start = "2026-12-06T15:00:50Z"
+        stage = {"windowPlanSha256": digest(window), "status": "staged_dark_verified",
+                 "observedAtUtc": start, "publisherClientId": CLIENT, **pins}
+        packet = deepcopy(self.capture)
+        if change == "other-snapshot":
+            stage["publisherReleaseSha256"] = "f" * 64
+        elif change == "other-window":
+            stage["windowPlanSha256"] = "e" * 64
+        elif change == "old-start":
+            packet["dispatch"]["sentAtUtc"] = start
+        elif change == "live-stage":
+            stage["status"] = "stage_live"
+        journal = [{"name": name, "planSha256": digest(window), "receiptSha256": "a" * 64,
+                    "atUtc": f"2026-12-06T15:00:{20+i:02d}Z"} for i, name in enumerate(FORWARD[:3])]
+        journal.append({"name": "staged_dark", "planSha256": digest(window), "receiptSha256": digest(raw(stage)),
+                        "atUtc": start})
+        return verify_publisher_checkpoint(window_plan_raw=window, stage_evidence_raw=raw(stage),
+                                           target_raw=fixture.target, access_raw=fixture.access,
+                                           release_raw=fixture.release, capture_raw=raw(packet),
+                                           events=journal[:-1] if change == "no-stage" else journal, now=NOW)
+
+    def test_checkpoint_advances_to_fixture_readback_not_to_intake(self):
+        verified = self.checkpoint()
+        self.assertEqual(verified["event"]["name"], "images_readback")
+        self.assertEqual(verified["nextGate"], "fixtures_readback")
+        self.assertFalse(verified["receipt"]["privatePullProven"])
+        self.assertFalse(verified["liveAuthorized"])
+
+    def test_checkpoint_holds_on_mixed_or_unstaged_start(self):
+        for change in ("other-snapshot", "other-window", "old-start", "live-stage", "no-stage"):
+            with self.subTest(change=change), self.assertRaises(RestoreHeld):
+                self.checkpoint(change=change)
