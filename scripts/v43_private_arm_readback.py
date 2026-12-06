@@ -103,6 +103,34 @@ class StartAnchor:
     acknowledged_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class RegistryStart:
+    registry_id: str
+    host: str
+    mode: str
+    arm_audience: bool
+    plan_sha256: str
+    schedule_sha256: str
+    observed_at: datetime
+
+
+def _registry_plan_policy(index):
+    policies = {(row["host"], row["authorizationMode"])
+                for k, row in index.items() if k[0] == "acr" and k[3] == "inside"}
+    if len(policies) != 1:
+        raise RestoreHeld("exact registry host and authorization mode are ambiguous")
+    return next(iter(policies))
+
+
+def _match_registry_start(start, *, registry_id, host, mode, plan_sha, schedule_sha, opened, now):
+    if (not isinstance(start, RegistryStart) or start.registry_id != registry_id or
+            (start.host, start.mode, start.arm_audience) != (host, mode, True) or
+            start.arm_audience is not True or start.plan_sha256 != plan_sha or start.schedule_sha256 != schedule_sha or
+            not isinstance(start.observed_at, datetime) or start.observed_at.utcoffset() != timedelta(0) or
+            not opened < start.observed_at <= now):
+        raise RestoreHeld("original registry authorization readback missing or mismatched")
+
+
 def _execution_history(raw, job_id, checked_at):
     """Reject incomplete history; never discard older executions for fresh job IDs."""
     if (not isinstance(raw, dict) or raw.get("nextLink") not in ("", None) or
@@ -287,22 +315,38 @@ def make_registry_reader(*, registry_id, approved_host, stop_at, call_json,
     return read
 
 def verify_named_batch(plan_raw, *, approved_plan_sha256, jobs, approved_schedule_sha256, runs,
-                       api_principal_id, read_named, read_registry_authorization, call_json,
+                       api_principal_id, read_named, registry_id, read_registry_start, call_json,
                        clock=lambda: datetime.now(timezone.utc)):
     """Outer, coordinator-only gate before releasing the result of the whole batch."""
-    _, opened, stop = _index(plan_raw, approved_plan_sha256, api_principal_id)
+    index, opened, stop = _index(plan_raw, approved_plan_sha256, api_principal_id)
+    host, mode = _registry_plan_policy(index)
+    registry_readback = make_registry_reader(registry_id=registry_id, approved_host=host,
+                                              stop_at=stop, call_json=call_json, clock=clock)
+    initial = read_registry_start()
+    _match_registry_start(initial, registry_id=registry_id, host=host, mode=mode,
+                          plan_sha=approved_plan_sha256, schedule_sha=approved_schedule_sha256,
+                          opened=opened, now=_now(clock))
     verified_runs = {}
 
     def read_and_record(run):
         observed = read_named(run)
+        if (not isinstance(observed, NamedReadback) or not isinstance(observed.started_at, datetime) or
+                observed.started_at.utcoffset() != timedelta(0) or observed.started_at < initial.observed_at):
+            raise RestoreHeld("runner started before opening registry readback")
         verified_runs[run] = observed
         return observed
+
+    def closing_registry(observed_host):
+        policy = registry_readback(observed_host)
+        if policy != (initial.mode, initial.arm_audience):
+            raise RestoreHeld("registry authorization changed during the batch")
+        return policy
 
     evidence, result = verify_named_receipts(
         plan_raw, approved_plan_sha256=approved_plan_sha256, jobs=jobs,
         approved_schedule_sha256=approved_schedule_sha256, runs=runs,
         api_principal_id=api_principal_id, read_named=read_and_record,
-        read_registry_authorization=read_registry_authorization, clock=clock)
+        read_registry_authorization=closing_registry, clock=clock)
 
     def guard():
         now = _now(clock)

@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from case_v43_private_arm_readback import FakeAzure, TENANT
+from case_v43_private_arm_readback import FakeAzure, REGISTRY_ID, TENANT, registry_metadata
 from case_v43_private_named import Coordinator, START
 from v43_private_launch import (DirectReply, LaunchJournal, LaunchPermit, Preflight,
     launch_once, make_preflight_reader)
@@ -30,7 +30,7 @@ class LauncherTests(unittest.TestCase):
 
     def make_permit(self, job):
         return LaunchPermit(self.c.sha, self.c.schedule, job.job_id, TENANT,
-                            START + timedelta(seconds=30), self.journal.identity)
+                            START + timedelta(seconds=30), self.journal.identity, REGISTRY_ID)
 
     def start(self, **kwargs):
         values = dict(
@@ -38,7 +38,8 @@ class LauncherTests(unittest.TestCase):
             approved_schedule_sha256=self.c.schedule, job=self.job,
             api_principal_id=self.c.api, expected_tenant_id=TENANT, permit=self.permit,
             journal=self.journal, read_preflight=lambda j, _: Preflight(j, TENANT, self.now),
-            verified_completed=lambda *_: False, send_start=self.send_start, clock=lambda: self.now)
+            verified_completed=lambda *_: False, call_registry_json=lambda *_:registry_metadata(),
+            send_start=self.send_start, clock=lambda: self.now)
         return launch_once(self.c.raw, **{**values, **kwargs})
 
     def send_start(self, url, headers, deadline):
@@ -52,7 +53,7 @@ class LauncherTests(unittest.TestCase):
                         "/start?api-version=2025-01-01", {"Content-Type": "application/json"},
                         self.permit.not_after)])
         files = list(self.root.iterdir())
-        self.assertEqual({p.suffix for p in files}, {".intent", ".ack"})
+        self.assertEqual({p.suffix for p in files}, {".intent", ".ack", ".start"})
         self.assertTrue(all(p.stat().st_mode & 0o777 == 0o600 for p in files))
         arm = FakeAzure(self.c)
         arm.starts[self.job.job_id] = anchor
@@ -136,7 +137,7 @@ class LauncherTests(unittest.TestCase):
             self.start(send_start=late)
         self.assertEqual(len(self.calls),1)
         self.assertIsNone(self.journal.read_original_start(self.job.job_id))
-        self.assertEqual([p.suffix for p in self.root.iterdir()], [".intent"])
+        self.assertEqual({p.suffix for p in self.root.iterdir()}, {".start",".intent"})
 
     def arm_preflight(self, arm, **overrides):
         args = dict(tenant=TENANT, api_principal_id=self.c.api, plan_sha256=self.c.sha,
@@ -194,6 +195,39 @@ class LauncherTests(unittest.TestCase):
             self.start(read_preflight=self.arm_preflight(arm))
         self.assertFalse(self.calls)
         self.assertFalse(list(self.root.iterdir()))
+
+    def test_opening_registry_readback_precedes_start_and_is_persisted(self):
+        reads=[]
+        def registry_read(args, deadline):
+            self.assertIn(REGISTRY_ID, args[args.index("--url")+1])
+            self.assertFalse(self.calls)
+            reads.append(args)
+            return registry_metadata()
+        def start(*args):
+            opening=self.journal.read_registry_start()
+            self.assertEqual(opening.registry_id,REGISTRY_ID)
+            self.assertEqual(opening.plan_sha256,self.c.sha)
+            self.assertEqual(opening.schedule_sha256,self.c.schedule)
+            return self.send_start(*args)
+        self.start(send_start=start, call_registry_json=registry_read)
+        with self.assertRaisesRegex(RestoreHeld, "never resubmit"):
+            self.start(call_registry_json=registry_read)
+        self.assertEqual(len(reads),1)
+
+    def test_wrong_opening_registry_mode_never_dispatches(self):
+        state=registry_metadata()
+        state["properties"]["roleAssignmentMode"]="LegacyRegistryPermissions"
+        with self.assertRaisesRegex(RestoreHeld, "opening registry authorization"):
+            self.start(call_registry_json=lambda *_: state)
+        self.assertFalse(self.calls)
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_missing_opening_snapshot_blocks_later_wave(self):
+        job=next(j for j in self.c.jobs if j.phase=="inside")
+        with self.assertRaisesRegex(RestoreHeld, "original registry authorization"):
+            self.start(job=job, permit=self.make_permit(job), verified_completed=lambda *_:True,
+                       call_registry_json=lambda *_:self.fail("later wave cannot replace missing observation"))
+        self.assertFalse(self.calls)
 
     def test_missing_durable_claim_never_dispatches(self):
         class BrokenJournal(LaunchJournal):

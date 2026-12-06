@@ -19,6 +19,10 @@ client or launching CLI is supplied.
   preceding wave. The runtime independently rechecks the original execution. Final acceptance
   must use the coordinator's batch wrapper, which rechecks every job's entire
   history after the final log and rechecks freshness before returning evidence.
+- Before the first seed job, capture the independently read policy for the exact
+  Azure registry. Bind the first registry observation to the plan and schedule
+  and never replace it on subsequent waves. Re-read it after all jobs finish;
+  compare authorization mode and ARM audience before returning any evidence.
 - Persist an exclusive first intent and sync its directory before invoking a
   single injected start. A timeout, malformed/ambiguous response, deadline or
   missing journal receipt holds permanently for that slot; never replay a start

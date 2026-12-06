@@ -2,19 +2,27 @@ from copy import deepcopy
 from datetime import timedelta
 import unittest
 
-from case_v43_private_named import Coordinator, START
-from v43_private_arm_readback import StartAnchor, make_named_reader, make_registry_reader, verify_named_batch
+from case_v43_private_named import Coordinator, START, ARM
+from v43_private_arm_readback import RegistryStart, StartAnchor, make_named_reader, make_registry_reader, verify_named_batch
 from v43_private_envelope import encode_envelope
 from v43_private_entrypoint import PROBE_COMMAND
 from v43_restore_gate import RestoreHeld
 
 TENANT = "11111111-1111-4111-8111-111111111111"
+REGISTRY_ID = ARM + "Microsoft.ContainerRegistry/registries/isolatedv43"
+REGISTRY_HOST = "isolatedv43.azurecr.io"
+
+
+def registry_metadata():
+    return {"id":REGISTRY_ID, "properties":{"provisioningState":"Succeeded","loginServer":REGISTRY_HOST,
+            "roleAssignmentMode":"AbacRepositoryPermissions",
+            "policies":{"azureADAuthenticationAsArmPolicy":{"status":"enabled"}}}}
 
 
 class FakeAzure:
     def __init__(self, coordinator):
         self.c = coordinator
-        self.arm = {}
+        self.arm = {REGISTRY_ID:registry_metadata()}
         self.starts = {}
         self.replicas = {}
         self.log_calls = []
@@ -166,23 +174,26 @@ class ArmReadbackTests(unittest.TestCase):
             arm.reader()(run)
         self.assertEqual(len(arm.log_calls),1)
 
-    def _final(self, c, arm, clock=None, count=None):
+    def _final(self, c, arm, clock=None, count=None, start=None):
         if clock is None:
             clock = lambda: START + timedelta(seconds=45)
         return verify_named_batch(c.raw, approved_plan_sha256=c.sha, jobs=c.jobs,
             approved_schedule_sha256=c.schedule, runs=c.runs, api_principal_id=c.api,
-            read_named=arm.reader(clock), read_registry_authorization=lambda _: ("rbac-abac",True),
+            read_named=arm.reader(clock), registry_id=REGISTRY_ID,
+            read_registry_start=start or (lambda: RegistryStart(REGISTRY_ID, REGISTRY_HOST, "rbac-abac", True,
+                c.sha,c.schedule,START+timedelta(milliseconds=1))),
             call_json=count or arm.read, clock=clock)
 
     def test_final_batch_checks_every_job_after_all_named_logs(self):
         c=Coordinator(); arm=FakeAzure(c)
         def read(args, deadline):
             self.assertEqual(len(arm.log_calls),len(c.runs))
-            self.assertIn("/executions?",args[args.index("--url")+1])
+            url=args[args.index("--url")+1]
+            self.assertTrue("/executions?" in url or REGISTRY_ID in url)
             return arm.read(args, deadline)
         _,result = self._final(c,arm,count=read)
         self.assertFalse(result["cutoverAuthorized"])
-        self.assertEqual(len(arm.read_calls),8*len(c.runs))
+        self.assertEqual(len(arm.read_calls),8*len(c.runs)+1)
 
     def test_final_batch_holds_if_job_reruns_after_its_logs_were_checked(self):
         c=Coordinator(); arm=FakeAzure(c)
@@ -208,10 +219,30 @@ class ArmReadbackTests(unittest.TestCase):
             return time
         def slow_read(args, deadline):
             nonlocal time
-            time = START + timedelta(seconds=130)
+            if "/executions?" in args[args.index("--url")+1]:
+                time = START + timedelta(seconds=130)
             return arm.read(args,deadline)
         with self.assertRaisesRegex(RestoreHeld,"became stale"):
             self._final(c,arm,clock,count=slow_read)
+
+    def test_missing_registry_opening_record_rejects_before_log_read(self):
+        c=Coordinator(); arm=FakeAzure(c)
+        with self.assertRaisesRegex(RestoreHeld, "original registry authorization"):
+            self._final(c,arm,start=lambda:None)
+        self.assertFalse(arm.log_calls)
+
+    def test_registry_change_between_waves_and_batch_end_rejects_evidence(self):
+        for which in ("role","audience"):
+            with self.subTest(which=which):
+                c=Coordinator(); arm=FakeAzure(c)
+                props=arm.arm[REGISTRY_ID]["properties"]
+                if which=="role":
+                    props["roleAssignmentMode"]="LegacyRegistryPermissions"
+                else:
+                    props["policies"]["azureADAuthenticationAsArmPolicy"]["status"]="disabled"
+                with self.assertRaises(RestoreHeld):
+                    self._final(c,arm)
+                self.assertEqual(len(arm.log_calls),len(c.runs))
 
     def test_cutoff_no_read(self):
         c=Coordinator(); arm=FakeAzure(c)
