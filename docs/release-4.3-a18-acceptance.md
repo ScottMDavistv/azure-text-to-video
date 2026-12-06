@@ -31,6 +31,12 @@ out of scope. Record actuals separately from forecasts.
   report current inventory, budget for the window, and carry cost for retained
   resources. Reject any unexpected resource, digest, role, delete, tenant or
   subscription. Preview permission does not allow applying.
+  If the fresh window group does not exist, preview the subscription-scoped
+  group creation and its resource-group modules; do not create a group as a
+  way to make what-if run. Compare the release plan's full inventory against
+  the observed changes. A skipped module, unresolved resource, diagnostic,
+  or unexpected scope/change holds; it is not evidence of no change.
+  See [Microsoft's what-if limitations](https://learn.microsoft.com/en-us/azure/azure-resource-manager/bicep/deploy-what-if#short-circuiting).
 - Get an independent exact-candidate review and standard CI before live work.
   Share the full plan, cost, forward cutoff and rollback reserve with Scott.
   A live window and spend require separate approval. No automatic resubmit.
