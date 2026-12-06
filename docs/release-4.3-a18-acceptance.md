@@ -29,7 +29,8 @@ out of scope. Record actuals separately from forecasts.
 - No preview against Azure before pins exist. The narrowly approved read-only
   preflight should record the exact Azure what-if for all intended scopes and
   report current inventory, budget for the window, and carry cost for retained
-  resources. Reject any unexpected resource, digest, role, delete, tenant or
+  resources. Compare the complete proposed creation payloads, not just resource
+  IDs and change types. Reject any unexpected resource, digest, role, delete, tenant or
   subscription. Preview permission does not allow applying.
   If the fresh window group does not exist, preview the subscription-scoped
   group creation and its resource-group modules; do not create a group as a
@@ -63,15 +64,31 @@ themselves. If the dependency cannot demonstrate an outside denial without
 changing a shared setting, HOLD and preview an isolated dependency or a
 different ordered plan for Scott. Do not reuse a real Fal secret as a probe.
 
-The dedicated foundation and network templates support the isolated route. Before
-apply, identify a publisher that can reach the registry privately, without the
-admin account or a public opening. Prefer an already-approved publisher on the
-private network if one exists; do not assume GitHub-hosted CI has that path.
-Privately read back the exact image digests under the scoped identity. See
-[Microsoft's private-endpoint guide](https://learn.microsoft.com/en-us/azure/container-registry/container-registry-private-endpoints).
-An Azure-native import into a restricted registry may require a separately
-approved trusted-service network exception; this plan does not enable it.
-See [Microsoft's ACR import requirements](https://learn.microsoft.com/en-us/azure/container-registry/container-registry-import-images).
+The selected publishing design uses two run-specific repositories in the
+existing authenticated Basic dev registry as a temporary staging source.
+Storage and network settings on the working 4.1 environment stay unchanged.
+The staging registry's existing network endpoint is publicly reachable and
+authenticated; this one hop is not a private-path proof. Dev-registry token
+and scope-map creation is an explicit, separately approved staging exception.
+Preview and approve those exact resources separately; the isolated group
+preview must continue to reject all dev changes.
+
+Use an expiring scoped staging writer and a separate staging reader. Run one
+manually triggered, bounded publisher inside A18 using pinned tooling that does
+not depend on the destination registry already containing an image. Pin the
+approved bootstrap source, outbound path and secret delivery before applying.
+Use a distinct destination writer scoped to the same two repositories and
+separate API/worker pull-only identities. Keep public network and trusted
+services bypass disabled at the destination. Verify each raw manifest and
+referenced config/layer against the original OCI archive, and stop on digest
+drift. Prove uncached layer transfer and private peers from the intended
+runtimes, not merely registry login. When done or held, stop the publisher,
+disable the staging credentials, remove its exact temporary grants as approved,
+and record retained resources and cost. No registry admin, Fal
+calls, or resource deletion. See [ACR repository tokens](
+https://learn.microsoft.com/en-us/azure/container-registry/container-registry-repository-scoped-permissions)
+and [ACR Private Link](
+https://learn.microsoft.com/en-us/azure/container-registry/container-registry-private-endpoints).
 
 The isolated Table needs the minimum verified existing project, membership and
 identity mapping before Studio lists projects. The read-only planner rejects

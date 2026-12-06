@@ -5,6 +5,7 @@ and request fingerprints. This reducer never opens a subscription or applies
 changes. It cannot vouch for a capture made by an unverified caller.
 """
 import hashlib
+import json
 import re
 from datetime import timedelta
 
@@ -42,7 +43,17 @@ def _index(rows, group):
         change = row.get("changeType")
         if rid in result or type(change) is not str or change not in _ALLOWED:
             raise RestoreHeld("unexpected, ambiguous, incomplete or destructive change")
-        result[rid] = change
+        if change == "Create":
+            after = row.get("after")
+            if type(after) is not dict or not after:
+                raise RestoreHeld("resource creation is missing its full proposed payload")
+            try:
+                encoded = json.dumps(after, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            except (TypeError, ValueError) as exc:
+                raise RestoreHeld("invalid proposed resource payload") from exc
+            result[rid] = (change, hashlib.sha256(encoded).hexdigest())
+        else:
+            result[rid] = (change, None)
     return result
 
 
@@ -65,7 +76,7 @@ def verify_window_preview(plan_raw, target_raw, capture_raw, *, now):
         raise RestoreHeld("what-if capture is stale")
     desired = _index(plan.get("expectedChanges"), group)
     actual = _index(report.get("changes"), group)
-    if group not in desired or desired[group] != "Create" or desired != actual:
+    if group not in desired or desired[group][0] != "Create" or desired != actual:
         raise RestoreHeld("preview did not cover the exact separate resource-group inventory")
     return {"status": "preview_verified_offline", "planSha256": plan_sha,
             "evidenceSha256": hashlib.sha256(capture_raw).hexdigest(),
