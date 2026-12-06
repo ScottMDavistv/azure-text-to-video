@@ -110,6 +110,7 @@ def checkpoint_packet():
          "atUtc": f"2026-12-06T15:00:{i:02d}Z"} for i, name in enumerate(FORWARD[:6], 1)
     ]
     fixture_raw = json.dumps({
+        "status": "isolated_fixture_verified", "observedAtUtc": all_events[5]["atUtc"],
         "windowPlanSha256": overall_sha, "stageReceiptSha256": all_events[3]["receiptSha256"],
         "imagesReceiptSha256": all_events[4]["receiptSha256"], "privateProofPlanSha256": evidence["planSha256"],
     }).encode()

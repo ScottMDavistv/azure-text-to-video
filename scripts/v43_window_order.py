@@ -129,6 +129,8 @@ def verify_private_checkpoint(*, plan_raw, fixture_receipt_raw, private_plan_raw
     fixture = _object(fixture_receipt_raw)
     private = _object(private_plan_raw)
     if (hashlib.sha256(fixture_receipt_raw).hexdigest() != fixtures["receiptSha256"] or
+            fixture.get("status") != "isolated_fixture_verified" or
+            _time(fixture.get("observedAtUtc")) != _time(fixtures["atUtc"]) or
             fixture.get("windowPlanSha256") != plan_sha or
             fixture.get("stageReceiptSha256") != stage["receiptSha256"] or
             fixture.get("imagesReceiptSha256") != images["receiptSha256"] or
