@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from test_v43_restore_gate import LOCAL, LOCAL_PLAN, NOW, REHEARSAL_RAW
+from test_v43_restore_gate import LOCAL, LOCAL_PLAN, LOCAL_TARGET, NOW, REHEARSAL_RAW
 from test_v43_window_rehearsal import encoded, event, sha
 from v43_reopen_readiness import verify_reopen_readiness
 from v43_restore_gate import RestoreHeld
@@ -26,7 +26,7 @@ def packet():
                    drainReceiptSha256=events[-1]["receiptSha256"])
     initial["studioRouteProbe"]["observedAtUtc"] = initial["capturedAtUtc"]
     initial_raw = encoded(initial)
-    restored = verify_local_restore_checkpoint(plan_raw=plan, evidence_raw=initial_raw, rehearsal_raw=REHEARSAL_RAW,
+    restored = verify_local_restore_checkpoint(plan_raw=plan, target_raw=LOCAL_TARGET, evidence_raw=initial_raw, rehearsal_raw=REHEARSAL_RAW,
                                               verified_drain_sha256=events[-1]["receiptSha256"],
                                               events=events, stop_forward_at_utc=cutoff, now=NOW)
     events.extend([restored["event"], event("grants_gone", 55, head)])
@@ -40,7 +40,7 @@ def packet():
                "ambiguousDispatch": False, "observedAtUtc": "2026-12-06T15:02:50Z",
                "a18Api": {"id": API, "acceptsNewJobs": False, "observedAtUtc": "2026-12-06T15:02:45Z"},
                "a18Jobs": {WORKER: dict(job), PUBLISHER: dict(job)}}
-    return ({"plan_raw": plan, "events": events, "initial_restore_raw": initial_raw, "now": now,
+    return ({"plan_raw": plan, "target_raw": LOCAL_TARGET, "events": events, "initial_restore_raw": initial_raw, "now": now,
              "rehearsal_raw": REHEARSAL_RAW}, fresh, writers)
 
 

@@ -12,6 +12,9 @@ from v43_private_paths import REQUIRED, denial_evidence, verify_private_paths
 from v43_restore_gate import RestoreHeld
 
 
+API_PID = "11111111-1111-4111-8111-111111111111"
+
+
 def packet():
     planned, results = [], []
     for dep, workload, action, path in sorted(REQUIRED):
@@ -21,6 +24,8 @@ def packet():
                "host": "v43-demo.azurecr.io" if dep == "acr" else storage_host, "fixtureId": dep + "-this-run",
                "principalId": "outside-scope" if path == "wrong-identity" else workload,
                "sourceId": "approved-outside-host" if path == "outside" else "private-probe"}
+        if dep == "vault" and path == "wrong-identity":
+            row["principalId"] = API_PID
         expected = dict(row, endpointIp=endpoint)
         result = dict(row, atUtc="2026-12-06T15:00:30Z", status=200 if path == "inside" else 403,
                       bearerPrincipalVerified=True)
@@ -60,7 +65,7 @@ NOW = datetime(2026, 12, 6, 15, 1, tzinfo=timezone.utc)
 
 def test_all_five_paths_do_not_approve_cutover():
     plan, evidence = packet()
-    receipt = verify_private_paths(plan, json.dumps(evidence).encode(), now=NOW)
+    receipt = verify_private_paths(plan, json.dumps(evidence).encode(), now=NOW, api_principal_id=API_PID)
     assert receipt["cutoverAuthorized"] is False
 
 
@@ -94,7 +99,7 @@ def test_drift_is_not_a_valid_private_probe(target, change):
         if tuple(row[k] for k in ("dependency", "workload", "operation", "path")) == target:
             row.update(change)
     with pytest.raises(RestoreHeld):
-        verify_private_paths(plan, json.dumps(evidence).encode(), now=NOW)
+        verify_private_paths(plan, json.dumps(evidence).encode(), now=NOW, api_principal_id=API_PID)
 
 
 def test_missing_or_duplicated_private_operation_is_not_pass():
@@ -105,7 +110,16 @@ def test_missing_or_duplicated_private_operation_is_not_pass():
         if replace:
             tampered["operations"].append(tampered["operations"][0])
         with pytest.raises(RestoreHeld):
-            verify_private_paths(plan, json.dumps(tampered).encode(), now=NOW)
+            verify_private_paths(plan, json.dumps(tampered).encode(), now=NOW, api_principal_id=API_PID)
+
+
+def image_receipt(events, window_sha, pins=None):
+    raw = json.dumps({"status": "publisher_copy_and_workload_pins_verified",
+                      "windowPlanSha256": window_sha, "stageSha256": events[3]["receiptSha256"],
+                      "observedAtUtc": events[4]["atUtc"], "apiPrincipalId": API_PID,
+                      "imageDigests": pins or {r: "sha256:" + "a" * 64 for r in ("api", "worker")}}).encode()
+    events[4]["receiptSha256"] = hashlib.sha256(raw).hexdigest()
+    return raw
 
 
 def checkpoint_packet():
@@ -121,13 +135,14 @@ def checkpoint_packet():
         {"planSha256": overall_sha, "receiptSha256": f"{i:064x}", "name": name,
          "atUtc": f"2026-12-06T15:00:{i:02d}Z"} for i, name in enumerate(FORWARD[:6], 1)
     ]
+    images_raw = image_receipt(all_events, overall_sha)
     fixture_raw = json.dumps({
         "status": "isolated_fixture_verified", "observedAtUtc": all_events[5]["atUtc"],
         "windowPlanSha256": overall_sha, "stageReceiptSha256": all_events[3]["receiptSha256"],
         "imagesReceiptSha256": all_events[4]["receiptSha256"], "privateProofPlanSha256": evidence["planSha256"],
     }).encode()
     all_events[-1]["receiptSha256"] = hashlib.sha256(fixture_raw).hexdigest()
-    return dict(plan_raw=overall, fixture_receipt_raw=fixture_raw, private_plan_raw=private_raw,
+    return dict(plan_raw=overall, images_receipt_raw=images_raw, fixture_receipt_raw=fixture_raw, private_plan_raw=private_raw,
                 evidence_raw=json.dumps(evidence).encode(), events=all_events, now=NOW)
 
 
@@ -174,4 +189,10 @@ def test_storage_routes_cannot_share_one_endpoint_even_if_plan_and_readback_agre
     plan_raw = json.dumps(plan).encode()
     capture["planSha256"] = hashlib.sha256(plan_raw).hexdigest()
     with pytest.raises(RestoreHeld, match="distinct private endpoints"):
-        verify_private_paths(plan_raw, json.dumps(capture).encode(), now=NOW)
+        verify_private_paths(plan_raw, json.dumps(capture).encode(), now=NOW, api_principal_id=API_PID)
+
+
+def test_vault_wrong_identity_is_the_independently_pinned_api_not_any_other_principal():
+    plan, capture = packet()
+    with pytest.raises(RestoreHeld, match="staged API principal"):
+        verify_private_paths(plan, json.dumps(capture).encode(), now=NOW, api_principal_id="someone-else")

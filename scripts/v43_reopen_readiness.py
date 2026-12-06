@@ -15,7 +15,7 @@ def _within(at, *, after, now):
     return after < stamp <= now and now - stamp <= timedelta(seconds=60)
 
 
-def verify_reopen_readiness(*, plan_raw, events, initial_restore_raw, fresh_restore_raw,
+def verify_reopen_readiness(*, plan_raw, target_raw, events, initial_restore_raw, fresh_restore_raw,
                             writer_capture_raw, rehearsal_raw, now):
     """Refresh the operator handoff using same-attempt evidence after grant closeout.
 
@@ -43,7 +43,7 @@ def verify_reopen_readiness(*, plan_raw, events, initial_restore_raw, fresh_rest
             type(route_probe) is not dict or
             not _within(route_probe.get("observedAtUtc"), after=closed_at, now=now)):
         raise RestoreHeld("fresh local read-back must match the exact restore and follow grant closeout")
-    local = verify_local_fenced_restore(plan_raw, fresh_restore_raw, now=now, rehearsal_raw=rehearsal_raw,
+    local = verify_local_fenced_restore(plan_raw, fresh_restore_raw, now=now, target_raw=target_raw, rehearsal_raw=rehearsal_raw,
                                         verified_drain_sha256=drain["receiptSha256"])
     if (capture.get("planSha256") != window_sha or
             capture.get("closedGrantEvidenceSha256") != closed["receiptSha256"] or

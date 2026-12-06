@@ -15,7 +15,7 @@ from v43_local_restore_capture import capture_local_restore_checkpoint
 from v43_restore_gate import RestoreHeld, _LOCAL_FLAGS
 from v43_window_order import FORWARD
 from v43_wsl_readback import ListenerPin, _socket_inode, _start_ticks, _tracked_tree, read_local_processes
-from test_v43_restore_gate import LOCAL_REHEARSAL
+from test_v43_restore_gate import LOCAL_REHEARSAL, local_target
 
 
 FIXTURE = r"""
@@ -129,7 +129,8 @@ def test_real_proc_and_http_capture_restores_fenced_without_reopen(tmp_path):
             read_local_processes(checkout=repo, tree=tree, api=api, studio=studio,
                                  read_worker_inventory=lambda: {"inventory":"partial","activeCount":0})
         rehearsal = json.dumps(copy.deepcopy(LOCAL_REHEARSAL) | {"sourceTree": tree}).encode()
-        plan = json.dumps({"tree":tree, "baselineKind":"local-wsl", "oldStudioOrigin":"http://localhost:5173",
+        target_raw = local_target(tree)
+        plan = json.dumps({"targetSha256": hashlib.sha256(target_raw).hexdigest(), "tree":tree, "baselineKind":"local-wsl", "oldStudioOrigin":"http://localhost:5173",
                            "oldApiOrigin":"http://127.0.0.1:8000",
                            "offlineRehearsalSha256":hashlib.sha256(rehearsal).hexdigest()}).encode()
         start = datetime.now(timezone.utc)
@@ -140,7 +141,7 @@ def test_real_proc_and_http_capture_restores_fenced_without_reopen(tmp_path):
         events = [{"name":name, "planSha256":sha, "receiptSha256":drain, "atUtc":stamp(i - 10)}
                   for i, name in enumerate([*FORWARD[:3], "restore_started", "a18_drained"])]
         result = capture_local_restore_checkpoint(
-            plan_raw=plan, rehearsal_raw=rehearsal, verified_drain_sha256=drain, events=events,
+            plan_raw=plan, target_raw=target_raw, rehearsal_raw=rehearsal, verified_drain_sha256=drain, events=events,
             stop_forward_at_utc=stamp(120), switched_at_utc=stamp(-1),
             utc_now=lambda: datetime.now(timezone.utc), read_processes=read,
         )

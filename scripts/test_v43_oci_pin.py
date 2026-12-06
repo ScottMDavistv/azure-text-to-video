@@ -18,7 +18,7 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def make_image(path, *, variant=None):
+def make_image(path, *, variant=None, payload=b"deterministic test bytes"):
     files = {}
     def blob(data, media_type):
         if not isinstance(data, bytes):
@@ -27,7 +27,7 @@ def make_image(path, *, variant=None):
         files["blobs/sha256/" + sha[7:]] = data
         return {"digest": sha, "size": len(data), "mediaType": media_type}
 
-    layer = b"deterministic test bytes"
+    layer = payload
     packed = gzip.compress(layer, mtime=0)
     layer_desc = blob(packed, "application/vnd.oci.image.layer.v1.tar+gzip")
     cfg = blob({"architecture": "arm64" if variant == "arch" else "amd64", "os": "linux",

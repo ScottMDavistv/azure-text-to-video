@@ -5,8 +5,11 @@ JSON, dispatch a job, or prove runtime private pulls by the consuming workloads.
 """
 from datetime import timedelta
 import hashlib
+import json
 import re
 
+from v43_image_chain import verify_workload_images
+from v43_publisher_access import plan_publisher_access
 from v43_publisher_rehearsal import publisher_startup_expectations
 from v43_restore_gate import RestoreHeld, _object, _time
 
@@ -81,7 +84,6 @@ def verify_publisher_readback(*, target_raw, access_raw, release_raw, capture_ra
                       "outcome": "verified", "copyAttempted": True} for name in ("api", "worker")],
     }
     # Compare canonical bytes so bools cannot be substituted with integers.
-    import json
     canonical = lambda value: json.dumps(value, sort_keys=True, separators=(",", ":"))
     if canonical(record) != canonical(want):
         raise RestoreHeld("publisher receipt does not prove two exact digest copies")
@@ -91,7 +93,7 @@ def verify_publisher_readback(*, target_raw, access_raw, release_raw, capture_ra
 
 
 def verify_publisher_checkpoint(*, window_plan_raw, stage_evidence_raw, target_raw, access_raw,
-                                release_raw, capture_raw, events, now):
+                                release_raw, capture_raw, workload_capture_raw, events, now):
     """Derive the image checkpoint only from the same dark-stage execution.
 
     The stage and execution records must come from trusted collectors. This
@@ -124,6 +126,20 @@ def verify_publisher_checkpoint(*, window_plan_raw, stage_evidence_raw, target_r
                                         publisher_client_id=client_id, now=now)
     if _time(capture["dispatch"]["sentAtUtc"]) <= _time(staged["atUtc"]):
         raise RestoreHeld("publisher dispatch must follow verified dark staging")
+    workload = verify_workload_images(access_plan=plan_publisher_access(target_raw, access_raw),
+                                      release=_object(release_raw), capture=_object(workload_capture_raw),
+                                      release_sha=pins["publisherReleaseSha256"], window_sha=window_sha,
+                                      copy_execution_id=receipt["executionId"],
+                                      copy_completed=_time(capture["observedAtUtc"]),
+                                      now=now, cutoff=_time(cutoff))
+    receipt = {"status": "publisher_copy_and_workload_pins_verified",
+               "copyEvidenceSha256": receipt["evidenceSha256"],
+               "workloadEvidenceSha256": hashlib.sha256(workload_capture_raw).hexdigest(),
+               "stageSha256": staged["receiptSha256"], "windowPlanSha256": window_sha,
+               "publisherReleaseSha256": pins["publisherReleaseSha256"],
+               "executionId": receipt["executionId"], "retryAuthorized": False, "intakeAuthorized": False,
+               **workload}
+    receipt_raw = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
     event = {"name": "images_readback", "planSha256": window_sha,
-             "receiptSha256": receipt["evidenceSha256"], "atUtc": capture["observedAtUtc"]}
-    return {"event": event, "receipt": receipt, **next_checkpoint(events=[*events, event], **args)}
+             "receiptSha256": hashlib.sha256(receipt_raw).hexdigest(), "atUtc": workload["observedAtUtc"]}
+    return {"event": event, "receipt": receipt, "receiptRaw": receipt_raw, **next_checkpoint(events=[*events, event], **args)}

@@ -129,7 +129,7 @@ def _index(items):
     return indexed
 
 
-def verify_private_paths(plan_raw, evidence_raw, *, now):
+def verify_private_paths(plan_raw, evidence_raw, *, now, api_principal_id):
     plan, captured = _object(plan_raw), _object(evidence_raw)
     plan_sha = hashlib.sha256(plan_raw).hexdigest()
     if captured.get("planSha256") != plan_sha:
@@ -158,6 +158,8 @@ def verify_private_paths(plan_raw, evidence_raw, *, now):
         if (path == "outside" and approved["principalId"] != same_operation["principalId"] or
                 path == "wrong-identity" and approved["principalId"] == same_operation["principalId"]):
             raise RestoreHeld("denial is not paired with the correct identity")
+        if dep == "vault" and path == "wrong-identity" and approved["principalId"] != api_principal_id:
+            raise RestoreHeld("Vault wrong-identity denial must use the verified staged API principal")
         if (approved["sourceId"] == same_operation["sourceId"]) != (path != "outside"):
             raise RestoreHeld("inside and outside captures are not from the expected distinct sources")
         try:

@@ -8,7 +8,8 @@ import json
 import pytest
 
 from test_v43_project_fixture import staged_packet
-from test_v43_restore_gate import LOCAL, LOCAL_PLAN, REHEARSAL_RAW
+from test_v43_private_paths import image_receipt
+from test_v43_restore_gate import LOCAL, LOCAL_PLAN, LOCAL_TARGET, REHEARSAL_RAW
 from v43_project_fixture import verify_staged_fixture
 from v43_restore_gate import RestoreHeld
 from v43_window_order import next_checkpoint, verify_local_restore_checkpoint, verify_private_checkpoint
@@ -49,7 +50,7 @@ def run_through_private_gate(fault=None):
     # Images and approval are simulated here; the private ACR digest observations
     # are independently compared against the pinned per-workload digests below.
     before = [row | {"planSha256": window_sha} for row in args["events"]]
-    before[-1]["receiptSha256"] = sha(encoded(IMAGE_DIGESTS))
+    images_raw = image_receipt(before, window_sha, IMAGE_DIGESTS)
     capture["windowPlanSha256"] = window_sha
     if fault == "wrong digest":
         next(row for row in evidence["operations"]
@@ -66,7 +67,7 @@ def run_through_private_gate(fault=None):
     )
     journal = [*before, fixtures["event"]]
     proof = verify_private_checkpoint(
-        plan_raw=plan_raw, fixture_receipt_raw=fixtures["receiptRaw"], private_plan_raw=private_raw,
+        plan_raw=plan_raw, images_receipt_raw=images_raw, fixture_receipt_raw=fixtures["receiptRaw"], private_plan_raw=private_raw,
         evidence_raw=encoded(evidence), events=journal, now=args["now"],
     )
     kwargs = {"plan_sha": window_sha, "stop_forward_at_utc": plan["stopForwardAtUtc"], "now": args["now"]}
@@ -108,7 +109,7 @@ def test_simulated_failure_restores_closed_and_stale_proof_cannot_reopen():
 
     def restore(record, **override):
         return verify_local_restore_checkpoint(
-            plan_raw=plan_raw, evidence_raw=encoded(record), rehearsal_raw=REHEARSAL_RAW,
+            plan_raw=plan_raw, target_raw=LOCAL_TARGET, evidence_raw=encoded(record), rehearsal_raw=REHEARSAL_RAW,
             verified_drain_sha256=journal[-1]["receiptSha256"], events=journal,
             stop_forward_at_utc=args["stop_forward_at_utc"], now=override.get("now", args["now"]),
         )

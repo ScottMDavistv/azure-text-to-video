@@ -174,7 +174,24 @@ def verify_local_intake_rehearsal(raw: bytes, *, tree: str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def verify_local_fenced_restore(plan_raw: bytes, evidence_raw: bytes, *, now: datetime,
+def verify_local_restore_target(plan_raw, target_raw):
+    from v43_window_target import TargetError, parse_target
+
+    plan = _object(plan_raw)
+    try:
+        target = parse_target(target_raw)
+    except TargetError as exc:
+        raise RestoreHeld("invalid approved local restore target") from exc
+    if (plan.get("targetSha256") != hashlib.sha256(target_raw).hexdigest() or
+            (plan.get("baselineKind"), target["baselineKind"]) != ("local-wsl", "local-wsl") or
+            plan.get("tree") != target["baselineTree"] or
+            plan.get("oldApiOrigin") != target["baselineApiOrigin"] or
+            plan.get("oldStudioOrigin") != target["baselineStudioOrigin"]):
+        raise RestoreHeld("local restore plan does not match the approved baseline target")
+    return target["baselineTree"]
+
+
+def verify_local_fenced_restore(plan_raw: bytes, evidence_raw: bytes, *, now: datetime, target_raw: bytes,
                                 rehearsal_raw: bytes, verified_drain_sha256: str) -> dict:
     """Local 4.1 keeps its source tree; its existing closed flags are the fence."""
     plan, row = _object(plan_raw), _object(evidence_raw)
@@ -188,7 +205,7 @@ def verify_local_fenced_restore(plan_raw: bytes, evidence_raw: bytes, *, now: da
     if (plan.get("oldStudioOrigin") != _LOCAL_STUDIO or plan.get("oldApiOrigin") != _LOCAL_API or
             row.get("studioOrigin") != _LOCAL_STUDIO or row.get("upstreamOrigin") != _LOCAL_API):
         raise RestoreHeld("Studio is not back on its pinned local API")
-    tree = plan.get("tree")
+    tree = verify_local_restore_target(plan_raw, target_raw)
     if (not isinstance(tree, str) or not _TREE.fullmatch(tree) or row.get("loadedTree") != tree or
             row.get("workspacePristine") is not True or row.get("processInventory") != "complete"):
         raise RestoreHeld("local API build or process identity is unverified")

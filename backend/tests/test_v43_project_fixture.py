@@ -1,4 +1,5 @@
 from copy import deepcopy
+import hashlib
 from pathlib import Path
 import sys
 
@@ -77,10 +78,13 @@ def test_fixture_receipt_feeds_private_gate_without_approving_cutover():
     from v43_project_fixture import verify_staged_fixture
     from v43_window_order import verify_private_checkpoint
 
+    from test_v43_private_paths import image_receipt
+
     args, _, evidence_raw = staged_packet()
+    images_raw = image_receipt(args["events"], hashlib.sha256(args["window_plan_raw"]).hexdigest())
     checked = verify_staged_fixture(**args)
     assert checked["nextGate"] == "private_dependencies_verified"
-    later = verify_private_checkpoint(plan_raw=args["window_plan_raw"], fixture_receipt_raw=checked["receiptRaw"],
+    later = verify_private_checkpoint(plan_raw=args["window_plan_raw"], images_receipt_raw=images_raw, fixture_receipt_raw=checked["receiptRaw"],
                                       private_plan_raw=args["private_plan_raw"], evidence_raw=evidence_raw,
                                       events=[*args["events"], checked["event"]], now=args["now"])
     assert later["nextGate"] == "rollback_rehearsal_verified"

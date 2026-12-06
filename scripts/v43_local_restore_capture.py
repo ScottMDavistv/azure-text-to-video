@@ -11,7 +11,7 @@ import re
 from v43_loopback_readback import collect_closed_loopback
 from v43_restore_gate import (
     RestoreHeld, _LOCAL_API, _LOCAL_FLAGS, _LOCAL_STUDIO, _LOCAL_UNSET, _object, _time,
-    verify_local_intake_rehearsal,
+    verify_local_intake_rehearsal, verify_local_restore_target,
 )
 from v43_window_order import next_checkpoint, verify_local_restore_checkpoint
 
@@ -44,12 +44,12 @@ def _check_snapshot(row, tree):
         raise RestoreHeld("local listeners do not identify the same boot and separate processes")
 
 
-def capture_local_restore_checkpoint(*, plan_raw, rehearsal_raw, verified_drain_sha256,
+def capture_local_restore_checkpoint(*, plan_raw, target_raw, rehearsal_raw, verified_drain_sha256,
                                      events, stop_forward_at_utc, switched_at_utc, utc_now,
                                      read_processes, collect_route=collect_closed_loopback):
     plan = _object(plan_raw)
     plan_sha = hashlib.sha256(plan_raw).hexdigest()
-    tree = plan.get("tree")
+    tree = verify_local_restore_target(plan_raw, target_raw)
     rehearsal_sha = verify_local_intake_rehearsal(rehearsal_raw, tree=tree)
     if (plan.get("baselineKind") != "local-wsl" or plan.get("oldStudioOrigin") != _LOCAL_STUDIO or
             plan.get("oldApiOrigin") != _LOCAL_API or plan.get("offlineRehearsalSha256") != rehearsal_sha):
@@ -75,7 +75,7 @@ def capture_local_restore_checkpoint(*, plan_raw, rehearsal_raw, verified_drain_
                              "drainReceiptSha256": verified_drain_sha256},
                      sort_keys=True, separators=(",", ":")).encode()
     result = verify_local_restore_checkpoint(
-        plan_raw=plan_raw, evidence_raw=raw, rehearsal_raw=rehearsal_raw,
+        plan_raw=plan_raw, target_raw=target_raw, evidence_raw=raw, rehearsal_raw=rehearsal_raw,
         verified_drain_sha256=verified_drain_sha256, events=events,
         stop_forward_at_utc=stop_forward_at_utc, now=captured,
     )

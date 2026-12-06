@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 
+from v43_image_chain import verify_artifact_pins
 from v43_publisher_access import plan_publisher_access
 from v43_restore_gate import RestoreHeld, _object
 
@@ -24,7 +25,7 @@ def publisher_startup_expectations(target_raw, access_raw, release_raw):
     access = _object(access_raw)
     plan = plan_publisher_access(target_raw, access_raw)
     release = _object(release_raw)
-    if (set(release) != {"accessSha256", "publisherImageDigest", "workloadDigests"} or
+    if (set(release) != {"accessSha256", "publisherImageDigest", "workloadDigests", "imageArtifacts"} or
             release.get("accessSha256") != _sha(access_raw) or
             not _is_digest(release.get("publisherImageDigest")) or
             type(release.get("workloadDigests")) is not dict or
@@ -32,6 +33,7 @@ def publisher_startup_expectations(target_raw, access_raw, release_raw):
             not all(map(_is_digest, release["workloadDigests"].values())) or
             len({release["publisherImageDigest"], *release["workloadDigests"].values()}) != 3):
         raise RestoreHeld("publisher bootstrap and the two separate workload images must be pinned")
+    verify_artifact_pins(release)
     source = access["sourceRegistry"] + ".azurecr.io"
     dest = access["destinationRegistry"] + ".azurecr.io"
     repos = plan["stagingRepositories"]

@@ -90,10 +90,26 @@ not depend on the destination registry already containing an image. Pin the
 approved bootstrap source, outbound path and secret delivery before applying.
 Use a distinct destination writer scoped to the same two repositories and
 separate API/worker pull-only identities. Keep public network and trusted
-services bypass disabled at the destination. Verify each raw manifest and
-referenced config/layer against the original OCI archive, and stop on digest
-drift. Prove uncached layer transfer and private peers from the intended
-runtimes, not merely registry login. When done or held, stop the publisher,
+services bypass disabled at the destination. Use `scripts/v43_image_chain.py ACCESS.json APPROVED_ARCHIVES.json` in the
+trusted build-evidence session to assemble the release record. For each of
+`api`, `worker`, and `publisher`, supply an absolute evidence directory, the
+original source commit, and the original approved SHA-256 values
+(`archiveSha256`, `smokeSha256`, `testedIdSha256`). Retain the original OCI,
+verified archive JSON, tested immutable image ID and smoke output for each role.
+The assembler checks the manifest, config and layers from the exact archive
+and binds their receipt to the release digests. Do not re-pin changed evidence
+to make the check pass. The approval must bind the resulting release bytes.
+
+Stage the isolated foundation and publisher first. After the publisher copy,
+stage the API and worker with Studio traffic still off. Before advancing `images_readback`, obtain fresh
+ARM GETs of the exact API, its latest ready revision and the exact worker job.
+Use their response bodies as the `api`, `apiRevision` and `worker` fields in
+the capture, with `releaseSha256`, `windowPlanSha256`, the publisher
+`executionId`, and UTC `observedAtUtc`. The read-back verifies the staged
+digest references, API identity and closed intake; it does not prove a worker
+execution or a private pull. Prove private peers and layer transfer separately
+from the intended runtimes, not merely registry login. A full uncached layer
+size/hash check is deferred; the transfer test does not certify it. When done or held, stop the publisher,
 disable the staging credentials, remove its exact temporary grants as approved,
 and record retained resources and cost. No registry admin, Fal
 calls, or resource deletion. See [ACR repository tokens](
@@ -126,9 +142,37 @@ its read receipt proves the version, not the peer address or the denial cases.
 The imported A18 verifier is from the older design (public-off before
 probes, anonymous Vault challenge, and old intake restored before the Studio
 origin). Its passing legacy receipts **do not** certify the v4.3 order. The
-new private-path reducer consumes validated captures, not self-reported
-assertions. The live capture adapter, full route switch/restore coordinator,
-and exact grants plan still need to be wired and independently verified.
+new private-path reducer checks consistency of supplied evidence; it cannot
+authenticate JSON or verify a claimed bearer principal on its own. For this
+window the authorized operator must capture direct observations and retain
+their source, exact target, UTC time, and raw hash. Do not turn a typed PASS,
+an unverified listing, or a missing result into a receipt.
+
+* `staged_dark`: capture ARM configuration of the exact isolated resources,
+  closed intake and no public Studio route, before publisher dispatch.
+* `baseline_fenced`: capture exact 4.1 listeners, closed intake flags and
+  refusal probes, plus a complete baseline writer inventory before switching.
+* `a18_drained`: capture the exact staged API/worker/publisher and complete
+  execution/deployment listings. Account for every in-flight action and hold
+  if any dispatch, listing, or writer is uncertain. Never reopen on a guess.
+
+These are operator collection steps, not general-purpose automated collectors.
+Before recording `synthetic_journey_verified`, use the named worker execution
+GET and `verify_synthetic_execution_image` to compare the actual execution
+template and status with the tested image and one approved dispatch. A saved
+job definition cannot rule out a start-time override. Reuse this one execution;
+do not launch a second job for evidence.
+
+The local restore verifier also requires the exact approved target record, its
+hash, and the same 4.1 tree and origins in the restore plan. The full live
+coordination path is not certified by these validators.
+
+During the separately approved staging window, capture sanitized positive and
+negative samples for each dependency before switching Studio. Record the HTTP
+status, service reason, route and verified principal (never the token or test
+secret). The Vault wrong-identity sample must use the staged API principal.
+Unexpected ACR/Key Vault codes or ambiguous origin/authentication mean HOLD;
+do not broaden accepted codes until the service response is understood.
 
 The old grant checker requires unconditioned legacy ACR grants. It intentionally
 cannot authorize removal of the three new conditioned A18 registry assignments.

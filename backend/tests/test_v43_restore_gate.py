@@ -102,9 +102,23 @@ LOCAL_REHEARSAL = {
 }
 REHEARSAL_RAW = json.dumps(LOCAL_REHEARSAL).encode()
 REHEARSAL_SHA = hashlib.sha256(REHEARSAL_RAW).hexdigest()
+def local_target(tree="d" * 40):
+    return json.dumps({
+        "tenantId": "11111111-1111-4111-8111-111111111111",
+        "subscriptionId": "22222222-2222-4222-8222-222222222222",
+        "studioProjectId": "33333333-3333-4333-8333-333333333333",
+        "location": "eastus", "baselineResourceGroup": "rg-old", "baselineKind": "local-wsl",
+        "windowResourceGroup": "rg-textvideo-r4-window", "windowEnvironment": "cae-textvideo-priv",
+        "baselineApiOrigin": "http://127.0.0.1:8000", "baselineStudioOrigin": "http://localhost:5173",
+        "baselineTree": tree,
+    }).encode()
+
+
+LOCAL_TARGET = local_target()
 LOCAL_PLAN = json.dumps({"baselineKind": "local-wsl", "oldStudioOrigin": "http://localhost:5173",
                          "oldApiOrigin": "http://127.0.0.1:8000", "tree": "d" * 40,
-                         "offlineRehearsalSha256": REHEARSAL_SHA}).encode()
+                         "offlineRehearsalSha256": REHEARSAL_SHA,
+                         "targetSha256": hashlib.sha256(LOCAL_TARGET).hexdigest()}).encode()
 LOCAL = {
     "planSha256": hashlib.sha256(LOCAL_PLAN).hexdigest(),
     "capturedAtUtc": STAMP, "switchedAtUtc": "2026-12-06T15:00:00Z",
@@ -123,7 +137,7 @@ LOCAL = {
 
 def test_unchanged_local_41_tree_can_have_a_separate_fence():
     from v43_restore_gate import verify_local_fenced_restore
-    receipt = verify_local_fenced_restore(LOCAL_PLAN, json.dumps(LOCAL).encode(), now=NOW,
+    receipt = verify_local_fenced_restore(LOCAL_PLAN, json.dumps(LOCAL).encode(), now=NOW, target_raw=LOCAL_TARGET,
                                               rehearsal_raw=REHEARSAL_RAW, verified_drain_sha256="c" * 64)
     assert receipt["reopenAuthorized"] is False
 
@@ -143,7 +157,7 @@ def test_unchanged_local_41_tree_can_have_a_separate_fence():
 def test_local_41_restored_but_not_fenced_stays_held(change):
     from v43_restore_gate import verify_local_fenced_restore
     with pytest.raises(RestoreHeld):
-        verify_local_fenced_restore(LOCAL_PLAN, json.dumps(LOCAL | change).encode(), now=NOW,
+        verify_local_fenced_restore(LOCAL_PLAN, json.dumps(LOCAL | change).encode(), now=NOW, target_raw=LOCAL_TARGET,
                                               rehearsal_raw=REHEARSAL_RAW, verified_drain_sha256="c" * 64)
 
 
@@ -181,7 +195,7 @@ def local_recovery_prefix(drain_time="2026-12-06T14:59:59Z"):
 def test_coupled_local_recovery_verifies_restore_then_requires_grant_readback():
     from v43_window_order import verify_local_restore_checkpoint
     result = verify_local_restore_checkpoint(
-        plan_raw=LOCAL_PLAN, evidence_raw=json.dumps(LOCAL).encode(), rehearsal_raw=REHEARSAL_RAW,
+        plan_raw=LOCAL_PLAN, target_raw=LOCAL_TARGET, evidence_raw=json.dumps(LOCAL).encode(), rehearsal_raw=REHEARSAL_RAW,
         verified_drain_sha256="c" * 64, events=local_recovery_prefix(),
         stop_forward_at_utc="2026-12-06T15:30:00Z", now=NOW,
     )
@@ -199,7 +213,7 @@ def test_coupled_local_recovery_rejects_out_of_order_or_unrelated_drains(case):
         events.pop()
     with pytest.raises(RestoreHeld):
         verify_local_restore_checkpoint(
-            plan_raw=LOCAL_PLAN, evidence_raw=json.dumps(LOCAL).encode(), rehearsal_raw=REHEARSAL_RAW,
+            plan_raw=LOCAL_PLAN, target_raw=LOCAL_TARGET, evidence_raw=json.dumps(LOCAL).encode(), rehearsal_raw=REHEARSAL_RAW,
             verified_drain_sha256=("e" if case == "wrong_verified_drain" else "c") * 64,
             events=events, stop_forward_at_utc="2026-12-06T15:30:00Z", now=NOW,
         )
@@ -230,7 +244,7 @@ def test_capture_checks_processes_on_both_sides_of_readback(fault):
         return LOCAL["studioRouteProbe"]
     def capture():
         return capture_local_restore_checkpoint(
-            plan_raw=LOCAL_PLAN, rehearsal_raw=REHEARSAL_RAW,
+            plan_raw=LOCAL_PLAN, target_raw=LOCAL_TARGET, rehearsal_raw=REHEARSAL_RAW,
             verified_drain_sha256=("e" if fault == "wrong_drain" else "c") * 64,
             events=local_recovery_prefix(), stop_forward_at_utc="2026-12-06T15:30:00Z",
             switched_at_utc=LOCAL["switchedAtUtc"], utc_now=lambda: NOW,
@@ -245,3 +259,16 @@ def test_capture_checks_processes_on_both_sides_of_readback(fault):
         assert result["nextGate"] == "grants_gone"
         assert result["reopenAuthorized"] is False
         assert hashlib.sha256(result["evidenceRaw"]).hexdigest() == result["event"]["receiptSha256"]
+
+
+def test_restore_refuses_rehashed_plan_that_names_a_different_tree():
+    from v43_restore_gate import verify_local_restore_target
+
+    for plan, target in (
+        (json.loads(LOCAL_PLAN) | {"tree": "e" * 40}, LOCAL_TARGET),
+        (json.loads(LOCAL_PLAN), local_target("e" * 40)),
+        (json.loads(LOCAL_PLAN) | {"targetSha256": hashlib.sha256(local_target("e" * 40)).hexdigest()},
+         local_target("e" * 40)),
+    ):
+        with pytest.raises(RestoreHeld, match="approved baseline"):
+            verify_local_restore_target(json.dumps(plan).encode(), target)

@@ -15,8 +15,17 @@ class TestPublisherRehearsal(unittest.TestCase):
         data.setUp()
         self.target, self.access = data.target, raw(data.plan)
         self.pins = {"api": "sha256:" + "a"*64, "worker": "sha256:" + "b"*64}
+        pins = self.pins | {"publisher": "sha256:" + "c" * 64}
+        records = {r: {"archiveSha256": str(i + 1) * 64, "smokeSha256": "a" * 64,
+                       "testedImageId": digest,
+                       "oci": {"status": "local_oci_verified_not_pushed", "sourceCommit": "a" * 40,
+                               "imageIndexDigest": None, "archiveIndexSha256": "sha256:" + "1" * 64,
+                               "manifestDigest": digest, "configDigest": "sha256:" + "2" * 64,
+                               "compressedLayerDigests": ["sha256:" + "3" * 64],
+                               "diffIds": ["sha256:" + "4" * 64]}}
+                   for i, (r, digest) in enumerate(pins.items())}
         self.release = raw({"accessSha256": hashlib.sha256(self.access).hexdigest(),
-                            "publisherImageDigest": "sha256:" + "c"*64, "workloadDigests": self.pins})
+                            "publisherImageDigest": "sha256:" + "c"*64, "workloadDigests": self.pins, "imageArtifacts": records})
         self.startup = publisher_startup_expectations(self.target, self.access, self.release)
 
     def scenario(self, failure=None):

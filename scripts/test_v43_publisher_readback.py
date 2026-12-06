@@ -81,6 +81,48 @@ class TestPublisherReadback(unittest.TestCase):
         start = "2026-12-06T15:00:50Z"
         stage = {"windowPlanSha256": digest(window), "status": "staged_dark_verified",
                  "observedAtUtc": start, "publisherClientId": CLIENT, **pins}
+        import json
+        access = json.loads(fixture.access)
+        target = json.loads(fixture.target)
+        scope = f"/subscriptions/{target['subscriptionId']}/resourceGroups/{target['windowResourceGroup']}/providers/"
+        api = scope + "Microsoft.App/containerApps/ca-textvideo-api-priv"
+        worker = scope + "Microsoft.App/jobs/caj-textvideo-synthetic-priv"
+        environment = scope + "Microsoft.App/managedEnvironments/cae-textvideo-priv"
+        identity = scope + "Microsoft.ManagedIdentity/userAssignedIdentities/id-textvideo-api-win"
+        revision = "ca-textvideo-api-priv--fixture"
+        def template(role, name):
+            return {"containers": [{"name": name, "image": (
+                f"{access['destinationRegistry']}.azurecr.io/v43/{access['runId']}/{role}@{fixture.pins[role]}"),
+                "env": [{"name": "STUDIO_INTAKE_PAUSED", "value": "true"}, {"name": "AZURE_CLIENT_ID", "value": CLIENT}]}]}
+        workload = {"releaseSha256": digest(fixture.release), "windowPlanSha256": digest(window),
+                    "executionId": self.capture["dispatch"]["executionId"], "observedAtUtc": "2026-12-06T15:01:58Z",
+                    "api": {"id": api, "identity": {"type": "UserAssigned", "userAssignedIdentities": {
+                                identity: {"principalId": access["access"]["api"]["principalId"], "clientId": CLIENT}}},
+                            "properties": {"provisioningState": "Succeeded", "environmentId": environment,
+                                           "latestRevisionName": revision, "latestReadyRevisionName": revision,
+                                           "configuration": {"activeRevisionsMode": "Single", "ingress": {"external": False}},
+                                           "template": template("api", "textvideo-api")}},
+                    "apiRevision": {"id": f"{api}/revisions/{revision}",
+                                    "properties": {"provisioningState": "Provisioned", "active": True,
+                                                   "template": template("api", "textvideo-api")}},
+                    "worker": {"id": worker, "properties": {"provisioningState": "Succeeded",
+                               "environmentId": environment, "configuration": {"triggerType": "Manual"},
+                               "template": template("worker", "synthetic-worker")}}}
+        if change in ("apiRevision", "worker"):
+            workload[change]["properties"]["template"]["containers"][0]["image"] = "unrelated:latest"
+        elif change == "wrong-revision":
+            workload["api"]["properties"]["latestReadyRevisionName"] = "other"
+        elif change == "wrong-identity":
+            workload["api"]["identity"]["userAssignedIdentities"][identity]["principalId"] = "eeeeeeee-0000-4000-8000-000000000001"
+        elif change == "wrong-client":
+            workload["apiRevision"]["properties"]["template"]["containers"][0]["env"][1]["value"] = (
+                "eeeeeeee-0000-4000-8000-000000000001")
+        elif change == "pre-copy":
+            workload["observedAtUtc"] = "2026-12-06T15:01:30Z"
+        elif change == "other-execution":
+            workload["executionId"] += "x"
+        elif change == "no-workload":
+            workload = {}
         packet = deepcopy(self.capture)
         if change == "other-snapshot":
             stage["publisherReleaseSha256"] = "f" * 64
@@ -96,7 +138,7 @@ class TestPublisherReadback(unittest.TestCase):
                         "atUtc": start})
         return verify_publisher_checkpoint(window_plan_raw=window, stage_evidence_raw=raw(stage),
                                            target_raw=fixture.target, access_raw=fixture.access,
-                                           release_raw=fixture.release, capture_raw=raw(packet),
+                                           release_raw=fixture.release, capture_raw=raw(packet), workload_capture_raw=raw(workload),
                                            events=journal[:-1] if change == "no-stage" else journal, now=NOW)
 
     def test_checkpoint_advances_to_fixture_readback_not_to_intake(self):
@@ -107,6 +149,7 @@ class TestPublisherReadback(unittest.TestCase):
         self.assertFalse(verified["liveAuthorized"])
 
     def test_checkpoint_holds_on_mixed_or_unstaged_start(self):
-        for change in ("other-snapshot", "other-window", "old-start", "live-stage", "no-stage"):
+        for change in ("other-snapshot", "other-window", "old-start", "live-stage", "no-stage", "apiRevision", "worker", "wrong-revision",
+                       "wrong-identity", "wrong-client", "pre-copy", "other-execution", "no-workload"):
             with self.subTest(change=change), self.assertRaises(RestoreHeld):
                 self.checkpoint(change=change)

@@ -142,8 +142,8 @@ resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' existing =
 // Window-only identities (role lifecycle, verdict Q3). Fresh identities carry
 // no inherited or legacy grants, so "effective roles == planned grants" is a
 // complete least-privilege check, and the old API identity (the rollback
-// target) is never given new access. Deleted with the window group; their
-// grants in rg-textvideo-dev are removed by exact ID first.
+// target) is never given new access. The destination role grants are in the
+// isolated window group and are removed by exact ID after authorization.
 resource apiIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (isWindow) {
   name: names.apiIdentity
   location: location

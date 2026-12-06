@@ -84,7 +84,7 @@ def next_checkpoint(*, plan_sha, events, stop_forward_at_utc, now, failed=False)
             "liveAuthorized": False, "reopenAuthorized": False}
 
 
-def verify_local_restore_checkpoint(*, plan_raw, evidence_raw, rehearsal_raw,
+def verify_local_restore_checkpoint(*, plan_raw, target_raw, evidence_raw, rehearsal_raw,
                                     verified_drain_sha256, events, stop_forward_at_utc, now):
     """Bind verified local read-back to recovery order without dispatching or reopening."""
     _object(plan_raw)
@@ -98,7 +98,7 @@ def verify_local_restore_checkpoint(*, plan_raw, evidence_raw, rehearsal_raw,
     report = _object(evidence_raw)
     if _time(report.get("switchedAtUtc")) <= _time(drain["atUtc"]):
         raise RestoreHeld("local route was switched before or at the verified drain")
-    receipt = verify_local_fenced_restore(plan_raw, evidence_raw, now=now,
+    receipt = verify_local_fenced_restore(plan_raw, evidence_raw, now=now, target_raw=target_raw,
                                           rehearsal_raw=rehearsal_raw,
                                           verified_drain_sha256=verified_drain_sha256)
     event = {"name": "restore_fenced_verified", "planSha256": plan_sha,
@@ -107,7 +107,7 @@ def verify_local_restore_checkpoint(*, plan_raw, evidence_raw, rehearsal_raw,
             **next_checkpoint(events=[*events, event], **args)}
 
 
-def verify_private_checkpoint(*, plan_raw, fixture_receipt_raw, private_plan_raw,
+def verify_private_checkpoint(*, plan_raw, images_receipt_raw, fixture_receipt_raw, private_plan_raw,
                               evidence_raw, events, now):
     """Derive the next event from verified observations, not a typed PASS.
 
@@ -139,7 +139,21 @@ def verify_private_checkpoint(*, plan_raw, fixture_receipt_raw, private_plan_raw
             _time(private.get("stopForwardAtUtc")) != _time(cutoff)):
         raise RestoreHeld("private proof plan is not pinned to this staging and fixture receipt")
 
-    receipt = verify_private_paths(private_plan_raw, evidence_raw, now=now)
+    image = _object(images_receipt_raw)
+    if (hashlib.sha256(images_receipt_raw).hexdigest() != images["receiptSha256"] or
+            image.get("status") != "publisher_copy_and_workload_pins_verified" or
+            image.get("windowPlanSha256") != plan_sha or image.get("stageSha256") != stage["receiptSha256"] or
+            _time(image.get("observedAtUtc")) != _time(images["atUtc"]) or
+            type(image.get("imageDigests")) is not dict or set(image["imageDigests"]) != {"api", "worker"} or
+            not isinstance(image.get("apiPrincipalId"), str) or not image["apiPrincipalId"] or
+            type(private.get("operations")) is not list):
+        raise RestoreHeld("private proof does not have this window's verified workload image read-back")
+    for op in private["operations"]:
+        if (type(op) is dict and op.get("dependency") == "acr" and
+                op.get("imageDigest") != image["imageDigests"].get(str(op.get("workload")))):
+            raise RestoreHeld("private registry image is not the deployed tested pin")
+    receipt = verify_private_paths(private_plan_raw, evidence_raw, now=now,
+                                   api_principal_id=image["apiPrincipalId"])
     report = _object(evidence_raw)
     after_fixtures = _time(fixtures["atUtc"])
     for row in report["operations"]:
