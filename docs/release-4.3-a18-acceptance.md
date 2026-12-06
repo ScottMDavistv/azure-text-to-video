@@ -138,9 +138,15 @@ storage grants, three registry grants and one canary secret grant. It requires
 independently pinned opening evidence and exact absence before create, the
 same restore attempt, fresh ownership (including the condition and marker),
 and exact-ID 404 read-back. It cannot remove anything or emit the
-`grants_gone` event by itself. Trusted live collection, proof of grants never
-created when staging stops early, and closure of temporary source-registry
-tokens remain separate. Failed, ambiguous or incomplete closure must hold.
+`grants_gone` event by itself. The offline `v43_staging_token_closeout`
+checker also matches sanitized ARM metadata for all three exact staging
+tokens and their scope maps. It reports the disabled metadata separately
+from the destination role receipt. A disabled status does not prove that
+previously issued registry sessions are no longer usable. The combined
+receipt cannot produce `grants_gone` or authorize reopening. Trusted live
+collection, proof for grants or tokens never created during a partial
+stage, and proof of issued credential closure remain separate. Failed,
+ambiguous or incomplete closure must hold.
 
 ## Cutover and synthetic Studio walkthrough
 
