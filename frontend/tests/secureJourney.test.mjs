@@ -481,7 +481,7 @@ test('malformed create response and unavailable server preserve uncertainty with
 test('pre-dispatch timeout and explicit refusal do not mark a committed outcome', async () => {
   const before = createVideoApi({ requestTimeoutMs:10, tokenProvider: () => new Promise(() => {}) })
   await assert.rejects(before.submit(PROJECT, 'Test'), error => error.outcomeUnknown !== true)
-  for (const status of [400,401,403,404,413,422]) {
+  for (const status of [400,401,403,404,405,413,422]) {
     const api = createVideoApi({ tokenProvider:async ()=>'synthetic', fetcher:async()=>({ok:false,status}) })
     await assert.rejects(api.submit(PROJECT, 'Test'), error => error.status === status && error.outcomeUnknown !== true)
   }
@@ -713,4 +713,11 @@ test('Studio discovery refuses ambiguous or malformed records', async () => {
     })
     await assert.rejects(api.myProjects(), error => error.status === 502)
   }
+})
+
+test('4.3 owner entry: a refused write reads as read-only with no committed outcome', async () => {
+  const api = createVideoApi({ tokenProvider:async ()=>'synthetic', fetcher:async()=>({ok:false,status:405}) })
+  await assert.rejects(api.submit(PROJECT, 'Test'), error =>
+    error.status === 405 && error.outcomeUnknown !== true &&
+    error.message === 'This Studio entry is read-only. Nothing was sent to the video service.')
 })

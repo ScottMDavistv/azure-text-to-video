@@ -100,6 +100,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         401: 'Sign in again to access this project.',
         403: 'You do not have permission for this project or job.',
         404: 'Video job or artifact not found.',
+        // 4.3 owner entry: the gateway refuses every write before forwarding it.
+        405: 'This Studio entry is read-only. Nothing was sent to the video service.',
         409: 'Job is not ready or its state changed. Refresh status.',
         413: 'The video exceeds the configured download limit.',
         422: 'The prompt was rejected by the server.',
@@ -344,7 +346,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         return job
       } catch (error) {
         const refused = error instanceof VideoApiError &&
-          ([400, 401, 403, 404, 413, 422].includes(error.status) || error.duplicate !== undefined ||
+          ([400, 401, 403, 404, 405, 413, 422].includes(error.status) || error.duplicate !== undefined ||
            error.contention === true)
         if (dispatched && !refused) {
           const unknown = new VideoApiError(error instanceof VideoApiError ? error.status : 0,

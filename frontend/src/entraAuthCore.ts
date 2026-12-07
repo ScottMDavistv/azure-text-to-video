@@ -15,6 +15,12 @@ import type {
 
 export const LOCALHOST_REDIRECT = 'http://localhost:5173'
 const LOOPBACK_ALIAS = 'http://127.0.0.1:5173'
+/**
+ * 4.3 temporary owner-only Studio entry (read-only gateway). Accepted only as
+ * an exact origin match; it works only once Entra lists it as a SPA redirect.
+ */
+export const STUDIO_OWNER_V43_ORIGIN =
+  'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io'
 const CLIENT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 /** Only use origins explicitly registered with the Entra SPA. */
@@ -22,6 +28,7 @@ export function getRedirectUri(origin: string): string {
   if (origin === LOCALHOST_REDIRECT || origin === LOOPBACK_ALIAS) {
     return LOCALHOST_REDIRECT
   }
+  if (origin === STUDIO_OWNER_V43_ORIGIN) return STUDIO_OWNER_V43_ORIGIN
   throw new Error('Unregistered frontend origin; check the Entra SPA redirect URI')
 }
 
