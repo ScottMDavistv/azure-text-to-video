@@ -310,12 +310,14 @@ def acr_observe(operation: Operation, *, run_id, tenant_id, native_bearer,
         _hold("invalid registry data redirect")
     target = urlsplit(location)
     pins = dict(operation.data_endpoints)
-    if (target.scheme != "https" or target.netloc not in pins or not target.path.startswith("/") or
+    # HTTP origin-form uses "/" when the redirect URI has no path.
+    request_path = target.path or "/"
+    if (target.scheme != "https" or target.netloc not in pins or not request_path.startswith("/") or
             target.fragment or not target.query):
         _hold("registry data redirect is outside the approved endpoint")
     data_start = _now(clock)
     # Do not forward the registry bearer to the signed data URL. Neither value is logged.
-    blob = request(target.netloc, "GET", target.path + "?" + target.query, {}, None,
+    blob = request(target.netloc, "GET", request_path + "?" + target.query, {}, None,
                    pins[target.netloc], operation.stop_at)
     data_end = _now(clock)
     _route(blob.connection, pins[target.netloc])

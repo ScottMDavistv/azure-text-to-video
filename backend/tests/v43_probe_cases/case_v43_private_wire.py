@@ -162,11 +162,27 @@ class AcrTests(unittest.TestCase):
         self.assertEqual(calls[-1][5], "10.40.4.6")
         self.assertIn("/manifests/"+IMAGE, calls[2][2])
 
+    def test_empty_registry_redirect_path_uses_root_with_signed_query_unchanged(self):
+        calls = []
+        signed_query = "signature=a%2Bb%2Fz&part=1&part=2"
+        result = self.execute(
+            operation("acr", "api", "pull-pinned-image"),
+            self.flow(f"https://{DATA}?{signed_query}"),
+            calls,
+        )
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(calls[-1][0], DATA)
+        self.assertEqual(calls[-1][2], f"/?{signed_query}")
+        self.assertEqual(calls[-1][3], {})
+        self.assertEqual(calls[-1][5], "10.40.4.6")
+        self.assertEqual(result.layer.contents, LAYER)
+
     def test_layer_redirect_is_strict_and_bytes_must_match(self):
         for location in ("https://other.example/path?signature=x",
                          f"http://{DATA}/path?signature=x",
                          f"https://user@{DATA}/path?signature=x",
                          f"https://{DATA}:443/path?signature=x",
+                         f"https://{DATA}/path?signature=x#fragment",
                          f"https://{DATA}/path"):
             with self.subTest(location=location):
                 calls = []

@@ -58,7 +58,13 @@ def verify_publisher_readback(*, target_raw, access_raw, release_raw, capture_ra
             dispatch["executionId"] != row["id"] or row["status"] != "Succeeded"):
         raise RestoreHeld("exact publisher execution did not report success")
     sent, started, ended = map(_time, (dispatch["sentAtUtc"], row["startTime"], row["endTime"]))
-    if (not sent <= started <= ended <= observed <= now < cutoff or
+    # ARM can report execution starts at whole-second precision. Only an
+    # undisplayed fractional part in that exact second may overlap dispatch.
+    # The terminal evidence still has to follow the actual dispatch.
+    same_arm_second = (len(row["startTime"]) == 20 and
+                       started == sent.replace(microsecond=0))
+    if ((started < sent and not same_arm_second) or
+            not max(sent, started) <= ended <= observed <= now < cutoff or
             ended - started > timedelta(seconds=900) or now - observed > timedelta(minutes=2)):
         raise RestoreHeld("publisher execution or read-back timing is outside the approved window")
     expected = [{"name": "publisher", "image": startup["bootstrapImage"], "command": [],
@@ -73,7 +79,7 @@ def verify_publisher_readback(*, target_raw, access_raw, release_raw, capture_ra
     if (set(log) != {"executionId", "atUtc", "container", "replica", "record"} or
             log["executionId"] != row["id"] or log["container"] != "publisher" or
             type(log["replica"]) is not str or not _NAME.fullmatch(log["replica"]) or
-            not started <= _time(log["atUtc"]) <= ended):
+            not max(sent, started) <= _time(log["atUtc"]) <= ended):
         raise RestoreHeld("publisher receipt is not attributable to the exact execution")
     record = log["record"]
     pinned = _object(release_raw)["workloadDigests"]

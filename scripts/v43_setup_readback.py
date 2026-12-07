@@ -88,7 +88,12 @@ def check_setup(plan_raw, target_raw, expected_plan_sha, *, read=azure_read, dat
              plan["storageAccount"])
     observed = read(["storage", "account", "show", "--ids", scope,
                      "--query", "{id:id,location:location}"])
-    if observed.get("id") != scope or observed.get("location") != target["location"]:
+    location = observed.get("location")
+    # Accept the one Azure display-name spelling confirmed for this target.
+    # The pinned plan continues to require the canonical location.
+    if location == "East US":
+        location = "eastus"
+    if observed.get("id") != scope or location != target["location"]:
         raise SetupHeld("storage account scope did not match")
 
     (data or read_data)(plan, target)
