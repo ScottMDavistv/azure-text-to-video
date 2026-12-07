@@ -327,6 +327,12 @@ def _acr_scope_challenge(reply, host, fixture_id):
     return "insufficient_repository_scope"
 
 
+def _acr_ip_denial_message(message):
+    return type(message) is str and re.fullmatch(
+        r"client with IP '[0-9.]{7,15}' is not allowed access\.?", message, re.IGNORECASE
+    ) is not None
+
+
 def _acr_denial(reply, phase, operation):
     faults = _json(reply.body).get("errors")
     if type(faults) is not list or len(faults) != 1 or type(faults[0]) is not dict:
@@ -342,9 +348,7 @@ def _acr_denial(reply, phase, operation):
         _hold("unrecognized registry denial")
     # These are narrow allowlist candidates, not claims about all ACR SKUs.
     # Unknown provider responses remain HOLD and never enter proof output.
-    if phase == "outside" and re.fullmatch(
-        r"client with IP '[0-9.]{7,15}' is not allowed access\.?", message, re.IGNORECASE
-    ):
+    if phase == "outside" and _acr_ip_denial_message(message):
         # The IP in the response is the requesting client, not the registry peer.
         return code, "client_ip_not_allowed"
     if phase == "wrong-identity" and message in ("insufficient scope", "insufficient repository scope"):

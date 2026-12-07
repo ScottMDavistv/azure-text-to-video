@@ -80,7 +80,7 @@ private-path plan must explicitly bind the three fields together:
 "foundationRunId" (existing run-owned Storage, Vault and ACR names), "testRunId"
 (new Blob/Table/Queue scopes and image repository namespace), and "canaryVersionId"
 (the exact version of "a18-proof-<testRunId>"). The same approved plan hash
-covers all three fields and all 36 operations. The launcher and image reject
+covers all three fields and all 34 required operations. The launcher and image reject
 mismatched hosts, fixtures or versions before opening credentials. Missing
 split fields do not make old run paths valid for a new run. The single-run
 legacy contract keeps its original strict naming. No change to the private
@@ -270,3 +270,22 @@ verify both actual target bindings; isolate the five negative checks without
 disrupting 4.1; implement the trusted capture/rollback coordinator against
 the chosen rollback target; build and pin the three release artifacts; meet
 exact-head CI and independent review; and get the live decisions above.
+
+### Owner disposition: outside-network registry checks (2026-12-07)
+
+Scott Davis accepted the observed denials for API execution
+`job-v43a-be6336ff-03-77vuowu` and worker execution
+`job-v43a-be6336ff-05-ussz527` and removed those two checks from the required
+repeat matrix. Both jobs used their intended identities from the isolated
+outside network and received HTTP 403 / DENIED at the registry OAuth exchange.
+The redacted receipts indicate a client-IP denial; the exact wording did not
+match the checker and Azure Monitor did not return a correlating login record.
+This is owner acceptance of the observed OAuth denials, not independent proof
+of the firewall reason. Neither job sent a manifest request. Do not relabel
+either receipt as a successful manifest-denial test. No registry setting or
+permission changes follow from this decision. All other checks, exact-run
+binding and cutover approval rules remain in effect.
+
+For the required outside Vault row, use the already live-proven all-address
+rule: the public DNS set must be bounded and stable, and every resolved TLS
+peer must return the exact ForbiddenByConnection denial. No generic 403.

@@ -81,13 +81,13 @@ class Harness:
 
 
 class EvidenceTests(unittest.TestCase):
-    def test_all_36_observed_once_and_accepted_by_unchanged_reducer(self):
+    def test_all_34_required_rows_observed_once_and_accepted(self):
         h = Harness()
         raw, rec = h.run()
         rows = json.loads(raw)["operations"]
         self.assertEqual(set(h.requests), REQUIRED)
-        self.assertEqual(len(h.requests), 36)
-        self.assertEqual(len(rows), 36)
+        self.assertEqual(len(h.requests), 34)
+        self.assertEqual(len(rows), 34)
         self.assertFalse(rec["cutoverAuthorized"])
         self.assertEqual(rec["evidenceSha256"], hashlib.sha256(raw).hexdigest())
         self.assertNotIn(LAYER, raw)
@@ -147,7 +147,7 @@ class EvidenceTests(unittest.TestCase):
             lambda p: row(p, ("table", "api", "read", "wrong-identity")).update(principalId="api-principal"),
             lambda p: row(p, ("vault", "probe", "get-test-secret", "wrong-identity")).update(principalId="someone-else"),
             lambda p: row(p, ("vault", "probe", "get-test-secret", "outside")).update(versionId="other"),
-            lambda p: row(p, ("acr", "worker", "pull-pinned-image", "outside")).update(imageDigest="sha256:"+"1"*64),
+            lambda p: row(p, ("acr", "worker", "pull-pinned-image", "wrong-identity")).update(imageDigest="sha256:"+"1"*64),
             lambda p: row(p, ("acr", "worker", "pull-pinned-image", "inside"))["dataEndpoints"].update({"isolatedv43.westus.data.azurecr.io": "10.40.4.16"}),
             lambda p: row(p, ("queue", "worker", "receive", "wrong-identity")).update(denyReasonCode="some-403"),
         ]
@@ -179,7 +179,7 @@ class EvidenceTests(unittest.TestCase):
             ("vault", "probe", "get-test-secret", "inside"): [
                 lambda r: replace(r, actual_version="unapproved"),
             ],
-            ("acr", "api", "pull-pinned-image", "outside"): [
+            ("acr", "api", "pull-pinned-image", "inside"): [
                 lambda r: replace(r, requested_digest=None),
             ],
             ("acr", "worker", "pull-pinned-image", "inside"): [
@@ -226,7 +226,7 @@ class EvidenceTests(unittest.TestCase):
         h.mutator = lambda op, response: (setattr(h, "time", h.time + timedelta(seconds=4)), response)[1]
         with self.assertRaisesRegex(RestoreHeld, "proof expired"):
             h.run()
-        self.assertEqual(len(h.requests), 36)
+        self.assertEqual(len(h.requests), 34)
 
     def test_checker_is_still_final_authority(self):
         from unittest.mock import patch

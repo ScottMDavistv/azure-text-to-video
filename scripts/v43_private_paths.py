@@ -23,9 +23,21 @@ INSIDE = {
     ("vault", "probe", "get-test-secret"),
     ("acr", "api", "pull-pinned-image"), ("acr", "worker", "pull-pinned-image"),
 }
+# Owner decision (Scott Davis, 2026-12-07): retire only the two outside
+# ACR pull probes. API execution ...03-77vuowu and worker ...05-ussz527
+# each used its intended identity from the isolated outside network and got
+# HTTP 403/DENIED at OAuth. The redacted reply indicated a client-IP block;
+# Azure Monitor did not independently corroborate the cause. Neither job
+# obtained registry access or reached a manifest request. Scott accepted the
+# observed denial for both rows, not a proven firewall cause or manifest test.
+# Keep the private successes, wrong-identity denials and all other rows.
+OWNER_ACCEPTED_ACR_OUTSIDE = frozenset({
+    ("acr", "api", "pull-pinned-image", "outside"),
+    ("acr", "worker", "pull-pinned-image", "outside"),
+})
 REQUIRED = (
     {(*k, "inside") for k in INSIDE}
-    | {(*k, "outside") for k in INSIDE}
+    | ({(*k, "outside") for k in INSIDE} - OWNER_ACCEPTED_ACR_OUTSIDE)
     | {(*k, "wrong-identity") for k in INSIDE}
 )
 _IMAGE_SHA = re.compile(r"sha256:[0-9a-f]{64}", re.ASCII)

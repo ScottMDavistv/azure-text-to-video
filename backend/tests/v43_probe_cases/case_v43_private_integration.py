@@ -1,4 +1,4 @@
-"""Exercise all 36 cases end-to-end through fake service wire replies."""
+"""Exercise all 34 required cases end-to-end through fake service wire replies."""
 from datetime import timedelta
 import hashlib
 import json
@@ -117,7 +117,7 @@ class IntegrationTests(unittest.TestCase):
         raw, receipt = collect_private_paths(plan, approved_sha256=hashlib.sha256(plan).hexdigest(),
                                              api_principal_id="staged-api", observe=observe, clock=clock,
                                              read_registry_authorization=lambda _: ("rbac-abac", True))
-        self.assertEqual(len(calls), 36)
+        self.assertEqual(len(calls), 34)
         self.assertEqual(set(calls), REQUIRED)
         self.assertFalse(receipt["cutoverAuthorized"])
         for secret in (b"fake.native", b"fixture.refresh", b"fixture.access", b"dummy-not-in-evidence",

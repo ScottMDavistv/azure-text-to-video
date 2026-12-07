@@ -128,7 +128,7 @@ class NamedTests(unittest.TestCase):
             return c.actual[run.execution]
         evidence, receipt = c.verify(reader=read)
         self.assertFalse(receipt["cutoverAuthorized"])
-        self.assertEqual(len(json.loads(evidence)["operations"]), 36)
+        self.assertEqual(len(json.loads(evidence)["operations"]), 34)
         self.assertEqual(len(requests), len(c.jobs))
         for args in requests:
             for flag in ("--subscription","--resource-group","--execution","--replica","--container"):

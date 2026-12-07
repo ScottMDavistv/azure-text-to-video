@@ -8,7 +8,7 @@ import sys
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from v43_private_paths import REQUIRED, denial_evidence, verify_private_paths
+from v43_private_paths import REQUIRED, INSIDE, denial_contract, denial_evidence, verify_private_paths
 from v43_restore_gate import RestoreHeld
 
 
@@ -88,7 +88,6 @@ def test_all_five_paths_do_not_approve_cutover():
     (("vault", "probe", "get-test-secret", "inside"), {"secretValue": "synthetic-canary"}),
     (("vault", "probe", "get-test-secret", "outside"), {"requestedVersionId": "wrong-version"}),
     (("vault", "probe", "get-test-secret", "wrong-identity"), {"denialReasonCode": "ForbiddenByConnection"}),
-    (("acr", "api", "pull-pinned-image", "outside"), {"denialReasonCode": "insufficient_repository_scope"}),
     (("acr", "worker", "pull-pinned-image", "wrong-identity"), {"imageDigest": "sha256:" + "b" * 64}),
     (("blob", "api", "read", "outside"), {"bearerPrincipalVerified": False}),
     (("table", "worker", "read", "wrong-identity"), {"denialReasonCode": None}),
@@ -198,8 +197,8 @@ def test_vault_wrong_identity_is_the_independently_pinned_api_not_any_other_prin
         verify_private_paths(plan, json.dumps(capture).encode(), now=NOW, api_principal_id="someone-else")
 
 
-@pytest.mark.parametrize("route", ["wrong-identity", "outside"])
-def test_new_registry_401_contract_cannot_substitute_for_outside_denial(route):
+def test_new_registry_401_contract_on_wrong_identity():
+    route = "wrong-identity"
     raw, evidence = packet()
     plan = json.loads(raw)
     def target(rows):
@@ -211,9 +210,21 @@ def test_new_registry_401_contract_cannot_substitute_for_outside_denial(route):
     target(plan["operations"]).update(denyCode="UNAUTHORIZED", denyReasonCode="insufficient_repository_scope")
     raw = json.dumps(plan).encode()
     evidence["planSha256"] = hashlib.sha256(raw).hexdigest()
-    if route == "outside":
-        with pytest.raises(RestoreHeld):
-            verify_private_paths(raw, json.dumps(evidence).encode(), now=NOW, api_principal_id=API_PID)
-    else:
-        assert verify_private_paths(raw, json.dumps(evidence).encode(), now=NOW,
-                                    api_principal_id=API_PID)["cutoverAuthorized"] is False
+    assert verify_private_paths(raw, json.dumps(evidence).encode(), now=NOW,
+                                api_principal_id=API_PID)["cutoverAuthorized"] is False
+
+
+def test_owner_decision_removes_only_the_two_outside_registry_rows():
+    previously_required = {(*op, path) for op in INSIDE
+                           for path in ("inside", "outside", "wrong-identity")}
+    assert len(REQUIRED) == 34
+    assert previously_required - REQUIRED == {
+        ("acr", "api", "pull-pinned-image", "outside"),
+        ("acr", "worker", "pull-pinned-image", "outside"),
+    }
+
+
+def test_optional_registry_outside_diagnostic_does_not_accept_scope_denial():
+    with pytest.raises(RestoreHeld):
+        denial_contract("acr", "outside",
+                        {"denyCode": "UNAUTHORIZED", "denyReasonCode": "insufficient_repository_scope"})

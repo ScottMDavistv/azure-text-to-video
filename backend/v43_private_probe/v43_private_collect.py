@@ -165,7 +165,7 @@ def _index(plan_raw, expected_sha, api_pid):
     start, stop = _at(plan.get("stagedAtUtc")), _at(plan.get("stopForwardAtUtc"))
     rows = plan.get("operations")
     if stop <= start or type(rows) is not list or len(rows) != len(REQUIRED):
-        raise RestoreHeld("plan does not contain all 36 operations")
+        raise RestoreHeld(f"plan does not contain all {len(REQUIRED)} operations")
     indexed = {}
     storage = {}
     for row in rows:
