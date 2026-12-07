@@ -24,7 +24,9 @@ OTHER = "22222222-2222-4222-8222-222222222222"          # synthetic signed-in no
 PROJECT = "3333cccc-3333-4333-8333-33333333cdef"        # synthetic bound project
 OTHER_PROJECT = "44444444-4444-4444-8444-444444444444"
 JOB = "55555555-5555-4555-8555-555555555555"
-ENV = {"STUDIO_OWNER_ENTRA_OBJECT_ID": OWNER, "STUDIO_OWNER_PROJECT_ID": PROJECT}
+EXPIRES = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 86400))
+ENV = {"STUDIO_OWNER_ENTRA_OBJECT_ID": OWNER, "STUDIO_OWNER_PROJECT_ID": PROJECT,
+       "STUDIO_ENTRY_EXPIRES_UTC": EXPIRES}
 SECRET_PROMPT = "a synthetic prompt that must never be logged"
 
 
@@ -206,6 +208,11 @@ def test_signing_keys_unavailable_is_held():
     {"STUDIO_OWNER_ENTRA_OBJECT_ID": "{" + OWNER + "}", "STUDIO_OWNER_PROJECT_ID": PROJECT},
     {"STUDIO_OWNER_ENTRA_OBJECT_ID": "00000000-0000-0000-0000-000000000000", "STUDIO_OWNER_PROJECT_ID": PROJECT},
     {"STUDIO_OWNER_ENTRA_OBJECT_ID": OWNER, "STUDIO_OWNER_PROJECT_ID": "*"},
+    {"STUDIO_OWNER_ENTRA_OBJECT_ID": OWNER, "STUDIO_OWNER_PROJECT_ID": PROJECT},
+    {**ENV, "STUDIO_ENTRY_EXPIRES_UTC": ""},
+    {**ENV, "STUDIO_ENTRY_EXPIRES_UTC": "2026-12-08 01:00:00"},
+    {**ENV, "STUDIO_ENTRY_EXPIRES_UTC": "2026-12-08T01:00:00+00:00"},
+    {**ENV, "STUDIO_ENTRY_EXPIRES_UTC": "2026-13-40T01:00:00Z"},
 ])
 def test_missing_or_malformed_owner_binding_fails_closed(env):
     assert load_owner_binding(env) is None
@@ -343,7 +350,8 @@ def test_no_write_switch_exists_in_the_gateway_source():
     # The only environment reads are the owner binding and the static root.
     import re
     reads = set(re.findall(r'environ\.get\("([A-Z_]+)"', source)) | set(re.findall(r'_VAR = "([A-Z_]+)"', source))
-    assert reads == {"STUDIO_OWNER_ENTRA_OBJECT_ID", "STUDIO_OWNER_PROJECT_ID", "STUDIO_STATIC_ROOT"}
+    assert reads == {"STUDIO_OWNER_ENTRA_OBJECT_ID", "STUDIO_OWNER_PROJECT_ID", "STUDIO_ENTRY_EXPIRES_UTC",
+                     "STUDIO_STATIC_ROOT"}
 
 
 @pytest.mark.parametrize("path", [
@@ -652,5 +660,28 @@ def test_security_headers_and_query_bound():
 
 
 def test_nil_project_binding_fails_closed():
-    assert load_owner_binding({"STUDIO_OWNER_ENTRA_OBJECT_ID": OWNER,
-                               "STUDIO_OWNER_PROJECT_ID": "00000000-0000-0000-0000-000000000000"}) is None
+    assert load_owner_binding({**ENV, "STUDIO_OWNER_PROJECT_ID": "00000000-0000-0000-0000-000000000000"}) is None
+
+
+# ---------------------------------------------------------------- window end
+
+def test_window_end_closes_every_protected_read_without_forwarding(tmp_path):
+    (tmp_path / "index.html").write_text("<html>")
+    end = "2026-12-08T03:00:00Z"
+    end_epoch = 1796698800.0
+    clock = [end_epoch - 1]
+    up = FakeUpstream(json_ok({"projects": []}))
+    log = []
+    gateway = OwnerGateway(environ={**ENV, "STUDIO_ENTRY_EXPIRES_UTC": end}, static_root=str(tmp_path),
+                           keys=tokens.SigningKeys(fetcher=lambda: {"keys": [JWK]}), upstream=up,
+                           logger=log.append, clock=lambda: clock[0])
+    # make_token uses real time; the gateway clock is only used for the window end
+    assert call(gateway, "GET", "/projects/studio-projects", token=make_token())[0] == 200
+    clock[0] = end_epoch
+    for path in ("/projects/studio-projects", f"/projects/{PROJECT}/jobs", f"/projects/{PROJECT}/jobs/{JOB}/video"):
+        status, _, body = call(gateway, "GET", path, token=make_token())
+        assert status == 503 and b"has closed" in body
+    assert call(gateway, "GET", "/projects/studio-projects")[0] == 503      # before any token check
+    assert call(gateway, "POST", f"/projects/{PROJECT}/jobs")[0] == 405      # writes stay refused
+    assert call(gateway, "GET", "/")[0] == 200                               # shell only
+    assert len(up.calls) == 1 and log[-4]["decision"] == "entry-expired"

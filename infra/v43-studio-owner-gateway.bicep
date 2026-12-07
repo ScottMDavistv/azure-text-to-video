@@ -5,6 +5,13 @@
 // registry, storage, network, Entra or any role assignment, and it creates
 // no secret. Applying it needs its own approval; nothing here is applied.
 //
+// Create-only and closeout: run scripts/v43_studio_gateway_lifecycle.py
+// "preflight" first (the target must be absent and the what-if must show this
+// app as the only Create), and "predelete" before removing it (resource ID,
+// run tag and creation time must match the ownership record). The window end
+// is enforced by the gateway itself (STUDIO_ENTRY_EXPIRES_UTC); it does not
+// delete the app. See docs/release-4.3-studio-owner-gateway.md, "Closeout".
+//
 // Deployment bindings that must be read back and supplied by the owner:
 //   ownerEntraObjectId  the signed-in owner's Entra object ID (token "oid")
 //                       in tenant 773e9051-...; NOT the legacy 4.1 app user ID
@@ -17,6 +24,9 @@
 targetScope = 'resourceGroup'
 
 param location string = resourceGroup().location
+@minLength(12)
+@maxLength(12)
+param runId string
 @minLength(20)
 @maxLength(20)
 param windowEndUtc string
@@ -43,7 +53,9 @@ var scopeOk = resourceGroup().name == 'rg-textvideo-r4-window'
 var bindingOk = canonicalUuid(ownerEntraObjectId) && canonicalUuid(ownerProjectId) && ownerEntraObjectId != '00000000-0000-0000-0000-000000000000' && ownerProjectId != '00000000-0000-0000-0000-000000000000'
 var ipForCheck = empty(ownerIngressIp) ? '192.0.2.1' : ownerIngressIp
 var ipOk = !empty(ownerIngressIp) && !contains(ipForCheck, ':') && length(split(ipForCheck, '.')) == 4 && parseCidr('${ipForCheck}/32').network == ownerIngressIp
-var inputOk = scopeOk && imageOk && bindingOk && ipOk && !empty(pullIdentityName)
+var windowOk = length(windowEndUtc) == 20 && endsWith(windowEndUtc, 'Z') && substring(windowEndUtc, 10, 1) == 'T'
+var runOk = length(runId) == 12 && empty(nonHex(runId))
+var inputOk = scopeOk && imageOk && bindingOk && ipOk && windowOk && runOk && !empty(pullIdentityName)
 
 resource runtimeEnvironment 'Microsoft.App/managedEnvironments@2025-07-01' existing = {
   name: environmentName
@@ -58,6 +70,7 @@ resource gateway 'Microsoft.App/containerApps@2025-07-01' = if (inputOk) {
   tags: {
     release: 'v4.3'
     purpose: 'temporary-owner-studio-read-only'
+    gatewayRun: runId
     windowEndUtc: windowEndUtc
   }
   identity: {
@@ -97,6 +110,7 @@ resource gateway 'Microsoft.App/containerApps@2025-07-01' = if (inputOk) {
           env: [
             { name: 'STUDIO_OWNER_ENTRA_OBJECT_ID', value: ownerEntraObjectId }
             { name: 'STUDIO_OWNER_PROJECT_ID', value: ownerProjectId }
+            { name: 'STUDIO_ENTRY_EXPIRES_UTC', value: windowEndUtc }
           ]
           probes: [
             { type: 'Liveness', httpGet: { path: '/healthz', port: 8080 }, periodSeconds: 30 }
@@ -111,3 +125,4 @@ resource gateway 'Microsoft.App/containerApps@2025-07-01' = if (inputOk) {
 
 output appInPlan bool = inputOk
 output studioOrigin string = inputOk ? 'https://${appName}.${runtimeEnvironment.properties.defaultDomain}' : ''
+output appResourceId string = inputOk ? resourceId('Microsoft.App/containerApps', appName) : ''

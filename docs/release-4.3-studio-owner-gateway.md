@@ -20,7 +20,7 @@ It has no write path and no switch that adds one. The working 4.1 Studio (WSL,
 | 1 | Path hygiene: ASCII, no `%`-encoding, no `//`, `.` or `..` segments, short query | 400 |
 | 2 | `/healthz`, or a file from the built Studio shell (exact paths loaded at start) | served without a session |
 | 3a | `/projects/...` with any method other than GET | **405 before identity is read** |
-| 3b | Owner binding configured (`STUDIO_OWNER_ENTRA_OBJECT_ID`, `STUDIO_OWNER_PROJECT_ID`, exact lowercase UUIDs, not nil) | 503, fail closed |
+| 3b | Owner binding configured (`STUDIO_OWNER_ENTRA_OBJECT_ID`, `STUDIO_OWNER_PROJECT_ID`, exact lowercase UUIDs, not nil; `STUDIO_ENTRY_EXPIRES_UTC`) and the window end not reached | 503, fail closed |
 | 3c | Bearer token: RS256 signature from the pinned tenant's JWKS; issuer `https://login.microsoftonline.com/773e9051-…/v2.0`; audience `a5a09b74-…` (API app); `tid`; `ver` 2.0; `exp`/`nbf`/`iat` (30 s leeway); `scp` contains `access_as_user`; `azp` is the Studio SPA `6d5e9e96-…`; `oid` present | 401 (invalid/expired), 403 (scope/client), 503 (keys unavailable) |
 | 3d | Token `oid` equals the bound owner object ID | 403 |
 | 3e | Route is on the allowlist (below), query only `after=<uuid>` on the job list | 404 / 400 |
@@ -78,7 +78,8 @@ See `gateway/build_context.sh`.
 `infra/v43-studio-owner-gateway.bicep` declares one Container App and two `existing`
 references (the environment and a pull identity). No role assignment, secret, storage,
 registry, network or API change. External ingress, HTTPS only, a single `/32` allow rule for the
-owner's IP, no CORS, scale 0–1, `/healthz` probes. Parameters must pass: rg name, image
+owner's IP, no CORS, scale 0–1, `/healthz` probes. Tags `gatewayRun` (12-hex run ID), `windowEndUtc` and
+`purpose` identify this run's app; `STUDIO_ENTRY_EXPIRES_UTC` is set from `windowEndUtc`. Parameters must pass: rg name, image
 `<registry>/v43/studio-owner-gateway@sha256:<64 hex>`, canonical lowercase owner/project UUIDs,
 an IPv4 owner IP. Otherwise `appInPlan` is false and nothing is declared. A malformed IP
 most likely fails the deployment itself (ARM evaluates `parseCidr` eagerly), which is also fail-closed.
@@ -88,28 +89,81 @@ The registry pull uses an **existing** user-assigned identity that already has A
 with `identitySettings.lifecycle: 'None'` so the container can never obtain its tokens. Which
 identity that is must be decided at deployment; no new role grant is made here.
 
-## Entra redirect (preview only)
+## Entra redirect (plan only; never applied by these tools)
 
-`scripts/v43_studio_redirect_preview.py` reads a read-back of the Studio SPA registration and
-prints the current list, the proposed list (current plus one entry, appended), the unified diff,
-the Graph PATCH body and the exact rollback body. It refuses unless the app is the Studio SPA,
-single-tenant, `http://localhost:5173` is present and the new origin is absent. The only added
-line is:
+`scripts/v43_studio_redirect_preview.py` works only on read-backs of the Studio SPA
+(`az ad app show --id 6d5e9e96-… --query "{appId:appId,signInAudience:signInAudience,spa:spa.redirectUris}"`).
 
-```
-+https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io
-```
+- **`add`**: the current list plus exactly one appended entry, the diff and the PATCH body. Its output is
+  the *add record*, kept unchanged until closeout. It refuses unless the app is the Studio SPA,
+  single-tenant, `http://localhost:5173` is present and the new origin (any spelling) is absent.
+- **`plan-remove`** (closeout): built from a **fresh** read-back, never from the old list. It removes only
+  the exact entry and keeps everything else, in order, including entries added during the window
+  (reported as `addedDuringWindow`). It **stops** on ambiguous drift: the entry absent, repeated or
+  present in a variant spelling; any pre-window entry missing; duplicates; wrong app or tenant mode;
+  an altered add record.
+- **`check-unchanged`**: immediately before the PATCH, a new read-back must equal the plan's input
+  exactly (Graph replaces the whole list), otherwise re-plan.
+- **`verify-removed`**: after the PATCH, the read-back must equal the planned result exactly.
 
+The only added line is
+`+https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io`.
 No client secret, consent, app-wide assignment change, token or role grant is involved.
 
-## Closing the temporary entry (each step separately approved)
+**Residual:** Graph has no conditional update for this list, so a change made between
+`check-unchanged` and the PATCH could still be overwritten. `verify-removed` would then fail and the
+operator stops and compares by hand. Keeping those two steps back to back keeps that gap to seconds.
 
-1. Delete the one app: `az containerapp delete -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43`.
-   Confirm `az containerapp show` returns not found and the API revision `ca-textvideo-api-priv--0000002`
-   and image digest `72e6c6e0…840c` are unchanged.
-2. Restore the SPA list with the preview's `rollbackPatchBody`, then read back and compare to the
-   pre-change read-back exactly (localhost and the Codespace entry still present).
-3. 4.1 is not part of either step: it runs on `http://localhost:5173`, whose redirect is preserved.
+## Create-only deployment and ownership
+
+`scripts/v43_studio_gateway_lifecycle.py` (read-backs in, JSON out, no Azure calls):
+
+- **`preflight`**, immediately before the approved apply. It proceeds only if no Container App named
+  `ca-textvideo-studio-owner-v43` exists in the rg, and the what-if holds exactly **one Create**, for
+  exactly that resource ID with this run's `gatewayRun` tag, and nothing but NoChange or Ignore
+  besides (no Modify, Delete or Deploy). `runId` must be 12 hex, the image pinned by digest, and the
+  window end 15 minutes to 8 hours ahead. It prints the **ownership record** (resource ID, run ID,
+  image, window end, preflight time, closer, what-if digest), self-hashed so later edits are detected.
+- **`verify-created`** after the apply and **`predelete`** before deletion use the same test: exact
+  resource ID, name and type; `gatewayRun`, `windowEndUtc` and `purpose` tags; image digest and window-end
+  setting as recorded; and a creation time **no earlier than the preflight**. An app that existed before
+  the run, or anyone else's app, fails and must not be deleted.
+- **`postdelete`**: neither the ID nor the name is in the rg listing, and `az containerapp show` reports
+  `ResourceNotFound`.
+
+**Residual:** ARM deployments have no create-if-absent switch. If an app with this name appeared
+between `preflight` and the apply, the apply would modify it. `verify-created` then fails on the
+creation time, and the run stops without deleting anything.
+
+## Window end and closeout
+
+**The window end is set once:** the `windowEndUtc` parameter, which is at most 8 hours after the preflight.
+It is also the gateway's `STUDIO_ENTRY_EXPIRES_UTC`. **From that moment, the gateway answers 503 to every
+project route by itself.** That happens before any token check, whether or not anyone has acted. The
+shell still loads, and writes stay 405. This stops data access. It does not remove the app or the redirect.
+
+**Who and when:** Scott (owner) runs the closeout. Claude prepares each step and checks every read-back.
+Closeout starts right after the first live proof is recorded, and no later than `windowEndUtc`.
+If it can't finish by then, the gateway is already closed by its own expiry. The remaining steps are
+done at the next session, before anything else in 4.3.
+
+Each step is separately approved:
+
+1. `predelete` with the ownership record and a fresh `az containerapp show`. If it stops, do not
+   delete; report.
+2. `az containerapp delete -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43 --yes`.
+3. `postdelete` with a fresh rg listing and the `show` error text.
+4. Redirect: fresh read-back → `plan-remove` → `check-unchanged` (fresh read-back) → PATCH with
+   `removePatchBody` → `verify-removed` (fresh read-back).
+5. The API still runs revision `ca-textvideo-api-priv--0000002` with image `sha256:72e6c6e0…840c`.
+
+**Read-backs that prove it is closed:**
+
+- the `postdelete` result, which shows the app absent by both ID and name and that `show` returned `ResourceNotFound`
+- the `verify-removed` result, which shows the redirect list equals the plan: the entry gone, every other entry unchanged and in order
+- the API revision and digest read-back
+
+4.1 is not part of any step: it runs on `http://localhost:5173`, and that redirect is never removed.
 
 ## Known limits
 

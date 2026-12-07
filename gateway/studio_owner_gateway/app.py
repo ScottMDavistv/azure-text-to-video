@@ -6,7 +6,7 @@ Request handling, in order:
 2. ``/healthz`` and static Studio shell files: served without a session.
 3. ``/projects/...``:
    a. any method other than GET is refused (405) before anything else;
-   b. no owner binding configured -> 503, fail closed;
+   b. no owner binding configured, or the window end has passed -> 503;
    c. bearer token verified (tenant, issuer, audience, time, scope, Studio
       client) -> 401/403/503;
    d. token ``oid`` must equal the bound owner -> 403;
@@ -90,7 +90,7 @@ def load_static(root):
 
 class OwnerGateway:
     def __init__(self, *, environ=None, static_root=None, keys=None, upstream=None,
-                 logger=stdout_logger):
+                 logger=stdout_logger, clock=time.time):
         environ = os.environ if environ is None else environ
         self.binding = load_owner_binding(environ)
         self.static = load_static(static_root if static_root is not None
@@ -98,6 +98,7 @@ class OwnerGateway:
         self.keys = keys or SigningKeys()
         self.upstream = upstream or FixedUpstream()
         self.log = logger
+        self.clock = clock
 
     # ---- ASGI entry -------------------------------------------------------
     async def __call__(self, scope, receive, send):
@@ -149,6 +150,9 @@ class OwnerGateway:
         if self.binding is None:
             await self._deny(send, 503, "Owner binding is not configured.")
             return "projects", 503, "binding-missing"
+        if self.clock() >= self.binding.expires_at:
+            await self._deny(send, 503, "This temporary Studio entry has closed.")
+            return "projects", 503, "entry-expired"
         headers = _headers(scope)
         if headers is None:
             await self._deny(send, 400, "Bad request.")
