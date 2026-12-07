@@ -1,5 +1,6 @@
 """Explicit alternate command for approved manual probe jobs, never the workload CMD."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -36,6 +37,15 @@ def verify_package(expected, root):
 
 
 def main():
+    reported = False
+
+    def print_failure(failure):
+        nonlocal reported
+        # Distinct stdout marker: never parsed as an acceptance receipt.
+        print("V43_PRIVATE_PROBE_FAILURE " + json.dumps(failure, ensure_ascii=True, allow_nan=False,
+                                                        separators=(",", ":"), sort_keys=True), flush=True)
+        reported = True
+
     try:
         if len(sys.argv) != 1 or os.environ.get("V43_CAPTURE_ENABLED") != "true":
             raise ValueError
@@ -46,12 +56,14 @@ def main():
         sys.path.insert(0, str(root))
         from v43_private_azure_leaf import run_from_azure_environment
 
-        receipt = run_from_azure_environment(os.environ, verify_package=lambda digest: verify_package(digest, root))
+        receipt = run_from_azure_environment(os.environ, verify_package=lambda digest: verify_package(digest, root),
+                                             report_failure=print_failure)
         print(receipt, flush=True)
         return 0
     except Exception:
         # Fail closed; SDK/network errors may contain credentials or private input.
-        print("HOLD: approved private-path capture did not complete", file=sys.stderr, flush=True)
+        if not reported:
+            print("HOLD: approved private-path capture did not complete", file=sys.stderr, flush=True)
         return 2
 
 

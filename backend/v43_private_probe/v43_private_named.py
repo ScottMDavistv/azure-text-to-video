@@ -210,7 +210,7 @@ def _record(run, plan_sha, schedule_sha, rows):
 
 def capture_named_receipt(
     plan_raw, *, approved_plan_sha256, jobs, approved_schedule_sha256, run,
-    api_principal_id, observe, attest_local_execution, clock,
+    api_principal_id, observe, attest_local_execution, clock, on_probe_failure=None,
 ):
     """Inside the launched runner. Output only a bounded sanitized log line."""
     index, staged, stop = _index(plan_raw, approved_plan_sha256, api_principal_id)
@@ -223,7 +223,12 @@ def capture_named_receipt(
         raise RestoreHeld("named runner outside the approved window")
     rows = []
     for key in run.job.keys:
-        row, previous = _capture_row(index, key, staged, stop, previous, observe, clock)
+        try:
+            row, previous = _capture_row(index, key, staged, stop, previous, observe, clock)
+        except Exception as exc:
+            if on_probe_failure is not None:
+                on_probe_failure(key, exc)
+            raise
         rows.append(row)
     receipt = _dict_bytes(_record(run, approved_plan_sha256, approved_schedule_sha256, rows))
     if len(receipt) > 24_000:
