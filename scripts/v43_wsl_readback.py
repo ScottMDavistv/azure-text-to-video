@@ -148,8 +148,13 @@ def _listener(proc: Path, pin: ListenerPin, port: int, boot: str, tree: str):
 
 
 def read_local_processes(*, checkout: Path, tree: str, api: ListenerPin, studio: ListenerPin,
-                         read_worker_inventory, proc: Path = Path("/proc")):
-    """Capture the local pair; the writer reader is a separately reviewed dependency."""
+                         read_worker_inventory, proc: Path = Path("/proc"), source_fingerprint=None):
+    """Capture the local pair; the writer reader is a separately reviewed dependency.
+
+    ``source_fingerprint`` defaults to the Git-index check. A checkout without a
+    usable Git HEAD/index uses the reviewed manifest measurement from
+    v43_local_restore_binding instead; both must return the approved tree ID.
+    """
     try:
         if type(tree) is not str or not _TREE.fullmatch(tree) or checkout.resolve(strict=True) != checkout:
             raise RestoreHeld("checkout input is not an exact local target")
@@ -161,7 +166,7 @@ def read_local_processes(*, checkout: Path, tree: str, api: ListenerPin, studio:
             if any(path.name not in (".env.example", ".env.sample", ".env.template")
                    for path in directory.glob(".env*")):
                 raise RestoreHeld("unexpected local environment override file")
-        if _tracked_tree(checkout) != tree:
+        if (source_fingerprint or _tracked_tree)(checkout) != tree:
             raise RestoreHeld("checkout does not match the approved tree")
         boot = (proc / "sys/kernel/random/boot_id").read_text().strip()
         api_pin, api_env = _listener(proc, api, 8000, boot, tree)

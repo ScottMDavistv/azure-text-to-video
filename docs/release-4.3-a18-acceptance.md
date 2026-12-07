@@ -289,3 +289,64 @@ binding and cutover approval rules remain in effect.
 For the required outside Vault row, use the already live-proven all-address
 rule: the public DNS set must be bounded and stable, and every resolved TLS
 peer must return the exact ForbiddenByConnection denial. No generic 403.
+
+### Stage 3 timing: historical proof vs. cutover readiness (offline, 2026-12-07)
+
+Batch `d0b05d41d28d` (plan `4340337e…3e62`, schedule `a88329b7…4bf0`) recorded
+34 verified observations in ten successful named executions, 146.726878 s from
+first to last. The live gate correctly held it as stale. That batch stays a
+formal HOLD under the live rule; it is not a failed probe. The four phases run
+as sequential waves of manual Container Apps jobs, so a repeat of the same
+design is unlikely to finish inside 120 s either. The owner OAuth disposition
+for the two outside ACR rows above is separate and unchanged.
+
+The 120 s rule in `v43_private_collect` / `verify_named_receipts` is unchanged.
+`scripts/v43_stage3_history.py` adds two separate, offline-only checks:
+
+1. **Historical execution proof** (`verify_historical_batch`). This re-verifies the saved,
+   immutable files with their original timestamps: plan hash; canonical
+   schedule hash and schedule rules; batch permit; one journal intent and ack
+   per job; exact receipt/execution/scope binding; sanitized rows; complete,
+   nonduplicate 34-row inventory; wave order; the full service-result reducer
+   evaluated at the instant of the last observation; and private-reader and
+   access closeout. It accepts only a batch whose sole live failure was
+   freshness. The span is reported and not judged. Bound: every observation
+   must fall inside the plan window, after its own start request and inside
+   its own execution. Missing retained evidence yields `HOLD` with a named
+   list. Integrity failures raise. Output is labeled historical:
+   `dataPlaneProofFresh: false`, `cutoverAuthorized: false`.
+2. **Current readiness** (`verify_cutover_readiness`). This requires a verified
+   historical record, an owner intended-state record with an explicit
+   `historyReuseUntilUtc` (no default) plus the permissions, network and route
+   baseline, and an independently captured read-only control-plane snapshot
+   no more than 120 s old at the decision (future captures hold). The
+   snapshot must bind the same history, plan, schedule and batch. It must
+   cover workloads, endpoints, fixtures, registry, permissions, network and
+   route. Any difference holds. A consistent snapshot reports
+   `dataPlaneProofRenewed: false`: it shows no drift; it is never a new
+   data-plane result.
+
+Saved-evidence result: every saved-evidence integrity check passes, and the
+verdict is **HOLD**, because the live runner checked but did not retain (a) the ARM
+execution readback for each of the 10 executions (status, start/end, replica,
+template) and (b) the closing registry authorization readback. The permissions,
+network and route baselines needed for drift comparison are also not part of
+the scoped evidence. A fixture PASS is not live clearance.
+
+### Local 4.1 restore binding (offline, 2026-12-07)
+
+The running WSL checkout had no resolvable Git HEAD, so its identity is content.
+`scripts/v43_local_restore_binding.py` measures the working files without Git
+against an approved tree manifest (path, mode, blob ID; missing, changed or extra
+files, links and `.env` overrides hold). It returns the same tree ID the
+existing restore checker uses, through the new `source_fingerprint` hook in
+`read_local_processes`. It also pins named runtime/build artifacts and the
+launcher bytes, and adds a one-writer gate: complete inventories of old and test
+writers, in-flight jobs, deployments and unresolved dispatches, ≤60 s old;
+a missing inventory, a second enabled writer, any in-flight job or unresolved
+dispatch, or an unsettled deployment holds. Restore never returns reopen
+permission. The disposable rehearsal (opt-in, `V43_RUN_DISPOSABLE_LOOPBACK=1`)
+proves the correct route is healthy with intake closed and that a wrong source,
+launcher or Studio upstream is refused. It does not certify the real launcher,
+route, process pins or writer inventory. Those need an approved read-only
+capture.
