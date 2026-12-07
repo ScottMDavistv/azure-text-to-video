@@ -29,7 +29,8 @@ It has no write path and no switch that adds one. The working 4.1 Studio (WSL,
 
 Allowlisted reads (GET only): `/projects/studio-projects`, `/projects/{p}/jobs`,
 `/projects/{p}/jobs/{j}`, `/projects/{p}/jobs/{j}/video/metadata`, `/projects/{p}/jobs/{j}/video`,
-`/projects/{p}/vocabulary`. Everything else, including every `studio-admin` route,
+`/projects/{p}/vocabulary`. The project list is filtered to the bound project before it is
+returned. Everything else, including every `studio-admin` route,
 `/holds`, `/admin/*` and every job write, is refused before a connection is opened.
 
 **Upstream answers.** Upstream request headers are rebuilt from scratch: `Host`, the caller's
@@ -79,7 +80,9 @@ references (the environment and a pull identity). No role assignment, secret, st
 registry, network or API change. External ingress, HTTPS only, a single `/32` allow rule for the
 owner's IP, no CORS, scale 0–1, `/healthz` probes. Parameters must pass: rg name, image
 `<registry>/v43/studio-owner-gateway@sha256:<64 hex>`, canonical lowercase owner/project UUIDs,
-an IPv4 owner IP. Otherwise `appInPlan` is false and nothing is declared.
+an IPv4 owner IP. Otherwise `appInPlan` is false and nothing is declared. A malformed IP
+most likely fails the deployment itself (ARM evaluates `parseCidr` eagerly), which is also fail-closed.
+The template has not been compiled here (no Bicep CLI offline): run `bicep build` and a what-if before approval.
 
 The registry pull uses an **existing** user-assigned identity that already has AcrPull, attached
 with `identitySettings.lifecycle: 'None'` so the container can never obtain its tokens. Which
@@ -107,3 +110,10 @@ No client secret, consent, app-wide assignment change, token or role grant is in
 2. Restore the SPA list with the preview's `rollbackPatchBody`, then read back and compare to the
    pre-change read-back exactly (localhost and the Codespace entry still present).
 3. 4.1 is not part of either step: it runs on `http://localhost:5173`, whose redirect is preserved.
+
+## Known limits
+
+- Jobs created through the local paid Studio lane (`studioLane`) return 403 through this entry,
+  because the API's `studio_access` accepts only loopback requests. Ordinary owner jobs read normally.
+- Signing keys are refreshed at most every 5 minutes; once they pass their 1-hour lifetime and
+  Entra cannot be reached, protected reads return 503 until a refresh succeeds.

@@ -21,6 +21,7 @@ token, cookie, query, prompt or response body.
 """
 
 import asyncio
+import http.client
 import json
 import os
 import re
@@ -53,6 +54,7 @@ CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; c
                  ".txt": "text/plain; charset=utf-8", ".json": "application/json",
                  ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2"}
 _SAFE_SEGMENT = re.compile(r"[A-Za-z0-9._-]+\Z")
+_DIGITS = re.compile(r"[0-9]{1,10}\Z")
 _DISPOSITION = re.compile(r'inline; filename="[0-9a-f-]{36}\.mp4"\Z')
 
 
@@ -221,18 +223,26 @@ class OwnerGateway:
         declared = response.headers.get("content-length")
         try:
             body = await asyncio.to_thread(response.read, pins.MAX_JSON_BYTES + 1)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             await self._deny(send, 503, "Studio API unavailable; nothing was changed.")
             return route.name, 503, "upstream-unavailable"
         if (len(body) > pins.MAX_JSON_BYTES or
-                (declared is not None and (not declared.isdigit() or int(declared) != len(body)))):
+                (declared is not None and (not _DIGITS.match(declared) or int(declared) != len(body)))):
             await self._deny(send, 502, "Unexpected Studio API response; held.")
             return route.name, 502, "upstream-unexpected"
         try:
-            json.loads(body)
+            document = json.loads(body)
         except ValueError:
             await self._deny(send, 502, "Unexpected Studio API response; held.")
             return route.name, 502, "upstream-unexpected"
+        if route.name == "studio-projects":
+            # Show only the bound project; other owned projects stay invisible here.
+            projects = document.get("projects") if isinstance(document, dict) else None
+            if not isinstance(projects, list) or not all(isinstance(p, dict) for p in projects):
+                await self._deny(send, 502, "Unexpected Studio API response; held.")
+                return route.name, 502, "upstream-unexpected"
+            body = json.dumps({"projects": [p for p in projects
+                                            if p.get("id") == self.binding.project_id]}).encode()
         await self._plain(send, 200, body, b"application/json", cache=b"private, no-store")
         return route.name, 200, "forwarded"
 
@@ -240,7 +250,7 @@ class OwnerGateway:
         declared = response.headers.get("content-length", "")
         ctype = response.headers.get("content-type", "")
         disposition = response.headers.get("content-disposition")
-        if (ctype.strip().lower() != "video/mp4" or not declared.isdigit() or
+        if (ctype.strip().lower() != "video/mp4" or not _DIGITS.match(declared) or
                 not 0 < int(declared) <= pins.MAX_VIDEO_BYTES or
                 (disposition is not None and not _DISPOSITION.match(disposition))):
             await self._deny(send, 502, "Unexpected Studio API response; held.")
@@ -256,7 +266,7 @@ class OwnerGateway:
         while True:
             try:
                 chunk = await asyncio.to_thread(response.read, min(CHUNK, length - total + 1))
-            except OSError:
+            except (OSError, http.client.HTTPException):
                 chunk = None
             if chunk is None or (not chunk and total != length) or total + len(chunk) > length:
                 # Headers are gone; close without completing so the client sees a broken body.

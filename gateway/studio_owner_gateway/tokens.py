@@ -92,13 +92,16 @@ class SigningKeys:
             stale = self._loaded_at is None or now - self._loaded_at > pins.JWKS_TTL_SECONDS
             unknown = kid not in self._keys
             may_retry = self._attempted_at is None or now - self._attempted_at >= pins.JWKS_MIN_REFRESH_SECONDS
-            if stale or (unknown and may_retry):
+            if (stale or unknown) and may_retry:
                 self._attempted_at = now
                 try:
                     self._load()
                 except KeysUnavailable:
                     if not self._keys or stale:
                         raise
+            elif stale:
+                # Never serve keys past their lifetime, and never refetch on every request.
+                raise KeysUnavailable("signing keys stale; refresh rate-limited")
             key = self._keys.get(kid)
             if key is None:
                 raise TokenInvalid("unknown signing key")

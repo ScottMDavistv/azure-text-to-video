@@ -40,7 +40,7 @@ var parts = split(gatewayImage, '@sha256:')
 var digest = last(parts)
 var imageOk = length(parts) == 2 && first(parts) == '${registryServer}/v43/studio-owner-gateway' && length(digest) == 64 && empty(nonHex(digest))
 var scopeOk = resourceGroup().name == 'rg-textvideo-r4-window'
-var bindingOk = canonicalUuid(ownerEntraObjectId) && canonicalUuid(ownerProjectId) && ownerEntraObjectId != '00000000-0000-0000-0000-000000000000'
+var bindingOk = canonicalUuid(ownerEntraObjectId) && canonicalUuid(ownerProjectId) && ownerEntraObjectId != '00000000-0000-0000-0000-000000000000' && ownerProjectId != '00000000-0000-0000-0000-000000000000'
 var ipForCheck = empty(ownerIngressIp) ? '192.0.2.1' : ownerIngressIp
 var ipOk = !empty(ownerIngressIp) && !contains(ipForCheck, ':') && length(split(ipForCheck, '.')) == 4 && parseCidr('${ipForCheck}/32').network == ownerIngressIp
 var inputOk = scopeOk && imageOk && bindingOk && ipOk && !empty(pullIdentityName)

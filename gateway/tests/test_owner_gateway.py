@@ -257,7 +257,8 @@ def test_all_allowlisted_owner_reads_forward_to_the_same_path():
                         (f"/projects/{PROJECT}/jobs/{JOB}", b""),
                         (f"/projects/{PROJECT}/jobs/{JOB}/video/metadata", b""),
                         (f"/projects/{PROJECT}/vocabulary", b"")]:
-        up = FakeUpstream(json_ok({"ok": True}))
+        payload = {"projects": []} if path.endswith("studio-projects") else {"ok": True}
+        up = FakeUpstream(json_ok(payload))
         gateway, _ = build(upstream_obj=up)
         status, _, _ = call(gateway, "GET", path, token=make_token(), query=query)
         assert status == 200, path
@@ -548,3 +549,108 @@ def test_logs_carry_no_token_cookie_query_prompt_or_body(capsys):
     assert len(lines) == 4 and all(set(r) == {"method", "route", "status", "decision", "ms"} for r in lines)
     for secret in (token, token.split(".")[1], "cookie-value", SECRET_PROMPT, JOB, PROJECT, OWNER, OTHER, "after"):
         assert secret not in out
+
+
+# ---------------------------------------------------------------- review round 1 (pre-review findings)
+
+def test_project_list_shows_only_the_bound_project():
+    listing = {"projects": [{"id": OTHER_PROJECT, "name": "other secret name"},
+                            {"id": PROJECT, "name": "Bound"}]}
+    up = FakeUpstream(json_ok(listing))
+    gateway, _ = build(upstream_obj=up)
+    status, _, body = call(gateway, "GET", "/projects/studio-projects", token=make_token())
+    assert status == 200 and json.loads(body) == {"projects": [{"id": PROJECT, "name": "Bound"}]}
+    assert b"other secret name" not in body and OTHER_PROJECT.encode() not in body
+    for bad in ({"projects": "x"}, {"projects": [1]}, [], {"items": []}):
+        gateway, _ = build(upstream_obj=FakeUpstream(json_ok(bad)))
+        assert call(gateway, "GET", "/projects/studio-projects", token=make_token())[0] == 502
+
+
+def test_stale_keys_are_not_served_and_refetch_stays_rate_limited():
+    calls, clock, up_state = [], [1000.0], {"ok": True}
+
+    def fetch():
+        calls.append(1)
+        if not up_state["ok"]:
+            raise tokens.KeysUnavailable("down")
+        return {"keys": [JWK]}
+    keys = tokens.SigningKeys(fetcher=fetch, clock=lambda: clock[0])
+    keys.get("fixture-kid")
+    up_state["ok"] = False
+    clock[0] += pins.JWKS_TTL_SECONDS + 1
+    for _ in range(5):
+        with pytest.raises(tokens.KeysUnavailable):
+            keys.get("fixture-kid")
+    assert len(calls) == 2
+    up_state["ok"] = True
+    clock[0] += pins.JWKS_MIN_REFRESH_SECONDS
+    assert keys.get("fixture-kid") is not None and len(calls) == 3
+
+
+def test_jwks_entries_are_filtered_and_bounded(monkeypatch):
+    enc_only = {**JWK, "use": "enc"}
+    with pytest.raises(tokens.KeysUnavailable):
+        tokens.SigningKeys(fetcher=lambda: {"keys": [enc_only]}).get("fixture-kid")
+
+    class Big(RecordingConnection):
+        def getresponse(self):
+            class R:
+                status = 200
+
+                def getheaders(self):
+                    return []
+
+                def read(self, size):
+                    return b" " * size
+            return R()
+    monkeypatch.setattr(tokens.http.client, "HTTPSConnection", lambda *a, **k: Big())
+    with pytest.raises(tokens.KeysUnavailable):
+        tokens.fetch_entra_jwks()
+
+
+@pytest.mark.parametrize("response", [
+    FakeResponse(200, {"Content-Type": "application/json", "Content-Length": "²"}, b"{}"),
+    FakeResponse(200, {"Content-Type": "application/json", "Transfer-Encoding": "chunked"}, b"{}"),
+    FakeResponse(200, {"Content-Type": "text/plain"}, b"{}"),
+])
+def test_odd_json_framing_is_held_not_crashed(response):
+    gateway, log = build(upstream_obj=FakeUpstream(response))
+    assert call(gateway, "GET", f"/projects/{PROJECT}/jobs", token=make_token())[0] == 502
+    assert log[-1]["decision"] == "upstream-unexpected"
+
+
+def test_incomplete_upstream_read_is_held():
+    class Broken(FakeResponse):
+        def read(self, size):
+            raise http.client.IncompleteRead(b"")
+    gateway, log = build(upstream_obj=FakeUpstream(Broken(200, {"Content-Type": "application/json"})))
+    assert call(gateway, "GET", f"/projects/{PROJECT}/jobs", token=make_token())[0] == 503
+    up = FakeUpstream(FakeResponse(200, {"Content-Type": "video/mp4", "Content-Length": "¹"}, b"v"))
+    gateway, _ = build(upstream_obj=up)
+    assert call(gateway, "GET", f"/projects/{PROJECT}/jobs/{JOB}/video", token=make_token())[0] == 502
+
+
+def test_static_loader_skips_dotfiles_and_links(tmp_path):
+    (tmp_path / "index.html").write_text("<html>")
+    (tmp_path / ".hidden.js").write_text("x")
+    secret = tmp_path.parent / "outside-secret.txt"
+    secret.write_text("secret")
+    (tmp_path / "link.txt").symlink_to(secret)
+    files = gw_app.load_static(str(tmp_path))
+    assert set(files) == {"/", "/index.html"}
+
+
+def test_security_headers_and_query_bound():
+    gateway, _ = build()
+    status, headers, _ = call(gateway, "GET", f"/projects/{PROJECT}/jobs", token=make_token())
+    assert headers[b"strict-transport-security"] == b"max-age=86400"
+    assert headers[b"x-content-type-options"] == b"nosniff" and headers[b"x-frame-options"] == b"DENY"
+    up = FakeUpstream(json_ok({}))
+    gateway, _ = build(upstream_obj=up)
+    assert call(gateway, "GET", f"/projects/{PROJECT}/jobs", token=make_token(), query=b"a" * 129)[0] == 400
+    assert up.calls == []
+
+
+def test_nil_project_binding_fails_closed():
+    assert load_owner_binding({"STUDIO_OWNER_ENTRA_OBJECT_ID": OWNER,
+                               "STUDIO_OWNER_PROJECT_ID": "00000000-0000-0000-0000-000000000000"}) is None
