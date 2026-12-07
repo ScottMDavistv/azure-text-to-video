@@ -14,17 +14,8 @@ import json
 import re
 from defusedxml import DefusedXmlException, ElementTree
 
-from v43_private_collect import Connection, Operation, Response, _route
+from v43_private_collect import Connection, Fixture, Operation, Response, _route, _run_id
 from v43_restore_gate import RestoreHeld, _object
-
-
-@dataclass(frozen=True, slots=True)
-class Fixture:
-    """Run-owned resources only; fixture ID carries the exact member selector."""
-    run_id: str
-    account: str
-    vault: str
-    canary: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,11 +84,14 @@ def _vault_denial(reply):
 def _fixture_request(operation, fixture):
     dep, workload, action, path = operation.key
     run = fixture.run_id
-    if not re.fullmatch(r"[a-f0-9]{12}", run):
+    explicit = fixture.foundation_run_id is not None
+    foundation = fixture.foundation_run_id if explicit else run
+    if not _run_id(run) or not _run_id(foundation):
         _hold("run ID is not an approved v4.3 window identifier")
-    if not re.fullmatch(r"[a-z0-9]{3,24}", fixture.account) or fixture.account != "stv43" + run:
+    if fixture.account != "stv43" + foundation:
         _hold("refusing a storage account outside this window")
-    if fixture.vault != "kv-v43-" + run or fixture.canary != "v43-canary-" + run:
+    canary = ("a18-proof-" if explicit else "v43-canary-") + run
+    if fixture.vault != "kv-v43-" + foundation or fixture.canary != canary:
         _hold("refusing a vault or secret outside this window")
     name = "r4w-" + run
     marker = "v43-private-proof-" + run
@@ -245,7 +239,7 @@ def _acr_denial(reply, phase):
 
 
 def acr_observe(operation: Operation, *, run_id, tenant_id, native_bearer,
-                request, clock) -> Response:
+                request, clock, foundation_run_id=None) -> Response:
     """Exact-repository, exact-manifest, single-layer observation.
 
     A network rejection at OAuth proves no manifest request happened. Hold it
@@ -255,9 +249,10 @@ def acr_observe(operation: Operation, *, run_id, tenant_id, native_bearer,
     from v43_private_collect import Layer, _now
 
     dep, workload, action, phase = operation.key
-    if (not isinstance(run_id, str) or not re.fullmatch(r"[a-f0-9]{12}", run_id) or
+    foundation = run_id if foundation_run_id is None else foundation_run_id
+    if (not _run_id(run_id) or not _run_id(foundation) or
             not isinstance(tenant_id, str) or not re.fullmatch(r"[a-f0-9-]{36}", tenant_id) or
-            operation.host != "acrv43" + run_id + ".azurecr.io" or dep != "acr" or
+            operation.host != "acrv43" + foundation + ".azurecr.io" or dep != "acr" or
             workload not in ("api", "worker") or action != "pull-pinned-image" or
             operation.fixture_id != f"v43/{run_id}/{workload}" or
             not re.fullmatch(r"sha256:[0-9a-f]{64}", operation.image_digest or "") or

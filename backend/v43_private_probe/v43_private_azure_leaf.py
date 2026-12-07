@@ -6,13 +6,13 @@ back the actual job and network before one explicitly approved start.
 """
 from datetime import datetime, timezone
 
-from v43_private_collect import _index
+from v43_private_collect import _index, _split_fixture
 from v43_private_envelope import decode_envelope
 from v43_private_https import direct_https
 from v43_private_named import NamedRun, _schedule, capture_named_receipt
 from v43_private_native import Binding, native_bearer_factory
-from v43_private_wire import Fixture, acr_observe, storage_vault_observe
-from v43_restore_gate import RestoreHeld
+from v43_private_wire import acr_observe, storage_vault_observe
+from v43_restore_gate import RestoreHeld, _object
 
 
 def run_from_azure_environment(env, *, verify_package,
@@ -46,6 +46,7 @@ def run_from_azure_environment(env, *, verify_package,
     # Never print or forward IDENTITY_HEADER or any bearer material.
     if not env.get("IDENTITY_ENDPOINT") or not env.get("IDENTITY_HEADER"):
         raise RestoreHeld("Container Apps native identity endpoint not present")
+    fixture = _split_fixture(_object(plan), index)
     b = Binding(job.source_id, execution, job.client_id, job.principal_id, job.identity_resource_id)
 
     def same_named_process():
@@ -62,18 +63,11 @@ def run_from_azure_environment(env, *, verify_package,
             all_hosts.update(data)
     transport = transport_factory(stop, allow_hosts=tuple(sorted(all_hosts)))
 
-    # The run ID must match all planned service names. No environment string chooses it.
-    inside_blob = {p["host"] for k,p in index.items() if k[0] == "blob" and k[3] == "inside"}
-    if len(inside_blob) != 1:
-        raise RestoreHeld("ambiguous isolated Storage host")
-    account = next(iter(inside_blob)).removesuffix(".blob.core.windows.net")
-    run_id = account.removeprefix("stv43")
-    fixture = Fixture(run_id, account, "kv-v43-" + run_id, "v43-canary-" + run_id)
-
     def observe(op):
         # The actual wire adapters perform the exact in-scope host/fixture checks.
         if op.key[0] == "acr":
-            return acr_observe(op, run_id=run_id, tenant_id=names["V43_CAPTURE_TENANT_ID"], native_bearer=native,
+            return acr_observe(op, run_id=fixture.run_id, foundation_run_id=fixture.foundation_run_id,
+                               tenant_id=names["V43_CAPTURE_TENANT_ID"], native_bearer=native,
                                request=transport, clock=clock)
         return storage_vault_observe(op, fixture=fixture, native_bearer=native, request=transport)
 

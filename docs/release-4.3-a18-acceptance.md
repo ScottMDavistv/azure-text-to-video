@@ -75,6 +75,17 @@ themselves. If the dependency cannot demonstrate an outside denial without
 changing a shared setting, HOLD and preview an isolated dependency or a
 different ordered plan for Scott. Do not reuse a real Fal secret as a probe.
 
+When a fresh test reuses an existing isolated A18 foundation, the approved
+private-path plan must explicitly bind the three fields together:
+"foundationRunId" (existing run-owned Storage, Vault and ACR names), "testRunId"
+(new Blob/Table/Queue scopes and image repository namespace), and "canaryVersionId"
+(the exact version of "a18-proof-<testRunId>"). The same approved plan hash
+covers all three fields and all 36 operations. The launcher and image reject
+mismatched hosts, fixtures or versions before opening credentials. Missing
+split fields do not make old run paths valid for a new run. The single-run
+legacy contract keeps its original strict naming. No change to the private
+peer, identity, evidence-freshness, deny, or one-start rules is implied.
+
 The selected publishing design uses two run-specific repositories in the
 existing authenticated Basic dev registry as a temporary staging source.
 Storage and network settings on the working 4.1 environment stay unchanged.

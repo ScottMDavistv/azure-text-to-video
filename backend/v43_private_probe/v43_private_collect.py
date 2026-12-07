@@ -91,6 +91,72 @@ def _private(addr):
     ))
 
 
+@dataclass(frozen=True, slots=True)
+class Fixture:
+    """Run-owned resources only; fixture ID carries the exact member selector."""
+    run_id: str
+    account: str
+    vault: str
+    canary: str
+    foundation_run_id: str | None = None
+
+
+def _hold_scope(message):
+    raise RestoreHeld(message) from None
+
+
+_RUN = re.compile(r"[a-f0-9]{12}", re.ASCII)
+_SPLIT_FIELDS = frozenset(("foundationRunId", "testRunId", "canaryVersionId"))
+
+
+def _run_id(value):
+    return type(value) is str and _RUN.fullmatch(value) is not None
+
+
+def _split_fixture(doc, index):
+    """Map the already hash-checked plan to exactly one foundation and test.
+
+    An explicit plan may reuse a different, still run-owned foundation. It
+    cannot use caller-chosen host names or broaden the current data scopes.
+    A legacy plan can only derive one run, with the original strict names.
+    """
+    present = _SPLIT_FIELDS.intersection(doc)
+    if not present:
+        hosts = {p["host"] for k, p in index.items() if k[0] == "blob" and k[3] == "inside"}
+        if len(hosts) != 1:
+            _hold_scope("ambiguous isolated Storage host")
+        account = next(iter(hosts)).removesuffix(".blob.core.windows.net")
+        run = account.removeprefix("stv43")
+        if not _run_id(run) or account != "stv43" + run:
+            _hold_scope("legacy plan did not name one isolated foundation")
+        return Fixture(run, account, "kv-v43-" + run, "v43-canary-" + run)
+    if present != _SPLIT_FIELDS:
+        _hold_scope("split diagnostic scope requires both run IDs and a canary version")
+    foundation, run, version = (doc["foundationRunId"], doc["testRunId"], doc["canaryVersionId"])
+    if (not _run_id(foundation) or not _run_id(run) or type(version) is not str or
+            not re.fullmatch(r"[a-f0-9]{32}", version, re.ASCII)):
+        _hold_scope("invalid approved foundation, test run, or canary version")
+    fixture = Fixture(run, "stv43" + foundation, "kv-v43-" + foundation,
+                      "a18-proof-" + run, foundation)
+    marker = "v43-private-proof-" + run
+    registry = "acrv43" + foundation
+    for (dep, workload, _action, _path), row in index.items():
+        if dep == "acr":
+            host, path = registry + ".azurecr.io", f"v43/{run}/{workload}"
+        elif dep == "vault":
+            host, path = fixture.vault + ".vault.azure.net", fixture.canary
+            if row.get("versionId") != version:
+                _hold_scope("diagnostic Vault version differs from the approved canary")
+        else:
+            host = fixture.account + f".{dep}.core.windows.net"
+            path = {"blob": f"r4w-{run}/fixture-proof.bin",
+                    "table": f"R4w{run}/v43-private-proof/{workload}",
+                    "queue": f"r4w-{run}/{marker}"}[dep]
+        if row.get("host") != host or row.get("fixtureId") != path:
+            _hold_scope("diagnostic endpoint or fixture differs from the approved split scope")
+    return fixture
+
+
 def _index(plan_raw, expected_sha, api_pid):
     digest = hashlib.sha256(plan_raw).hexdigest()
     if digest != expected_sha or not _safe_string(api_pid):
@@ -149,6 +215,9 @@ def _index(plan_raw, expected_sha, api_pid):
             raise RestoreHeld("Vault negative must use the staged API identity")
         if (row.get("denyCode"), row.get("denyReasonCode")) != denial_evidence(dep, path):
             raise RestoreHeld("negative case is missing its exact expected service response")
+    # Validate explicit scope pins before a launcher can use this plan.
+    if _SPLIT_FIELDS.intersection(plan):
+        _split_fixture(plan, indexed)
     return indexed, start, stop
 
 

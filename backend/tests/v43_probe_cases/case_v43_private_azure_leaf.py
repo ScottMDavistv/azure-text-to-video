@@ -1,5 +1,6 @@
 from datetime import timedelta
 from dataclasses import replace
+import hashlib
 import json
 from types import SimpleNamespace
 import unittest
@@ -7,33 +8,48 @@ import unittest
 from case_v43_private_named import Coordinator, START, workload_image
 from case_v43_private_wire import RUN, ST, VAULT, SECRET, VERSION, CR, DATA, IMAGE, DIGEST, reply
 from v43_private_azure_leaf import run_from_azure_environment
-from v43_private_envelope import encode_envelope
+from v43_private_envelope import decode_envelope, encode_envelope
+from v43_private_collect import _index, _split_fixture
+from v43_private_wire import _fixture_request, acr_observe
 from v43_restore_gate import RestoreHeld
 
 TENANT = "11111111-1111-4111-8111-111111111111"
+FOUNDATION = "7adb5497afca"
+TEST_RUN = "7ba0f1e07b76"
+TEST_VERSION = "57bc6ae5872e407c890d9bf3f2a8fc25"
+
 
 
 class LeafTest(unittest.TestCase):
-    def setup_leaf(self):
+    def setup_leaf(self, *, split=False):
         c = Coordinator()
         p = json.loads(c.raw)
+        test = TEST_RUN if split else RUN
+        storage = "stv43" + FOUNDATION if split else ST
+        vault = "kv-v43-" + FOUNDATION if split else VAULT
+        secret = "a18-proof-" + test if split else SECRET
+        version = TEST_VERSION if split else VERSION
+        registry = "acrv43" + FOUNDATION + ".azurecr.io" if split else CR
+        data_host = "acrv43" + FOUNDATION + ".eastus.data.azurecr.io" if split else DATA
+        if split:
+            p.update(foundationRunId=FOUNDATION, testRunId=test, canaryVersionId=version)
         private = dict(blob="blob.core.windows.net", table="table.core.windows.net", queue="queue.core.windows.net")
         for r in p["operations"]:
             dep, who = r["dependency"], r["workload"]
             if dep in private:
-                r["host"]=ST+"."+private[dep]
+                r["host"]=storage+"."+private[dep]
             if dep == "blob":
-                r["fixtureId"]="r4w-"+RUN+"/fixture-proof.bin"
+                r["fixtureId"]="r4w-"+test+"/fixture-proof.bin"
             if dep == "table":
-                r["fixtureId"]="R4w"+RUN+"/v43-private-proof/"+who
+                r["fixtureId"]="R4w"+test+"/v43-private-proof/"+who
             if dep == "queue":
-                r["fixtureId"]="r4w-"+RUN+"/v43-private-proof-"+RUN
+                r["fixtureId"]="r4w-"+test+"/v43-private-proof-"+test
             if dep == "vault":
-                r.update(host=VAULT+".vault.azure.net", fixtureId=SECRET, versionId=VERSION)
+                r.update(host=vault+".vault.azure.net", fixtureId=secret, versionId=version)
             if dep == "acr":
-                r.update(host=CR, fixtureId="v43/"+RUN+"/"+who,imageDigest=IMAGE)
+                r.update(host=registry, fixtureId="v43/"+test+"/"+who,imageDigest=IMAGE)
                 if r["path"]=="inside":
-                    r.update(dataEndpoints={DATA:"10.40.4.6"},sampleLayerDigest=DIGEST)
+                    r.update(dataEndpoints={data_host:"10.40.4.6"},sampleLayerDigest=DIGEST)
         old_plan=json.loads(c.raw)
         replacement={workload_image(old_plan, r):workload_image(p,r) for r in ("api","worker")}
         jobs=[replace(j,image=replacement[j.image]) if j.image in replacement else j for j in c.jobs]
@@ -103,6 +119,111 @@ class LeafTest(unittest.TestCase):
                 clock=lambda:START+timedelta(seconds=1),
                 credential_factory=lambda **k:self.fail("identity opened"),
                 transport_factory=lambda *a,**k:self.fail("transport opened"))
+
+
+    def split_inputs(self):
+        run, env = self.setup_leaf(split=True)
+        named, raw, jobs = decode_envelope(env)
+        idx, _, _ = _index(raw, named["V43_PRIVATE_PLAN_SHA256"], named["V43_API_PRINCIPAL_ID"])
+        return run, env, json.loads(raw), jobs, idx
+
+    def test_split_run_seed_requests_pin_foundation_and_new_scope(self):
+        run, env, *_ = self.split_inputs()
+        clock = START + timedelta(seconds=1)
+        sent = []
+
+        class Credential:
+            def get_token(self, scope):
+                return SimpleNamespace(token="mock.token", expires_on=int((clock+timedelta(minutes=3)).timestamp()))
+
+        def transport(stop, *, allow_hosts):
+            self.assertEqual(set(allow_hosts), {"stv43"+FOUNDATION+".blob.core.windows.net",
+                                               "stv43"+FOUNDATION+".table.core.windows.net"})
+            def send(host, method, path, headers, body, peer, deadline):
+                sent.append((host, method, path, body))
+                return reply(201 if method == "PUT" else 204, ip=peer)
+            return send
+
+        result = run_from_azure_environment(env, verify_package=lambda _: True, clock=lambda: clock,
+                                            credential_factory=lambda **_: Credential(), transport_factory=transport)
+        self.assertTrue(result.startswith("V43_PRIVATE_RECEIPT "))
+        self.assertEqual(len(sent), len(run.job.keys))
+        self.assertIn(("stv43"+FOUNDATION+".blob.core.windows.net", "PUT",
+                       "/r4w-"+TEST_RUN+"/fixture-proof.bin", ("v43-private-proof-"+TEST_RUN).encode()), sent)
+        self.assertTrue(any(path == "/R4w"+TEST_RUN for _, _, path, _ in sent))
+
+    def test_split_run_exact_vault_and_registry_wire_bindings(self):
+        _, _, doc, _, idx = self.split_inputs()
+        fixture = _split_fixture(doc, idx)
+        key = ("vault", "probe", "get-test-secret", "inside")
+        row = idx[key]
+        op = SimpleNamespace(key=key, host=row["host"], fixture_id=row["fixtureId"], version_id=row["versionId"])
+        self.assertEqual(_fixture_request(op, fixture)[:2], (
+            "GET", "/secrets/a18-proof-"+TEST_RUN+"/"+TEST_VERSION+"?api-version=7.4"))
+        key = ("acr", "api", "pull-pinned-image", "inside")
+        row = idx[key]
+        op = SimpleNamespace(key=key, host=row["host"], fixture_id=row["fixtureId"], image_digest=row["imageDigest"],
+                             sample_layer_digest=row["sampleLayerDigest"], private_ip=row["endpointIp"], stop_at=START)
+        class ReachedMockCredential(Exception):
+            pass
+        def native(*args):
+            raise ReachedMockCredential()
+        with self.assertRaises(ReachedMockCredential):
+            acr_observe(op, run_id=TEST_RUN, foundation_run_id=FOUNDATION, tenant_id=TENANT, native_bearer=native,
+                        request=lambda *args:self.fail("unexpected request"), clock=lambda:START)
+
+    def test_split_fields_required_as_a_group_and_strict(self):
+        _, _, doc, _, idx = self.split_inputs()
+        for changed in ({k:v for k,v in doc.items() if k != "testRunId"},
+                        {**doc, "foundationRunId":"not-approved"},
+                        {**doc, "testRunId":"../cross-resource"},
+                        {**doc, "canaryVersionId":None}):
+            with self.subTest(changed=changed.get("testRunId")), self.assertRaises(RestoreHeld):
+                _split_fixture(changed, idx)
+
+    def test_split_row_drift_holds_before_any_credential_or_transport(self):
+        run, env, original, jobs, _ = self.split_inputs()
+        for dep, field, drift in (
+            ("blob", "fixtureId", "videos/fixture-proof.bin"),
+            ("table", "fixtureId", "VideoJobs/v43-private-proof/worker"),
+            ("queue", "fixtureId", "textvideo-jobs/v43-private-proof-"+TEST_RUN),
+            ("vault", "versionId", "0"*32),
+            ("vault", "fixtureId", "real-provider-key"),
+            ("acr", "fixtureId", "v43/"+FOUNDATION+"/api"),
+        ):
+            p = json.loads(json.dumps(original))
+            for row in p["operations"]:
+                if row["dependency"] == dep and (dep not in ("table", "acr") or row["workload"] in
+                                                   (("worker",) if dep=="table" else ("api",))):
+                    row[field] = drift
+            raw=json.dumps(p,separators=(",",":")).encode()
+            changed={**env, **encode_envelope(plan=raw, jobs=jobs, job=run.job, tenant=TENANT,
+                                               api_principal_id=env["V43_API_PRINCIPAL_ID"])}
+            with self.subTest(dep=dep, field=field), self.assertRaises(RestoreHeld):
+                run_from_azure_environment(changed, verify_package=lambda _:True,
+                    clock=lambda:START+timedelta(seconds=1), credential_factory=lambda **_:self.fail("identity opened"),
+                    transport_factory=lambda *a,**k:self.fail("transport opened"))
+
+    def test_coordinator_index_rejects_split_drift_before_start(self):
+        _, env, doc, _, _ = self.split_inputs()
+        for row in doc["operations"]:
+            if row["dependency"] == "vault":
+                row["versionId"] = "9"*32
+        raw = json.dumps(doc, separators=(",", ":")).encode()
+        with self.assertRaisesRegex(RestoreHeld, "Vault version differs"):
+            _index(raw, hashlib.sha256(raw).hexdigest(), env["V43_API_PRINCIPAL_ID"])
+
+    def test_split_expected_foundation_must_match_hosts_and_no_legacy_downgrade(self):
+        _, _, doc, _, idx = self.split_inputs()
+        with self.assertRaises(RestoreHeld):
+            _split_fixture({**doc, "foundationRunId":TEST_RUN}, idx)
+        legacy = _split_fixture({k:v for k,v in doc.items() if k not in
+                                ("foundationRunId","testRunId","canaryVersionId")}, idx)
+        self.assertEqual(legacy.run_id, FOUNDATION)
+        key=("blob","api","read","inside")
+        row=idx[key]
+        with self.assertRaises(RestoreHeld):
+            _fixture_request(SimpleNamespace(key=key,host=row["host"],fixture_id=row["fixtureId"]),legacy)
 
 
 if __name__ == "__main__":
