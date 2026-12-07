@@ -9,9 +9,10 @@ Read-back command (same for every step):
 
 Modes
   add <readback>
-      Current list plus exactly one appended entry. Output is the "add record";
-      keep it for the window.
-  plan-remove <add-record> <readback-now>
+      Current list plus exactly one appended entry. Output is the "add record".
+      Record its file SHA-256 in the approval record when the redirect is added;
+      later modes require that digest, so an edited record is refused.
+  plan-remove <add-record> <add-record-sha256> <readback-now>
       Removes only this entry, read from the CURRENT list. Entries added during
       the window are preserved and reported. Stops on ambiguous drift: the entry
       absent, repeated or present in a variant spelling; any pre-window entry
@@ -19,7 +20,7 @@ Modes
   check-unchanged <plan> <readback-now>
       Run immediately before the PATCH: the list must still equal the plan's
       input exactly, otherwise re-plan. (Graph replaces the whole list.)
-  verify-removed <plan> <readback-after>
+  verify-removed <add-record> <add-record-sha256> <plan> <readback-after>
       After the PATCH: the list must equal the plan's result exactly, with the
       entry gone and every other entry unchanged and in order.
 """
@@ -28,6 +29,7 @@ import difflib
 import hashlib
 import json
 import sys
+from urllib.parse import urlsplit
 
 STUDIO_SPA_CLIENT_ID = "6d5e9e96-8be6-445c-9176-3b67d020612c"
 NEW_REDIRECT = "https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io"
@@ -38,8 +40,20 @@ class PreviewRefused(ValueError):
     pass
 
 
-def _norm(uri):
-    return uri.rstrip("/").lower()
+OWN_HOST = urlsplit(NEW_REDIRECT).hostname
+
+
+def _same_host(uri):
+    """True for any spelling that points at this entry's host (scheme, port, path, query, case)."""
+    try:
+        return (urlsplit(uri.strip()).hostname or "").rstrip(".") == OWN_HOST
+    except ValueError:
+        return True   # unparseable: treat as ambiguous
+
+
+def file_sha256(path):
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read()).hexdigest()
 
 
 def _list_digest(uris):
@@ -70,8 +84,8 @@ def preview(readback):
     current = _current(readback)
     if not any(u in LOCALHOST for u in current):
         raise PreviewRefused("localhost redirect is not present")
-    if any(_norm(u) == _norm(NEW_REDIRECT) for u in current):
-        raise PreviewRefused("owner entry redirect is already registered")
+    if any(_same_host(u) for u in current):
+        raise PreviewRefused("a redirect to the owner entry's host is already registered")
     proposed = current + [NEW_REDIRECT]
     return {
         "mode": "add",
@@ -97,9 +111,9 @@ def plan_remove(add_record, readback):
         raise PreviewRefused("add record has been altered")
     current = _current(readback)
     exact = [u for u in current if u == NEW_REDIRECT]
-    variants = [u for u in current if u != NEW_REDIRECT and _norm(u) == _norm(NEW_REDIRECT)]
+    variants = [u for u in current if u != NEW_REDIRECT and _same_host(u)]
     if variants:
-        raise PreviewRefused("a variant spelling of the entry is registered; resolve by hand")
+        raise PreviewRefused("a variant redirect to the entry's host is registered; resolve by hand")
     if len(exact) != 1:
         raise PreviewRefused("the entry is not registered exactly once; nothing to remove safely")
     missing = [u for u in before if u not in current]
@@ -123,9 +137,16 @@ def plan_remove(add_record, readback):
 
 def _plan(plan):
     if not isinstance(plan, dict) or plan.get("mode") != "plan-remove" or \
+            not isinstance(plan.get("current"), list) or \
             plan.get("currentSha256") != _list_digest(plan.get("current")) or \
             plan.get("resultSha256") != _list_digest(plan.get("result")):
         raise PreviewRefused("not an intact removal plan")
+    # Hashes catch accidents only; recompute the result from the plan's own input.
+    if plan["result"] != [u for u in plan["current"] if u != NEW_REDIRECT] or \
+            plan["current"].count(NEW_REDIRECT) != 1 or \
+            any(_same_host(u) for u in plan["result"]) or \
+            not any(u in LOCALHOST for u in plan["result"]):
+        raise PreviewRefused("removal plan result is not the current list minus this entry")
     return plan
 
 
@@ -136,9 +157,11 @@ def check_unchanged(plan, readback):
     return {"mode": "check-unchanged", "unchanged": True, "currentSha256": plan["currentSha256"]}
 
 
-def verify_removed(plan, readback):
+def verify_removed(plan, readback, add_record=None):
     plan = _plan(plan)
     after = _current(readback)
+    if add_record is not None and any(u not in after for u in add_record.get("current", [None])):
+        raise PreviewRefused("a pre-window redirect is missing after the removal")
     if after != plan["result"]:
         raise PreviewRefused("post-removal list does not equal the planned result")
     return {"mode": "verify-removed", "removed": True, "entryAbsent": NEW_REDIRECT not in after,
@@ -152,16 +175,20 @@ def _load(path):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    def anchored(path, digest):
+        if file_sha256(path) != digest:
+            raise PreviewRefused("add record does not match its recorded SHA-256")
+        return _load(path)
     modes = {"add": (1, lambda a: preview(_load(a[0]))),
-             "plan-remove": (2, lambda a: plan_remove(_load(a[0]), _load(a[1]))),
+             "plan-remove": (3, lambda a: plan_remove(anchored(a[0], a[1]), _load(a[2]))),
              "check-unchanged": (2, lambda a: check_unchanged(_load(a[0]), _load(a[1]))),
-             "verify-removed": (2, lambda a: verify_removed(_load(a[0]), _load(a[1])))}
+             "verify-removed": (4, lambda a: verify_removed(_load(a[2]), _load(a[3]), anchored(a[0], a[1])))}
     if not argv or argv[0] not in modes or len(argv) - 1 != modes[argv[0]][0]:
         print(__doc__, file=sys.stderr)
         return 2
     try:
         result = modes[argv[0]][1](argv[1:])
-    except (OSError, ValueError, PreviewRefused) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, PreviewRefused) as exc:
         print(json.dumps({"stop": str(exc)}), file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))

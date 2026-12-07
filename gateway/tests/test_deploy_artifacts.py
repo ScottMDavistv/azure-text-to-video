@@ -60,7 +60,7 @@ def test_removal_reads_the_current_list_and_keeps_entries_added_during_the_windo
     assert minus == ["-" + rp.NEW_REDIRECT] and plus == []
     assert rp.check_unchanged(plan, now)["unchanged"] is True
     after = _now(["http://localhost:5173", CODESPACE, ADDED_LATER])
-    assert rp.verify_removed(plan, after)["removed"] is True
+    assert rp.verify_removed(plan, after, add)["removed"] is True
 
 
 @pytest.mark.parametrize("spa,reason", [
@@ -70,6 +70,11 @@ def test_removal_reads_the_current_list_and_keeps_entries_added_during_the_windo
     (["http://localhost:5173", rp.NEW_REDIRECT], "pre-window"),
     ([CODESPACE, rp.NEW_REDIRECT], "pre-window"),
     (["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT, rp.NEW_REDIRECT], "duplicates"),
+    (["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT, rp.NEW_REDIRECT + ":443"], "variant"),
+    (["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT, rp.NEW_REDIRECT + "/cb"], "variant"),
+    (["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT, rp.NEW_REDIRECT + "?x=1"], "variant"),
+    (["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT, rp.NEW_REDIRECT.replace("https:", "http:")], "variant"),
+    (["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT, rp.NEW_REDIRECT + "./"], "variant"),
 ])
 def test_removal_stops_on_ambiguous_drift(spa, reason):
     with pytest.raises(rp.PreviewRefused, match=reason):
@@ -85,21 +90,44 @@ def test_removal_refuses_altered_records_and_a_list_that_moved_before_or_after_t
     plan = rp.plan_remove(add, now)
     with pytest.raises(rp.PreviewRefused, match="changed since the plan"):
         rp.check_unchanged(plan, _now(now["spa"] + [ADDED_LATER]))
-    for after in (now["spa"], ["http://localhost:5173"], ["http://localhost:5173", CODESPACE, ADDED_LATER],
+    for after in (now["spa"], ["http://localhost:5173", CODESPACE, ADDED_LATER],
                   [CODESPACE, "http://localhost:5173"]):
         with pytest.raises(rp.PreviewRefused, match="planned result"):
-            rp.verify_removed(plan, _now(after))
+            rp.verify_removed(plan, _now(after), add)
+    with pytest.raises(rp.PreviewRefused, match="pre-window"):
+        rp.verify_removed(plan, _now(["http://localhost:5173"]), add)
     with pytest.raises(rp.PreviewRefused, match="intact"):
         rp.verify_removed({**plan, "result": ["http://localhost:5173"]}, _now(["http://localhost:5173"]))
 
 
-def test_redirect_cli_stops_with_exit_2(tmp_path, capsys):
+def test_a_forged_plan_with_recomputed_hashes_is_still_refused():
+    add = rp.preview(BASE)
+    now = _now(["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT])
+    plan = rp.plan_remove(add, now)
+    for result in ([], ["http://localhost:5173"], ["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT]):
+        forged = {**plan, "result": result, "resultSha256": rp._list_digest(result)}
+        with pytest.raises(rp.PreviewRefused, match="current list minus"):
+            rp.check_unchanged(forged, now)
+        with pytest.raises(rp.PreviewRefused, match="current list minus"):
+            rp.verify_removed(forged, _now(result or ["http://localhost:5173"]), add)
+
+
+def test_redirect_cli_requires_the_anchored_add_record(tmp_path, capsys):
     add = tmp_path / "add.json"
     add.write_text(json.dumps(rp.preview(BASE)))
+    digest = rp.file_sha256(str(add))
     now = tmp_path / "now.json"
-    now.write_text(json.dumps(_now(["http://localhost:5173", CODESPACE])))
-    assert rp.main(["plan-remove", str(add), str(now)]) == 2
-    assert "stop" in capsys.readouterr().err
+    now.write_text(json.dumps(_now(["http://localhost:5173", CODESPACE, rp.NEW_REDIRECT])))
+    assert rp.main(["plan-remove", str(add), digest, str(now)]) == 0
+    capsys.readouterr()
+    # A record edited and re-hashed internally no longer matches the anchored file digest.
+    forged = rp.preview({**BASE, "spa": ["http://localhost:5173"]})
+    add.write_text(json.dumps(forged))
+    assert rp.main(["plan-remove", str(add), digest, str(now)]) == 2
+    assert "recorded SHA-256" in capsys.readouterr().err
+    gone = tmp_path / "gone.json"
+    gone.write_text(json.dumps(_now(["http://localhost:5173", CODESPACE])))
+    assert rp.main(["plan-remove", str(add), rp.file_sha256(str(add)), str(gone)]) == 2
     assert rp.main(["apply", str(add)]) == 2
 
 
@@ -151,33 +179,55 @@ APP_ID = (f"/subscriptions/{SUB}/resourceGroups/rg-textvideo-r4-window"
           f"/providers/Microsoft.App/containerApps/{lc.APP_NAME}")
 NOW = datetime(2026, 12, 8, 1, 0, 0, tzinfo=timezone.utc)
 RUN = "0123456789ab"
+END = "2026-12-08T05:00:00Z"
 IMAGE = "acr.example/v43/studio-owner-gateway@sha256:" + "a" * 64
-PARAMS = {"parameters": {"runId": {"value": RUN}, "windowEndUtc": {"value": "2026-12-08T05:00:00Z"},
+PARAMS = {"parameters": {"runId": {"value": RUN}, "windowEndUtc": {"value": END},
                          "gatewayImage": {"value": IMAGE}}}
-LIST = [{"id": APP_ID.replace(lc.APP_NAME, "ca-textvideo-api-priv"), "name": "ca-textvideo-api-priv"}]
+API_ROW = {"id": APP_ID.replace(lc.APP_NAME, "ca-textvideo-api-priv"), "name": "ca-textvideo-api-priv"}
+LIST = [API_ROW]
 
 
-def whatif(*extra, run=RUN, rid=APP_ID):
+def payload(image=IMAGE, end=END):
+    return {"properties": {"template": {"containers": [
+        {"image": image, "env": [{"name": "STUDIO_ENTRY_EXPIRES_UTC", "value": end}]}]}}}
+
+
+def whatif(*extra, run=RUN, rid=APP_ID, image=IMAGE, end=END):
     return {"status": "Succeeded", "changes": [
-        {"changeType": "Create", "resourceId": rid, "after": {"tags": {"gatewayRun": run}}}, *extra]}
+        {"changeType": "Create", "resourceId": rid,
+         "after": {"tags": {"gatewayRun": run}, **payload(image, end)}}, *extra]}
 
 
 def show(**over):
     base = {"id": APP_ID, "name": lc.APP_NAME, "type": "Microsoft.App/containerApps",
-            "tags": {"gatewayRun": RUN, "windowEndUtc": "2026-12-08T05:00:00Z", "purpose": lc.PURPOSE},
-            "systemData": {"createdAt": "2026-12-08T01:03:07.1234567+00:00"},
-            "properties": {"template": {"containers": [{"image": IMAGE, "env": [
-                {"name": "STUDIO_ENTRY_EXPIRES_UTC", "value": "2026-12-08T05:00:00Z"}]}]}}}
+            "tags": {"gatewayRun": RUN, "windowEndUtc": END, "purpose": lc.PURPOSE},
+            "systemData": {"createdAt": "2026-12-08T01:03:07.1234567+00:00"}, **payload()}
     base.update(over)
     return base
 
 
-def test_preflight_requires_an_absent_target_and_a_single_create():
+def deployment(**over):
+    props = {"provisioningState": "Succeeded", "timestamp": "2026-12-08T01:04:00.5Z", "duration": "PT1M30.2S",
+             "parameters": {"runId": {"value": RUN}, "gatewayImage": {"value": IMAGE}, "windowEndUtc": {"value": END}}}
+    props.update(over)
+    return {"name": "vr43-gw-" + RUN, "properties": props}
+
+
+def operations(kind="Create", state="Succeeded", count=1):
+    ops = [{"properties": {"targetResource": {"id": APP_ID}, "provisioningOperation": kind,
+                           "provisioningState": state}} for _ in range(count)]
+    return ops + [{"properties": {"provisioningOperation": "EvaluateDeploymentOutput"}}]
+
+
+def test_lifecycle_happy_path():
     record = lc.preflight(PARAMS, LIST, whatif({"changeType": "NoChange", "resourceId": "/x"}), NOW)
     assert record["resourceId"] == APP_ID and record["runId"] == RUN
-    assert record["recordedAtUtc"] == "2026-12-08T01:00:00Z"
-    assert record["closer"].startswith("Scott (owner)")
-    assert lc.owned(record, show())["owned"] is True
+    assert record["recordedAtUtc"] == "2026-12-08T01:00:00Z" and record["closer"].startswith("Scott (owner)")
+    receipt = lc.verify_created(record, deployment(), operations(), show())
+    assert receipt["createdAt"] == "2026-12-08T01:03:07.1234567+00:00"
+    assert lc.predelete(record, receipt, show())["owned"] is True
+    gone = lc.postdelete(record, LIST, "ERROR: (ResourceNotFound) The Resource ... was not found.")
+    assert gone["deleted"] is True
 
 
 @pytest.mark.parametrize("listing,plan,params,reason", [
@@ -185,10 +235,16 @@ def test_preflight_requires_an_absent_target_and_a_single_create():
     (LIST + [{"id": "x", "name": lc.APP_NAME.upper()}], whatif(), PARAMS, "already exists"),
     (LIST, {"status": "Succeeded", "changes": [{"changeType": "Modify", "resourceId": APP_ID}]}, PARAMS, "Modify"),
     (LIST, whatif({"changeType": "Delete", "resourceId": "/y"}), PARAMS, "Delete"),
+    (LIST, whatif({"changeType": "Unsupported", "resourceId": "/y"}), PARAMS, "Unsupported"),
     (LIST, whatif({"changeType": "Create", "resourceId": "/z"}), PARAMS, "exactly one Create"),
     (LIST, whatif(rid=APP_ID.replace("rg-textvideo-r4-window", "rg-other")), PARAMS, "expected app"),
     (LIST, whatif(run="ffffffffffff"), PARAMS, "gatewayRun"),
+    (LIST, whatif(image=IMAGE.replace("a" * 64, "b" * 64)), PARAMS, "differs from the parameters"),
+    (LIST, whatif(end="2026-12-08T06:00:00Z"), PARAMS, "differs from the parameters"),
     (LIST, {"status": "Failed", "changes": []}, PARAMS, "not succeeded"),
+    (LIST, [], PARAMS, "malformed"),
+    (LIST, {"status": "Succeeded", "changes": [{"changeType": "Create", "resourceId": APP_ID, "after": []}]},
+     PARAMS, "malformed"),
     (LIST, whatif(), {"parameters": {**PARAMS["parameters"], "runId": {"value": "XYZ"}}}, "runId"),
     (LIST, whatif(), {"parameters": {**PARAMS["parameters"], "windowEndUtc": {"value": "2026-12-08T01:05:00Z"}}},
      "from now"),
@@ -202,28 +258,84 @@ def test_preflight_stops(listing, plan, params, reason):
         lc.preflight(params, listing, plan, NOW)
 
 
+@pytest.mark.parametrize("dep,ops,app,reason", [
+    # An app created after preflight but before this deployment started, then overwritten by it.
+    (deployment(), operations(), show(systemData={"createdAt": "2026-12-08T01:01:00Z"}), "not created by this"),
+    (deployment(), operations(kind="Read"), show(), "exactly one successful Create"),
+    (deployment(), operations(count=2), show(), "exactly one successful Create"),
+    (deployment(), operations(state="Failed"), show(), "exactly one successful Create"),
+    (deployment(), [], show(), "exactly one successful Create"),
+    (deployment(provisioningState="Failed"), operations(), show(), "did not succeed"),
+    (deployment(parameters={"runId": {"value": "ffffffffffff"}}), operations(), show(), "parameters"),
+    (deployment(duration="1 minute"), operations(), show(), "duration"),
+    (deployment(), operations(), show(systemData={"createdAt": "2026-12-08T01:03:07"}), None),   # no zone = UTC
+])
+def test_verify_created_needs_the_deployment_to_have_created_the_app(dep, ops, app, reason):
+    record = lc.preflight(PARAMS, LIST, whatif(), NOW)
+    if reason is None:
+        assert lc.verify_created(record, dep, ops, app)["runId"] == RUN
+        return
+    with pytest.raises(lc.Stop, match=reason):
+        lc.verify_created(record, dep, ops, app)
+
+
 @pytest.mark.parametrize("over,reason", [
     ({"id": APP_ID.replace(SUB, "88888888-8888-4888-8888-888888888888")}, "resource ID"),
-    ({"tags": {"gatewayRun": "ffffffffffff", "windowEndUtc": "2026-12-08T05:00:00Z", "purpose": lc.PURPOSE}}, "tags"),
+    ({"tags": {"gatewayRun": "ffffffffffff", "windowEndUtc": END, "purpose": lc.PURPOSE}}, "tags"),
     ({"tags": {}}, "tags"),
     ({"systemData": {"createdAt": "2026-12-07T23:00:00Z"}}, "before this run"),
+    ({"systemData": {"createdAt": "2026-12-08T02:30:00Z"}}, "replaced"),
     ({"systemData": {}}, "creation time"),
-    ({"properties": {"template": {"containers": [{"image": IMAGE.replace("a" * 64, "b" * 64), "env": []}]}}}, "image"),
-    ({"properties": {"template": {"containers": [{"image": IMAGE, "env": []}]}}}, "window-end"),
+    (payload(image=IMAGE.replace("a" * 64, "b" * 64)), "image"),
+    (payload(end="2026-12-08T06:00:00Z"), "window-end"),
     ({"type": "Microsoft.App/jobs"}, "Container App"),
+    ({"properties": []}, "malformed"),
 ])
 def test_predelete_refuses_anything_not_owned_by_this_run(over, reason):
     record = lc.preflight(PARAMS, LIST, whatif(), NOW)
+    receipt = lc.verify_created(record, deployment(), operations(), show())
     with pytest.raises(lc.Stop, match=reason):
-        lc.owned(record, show(**over))
+        lc.predelete(record, receipt, show(**over))
 
 
-def test_record_tampering_and_postdelete():
+def test_records_and_receipts_are_bound_and_postdelete_is_strict():
     record = lc.preflight(PARAMS, LIST, whatif(), NOW)
+    receipt = lc.verify_created(record, deployment(), operations(), show())
     with pytest.raises(lc.Stop, match="altered"):
-        lc.owned({**record, "runId": "ffffffffffff"}, show(tags={"gatewayRun": "ffffffffffff"}))
-    assert lc.postdelete(record, LIST, "ERROR: (ResourceNotFound) The Resource ... was not found.")["deleted"]
+        lc.predelete({**record, "runId": "ffffffffffff"}, receipt, show())
+    other = lc.preflight({"parameters": {**PARAMS["parameters"], "runId": {"value": "ba9876543210"}}},
+                         LIST, whatif(run="ba9876543210"), NOW)
+    with pytest.raises(lc.Stop, match="not this run"):
+        lc.predelete(other, receipt, show())
+    with pytest.raises(lc.Stop, match="not this run"):
+        lc.predelete(record, {**receipt, "createdAt": "2026-12-08T02:00:00Z"}, show())
     with pytest.raises(lc.Stop, match="still listed"):
-        lc.postdelete(record, LIST + [{"id": APP_ID.upper(), "name": "renamed"}])
+        lc.postdelete(record, LIST + [{"id": APP_ID.upper(), "name": "renamed"}], "ResourceNotFound")
     with pytest.raises(lc.Stop, match="ResourceNotFound"):
         lc.postdelete(record, LIST, "ERROR: AuthorizationFailed")
+    with pytest.raises(lc.Stop, match="ResourceNotFound"):
+        lc.postdelete(record, LIST, None)
+    with pytest.raises(lc.Stop, match="empty or not from"):
+        lc.postdelete(record, [], "ResourceNotFound")
+    elsewhere = [{"id": API_ROW["id"].replace(SUB, "88888888-8888-4888-8888-888888888888"), "name": "x"}]
+    with pytest.raises(lc.Stop, match="empty or not from"):
+        lc.postdelete(record, elsewhere, "ResourceNotFound")
+
+
+def test_lifecycle_cli_anchors_records_and_never_crashes(tmp_path, capsys):
+    rec = tmp_path / "record.json"
+    rec.write_text(json.dumps(lc.preflight(PARAMS, LIST, whatif(), NOW)))
+    digest = lc._file_sha256(str(rec))
+    files = {}
+    for name, value in (("dep", deployment()), ("ops", operations()), ("show", show()), ("list", LIST),
+                        ("bad", [1, 2])):
+        files[name] = tmp_path / f"{name}.json"
+        files[name].write_text(json.dumps(value))
+    assert lc.main(["verify-created", str(rec), digest, str(files["dep"]), str(files["ops"]), str(files["show"])]) == 0
+    capsys.readouterr()
+    assert lc.main(["verify-created", str(rec), "0" * 64, str(files["dep"]), str(files["ops"]),
+                    str(files["show"])]) == 2
+    assert "recorded SHA-256" in capsys.readouterr().err
+    assert lc.main(["verify-created", str(rec), digest, str(files["bad"]), str(files["bad"]), str(files["bad"])]) == 2
+    assert lc.main(["preflight", str(files["bad"]), str(files["bad"]), str(files["bad"])]) == 2
+    assert lc.main(["preflight", "a", "b", "c", "--now", "2020-01-01T00:00:00Z"]) == 2   # no clock override

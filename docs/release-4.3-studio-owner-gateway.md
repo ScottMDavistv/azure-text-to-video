@@ -94,17 +94,22 @@ identity that is must be decided at deployment; no new role grant is made here.
 `scripts/v43_studio_redirect_preview.py` works only on read-backs of the Studio SPA
 (`az ad app show --id 6d5e9e96-… --query "{appId:appId,signInAudience:signInAudience,spa:spa.redirectUris}"`).
 
-- **`add`**: the current list plus exactly one appended entry, the diff and the PATCH body. Its output is
-  the *add record*, kept unchanged until closeout. It refuses unless the app is the Studio SPA,
-  single-tenant, `http://localhost:5173` is present and the new origin (any spelling) is absent.
-- **`plan-remove`** (closeout): built from a **fresh** read-back, never from the old list. It removes only
-  the exact entry and keeps everything else, in order, including entries added during the window
-  (reported as `addedDuringWindow`). It **stops** on ambiguous drift: the entry absent, repeated or
-  present in a variant spelling; any pre-window entry missing; duplicates; wrong app or tenant mode;
-  an altered add record.
-- **`check-unchanged`**: immediately before the PATCH, a new read-back must equal the plan's input
-  exactly (Graph replaces the whole list), otherwise re-plan.
-- **`verify-removed`**: after the PATCH, the read-back must equal the planned result exactly.
+- **`add`**: the current list plus exactly one appended entry, the diff and the PATCH body. Its output
+  file is the *add record*. **Its file SHA-256 is written into the approval record when the redirect
+  is added**; the later steps require that digest, so an edited add record is refused. It refuses
+  unless the app is the Studio SPA, single-tenant, `http://localhost:5173` is present and no redirect
+  to the entry's host exists in any spelling.
+- **`plan-remove <add-record> <its sha256> <fresh read-back>`** (closeout): built from the **current**
+  list, never from the old one. Removes only the exact entry and keeps everything else in order,
+  including entries added during the window (reported as `addedDuringWindow`). **Stops** on ambiguous
+  drift: the entry absent or repeated; **any other redirect to the entry's host** (different case,
+  scheme, port, path, query or trailing dot); any pre-window entry missing; duplicates; wrong app or
+  tenant mode.
+- **`check-unchanged <plan> <fresh read-back>`**: immediately before the PATCH. The list must equal the
+  plan's input exactly, and the plan's result is recomputed (input minus the exact entry, localhost
+  kept), so a hand-edited plan is refused.
+- **`verify-removed <add-record> <its sha256> <plan> <fresh read-back>`**: after the PATCH. The list must
+  equal the recomputed result exactly, and every pre-window entry must still be present.
 
 The only added line is
 `+https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io`.
@@ -112,28 +117,40 @@ No client secret, consent, app-wide assignment change, token or role grant is in
 
 **Residual:** Graph has no conditional update for this list, so a change made between
 `check-unchanged` and the PATCH could still be overwritten. `verify-removed` would then fail and the
-operator stops and compares by hand. Keeping those two steps back to back keeps that gap to seconds.
+operator stops and compares by hand; running the two back to back keeps that gap to seconds.
 
 ## Create-only deployment and ownership
 
-`scripts/v43_studio_gateway_lifecycle.py` (read-backs in, JSON out, no Azure calls):
+`scripts/v43_studio_gateway_lifecycle.py` (read-backs in, JSON out, no Azure calls). Each record it
+prints has its **file SHA-256 written into the approval record** when produced; later modes require
+that digest. Embedded hashes only catch accidents.
 
 - **`preflight`**, immediately before the approved apply. It proceeds only if no Container App named
-  `ca-textvideo-studio-owner-v43` exists in the rg, and the what-if holds exactly **one Create**, for
-  exactly that resource ID with this run's `gatewayRun` tag, and nothing but NoChange or Ignore
-  besides (no Modify, Delete or Deploy). `runId` must be 12 hex, the image pinned by digest, and the
-  window end 15 minutes to 8 hours ahead. It prints the **ownership record** (resource ID, run ID,
-  image, window end, preflight time, closer, what-if digest), self-hashed so later edits are detected.
-- **`verify-created`** after the apply and **`predelete`** before deletion use the same test: exact
-  resource ID, name and type; `gatewayRun`, `windowEndUtc` and `purpose` tags; image digest and window-end
-  setting as recorded; and a creation time **no earlier than the preflight**. An app that existed before
-  the run, or anyone else's app, fails and must not be deleted.
-- **`postdelete`**: neither the ID nor the name is in the rg listing, and `az containerapp show` reports
-  `ResourceNotFound`.
+  `ca-textvideo-studio-owner-v43` exists in the rg. The what-if (full payloads) must hold exactly
+  **one Create**, for exactly that resource ID, and that Create must carry this run's `gatewayRun` tag
+  and the parameters' image digest and window end. Nothing else may appear besides NoChange or Ignore
+  (no Modify, Delete, Deploy or Unsupported). `runId` must be 12 hex, and the window end 15 minutes to
+  8 hours from the machine clock, which has no override. It prints the **ownership record**.
+- **`verify-created`**, right after the apply. The named deployment must have succeeded with this run's
+  parameters. Its operations must show **exactly one successful Create of the app**. The app's
+  `createdAt` must fall **inside that deployment's own run** (start = timestamp − duration). So an app
+  that existed before the deployment began fails, **including one created after preflight**: our PUT
+  would have modified it, and its creation time gives it away. It prints the **creation receipt**.
+- **`predelete`**, before deleting. It repeats the ownership test (exact ID, name and type; `gatewayRun`,
+  `windowEndUtc` and `purpose` tags; image and window end as recorded). `createdAt` must also **equal
+  the receipt's**. An app replaced since creation, or anyone else's app, fails and must not be deleted.
+- **`postdelete`**. `az containerapp show` must report `ResourceNotFound` (required). A **non-empty**
+  rg listing, every row of which is in this subscription and resource group, must contain neither the
+  app's ID nor its name. That rules out an empty or wrong-subscription listing passing as proof.
 
-**Residual:** ARM deployments have no create-if-absent switch. If an app with this name appeared
-between `preflight` and the apply, the apply would modify it. `verify-created` then fails on the
-creation time, and the run stops without deleting anything.
+Times are accepted with `Z`, an offset, or no zone (taken as UTC), with any fraction length.
+**Before the live step:** capture one real `az containerapp show` and one real deployment read-back
+to confirm their time formats match these fixtures.
+
+**Residual:** ARM has no create-if-absent switch. An app created in the seconds between this
+deployment's start and its PUT would be modified rather than created. In that case
+`verify-created` fails on the Create operation, or on the time check, and the run stops without
+deleting anything.
 
 ## Window end and closeout
 
@@ -149,12 +166,12 @@ done at the next session, before anything else in 4.3.
 
 Each step is separately approved:
 
-1. `predelete` with the ownership record and a fresh `az containerapp show`. If it stops, do not
-   delete; report.
+1. `predelete` with the ownership record, the creation receipt (both by their recorded digests)
+   and a fresh `az containerapp show`. If it stops, do not delete; report.
 2. `az containerapp delete -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43 --yes`.
-3. `postdelete` with a fresh rg listing and the `show` error text.
-4. Redirect: fresh read-back → `plan-remove` → `check-unchanged` (fresh read-back) → PATCH with
-   `removePatchBody` → `verify-removed` (fresh read-back).
+3. `postdelete` with a fresh rg listing and the `show` error text (both required).
+4. Redirect: fresh read-back → `plan-remove` (with the add record's digest) → `check-unchanged`
+   (fresh read-back) → PATCH with `removePatchBody` → `verify-removed` (fresh read-back).
 5. The API still runs revision `ca-textvideo-api-priv--0000002` with image `sha256:72e6c6e0…840c`.
 
 **Read-backs that prove it is closed:**
