@@ -132,7 +132,8 @@ that digest. Embedded hashes only catch accidents.
   (no Modify, Delete, Deploy or Unsupported). `runId` must be 12 hex, and the window end 15 minutes to
   8 hours from the machine clock, which has no override. It prints the **ownership record**.
 - **`verify-created`**, right after the apply. The named deployment must have succeeded with this run's
-  parameters. Its operations must show **exactly one successful Create of the app**. The app's
+  parameters. Its operations must show **exactly one successful Create of the app with
+  `statusCode` Created (201)**. ARM labels every PUT "Create"; an update shows "OK" (200). The app's
   `createdAt` must fall **inside that deployment's own run** (start = timestamp − duration). So an app
   that existed before the deployment began fails, **including one created after preflight**: our PUT
   would have modified it, and its creation time gives it away. It prints the **creation receipt**.
@@ -144,13 +145,15 @@ that digest. Embedded hashes only catch accidents.
   app's ID nor its name. That rules out an empty or wrong-subscription listing passing as proof.
 
 Times are accepted with `Z`, an offset, or no zone (taken as UTC), with any fraction length.
-**Before the live step:** capture one real `az containerapp show` and one real deployment read-back
-to confirm their time formats match these fixtures.
+**Before the live step:** capture one real `az containerapp show` and one real deployment and
+operations read-back, to confirm the time formats and the new-resource `statusCode` match these fixtures.
 
 **Residual:** ARM has no create-if-absent switch. An app created in the seconds between this
 deployment's start and its PUT would be modified rather than created. In that case
-`verify-created` fails on the Create operation, or on the time check, and the run stops without
-deleting anything.
+the operation's `statusCode` is "OK" rather than "Created", so `verify-created` fails and the run
+stops without deleting anything. If a real new-app operation turns out not to report "Created",
+`verify-created` also stops (fail-closed). The gateway still closes itself at the window end, but
+deletion then needs a by-hand ownership check. The pre-live read-back capture below settles this.
 
 ## Window end and closeout
 

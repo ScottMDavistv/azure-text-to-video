@@ -20,7 +20,7 @@ edited record is refused. (An embedded hash alone only catches accidents.)
   verify-created <record> <record-sha256> <deployment.json> <operations.json> <show.json>
       Right after the apply. The deployment named in deployment.json must have
       succeeded with this run's parameters, its operations must include exactly
-      one Create of the app, and the app's createdAt must fall inside that
+      one Create of the app with statusCode Created (201, not an update), and the app's createdAt must fall inside that
       deployment's own run (start = timestamp - duration). An app that existed
       before the deployment started, even one created after preflight, fails.
       Prints the creation receipt.
@@ -233,9 +233,11 @@ def verify_created(record, deployment, operations, show):
         target = op_props.get("targetResource") or {}
         if isinstance(target, dict) and str(target.get("id", "")).lower() == record["resourceId"].lower():
             ours.append(op_props)
+    # ARM reports provisioningOperation "Create" for every PUT; only statusCode
+    # "Created" (HTTP 201) distinguishes a new app from an update ("OK", 200).
     if len(ours) != 1 or ours[0].get("provisioningOperation") != "Create" or \
-            ours[0].get("provisioningState") != "Succeeded":
-        raise Stop("deployment operations do not show exactly one successful Create of the app")
+            ours[0].get("provisioningState") != "Succeeded" or ours[0].get("statusCode") != "Created":
+        raise Stop("deployment operations do not show exactly one successful Create (201) of the app")
     created = _owned(record, show)
     if not started - timedelta(seconds=5) <= created <= finished + timedelta(seconds=5):
         raise Stop("app was not created by this deployment (createdAt outside its run)")

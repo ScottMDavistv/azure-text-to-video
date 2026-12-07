@@ -213,9 +213,9 @@ def deployment(**over):
     return {"name": "vr43-gw-" + RUN, "properties": props}
 
 
-def operations(kind="Create", state="Succeeded", count=1):
+def operations(kind="Create", state="Succeeded", count=1, code="Created"):
     ops = [{"properties": {"targetResource": {"id": APP_ID}, "provisioningOperation": kind,
-                           "provisioningState": state}} for _ in range(count)]
+                           "provisioningState": state, "statusCode": code}} for _ in range(count)]
     return ops + [{"properties": {"provisioningOperation": "EvaluateDeploymentOutput"}}]
 
 
@@ -264,6 +264,9 @@ def test_preflight_stops(listing, plan, params, reason):
     (deployment(), operations(kind="Read"), show(), "exactly one successful Create"),
     (deployment(), operations(count=2), show(), "exactly one successful Create"),
     (deployment(), operations(state="Failed"), show(), "exactly one successful Create"),
+    # A PUT that updated an app someone else created inside the deployment run: ARM still says "Create".
+    (deployment(), operations(code="OK"), show(), "exactly one successful Create"),
+    (deployment(), operations(code=None), show(), "exactly one successful Create"),
     (deployment(), [], show(), "exactly one successful Create"),
     (deployment(provisioningState="Failed"), operations(), show(), "did not succeed"),
     (deployment(parameters={"runId": {"value": "ffffffffffff"}}), operations(), show(), "parameters"),
