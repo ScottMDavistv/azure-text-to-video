@@ -135,7 +135,15 @@ auth file mounted for the publisher. The destination uses only the A18
 publisher identity. No password is in arguments, environment variables or
 outputs. Starting the job with an override is not supported by this runbook;
 treat Azure job start permission as privileged and use only an approved exact
-start request. Do not treat a deployed job as permission to start it.
+start request. Deploy a fresh publisher named `job-v43-pub-<first 16 hex of the
+release SHA-256>`. Bind the full release SHA-256 to the plan and runtime args.
+Before deployment, require exact-name absence. Before its one start, require
+the whole new job history to be empty, with no continuation page. After start,
+require its whole history to contain exactly the execution from the original
+response. Preserve the old publisher and all historic executions; never filter
+them to reuse the old job or overwrite a name collision. Historical receipts
+can be rechecked with their originally pinned verifier. Do not treat a deployed
+job as permission to start it.
 
 The isolated template tests use synthetic secret values. Before approval,
 verify a safe parameter handoff with no values in git, evidence, process

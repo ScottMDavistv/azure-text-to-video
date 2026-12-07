@@ -19,7 +19,7 @@ PARAMS = dict(runId=RUN, windowEndUtc=END, stopForwardAtUtc="2026-12-06T19:00:00
 def test_job_uses_bounded_manual_start_and_separate_credential_references(tmp_path):
     [job] = predict(tmp_path, TEMPLATE, PARAMS)
     assert f"/resourceGroups/{GROUP}/" in job["id"]
-    assert job["name"] == "job-textvideo-a18-publisher"
+    assert job["name"] == "job-v43-pub-" + "d" * 16
     assert "id-textvideo-a18-publisher" in next(iter(job["identity"]["userAssignedIdentities"]))
     p = job["properties"]
     cfg = p["configuration"]
@@ -40,6 +40,12 @@ def test_job_uses_bounded_manual_start_and_separate_credential_references(tmp_pa
     del scrubbed["properties"]["configuration"]["secrets"]
     assert "SYNTHETIC-" not in repr(scrubbed)
     assert "staging-tool-pull" not in repr(p["template"])
+
+
+def test_new_release_uses_distinct_job_in_same_isolated_scope(tmp_path):
+    [job] = predict(tmp_path, TEMPLATE, PARAMS | {"releaseSha256": "e" * 64})
+    assert job["name"] == "job-v43-pub-" + "e" * 16
+    assert f"/resourceGroups/{GROUP}/" in job["id"]
 
 
 @pytest.mark.parametrize(("group", "changes"), [

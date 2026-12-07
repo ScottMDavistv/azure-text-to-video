@@ -37,9 +37,11 @@ def publisher_startup_expectations(target_raw, access_raw, release_raw):
     source = access["sourceRegistry"] + ".azurecr.io"
     dest = access["destinationRegistry"] + ".azurecr.io"
     repos = plan["stagingRepositories"]
+    release_sha = _sha(release_raw)
+    job_name = f"job-v43-pub-{release_sha[:16]}"
     return {
-        "releaseSha256": _sha(release_raw),
-        "jobId": plan["registryId"].split("/providers/", 1)[0] + "/providers/Microsoft.App/jobs/job-textvideo-a18-publisher",
+        "releaseSha256": release_sha,
+        "jobId": plan["registryId"].split("/providers/", 1)[0] + f"/providers/Microsoft.App/jobs/{job_name}",
         "triggerType": "Manual", "parallelism": 1, "replicaCompletionCount": 1,
         "replicaTimeout": 900, "replicaRetryLimit": 0, "startOverrides": False,
         "scheduled": False, "publicIngress": False,

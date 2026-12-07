@@ -49,6 +49,24 @@ class TestPublisherReadback(unittest.TestCase):
         self.assertFalse(result["retryAuthorized"])
         self.assertFalse(result["intakeAuthorized"])
 
+    def test_release_scoped_job_cannot_use_historical_job(self):
+        from v43_publisher_rehearsal import publisher_startup_expectations
+
+        fixture = self.fixture
+        planned = fixture.startup
+        prefix, _ = planned["jobId"].rsplit("/", 1)
+        self.assertEqual(planned["jobId"], prefix + "/job-v43-pub-" + planned["releaseSha256"][:16])
+        alternate = publisher_startup_expectations(fixture.target, fixture.access, fixture.release + b" ")
+        self.assertNotEqual(alternate["jobId"], planned["jobId"])
+        historical = deepcopy(self.capture)
+        old_job = prefix + "/job-textvideo-a18-publisher"
+        old_exec = old_job + "/executions/publisher-fixture01"
+        historical["dispatch"].update(jobId=old_job, executionId=old_exec)
+        historical["executions"][0]["id"] = old_exec
+        historical["receiptRows"][0]["executionId"] = old_exec
+        with self.assertRaisesRegex(RestoreHeld, "one override-free dispatch and one execution"):
+            self.verify(historical)
+
     def test_rejects_unrelated_or_partial_receipts_and_extra_execution(self):
         for mutate in (
             lambda d: d.update(inventoryComplete=False),

@@ -58,7 +58,7 @@ resource publisher 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31'
 }
 
 resource job 'Microsoft.App/jobs@2025-07-01' = if (createsJob) {
-  name: 'job-textvideo-a18-publisher'
+  name: 'job-v43-pub-${take(releaseSha256, 16)}'
   location: location
   tags: {
     release: 'r4-a18'
