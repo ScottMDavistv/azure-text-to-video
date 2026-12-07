@@ -327,11 +327,57 @@ The 120 s rule in `v43_private_collect` / `verify_named_receipts` is unchanged.
    data-plane result.
 
 Saved-evidence result: every saved-evidence integrity check passes, and the
-verdict is **HOLD**, because the live runner checked but did not retain (a) the ARM
-execution readback for each of the 10 executions (status, start/end, replica,
-template) and (b) the closing registry authorization readback. The permissions,
-network and route baselines needed for drift comparison are also not part of
-the scoped evidence. A fixture PASS is not live clearance.
+verdict is **HOLD**. The live runner checked execution metadata, replicas, job
+definitions and the closing registry read, but kept only their outcomes. The
+permissions, network and route baselines needed for drift comparison are also
+not part of the scoped evidence. A fixture PASS is not live clearance.
+
+**Authoritative source for each historical field** (`scripts/v43_stage3_sources.py`).
+Each field is accepted only from the source that can state it. Raw Azure JSON is
+reduced by the `sanitize` subcommand, so env values, secret references, claims
+and callers are never stored.
+
+| Category | Fields | Accepted source |
+|---|---|---|
+| Execution facts | status, startTime, endTime, container name and image | ARM execution GET |
+| One start | the job's complete history is exactly this execution | ARM execution list with no `nextLink`, plus the journal intent/ack and the pre-start `executions: 0` record |
+| Replica | exactly one replica named `<execution>-…` | ARM replica list |
+| Job definition | environment, identity attachment, principal/client, manual one-replica zero-retry trigger | see below |
+| Registry closeout | authorization mode and ARM audience at batch end | the original closing read only |
+
+An execution GET does not return environment or identity, so these are never
+taken from the schedule or from today's job definition. The live code checked
+them before the start (`jobs-staged-verified`) and again after each execution,
+before writing each receipt, and kept only the result. That result is accepted
+only when all of these hold:
+
+- the runner code is retained and hash-chained (owner wrapper → stage-and-run →
+  run-once → reader);
+- the retained reader's checking functions are AST-identical to the reviewed
+  reader;
+- an Activity Log for each job shows no job write or delete from the opening
+  registry read to the plan cutoff.
+
+The live reader that ran (`v43_private_arm_readback.py`, sha256 `b3fe7ef5…`) is
+in no commit of this repository and is not in the handoff, so this category
+stays HOLD until it is retained and compared.
+
+Registry closeout: the closing read was not retained and cannot be recreated.
+A registry Activity Log is reported only as supplementary context
+(`substitutesForClosingRead: false`); a registry configuration write in the
+window raises. Accepting that log instead of the closing read for this batch is
+an owner decision, and would need its own reviewed change.
+
+Supported command, from the repository root. Running the file by path loads the
+legacy `scripts/v43_private_paths.py` and now stops with this message:
+
+```
+PYTHONPATH=backend/v43_private_probe:scripts python -B -m v43_stage3_history verify ...
+PYTHONPATH=backend/v43_private_probe:scripts python -B -m v43_stage3_history sanitize execution-get < raw.json
+```
+
+The history cases run in an isolated process (`backend/tests/test_v43_stage3_history.py`)
+for the same reason.
 
 ### Local 4.1 restore binding (offline, 2026-12-07)
 

@@ -33,12 +33,25 @@ import hashlib
 import json
 import re
 
-from v43_private_collect import _at, _dict_bytes, _index, _key, _stamp
-from v43_private_named import (
+import v43_private_paths as _paths_module
+
+# Supported invocation (from the repository root):
+#   PYTHONPATH=backend/v43_private_probe:scripts python -B -m v43_stage3_history ...
+# Running this file by path puts scripts/ first on sys.path, which loads the
+# legacy scripts/v43_private_paths.py instead of the release reducer.
+SUPPORTED_COMMAND = "PYTHONPATH=backend/v43_private_probe:scripts python -B -m v43_stage3_history"
+if (not hasattr(_paths_module, "validate_table_error_evidence") or
+        __import__("pathlib").Path(_paths_module.__file__).resolve().parent.name != "v43_private_probe"):
+    raise ImportError("v43_stage3_history must load backend/v43_private_probe/v43_private_paths.py; "
+                      "run from the repository root as: " + SUPPORTED_COMMAND)
+
+from v43_private_collect import _at, _dict_bytes, _index, _key, _stamp  # noqa: E402
+from v43_private_named import (  # noqa: E402
     _PHASES, JobPin, NamedRun, _record, _run_ids, _sanitize, _schedule,
 )
-from v43_private_paths import REQUIRED, verify_private_paths
-from v43_restore_gate import RestoreHeld, _object, _unique
+from v43_private_paths import REQUIRED, verify_private_paths  # noqa: E402
+from v43_restore_gate import RestoreHeld, _object, _unique  # noqa: E402
+import v43_stage3_sources as src  # noqa: E402
 
 HISTORY_SCHEMA = "v43.stage3.history/1"
 INTENDED_SCHEMA = "v43.stage3.intended/1"
@@ -155,35 +168,6 @@ def _journal(entries, jobs, *, plan_sha, schedule_sha):
     return out
 
 
-def _execution_readback(raw, job, name, sent, *, capture_after):
-    """Sanitized read-only ARM execution facts. Execution history is immutable;
-    the capture time only has to be after the execution ended."""
-    row = _object(raw)
-    want = {"source", "executionId", "status", "startTime", "endTime", "replicas",
-            "image", "environmentId", "identityResourceIds", "capturedAtUtc"}
-    if set(row) != want or row["source"] != "arm-readonly":
-        raise RestoreHeld("execution readback is not a sanitized read-only ARM record")
-    if row["executionId"].lower() != (job.job_id + "/executions/" + name).lower():
-        raise RestoreHeld("execution readback is for a different execution")
-    if row["status"] != "Succeeded":
-        raise RestoreHeld("historical execution did not succeed")
-    started, ended = _utc(row["startTime"]), _utc(row["endTime"])
-    if (not sent <= started <= ended or
-            ended - started > timedelta(seconds=job.replica_timeout_seconds)):
-        raise RestoreHeld("historical execution timing is outside its pinned bound")
-    reps = row["replicas"]
-    if (type(reps) is not list or len(reps) != 1 or type(reps[0]) is not str or
-            not reps[0].startswith(name + "-")):
-        raise RestoreHeld("historical execution did not have exactly one named replica")
-    if (row["image"] != job.image or row["environmentId"].lower() != job.environment_id.lower() or
-            [x.lower() for x in row["identityResourceIds"]] != [job.identity_resource_id.lower()]):
-        raise RestoreHeld("historical execution template differs from its launch pins")
-    captured = _at(row["capturedAtUtc"])
-    if captured < max(ended, capture_after):
-        raise RestoreHeld("execution readback predates the execution it describes")
-    return reps[0], started, ended
-
-
 def _closeout(raw, reader_raw, *, batch, jobs):
     row = _object(raw)
     want = {"batch", "phase", "verifiedChecks", "freshCompleteEvidence", "startAcks", "startIntents",
@@ -206,12 +190,20 @@ def _closeout(raw, reader_raw, *, batch, jobs):
 
 def verify_historical_batch(*, plan_raw, approved_plan_sha256, schedule_raw, approved_schedule_sha256,
                             api_principal_id, batch, permit_raw, journal, receipts, closeout_raw,
-                            reader_closeout_raw, executions=None, registry_close_raw=None):
-    """Re-verify a closed batch from immutable files. Never reads Azure.
+                            reader_closeout_raw, execution_gets=None, execution_lists=None,
+                            replica_lists=None, staged_verified_raw=None, runner_code=None,
+                            wrapper_sha256=None, reviewed_reader_source=None, job_write_logs=None,
+                            registry_close_raw=None, registry_activity_raw=None):
+    """Re-verify a closed batch from immutable files plus sanitized source records. Never reads Azure.
 
-    Integrity failures raise RestoreHeld. Missing retained evidence yields a
-    HOLD verdict that names exactly what is missing.
+    Every historical field is accepted only from its authoritative source (see
+    v43_stage3_sources). Contradictions raise RestoreHeld. Absent sources yield
+    a HOLD verdict naming each missing item, grouped by evidence category.
     """
+    execution_gets = execution_gets or {}
+    execution_lists = execution_lists or {}
+    replica_lists = replica_lists or {}
+    job_write_logs = job_write_logs or {}
     index, opened, stop = _index(plan_raw, approved_plan_sha256, api_principal_id)
     plan = _object(plan_raw)
     # The schedule pin is the canonical JobPin hash, not the file's byte hash.
@@ -253,6 +245,13 @@ def verify_historical_batch(*, plan_raw, approved_plan_sha256, schedule_raw, app
         raise RestoreHeld("receipt inventory does not match the pinned runners")
 
     rows, ranges, op_ranges, missing, runs = [], {p: [] for p in _PHASES}, {p: [] for p in _PHASES}, [], []
+    categories = {"executionFacts": {"source": "ARM execution GET", "verified": [], "missing": []},
+                  "oneStart": {"source": "ARM execution list + journal + pre-start empty history",
+                               "verified": [], "missing": []},
+                  "replica": {"source": "ARM replica list", "verified": [], "missing": []},
+                  "jobDefinition": {"source": "retained hash-chained runner checks + no-write activity log",
+                                    "noWriteLogs": [], "missing": []},
+                  "registryCloseout": {"source": "original closing registry read only", "missing": []}}
     for job in jobs:
         name, sent, _acked = starts[job]
         record = _object(by_name[job.job_id.rsplit("/", 1)[-1]])
@@ -273,18 +272,41 @@ def verify_historical_batch(*, plan_raw, approved_plan_sha256, schedule_raw, app
             times.append(t)
             rows.append(row)
         op_ranges[job.phase].append((sent, max(times)))
-        if executions is not None and name in executions:
-            replica, started, ended = _execution_readback(executions[name], job, name, sent,
-                                                          capture_after=max(times))
+        short = job.job_id.rsplit("/", 1)[-1]
+        entry = {"job": short, "execution": name, "phase": job.phase, "startRequestedAtUtc": _stamp(sent)}
+        # Execution facts: ARM execution GET only.
+        if name in execution_gets:
+            started, ended = src.check_execution_get(execution_gets[name], job=job, name=name, utc=_utc)
+            if (not sent <= started <= ended or
+                    ended - started > timedelta(seconds=job.replica_timeout_seconds)):
+                raise RestoreHeld("historical execution timing is outside its start request or bound")
             if not all(started <= t <= ended for t in times):
                 raise RestoreHeld("observation outside its historical execution")
             ranges[job.phase].append((started, ended))
-            runs.append({"job": job.job_id.rsplit("/", 1)[-1], "execution": name, "replica": replica,
-                         "phase": job.phase, "startTime": _stamp(started), "endTime": _stamp(ended)})
+            entry.update(startTime=_stamp(started), endTime=_stamp(ended), status="Succeeded")
+            categories["executionFacts"]["verified"].append(name)
         else:
-            missing.append(f"ARM execution readback for {name} (status, start/end, replica, template)")
-            runs.append({"job": job.job_id.rsplit("/", 1)[-1], "execution": name, "phase": job.phase,
-                         "startRequestedAtUtc": _stamp(sent)})
+            categories["executionFacts"]["missing"].append(name)
+        # One start: complete job history holds exactly this execution.
+        if short in execution_lists:
+            src.check_execution_list(execution_lists[short], job=job, name=name)
+            categories["oneStart"]["verified"].append(short)
+        else:
+            categories["oneStart"]["missing"].append(short)
+        # Replica: ARM replica list for this execution.
+        if name in replica_lists:
+            entry["replica"] = src.check_replica_list(replica_lists[name], job=job, name=name)
+            categories["replica"]["verified"].append(name)
+        else:
+            categories["replica"]["missing"].append(name)
+        # Job definition (environment, identity, trigger): no execution source exists.
+        if short in job_write_logs:
+            src.check_activity_window(job_write_logs[short], resource_id=job.job_id, cover_from=registry_at,
+                                      cover_to=stop, forbidden=src.JOB_WRITE_OPERATIONS, utc=_utc)
+            categories["jobDefinition"]["noWriteLogs"].append(short)
+        else:
+            categories["jobDefinition"]["missing"].append(f"activity log (no job write/delete) for {short}")
+        runs.append(entry)
 
     keys = [_key(r) for r in rows]
     if len(keys) != len(REQUIRED) or set(keys) != REQUIRED:
@@ -292,23 +314,60 @@ def verify_historical_batch(*, plan_raw, approved_plan_sha256, schedule_raw, app
 
     # Wave order: each phase's earliest start request must follow the previous
     # phase's last observation (and, when retained, its last execution end).
-    previous = opened
+    previous, previous_exec = opened, opened
     for phase in sorted(_PHASES, key=_PHASES.get):
         if not op_ranges[phase] or min(r[0] for r in op_ranges[phase]) < previous:
             raise RestoreHeld("historical runner waves overlapped or executed out of order")
         previous = max(r[1] for r in op_ranges[phase])
-        if ranges[phase] and len(ranges[phase]) == len(op_ranges[phase]):
-            previous = max(previous, max(r[1] for r in ranges[phase]))
+        if ranges[phase]:
+            if min(r[0] for r in ranges[phase]) < previous_exec:
+                raise RestoreHeld("historical executions overlapped the previous wave")
+            previous_exec = max(r[1] for r in ranges[phase])
+            previous = max(previous, previous_exec)
 
     closeout = _closeout(closeout_raw, reader_closeout_raw, batch=batch, jobs=jobs)
+    # Job definition: the live runner checked it before start and again after
+    # each execution, but retained only the outcome. Accept that outcome only
+    # from retained, hash-chained code whose checks equal the reviewed reader.
+    jd = categories["jobDefinition"]
+    if staged_verified_raw is None:
+        jd["missing"].append("pre-start staging verification record")
+    else:
+        src.check_staged_verified(staged_verified_raw, batch=batch, jobs=jobs)
+        jd["preStartRecord"] = "present"
+    if runner_code is None:
+        jd["missing"].append("retained live reader v43_private_arm_readback.py and its hash chain")
+    else:
+        if type(wrapper_sha256) is not str or type(reviewed_reader_source) is not str:
+            raise RestoreHeld("runner chain needs the approved wrapper hash and the reviewed reader")
+        jd["readerSha256"] = src.check_runner_chain(runner_code, wrapper_sha256=wrapper_sha256,
+                                                    reviewed_reader_source=reviewed_reader_source)
+    jd["verified"] = [] if jd["missing"] else sorted(jd.pop("noWriteLogs"))
+    jd.pop("noWriteLogs", None)
+
+    rc = categories["registryCloseout"]
     if registry_close_raw is None:
-        missing.append("closing registry authorization readback (checked live, not retained)")
+        rc["missing"].append("closing registry authorization read (checked live, not retained)")
     else:
         close_id, close_at = _registry_start(registry_close_raw, plan_sha=approved_plan_sha256,
                                              schedule_sha=approved_schedule_sha256, host=host, mode=mode,
                                              opened=opened, stop=stop)
         if close_id != registry_id or close_at < max(_at(r["atUtc"]) for r in rows):
             raise RestoreHeld("closing registry readback is not after the batch on the same registry")
+        rc["verified"] = True
+    if registry_activity_raw is not None:
+        # Supplementary only: shows whether ARM recorded a registry configuration
+        # write. It is never a substitute for the closing read.
+        events = src.check_activity_window(registry_activity_raw, resource_id=registry_id,
+                                           cover_from=registry_at,
+                                           cover_to=max(_at(r["atUtc"]) for r in rows),
+                                           forbidden=src.REGISTRY_CONFIG_OPERATIONS, utc=_utc)
+        rc["supplementary"] = {"registryConfigWrites": 0,
+                               "otherOperations": sorted({e["operationName"] for e in events}),
+                               "substitutesForClosingRead": False}
+
+    for cat, body in categories.items():
+        missing.extend(f"{cat}: {m}" for m in body["missing"])
 
     # Full service-result reducer, evaluated at the historical instant of the
     # last observation. This is not a freshness verdict.
@@ -341,6 +400,7 @@ def verify_historical_batch(*, plan_raw, approved_plan_sha256, schedule_raw, app
         "liveHoldReason": closeout["reason"],
         "runs": runs,
         "missingEvidence": missing,
+        "evidenceCategories": categories,
         "boundState": bound,
         "boundStateSha256": hashlib.sha256(_dict_bytes(bound)).hexdigest(),
         "policy": {"freshnessEvaluated": False,
@@ -425,47 +485,92 @@ def verify_cutover_readiness(history_raw, intended_raw, snapshot_raw, *, now):
             "dataPlaneProofRenewed": False, "cutoverAuthorized": False}
 
 
-def load_saved_batch(directory, *, journal_dir, executions_dir=None, registry_close=None):
-    """Read the saved files exactly as written. Never rewrites or redates them."""
+def _dir(path, key=lambda p: p.stem):
+    from pathlib import Path
+    if path is None:
+        return None
+    return {key(p): p.read_bytes() for p in sorted(Path(path).glob("*.json"))}
+
+
+def load_saved_batch(directory, *, journal_dir, staged_verified=None, execution_gets_dir=None,
+                     execution_lists_dir=None, replica_lists_dir=None, job_write_logs_dir=None,
+                     runner_code_dir=None, registry_close=None, registry_activity=None):
+    """Read saved files exactly as written. Never rewrites or redates them."""
     from pathlib import Path
     d, j = Path(directory), Path(journal_dir)
-
-    def read(p):
-        return p.read_bytes()
     out = {
-        "plan_raw": read(d / "stage3-34.DRAFT-plan.json"),
-        "schedule_raw": read(d / "stage3-34.DRAFT-schedule.json"),
-        "permit_raw": read(d / "stage3-34-batch-permit.json"),
-        "closeout_raw": read(d / "stage3-34-live-closeout.json"),
-        "reader_closeout_raw": read(d / "stage3-34-private-reader-closeout.json"),
-        "receipts": {p.name: read(p) for p in sorted(d.glob("receipt-*.json"))},
-        "journal": {p.name: read(p) for p in sorted(j.iterdir()) if p.is_file()},
+        "plan_raw": (d / "stage3-34.DRAFT-plan.json").read_bytes(),
+        "schedule_raw": (d / "stage3-34.DRAFT-schedule.json").read_bytes(),
+        "permit_raw": (d / "stage3-34-batch-permit.json").read_bytes(),
+        "closeout_raw": (d / "stage3-34-live-closeout.json").read_bytes(),
+        "reader_closeout_raw": (d / "stage3-34-private-reader-closeout.json").read_bytes(),
+        "receipts": {p.name: p.read_bytes() for p in sorted(d.glob("receipt-*.json"))},
+        "journal": {p.name: p.read_bytes() for p in sorted(j.iterdir()) if p.is_file()},
+        "execution_gets": _dir(execution_gets_dir), "execution_lists": _dir(execution_lists_dir),
+        "replica_lists": _dir(replica_lists_dir), "job_write_logs": _dir(job_write_logs_dir),
     }
-    if executions_dir is not None:
-        out["executions"] = {p.stem: read(p) for p in sorted(Path(executions_dir).glob("*.json"))}
+    if staged_verified is not None:
+        out["staged_verified_raw"] = Path(staged_verified).read_bytes()
+    if runner_code_dir is not None:
+        out["runner_code"] = {p.name: p.read_bytes() for p in sorted(Path(runner_code_dir).iterdir())
+                              if p.is_file()}
+        out["reviewed_reader_source"] = (Path(__file__).resolve().parent /
+                                         "v43_private_arm_readback.py").read_text()
     if registry_close is not None:
-        out["registry_close_raw"] = read(Path(registry_close))
+        out["registry_close_raw"] = Path(registry_close).read_bytes()
+    if registry_activity is not None:
+        out["registry_activity_raw"] = Path(registry_activity).read_bytes()
     return out
+
+
+def _sanitize_main(a):
+    """Read raw Azure JSON on stdin; write only the sanitized record. Raw input is never stored."""
+    import sys
+    raw = json.loads(sys.stdin.buffer.read(4 * 1024 * 1024).decode("utf-8"))
+    if a.kind == "execution-get":
+        out = src.sanitize_execution_get(raw)
+    elif a.kind == "execution-list":
+        out = src.sanitize_execution_list(raw, job_id=a.resource_id)
+    elif a.kind == "replica-list":
+        out = src.sanitize_replica_list(raw, execution_id=a.resource_id)
+    else:
+        out = src.sanitize_activity_log(raw, resource_id=a.resource_id, from_utc=a.from_utc, to_utc=a.to_utc)
+    print(json.dumps(out, sort_keys=True, indent=1))
+    return 0
 
 
 def main(argv=None):
     import argparse
-    p = argparse.ArgumentParser(description="Offline historical Stage 3 verification (no Azure calls).")
-    p.add_argument("evidence_dir")
-    p.add_argument("--journal-dir", required=True)
-    p.add_argument("--plan-sha256", required=True)
-    p.add_argument("--schedule-sha256", required=True)
-    p.add_argument("--api-principal-id", required=True)
-    p.add_argument("--batch", required=True)
-    p.add_argument("--executions-dir")
-    p.add_argument("--registry-close")
+    p = argparse.ArgumentParser(prog="python -B -m v43_stage3_history",
+                                description="Offline historical Stage 3 verification (no Azure calls). "
+                                            "Supported: " + SUPPORTED_COMMAND)
+    sub = p.add_subparsers(dest="command", required=True)
+    v = sub.add_parser("verify")
+    v.add_argument("evidence_dir")
+    for flag in ("--journal-dir", "--plan-sha256", "--schedule-sha256", "--api-principal-id", "--batch"):
+        v.add_argument(flag, required=True)
+    for flag in ("--staged-verified", "--execution-gets-dir", "--execution-lists-dir", "--replica-lists-dir",
+                 "--job-write-logs-dir", "--runner-code-dir", "--wrapper-sha256", "--registry-close",
+                 "--registry-activity"):
+        v.add_argument(flag)
+    s = sub.add_parser("sanitize")
+    s.add_argument("kind", choices=("execution-get", "execution-list", "replica-list", "activity-log"))
+    s.add_argument("--resource-id", default="")
+    s.add_argument("--from-utc")
+    s.add_argument("--to-utc")
     a = p.parse_args(argv)
-    saved = load_saved_batch(a.evidence_dir, journal_dir=a.journal_dir,
-                             executions_dir=a.executions_dir, registry_close=a.registry_close)
+    if a.command == "sanitize":
+        return _sanitize_main(a)
+    saved = load_saved_batch(a.evidence_dir, journal_dir=a.journal_dir, staged_verified=a.staged_verified,
+                             execution_gets_dir=a.execution_gets_dir, execution_lists_dir=a.execution_lists_dir,
+                             replica_lists_dir=a.replica_lists_dir, job_write_logs_dir=a.job_write_logs_dir,
+                             runner_code_dir=a.runner_code_dir, registry_close=a.registry_close,
+                             registry_activity=a.registry_activity)
     try:
         result = verify_historical_batch(approved_plan_sha256=a.plan_sha256,
                                          approved_schedule_sha256=a.schedule_sha256,
-                                         api_principal_id=a.api_principal_id, batch=a.batch, **saved)
+                                         api_principal_id=a.api_principal_id, batch=a.batch,
+                                         wrapper_sha256=a.wrapper_sha256, **saved)
     except RestoreHeld as exc:
         print(json.dumps({"verdict": "HOLD", "integrityFailure": str(exc), "cutoverAuthorized": False}))
         return 2
