@@ -217,3 +217,41 @@ def verify_private_paths(plan_raw, evidence_raw, *, now, api_principal_id):
             raise RestoreHeld("private evidence must not contain a secret")
     return {"status": "private_path_proof_verified_offline", "planSha256": plan_sha,
             "evidenceSha256": hashlib.sha256(evidence_raw).hexdigest(), "cutoverAuthorized": False}
+
+
+_TABLE_CODES = {
+    "AuthorizationFailure": "public_network_denied",
+    "AuthorizationPermissionMismatch": "operation_permission_denied",
+}
+_TABLE_MEDIA = frozenset(("application/json", "application/xml", "text/xml",
+                          "application/atom+xml", "text/plain", "text/html",
+                          "application/octet-stream", "other"))
+_TABLE_ISSUES = frozenset(("duplicate_error_header", "unsupported_media_type",
+                           "oversized_body", "invalid_body", "unknown_header_code",
+                           "unknown_body_code", "conflicting_codes", "missing_code"))
+_REQUEST_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+
+
+def validate_table_error_evidence(record, *, accepted_code=None):
+    """Allowlist the shapes saved by both the runner and its coordinator."""
+    if type(record) is not dict or set(record) != {
+        "headerPresent", "headerCode", "bodyCode", "mediaType", "requestId", "formatIssue",
+    }:
+        raise RestoreHeld("invalid Table denial telemetry")
+    header, body = record["headerCode"], record["bodyCode"]
+    media, rid, issue = (record[k] for k in ("mediaType", "requestId", "formatIssue"))
+    if (type(record["headerPresent"]) is not bool or
+            any(x is not None and (type(x) is not str or x not in _TABLE_CODES) for x in (header, body)) or
+            (header is not None and not record["headerPresent"]) or
+            (media is not None and (type(media) is not str or media not in _TABLE_MEDIA)) or
+            (body is not None and media != "application/json") or
+            (rid is not None and (type(rid) is not str or not _REQUEST_ID.fullmatch(rid))) or
+            (issue is not None and (type(issue) is not str or issue not in _TABLE_ISSUES))):
+        raise RestoreHeld("invalid Table denial telemetry")
+    if accepted_code is not None and (
+            issue is not None or media not in (None, "application/json") or
+            record["headerPresent"] != (header is not None) or
+            (header or body) != accepted_code or
+            (header is not None and body is not None and header != body)):
+        raise RestoreHeld("Table telemetry does not prove the accepted denial")
+    return record

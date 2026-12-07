@@ -16,7 +16,7 @@ from v43_private_collect import (
     _BOUND, _KEY, _MAX_EVIDENCE_AGE, _at, _capture_row, _dict_bytes, _index, _ip,
     _key, _now, _stamp, add_registry_authorization,
 )
-from v43_private_paths import REQUIRED, verify_private_paths
+from v43_private_paths import REQUIRED, verify_private_paths, validate_table_error_evidence
 from v43_restore_gate import RestoreHeld, _object
 
 _MARKER = "V43_PRIVATE_RECEIPT "
@@ -271,9 +271,12 @@ def _sanitize(row, key, plan):
             fields.update({"dataEndpoints", "layerTransfer"})
     if route != "inside":
         fields.update({"code", "denialReasonCode"})
+        if dep == "table" and "tableDenial" in row:
+            fields.add("tableDenial")
+            validate_table_error_evidence(row["tableDenial"], accepted_code=row.get("code", ""))
     if set(row) != fields or any(row[k] != plan[k] for k in _BOUND):
         raise RestoreHeld("receipt included unexpected fields or mismatched case provenance")
-    for k in fields - {"bearerPrincipalVerified", "status", "armAudienceEnabled", "dataEndpoints", "layerTransfer"}:
+    for k in fields - {"bearerPrincipalVerified", "status", "armAudienceEnabled", "dataEndpoints", "layerTransfer", "tableDenial"}:
         if type(row[k]) is not str or not row[k].isascii() or len(row[k]) > 768 or any(not " " < c < "\x7f" for c in row[k]):
             raise RestoreHeld("invalid field in named evidence")
     for k in fields & {"bearerPrincipalVerified", "armAudienceEnabled"}:

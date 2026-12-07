@@ -254,6 +254,7 @@ class Response:
     requested_digest: str | None = None
     manifest: bytes | None = None
     layer: Layer | None = None
+    table_denial: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -368,6 +369,8 @@ def _capture_row(index, key, staged, stop, previous, observe, clock):
         if (result.status, *actual) != op.expected_denial:
             raise RestoreHeld("denial did not match the specific service reason")
         row.update(code=actual[0], denialReasonCode=actual[1])
+        if dep == "table" and result.table_denial is not None:
+            row["tableDenial"] = result.table_denial
     return row, after
 
 

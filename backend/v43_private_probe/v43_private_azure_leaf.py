@@ -15,7 +15,7 @@ from v43_private_https import direct_https
 from v43_private_named import NamedRun, _schedule, capture_named_receipt
 from v43_private_native import Binding, native_bearer_factory
 from v43_private_paths import denial_contract
-from v43_private_wire import WireReply, acr_observe, storage_vault_observe
+from v43_private_wire import WireReply, acr_observe, storage_vault_observe, table_error_evidence
 from v43_restore_gate import RestoreHeld, _object
 
 
@@ -43,6 +43,7 @@ _REASON = {
     "unrecognized registry denial cause": "unrecognized_registry_denial_reason",
     "registry 401 lacked a bound insufficient-scope challenge": "registry_scope_challenge_unverified",
     "unrecognized Storage authorization response": "unrecognized_storage_denial",
+    "unrecognized Table authorization response": "unrecognized_table_denial",
     "unrecognized Vault authorization response": "unrecognized_vault_denial",
     "the expected live denial did not occur": "expected_denial_missing",
     "denial did not match the specific service reason": "denial_reason_mismatch",
@@ -82,7 +83,9 @@ def _expected_probe(key, planned):
 def _safe_error(dep, reply):
     if reply.status < 400:
         return {}
-    if dep in ("blob", "table", "queue"):
+    if dep == "table":
+        return {"tableDenial": table_error_evidence(reply)}
+    if dep in ("blob", "queue"):
         codes = [v for k, v in reply.headers if k.lower() == "x-ms-error-code"]
         if len(codes) == 1 and type(codes[0]) is str and codes[0] in _STORAGE_CODES:
             return {"code": codes[0]}
@@ -166,7 +169,10 @@ def run_from_azure_environment(env, *, verify_package,
 
         def bearer(audience, deadline):
             last["step"] = "managed_identity"
-            return native(audience, deadline)
+            credential = native(audience, deadline)
+            last["identityBound"] = (credential.principal_id, credential.source_id) == (
+                op.principal_id, op.source_id)
+            return credential
 
         def request(host, method, path, headers, body, ip, deadline):
             dep = op.key[0]
@@ -189,6 +195,8 @@ def run_from_azure_environment(env, *, verify_package,
                 last["actual"]["status"] = response.status
                 try:
                     last["actual"].update(_safe_error(dep, response))
+                    if dep == "table":
+                        last["actual"]["identityBound"] = last.get("identityBound") is True
                 except Exception:
                     # Malformed telemetry never changes acceptance or hides the status.
                     pass

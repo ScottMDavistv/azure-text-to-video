@@ -15,7 +15,8 @@ import re
 from defusedxml import DefusedXmlException, ElementTree
 
 from v43_private_collect import Connection, Fixture, Operation, Response, _route, _run_id
-from v43_restore_gate import RestoreHeld, _object
+from v43_private_paths import _TABLE_CODES, _TABLE_MEDIA, _REQUEST_ID
+from v43_restore_gate import RestoreHeld, _object, _unique
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,6 +62,66 @@ def _one_header(headers, name):
     if len(items) > 1:
         _hold("ambiguous service header")
     return items[0] if items else None
+
+
+def _table_json_constant(_):
+    raise ValueError("invalid JSON constant")
+
+
+def table_error_evidence(reply):
+    """Return only bounded, typed response metadata; never copy service text."""
+    def headers(name):
+        return [value for key, value in reply.headers if key.lower() == name]
+
+    codes = headers("x-ms-error-code")
+    content_types = headers("content-type")
+    ids = headers("x-ms-request-id")
+    media = None
+    if content_types:
+        value = content_types[0]
+        media = (value.split(";", 1)[0].strip().lower()
+                 if len(content_types) == 1 and type(value) is str and
+                 len(value) <= 256 and value.isascii() and "," not in value and
+                 all(32 <= ord(c) < 127 for c in value) else "other")
+        if media not in _TABLE_MEDIA:
+            media = "other"
+    request_id = (ids[0] if len(ids) == 1 and type(ids[0]) is str and
+                  _REQUEST_ID.fullmatch(ids[0]) else None)
+    header_code = (codes[0] if len(codes) == 1 and type(codes[0]) is str and
+                   codes[0] in _TABLE_CODES else None)
+    issue = ("duplicate_error_header" if len(codes) > 1 else
+             "unknown_header_code" if codes and header_code is None else None)
+    body_code = None
+    if media not in (None, "application/json"):
+        issue = issue or "unsupported_media_type"
+    if type(reply.body) is not bytes:
+        issue = issue or "invalid_body"
+    elif len(reply.body) > 64_000:
+        issue = issue or "oversized_body"
+    elif reply.body:
+        if media != "application/json":
+            issue = issue or "unsupported_media_type"
+        else:
+            try:
+                doc = json.loads(reply.body.decode("utf-8"), object_pairs_hook=_unique,
+                                 parse_constant=_table_json_constant)
+                fault = doc.get("odata.error") if type(doc) is dict else None
+                # Do not accept a second ambiguous error envelope.
+                code = (fault.get("code") if type(fault) is dict and "error" not in doc else None)
+                if type(code) is not str or not code:
+                    issue = issue or "invalid_body"
+                elif code in _TABLE_CODES:
+                    body_code = code
+                else:
+                    issue = issue or "unknown_body_code"
+            except (RestoreHeld, UnicodeError, ValueError, RecursionError):
+                issue = issue or "invalid_body"
+    if header_code and body_code and header_code != body_code:
+        issue = issue or "conflicting_codes"
+    if not header_code and not body_code:
+        issue = issue or "missing_code"
+    return dict(headerPresent=bool(codes), headerCode=header_code, bodyCode=body_code,
+                mediaType=media, requestId=request_id, formatIssue=issue)
 
 
 def _storage_denial(reply):
@@ -171,6 +232,18 @@ def storage_vault_observe(
     if phase != "inside":
         if reply.status != 403:
             _hold("the expected live denial did not occur")
+        if dep == "table":
+            evidence = table_error_evidence(reply)
+            if evidence["formatIssue"] is not None:
+                _hold("unrecognized Table authorization response")
+            code = evidence["headerCode"] or evidence["bodyCode"]
+            reason = _TABLE_CODES[code]
+            phase_code = ("AuthorizationFailure" if phase == "outside"
+                          else "AuthorizationPermissionMismatch")
+            expected = operation.expected_denial or (403, phase_code, _TABLE_CODES[phase_code])
+            if code != phase_code or (reply.status, code, reason) != expected:
+                _hold("denial did not match the specific service reason")
+            return Response(**choice, service_code=code, service_reason=reason, table_denial=evidence)
         code, reason = _vault_denial(reply) if dep == "vault" else _storage_denial(reply)
         return Response(**choice, service_code=code, service_reason=reason)
     if dep == "vault":
