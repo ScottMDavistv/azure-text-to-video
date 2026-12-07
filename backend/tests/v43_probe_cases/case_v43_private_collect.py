@@ -96,6 +96,36 @@ class EvidenceTests(unittest.TestCase):
         self.assertLess(y.index(("blob", "worker", "write", "inside")), y.index(("blob", "api", "read", "inside")))
         self.assertLess(y.index(("queue", "api", "send", "inside")), y.index(("queue", "worker", "receive", "inside")))
 
+    def test_401_contract_is_exact_and_reaches_final_verifier(self):
+        plan = packet()
+        key = ("acr", "api", "pull-pinned-image", "wrong-identity")
+        def row():
+            return next(r for r in plan["operations"] if tuple(r[k] for k in
+                        ("dependency", "workload", "operation", "path")) == key)
+
+        def scoped(op, result):
+            if op.key != key:
+                return result
+            return replace(result, status=401, service_code="UNAUTHORIZED")
+
+        with self.assertRaisesRegex(RestoreHeld, "specific service reason"):
+            Harness(scoped).run(plan)
+        row()["denyCode"] = "UNAUTHORIZED"
+        raw, cert = Harness(scoped).run(plan)
+        self.assertFalse(cert["cutoverAuthorized"])
+        results = json.loads(raw)["operations"]
+        self.assertEqual(sum(r["status"] == 401 and r.get("code") == "UNAUTHORIZED" for r in results), 1)
+        with self.assertRaisesRegex(RestoreHeld, "specific service reason"):
+            Harness().run(plan)
+        with self.assertRaisesRegex(RestoreHeld, "specific service reason"):
+            Harness(lambda op, r: replace(scoped(op, r), service_reason="invalid_token")
+                    if op.key == key else r).run(plan)
+        row()["denyReasonCode"] = "not-a-known-proof"
+        h = Harness(scoped)
+        with self.assertRaisesRegex(RestoreHeld, "exact expected service response"):
+            h.run(plan)
+        self.assertEqual(h.requests, [])
+
     def test_rejects_unapproved_bytes_before_any_observation(self):
         h = Harness()
         with self.assertRaisesRegex(RestoreHeld, "not pinned"):

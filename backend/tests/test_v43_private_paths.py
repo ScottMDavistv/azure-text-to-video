@@ -196,3 +196,24 @@ def test_vault_wrong_identity_is_the_independently_pinned_api_not_any_other_prin
     plan, capture = packet()
     with pytest.raises(RestoreHeld, match="staged API principal"):
         verify_private_paths(plan, json.dumps(capture).encode(), now=NOW, api_principal_id="someone-else")
+
+
+@pytest.mark.parametrize("route", ["wrong-identity", "outside"])
+def test_new_registry_401_contract_cannot_substitute_for_outside_denial(route):
+    raw, evidence = packet()
+    plan = json.loads(raw)
+    def target(rows):
+        return next(r for r in rows if (r["dependency"], r["workload"], r["path"]) == ("acr", "api", route))
+    result = target(evidence["operations"])
+    result.update(status=401, code="UNAUTHORIZED", denialReasonCode="insufficient_repository_scope")
+    with pytest.raises(RestoreHeld):
+        verify_private_paths(raw, json.dumps(evidence).encode(), now=NOW, api_principal_id=API_PID)
+    target(plan["operations"]).update(denyCode="UNAUTHORIZED", denyReasonCode="insufficient_repository_scope")
+    raw = json.dumps(plan).encode()
+    evidence["planSha256"] = hashlib.sha256(raw).hexdigest()
+    if route == "outside":
+        with pytest.raises(RestoreHeld):
+            verify_private_paths(raw, json.dumps(evidence).encode(), now=NOW, api_principal_id=API_PID)
+    else:
+        assert verify_private_paths(raw, json.dumps(evidence).encode(), now=NOW,
+                                    api_principal_id=API_PID)["cutoverAuthorized"] is False

@@ -192,6 +192,56 @@ class AcrTests(unittest.TestCase):
         with self.assertRaisesRegex(RestoreHeld, "actual registry"):
             self.execute(operation("acr","api","pull-pinned-image"), self.flow(data=b"bad"), [])
 
+    def test_exact_scope_denial_under_explicit_401_contract(self):
+        for workload in ("api", "worker"):
+            op = operation("acr", workload, "pull-pinned-image", "wrong-identity")
+            challenge = (
+                f'Bearer service="{CR}", realm="https://{CR}/oauth2/token", '
+                f'scope="repository:{op.fixture_id}:pull", error="insufficient_scope", '
+                'error_description="details, not published"'
+            )
+            response = reply(401, (("WWW-Authenticate", challenge),),
+                             b'{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}')
+            pinned = replace(op, expected_denial=(401, "UNAUTHORIZED", "insufficient_repository_scope"))
+            calls = []
+            result = self.execute(pinned, self.tokens() + [response], calls)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual(calls[-1][2], f"/v2/{op.fixture_id}/manifests/{IMAGE}")
+            self.assertEqual((result.status, result.service_code, result.service_reason),
+                             pinned.expected_denial)
+            self.assertNotIn("details, not published", repr(result))
+            with self.assertRaisesRegex(RestoreHeld, "verified denial"):
+                self.execute(op, self.tokens() + [response], [])
+
+    def test_unsafe_or_ambiguous_acr_401_still_holds(self):
+        op = replace(operation("acr", "api", "pull-pinned-image", "wrong-identity"),
+                     expected_denial=(401, "UNAUTHORIZED", "insufficient_repository_scope"))
+        hdr = "WWW-Authenticate"
+        exact = (f'Bearer realm="https://{CR}/oauth2/token", service="{CR}", '
+                 f'scope="repository:{op.fixture_id}:pull", error="insufficient_scope"')
+        unauth = b'{"errors":[{"code":"UNAUTHORIZED","message":"authentication required"}]}'
+        variants = [(), ((hdr, exact.replace('insufficient_scope', 'invalid_token')),),
+                    ((hdr, exact.rsplit(",", 1)[0]),), ((hdr, exact.replace(":pull", ":push")),),
+                    ((hdr, exact.replace('service="' + CR, 'service="other.azurecr.io')),),
+                    ((hdr, exact.replace('/oauth2/token', '/elsewhere')),),
+                    ((hdr, exact + ', error="invalid_token"'),),
+                    ((hdr, exact + ', Basic realm="other"'),), ((hdr, exact + ','),),
+                    ((hdr, exact), (hdr.lower(), exact)), ((hdr, exact.replace('Bearer ', 'Basic ')),),
+                    ((hdr, exact + ', error_description="' + "x" * 2048 + '"'),)]
+        for headers in variants:
+            with self.subTest(headers=len(headers)), self.assertRaises(RestoreHeld):
+                self.execute(op, self.tokens() + [reply(401, headers, unauth)], [])
+        outside = replace(op, key=(*op.key[:3], "outside"))
+        with self.assertRaises(RestoreHeld):
+            self.execute(outside, self.tokens("8.8.8.8") + [reply(401, ((hdr, exact),), unauth, ip="8.8.8.8")], [])
+        calls = []
+        with self.assertRaisesRegex(RestoreHeld, "before the pinned manifest"):
+            self.execute(op, [reply(401, ((hdr, exact),), unauth)], calls)
+        self.assertEqual(len(calls), 1)
+        with self.assertRaises(RestoreHeld):
+            self.execute(op, self.tokens() + [reply(401, ((hdr, exact),),
+                         b'{"errors":[{"code":"DENIED","message":"insufficient scope"}]}')], [])
+
     def test_outside_early_403_is_not_manifest_denial(self):
         op = operation("acr", "worker", "pull-pinned-image", "outside")
         rejected = reply(403, body=b'''{"errors":[{"code":"DENIED","message":"client with IP '1.2.3.4' is not allowed access"}]}''', ip="8.8.8.8")

@@ -44,6 +44,17 @@ def denial_evidence(dependency, path):
     return "DENIED", "client_ip_not_allowed" if network else "insufficient_repository_scope"
 
 
+def denial_contract(dependency, path, planned):
+    """Map the exact approved denial tuple to its wire status, without a fallback."""
+    code, reason = denial_evidence(dependency, path)
+    approved = planned.get("denyCode"), planned.get("denyReasonCode")
+    if approved == (code, reason):
+        return 403, code, reason
+    if (dependency, path) == ("acr", "wrong-identity") and approved == ("UNAUTHORIZED", reason):
+        return 401, "UNAUTHORIZED", reason
+    raise RestoreHeld("negative case is missing its exact expected service response")
+
+
 def _check_independent_storage_routes(expected):
     storage_account = None
     addresses = set()
@@ -199,10 +210,8 @@ def verify_private_paths(plan_raw, evidence_raw, *, now, api_principal_id):
             if dep == "vault" and (not isinstance(approved.get("versionId"), str) or not approved["versionId"]):
                 raise RestoreHeld("the disposable secret version is not pinned")
         else:
-            # A DNS error, timeout, or authentication challenge is not an access denial result.
-            pair = (row.get("code"), row.get("denialReasonCode"))
-            if (status != 403 or pair != (approved.get("denyCode"), approved.get("denyReasonCode")) or
-                    pair != denial_evidence(dep, path)):
+            # Only the pinned wire contract with an independently classified cause can pass.
+            if (status, row.get("code"), row.get("denialReasonCode")) != denial_contract(dep, path, approved):
                 raise RestoreHeld(f"{dep} did not prove the specified {path} denial reason")
         if "secretValue" in row or "authorization" in row or "token" in row:
             raise RestoreHeld("private evidence must not contain a secret")

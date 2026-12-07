@@ -14,7 +14,7 @@ import json
 import re
 from typing import Callable
 
-from v43_private_paths import REQUIRED, denial_evidence, verify_private_paths
+from v43_private_paths import REQUIRED, denial_contract, verify_private_paths
 from v43_restore_gate import RestoreHeld, _object, _time
 
 _KEY = ("dependency", "workload", "operation", "path")
@@ -213,8 +213,7 @@ def _index(plan_raw, expected_sha, api_pid):
             raise RestoreHeld("negative case does not isolate one variable")
         if dep == "vault" and path == "wrong-identity" and row["principalId"] != api_pid:
             raise RestoreHeld("Vault negative must use the staged API identity")
-        if (row.get("denyCode"), row.get("denyReasonCode")) != denial_evidence(dep, path):
-            raise RestoreHeld("negative case is missing its exact expected service response")
+        denial_contract(dep, path, row)
     # Validate explicit scope pins before a launcher can use this plan.
     if _SPLIT_FIELDS.intersection(plan):
         _split_fixture(plan, indexed)
@@ -270,6 +269,7 @@ class Operation:
     data_endpoints: tuple[tuple[str, str], ...]
     sample_layer_digest: str | None
     stop_at: datetime
+    expected_denial: tuple[int, str, str] | None = None
 
 
 def _route(connection, expected_private):
@@ -326,7 +326,8 @@ def _capture_row(index, key, staged, stop, previous, observe, clock):
         raise RestoreHeld("cutoff reached before operation")
     op = Operation(key, *(planned[k] for k in _BOUND), good["endpointIp"],
                    planned.get("imageDigest"), planned.get("versionId"),
-                   tuple(sorted(good.get("dataEndpoints", {}).items())), good.get("sampleLayerDigest"), stop)
+                   tuple(sorted(good.get("dataEndpoints", {}).items())), good.get("sampleLayerDigest"), stop,
+                   denial_contract(dep, path, planned) if path != "inside" else None)
     try:
         result = observe(op)
     except Exception:
@@ -364,7 +365,7 @@ def _capture_row(index, key, staged, stop, previous, observe, clock):
             row.update(_positive_registry(result, planned, before, after))
     else:
         actual = result.service_code, result.service_reason
-        if result.status != 403 or actual != denial_evidence(dep, path):
+        if (result.status, *actual) != op.expected_denial:
             raise RestoreHeld("denial did not match the specific service reason")
         row.update(code=actual[0], denialReasonCode=actual[1])
     return row, after

@@ -14,7 +14,7 @@ from v43_private_envelope import decode_envelope
 from v43_private_https import direct_https
 from v43_private_named import NamedRun, _schedule, capture_named_receipt
 from v43_private_native import Binding, native_bearer_factory
-from v43_private_paths import denial_evidence
+from v43_private_paths import denial_contract
 from v43_private_wire import WireReply, acr_observe, storage_vault_observe
 from v43_restore_gate import RestoreHeld, _object
 
@@ -41,6 +41,7 @@ _REASON = {
     "registry did not return one attributable denial": "registry_denial_not_attributable",
     "unrecognized registry denial": "unrecognized_registry_denial",
     "unrecognized registry denial cause": "unrecognized_registry_denial_reason",
+    "registry 401 lacked a bound insufficient-scope challenge": "registry_scope_challenge_unverified",
     "unrecognized Storage authorization response": "unrecognized_storage_denial",
     "unrecognized Vault authorization response": "unrecognized_vault_denial",
     "the expected live denial did not occur": "expected_denial_missing",
@@ -69,11 +70,11 @@ def _safe_reason(exc):
     return "unexpected_failure"
 
 
-def _expected_probe(key):
+def _expected_probe(key, planned):
     dep, _, action, route = key
     if route != "inside":
-        code, reason = denial_evidence(dep, route)
-        return {"status": 403, "code": code, "reason": reason}
+        status, code, reason = denial_contract(dep, route, planned)
+        return {"status": status, "code": code, "reason": reason}
     return {"status": {("blob", "write"): 201, ("table", "write"): 204,
                        ("queue", "send"): 201}.get((dep, action), 200)}
 
@@ -206,7 +207,7 @@ def run_from_azure_environment(env, *, verify_package,
     def on_failure(key, exc):
         current = last if last.get("key") == key else {}
         step = current.get("step", "probe_not_sent")
-        expected = _expected_probe(key)
+        expected = _expected_probe(key, index[key])
         stage_expected = {
             "registry_oauth_exchange": 200, "registry_repository_token": 200,
             "registry_layer_redirect": 307, "registry_layer_download": 200,

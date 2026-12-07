@@ -218,12 +218,53 @@ def _acr_token(reply, expected_peer, key):
     return token
 
 
-def _acr_denial(reply, phase):
+def _acr_scope_challenge(reply, host, fixture_id):
+    """Return only a verified reason; never reuse or export the header."""
+    value = _one_header(reply.headers, "www-authenticate")
+    if type(value) is not str or len(value) > 2048 or not value.isascii():
+        return None
+    scheme = re.match(r"Bearer +", value, re.IGNORECASE | re.ASCII)
+    if scheme is None:
+        return None
+    # Bound the grammar to one Bearer challenge with quoted, unescaped fields.
+    # A comma inside a value is not a field separator.
+    rest, fields = value[scheme.end():], {}
+    parameter = re.compile(r' *([A-Za-z_]+) *= *"([\x20-\x21\x23-\x5b\x5d-\x7e]*)" *')
+    for _ in range(5):
+        match = parameter.match(rest)
+        if match is None:
+            return None
+        name, field_value = match.groups()
+        name = name.lower()
+        if name in fields or name not in {"realm", "service", "scope", "error", "error_description"}:
+            return None
+        fields[name] = field_value
+        rest = rest[match.end():]
+        if not rest:
+            break
+        if not rest.startswith(","):
+            return None
+        rest = rest[1:]
+        if not rest:
+            return None
+    if (rest or fields.get("realm") != "https://" + host + "/oauth2/token" or
+            fields.get("service") != host or fields.get("scope") != "repository:" + fixture_id + ":pull" or
+            fields.get("error") != "insufficient_scope"):
+        return None
+    return "insufficient_repository_scope"
+
+
+def _acr_denial(reply, phase, operation):
     faults = _json(reply.body).get("errors")
     if type(faults) is not list or len(faults) != 1 or type(faults[0]) is not dict:
         _hold("registry did not return one attributable denial")
     fault = faults[0]
     code, message = fault.get("code"), fault.get("message")
+    if (reply.status, code, phase) == (401, "UNAUTHORIZED", "wrong-identity"):
+        reason = _acr_scope_challenge(reply, operation.host, operation.fixture_id)
+        if reason is not None:
+            return code, reason
+        _hold("registry 401 lacked a bound insufficient-scope challenge")
     if code != "DENIED" or not isinstance(message, str) or len(message) > 512:
         _hold("unrecognized registry denial")
     # These are narrow allowlist candidates, not claims about all ACR SKUs.
@@ -286,9 +327,12 @@ def acr_observe(operation: Operation, *, run_id, tenant_id, native_bearer,
                   connection=result.connection, status=result.status,
                   requested_digest=operation.image_digest)
     if phase != "inside":
-        if result.status != 403:
+        contract = operation.expected_denial
+        if result.status != (403 if contract is None else contract[0]):
             _hold("registry exact manifest request did not produce a verified denial")
-        code, reason = _acr_denial(result, phase)
+        code, reason = _acr_denial(result, phase, operation)
+        if contract is not None and (result.status, code, reason) != contract:
+            _hold("denial did not match the specific service reason")
         return Response(**fields, service_code=code, service_reason=reason)
     if (result.status != 200 or "sha256:" + hashlib.sha256(result.body).hexdigest() != operation.image_digest or
             _one_header(result.headers, "docker-content-digest") != operation.image_digest):
