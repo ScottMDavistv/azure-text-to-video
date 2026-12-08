@@ -45,6 +45,11 @@ RESPONSE_HEADERS = frozenset({"content-type", "content-length", "content-encodin
                               "transfer-encoding", "location"})
 JOB_FIELDS = ("job_id", "status", "prompt", "created_at", "profile", "duration_s",
               "estimated_cents", "prompt_sha256", "draft_version")
+# The private API's intake fence (backend/api_access.py, JobApiAuthMiddleware)
+# answers every non-read request with exactly this before any route runs, so it
+# is a definite no-write. Only this exact answer is trusted as one.
+INTAKE_PAUSED = {"detail": {"code": "studio_intake_paused"}}
+INTAKE_PAUSED_BODY = b'{"detail":{"code":"studio_intake_paused"}}'
 
 
 @dataclass(frozen=True)
@@ -194,6 +199,17 @@ def _response_object(response):
     return _json_object(raw)
 
 
+def _intake_paused(response):
+    """True only for the API's exact intake-paused 503; any lookalike is uncertain."""
+    h = response.headers
+    if (response.status != 503 or h.get("content-type") != "application/json"
+            or h.get("content-length") != str(len(INTAKE_PAUSED_BODY))
+            or h.get("cache-control") != "no-store"
+            or any(key in h for key in ("content-encoding", "transfer-encoding", "location"))):
+        return False
+    return response.read(len(INTAKE_PAUSED_BODY) + 1) == INTAKE_PAUSED_BODY
+
+
 def _known_conflict(doc):
     detail = doc.get("detail")
     if not isinstance(detail, dict):
@@ -296,7 +312,9 @@ class DurableOwnerGateway(OwnerGateway):
         r = None
         try:
             r = await asyncio.to_thread(self.upstream.mutate, method, path, bearer, body)
-            if r.status == 409 and spec.name == "create":
+            if r.status == 503 and await asyncio.to_thread(_intake_paused, r):
+                result, code = INTAKE_PAUSED, 503
+            elif r.status == 409 and spec.name == "create":
                 result = _known_conflict(await asyncio.to_thread(_response_object, r))
                 code = 409
             elif r.status in {400, 401, 403, 404, 405, 409, 413, 422}:
@@ -313,7 +331,9 @@ class DurableOwnerGateway(OwnerGateway):
             if r is not None:
                 await asyncio.to_thread(r.close)
         await self._plain(send, code, json.dumps(result).encode(), b"application/json", cache=b"private, no-store")
-        return spec.name, code, "mutation-confirmed" if code < 300 else "upstream-denied"
+        decision = ("mutation-confirmed" if code < 300 else
+                    "intake-paused" if result is INTAKE_PAUSED else "upstream-denied")
+        return spec.name, code, decision
 
 
 def create_app():

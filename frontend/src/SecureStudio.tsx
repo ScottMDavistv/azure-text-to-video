@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { acquireApiToken, getSignedInAccount } from './entraAuth'
+import { STUDIO_OWNER_V43_ORIGIN } from './entraAuthCore'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
-import { createVideoApi, validateProjectId, type StudioProject, type VideoJob } from './secureJourney.mjs'
+import { createVideoApi, duplicateOverrideOffered, validateProjectId, type StudioProject, type VideoJob } from './secureJourney.mjs'
 
 import { shouldPauseStatusPolling } from './statusPolling.mjs'
 import type { SpellingItem } from './composer/spelling.mjs'
@@ -14,6 +15,9 @@ const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
   window.location.hostname === 'localhost'
 const projectPicker = import.meta.env.VITE_ENABLE_STUDIO_PROJECT_PICKER === 'true'
+// 4.3 durable Studio (served from its gateway origin) forbids the duplicate override.
+const durableStudio = window.location.origin === STUDIO_OWNER_V43_ORIGIN
+const duplicateOverride = duplicateOverrideOffered(window.location.origin, STUDIO_OWNER_V43_ORIGIN, studioOneClip)
 const initialProject = projectPicker ? '' : import.meta.env.VITE_VIDEO_PROJECT_ID?.trim() || ''
 const pollInterval = 3000
 const statusDeadline = 10000
@@ -335,6 +339,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   }
   async function startCreation(confirmDuplicate: boolean) {
     if (!projectAllowed || inFlight.current || creationUncertain || pendingCreations.current.has(projectId.toLowerCase())) return
+    if (confirmDuplicate && !duplicateOverride) return
     const promptError = validatePrompt(prompt)
     if (promptError) { setError(promptError); return }
     try {
@@ -427,13 +432,16 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       // the earlier claim just outside the 60 s window while this attempt saw
       // it just inside), so the hold stays and recovery is offered again until
       // the server returns the operation's own job.
-      if (cause instanceof Error && ('contention' in cause || 'duplicate' in cause)) {
+      // An intake-closed answer is likewise definite for this attempt only.
+      if (cause instanceof Error && ('contention' in cause || 'duplicate' in cause || 'intakePaused' in cause)) {
         // This attempt was answered definitely, so it does not spend the one recovery.
         pendingCreations.current.set(pending.project, Object.freeze({ ...pending, retried: false }))
         setAvailableRecoveries(previous => new Set(previous).add(recoveryKey(pending.account, pending.project)))
-        setError(('duplicate' in cause
-          ? 'This recovery attempt matched an earlier job with the same prompt and created nothing.'
-          : displayError(cause)) +
+        setError('intakePaused' in cause
+          ? displayError(cause) + ' The earlier request is still unresolved, so the project stays on hold. Try recovery again after intake reopens.'
+          : ('duplicate' in cause
+            ? 'This recovery attempt matched an earlier job with the same prompt and created nothing.'
+            : displayError(cause)) +
           ' The original request may still be saving; the project stays on hold. Try recovery again in a moment.')
         return
       }
@@ -716,9 +724,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         {duplicate && duplicate.project === projectId.toLowerCase() && duplicate.prompt === prompt ? <div role="alertdialog" aria-labelledby="duplicate-heading" className="notice">
           <h3 id="duplicate-heading">Run the same prompt again?</h3>
           <p>You submitted this exact prompt {duplicate.seconds_ago} seconds ago. Nothing new was created.</p>
+          {durableStudio ? <p className="muted">This Studio does not create a second job for the same prompt within 60 seconds. Open the earlier job, change the prompt, or submit again after the minute has passed.</p> : null}
           <div className="actions">
             <button type="button" className="primary" autoFocus disabled={busy} onClick={openEarlierJob}>Open the earlier job</button>
-            {!studioOneClip ? <button type="button" className="secondary" disabled={busy || !accountIdentity} onClick={() => void startCreation(true)}>Yes, create another</button> : null}
+            {duplicateOverride ? <button type="button" className="secondary" disabled={busy || !accountIdentity} onClick={() => void startCreation(true)}>Yes, create another</button> : null}
             <button type="button" className="secondary" disabled={busy} onClick={() => setDuplicate(null)}>Cancel</button>
           </div>
         </div> : null}

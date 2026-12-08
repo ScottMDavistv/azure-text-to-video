@@ -38,6 +38,25 @@ export function validateDraft(data) {
   return data
 }
 
+const INTAKE_PAUSED_CODE = 'studio_intake_paused'
+
+/** Exactly {"detail":{"code":"studio_intake_paused"}} as JSON; nothing more or less. */
+export function isIntakePausedAnswer(response, document) {
+  const type = response?.headers?.get?.('content-type')?.split(';')[0].trim().toLowerCase()
+  const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value)
+  return type === 'application/json' && plain(document) &&
+    Object.keys(document).length === 1 && plain(document.detail) &&
+    Object.keys(document.detail).length === 1 && document.detail.code === INTAKE_PAUSED_CODE
+}
+
+/**
+ * The 4.3 durable Studio gateway forbids the duplicate override, so it is
+ * offered only elsewhere (local Studio), and never in the paid one-clip lane.
+ */
+export function duplicateOverrideOffered(pageOrigin, durableStudioOrigin, studioOneClip) {
+  return studioOneClip !== true && pageOrigin !== durableStudioOrigin
+}
+
 export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false }) {
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 120000) {
     throw new Error('Request deadline must be between 1 and 120000 milliseconds')
@@ -73,6 +92,18 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
     if (!response.ok) {
+      // 4.3 durable Studio: the API's intake fence refuses every write before
+      // any route runs, so only its exact answer is a definite no-write. Any
+      // other 503 keeps its uncertain meaning.
+      if (response.status === 503 && method !== 'GET') {
+        let document = null
+        try { document = await response.json() } catch { document = null }
+        if (isIntakePausedAnswer(response, document)) {
+          const paused = new VideoApiError(503, 'Studio intake is closed. Nothing was created or changed.')
+          paused.intakePaused = true
+          throw paused
+        }
+      }
       // Scott 2026-12-02: a definite "you sent this exact prompt moments ago"
       // answer. Only the fixed code, an earlier job ID and a seconds count are
       // read from the body; nothing else is echoed.
@@ -347,7 +378,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       } catch (error) {
         const refused = error instanceof VideoApiError &&
           ([400, 401, 403, 404, 405, 413, 422].includes(error.status) || error.duplicate !== undefined ||
-           error.contention === true)
+           error.contention === true || error.intakePaused === true)
         if (dispatched && !refused) {
           const unknown = new VideoApiError(error instanceof VideoApiError ? error.status : 0,
             'Creation outcome unknown. A job may have been saved, but no confirmed job ID was received. Do not submit again or reload to retry. Ask an authorized operator to reconcile this project before creating a replacement.')

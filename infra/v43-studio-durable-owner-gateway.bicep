@@ -1,6 +1,9 @@
 // Durable owner-only Studio entry. Offline candidate; applying this template
 // is a separate operation. Does not update the API, worker, Entra, registry,
-// storage, permissions, or existing temporary gateway lifecycle.
+// storage, or permissions. It targets the same named app as the temporary
+// gateway (ca-textvideo-studio-owner-v43), so applying it can replace that
+// app's temporary configuration in place, including its owner IP allowlist,
+// entry expiry and tags.
 targetScope = 'resourceGroup'
 
 param location string = 'eastus'

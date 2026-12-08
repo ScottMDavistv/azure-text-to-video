@@ -294,3 +294,65 @@ def test_templates_default_to_closed_and_bind_durable_mode_explicitly():
     assert "syntheticSubmission ? 'owner-synthetic' : 'owner-reads'" in ingress
     assert "lifecycle: 'None'" in ingress
     assert "roleAssignments" not in ingress and "STUDIO_ENTRY_EXPIRES_UTC" not in ingress
+
+
+# M1: the API's intake fence is a definite no-write; nothing else is.
+PAUSED_HEADERS = {"content-type": "application/json", "content-length": "42", "cache-control": "no-store"}
+PAUSED_BYTES = b'{"detail":{"code":"studio_intake_paused"}}'
+
+
+class BrokenRead(FakeResponse):
+    def read(self, size):
+        raise OSError("connection lost mid-body")
+
+
+def test_intake_paused_constant_matches_the_api_fence_exactly():
+    repo = Path(__file__).resolve().parents[2]
+    fence = (repo / "backend/api_access.py").read_text()
+    assert ('status_code=503,\n                content={"detail": {"code": "studio_intake_paused"}},\n'
+            '                headers={"Cache-Control": "no-store"},') in fence
+    assert app.INTAKE_PAUSED_BODY == PAUSED_BYTES and len(PAUSED_BYTES) == 42
+    assert json.loads(PAUSED_BYTES) == app.INTAKE_PAUSED
+
+
+@pytest.mark.parametrize("method,path,body,status,expected", STEP)
+def test_exact_intake_paused_answer_is_a_definite_no_write(method, path, body, status, expected):
+    r = FakeResponse(503, PAUSED_HEADERS, PAUSED_BYTES)
+    up = RecordingUpstream(r)
+    gw, log = gateway(up)
+    assert send_to_gateway(gw, method, path, body) == (503, {"detail": {"code": "studio_intake_paused"}})
+    assert len(up.requests) == 1 and r.closed
+    assert log[-1]["decision"] == "intake-paused" and log[-1]["status"] == 503
+
+
+@pytest.mark.parametrize("r", [
+    FakeResponse(503, {"content-type": "application/json", "content-length": "2", "cache-control": "no-store"}, b"{}"),
+    FakeResponse(503, {}, b""),
+    FakeResponse(503, {**PAUSED_HEADERS, "content-length": "45"},
+                 b'{"detail": {"code": "studio_intake_paused"}}'),
+    FakeResponse(503, {**PAUSED_HEADERS, "content-length": "53"},
+                 b'{"detail":{"code":"studio_intake_paused","x":1}}12345'),
+    FakeResponse(503, {**PAUSED_HEADERS, "content-length": "40"},
+                 b'{"detail":{"code":"studio_intake_pause"}}'),
+    FakeResponse(503, {**PAUSED_HEADERS, "content-type": "application/json; charset=utf-8"}, PAUSED_BYTES),
+    FakeResponse(503, {**PAUSED_HEADERS, "content-type": "text/plain"}, PAUSED_BYTES),
+    FakeResponse(503, {k: v for k, v in PAUSED_HEADERS.items() if k != "cache-control"}, PAUSED_BYTES),
+    FakeResponse(503, {k: v for k, v in PAUSED_HEADERS.items() if k != "content-length"}, PAUSED_BYTES),
+    FakeResponse(503, {**PAUSED_HEADERS, "content-encoding": "gzip"}, PAUSED_BYTES),
+    FakeResponse(503, {**PAUSED_HEADERS, "transfer-encoding": "chunked"}, PAUSED_BYTES),
+    FakeResponse(503, PAUSED_HEADERS, PAUSED_BYTES[:20]),
+    FakeResponse(503, PAUSED_HEADERS, PAUSED_BYTES + b" "),
+    FakeResponse(500, PAUSED_HEADERS, PAUSED_BYTES),
+    FakeResponse(502, PAUSED_HEADERS, PAUSED_BYTES),
+    BrokenRead(503, PAUSED_HEADERS, PAUSED_BYTES),
+    None,
+], ids=["generic-json", "empty", "spaced-json", "extra-key", "other-code", "charset", "wrong-type",
+        "no-cache-control", "no-length", "encoded", "chunked", "truncated", "trailing-byte",
+        "status-500", "status-502", "lost-mid-body", "lost-response"])
+def test_lookalike_or_lost_intake_answer_stays_uncertain(r):
+    up = RecordingUpstream(r, error=r is None)
+    gw, log = gateway(up)
+    status, detail = send_to_gateway(gw, "POST", ROOT, CREATE)
+    assert status == 502 and "outcome unconfirmed" in detail["detail"]
+    assert log[-1]["decision"] == "mutation-outcome-unconfirmed" and len(up.requests) == 1
+    assert r is None or r.closed
