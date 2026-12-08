@@ -588,7 +588,7 @@ def predelete(approval, approval_sha, record, receipt, account, show, writer, no
 DELETE_HOLDS = [
     "predelete stops for any reason",
     "no named sole writer, or any other human or automated writer of this app not confirmed paused",
-    "anything happened to the app since predelete, or the delete is not run right after it",
+    "anything happened to the app since predelete, or more than 5 minutes would pass from checkedAtUtc to the delete",
     "the delete is not approved separately, or would use anything but the exact command in deleteCommand",
     "postdelete stops, or the app or its name reappears afterwards: investigate; never delete again",
 ]

@@ -171,7 +171,7 @@ is not clearance. Nothing in this build queries Entra. References:
 Every gate checks against an **approval record**, prepared **independently of Azure's what-if
 output**. Its values come from separate sources: the owner's own Entra sign-in for the object ID,
 reads of the existing environment and identity, the digest from a separately approved image build,
-and the owner's own public IP. Schema `v43-studio-owner-gateway-approval/1`:
+and the owner's own public IP. Schema `v43-studio-owner-gateway-approval/2`:
 
 | Field | Value |
 |---|---|
@@ -254,7 +254,15 @@ Nothing relies on the CLI's default subscription.
   (from the approval, equal to the pin), the deployment's `studioOrigin` (carried in the creation
   receipt), the app's ingress host in a fresh read-back, and the single entry the add plan would write.
   It also repeats the ownership test and requires `createdAt` to equal the receipt's. If any view is
-  missing or differs, **HOLD**: no redirect write, no sign-in. It does not change the redirect planner.
+  missing or differs, **HOLD**: no redirect write, no sign-in. It does not change the redirect planner,
+  and it **complements `check-unchanged`, never replaces it**: it checks only the plan's entry and body,
+  while the planner's own checks validate the whole plan.
+  **Timing:** the approval's domain is checked against the pin before anything is written, but the
+  environment's real domain is first seen in the deployment's `studioOrigin`. So a real domain that
+  differs from the pin is caught at `verify-created`, after the app exists, and the run then holds before any
+  redirect write or sign-in, and cleanup needs the separately approved deletion. To catch it earlier, read
+  `az containerapp env show --subscription <sub> -g rg-textvideo-r4-window -n cae-textvideo-priv
+  --query properties.defaultDomain -o tsv` during preflight evidence and compare it with the approval.
 - **`predelete <...> <sole-writer>`**, before deleting: the account context, the full payload test
   (resource ID, run tag, image, window, ingress, revision mode, startup), and `createdAt` **equal to
   the receipt's**. Anything else is not this run's app and must not be deleted. It prints a **deletion
@@ -287,7 +295,8 @@ Times are accepted with `Z`, an offset, or no zone (taken as UTC), with any frac
 and operations list. That confirms the field shapes and time formats (location spelling, `transport`
 case, `identitySettings`, `exposedPort`, `activeRevisionsMode`, how `command`/`args` appear
 when unset (absent, `null` or `[]` are accepted; anything else stops), that `ingress.fqdn` is present
-on the read-back, the deployment's `studioOrigin` output, the deployment's `mode`, parameter, output and
+on the read-back, the deployment's `studioOrigin` output, the what-if Create's `after` (confirm
+`ingress.fqdn` is absent there, or equals the approved host), the deployment's `mode`, parameter, output and
 `outputResources` shapes, and whether any operation without a target appears) and the new-resource
 `statusCode`. Every gate is written to stop if a real shape differs, not to guess.
 
@@ -326,8 +335,8 @@ automation, and no script calls Azure or deletes anything by itself.
   mode, startup override, account, or `createdAt` differs from the receipt);
 - there is no named sole writer, or any other human or automated writer of this app has not
   confirmed it will not touch the app until `postdelete` is recorded;
-- anything happened to the app after `predelete`, or step 2 would not run right after it (then run
-  step 1 again with a fresh read-back);
+- anything happened to the app after `predelete`, or more than 5 minutes would pass between the
+  deletion check's `checkedAtUtc` and step 2 (then run step 1 again with a fresh read-back);
 - the delete is not separately approved, or would use anything but the exact `deleteCommand`.
 
 **After the delete:** if `postdelete` stops, or the app or its name reappears, **investigate**. Do
