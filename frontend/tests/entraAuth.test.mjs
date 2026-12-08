@@ -4,7 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import {
-  LOCALHOST_REDIRECT, buildMsalConfig, createEntraAuth, getRedirectUri,
+  LOCALHOST_REDIRECT, STUDIO_OWNER_V43_ORIGIN, buildMsalConfig, createEntraAuth, getRedirectUri,
 } from '../src/entraAuthCore.ts'
 
 const CLIENT_ID = '00000000-0000-4000-8000-000000000001'
@@ -92,6 +92,13 @@ test('unregistered origins are rejected before any MSAL client exists', async ()
   for (const origin of [
     'https://localhost:5173', 'http://localhost:5174', 'http://evil.example',
     'https://turbo-halibut-g4pq966pxp5vf9wxw-5173.app.github.dev', 'null', '',
+    // Near misses of the 4.3 owner entry: scheme, port, trailing slash, case, suffix, sibling app.
+    'http://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io',
+    'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io:443',
+    'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io/',
+    'https://CA-TEXTVIDEO-STUDIO-OWNER-V43.livelystone-efc4330f.eastus.azurecontainerapps.io',
+    'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io.evil.example',
+    'https://ca-textvideo-api-priv.internal.livelystone-efc4330f.eastus.azurecontainerapps.io',
   ]) {
     assert.throws(() => getRedirectUri(origin), /Unregistered frontend origin/)
     const { auth, configs } = setup({ origin })
@@ -281,4 +288,14 @@ test('the real wiring is popup-only and never names persistent browser storage',
     assert.doesNotMatch(source, /\b(window\.)?(sessionStorage|localStorage)\s*\./)
     assert.doesNotMatch(source, /app\.github\.dev/)
   }
+})
+
+test('the 4.3 owner Studio entry redirects to exactly its own origin', () => {
+  const origin = 'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io'
+  assert.equal(STUDIO_OWNER_V43_ORIGIN, origin)
+  assert.equal(getRedirectUri(origin), origin)
+  const config = buildMsalConfig(CLIENT_ID, TENANT_ID, origin)
+  assert.equal(config.auth.redirectUri, origin)
+  assert.equal(config.auth.postLogoutRedirectUri, origin)
+  assert.deepEqual(config.cache, { cacheLocation: 'memoryStorage', storeAuthStateInCookie: false })
 })

@@ -184,7 +184,12 @@ def test_studio_api_role_is_not_widened_to_the_pilot_container():
         pytest.skip("infra/roles-private.bicep is not on this branch (A18 line)")
     roles = path.read_text()
     assert "oneclip-pilot" not in roles
-    assert "param videoContainerName string = 'videos'" in roles
+    # A18 v4.3 no longer reuses the older videos container. Check that the
+    # name is derived from the run and that the grant is scoped to that child.
+    assert "var windowContainerName = 'r4w-${runId}'" in roles
+    assert "name: windowContainerName" in roles
+    assert "scope: windowContainer" in roles
+    assert "'videos'" not in roles
 
 
 

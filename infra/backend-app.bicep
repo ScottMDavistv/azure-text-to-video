@@ -30,6 +30,9 @@ param apiClientId string = 'a5a09b74-aead-455f-9de7-9b844c8a8465'
 @allowed(['false', 'true'])
 param enableProjectRoutes string = 'false'
 
+@description('Pause all API mutations while restoring the route. Reads stay available for verification.')
+param studioIntakePaused bool = false
+
 @description('Release 3 one-clip intake route; default off. Effective only with project routes and an owner ID')
 @allowed(['false', 'true'])
 param enableOneClipIntake string = 'false'
@@ -122,6 +125,10 @@ resource backendApp 'Microsoft.App/containerApps@2024-03-01' = {
             {
               name: 'ALLOW_UNAUTHENTICATED_DEV'
               value: 'false'
+            }
+            {
+              name: 'STUDIO_INTAKE_PAUSED'
+              value: studioIntakePaused ? 'true' : 'false'
             }
             {
               name: 'AZURE_CLIENT_ID'

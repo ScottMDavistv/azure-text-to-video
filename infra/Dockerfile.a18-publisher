@@ -1,0 +1,14 @@
+# Build from the repository root, Linux amd64. Do not pass any credential as a build input.
+FROM python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY backend/worker-requirements.lock .
+RUN pip install --no-cache-dir --require-hashes --only-binary=:all: --no-deps -r worker-requirements.lock
+RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261127T000000Z bookworm main\n' > /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends skopeo=1.9.3+ds1-1+b10 \
+    && rm -rf /var/lib/apt/lists/*
+COPY --chmod=0444 scripts/v43_publisher_worker.py .
+USER 10001:10001
+ENTRYPOINT ["python", "/app/v43_publisher_worker.py"]

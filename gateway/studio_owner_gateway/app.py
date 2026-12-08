@@ -1,0 +1,329 @@
+"""ASGI application for the 4.3 owner-only Studio entry (read-only).
+
+Request handling, in order:
+
+1. Path hygiene (no encoded, dotted or doubled segments).
+2. ``/healthz`` and static Studio shell files: served without a session.
+3. ``/projects/...``:
+   a. any method other than GET is refused (405) before anything else;
+   b. no owner binding configured, or the window end has passed -> 503;
+   c. bearer token verified (tenant, issuer, audience, time, scope, Studio
+      client) -> 401/403/503;
+   d. token ``oid`` must equal the bound owner -> 403;
+   e. path must be one of the allowlisted read routes -> 404/400;
+   f. a project ID in the path must be the bound project -> 403;
+   g. forwarded to the one fixed upstream, which re-checks the app-user
+      mapping and project membership; its answer is held unless it is a
+      well-formed success or a known denial.
+
+Logs carry method, route name, status and a decision code only. Never a
+token, cookie, query, prompt or response body.
+"""
+
+import asyncio
+import http.client
+import json
+import os
+import re
+import sys
+import time
+
+from . import pins, routes
+from .config import load_owner_binding
+from .tokens import (KeysUnavailable, SigningKeys, TokenForbidden, TokenInvalid,
+                     bearer_from_header, verify_access_token)
+from .upstream import FixedUpstream, UpstreamUnavailable, UpstreamUnexpected
+
+CHUNK = 64 * 1024
+DENIAL_STATUSES = {401: "Sign in again.", 403: "Access denied.", 404: "Not found.",
+                   409: "Not available in this state.", 413: "Too large.",
+                   503: "Service unavailable."}
+SECURITY_HEADERS = (
+    (b"strict-transport-security", b"max-age=86400"),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"x-frame-options", b"DENY"),
+)
+HTML_CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+            "font-src 'self'; media-src 'self' blob:; "
+            "connect-src 'self' https://login.microsoftonline.com; "
+            "frame-src https://login.microsoftonline.com; base-uri 'none'; "
+            "form-action 'none'; frame-ancestors 'none'").encode()
+CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+                 ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml",
+                 ".txt": "text/plain; charset=utf-8", ".json": "application/json",
+                 ".png": "image/png", ".ico": "image/x-icon", ".woff2": "font/woff2"}
+_SAFE_SEGMENT = re.compile(r"[A-Za-z0-9._-]+\Z")
+_DIGITS = re.compile(r"[0-9]{1,10}\Z")
+_DISPOSITION = re.compile(r'inline; filename="[0-9a-f-]{36}\.mp4"\Z')
+
+
+def stdout_logger(record):
+    sys.stdout.write(json.dumps(record, sort_keys=True) + "\n")
+    sys.stdout.flush()
+
+
+def load_static(root):
+    """Map exact URL paths to (bytes, content type, cache policy). Read once."""
+    files = {}
+    if not root or not os.path.isdir(root):
+        return files
+    for base, dirs, names in os.walk(root, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if _SAFE_SEGMENT.match(d) and not d.startswith("."))
+        for name in sorted(names):
+            full = os.path.join(base, name)
+            if not _SAFE_SEGMENT.match(name) or name.startswith(".") or os.path.islink(full):
+                continue
+            ext = os.path.splitext(name)[1].lower()
+            if ext not in CONTENT_TYPES:
+                continue
+            rel = "/" + os.path.relpath(full, root).replace(os.sep, "/")
+            with open(full, "rb") as handle:
+                data = handle.read()
+            immutable = rel.startswith("/assets/")
+            files[rel] = (data, CONTENT_TYPES[ext],
+                          "public, max-age=31536000, immutable" if immutable else "no-store")
+    if "/index.html" in files:
+        files["/"] = files["/index.html"]
+    return files
+
+
+class OwnerGateway:
+    def __init__(self, *, environ=None, static_root=None, keys=None, upstream=None,
+                 logger=stdout_logger, clock=time.time):
+        environ = os.environ if environ is None else environ
+        self.binding = load_owner_binding(environ)
+        self.static = load_static(static_root if static_root is not None
+                                  else environ.get("STUDIO_STATIC_ROOT", "/app/static"))
+        self.keys = keys or SigningKeys()
+        self.upstream = upstream or FixedUpstream()
+        self.log = logger
+        self.clock = clock
+
+    # ---- ASGI entry -------------------------------------------------------
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            while True:
+                message = await receive()
+                if message["type"] == "lifespan.startup":
+                    await send({"type": "lifespan.startup.complete"})
+                elif message["type"] == "lifespan.shutdown":
+                    await send({"type": "lifespan.shutdown.complete"})
+                    return
+        if scope["type"] != "http":
+            return
+        started = time.monotonic()
+        method = scope.get("method", "")
+        route_name, status, decision = "none", 500, "error"
+        try:
+            route_name, status, decision = await self._handle(scope, receive, send, method)
+        finally:
+            self.log({"method": method[:10], "route": route_name, "status": status,
+                      "decision": decision, "ms": int((time.monotonic() - started) * 1000)})
+
+    async def _handle(self, scope, receive, send, method):
+        path = scope.get("path", "")
+        raw = scope.get("raw_path")
+        query = scope.get("query_string", b"")
+        if (not isinstance(path, str) or not path.startswith("/") or "//" in path
+                or "/./" in path or "/../" in path or path.endswith("/..") or path.endswith("/.")
+                or (raw is not None and raw != path.encode("ascii", "replace"))
+                or not path.isascii() or len(path) > 512 or len(query) > 128):
+            await self._deny(send, 400, "Bad request.")
+            return "invalid", 400, "path-refused"
+
+        if path == "/healthz":
+            if method != "GET":
+                await self._deny(send, 405, "Method not allowed.", allow=b"GET")
+                return "health", 405, "method-refused"
+            await self._plain(send, 200, b"ok", b"text/plain; charset=utf-8")
+            return "health", 200, "health"
+
+        if not routes.is_project_path(path):
+            return await self._static(send, method, path, query)
+
+        # 3a. Writes are closed regardless of identity.
+        if method not in routes.READ_METHODS:
+            await self._deny(send, 405, "Writes are closed in this build.", allow=b"GET")
+            return "projects", 405, "write-refused"
+        # 3b. Fail closed without an owner binding.
+        if self.binding is None:
+            await self._deny(send, 503, "Owner binding is not configured.")
+            return "projects", 503, "binding-missing"
+        if self.clock() >= self.binding.expires_at:
+            await self._deny(send, 503, "This temporary Studio entry has closed.")
+            return "projects", 503, "entry-expired"
+        headers = _headers(scope)
+        if headers is None:
+            await self._deny(send, 400, "Bad request.")
+            return "projects", 400, "header-refused"
+        if headers.get(b"content-length", b"0") != b"0" or b"transfer-encoding" in headers:
+            await self._deny(send, 400, "Request body not allowed.")
+            return "projects", 400, "body-refused"
+        # 3c. Token.
+        try:
+            raw_auth = headers.get(b"authorization")
+            bearer = bearer_from_header(raw_auth.decode("latin-1") if raw_auth is not None else None)
+            claims = await asyncio.to_thread(verify_access_token, bearer, self.keys)
+        except TokenInvalid:
+            await self._deny(send, 401, "Sign in again.", authenticate=True)
+            return "projects", 401, "token-invalid"
+        except TokenForbidden:
+            await self._deny(send, 403, "Access denied.")
+            return "projects", 403, "token-forbidden"
+        except KeysUnavailable:
+            await self._deny(send, 503, "Sign-in check unavailable.")
+            return "projects", 503, "keys-unavailable"
+        # 3d. Owner.
+        if claims.get("oid") != self.binding.object_id or claims.get("tid") != pins.TENANT_ID:
+            await self._deny(send, 403, "Access denied.")
+            return "projects", 403, "not-owner"
+        # 3e. Route.
+        query_text = query.decode("ascii", "replace")
+        try:
+            route, project = routes.match(method, path, query_text)
+        except routes.RouteRefused as refused:
+            await self._deny(send, refused.status, "Not available." if refused.status == 404 else "Bad request.")
+            return "projects", refused.status, "route-refused"
+        # 3f. Project binding.
+        if route.project_bound and project != self.binding.project_id:
+            await self._deny(send, 403, "Access denied.")
+            return route.name, 403, "project-not-bound"
+        # 3g. Forward.
+        target = path + ("?" + query_text if query_text else "")
+        accept = "video/mp4" if route.kind == "video" else "application/json"
+        return await self._forward(send, route, target, bearer, accept)
+
+    # ---- forwarding -------------------------------------------------------
+    async def _forward(self, send, route, target, bearer, accept):
+        try:
+            response = await asyncio.to_thread(self.upstream.get, target, bearer, accept)
+        except UpstreamUnavailable:
+            await self._deny(send, 503, "Studio API unavailable; nothing was changed.")
+            return route.name, 503, "upstream-unavailable"
+        except UpstreamUnexpected:
+            await self._deny(send, 502, "Unexpected Studio API response; held.")
+            return route.name, 502, "upstream-unexpected"
+        try:
+            if response.status in DENIAL_STATUSES:
+                await self._deny(send, response.status, DENIAL_STATUSES[response.status],
+                                 authenticate=response.status == 401)
+                return route.name, response.status, "upstream-denied"
+            if response.status != 200 or response.headers.get("transfer-encoding") \
+                    or response.headers.get("content-encoding") or "location" in response.headers:
+                await self._deny(send, 502, "Unexpected Studio API response; held.")
+                return route.name, 502, "upstream-unexpected"
+            if route.kind == "json":
+                return await self._forward_json(send, route, response)
+            return await self._forward_video(send, route, response)
+        finally:
+            await asyncio.to_thread(response.close)
+
+    async def _forward_json(self, send, route, response):
+        ctype = response.headers.get("content-type", "")
+        if ctype.split(";")[0].strip().lower() != "application/json":
+            await self._deny(send, 502, "Unexpected Studio API response; held.")
+            return route.name, 502, "upstream-unexpected"
+        declared = response.headers.get("content-length")
+        try:
+            body = await asyncio.to_thread(response.read, pins.MAX_JSON_BYTES + 1)
+        except (OSError, http.client.HTTPException):
+            await self._deny(send, 503, "Studio API unavailable; nothing was changed.")
+            return route.name, 503, "upstream-unavailable"
+        if (len(body) > pins.MAX_JSON_BYTES or
+                (declared is not None and (not _DIGITS.match(declared) or int(declared) != len(body)))):
+            await self._deny(send, 502, "Unexpected Studio API response; held.")
+            return route.name, 502, "upstream-unexpected"
+        try:
+            document = json.loads(body)
+        except ValueError:
+            await self._deny(send, 502, "Unexpected Studio API response; held.")
+            return route.name, 502, "upstream-unexpected"
+        if route.name == "studio-projects":
+            # Show only the bound project; other owned projects stay invisible here.
+            projects = document.get("projects") if isinstance(document, dict) else None
+            if not isinstance(projects, list) or not all(isinstance(p, dict) for p in projects):
+                await self._deny(send, 502, "Unexpected Studio API response; held.")
+                return route.name, 502, "upstream-unexpected"
+            body = json.dumps({"projects": [p for p in projects
+                                            if p.get("id") == self.binding.project_id]}).encode()
+        await self._plain(send, 200, body, b"application/json", cache=b"private, no-store")
+        return route.name, 200, "forwarded"
+
+    async def _forward_video(self, send, route, response):
+        declared = response.headers.get("content-length", "")
+        ctype = response.headers.get("content-type", "")
+        disposition = response.headers.get("content-disposition")
+        if (ctype.strip().lower() != "video/mp4" or not _DIGITS.match(declared) or
+                not 0 < int(declared) <= pins.MAX_VIDEO_BYTES or
+                (disposition is not None and not _DISPOSITION.match(disposition))):
+            await self._deny(send, 502, "Unexpected Studio API response; held.")
+            return route.name, 502, "upstream-unexpected"
+        length = int(declared)
+        headers = [(b"content-type", b"video/mp4"), (b"content-length", declared.encode()),
+                   (b"cache-control", b"private, no-store"), (b"accept-ranges", b"none"),
+                   *SECURITY_HEADERS]
+        if disposition:
+            headers.append((b"content-disposition", disposition.encode()))
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
+        total = 0
+        while True:
+            try:
+                chunk = await asyncio.to_thread(response.read, min(CHUNK, length - total + 1))
+            except (OSError, http.client.HTTPException):
+                chunk = None
+            if chunk is None or (not chunk and total != length) or total + len(chunk) > length:
+                # Headers are gone; close without completing so the client sees a broken body.
+                raise ConnectionAbortedError("video length mismatch")
+            if not chunk:
+                break
+            total += len(chunk)
+            await send({"type": "http.response.body", "body": chunk, "more_body": True})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        return route.name, 200, "forwarded"
+
+    # ---- static and helpers ----------------------------------------------
+    async def _static(self, send, method, path, query):
+        if method not in ("GET", "HEAD"):
+            await self._deny(send, 405, "Method not allowed.", allow=b"GET, HEAD")
+            return "static", 405, "method-refused"
+        entry = self.static.get(path)
+        if entry is None:
+            await self._deny(send, 404, "Not found.")
+            return "static", 404, "static-missing"
+        data, ctype, cache = entry
+        extra = [(b"content-security-policy", HTML_CSP)] if ctype.startswith("text/html") else []
+        await self._plain(send, 200, b"" if method == "HEAD" else data, ctype.encode(),
+                          cache=cache.encode(), extra=extra, length=len(data))
+        return "static", 200, "static"
+
+    async def _plain(self, send, status, body, ctype, *, cache=b"no-store", extra=(), length=None):
+        headers = [(b"content-type", ctype), (b"content-length", str(len(body) if length is None else length).encode()),
+                   (b"cache-control", cache), *SECURITY_HEADERS, *extra]
+        await send({"type": "http.response.start", "status": status, "headers": headers})
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+    async def _deny(self, send, status, detail, *, allow=None, authenticate=False):
+        body = json.dumps({"detail": detail}).encode()
+        extra = []
+        if allow:
+            extra.append((b"allow", allow))
+        if authenticate:
+            extra.append((b"www-authenticate", b"Bearer"))
+        await self._plain(send, status, body, b"application/json", extra=extra)
+
+
+def _headers(scope):
+    """Lowercase header map; None if a security-relevant header repeats."""
+    found = {}
+    for name, value in scope.get("headers", []):
+        key = name.lower()
+        if key in found and key in (b"authorization", b"content-length", b"transfer-encoding"):
+            return None
+        found[key] = value
+    return found
+
+
+def create_app():
+    """Entry point for uvicorn --factory."""
+    return OwnerGateway()

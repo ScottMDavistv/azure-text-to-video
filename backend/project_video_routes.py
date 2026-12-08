@@ -17,6 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, Strict
 from project_access import Action, AccessDenied
 from project_oidc import KeyDependencyError, ProjectIdentityError, ProjectScopeDenied, verify_project_token
 from project_security import require_project_role
+from project_models import ProjectRole, ProjectStatus, validate_id
+from project_store import get_project, get_membership_role
 from storage import get_jobs_table_client
 from video_routes import downloads_enabled, get_video_resource, MAX_DELIVERY_BYTES
 import studio_one_clip as studio
@@ -297,6 +299,47 @@ def get_context(project_id, authorization, action):
         raise HTTPException(403, "Project access denied") from None
     require_studio_owner(role)
     return table, actor
+
+
+@router.get("/studio-projects")
+def list_studio_projects(response: HTTPResponse, authorization: str | None = Header(default=None)):
+    """Read-only owner project discovery; the same membership gate still applies to actions."""
+    if not journey_enabled() or os.getenv("ENABLE_STUDIO_PROJECT_PICKER") != "true":
+        raise HTTPException(503, "Studio project selection is disabled")
+    try:
+        table = get_jobs_table_client()
+        actor = verified_actor(table, authorization)
+        if not actor.authenticated:
+            raise HTTPException(403, "Verified Studio identity required")
+        member_key = f"member:{validate_id(actor.user_id)}"
+        prefix = "project-members:"
+        pages = table.query_entities(
+            query_filter="PartitionKey ge @prefix and PartitionKey lt @end and RowKey eq @member",
+            parameters={"prefix": prefix, "end": "project-members;", "member": member_key},
+            select=["PartitionKey", "RowKey"], results_per_page=100,
+        ).by_page()
+        found, seen = [], set()
+        for page_no, page in enumerate(pages, 1):
+            if page_no > 10:
+                raise ValueError("Incomplete membership listing")
+            for row in page:
+                partition = row.get("PartitionKey")
+                if row.get("RowKey") != member_key or not isinstance(partition, str) or not partition.startswith(prefix):
+                    raise ValueError("Unexpected membership listing")
+                pid = validate_id(partition[len(prefix):])
+                if pid in seen or len(seen) >= 100:
+                    raise ValueError("Ambiguous or oversized membership listing")
+                seen.add(pid)
+                project = get_project(table, pid)
+                if (project is not None and project.project_id == pid and project.status is ProjectStatus.ACTIVE
+                        and get_membership_role(table, pid, actor.user_id) is ProjectRole.OWNER):
+                    found.append({"id": pid, "name": project.name})
+            if pages.continuation_token is None:
+                response.headers["Cache-Control"] = "private, no-store"
+                return {"projects": sorted(found, key=lambda item: item["id"])}
+        raise ValueError("Incomplete membership listing")
+    except (AzureError, ValueError, KeyError, TypeError):
+        raise HTTPException(503, "Studio project list unavailable") from None
 
 def response_job(job):
     response = {
