@@ -1,0 +1,296 @@
+"""Offline durable Studio contract tests. All requests use synthetic identities."""
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from studio_owner_gateway import pins, tokens
+from studio_owner_gateway.app import OwnerGateway
+from studio_owner_gateway.upstream import UpstreamUnavailable
+from studio_durable_gateway import app
+from test_owner_gateway import (
+    OWNER, OTHER, PROJECT, JOB, FakeResponse, make_token, JWK,
+)
+
+MODE = {app.MODE_KEY: app.SYNTHETIC,
+        "STUDIO_OWNER_ENTRA_OBJECT_ID": OWNER, "STUDIO_OWNER_PROJECT_ID": PROJECT}
+ROOT = f"/projects/{PROJECT}/jobs"
+OP = "00000000-0000-4000-8000-000000000111"
+CREATE = {"operation_id": OP, "prompt": "Fixture"}
+REVISE = {"profile": "synthetic-300s", "duration_s": 300, "prompt": "Fixture", "expected_draft_version": 1}
+CONFIRM = {"profile": "synthetic-300s", "duration_s": 300, "estimated_cents": 0,
+           "draft_version": 1, "prompt_sha256": "a" * 64}
+ORIGIN = (b"origin", pins.STUDIO_ORIGIN.encode())
+STEP = [
+    ("POST", ROOT, CREATE, 201, "draft"),
+    ("PUT", f"{ROOT}/{JOB}/draft", REVISE, 200, "draft"),
+    ("POST", f"{ROOT}/{JOB}/confirm", CONFIRM, 200, "created"),
+    ("POST", f"{ROOT}/{JOB}/queue", None, 200, "queued"),
+]
+
+
+class RecordingUpstream:
+    def __init__(self, response, error=False):
+        self.response = response
+        self.error = error
+        self.requests = []
+
+    def mutate(self, method, path, bearer, body):
+        self.requests.append((method, path, bearer, body))
+        if self.error:
+            raise UpstreamUnavailable("must not escape")
+        return self.response
+
+    def get(self, path, bearer, accept):
+        self.requests.append(("GET", path, bearer, accept))
+        return self.response
+
+
+def response(status, document, headers=None):
+    data = json.dumps(document).encode()
+    return FakeResponse(status, {"content-type": "application/json", "content-length": str(len(data)),
+                                 **(headers or {})}, data)
+
+
+def job(status, **kwargs):
+    return {"job_id": JOB, "status": status, "prompt": "Fixture", "created_at": "2026-12-08T00:00:00Z",
+            "profile": "synthetic-300s", "duration_s": 300, "estimated_cents": 0,
+            "prompt_sha256": "a" * 64, "draft_version": 1, **kwargs}
+
+
+def send_to_gateway(gateway, method, path, document=None, *, token=True, headers=None,
+                    query=b"", raw_path=None, raw_body=None, events=None, origin=ORIGIN):
+    raw = (json.dumps(document).encode() if document is not None else b"") if raw_body is None else raw_body
+    h = []
+    if token:
+        h.append((b"authorization", ("Bearer " + (make_token() if token is True else token)).encode()))
+    if origin:
+        h.append(origin)
+    if headers is None:
+        h.append((b"content-length", str(len(raw)).encode()))
+        if document is not None or raw_body is not None:
+            h.append((b"content-type", b"application/json"))
+    else:
+        h.extend(headers)
+    scope = {"type": "http", "method": method, "path": path,
+             "raw_path": path.encode() if raw_path is None else raw_path,
+             "query_string": query, "headers": h}
+    queue = iter([{"type": "http.request", "body": raw, "more_body": False}] if events is None else events)
+    sent = []
+
+    async def recv():
+        return next(queue)
+
+    async def capture(event):
+        sent.append(event)
+
+    asyncio.run(gateway(scope, recv, capture))
+    first = next(x for x in sent if x["type"] == "http.response.start")
+    body = b"".join(x.get("body", b"") for x in sent if x["type"] == "http.response.body")
+    return first["status"], json.loads(body)
+
+
+def gateway(upstream, env=MODE):
+    log = []
+    return app.DurableOwnerGateway(environ=env, keys=tokens.SigningKeys(fetcher=lambda: {"keys": [JWK]}), upstream=upstream, logger=log.append), log
+
+
+@pytest.mark.parametrize("method,path,body,status,expected", STEP)
+def test_exact_owner_synthetic_actions_forward_once(method, path, body, status, expected):
+    original = {"job_id": JOB, "status": "queued", "dispatched": True} if body is None else job(expected)
+    r = response(status, {**original, "unrecognized": "never surfaced"})
+    up = RecordingUpstream(r)
+    gw, log = gateway(up)
+    got_status, result = send_to_gateway(gw, method, path, body)
+    assert (got_status, result) == (status, original)
+    assert len(up.requests) == 1 and up.requests[0][:2] == (method, path)
+    assert up.requests[0][3] == (json.dumps(body).encode() if body is not None else b"")
+    text = str(log)
+    assert r.closed and log[0]["decision"] == "mutation-confirmed"
+    assert "Fixture" not in text and up.requests[0][2] not in text and JOB not in text
+
+
+@pytest.mark.parametrize("env", [
+    {}, {**MODE, app.MODE_KEY: "owner-reads"}, {**MODE, app.MODE_KEY: "OWNER-SYNTHETIC"},
+    {**MODE, "STUDIO_ENTRY_EXPIRES_UTC": "2026-12-08T00:00:00Z"},
+    {**MODE, "STUDIO_OWNER_ENTRA_OBJECT_ID": "00000000-0000-0000-0000-000000000000"},
+])
+def test_other_modes_and_incomplete_bindings_refuse_all_writes(env):
+    up = RecordingUpstream(response(201, job("draft")))
+    gw, _ = gateway(up, env)
+    assert send_to_gateway(gw, "POST", ROOT, CREATE)[0] == 405
+    assert not up.requests
+
+
+def test_old_factory_still_ignores_durable_switch():
+    up = RecordingUpstream(response(201, job("draft")))
+    gw = OwnerGateway(environ=MODE, keys=tokens.SigningKeys(fetcher=lambda: {"keys": [JWK]}), upstream=up, logger=lambda x: None)
+    assert send_to_gateway(gw, "POST", ROOT, CREATE)[0] == 405
+    assert not up.requests
+
+
+@pytest.mark.parametrize("mode", ["owner-reads", "owner-synthetic"])
+def test_durable_mode_retains_existing_protected_reads_and_project_filter(mode):
+    winner = {"id": PROJECT, "name": "allowed fixture"}
+    up = RecordingUpstream(response(200, {"projects": [{"id": OTHER}, winner]}))
+    gw, _ = gateway(up, {**MODE, app.MODE_KEY: mode})
+    assert send_to_gateway(gw, "GET", "/projects/studio-projects") == (200, {"projects": [winner]})
+    assert len(up.requests) == 1
+
+
+@pytest.mark.parametrize("token,status", [
+    (None, 401), ("malformed", 401), (make_token(oid=OTHER), 403),
+    (make_token(azp=OTHER), 403), (make_token(scp="other"), 403),
+])
+def test_mutations_require_studio_owner_token(token,status):
+    up = RecordingUpstream(None)
+    gw, _ = gateway(up)
+    assert send_to_gateway(gw, "POST", ROOT, CREATE, token=token)[0] == status
+    assert not up.requests
+
+
+@pytest.mark.parametrize("method,path,keyword,status", [
+    ("POST", f"/projects/{OTHER}/jobs", {}, 403),
+    ("POST", f"/projects/{PROJECT}/studio-admin/jobs/{JOB}/settlement", {}, 405),
+    ("POST", f"/projects/{PROJECT}/estimates", {}, 405),
+    ("DELETE", f"{ROOT}/{JOB}", {}, 405),
+    ("PATCH", f"{ROOT}/{JOB}/draft", {}, 405),
+    ("POST", f"{ROOT}/{JOB}/video", {}, 405),
+    ("POST", ROOT, {"raw_path": f"{ROOT[:-1]}%73".encode()}, 400),
+    ("POST", ROOT, {"query": b"anything=yes"}, 400),
+    ("POST", ROOT, {"origin": (b"origin", b"https://other.example")}, 403),
+    ("POST", ROOT, {"origin": None}, 403),
+    ("POST", ROOT, {"headers": [ORIGIN, (b"content-type", b"application/json")]}, 403),
+    ("POST", ROOT, {"headers": [(b"sec-fetch-site", b"cross-site")]}, 403),
+    ("POST", ROOT, {"headers": [(b"transfer-encoding", b"chunked")]}, 403),
+    ("POST", ROOT, {"headers": [(b"content-length", b"999999")]}, 413),
+    ("POST", ROOT, {"headers": [(b"content-length", b"2"), (b"content-type", b"application/json")]}, 422),
+])
+def test_mismatched_route_origin_or_headers_are_refused(method,path,keyword,status):
+    up = RecordingUpstream(None)
+    gw, _ = gateway(up)
+    assert send_to_gateway(gw, method, path, CREATE, **keyword)[0] == status
+    assert not up.requests
+
+
+@pytest.mark.parametrize("method,path,doc,raw", [
+    ("POST", ROOT, {**CREATE, "profile": "wan26-single-5s-720p-v1"}, None),
+    ("POST", ROOT, {**CREATE, "confirm_duplicate": True}, None),
+    ("POST", ROOT, {"prompt": "No replay key"}, None),
+    ("POST", ROOT, None, b'{"prompt":"one","prompt":"two","operation_id":"not-sent"}'),
+    ("POST", ROOT, None, b'{"prompt":NaN}'),
+    ("POST", ROOT, None, b'[]'),
+    ("POST", f"{ROOT}/{JOB}/confirm", {**CONFIRM, "estimated_cents": 1}, None),
+    ("POST", f"{ROOT}/{JOB}/confirm", {**CONFIRM, "estimated_cents": False}, None),
+    ("PUT", f"{ROOT}/{JOB}/draft", {**REVISE, "duration_s": 5}, None),
+    ("PUT", f"{ROOT}/{JOB}/draft", {**REVISE, "expected_draft_version": 0}, None),
+    ("POST", f"{ROOT}/{JOB}/queue", {"extra": True}, None),
+])
+def test_bad_or_paid_payload_never_reaches_upstream(method,path,doc,raw):
+    up = RecordingUpstream(None)
+    gw, _ = gateway(up)
+    assert send_to_gateway(gw, method, path, doc, raw_body=raw)[0] in {413, 422}
+    assert not up.requests
+
+
+def test_body_free_queue_cannot_hide_streamed_bytes():
+    up = RecordingUpstream(None)
+    gw, _ = gateway(up)
+    assert send_to_gateway(gw, "POST", f"{ROOT}/{JOB}/queue", headers=[],
+                           events=[{"type": "http.request", "body": b"false"}])[0] == 422
+    assert not up.requests
+
+
+def test_body_event_bound_and_disconnect():
+    event = {"type": "http.request", "body": b"", "more_body": True}
+    for events in ([event] * app.MAX_CHUNKS, [{"type": "http.disconnect"}]):
+        up = RecordingUpstream(None)
+        gw, _ = gateway(up)
+        assert send_to_gateway(gw, "POST", ROOT, CREATE, events=events)[0] == 422
+        assert not up.requests
+
+
+@pytest.mark.parametrize("r,error", [
+    (None, True), (response(307, {}, {"location": "https://elsewhere.example"}), False),
+    (response(503, {"detail": "never surface"}), False),
+    (response(201, job("draft", estimated_cents=1)), False),
+    (response(201, job("draft"), {"content-length": "1"}), False),
+])
+def test_ambiguous_mutations_never_retry_or_report_nothing_written(r, error):
+    up = RecordingUpstream(r, error)
+    gw, l = gateway(up)
+    status, detail = send_to_gateway(gw, "POST", ROOT, CREATE)
+    assert status == 502 and "outcome unconfirmed" in detail["detail"]
+    assert l[-1]["decision"] == "mutation-outcome-unconfirmed" and len(up.requests) == 1
+    assert r is None or r.closed
+
+
+def test_wrong_job_id_in_queue_response_is_held():
+    up = RecordingUpstream(response(200, {"job_id": OTHER, "status": "queued"}))
+    gw, _ = gateway(up)
+    assert send_to_gateway(gw, "POST", f"{ROOT}/{JOB}/queue")[0] == 502
+    assert len(up.requests) == 1
+
+
+def test_valid_conflict_discloses_only_safe_fields():
+    detail = {"code": "duplicate_recent_prompt", "job_id": JOB, "seconds_ago": 7, "window_seconds": 60}
+    up = RecordingUpstream(response(409, {"detail": {**detail, "sensitive": "do not send"}}))
+    gw, _ = gateway(up)
+    assert send_to_gateway(gw, "POST", ROOT, CREATE) == (409, {"detail": detail})
+
+
+def test_pinned_mutation_transport_does_not_forward_browser_headers():
+    class Incoming:
+        status = 201
+
+        def getheaders(self):
+            return [("Content-Type", "application/json")]
+
+        def read(self, size):
+            return b"{}"
+
+    class Connection:
+        def __init__(self):
+            self.calls = []
+            self.closed = False
+
+        def request(self, method, path, *, body, headers):
+            self.calls.append((method, path, body, headers))
+
+        def getresponse(self):
+            return Incoming()
+
+        def close(self):
+            self.closed = True
+
+    conn = Connection()
+    u = app.DurableUpstream(connection_factory=lambda: conn)
+    payload = json.dumps(CREATE).encode()
+    r = u.mutate("POST", ROOT, "opaque", payload)
+    assert r.status == 201 and len(conn.calls) == 1
+    method, path, body, headers = conn.calls[0]
+    assert (method, path, body) == ("POST", ROOT, payload)
+    assert headers == {"Host": pins.UPSTREAM_HOST, "Authorization": "Bearer opaque",
+                       "Accept": "application/json", "User-Agent": "vr43-owner-gateway",
+                       "Connection": "close", "Content-Length": str(len(body)),
+                       "Content-Type": "application/json"}
+    r.close()
+    assert conn.closed
+
+
+def test_templates_default_to_closed_and_bind_durable_mode_explicitly():
+    repo = Path(__file__).resolve().parents[2]
+    api = (repo / "infra/a18-api.bicep").read_text()
+    ingress = (repo / "infra/v43-studio-durable-owner-gateway.bicep").read_text()
+    assert "param privateOwnerGateway bool = false" in api
+    assert "param intakePaused bool = true" in api
+    assert "var gatewayOnly = privateOwnerGateway && !publishOwnerRoute && empty(ownerIngressIp)" in api
+    assert "var ingressAllowed = publishOwnerRoute && ownerIpOk && !privateOwnerGateway" in api
+    assert "var effectiveIntakePaused = intakePaused || !(gatewayOnly || ingressAllowed)" in api
+    assert "external: ingressAllowed" in api
+    assert "{ name: 'ENABLE_PAID_FAL_WORKER', value: 'false' }" in api
+    assert "param syntheticSubmission bool = false" in ingress
+    assert "syntheticSubmission ? 'owner-synthetic' : 'owner-reads'" in ingress
+    assert "lifecycle: 'None'" in ingress
+    assert "roleAssignments" not in ingress and "STUDIO_ENTRY_EXPIRES_UTC" not in ingress

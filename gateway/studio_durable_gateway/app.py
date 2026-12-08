@@ -1,0 +1,321 @@
+"""Durable owner-only Studio, separate from the temporary read-only factory.
+
+A deployment must explicitly select its mode. The private API separately
+enforces intake, ownership and synthetic dispatch. This gateway never starts
+the worker, follows a redirect, retries a mutation, or logs a request body.
+"""
+import asyncio
+from dataclasses import dataclass
+import http.client
+import json
+import re
+
+from studio_owner_gateway import pins, routes
+from studio_owner_gateway.app import OwnerGateway
+from studio_owner_gateway.config import OwnerBinding, canonical_uuid
+from studio_owner_gateway.tokens import (
+    KeysUnavailable, TokenForbidden, TokenInvalid, bearer_from_header, verify_access_token,
+)
+from studio_owner_gateway.upstream import (
+    FixedUpstream, UpstreamResponse, UpstreamUnavailable, UpstreamUnexpected,
+    build_request_headers,
+)
+
+MODE_KEY = "STUDIO_DURABLE_MODE"
+SHUT = "owner-reads"
+SYNTHETIC = "owner-synthetic"
+PROFILE = "synthetic-300s"
+MAX_INPUT = 16 * 1024
+MAX_CHUNKS = 64
+BODY_TIMEOUT = 5
+SHA = re.compile(r"[0-9a-f]{64}\Z")
+ID = routes.UUID_RE
+MUTATIONS = (
+    ("POST", re.compile(rf"/projects/(?P<project>{ID})/jobs\Z"), "create", 201),
+    ("PUT", re.compile(rf"/projects/(?P<project>{ID})/jobs/(?P<job>{ID})/draft\Z"), "revise", 200),
+    ("POST", re.compile(rf"/projects/(?P<project>{ID})/jobs/(?P<job>{ID})/confirm\Z"), "confirm", 200),
+    ("POST", re.compile(rf"/projects/(?P<project>{ID})/jobs/(?P<job>{ID})/queue\Z"), "queue", 200),
+)
+STATES = frozenset({"draft", "created", "queued", "processing", "completed", "failed", "cancelled"})
+SIGNED_HEADERS = frozenset({
+    b"authorization", b"origin", b"content-length", b"content-type",
+    b"transfer-encoding", b"content-encoding", b"sec-fetch-site",
+})
+RESPONSE_HEADERS = frozenset({"content-type", "content-length", "content-encoding",
+                              "transfer-encoding", "location"})
+JOB_FIELDS = ("job_id", "status", "prompt", "created_at", "profile", "duration_s",
+              "estimated_cents", "prompt_sha256", "draft_version")
+
+
+@dataclass(frozen=True)
+class Mutation:
+    name: str
+    project: str
+    job: str | None
+    status: int
+
+
+def _mutation(method, path):
+    for verb, pattern, name, status in MUTATIONS:
+        match = pattern.fullmatch(path) if method == verb else None
+        if match:
+            return Mutation(name, match["project"], match.groupdict().get("job"), status)
+    return None
+
+
+def _durable_binding(environ):
+    mode = environ.get(MODE_KEY)
+    oid = canonical_uuid(environ.get("STUDIO_OWNER_ENTRA_OBJECT_ID"))
+    pid = canonical_uuid(environ.get("STUDIO_OWNER_PROJECT_ID"))
+    nil = "00000000-0000-0000-0000-000000000000"
+    # A temporary launch must never silently become durable.
+    if (mode not in {SHUT, SYNTHETIC} or not oid or not pid or nil in (oid, pid)
+            or "STUDIO_ENTRY_EXPIRES_UTC" in environ):
+        return None, None
+    # This deliberately has no window expiry. Short-lived Entra tokens,
+    # the gateway mode and the API's independent intake gate still apply.
+    return mode, OwnerBinding(oid, pid, float("inf"))
+
+
+def _header_map(scope):
+    headers = {}
+    for name, value in scope.get("headers", []):
+        name = name.lower()
+        if name in headers and name in SIGNED_HEADERS:
+            return None
+        headers[name] = value
+    return headers
+
+
+def _unique(pairs):
+    d = {}
+    for key, val in pairs:
+        if key in d:
+            raise ValueError("duplicate key")
+        d[key] = val
+    return d
+
+
+def _bad_constant(_value):
+    raise ValueError("nonstandard JSON")
+
+
+def _json_object(raw):
+    obj = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_bad_constant)
+    if not isinstance(obj, dict):
+        raise ValueError("object required")
+    return obj
+
+
+def _prompt(value):
+    return isinstance(value, str) and 1 <= len(value) <= 2000 and bool(value.strip())
+
+
+def _natural(n):
+    return type(n) is int and 1 <= n < 2**53
+
+
+def _plan(d):
+    return d.get("profile") == PROFILE and type(d.get("duration_s")) is int and d["duration_s"] == 300
+
+
+def _payload_ok(route, d):
+    keys = set(d)
+    if route == "create":
+        return ({"prompt", "operation_id"} <= keys <= {"prompt", "operation_id", "confirm_duplicate"}
+                and _prompt(d.get("prompt")) and bool(canonical_uuid(d.get("operation_id")))
+                and d.get("confirm_duplicate", False) is False)
+    if route == "revise":
+        return (keys == {"prompt", "profile", "duration_s", "expected_draft_version"}
+                and _prompt(d.get("prompt")) and _plan(d) and _natural(d.get("expected_draft_version")))
+    if route == "confirm":
+        return (keys == {"prompt_sha256", "profile", "duration_s", "estimated_cents", "draft_version"}
+                and isinstance(d.get("prompt_sha256"), str) and bool(SHA.fullmatch(d["prompt_sha256"]))
+                and _plan(d) and type(d.get("estimated_cents")) is int and d["estimated_cents"] == 0
+                and _natural(d.get("draft_version")))
+    return False
+
+
+async def _read_body(receive, declared, limit):
+    data = bytearray()
+    async with asyncio.timeout(BODY_TIMEOUT):
+        for _ in range(MAX_CHUNKS):
+            event = await receive()
+            chunk = event.get("body", b"")
+            if event.get("type") != "http.request" or not isinstance(chunk, bytes):
+                raise ValueError("unexpected request event")
+            if len(data) + len(chunk) > limit or (declared is not None and len(data) + len(chunk) > declared):
+                raise ValueError("body over limit")
+            data.extend(chunk)
+            if not event.get("more_body", False):
+                if declared is not None and len(data) != declared:
+                    raise ValueError("incorrect length")
+                return bytes(data)
+    raise ValueError("too many body events")
+
+
+class DurableUpstream(FixedUpstream):
+    """Only the four mutation shapes, on the same single pinned TLS target."""
+
+    def mutate(self, method, path, bearer, body):
+        spec = _mutation(method, path)
+        if spec is None or len(body) > MAX_INPUT or (bool(body) != (spec.name != "queue")):
+            raise UpstreamUnexpected("invalid mutation")
+        headers = build_request_headers(bearer, "application/json")
+        headers["Content-Length"] = str(len(body))
+        if body:
+            headers["Content-Type"] = "application/json"
+        conn = self._factory()
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            response = conn.getresponse()
+            found = {}
+            for key, val in response.getheaders():
+                key = key.lower()
+                if key in found and key in RESPONSE_HEADERS:
+                    raise UpstreamUnexpected("duplicate response header")
+                found[key] = val
+            return UpstreamResponse(response.status, found, response.read, conn.close)
+        except (OSError, http.client.HTTPException, UpstreamUnexpected):
+            conn.close()
+            raise UpstreamUnavailable("mutation outcome unconfirmed") from None
+
+
+def _response_object(response):
+    if (response.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json"
+            or any(key in response.headers for key in ("content-encoding", "transfer-encoding", "location"))):
+        raise ValueError("unexpected response headers")
+    declared = response.headers.get("content-length")
+    if declared is not None and (not re.fullmatch(r"[0-9]{1,7}", declared) or int(declared) > pins.MAX_JSON_BYTES):
+        raise ValueError("unexpected response length")
+    raw = response.read(pins.MAX_JSON_BYTES + 1)
+    if len(raw) > pins.MAX_JSON_BYTES or (declared is not None and int(declared) != len(raw)):
+        raise ValueError("mismatched response length")
+    return _json_object(raw)
+
+
+def _known_conflict(doc):
+    detail = doc.get("detail")
+    if not isinstance(detail, dict):
+        return {"detail": "Job state changed; check the existing job."}
+    code = detail.get("code")
+    if code == "duplicate_check_contention":
+        return {"detail": {"code": code}}
+    seconds = detail.get("seconds_ago")
+    if (code == "duplicate_recent_prompt" and canonical_uuid(detail.get("job_id"))
+            and type(seconds) is int and 0 <= seconds < 60
+            and type(detail.get("window_seconds")) is int and detail["window_seconds"] == 60):
+        return {"detail": {k: detail[k] for k in ("code", "job_id", "seconds_ago", "window_seconds")}}
+    return {"detail": "Job state changed; check the existing job."}
+
+
+def _mutation_receipt(spec, doc):
+    jid = canonical_uuid(doc.get("job_id"))
+    if not jid or (spec.job is not None and jid != spec.job):
+        raise ValueError("unexpected job identity")
+    if spec.name == "queue":
+        if doc.get("status") != "queued" or ("dispatched" in doc and type(doc["dispatched"]) is not bool):
+            raise ValueError("unexpected queue state")
+        return {k: doc[k] for k in ("job_id", "status", "dispatched") if k in doc}
+    permitted = {"revise": {"draft"}, "confirm": {"created"}}.get(spec.name, STATES)
+    if (not isinstance(doc.get("status"), str) or doc["status"] not in permitted
+            or not _prompt(doc.get("prompt")) or not isinstance(doc.get("created_at"), str)
+            or not _plan(doc) or type(doc.get("estimated_cents")) is not int or doc["estimated_cents"] != 0
+            or not _natural(doc.get("draft_version")) or not isinstance(doc.get("prompt_sha256"), str)
+            or not SHA.fullmatch(doc["prompt_sha256"])):
+        raise ValueError("unexpected synthetic receipt")
+    return {k: doc[k] for k in JOB_FIELDS}
+
+
+class DurableOwnerGateway(OwnerGateway):
+    def __init__(self, *, environ, static_root=None, keys=None, upstream=None, **kwargs):
+        super().__init__(environ=environ, static_root=static_root, keys=keys,
+                         upstream=upstream if upstream is not None else DurableUpstream(), **kwargs)
+        self.durable_mode, self.binding = _durable_binding(environ)
+
+    async def _handle(self, scope, receive, send, method):
+        path = scope.get("path")
+        if method == "GET" or not isinstance(path, str) or not routes.is_project_path(path):
+            return await super()._handle(scope, receive, send, method)
+        if self.durable_mode != SYNTHETIC:
+            return await super()._handle(scope, receive, send, method)
+        spec = _mutation(method, path)
+        if spec is None:
+            await self._deny(send, 405, "This Studio action is unavailable.")
+            return "projects", 405, "method-refused"
+        if scope.get("raw_path") != path.encode("ascii") or scope.get("query_string", b"") != b"":
+            await self._deny(send, 400, "Bad request.")
+            return spec.name, 400, "path-refused"
+        h = _header_map(scope)
+        if h is None or (b"transfer-encoding" in h or b"content-encoding" in h
+                or h.get(b"origin") != pins.STUDIO_ORIGIN.encode()
+                or h.get(b"sec-fetch-site", b"same-origin") != b"same-origin"):
+            await self._deny(send, 403, "Request must come from this Studio.")
+            return spec.name, 403, "origin-or-headers-refused"
+        try:
+            raw_auth = h.get(b"authorization")
+            bearer = bearer_from_header(raw_auth.decode("latin1") if raw_auth else None)
+            claims = await asyncio.to_thread(verify_access_token, bearer, self.keys)
+        except TokenInvalid:
+            await self._deny(send, 401, "Sign in again.", authenticate=True)
+            return spec.name, 401, "token-invalid"
+        except TokenForbidden:
+            await self._deny(send, 403, "Access denied.")
+            return spec.name, 403, "token-forbidden"
+        except KeysUnavailable:
+            await self._deny(send, 503, "Sign-in check unavailable.")
+            return spec.name, 503, "keys-unavailable"
+        if claims.get("tid") != pins.TENANT_ID or claims.get("oid") != self.binding.object_id or spec.project != self.binding.project_id:
+            await self._deny(send, 403, "Access denied.")
+            return spec.name, 403, "scope-refused"
+
+        raw_length = h.get(b"content-length")
+        if raw_length is not None and not re.fullmatch(rb"[0-9]{1,6}", raw_length):
+            await self._deny(send, 400, "Invalid request length.")
+            return spec.name, 400, "body-refused"
+        length = None if raw_length is None else int(raw_length)
+        limit = 0 if spec.name == "queue" else MAX_INPUT
+        if length is not None and length > limit:
+            await self._deny(send, 413, "Request too large.")
+            return spec.name, 413, "body-refused"
+        ctype = h.get(b"content-type", b"").lower()
+        if (spec.name == "queue" and ctype) or (spec.name != "queue" and
+                ctype not in {b"application/json", b"application/json; charset=utf-8"}):
+            await self._deny(send, 422, "This Studio action has an invalid body type.")
+            return spec.name, 422, "body-refused"
+        try:
+            body = await _read_body(receive, length, limit)
+            if spec.name != "queue" and not _payload_ok(spec.name, _json_object(body)):
+                raise ValueError("invalid synthetic payload")
+        except (ValueError, TimeoutError, RecursionError):
+            await self._deny(send, 422, "This action requires a valid synthetic request.")
+            return spec.name, 422, "body-refused"
+        return await self._forward_mutation(send, spec, method, path, bearer, body)
+
+    async def _forward_mutation(self, send, spec, method, path, bearer, body):
+        r = None
+        try:
+            r = await asyncio.to_thread(self.upstream.mutate, method, path, bearer, body)
+            if r.status == 409 and spec.name == "create":
+                result = _known_conflict(await asyncio.to_thread(_response_object, r))
+                code = 409
+            elif r.status in {400, 401, 403, 404, 405, 409, 413, 422}:
+                result, code = {"detail": "The Studio API refused this action."}, r.status
+            elif r.status == spec.status:
+                result = _mutation_receipt(spec, await asyncio.to_thread(_response_object, r))
+                code = r.status
+            else:
+                raise ValueError("unknown upstream outcome")
+        except (UpstreamUnavailable, UpstreamUnexpected, OSError, http.client.HTTPException, ValueError, RecursionError):
+            await self._deny(send, 502, "Action outcome unconfirmed. Check the existing job before doing anything else.")
+            return spec.name, 502, "mutation-outcome-unconfirmed"
+        finally:
+            if r is not None:
+                await asyncio.to_thread(r.close)
+        await self._plain(send, code, json.dumps(result).encode(), b"application/json", cache=b"private, no-store")
+        return spec.name, code, "mutation-confirmed" if code < 300 else "upstream-denied"
+
+
+def create_app():
+    import os
+    return DurableOwnerGateway(environ=os.environ)

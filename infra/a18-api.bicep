@@ -17,6 +17,9 @@ param apiClientId string
 @maxLength(15)
 param ownerIngressIp string = ''
 param publishOwnerRoute bool = false
+// Separately previewed durable gateway in the same environment. It can
+// reach the API while external ingress remains off. Never combine the modes.
+param privateOwnerGateway bool = false
 param intakePaused bool = true
 
 var appName = 'ca-textvideo-api-priv'
@@ -30,7 +33,10 @@ var scopeBound = resourceGroup().name == 'rg-textvideo-r4-window'
 var inputOk = scopeBound && length(runId) == 12 && empty(nonHex(runId)) && digestValid && empty(nonHex(digest))
 var ownerForCheck = empty(ownerIngressIp) ? '192.0.2.1' : ownerIngressIp
 var ownerIpOk = !contains(ownerForCheck, ':') && length(split(ownerForCheck, '.')) == 4 && parseCidr('${ownerForCheck}/32').network == ownerIngressIp
-var ingressAllowed = publishOwnerRoute && ownerIpOk
+var ingressAllowed = publishOwnerRoute && ownerIpOk && !privateOwnerGateway
+var gatewayOnly = privateOwnerGateway && !publishOwnerRoute && empty(ownerIngressIp)
+var routeModeOk = privateOwnerGateway ? gatewayOnly : (!publishOwnerRoute || ingressAllowed)
+var effectiveIntakePaused = intakePaused || !(gatewayOnly || ingressAllowed)
 
 resource runtimeEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
   name: environmentName
@@ -39,7 +45,7 @@ resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' 
   name: 'id-textvideo-api-win'
 }
 
-resource app 'Microsoft.App/containerApps@2024-03-01' = if (inputOk && (!publishOwnerRoute || ingressAllowed)) {
+resource app 'Microsoft.App/containerApps@2024-03-01' = if (inputOk && routeModeOk) {
   name: appName
   location: location
   tags: {
@@ -95,7 +101,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (inputOk && (!publish
             { name: 'PROJECT_OIDC_AUDIENCE', value: apiClientId }
             { name: 'REQUIRE_JOB_API_AUTH', value: 'true' }
             { name: 'ALLOW_UNAUTHENTICATED_DEV', value: 'false' }
-            { name: 'STUDIO_INTAKE_PAUSED', value: intakePaused || !ingressAllowed ? 'true' : 'false' }
+            { name: 'STUDIO_INTAKE_PAUSED', value: effectiveIntakePaused ? 'true' : 'false' }
             { name: 'ENABLE_AUTHENTICATED_VIDEO_JOBS', value: 'true' }
             { name: 'ENABLE_PROJECT_ROUTES', value: 'true' }
             { name: 'ENABLE_STUDIO_PROJECT_PICKER', value: 'true' }
@@ -113,4 +119,5 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (inputOk && (!publish
     }
   }
 }
-output appInPlan bool = inputOk && (!publishOwnerRoute || ingressAllowed)
+output appInPlan bool = inputOk && routeModeOk
+output studioIntakePaused bool = !(inputOk && routeModeOk) || effectiveIntakePaused
