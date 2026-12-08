@@ -48,6 +48,14 @@ class TestSetupReadback(unittest.TestCase):
                           ["storage", "account"], ["account", "show"]])
         self.data.assert_called_once()
 
+    def test_accepts_east_us_display_name_but_not_east_us_two(self):
+        display = dict(self.store, location="East US")
+        self.assertEqual(self.check(self.account, self.spa, self.api, display, self.account)["writes"], 0)
+        for location in ("East US 2", "eastus2", None):
+            with self.subTest(location=location), self.assertRaises(SetupHeld):
+                self.check(self.account, self.spa, self.api, dict(self.store, location=location))
+            self.data.assert_not_called()
+
     def test_wrong_account_blocks_all_inventory(self):
         with self.assertRaises(ValueError):
             self.check(dict(self.account, tenantId=VALID["subscriptionId"]))

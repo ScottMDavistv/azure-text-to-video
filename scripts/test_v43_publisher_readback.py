@@ -49,6 +49,78 @@ class TestPublisherReadback(unittest.TestCase):
         self.assertFalse(result["retryAuthorized"])
         self.assertFalse(result["intakeAuthorized"])
 
+    def test_arm_whole_second_start_can_overlap_precise_dispatch(self):
+        self.capture["dispatch"]["sentAtUtc"] = "2026-12-06T15:01:03.116785Z"
+        result = self.verify(self.capture)
+        self.assertEqual(result["executionId"], self.capture["dispatch"]["executionId"])
+        self.assertEqual(self.capture["executions"][0]["startTime"], "2026-12-06T15:01:03Z")
+
+    def test_rounding_cannot_admit_an_earlier_start_or_receipt(self):
+        for start, receipt, end in (
+            ("02Z", "28Z", "30Z"),
+            ("03.100000Z", "28Z", "30Z"),
+            ("03Z", "03.100000Z", "30Z"),
+            ("03Z", "03.100000Z", "03.110000Z"),
+        ):
+            with self.subTest(start=start, receipt=receipt, end=end):
+                packet = deepcopy(self.capture)
+                packet["dispatch"]["sentAtUtc"] = "2026-12-06T15:01:03.116785Z"
+                packet["executions"][0].update(startTime="2026-12-06T15:01:" + start,
+                                               endTime="2026-12-06T15:01:" + end)
+                packet["receiptRows"][0]["atUtc"] = "2026-12-06T15:01:" + receipt
+                with self.assertRaises(RestoreHeld):
+                    self.verify(packet)
+
+    def stage_fixture(self):
+        published = self.verify(self.capture)
+        self.assertFalse(published["intakeAuthorized"])
+        scope = self.capture["dispatch"]["jobId"].rsplit("/", 1)[0]
+        digest = self.capture["receiptRows"][0]["record"]["attempts"][0]["destinationManifestDigest"]
+        expected = {
+            "id": scope + "/job-v43-acr-verify-fixture", "location": "eastus",
+            "environmentId": "/fixture/environment", "identity": {"type": "UserAssigned"},
+            "configuration": {"triggerType": "Manual", "manualTriggerConfig": {
+                "parallelism": 1, "replicaCompletionCount": 1}, "replicaTimeout": 45, "replicaRetryLimit": 0},
+            "template": {"containers": [{"name": "diagnostic", "image": "fixture.azurecr.io/v43/api@" + digest,
+                                         "resources": {"cpu": 0.5, "memory": "1Gi"}}]},
+        }
+        observed = {"id": expected["id"], "location": "East US", "identity": deepcopy(expected["identity"]),
+                    "properties": dict(provisioningState="Succeeded", **{
+                        k: deepcopy(expected[k]) for k in ("environmentId", "configuration", "template")})}
+        return expected, observed
+
+    def test_mocked_replay_to_staged_zero_executions(self):
+        from v43_diagnostic_stage import verify_diagnostic_stage
+
+        self.capture["dispatch"]["sentAtUtc"] = "2026-12-06T15:01:03.116785Z"
+        expected, observed = self.stage_fixture()
+        observed["properties"]["template"]["containers"][0]["resources"]["ephemeralStorage"] = ""
+        result = verify_diagnostic_stage(expected=expected, job=observed, history={"value": []})
+        self.assertEqual(result, {"jobId": expected["id"], "image": expected["template"]["containers"][0]["image"],
+                                  "executions": 0, "status": "staged_verified"})
+
+    def test_stage_holds_on_drift_or_incomplete_history(self):
+        from v43_diagnostic_stage import verify_diagnostic_stage
+
+        expected, observed = self.stage_fixture()
+        for location, storage, image, history in (
+            ("East US 2", "", None, {"value": []}),
+            ("East US", "2Gi", None, {"value": []}),
+            ("East US", "", "fixture.azurecr.io/v43/api:latest", {"value": []}),
+            ("East US", "", None, {"value": [], "nextLink": "another-page"}),
+            ("East US", "", None, {"value": [{"name": "spent"}]}),
+            ("East US", "", None, {}),
+        ):
+            with self.subTest(location=location, storage=storage, image=image, history=history):
+                job = deepcopy(observed)
+                job["location"] = location
+                container = job["properties"]["template"]["containers"][0]
+                container["resources"]["ephemeralStorage"] = storage
+                if image:
+                    container["image"] = image
+                with self.assertRaises(RestoreHeld):
+                    verify_diagnostic_stage(expected=expected, job=job, history=history)
+
     def test_release_scoped_job_cannot_use_historical_job(self):
         from v43_publisher_rehearsal import publisher_startup_expectations
 
