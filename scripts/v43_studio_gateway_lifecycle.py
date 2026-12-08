@@ -1,50 +1,77 @@
-"""Create-only and ownership checks for the 4.3 temporary owner Studio entry.
+"""Approval-bound, create-only and ownership checks for the 4.3 temporary owner Studio entry.
 
-Offline: every mode reads JSON read-backs and prints JSON. It makes no network
-call and changes nothing in Azure. Exit 0 = proceed; exit 2 = STOP.
+Offline: every mode reads JSON files and prints JSON. It makes no network call
+and changes nothing in Azure. Exit 0 = proceed; exit 2 = STOP (reason on stderr).
 
-Records are anchored by file SHA-256: record each output file's digest in the
-approval record when it is produced; later modes require that digest, so an
-edited record is refused. (An embedded hash alone only catches accidents.)
+Everything is checked against an APPROVAL RECORD that the approver prepares
+from independent sources (Entra, the portal or CLI reads of the environment and
+identity, the registry's digest from the approved build, the owner's own IP),
+never from Azure's what-if output. The approver records its file SHA-256 in the
+deployment approval; every mode requires that digest. Records this script
+prints are anchored the same way. (An embedded hash alone only catches accidents.)
 
-  preflight <params.json> <list-before.json> <whatif.json>
-      Immediately before an approved apply. Proceeds only if:
-        * no Container App named ca-textvideo-studio-owner-v43 exists in the rg;
-        * the what-if contains exactly one Create, for exactly that resource ID,
-          whose payload carries this run's gatewayRun tag, the params' image and
-          the params' window end, and nothing else except NoChange or Ignore;
-        * runId is 12 lowercase hex and windowEndUtc is 15 min to 8 h from now
-          (the machine clock; there is no override).
+A what-if is not a reservation, and a creation receipt cannot undo a write.
+The apply is an ordinary ARM create-or-update PUT, not an atomic create-only.
+These checks narrow the gap and detect it afterwards; one operator, with no
+other writer to the target, from the final absent check through apply and
+read-back, is what keeps it closed.
+
+  check-approval <approval> <approval-sha256>
+      Validates the approval record and prints the exact parameters file it
+      implies. Write that output to the parameters file; preflight compares
+      the file's content with the approval exactly.
+
+  preflight <approval> <approval-sha256> <template> <params> <account.json>
+            <list-before.json> <show-before-error.txt> <whatif.json>
+      Immediately before the approved apply. Proceeds only if:
+        * the template file's SHA-256 equals the approval's templateSha256 and
+          the parameters file says exactly what the approval says;
+        * the account context (az account show) is the approved tenant and
+          subscription, captured independently of the what-if;
+        * the target is absent: a non-empty listing, entirely from the approved
+          subscription and resource group, without the app's ID or name, and
+          a show of the exact target that failed with ResourceNotFound;
+        * the what-if holds exactly one Create, for exactly the approved
+          resource ID, and nothing else except NoChange or Ignore; and that
+          Create's full payload matches the approval (see _payload);
+        * windowEndUtc is 15 min to 8 h from the machine clock (no override).
       Prints the ownership record.
 
-  verify-created <record> <record-sha256> <deployment.json> <operations.json> <show.json>
-      Right after the apply. The deployment named in deployment.json must have
-      succeeded with this run's parameters, its operations must include exactly
-      one Create of the app with statusCode Created (201, not an update), and the app's createdAt must fall inside that
-      deployment's own run (start = timestamp - duration). An app that existed
-      before the deployment started, even one created after preflight, fails.
+  verify-created <approval> <sha> <record> <sha> <template> <params> <account.json>
+                 <deployment.json> <operations.json> <show.json>
+      Right after the apply, before any signed-in proof. The deployment must be
+      the approved deployment name in the approved subscription and resource
+      group, have succeeded with exactly the approved parameters, and output the
+      approved resource ID. Its operations must show exactly one Create of the
+      app with statusCode Created (201). The app's full read-back must match the
+      approval, and its createdAt must fall inside that deployment's own run.
+      The template and parameters files must still be the preflight ones.
       Prints the creation receipt.
 
-  predelete <record> <record-sha256> <receipt> <receipt-sha256> <show.json>
-      Before deleting: the ownership test again, and createdAt must equal the
-      receipt's exactly. Anything else is not this run's app; do not delete.
+  predelete <approval> <sha> <record> <sha> <receipt> <sha> <account.json> <show.json>
+      Before deleting: the full ownership test again, and createdAt must equal
+      the receipt's exactly. Anything else is not this run's app; do not delete.
 
-  postdelete <record> <record-sha256> <list-after.json> <show-error.txt>
-      The app is gone: show failed with ResourceNotFound, and a non-empty
-      listing of this subscription's rg contains neither its ID nor its name.
+  postdelete <approval> <sha> <record> <sha> <list-after.json> <show-error.txt>
+      The app is gone: show failed with ResourceNotFound, and a non-empty listing
+      of the approved subscription and rg contains neither its ID nor its name.
 
-Read-backs (all read-only):
-  list:       az resource list -g rg-textvideo-r4-window
+Read-backs (read-only; every ARM command names the approved subscription):
+  account:    az account show -o json
+  list:       az resource list --subscription <sub> -g rg-textvideo-r4-window
                 --resource-type Microsoft.App/containerApps --query "[].{id:id,name:name}" -o json
-  what-if:    az deployment group what-if -g rg-textvideo-r4-window -n <deployment>
-                -f infra/v43-studio-owner-gateway.bicep -p @params.json
+  show:       az containerapp show --subscription <sub> -g rg-textvideo-r4-window
+                -n ca-textvideo-studio-owner-v43 -o json
+  what-if:    az deployment group what-if --subscription <sub> -g rg-textvideo-r4-window
+                -n <deployment> -f <template> -p @<params>
                 --result-format FullResourcePayloads --no-pretty-print -o json
-  deployment: az deployment group show -g rg-textvideo-r4-window -n <deployment> -o json
-  operations: az deployment operation group list -g rg-textvideo-r4-window -n <deployment> -o json
-  show:       az containerapp show -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43 -o json
+  deployment: az deployment group show --subscription <sub> -g rg-textvideo-r4-window -n <deployment> -o json
+  operations: az deployment operation group list --subscription <sub> -g rg-textvideo-r4-window
+                -n <deployment> -o json
 """
 
 import hashlib
+import ipaddress
 import json
 import re
 import sys
@@ -52,14 +79,26 @@ from datetime import datetime, timedelta, timezone
 
 APP_NAME = "ca-textvideo-studio-owner-v43"
 RESOURCE_GROUP = "rg-textvideo-r4-window"
+LOCATION = "eastus"
+ENVIRONMENT_NAME = "cae-textvideo-priv"
+REPOSITORY = "v43/studio-owner-gateway"
 APP_TYPE = "microsoft.app/containerapps"
 PURPOSE = "temporary-owner-studio-read-only"
 MAX_WINDOW_HOURS = 8
 MIN_LEAD_MINUTES = 15
 CLOSER = "Scott (owner) runs the closeout; Claude prepares it and checks every read-back"
+APPROVAL_SCHEMA = "v43-studio-owner-gateway-approval/1"
+RECORD_SCHEMA = "v43-studio-owner-gateway-ownership/3"
+RECEIPT_SCHEMA = "v43-studio-owner-gateway-creation/2"
+NIL = "00000000-0000-0000-0000-000000000000"
+ENV_NAMES = ("STUDIO_OWNER_ENTRA_OBJECT_ID", "STUDIO_OWNER_PROJECT_ID", "STUDIO_ENTRY_EXPIRES_UTC")
 _RUN = re.compile(r"[0-9a-f]{12}\Z")
+_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
-_SUB = re.compile(r"/subscriptions/([0-9a-f-]{36})/resourcegroups/" + RESOURCE_GROUP + r"/providers/", re.I)
+_HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+\Z")
+_DEPLOYMENT = re.compile(r"[-\w.()]{1,64}\Z")
+_IDENTITY = re.compile(r"[A-Za-z0-9][-\w]{2,127}\Z")
 _DURATION = re.compile(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?\Z")
 
 
@@ -103,45 +142,223 @@ def _digest(obj):
     return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _param(params, name):
-    block = params.get("parameters", params) if isinstance(params, dict) else None
-    value = block.get(name) if isinstance(block, dict) else None
-    return value.get("value") if isinstance(value, dict) else value
+def _same_id(a, b):
+    """ARM resource IDs compare case-insensitively."""
+    return isinstance(a, str) and isinstance(b, str) and a.lower() == b.lower()
 
 
-def _rows(listing):
+def _location(value):
+    return value.replace(" ", "").lower() if isinstance(value, str) else None
+
+
+def _rg_prefix(subscription):
+    return f"/subscriptions/{subscription}/resourceGroups/{RESOURCE_GROUP}/providers/"
+
+
+# ---------------------------------------------------------------- approval record
+
+def _approval(approval):
+    """Validate the independently prepared approval record. Returns it unchanged."""
+    a = _obj(approval, "approval record")
+    if a.get("schema") != APPROVAL_SCHEMA:
+        raise Stop("not an approval record")
+    for key in ("tenantId", "subscriptionId", "ownerEntraObjectId", "ownerProjectId"):
+        if not isinstance(a.get(key), str) or not _UUID.match(a[key]) or a[key] == NIL:
+            raise Stop(f"approval {key} must be a canonical lowercase non-nil UUID")
+    if a.get("location") != LOCATION or a.get("resourceGroup") != RESOURCE_GROUP:
+        raise Stop("approval location or resource group is not the approved East US window group")
+    prefix = _rg_prefix(a["subscriptionId"])
+    if a.get("appResourceId") != prefix + f"Microsoft.App/containerApps/{APP_NAME}":
+        raise Stop("approval appResourceId is not the full target ID in the approved subscription and rg")
+    if a.get("managedEnvironmentId") != prefix + f"Microsoft.App/managedEnvironments/{ENVIRONMENT_NAME}":
+        raise Stop("approval managedEnvironmentId is not the existing environment in the approved rg")
+    identity = a.get("pullIdentityId")
+    id_prefix = prefix + "Microsoft.ManagedIdentity/userAssignedIdentities/"
+    if not isinstance(identity, str) or not identity.startswith(id_prefix) or \
+            not _IDENTITY.match(identity[len(id_prefix):]):
+        raise Stop("approval pullIdentityId is not a full user-assigned identity ID in the approved rg")
+    if not isinstance(a.get("registryServer"), str) or not _HOST.match(a["registryServer"]):
+        raise Stop("approval registryServer must be a lowercase host name")
+    if a.get("repository") != REPOSITORY:
+        raise Stop(f"approval repository must be {REPOSITORY}")
+    digest = a.get("imageDigest")
+    if not isinstance(digest, str) or not digest.startswith("sha256:") or not _HEX64.match(digest[7:]):
+        raise Stop("approval imageDigest must be sha256:<64 lowercase hex>")
+    ip = a.get("ownerIngressIp")
+    try:
+        parsed = ipaddress.IPv4Address(ip) if isinstance(ip, str) else None
+    except ValueError:
+        parsed = None
+    if parsed is None or str(parsed) != ip or parsed.is_unspecified or parsed.is_multicast or parsed.is_loopback:
+        raise Stop("approval ownerIngressIp must be one canonical unicast IPv4 address (the /32 is implied)")
+    if not isinstance(a.get("runId"), str) or not _RUN.match(a["runId"]):
+        raise Stop("approval runId must be 12 lowercase hex characters")
+    _utc(a.get("windowEndUtc"), "approval windowEndUtc")
+    if not isinstance(a.get("deploymentName"), str) or not _DEPLOYMENT.match(a["deploymentName"]):
+        raise Stop("approval deploymentName missing or not a valid ARM deployment name")
+    if not isinstance(a.get("templateSha256"), str) or not _HEX64.match(a["templateSha256"]):
+        raise Stop("approval templateSha256 must be 64 lowercase hex")
+    for key in ("approvedBy", "sources"):
+        if not isinstance(a.get(key), str) or not a[key].strip():
+            raise Stop(f"approval {key} missing")
+    return a
+
+
+def _image(a):
+    return f"{a['registryServer']}/{a['repository']}@{a['imageDigest']}"
+
+
+def _identity_name(a):
+    return a["pullIdentityId"].rsplit("/", 1)[1]
+
+
+def approved_parameters(a):
+    """The exact parameter values the approval implies (template parameter names)."""
+    return {"runId": a["runId"], "windowEndUtc": a["windowEndUtc"], "registryServer": a["registryServer"],
+            "gatewayImage": _image(a), "ownerEntraObjectId": a["ownerEntraObjectId"],
+            "ownerProjectId": a["ownerProjectId"], "ownerIngressIp": a["ownerIngressIp"],
+            "pullIdentityName": _identity_name(a)}
+
+
+def check_approval(approval):
+    a = _approval(approval)
+    return {"$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+            "contentVersion": "1.0.0.0",
+            "parameters": {k: {"value": v} for k, v in approved_parameters(a).items()}}
+
+
+def _check_params(a, params):
+    """The parameters file must say exactly what the approval says, nothing more."""
+    params = _obj(params, "parameters file")
+    block = _obj(params.get("parameters"), "parameters block")
+    values = {}
+    for key, entry in block.items():
+        if not isinstance(entry, dict) or set(entry) != {"value"}:
+            raise Stop(f"parameter {key} must be a plain value (no references)")
+        values[key] = entry["value"]
+    if values != approved_parameters(a):
+        raise Stop("parameters file differs from the approval")
+
+
+def _check_deployed_params(a, params):
+    """ARM's read-back of the deployment's parameters; it may also list the defaulted location."""
+    block = _obj(params, "deployment parameters")
+    values = {}
+    for key, entry in block.items():
+        values[key] = _obj(entry, f"deployment parameter {key}").get("value")
+    location = values.pop("location", LOCATION)
+    if _location(location) != LOCATION or values != approved_parameters(a):
+        raise Stop("deployment parameters differ from the approval")
+
+
+def _check_account(a, account):
+    account = _obj(account, "account context")
+    if account.get("tenantId") != a["tenantId"] or account.get("id") != a["subscriptionId"]:
+        raise Stop("account context is not the approved tenant and subscription")
+    if account.get("state") not in (None, "Enabled"):
+        raise Stop("approved subscription is not enabled")
+
+
+def _rows(a, listing, allow_empty=False):
     if not isinstance(listing, list) or not all(isinstance(r, dict) for r in listing):
         raise Stop("resource listing malformed")
+    prefix = _rg_prefix(a["subscriptionId"]).lower()
+    if (not listing and not allow_empty) or \
+            any(not str(r.get("id", "")).lower().startswith(prefix) for r in listing):
+        raise Stop("listing is empty or not from the approved subscription and resource group")
     return listing
 
 
-def _app_id(subscription):
-    return (f"/subscriptions/{subscription}/resourceGroups/{RESOURCE_GROUP}"
-            f"/providers/Microsoft.App/containerApps/{APP_NAME}")
+def _absent(a, rows, show_error):
+    for row in rows:
+        if _same_id(row.get("id"), a["appResourceId"]) or str(row.get("name", "")).lower() == APP_NAME:
+            raise Stop("the target is listed; it already exists")
+    if not isinstance(show_error, str) or "ResourceNotFound" not in show_error:
+        raise Stop("show of the target did not report ResourceNotFound")
 
 
-def _container(payload):
-    props = _obj(payload.get("properties"), "payload properties")
-    containers = _obj(props.get("template"), "payload template").get("containers")
-    if not isinstance(containers, list) or len(containers) != 1 or not isinstance(containers[0], dict):
-        raise Stop("payload must have exactly one container")
-    env = {e.get("name"): e.get("value") for e in containers[0].get("env") or [] if isinstance(e, dict)}
-    return containers[0].get("image"), env
+# ---------------------------------------------------------------- payload
+
+def _one(value, what):
+    if not isinstance(value, list) or len(value) != 1 or not isinstance(value[0], dict):
+        raise Stop(f"{what} must have exactly one entry")
+    return value[0]
 
 
-def preflight(params, listing, whatif, now=None):
+def _payload(a, res, where):
+    """Every essential field of the app, as previewed (what-if 'after') or read back (show)."""
+    res = _obj(res, f"{where} payload")
+    if not _same_id(res.get("id"), a["appResourceId"]) or res.get("name") != APP_NAME:
+        raise Stop(f"{where}: resource ID or name is not the approved target")
+    if str(res.get("type", "")).lower() != APP_TYPE:
+        raise Stop(f"{where}: not a Container App")
+    if _location(res.get("location")) != LOCATION:
+        raise Stop(f"{where}: location is not East US")
+    tags = _obj(res.get("tags"), f"{where} tags")
+    if tags.get("gatewayRun") != a["runId"] or tags.get("windowEndUtc") != a["windowEndUtc"] or \
+            tags.get("purpose") != PURPOSE or tags.get("release") != "v4.3":
+        raise Stop(f"{where}: ownership tags do not match the approval")
+    identity = _obj(res.get("identity"), f"{where} identity")
+    assigned = _obj(identity.get("userAssignedIdentities"), f"{where} assigned identities")
+    if identity.get("type") != "UserAssigned" or len(assigned) != 1 or \
+            not _same_id(next(iter(assigned)), a["pullIdentityId"]):
+        raise Stop(f"{where}: identity is not exactly the approved pull identity")
+    props = _obj(res.get("properties"), f"{where} properties")
+    if not _same_id(props.get("environmentId"), a["managedEnvironmentId"]) or \
+            ("managedEnvironmentId" in props and not _same_id(props["managedEnvironmentId"],
+                                                              a["managedEnvironmentId"])):
+        raise Stop(f"{where}: environment is not the approved managed environment")
+    config = _obj(props.get("configuration"), f"{where} configuration")
+    if config.get("secrets"):
+        raise Stop(f"{where}: secrets present")
+    setting = _one(config.get("identitySettings"), f"{where} identitySettings")
+    if not _same_id(setting.get("identity"), a["pullIdentityId"]) or setting.get("lifecycle") != "None":
+        raise Stop(f"{where}: pull identity lifecycle is not None for exactly the approved identity")
+    registry = _one(config.get("registries"), f"{where} registries")
+    if registry.get("server") != a["registryServer"] or not _same_id(registry.get("identity"), a["pullIdentityId"]):
+        raise Stop(f"{where}: registry is not the approved server and pull identity")
+    ingress = _obj(config.get("ingress"), f"{where} ingress")
+    if ingress.get("external") is not True or ingress.get("allowInsecure") is not False or \
+            ingress.get("targetPort") != 8080 or str(ingress.get("transport", "")).lower() != "http" or \
+            ingress.get("corsPolicy"):
+        raise Stop(f"{where}: ingress is not external HTTPS-only on 8080 without CORS")
+    rule = _one(ingress.get("ipSecurityRestrictions"), f"{where} ingress allow rules")
+    if rule.get("action") != "Allow" or rule.get("ipAddressRange") != a["ownerIngressIp"] + "/32":
+        raise Stop(f"{where}: ingress is not a single Allow rule for the approved owner /32")
+    template = _obj(props.get("template"), f"{where} template")
+    container = _one(template.get("containers"), f"{where} containers")
+    if container.get("image") != _image(a):
+        raise Stop(f"{where}: image is not the approved registry/repository@digest")
+    env = container.get("env")
+    if not isinstance(env, list) or not all(isinstance(e, dict) for e in env):
+        raise Stop(f"{where}: container env malformed")
+    if any("secretRef" in e and e["secretRef"] for e in env) or \
+            sorted(e.get("name") for e in env) != sorted(ENV_NAMES):
+        raise Stop(f"{where}: container settings are not exactly owner, project and expiry")
+    values = {e["name"]: e.get("value") for e in env}
+    if values["STUDIO_OWNER_ENTRA_OBJECT_ID"] != a["ownerEntraObjectId"] or \
+            values["STUDIO_OWNER_PROJECT_ID"] != a["ownerProjectId"]:
+        raise Stop(f"{where}: owner or project setting differs from the approval")
+    if values["STUDIO_ENTRY_EXPIRES_UTC"] != a["windowEndUtc"]:
+        raise Stop(f"{where}: window-end setting differs from the approval")
+    scale = _obj(template.get("scale"), f"{where} scale")
+    if scale.get("maxReplicas") != 1 or scale.get("minReplicas") not in (0, None):
+        raise Stop(f"{where}: scale is not 0-1")
+
+
+# ---------------------------------------------------------------- modes
+
+def preflight(approval, approval_sha, template_sha, params, account, listing, show_error, whatif, now=None):
+    a = _approval(approval)
     now = now or datetime.now(timezone.utc)
-    run_id, window, image = _param(params, "runId"), _param(params, "windowEndUtc"), _param(params, "gatewayImage")
-    if not isinstance(run_id, str) or not _RUN.match(run_id):
-        raise Stop("runId must be 12 lowercase hex characters")
-    end = _utc(window, "windowEndUtc")
+    if template_sha != a["templateSha256"]:
+        raise Stop("template file is not the approved template")
+    _check_params(a, params)
+    _check_account(a, account)
+    end = _utc(a["windowEndUtc"], "windowEndUtc")
     if end < now + timedelta(minutes=MIN_LEAD_MINUTES) or end > now + timedelta(hours=MAX_WINDOW_HOURS):
         raise Stop(f"windowEndUtc must be {MIN_LEAD_MINUTES} min to {MAX_WINDOW_HOURS} h from now")
-    if not isinstance(image, str) or not re.search(r"@sha256:[0-9a-f]{64}\Z", image):
-        raise Stop("gatewayImage must be pinned by digest")
-    for row in _rows(listing):
-        if str(row.get("name", "")).lower() == APP_NAME:
-            raise Stop("target app already exists; this deployment would modify it")
+    _absent(a, _rows(a, listing), show_error)
     whatif = _obj(whatif, "what-if result")
     changes = whatif.get("changes")
     if whatif.get("status") not in (None, "Succeeded") or not isinstance(changes, list):
@@ -156,24 +373,22 @@ def preflight(params, listing, whatif, now=None):
     if len(creates) != 1:
         raise Stop("what-if must contain exactly one Create")
     create = creates[0]
-    resource_id = create.get("resourceId")
-    subscription = _SUB.match(resource_id) if isinstance(resource_id, str) else None
-    if not subscription or resource_id.lower() != _app_id(subscription.group(1)).lower():
-        raise Stop("the Create is not the expected app")
-    after = _obj(create.get("after"), "Create payload")
-    if _obj(after.get("tags") or {}, "Create tags").get("gatewayRun") != run_id:
-        raise Stop("the Create does not carry this run's gatewayRun tag")
-    created_image, env = _container(after)
-    if created_image != image or env.get("STUDIO_ENTRY_EXPIRES_UTC") != window:
-        raise Stop("the Create's image or window end differs from the parameters")
+    # The approved ID decides; the subscription the preview reports is not trusted on its own.
+    if not _same_id(create.get("resourceId"), a["appResourceId"]):
+        raise Stop("the Create is not the approved target")
+    _payload(a, create.get("after"), "what-if Create")
     record = {
-        "schema": "v43-studio-owner-gateway-ownership/2",
-        "name": APP_NAME,
-        "resourceGroup": RESOURCE_GROUP,
-        "resourceId": _app_id(subscription.group(1)),
-        "runId": run_id,
-        "image": image,
-        "windowEndUtc": window,
+        "schema": RECORD_SCHEMA,
+        "approvalSha256": approval_sha,
+        "tenantId": a["tenantId"],
+        "subscriptionId": a["subscriptionId"],
+        "resourceId": a["appResourceId"],
+        "deploymentName": a["deploymentName"],
+        "runId": a["runId"],
+        "image": _image(a),
+        "windowEndUtc": a["windowEndUtc"],
+        "templateSha256": template_sha,
+        "parametersSha256": _digest(params),
         "recordedAtUtc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "closer": CLOSER,
         "whatIfCreateSha256": _digest(create),
@@ -183,46 +398,45 @@ def preflight(params, listing, whatif, now=None):
     return record
 
 
-def _record(record):
+def _record(record, approval_sha):
     record = _obj(record, "ownership record")
-    if record.get("schema") != "v43-studio-owner-gateway-ownership/2":
+    if record.get("schema") != RECORD_SCHEMA:
         raise Stop("not an ownership record")
     if record.get("recordSha256") != _digest({k: v for k, v in record.items() if k != "recordSha256"}):
         raise Stop("ownership record has been altered")
+    if record.get("approvalSha256") != approval_sha:
+        raise Stop("ownership record was made under a different approval")
     return record
 
 
-def _owned(record, show):
-    show = _obj(show, "show read-back")
-    if str(show.get("id", "")).lower() != record["resourceId"].lower() or show.get("name") != APP_NAME:
-        raise Stop("resource ID or name does not match the record")
-    if str(show.get("type", "")).lower() != APP_TYPE:
-        raise Stop("not a Container App")
-    tags = _obj(show.get("tags") or {}, "tags")
-    if tags.get("gatewayRun") != record["runId"] or tags.get("windowEndUtc") != record["windowEndUtc"] \
-            or tags.get("purpose") != PURPOSE:
-        raise Stop("ownership tags do not match the record")
-    image, env = _container(show)
-    if image != record["image"]:
-        raise Stop("image does not match the record")
-    if env.get("STUDIO_ENTRY_EXPIRES_UTC") != record["windowEndUtc"]:
-        raise Stop("window-end setting does not match the record")
+def _owned(a, record, show):
+    _payload(a, show, "app read-back")
     created = _azure_time(_obj(show.get("systemData"), "systemData").get("createdAt"))
     if created < _utc(record["recordedAtUtc"], "recordedAtUtc") - timedelta(minutes=1):
         raise Stop("app was created before this run's preflight; it is not this run's app")
     return created
 
 
-def verify_created(record, deployment, operations, show):
-    record = _record(record)
+def verify_created(approval, approval_sha, record, template_sha, params, account, deployment, operations, show):
+    a = _approval(approval)
+    record = _record(record, approval_sha)
+    if template_sha != record["templateSha256"] or _digest(params) != record["parametersSha256"]:
+        raise Stop("template or parameters file changed since preflight")
+    _check_params(a, params)
+    _check_account(a, account)
     deployment = _obj(deployment, "deployment read-back")
+    expected_id = _rg_prefix(a["subscriptionId"]) + f"Microsoft.Resources/deployments/{a['deploymentName']}"
+    if deployment.get("name") != a["deploymentName"] or not _same_id(deployment.get("id"), expected_id):
+        raise Stop("deployment read-back is not the approved deployment in the approved subscription and rg")
     props = _obj(deployment.get("properties"), "deployment properties")
     if props.get("provisioningState") != "Succeeded":
         raise Stop("deployment did not succeed")
-    if _param(props.get("parameters"), "runId") != record["runId"] or \
-            _param(props.get("parameters"), "gatewayImage") != record["image"] or \
-            _param(props.get("parameters"), "windowEndUtc") != record["windowEndUtc"]:
-        raise Stop("deployment parameters are not this run's")
+    _check_deployed_params(a, props.get("parameters"))
+    outputs = _obj(props.get("outputs"), "deployment outputs")
+    if _obj(outputs.get("appInPlan"), "appInPlan output").get("value") is not True or \
+            not _same_id(_obj(outputs.get("appResourceId"), "appResourceId output").get("value"),
+                         a["appResourceId"]):
+        raise Stop("deployment outputs do not name the approved target")
     finished = _azure_time(props.get("timestamp"), "deployment timestamp")
     started = finished - _duration(props.get("duration"))
     if not isinstance(operations, list):
@@ -231,52 +445,55 @@ def verify_created(record, deployment, operations, show):
     for op in operations:
         op_props = _obj(_obj(op, "operation").get("properties"), "operation properties")
         target = op_props.get("targetResource") or {}
-        if isinstance(target, dict) and str(target.get("id", "")).lower() == record["resourceId"].lower():
+        if isinstance(target, dict) and _same_id(target.get("id"), a["appResourceId"]):
             ours.append(op_props)
     # ARM reports provisioningOperation "Create" for every PUT; only statusCode
     # "Created" (HTTP 201) distinguishes a new app from an update ("OK", 200).
     if len(ours) != 1 or ours[0].get("provisioningOperation") != "Create" or \
             ours[0].get("provisioningState") != "Succeeded" or ours[0].get("statusCode") != "Created":
         raise Stop("deployment operations do not show exactly one successful Create (201) of the app")
-    created = _owned(record, show)
+    created = _owned(a, record, show)
     if not started - timedelta(seconds=5) <= created <= finished + timedelta(seconds=5):
         raise Stop("app was not created by this deployment (createdAt outside its run)")
-    receipt = {"schema": "v43-studio-owner-gateway-creation/1", "recordSha256": record["recordSha256"],
-               "resourceId": record["resourceId"], "runId": record["runId"],
-               "deploymentName": deployment.get("name"), "createdAt": show["systemData"]["createdAt"],
+    receipt = {"schema": RECEIPT_SCHEMA, "recordSha256": record["recordSha256"], "approvalSha256": approval_sha,
+               "resourceId": a["appResourceId"], "runId": a["runId"], "deploymentName": a["deploymentName"],
+               "createdAt": show["systemData"]["createdAt"],
                "deploymentStartedUtc": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
-               "deploymentFinishedUtc": finished.strftime("%Y-%m-%dT%H:%M:%SZ")}
+               "deploymentFinishedUtc": finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+               "note": "Evidence of what happened, not an undo: a creation receipt cannot reverse a write."}
     receipt["receiptSha256"] = _digest(receipt)
     return receipt
 
 
-def predelete(record, receipt, show):
-    record = _record(record)
+def predelete(approval, approval_sha, record, receipt, account, show):
+    a = _approval(approval)
+    record = _record(record, approval_sha)
+    _check_account(a, account)
     receipt = _obj(receipt, "creation receipt")
-    if receipt.get("schema") != "v43-studio-owner-gateway-creation/1" or \
+    if receipt.get("schema") != RECEIPT_SCHEMA or \
             receipt.get("receiptSha256") != _digest({k: v for k, v in receipt.items() if k != "receiptSha256"}) or \
             receipt.get("recordSha256") != record["recordSha256"]:
         raise Stop("creation receipt is not this run's")
-    _owned(record, show)
+    _owned(a, record, show)
     if show["systemData"]["createdAt"] != receipt["createdAt"]:
         raise Stop("app's creation time differs from the receipt; it was replaced")
-    return {"owned": True, "resourceId": show["id"], "runId": record["runId"], "createdAt": receipt["createdAt"]}
+    return {"owned": True, "resourceId": a["appResourceId"], "subscriptionId": a["subscriptionId"],
+            "runId": a["runId"], "createdAt": receipt["createdAt"]}
 
 
-def postdelete(record, listing, show_error):
-    record = _record(record)
+def postdelete(approval, approval_sha, record, listing, show_error):
+    a = _approval(approval)
+    record = _record(record, approval_sha)
+    rows = _rows(a, listing)
     if not isinstance(show_error, str) or "ResourceNotFound" not in show_error:
         raise Stop("show did not report ResourceNotFound")
-    rows = _rows(listing)
-    prefix = record["resourceId"].lower().rsplit("/providers/", 1)[0] + "/providers/"
-    if not rows or any(not str(r.get("id", "")).lower().startswith(prefix) for r in rows):
-        raise Stop("listing is empty or not from this subscription and resource group")
     for row in rows:
-        if str(row.get("id", "")).lower() == record["resourceId"].lower() or \
-                str(row.get("name", "")).lower() == APP_NAME:
+        if _same_id(row.get("id"), a["appResourceId"]) or str(row.get("name", "")).lower() == APP_NAME:
             raise Stop("the app is still listed")
-    return {"deleted": True, "resourceId": record["resourceId"], "runId": record["runId"]}
+    return {"deleted": True, "resourceId": a["appResourceId"], "runId": record["runId"]}
 
+
+# ---------------------------------------------------------------- CLI
 
 def _file_sha256(path):
     with open(path, "rb") as handle:
@@ -294,25 +511,35 @@ def _load(path):
         return json.load(handle)
 
 
+def _text(path):
+    with open(path, encoding="utf-8") as handle:
+        return handle.read()
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode, args = (argv[0], argv[1:]) if argv else ("", [])
+    arity = {"check-approval": 2, "preflight": 8, "verify-created": 10, "predelete": 8, "postdelete": 6}
     try:
-        if mode == "preflight" and len(args) == 3:
-            result = preflight(_load(args[0]), _load(args[1]), _load(args[2]))
-        elif mode == "verify-created" and len(args) == 5:
-            result = verify_created(_anchored(args[0], args[1], "ownership record"),
-                                    _load(args[2]), _load(args[3]), _load(args[4]))
-        elif mode == "predelete" and len(args) == 5:
-            result = predelete(_anchored(args[0], args[1], "ownership record"),
-                               _anchored(args[2], args[3], "creation receipt"), _load(args[4]))
-        elif mode == "postdelete" and len(args) == 4:
-            with open(args[3], encoding="utf-8") as handle:
-                error = handle.read()
-            result = postdelete(_anchored(args[0], args[1], "ownership record"), _load(args[2]), error)
-        else:
+        if arity.get(mode) != len(args):
             print(__doc__, file=sys.stderr)
             return 2
+        approval = _anchored(args[0], args[1], "approval record")
+        if mode == "check-approval":
+            result = check_approval(approval)
+        elif mode == "preflight":
+            result = preflight(approval, args[1], _file_sha256(args[2]), _load(args[3]), _load(args[4]),
+                               _load(args[5]), _text(args[6]), _load(args[7]))
+        elif mode == "verify-created":
+            result = verify_created(approval, args[1], _anchored(args[2], args[3], "ownership record"),
+                                    _file_sha256(args[4]), _load(args[5]), _load(args[6]),
+                                    _load(args[7]), _load(args[8]), _load(args[9]))
+        elif mode == "predelete":
+            result = predelete(approval, args[1], _anchored(args[2], args[3], "ownership record"),
+                               _anchored(args[4], args[5], "creation receipt"), _load(args[6]), _load(args[7]))
+        else:
+            result = postdelete(approval, args[1], _anchored(args[2], args[3], "ownership record"),
+                                _load(args[4]), _text(args[5]))
     except (OSError, ValueError, TypeError, AttributeError, KeyError, Stop) as exc:
         print(json.dumps({"stop": str(exc) or type(exc).__name__}), file=sys.stderr)
         return 2

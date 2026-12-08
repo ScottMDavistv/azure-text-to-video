@@ -1,28 +1,41 @@
-"""Plan (never apply) the 4.3 owner entry's one SPA redirect: add, then remove.
+"""Plan and check (never apply) the 4.3 owner entry's one SPA redirect: add, then remove.
 
 Every mode reads JSON read-backs and prints JSON. It makes no network call and
 never changes Entra. Exit 0 = proceed; exit 2 = STOP (reason on stderr).
+
+Both changes follow the same discipline: derive the exact one-entry change from
+a FRESH read of the pinned Studio registration, bind the plan by its file
+SHA-256, recheck the list immediately before the PATCH, and verify the result
+from a fresh read-back. Every unrelated entry (localhost, any Codespace or
+other redirect) is kept, in order. An old full list is never replayed.
+
+What these checks cannot do: Graph replaces the whole list on PATCH, and these
+tools do not rely on any If-Match/ETag behaviour. A concurrent edit landing
+between the last read and our PATCH can be overwritten, and the post-PATCH read
+will still match, because it only shows the final list equals what we sent.
+Exclusivity comes from a named sole writer coordinated with every other human
+or automated editor of this registration for the short window; if that can't
+be established, hold the PATCH.
 
 Read-back command (same for every step):
     az ad app show --id 6d5e9e96-8be6-445c-9176-3b67d020612c \
       --query "{appId:appId,signInAudience:signInAudience,spa:spa.redirectUris}" -o json
 
-Modes
-  add <readback>
-      Current list plus exactly one appended entry. Output is the "add record".
-      Record its file SHA-256 in the approval record when the redirect is added;
-      later modes require that digest, so an edited record is refused.
-  plan-remove <add-record> <add-record-sha256> <readback-now>
-      Removes only this entry, read from the CURRENT list. Entries added during
-      the window are preserved and reported. Stops on ambiguous drift: the entry
-      absent, repeated or present in a variant spelling; any pre-window entry
-      missing; duplicates; wrong app or tenant mode.
-  check-unchanged <plan> <readback-now>
-      Run immediately before the PATCH: the list must still equal the plan's
-      input exactly, otherwise re-plan. (Graph replaces the whole list.)
-  verify-removed <add-record> <add-record-sha256> <plan> <readback-after>
-      After the PATCH: the list must equal the plan's result exactly, with the
-      entry gone and every other entry unchanged and in order.
+Modes (plans are bound by file SHA-256, recorded when each is produced)
+  plan-add <readback-now> <sole-writer>
+      Fresh list plus exactly one appended entry. Output is the "add plan";
+      its digest goes into the approval record.
+  plan-remove <add-plan> <add-plan-sha256> <readback-now> <sole-writer>
+      Fresh list minus only this entry; entries added during the window are
+      kept and reported. Stops on ambiguous drift: the entry absent, repeated
+      or present in a variant spelling; any pre-window entry missing;
+      duplicates; wrong app or tenant mode.
+  check-unchanged <plan> <plan-sha256> <readback-now>
+      Immediately before either PATCH: the list must still equal the plan's
+      input exactly, otherwise re-plan from a new read.
+  verify-added <add-plan> <add-plan-sha256> <readback-after>
+  verify-removed <add-plan> <add-plan-sha256> <remove-plan> <remove-plan-sha256> <readback-after>
+      After the PATCH: the list must equal the plan's result exactly.
 """
 
 import difflib
@@ -34,6 +47,9 @@ from urllib.parse import urlsplit
 STUDIO_SPA_CLIENT_ID = "6d5e9e96-8be6-445c-9176-3b67d020612c"
 NEW_REDIRECT = "https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io"
 LOCALHOST = ("http://localhost:5173", "http://localhost:5173/")
+EXCLUSIVITY = ("Not established by this check. A matching read-back shows only that the final list equals "
+               "what we sent; a concurrent edit between the last read and the PATCH could have been "
+               "overwritten. Exclusivity rests on the named sole writer and coordination with every other editor.")
 
 
 class PreviewRefused(ValueError):
@@ -64,6 +80,12 @@ def _diff(before, after, a, b):
     return "".join(difflib.unified_diff([u + "\n" for u in before], [u + "\n" for u in after], a, b))
 
 
+def _writer(name):
+    if not isinstance(name, str) or not name.strip():
+        raise PreviewRefused("a named sole writer is required for this window")
+    return name.strip()
+
+
 def _current(readback):
     if not isinstance(readback, dict):
         raise PreviewRefused("read-back must be a JSON object")
@@ -79,93 +101,119 @@ def _current(readback):
     return list(current)
 
 
-def preview(readback):
-    """The add step."""
-    current = _current(readback)
+def _add_result(current):
     if not any(u in LOCALHOST for u in current):
         raise PreviewRefused("localhost redirect is not present")
     if any(_same_host(u) for u in current):
         raise PreviewRefused("a redirect to the owner entry's host is already registered")
-    proposed = current + [NEW_REDIRECT]
-    return {
-        "mode": "add",
-        "application": STUDIO_SPA_CLIENT_ID,
-        "current": current,
-        "currentSha256": _list_digest(current),
-        "proposed": proposed,
-        "added": [NEW_REDIRECT],
-        "removed": [],
-        "diff": _diff(current, proposed, "spa.redirectUris (current)", "spa.redirectUris (proposed)"),
-        "applyPatchBody": {"spa": {"redirectUris": proposed}},
-        "closeout": "Remove with plan-remove from a fresh read-back; never replay 'current'.",
-        "applied": False,
-    }
+    return current + [NEW_REDIRECT]
 
 
-def plan_remove(add_record, readback):
-    if not isinstance(add_record, dict) or add_record.get("mode") != "add" or \
-            add_record.get("added") != [NEW_REDIRECT] or not isinstance(add_record.get("current"), list):
-        raise PreviewRefused("not an add record for this entry")
-    before = add_record["current"]
-    if add_record.get("currentSha256") != _list_digest(before):
-        raise PreviewRefused("add record has been altered")
-    current = _current(readback)
-    exact = [u for u in current if u == NEW_REDIRECT]
-    variants = [u for u in current if u != NEW_REDIRECT and _same_host(u)]
-    if variants:
+def _remove_result(current):
+    if [u for u in current if u != NEW_REDIRECT and _same_host(u)]:
         raise PreviewRefused("a variant redirect to the entry's host is registered; resolve by hand")
-    if len(exact) != 1:
+    if current.count(NEW_REDIRECT) != 1:
         raise PreviewRefused("the entry is not registered exactly once; nothing to remove safely")
-    missing = [u for u in before if u not in current]
-    if missing:
-        raise PreviewRefused("pre-window redirect(s) missing from the current list; resolve by hand")
     result = [u for u in current if u != NEW_REDIRECT]
-    return {
-        "mode": "plan-remove",
+    if not any(u in LOCALHOST for u in result):
+        raise PreviewRefused("localhost redirect is not present")
+    return result
+
+
+def _plan(kind, current, result, writer, **extra):
+    plan = {
+        "mode": kind,
         "application": STUDIO_SPA_CLIENT_ID,
+        "soleWriter": _writer(writer),
         "current": current,
         "currentSha256": _list_digest(current),
         "result": result,
         "resultSha256": _list_digest(result),
-        "removed": [NEW_REDIRECT],
-        "addedDuringWindow": [u for u in result if u not in before],
-        "diff": _diff(current, result, "spa.redirectUris (now)", "spa.redirectUris (after removal)"),
-        "removePatchBody": {"spa": {"redirectUris": result}},
+        **extra,
+        "diff": _diff(current, result, "spa.redirectUris (fresh read)", "spa.redirectUris (after PATCH)"),
+        "patchBody": {"spa": {"redirectUris": result}},
         "applied": False,
     }
+    return plan
 
 
-def _plan(plan):
-    if not isinstance(plan, dict) or plan.get("mode") != "plan-remove" or \
-            not isinstance(plan.get("current"), list) or \
-            plan.get("currentSha256") != _list_digest(plan.get("current")) or \
-            plan.get("resultSha256") != _list_digest(plan.get("result")):
-        raise PreviewRefused("not an intact removal plan")
-    # Hashes catch accidents only; recompute the result from the plan's own input.
-    if plan["result"] != [u for u in plan["current"] if u != NEW_REDIRECT] or \
-            plan["current"].count(NEW_REDIRECT) != 1 or \
-            any(_same_host(u) for u in plan["result"]) or \
-            not any(u in LOCALHOST for u in plan["result"]):
-        raise PreviewRefused("removal plan result is not the current list minus this entry")
+def plan_add(readback, writer):
+    current = _current(readback)
+    return _plan("plan-add", current, _add_result(current), writer, added=[NEW_REDIRECT], removed=[],
+                 closeout="Remove with plan-remove from a fresh read-back; never replay this plan's lists.")
+
+
+def _add_plan(add_plan):
+    plan = _intact(add_plan)
+    if plan["mode"] != "plan-add" or plan.get("added") != [NEW_REDIRECT]:
+        raise PreviewRefused("not an add plan for this entry")
+    return plan
+
+
+def plan_remove(add_plan, add_plan_sha, readback, writer):
+    before = _add_plan(add_plan)["current"]
+    current = _current(readback)
+    result = _remove_result(current)
+    missing = [u for u in before if u not in current]
+    if missing:
+        raise PreviewRefused("pre-window redirect(s) missing from the current list; resolve by hand")
+    return _plan("plan-remove", current, result, writer, addPlanSha256=add_plan_sha, added=[],
+                 removed=[NEW_REDIRECT], addedDuringWindow=[u for u in result if u not in before])
+
+
+def _intact(plan):
+    if not isinstance(plan, dict) or plan.get("mode") not in ("plan-add", "plan-remove") or \
+            not isinstance(plan.get("current"), list) or not isinstance(plan.get("result"), list) or \
+            plan.get("currentSha256") != _list_digest(plan["current"]) or \
+            plan.get("resultSha256") != _list_digest(plan["result"]) or \
+            plan.get("patchBody") != {"spa": {"redirectUris": plan["result"]}}:
+        raise PreviewRefused("not an intact plan")
+    _writer(plan.get("soleWriter"))
+    # Hashes catch accidents only; recompute the one-entry change from the plan's own input.
+    try:
+        expected = (_add_result if plan["mode"] == "plan-add" else _remove_result)(list(plan["current"]))
+    except PreviewRefused as exc:
+        raise PreviewRefused(f"plan input is not a valid starting list: {exc}") from None
+    if plan["result"] != expected:
+        raise PreviewRefused("plan result is not the fresh list with exactly this one-entry change")
     return plan
 
 
 def check_unchanged(plan, readback):
-    plan = _plan(plan)
+    plan = _intact(plan)
     if _current(readback) != plan["current"]:
-        raise PreviewRefused("the list changed since the plan; run plan-remove again")
-    return {"mode": "check-unchanged", "unchanged": True, "currentSha256": plan["currentSha256"]}
+        raise PreviewRefused("the list changed since the plan; do not PATCH, plan again from a fresh read")
+    return {"mode": "check-unchanged", "plan": plan["mode"], "unchanged": True,
+            "currentSha256": plan["currentSha256"], "soleWriter": plan["soleWriter"],
+            "next": "PATCH patchBody now, by the sole writer only, then read back."}
 
 
-def verify_removed(plan, readback, add_record=None):
-    plan = _plan(plan)
-    after = _current(readback)
-    if add_record is not None and any(u not in after for u in add_record.get("current", [None])):
-        raise PreviewRefused("a pre-window redirect is missing after the removal")
+def _verified(kind, plan, after):
     if after != plan["result"]:
-        raise PreviewRefused("post-removal list does not equal the planned result")
-    return {"mode": "verify-removed", "removed": True, "entryAbsent": NEW_REDIRECT not in after,
-            "resultSha256": plan["resultSha256"]}
+        raise PreviewRefused("post-PATCH list does not equal the planned result; stop and compare by hand")
+    return {"mode": kind, "matchesPlan": True, "resultSha256": plan["resultSha256"],
+            "soleWriter": plan["soleWriter"], "exclusivityProven": False, "exclusivity": EXCLUSIVITY}
+
+
+def verify_added(add_plan, readback):
+    plan = _add_plan(add_plan)
+    after = _current(readback)
+    out = _verified("verify-added", plan, after)
+    out["entryPresentOnce"] = after.count(NEW_REDIRECT) == 1
+    return out
+
+
+def verify_removed(add_plan, add_plan_sha, remove_plan, readback):
+    before = _add_plan(add_plan)["current"]
+    plan = _intact(remove_plan)
+    if plan["mode"] != "plan-remove" or plan.get("addPlanSha256") != add_plan_sha:
+        raise PreviewRefused("not the removal plan for this add plan")
+    after = _current(readback)
+    if any(u not in after for u in before):
+        raise PreviewRefused("a pre-window redirect is missing after the removal")
+    out = _verified("verify-removed", plan, after)
+    out["entryAbsent"] = NEW_REDIRECT not in after
+    return out
 
 
 def _load(path):
@@ -175,14 +223,20 @@ def _load(path):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+
     def anchored(path, digest):
         if file_sha256(path) != digest:
-            raise PreviewRefused("add record does not match its recorded SHA-256")
+            raise PreviewRefused("plan does not match its recorded SHA-256")
         return _load(path)
-    modes = {"add": (1, lambda a: preview(_load(a[0]))),
-             "plan-remove": (3, lambda a: plan_remove(anchored(a[0], a[1]), _load(a[2]))),
-             "check-unchanged": (2, lambda a: check_unchanged(_load(a[0]), _load(a[1]))),
-             "verify-removed": (4, lambda a: verify_removed(_load(a[2]), _load(a[3]), anchored(a[0], a[1])))}
+
+    modes = {
+        "plan-add": (2, lambda a: plan_add(_load(a[0]), a[1])),
+        "plan-remove": (4, lambda a: plan_remove(anchored(a[0], a[1]), a[1], _load(a[2]), a[3])),
+        "check-unchanged": (3, lambda a: check_unchanged(anchored(a[0], a[1]), _load(a[2]))),
+        "verify-added": (3, lambda a: verify_added(anchored(a[0], a[1]), _load(a[2]))),
+        "verify-removed": (5, lambda a: verify_removed(anchored(a[0], a[1]), a[1], anchored(a[2], a[3]),
+                                                       _load(a[4]))),
+    }
     if not argv or argv[0] not in modes or len(argv) - 1 != modes[argv[0]][0]:
         print(__doc__, file=sys.stderr)
         return 2

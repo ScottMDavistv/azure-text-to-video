@@ -83,81 +83,177 @@ owner's IP, no CORS, scale 0–1, `/healthz` probes. Tags `gatewayRun` (12-hex r
 `<registry>/v43/studio-owner-gateway@sha256:<64 hex>`, canonical lowercase owner/project UUIDs,
 an IPv4 owner IP. Otherwise `appInPlan` is false and nothing is declared. A malformed IP
 most likely fails the deployment itself (ARM evaluates `parseCidr` eagerly), which is also fail-closed.
-The template has not been compiled here (no Bicep CLI offline): run `bicep build` and a what-if before approval.
+An independent check compiled this exact template with the Windows Bicep CLI; it was not recompiled here (no Bicep CLI offline).
 
 The registry pull uses an **existing** user-assigned identity that already has AcrPull, attached
 with `identitySettings.lifecycle: 'None'` so the container can never obtain its tokens. Which
 identity that is must be decided at deployment; no new role grant is made here.
 
-## Entra redirect (plan only; never applied by these tools)
+## Entra redirect (plan and check only; never applied by these tools)
 
-`scripts/v43_studio_redirect_preview.py` works only on read-backs of the Studio SPA
-(`az ad app show --id 6d5e9e96-… --query "{appId:appId,signInAudience:signInAudience,spa:spa.redirectUris}"`).
+`scripts/v43_studio_redirect_preview.py` works only on read-backs of the Studio SPA:
 
-- **`add`**: the current list plus exactly one appended entry, the diff and the PATCH body. Its output
-  file is the *add record*. **Its file SHA-256 is written into the approval record when the redirect
-  is added**; the later steps require that digest, so an edited add record is refused. It refuses
-  unless the app is the Studio SPA, single-tenant, `http://localhost:5173` is present and no redirect
-  to the entry's host exists in any spelling.
-- **`plan-remove <add-record> <its sha256> <fresh read-back>`** (closeout): built from the **current**
-  list, never from the old one. Removes only the exact entry and keeps everything else in order,
-  including entries added during the window (reported as `addedDuringWindow`). **Stops** on ambiguous
-  drift: the entry absent or repeated; **any other redirect to the entry's host** (different case,
-  scheme, port, path, query or trailing dot); any pre-window entry missing; duplicates; wrong app or
-  tenant mode.
-- **`check-unchanged <plan> <fresh read-back>`**: immediately before the PATCH. The list must equal the
-  plan's input exactly, and the plan's result is recomputed (input minus the exact entry, localhost
-  kept), so a hand-edited plan is refused.
-- **`verify-removed <add-record> <its sha256> <plan> <fresh read-back>`**: after the PATCH. The list must
-  equal the recomputed result exactly, and every pre-window entry must still be present.
+```
+az ad app show --id 6d5e9e96-8be6-445c-9176-3b67d020612c \
+  --query "{appId:appId,signInAudience:signInAudience,spa:spa.redirectUris}" -o json
+```
 
-The only added line is
-`+https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io`.
-No client secret, consent, app-wide assignment change, token or role grant is involved.
+**Add and remove follow the same steps.** Each one starts from a fresh read and changes exactly
+one entry. Every unrelated entry is kept, in its order: localhost, any Codespace redirect, and anything
+else. An old full list is never replayed.
 
-**Residual:** Graph has no conditional update for this list, so a change made between
-`check-unchanged` and the PATCH could still be overwritten. `verify-removed` would then fail and the
-operator stops and compares by hand; running the two back to back keeps that gap to seconds.
+| Step | Add | Remove |
+|---|---|---|
+| 1. Plan from a fresh read | `plan-add <read> <sole-writer>` | `plan-remove <add-plan> <its sha256> <read> <sole-writer>` |
+| 2. Bind | record the plan file's SHA-256 | record the plan file's SHA-256 |
+| 3. Recheck just before the PATCH | `check-unchanged <add-plan> <sha> <read>` | `check-unchanged <remove-plan> <sha> <read>` |
+| 4. PATCH | `patchBody` from the bound plan, by the sole writer | same |
+| 5. Verify from a fresh read | `verify-added <add-plan> <sha> <read>` | `verify-removed <add-plan> <sha> <remove-plan> <sha> <read>` |
 
-## Create-only deployment and ownership
+- **`plan-add`** refuses unless the app is the Studio SPA, it is single-tenant, `http://localhost:5173`
+  is present, and no redirect to the entry's host exists in any spelling. It appends exactly the entry.
+- **`plan-remove`** works from the **current** list: it removes only the exact entry, and reports
+  entries added during the window as `addedDuringWindow`. It **stops** on ambiguous drift: the entry is
+  absent or repeated; **any other redirect points to the entry's host** (a different case, scheme,
+  port, path, query or trailing dot); a pre-window entry is missing; there are duplicates; localhost
+  would be lost; or the app or tenant mode is wrong.
+- **`check-unchanged`** requires the list to equal the plan's input exactly. It also recomputes the
+  plan's one-entry change instead of trusting it, so a hand-edited plan is refused. If anything moved,
+  do not PATCH: plan again from a new read.
+- **`verify-added` / `verify-removed`** require the list to equal the plan's result exactly.
+  `verify-removed` also checks that every pre-window entry is still present.
+- Each plan is bound by its file SHA-256, and the add plan's digest goes into the approval record.
+  Later steps refuse a plan that doesn't match its digest.
 
-`scripts/v43_studio_gateway_lifecycle.py` (read-backs in, JSON out, no Azure calls). Each record it
-prints has its **file SHA-256 written into the approval record** when produced; later modes require
-that digest. Embedded hashes only catch accidents.
+The only change to the list is the line
+`+https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io` (added,
+later removed). No client secret, consent, app-wide assignment change, token or role grant is involved.
 
-- **`preflight`**, immediately before the approved apply. It proceeds only if no Container App named
-  `ca-textvideo-studio-owner-v43` exists in the rg. The what-if (full payloads) must hold exactly
-  **one Create**, for exactly that resource ID, and that Create must carry this run's `gatewayRun` tag
-  and the parameters' image digest and window end. Nothing else may appear besides NoChange or Ignore
-  (no Modify, Delete, Deploy or Unsupported). `runId` must be 12 hex, and the window end 15 minutes to
-  8 hours from the machine clock, which has no override. It prints the **ownership record**.
-- **`verify-created`**, right after the apply. The named deployment must have succeeded with this run's
-  parameters. Its operations must show **exactly one successful Create of the app with
-  `statusCode` Created (201)**. ARM labels every PUT "Create"; an update shows "OK" (200). The app's
-  `createdAt` must fall **inside that deployment's own run** (start = timestamp − duration). So an app
-  that existed before the deployment began fails, **including one created after preflight**: our PUT
-  would have modified it, and its creation time gives it away. It prints the **creation receipt**.
-- **`predelete`**, before deleting. It repeats the ownership test (exact ID, name and type; `gatewayRun`,
-  `windowEndUtc` and `purpose` tags; image and window end as recorded). `createdAt` must also **equal
-  the receipt's**. An app replaced since creation, or anyone else's app, fails and must not be deleted.
-- **`postdelete`**. `az containerapp show` must report `ResourceNotFound` (required). A **non-empty**
-  rg listing, every row of which is in this subscription and resource group, must contain neither the
-  app's ID nor its name. That rules out an empty or wrong-subscription listing passing as proof.
+**What these checks cannot prove.** The PATCH replaces the whole list (last writer wins). These tools
+do not rely on an `If-Match`/ETag guarantee, because Graph does not document one for this update. So
+an edit made by someone else **between our last read and our PATCH can be overwritten, and the
+post-PATCH read will still match**. That read proves only that the final list equals what we sent.
+It does not prove that nobody else wrote in between. The verify outputs say so
+(`"exclusivityProven": false`).
+
+**So, for each short window (add, then later remove):**
+
+- Name **one sole writer** for this registration; the plans record that name.
+- Coordinate with every other person or automation that edits this registration (Codespace setup,
+  scripts, other admins), so that none of them writes during the window.
+- **If exclusivity can't be established, hold the PATCH.** Don't change anyone's permissions or
+  disable other automation to get it; that is outside this work.
+- Keep the window short: `check-unchanged`, PATCH, and the fresh read-back, back to back.
+
+**Optional secondary audit receipt** (only if separately authorized, and only if the logs are
+available; not part of the gate): in the Entra audit log, under category `ApplicationManagement`,
+find the successful **Update application** event whose modified property is **`AppAddress`**. Match
+the exact application, the initiator (the named sole writer), the event time against the PATCH, and
+the old and new values against the plan where the log shows them. A surprising actor, an extra event
+in the window, or a mismatch means **investigate**; it never triggers an automatic repair. This is
+retrospective evidence only: it is not a lock, not proof of exclusivity, and the absence of an event
+is not clearance. Nothing in this build queries Entra. References:
+<https://learn.microsoft.com/en-us/graph/api/application-update?view=graph-rest-1.0#request-headers>,
+<https://learn.microsoft.com/en-us/entra/architecture/security-operations-applications#dangling-uri-and-redirect-uri-changes>.
+
+## Approval-bound, create-only deployment and ownership
+
+`scripts/v43_studio_gateway_lifecycle.py` takes read-backs in and writes JSON out. It makes no Azure calls.
+
+### The approval record
+
+Every gate checks against an **approval record**, prepared **independently of Azure's what-if
+output**. Its values come from separate sources: the owner's own Entra sign-in for the object ID,
+reads of the existing environment and identity, the digest from a separately approved image build,
+and the owner's own public IP. Schema `v43-studio-owner-gateway-approval/1`:
+
+| Field | Value |
+|---|---|
+| `tenantId`, `subscriptionId` | the approved tenant and subscription (canonical UUIDs) |
+| `location`, `resourceGroup` | `eastus`, `rg-textvideo-r4-window` |
+| `appResourceId` | `/subscriptions/<sub>/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.App/containerApps/ca-textvideo-studio-owner-v43` |
+| `managedEnvironmentId` | full ID of the **existing** `cae-textvideo-priv` in that subscription and rg |
+| `pullIdentityId` | full ID of the **existing** user-assigned identity that holds AcrPull, in that rg |
+| `registryServer`, `repository`, `imageDigest` | `<acr host>`, `v43/studio-owner-gateway`, `sha256:<64 hex>` |
+| `ownerEntraObjectId`, `ownerProjectId` | the owner's Entra object ID and the one project |
+| `ownerIngressIp` | one IPv4 address (the `/32` is implied) |
+| `runId`, `windowEndUtc`, `deploymentName` | 12 hex; `YYYY-MM-DDTHH:MM:SSZ`; the exact deployment name |
+| `templateSha256` | SHA-256 of the exact template file passed with `-f` to both what-if and apply |
+| `approvedBy`, `sources` | who approved it, and where each value came from |
+
+The approver records the record's **file SHA-256** in the deployment approval. Every mode requires
+that digest, and every record the script prints is anchored the same way. **No value here is
+invented by this build:** the tests use synthetic values only.
+
+**Template and parameters are bound.** Compile once (`az bicep build -f infra/v43-studio-owner-gateway.bicep
+--outfile v43-gateway.json`) and approve that file's SHA-256. Use the same file for what-if and apply.
+`check-approval` prints the exact parameters file the approval implies, and preflight refuses a
+parameters file that says anything else.
+
+### Gates
+
+Every ARM read, apply and delete names the approved subscription and target explicitly
+(`--subscription <sub> -g rg-textvideo-r4-window`, plus `-n` with the exact app or deployment name).
+Nothing relies on the CLI's default subscription.
+
+- **`check-approval <approval> <sha>`**: validates the record and prints the parameters file.
+- **`preflight`**, immediately before the approved apply. It proceeds only if all of these hold:
+  - the template file's hash is the approved one, and the parameters file matches the approval exactly;
+  - `az account show`, captured separately, shows the approved tenant and subscription;
+  - the **target is absent**: a non-empty rg listing, entirely from the approved subscription and rg,
+    contains neither its ID nor its name, **and** `az containerapp show` of the exact target failed
+    with `ResourceNotFound`;
+  - the what-if holds **exactly one Create, for exactly the approved resource ID**. The subscription
+    the preview reports is never accepted on its own say-so. Nothing else may appear besides NoChange
+    or Ignore;
+  - that Create's **full payload matches the approval**, with every field below;
+  - the window end is 15 minutes to 8 hours from the machine clock, with no override.
+
+  It prints the **ownership record**.
+- **Payload fields checked** (the what-if payload, and later the app read-back): resource ID, name,
+  type and East US location; the tags `release`, `purpose`, `gatewayRun` and `windowEndUtc`; exactly
+  the approved pull identity, and nothing else; the approved environment; no secrets; `identitySettings`
+  for exactly that identity with **`lifecycle: None`**; the registry server and pull identity;
+  ingress external and HTTPS-only on 8080 with no CORS and **one Allow rule for the owner's `/32`**;
+  one container with the **approved image**; container settings that are **exactly** owner, project and
+  expiry, with the approved values; scale 0–1. Anything missing or different stops the run.
+- **`verify-created`**, right after the apply and **before any signed-in proof**. It checks that the
+  template and parameters files are still the preflight ones and that the account context is unchanged.
+  The deployment must be the approved name and ID in the approved subscription and rg, must have
+  succeeded with **exactly the approved parameters**, and its outputs must be `appInPlan: true` with the
+  approved `appResourceId`. Its operations must show **exactly one successful Create of the app with
+  `statusCode` Created (201)**. ARM labels every PUT "Create"; an update shows "OK" (200). The app's full
+  read-back must match the approval, and its `createdAt` must fall **inside the deployment's own run**.
+  It prints the **creation receipt**. If the live response doesn't give this proof, **stop**. Don't
+  weaken the gate, and don't delete on guesswork.
+- **`predelete`**, before deleting: the account context, the full payload test, and `createdAt`
+  **equal to the receipt's**. Anything else is not this run's app and must not be deleted.
+- **`postdelete`**: `show` reports `ResourceNotFound`, and a non-empty listing from the approved
+  subscription and rg contains neither the app's ID nor its name.
 
 Times are accepted with `Z`, an offset, or no zone (taken as UTC), with any fraction length.
-**Before the live step:** capture one real `az containerapp show` and one real deployment and
-operations read-back, to confirm the time formats and the new-resource `statusCode` match these fixtures.
 
-**Residual:** ARM has no create-if-absent switch. An app created in the seconds between this
-deployment's start and its PUT would be modified rather than created. In that case
-the operation's `statusCode` is "OK" rather than "Created", so `verify-created` fails and the run
-stops without deleting anything. If a real new-app operation turns out not to report "Created",
-`verify-created` also stops (fail-closed). The gateway still closes itself at the window end, but
-deletion then needs a by-hand ownership check. The pre-live read-back capture below settles this.
+### What these gates are not
+
+- **A what-if is not a reservation.** It describes what ARM would do at that moment; it holds nothing.
+- **The apply is an ordinary create-or-update PUT**, not an atomic create-only. ARM has no
+  create-if-absent switch. An app that appears between the final absent check and our PUT would be
+  **modified**, not created.
+- **A creation receipt cannot undo a write.** `verify-created` detects such a modification afterwards:
+  the status code would be "OK", or `createdAt` would fall before the run. The run then stops without
+  deleting anything, but the write has already happened.
+- So **one operator** runs the exact target from the final absent check through apply and read-back,
+  and **no other writer** touches that target in that time. Deployment and deletion stay **separately
+  approved**.
+
+**Before the live step:** capture one real `az account show`, `az containerapp show`, deployment show
+and operations list. That confirms the field shapes and time formats (location spelling, `transport`
+case, `identitySettings`, the deployment's parameter and output shapes) and the new-resource
+`statusCode`. Every gate is written to stop if a real shape differs, not to guess.
 
 ## Window end and closeout
 
-**The window end is set once:** the `windowEndUtc` parameter, which is at most 8 hours after the preflight.
+**The window end is set once:** the approved `windowEndUtc`, at most 8 hours after the preflight.
 It is also the gateway's `STUDIO_ENTRY_EXPIRES_UTC`. **From that moment, the gateway answers 503 to every
 project route by itself.** That happens before any token check, whether or not anyone has acted. The
 shell still loads, and writes stay 405. This stops data access. It does not remove the app or the redirect.
@@ -169,18 +265,21 @@ done at the next session, before anything else in 4.3.
 
 Each step is separately approved:
 
-1. `predelete` with the ownership record, the creation receipt (both by their recorded digests)
-   and a fresh `az containerapp show`. If it stops, do not delete; report.
-2. `az containerapp delete -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43 --yes`.
-3. `postdelete` with a fresh rg listing and the `show` error text (both required).
-4. Redirect: fresh read-back → `plan-remove` (with the add record's digest) → `check-unchanged`
-   (fresh read-back) → PATCH with `removePatchBody` → `verify-removed` (fresh read-back).
+1. `predelete` with the approval, ownership record and creation receipt (each by its recorded digest),
+   a fresh `az account show` and a fresh
+   `az containerapp show --subscription <sub> -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43`.
+   If it stops, do not delete; report.
+2. `az containerapp delete --subscription <sub> -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43 --yes`.
+3. `postdelete` with a fresh rg listing (`--subscription <sub>`) and the `show` error text (both required).
+4. Redirect removal: a named sole writer and no other editors; fresh read-back → `plan-remove` →
+   record its digest → `check-unchanged` (fresh read-back) → PATCH with the plan's `patchBody` →
+   `verify-removed` (fresh read-back).
 5. The API still runs revision `ca-textvideo-api-priv--0000002` with image `sha256:72e6c6e0…840c`.
 
 **Read-backs that prove it is closed:**
 
 - the `postdelete` result, which shows the app absent by both ID and name and that `show` returned `ResourceNotFound`
-- the `verify-removed` result, which shows the redirect list equals the plan: the entry gone, every other entry unchanged and in order
+- the `verify-removed` result, which shows the redirect list equals the plan: the entry gone, every other entry unchanged and in order (and, as it says, not that nobody else wrote)
 - the API revision and digest read-back
 
 4.1 is not part of any step: it runs on `http://localhost:5173`, and that redirect is never removed.
