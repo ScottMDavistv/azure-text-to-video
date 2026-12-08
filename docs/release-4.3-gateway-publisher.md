@@ -77,7 +77,7 @@ All four tokens are created **disabled** (`infra/v43-gateway-staging-tokens.bice
    - Gateway: `skopeo copy --preserve-digests --retry-times 0 oci:<dir>:05c6c74 docker://acrtextvideo1794671698.azurecr.io/v43/studio-owner-gateway:05c6c74`
    - Helper: `skopeo copy --preserve-digests --retry-times 0 oci-archive:<publisher.oci.tar> docker://acrtextvideo1794671698.azurecr.io/v43/gateway-publisher:<commit12>`
    - Read back each with `skopeo inspect --raw … | sha256sum`; each must equal its pinned digest. Disable both upload tokens right away.
-3. **Destination access.** Run `verify-registry` on a fresh `az acr show --subscription <sub> -g rg-textvideo-r4-window -n acrv437adb5497afca -o json`. Deploy the identity and the one conditioned grant, then read back that it is the only grant for that identity.
+3. **Destination access.** Run `verify-registry` on a fresh `az resource show --ids /subscriptions/<sub>/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.ContainerRegistry/registries/acrv437adb5497afca --api-version 2025-11-01 -o json`. (Not `az acr show`: that flattens the settings out of `properties`, and the check would stop.) Deploy the identity and the one conditioned grant, then read back that it is the only grant for that identity.
 4. **Job.** Require the job name to be absent. Enable `read` and `tool-pull`, deploy the job with the two secure parameters, and run `verify-job` on the read-back. It checks the image, arguments, trigger, replicas, retries, timeout and resources, and also the access-bearing settings: the helper pull uses exactly the `tool-pull` token, the identity setting and lifecycle, the two secret names, the secret volume and mount, and the single `AZURE_CLIENT_ID` setting. Require an empty execution history.
 5. **One start, sole writer.** Name the **one sole writer** for the destination tag, and confirm no other person or automation writes `v43/studio-owner-gateway` until closeout. Then start once:
    `az containerapp job start --subscription <sub> -g rg-textvideo-r4-window -n job-v43-gwpub-<runId>` (no overrides).
@@ -85,6 +85,7 @@ All four tokens are created **disabled** (`infra/v43-gateway-staging-tokens.bice
 6. **Closeout** (after success **or** failure): disable all four tokens. Remove the destination grant (its own deletion approval). Then read back the tokens' `status: disabled`, `RoleAssignmentNotFound` for the grant, and the destination tag (a digest, `absent` or `unknown`). Run `verify-closeout <plan> <sha> <receipt> <closeout>`.
    - After a verified receipt, the tag must still be the pinned digest.
    - After a held receipt, it closes as `closed_after_hold` and records the observed tag state. Investigate; never retry automatically.
+   - If the run printed no receipt (timeout or crash), close it with the explicit marker `{"schema":"v43-gateway-publish-no-receipt/1","planSha256":"<sha>","noReceipt":true}`. **Manual check:** the job's execution listing must still show exactly the one execution (`verify-closeout` does not read it).
    - A disabled token stops new sign-ins; it does not prove that earlier sessions ended.
    - Staging images, scope maps, the identity and the job are **kept**. Deleting any of them needs a separate approval.
 
@@ -121,6 +122,6 @@ Never overwrite, retry or delete on a guess.
 - skopeo 1.9.3's text for a missing tag or repository contains `manifest unknown` or `name unknown`. If it differs, the run holds without writing.
 - `skopeo inspect` accepts `--retry-times`.
 - ACR accepts the OCI manifest unchanged with `--preserve-digests`. The read-back digest check settles this either way.
-- The destination registry is in ABAC repository-permissions mode (checked by `verify-registry`), and the Repository Writer role covers both read and write.
+- The registry read-back includes `roleAssignmentMode` at api-version 2025-11-01; if it is missing, `verify-registry` stops. The destination registry is in ABAC repository-permissions mode (checked by `verify-registry`), and the Repository Writer role covers both read and write.
 - The job read-back's shapes for registries, secrets, volumes and mounts match what `verify-job` expects. If they differ, it stops before the start.
 - The private environment can reach the staging registry over its existing outbound path.

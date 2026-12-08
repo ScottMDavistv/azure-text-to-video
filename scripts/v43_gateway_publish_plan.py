@@ -21,7 +21,9 @@ credential. Exit 0 = proceed; exit 2 = HOLD (reason on stderr).
   verify-closeout <plan.json> <plan-sha256> <receipt.json> <closeout.json>
       After success or failure: all four staging tokens disabled and the destination
       grant gone (404). After a verified receipt the tag must still be the pinned
-      digest; after a hold the observed tag state is recorded. Staging artifacts are kept.
+      digest; after a hold the observed tag state is recorded. A run that printed no
+      receipt is closed with {"schema":"v43-gateway-publish-no-receipt/1",
+      "planSha256":"<sha>","noReceipt":true}. Staging artifacts are kept.
 """
 
 import hashlib
@@ -334,7 +336,9 @@ def verify_receipt(plan, plan_sha, receipt, executions):
 def verify_closeout(plan, plan_sha, receipt, closeout):
     want = check_plan(plan, plan_sha)
     r = _obj(receipt, "receipt")
-    if r.get("planSha256") != plan_sha:
+    # A run stopped before it printed a receipt (timeout, crash) is closed with an explicit marker.
+    no_receipt = r == {"schema": "v43-gateway-publish-no-receipt/1", "planSha256": plan_sha, "noReceipt": True}
+    if r.get("planSha256") != plan_sha or (r.get("noReceipt") and not no_receipt):
         raise Hold("receipt is not this plan's")
     c = _obj(closeout, "closeout")
     tokens = _obj(c.get("tokens"), "token read-backs")
@@ -347,7 +351,7 @@ def verify_closeout(plan, plan_sha, receipt, closeout):
             grant.get("code") != "RoleAssignmentNotFound":
         raise Hold("destination write grant is not proven removed")
     observed = c.get("destinationTagDigest")
-    verified = r.get("terminal") == "completed" and r.get("outcome") in VERIFIED
+    verified = not no_receipt and r.get("terminal") == "completed" and r.get("outcome") in VERIFIED
     if verified and observed != PINNED["manifestDigest"]:
         raise Hold("destination tag no longer the pinned digest")
     if not verified and observed not in ("absent", "unknown") and \

@@ -424,6 +424,16 @@ class GatewayReceipt(unittest.TestCase):
         with self.assertRaises(gp.Hold):
             gp.verify_closeout(plan(), PSHA, held, self.closeout(None))
 
+    def test_closeout_when_the_run_printed_no_receipt(self):
+        marker = {"schema": "v43-gateway-publish-no-receipt/1", "planSha256": PSHA, "noReceipt": True}
+        out = gp.verify_closeout(plan(), PSHA, marker, self.closeout("unknown"))
+        self.assertEqual((out["status"], out["publishVerified"]), ("closed_after_hold", False))
+        for bad in ({**marker, "planSha256": "0" * 64}, {**marker, "outcome": "copied_verified"},
+                    {**self.receipt(), "noReceipt": True}):
+            with self.subTest(bad=sorted(bad)):
+                with self.assertRaises(gp.Hold):
+                    gp.verify_closeout(plan(), PSHA, bad, self.closeout())
+
     def test_receipt_fields_must_agree_with_its_outcome(self):
         for r in (self.receipt(copyAttempted=False), self.receipt(destinationBefore="present_matching"),
                   self.receipt(outcome="already_present_verified_no_write"),
