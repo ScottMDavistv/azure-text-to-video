@@ -1,4 +1,4 @@
-export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; constructor(status: number, message: string) }
+export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; constructor(status: number, message: string) }
 export type VideoJob = { job_id: string; prompt: string; status: 'draft' | 'created' | 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled'; created_at: string; profile?: string; duration_s?: number; estimated_cents?: number; prompt_sha256?: string; draft_version?: number; artifact_status?: 'recorded'; billing_status?: 'awaiting_verified_charge'; settlement_evidence?: { request_id: string; sha256: string; bytes: number } }
 export function validateDraft(data: unknown): VideoJob
 export type VideoMetadata = { job_id: string; status: string; available: true; content_type: 'video/mp4'; size_bytes: number; download_endpoint: string }
@@ -13,6 +13,8 @@ export type VaultReadiness = { state: 'verified' | 'unavailable' | 'unverified';
 export type AdminJobHistory = { jobs: AdminJobSummary[]; next_after: string | null }
 export function validateProjectId(value: string): string
 export function validateJob(data: unknown): VideoJob
+export function isIntakePausedAnswer(response: { headers?: { get?(name: string): string | null } } | null | undefined, document: unknown): boolean
+export function duplicateOverrideOffered(pageOrigin: string, durableStudioOrigin: string, studioOneClip: boolean): boolean
 export function createVideoApi(options: {
   baseUrl?: string
   tokenProvider: (interactive?: boolean) => Promise<string>
