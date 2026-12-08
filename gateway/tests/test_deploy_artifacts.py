@@ -329,7 +329,8 @@ def whatif(*extra, after=None, rid=APP_ID):
 
 def deployment(params=None, outputs=None, **over):
     values = PARAMS["parameters"] if params is None else params
-    props = {"provisioningState": "Succeeded", "timestamp": "2026-12-08T01:04:00.5Z", "duration": "PT1M30.2S",
+    props = {"provisioningState": "Succeeded", "mode": "Incremental", "outputResources": [{"id": APP_ID}],
+             "timestamp": "2026-12-08T01:04:00.5Z", "duration": "PT1M30.2S",
              "parameters": {k: {"type": "String", **v} for k, v in values.items()},
              "outputs": outputs or {"appInPlan": {"type": "Bool", "value": True},
                                     "appResourceId": {"type": "String", "value": APP_ID}}}
@@ -515,6 +516,10 @@ DRIFT = [
     (("location",), "westus", "location"),
     (("type",), "Microsoft.App/jobs", "Container App"),
     (("properties",), [], "malformed"),
+    (("properties", "template", "initContainers"), [{"name": "i", "image": "other.example/x"}], "init containers"),
+    (("properties", "template", "volumes"), [{"name": "v", "storageType": "AzureFile"}], "volumes"),
+    (C + ("ingress", "additionalPortMappings"), [{"external": True, "targetPort": 22}], "extra ports"),
+    (C + ("ingress", "exposedPort"), 22, "extra ports"),
 ]
 DRIFT[4] = (T + ("env",), app()["properties"]["template"]["containers"][0]["env"] +
             [{"name": "ALLOW_WRITE", "value": "1"}], "exactly owner, project")
@@ -545,6 +550,20 @@ def test_payload_drift_stops_preview_apply_and_delete(path, value, reason):
     ({"shown": show(systemData={})}, "creation time"),
     ({"dep": deployment(provisioningState="Failed")}, "did not succeed"),
     ({"dep": deployment(duration="1 minute")}, "duration"),
+    ({"dep": deployment(duration="PT99999999999999H")}, "implausibly long"),
+    # The deployment that actually ran: Incremental, touching only the approved app.
+    ({"dep": deployment(mode="Complete")}, "not Incremental"),
+    ({"dep": deployment(mode=None)}, "not Incremental"),
+    ({"dep": deployment(outputResources=[{"id": APP_ID}, {"id": RG + "Microsoft.Authorization/roleAssignments/x"}])},
+     "other than exactly"),
+    ({"dep": deployment(outputResources=[])}, "other than exactly"),
+    ({"dep": deployment(outputResources=None)}, "other than exactly"),
+    ({"ops": operations() + [{"properties": {"targetResource": {"id": RG + "Microsoft.Authorization/roleAssignments/x"},
+                                             "provisioningOperation": "Create", "provisioningState": "Succeeded",
+                                             "statusCode": "Created"}}]}, "other than the approved app"),
+    ({"ops": operations() + [{"properties": {"targetResource": {"id": API_ROW["id"]},
+                                             "provisioningOperation": "Delete"}}]}, "other than the approved app"),
+    ({"ops": operations() + [{"properties": {"targetResource": "x"}}]}, "other than the approved app"),
     # Mismatched post-apply evidence: deployment identity, parameters and outputs.
     ({"dep": {**deployment(), "name": "vr43-gw-other"}}, "approved deployment"),
     ({"dep": {**deployment(), "id": deployment()["id"].replace(SUB, OTHER_SUB)}}, "approved deployment"),
@@ -656,10 +675,14 @@ def test_lifecycle_cli_anchors_every_input_and_never_crashes(tmp_path, capsys):
     assert "approval record does not match its recorded SHA-256" in capsys.readouterr().err
     assert lc.main(["verify-created", a, a_sha, rec, "0" * 64, str(template), p, acct, d, o, s]) == 2
     assert lc.main(["predelete", a, a_sha, rec, r_sha, rcp, "0" * 64, acct, s]) == 2
-    # A template swapped after preflight is caught at verify-created.
+    # A local template file swapped after preflight is caught (ARM's own read-back is checked separately).
     template.write_text('{"synthetic": "a different template"}')
     assert lc.main(["verify-created", a, a_sha, rec, r_sha, str(template), p, acct, d, o, s]) == 2
     assert "changed since preflight" in capsys.readouterr().err
+    template.write_text('{"synthetic": "compiled template"}')
+    huge = write("huge.json", {**dep, "properties": {**dep["properties"], "duration": "PT99999999999999H"}})
+    assert lc.main(["verify-created", a, a_sha, rec, r_sha, str(template), p, acct, huge, o, s]) == 2
+    assert "implausibly long" in capsys.readouterr().err
     bad = write("bad.json", [1, 2])
     assert lc.main(["preflight", a, a_sha, bad, bad, bad, bad, bad, bad]) == 2
     assert lc.main(["preflight", "a", "b", "c"]) == 2

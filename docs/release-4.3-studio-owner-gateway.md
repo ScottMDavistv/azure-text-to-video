@@ -83,7 +83,7 @@ owner's IP, no CORS, scale 0–1, `/healthz` probes. Tags `gatewayRun` (12-hex r
 `<registry>/v43/studio-owner-gateway@sha256:<64 hex>`, canonical lowercase owner/project UUIDs,
 an IPv4 owner IP. Otherwise `appInPlan` is false and nothing is declared. A malformed IP
 most likely fails the deployment itself (ARM evaluates `parseCidr` eagerly), which is also fail-closed.
-An independent check compiled this exact template with the Windows Bicep CLI; it was not recompiled here (no Bicep CLI offline).
+It was not compiled here (no Bicep CLI offline). An independent baseline reported a Windows Bicep CLI compile of this template; that receipt is not part of this commit, so compiling it again (below) remains a pre-live step.
 
 The registry pull uses an **existing** user-assigned identity that already has AcrPull, attached
 with `identitySettings.lifecycle: 'None'` so the container can never obtain its tokens. Which
@@ -122,8 +122,10 @@ else. An old full list is never replayed.
   do not PATCH: plan again from a new read.
 - **`verify-added` / `verify-removed`** require the list to equal the plan's result exactly.
   `verify-removed` also checks that every pre-window entry is still present.
-- Each plan is bound by its file SHA-256, and the add plan's digest goes into the approval record.
-  Later steps refuse a plan that doesn't match its digest.
+- Each plan is bound by its file SHA-256. Each PATCH is separately approved, and that approval names
+  the plan's digest (the add plan's digest is also carried into `plan-remove` and `verify-removed`).
+  Later steps refuse a plan that doesn't match its digest. The deployment approval record has no
+  redirect field; the redirect approvals are separate documents.
 
 The only change to the list is the line
 `+https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io` (added,
@@ -188,7 +190,16 @@ invented by this build:** the tests use synthetic values only.
 **Template and parameters are bound.** Compile once (`az bicep build -f infra/v43-studio-owner-gateway.bicep
 --outfile v43-gateway.json`) and approve that file's SHA-256. Use the same file for what-if and apply.
 `check-approval` prints the exact parameters file the approval implies, and preflight refuses a
-parameters file that says anything else.
+parameters file that says anything else. **The apply, the one write**, is exactly:
+
+```
+az deployment group create --subscription <sub> -g rg-textvideo-r4-window -n <deploymentName> \
+  --mode Incremental -f v43-gateway.json -p @<params.json>
+```
+
+It uses the same compiled JSON and parameters file as the what-if, never the `.bicep` directly, and
+never `--mode Complete` (which would remove every resource in the rg that the template doesn't
+declare, including the API, environment and identity).
 
 ### Gates
 
@@ -215,13 +226,16 @@ Nothing relies on the CLI's default subscription.
   the approved pull identity, and nothing else; the approved environment; no secrets; `identitySettings`
   for exactly that identity with **`lifecycle: None`**; the registry server and pull identity;
   ingress external and HTTPS-only on 8080 with no CORS and **one Allow rule for the owner's `/32`**;
-  one container with the **approved image**; container settings that are **exactly** owner, project and
+  one container with the **approved image**, and no init containers, volumes or extra ingress ports; container settings that are **exactly** owner, project and
   expiry, with the approved values; scale 0–1. Anything missing or different stops the run.
 - **`verify-created`**, right after the apply and **before any signed-in proof**. It checks that the
   template and parameters files are still the preflight ones and that the account context is unchanged.
   The deployment must be the approved name and ID in the approved subscription and rg, must have
-  succeeded with **exactly the approved parameters**, and its outputs must be `appInPlan: true` with the
-  approved `appResourceId`. Its operations must show **exactly one successful Create of the app with
+  succeeded in **Incremental** mode with **exactly the approved parameters**, and its outputs must be
+  `appInPlan: true` with the approved `appResourceId`. Its `outputResources` must be exactly the app,
+  and every operation that names a target must be the app, so nothing else was written or deleted.
+  (Re-hashing the local files proves only that they didn't change; ARM's read-back can't show which
+  file was sent, so these checks are what tie the apply to the approved target.) Its operations must show **exactly one successful Create of the app with
   `statusCode` Created (201)**. ARM labels every PUT "Create"; an update shows "OK" (200). The app's full
   read-back must match the approval, and its `createdAt` must fall **inside the deployment's own run**.
   It prints the **creation receipt**. If the live response doesn't give this proof, **stop**. Don't
@@ -248,7 +262,8 @@ Times are accepted with `Z`, an offset, or no zone (taken as UTC), with any frac
 
 **Before the live step:** capture one real `az account show`, `az containerapp show`, deployment show
 and operations list. That confirms the field shapes and time formats (location spelling, `transport`
-case, `identitySettings`, the deployment's parameter and output shapes) and the new-resource
+case, `identitySettings`, `exposedPort`, the deployment's `mode`, parameter, output and
+`outputResources` shapes, and whether any operation without a target appears) and the new-resource
 `statusCode`. Every gate is written to stop if a real shape differs, not to guess.
 
 ## Window end and closeout

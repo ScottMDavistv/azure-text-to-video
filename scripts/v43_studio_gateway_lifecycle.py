@@ -42,10 +42,13 @@ read-back, is what keeps it closed.
       Right after the apply, before any signed-in proof. The deployment must be
       the approved deployment name in the approved subscription and resource
       group, have succeeded with exactly the approved parameters, and output the
-      approved resource ID. Its operations must show exactly one Create of the
-      app with statusCode Created (201). The app's full read-back must match the
+      approved resource ID. Its mode must be Incremental, and its operations and
+      outputResources must touch nothing but the app. The operations must show
+      exactly one Create of the app with statusCode Created (201). The app's full read-back must match the
       approval, and its createdAt must fall inside that deployment's own run.
-      The template and parameters files must still be the preflight ones.
+      The local template and parameters files must still be the preflight ones.
+      (That re-hashes local files only. ARM's read-back cannot show which file
+      was sent, so the mode, operations, outputs and payload checks carry that.)
       Prints the creation receipt.
 
   predelete <approval> <sha> <record> <sha> <receipt> <sha> <account.json> <show.json>
@@ -65,6 +68,9 @@ Read-backs (read-only; every ARM command names the approved subscription):
   what-if:    az deployment group what-if --subscription <sub> -g rg-textvideo-r4-window
                 -n <deployment> -f <template> -p @<params>
                 --result-format FullResourcePayloads --no-pretty-print -o json
+  APPLY (the one write; separately approved; same compiled JSON and params as the what-if):
+              az deployment group create --subscription <sub> -g rg-textvideo-r4-window
+                -n <deploymentName> --mode Incremental -f <compiled template.json> -p @<params>
   deployment: az deployment group show --subscription <sub> -g rg-textvideo-r4-window -n <deployment> -o json
   operations: az deployment operation group list --subscription <sub> -g rg-textvideo-r4-window
                 -n <deployment> -o json
@@ -135,6 +141,8 @@ def _duration(value):
     if not match or not any(match.groups()):
         raise Stop("deployment duration malformed")
     hours, minutes, seconds = (float(g) if g else 0.0 for g in match.groups())
+    if hours * 3600 + minutes * 60 + seconds > 24 * 3600:
+        raise Stop("deployment duration implausibly long")
     return timedelta(hours=hours, minutes=minutes, seconds=seconds)
 
 
@@ -318,6 +326,8 @@ def _payload(a, res, where):
     if registry.get("server") != a["registryServer"] or not _same_id(registry.get("identity"), a["pullIdentityId"]):
         raise Stop(f"{where}: registry is not the approved server and pull identity")
     ingress = _obj(config.get("ingress"), f"{where} ingress")
+    if ingress.get("additionalPortMappings") or ingress.get("exposedPort") not in (None, 0):
+        raise Stop(f"{where}: ingress exposes extra ports")
     if ingress.get("external") is not True or ingress.get("allowInsecure") is not False or \
             ingress.get("targetPort") != 8080 or str(ingress.get("transport", "")).lower() != "http" or \
             ingress.get("corsPolicy"):
@@ -326,6 +336,8 @@ def _payload(a, res, where):
     if rule.get("action") != "Allow" or rule.get("ipAddressRange") != a["ownerIngressIp"] + "/32":
         raise Stop(f"{where}: ingress is not a single Allow rule for the approved owner /32")
     template = _obj(props.get("template"), f"{where} template")
+    if template.get("initContainers") or template.get("volumes"):
+        raise Stop(f"{where}: init containers or volumes present")
     container = _one(template.get("containers"), f"{where} containers")
     if container.get("image") != _image(a):
         raise Stop(f"{where}: image is not the approved registry/repository@digest")
@@ -431,6 +443,12 @@ def verify_created(approval, approval_sha, record, template_sha, params, account
     props = _obj(deployment.get("properties"), "deployment properties")
     if props.get("provisioningState") != "Succeeded":
         raise Stop("deployment did not succeed")
+    if props.get("mode") != "Incremental":
+        raise Stop("deployment mode is not Incremental")
+    resources = props.get("outputResources")
+    if not isinstance(resources, list) or len(resources) != 1 or \
+            not _same_id(_obj(resources[0], "output resource").get("id"), a["appResourceId"]):
+        raise Stop("deployment wrote resources other than exactly the approved app")
     _check_deployed_params(a, props.get("parameters"))
     outputs = _obj(props.get("outputs"), "deployment outputs")
     if _obj(outputs.get("appInPlan"), "appInPlan output").get("value") is not True or \
@@ -444,9 +462,12 @@ def verify_created(approval, approval_sha, record, template_sha, params, account
     ours = []
     for op in operations:
         op_props = _obj(_obj(op, "operation").get("properties"), "operation properties")
-        target = op_props.get("targetResource") or {}
-        if isinstance(target, dict) and _same_id(target.get("id"), a["appResourceId"]):
-            ours.append(op_props)
+        target = op_props.get("targetResource")
+        if target is None:
+            continue   # deployment-level steps such as EvaluateDeploymentOutput
+        if not isinstance(target, dict) or not _same_id(target.get("id"), a["appResourceId"]):
+            raise Stop("deployment operated on a resource other than the approved app")
+        ours.append(op_props)
     # ARM reports provisioningOperation "Create" for every PUT; only statusCode
     # "Created" (HTTP 201) distinguishes a new app from an update ("OK", 200).
     if len(ours) != 1 or ours[0].get("provisioningOperation") != "Create" or \
@@ -540,7 +561,7 @@ def main(argv=None):
         else:
             result = postdelete(approval, args[1], _anchored(args[2], args[3], "ownership record"),
                                 _load(args[4]), _text(args[5]))
-    except (OSError, ValueError, TypeError, AttributeError, KeyError, Stop) as exc:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, ArithmeticError, Stop) as exc:
         print(json.dumps({"stop": str(exc) or type(exc).__name__}), file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2))

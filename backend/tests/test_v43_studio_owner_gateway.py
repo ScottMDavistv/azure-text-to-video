@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED = 266
+EXPECTED = 279
 
 
 def test_v43_studio_owner_gateway_cases_in_isolation():
