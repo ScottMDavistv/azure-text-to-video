@@ -13,11 +13,15 @@ credential. Exit 0 = proceed; exit 2 = HOLD (reason on stderr).
   verify-job <plan.json> <plan-sha256> <job.json>
       The deployed job read-back must be exactly the planned job: image, args,
       identity, environment, manual trigger, one replica, no retries, 900 s, 0.5/1Gi.
+  verify-registry <plan.json> <plan-sha256> <registry.json>
+      The destination registry read-back: ABAC repository permissions, public network
+      access disabled, admin user and anonymous pull off, no trusted-services bypass.
   verify-receipt <plan.json> <plan-sha256> <receipt.json> <executions.json>
       Ties the one receipt line to the one execution of the one job.
-  verify-closeout <plan.json> <plan-sha256> <closeout.json>
-      All four staging tokens disabled, the destination grant gone (404),
-      and the destination tag still the pinned digest. Staging artifacts are kept.
+  verify-closeout <plan.json> <plan-sha256> <receipt.json> <closeout.json>
+      After success or failure: all four staging tokens disabled and the destination
+      grant gone (404). After a verified receipt the tag must still be the pinned
+      digest; after a hold the observed tag state is recorded. Staging artifacts are kept.
 """
 
 import hashlib
@@ -50,6 +54,10 @@ TOKENS = {
     "tool-upload": (HELPER_REPOSITORY, ("content/read", "content/write")),
     "tool-pull": (HELPER_REPOSITORY, ("content/read",)),
 }
+VERIFIED = ("copied_verified", "already_present_verified_no_write")
+REGISTRY_PROPERTIES = {"roleAssignmentMode": "AbacRepositoryPermissions", "publicNetworkAccess": "Disabled",
+                       "adminUserEnabled": False, "anonymousPullEnabled": False,
+                       "networkRuleBypassOptions": "None"}
 MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 # Cost bound for the one run (USD). Rates are East US list prices to confirm before approval;
 # the monthly free grant (180,000 vCPU-s, 360,000 GiB-s) usually covers this entirely.
@@ -236,7 +244,53 @@ def verify_job(plan, plan_sha, job):
     res = _obj(c.get("resources"), "resources")
     if float(res.get("cpu", 0)) != 0.5 or res.get("memory") != "1Gi":
         raise Hold("changed scope: resources differ")
+    # Access-bearing configuration: which token pulls the helper, which identity, which secrets and mounts.
+    if str(j.get("location", "")).replace(" ", "").lower() != PINNED["location"] or \
+            props.get("workloadProfileName") != "Consumption":
+        raise Hold("changed scope: location or workload profile differs")
+    regs = conf.get("registries")
+    if not isinstance(regs, list) or len(regs) != 1 or _obj(regs[0], "registry").get("server") != src or \
+            regs[0].get("username") != f"v43gw-{params['runId']}-tool-pull" or \
+            regs[0].get("passwordSecretRef") != "gw-tool-pull" or regs[0].get("identity"):
+        raise Hold("changed scope: helper pull is not exactly the tool-pull token")
+    settings = conf.get("identitySettings")
+    if not isinstance(settings, list) or len(settings) != 1 or \
+            str(_obj(settings[0], "identity setting").get("identity", "")).lower() != \
+            want["resources"]["identity"].lower() or settings[0].get("lifecycle") != "Main":
+        raise Hold("changed scope: identity settings differ")
+    secrets = conf.get("secrets")
+    if not isinstance(secrets, list) or sorted(_obj(x, "secret").get("name") for x in secrets) != \
+            ["gw-source-read", "gw-tool-pull"] or any(x.get("keyVaultUrl") or x.get("identity") for x in secrets):
+        raise Hold("changed scope: secrets differ")
+    vols = _obj(props.get("template"), "job template").get("volumes")
+    if not isinstance(vols, list) or len(vols) != 1 or _obj(vols[0], "volume").get("name") != "source-auth" or \
+            vols[0].get("storageType") != "Secret" or \
+            [(_obj(x, "volume secret").get("secretRef"), x.get("path")) for x in vols[0].get("secrets") or []] != \
+            [("gw-source-read", "source")]:
+        raise Hold("changed scope: secret volume differs")
+    mounts = c.get("volumeMounts")
+    if not isinstance(mounts, list) or [(_obj(m, "mount").get("volumeName"), m.get("mountPath")) for m in mounts] \
+            != [("source-auth", "/run/publisher")]:
+        raise Hold("changed scope: volume mount differs")
+    env = c.get("env")
+    if not isinstance(env, list) or len(env) != 1 or _obj(env[0], "env").get("name") != "AZURE_CLIENT_ID" or \
+            env[0].get("secretRef") or not _UUID.match(str(env[0].get("value"))):
+        raise Hold("changed scope: container environment differs")
+    if (props.get("template") or {}).get("initContainers"):
+        raise Hold("changed scope: init containers present")
     return {"status": "job_matches_plan", "writesAuthorized": False, "startAuthorized": False}
+
+
+def verify_registry(plan, plan_sha, registry):
+    want = check_plan(plan, plan_sha)
+    r = _obj(registry, "registry read-back")
+    if str(r.get("id", "")).lower() != want["resources"]["destinationRegistry"].lower():
+        raise Hold("not the destination registry")
+    props = _obj(r.get("properties"), "registry properties")
+    for key, value in REGISTRY_PROPERTIES.items():
+        if type(props.get(key)) is not type(value) or props.get(key) != value:
+            raise Hold(f"destination registry {key} is not {value!r}; the repository condition would not hold")
+    return {"status": "registry_settings_match", "writesAuthorized": False}
 
 
 def verify_receipt(plan, plan_sha, receipt, executions):
@@ -256,8 +310,17 @@ def verify_receipt(plan, plan_sha, receipt, executions):
     if r.get("retryAuthorized") is not False or r.get("overwriteAuthorized") is not False:
         raise Hold("receipt claims retry or overwrite authority")
     status = _obj(ex.get("properties"), "execution properties").get("status")
-    ok = r.get("terminal") == "completed" and r.get("outcome") in ("copied_verified",
-                                                                  "already_present_verified_no_write")
+    ok = r.get("terminal") == "completed" and r.get("outcome") in VERIFIED
+    consistent = {
+        "copied_verified": r.get("copyAttempted") is True and r.get("destinationBefore") == "absent",
+        "already_present_verified_no_write": r.get("copyAttempted") is False and
+        r.get("destinationBefore") == "present_matching",
+    }
+    if ok and not consistent[r["outcome"]]:
+        raise Hold("receipt fields contradict its outcome")
+    if not ok and (r.get("terminal") != "held" or status == "Succeeded" or r.get("outcome") in VERIFIED or
+                   r.get("destinationManifestDigest") is not None and r.get("outcome") != "uncertain"):
+        raise Hold("a held receipt and its execution disagree")
     if ok and (status != "Succeeded" or r.get("manifestDigest") != PINNED["manifestDigest"] or
                r.get("destinationManifestDigest") != PINNED["manifestDigest"] or
                r.get("repository") != PINNED["repository"] or r.get("tag") != PINNED["tag"]):
@@ -268,8 +331,11 @@ def verify_receipt(plan, plan_sha, receipt, executions):
             "retryAuthorized": False}
 
 
-def verify_closeout(plan, plan_sha, closeout):
+def verify_closeout(plan, plan_sha, receipt, closeout):
     want = check_plan(plan, plan_sha)
+    r = _obj(receipt, "receipt")
+    if r.get("planSha256") != plan_sha:
+        raise Hold("receipt is not this plan's")
     c = _obj(closeout, "closeout")
     tokens = _obj(c.get("tokens"), "token read-backs")
     if sorted(tokens) != sorted(t["id"] for t in want["stagingTokens"]):
@@ -280,9 +346,15 @@ def verify_closeout(plan, plan_sha, closeout):
     if grant.get("id") != want["destinationGrant"]["id"] or grant.get("status") != 404 or \
             grant.get("code") != "RoleAssignmentNotFound":
         raise Hold("destination write grant is not proven removed")
-    if c.get("destinationTagDigest") != PINNED["manifestDigest"]:
+    observed = c.get("destinationTagDigest")
+    verified = r.get("terminal") == "completed" and r.get("outcome") in VERIFIED
+    if verified and observed != PINNED["manifestDigest"]:
         raise Hold("destination tag no longer the pinned digest")
-    return {"status": "closed", "tokensDisabled": len(tokens), "grantRemoved": True,
+    if not verified and observed not in ("absent", "unknown") and \
+            not (isinstance(observed, str) and observed.startswith("sha256:") and _SHA.match(observed[7:])):
+        raise Hold("record the destination tag as a digest, absent or unknown")
+    return {"status": "closed" if verified else "closed_after_hold", "tokensDisabled": len(tokens),
+            "grantRemoved": True, "destinationTagObserved": observed, "publishVerified": verified,
             "stagingArtifactsDeleted": False,
             "note": "A disabled token stops new sign-ins; it does not prove earlier sessions ended."}
 
@@ -303,7 +375,8 @@ def _anchored(path, digest):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode, a = (argv[0], argv[1:]) if argv else ("", [])
-    arity = {"check-plan": 2, "stage-layout": 4, "verify-job": 3, "verify-receipt": 4, "verify-closeout": 3}
+    arity = {"check-plan": 2, "stage-layout": 4, "verify-job": 3, "verify-registry": 3, "verify-receipt": 4,
+             "verify-closeout": 4}
     if arity.get(mode) != len(a):
         print(__doc__, file=sys.stderr)
         return 2
@@ -316,10 +389,12 @@ def main(argv=None):
                 result = check_plan(plan, a[1])
             elif mode == "verify-job":
                 result = verify_job(plan, a[1], _load(a[2]))
+            elif mode == "verify-registry":
+                result = verify_registry(plan, a[1], _load(a[2]))
             elif mode == "verify-receipt":
                 result = verify_receipt(plan, a[1], _load(a[2]), _load(a[3]))
             else:
-                result = verify_closeout(plan, a[1], _load(a[2]))
+                result = verify_closeout(plan, a[1], _load(a[2]), _load(a[3]))
     except (OSError, ValueError, TypeError, KeyError, AttributeError, tarfile.TarError, Hold) as exc:
         print(json.dumps({"hold": str(exc) or type(exc).__name__}), file=sys.stderr)
         return 2

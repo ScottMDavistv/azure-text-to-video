@@ -62,9 +62,11 @@ Every skopeo call uses `--retry-times 0`. No error text or credential is printed
 | Platform pulls the helper | token `v43gw-<run>-tool-pull` (job registry config) | `v43/gateway-publisher` | content read |
 | Destination write and read | managed identity `id-textvideo-v43-gw-publisher` + one **Container Registry Repository Writer** assignment, ABAC-conditioned to `v43/studio-owner-gateway` (`infra/v43-gateway-publisher-access.bicep`) | that repository only | content and metadata read and write |
 
-All four tokens are created **disabled** (`infra/v43-gateway-staging-tokens.bicep`). Enable each one only for its step, with a password that expires within hours. These templates make no public network change, enable no admin user, and grant nothing registry-wide. No token, password or auth file is put in git, arguments, logs, receipts or evidence; the two job secrets are passed as secure parameters.
+All four tokens are created **disabled** (`infra/v43-gateway-staging-tokens.bicep`). Enable each one only for its step, with a password that expires within hours. These templates make no public network change, enable no admin user, and grant nothing registry-wide. No token, password or auth file is put in git, arguments, logs, receipts or evidence.
 
-**Precondition (read-only):** the destination registry must already be in `AbacRepositoryPermissions` mode, with public network access disabled, the admin user and anonymous pull off, and trusted-services bypass off. If it is not, **HOLD**: without that mode the repository condition would not limit the grant.
+**Secret delivery.** The two job secrets (`toolPullPassword`, `sourceReadAuthFile`) are secure parameters. Supply them either by letting the deployment prompt for them interactively, or from a parameters file written with mode 0600 outside the repository and deleted right after the deployment. Never put them inline on the command line, where they would land in shell history and process arguments.
+
+**Precondition (read-only):** the destination registry must already be in `AbacRepositoryPermissions` mode, with public network access disabled, the admin user and anonymous pull off, and trusted-services bypass off. Check it with `verify-registry <plan> <sha> <registry GET>`. If it stops, **HOLD**: without that mode the repository condition would not limit the grant.
 
 ## Steps (each separately approved)
 
@@ -75,12 +77,14 @@ All four tokens are created **disabled** (`infra/v43-gateway-staging-tokens.bice
    - Gateway: `skopeo copy --preserve-digests --retry-times 0 oci:<dir>:05c6c74 docker://acrtextvideo1794671698.azurecr.io/v43/studio-owner-gateway:05c6c74`
    - Helper: `skopeo copy --preserve-digests --retry-times 0 oci-archive:<publisher.oci.tar> docker://acrtextvideo1794671698.azurecr.io/v43/gateway-publisher:<commit12>`
    - Read back each with `skopeo inspect --raw … | sha256sum`; each must equal its pinned digest. Disable both upload tokens right away.
-3. **Destination access.** Read the registry properties above. Deploy the identity and the one conditioned grant, then read back that it is the only grant for that identity.
-4. **Job.** Require the job name to be absent. Enable `read` and `tool-pull`, deploy the job with the two secure parameters, and run `verify-job` on the read-back. Require an empty execution history.
+3. **Destination access.** Run `verify-registry` on a fresh `az acr show --subscription <sub> -g rg-textvideo-r4-window -n acrv437adb5497afca -o json`. Deploy the identity and the one conditioned grant, then read back that it is the only grant for that identity.
+4. **Job.** Require the job name to be absent. Enable `read` and `tool-pull`, deploy the job with the two secure parameters, and run `verify-job` on the read-back. It checks the image, arguments, trigger, replicas, retries, timeout and resources, and also the access-bearing settings: the helper pull uses exactly the `tool-pull` token, the identity setting and lifecycle, the two secret names, the secret volume and mount, and the single `AZURE_CLIENT_ID` setting. Require an empty execution history.
 5. **One start, sole writer.** Name the **one sole writer** for the destination tag, and confirm no other person or automation writes `v43/studio-owner-gateway` until closeout. Then start once:
    `az containerapp job start --subscription <sub> -g rg-textvideo-r4-window -n job-v43-gwpub-<runId>` (no overrides).
    Capture the execution listing and the receipt line, then run `verify-receipt`. Never start the job again: a new attempt needs a new run ID, plan and approval.
-6. **Closeout** (after success **or** failure): disable all four tokens. Remove the destination grant (its own deletion approval). Then read back the tokens' `status: disabled`, `RoleAssignmentNotFound` for the grant, and the destination tag's digest, and run `verify-closeout`.
+6. **Closeout** (after success **or** failure): disable all four tokens. Remove the destination grant (its own deletion approval). Then read back the tokens' `status: disabled`, `RoleAssignmentNotFound` for the grant, and the destination tag (a digest, `absent` or `unknown`). Run `verify-closeout <plan> <sha> <receipt> <closeout>`.
+   - After a verified receipt, the tag must still be the pinned digest.
+   - After a held receipt, it closes as `closed_after_hold` and records the observed tag state. Investigate; never retry automatically.
    - A disabled token stops new sign-ins; it does not prove that earlier sessions ended.
    - Staging images, scope maps, the identity and the job are **kept**. Deleting any of them needs a separate approval.
 
@@ -106,7 +110,10 @@ Never overwrite, retry or delete on a guess.
 | Registry storage (+52 MB each), within the included storage | $0 |
 | **Total bound** | **about $0.02**, against the $0.20 cap |
 
-**Not priced here:** the per-second rates still need confirming on the pricing page (it did not show them in this session). Also unpriced: the staging registry's region (cross-region egress would add about $0.005) and any NAT or firewall data processing on the job's outbound path to the staging registry.
+**Not priced here:** the per-second rates still need confirming on the pricing page (it did not show them in this session). Also unpriced:
+- the staging registry's region (cross-region egress would add about $0.005);
+- any NAT or firewall data processing on the job's outbound path to the staging registry;
+- Microsoft Defender for Cloud container-registry scanning of the two pushes, if that plan is on.
 
 ## Live assumptions (unverified)
 
@@ -114,5 +121,6 @@ Never overwrite, retry or delete on a guess.
 - skopeo 1.9.3's text for a missing tag or repository contains `manifest unknown` or `name unknown`. If it differs, the run holds without writing.
 - `skopeo inspect` accepts `--retry-times`.
 - ACR accepts the OCI manifest unchanged with `--preserve-digests`. The read-back digest check settles this either way.
-- The destination registry is in ABAC repository-permissions mode, and the Repository Writer role covers both read and write.
+- The destination registry is in ABAC repository-permissions mode (checked by `verify-registry`), and the Repository Writer role covers both read and write.
+- The job read-back's shapes for registries, secrets, volumes and mounts match what `verify-job` expects. If they differ, it stops before the start.
 - The private environment can reach the staging registry over its existing outbound path.

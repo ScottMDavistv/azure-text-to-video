@@ -230,7 +230,7 @@ _EXECUTION = re.compile(r"job-v43-gwpub-[0-9a-f]{12}-[a-z0-9]{1,16}", re.ASCII)
 _ABSENT = re.compile(r"(?:^|[\s:\"])(manifest unknown|name unknown)(?:[:\s\"]|$)", re.ASCII)
 _NOT_PROOF = re.compile(r"unauthori|denied|forbidden|authenticat|timeout|timed out|tls|x509|certificate|"
                         r"connection|refused|reset|eof|no such host|lookup|toomanyrequests|unavailable|"
-                        r"internal|500|502|503|504", re.ASCII | re.IGNORECASE)
+                        r"internal|500|502|503|504|index found|accept header", re.ASCII | re.IGNORECASE)
 
 
 def gateway_source_user(run_id):

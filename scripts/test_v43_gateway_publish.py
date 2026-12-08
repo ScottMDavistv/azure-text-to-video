@@ -164,6 +164,9 @@ class GatewayWorker(unittest.TestCase):
         self.assertTrue(classify_absence(ABSENT_REPO))
         self.assertFalse(classify_absence(None))
         self.assertFalse(classify_absence(ABSENT_TAG + b'level=fatal msg="unauthorized"\n'))
+        # An existing tag reported through an Accept-header mismatch is not absence.
+        self.assertFalse(classify_absence(b'level=fatal msg="reading manifest 05c6c74: manifest unknown: '
+                                          b'OCI index found, but accept header does not support OCI indexes"'))
 
     def test_lookup_raising_holds_without_copy(self):
         def boom(argv, **kw):
@@ -257,12 +260,21 @@ PSHA = "f" * 64
 def job_readback(p=None, **over):
     want = gp.check_plan(p or plan(), PSHA)
     params = want["jobParameters"]
-    job = {"id": want["resources"]["job"],
+    job = {"id": want["resources"]["job"], "location": "East US",
            "identity": {"type": "UserAssigned", "userAssignedIdentities": {want["resources"]["identity"]: {}}},
-           "properties": {"environmentId": want["resources"]["environment"],
+           "properties": {"environmentId": want["resources"]["environment"], "workloadProfileName": "Consumption",
                           "configuration": {"triggerType": "Manual", "replicaTimeout": 900, "replicaRetryLimit": 0,
-                                            "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1}},
-                          "template": {"containers": [{
+                                            "manualTriggerConfig": {"parallelism": 1, "replicaCompletionCount": 1},
+                                            "registries": [{"server": SRC, "username": f"v43gw-{RUN}-tool-pull",
+                                                            "passwordSecretRef": "gw-tool-pull"}],
+                                            "identitySettings": [{"identity": want["resources"]["identity"],
+                                                                  "lifecycle": "Main"}],
+                                            "secrets": [{"name": "gw-tool-pull"}, {"name": "gw-source-read"}]},
+                          "template": {"volumes": [{"name": "source-auth", "storageType": "Secret",
+                                                    "secrets": [{"secretRef": "gw-source-read", "path": "source"}]}],
+                                       "containers": [{
+                              "env": [{"name": "AZURE_CLIENT_ID", "value": "33333333-3333-4333-8333-333333333333"}],
+                              "volumeMounts": [{"volumeName": "source-auth", "mountPath": "/run/publisher"}],
                               "image": want["transfer"]["helper"],
                               "args": ["gateway", "--run-id", RUN, "--plan-sha256", PSHA, "--stop-forward-at-utc",
                                        params["stopForwardAtUtc"], "--source-server", SRC, "--destination-server", DST,
@@ -311,7 +323,23 @@ class GatewayPlan(unittest.TestCase):
                "properties.template.containers.0.image": f"{SRC}/v43/gateway-publisher:latest",
                "properties.template.containers.0.command": ["/bin/sh"],
                "properties.template.containers.0.resources.memory": "2Gi",
-               "properties.environmentId": "/subscriptions/x/resourceGroups/y/providers/Microsoft.App/managedEnvironments/z"}
+               "properties.environmentId": "/subscriptions/x/resourceGroups/y/providers/Microsoft.App/managedEnvironments/z",
+               # access-bearing configuration
+               "properties.configuration.registries.0.username": f"v43gw-{RUN}-upload",
+               "properties.configuration.registries.0.server": "acrother12345.azurecr.io",
+               "properties.configuration.registries.0.passwordSecretRef": "gw-source-read",
+               "properties.configuration.registries.0.identity": "system",
+               "properties.configuration.identitySettings.0.lifecycle": "All",
+               "properties.configuration.identitySettings.0.identity": "/other",
+               "properties.configuration.secrets": [{"name": "gw-tool-pull"}, {"name": "gw-source-read"},
+                                                    {"name": "extra"}],
+               "properties.template.volumes.0.secrets": [{"secretRef": "gw-tool-pull", "path": "source"}],
+               "properties.template.volumes.0.storageType": "AzureFile",
+               "properties.template.containers.0.volumeMounts": [{"volumeName": "source-auth", "mountPath": "/"}],
+               "properties.template.containers.0.env": [{"name": "AZURE_CLIENT_ID", "secretRef": "gw-source-read"}],
+               "properties.template.initContainers": [{"image": "x"}],
+               "properties.workloadProfileName": "D4",
+               "location": "westus"}
         for path, value in bad.items():
             with self.subTest(path=path):
                 with self.assertRaises(gp.Hold):
@@ -363,21 +391,66 @@ class GatewayReceipt(unittest.TestCase):
         out = gp.verify_receipt(plan(), PSHA, r, self.executions(EXECUTION, status="Failed"))
         self.assertEqual((out["status"], out["copyAttempted"]), ("held_by_publisher", False))
 
-    def test_closeout(self):
+    def closeout(self, tag=gp.PINNED["manifestDigest"]):
         want = gp.check_plan(plan(), PSHA)
-        good = {"tokens": {t["id"]: {"status": "disabled"} for t in want["stagingTokens"]},
+        return {"tokens": {t["id"]: {"status": "disabled"} for t in want["stagingTokens"]},
                 "destinationGrant": {"id": want["destinationGrant"]["id"], "status": 404,
                                      "code": "RoleAssignmentNotFound"},
-                "destinationTagDigest": gp.PINNED["manifestDigest"]}
-        out = gp.verify_closeout(plan(), PSHA, good)
+                "destinationTagDigest": tag}
+
+    def test_closeout_after_success(self):
+        good = self.closeout()
+        out = gp.verify_closeout(plan(), PSHA, self.receipt(), good)
         self.assertEqual((out["status"], out["stagingArtifactsDeleted"]), ("closed", False))
-        first = want["stagingTokens"][0]["id"]
+        first = next(iter(good["tokens"]))
         for bad in ({**good, "tokens": {**good["tokens"], first: {"status": "enabled"}}},
+                    {**good, "tokens": {first: {"status": "disabled"}}},
                     {**good, "destinationGrant": {**good["destinationGrant"], "status": 200}},
-                    {**good, "destinationTagDigest": None}):
+                    {**good, "destinationTagDigest": None}, {**good, "destinationTagDigest": "absent"}):
             with self.subTest():
                 with self.assertRaises(gp.Hold):
-                    gp.verify_closeout(plan(), PSHA, bad)
+                    gp.verify_closeout(plan(), PSHA, self.receipt(), bad)
+        with self.assertRaises(gp.Hold):
+            gp.verify_closeout(plan(), PSHA, self.receipt(planSha256="0" * 64), good)
+
+    def test_closeout_after_failure_records_the_observed_tag(self):
+        held = self.receipt(terminal="held", outcome="uncertain", reason="destination_read_back_differs",
+                            destinationManifestDigest=None)
+        for tag in ("absent", "unknown", "sha256:" + "0" * 64, gp.PINNED["manifestDigest"]):
+            with self.subTest(tag=tag):
+                out = gp.verify_closeout(plan(), PSHA, held, self.closeout(tag))
+                self.assertEqual((out["status"], out["destinationTagObserved"], out["publishVerified"]),
+                                 ("closed_after_hold", tag, False))
+        with self.assertRaises(gp.Hold):
+            gp.verify_closeout(plan(), PSHA, held, self.closeout(None))
+
+    def test_receipt_fields_must_agree_with_its_outcome(self):
+        for r in (self.receipt(copyAttempted=False), self.receipt(destinationBefore="present_matching"),
+                  self.receipt(outcome="already_present_verified_no_write"),
+                  self.receipt(outcome="already_present_verified_no_write", copyAttempted=True,
+                               destinationBefore="present_matching")):
+            with self.subTest(r=(r["outcome"], r["copyAttempted"], r["destinationBefore"])):
+                with self.assertRaises(gp.Hold):
+                    gp.verify_receipt(plan(), PSHA, r, self.executions(EXECUTION))
+        ok = self.receipt(outcome="already_present_verified_no_write", copyAttempted=False,
+                          destinationBefore="present_matching")
+        self.assertEqual(gp.verify_receipt(plan(), PSHA, ok, self.executions(EXECUTION))["status"], "verified")
+        held = self.receipt(terminal="held", outcome="held", reason="x", destinationManifestDigest=None)
+        with self.assertRaises(gp.Hold):   # held receipt but execution says Succeeded
+            gp.verify_receipt(plan(), PSHA, held, self.executions(EXECUTION))
+
+    def test_destination_registry_must_be_abac_private_and_closed(self):
+        want = gp.check_plan(plan(), PSHA)
+        good = {"id": want["resources"]["destinationRegistry"], "properties": dict(gp.REGISTRY_PROPERTIES)}
+        self.assertEqual(gp.verify_registry(plan(), PSHA, good)["status"], "registry_settings_match")
+        for key, value in (("roleAssignmentMode", "LegacyRegistryPermissions"), ("publicNetworkAccess", "Enabled"),
+                           ("adminUserEnabled", True), ("anonymousPullEnabled", True),
+                           ("networkRuleBypassOptions", "AzureServices"), ("adminUserEnabled", "false")):
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(gp.Hold):
+                    gp.verify_registry(plan(), PSHA, {**good, "properties": {**good["properties"], key: value}})
+        with self.assertRaises(gp.Hold):
+            gp.verify_registry(plan(), PSHA, {**good, "id": good["id"].replace("acrv437", "acrxxxx")})
 
 
 class GatewayLayout(unittest.TestCase):
