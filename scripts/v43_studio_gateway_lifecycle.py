@@ -31,6 +31,7 @@ read-back, is what keeps it closed.
         * the target is absent: a non-empty listing, entirely from the approved
           subscription and resource group, without the app's ID or name, and
           a show of the exact target that failed with ResourceNotFound;
+        * the approval's environment default domain gives the pinned origin;
         * the what-if holds exactly one Create, for exactly the approved
           resource ID, and nothing else except NoChange or Ignore; and that
           Create's full payload matches the approval (see _payload);
@@ -51,13 +52,23 @@ read-back, is what keeps it closed.
       was sent, so the mode, operations, outputs and payload checks carry that.)
       Prints the creation receipt.
 
-  predelete <approval> <sha> <record> <sha> <receipt> <sha> <account.json> <show.json>
+  check-origin <approval> <sha> <record> <sha> <receipt> <sha> <add-plan> <sha> <account.json> <show.json>
+      Before the redirect PATCH, and again with a fresh show before the
+      signed-in read. The approved origin (app name on the approved
+      environment's default domain, equal to the pinned origin), the
+      deployment's studioOrigin output, the app's ingress host, and the planned
+      Entra redirect must all be the same. Any of them missing or different: HOLD.
+
+  predelete <approval> <sha> <record> <sha> <receipt> <sha> <account.json> <show.json> <sole-writer>
       Before deleting: the full ownership test again, and createdAt must equal
       the receipt's exactly. Anything else is not this run's app; do not delete.
+      Prints the deletion check (anchor its SHA-256) naming the sole writer and
+      the exact delete command. It is not a lock: see its holdIf list.
 
-  postdelete <approval> <sha> <record> <sha> <list-after.json> <show-error.txt>
-      The app is gone: show failed with ResourceNotFound, and a non-empty listing
-      of the approved subscription and rg contains neither its ID nor its name.
+  postdelete <approval> <sha> <record> <sha> <check> <sha> <list-after.json> <show-error.txt> <sole-writer>
+      Same sole writer. The app is gone: show failed with ResourceNotFound, and a
+      non-empty listing of the approved subscription and rg contains neither its
+      ID nor its name. This cannot prove the removed instance was the checked one.
 
 Read-backs (read-only; every ARM command names the approved subscription):
   account:    az account show -o json
@@ -78,6 +89,7 @@ Read-backs (read-only; every ARM command names the approved subscription):
 
 import hashlib
 import ipaddress
+from urllib.parse import urlsplit
 import json
 import re
 import sys
@@ -93,9 +105,14 @@ PURPOSE = "temporary-owner-studio-read-only"
 MAX_WINDOW_HOURS = 8
 MIN_LEAD_MINUTES = 15
 CLOSER = "Scott (owner) runs the closeout; Claude prepares it and checks every read-back"
-APPROVAL_SCHEMA = "v43-studio-owner-gateway-approval/1"
+APPROVAL_SCHEMA = "v43-studio-owner-gateway-approval/2"
 RECORD_SCHEMA = "v43-studio-owner-gateway-ownership/3"
-RECEIPT_SCHEMA = "v43-studio-owner-gateway-creation/2"
+RECEIPT_SCHEMA = "v43-studio-owner-gateway-creation/3"
+DELETION_SCHEMA = "v43-studio-owner-gateway-deletion-check/1"
+# The origin the frontend build, the gateway pins and the redirect planner all carry. The approved
+# environment's default domain must produce exactly this origin; otherwise HOLD.
+PINNED_ORIGIN = "https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io"
+_EMPTY = (None, [])   # the only accepted representations of "no override" for command and args
 NIL = "00000000-0000-0000-0000-000000000000"
 ENV_NAMES = ("STUDIO_OWNER_ENTRA_OBJECT_ID", "STUDIO_OWNER_PROJECT_ID", "STUDIO_ENTRY_EXPIRES_UTC")
 _RUN = re.compile(r"[0-9a-f]{12}\Z")
@@ -206,10 +223,20 @@ def _approval(approval):
         raise Stop("approval deploymentName missing or not a valid ARM deployment name")
     if not isinstance(a.get("templateSha256"), str) or not _HEX64.match(a["templateSha256"]):
         raise Stop("approval templateSha256 must be 64 lowercase hex")
+    domain = a.get("environmentDefaultDomain")
+    if not isinstance(domain, str) or not _HOST.match(domain):
+        raise Stop("approval environmentDefaultDomain must be the environment's lowercase default domain")
+    if _origin(a) != PINNED_ORIGIN:
+        raise Stop("approved origin differs from the origin pinned in the frontend, gateway and redirect plan")
     for key in ("approvedBy", "sources"):
         if not isinstance(a.get(key), str) or not a[key].strip():
             raise Stop(f"approval {key} missing")
     return a
+
+
+def _origin(a):
+    """The HTTPS origin of the approved target: app name on the approved environment's default domain."""
+    return f"https://{APP_NAME}.{a['environmentDefaultDomain']}"
 
 
 def _image(a):
@@ -293,7 +320,7 @@ def _one(value, what):
     return value[0]
 
 
-def _payload(a, res, where):
+def _payload(a, res, where, readback=False):
     """Every essential field of the app, as previewed (what-if 'after') or read back (show)."""
     res = _obj(res, f"{where} payload")
     if not _same_id(res.get("id"), a["appResourceId"]) or res.get("name") != APP_NAME:
@@ -317,6 +344,8 @@ def _payload(a, res, where):
                                                               a["managedEnvironmentId"])):
         raise Stop(f"{where}: environment is not the approved managed environment")
     config = _obj(props.get("configuration"), f"{where} configuration")
+    if config.get("activeRevisionsMode") != "Single":
+        raise Stop(f"{where}: activeRevisionsMode is not Single")
     if config.get("secrets"):
         raise Stop(f"{where}: secrets present")
     setting = _one(config.get("identitySettings"), f"{where} identitySettings")
@@ -332,6 +361,9 @@ def _payload(a, res, where):
             ingress.get("targetPort") != 8080 or str(ingress.get("transport", "")).lower() != "http" or \
             ingress.get("corsPolicy"):
         raise Stop(f"{where}: ingress is not external HTTPS-only on 8080 without CORS")
+    # The ingress host is computed by Azure: absent from a preview, required on a read-back.
+    if (readback or "fqdn" in ingress) and ingress.get("fqdn") != urlsplit(_origin(a)).hostname:
+        raise Stop(f"{where}: ingress host is missing or is not the approved origin's host")
     rule = _one(ingress.get("ipSecurityRestrictions"), f"{where} ingress allow rules")
     if rule.get("action") != "Allow" or rule.get("ipAddressRange") != a["ownerIngressIp"] + "/32":
         raise Stop(f"{where}: ingress is not a single Allow rule for the approved owner /32")
@@ -341,6 +373,9 @@ def _payload(a, res, where):
     container = _one(template.get("containers"), f"{where} containers")
     if container.get("image") != _image(a):
         raise Stop(f"{where}: image is not the approved registry/repository@digest")
+    for key in ("command", "args"):
+        if container.get(key) not in _EMPTY:
+            raise Stop(f"{where}: container {key} overrides the image's startup")
     env = container.get("env")
     if not isinstance(env, list) or not all(isinstance(e, dict) for e in env):
         raise Stop(f"{where}: container env malformed")
@@ -422,7 +457,7 @@ def _record(record, approval_sha):
 
 
 def _owned(a, record, show):
-    _payload(a, show, "app read-back")
+    _payload(a, show, "app read-back", readback=True)
     created = _azure_time(_obj(show.get("systemData"), "systemData").get("createdAt"))
     if created < _utc(record["recordedAtUtc"], "recordedAtUtc") - timedelta(minutes=1):
         raise Stop("app was created before this run's preflight; it is not this run's app")
@@ -455,6 +490,8 @@ def verify_created(approval, approval_sha, record, template_sha, params, account
             not _same_id(_obj(outputs.get("appResourceId"), "appResourceId output").get("value"),
                          a["appResourceId"]):
         raise Stop("deployment outputs do not name the approved target")
+    if _obj(outputs.get("studioOrigin"), "studioOrigin output").get("value") != _origin(a):
+        raise Stop("deployment studioOrigin is missing or differs from the approved origin")
     finished = _azure_time(props.get("timestamp"), "deployment timestamp")
     started = finished - _duration(props.get("duration"))
     if not isinstance(operations, list):
@@ -478,7 +515,7 @@ def verify_created(approval, approval_sha, record, template_sha, params, account
         raise Stop("app was not created by this deployment (createdAt outside its run)")
     receipt = {"schema": RECEIPT_SCHEMA, "recordSha256": record["recordSha256"], "approvalSha256": approval_sha,
                "resourceId": a["appResourceId"], "runId": a["runId"], "deploymentName": a["deploymentName"],
-               "createdAt": show["systemData"]["createdAt"],
+               "createdAt": show["systemData"]["createdAt"], "studioOrigin": _origin(a),
                "deploymentStartedUtc": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
                "deploymentFinishedUtc": finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
                "note": "Evidence of what happened, not an undo: a creation receipt cannot reverse a write."}
@@ -486,32 +523,98 @@ def verify_created(approval, approval_sha, record, template_sha, params, account
     return receipt
 
 
-def predelete(approval, approval_sha, record, receipt, account, show):
-    a = _approval(approval)
-    record = _record(record, approval_sha)
-    _check_account(a, account)
+def _receipt(receipt, record):
     receipt = _obj(receipt, "creation receipt")
     if receipt.get("schema") != RECEIPT_SCHEMA or \
             receipt.get("receiptSha256") != _digest({k: v for k, v in receipt.items() if k != "receiptSha256"}) or \
             receipt.get("recordSha256") != record["recordSha256"]:
         raise Stop("creation receipt is not this run's")
+    return receipt
+
+
+def _writer(name, what):
+    if not isinstance(name, str) or not name.strip():
+        raise Stop(f"a named sole writer is required for {what}")
+    return name.strip()
+
+
+def check_origin(approval, approval_sha, record, receipt, add_plan, add_plan_sha, account, show):
+    """Before the redirect write and again before the signed-in read: four views of one origin must agree."""
+    a = _approval(approval)
+    record = _record(record, approval_sha)
+    receipt = _receipt(receipt, record)
+    _check_account(a, account)
+    origin = _origin(a)
+    if receipt.get("studioOrigin") != origin:
+        raise Stop("receipt's deployment studioOrigin differs from the approved origin")
+    _owned(a, record, show)   # includes ingress fqdn == approved host
+    if show["systemData"]["createdAt"] != receipt["createdAt"]:
+        raise Stop("app's creation time differs from the receipt; it was replaced")
+    plan = _obj(add_plan, "redirect add plan")
+    result = plan.get("result")
+    if plan.get("mode") != "plan-add" or plan.get("added") != [origin] or not isinstance(result, list) or \
+            result.count(origin) != 1 or plan.get("patchBody") != {"spa": {"redirectUris": result}}:
+        raise Stop("the planned Entra redirect is not exactly the approved origin")
+    return {"originAgrees": True, "origin": origin, "approvedFrom": "approval environmentDefaultDomain",
+            "deploymentStudioOrigin": receipt["studioOrigin"], "ingressFqdn": show["properties"]["configuration"]
+            ["ingress"]["fqdn"], "plannedRedirect": origin, "addPlanSha256": add_plan_sha}
+
+
+def predelete(approval, approval_sha, record, receipt, account, show, writer, now=None):
+    a = _approval(approval)
+    record = _record(record, approval_sha)
+    writer = _writer(writer, "deletion")
+    _check_account(a, account)
+    receipt = _receipt(receipt, record)
     _owned(a, record, show)
     if show["systemData"]["createdAt"] != receipt["createdAt"]:
         raise Stop("app's creation time differs from the receipt; it was replaced")
-    return {"owned": True, "resourceId": a["appResourceId"], "subscriptionId": a["subscriptionId"],
-            "runId": a["runId"], "createdAt": receipt["createdAt"]}
+    now = now or datetime.now(timezone.utc)
+    check = {"schema": DELETION_SCHEMA, "owned": True, "recordSha256": record["recordSha256"],
+             "resourceId": a["appResourceId"], "subscriptionId": a["subscriptionId"], "runId": a["runId"],
+             "createdAt": receipt["createdAt"], "soleWriter": writer,
+             "checkedAtUtc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+             "deleteCommand": (f"az containerapp delete --subscription {a['subscriptionId']} -g {RESOURCE_GROUP} "
+                               f"-n {APP_NAME} --yes"),
+             "exclusivityProven": False,
+             "exclusivity": ("Not a lock. This read shows the app at one moment; the delete is a separate call by "
+                             "name. Only the named sole writer, coordinated with every other writer of this app, "
+                             "keeps a replacement from appearing in between."),
+             "holdIf": DELETE_HOLDS}
+    check["checkSha256"] = _digest(check)
+    return check
 
 
-def postdelete(approval, approval_sha, record, listing, show_error):
+DELETE_HOLDS = [
+    "predelete stops for any reason",
+    "no named sole writer, or any other human or automated writer of this app not confirmed paused",
+    "anything happened to the app since predelete, or the delete is not run right after it",
+    "the delete is not approved separately, or would use anything but the exact command in deleteCommand",
+    "postdelete stops, or the app or its name reappears afterwards: investigate; never delete again",
+]
+
+
+def postdelete(approval, approval_sha, record, check, listing, show_error, writer):
     a = _approval(approval)
     record = _record(record, approval_sha)
+    check = _obj(check, "deletion check")
+    if check.get("schema") != DELETION_SCHEMA or \
+            check.get("checkSha256") != _digest({k: v for k, v in check.items() if k != "checkSha256"}) or \
+            check.get("recordSha256") != record["recordSha256"]:
+        raise Stop("deletion check is not this run's")
+    if _writer(writer, "deletion") != check.get("soleWriter"):
+        raise Stop("postdelete is not run by the sole writer named in the deletion check")
     rows = _rows(a, listing)
     if not isinstance(show_error, str) or "ResourceNotFound" not in show_error:
         raise Stop("show did not report ResourceNotFound")
     for row in rows:
         if _same_id(row.get("id"), a["appResourceId"]) or str(row.get("name", "")).lower() == APP_NAME:
             raise Stop("the app is still listed")
-    return {"deleted": True, "resourceId": a["appResourceId"], "runId": record["runId"]}
+    return {"deleted": True, "resourceId": a["appResourceId"], "runId": record["runId"],
+            "soleWriter": check["soleWriter"],
+            "provesInstance": False,
+            "note": ("Shows only that nothing by this ID or name exists now. It cannot show that the instance "
+                     "removed was the one predelete checked.")}
 
 
 # ---------------------------------------------------------------- CLI
@@ -540,7 +643,8 @@ def _text(path):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode, args = (argv[0], argv[1:]) if argv else ("", [])
-    arity = {"check-approval": 2, "preflight": 8, "verify-created": 10, "predelete": 8, "postdelete": 6}
+    arity = {"check-approval": 2, "preflight": 8, "verify-created": 10, "check-origin": 10, "predelete": 9,
+             "postdelete": 9}
     try:
         if arity.get(mode) != len(args):
             print(__doc__, file=sys.stderr)
@@ -555,12 +659,19 @@ def main(argv=None):
             result = verify_created(approval, args[1], _anchored(args[2], args[3], "ownership record"),
                                     _file_sha256(args[4]), _load(args[5]), _load(args[6]),
                                     _load(args[7]), _load(args[8]), _load(args[9]))
+        elif mode == "check-origin":
+            result = check_origin(approval, args[1], _anchored(args[2], args[3], "ownership record"),
+                                  _anchored(args[4], args[5], "creation receipt"),
+                                  _anchored(args[6], args[7], "redirect add plan"), args[7],
+                                  _load(args[8]), _load(args[9]))
         elif mode == "predelete":
             result = predelete(approval, args[1], _anchored(args[2], args[3], "ownership record"),
-                               _anchored(args[4], args[5], "creation receipt"), _load(args[6]), _load(args[7]))
+                               _anchored(args[4], args[5], "creation receipt"), _load(args[6]), _load(args[7]),
+                               args[8])
         else:
             result = postdelete(approval, args[1], _anchored(args[2], args[3], "ownership record"),
-                                _load(args[4]), _text(args[5]))
+                                _anchored(args[4], args[5], "deletion check"), _load(args[6]), _text(args[7]),
+                                args[8])
     except (OSError, ValueError, TypeError, AttributeError, KeyError, ArithmeticError, Stop) as exc:
         print(json.dumps({"stop": str(exc) or type(exc).__name__}), file=sys.stderr)
         return 2

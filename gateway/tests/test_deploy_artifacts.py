@@ -273,14 +273,20 @@ ACR = "synthacr.azurecr.io"
 DIGEST = "sha256:" + "a" * 64
 IMAGE = f"{ACR}/v43/studio-owner-gateway@{DIGEST}"
 TEMPLATE_SHA = "c" * 64
+# The environment's public default domain, as pinned in the frontend, gateway and redirect planner.
+DOMAIN = "livelystone-efc4330f.eastus.azurecontainerapps.io"
+ORIGIN = f"https://{lc.APP_NAME}.{DOMAIN}"
+FQDN = f"{lc.APP_NAME}.{DOMAIN}"
+DEL_WRITER = "synthetic-deletion-writer"
 APPROVAL_SHA = "1" * 64
 APPROVAL = {
-    "schema": "v43-studio-owner-gateway-approval/1", "tenantId": TENANT, "subscriptionId": SUB,
+    "schema": "v43-studio-owner-gateway-approval/2", "tenantId": TENANT, "subscriptionId": SUB,
     "location": "eastus", "resourceGroup": "rg-textvideo-r4-window", "appResourceId": APP_ID,
     "managedEnvironmentId": ENV_ID, "pullIdentityId": PULL_ID, "registryServer": ACR,
     "repository": "v43/studio-owner-gateway", "imageDigest": DIGEST, "ownerEntraObjectId": OWNER,
     "ownerProjectId": PROJECT, "ownerIngressIp": IP, "runId": RUN, "windowEndUtc": END,
     "deploymentName": "vr43-gw-" + RUN, "templateSha256": TEMPLATE_SHA,
+    "environmentDefaultDomain": DOMAIN,
     "approvedBy": "synthetic approver", "sources": "synthetic fixture values",
 }
 PARAMS = lc.check_approval(APPROVAL)
@@ -318,6 +324,7 @@ def show(**over):
     # az may spell the location "East US" and repeat the environment as managedEnvironmentId.
     out = app(location="East US", systemData={"createdAt": "2026-12-08T01:03:07.1234567+00:00"})
     out["properties"]["managedEnvironmentId"] = ENV_ID
+    out["properties"]["configuration"]["ingress"]["fqdn"] = FQDN   # computed by Azure; only on read-backs
     out.update(over)
     return out
 
@@ -333,7 +340,8 @@ def deployment(params=None, outputs=None, **over):
              "timestamp": "2026-12-08T01:04:00.5Z", "duration": "PT1M30.2S",
              "parameters": {k: {"type": "String", **v} for k, v in values.items()},
              "outputs": outputs or {"appInPlan": {"type": "Bool", "value": True},
-                                    "appResourceId": {"type": "String", "value": APP_ID}}}
+                                    "appResourceId": {"type": "String", "value": APP_ID},
+                                    "studioOrigin": {"type": "String", "value": ORIGIN}}}
     props.update(over)
     name = APPROVAL["deploymentName"]
     return {"id": RG + f"Microsoft.Resources/deployments/{name}", "name": name, "properties": props}
@@ -355,6 +363,16 @@ def verify(record, template=TEMPLATE_SHA, params=PARAMS, account=ACCOUNT, dep=No
     return lc.verify_created(APPROVAL, APPROVAL_SHA, record, template, params, account,
                              deployment() if dep is None else dep, operations() if ops is None else ops,
                              show() if shown is None else shown)
+
+
+def predelete_(approval_sha, record, receipt, account, shown, writer=DEL_WRITER):
+    return lc.predelete(APPROVAL, approval_sha, record, receipt, account, shown, writer, NOW)
+
+
+def postdelete_(record, listing, error, writer=DEL_WRITER, check=None):
+    if check is None:
+        check = predelete_(APPROVAL_SHA, record, verify(record), ACCOUNT, show())
+    return lc.postdelete(APPROVAL, APPROVAL_SHA, record, check, listing, error, writer)
 
 
 def mutate(obj, path, value):
@@ -382,8 +400,8 @@ def test_lifecycle_happy_path():
     assert record["recordedAtUtc"] == "2026-12-08T01:00:00Z" and record["closer"].startswith("Scott (owner)")
     receipt = verify(record)
     assert receipt["createdAt"] == "2026-12-08T01:03:07.1234567+00:00" and "cannot reverse" in receipt["note"]
-    assert lc.predelete(APPROVAL, APPROVAL_SHA, record, receipt, ACCOUNT, show())["owned"] is True
-    assert lc.postdelete(APPROVAL, APPROVAL_SHA, record, LIST, NOT_FOUND)["deleted"] is True
+    assert predelete_(APPROVAL_SHA, record, receipt, ACCOUNT, show())["owned"] is True
+    assert postdelete_(record, LIST, NOT_FOUND)["deleted"] is True
 
 
 def test_check_approval_prints_exactly_the_template_parameters():
@@ -520,6 +538,21 @@ DRIFT = [
     (("properties", "template", "volumes"), [{"name": "v", "storageType": "AzureFile"}], "volumes"),
     (C + ("ingress", "additionalPortMappings"), [{"external": True, "targetPort": 22}], "extra ports"),
     (C + ("ingress", "exposedPort"), 22, "extra ports"),
+    # Revision mode: exactly "Single"; any other value, spelling or absence stops.
+    (C + ("activeRevisionsMode",), "Multiple", "activeRevisionsMode"),
+    (C + ("activeRevisionsMode",), "Labels", "activeRevisionsMode"),
+    (C + ("activeRevisionsMode",), "single", "activeRevisionsMode"),
+    (C + ("activeRevisionsMode",), DROP, "activeRevisionsMode"),
+    # Startup overrides, each on its own: only absent, null or [] count as "none".
+    (T + ("command",), ["/bin/sh", "-c", "x"], "command"),
+    (T + ("command",), "/bin/sh", "command"),
+    (T + ("command",), [""], "command"),
+    (T + ("args",), ["--reload"], "args"),
+    (T + ("args",), "--reload", "args"),
+    (T + ("args",), "", "args"),
+    # An ingress host, wherever it appears, must be the approved origin's host.
+    (C + ("ingress", "fqdn"), "ca-textvideo-studio-owner-v43.other.eastus.azurecontainerapps.io", "ingress host"),
+    (C + ("ingress", "fqdn"), FQDN.upper(), "ingress host"),
 ]
 DRIFT[4] = (T + ("env",), app()["properties"]["template"]["containers"][0]["env"] +
             [{"name": "ALLOW_WRITE", "value": "1"}], "exactly owner, project")
@@ -534,7 +567,7 @@ def test_payload_drift_stops_preview_apply_and_delete(path, value, reason):
         verify(record, shown=mutate(show(), path, value))
     receipt = verify(record)
     with pytest.raises(lc.Stop, match=reason):
-        lc.predelete(APPROVAL, APPROVAL_SHA, record, receipt, ACCOUNT, mutate(show(), path, value))
+        predelete_(APPROVAL_SHA, record, receipt, ACCOUNT, mutate(show(), path, value))
 
 
 @pytest.mark.parametrize("kwargs,reason", [
@@ -601,9 +634,9 @@ def test_records_and_receipts_are_bound_and_delete_checks_are_strict():
     record = preflight()
     receipt = verify(record)
     with pytest.raises(lc.Stop, match="altered"):
-        lc.predelete(APPROVAL, APPROVAL_SHA, {**record, "runId": "ffffffffffff"}, receipt, ACCOUNT, show())
+        predelete_(APPROVAL_SHA, {**record, "runId": "ffffffffffff"}, receipt, ACCOUNT, show())
     with pytest.raises(lc.Stop, match="different approval"):
-        lc.predelete(APPROVAL, "2" * 64, record, receipt, ACCOUNT, show())
+        predelete_("2" * 64, record, receipt, ACCOUNT, show())
     with pytest.raises(lc.Stop, match="different approval"):
         lc.verify_created(APPROVAL, "2" * 64, record, TEMPLATE_SHA, PARAMS, ACCOUNT, deployment(), operations(),
                           show())
@@ -612,27 +645,27 @@ def test_records_and_receipts_are_bound_and_delete_checks_are_strict():
                                 NOT_FOUND, whatif(after=app(tags={**app()["tags"], "gatewayRun": "ba9876543210"})),
                                 NOW)
     with pytest.raises(lc.Stop, match="not this run"):
-        lc.predelete(APPROVAL, APPROVAL_SHA, other_record, receipt, ACCOUNT, show())
+        predelete_(APPROVAL_SHA, other_record, receipt, ACCOUNT, show())
     with pytest.raises(lc.Stop, match="not this run"):
-        lc.predelete(APPROVAL, APPROVAL_SHA, record, {**receipt, "createdAt": "2026-12-08T02:00:00Z"}, ACCOUNT,
+        predelete_(APPROVAL_SHA, record, {**receipt, "createdAt": "2026-12-08T02:00:00Z"}, ACCOUNT,
                      show())
     with pytest.raises(lc.Stop, match="replaced"):
-        lc.predelete(APPROVAL, APPROVAL_SHA, record, receipt, ACCOUNT,
+        predelete_(APPROVAL_SHA, record, receipt, ACCOUNT,
                      show(systemData={"createdAt": "2026-12-08T02:30:00Z"}))
     with pytest.raises(lc.Stop, match="before this run"):
-        lc.predelete(APPROVAL, APPROVAL_SHA, record, receipt, ACCOUNT,
+        predelete_(APPROVAL_SHA, record, receipt, ACCOUNT,
                      show(systemData={"createdAt": "2026-12-07T23:00:00Z"}))
     with pytest.raises(lc.Stop, match="tenant and subscription"):
-        lc.predelete(APPROVAL, APPROVAL_SHA, record, receipt, {**ACCOUNT, "id": OTHER_SUB}, show())
+        predelete_(APPROVAL_SHA, record, receipt, {**ACCOUNT, "id": OTHER_SUB}, show())
     with pytest.raises(lc.Stop, match="still listed"):
-        lc.postdelete(APPROVAL, APPROVAL_SHA, record, LIST + [{"id": APP_ID.upper(), "name": "renamed"}],
+        postdelete_(record, LIST + [{"id": APP_ID.upper(), "name": "renamed"}],
                       NOT_FOUND)
     for error in ("ERROR: AuthorizationFailed", None):
         with pytest.raises(lc.Stop, match="ResourceNotFound"):
-            lc.postdelete(APPROVAL, APPROVAL_SHA, record, LIST, error)
+            postdelete_(record, LIST, error)
     for listing in ([], [{"id": API_ROW["id"].replace(SUB, OTHER_SUB), "name": "x"}]):
         with pytest.raises(lc.Stop, match="empty or not from"):
-            lc.postdelete(APPROVAL, APPROVAL_SHA, record, listing, NOT_FOUND)
+            postdelete_(record, listing, NOT_FOUND)
 
 
 def test_lifecycle_cli_anchors_every_input_and_never_crashes(tmp_path, capsys):
@@ -661,20 +694,32 @@ def test_lifecycle_cli_anchors_every_input_and_never_crashes(tmp_path, capsys):
     rec = write("record.json", json.loads(capsys.readouterr().out))
     r_sha = lc._file_sha256(rec)
     shown = {**copy.deepcopy(payload), "systemData": {"createdAt": stamp(now + timedelta(seconds=30))}}
+    shown["properties"]["configuration"]["ingress"]["fqdn"] = FQDN
     params = {k: v for k, v in lc.approved_parameters(approval).items()}
     dep = deployment(params={k: {"value": v} for k, v in params.items()},
                      timestamp=stamp(now + timedelta(minutes=1)), duration="PT1M")
     d, o, s = write("dep.json", dep), write("ops.json", operations()), write("show.json", shown)
     assert lc.main(["verify-created", a, a_sha, rec, r_sha, str(template), p, acct, d, o, s]) == 0
     rcp = write("receipt.json", json.loads(capsys.readouterr().out))
-    assert lc.main(["predelete", a, a_sha, rec, r_sha, rcp, lc._file_sha256(rcp), acct, s]) == 0
-    assert lc.main(["postdelete", a, a_sha, rec, r_sha, lst, err]) == 0
+    plan = write("addplan.json", rp.plan_add(BASE, WRITER))
+    assert lc.main(["check-origin", a, a_sha, rec, r_sha, rcp, lc._file_sha256(rcp), plan, lc._file_sha256(plan),
+                    acct, s]) == 0
+    assert '"originAgrees": true' in capsys.readouterr().out
+    assert lc.main(["check-origin", a, a_sha, rec, r_sha, rcp, lc._file_sha256(rcp), plan, "0" * 64, acct, s]) == 2
+    capsys.readouterr()
+    assert lc.main(["predelete", a, a_sha, rec, r_sha, rcp, lc._file_sha256(rcp), acct, s, DEL_WRITER]) == 0
+    chk = write("check.json", json.loads(capsys.readouterr().out))
+    c_sha = lc._file_sha256(chk)
+    assert lc.main(["postdelete", a, a_sha, rec, r_sha, chk, c_sha, lst, err, DEL_WRITER]) == 0
+    assert lc.main(["postdelete", a, a_sha, rec, r_sha, chk, c_sha, lst, err, "someone-else"]) == 2
+    assert lc.main(["postdelete", a, a_sha, rec, r_sha, chk, "0" * 64, lst, err, DEL_WRITER]) == 2
+    assert lc.main(["predelete", a, a_sha, rec, r_sha, rcp, lc._file_sha256(rcp), acct, s, ""]) == 2
     capsys.readouterr()
     # Every anchor is enforced: approval, record and receipt.
     assert lc.main(["preflight", a, "0" * 64, str(template), p, acct, lst, err, wi]) == 2
     assert "approval record does not match its recorded SHA-256" in capsys.readouterr().err
     assert lc.main(["verify-created", a, a_sha, rec, "0" * 64, str(template), p, acct, d, o, s]) == 2
-    assert lc.main(["predelete", a, a_sha, rec, r_sha, rcp, "0" * 64, acct, s]) == 2
+    assert lc.main(["predelete", a, a_sha, rec, r_sha, rcp, "0" * 64, acct, s, DEL_WRITER]) == 2
     # A local template file swapped after preflight is caught (ARM's own read-back is checked separately).
     template.write_text('{"synthetic": "a different template"}')
     assert lc.main(["verify-created", a, a_sha, rec, r_sha, str(template), p, acct, d, o, s]) == 2
@@ -687,3 +732,173 @@ def test_lifecycle_cli_anchors_every_input_and_never_crashes(tmp_path, capsys):
     assert lc.main(["preflight", a, a_sha, bad, bad, bad, bad, bad, bad]) == 2
     assert lc.main(["preflight", "a", "b", "c"]) == 2
     assert lc.main(["preflight", a, a_sha, str(template), p, acct, lst, err, wi, "--now", "2020-01-01T00:00:00Z"]) == 2
+
+
+# ---------------------------------------------------------------- origin, revision mode, startup (finding 1)
+
+def test_origin_pins_agree():
+    from studio_owner_gateway import pins
+    assert lc.PINNED_ORIGIN == ORIGIN == rp.NEW_REDIRECT == pins.STUDIO_ORIGIN
+
+
+@pytest.mark.parametrize("value", [None, "", DOMAIN.upper(), "other-env.eastus.azurecontainerapps.io",
+                                   "https://" + DOMAIN, DOMAIN + "/"])
+def test_origin_comes_from_the_approval_and_must_equal_the_pin(value):
+    with pytest.raises(lc.Stop, match="environmentDefaultDomain|pinned"):
+        lc.check_approval({**APPROVAL, "environmentDefaultDomain": value})
+
+
+@pytest.mark.parametrize("command,args", [(None, None), ([], []), ("absent", "absent")])
+def test_no_startup_override_exact_valid_representations(command, args):
+    container = app()["properties"]["template"]["containers"][0]
+    for key, value in (("command", command), ("args", args)):
+        if value != "absent":
+            container[key] = value
+    after = mutate(app(), T, container)
+    shown = mutate(show(), T, container)
+    record = preflight(plan=whatif(after=after))
+    assert verify(record, shown=shown)["studioOrigin"] == ORIGIN
+
+
+@pytest.mark.parametrize("outputs,reason", [
+    ({"appInPlan": {"value": True}, "appResourceId": {"value": APP_ID}}, "studioOrigin"),
+    ({"appInPlan": {"value": True}, "appResourceId": {"value": APP_ID}, "studioOrigin": {"value": ""}}, "studioOrigin"),
+    ({"appInPlan": {"value": True}, "appResourceId": {"value": APP_ID},
+      "studioOrigin": {"value": ORIGIN.replace("https:", "http:")}}, "studioOrigin"),
+    ({"appInPlan": {"value": True}, "appResourceId": {"value": APP_ID},
+      "studioOrigin": {"value": ORIGIN + "/"}}, "studioOrigin"),
+    ({"appInPlan": {"value": True}, "appResourceId": {"value": APP_ID},
+      "studioOrigin": {"value": ORIGIN.replace("livelystone", "otherstone")}}, "studioOrigin"),
+])
+def test_verify_created_holds_on_missing_or_different_deployment_origin(outputs, reason):
+    with pytest.raises(lc.Stop, match=reason):
+        verify(preflight(), dep=deployment(outputs=outputs))
+
+
+def test_the_read_back_must_carry_the_ingress_host():
+    record = preflight()
+    no_host = mutate(show(), C + ("ingress", "fqdn"), DROP)
+    with pytest.raises(lc.Stop, match="ingress host"):
+        verify(record, shown=no_host)
+    receipt = verify(record)
+    with pytest.raises(lc.Stop, match="ingress host"):
+        predelete_(APPROVAL_SHA, record, receipt, ACCOUNT, no_host)
+
+
+def _origin_inputs():
+    record = preflight()
+    return record, verify(record), rp.plan_add(BASE, WRITER)
+
+
+def test_check_origin_exact_valid_case():
+    record, receipt, plan = _origin_inputs()
+    out = lc.check_origin(APPROVAL, APPROVAL_SHA, record, receipt, plan, SHA, ACCOUNT, show())
+    assert out["originAgrees"] is True
+    assert out["origin"] == out["deploymentStudioOrigin"] == out["plannedRedirect"] == ORIGIN
+    assert out["ingressFqdn"] == FQDN and out["addPlanSha256"] == SHA
+
+
+def _rehashed(receipt, **over):
+    changed = {k: v for k, v in {**receipt, **over}.items() if k != "receiptSha256"}
+    return {**changed, "receiptSha256": lc._digest(changed)}
+
+
+@pytest.mark.parametrize("case,reason", [
+    ("receipt-origin-missing", "studioOrigin differs"),
+    ("receipt-origin-other", "studioOrigin differs"),
+    ("receipt-tampered", "not this run"),
+    ("fqdn-missing", "ingress host"),
+    ("fqdn-other", "ingress host"),
+    ("app-replaced", "replaced"),
+    ("revision-multiple", "activeRevisionsMode"),
+    ("plan-other-entry", "planned Entra redirect"),
+    ("plan-trailing-slash", "planned Entra redirect"),
+    ("plan-removal", "planned Entra redirect"),
+    ("plan-body-differs", "planned Entra redirect"),
+    ("plan-twice", "planned Entra redirect"),
+    ("plan-missing", "malformed"),
+    ("wrong-account", "tenant and subscription"),
+])
+def test_check_origin_holds_when_any_view_is_missing_or_differs(case, reason):
+    record, receipt, plan = _origin_inputs()
+    shown, account = show(), ACCOUNT
+    if case == "receipt-origin-missing":
+        receipt = _rehashed({k: v for k, v in receipt.items() if k != "studioOrigin"})
+    elif case == "receipt-origin-other":
+        receipt = _rehashed(receipt, studioOrigin=ORIGIN.replace("livelystone", "otherstone"))
+    elif case == "receipt-tampered":
+        receipt = {**receipt, "studioOrigin": "https://x.example"}
+    elif case == "fqdn-missing":
+        shown = mutate(shown, C + ("ingress", "fqdn"), DROP)
+    elif case == "fqdn-other":
+        shown = mutate(shown, C + ("ingress", "fqdn"), "other.example")
+    elif case == "app-replaced":
+        shown = show(systemData={"createdAt": "2026-12-08T02:30:00Z"})
+    elif case == "revision-multiple":
+        shown = mutate(shown, C + ("activeRevisionsMode",), "Multiple")
+    elif case == "plan-other-entry":
+        plan = {**plan, "added": ["https://other.example"]}
+    elif case == "plan-trailing-slash":
+        result = plan["current"] + [ORIGIN + "/"]
+        plan = {**plan, "added": [ORIGIN + "/"], "result": result, "patchBody": {"spa": {"redirectUris": result}}}
+    elif case == "plan-removal":
+        plan = rp.plan_remove(plan, SHA, _now(plan["result"]), WRITER)
+    elif case == "plan-body-differs":
+        plan = {**plan, "patchBody": {"spa": {"redirectUris": [ORIGIN]}}}
+    elif case == "plan-twice":
+        result = plan["result"] + [ORIGIN]
+        plan = {**plan, "result": result, "patchBody": {"spa": {"redirectUris": result}}}
+    elif case == "plan-missing":
+        plan = None
+    elif case == "wrong-account":
+        account = {**ACCOUNT, "id": OTHER_SUB}
+    with pytest.raises(lc.Stop, match=reason):
+        lc.check_origin(APPROVAL, APPROVAL_SHA, record, receipt, plan, SHA, account, shown)
+
+
+# ---------------------------------------------------------------- one writer through deletion (finding 2)
+
+def test_predelete_names_the_sole_writer_and_says_it_is_not_a_lock():
+    record = preflight()
+    check = predelete_(APPROVAL_SHA, record, verify(record), ACCOUNT, show())
+    assert check["soleWriter"] == DEL_WRITER and check["exclusivityProven"] is False
+    assert check["deleteCommand"] == (f"az containerapp delete --subscription {SUB} -g rg-textvideo-r4-window "
+                                      f"-n {lc.APP_NAME} --yes")
+    assert check["createdAt"] == verify(record)["createdAt"] and check["holdIf"] == lc.DELETE_HOLDS
+    assert "Not a lock" in check["exclusivity"]
+    for writer in ("", "  ", None):
+        with pytest.raises(lc.Stop, match="sole writer"):
+            predelete_(APPROVAL_SHA, record, verify(record), ACCOUNT, show(), writer=writer)
+
+
+def test_postdelete_is_bound_to_the_deletion_check_and_its_writer():
+    record = preflight()
+    check = predelete_(APPROVAL_SHA, record, verify(record), ACCOUNT, show())
+    out = postdelete_(record, LIST, NOT_FOUND, check=check)
+    assert out["deleted"] is True and out["provesInstance"] is False and out["soleWriter"] == DEL_WRITER
+    with pytest.raises(lc.Stop, match="sole writer named"):
+        postdelete_(record, LIST, NOT_FOUND, writer="someone-else", check=check)
+    with pytest.raises(lc.Stop, match="sole writer"):
+        postdelete_(record, LIST, NOT_FOUND, writer="", check=check)
+    with pytest.raises(lc.Stop, match="not this run"):
+        postdelete_(record, LIST, NOT_FOUND, check={**check, "soleWriter": "someone-else"})
+    other = lc.preflight({**APPROVAL, "runId": "ba9876543210", "deploymentName": "vr43-gw-ba9876543210"},
+                         APPROVAL_SHA, TEMPLATE_SHA,
+                         lc.check_approval({**APPROVAL, "runId": "ba9876543210",
+                                            "deploymentName": "vr43-gw-ba9876543210"}),
+                         ACCOUNT, LIST, NOT_FOUND,
+                         whatif(after=app(tags={**app()["tags"], "gatewayRun": "ba9876543210"})), NOW)
+    with pytest.raises(lc.Stop, match="not this run"):
+        lc.postdelete(APPROVAL, APPROVAL_SHA, other, check, LIST, NOT_FOUND, DEL_WRITER)
+
+
+def test_a_replacement_between_check_and_delete_is_not_caught_by_postdelete():
+    """Why the sole-writer rule is needed: delete-by-name removes whatever holds the name at that moment."""
+    record = preflight()
+    receipt = verify(record)
+    check = predelete_(APPROVAL_SHA, record, receipt, ACCOUNT, show())     # our app, checked
+    replacement = show(systemData={"createdAt": "2026-12-08T02:30:00Z"})  # someone recreates it by name
+    with pytest.raises(lc.Stop, match="replaced"):                         # a fresh predelete would catch it ...
+        predelete_(APPROVAL_SHA, record, receipt, ACCOUNT, replacement)
+    out = postdelete_(record, LIST, NOT_FOUND, check=check)                 # ... but after the delete, nothing can
+    assert out["deleted"] is True and out["provesInstance"] is False

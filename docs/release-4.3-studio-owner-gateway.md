@@ -110,6 +110,10 @@ else. An old full list is never replayed.
 | 4. PATCH | `patchBody` from the bound plan, by the sole writer | same |
 | 5. Verify from a fresh read | `verify-added <add-plan> <sha> <read>` | `verify-removed <add-plan> <sha> <remove-plan> <sha> <read>` |
 
+- **Before the add PATCH** (between steps 2 and 3), run the lifecycle script's **`check-origin`** with
+  the bound add plan: the entry it would write must equal the approved origin, the deployment's
+  `studioOrigin` and the app's ingress host. If not, HOLD. Run it again with a fresh `show` before the
+  signed-in read. (See "Approval-bound, create-only deployment and ownership".)
 - **`plan-add`** refuses unless the app is the Studio SPA, it is single-tenant, `http://localhost:5173`
   is present, and no redirect to the entry's host exists in any spelling. It appends exactly the entry.
 - **`plan-remove`** works from the **current** list: it removes only the exact entry, and reports
@@ -181,6 +185,7 @@ and the owner's own public IP. Schema `v43-studio-owner-gateway-approval/1`:
 | `ownerIngressIp` | one IPv4 address (the `/32` is implied) |
 | `runId`, `windowEndUtc`, `deploymentName` | 12 hex; `YYYY-MM-DDTHH:MM:SSZ`; the exact deployment name |
 | `templateSha256` | SHA-256 of the exact template file passed with `-f` to both what-if and apply |
+| `environmentDefaultDomain` | the existing environment's default domain, read from the environment itself (not from the what-if). The **approved origin** is `https://ca-textvideo-studio-owner-v43.<domain>`, and it must equal the origin pinned in the frontend build, gateway and redirect planner, or the run holds. |
 | `approvedBy`, `sources` | who approved it, and where each value came from |
 
 The approver records the record's **file SHA-256** in the deployment approval. Every mode requires
@@ -226,13 +231,17 @@ Nothing relies on the CLI's default subscription.
   the approved pull identity, and nothing else; the approved environment; no secrets; `identitySettings`
   for exactly that identity with **`lifecycle: None`**; the registry server and pull identity;
   ingress external and HTTPS-only on 8080 with no CORS and **one Allow rule for the owner's `/32`**;
-  one container with the **approved image**, and no init containers, volumes or extra ingress ports; container settings that are **exactly** owner, project and
-  expiry, with the approved values; scale 0–1. Anything missing or different stops the run.
+  **`activeRevisionsMode` exactly `Single`**; one container with the **approved image** and **no
+  startup override** (`command` and `args` each absent, `null` or `[]`; any other value or type stops);
+  no init containers, volumes or extra ingress ports; container settings that are **exactly** owner,
+  project and expiry, with the approved values; scale 0–1. On the **read-back**, the ingress host
+  (`ingress.fqdn`, computed by Azure) is required and must be the approved origin's host; in the
+  preview it is absent, and if present it must match. Anything missing or different stops the run.
 - **`verify-created`**, right after the apply and **before any signed-in proof**. It checks that the
   template and parameters files are still the preflight ones and that the account context is unchanged.
   The deployment must be the approved name and ID in the approved subscription and rg, must have
   succeeded in **Incremental** mode with **exactly the approved parameters**, and its outputs must be
-  `appInPlan: true` with the approved `appResourceId`. Its `outputResources` must be exactly the app,
+  `appInPlan: true` with the approved `appResourceId` and **`studioOrigin` exactly the approved origin**. Its `outputResources` must be exactly the app,
   and every operation that names a target must be the app, so nothing else was written or deleted.
   (Re-hashing the local files proves only that they didn't change; ARM's read-back can't show which
   file was sent, so these checks are what tie the apply to the approved target.) Its operations must show **exactly one successful Create of the app with
@@ -240,9 +249,18 @@ Nothing relies on the CLI's default subscription.
   read-back must match the approval, and its `createdAt` must fall **inside the deployment's own run**.
   It prints the **creation receipt**. If the live response doesn't give this proof, **stop**. Don't
   weaken the gate, and don't delete on guesswork.
-- **`predelete`**, before deleting: the account context, the full payload test, and `createdAt`
-  **equal to the receipt's**. Anything else is not this run's app and must not be deleted.
-- **`postdelete`**: `show` reports `ResourceNotFound`, and a non-empty listing from the approved
+- **`check-origin`**, after `plan-add` and **before the redirect PATCH**, and again with a fresh
+  `show` **before the signed-in read**. Four views of the origin must be identical: the approved origin
+  (from the approval, equal to the pin), the deployment's `studioOrigin` (carried in the creation
+  receipt), the app's ingress host in a fresh read-back, and the single entry the add plan would write.
+  It also repeats the ownership test and requires `createdAt` to equal the receipt's. If any view is
+  missing or differs, **HOLD**: no redirect write, no sign-in. It does not change the redirect planner.
+- **`predelete <...> <sole-writer>`**, before deleting: the account context, the full payload test
+  (resource ID, run tag, image, window, ingress, revision mode, startup), and `createdAt` **equal to
+  the receipt's**. Anything else is not this run's app and must not be deleted. It prints a **deletion
+  check** naming the sole writer and the exact delete command; anchor its SHA-256.
+- **`postdelete <...> <check> <sha> <...> <sole-writer>`**: the same sole writer and that exact
+  deletion check; `show` reports `ResourceNotFound`, and a non-empty listing from the approved
   subscription and rg contains neither the app's ID nor its name.
 
 Times are accepted with `Z`, an offset, or no zone (taken as UTC), with any fraction length.
@@ -259,10 +277,17 @@ Times are accepted with `Z`, an offset, or no zone (taken as UTC), with any frac
 - So **one operator** runs the exact target from the final absent check through apply and read-back,
   and **no other writer** touches that target in that time. Deployment and deletion stay **separately
   approved**.
+- **Deletion has the same gap.** `predelete` checks one instance at one moment; the delete is a
+  separate call **by name**, so it removes whatever holds that name when it runs. A fresh read-back is
+  not a lock, and naming an operator is not a lock. **`postdelete` cannot prove the right instance was
+  removed**: it shows only that nothing by that ID or name exists afterwards (`"provesInstance": false`).
+  Only the one-writer rule below closes that gap.
 
 **Before the live step:** capture one real `az account show`, `az containerapp show`, deployment show
 and operations list. That confirms the field shapes and time formats (location spelling, `transport`
-case, `identitySettings`, `exposedPort`, the deployment's `mode`, parameter, output and
+case, `identitySettings`, `exposedPort`, `activeRevisionsMode`, how `command`/`args` appear
+when unset (absent, `null` or `[]` are accepted; anything else stops), that `ingress.fqdn` is present
+on the read-back, the deployment's `studioOrigin` output, the deployment's `mode`, parameter, output and
 `outputResources` shapes, and whether any operation without a target appears) and the new-resource
 `statusCode`. Every gate is written to stop if a real shape differs, not to guess.
 
@@ -278,14 +303,35 @@ Closeout starts right after the first live proof is recorded, and no later than 
 If it can't finish by then, the gateway is already closed by its own expiry. The remaining steps are
 done at the next session, before anything else in 4.3.
 
-Each step is separately approved:
+Each step is separately approved.
 
-1. `predelete` with the approval, ownership record and creation receipt (each by its recorded digest),
-   a fresh `az account show` and a fresh
-   `az containerapp show --subscription <sub> -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43`.
-   If it stops, do not delete; report.
-2. `az containerapp delete --subscription <sub> -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43 --yes`.
-3. `postdelete` with a fresh rg listing (`--subscription <sub>`) and the `show` error text (both required).
+**Deletion: one writer from the fresh read-back through `postdelete`.** Before step 1, name **one
+sole writer** for `ca-textvideo-studio-owner-v43` and coordinate with every other human or automated
+writer of that exact app (other admins, scripts, pipelines) so none of them creates, updates or
+deletes it until `postdelete` is recorded. Nothing here changes anyone's permissions or disables any
+automation, and no script calls Azure or deletes anything by itself.
+
+1. Fresh `az account show` and
+   `az containerapp show --subscription <sub> -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43`,
+   then `predelete` with the approval, ownership record and creation receipt (each by its recorded
+   digest) and the sole writer's name. Record the deletion check's SHA-256.
+2. Separately approved, **by the sole writer, immediately after step 1**: exactly the `deleteCommand`
+   from the deletion check (`az containerapp delete --subscription <sub> -g rg-textvideo-r4-window -n ca-textvideo-studio-owner-v43 --yes`).
+3. `postdelete` with the deletion check (by its digest), the same sole writer's name, a fresh rg
+   listing (`--subscription <sub>`) and the `show` error text (both required).
+
+**HOLD deletion (do not run step 2) if any of these is true:**
+
+- `predelete` stops for any reason (ID, name, type, tags, run tag, image, window, ingress, revision
+  mode, startup override, account, or `createdAt` differs from the receipt);
+- there is no named sole writer, or any other human or automated writer of this app has not
+  confirmed it will not touch the app until `postdelete` is recorded;
+- anything happened to the app after `predelete`, or step 2 would not run right after it (then run
+  step 1 again with a fresh read-back);
+- the delete is not separately approved, or would use anything but the exact `deleteCommand`.
+
+**After the delete:** if `postdelete` stops, or the app or its name reappears, **investigate**. Do
+not delete again on that evidence, and do not guess which instance was removed.
 4. Redirect removal: a named sole writer and no other editors; fresh read-back → `plan-remove` →
    record its digest → `check-unchanged` (fresh read-back) → PATCH with the plan's `patchBody` →
    `verify-removed` (fresh read-back).
@@ -293,7 +339,7 @@ Each step is separately approved:
 
 **Read-backs that prove it is closed:**
 
-- the `postdelete` result, which shows the app absent by both ID and name and that `show` returned `ResourceNotFound`
+- the `postdelete` result, which shows the app absent by both ID and name and that `show` returned `ResourceNotFound` (not which instance was removed; the one-writer rule covers that)
 - the `verify-removed` result, which shows the redirect list equals the plan: the entry gone, every other entry unchanged and in order (and, as it says, not that nobody else wrote)
 - the API revision and digest read-back
 
