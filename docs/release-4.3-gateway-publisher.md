@@ -6,12 +6,14 @@ Offline only. Nothing here creates, uploads, grants, starts or spends anything. 
 
 | | Value |
 |---|---|
-| Local archive | `vr43-owner-gateway-05c6c74.docker.tar`, SHA-256 `ba46818f73d3ff6ca1b386419b4bb4183c2e6437f326a1a9a8a6d23a3eb19fcd` |
-| Image manifest (linux/amd64, OCI, single platform) | `sha256:7ba699b66c5f6ba6f3c754cef8f92902f66e755c3865408b22a8e65033886195` |
-| Not copied | the archive's index `sha256:4253c649…` and its attestation manifest `sha256:c6955f18…` |
-| Staging (dev, `rg-textvideo-dev`) | `acrtextvideo1794671698.azurecr.io/v43/studio-owner-gateway:05c6c74` |
-| Destination (window, `rg-textvideo-r4-window`, East US) | `acrv437adb5497afca.azurecr.io/v43/studio-owner-gateway:05c6c74` |
+| Local archive | `gateway.oci.tar`, SHA-256 `3139fcec8a82360617c4bb9fc669953c1d93f35514e8faa0f2b2706b8833f81c` |
+| Image manifest (linux/amd64, OCI, single platform) | `sha256:23b5149181baa460b817fdb24f9d417962a37ad0ee060d3793e5e05e666da1d7` |
+| Not copied | the archive index, provenance, or anything outside the selected manifest's config and layers |
+| Staging (dev, `rg-textvideo-dev`) | `acrtextvideo1794671698.azurecr.io/v43/studio-owner-gateway:a721aa4` |
+| Destination (window, `rg-textvideo-r4-window`, East US) | `acrv437adb5497afca.azurecr.io/v43/studio-owner-gateway:a721aa4` |
 | Runs in | the existing private environment `cae-textvideo-priv` |
+
+The new tag is for the patched durable gateway. Do not change or overwrite the existing `05c6c74` tag.
 
 The source, destination, repository and tag are pinned in three places, and all three must agree: the helper (`scripts/v43_publisher_worker.py`, `gateway` mode), the planner (`scripts/v43_gateway_publish_plan.py`, `PINNED`) and the approved plan file. A test checks that the helper and the planner agree.
 
@@ -26,7 +28,7 @@ The A18 publisher copies an API **and** a worker digest. It is not repurposed an
 ## What the helper does (one execution, no retries)
 
 1. It refuses anything but the pinned source, destination, repository and tag, the mounted source auth file, and the job's own name. It requires the platform's `CONTAINER_APP_JOB_NAME` and `CONTAINER_APP_JOB_EXECUTION_NAME`.
-2. **Source.** It reads the manifest by digest and checks its bytes hash to that digest and are a single-platform manifest. The staged tag `:05c6c74` must return exactly the same bytes.
+2. **Source.** It reads the manifest by digest and checks its bytes hash to that digest and are a single-platform manifest. The staged tag `:a721aa4` must return exactly the same bytes.
 3. **Destination tag, read through the private path.** It rechecks that DNS resolves privately first.
    - Present with the same bytes: the receipt says **verified, no write**.
    - Present with other bytes: **HOLD**. It never overwrites.
@@ -42,10 +44,10 @@ Every skopeo call uses `--retry-times 0`. No error text or credential is printed
 ```json
 {"schema":"v43-gateway-publish-receipt/1","planSha256":"<64 hex>",
  "jobName":"job-v43-gwpub-<runId>","executionName":"job-v43-gwpub-<runId>-<suffix>",
- "repository":"v43/studio-owner-gateway","tag":"05c6c74",
- "manifestDigest":"sha256:7ba699b6…6195","sourceManifestDigest":"sha256:7ba699b6…6195",
+ "repository":"v43/studio-owner-gateway","tag":"a721aa4",
+ "manifestDigest":"sha256:23b51491…a1d7","sourceManifestDigest":"sha256:23b51491…a1d7",
  "destinationBefore":"absent|present_matching|present_different|unknown",
- "destinationManifestDigest":"sha256:7ba699b6…6195 or null","copyAttempted":true,
+ "destinationManifestDigest":"sha256:23b51491…a1d7 or null","copyAttempted":true,
  "outcome":"copied_verified|already_present_verified_no_write|uncertain|held",
  "retryAuthorized":false,"overwriteAuthorized":false,"terminal":"completed|held","reason":"<code, if held>"}
 ```
@@ -73,8 +75,8 @@ All four tokens are created **disabled** (`infra/v43-gateway-staging-tokens.bice
 0. **Plan.** Write `plan.json` (schema `v43-gateway-publish-plan/1`), record its SHA-256, and run `check-plan`. It prints the exact resources, access, job parameters and cost bound. It holds on any changed scope.
 1. **Helper image.** Build it from the new commit with `scripts/v43_build_publisher_local.sh <commit> <new-dir>`. (The PC's Defender policy has blocked Python downloads before, so a Codespace is likely.) Record the manifest digest from `publisher.oci.json` as `helperDigest`. The gateway image is not rebuilt.
 2. **Staging upload.** Deploy the four disabled tokens, then enable `upload` and `tool-upload` only.
-   - `stage-layout <archive> <archive-sha> <manifest-digest> <new-dir>` writes a layout with exactly the pinned manifest and its 10 blobs, byte for byte. (Checked offline on the real archive: 11 files, manifest hash `7ba699b6…`.)
-   - Gateway: `skopeo copy --preserve-digests --retry-times 0 oci:<dir>:05c6c74 docker://acrtextvideo1794671698.azurecr.io/v43/studio-owner-gateway:05c6c74`
+   - `stage-layout <archive> <archive-sha> <manifest-digest> <new-dir>` writes a layout with exactly the pinned manifest and its referenced config and layers, byte for byte. The input must match the archive SHA-256 above.
+   - Gateway: `skopeo copy --preserve-digests --retry-times 0 oci:<dir>:a721aa4 docker://acrtextvideo1794671698.azurecr.io/v43/studio-owner-gateway:a721aa4`
    - Helper: `skopeo copy --preserve-digests --retry-times 0 oci-archive:<publisher.oci.tar> docker://acrtextvideo1794671698.azurecr.io/v43/gateway-publisher:<commit12>`
    - Read back each with `skopeo inspect --raw … | sha256sum`; each must equal its pinned digest. Disable both upload tokens right away.
 3. **Destination access.** Run `verify-registry` on a fresh `az resource show --ids /subscriptions/<sub>/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.ContainerRegistry/registries/acrv437adb5497afca --api-version 2025-11-01 -o json`. (Not `az acr show`: that flattens the settings out of `properties`, and the check would stop.) Deploy the identity and the one conditioned grant, then read back that it is the only grant for that identity.

@@ -118,6 +118,14 @@ class GatewayWorker(unittest.TestCase):
         self.assertEqual(self.copies(), 0)
         self.assertFalse(r["copyAttempted"])
 
+    def test_previous_gateway_tag_holds_before_credentials_or_transport(self):
+        self.args.tag = "05c6c74"
+        forbidden = mock.Mock(side_effect=AssertionError("must not access credentials or transport"))
+        r = self.run_it(run=forbidden, exchange=forbidden, read_auth=forbidden, private_peers=forbidden)
+        self.assertEqual((r["terminal"], r["reason"]), ("held", "invalid_pinned_run_configuration"))
+        self.assertFalse(r["copyAttempted"])
+        forbidden.assert_not_called()
+
     # --- wrong source digest
     def test_wrong_source_digest_holds_before_any_destination_access(self):
         self.source_digest = OTHER
@@ -291,6 +299,23 @@ def job_readback(p=None, **over):
 
 
 class GatewayPlan(unittest.TestCase):
+    def test_new_transfer_has_exact_pins_and_refuses_each_previous_pin(self):
+        new_digest = "sha256:23b5149181baa460b817fdb24f9d417962a37ad0ee060d3793e5e05e666da1d7"
+        new_archive = "3139fcec8a82360617c4bb9fc669953c1d93f35514e8faa0f2b2706b8833f81c"
+        p = plan(tag="a721aa4", manifestDigest=new_digest, archiveSha256=new_archive)
+        transfer = gp.check_plan(p, PSHA)["transfer"]
+        self.assertEqual(transfer["stagedTag"], f"{SRC}/{REPO}:a721aa4")
+        self.assertEqual(transfer["source"], f"{SRC}/{REPO}@{new_digest}")
+        self.assertEqual(transfer["destination"], f"{DST}/{REPO}:a721aa4")
+        previous = {
+            "tag": "05c6c74",
+            "manifestDigest": "sha256:7ba699b66c5f6ba6f3c754cef8f92902f66e755c3865408b22a8e65033886195",
+            "archiveSha256": "ba46818f73d3ff6ca1b386419b4bb4183c2e6437f326a1a9a8a6d23a3eb19fcd",
+        }
+        for key, value in previous.items():
+            with self.subTest(key=key), self.assertRaisesRegex(gp.Hold, key):
+                gp.check_plan(p | {key: value}, PSHA)
+
     def test_happy_plan_lists_exact_scope_and_stays_under_the_cost_cap(self):
         out = gp.check_plan(plan(), PSHA)
         self.assertFalse(out["writesAuthorized"])

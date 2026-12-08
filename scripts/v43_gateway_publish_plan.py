@@ -43,9 +43,9 @@ PINNED = {
     "environment": "cae-textvideo-priv",
     "location": "eastus",
     "repository": "v43/studio-owner-gateway",
-    "tag": "05c6c74",
-    "manifestDigest": "sha256:7ba699b66c5f6ba6f3c754cef8f92902f66e755c3865408b22a8e65033886195",
-    "archiveSha256": "ba46818f73d3ff6ca1b386419b4bb4183c2e6437f326a1a9a8a6d23a3eb19fcd",
+    "tag": "a721aa4",
+    "manifestDigest": "sha256:23b5149181baa460b817fdb24f9d417962a37ad0ee060d3793e5e05e666da1d7",
+    "archiveSha256": "3139fcec8a82360617c4bb9fc669953c1d93f35514e8faa0f2b2706b8833f81c",
 }
 HELPER_REPOSITORY = "v43/gateway-publisher"
 IDENTITY = "id-textvideo-v43-gw-publisher"

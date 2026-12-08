@@ -222,7 +222,7 @@ def publish(args, *, run=subprocess.run, exchange=_exchange, read_auth=_read_aut
 GATEWAY_SOURCE = "acrtextvideo1794671698.azurecr.io"
 GATEWAY_DESTINATION = "acrv437adb5497afca.azurecr.io"
 GATEWAY_REPOSITORY = "v43/studio-owner-gateway"
-GATEWAY_TAG = "05c6c74"
+GATEWAY_TAG = "a721aa4"
 _JOB = re.compile(r"job-v43-gwpub-[0-9a-f]{12}", re.ASCII)
 _EXECUTION = re.compile(r"job-v43-gwpub-[0-9a-f]{12}-[a-z0-9]{1,16}", re.ASCII)
 # A destination tag is "absent" only when skopeo reports exactly one of these registry
