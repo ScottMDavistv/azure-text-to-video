@@ -136,3 +136,22 @@ for (const [name, flags] of [['closed intake', { paid: false }], ['wrong owner',
     assert.deepEqual(ui.calls, [['read', PROJECT, JOB]])
   })
 }
+
+for (const [name, change] of [
+  ['missing snapshot', () => null],
+  ['unavailable ledger', snapshot => ({ ...snapshot, limits: null })],
+  ['stale signed-in context', snapshot => ({ ...snapshot, key: JSON.stringify(['another-account', PROJECT, 0]) })],
+]) {
+  test('R98: ' + name + ' holds reopened paid job without a write or budget reset', async () => {
+    const ui = fixture()
+    ui.states.set('limitsState', change(ui.states.get('limitsState')))
+    const heldSnapshot = ui.states.get('limitsState')
+    await ui.reopen()
+    assert.equal(ui.button(label), undefined)
+    assert.equal(ui.button('Retry synthetic queue'), undefined)
+    assert.deepEqual(ui.calls, [['read', PROJECT, JOB]])
+    assert.strictEqual(ui.states.get('limitsState'), heldSnapshot)
+    assert.equal(ui.entries.size, 0)
+    assert.equal(ui.states.get('job').status, 'created')
+  })
+}
