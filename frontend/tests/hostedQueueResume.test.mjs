@@ -64,7 +64,7 @@ test('blocked or unwritable browser storage cannot authorize a new prepare attem
 
 test('the application keeps the existing open handler read-only and marks before explicit prepare', async () => {
   const source = await readFile(new URL('../src/SecureStudio.tsx', import.meta.url), 'utf8')
-  const open = source.split('async function openSavedJob(')[1].split('async function startCreation(')[0]
+  const open = source.split('const openSavedJob = useCallback(async (')[1].split('\n  }, [')[0]
   assert.match(open, /await api\.status\(/)
   assert.doesNotMatch(open, /queueJob|api\.queue|api\.submit/)
   assert.match(source, /hostedQueueEligible\(job, selectedProject, limits\)\s*: job\?\.job_id !== readOnlyJobId/)

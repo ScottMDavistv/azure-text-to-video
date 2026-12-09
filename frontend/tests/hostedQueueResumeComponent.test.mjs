@@ -18,6 +18,9 @@ const source = (await readFile(process.env.STUDIO_QUEUE_BASELINE_SOURCE ||
 const js = ts.transpileModule(source, { compilerOptions: {
   module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022,
 } }).outputText
+const savedJobJs = ts.transpileModule(await readFile(new URL('../src/studioSavedJob.ts', import.meta.url), 'utf8'), {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
+}).outputText
 
 const PROJECT = '10234567-0123-4123-8123-0123456789ab'
 const OWNER = '20234567-0123-4123-8123-0123456789ab'
@@ -72,6 +75,11 @@ function fixture({ entries = new Map(), fail = false, paid = true, synthetic = f
     useCallback(fn) { return fn },
     useEffect() {},   // Explicit fixture reads stand in for the status polling timer.
   }
+  const savedJobExports = {}
+  const savedJobs = new Map()
+  runInNewContext(savedJobJs, { exports: savedJobExports, sessionStorage: {
+    getItem: key => savedJobs.get(key) ?? null, setItem: (key, value) => savedJobs.set(key, value),
+  } })
   const fixtures = {
     react, 'react/jsx-runtime': require('react/jsx-runtime'),
     './entraAuth': { getSignedInAccount: async () => authenticated, acquireApiToken: async () => ({ accessToken: 'fixture' }) },
@@ -81,6 +89,7 @@ function fixture({ entries = new Map(), fail = false, paid = true, synthetic = f
     './statusPolling.mjs': {},
     './composer/questions.mjs': { readyToConfirm: () => true },
     './composer/brandTerms.mjs': { DEFAULT_BRAND_TERMS: [] },
+    './studioSavedJob': savedJobExports,
     './StudioJobList': { StudioJobList: MyJobs },
     './StudioAdmin': { StudioAdmin: () => null },
   }
