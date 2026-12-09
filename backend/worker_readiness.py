@@ -142,13 +142,18 @@ STUDIO_RENDER_FLAG = "ENABLE_LOCAL_STUDIO_ONE_CLIP"
 def studio_vault_render_requested():
     """Treat partial Studio configuration as Studio, never as legacy."""
     return (os.getenv(STUDIO_RENDER_FLAG) not in (None, "", "false")
+            or os.getenv("STUDIO_HOSTED_FAL_WORKER") not in (None, "", "false")
             or any(name.upper().startswith(("STUDIO_FAL_", "ENABLE_STUDIO_VAULT_"))
                    for name in os.environ))
 
 
 def studio_vault_render_enabled():
-    return (os.getenv(STUDIO_RENDER_FLAG) == "true"
-            and os.getenv(STUDIO_VAULT_RENDER_FLAG) == "true")
+    from hosted_studio_one_clip import role_enabled
+    if os.getenv(STUDIO_VAULT_RENDER_FLAG) != "true":
+        return False
+    if os.getenv("STUDIO_HOSTED_FAL_WORKER") not in (None, "", "false"):
+        return role_enabled("worker")
+    return os.getenv(STUDIO_RENDER_FLAG) == "true"
 
 
 ONE_CLIP_ROLES = {"worker": ("FAL_KEY",), "settlement": ("FAL_BILLING_KEY", "FAL_REQUESTS_KEY")}
@@ -167,6 +172,8 @@ SETTLEMENT_PROHIBITED_SWITCHES = (
     "ENABLE_LIVE_VIDEO_RENDERING",
     "ENABLE_PAID_STUDIO_REQUESTS",
     "ENABLE_ONE_CLIP_INTAKE",
+    "STUDIO_HOSTED_FAL_ENABLED",
+    "STUDIO_HOSTED_FAL_WORKER",
 )
 SETTLEMENT_PROHIBITED_CREDENTIALS = ("FAL_KEY", "FAL_API_KEY")
 SETTLEMENT_PROVIDER_SETTINGS = ("VIDEO_PROVIDER", "VIDEO_RENDER_PROVIDER")

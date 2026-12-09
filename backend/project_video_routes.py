@@ -22,6 +22,7 @@ from project_store import get_project, get_membership_role
 from storage import get_jobs_table_client
 from video_routes import downloads_enabled, get_video_resource, MAX_DELIVERY_BYTES
 import studio_one_clip as studio
+import hosted_studio_one_clip as hosted
 
 
 def studio_access(http, project_id, owner_id):
@@ -29,10 +30,26 @@ def studio_access(http, project_id, owner_id):
         raise HTTPException(403, "Local Studio paid lane unavailable")
 
 
-def studio_draft_input(http, project_id, owner_id, plan, prompt):
-    studio_access(http, project_id, owner_id)
-    if not studio.exact_plan(plan) or not studio.exact_prompt(prompt):
+def studio_draft_input(http, project_id, owner_id, plan, prompt, *, hosted_job=False):
+    if hosted_job:
+        if not hosted.allowed(project_id, owner_id):
+            raise HTTPException(403, "Hosted Studio paid lane unavailable")
+        valid_plan = hosted.exact_plan(plan)
+    else:
+        studio_access(http, project_id, owner_id)
+        valid_plan = studio.exact_plan(plan)
+    if not valid_plan or not studio.exact_prompt(prompt):
         raise HTTPException(422, "Use one supported Studio clip and a prompt with no outer whitespace") from None
+
+
+def studio_job_access(http, project_id, owner_id, job, *, write=False):
+    if hosted.TRANSPORT_FIELD not in job:
+        studio_access(http, project_id, owner_id)
+        return
+    scope = hosted.allowed if write else hosted.read_allowed
+    if (not hosted.is_hosted(job) or job.get("studioLane") != studio.MARKER
+            or not scope(project_id, owner_id)):
+        raise HTTPException(403, "Hosted Studio paid lane unavailable")
 
 router = APIRouter(prefix="/projects", tags=["project-video"])
 
@@ -333,7 +350,11 @@ def list_studio_projects(response: HTTPResponse, authorization: str | None = Hea
                 project = get_project(table, pid)
                 if (project is not None and project.project_id == pid and project.status is ProjectStatus.ACTIVE
                         and get_membership_role(table, pid, actor.user_id) is ProjectRole.OWNER):
-                    found.append({"id": pid, "name": project.name})
+                    found.append({
+                        "id": pid, "name": project.name,
+                        "owner_id": project.owner_id,
+                        "short_description": project.short_description,
+                    })
             if pages.continuation_token is None:
                 response.headers["Cache-Control"] = "private, no-store"
                 return {"projects": sorted(found, key=lambda item: item["id"])}
@@ -348,6 +369,10 @@ def response_job(job):
         "prompt": job["prompt"],
         "created_at": job["createdAt"],
     }
+    # This optional field belongs to the explicitly bound hosted Studio view.
+    # Preserve the existing job response everywhere else.
+    if hosted.read_allowed(job.get("projectId"), job.get("createdBy")):
+        response["owner_id"] = job["createdBy"]
     if isinstance(job.get("profile"), str):
         response["profile"] = job["profile"]
         response["duration_s"] = job.get("durationSeconds")
@@ -377,10 +402,12 @@ def create_project_job(project_id: UUID, request: PromptRequest,
                        f"{pid}:{actor.user_id}:{operation_id}")
                   if operation_id is not None else uuid4())
         prompt = exact_prompt(request.prompt)
-        plan = draft_plan(request.profile, request.duration_s, studio_enabled=studio.allowed(pid))
-        paid_studio = plan.paid and studio.allowed(pid)
+        hosted_job = request.profile == studio.WAN26_PROFILE and hosted.allowed(pid, actor.user_id)
+        plan = draft_plan(request.profile, request.duration_s,
+                          studio_enabled=studio.allowed(pid) or hosted_job)
+        paid_studio = plan.paid and (studio.allowed(pid) or hosted_job)
         if paid_studio:
-            studio_draft_input(http, pid, actor.user_id, plan, prompt)
+            studio_draft_input(http, pid, actor.user_id, plan, prompt, hosted_job=hosted_job)
             if not studio.canonical(operation_id):
                 raise HTTPException(422, "Paid Studio requires an operation ID")
             if request.confirm_duplicate:
@@ -404,6 +431,8 @@ def create_project_job(project_id: UUID, request: PromptRequest,
         if paid_studio:
             job.update(studioLane=studio.MARKER, dispatchQueueType=studio.LANE,
                        oneClipProfile=studio.WAN26_PROFILE, oneClipCurrency="USD")
+        if hosted_job:
+            job[hosted.TRANSPORT_FIELD] = hosted.TRANSPORT
         existing = None
         if operation_id is not None:
             try:
@@ -441,8 +470,8 @@ def create_project_job(project_id: UUID, request: PromptRequest,
             # revised since creation (verdict M5). Rows written before the
             # fingerprint existed are compared on their original fields.
             immutable = ("RowKey", "projectId", "createdBy", "createOperationId",
-                         "dispatchQueueType")
-            if any(prior.get(key) != job[key] for key in immutable):
+                         "dispatchQueueType", hosted.TRANSPORT_FIELD)
+            if any(prior.get(key) != job.get(key) for key in immutable):
                 raise HTTPException(409, "Creation operation conflicts with stored job")
             if "creationFingerprint" in prior:
                 matches = prior.get("creationFingerprint") == job["creationFingerprint"]
@@ -547,10 +576,11 @@ JOB_HISTORY_SIZE = 25
 JOB_HISTORY_STORAGE_PAGES = 4
 JOB_HISTORY_STATES = frozenset({"created", "queued", "processing", "completed", "failed", "cancelled"})
 JOB_HISTORY_FIELDS = ["PartitionKey", "RowKey", "projectId", "createdBy", "status", "createdAt",
-                      "profile", "durationSeconds", "estimatedCents", "billingStatus", "studioLane"]
+                      "profile", "durationSeconds", "estimatedCents", "billingStatus", "studioLane",
+                      hosted.TRANSPORT_FIELD]
 
 
-def job_history(table, project_id, owner_id, after, *, studio_visible):
+def job_history(table, project_id, owner_id, after, *, studio_visible, hosted_visible=False):
     """'video' rows only. Stable RowKey order, with Azure continuations bounded per request."""
     conditions = ["PartitionKey eq @partition", "projectId eq @project", "RowKey lt @claim"]
     parameters = {"partition": "video", "project": project_id, "claim": "~"}
@@ -581,7 +611,9 @@ def job_history(table, project_id, owner_id, after, *, studio_visible):
                     or not studio.canonical(row.get("createdBy")) or not studio.canonical(key)
                     or not isinstance(row.get("status"), str)
                     or row["status"] not in allowed_states
-                    or ("studioLane" in row and not studio_visible)):
+                    or (hosted.TRANSPORT_FIELD in row and not (
+                        hosted_visible and hosted.is_hosted(row) and row.get("studioLane") == studio.MARKER))
+                    or ("studioLane" in row and hosted.TRANSPORT_FIELD not in row and not studio_visible)):
                 continue
             if key <= previous:
                 raise HTTPException(503, "Job history order unavailable")
@@ -615,7 +647,8 @@ def list_my_jobs(project_id: UUID, http: Request, response: HTTPResponse,
         table, actor = get_context(project, authorization, Action.READ)
         response.headers["Cache-Control"] = "private, no-store"
         return job_history(table, project, actor.user_id, str(after) if after else None,
-                           studio_visible=studio.loopback_request(http) and studio.allowed(project, actor.user_id))
+                           studio_visible=studio.loopback_request(http) and studio.allowed(project, actor.user_id),
+                           hosted_visible=hosted.read_allowed(project, actor.user_id))
     except AzureError:
         raise HTTPException(503, "Project job storage unavailable") from None
 
@@ -672,8 +705,8 @@ def studio_admin_job(table, project_id, job_id, http):
             or not studio.canonical(row.get("createdBy")) or not isinstance(row.get("status"), str)
             or row["status"] not in JOB_HISTORY_STATES | {"draft"}):
         raise HTTPException(404, "Video job not found")
-    if "studioLane" in row:
-        studio_access(http, project_id, row["createdBy"])
+    if "studioLane" in row or hosted.TRANSPORT_FIELD in row:
+        studio_job_access(http, project_id, row["createdBy"], row)
     return row
 
 
@@ -806,8 +839,8 @@ def read_project_job(project_id: UUID, job_id: UUID,
         table = get_jobs_table_client()
         actor = verified_actor(table, authorization)
         job = authorized_job(table, str(project_id), str(job_id), actor)
-        if "studioLane" in job:
-            studio_access(http, str(project_id), actor.user_id)
+        if "studioLane" in job or hosted.TRANSPORT_FIELD in job:
+            studio_job_access(http, str(project_id), actor.user_id, job)
         result = response_job(job)
         if result.get("billing_status") == "awaiting_verified_charge":
             try:
@@ -858,10 +891,12 @@ def revise_project_draft(project_id: UUID, job_id: UUID, request: DraftUpdate,
             raise HTTPException(409, "Draft changed since it was loaded; refresh")
         prompt = exact_prompt(request.prompt)
         plan = draft_plan(request.profile, request.duration_s, studio_enabled=job.get("studioLane") == studio.MARKER)
-        if "studioLane" in job:
+        if "studioLane" in job or hosted.TRANSPORT_FIELD in job:
             if job.get("studioLane") != studio.MARKER:
                 raise HTTPException(409, "Job lane mismatch")
-            studio_draft_input(http, str(project_id), actor.user_id, plan, prompt)
+            studio_job_access(http, str(project_id), actor.user_id, job, write=True)
+            studio_draft_input(http, str(project_id), actor.user_id, plan, prompt,
+                               hosted_job=hosted.is_hosted(job))
         # The table ETag still guards the write; the version makes every
         # change (prompt or plan) visible to the client that saw the draft.
         updated = _conditional_replace(
@@ -894,12 +929,13 @@ def confirm_project_draft(project_id: UUID, job_id: UUID, request: ConfirmReques
         supplied = (request.prompt_sha256, request.profile,
                     request.duration_s, request.estimated_cents,
                     request.draft_version)
-        if "studioLane" in job:
+        if "studioLane" in job or hosted.TRANSPORT_FIELD in job:
             if job.get("studioLane") != studio.MARKER:
                 raise HTTPException(409, "Job lane mismatch")
+            studio_job_access(http, str(project_id), actor.user_id, job, write=True)
             studio_draft_input(http, str(project_id), actor.user_id,
                                draft_plan(job.get("profile"), job.get("durationSeconds"), studio_enabled=True),
-                               job.get("prompt"))
+                               job.get("prompt"), hosted_job=hosted.is_hosted(job))
         if status == "created" and stored == supplied and job.get("confirmedAt"):
             return response_job(job)  # idempotent replay of the same confirmation
         if status != "draft":
@@ -971,8 +1007,8 @@ def queue_project_job(project_id: UUID, job_id: UUID,
         if job.get("status") == "draft":
             # R4 A22: never queue a draft, whatever the dispatch configuration.
             raise HTTPException(409, "Confirm the draft before queuing")
-        if "studioLane" in job:
-            studio_access(http, str(project_id), actor.user_id)
+        if "studioLane" in job or hosted.TRANSPORT_FIELD in job:
+            studio_job_access(http, str(project_id), actor.user_id, job, write=True)
             return queue_studio_one_clip(table, str(project_id), str(job_id), actor, job)
         require_recorded_confirmation(job)
         if job.get("dispatchQueueType") != "synthetic":
@@ -998,6 +1034,9 @@ def queue_project_job(project_id: UUID, job_id: UUID,
 
 def queue_studio_one_clip(table, project_id, job_id, actor, job):
     from finance_controls import AmbiguousCommit, FinanceDenied, load
+    hosted_job = hosted.is_hosted(job)
+    if hosted.TRANSPORT_FIELD in job and not hosted.approved_row(job, "api"):
+        raise HTTPException(403, "Exact hosted job, prompt, price and window approval required")
     if (not studio.matches_job(job) or job.get("dispatchQueueType") != studio.LANE
             or job.get("oneClipProfile") != studio.WAN26_PROFILE or job.get("oneClipCurrency") != "USD"
             or job.get("status") not in {"created", "queued"}):
@@ -1013,7 +1052,10 @@ def queue_studio_one_clip(table, project_id, job_id, actor, job):
         reserved = None
     if reserved is None and job["status"] == "created":
         try:
-            studio.reserve(table, project_id, job_id, job)
+            if hosted_job:
+                studio.reserve_hosted(table, project_id, job_id, job)
+            else:
+                studio.reserve(table, project_id, job_id, job)
         except AmbiguousCommit:
             raise HTTPException(503, "Reservation outcome uncertain; reconcile by job ID") from None
         except FinanceDenied:
@@ -1028,8 +1070,10 @@ def queue_studio_one_clip(table, project_id, job_id, actor, job):
     latest = authorized_job(table, project_id, job_id, actor, Action.CREATE_JOB)
     if not studio.matches_job(latest) or any(latest.get(k) != job.get(k) for k in
             ("promptSha256", "createOperationId", "dispatchQueueType", "oneClipProfile", "oneClipCurrency",
-             "durationSeconds", "estimatedCents")):
+             "durationSeconds", "estimatedCents", hosted.TRANSPORT_FIELD)):
         raise HTTPException(409, "Confirmed Studio job changed")
+    if hosted_job and not hosted.approved_row(latest, "api"):
+        raise HTTPException(403, "Hosted Studio approval no longer applies")
     if latest["status"] == "created":
         _conditional_replace(table, latest, status="queued")
     elif latest["status"] != "queued":
@@ -1048,8 +1092,8 @@ def authorized_video(project_id, job_id, authorization, http=None):
 
 
 def verified_job_video(table, project_id, job_id, job, http):
-    if "studioLane" in job:
-        studio_access(http, str(project_id), job.get("createdBy"))
+    if "studioLane" in job or hosted.TRANSPORT_FIELD in job:
+        studio_job_access(http, str(project_id), job.get("createdBy"), job)
         try:
             data = studio.verified_media(job, table)
         except AzureError:

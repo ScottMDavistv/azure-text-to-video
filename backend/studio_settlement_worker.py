@@ -17,6 +17,7 @@ from studio_settlement_records import MANUAL_PARTITION, PARTITION
 from studio_settlement_status import manual_authorized
 from studio_vault_credentials import read_settlement_keys
 from worker_readiness import paid_off_violations
+import hosted_studio_one_clip as hosted
 
 
 def _now():
@@ -63,7 +64,7 @@ def execute(job_id, project_id, owner_id, not_after, *, manual=False, clients=_p
     try:
         now = clock()
         if (not isinstance(not_after, datetime) or not_after.utcoffset() != timedelta(0)
-                or not_after > now + timedelta(hours=1)):
+                or not_after > now + timedelta(hours=1) or not hosted.settlement_cutoff_matches(not_after)):
             return "not_ready"
         require_window(not_after, clock)
         container = require_storage()
@@ -73,6 +74,8 @@ def execute(job_id, project_id, owner_id, not_after, *, manual=False, clients=_p
                         and approved_job(jid, pid, oid) and member(jid, pid, oid) is True)
 
             job = authorized_job(table, job_id, project_id, owner_id, authorize)
+            if not hosted.subprocess_row_allowed(job, "settlement"):
+                return "not_ready"
             try:
                 table.get_entity(MANUAL_PARTITION if manual else PARTITION, job_id)
             except ResourceNotFoundError:
@@ -84,6 +87,8 @@ def execute(job_id, project_id, owner_id, not_after, *, manual=False, clients=_p
             def verify(jid, pid, oid, pin):
                 require_window(not_after, clock)
                 fresh = authorized_job(table, jid, pid, oid, authorize)
+                if not hosted.subprocess_row_allowed(fresh, "settlement"):
+                    return False
                 intent = submitted_intent(table, fresh)
                 return (writer.container.container_name == container
                         and (not manual or manual_authorized(table, fresh, clock(), lambda actor: actor == oid))

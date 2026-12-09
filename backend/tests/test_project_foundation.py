@@ -17,7 +17,7 @@ from project_access import (
     distinct_admin_approvals,
 )
 
-from project_store import create_project, add_membership
+from project_store import create_project, add_membership, get_project
 
 
 def uid():
@@ -101,3 +101,22 @@ def test_create_membership_storage():
         table, uid(), uid(), ProjectRole.MEMBER
     )
     assert entity["role"] == "member"
+
+
+@pytest.mark.parametrize("value", ["", " trailing ", "line\nbreak", "stop\x00now", "\u202efield", "🙂" * 121, 12])
+def test_invalid_short_description(value):
+    with pytest.raises(ValueError, match="short description"):
+        new_project("Demo", uid(), short_description=value)
+
+
+def test_optional_short_description_round_trip_and_legacy_row():
+    table = MagicMock()
+    project = new_project("Demo", uid(), short_description="A short project synopsis.")
+    row = create_project(table, project)
+    assert row["shortDescription"] == project.short_description
+    table.get_entity.return_value = row
+    assert get_project(table, project.project_id) == project
+
+    legacy = {k: v for k, v in row.items() if k != "shortDescription"}
+    table.get_entity.return_value = legacy
+    assert get_project(table, project.project_id).short_description is None

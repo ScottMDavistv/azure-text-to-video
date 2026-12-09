@@ -26,6 +26,9 @@ app.include_router(project_router)
 from project_video_routes import router as project_video_router
 app.include_router(project_video_router)
 
+from studio_project_limits import router as studio_project_limits_router
+app.include_router(studio_project_limits_router)
+
 from one_clip_intake_routes import router as one_clip_intake_router
 app.include_router(one_clip_intake_router)
 

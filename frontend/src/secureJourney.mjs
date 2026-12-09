@@ -3,6 +3,69 @@
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const STATES = new Set(['draft', 'created', 'queued', 'processing', 'completed', 'failed', 'cancelled'])
 const HISTORY_SIZE = 25
+export const PAID_ONE_CLIP_PROFILE = 'wan26-single-5s-720p-v1'
+const HOSTED_DURATION_S = 5
+const HOSTED_ESTIMATE_CENTS = 50
+const LIMIT_KEYS = ['project_id', 'project_limit_cents', 'project_available_cents',
+  'global_available_cents', 'available_cents', 'duration_limit_s',
+  'remaining_duration_s', 'paid_path_enabled']
+const canonicalUuid = value => typeof value === 'string' && value.length === 36 &&
+  UUID.test(value) && value === value.toLowerCase()
+const nonnegativeBounded = value => Number.isSafeInteger(value) && value >= 0 && value <= 2147483647
+const safeDescription = value => typeof value === 'string' && value.length > 0 &&
+  value.length <= 240 && value === value.trim() && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)
+
+// A reopened job is eligible for a separate explicit prepare click, not an
+// authorization. The API still enforces the exact job permit and ledgers.
+export function hostedQueueEligible(job, project, limits) {
+  return !!job && !!project && !!limits && canonicalUuid(job.job_id) &&
+    canonicalUuid(project.id) && canonicalUuid(project.owner_id) &&
+    job.owner_id === project.owner_id && limits.project_id === project.id &&
+    job.status === 'created' && job.profile === PAID_ONE_CLIP_PROFILE &&
+    job.duration_s === HOSTED_DURATION_S && job.estimated_cents === HOSTED_ESTIMATE_CENTS &&
+    typeof job.prompt_sha256 === 'string' && /^[0-9a-f]{64}$/.test(job.prompt_sha256) &&
+    Number.isSafeInteger(job.draft_version) && job.draft_version >= 1 &&
+    limits.paid_path_enabled === true && nonnegativeBounded(limits.available_cents) &&
+    limits.available_cents >= HOSTED_ESTIMATE_CENTS && nonnegativeBounded(limits.remaining_duration_s) &&
+    limits.remaining_duration_s >= HOSTED_DURATION_S
+}
+
+function hostedQueueKey(projectId, jobId) {
+  return 'video-render:hosted-queue-attempt:v1:' + validateProjectId(projectId) + ':' + validateProjectId(jobId)
+}
+
+// Keep an uncertain queue result from becoming a fresh click after a reload.
+// Only IDs are stored. There is no bearer, prompt, or financial data here.
+export function hostedQueueAttempted(storage, projectId, jobId) {
+  try { return storage().getItem(hostedQueueKey(projectId, jobId)) !== null }
+  catch { return true }
+}
+
+export function recordHostedQueueAttempt(storage, projectId, jobId) {
+  try {
+    const target = storage()
+    const key = hostedQueueKey(projectId, jobId)
+    if (target.getItem(key) !== null) return false
+    target.setItem(key, '1')
+    return target.getItem(key) === '1'
+  } catch { return false }
+}
+
+// Keep the read contract separate from estimates and later reservation.
+export function validateProjectLimits(result, projectId) {
+  if (!result || typeof result !== 'object' || Array.isArray(result) ||
+      Object.keys(result).length !== LIMIT_KEYS.length ||
+      LIMIT_KEYS.some(key => !Object.hasOwn(result, key)) ||
+      result.project_id !== validateProjectId(projectId) ||
+      typeof result.paid_path_enabled !== 'boolean' ||
+      !LIMIT_KEYS.slice(1, -1).every(key => nonnegativeBounded(result[key])) ||
+      result.project_available_cents > result.project_limit_cents ||
+      result.available_cents > Math.min(result.project_available_cents, result.global_available_cents) ||
+      result.remaining_duration_s > result.duration_limit_s) {
+    throw new VideoApiError(502, 'Project limits could not be verified.')
+  }
+  return Object.fromEntries(LIMIT_KEYS.map(key => [key, result[key]]))
+}
 
 export class VideoApiError extends Error {
   constructor(status, message) {
@@ -21,7 +84,8 @@ export function validateProjectId(value) {
 
 export function validateJob(data) {
   if (!data || !UUID.test(data.job_id) || !STATES.has(data.status) ||
-      typeof data.prompt !== 'string' || typeof data.created_at !== 'string') {
+      typeof data.prompt !== 'string' || typeof data.created_at !== 'string' ||
+      (data.owner_id !== undefined && !canonicalUuid(data.owner_id))) {
     throw new VideoApiError(502, 'Unexpected API job response.')
   }
   return data
@@ -256,12 +320,21 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       return result.projects.map(row => {
         if (!row || typeof row.id !== 'string' || row.id.length !== 36 ||
             !UUID.test(row.id) || row.id.toLowerCase() !== row.id || row.id <= previous ||
-            typeof row.name !== 'string' || !row.name.trim() || row.name.length > 120) {
+            typeof row.name !== 'string' || !row.name.trim() || row.name.length > 120 ||
+            (row.owner_id !== undefined && !canonicalUuid(row.owner_id)) ||
+            (row.short_description !== undefined && row.short_description !== null &&
+              !safeDescription(row.short_description))) {
           throw new VideoApiError(502, 'Unexpected Studio project list.')
         }
         previous = row.id
-        return { id: row.id, name: row.name }
+        return { id: row.id, name: row.name,
+          ...(row.owner_id === undefined ? {} : { owner_id: row.owner_id }),
+          ...(row.short_description === undefined ? {} : { short_description: row.short_description }) }
       })
+    },
+    async projectLimits(projectId, signal) {
+      const id = validateProjectId(projectId)
+      return validateProjectLimits(await request('/projects/' + id + '/limits', { signal, interactive: false }), id)
     },
     async myJobs(projectId, signal, after = null) {
       return history(projectId, signal, after, false)
@@ -344,9 +417,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     },
     // R4: a fresh create must come back as a draft. Only an explicit recovery
     // replay (recovery: true) may return an already-confirmed job.
-    async submit(projectId, prompt, signal, operationId, { recovery = false, confirmDuplicate = false, durationSeconds = 5 } = {}) {
+    async submit(projectId, prompt, signal, operationId, { recovery = false, confirmDuplicate = false, durationSeconds = 5, hostedPaid = false } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length < 1 ||
           prompt.length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
+      if (hostedPaid && (studioOneClip || durationSeconds !== 5 || confirmDuplicate)) {
+        throw new VideoApiError(422, 'Hosted paid Studio supports one 5-second clip.')
+      }
       if (studioOneClip && ![5, 10, 15].includes(durationSeconds)) {
         throw new VideoApiError(422, 'Choose a duration supported by the model.')
       }
@@ -357,15 +433,15 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         const job = validateJob(await request(path(projectId), {
           // R4 A21/A22: send exactly what the owner wrote; the server stores it unchanged.
           method: 'POST', body: { prompt,
-            ...(studioOneClip ? { profile: 'wan26-single-5s-720p-v1', duration_s: durationSeconds } : {}),
+            ...(studioOneClip || hostedPaid ? { profile: PAID_ONE_CLIP_PROFILE, duration_s: durationSeconds } : {}),
             ...(operation === undefined ? {} : { operation_id: operation }),
             ...(confirmDuplicate === true ? { confirm_duplicate: true } : {}) }, signal,
           onDispatch: () => { dispatched = true },
         }))
         if (!recovery) validateDraft(job)
-        if (studioOneClip && (job.profile !== 'wan26-single-5s-720p-v1' ||
+        if ((studioOneClip || hostedPaid) && (job.profile !== PAID_ONE_CLIP_PROFILE ||
             job.duration_s !== durationSeconds || !Number.isSafeInteger(job.estimated_cents) || job.estimated_cents < 1)) {
-          throw new VideoApiError(502, 'The local paid profile or estimate did not match.')
+          throw new VideoApiError(502, 'The paid profile or estimate did not match.')
         }
         // A recovery replay is matched on the server by the immutable creation
         // fingerprint, so a draft revised since creation (draft_version > 1)

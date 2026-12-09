@@ -130,6 +130,7 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
     from worker_readiness import require_one_clip_readiness
     from paid_job_finalization import finalize_paid_job
     from fal_billing_reconciliation import reconcile_verified_fal_charge
+    from hosted_studio_one_clip import settlement_cutoff_matches, subprocess_row_allowed
     # Settlement has its own switch; render/paid switches must be off (see readiness).
     if enabled is not True or os.getenv('ENABLE_ONE_CLIP_SETTLEMENT')!='true':
         raise OneClipHeld('One-clip settlement disabled')
@@ -139,6 +140,8 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
     job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
     if job.get('status') not in {'processing','completed'} or job.get('artifactProfile')!=PROFILE:
         raise OneClipHeld('Validated artifact required')
+    if not settlement_cutoff_matches(not_after) or not subprocess_row_allowed(job, 'settlement'):
+        raise OneClipHeld('Hosted settlement scope not approved')
     studio_job = 'studioLane' in job
     if studio_job:
         from studio_one_clip import approved_job, matches_job, require_storage, studio_reservation
@@ -180,7 +183,8 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
             if pin is not None or not_after is not None:
                 # A20.5: pins and the approved window re-checked on fresh reads right before mutation.
                 now_job=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
-                if studio_job and (not matches_job(now_job) or binding(now_job) != binding(job)):
+                if (not subprocess_row_allowed(now_job, 'settlement')
+                        or (studio_job and (not matches_job(now_job) or binding(now_job) != binding(job)))):
                     raise OneClipHeld('Studio job changed')
                 require_pin(now_job,read_intent(submission_table,job_id),pin,job_id)
                 require_window(not_after,clock)
@@ -248,14 +252,16 @@ def _settle(*,enabled,job_id,project_id,owner_id,jobs_table,finance_table,
         progress['ledger']='committed'                   # settled earlier (replay)
     # Reauthorization and scope before finalization, never settle a pending bill.
     latest=authorized_job(jobs_table,job_id,project_id,owner_id,authorize_job)
-    if binding(latest)!=binding(job) or latest.get('artifactSha256')!=job.get('artifactSha256'):
+    if (not subprocess_row_allowed(latest, 'settlement') or binding(latest)!=binding(job)
+            or latest.get('artifactSha256')!=job.get('artifactSha256')):
         raise OneClipHeld('Job changed during settlement')
     require_pin(latest,read_intent(submission_table,job_id),pin,job_id);require_window(not_after,clock)
     def expect(final_job,final_intent,final_reservation):
         # A20.5 (settle review 2, High): the EXACT row finalization completes (or replays) carries
         # the pinned artifact and request, this scope, and the settled receipt just verified.
         require_pin(final_job,final_intent,pin,job_id)
-        if studio_job and (not matches_job(final_job) or not studio_reservation(final_reservation, final_job)):
+        if (not subprocess_row_allowed(final_job, 'settlement')
+                or (studio_job and (not matches_job(final_job) or not studio_reservation(final_reservation, final_job)))):
             return False
         if (final_job.get('projectId')!=project_id or final_job.get('createdBy')!=owner_id
                 or final_job.get('blobName')!=job.get('blobName')

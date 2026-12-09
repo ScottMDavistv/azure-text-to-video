@@ -58,6 +58,7 @@ COPY operations_cli.py .
 # and a trusted OIDC issuer, audience, mapping table are configured.
 COPY project_models.py project_access.py project_store.py project_security.py .
 COPY project_oidc.py project_api_routes.py project_video_routes.py studio_one_clip.py .
+COPY hosted_studio_one_clip.py studio_project_limits.py .
 COPY studio_settlement_status.py studio_settlement_records.py studio_runtime_readiness.py .
 COPY finance_controls.py fal_budget_guard.py .
 COPY deadline_send.py .

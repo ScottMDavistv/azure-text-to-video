@@ -169,6 +169,17 @@ def admit_studio_one_clip(table, project_id, job_id, duration_s, estimated_cents
                                    studio=True, confirmed_cents=estimated_cents)
 
 
+def admit_hosted_studio_one_clip(table, project_id, job_id, job):
+    """Separate exact hosted approval; never enables generic or legacy admission."""
+    from hosted_studio_one_clip import approved_row
+    from duration_policy import WAN26_PROFILE
+    if (job.get("RowKey"), job.get("projectId")) != (job_id, project_id) or not approved_row(job, "api"):
+        raise PaidAdmissionDenied("Exact hosted approval required")
+    return _admit_reserved_request(table, project_id, job_id, WAN26_PROFILE,
+                                   job["durationSeconds"], studio=True,
+                                   confirmed_cents=job["estimatedCents"])
+
+
 def _admit_reserved_request(table, project_id, job_id, profile_id, duration_s, *, sleep=time.sleep, studio=False, confirmed_cents=None):
     check_id(project_id)
     check_id(job_id)

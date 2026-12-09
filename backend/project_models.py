@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass
 from enum import Enum
+from unicodedata import category
 from uuid import UUID, uuid4
+
+MAX_SHORT_DESCRIPTION = 240
 
 
 class ProjectRole(str, Enum):
@@ -38,6 +41,7 @@ class Project:
     name: str
     owner_id: str
     status: ProjectStatus = ProjectStatus.ACTIVE
+    short_description: str | None = None
 
     def __post_init__(self):
         validate_id(self.project_id)
@@ -53,7 +57,16 @@ class Project:
             raise ValueError("Invalid project status")
 
 
-def new_project(name, owner_id):
+        text = self.short_description
+        if text is not None and (
+            type(text) is not str or not text or text != text.strip() or
+            len(text.encode("utf-16-le", errors="surrogatepass")) // 2 > MAX_SHORT_DESCRIPTION or
+            any(category(c) in {"Cc", "Cf", "Cs", "Zl", "Zp"} for c in text)
+        ):
+            raise ValueError("Invalid project short description")
+
+
+def new_project(name, owner_id, *, short_description=None):
     validate_id(owner_id)
 
     if not isinstance(name, str):
@@ -63,4 +76,5 @@ def new_project(name, owner_id):
         project_id=str(uuid4()),
         name=name.strip(),
         owner_id=owner_id,
+        short_description=short_description,
     )

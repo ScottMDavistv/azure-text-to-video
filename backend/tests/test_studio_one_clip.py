@@ -592,7 +592,10 @@ def test_vault_render_worker_never_falls_back_to_the_historical_credential(owner
     assert cli.run(*ids, enable_paid_run=True)["status"] == "held"
     assert calls == []
     monkeypatch.setenv("ENABLE_STUDIO_VAULT_RENDER", "true")
-    assert cli.run(*ids, enable_paid_run=True) == {"status": "held", "reason": "unexpected failure"}
+    receipt = cli.run(*ids, enable_paid_run=True)
+    assert (receipt["status"], receipt["reason_code"], receipt["fal_submission"]) == (
+        "held", "BOOTSTRAP_FAILED", "not_attempted_in_execution")
+    assert receipt["job_id"] == ids[0] and "fixture details" not in str(receipt)
     assert calls == ["vault"] and wire.calls == []
     assert a.jobs.rows["video", ids[0]]["status"] == "queued"
 
@@ -1022,3 +1025,144 @@ def test_studio_production_settlement_uses_guarded_table(owner_app, monkeypatch)
         assert writer.container.container_name == "studio-private"
         assert session.trust_env is False
         assert callable(authorize)
+
+
+@pytest.mark.parametrize(("fault", "phase", "code"), [
+    ("vault config", "vault_config", "VAULT_CONFIG_REJECTED"),
+    ("vault connect", "vault_connect", "VAULT_CONNECTION_FAILED"),
+    ("vault read", "vault_read", "VAULT_READ_FAILED"),
+    ("vault 403", "vault_read", "VAULT_READ_FAILED"),
+    ("vault version", "vault_version", "VAULT_VERSION_REJECTED"),
+    ("vault format", "vault_key_format", "VAULT_KEY_FORMAT_REJECTED"),
+    ("storage setup", "storage_clients", "STORAGE_CLIENT_SETUP_FAILED"),
+])
+def test_cli_held_reports_startup_phase_without_exposing_vault_input(owner_app, clip, monkeypatch, capfd,
+                                                                     fault, phase, code):
+    from contextlib import contextmanager
+    from datetime import datetime, timedelta, timezone
+    from copy import deepcopy
+    import json
+    import one_clip_pilot_cli as cli
+    import studio_vault_credentials as vault
+
+    a = owner_app
+    draft, _ = ready(a)
+    _, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    capfd.readouterr()
+    snapshot = deepcopy(a.jobs.rows)
+    version = "a" * 32
+    identity, settle_identity = str(uuid4()), str(uuid4())
+    for k, v in {
+        "STUDIO_FAL_VAULT_NAME": "vault-fixture",
+        "STUDIO_FAL_RENDER_CLIENT_ID": identity,
+        "STUDIO_FAL_SETTLEMENT_CLIENT_ID": settle_identity,
+        "AZURE_CLIENT_ID": identity,
+        "STUDIO_FAL_RENDER_SECRET_VERSION": version,
+    }.items():
+        monkeypatch.setenv(k, v)
+    if fault == "vault config":
+        monkeypatch.delenv("STUDIO_FAL_RENDER_SECRET_VERSION")
+    now = datetime.now(timezone.utc)
+    payload = "fixture-unredacted-test-value"
+    location = "https://vault-fixture.vault.azure.net"
+    paths = []
+
+    def fail():
+        print(payload)
+        os.write(2, (location + "\n").encode())
+        raise AzureError(payload)
+
+    def secret(name, pinned, **options):
+        paths.append("vault read")
+        assert (name, pinned, options) == ("fal-render", version, {"logging_enable": False})
+        if fault == "vault read":
+            fail()
+        if fault == "vault 403":
+            from azure.core.exceptions import HttpResponseError
+            exc = HttpResponseError(message=payload)
+            exc.status_code = 403
+            raise exc
+        return SimpleNamespace(id=f"{location}/secrets/{name}/{version}",
+                               properties=SimpleNamespace(enabled=fault != "vault version",
+                                                         expires_on=now + timedelta(hours=1),
+                                                         not_before=None),
+                               value=payload if fault == "vault format" else ("id:" + payload))
+
+    @contextmanager
+    def client(endpoint, subject):
+        paths.append("vault connect")
+        assert (endpoint, subject) == (location, identity)
+        if fault == "vault connect":
+            fail()
+        yield SimpleNamespace(get_secret=secret)
+
+    read = vault.read_render_key
+    monkeypatch.setattr(vault, "read_render_key", lambda: read(client_factory=client, clock=lambda: now))
+    def no_storage(**kwargs):
+        paths.append("storage setup")
+        assert fault == "storage setup"
+        fail()
+
+    monkeypatch.setattr("azure.identity.ManagedIdentityCredential", no_storage)
+    monkeypatch.setattr("budgeted_worker_service.process_one_clip_job", lambda **kw: pytest.fail("job processing reached"))
+    assert cli.main(["--run", "--enable-paid-run", "--job-id", draft["job_id"],
+                     "--project-id", a.pid, "--owner-id", a.owner]) == cli.EXIT_HELD
+    captured = capfd.readouterr()
+    (line,) = captured.out.splitlines()
+    receipt = json.loads(line)
+    assert receipt["reported_at_utc"].endswith("+00:00")
+    if fault == "vault 403":
+        assert receipt.pop("dependency_http_status") == 403
+    assert receipt == {
+        "status": "held", "phase": phase, "reason_code": code, "reason": receipt["reason"],
+        "fal_submission": "not_attempted_in_execution", "job_id": draft["job_id"],
+        "reported_at_utc": receipt["reported_at_utc"],
+    }
+    assert captured.err == "" and all(secret not in captured.out for secret in (
+        payload, location, version, identity, settle_identity, a.pid, a.owner, draft["prompt"]))
+    if fault == "vault config":
+        assert paths == []
+    assert a.jobs.rows == snapshot and wire.calls == []
+
+
+@pytest.mark.parametrize(("fault", "phase", "state", "posts"), [
+    ("claim", "job_claim", "not_attempted_in_execution", 0),
+    ("lost submit", "fal_dispatch", "outcome_unknown", 1),
+    ("bad status", "fal_status", "request_confirmed", 1),
+    ("bad result", "fal_result", "request_confirmed", 1),
+    ("artifact", "private_artifact", "request_confirmed", 1),
+])
+def test_worker_report_distinguishes_fal_submission_states(owner_app, clip, monkeypatch,
+                                                          fault, phase, state, posts):
+    import one_clip_pilot_cli as cli
+
+    a = owner_app
+    draft, _ = ready(a)
+    args, wire = worker(a, draft, clip, monkeypatch)
+    approve(draft, monkeypatch)
+    payload = "unredacted-test-provider-response"
+
+    def fail(*args, **kwargs):
+        raise AzureError(payload)
+
+    if fault == "claim":
+        monkeypatch.setattr("budgeted_worker_service._claim_on_table", fail)
+    elif fault == "lost submit":
+        wire.lost = True
+    elif fault == "bad status":
+        monkeypatch.setattr(FalQueueClient, "status", fail)
+    elif fault == "bad result":
+        monkeypatch.setattr(FalQueueClient, "result", fail)
+    else:
+        monkeypatch.setattr("one_clip_media.persist_one_clip", fail)
+    scope = ("job_id", "project_id", "owner_id")
+    deps = {k: v for k, v in args.items() if k not in (*scope, "enabled")}
+    receipt = cli.run(*(args[k] for k in scope), enable_paid_run=True, deps=deps)
+    assert (receipt["status"], receipt["phase"], receipt["fal_submission"]) == ("held", phase, state)
+    assert payload not in str(receipt) and receipt["job_id"] == draft["job_id"]
+    assert len([x for x in wire.calls if x[0] == "POST"]) == posts
+    if fault == "lost submit":
+        repeated = cli.run(*(args[k] for k in scope), enable_paid_run=True, deps=deps)
+        assert repeated["fal_submission"] == "outcome_unknown" and repeated["phase"] == "submission_readback"
+        assert len([x for x in wire.calls if x[0] == "POST"]) == 1

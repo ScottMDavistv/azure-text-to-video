@@ -59,7 +59,9 @@ def read(picker, token=None):
 def test_owner_only_active_project_list(picker):
     response = read(picker, "delegated")
     assert response.status_code == 200
-    assert response.json() == {"projects": [{"id": PIDS[0], "name": "Project 01"}]}
+    assert response.json() == {"projects": [{
+        "id": PIDS[0], "name": "Project 01", "owner_id": USER, "short_description": None,
+    }]}
     assert response.headers["cache-control"] == "private, no-store"
     assert picker.query.call_args.kwargs["parameters"]["member"] == "member:" + USER
     for name in ("create_entity", "update_entity", "upsert_entity", "delete_entity", "submit_transaction"):
@@ -91,3 +93,18 @@ def test_revoked_membership_not_listed(picker):
     picker.role.side_effect = None
     picker.role.return_value = None
     assert read(picker, "delegated").json() == {"projects": []}
+
+
+def test_description_and_project_owner_come_from_authorized_project(picker, monkeypatch):
+    # The project's registered owner is data, not the acting user's ID.
+    monkeypatch.setattr(routes, "get_project", lambda _, pid: Project(
+        pid, "Project " + pid[-2:], OTHER, short_description="Short and specific."))
+    picker.role.side_effect = lambda _, pid, _uid: ProjectRole.OWNER if pid == PIDS[0] else ProjectRole.MEMBER
+    response = read(picker, "delegated")
+    assert response.status_code == 200
+    assert response.json() == {"projects": [{
+        "id": PIDS[0], "name": "Project 01", "owner_id": OTHER,
+        "short_description": "Short and specific.",
+    }]}
+    picker.table.create_entity.assert_not_called()
+    picker.table.update_entity.assert_not_called()
