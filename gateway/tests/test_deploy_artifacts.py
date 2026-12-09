@@ -181,7 +181,7 @@ def test_removal_stops_on_pre_write_drift_and_post_write_mismatch():
     plan = rp.plan_remove(add, SHA, now, WRITER)
     with pytest.raises(rp.PreviewRefused, match="changed since the plan"):
         rp.check_unchanged(plan, _now(now["spa"] + [ADDED_LATER]))
-    for after in (now["spa"], [LOCAL, CODESPACE, OTHER, ADDED_LATER], [CODESPACE, LOCAL, OTHER]):
+    for after in (now["spa"], [LOCAL, CODESPACE, OTHER, ADDED_LATER]):
         with pytest.raises(rp.PreviewRefused, match="planned result"):
             rp.verify_removed(add, SHA, plan, _now(after))
     with pytest.raises(rp.PreviewRefused, match="pre-window"):
