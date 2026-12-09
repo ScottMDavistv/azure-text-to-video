@@ -19,6 +19,16 @@ URL.revokeObjectURL = url => { window.__raceRevoked.push(url); return revoke(url
 window.__raceUuid = '14588b13-6c3b-4dd0-8e8b-0d22d3e26f2c';
 window.fetch = async (url, options) => {
   const path = String(url);
+  const limits = options?.method === 'GET' && path.match(/^\/projects\/([0-9a-f-]{36})\/limits$/);
+  if (limits) {
+    window.__raceHistoryReads.push({url:path, auth:options.headers?.Authorization});
+    if (options.signal?.aborted) throw new DOMException('Aborted','AbortError');
+    return new Response(JSON.stringify({
+      project_id: limits[1], project_limit_cents: 0, project_available_cents: 0,
+      global_available_cents: 0, available_cents: 0, duration_limit_s: 0,
+      remaining_duration_s: 0, paid_path_enabled: false
+    }), {headers:{'Content-Type':'application/json'}});
+  }
   if (options?.method === 'GET' && (/\/jobs(?:\?after=[0-9a-f-]+)?$/.test(path) || path.endsWith('/studio-admin/access'))) {
     window.__raceHistoryReads.push({url:path, auth:options.headers?.Authorization});
     if (options?.signal?.aborted) throw new DOMException('Aborted','AbortError');
