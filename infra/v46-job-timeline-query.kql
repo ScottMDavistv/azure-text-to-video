@@ -1,0 +1,43 @@
+// Operator query. Set one of targetJob or targetRequest; full environment
+// resource ID is mandatory. Use a bounded time range in the portal.
+// Populate verifiedExecution and azureAcceptedUtc only from exact independent
+// ARM evidence linking that execution to this job, never by timing or by name prefix.
+let targetJob = guid(null);
+let targetRequest = guid(null);
+let approvedEnvironment = "<full approved Container Apps environment resource ID>";
+let verifiedExecution = "";
+let azureAcceptedUtc = datetime(null);
+let observations = materialize(
+    ContainerAppConsoleLogs
+    | where _ResourceId =~ approvedEnvironment and Stream == "stderr"
+    | extend d = parse_json(Log)
+    | where tostring(d.event) == "video.job.timeline.v1"
+    | project Observed=TimeGenerated, Occurred=todatetime(d.utc), EventId=toguid(d.event_id),
+        JobId=toguid(d.job_id), RequestId=toguid(d.request_id), AttemptId=toguid(d.attempt_id),
+        ProviderId=toguid(d.provider_request_id), Service=tostring(d.service),
+        Stage=tostring(d.stage), Outcome=tostring(d.outcome), Reason=tostring(d.reason),
+        ElapsedMs=tolong(d.elapsed_ms)
+    | where isnotnull(EventId) and isnotnull(Occurred)
+);
+let linkedRequests =
+    observations
+    | where isnotnull(targetJob) and JobId == targetJob and isnotnull(RequestId)
+    | distinct RequestId;
+let appEvents =
+    observations
+    | where (isnotnull(targetJob) and (JobId == targetJob or (isnull(JobId) and RequestId in (linkedRequests))))
+         or (isnull(targetJob) and isnotnull(targetRequest) and RequestId == targetRequest)
+    | summarize arg_min(Observed, *) by EventId;
+let armAccepted =
+    print Occurred=azureAcceptedUtc, JobId=targetJob, Service="azure",
+        Stage="azure_start", Outcome="accepted", Reason=""
+    | where isnotnull(JobId) and isnotempty(verifiedExecution) and isnotnull(Occurred);
+let systemEvents =
+    ContainerAppSystemLogs
+    | where isnotnull(targetJob) and isnotempty(verifiedExecution) and isnotnull(azureAcceptedUtc)
+    | where _ResourceId =~ approvedEnvironment and JobName == verifiedExecution and TimeGenerated >= azureAcceptedUtc
+    | project Observed=TimeGenerated, Occurred=TimeGenerated, JobId=targetJob,
+        Service="azure", Stage="platform", Outcome="observed", Reason;
+union appEvents, armAccepted, systemEvents
+| project Occurred, Observed, JobId, RequestId, AttemptId, ProviderId, Service, Stage, Outcome, Reason, ElapsedMs
+| order by Occurred asc, Observed asc

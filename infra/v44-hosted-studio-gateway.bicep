@@ -22,6 +22,11 @@ param hostedPaidSubmission bool = false
 // Distinct from the gateway's Entra token object ID: bind hosted receipts to the verified app user.
 param hostedAppUserId string = ''
 
+@description('Opt in to fixed redacted R168 status lines. Does not change intake, provider or worker permissions.')
+param r168JobTimelineEnabled bool = false
+
+var r168Env = r168JobTimelineEnabled ? [{ name: 'STUDIO_JOB_TIMELINE', value: 'stderr' }] : []
+
 var appName = 'ca-textvideo-studio-owner-v43'
 var environmentName = 'cae-textvideo-priv'
 func nonHex(v string) string => reduce(range(0, 16), v, (acc, idx) => replace(acc, substring('0123456789abcdef', idx, 1), ''))
@@ -78,12 +83,12 @@ resource gateway 'Microsoft.App/containerApps@2025-07-01' = if (inputOk && modeO
           name: 'studio-durable-gateway'
           image: gatewayImage
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
-          env: [
+          env: concat([
             { name: 'STUDIO_DURABLE_MODE', value: mode }
             { name: 'STUDIO_OWNER_ENTRA_OBJECT_ID', value: ownerEntraObjectId }
             { name: 'STUDIO_OWNER_PROJECT_ID', value: ownerProjectId }
             { name: 'STUDIO_HOSTED_FAL_OWNER_ID', value: hostedAppUserId }
-          ]
+          ], r168Env)
           probes: [
             { type: 'Liveness', httpGet: { path: '/healthz', port: 8080 }, periodSeconds: 30 }
             { type: 'Readiness', httpGet: { path: '/healthz', port: 8080 }, periodSeconds: 10 }

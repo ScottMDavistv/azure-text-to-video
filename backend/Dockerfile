@@ -41,7 +41,7 @@ EXPOSE 8000
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
 
-COPY api_access.py .
+COPY api_access.py job_timeline.py worker_status_events.py .
 
 COPY worker_retry.py .
 

@@ -139,9 +139,13 @@ def dispatch_queued_job(job_id, *, table=None, send=None, now=None):
     except Exception as exc:
         raise DispatchUncertain("Dispatch lease write may have committed") from exc
 
+    from job_timeline import mark
+    mark("dispatch", "requested")
     try:
         send(job_id)
+        mark("dispatch", "accepted")
     except Exception as exc:
+        mark("dispatch", "unknown", reason="outcome_unconfirmed")
         # Never revert the lease on a lost send response: it may have committed.
         raise DispatchUncertain("Queue delivery outcome unknown; reconcile later") from exc
 

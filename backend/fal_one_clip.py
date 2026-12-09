@@ -155,6 +155,9 @@ def provider_get_timeout(client, remaining):
     return min(client.timeout, left)
 
 
+from job_timeline import mark as timeline_mark
+
+
 def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table,
              submission_table, client, authorize_job, artifact_writer, media_session, remaining=None):
     if enabled is not True or os.getenv('ENABLE_FAL_ONE_CLIP') != 'true' or os.getenv('ENABLE_PAID_FAL_WORKER') != 'true':
@@ -218,6 +221,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
         # Intent fencing can fail before transport. Until a bound request is
         # read back, never classify this boundary as definitely not sent.
         checkpoint('fal_dispatch', submission='outcome_unknown')
+        timeline_mark("provider", "requested")
         submit_once(submission_table, job_id, job['prompt'], client,
             # Re-read immediately before the POST: amount, currency and scope.
             verify_reservation=lambda jid: reservation_covers_profile(finance_table, jid, project_id, studio_job=job if studio else None),
@@ -228,6 +232,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
     checkpoint('submission_readback', submission='outcome_unknown')
     intent = read_intent(submission_table, job_id)
     status_url, result_url = require_binding(intent, expected)
+    timeline_mark("provider", "accepted", provider_request_id=intent.get("providerRequestId"))
     checkpoint('fal_status', submission='request_confirmed')
     if job.get('blobName'):
         checkpoint('private_artifact')
@@ -237,6 +242,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
                 or artifact_writer.verify(job_id, {'sha256':job.get('artifactSha256'), 'bytes':job.get('artifactBytes')},
                                            **({'duration_s': job['durationSeconds']} if studio and 'durationSeconds' in expected else {})) != job['blobName']):
             raise OneClipHeld('Stored media verification required')
+        timeline_mark("artifact", "verified")
         return {'status':'awaiting_verified_charge','event':'one_clip_artifact_verified'}
     # One bounded GET per invocation, checked against the run budget at the call
     # boundary: no budget left means no GET; otherwise the timeout is capped by it.
@@ -251,6 +257,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
         return {'status': 'provider_pending', 'event': 'one_clip_pending'}
     if status.get('status') != 'COMPLETED' or any(status.get(k) for k in ('error','error_type','cancelled')):
         raise OneClipHeld('Provider result unresolved')
+    timeline_mark("provider", "completed", provider_request_id=request_id)
     timeout = provider_get_timeout(client, remaining)
     if timeout is None:
         return {'status': 'provider_pending', 'event': 'one_clip_budget_spent'}
@@ -267,6 +274,9 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
     checkpoint('private_artifact')
     from one_clip_media import persist_one_clip
     # No provider metadata is authoritative for actual dimensions/bytes/duration.
-    return persist_one_clip(job_id=job_id, project_id=project_id, owner_id=owner_id,
+    persisted = persist_one_clip(job_id=job_id, project_id=project_id, owner_id=owner_id,
         expected=expected, jobs_table=jobs_table, authorize_job=authorize_job,
         video=video, writer=artifact_writer, media_session=media_session)
+    if persisted.get("event") in {"one_clip_artifact_verified", "one_clip_artifact_already_recorded"}:
+        timeline_mark("artifact", "verified")
+    return persisted

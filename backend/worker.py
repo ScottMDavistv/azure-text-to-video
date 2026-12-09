@@ -130,17 +130,26 @@ def process_attempted_synthetic_job(job_id,renderer,*,table,store,now=None):
         raise AttemptHeld('Synthetic renderer required')
     attempt=claim(table,job_id,now=now)
     if attempt is None:return {'status':'skipped','event':'synthetic_not_claimed'}
+    from job_timeline import mark as timeline_mark
+    timeline_mark("worker", "ready")
+    timeline_mark("provider", "skipped", reason="not_applicable")
+    timeline_mark("settlement", "skipped", reason="not_applicable")
     try:
         data=renderer(build_scene_plan_from_job(attempt['input']))
     except Exception:
         try:fail_render(table,attempt,now=now)
         except Exception:raise AttemptHeld('Synthetic execution held') from None
+        timeline_mark("job", "failed", reason="worker_failed")
         raise AttemptHeld('Synthetic rendering failed before storage') from None
     try:
         row=prepare_artifact(table,attempt,data,now=now)
         expected=manifest(row)
         owned(table,attempt,now=now) # pre-I/O fence; late bytes stay attempt-scoped
         store.put(expected,data)
-        return finalize(table,attempt,store,now=now)
+        result = finalize(table,attempt,store,now=now)
+        if result.get("status") == "completed":
+            timeline_mark("artifact", "verified")
+            timeline_mark("job", "completed")
+        return result
     except Exception:
         raise AttemptHeld('Synthetic finalization held; inspect existing artifact') from None

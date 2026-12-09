@@ -26,6 +26,8 @@ import hosted_studio_one_clip as hosted
 import studio_job_history as recent_history
 
 
+from job_timeline import bind_job
+
 def studio_access(http, project_id, owner_id):
     if not studio.loopback_request(http) or not studio.allowed(project_id, owner_id):
         raise HTTPException(403, "Local Studio paid lane unavailable")
@@ -498,7 +500,9 @@ def create_project_job(project_id: UUID, request: PromptRequest,
                     or not isinstance(prior.get("createdAt"), str)
                     or not prior["createdAt"]):
                 raise HTTPException(503, "Stored creation result unavailable")
+            bind_job(str(job_id))
             return response_job(prior)
+        bind_job(str(job_id))
         return response_job(job)
     except AzureError:
         raise HTTPException(503, "Project job storage unavailable") from None
@@ -1072,6 +1076,7 @@ def queue_project_job(project_id: UUID, job_id: UUID,
         if "studioLane" in job or hosted.TRANSPORT_FIELD in job:
             studio_job_access(http, str(project_id), actor.user_id, job, write=True)
             return queue_studio_one_clip(table, str(project_id), str(job_id), actor, job)
+        bind_job(str(job_id))
         require_recorded_confirmation(job)
         if job.get("dispatchQueueType") != "synthetic":
             raise HTTPException(409, "Synthetic queue ownership marker required")

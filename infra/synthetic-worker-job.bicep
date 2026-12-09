@@ -46,6 +46,11 @@ param storageAccountName string
 @maxLength(12)
 param a18RunId string
 
+@description('Opt in to fixed redacted R168 status lines. Does not change intake, provider or worker permissions.')
+param r168JobTimelineEnabled bool = false
+
+var r168Env = r168JobTimelineEnabled ? [{ name: 'STUDIO_JOB_TIMELINE', value: 'stderr' }] : []
+
 var runIdNonHex = replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(a18RunId, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), 'a', ''), 'b', ''), 'c', ''), 'd', ''), 'e', ''), 'f', '')
 var runIdValid = empty(runIdNonHex)
 var jobsTableName = 'R4w${a18RunId}'
@@ -111,7 +116,7 @@ resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDe
             'synthetic_worker_cli.py'
             '--once'
           ]
-          env: [
+          env: concat([
             { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
             { name: 'AZURE_STORAGE_ACCOUNT', value: storageAccountName }
             { name: 'AZURE_JOBS_TABLE', value: jobsTableName }
@@ -122,7 +127,7 @@ resource worker 'Microsoft.App/jobs@2024-03-01' = if (imageIsPinned && queueIsDe
             { name: 'ENABLE_SYNTHETIC_VIDEO_DISPATCH', value: 'true' }
             { name: 'VIDEO_RENDER_PROVIDER', value: 'disabled' }
             { name: 'VIDEO_PROVIDER', value: 'disabled' }
-          ]
+          ], r168Env)
           resources: {
             cpu: json('1.0')
             memory: '2Gi'

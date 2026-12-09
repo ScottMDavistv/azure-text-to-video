@@ -1,0 +1,10 @@
+// Workspace transformation for the dedicated ContainerAppSystemLogs table.
+// System diagnostics can include raw infrastructure error text. Retain only
+// known fixed reasons and discard the message; a missing reason is not proof.
+source
+| where EnvironmentName == "cae-textvideo-priv"
+| extend Reason = iif(Reason in ("ContainerCreating", "PodInitializing", "ErrImagePull",
+    "ImagePullBackOff", "CrashLoopBackOff", "FailedScheduling", "Pulling", "Pulled",
+    "Created", "Started", "JobExecutionStarted", "JobExecutionCompleted",
+    "JobExecutionFailed"), Reason, "Unclassified")
+| extend Log = ""

@@ -11,6 +11,7 @@ import json
 import re
 
 from studio_owner_gateway import pins, routes
+from . import timeline
 from studio_owner_gateway.app import OwnerGateway
 from studio_owner_gateway.config import OwnerBinding, canonical_uuid
 from studio_owner_gateway.tokens import (
@@ -188,6 +189,9 @@ class DurableUpstream(FixedUpstream):
         if spec is None or len(body) > MAX_INPUT or (bool(body) != (spec.name != "queue")):
             raise UpstreamUnexpected("invalid mutation")
         headers = build_request_headers(bearer, "application/json")
+        trace = timeline.TRACE.get()
+        if trace is not None:
+            headers["X-Video-Trace-Id"] = trace["request"]
         headers["Content-Length"] = str(len(body))
         if body:
             headers["Content-Type"] = "application/json"
@@ -275,6 +279,7 @@ class DurableOwnerGateway(OwnerGateway):
         super().__init__(environ=environ, static_root=static_root, keys=keys,
                          upstream=upstream if upstream is not None else DurableUpstream(), **kwargs)
         self.durable_mode, self.binding = _durable_binding(environ)
+        self.timeline_enabled = timeline.enabled(environ)
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
 
     def _match_read_route(self, method, path, query):
@@ -295,6 +300,41 @@ class DurableOwnerGateway(OwnerGateway):
                 and doc["available_cents"] >= PAID_CENTS and doc["remaining_duration_s"] >= PAID_DURATION}
 
     async def _handle(self, scope, receive, send, method):
+        path = scope.get("path")
+        if not self.timeline_enabled or not isinstance(path, str):
+            return await self._handle_durable(scope, receive, send, method)
+        mutation = _mutation(method, path)
+        delivery = (re.fullmatch(rf"/projects/{ID}/jobs/(?P<job>{ID})/video", path)
+                    if method == "GET" else None)
+        stage = ("intake" if mutation.name in {"create", "revise"} else mutation.name) if mutation else (
+            "delivery" if delivery else None)
+        if stage is None:
+            return await self._handle_durable(scope, receive, send, method)
+        context = timeline.begin()
+        token = timeline.TRACE.set(context)
+        timeline.emit(context, stage, "received")
+        try:
+            result = await self._handle_durable(scope, receive, send, method)
+            _, status, decision = result
+            if 200 <= status < 300:
+                if delivery:
+                    context["job"] = delivery["job"]
+                timeline.emit(context, stage, "accepted")
+            elif status < 500 or decision in {"intake-paused", "write-refused"}:
+                reason = "intake_paused" if decision == "intake-paused" else (
+                    "unauthorized" if status in {401, 403} else
+                    "validation" if status in {400, 413, 422} else "refused")
+                timeline.emit(context, stage, "rejected", reason)
+            else:
+                timeline.emit(context, stage, "unknown", "outcome_unconfirmed")
+            return result
+        except BaseException:
+            timeline.emit(context, stage, "unknown", "stream_incomplete" if delivery else "outcome_unconfirmed")
+            raise
+        finally:
+            timeline.TRACE.reset(token)
+
+    async def _handle_durable(self, scope, receive, send, method):
         path = scope.get("path")
         if method == "GET" or not isinstance(path, str) or not routes.is_project_path(path):
             return await super()._handle(scope, receive, send, method)
@@ -374,6 +414,9 @@ class DurableOwnerGateway(OwnerGateway):
                 if paid and result.get("owner_id") != self.hosted_owner_id:
                     raise ValueError("unexpected hosted job owner")
                 code = r.status
+                trace = timeline.TRACE.get()
+                if trace is not None:
+                    trace["job"] = result["job_id"]
             else:
                 raise ValueError("unknown upstream outcome")
         except (UpstreamUnavailable, UpstreamUnexpected, OSError, http.client.HTTPException, ValueError, RecursionError):

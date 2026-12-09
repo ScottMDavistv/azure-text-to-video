@@ -29,6 +29,14 @@ param approvedCents int = 0
 param notAfterUtc string = ''
 param runEnabled bool = false
 
+@description('Opt-in R165 status events for the pinned render job. Does not enable paid execution.')
+param r165WorkerStatusEnabled bool = false
+
+@description('Opt in to fixed redacted R168 status lines. Does not change intake, provider or worker permissions.')
+param r168JobTimelineEnabled bool = false
+
+var r168Env = r168JobTimelineEnabled ? [{ name: 'STUDIO_JOB_TIMELINE', value: 'stderr' }] : []
+
 func nonHex(v string) string => reduce(range(0, 16), v, (acc, idx) => replace(acc, substring('0123456789abcdef', idx, 1), ''))
 func validPin(v string, count int) bool => length(v) == count && empty(nonHex(v))
 func canonicalUuid(v string) bool => length(v) == 36 && v != '00000000-0000-0000-0000-000000000000' && empty(nonHex(replace(v, '-', ''))) && substring(v, 8, 1) == '-' && substring(v, 13, 1) == '-' && substring(v, 18, 1) == '-' && substring(v, 23, 1) == '-' && length(split(v, '-')) == 5
@@ -41,7 +49,9 @@ var bindOk = canonicalUuid(hostedOwnerId) && canonicalUuid(hostedProjectId) && c
 var cutoffOk = length(notAfterUtc) == 20 && endsWith(notAfterUtc, 'Z')
 var consentOk = bindOk && validPin(hostedPromptSha256, 64) && approvedCents == 50 && cutoffOk
 var secretVersionsOk = !empty(vaultName) && (role == 'render' ? validPin(renderSecretVersion, 32) : (validPin(billingSecretVersion, 32) && validPin(requestsSecretVersion, 32)))
-var inPlan = pinnedImage && scoped && identityNamesOk && (!runEnabled || (consentOk && secretVersionsOk))
+// Status evidence can only be collected for one named render job, even in check mode.
+var r165StatusScopeOk = !r165WorkerStatusEnabled || (role == 'render' && canonicalUuid(hostedJobId))
+var inPlan = pinnedImage && scoped && identityNamesOk && r165StatusScopeOk && (!runEnabled || (consentOk && secretVersionsOk))
 var renderRun = runEnabled && role == 'render'
 var settleRun = runEnabled && role == 'settlement'
 var name = 'job-v44-fal-${role}-${releaseRunId}'
@@ -70,6 +80,8 @@ var renderArgs = [
   '--owner-id'
   hostedOwnerId
 ]
+var noSpendArgs = r165WorkerStatusEnabled ? ['one_clip_pilot_cli.py', '--check', '--job-id', hostedJobId] : ['worker_runtime.py', '--check']
+var r165Env = r165WorkerStatusEnabled ? [{ name: 'STUDIO_WORKER_STATUS_EVENTS', value: 'stderr' }] : []
 var settlementArgs = [
   'studio_settlement_worker.py'
   '--run-once'
@@ -153,8 +165,8 @@ resource canary 'Microsoft.App/jobs@2024-03-01' = if (inPlan) {
           name: 'fal-${role}'
           image: workerImage
           command: ['python']
-          args: runEnabled ? (role == 'render' ? renderArgs : settlementArgs) : ['worker_runtime.py', '--check']
-          env: concat(envCommon, roleVersions)
+          args: runEnabled ? (role == 'render' ? renderArgs : settlementArgs) : noSpendArgs
+          env: concat(envCommon, roleVersions, r165Env, r168Env)
           resources: { cpu: json('0.5'), memory: '1Gi' }
         }
       ]
