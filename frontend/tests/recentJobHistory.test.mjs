@@ -46,3 +46,105 @@ test('recent history refuses a broken order, newer-than-boundary data, and delim
   await assert.rejects(api.recentMyJobs(project, undefined, recentJobRank(earlier)), VideoApiError)
   await assert.rejects(api.recentMyJobs(project, undefined, null, 'broken&after='), VideoApiError)
 })
+
+const jobsPath = '/projects/' + project + '/jobs'
+const reply = (body, status = 200) => new Response(JSON.stringify(body), {
+  status, headers: { 'Content-Type': 'application/json' },
+})
+const legacyFirst = Array.from({ length: 25 }, (_, index) => job(index + 1, later.created_at))
+const legacyCursor = legacyFirst.at(-1).job_id
+
+test('new Studio accepts the rolled-back API page and uses its original UUID cursor', async () => {
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 'fixture',
+    fetcher: async (url, init) => {
+      calls.push(url)
+      assert.equal(init.method, 'GET')
+      return url === jobsPath + '?history=recent'
+        ? reply({ jobs: legacyFirst, next_after: legacyCursor })
+        : reply({ jobs: [undated], next_after: null })
+    },
+  })
+  assert.deepEqual(await api.recentMyJobs(project), { jobs: legacyFirst, next_after: legacyCursor })
+  assert.deepEqual(await api.myJobs(project, undefined, legacyCursor), { jobs: [undated], next_after: null })
+  assert.deepEqual(calls, [jobsPath + '?history=recent', jobsPath + '?after=' + legacyCursor])
+})
+
+test('old gateway query refusal permits exactly one authenticated first-page legacy read', async () => {
+  const calls = []
+  let tokenRequests = 0
+  const api = createVideoApi({ tokenProvider: async (interactive) => {
+    assert.equal(interactive, false)
+    tokenRequests++
+    return 'fixture'
+  }, fetcher: async (url, init) => {
+    calls.push(url)
+    assert.equal(init.method, 'GET')
+    assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer fixture')
+    return url === jobsPath ? reply({ jobs: [undated], next_after: null }) : reply({ detail: 'Bad request.' }, 400)
+  } })
+  assert.deepEqual(await api.recentMyJobs(project), { jobs: [undated], next_after: null })
+  assert.equal(tokenRequests, 2)
+  assert.deepEqual(calls, [jobsPath + '?history=recent', jobsPath])
+})
+
+test('history compatibility never retries sign-in, denied, missing, or unavailable responses', async () => {
+  for (const status of [401, 403, 404, 503]) {
+    const calls = []
+    const api = createVideoApi({ tokenProvider: async () => 'fixture',
+      fetcher: async url => { calls.push(url); return reply({}, status) } })
+    await assert.rejects(api.recentMyJobs(project), { status })
+    assert.deepEqual(calls, [jobsPath + '?history=recent'])
+  }
+})
+
+test('the fallback preserves the old gateway’s project denial', async () => {
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 'fixture',
+    fetcher: async url => {
+      calls.push(url)
+      return url === jobsPath ? reply({}, 403) : reply({}, 400)
+    },
+  })
+  await assert.rejects(api.recentMyJobs(project), { status: 403 })
+  assert.deepEqual(calls, [jobsPath + '?history=recent', jobsPath])
+})
+
+test('aborted history never starts a fallback read', async () => {
+  const controller = new AbortController()
+  const calls = []
+  const api = createVideoApi({ tokenProvider: async () => 'fixture',
+    fetcher: async url => {
+      calls.push(url)
+      controller.abort()
+      return reply({}, 400)
+    },
+  })
+  await assert.rejects(api.recentMyJobs(project, controller.signal), { name: 'AbortError' })
+  assert.deepEqual(calls, [jobsPath + '?history=recent'])
+})
+
+test('history compatibility never mixes a modern continuation with an old page', async () => {
+  for (const response of [
+    () => reply({ detail: 'Bad request.' }, 400),
+    () => reply({ jobs: [undated], next_after: null }),
+  ]) {
+    const calls = []
+    const api = createVideoApi({ tokenProvider: async () => 'fixture',
+      fetcher: async url => { calls.push(url); return response() } })
+    await assert.rejects(api.recentMyJobs(project, undefined, null, 'opaque-cursor'), VideoApiError)
+    assert.deepEqual(calls, [jobsPath + '?history=recent&resume=opaque-cursor'])
+  }
+})
+
+test('legacy fallback preserves the old page validation', async () => {
+  for (const body of [
+    { jobs: [{ ...undated, status: 'draft' }], next_after: null },
+    { jobs: [undated], next_after: legacyCursor },
+    { jobs: [undated], next_after: null, next_scan: {} },
+  ]) {
+    const api = createVideoApi({ tokenProvider: async () => 'fixture',
+      fetcher: async () => reply(body) })
+    await assert.rejects(api.recentMyJobs(project), { status: 502 })
+  }
+})

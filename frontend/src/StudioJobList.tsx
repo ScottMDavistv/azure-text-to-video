@@ -1,15 +1,16 @@
 import { useEffect, useState } from 'react'
-import { mergeRecentJobs, recentJobRank, RECENT_HISTORY_WINDOW, type JobHistoryItem, type RecentJobHistory } from './secureJourney.mjs'
+import { mergeRecentJobs, recentJobRank, RECENT_HISTORY_WINDOW, type JobHistoryItem, type JobHistory, type RecentJobHistory } from './secureJourney.mjs'
 
 type Props = {
-  load: (signal: AbortSignal, before: string | null, resume: string | null) => Promise<RecentJobHistory>
+  load: (signal: AbortSignal, before: string | null, resume: string | null,
+    legacyAfter: string | null) => Promise<RecentJobHistory | JobHistory>
   open: (jobId: string) => void
   busy: boolean
   refreshKey: string
   refreshAccess: () => Promise<void>
 }
-type Scan = { before: string | null; resume: string | null; candidates: JobHistoryItem[] }
-const FIRST: Scan = { before: null, resume: null, candidates: [] }
+type Scan = { before: string | null; resume: string | null; legacyAfter: string | null; candidates: JobHistoryItem[] }
+const FIRST: Scan = { before: null, resume: null, legacyAfter: null, candidates: [] }
 
 export function StudioJobList({ refreshKey, ...props }: Props) {
   return <RecentJobList key={refreshKey} {...props} />
@@ -18,18 +19,19 @@ export function StudioJobList({ refreshKey, ...props }: Props) {
 function RecentJobList({ load, open, busy, refreshAccess }: Omit<Props, 'refreshKey'>) {
   const [scan, setScan] = useState(FIRST)
   const [result, setResult] = useState<{
-    forScan: Scan; candidates: JobHistoryItem[]; resume: string | null
+    forScan: Scan; candidates: JobHistoryItem[]; resume: string | null; legacyNext: string | null
   } | null>(null)
   const [error, setError] = useState<{ forScan: Scan; message: string } | null>(null)
   const [refreshing, setRefreshing] = useState(false)
 
   useEffect(() => {
     const controller = new AbortController()
-    void load(controller.signal, scan.before, scan.resume).then(
+    void load(controller.signal, scan.before, scan.resume, scan.legacyAfter).then(
       chunk => {
-        if (!controller.signal.aborted) setResult({
-          forScan: scan, candidates: mergeRecentJobs(scan.candidates, chunk.jobs), resume: chunk.next_scan,
-        })
+        if (!controller.signal.aborted) setResult('next_after' in chunk
+          ? { forScan: scan, candidates: chunk.jobs, resume: null, legacyNext: chunk.next_after }
+          : { forScan: scan, candidates: mergeRecentJobs(scan.candidates, chunk.jobs),
+            resume: chunk.next_scan, legacyNext: null })
       },
       cause => {
         if (!controller.signal.aborted) setError({
@@ -76,7 +78,9 @@ function RecentJobList({ load, open, busy, refreshAccess }: Omit<Props, 'refresh
       onClick={() => setScan({ ...scan, resume: visible.resume, candidates: visible.candidates })}>Continue history scan</button> : null}
     {next ? <button type="button" className="secondary" disabled={busy || refreshing}
       onClick={() => setScan({ ...FIRST, before: next })}>Next page</button> : null}
-    {scan.before ? <button type="button" className="secondary" disabled={busy || refreshing}
+    {visible?.legacyNext ? <button type="button" className="secondary" disabled={busy || refreshing}
+      onClick={() => setScan({ ...FIRST, legacyAfter: visible.legacyNext })}>Next page</button> : null}
+    {scan.before || scan.legacyAfter ? <button type="button" className="secondary" disabled={busy || refreshing}
       onClick={() => setScan({ ...FIRST })}>First page</button> : null}
   </section>
 }

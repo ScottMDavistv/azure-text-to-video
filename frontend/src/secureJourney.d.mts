@@ -38,7 +38,7 @@ export function createVideoApi(options: {
   myProjects(signal?: AbortSignal, interactive?: boolean): Promise<StudioProject[]>
   projectLimits(projectId: string, signal?: AbortSignal): Promise<ProjectLimits>
   myJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<JobHistory>
-  recentMyJobs(projectId: string, signal?: AbortSignal, before?: string | null, resume?: string | null): Promise<RecentJobHistory>
+  recentMyJobs(projectId: string, signal?: AbortSignal, before?: string | null, resume?: string | null): Promise<RecentJobHistory | JobHistory>
   adminAccess(projectId: string, signal?: AbortSignal): Promise<{ downloads_enabled: boolean; project_name: string; vault_readiness?: Record<'render' | 'settlement', VaultReadiness> }>
   adminJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<AdminJobHistory>
   adminJob(projectId: string, jobId: string, signal?: AbortSignal): Promise<AdminJob>

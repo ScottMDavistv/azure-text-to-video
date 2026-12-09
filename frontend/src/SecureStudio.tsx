@@ -181,8 +181,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   }, [api, accountIdentity, projectListRevision])
   const selectedProject = projects?.find(project => project.id === projectId)
   const projectAllowed = !projectPicker || !!selectedProject
-  const loadMyJobs = useCallback(async (signal: AbortSignal, before: string | null, resume: string | null) => {
-    const result = await api.recentMyJobs(projectId, signal, before, resume)
+  const loadMyJobs = useCallback(async (signal: AbortSignal, before: string | null, resume: string | null,
+    legacyAfter: string | null) => {
+    const result = legacyAfter === null ? await api.recentMyJobs(projectId, signal, before, resume) :
+      await api.myJobs(projectId, signal, legacyAfter)
     if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal.aborted) {
       throw new Error('Authentication session changed')
     }

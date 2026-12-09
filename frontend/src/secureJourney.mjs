@@ -302,10 +302,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     return { owner_id: row.owner_id, duration_s: row.duration_s, estimated_cents: row.estimated_cents, actual_cents: row.actual_cents }
   }
-  async function history(projectId, signal, after, admin) {
-    const cursor = after === null ? '' : validateProjectId(after)
-    const prefix = admin ? adminPath(projectId) : path(projectId)
-    const result = await request(prefix + (cursor ? '?after=' + cursor : ''), { signal, interactive: false })
+  function validateHistoryPage(result, cursor, admin) {
     if (!result || !Array.isArray(result.jobs) || result.jobs.length > HISTORY_SIZE) {
       throw new VideoApiError(502, 'Unexpected job history response.')
     }
@@ -327,6 +324,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       throw new VideoApiError(502, 'Unexpected job history response.')
     }
     return { jobs, next_after: result.next_after }
+  }
+  async function history(projectId, signal, after, admin) {
+    const cursor = after === null ? '' : validateProjectId(after)
+    const prefix = admin ? adminPath(projectId) : path(projectId)
+    const result = await request(prefix + (cursor ? '?after=' + cursor : ''), { signal, interactive: false })
+    return validateHistoryPage(result, cursor, admin)
   }
 
   return {
@@ -365,7 +368,23 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       }
       const query = '?history=recent' + (before === null ? '' : '&before=' + before) +
         (resume === null ? '' : '&resume=' + resume)
-      const result = await request(path(projectId) + query, { signal, interactive: false })
+      const firstPage = before === null && resume === null
+      let result
+      try {
+        result = await request(path(projectId) + query, { signal, interactive: false })
+      } catch (error) {
+        // The shipped gateway rejects the new query with 400. Only an initial
+        // read can fall back; authorization and availability errors propagate.
+        if (!firstPage || !(error instanceof VideoApiError) || error.status !== 400) throw error
+        signal?.throwIfAborted()
+        return history(projectId, signal, null, false)
+      }
+      // The shipped API may ignore the new query and return its original
+      // two-field page. Never reinterpret a recent continuation as a UUID.
+      if (firstPage && result && Object.keys(result).length === 2 &&
+          Object.hasOwn(result, 'jobs') && Object.hasOwn(result, 'next_after')) {
+        return validateHistoryPage(result, '', false)
+      }
       const invalid = () => new VideoApiError(502, 'Unexpected job history response.')
       if (!Array.isArray(result?.jobs) || result.jobs.length > RECENT_HISTORY_WINDOW ||
           (result.next_scan !== null && (typeof result.next_scan !== 'string' ||
