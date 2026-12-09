@@ -206,3 +206,37 @@ def test_worker_diagnostic_never_starts_polling():
     ):
         assert main(["--verify-fal"]) == 0
         worker.assert_not_called()
+
+
+def test_fal_diagnostic_outage_holds_worker_and_redacts_cli(monkeypatch, capsys, caplog):
+    import json
+    import fal_auth_diagnostic
+    import worker_runtime
+
+    raw = f"Authorization: Key {KEY}; private provider outage details"
+    fake_get = Mock(side_effect=requests.ConnectionError(raw))
+    worker = Mock(side_effect=AssertionError("diagnostic must not poll the worker"))
+    monkeypatch.setenv("FAL_KEY", KEY)
+    monkeypatch.setenv("FAL_MODEL_ID", MODEL)
+    monkeypatch.setattr(fal_auth_diagnostic.requests, "get", fake_get)
+    monkeypatch.setattr(worker_runtime, "run_worker", worker)
+
+    assert worker_runtime.main(["--verify-fal"]) == 4
+    fake_get.assert_called_once()
+    assert fake_get.call_args.kwargs["allow_redirects"] is False
+    assert fake_get.call_args.kwargs["headers"]["Authorization"] == f"Key {KEY}"
+    worker.assert_not_called()
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {
+        "operation": "read_only_queue_status",
+        "outcome": "network_error",
+        "http_status": None,
+        "request_submitted": False,
+        "generation_started": False,
+        "billable_generation_requested": False,
+        "model_access_verified": False,
+        "authentication_verified": False,
+    }
+    for surface in (out, err, caplog.text):
+        assert KEY not in surface
+        assert "private provider outage details" not in surface
