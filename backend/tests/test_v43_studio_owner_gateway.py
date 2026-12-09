@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize(("cases", "expected"), [
-    (["tests/test_owner_gateway.py", "tests/test_deploy_artifacts.py"], 325),
+    (["tests/test_owner_gateway.py", "tests/test_deploy_artifacts.py"], 328),
     (["tests/test_durable_owner_gateway.py"], 76),
     (["tests/test_hosted_owner_gateway.py"], 4),
 ], ids=["temporary-read-only", "durable-owner", "hosted-paid-owner"])

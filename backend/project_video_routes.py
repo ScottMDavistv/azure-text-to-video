@@ -23,6 +23,7 @@ from storage import get_jobs_table_client
 from video_routes import downloads_enabled, get_video_resource, MAX_DELIVERY_BYTES
 import studio_one_clip as studio
 import hosted_studio_one_clip as hosted
+import studio_job_history as recent_history
 
 
 def studio_access(http, project_id, owner_id):
@@ -639,16 +640,77 @@ def job_history(table, project_id, owner_id, after, *, studio_visible, hosted_vi
     raise HTTPException(503, "Job history page could not be completed")
 
 
+def recent_my_jobs(table, project, actor, before, resume, *, studio_visible, hosted_visible):
+    if before is not None and not recent_history.RANK_RE.fullmatch(before):
+        raise HTTPException(400, "Invalid job history boundary")
+    before_key = recent_history.rank_key(before) if before is not None else None
+    scope = [project, actor.user_id, before, studio_visible, hosted_visible]
+    continuation = recent_history.decode_cursor(resume, scope)
+    pages = table.query_entities(
+        "PartitionKey eq @partition and projectId eq @project and RowKey lt @claim "
+        "and createdBy eq @owner and status ne @draft",
+        parameters={"partition": "video", "project": project, "claim": "~",
+                    "owner": actor.user_id, "draft": "draft"},
+        results_per_page=recent_history.RECENT_WINDOW,
+        select=["PartitionKey", "RowKey", "projectId", "createdBy", "status", "createdAt",
+                "studioLane", hosted.TRANSPORT_FIELD],
+    ).by_page(continuation_token=continuation)
+    items = {}
+    for _ in range(JOB_HISTORY_STORAGE_PAGES):
+        try:
+            page = next(pages)
+        except StopIteration:
+            continuation = None
+            break
+        for index, row in enumerate(page):
+            if index >= recent_history.RECENT_WINDOW:
+                raise HTTPException(503, "Job history storage page exceeded its limit")
+            key, status = row.get("RowKey"), row.get("status")
+            if (row.get("PartitionKey") != "video" or row.get("projectId") != project
+                    or row.get("createdBy") != actor.user_id or not studio.canonical(key)
+                    or not isinstance(status, str) or status not in JOB_HISTORY_STATES
+                    or (hosted.TRANSPORT_FIELD in row and not (
+                        hosted_visible and hosted.is_hosted(row) and row.get("studioLane") == studio.MARKER))
+                    or ("studioLane" in row and hosted.TRANSPORT_FIELD not in row and not studio_visible)):
+                continue
+            item = {"job_id": key, "status": status, "created_at": recent_history.normalise_time(row.get("createdAt"))}
+            item_rank = recent_history.rank_key(recent_history.rank(item))
+            if before_key is None or item_rank < before_key:
+                items[key] = item
+        next_token = pages.continuation_token
+        if next_token is not None and next_token == continuation:
+            raise HTTPException(503, "Job history scan could not advance")
+        continuation = next_token
+        if continuation is None:
+            break
+    candidates = sorted(
+        items.values(), key=lambda item: recent_history.rank_key(recent_history.rank(item)), reverse=True,
+    )[:recent_history.RECENT_WINDOW]
+    return {
+        "jobs": candidates,
+        "next_scan": recent_history.encode_cursor(continuation, scope) if continuation is not None else None,
+    }
+
+
 @router.get("/{project_id}/jobs")
 def list_my_jobs(project_id: UUID, http: Request, response: HTTPResponse,
-                 after: UUID | None = None, authorization: str | None = Header(default=None)):
+                 after: UUID | None = None, authorization: str | None = Header(default=None),
+                 history: str | None = None, before: str | None = None, resume: str | None = None):
     try:
         project = str(project_id)
         table, actor = get_context(project, authorization, Action.READ)
         response.headers["Cache-Control"] = "private, no-store"
+        studio_visible = studio.loopback_request(http) and studio.allowed(project, actor.user_id)
+        hosted_visible = hosted.read_allowed(project, actor.user_id)
+        if history is not None or before is not None or resume is not None:
+            fields = [key for key, _ in http.query_params.multi_items()]
+            if (history != "recent" or after is not None or len(set(fields)) != len(fields)
+                    or not set(fields) <= {"history", "before", "resume"}):
+                raise HTTPException(400, "Invalid job history query")
+            return recent_my_jobs(table, project, actor, before, resume,
+                                  studio_visible=studio_visible, hosted_visible=hosted_visible)
         return job_history(table, project, actor.user_id, str(after) if after else None,
-                           studio_visible=studio.loopback_request(http) and studio.allowed(project, actor.user_id),
-                           hosted_visible=hosted.read_allowed(project, actor.user_id))
+                           studio_visible=studio_visible, hosted_visible=hosted_visible)
     except AzureError:
         raise HTTPException(503, "Project job storage unavailable") from None
 

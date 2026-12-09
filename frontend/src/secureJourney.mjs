@@ -3,6 +3,25 @@
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const STATES = new Set(['draft', 'created', 'queued', 'processing', 'completed', 'failed', 'cancelled'])
 const HISTORY_SIZE = 25
+export const RECENT_HISTORY_WINDOW = HISTORY_SIZE + 1
+const RECENT_CURSOR = /^[A-Za-z0-9_-]{1,2048}$/
+const RECENT_TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$/
+const RECENT_RANK = /^(?:[0-9]{20}|n)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+export function recentJobRank(job) {
+  return (job.created_at === null ? 'n' : job.created_at.replace(/[^0-9]/g, '')) + '-' + job.job_id
+}
+function compareRecentRanks(a, b) {
+  if (a[0] === 'n' && b[0] !== 'n') return 1
+  if (b[0] === 'n' && a[0] !== 'n') return -1
+  return a === b ? 0 : (a > b ? -1 : 1)
+}
+export function mergeRecentJobs(previous, candidates) {
+  const unique = new Map(previous.map(job => [job.job_id, job]))
+  for (const job of candidates) unique.set(job.job_id, job)
+  return [...unique.values()].sort((a, b) => compareRecentRanks(recentJobRank(a), recentJobRank(b)))
+    .slice(0, RECENT_HISTORY_WINDOW)
+}
+
 export const PAID_ONE_CLIP_PROFILE = 'wan26-single-5s-720p-v1'
 const HOSTED_DURATION_S = 5
 const HOSTED_ESTIMATE_CENTS = 50
@@ -339,6 +358,38 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     async myJobs(projectId, signal, after = null) {
       return history(projectId, signal, after, false)
     },
+    async recentMyJobs(projectId, signal, before = null, resume = null) {
+      if ((before !== null && !RECENT_RANK.test(before)) ||
+          (resume !== null && !RECENT_CURSOR.test(resume))) {
+        throw new VideoApiError(400, 'Invalid job history cursor.')
+      }
+      const query = '?history=recent' + (before === null ? '' : '&before=' + before) +
+        (resume === null ? '' : '&resume=' + resume)
+      const result = await request(path(projectId) + query, { signal, interactive: false })
+      const invalid = () => new VideoApiError(502, 'Unexpected job history response.')
+      if (!Array.isArray(result?.jobs) || result.jobs.length > RECENT_HISTORY_WINDOW ||
+          (result.next_scan !== null && (typeof result.next_scan !== 'string' ||
+            !RECENT_CURSOR.test(result.next_scan) || result.next_scan === resume))) {
+        throw invalid()
+      }
+      let boundary = before
+      const seen = new Set()
+      const jobs = result.jobs.map(row => {
+        if (!row || !canonicalUuid(row.job_id) || seen.has(row.job_id) ||
+            !STATES.has(row.status) || row.status === 'draft' ||
+            !(row.created_at === null || (typeof row.created_at === 'string' &&
+              RECENT_TIME.test(row.created_at) && Number.isFinite(Date.parse(row.created_at))))) {
+          throw invalid()
+        }
+        const item = { job_id: row.job_id, status: row.status, created_at: row.created_at }
+        const key = recentJobRank(item)
+        if (boundary !== null && compareRecentRanks(key, boundary) <= 0) throw invalid()
+        boundary = key
+        seen.add(item.job_id)
+        return item
+      })
+      return { jobs, next_scan: result.next_scan }
+    },
     async adminAccess(projectId, signal) {
       const result = await request('/projects/' + validateProjectId(projectId) + '/studio-admin/access',
         { signal, interactive: false })
@@ -514,8 +565,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       }
       return result
     },
-    async status(projectId, jobId, signal) {
-      const job = validateJob(await request(path(projectId, jobId), { signal }))
+    async status(projectId, jobId, signal, interactive = true) {
+      const job = validateJob(await request(path(projectId, jobId), { signal, interactive }))
       if (job.job_id !== validateProjectId(jobId)) {
         throw new VideoApiError(502, 'Job response does not match the requested job.')
       }

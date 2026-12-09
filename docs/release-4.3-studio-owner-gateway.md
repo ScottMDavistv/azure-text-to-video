@@ -99,8 +99,10 @@ az ad app show --id 6d5e9e96-8be6-445c-9176-3b67d020612c \
 ```
 
 **Add and remove follow the same steps.** Each one starts from a fresh read and changes exactly
-one entry. Every unrelated entry is kept, in its order: localhost, any Codespace redirect, and anything
-else. An old full list is never replayed.
+one entry. The PATCH body keeps every unrelated entry in its order from the fresh read: localhost,
+any Codespace redirect, and anything else. An old full list is never replayed. Entra may return the
+same URLs in a different order: in the December 8, 2026 temporary-gateway run, two post-add reads
+returned the new URL first, even though the plan appended it last.
 
 | Step | Add | Remove |
 |---|---|---|
@@ -124,8 +126,12 @@ else. An old full list is never replayed.
 - **`check-unchanged`** requires the list to equal the plan's input exactly. It also recomputes the
   plan's one-entry change instead of trusting it, so a hand-edited plan is refused. If anything moved,
   do not PATCH: plan again from a new read.
-- **`verify-added` / `verify-removed`** require the list to equal the plan's result exactly.
-  `verify-removed` also checks that every pre-window entry is still present.
+- **`verify-added` / `verify-removed`** require exactly the planned URL membership, with each
+  URL exactly once and no change in its spelling. Extra, missing, substituted or duplicate URLs
+  stop the procedure. `verify-removed` also checks that every pre-window entry is still present.
+  The receipt reports `orderMatchesPlan`, the original ordered `resultSha256` and the observed
+  `observedOrderSha256`. Order-only differences do not require another PATCH. This tolerance
+  is post-PATCH only: the final pre-PATCH snapshot still compares the ordered list exactly.
 - Each plan is bound by its file SHA-256. Each PATCH is separately approved, and that approval names
   the plan's digest (the add plan's digest is also carried into `plan-remove` and `verify-removed`).
   Later steps refuse a plan that doesn't match its digest. The deployment approval record has no
@@ -138,7 +144,8 @@ later removed). No client secret, consent, app-wide assignment change, token or 
 **What these checks cannot prove.** The PATCH replaces the whole list (last writer wins). These tools
 do not rely on an `If-Match`/ETag guarantee, because Graph does not document one for this update. So
 an edit made by someone else **between our last read and our PATCH can be overwritten, and the
-post-PATCH read will still match**. That read proves only that the final list equals what we sent.
+post-PATCH read can still match**. That read proves only that the final list contains exactly the URLs
+we sent.
 It does not prove that nobody else wrote in between. The verify outputs say so
 (`"exclusivityProven": false`).
 
@@ -242,13 +249,32 @@ Nothing relies on the CLI's default subscription.
   The deployment must be the approved name and ID in the approved subscription and rg, must have
   succeeded in **Incremental** mode with **exactly the approved parameters**, and its outputs must be
   `appInPlan: true` with the approved `appResourceId` and **`studioOrigin` exactly the approved origin**. Its `outputResources` must be exactly the app,
-  and every operation that names a target must be the app, so nothing else was written or deleted.
-  (Re-hashing the local files proves only that they didn't change; ARM's read-back can't show which
-  file was sent, so these checks are what tie the apply to the approved target.) Its operations must show **exactly one successful Create of the app with
-  `statusCode` Created (201)**. ARM labels every PUT "Create"; an update shows "OK" (200). The app's full
-  read-back must match the approval, and its `createdAt` must fall **inside the deployment's own run**.
-  It prints the **creation receipt**. If the live response doesn't give this proof, **stop**. Don't
-  weaken the gate, and don't delete on guesswork.
+  and the only allowed other resource operation is one successful `Read` (`OK`) of the exact
+  approved existing managed environment; a write or a read of a different target stops. The
+  known targetless deployment-output evaluation step is separate. (Re-hashing the local files proves
+  only that they didn't change; ARM's read-back can't show which file was sent, so these checks are
+  what tie the apply to the approved target.) Operations must show **exactly one successful Create
+  of the app with `statusCode` Created (201)** for the normal receipt. The app's full read-back must
+  match the approval, and its `createdAt` must fall inside the deployment's own run (5-second tolerance
+  for the normal 201 path). No new apply or rollback action is implied by this receipt.
+- **When ARM records `OK` (200), stop for this instance.** The December 8, 2026 temporary gateway
+  had a verified absent-before read, one app write reported as `OK`, the expected image and a creation
+  timestamp in the deployment, plus an environment read. The owner accepted that instance only.
+  ARM can also describe a PUT to an existing app as `Create`/`OK`, so a 200 is not independently
+  conclusive. Do not redeploy to chase a 201 and do not infer ownership from the status or timestamp
+  alone. If the operator can document continuous sole-writer coordination from the absent check
+  through the read-back and the owner explicitly accepts that exact evidence, record the decision
+  privately. Copy the binding fields that the strict verifier reports on HOLD into an acceptance
+  JSON file, adding a nonempty `soleWriter`, the attestation `continuousExclusivity: true` (JSON
+  boolean), and the traceable `ownerDecisionRef`. The decision must record the file's SHA-256.
+  Run `verify-created-accepted-ok <the original 10 arguments> <acceptance.json> <its recorded sha256>`.
+  The mode requires the same approval, ownership record, and exact parsed deployment, operation, and
+  app read-backs; it reruns all other checks and requires `createdAt` inside the deployment interval
+  without tolerance. It plainly marks its receipt `creationEvidence: owner-accepted-200`, not
+  `arm-created-201`. A local hash and decision reference do not authenticate an owner or prove sole
+  writer coordination; the operator must confirm the actual decision independently. This is not a
+  standing exception, an instruction to write a redirect, or deletion approval. If evidence cannot be
+  established, hold. All separate redirect, sign-in and deletion approvals/guards remain in force.
 - **`check-origin`**, after `plan-add` and **before the redirect PATCH**, and again with a fresh
   `show` **before the signed-in read**. Four views of the origin must be identical: the approved origin
   (from the approval, equal to the pin), the deployment's `studioOrigin` (carried in the creation
@@ -297,8 +323,8 @@ case, `identitySettings`, `exposedPort`, `activeRevisionsMode`, how `command`/`a
 when unset (absent, `null` or `[]` are accepted; anything else stops), that `ingress.fqdn` is present
 on the read-back, the deployment's `studioOrigin` output, the what-if Create's `after` (confirm
 `ingress.fqdn` is absent there, or equals the approved host), the deployment's `mode`, parameter, output and
-`outputResources` shapes, and whether any operation without a target appears) and the new-resource
-`statusCode`. Every gate is written to stop if a real shape differs, not to guess.
+`outputResources` shapes and exact operation states/codes). The gate does not normalize unrecognized
+operations or treat a new response shape as evidence of creation.
 
 ## Window end and closeout
 
@@ -349,7 +375,7 @@ not delete again on that evidence, and do not guess which instance was removed.
 **Read-backs that prove it is closed:**
 
 - the `postdelete` result, which shows the app absent by both ID and name and that `show` returned `ResourceNotFound` (not which instance was removed; the one-writer rule covers that)
-- the `verify-removed` result, which shows the redirect list equals the plan: the entry gone, every other entry unchanged and in order (and, as it says, not that nobody else wrote)
+- the `verify-removed` result, which shows the entry gone and every other URL unchanged; it reports returned order separately and does not show that nobody else wrote
 - the API revision and digest read-back
 
 4.1 is not part of any step: it runs on `http://localhost:5173`, and that redirect is never removed.

@@ -44,13 +44,22 @@ read-back, is what keeps it closed.
       the approved deployment name in the approved subscription and resource
       group, have succeeded with exactly the approved parameters, and output the
       approved resource ID. Its mode must be Incremental, and its operations and
-      outputResources must touch nothing but the app. The operations must show
-      exactly one Create of the app with statusCode Created (201). The app's full read-back must match the
-      approval, and its createdAt must fall inside that deployment's own run.
+      outputResources must write nothing but the app. The operations may also show
+      one successful Read of the exact approved existing environment. They must
+      show exactly one successful Create of the app. Created (201) is the normal
+      proof; OK (200) alone is ambiguous and stops. The app's full read-back must
+      match the approval, and its createdAt must fall inside the deployment run.
       The local template and parameters files must still be the preflight ones.
       (That re-hashes local files only. ARM's read-back cannot show which file
       was sent, so the mode, operations, outputs and payload checks carry that.)
       Prints the creation receipt.
+
+  verify-created-accepted-ok <same 10 args> <owner-acceptance.json> <its sha256>
+      Only after a separate owner decision on this exact 200 case. Requires a
+      hash-anchored acceptance record binding the approval, ownership record and
+      exact deployment/operations/show captures, with a decision reference and
+      a named sole writer attesting continuous exclusivity. The 200 stays labeled
+      as owner-accepted evidence, not independent proof of Create (201).
 
   check-origin <approval> <sha> <record> <sha> <receipt> <sha> <add-plan> <sha> <account.json> <show.json>
       Before the redirect PATCH, and again with a fresh show before the
@@ -108,6 +117,7 @@ CLOSER = "Scott (owner) runs the closeout; Claude prepares it and checks every r
 APPROVAL_SCHEMA = "v43-studio-owner-gateway-approval/2"
 RECORD_SCHEMA = "v43-studio-owner-gateway-ownership/3"
 RECEIPT_SCHEMA = "v43-studio-owner-gateway-creation/3"
+OK_ACCEPTANCE_SCHEMA = "v43-studio-owner-gateway-accepted-ok/1"
 DELETION_SCHEMA = "v43-studio-owner-gateway-deletion-check/1"
 # The origin the frontend build, the gateway pins and the redirect planner all carry. The approved
 # environment's default domain must produce exactly this origin; otherwise HOLD.
@@ -464,7 +474,28 @@ def _owned(a, record, show):
     return created
 
 
-def verify_created(approval, approval_sha, record, template_sha, params, account, deployment, operations, show):
+def _acceptance_binding(approval_sha, record, deployment, operations, show):
+    return {"schema": OK_ACCEPTANCE_SCHEMA,
+            "approvalSha256": approval_sha, "recordSha256": record["recordSha256"],
+            "deploymentSha256": _digest(deployment), "operationsSha256": _digest(operations),
+            "showSha256": _digest(show), "statusCode": "OK"}
+
+
+def _accepted_ok(acceptance, binding):
+    acceptance = _obj(acceptance, "owner acceptance")
+    if set(acceptance) != set(binding) | {"soleWriter", "continuousExclusivity", "ownerDecisionRef"} or \
+            any(acceptance[key] != value for key, value in binding.items()):
+        raise Stop("owner acceptance does not bind these exact 200 captures and approval")
+    _writer(acceptance.get("soleWriter"), "creation")
+    if acceptance["continuousExclusivity"] is not True:
+        raise Stop("owner acceptance must attest continuous sole-writer coordination")
+    if not isinstance(acceptance["ownerDecisionRef"], str) or not acceptance["ownerDecisionRef"].strip():
+        raise Stop("owner acceptance requires its separate decision reference")
+    return _digest(acceptance)
+
+
+def verify_created(approval, approval_sha, record, template_sha, params, account, deployment, operations, show,
+                   *, accepted_ok=None):
     a = _approval(approval)
     record = _record(record, approval_sha)
     if template_sha != record["templateSha256"] or _digest(params) != record["parametersSha256"]:
@@ -497,27 +528,56 @@ def verify_created(approval, approval_sha, record, template_sha, params, account
     if not isinstance(operations, list):
         raise Stop("operations read-back malformed")
     ours = []
+    environment_reads = 0
     for op in operations:
         op_props = _obj(_obj(op, "operation").get("properties"), "operation properties")
         target = op_props.get("targetResource")
-        if target is None:
-            continue   # deployment-level steps such as EvaluateDeploymentOutput
-        if not isinstance(target, dict) or not _same_id(target.get("id"), a["appResourceId"]):
+        if target is None and op_props.get("provisioningOperation") == "EvaluateDeploymentOutput" and \
+                op_props.get("provisioningState") in (None, "Succeeded"):
+            continue
+        if not isinstance(target, dict):
+            raise Stop("deployment operated on a resource other than the approved app")
+        if _same_id(target.get("id"), a["managedEnvironmentId"]) and \
+                op_props.get("provisioningOperation") == "Read" and \
+                op_props.get("provisioningState") == "Succeeded" and op_props.get("statusCode") == "OK":
+            environment_reads += 1
+            if environment_reads > 1:
+                raise Stop("deployment showed more than one approved environment read")
+            continue
+        if not _same_id(target.get("id"), a["appResourceId"]):
             raise Stop("deployment operated on a resource other than the approved app")
         ours.append(op_props)
-    # ARM reports provisioningOperation "Create" for every PUT; only statusCode
-    # "Created" (HTTP 201) distinguishes a new app from an update ("OK", 200).
+    # ARM reports provisioningOperation "Create" for every PUT. OK (200) was
+    # observed even when Azure had just created this app, but cannot prove that.
     if len(ours) != 1 or ours[0].get("provisioningOperation") != "Create" or \
-            ours[0].get("provisioningState") != "Succeeded" or ours[0].get("statusCode") != "Created":
-        raise Stop("deployment operations do not show exactly one successful Create (201) of the app")
+            ours[0].get("provisioningState") != "Succeeded":
+        raise Stop("deployment operations do not show exactly one successful Create of the app")
+    code = ours[0].get("statusCode")
     created = _owned(a, record, show)
     if not started - timedelta(seconds=5) <= created <= finished + timedelta(seconds=5):
         raise Stop("app was not created by this deployment (createdAt outside its run)")
+    accepted_sha = None
+    if code == "OK" and accepted_ok is not None:
+        if not started <= created <= finished:
+            raise Stop("for an accepted 200, createdAt must be strictly within the reported deployment run")
+        binding = _acceptance_binding(approval_sha, record, deployment, operations, show)
+        accepted_sha = _accepted_ok(accepted_ok, binding)
+    elif code != "Created":
+        if code == "OK":
+            binding = _acceptance_binding(approval_sha, record, deployment, operations, show)
+            raise Stop("exactly one successful Create (201) is required; 200 is ambiguous. "
+                       f"If the owner separately accepts this instance, bind {json.dumps(binding, sort_keys=True)}")
+        raise Stop("deployment operations do not show exactly one successful Create (201) of the app")
+    elif accepted_ok is not None:
+        raise Stop("owner acceptance is restricted to the observed OK (200) response")
     receipt = {"schema": RECEIPT_SCHEMA, "recordSha256": record["recordSha256"], "approvalSha256": approval_sha,
                "resourceId": a["appResourceId"], "runId": a["runId"], "deploymentName": a["deploymentName"],
                "createdAt": show["systemData"]["createdAt"], "studioOrigin": _origin(a),
                "deploymentStartedUtc": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
                "deploymentFinishedUtc": finished.strftime("%Y-%m-%dT%H:%M:%SZ"),
+               "creationEvidence": "owner-accepted-200" if accepted_sha else "arm-created-201",
+               "armStatusCode": code, "acceptedOkCanonicalSha256": accepted_sha,
+               "approvedEnvironmentReads": environment_reads,
                "note": "Evidence of what happened, not an undo: a creation receipt cannot reverse a write."}
     receipt["receiptSha256"] = _digest(receipt)
     return receipt
@@ -643,8 +703,8 @@ def _text(path):
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     mode, args = (argv[0], argv[1:]) if argv else ("", [])
-    arity = {"check-approval": 2, "preflight": 8, "verify-created": 10, "check-origin": 10, "predelete": 9,
-             "postdelete": 9}
+    arity = {"check-approval": 2, "preflight": 8, "verify-created": 10, "verify-created-accepted-ok": 12,
+             "check-origin": 10, "predelete": 9, "postdelete": 9}
     try:
         if arity.get(mode) != len(args):
             print(__doc__, file=sys.stderr)
@@ -655,10 +715,12 @@ def main(argv=None):
         elif mode == "preflight":
             result = preflight(approval, args[1], _file_sha256(args[2]), _load(args[3]), _load(args[4]),
                                _load(args[5]), _text(args[6]), _load(args[7]))
-        elif mode == "verify-created":
+        elif mode in ("verify-created", "verify-created-accepted-ok"):
+            accepted_ok = (_obj(_anchored(args[10], args[11], "owner acceptance"), "owner acceptance")
+                           if mode == "verify-created-accepted-ok" else None)
             result = verify_created(approval, args[1], _anchored(args[2], args[3], "ownership record"),
                                     _file_sha256(args[4]), _load(args[5]), _load(args[6]),
-                                    _load(args[7]), _load(args[8]), _load(args[9]))
+                                    _load(args[7]), _load(args[8]), _load(args[9]), accepted_ok=accepted_ok)
         elif mode == "check-origin":
             result = check_origin(approval, args[1], _anchored(args[2], args[3], "ownership record"),
                                   _anchored(args[4], args[5], "creation receipt"),

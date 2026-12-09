@@ -106,6 +106,31 @@ def test_failed_request_settles_only_on_explicit_record():
     assert d['code'] == ev.SETTLE_READY and d['receipt']['amount_cents'] == 50
 
 
+def test_successful_request_requires_usage_but_can_be_fully_discounted():
+    zero_usage = run(bill=billing_capture([event(quantity=0)]))
+    assert zero_usage['code'] == 'HOLD_TERMS_MISMATCH'
+    assert not zero_usage['settle'] and 'receipt' not in zero_usage
+    never_authorizes(zero_usage)
+
+    discounted = dict(event(), percent_discount=100, cost_discount=0.5,
+                      cost_total=0, cost_estimate_nano_usd=0)
+    clean = run(bill=billing_capture([discounted]))
+    assert clean['code'] == ev.SETTLE_READY
+    assert clean['receipt']['amount_cents'] == clean['receipt']['cost_nano_usd'] == 0
+    never_authorizes(clean)
+
+    for wrong_terms in (dict(discounted, unit='video'),
+                        dict(discounted, unit_price=0.20, cost_subtotal=1.0, cost_discount=1.0)):
+        assert run(bill=billing_capture([wrong_terms]))['code'] == 'HOLD_TERMS_MISMATCH'
+
+
+def test_failed_request_zero_usage_requires_truly_zero_charge():
+    near_zero = dict(event(quantity=0), cost_estimate_nano_usd=1)
+    d = run(req=request_capture(status=500), bill=billing_capture([near_zero]))
+    assert d['code'] == 'HOLD_INCONSISTENT_EVENT' and not d['settle']
+    never_authorizes(d)
+
+
 def test_not_terminal_or_missing_record_pending_and_unknown_submit_holds():
     assert run(req=request_capture(ended=None, status=None), bill=billing_capture([event()]))['code'] \
         == 'PENDING_NOT_TERMINAL'

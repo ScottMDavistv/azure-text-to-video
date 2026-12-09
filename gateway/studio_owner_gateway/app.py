@@ -128,7 +128,8 @@ class OwnerGateway:
         if (not isinstance(path, str) or not path.startswith("/") or "//" in path
                 or "/./" in path or "/../" in path or path.endswith("/..") or path.endswith("/.")
                 or (raw is not None and raw != path.encode("ascii", "replace"))
-                or not path.isascii() or len(path) > 512 or len(query) > 128):
+                or not path.isascii() or len(path) > 512
+                or len(query) > (routes.RECENT_QUERY_BYTES if query.startswith(b"history=recent") else 128)):
             await self._deny(send, 400, "Bad request.")
             return "invalid", 400, "path-refused"
 

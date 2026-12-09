@@ -915,7 +915,8 @@ def test_owner_can_play_and_download_in_real_studio(admin_app, clip, monkeypatch
             running.result(timeout=10)
 
 
-def test_configured_ten_second_render_preserves_old_hold(owner_app, tmp_path, monkeypatch):
+@pytest.mark.parametrize("duration_s", [10, 15])
+def test_configured_render_preserves_old_hold(owner_app, tmp_path, monkeypatch, duration_s):
     import subprocess
     from datetime import datetime, timedelta, timezone
     from provider_submission_ledger import PARTITION as INTENT_PARTITION
@@ -924,7 +925,12 @@ def test_configured_ten_second_render_preserves_old_hold(owner_app, tmp_path, mo
     from one_clip_settle_cli import pilot_pin_check
 
     a = owner_app
-    a.jobs.rows[PARTITION, "global:fal"]["ceilingCents"] = 180
+    expected_cents = duration_s * 10
+    total_reserved_seconds = duration_s + 5
+    total_reserved_cents = expected_cents + 50
+    global_ceiling = total_reserved_cents + 30
+    current_limits = f"{global_ceiling}:100:5"
+    a.jobs.rows[PARTITION, "global:fal"]["ceilingCents"] = global_ceiling
     prior, _ = ready(a)
     old_key = (PARTITION, "reservation:" + prior["job_id"])
     a.jobs.rows[old_key]["submissionFence"] = prior["job_id"]
@@ -932,35 +938,35 @@ def test_configured_ten_second_render_preserves_old_hold(owner_app, tmp_path, mo
     actor = Actor(a.owner, True)
     monkeypatch.setattr("budget_limit_cli.ACCOUNT", "stoffline")
     monkeypatch.setattr("budget_limit_cli.TABLE", "StudioJobs")
-    setup = SimpleNamespace(studio_project_cents=150,
-                            studio_project_seconds=15, studio_expect="180:100:5",
+    setup = SimpleNamespace(studio_project_cents=total_reserved_cents,
+                            studio_project_seconds=total_reserved_seconds, studio_expect=current_limits,
                             execute_writes=False)
     assert configure_studio_limits(a.jobs, actor, a.pid, setup) == 0
-    assert load(a.jobs, "global:fal")["ceilingCents"] == 180
+    assert load(a.jobs, "global:fal")["ceilingCents"] == global_ceiling
     assert load(a.jobs, "project:" + a.pid)["ceilingCents"] == 100
     setup.execute_writes = True
     setup.studio_expect = "99:100:5"
     with pytest.raises(Blocked):
         configure_studio_limits(a.jobs, actor, a.pid, setup)
-    setup.studio_expect = "180:100:5"
+    setup.studio_expect = current_limits
     assert configure_studio_limits(a.jobs, actor, a.pid, setup) == 0
     assert dict(a.jobs.rows[old_key]) == original
 
-    draft = create(a, text="A red cube on a grey floor", duration_s=10).json()
+    draft = create(a, text="A red cube on a grey floor", duration_s=duration_s).json()
     target = f"{a.url}/{draft['job_id']}"
-    assert (draft["duration_s"], draft["estimated_cents"]) == (10, 100)
+    assert (draft["duration_s"], draft["estimated_cents"]) == (duration_s, expected_cents)
     assert a.http.post(target + "/confirm", headers=a.headers,
                        json=confirm_body(draft, estimated_cents=50)).status_code == 409
     assert a.http.post(target + "/confirm", headers=a.headers,
                        json=confirm_body(draft)).status_code == 200
     assert a.http.post(target + "/queue", headers=a.headers).status_code == 200
     assert a.http.post(target + "/queue", headers=a.headers).status_code == 200
-    assert load(a.jobs, duration_key(a.pid))["reservedSeconds"] == 15
-    assert load(a.jobs, "global:fal")["reservedCents"] == 150
+    assert load(a.jobs, duration_key(a.pid))["reservedSeconds"] == total_reserved_seconds
+    assert load(a.jobs, "global:fal")["reservedCents"] == total_reserved_cents
 
-    path = tmp_path / "ten.mp4"
+    path = tmp_path / f"{duration_s}s.mp4"
     subprocess.run(["/usr/bin/ffmpeg", "-v", "error", "-nostdin", "-f", "lavfi",
-                    "-i", "color=c=blue:s=1280x720:r=24", "-t", "10", "-c:v",
+                    "-i", "color=c=blue:s=1280x720:r=24", "-t", str(duration_s), "-c:v",
                     "libx264", "-threads", "1", "-pix_fmt", "yuv420p",
                     "-movflags", "+faststart", str(path)], check=True, timeout=30,
                    capture_output=True, env={"PATH": "/usr/bin:/bin"})
@@ -970,12 +976,12 @@ def test_configured_ten_second_render_preserves_old_hold(owner_app, tmp_path, mo
     with pytest.raises(OneClipHeld):
         process_one_clip_job(**args)
     assert not wire.calls
-    monkeypatch.setenv("STUDIO_ONE_CLIP_APPROVED_CENTS", "100")
+    monkeypatch.setenv("STUDIO_ONE_CLIP_APPROVED_CENTS", str(expected_cents))
     assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
     assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
     posts = [x for x in wire.calls if x[0] == "POST"]
-    assert len(posts) == 1 and posts[0][2]["json"]["duration"] == "10"
-    assert a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["durationSeconds"] == 10
+    assert len(posts) == 1 and posts[0][2]["json"]["duration"] == str(duration_s)
+    assert a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["durationSeconds"] == duration_s
     a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
 
     details = a.http.get(target, headers=a.headers).json()
@@ -986,19 +992,25 @@ def test_configured_ten_second_render_preserves_old_hold(owner_app, tmp_path, mo
                 not_after=datetime.now(timezone.utc) + timedelta(minutes=10))
     pin = {**bill["pin"], "job_id": draft["job_id"], "project_id": a.pid, "owner_id": a.owner}
     pilot_pin_check(draft["job_id"], a.pid, a.owner, {**bill, "studio": True}, pin)
-    for seconds in (5, 10):
+    for seconds in (0, duration_s - 5, duration_s):
         source = source_for(args, wire.rid, [event(wire.rid, quantity=seconds)])
         source.require_success = True
         bill["source"] = source
-        if seconds == 5:
+        if seconds != duration_s:
             with pytest.raises(OneClipHeld):
                 settle_one_clip(**bill)
             assert load(a.jobs, "global:fal")["spentCents"] == 0
+            assert load(a.jobs, "global:fal")["reservedCents"] == total_reserved_cents
+            assert load(a.jobs, duration_key(a.pid))["reservedSeconds"] == total_reserved_seconds
         else:
-            assert settle_one_clip(**bill)["status"] == "completed"
+            assert settle_one_clip(**bill) == {"status": "completed", "replayed": False,
+                                              "event": "one_clip_completed"}
+            assert settle_one_clip(**bill)["replayed"] is True
     assert a.http.get(target + "/video", headers=a.headers).content == data
-    assert load(a.jobs, duration_key(a.pid))["usedSeconds"] == 10
-    assert load(a.jobs, "global:fal")["spentCents"] == 100
+    assert load(a.jobs, duration_key(a.pid))["usedSeconds"] == duration_s
+    assert load(a.jobs, duration_key(a.pid))["reservedSeconds"] == 5
+    assert load(a.jobs, "global:fal")["spentCents"] == expected_cents
+    assert load(a.jobs, "global:fal")["reservedCents"] == 50
     assert dict(a.jobs.rows[old_key]) == original
 
 

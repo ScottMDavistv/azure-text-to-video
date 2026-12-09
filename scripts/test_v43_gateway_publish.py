@@ -329,6 +329,23 @@ class GatewayPlan(unittest.TestCase):
         self.assertEqual(out["destinationGrant"]["conditionRepositories"], [REPO])
         self.assertLess(out["costBoundUsd"]["total"], 0.20)
 
+    def test_start_request_is_exact_json_not_bodyless_or_a_template_override(self):
+        scope = plan()
+        out = gp.check_plan(scope, PSHA)
+        request = out["startRequest"]
+        # The ARM start returned 415 when the media type was left implicit.
+        # Inspect the plan only: this test has no operator transport.
+        self.assertEqual(request, {
+            "method": "POST",
+            "url": f"https://management.azure.com/subscriptions/{scope['subscriptionId']}"
+                   f"/resourceGroups/rg-textvideo-r4-window/providers/Microsoft.App/jobs/"
+                   f"job-v43-gwpub-{scope['runId']}/start?api-version=2025-01-01",
+            "headers": {"Content-Type": "application/json"},
+            "bodyUtf8": "{}",
+        })
+        self.assertEqual(request["bodyUtf8"].encode("utf-8"), b"{}")
+        self.assertIs(out["writesAuthorized"], False)
+
     def test_changed_scope_in_the_plan_holds(self):
         for change in ({"destinationRegistry": "acrother12345"}, {"stagingRegistry": "acrother12345"},
                        {"repository": "v43/other"}, {"tag": "latest"},

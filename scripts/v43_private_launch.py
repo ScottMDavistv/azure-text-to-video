@@ -64,7 +64,7 @@ def _execution(value, job_id, name=None):
 
 
 class LaunchJournal:
-    """Use a private, o+rw directory on a durable local filesystem, not a share.
+    """Use an owner-only (0700) directory on a durable local filesystem, not a share.
 
     The trusted coordinator pins the directory for the window. The job ID
     is the lock key, independent of any version of the plan/schedule.

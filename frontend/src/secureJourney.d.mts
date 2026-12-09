@@ -13,6 +13,10 @@ export function hostedQueueEligible(job: VideoJob | null, project: StudioProject
 type HostedQueueStorage = () => Pick<Storage, 'getItem' | 'setItem'>
 export function hostedQueueAttempted(storage: HostedQueueStorage, projectId: string, jobId: string): boolean
 export function recordHostedQueueAttempt(storage: HostedQueueStorage, projectId: string, jobId: string): boolean
+export const RECENT_HISTORY_WINDOW: 26
+export function recentJobRank(job: JobHistoryItem): string
+export function mergeRecentJobs(previous: readonly JobHistoryItem[], candidates: readonly JobHistoryItem[]): JobHistoryItem[]
+export type RecentJobHistory = { jobs: JobHistoryItem[]; next_scan: string | null }
 export type JobHistory = { jobs: JobHistoryItem[]; next_after: string | null }
 export type AdminJobFields = { owner_id: string; duration_s: number | null; estimated_cents: number | null; actual_cents: number | null }
 export type AdminJobSummary = Omit<JobHistoryItem, 'status'> & { status: VideoJob['status'] } & AdminJobFields
@@ -34,6 +38,7 @@ export function createVideoApi(options: {
   myProjects(signal?: AbortSignal, interactive?: boolean): Promise<StudioProject[]>
   projectLimits(projectId: string, signal?: AbortSignal): Promise<ProjectLimits>
   myJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<JobHistory>
+  recentMyJobs(projectId: string, signal?: AbortSignal, before?: string | null, resume?: string | null): Promise<RecentJobHistory>
   adminAccess(projectId: string, signal?: AbortSignal): Promise<{ downloads_enabled: boolean; project_name: string; vault_readiness?: Record<'render' | 'settlement', VaultReadiness> }>
   adminJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<AdminJobHistory>
   adminJob(projectId: string, jobId: string, signal?: AbortSignal): Promise<AdminJob>
@@ -45,7 +50,7 @@ export function createVideoApi(options: {
   confirm(projectId: string, draft: VideoJob, signal?: AbortSignal): Promise<VideoJob>
   vocabulary(projectId: string, signal?: AbortSignal): Promise<string[]>
   queue(projectId: string, jobId: string, signal?: AbortSignal): Promise<{job_id: string;status: 'queued';dispatched: boolean}>
-  status(projectId: string, jobId: string, signal?: AbortSignal): Promise<VideoJob>
+  status(projectId: string, jobId: string, signal?: AbortSignal, interactive?: boolean): Promise<VideoJob>
   metadata(projectId: string, jobId: string, signal?: AbortSignal): Promise<VideoMetadata>
   download(projectId: string, jobId: string, signal?: AbortSignal): Promise<Blob>
 }

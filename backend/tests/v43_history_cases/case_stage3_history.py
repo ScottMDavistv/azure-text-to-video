@@ -435,6 +435,7 @@ def _readiness(b, *, age=timedelta(seconds=30), reuse=timedelta(hours=2), state_
     if state_edit:
         state_edit(state)
     snap = {"schema": h.SNAPSHOT_SCHEMA, "source": "arm-readonly", "dataPlaneObserved": False,
+            "sectionObservedAtUtc": {section: _stamp(now - age) for section in h._SECTIONS},
             "capturedAtUtc": _stamp(now - age), "historySha256": hsha,
             "intendedSha256": hashlib.sha256(intended_raw).hexdigest(), "planSha256": history.get("planSha256"),
             "scheduleSha256": history.get("scheduleSha256"), "batch": history.get("batch"), "state": state}
@@ -446,6 +447,7 @@ def _readiness(b, *, age=timedelta(seconds=30), reuse=timedelta(hours=2), state_
 def test_readiness_consistent_snapshot_is_never_new_data_plane_proof(base):
     out = _readiness(base)
     assert out["status"] == "cutover_readiness_snapshot_consistent"
+    assert out["freshnessAppliesTo"] == "oldest-current-control-plane-read"
     assert out["dataPlaneProofRenewed"] is False and out["cutoverAuthorized"] is False
 
 
@@ -455,6 +457,21 @@ def test_readiness_120_second_boundary(base):
         _readiness(base, age=timedelta(seconds=120, microseconds=1))
     with pytest.raises(RestoreHeld, match="future"):
         _readiness(base, age=timedelta(microseconds=-1))
+
+
+@pytest.mark.parametrize("edit,match", [
+    (lambda s: s["sectionObservedAtUtc"].update(route=_stamp(START + timedelta(hours=23))),
+     "older than 120"),
+    (lambda s: s["sectionObservedAtUtc"].update(route=_stamp(START + timedelta(days=1))),
+     "after snapshot completion"),
+    (lambda s: s["sectionObservedAtUtc"].update(route=_stamp(START)), "not newer than the historical batch"),
+    (lambda s: s["sectionObservedAtUtc"].pop("route"), "missing a section observation timestamp"),
+    (lambda s: s.pop("sectionObservedAtUtc"), "unexpected or missing"),
+    (lambda s: s.update(schema="v43.stage3.readiness-snapshot/1"), "read-only control-plane"),
+])
+def test_readiness_does_not_renew_timings_at_file_write(base, edit, match):
+    with pytest.raises(RestoreHeld, match=match):
+        _readiness(base, snap_edit=edit)
 
 
 @pytest.mark.parametrize("section", ["workloads", "endpoints", "fixtures", "registry",
@@ -509,16 +526,27 @@ def test_readiness_refuses_history_only_hold_and_readback_only_inputs(base):
 
 # ---------- supported invocation ----------
 
-def _run(args, cwd):
+def _run(args, cwd, *, pythonpath="backend/v43_private_probe:scripts", **kwargs):
+    import os
     import subprocess
-    env = {"PATH": "/usr/bin:/bin", "PYTHONPATH": "backend/v43_private_probe:scripts"}
+    env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR") if key in os.environ}
+    env["PYTHONPATH"] = pythonpath
     return subprocess.run([sys.executable, "-B", *args], cwd=cwd, env=env, capture_output=True, text=True,
-                          timeout=60)
+                          timeout=60, **kwargs)
 
 
-def test_supported_module_invocation_from_repository_root():
-    r = _run(["-m", "v43_stage3_history", "--help"], ROOT)
-    assert r.returncode == 0 and "v43_stage3_history" in r.stdout
+def _run_wrapper(args, cwd, *, pythonpath="", **kwargs):
+    return _run(["-I", "-S", str(ROOT / "scripts/v43_stage3_verify.py"), *args],
+                cwd, pythonpath=pythonpath, **kwargs)
+
+
+def test_wrapper_ignores_shadowed_module_and_works_outside_repository(tmp_path):
+    # A copy of either historical module in cwd or PYTHONPATH must not win.
+    (tmp_path / "v43_private_paths.py").write_text("raise AssertionError('wrong local reducer')\n")
+    (tmp_path / "v43_stage3_history.py").write_text("raise AssertionError('wrong local verifier')\n")
+    r = _run_wrapper(["verify", "--help"], tmp_path, pythonpath=str(tmp_path))
+    assert r.returncode == 0, r.stderr
+    assert "--schedule-sha256" in r.stdout
 
 
 def test_running_by_path_is_refused_with_the_supported_command():
@@ -528,11 +556,8 @@ def test_running_by_path_is_refused_with_the_supported_command():
 
 
 def test_sanitize_subcommand_drops_raw_fields(tmp_path):
-    import subprocess
     run = Batch().c.runs[0]
     raw = arm_execution_get("/x/executions/" + run.execution, run.execution, run.job, START, START)
-    r = subprocess.run([sys.executable, "-B", "-m", "v43_stage3_history", "sanitize", "execution-get"],
-                       input=json.dumps(raw), cwd=ROOT, capture_output=True, text=True, timeout=60,
-                       env={"PATH": "/usr/bin:/bin", "PYTHONPATH": "backend/v43_private_probe:scripts"})
+    r = _run_wrapper(["sanitize", "execution-get"], tmp_path, input=json.dumps(raw))
     assert r.returncode == 0, r.stderr
     assert "V43_PLAN_SHA256" not in r.stdout and json.loads(r.stdout)["source"] == "arm-execution-get"

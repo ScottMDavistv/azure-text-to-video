@@ -105,7 +105,7 @@ def terminal_record(items, request_id):
     return {'terminal': True, 'started': started, 'ended': ended, 'status_code': status}
 
 
-def event_charge(event, request_id, terms):
+def event_charge(event, request_id, terms, *, allow_zero_quantity):
     need(type(event) is dict, 'HOLD_EVIDENCE')
     need(event.get('request_id') == request_id, 'HOLD_WRONG_REQUEST_USAGE')
     need(event.get('endpoint_id') == ENDPOINT, 'HOLD_WRONG_ENDPOINT')
@@ -123,7 +123,12 @@ def event_charge(event, request_id, terms):
          abs(subtotal - discount - total) <= Decimal('0.000001') and
          abs(total * 1000000000 - nano) <= 1, 'HOLD_INCONSISTENT_EVENT')
     if total == 0 and quantity == 0:
-        return 0, nano       # an explicit zero-charge record, not an inferred one
+        # A completed render must still report its agreed usage, even if a
+        # discount made the charge zero. Preserve explicit no-usage settlement
+        # only for the existing failed/cancelled request path.
+        need(allow_zero_quantity, 'HOLD_TERMS_MISMATCH')
+        need(nano == 0 and subtotal == 0 and discount == 0, 'HOLD_INCONSISTENT_EVENT')
+        return 0, 0
     need(event.get('unit') == terms['unit'] and quantity == terms['quantity'] and
          price == terms['unit_price'], 'HOLD_TERMS_MISMATCH')
     # Round up to whole cents: never settle below the provider's charge.
@@ -196,11 +201,12 @@ def evaluate(intent, reservation, request_capture, billing_capture, *, now, term
         need(len(events) == 1, 'HOLD_DUPLICATE_USAGE')
         event = events[0]
         if pinned_event:
-            # Round 11: before any amount logic (also before the explicit-zero branch).
+            # Round 11: before any amount logic (also before failed-request zero usage).
             need(request_id == PILOT_EVENT['request_id'] and pilot_event_ok(event), 'HOLD_PILOT_EVENT_MISMATCH')
         when = utc(event.get('timestamp'))
         need(created - CLOCK_SKEW <= when <= bill_time + CLOCK_SKEW, 'HOLD_STALE_EVIDENCE')
-        cents, nano = event_charge(event, request_id, terms)
+        cents, nano = event_charge(event, request_id, terms,
+                                   allow_zero_quantity=outcome == 'failed_or_cancelled')
         need(cents <= reservation['reservedCents'], 'HOLD_OVER_RESERVATION')
         if pinned_event:
             need(cents == PILOT_CENTS and nano == PILOT_EVENT['cost_estimate_nano_usd'], 'HOLD_PILOT_EVENT_MISMATCH')

@@ -319,12 +319,31 @@ The 120 s rule in `v43_private_collect` / `verify_named_receipts` is unchanged.
    historical record, an owner intended-state record with an explicit
    `historyReuseUntilUtc` (no default) plus the permissions, network and route
    baseline, and an independently captured read-only control-plane snapshot
-   no more than 120 s old at the decision (future captures hold). The
+   whose oldest contributing read is no more than 120 s old at the decision
+   (exactly 120 s is allowed; future captures hold). The
    snapshot must bind the same history, plan, schedule and batch. It must
    cover workloads, endpoints, fixtures, registry, permissions, network and
-   route. Any difference holds. A consistent snapshot reports
+   route. Snapshot schema `v43.stage3.readiness-snapshot/2` requires
+   `sectionObservedAtUtc`, one UTC timestamp per section, using the **earliest
+   contributing read** for each section. Keep that timestamp at the read, not
+   at serialization. All seven reads must be later than the historical batch
+   and no later than `capturedAtUtc`. Do not construct a new snapshot by
+   retimestamping an old file. The approved read-only collector remains
+   responsible for recording genuine, complete observations. Any difference
+   or missing section holds. A consistent snapshot reports
    `dataPlaneProofRenewed: false`: it shows no drift; it is never a new
-   data-plane result.
+   data-plane result or authorization to switch.
+
+**Future batches:** Collect the complete matrix in one uninterrupted pinned
+window. Stops, missing rows, pin changes, evidence from a second batch and
+resumed or retried starts do not qualify as that batch. Do not restart an
+otherwise valid run just to fit its data-plane rows into two minutes. Use
+`verify` to adjudicate the closed batch as historical proof only. Separately,
+use `readiness HISTORY.json INTENDED.json SNAPSHOT.json` on the offline
+verifier to apply the two-minute current-setting gate at the decision; if
+the readback ages out, refresh the readback without repeating the matrix.
+This does not amend the previous live verdict, treat missing records as
+proof, or replace any separate owner decision.
 
 Saved-evidence result: every saved-evidence integrity check passes, and the
 verdict is **HOLD**. The live runner checked execution metadata, replicas, job
@@ -368,13 +387,21 @@ A registry Activity Log is reported only as supplementary context
 window raises. Accepting that log instead of the closing read for this batch is
 an owner decision, and would need its own reviewed change.
 
-Supported command, from the repository root. Running the file by path loads the
-legacy `scripts/v43_private_paths.py` and now stops with this message:
+Run the standard-library-only wrapper from the approved checkout, for example:
 
+```bash
+python -I -S -B scripts/v43_stage3_verify.py verify --help
+python -I -S -B scripts/v43_stage3_verify.py sanitize execution-get < raw.json
 ```
-PYTHONPATH=backend/v43_private_probe:scripts python -B -m v43_stage3_history verify ...
-PYTHONPATH=backend/v43_private_probe:scripts python -B -m v43_stage3_history sanitize execution-get < raw.json
-```
+
+From another directory, use the absolute path to the same wrapper; evidence
+paths in the arguments still resolve relative to your shell's working
+directory. The wrapper ignores ambient `PYTHONPATH` and loads
+`backend/v43_private_probe/v43_private_paths.py` ahead of the legacy
+`scripts/v43_private_paths.py`. Do not execute the inner
+`scripts/v43_stage3_history.py` directly. The original repository-root
+`PYTHONPATH=backend/v43_private_probe:scripts python -B -m v43_stage3_history ...`
+entry point remains available for callers that already pin that import path.
 
 The history cases run in an isolated process (`backend/tests/test_v43_stage3_history.py`)
 for the same reason.

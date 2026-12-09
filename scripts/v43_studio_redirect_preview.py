@@ -7,12 +7,13 @@ Both changes follow the same discipline: derive the exact one-entry change from
 a FRESH read of the pinned Studio registration, bind the plan by its file
 SHA-256, recheck the list immediately before the PATCH, and verify the result
 from a fresh read-back. Every unrelated entry (localhost, any Codespace or
-other redirect) is kept, in order. An old full list is never replayed.
+other redirect) is kept in order in the PATCH body. Graph may reorder its read-back.
+An old full list is never replayed.
 
 What these checks cannot do: Graph replaces the whole list on PATCH, and these
 tools do not rely on any If-Match/ETag behaviour. A concurrent edit landing
 between the last read and our PATCH can be overwritten, and the post-PATCH read
-will still match, because it only shows the final list equals what we sent.
+can still match, because it only shows the final list contains exactly the URLs we sent.
 Exclusivity comes from a named sole writer coordinated with every other human
 or automated editor of this registration for the short window; if that can't
 be established, hold the PATCH.
@@ -35,7 +36,7 @@ Modes (plans are bound by file SHA-256, recorded when each is produced)
       input exactly, otherwise re-plan from a new read.
   verify-added <add-plan> <add-plan-sha256> <readback-after>
   verify-removed <add-plan> <add-plan-sha256> <remove-plan> <remove-plan-sha256> <readback-after>
-      After the PATCH: the list must equal the plan's result exactly.
+      After the PATCH: verify the exact unique URLs; report order separately.
 """
 
 import difflib
@@ -47,8 +48,8 @@ from urllib.parse import urlsplit
 STUDIO_SPA_CLIENT_ID = "6d5e9e96-8be6-445c-9176-3b67d020612c"
 NEW_REDIRECT = "https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io"
 LOCALHOST = ("http://localhost:5173", "http://localhost:5173/")
-EXCLUSIVITY = ("Not established by this check. A matching read-back shows only that the final list equals "
-               "what we sent; a concurrent edit between the last read and the PATCH could have been "
+EXCLUSIVITY = ("Not established by this check. A matching read-back shows only that the final list has "
+               "exactly the URLs we sent; a concurrent edit between the last read and the PATCH could have been "
                "overwritten. Exclusivity rests on the named sole writer and coordination with every other editor.")
 
 
@@ -86,6 +87,14 @@ def _writer(name):
     return name.strip()
 
 
+def _unique_uris(uris, what):
+    if not isinstance(uris, list) or not all(isinstance(u, str) and u for u in uris):
+        raise PreviewRefused(f"{what} missing or malformed")
+    if len(set(uris)) != len(uris):
+        raise PreviewRefused(f"{what} has duplicates; resolve before changing it")
+    return list(uris)
+
+
 def _current(readback):
     if not isinstance(readback, dict):
         raise PreviewRefused("read-back must be a JSON object")
@@ -93,12 +102,7 @@ def _current(readback):
         raise PreviewRefused("not the Studio SPA registration")
     if readback.get("signInAudience") != "AzureADMyOrg":
         raise PreviewRefused("registration is not single-tenant")
-    current = readback.get("spa")
-    if not isinstance(current, list) or not all(isinstance(u, str) and u for u in current):
-        raise PreviewRefused("SPA redirect list missing or malformed")
-    if len(set(current)) != len(current):
-        raise PreviewRefused("SPA redirect list has duplicates; resolve before changing it")
-    return list(current)
+    return _unique_uris(readback.get("spa"), "SPA redirect list")
 
 
 def _add_result(current):
@@ -162,7 +166,8 @@ def plan_remove(add_plan, add_plan_sha, readback, writer):
 
 
 def _intact(plan):
-    if not isinstance(plan, dict) or plan.get("mode") not in ("plan-add", "plan-remove") or \
+    if not isinstance(plan, dict) or plan.get("application") != STUDIO_SPA_CLIENT_ID or \
+            plan.get("mode") not in ("plan-add", "plan-remove") or \
             not isinstance(plan.get("current"), list) or not isinstance(plan.get("result"), list) or \
             plan.get("currentSha256") != _list_digest(plan["current"]) or \
             plan.get("resultSha256") != _list_digest(plan["result"]) or \
@@ -171,7 +176,9 @@ def _intact(plan):
     _writer(plan.get("soleWriter"))
     # Hashes catch accidents only; recompute the one-entry change from the plan's own input.
     try:
-        expected = (_add_result if plan["mode"] == "plan-add" else _remove_result)(list(plan["current"]))
+        before = _unique_uris(plan["current"], "plan input")
+        _unique_uris(plan["result"], "plan result")
+        expected = (_add_result if plan["mode"] == "plan-add" else _remove_result)(before)
     except PreviewRefused as exc:
         raise PreviewRefused(f"plan input is not a valid starting list: {exc}") from None
     if plan["result"] != expected:
@@ -189,9 +196,14 @@ def check_unchanged(plan, readback):
 
 
 def _verified(kind, plan, after):
-    if after != plan["result"]:
-        raise PreviewRefused("post-PATCH list does not equal the planned result; stop and compare by hand")
-    return {"mode": kind, "matchesPlan": True, "resultSha256": plan["resultSha256"],
+    expected = plan["result"]
+    # Graph can return a different sequence after a PATCH. _current has already
+    # rejected duplicate or malformed entries. Match every URL byte-for-byte;
+    # do not normalize URI spelling or relax the pre-PATCH ordered snapshot.
+    if len(after) != len(expected) or set(after) != set(expected):
+        raise PreviewRefused("post-PATCH URL membership does not equal the planned result; stop and compare by hand")
+    return {"mode": kind, "matchesPlan": True, "orderMatchesPlan": after == expected,
+            "resultSha256": plan["resultSha256"], "observedOrderSha256": _list_digest(after),
             "soleWriter": plan["soleWriter"], "exclusivityProven": False, "exclusivity": EXCLUSIVITY}
 
 
