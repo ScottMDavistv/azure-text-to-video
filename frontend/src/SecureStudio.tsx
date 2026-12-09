@@ -174,7 +174,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (manualProjectSelection.current || projectRef.current) return
       const saved = readSavedStudioJob(accountIdentity)
       if (saved && list.some(project => project.id === saved.project)) {
-        setProjectId(previous => previous || saved.project)
+        setProjectId((previous: string) => previous || saved.project)
       }
     }).catch(() => { if (!task.signal.aborted) setProjectListError(true) })
     return () => task.abort()
