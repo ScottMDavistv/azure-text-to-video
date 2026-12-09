@@ -236,3 +236,25 @@ def test_ingestion_transform_uses_azure_dialect_and_keeps_strict_utc():
     assert console.count('parse_json("null")') == 2
     assert 'Stream == "stderr"' in console and '| extend Log = iif(' in console
     assert 'Reason = iif(' in system and '| extend Log = ""' in system
+
+
+def test_platform_timeline_requires_exact_arm_replica_or_reports_unavailable():
+    # Offline guard on the real operator query, not a KQL execution.
+    infra = Path(__file__).resolve().parents[2] / "infra"
+    query = (infra / "v46-job-timeline-query.kql").read_text()
+    assert 'let verifiedAzureJobName = "";' in query
+    assert 'let verifiedReplicaName = "";' in query
+    assert (
+        "let canBindPlatform = hasVerifiedStart and isnotempty(verifiedAzureJobName) "
+        "and isnotempty(verifiedReplicaName);" in query
+    )
+    platform = query.split("let systemEvents = materialize(", 1)[1].split("let platformGap", 1)[0]
+    assert "| where canBindPlatform" in platform
+    assert "_ResourceId =~ approvedEnvironment" in platform
+    assert 'JobName == verifiedAzureJobName and ReplicaName == verifiedReplicaName' in platform
+    assert "TimeGenerated >= azureAcceptedUtc" in platform
+    assert "JobName == verifiedExecution" not in query and "startswith" not in platform
+    assert "| where isnotnull(JobId) and not(hasMatchingPlatform)" in query
+    assert 'Stage="platform", Outcome="unavailable"' in query
+    assert '"no_exact_platform_rows", "missing_verified_binding"' in query
+    assert "union appEvents, armAccepted, systemEvents, platformGap" in query

@@ -13,7 +13,7 @@ Layers are reported separately because each proves something different:
                 (Waiting with a mapped reason, Running, or Terminated).
   application   The worker process in that replica logged startup/readiness.
   provider      A durable ledger read-back of Fal acceptance for the same job,
-                execution and replica.
+                execution and replica, after corroborated, fresh worker readiness.
 
 Foreign, ambiguous, malformed or contradictory evidence holds the whole report
 and echoes nothing. Stale or missing evidence stops progress at the last fresh
@@ -169,9 +169,10 @@ def _replica(data, execution, clock):
 
 
 def _application(data, execution, job, replica, clock):
+    # Keep the validated event time separate from the public layer status.
     row = data["application"]
     if row is None:
-        return {"state": "not_observed"}
+        return None, {"state": "not_observed"}
     _keys(row, {"source", "execution", "job", "replica", "started_utc", "ready_utc", "observed_utc"})
     if row["source"] != "worker_redacted_log":
         raise Held("unrecognized_source")
@@ -189,17 +190,17 @@ def _application(data, execution, job, replica, clock):
     if started is not None and ready is not None and ready < started:
         raise Held("contradictory_evidence")
     if not fresh:
-        return {"state": "stale", "observed_utc": _iso(at)}
+        return ready, {"state": "stale", "observed_utc": _iso(at)}
     state = "ready" if ready else "started" if started else "not_observed"
     result = {"state": state, "observed_utc": _iso(at)}
     if started:
         result["started_utc"] = _iso(started)
     if ready:
         result["ready_utc"] = _iso(ready)
-    return result
+    return ready, result
 
 
-def _provider(data, execution, job, replica, application, clock):
+def _provider(data, execution, job, replica, ready, clock):
     row = data["provider"]
     if row is None:
         return {"state": "not_observed"}
@@ -213,11 +214,14 @@ def _provider(data, execution, job, replica, application, clock):
         raise Held("malformed_evidence")
     at, fresh = clock.observed("provider", row["observed_utc"])
     accepted = _time(row["accepted_utc"])
-    ready = application.get("ready_utc")
-    if accepted > at or accepted < clock.start or (ready is not None and accepted < _time(ready)):
+    if accepted > at or accepted < clock.start or (ready is not None and accepted < ready):
         raise Held("contradictory_evidence")
     if not fresh:
         return {"state": "stale", "observed_utc": _iso(at)}
+    if ready is None:
+        raise Held("missing_prerequisite_evidence")
+    if clock.as_of - ready > MAX_EVIDENCE_AGE:
+        raise Held("stale_ready_event")
     return {"state": "durably_accepted", "observed_utc": _iso(at),
             "accepted_utc": _iso(accepted), "request_id": row["request_id"]}
 
@@ -241,10 +245,8 @@ def startup_report(data):
     replica, replica_layer = _replica(data, execution, clock)
     if data["application"] is not None and replica is None:
         raise Held("missing_replica_evidence")
-    application = _application(data, execution, job, replica, clock)
-    provider = _provider(data, execution, job, replica, application, clock)
-    if provider["state"] == "durably_accepted" and application["state"] not in ("ready", "stale"):
-        raise Held("missing_prerequisite_evidence")
+    ready, application = _application(data, execution, job, replica, clock)
+    provider = _provider(data, execution, job, replica, ready, clock)
 
     status = "not_started" if accepted is None else "azure_accepted"
     if replica_layer["state"] == "waiting":

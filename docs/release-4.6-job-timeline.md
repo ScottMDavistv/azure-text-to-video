@@ -72,8 +72,14 @@ receipt. Silence is not a success signal.
    receipt associates that execution with the job. On the existing generic
    synthetic worker, a start receipt alone doesn't name the queued Studio job;
    the start stays unbound until there is defensible platform evidence.
-   No exact platform row or unsupported Azure metadata schema means unknown.
-   The query does not turn a missing receipt into a guessed join.
+   To include platform events, also set `verifiedAzureJobName` to the parent
+   Container Apps job name and `verifiedReplicaName` to the exact replica
+   independently verified by ARM for that execution. Azure Monitor's `JobName`
+   is the parent job, not an execution. Only rows matching the environment,
+   parent job and replica, at or after the verified start, are included. Rows
+   without that replica are not used. The query reports platform evidence as
+   `unavailable` with `missing_verified_binding` or `no_exact_platform_rows`;
+   neither means the job did not run. Request-only lookups remain app-only.
 5. Run the OBS-01 successful synthetic and OBS-02 rejected/held acceptance cases
    on separately approved hosted scope. Check the dedicated tables, trace
    gaps/redaction, exact receipt preservation, source-vs-ingestion timestamps

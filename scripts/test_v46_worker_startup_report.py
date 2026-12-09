@@ -145,6 +145,34 @@ class StaleEvidence(unittest.TestCase):
         self.assertEqual(report["layers"]["application"]["state"], "stale")
         self.assertEqual(report["status"], "replica_running")
 
+    def test_r165_stale_application_cannot_bypass_provider_prerequisites(self):
+        for ready, code in (
+            (None, "missing_prerequisite_evidence"),
+            ("2026-01-01T00:01:01Z", "contradictory_evidence"),
+            ("2026-01-01T00:00:45Z", "stale_ready_event"),
+        ):
+            with self.subTest(ready=ready):
+                data = full()
+                data["as_of_utc"] = "2026-01-01T00:08:00Z"
+                data["application"]["ready_utc"] = ready
+                data["provider"]["observed_utc"] = "2026-01-01T00:07:30Z"
+                with self.assertRaises(Held) as caught:
+                    startup_report(data)
+                self.assertEqual(caught.exception.code, code)
+
+    def test_r165_ready_event_age_not_application_readback_age_controls_acceptance(self):
+        data = full()
+        for layer in ("execution_status", "replicas", "application", "provider"):
+            data[layer]["observed_utc"] = "2026-01-01T00:05:40Z"
+        data["as_of_utc"] = "2026-01-01T00:05:45Z"
+        report = startup_report(data)
+        self.assertEqual(report["provider_submission"], "durably_accepted")
+        self.assertFalse(report["automatic_retry_allowed"])
+        data["as_of_utc"] = "2026-01-01T00:05:45.000001Z"
+        with self.assertRaises(Held) as caught:
+            startup_report(data)
+        self.assertEqual(caught.exception.code, "stale_ready_event")
+
     def test_r165_14_stale_execution_status_is_informational(self):
         data = upto("execution_status")
         data["as_of_utc"] = "2026-01-01T00:30:00Z"
