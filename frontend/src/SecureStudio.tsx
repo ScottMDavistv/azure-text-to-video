@@ -167,8 +167,15 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   useEffect(() => {
     if (!projectPicker || !accountIdentity) return
     const task = new AbortController()
-    void api.myProjects(task.signal, projectListRevision > 0).then(list => {
-      if (!task.signal.aborted) setProjects(list)
+    void api.myProjects(task.signal, projectListRevision > 0).then(async list => {
+      const current = await getSignedInAccount()
+      if (task.signal.aborted || current?.homeAccountId !== accountIdentity) return
+      setProjects(list)
+      if (manualProjectSelection.current || projectRef.current) return
+      const saved = readSavedStudioJob(accountIdentity)
+      if (saved && list.some(project => project.id === saved.project)) {
+        setProjectId(previous => previous || saved.project)
+      }
     }).catch(() => { if (!task.signal.aborted) setProjectListError(true) })
     return () => task.abort()
   }, [api, accountIdentity, projectListRevision])
@@ -390,12 +397,6 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
   }, [api, accountIdentity, projectId, begin])
-
-  useEffect(() => {
-    if (!accountIdentity || !projectPicker || projectId || manualProjectSelection.current) return
-    const saved = readSavedStudioJob(accountIdentity)
-    if (saved && projects?.some(project => project.id === saved.project)) setProjectId(saved.project)
-  }, [accountIdentity, projectId, projects])
 
   useEffect(() => {
     if (!accountIdentity || adminView || !validHistoryProject || !projectAllowed || job ||
