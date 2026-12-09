@@ -33,9 +33,15 @@ const fixture = {
       if (req.headers.authorization !== 'Bearer offline-mocked-account-A') return send(401, {})
       if (req.method === 'GET') {
         if (pathname === '/projects/studio-projects') return send(200, { projects: [{ id: project, name: 'Fixture project', owner_id: owner }] })
-        if (pathname === root + '/limits') return send(200, { project_id: project, project_limit_cents: 1000,
-          project_available_cents: 1000, global_available_cents: 5000, available_cents: 1000,
-          duration_limit_s: 30, remaining_duration_s: 30, paid_path_enabled: true })
+        if (pathname === root + '/limits' || pathname === root + '/paid-limits') {
+          const limits = { project_id: project, project_limit_cents: 1000,
+            project_available_cents: 1000, global_available_cents: 5000, available_cents: 1000,
+            duration_limit_s: 30, remaining_duration_s: 30, paid_path_enabled: true }
+          if (pathname.endsWith('/paid-limits')) {
+            limits.paid_clip_options = [5, 10, 15].map(duration_s => ({ duration_s, estimated_cents: duration_s * 10 }))
+          }
+          return send(200, limits)
+        }
         if (pathname === root + '/jobs') return send(200, { jobs: [{ job_id: job, status, created_at }], next_after: null })
         if (pathname === exactJob) return send(200, { job_id: job, owner_id: owner, status, prompt: 'Fixture street scene',
           created_at, profile: 'wan26-single-5s-720p-v1', duration_s: 5, estimated_cents: 50,

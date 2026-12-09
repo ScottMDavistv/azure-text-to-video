@@ -267,9 +267,10 @@ class OwnerGateway:
                 await self._deny(send, 502, "Unexpected Studio API response; held.")
                 return route.name, 502, "upstream-unexpected"
             body = json.dumps({"projects": visible}).encode()
-        if route.name == "project-limits":
+        if route.name in {"project-limits", "project-paid-limits"}:
             try:
-                body = json.dumps(self._limit_document(document)).encode()
+                body = json.dumps(self._limit_document(document,
+                    include_clip_options=route.name == "project-paid-limits")).encode()
             except (TypeError, ValueError):
                 await self._deny(send, 502, "Unexpected Studio API response; held.")
                 return route.name, 502, "upstream-unexpected"

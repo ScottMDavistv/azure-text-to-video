@@ -26,6 +26,7 @@ param hostedProjectId string = ''
 param hostedJobId string = ''
 param hostedPromptSha256 string = ''
 param approvedCents int = 0
+param approvedDurationSeconds int = 5
 param notAfterUtc string = ''
 param runEnabled bool = false
 
@@ -47,7 +48,7 @@ var scoped = resourceGroup().name == 'rg-textvideo-r4-window' && location == 'ea
 var identityNamesOk = !empty(renderIdentityName) && !empty(settlementIdentityName) && toLower(renderIdentityName) != toLower(settlementIdentityName)
 var bindOk = canonicalUuid(hostedOwnerId) && canonicalUuid(hostedProjectId) && canonicalUuid(hostedJobId)
 var cutoffOk = length(notAfterUtc) == 20 && endsWith(notAfterUtc, 'Z')
-var consentOk = bindOk && validPin(hostedPromptSha256, 64) && approvedCents == 50 && cutoffOk
+var consentOk = bindOk && validPin(hostedPromptSha256, 64) && contains([5, 10, 15], approvedDurationSeconds) && approvedCents == 10 * approvedDurationSeconds && cutoffOk
 var secretVersionsOk = !empty(vaultName) && (role == 'render' ? validPin(renderSecretVersion, 32) : (validPin(billingSecretVersion, 32) && validPin(requestsSecretVersion, 32)))
 // Status evidence can only be collected for one named render job, even in check mode.
 var r165StatusScopeOk = !r165WorkerStatusEnabled || (role == 'render' && canonicalUuid(hostedJobId))
@@ -109,6 +110,7 @@ var envCommon = [
   { name: 'STUDIO_HOSTED_FAL_JOB_ID', value: hostedJobId }
   { name: 'STUDIO_HOSTED_FAL_PROMPT_SHA256', value: hostedPromptSha256 }
   { name: 'STUDIO_HOSTED_FAL_APPROVED_CENTS', value: string(approvedCents) }
+  { name: 'STUDIO_HOSTED_FAL_APPROVED_DURATION_SECONDS', value: string(approvedDurationSeconds) }
   { name: 'STUDIO_HOSTED_FAL_NOT_AFTER', value: notAfterUtc }
   { name: 'STUDIO_FAL_VAULT_NAME', value: vaultName }
   { name: 'STUDIO_FAL_RENDER_CLIENT_ID', value: render.properties.clientId }

@@ -9,7 +9,7 @@ from uuid import UUID
 from azure.core.exceptions import AzureError
 from fastapi import APIRouter, Header, HTTPException, Response
 
-from duration_policy import WAN26_PROFILE, plan_request
+from duration_policy import STUDIO_DURATIONS, WAN26_PROFILE, plan_request
 from finance_controls import FinanceDenied, PARTITION, load, scope_key
 from paid_admission import PaidAdmissionDenied, _check_seconds, available_cents, duration_key
 from project_access import Actor
@@ -42,13 +42,13 @@ def _hosted_scope(project_id, owner_id):
     return allowed(project_id, owner_id) is True
 
 
-def _can_start_hosted(snapshot, owner_id):
-    # R162 v1 is intentionally one supported five-second request.
-    quote = plan_request(WAN26_PROFILE, 5, studio=True)
-    return (quote.paid
+def _hosted_options(snapshot, owner_id):
+    quotes = (plan_request(WAN26_PROFILE, seconds, studio=True) for seconds in STUDIO_DURATIONS)
+    options = [{"duration_s": quote.total_seconds, "estimated_cents": quote.estimated_cents}
+            for quote in quotes if quote.paid
             and 0 < quote.estimated_cents <= snapshot["available_cents"]
-            and quote.total_seconds <= snapshot["remaining_duration_s"]
-            and _hosted_scope(snapshot["project_id"], owner_id) is True)
+            and quote.total_seconds <= snapshot["remaining_duration_s"]]
+    return options if options and _hosted_scope(snapshot["project_id"], owner_id) else []
 
 
 def read_limits(table, project_id):
@@ -76,10 +76,7 @@ def read_limits(table, project_id):
     }
 
 
-@router.get("/{project_id}/limits")
-def studio_project_limits(
-    project_id: UUID, response: Response, authorization: str | None = Header(default=None)
-):
+def _project_limits(project_id, response, authorization, *, include_clip_options):
     """Read R98 only after the signed-in owner's exact project is verified."""
     pid = str(project_id)
     try:
@@ -93,8 +90,27 @@ def studio_project_limits(
         if get_membership_role(table, pid, actor.user_id) is not ProjectRole.OWNER:
             raise HTTPException(403, "Project owner required", headers=_NO_STORE)
         result = read_limits(table, pid)
-        result["paid_path_enabled"] = _can_start_hosted(result, actor.user_id)
+        options = _hosted_options(result, actor.user_id)
+        result["paid_path_enabled"] = bool(options)
+        if include_clip_options:
+            result["paid_clip_options"] = options
     except (AzureError, FinanceDenied, ValueError, KeyError, TypeError):
         raise HTTPException(503, "Project limits unavailable", headers=_NO_STORE) from None
     response.headers.update(_NO_STORE)
     return result
+
+
+@router.get("/{project_id}/limits")
+def studio_project_limits(
+    project_id: UUID, response: Response, authorization: str | None = Header(default=None)
+):
+    # Keep the existing eight-field wire contract intact for older Studio builds.
+    return _project_limits(project_id, response, authorization, include_clip_options=False)
+
+
+@router.get("/{project_id}/paid-limits")
+def studio_hosted_paid_limits(
+    project_id: UUID, response: Response, authorization: str | None = Header(default=None)
+):
+    """Optional model choices for the hosted client, from the same capacity snapshot."""
+    return _project_limits(project_id, response, authorization, include_clip_options=True)

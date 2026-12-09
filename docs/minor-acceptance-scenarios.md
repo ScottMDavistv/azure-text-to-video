@@ -46,7 +46,7 @@ The new 15-second test parameter in
 `backend/tests/test_studio_one_clip.py::test_configured_render_preserves_old_hold`
 uses a local 1280x720 H.264 MP4 color fixture, in-memory storage and a fake
 provider. It retains the former 10-second parameter. It covers the local Studio
-lane, not the hosted one-clip pilot, which is still pinned to five seconds.
+lane, not the Release 4.4 hosted pilot, which was pinned to five seconds.
 
 - **Offline PASS:** Quote and approval bind 15 seconds / 150 cents and the
   fake provider receives exactly one 15-second request. The media validator
@@ -78,3 +78,25 @@ correct nonzero usage is verified. Zero usage, different quantity, missing or
 ambiguous evidence, or any prior unresolved submit outcome is HOLD: do not
 resubmit, manually release the reservation, or treat a dashboard total as
 request-level proof.
+
+
+## Hosted model duration, quote, and settlement (4.6 follow-up)
+
+- **H10-01 · Discover options without a write.** For the owner and a configured
+  hosted project, `GET /projects/{id}/paid-limits` returns only the pinned model's
+  supported clip lengths that fit the verified budget and remaining seconds.
+  The existing `/limits` response is unchanged. A confirmed 404 on the optional
+  route falls back to the compatible, five-second-only workflow. Missing,
+  malformed, or unauthorized limits never authorize an action.
+- **H10-02 · Bind one selected clip.** A draft, confirmation, explicit queue,
+  render and settlement must agree on the job, owner, project, prompt digest,
+  model, selected seconds and exact cents. Accept model lengths of 5, 10 and
+  15 seconds at 720p, subject to project capacity; reject unsupported lengths,
+  wrong quotes, permits for a different length, expired permits or another
+  owner without submitting. A legacy permit with no duration binds five
+  seconds only. Do not remove spend, deadline, one-writer or no-retry controls.
+- **H10-03 · Deliver and reconcile.** With separate live authorization, confirm
+  one 10-second MP4 is playable and its authenticated download matches the
+  private artifact. Reconcile the exact request ID and verified charge to the
+  reservation once; close intake and disarm both jobs afterward. The offline
+  fixture is not a live Azure or Fal receipt.

@@ -145,6 +145,28 @@ class StaleEvidence(unittest.TestCase):
         self.assertEqual(report["layers"]["application"]["state"], "stale")
         self.assertEqual(report["status"], "replica_running")
 
+    def test_r165_fresh_capture_does_not_refresh_started_or_ready(self):
+        for has_ready, event_time, active_state in (
+            (False, "2026-01-01T00:00:40Z", "application_started"),
+            (True, "2026-01-01T00:00:45Z", "application_ready"),
+        ):
+            with self.subTest(ready=has_ready):
+                data = upto("application")
+                data["application"]["started_utc"] = "2026-01-01T00:00:40Z"
+                data["application"]["ready_utc"] = event_time if has_ready else None
+                boundary = event_time.replace("00:00:", "00:05:")
+                for layer in ("execution_status", "replicas", "application"):
+                    data[layer]["observed_utc"] = boundary
+                data["as_of_utc"] = boundary
+                self.assertEqual(startup_report(data)["status"], active_state)
+                data["as_of_utc"] = boundary.replace("Z", ".000001Z")
+                report = startup_report(data)
+                self.assertEqual(report["status"], "replica_running")
+                self.assertEqual(report["layers"]["application"]["state"], "stale")
+                self.assertEqual(report["stale_layers"], ["application"])
+                self.assertEqual(report["provider_submission"], "unknown")
+                self.assertFalse(report["automatic_retry_allowed"])
+
     def test_r165_stale_application_cannot_bypass_provider_prerequisites(self):
         for ready, code in (
             (None, "missing_prerequisite_evidence"),

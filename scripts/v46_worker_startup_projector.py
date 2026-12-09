@@ -85,6 +85,22 @@ _WAITING_REASONS = {"ContainerCreating", "PodInitializing", "ErrImagePull", "Ima
 STARTED, READY, CHECK_COMPLETED = "worker.started", "worker.ready", "worker.check_completed"
 _EVENTS = (STARTED, READY, CHECK_COMPLETED)
 _EVENT_KEYS = {"event", "execution", "job", "replica", "utc"}
+_TIMELINE = "video.job.timeline.v1"
+_TIMELINE_KEYS = {"event", "event_id", "service", "stage", "outcome", "reason", "job_id",
+                  "request_id", "attempt_id", "provider_request_id", "utc", "elapsed_ms"}
+_TIMELINE_HTTP_STAGES = ("intake", "confirm", "queue", "delivery", "settlement_request")
+_TIMELINE_OUTCOMES = {
+    **{stage: ("received", "accepted", "rejected", "unknown") for stage in _TIMELINE_HTTP_STAGES},
+    "dispatch": ("requested", "accepted", "unknown"),
+    "worker": ("started", "ready", "held", "failed"),
+    "provider": ("requested", "accepted", "completed", "skipped", "unknown"),
+    "artifact": ("verified",),
+    "settlement": ("started", "settled", "held", "skipped", "unknown"),
+    "job": ("completed", "held", "failed"),
+}
+_TIMELINE_REASONS = (None, "", "unauthorized", "validation", "state_conflict", "intake_paused",
+                     "refused", "outcome_unconfirmed", "not_applicable", "worker_hold",
+                     "worker_failed", "stream_incomplete", "already_claimed", "configuration")
 _JSON_STRING_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"')
 _ENTRY = "one_clip_pilot_cli.py"
 
@@ -342,7 +358,35 @@ def _has_escaped_status_marker(line):
     return False
 
 
-def _status_record(line):
+def _is_timeline_record(value):
+    if type(value) is not dict or set(value) != _TIMELINE_KEYS or value["event"] != _TIMELINE:
+        return False
+    stage, service = value["stage"], value["service"]
+    if type(stage) is not str or stage not in _TIMELINE_OUTCOMES:
+        return False
+    expected_services = (("gateway", "api") if stage in (*_TIMELINE_HTTP_STAGES, "dispatch")
+                         else ("render", "settlement", "synthetic"))
+    if service not in expected_services or value["outcome"] not in _TIMELINE_OUTCOMES[stage] \
+            or value["reason"] not in _TIMELINE_REASONS:
+        return False
+    if (not _uuid(value["event_id"]) or (value["job_id"] is None and value["request_id"] is None)
+            or any(value[k] is not None and not _uuid(value[k])
+                   for k in ("job_id", "request_id", "attempt_id", "provider_request_id"))):
+        return False
+    if type(value["elapsed_ms"]) is not int or not 0 <= value["elapsed_ms"] <= 86_400_000:
+        return False
+    utc = value["utc"]
+    if type(utc) is not str:
+        return False
+    # Raw R168 console uses +00:00; the Azure transform may normalize to Z.
+    try:
+        _time(utc[:-6] + "Z" if utc.endswith("+00:00") else utc)
+    except Held:
+        return False
+    return True
+
+
+def _status_record(line, *, allow_timeline=False):
     """None for unrelated lines; an exact event dict for status records; Held otherwise."""
     if type(line) is not str or len(line) > _MAX_LINE:
         raise Held("malformed_evidence")
@@ -370,6 +414,10 @@ def _status_record(line):
         return None
     if duplicate:
         raise Held("malformed_status_record")
+    # Both protocols share stderr. A valid R168 record is unrelated to
+    # startup evidence; it must never be projected as worker readiness.
+    if allow_timeline and _is_timeline_record(value):
+        return None
     if type(value) is not dict or set(value) != _EVENT_KEYS or value["event"] not in _EVENTS:
         raise Held("malformed_status_record")
     if not _uuid(value["job"]) or type(value["utc"]) is not str or not _TIME.fullmatch(value["utc"]):
@@ -394,7 +442,7 @@ def _log(bundle, mode, execution, job, job_rid, replica, window, gaps):
     seen = {}
     for record in records:
         _keys(record, {"resource_id", "time_generated", "stream", "replica", "line"})
-        event = _status_record(record["line"])
+        event = _status_record(record["line"], allow_timeline=record["stream"] == "stderr")
         if event is None:
             continue
         if record["stream"] != "stderr":

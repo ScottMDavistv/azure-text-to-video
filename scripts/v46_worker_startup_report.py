@@ -189,6 +189,12 @@ def _application(data, execution, job, replica, clock):
             raise Held("contradictory_evidence")
     if started is not None and ready is not None and ready < started:
         raise Held("contradictory_evidence")
+    # Capture freshness cannot refresh the event that supports the layer's
+    # current state. A fresh ready may follow an older start.
+    signal = ready if ready is not None else started
+    if fresh and signal is not None and clock.as_of - signal > MAX_EVIDENCE_AGE:
+        clock.stale.append("application")
+        fresh = False
     if not fresh:
         return ready, {"state": "stale", "observed_utc": _iso(at)}
     state = "ready" if ready else "started" if started else "not_observed"

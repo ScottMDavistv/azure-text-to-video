@@ -42,6 +42,15 @@ def record(line, t="2026-01-01T00:00:50Z", *, stream="stderr", replica=REPLICA, 
     return {"resource_id": rid, "time_generated": t, "stream": stream, "replica": replica, "line": line}
 
 
+def timeline(**overrides):
+    item = {"event": "video.job.timeline.v1", "event_id": OWNER, "service": "render",
+            "stage": "worker", "outcome": "ready", "reason": None, "job_id": JOB,
+            "request_id": None, "attempt_id": PROJECT, "provider_request_id": None,
+            "utc": "2026-01-01T00:00:45.123456+00:00", "elapsed_ms": 5123}
+    item.update(overrides)
+    return json.dumps(item)
+
+
 def env(**extra):
     values = {"STUDIO_HOSTED_FAL_JOB_ID": JOB, "STUDIO_HOSTED_FAL_WORKER": "true",
               "ENABLE_STUDIO_VAULT_RENDER": "true", "STUDIO_FAL_VAULT_NAME": LEAK}
@@ -401,6 +410,46 @@ class Time(Base):
 
 class Parsing(Base):
     """Finding 4."""
+
+    def test_mixed_r165_and_r168_stderr_keeps_only_r165_evidence(self):
+        data = bundle()
+        before = project(data)
+        data["worker_log"]["records"][1:1] = [
+            record(timeline()),
+            record(timeline(stage="provider", outcome="accepted", reason="", event_id=PROJECT,
+                            provider_request_id=REQUEST, utc="2026-01-01T00:00:50Z")),
+        ]
+        self.assertEqual(project(data), before)
+
+    def test_r168_readiness_and_provider_records_cannot_supply_r165_evidence(self):
+        data = bundle(ledger=None)
+        data["worker_log"]["records"][1:2] = [
+            record(timeline()),
+            record(timeline(stage="provider", outcome="accepted", provider_request_id=REQUEST)),
+        ]
+        result = project(data)
+        report = reporter.startup_report(result["report_input"])
+        self.assertEqual(report["status"], "application_started")
+        self.assertEqual(report["provider_submission"], "unknown")
+        self.assertFalse(report["automatic_retry_allowed"])
+
+    def test_r168_exception_is_limited_to_well_formed_stderr_records(self):
+        for line in (
+            timeline()[:-1],
+            '{"ev\\u0065nt":"video.job.timeline.v1",' + timeline()[1:],
+            timeline(extra=LEAK),
+            timeline(outcome="worker.ready"),
+            timeline(reason=LEAK),
+            timeline(utc="2026-02-30T00:00:50Z"),
+            timeline(elapsed_ms=True),
+        ):
+            with self.subTest(line=line):
+                data = bundle()
+                data["worker_log"]["records"].append(record(line))
+                self.held(data, "malformed_status_record")
+        data = bundle()
+        data["worker_log"]["records"].append(record(timeline(), stream="stdout"))
+        self.held(data, "malformed_status_record")
 
     def test_s01_malformed_status_records_hold(self):
         lines = [

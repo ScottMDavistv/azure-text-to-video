@@ -15,7 +15,8 @@ JOB_PATH = PREFIX + "/jobs/" + JOB
 BUTTON = "Prepare this job for the approved render"
 
 
-def case(browser, origin, label, *, error=False, paid=True, owner=OWNER, synthetic=False):
+def case(browser, origin, label, *, error=False, paid=True, owner=OWNER, synthetic=False,
+         duration=5, legacy=False):
     status, writes, unexpected = "created", [], []
     context = browser.new_context()
     page = context.new_page()
@@ -43,16 +44,24 @@ def case(browser, origin, label, *, error=False, paid=True, owner=OWNER, synthet
             return
         if method == "GET" and path == "/projects/studio-projects":
             route.fulfill(json={"projects": [{"id": PROJECT, "name": "Fixture project", "owner_id": OWNER}]})
-        elif method == "GET" and path == PREFIX + "/limits":
-            route.fulfill(json={"project_id": PROJECT, "project_limit_cents": 1000, "project_available_cents": 1000,
-                                "global_available_cents": 5000, "available_cents": 1000, "duration_limit_s": 30,
-                                "remaining_duration_s": 30, "paid_path_enabled": paid})
+        elif method == "GET" and path in {PREFIX + "/limits", PREFIX + "/paid-limits"}:
+            limits = {"project_id": PROJECT, "project_limit_cents": 1000, "project_available_cents": 1000,
+                      "global_available_cents": 5000, "available_cents": 1000, "duration_limit_s": 30,
+                      "remaining_duration_s": 30, "paid_path_enabled": paid}
+            if path.endswith("/paid-limits"):
+                if legacy:
+                    route.fulfill(status=404, json={"detail": "Optional route not available"})
+                    return
+                limits["paid_clip_options"] = [{"duration_s": seconds, "estimated_cents": seconds * 10}
+                                                for seconds in (5, 10, 15) if paid]
+            route.fulfill(json=limits)
         elif method == "GET" and path == PREFIX + "/jobs":
             route.fulfill(json={"jobs": [{"job_id": JOB, "status": status, "created_at": DATE}], "next_after": None})
         elif method == "GET" and path == JOB_PATH:
             route.fulfill(json={"job_id": JOB, "owner_id": owner, "status": status, "prompt": "Fixture street scene",
                                 "created_at": DATE, "profile": "synthetic-300s" if synthetic else "wan26-single-5s-720p-v1",
-                                "duration_s": 300 if synthetic else 5, "estimated_cents": 0 if synthetic else 50,
+                                "duration_s": 300 if synthetic else duration,
+                                "estimated_cents": 0 if synthetic else duration * 10,
                                 "draft_version": 1, "prompt_sha256": "a" * 64})
         elif method == "GET" and path == PREFIX + "/studio-admin/access":
             route.fulfill(status=403, json={"detail": "no admin in fixture"})
@@ -79,7 +88,12 @@ def case(browser, origin, label, *, error=False, paid=True, owner=OWNER, synthet
     open_saved()
     assert not writes, writes
     prepare = page.get_by_role("button", name=BUTTON)
-    if paid and owner == OWNER and not synthetic:
+    if duration == 10:
+        page.get_by_label("Prepare a paid Fal draft").check()
+        choice = page.get_by_label("Video duration")
+        expect(choice.locator('option[value="10"]')).to_have_count(0 if legacy else 1)
+        assert not writes, writes
+    if paid and owner == OWNER and not synthetic and (not legacy or duration == 5):
         expect(prepare).to_be_enabled(timeout=4000)
         prepare.click()
         if error:
@@ -114,6 +128,9 @@ if __name__ == "__main__":
             case(browser, origin, "Paid path disabled: no queue action", paid=False)
             case(browser, origin, "Wrong job owner: no queue action", owner=JOB)
             case(browser, origin, "Reopened synthetic job stays read-only", synthetic=True)
+            case(browser, origin, "The current hosted UI offers and can separately queue a 10-second clip", duration=10)
+            case(browser, origin, "Rollback UI hides 10 seconds and does not queue a 10-second job",
+                 duration=10, legacy=True)
             browser.close()
     finally:
         process.terminate()

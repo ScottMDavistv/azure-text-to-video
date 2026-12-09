@@ -16,7 +16,7 @@ def arm():
     if not bicep:
         pytest.skip("Bicep CLI unavailable")
     compiled = subprocess.run(
-        [bicep, "build", str(TEMPLATE), "--stdout"],
+        [bicep, "build", str(TEMPLATE), "--no-restore", "--stdout"],
         check=True, capture_output=True, text=True, timeout=30,
     )
     return json.loads(compiled.stdout)
@@ -71,3 +71,17 @@ def test_r165_keeps_manual_single_replica_and_no_new_permissions(arm):
     assert [r["type"] for r in arm["resources"].values() if not r.get("existing")] == [
         "Microsoft.App/jobs",
     ]
+
+
+def test_hosted_permits_pin_supported_seconds_and_exact_cents(arm):
+    api_bicep = TEMPLATE.with_name("v44-hosted-studio-api.bicep")
+    compiled = subprocess.run([shutil.which("bicep"), "build", str(api_bicep), "--no-restore", "--stdout"],
+                              check=True, capture_output=True, text=True, timeout=30)
+    for template, duration, cents, guard in (
+        (arm, "approvedDurationSeconds", "approvedCents", "consentOk"),
+        (json.loads(compiled.stdout), "hostedPermitDurationSeconds", "hostedPermitCents", "hasPermit"),
+    ):
+        assert template["parameters"][duration]["defaultValue"] == 5
+        assert f"contains(createArray(5, 10, 15), parameters('{duration}'))" in template["variables"][guard]
+        assert f"equals(parameters('{cents}'), mul(10, parameters('{duration}')))" in template["variables"][guard]
+        assert "STUDIO_HOSTED_FAL_APPROVED_DURATION_SECONDS" in json.dumps(template["resources"])
