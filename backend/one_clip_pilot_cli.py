@@ -19,6 +19,7 @@ import os
 import sys
 from uuid import UUID
 
+from one_clip_diagnostics import Diagnostic, capture, checkpoint
 from project_access import membership_authorizer
 from worker_readiness import studio_vault_render_enabled, studio_vault_render_requested
 
@@ -44,6 +45,23 @@ def check():
 
 def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
         clock=None, sleep=None, interval=POLL_INTERVAL, budget=POLL_BUDGET):
+    """Wrap the dedicated lane in a local, redacted failure report."""
+    vault = studio_vault_render_requested()
+    options = dict(enable_paid_run=enable_paid_run, deps=deps, clock=clock, sleep=sleep,
+                   interval=interval, budget=budget)
+    if not vault:
+        return _run(job_id, project_id, owner_id, vault=False, **options)
+    diagnostic = Diagnostic(job_id)
+    with capture(diagnostic):
+        try:
+            result = _run(job_id, project_id, owner_id, vault=True, **options)
+        except Exception:
+            return diagnostic.held()
+        return diagnostic.held() if result['status'] == 'held' else result
+
+
+def _run(job_id, project_id, owner_id, *, vault, enable_paid_run, deps,
+         clock, sleep, interval, budget):
     """One run for one job. deps/clock/sleep are injected by tests.
 
     Every pass re-runs the full admission checks. Only the first pass can POST;
@@ -52,15 +70,16 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
     import time
     from budgeted_worker_service import process_one_clip_job
     from fal_one_clip import OneClipHeld
+    checkpoint('run_approval')
     if enable_paid_run is not True:
         return {'status': 'held', 'reason': 'paid run not enabled'}
-    vault = studio_vault_render_requested()
     if vault:
         if not studio_vault_render_enabled():
             return {'status': 'held', 'reason': 'dedicated Studio render scope required'}
         from studio_one_clip import approved_cents, approved_job, require_storage
         if not approved_job(job_id, project_id, owner_id):
             return {'status': 'held', 'reason': 'exact Studio job approval required'}
+        checkpoint('startup_config')
         try:
             approved_cents()
             require_storage()
@@ -69,15 +88,18 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
     clock, sleep = clock or time.monotonic, sleep or time.sleep
     if not (type(interval) in (int, float) and type(budget) in (int, float) and 0 < interval <= budget <= 900):
         return {'status': 'held', 'reason': 'invalid polling bounds'}
+    checkpoint('bootstrap')
     try:
         dependencies = (nullcontext(deps) if deps is not None else
                         vault_dependencies() if vault else nullcontext(production_deps()))
         with dependencies as d:
+            checkpoint('job_processing')
             deadline = clock() + budget
             while True:
                 # Every pass, including the first, starts only inside the budget.
                 if clock() > deadline:
                     return {'status': 'provider_pending'}
+                checkpoint('job_processing')
                 result = process_one_clip_job(enabled=True, job_id=job_id, project_id=project_id,
                                               owner_id=owner_id, jobs_table=d['jobs_table'],
                                               finance_table=d['finance_table'],
@@ -91,9 +113,11 @@ def run(job_id, project_id, owner_id, *, enable_paid_run, deps=None,
                 remaining = deadline - clock()
                 if remaining < interval:
                     break
+                checkpoint('poll_wait')
                 sleep(min(interval, remaining))
                 if clock() > deadline:  # sleep overran: no further status GET
                     break
+            checkpoint('worker_cleanup')
     except OneClipHeld:
         return {'status': 'held', 'reason': 'reconcile existing evidence'}
     except Exception:
@@ -129,14 +153,19 @@ def vault_dependencies():
     from studio_vault_credentials import read_render_key
     from worker_readiness import one_clip_readiness, require_one_clip_readiness
 
+    checkpoint('startup_config')
     container = require_storage()
+    checkpoint('readiness')
     checks = one_clip_readiness("worker")["checks"]
     if ("studio_vault_render_only" not in checks
             or any(ok is not True for name, ok in checks.items() if name != "fal_credential_present")):
         raise ValueError("Dedicated Studio render not ready")
+    checkpoint('vault_read')
     key = read_render_key()
+    checkpoint('readiness')
     require_one_clip_readiness("worker", vault_key=key)
     # The credential reader validated this identity as the dedicated render identity.
+    checkpoint('storage_clients')
     client_id = os.environ["AZURE_CLIENT_ID"]
     with ManagedIdentityCredential(client_id=client_id) as credential, requests.Session() as session:
         session.trust_env = False
@@ -144,9 +173,11 @@ def vault_dependencies():
                          table_name=JOBS_TABLE, credential=credential) as jobs:
             with BlobServiceClient(account_url=f"https://{STORAGE_ACCOUNT}.blob.core.windows.net",
                                    credential=credential, permit_redirects=False) as blobs:
+                checkpoint('provider_client')
+                client = FalQueueClient(model_id=ONE_CLIP_MODEL, api_key=key, session=session, one_clip=True)
+                checkpoint('storage_clients')
                 yield {'jobs_table': jobs, 'finance_table': jobs, 'submission_table': jobs,
-                       'client': FalQueueClient(model_id=ONE_CLIP_MODEL, api_key=key, session=session, one_clip=True),
-                       'authorize_job': membership_authorizer(jobs),
+                       'client': client, 'authorize_job': membership_authorizer(jobs),
                        'artifact_writer': PrivateOneClipWriter(blobs.get_container_client(container))}
 
 
@@ -177,16 +208,18 @@ def main(argv=None):
         print(json.dumps({'status': 'held', 'reason': 'job, project and owner IDs required'}))
         return EXIT_USAGE
     if studio_vault_render_requested():
-        from one_clip_output import _emit, _quiet, _receipt_fd
+        from one_clip_output import ContainmentUnavailable, _emit, _quiet, _receipt_fd
         receipt = _receipt_fd()
         if receipt is None:
-            print('{"status":"held","reason":"output containment unavailable"}')
+            print(json.dumps(Diagnostic(ids[0], phase='output_containment').held(), sort_keys=True))
             return EXIT_HELD
         try:
             with _quiet():
                 result = run(*ids, enable_paid_run=args.enable_paid_run)
+        except ContainmentUnavailable:
+            result = Diagnostic(ids[0], phase='output_containment').held()
         except Exception:
-            result = {"status": "held", "reason": "unexpected failure"}
+            result = Diagnostic(ids[0], phase='worker_entry', submission='outcome_unknown').held()
         _emit(json.dumps(result, sort_keys=True), receipt)
     else:
         result = run(*ids, enable_paid_run=args.enable_paid_run)

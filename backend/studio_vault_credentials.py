@@ -11,6 +11,8 @@ import os
 import re
 from uuid import UUID
 
+from one_clip_diagnostics import checkpoint, vault_http_status
+
 
 _RENDER = (
     ("fal-render", "STUDIO_FAL_RENDER_SECRET_VERSION"),
@@ -67,12 +69,22 @@ def _managed_client(url, client_id):
 
 
 def _read_checked(lane, env, client_factory, clock):
+    from azure.core.exceptions import HttpResponseError
+
+    checkpoint('vault_config')
     url, client_id, refs = _config(env, lane)
     keys = []
     expirations = []
+    checkpoint('vault_connect')
     with client_factory(url, client_id) as client:
         for name, version in refs:
-            secret = client.get_secret(name, version, logging_enable=False)
+            checkpoint('vault_read')
+            try:
+                secret = client.get_secret(name, version, logging_enable=False)
+            except HttpResponseError as exc:
+                vault_http_status(exc.status_code)
+                raise
+            checkpoint('vault_version')
             props = secret.properties
             expires, starts = props.expires_on, props.not_before
             now = clock()
@@ -83,12 +95,14 @@ def _read_checked(lane, env, client_factory, clock):
                     or (starts is not None and (not isinstance(starts, datetime)
                                                 or starts.utcoffset() is None or starts > now))):
                 raise ValueError("Secret is not the pinned active version")
+            checkpoint('vault_key_format')
             value = secret.value
             if (type(value) is not str or not 1 <= len(value) <= 512
                     or re.fullmatch(r"[!-9;-~]+:[!-9;-~]+", value) is None):
                 raise ValueError("Invalid Fal credential format")
             keys.append(value)
             expirations.append(expires.astimezone(timezone.utc))
+        checkpoint('vault_cleanup')
     if len({key.partition(":")[0] for key in keys}) != len(keys):
         raise ValueError("Settlement credentials must have different key IDs")
     return tuple(keys), min(expirations)

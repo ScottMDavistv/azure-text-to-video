@@ -34,6 +34,8 @@ def create_project(table, project):
         "createdAt": utc_now(),
     }
 
+    if project.short_description is not None:
+        entity["shortDescription"] = project.short_description
     table.create_entity(entity=entity)
     return entity
 
@@ -54,6 +56,7 @@ def get_project(table, project_id):
         name=entity["name"],
         owner_id=entity["ownerId"],
         status=ProjectStatus(entity["status"]),
+        short_description=entity.get("shortDescription"),
     )
 
 

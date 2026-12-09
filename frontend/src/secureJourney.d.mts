@@ -1,9 +1,18 @@
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; constructor(status: number, message: string) }
-export type VideoJob = { job_id: string; prompt: string; status: 'draft' | 'created' | 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled'; created_at: string; profile?: string; duration_s?: number; estimated_cents?: number; prompt_sha256?: string; draft_version?: number; artifact_status?: 'recorded'; billing_status?: 'awaiting_verified_charge'; settlement_evidence?: { request_id: string; sha256: string; bytes: number } }
+export const PAID_ONE_CLIP_PROFILE: "wan26-single-5s-720p-v1"
+export type VideoJob = { job_id: string; owner_id?: string; prompt: string; status: 'draft' | 'created' | 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled'; created_at: string; profile?: string; duration_s?: number; estimated_cents?: number; prompt_sha256?: string; draft_version?: number; artifact_status?: 'recorded'; billing_status?: 'awaiting_verified_charge'; settlement_evidence?: { request_id: string; sha256: string; bytes: number } }
 export function validateDraft(data: unknown): VideoJob
 export type VideoMetadata = { job_id: string; status: string; available: true; content_type: 'video/mp4'; size_bytes: number; download_endpoint: string }
 export type JobHistoryItem = { job_id: string; status: Exclude<VideoJob['status'], 'draft'>; created_at: string | null }
-export type StudioProject = { id: string; name: string }
+export type StudioProject = { id: string; name: string; owner_id?: string; short_description?: string | null }
+export type ProjectLimits = { project_id: string; project_limit_cents: number; project_available_cents: number;
+  global_available_cents: number; available_cents: number; duration_limit_s: number;
+  remaining_duration_s: number; paid_path_enabled: boolean }
+export function validateProjectLimits(data: unknown, projectId: string): ProjectLimits
+export function hostedQueueEligible(job: VideoJob | null, project: StudioProject | undefined, limits: ProjectLimits | null): boolean
+type HostedQueueStorage = () => Pick<Storage, 'getItem' | 'setItem'>
+export function hostedQueueAttempted(storage: HostedQueueStorage, projectId: string, jobId: string): boolean
+export function recordHostedQueueAttempt(storage: HostedQueueStorage, projectId: string, jobId: string): boolean
 export type JobHistory = { jobs: JobHistoryItem[]; next_after: string | null }
 export type AdminJobFields = { owner_id: string; duration_s: number | null; estimated_cents: number | null; actual_cents: number | null }
 export type AdminJobSummary = Omit<JobHistoryItem, 'status'> & { status: VideoJob['status'] } & AdminJobFields
@@ -23,6 +32,7 @@ export function createVideoApi(options: {
   studioOneClip?: boolean
 }): {
   myProjects(signal?: AbortSignal, interactive?: boolean): Promise<StudioProject[]>
+  projectLimits(projectId: string, signal?: AbortSignal): Promise<ProjectLimits>
   myJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<JobHistory>
   adminAccess(projectId: string, signal?: AbortSignal): Promise<{ downloads_enabled: boolean; project_name: string; vault_readiness?: Record<'render' | 'settlement', VaultReadiness> }>
   adminJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<AdminJobHistory>
@@ -30,7 +40,7 @@ export function createVideoApi(options: {
   adminSettlement(projectId: string, jobId: string, signal?: AbortSignal): Promise<AdminSettlement>
   requestAdminSettlement(projectId: string, jobId: string, requestId: string, signal?: AbortSignal): Promise<void>
   adminVideo(projectId: string, jobId: string, action: 'preview' | 'download', signal?: AbortSignal): Promise<Blob>
-  submit(projectId: string, prompt: string, signal?: AbortSignal, operationId?: string, options?: { recovery?: boolean; confirmDuplicate?: boolean; durationSeconds?: number }): Promise<VideoJob>
+  submit(projectId: string, prompt: string, signal?: AbortSignal, operationId?: string, options?: { recovery?: boolean; confirmDuplicate?: boolean; durationSeconds?: number; hostedPaid?: boolean }): Promise<VideoJob>
   reviseDraft(projectId: string, draft: VideoJob, prompt: string, signal?: AbortSignal): Promise<VideoJob>
   confirm(projectId: string, draft: VideoJob, signal?: AbortSignal): Promise<VideoJob>
   vocabulary(projectId: string, signal?: AbortSignal): Promise<string[]>

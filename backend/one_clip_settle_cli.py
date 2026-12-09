@@ -144,6 +144,9 @@ def pilot_pin_check(job_id, project_id, owner_id, d, pilot):
     if getattr(getattr(writer, 'container', None), 'container_name', None) != container_name:
         raise PinMismatch('Settlement container mismatch')
     job = authorized_job(d['jobs_table'], job_id, project_id, owner_id, d['authorize_job'])
+    from hosted_studio_one_clip import subprocess_row_allowed
+    if not subprocess_row_allowed(job, "settlement"):
+        raise PinMismatch('Hosted settlement scope not approved')
     blob = 'renders/%s.mp4' % job_id
     if ((d.get('studio') is True and not matches_job(job))
             or job.get('artifactSha256') != pilot['sha256'] or job.get('artifactBytes') != pilot['bytes']

@@ -53,6 +53,13 @@ def reserve(table, project_id, job_id, job):
     return admit_studio_one_clip(table, project_id, job_id, job["durationSeconds"], job["estimatedCents"])
 
 
+def reserve_hosted(table, project_id, job_id, job):
+    # Like the legacy helper, only the explicit queue reservation path loads
+    # the finance admission layer. It cannot submit a provider request.
+    from paid_admission import admit_hosted_studio_one_clip
+    return admit_hosted_studio_one_clip(table, project_id, job_id, job)
+
+
 def submitted_intent(table, job):
     from provider_submission_ledger import read_intent
     from fal_one_clip import binding, require_binding
@@ -70,6 +77,9 @@ def studio_reservation(row, job):
 
 
 def approved_cents():
+    import hosted_studio_one_clip as hosted
+    if hosted.role_enabled("worker"):
+        return hosted.approved_cents()
     raw = os.getenv("STUDIO_ONE_CLIP_APPROVED_CENTS", "")
     if not re.fullmatch(r"[1-9][0-9]{0,9}", raw) or int(raw) > 2**31 - 1:
         raise ValueError("Explicit Studio spend approval required")
@@ -77,6 +87,10 @@ def approved_cents():
 
 
 def approved_job(job_id, project_id, owner_id):
+    import hosted_studio_one_clip as hosted
+    for role in ("worker", "settlement"):
+        if os.getenv(hosted.FLAGS[role]) not in (None, "", "false"):
+            return hosted.approved_ids(job_id, project_id, owner_id, role)
     return (allowed(project_id, owner_id) and canonical(job_id)
             and os.getenv("STUDIO_ONE_CLIP_APPROVED_JOB_ID") == job_id)
 

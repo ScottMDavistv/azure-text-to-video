@@ -9,10 +9,12 @@ from azure.core.exceptions import ResourceNotFoundError
 from azure.data.tables import UpdateMode
 from fal_provider import FalQueueClient, ONE_CLIP_MODEL, one_clip_body, one_clip_urls
 from fal_safe_submission import submit_once
+from one_clip_diagnostics import checkpoint
 from provider_submission_ledger import read_intent
 from fal_budget_guard import verify_job_reservation
 from finance_controls import audit, check_id, commit, create, load, now, replace
 from paid_admission import is_legacy_reservation
+import hosted_studio_one_clip as hosted
 from worker_readiness import (require_one_clip_readiness, studio_vault_render_enabled,
                               studio_vault_render_requested)
 
@@ -166,8 +168,13 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
         require_one_clip_readiness("worker", vault_key=client.api_key)
     else:
         require_one_clip_readiness("worker")  # legacy lane; general readiness stays hard-blocked
+    checkpoint('job_read')
     job = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
+    checkpoint('job_guard')
     studio = 'studioLane' in job
+    hosted_job = hosted.is_hosted(job)
+    if not hosted.subprocess_row_allowed(job, "worker"):
+        raise OneClipHeld('Hosted job or worker approval mismatch')
     if vault and not studio:
         raise OneClipHeld('Studio worker cannot run a legacy job')
     if studio:
@@ -188,23 +195,42 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
     if reservation_covers_profile(finance_table, job_id, project_id, studio_job=job if studio else None) is not True:
         raise OneClipHeld('Reservation required')
     if job['status'] == 'queued':
+        checkpoint('job_claim')
         from budgeted_worker_service import _claim_on_table
         if not _claim_on_table(jobs_table, job_id, job):
             raise OneClipHeld('Concurrent claim')
         # Reauthorize and re-read before intent/POST. Crash here holds safely.
         latest = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
         if (latest.get('status') != 'processing' or binding(latest) != expected
-                or ('studioLane' in latest) != studio or (studio and not matches_job(latest))):
+                or ('studioLane' in latest) != studio or (studio and not matches_job(latest))
+                or latest.get(hosted.TRANSPORT_FIELD) != job.get(hosted.TRANSPORT_FIELD)
+                or not hosted.subprocess_row_allowed(latest, "worker")):
             raise OneClipHeld('Claimed scope changed')
+        def hosted_dispatch_guard():
+            fresh = authorized_job(jobs_table, job_id, project_id, owner_id, authorize_job)
+            # Do the local cutoff/permit check last: the Table reads above
+            # and inside reservation verification may use the last of the window.
+            return (fresh.get("status") == "processing" and binding(fresh) == expected
+                    and reservation_covers_profile(
+                        finance_table, job_id, project_id, studio_job=fresh) is True
+                    and hosted.approved_row(fresh, "worker"))
+
+        # Intent fencing can fail before transport. Until a bound request is
+        # read back, never classify this boundary as definitely not sent.
+        checkpoint('fal_dispatch', submission='outcome_unknown')
         submit_once(submission_table, job_id, job['prompt'], client,
             # Re-read immediately before the POST: amount, currency and scope.
             verify_reservation=lambda jid: reservation_covers_profile(finance_table, jid, project_id, studio_job=job if studio else None),
             fence_reservation=lambda jid: fence_reservation_for_submit(finance_table, jid, project_id, studio_job=job if studio else None),
             intent_binding=expected,
-            duration_s=job["durationSeconds"] if studio else None)
+            duration_s=job["durationSeconds"] if studio else None,
+            **({"submit_guard": hosted_dispatch_guard} if hosted_job else {}))
+    checkpoint('submission_readback', submission='outcome_unknown')
     intent = read_intent(submission_table, job_id)
     status_url, result_url = require_binding(intent, expected)
+    checkpoint('fal_status', submission='request_confirmed')
     if job.get('blobName'):
+        checkpoint('private_artifact')
         from storage import PrivateOneClipWriter
         if (type(artifact_writer) is not PrivateOneClipWriter or job.get('artifactProfile') != PROFILE
                 or job.get('billingStatus') != 'awaiting_verified_charge'
@@ -228,6 +254,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
     timeout = provider_get_timeout(client, remaining)
     if timeout is None:
         return {'status': 'provider_pending', 'event': 'one_clip_budget_spent'}
+    checkpoint('fal_result')
     result = client.result(result_url, timeout=timeout)
     if (any(result.get(k) for k in ('error','error_type','detail','cancelled'))
             or ('request_id' in result and result['request_id'] != request_id)):
@@ -237,6 +264,7 @@ def _process(*, enabled, job_id, project_id, owner_id, jobs_table, finance_table
         raise OneClipHeld('Provider media missing')
     if artifact_writer is None:
         return {'status': 'awaiting_private_validation', 'event': 'one_clip_pending'}
+    checkpoint('private_artifact')
     from one_clip_media import persist_one_clip
     # No provider metadata is authoritative for actual dimensions/bytes/duration.
     return persist_one_clip(job_id=job_id, project_id=project_id, owner_id=owner_id,

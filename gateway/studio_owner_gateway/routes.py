@@ -44,7 +44,7 @@ def is_project_path(path):
     return path == "/projects" or path.startswith("/projects/")
 
 
-def match(method, path, query):
+def match(method, path, query, *, read_routes=ROUTES):
     """Return (route, project_id or None) or raise RouteRefused.
 
     Order matters: a write is refused on method alone, before identity is
@@ -52,7 +52,7 @@ def match(method, path, query):
     """
     if method not in READ_METHODS:
         raise RouteRefused(405, "writes are closed in this build")
-    for route in ROUTES:
+    for route in read_routes:
         found = route.pattern.match(path)
         if not found:
             continue

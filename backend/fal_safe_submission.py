@@ -23,7 +23,7 @@ class PaidSubmissionBlocked(SubmissionBlocked):
 
 
 def submit_once(table, job_id, prompt, client, *, verify_reservation, intent_binding=None,
-                fence_reservation=None, duration_s=None):
+                fence_reservation=None, duration_s=None, submit_guard=None):
     """Persist intent before contacting FAL; never retry ambiguous submissions.
 
     verify_reservation must be a trusted, server-side callback that
@@ -64,6 +64,20 @@ def submit_once(table, job_id, prompt, client, *, verify_reservation, intent_bin
             except SubmissionBlocked:
                 pass  # claim stays 'submitting' and holds; still no POST
             raise PaidSubmissionBlocked("Reservation changed before submission; not sent")
+
+    # A hosted permit is time-bound and may expire during the durable claim/fence.
+    # At this point a failed guard is still a definite no-provider-call.
+    if submit_guard is not None:
+        try:
+            may_send = callable(submit_guard) and submit_guard() is True
+        except Exception:
+            may_send = False
+        if not may_send:
+            try:
+                abandon_unsent(table, job_id)
+            except SubmissionBlocked:
+                pass
+            raise PaidSubmissionBlocked("Hosted approval no longer valid; not sent")
 
     # Every failure below is potentially billable and MUST leave the
     # intent non-retriable until provider reconciliation.

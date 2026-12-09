@@ -29,7 +29,7 @@ import sys
 import time
 
 from . import pins, routes
-from .config import load_owner_binding
+from .config import canonical_uuid, load_owner_binding
 from .tokens import (KeysUnavailable, SigningKeys, TokenForbidden, TokenInvalid,
                      bearer_from_header, verify_access_token)
 from .upstream import FixedUpstream, UpstreamUnavailable, UpstreamUnexpected
@@ -181,7 +181,7 @@ class OwnerGateway:
         # 3e. Route.
         query_text = query.decode("ascii", "replace")
         try:
-            route, project = routes.match(method, path, query_text)
+            route, project = self._match_read_route(method, path, query_text)
         except routes.RouteRefused as refused:
             await self._deny(send, refused.status, "Not available." if refused.status == 404 else "Bad request.")
             return "projects", refused.status, "route-refused"
@@ -219,6 +219,9 @@ class OwnerGateway:
         finally:
             await asyncio.to_thread(response.close)
 
+    def _match_read_route(self, method, path, query):
+        return routes.match(method, path, query)
+
     async def _forward_json(self, send, route, response):
         ctype = response.headers.get("content-type", "")
         if ctype.split(";")[0].strip().lower() != "application/json":
@@ -245,8 +248,30 @@ class OwnerGateway:
             if not isinstance(projects, list) or not all(isinstance(p, dict) for p in projects):
                 await self._deny(send, 502, "Unexpected Studio API response; held.")
                 return route.name, 502, "upstream-unexpected"
-            body = json.dumps({"projects": [p for p in projects
-                                            if p.get("id") == self.binding.project_id]}).encode()
+            visible = []
+            for project in projects:
+                if project.get("id") != self.binding.project_id:
+                    continue
+                name = project.get("name")
+                description = project.get("short_description")
+                if (type(name) is not str or not 1 <= len(name) <= 120
+                        or ("owner_id" in project and not canonical_uuid(project["owner_id"]))
+                        or (description is not None
+                            and (type(description) is not str or len(description) > 240))):
+                    await self._deny(send, 502, "Unexpected Studio API response; held.")
+                    return route.name, 502, "upstream-unexpected"
+                visible.append({k: v for k, v in project.items()
+                                if k in {"id", "name", "owner_id", "short_description"}})
+            if len(visible) > 1:
+                await self._deny(send, 502, "Unexpected Studio API response; held.")
+                return route.name, 502, "upstream-unexpected"
+            body = json.dumps({"projects": visible}).encode()
+        if route.name == "project-limits":
+            try:
+                body = json.dumps(self._limit_document(document)).encode()
+            except (TypeError, ValueError):
+                await self._deny(send, 502, "Unexpected Studio API response; held.")
+                return route.name, 502, "upstream-unexpected"
         await self._plain(send, 200, body, b"application/json", cache=b"private, no-store")
         return route.name, 200, "forwarded"
 

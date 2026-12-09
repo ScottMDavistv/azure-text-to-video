@@ -24,7 +24,16 @@ from studio_owner_gateway.upstream import (
 MODE_KEY = "STUDIO_DURABLE_MODE"
 SHUT = "owner-reads"
 SYNTHETIC = "owner-synthetic"
+HOSTED_PAID = "owner-hosted-fal"
+HOSTED_OWNER_KEY = "STUDIO_HOSTED_FAL_OWNER_ID"
 PROFILE = "synthetic-300s"
+PAID_PROFILE = "wan26-single-5s-720p-v1"
+PAID_DURATION = 5
+PAID_CENTS = 50  # source profile; live quote must be validated separately
+LIMITS_ROUTE = routes.Route(
+    "project-limits", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/limits\Z"),
+    True, "json", None)
+
 MAX_INPUT = 16 * 1024
 MAX_CHUNKS = 64
 BODY_TIMEOUT = 5
@@ -74,7 +83,9 @@ def _durable_binding(environ):
     pid = canonical_uuid(environ.get("STUDIO_OWNER_PROJECT_ID"))
     nil = "00000000-0000-0000-0000-000000000000"
     # A temporary launch must never silently become durable.
-    if (mode not in {SHUT, SYNTHETIC} or not oid or not pid or nil in (oid, pid)
+    app_owner = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
+    if (mode not in {SHUT, SYNTHETIC, HOSTED_PAID} or not oid or not pid or nil in (oid, pid)
+            or (mode == HOSTED_PAID and (not app_owner or app_owner == nil))
             or "STUDIO_ENTRY_EXPIRES_UTC" in environ):
         return None, None
     # This deliberately has no window expiry. Short-lived Entra tokens,
@@ -124,19 +135,29 @@ def _plan(d):
     return d.get("profile") == PROFILE and type(d.get("duration_s")) is int and d["duration_s"] == 300
 
 
-def _payload_ok(route, d):
+def _paid_plan(d):
+    return (d.get("profile") == PAID_PROFILE and type(d.get("duration_s")) is int
+            and d["duration_s"] == PAID_DURATION)
+
+
+def _payload_ok(route, d, *, hosted=False):
     keys = set(d)
+    paid = hosted and _paid_plan(d)
     if route == "create":
-        return ({"prompt", "operation_id"} <= keys <= {"prompt", "operation_id", "confirm_duplicate"}
+        required = {"prompt", "operation_id"}
+        if paid:
+            required |= {"profile", "duration_s"}
+        return (required <= keys <= required | {"confirm_duplicate"}
                 and _prompt(d.get("prompt")) and bool(canonical_uuid(d.get("operation_id")))
                 and d.get("confirm_duplicate", False) is False)
     if route == "revise":
         return (keys == {"prompt", "profile", "duration_s", "expected_draft_version"}
-                and _prompt(d.get("prompt")) and _plan(d) and _natural(d.get("expected_draft_version")))
+                and _prompt(d.get("prompt")) and (_plan(d) or paid) and _natural(d.get("expected_draft_version")))
     if route == "confirm":
         return (keys == {"prompt_sha256", "profile", "duration_s", "estimated_cents", "draft_version"}
                 and isinstance(d.get("prompt_sha256"), str) and bool(SHA.fullmatch(d["prompt_sha256"]))
-                and _plan(d) and type(d.get("estimated_cents")) is int and d["estimated_cents"] == 0
+                and (_plan(d) or paid) and type(d.get("estimated_cents")) is int
+                and d["estimated_cents"] == (PAID_CENTS if paid else 0)
                 and _natural(d.get("draft_version")))
     return False
 
@@ -225,7 +246,7 @@ def _known_conflict(doc):
     return {"detail": "Job state changed; check the existing job."}
 
 
-def _mutation_receipt(spec, doc):
+def _mutation_receipt(spec, doc, *, paid=False):
     jid = canonical_uuid(doc.get("job_id"))
     if not jid or (spec.job is not None and jid != spec.job):
         raise ValueError("unexpected job identity")
@@ -236,11 +257,17 @@ def _mutation_receipt(spec, doc):
     permitted = {"revise": {"draft"}, "confirm": {"created"}}.get(spec.name, STATES)
     if (not isinstance(doc.get("status"), str) or doc["status"] not in permitted
             or not _prompt(doc.get("prompt")) or not isinstance(doc.get("created_at"), str)
-            or not _plan(doc) or type(doc.get("estimated_cents")) is not int or doc["estimated_cents"] != 0
+            or not (_paid_plan(doc) if paid else _plan(doc))
+            or type(doc.get("estimated_cents")) is not int or doc["estimated_cents"] != (PAID_CENTS if paid else 0)
             or not _natural(doc.get("draft_version")) or not isinstance(doc.get("prompt_sha256"), str)
             or not SHA.fullmatch(doc["prompt_sha256"])):
-        raise ValueError("unexpected synthetic receipt")
-    return {k: doc[k] for k in JOB_FIELDS}
+        raise ValueError("unexpected Studio receipt")
+    result = {k: doc[k] for k in JOB_FIELDS}
+    if "owner_id" in doc:
+        if not canonical_uuid(doc["owner_id"]):
+            raise ValueError("unexpected Studio job owner")
+        result["owner_id"] = doc["owner_id"]
+    return result
 
 
 class DurableOwnerGateway(OwnerGateway):
@@ -248,12 +275,30 @@ class DurableOwnerGateway(OwnerGateway):
         super().__init__(environ=environ, static_root=static_root, keys=keys,
                          upstream=upstream if upstream is not None else DurableUpstream(), **kwargs)
         self.durable_mode, self.binding = _durable_binding(environ)
+        self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
+
+    def _match_read_route(self, method, path, query):
+        return routes.match(method, path, query, read_routes=(*routes.ROUTES, LIMITS_ROUTE))
+
+    def _limit_document(self, doc):
+        fields = {"project_limit_cents", "project_available_cents", "global_available_cents",
+                  "available_cents", "duration_limit_s", "remaining_duration_s"}
+        if (not isinstance(doc, dict) or set(doc) != fields | {"project_id", "paid_path_enabled"}
+                or doc["project_id"] != self.binding.project_id
+                or type(doc["paid_path_enabled"]) is not bool
+                or any(type(doc[key]) is not int or not 0 <= doc[key] < 2**31 for key in fields)
+                or doc["project_available_cents"] > doc["project_limit_cents"]
+                or doc["available_cents"] != min(doc["project_available_cents"], doc["global_available_cents"])
+                or doc["remaining_duration_s"] > doc["duration_limit_s"]):
+            raise ValueError("unexpected project limits")
+        return {**doc, "paid_path_enabled": self.durable_mode == HOSTED_PAID and doc["paid_path_enabled"]
+                and doc["available_cents"] >= PAID_CENTS and doc["remaining_duration_s"] >= PAID_DURATION}
 
     async def _handle(self, scope, receive, send, method):
         path = scope.get("path")
         if method == "GET" or not isinstance(path, str) or not routes.is_project_path(path):
             return await super()._handle(scope, receive, send, method)
-        if self.durable_mode != SYNTHETIC:
+        if self.durable_mode not in {SYNTHETIC, HOSTED_PAID}:
             return await super()._handle(scope, receive, send, method)
         spec = _mutation(method, path)
         if spec is None:
@@ -301,14 +346,19 @@ class DurableOwnerGateway(OwnerGateway):
             return spec.name, 422, "body-refused"
         try:
             body = await _read_body(receive, length, limit)
-            if spec.name != "queue" and not _payload_ok(spec.name, _json_object(body)):
-                raise ValueError("invalid synthetic payload")
+            document = _json_object(body) if spec.name != "queue" else {}
+            hosted = self.durable_mode == HOSTED_PAID
+            if spec.name != "queue" and not _payload_ok(spec.name, document, hosted=hosted):
+                raise ValueError("invalid Studio payload")
+            paid = hosted and _paid_plan(document)
         except (ValueError, TimeoutError, RecursionError):
-            await self._deny(send, 422, "This action requires a valid synthetic request.")
+            detail = ("This action requires a valid synthetic request." if self.durable_mode == SYNTHETIC
+                      else "This action requires a valid Studio request.")
+            await self._deny(send, 422, detail)
             return spec.name, 422, "body-refused"
-        return await self._forward_mutation(send, spec, method, path, bearer, body)
+        return await self._forward_mutation(send, spec, method, path, bearer, body, paid=paid)
 
-    async def _forward_mutation(self, send, spec, method, path, bearer, body):
+    async def _forward_mutation(self, send, spec, method, path, bearer, body, *, paid=False):
         r = None
         try:
             r = await asyncio.to_thread(self.upstream.mutate, method, path, bearer, body)
@@ -320,7 +370,9 @@ class DurableOwnerGateway(OwnerGateway):
             elif r.status in {400, 401, 403, 404, 405, 409, 413, 422}:
                 result, code = {"detail": "The Studio API refused this action."}, r.status
             elif r.status == spec.status:
-                result = _mutation_receipt(spec, await asyncio.to_thread(_response_object, r))
+                result = _mutation_receipt(spec, await asyncio.to_thread(_response_object, r), paid=paid)
+                if paid and result.get("owner_id") != self.hosted_owner_id:
+                    raise ValueError("unexpected hosted job owner")
                 code = r.status
             else:
                 raise ValueError("unknown upstream outcome")
