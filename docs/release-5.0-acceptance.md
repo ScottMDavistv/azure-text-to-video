@@ -238,6 +238,32 @@ one repeatable integrated offline rehearsal, not hosted wiring, authentic
 provider or identity proof, key-vault access, settlement, a rollout, or
 a browser change. The existing independent component and live gates remain.
 
+## Offline durable original-attempt journal (LV-13)
+
+The new private journal records one original shot intent against the frozen
+sequential plan and its unchanged parent hold. An atomic create-only intent
+fences the shared project and global budget rows, project seconds, parent
+and (when applicable) the prior verified successful shot. It does not spend,
+release or reserve anything again. A journaled intent without a proved
+acceptance remains unknown and never grants a submission right.
+
+The hosting adapter must independently authenticate observations and
+authorize recording. For an exact scope, intent, request and observed time,
+the journal uses separate create-only acceptance and terminal latches with
+conditional final writes. A request ID can bind to at most one original
+long-video attempt. Exact read-back verifies the latches and the binding.
+Missing, foreign, expired and ambiguous evidence cannot authorize retry,
+and a write with a lost acknowledgment is verified only from the exact
+durable rows. Terminal success or failure is immutable once recorded.
+
+Offline tests feed a journal-written original through the existing charge
+verifier and exercise an independently approved replacement after a proven
+failure. They have no live provider, worker queue, HTTP entry point or
+settlement identity. The production composition must authenticate the
+adapter, enforce the journal read-back before accepting a terminal attempt
+for settlement or publication, and handle cancellation and in-flight work.
+Cross-legacy settlement deduplication remains in the shared finance ledger.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
@@ -255,6 +281,7 @@ a browser change. The existing independent component and live gates remain.
 | **LV-10 / LV-10A: Clean repeat, rollback and recovery** (R55–86/R168.15/.16) | Fresh app infrastructure, exact artifacts and recovery while work is in flight | Document the retained Studio/Entra prerequisites. Bootstrap, preview and repeat without overwriting protected data. Restore old routing while newer work is fenced or drained by a compatible worker; no duplicate dispatch, lost job, spend, or export. Prove private recovery before any separately approved cleanup. Validate R55–R86 individually, including approved-target checks and least privilege, not just the happy path. | Planned. |
 | **LV-11: One paid multi-shot job** (R83/R168.16) | Real private export and per-shot Fal billing proof | Obtain separate prior approval for the exact plan and total cap. One allowed submission per approved shot, matched requests and settled charges within cap. Deliver the verified private MP4 for Scott to review without using the test client. | Planned. No standing spend authority. |
 | **LV-12: Offline API-to-export rehearsal** (R168.03–.06/.09–.11) | One real local HTTP-to-media chain and one ambiguous restart | Owner approves six 10-second fixtures; replay admits exactly six synthetic requests despite journal reloads. Exactly one 60-second MP4 is published and owner export matches the SHA-256 and range; nonowner gets no media. Without durable acceptance, reload makes no second submit, publishes nothing, and retains the hold. | Offline test app, local FFmpeg and fake services only; no hosted acceptance implied. |
+| **LV-13: Durable original worker-attempt journal** (R168.04–.07/.13) | One approved original in order and exact durable acceptance/terminal records | One winner in concurrent claims or observations, no additional reservation, correct request pairing, no changes past cutoff, and unknown result stays held through restart; existing accounting consumes a proven completed or failed terminal record once. | Offline controller and simulated storage; authenticated worker adapter, settled-source enforcement and cancellation still open. |
 
 Record each actual run with the test ID and name, exact source and image pins,
 UTC and local timestamp, setup, expected and actual result, pass/fail, and
