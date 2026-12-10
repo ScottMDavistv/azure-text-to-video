@@ -27,7 +27,7 @@ from project_access import Actor
 from project_models import Project, ProjectRole
 from project_store import add_membership, create_project
 from storage import PrivateOneClipWriter
-from test_one_clip_billing_source import event, source_for
+from test_one_clip_billing_source import created_for, event, source_for
 from test_one_clip_media import Container, Download, clip  # noqa: F401
 from test_project_draft_confirm import confirm_body
 
@@ -433,16 +433,13 @@ def test_prompt_to_verified_private_download(owner_app, clip, monkeypatch):
     assert (early.status_code, early.headers["cache-control"], early.content) == (200, "private, no-store", clip)
     assert a.jobs.rows == before_media
     from datetime import datetime, timedelta, timezone
-    from provider_submission_ledger import PARTITION as INTENT_PARTITION
-    from test_one_clip_billing_source import stamp
-    # Synthetic time facts match the captured fixture, not the wall clock.
-    a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
+
     settlement_env(monkeypatch)
     bill = {k: v for k, v in args.items() if k not in {"client", "media_session"}}
     bill["read_keys"] = ("offline-billing-key", "offline-requests-key")
     bill["pin"] = details["settlement_evidence"]
     bill["not_after"] = datetime.now(timezone.utc) + timedelta(minutes=10)
-    bill["source"] = source_for(args, wire.rid, [event(wire.rid)])
+    bill["source"] = source_for(args, wire.rid, [event(created_for(args), wire.rid)])
     with pytest.raises(OneClipHeld):
         settle_one_clip(**{**bill, "pin": {**bill["pin"], "request_id": str(uuid4())}})
     assert load(a.jobs, "global:fal")["spentCents"] == 0
@@ -451,7 +448,7 @@ def test_prompt_to_verified_private_download(owner_app, clip, monkeypatch):
         settle_one_clip(**bill)
     assert a.http.get(target + "/video", headers=a.headers).content == clip
     assert load(a.jobs, "global:fal")["spentCents"] == 0
-    bill["source"] = source_for(args, wire.rid, [event(wire.rid)])
+    bill["source"] = source_for(args, wire.rid, [event(created_for(args), wire.rid)])
     assert settle_one_clip(**bill)["status"] == "completed"
     assert load(a.jobs, duration_key(a.pid))["usedSeconds"] == 5
     assert load(a.jobs, "global:fal")["spentCents"] == 50
@@ -652,9 +649,8 @@ def test_pending_media_preserves_admin_gates_and_fails_on_drift(admin_app, clip,
 def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypatch, billed, expire):
     from contextlib import contextmanager
     from datetime import timedelta
-    from provider_submission_ledger import PARTITION as INTENT
     from studio_settlement_worker import execute
-    from test_one_clip_billing_source import NOW, stamp
+
 
     a = admin_app
     draft, _ = ready(a)
@@ -662,7 +658,7 @@ def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypat
     args, wire = worker(a, draft, clip, monkeypatch)
     approve(draft, monkeypatch)
     assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
-    a.jobs.rows[INTENT, jid]["createdAt"] = stamp(-61)
+
     settlement_env(monkeypatch)
     timeline = f"{a.admin}/jobs/{jid}/settlement"
     before = a.http.get(timeline, headers=a.headers)
@@ -683,7 +679,7 @@ def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypat
         assert ("studio-auto-settlement", jid) in a.jobs.rows
         return "fixture-billing:offline", "fixture-requests:offline"
 
-    source = source_for(args, wire.rid, [event(wire.rid)] if billed else [])
+    source = source_for(args, wire.rid, [event(created_for(args), wire.rid)] if billed else [])
     def capture_factory(**kw):
         assert (kw["pinned_request_id"], kw["billing_key"], kw["requests_key"]) == (
             wire.rid, "fixture-billing:offline", "fixture-requests:offline")
@@ -691,8 +687,9 @@ def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypat
         return source.captures
 
     monkeypatch.setattr("one_clip_settle_cli.captures_for", capture_factory)
-    deadline = NOW + timedelta(minutes=20)
-    options = {"clients": clients, "key_reader": keys, "clock": lambda: NOW}
+    now = created_for(args) + timedelta(seconds=71)
+    deadline = now + timedelta(minutes=20)
+    options = {"clients": clients, "key_reader": keys, "clock": lambda: now}
     assert execute(jid, a.pid, a.owner, deadline, **options) == "disabled"
     assert not calls
     monkeypatch.setenv("ENABLE_STUDIO_AUTO_SETTLEMENT", "true")
@@ -710,7 +707,7 @@ def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypat
     assert facts["can_verify_and_settle"] is False
     assert a.http.post(timeline, headers=a.headers, json={"request_id": wire.rid}).status_code == 403
     monkeypatch.setenv("ENABLE_STUDIO_ADMIN_SETTLEMENT", "true")
-    monkeypatch.setattr("studio_settlement_status._now", lambda: NOW)
+    monkeypatch.setattr("studio_settlement_status._now", lambda: now)
     assert a.http.post(timeline, headers={"Authorization": "Bearer member"},
                        json={"request_id": wire.rid}).status_code == 403
     if billed:
@@ -731,7 +728,7 @@ def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypat
         assert load(a.jobs, "global:fal")["reservedCents"] == 50
         if expire:
             from copy import deepcopy
-            at_boundary = NOW + timedelta(hours=1)
+            at_boundary = now + timedelta(hours=1)
             expired = at_boundary + timedelta(microseconds=1)
             monkeypatch.setattr("studio_settlement_status._now", lambda: at_boundary)
             assert a.http.get(timeline, headers=a.headers).json()["admin_check"] == "queued"
@@ -747,11 +744,11 @@ def test_dedicated_worker_feeds_scoped_admin_timeline(admin_app, clip, monkeypat
             assert calls == ["key-read", "billing-attempt"]
             assert [call[0] for call in wire.calls].count("POST") == 1
             return
-        source = source_for(args, wire.rid, [event(wire.rid)])
+        source = source_for(args, wire.rid, [event(created_for(args), wire.rid)])
         assert execute(jid, a.pid, a.owner, deadline, manual=True, **options) == "settled"
         assert execute(jid, a.pid, a.owner, deadline, manual=True, **options) == "already_claimed"
         assert calls == ["key-read", "billing-attempt"] * 2
-        monkeypatch.setattr("studio_settlement_status._now", lambda: NOW + timedelta(hours=2))
+        monkeypatch.setattr("studio_settlement_status._now", lambda: now + timedelta(hours=2))
         after = a.http.get(timeline, headers=a.headers).json()
         assert (after["ledger"], after["admin_check"], after["actual_cents"]) == ("committed", "finished", 50)
     assert len([call for call in wire.calls if call[0] == "POST"]) == 1
@@ -797,8 +794,7 @@ def test_owner_can_play_and_download_in_real_studio(admin_app, clip, monkeypatch
     from pathlib import Path
     import uvicorn
     from playwright.sync_api import expect, sync_playwright
-    from provider_submission_ledger import PARTITION as INTENT_PARTITION
-    from test_one_clip_billing_source import stamp
+
 
     a = admin_app
     frontend = Path(__file__).resolve().parents[2] / "frontend"
@@ -858,9 +854,9 @@ def test_owner_can_play_and_download_in_real_studio(admin_app, clip, monkeypatch
                             page.get_by_role("button", name="Retrieve private MP4").click()
                             expect(page.locator("video")).to_have_attribute("src", re.compile(r"^blob:"))
                             settlement_env(monkeypatch)
-                            a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
+
                             deps = {k: v for k, v in args.items() if k not in {"client", "media_session"}}
-                            deps.update(source=source_for(args, wire.rid, [event(wire.rid)]),
+                            deps.update(source=source_for(args, wire.rid, [event(created_for(args), wire.rid)]),
                                         read_keys=("offline-billing-key", "offline-requests-key"),
                                         pin={"request_id": wire.rid, "sha256": hashlib.sha256(clip).hexdigest(),
                                              "bytes": len(clip)},
@@ -920,7 +916,7 @@ def test_configured_render_preserves_old_hold(owner_app, tmp_path, monkeypatch, 
     import subprocess
     from datetime import datetime, timedelta, timezone
     from provider_submission_ledger import PARTITION as INTENT_PARTITION
-    from test_one_clip_billing_source import stamp
+
     from budget_limit_cli import configure_studio_limits, Blocked
     from one_clip_settle_cli import pilot_pin_check
 
@@ -982,7 +978,7 @@ def test_configured_render_preserves_old_hold(owner_app, tmp_path, monkeypatch, 
     posts = [x for x in wire.calls if x[0] == "POST"]
     assert len(posts) == 1 and posts[0][2]["json"]["duration"] == str(duration_s)
     assert a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["durationSeconds"] == duration_s
-    a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
+
 
     details = a.http.get(target, headers=a.headers).json()
     settlement_env(monkeypatch)
@@ -993,7 +989,7 @@ def test_configured_render_preserves_old_hold(owner_app, tmp_path, monkeypatch, 
     pin = {**bill["pin"], "job_id": draft["job_id"], "project_id": a.pid, "owner_id": a.owner}
     pilot_pin_check(draft["job_id"], a.pid, a.owner, {**bill, "studio": True}, pin)
     for seconds in (0, duration_s - 5, duration_s):
-        source = source_for(args, wire.rid, [event(wire.rid, quantity=seconds)])
+        source = source_for(args, wire.rid, [event(created_for(args), wire.rid, quantity=seconds)])
         source.require_success = True
         bill["source"] = source
         if seconds != duration_s:

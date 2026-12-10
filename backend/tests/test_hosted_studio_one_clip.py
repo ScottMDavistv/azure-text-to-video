@@ -16,8 +16,7 @@ from finance_controls import PARTITION, load
 from main import app
 from one_clip_receipts import settle_one_clip
 from paid_admission import duration_key
-from provider_submission_ledger import PARTITION as INTENT_PARTITION
-from test_one_clip_billing_source import event, source_for, stamp
+from test_one_clip_billing_source import created_for, event, source_for
 from test_one_clip_media import clip  # noqa: F401
 from test_project_draft_confirm import confirm_body
 from test_studio_one_clip import create, owner_app, settlement_env, worker  # noqa: F401
@@ -103,7 +102,7 @@ def test_one_hosted_paid_video_and_matching_settlement(hosted_app, clip, monkeyp
     assert process_one_clip_job(**args)["status"] == "awaiting_verified_charge"
     post, = [call for call in wire.calls if call[0] == "POST"]
     assert post[2]["json"]["duration"] == str(duration)
-    a.jobs.rows[INTENT_PARTITION, draft["job_id"]]["createdAt"] = stamp(-61)
+
 
     settlement_env(monkeypatch)
     monkeypatch.setenv("STUDIO_HOSTED_FAL_SETTLEMENT", "false")
@@ -121,7 +120,7 @@ def test_one_hosted_paid_video_and_matching_settlement(hosted_app, clip, monkeyp
     with pytest.raises(OneClipHeld):
         settle_one_clip(**bill)
     assert load(a.jobs, "global:fal")["spentCents"] == 0
-    bill["source"] = source_for(args, wire.rid, [event(wire.rid, quantity=duration)])
+    bill["source"] = source_for(args, wire.rid, [event(created_for(args), wire.rid, quantity=duration)])
     bill["source"].require_success = True
     with pytest.raises(OneClipHeld):
         settle_one_clip(**{**bill, "not_after": bill["not_after"] + timedelta(minutes=1)})
