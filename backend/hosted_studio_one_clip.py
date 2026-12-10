@@ -9,11 +9,10 @@ import os
 import re
 from uuid import UUID
 
-from duration_policy import WAN26_PROFILE, plan_request
+from duration_policy import STUDIO_DURATIONS, WAN26_PROFILE, plan_request
 
 TRANSPORT = "hosted-fal-v44"
 TRANSPORT_FIELD = "studioTransport"
-DURATION_SECONDS = 5
 FLAGS = {"api": "STUDIO_HOSTED_FAL_ENABLED", "worker": "STUDIO_HOSTED_FAL_WORKER",
          "settlement": "STUDIO_HOSTED_FAL_SETTLEMENT"}
 READS = "STUDIO_HOSTED_FAL_READS"
@@ -69,7 +68,20 @@ def is_hosted(job):
 
 
 def exact_plan(plan):
-    return plan == plan_request(WAN26_PROFILE, DURATION_SECONDS, studio=True)
+    return any(plan == plan_request(WAN26_PROFILE, duration, studio=True)
+               for duration in STUDIO_DURATIONS)
+
+
+def _approved_plan(env):
+    # Existing permits did not have a duration field and authorized only 5 s.
+    # A new permit must bind the exact provider duration and its exact price.
+    duration = env.get(PREFIX + "APPROVED_DURATION_SECONDS", "5")
+    cents = env.get(PREFIX + "APPROVED_CENTS")
+    for seconds in STUDIO_DURATIONS:
+        if duration == str(seconds):
+            plan = plan_request(WAN26_PROFILE, seconds, studio=True)
+            return plan if cents == str(plan.estimated_cents) else None
+    return None
 
 
 def _cutoff_time(env):
@@ -102,21 +114,20 @@ def approved_ids(job_id, project_id, owner_id, role, *, environ=None, now=None):
     env = os.environ if environ is None else environ
     when = datetime.now(timezone.utc) if now is None else now
     pinned_digest = env.get(PREFIX + "PROMPT_SHA256", "")
-    cost = plan_request(WAN26_PROFILE, DURATION_SECONDS, studio=True).estimated_cents
     return (role_enabled(role, env) and _binding(env, project_id, owner_id)
             and (role != "api" or allowed(project_id, owner_id, env))
             and _canonical(job_id) and job_id == env.get(PREFIX + "JOB_ID")
             and type(pinned_digest) is str and bool(SHA.fullmatch(pinned_digest))
-            and env.get(PREFIX + "APPROVED_CENTS") == str(cost)
+            and _approved_plan(env) is not None
             and _cutoff(env, when))
 
 
 def approved_cents(environ=None):
     env = os.environ if environ is None else environ
-    cents = plan_request(WAN26_PROFILE, DURATION_SECONDS, studio=True).estimated_cents
-    if env.get(PREFIX + "APPROVED_CENTS") != str(cents):
-        raise ValueError("Exact hosted clip price approval required")
-    return cents
+    plan = _approved_plan(env)
+    if plan is None:
+        raise ValueError("Exact hosted clip duration and price approval required")
+    return plan.estimated_cents
 
 
 def approved_row(job, role, *, environ=None, now=None):
@@ -129,10 +140,11 @@ def approved_row(job, role, *, environ=None, now=None):
         digest = sha256(prompt.encode("utf-8")).hexdigest() if type(prompt) is str else None
     except UnicodeError:
         return False
-    return (digest is not None and digest == env.get(PREFIX + "PROMPT_SHA256")
-            and job.get("promptSha256") == digest and job.get("profile") == WAN26_PROFILE
-            and type(job.get("durationSeconds")) is int and job["durationSeconds"] == DURATION_SECONDS
-            and type(job.get("estimatedCents")) is int and job["estimatedCents"] == approved_cents(env))
+    plan = _approved_plan(env)
+    return (plan is not None and digest is not None and digest == env.get(PREFIX + "PROMPT_SHA256")
+            and job.get("promptSha256") == digest and job.get("profile") == plan.profile_id
+            and type(job.get("durationSeconds")) is int and job["durationSeconds"] == plan.total_seconds
+            and type(job.get("estimatedCents")) is int and job["estimatedCents"] == plan.estimated_cents)
 
 
 def subprocess_row_allowed(job, role, *, environ=None):

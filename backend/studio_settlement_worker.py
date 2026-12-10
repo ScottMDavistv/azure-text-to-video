@@ -51,7 +51,10 @@ def _production_clients():
                 yield table, writer, session, authorize
 
 
-def execute(job_id, project_id, owner_id, not_after, *, manual=False, clients=_production_clients,
+import job_timeline as timeline
+
+
+def _execute(job_id, project_id, owner_id, not_after, *, manual=False, clients=_production_clients,
             key_reader=read_settlement_keys, settle_job=settle, clock=_now):
     if type(manual) is not bool:
         return "disabled"
@@ -122,6 +125,27 @@ def execute(job_id, project_id, owner_id, not_after, *, manual=False, clients=_p
         return "not_ready"
 
 
+def execute(job_id, project_id, owner_id, not_after, *, manual=False, clients=_production_clients,
+            key_reader=read_settlement_keys, settle_job=settle, clock=_now):
+    with timeline.worker_attempt(_SETTLEMENT_CHANNEL.get(), "settlement", job_id):
+        timeline.mark("settlement", "started")
+        result = _execute(job_id, project_id, owner_id, not_after, manual=manual, clients=clients,
+                          key_reader=key_reader, settle_job=settle_job, clock=clock)
+        if result == "settled":
+            timeline.mark("settlement", "settled")
+            timeline.mark("job", "completed")
+        elif result in {"outcome_unconfirmed", "claim_unconfirmed"}:
+            timeline.mark("settlement", "unknown", reason="outcome_unconfirmed")
+        else:
+            reason = "already_claimed" if result == "already_claimed" else "worker_hold"
+            timeline.mark("settlement", "held", reason=reason)
+        return result
+
+
+from contextvars import ContextVar
+_SETTLEMENT_CHANNEL = ContextVar("settlement_timeline_channel", default=None)
+
+
 def scan_approved(not_after, *, run=execute):
     """Single scheduled tick, restricted to the configured approved Studio job."""
     ids = tuple(os.getenv(key) for key in (
@@ -186,13 +210,17 @@ def main(argv=None):
         if receipt is None:
             return _report("not_ready")
         try:
-            with _quiet():
-                if args.watch_approved:
-                    status = watch_approved(cutoff)
-                elif args.scan_approved:
-                    status = scan_approved(cutoff)
-                else:
-                    status = execute(*ids, cutoff, manual=args.admin_request)
+            with timeline.worker_channel() as channel, _quiet():
+                token = _SETTLEMENT_CHANNEL.set(channel)
+                try:
+                    if args.watch_approved:
+                        status = watch_approved(cutoff)
+                    elif args.scan_approved:
+                        status = scan_approved(cutoff)
+                    else:
+                        status = execute(*ids, cutoff, manual=args.admin_request)
+                finally:
+                    _SETTLEMENT_CHANNEL.reset(token)
         except Exception:
             status = "not_ready"
         _emit(json.dumps({"status": status}), receipt)

@@ -42,6 +42,8 @@ class OneClipRequest(BaseModel):
     operation_id: str = Field(pattern=UUID_PATTERN)
 
 
+from job_timeline import bind_job
+
 def intake_enabled():
     return journey_enabled() and os.getenv("ENABLE_ONE_CLIP_INTAKE", "").lower() == "true"
 
@@ -113,6 +115,7 @@ def create_one_clip_job(project_id: UUID, request: OneClipRequest,
             if any(prior.get(key) != job[key] for key in JOB_FIELDS):
                 raise HTTPException(409, "Operation conflicts with stored job") from None
             job = prior
+        bind_job(job_id)
         ensure_reservation(table, pid, job_id)
         return {"job_id": job_id, "status": job["status"], "profile": PROFILE,
                 "reserved_cents": PROFILE_COST_CENTS, "currency": "USD"}

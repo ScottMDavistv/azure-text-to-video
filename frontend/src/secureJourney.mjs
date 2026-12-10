@@ -3,9 +3,29 @@
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const STATES = new Set(['draft', 'created', 'queued', 'processing', 'completed', 'failed', 'cancelled'])
 const HISTORY_SIZE = 25
+export const RECENT_HISTORY_WINDOW = HISTORY_SIZE + 1
+const RECENT_CURSOR = /^[A-Za-z0-9_-]{1,2048}$/
+const RECENT_TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z$/
+const RECENT_RANK = /^(?:[0-9]{20}|n)-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
+export function recentJobRank(job) {
+  return (job.created_at === null ? 'n' : job.created_at.replace(/[^0-9]/g, '')) + '-' + job.job_id
+}
+function compareRecentRanks(a, b) {
+  if (a[0] === 'n' && b[0] !== 'n') return 1
+  if (b[0] === 'n' && a[0] !== 'n') return -1
+  return a === b ? 0 : (a > b ? -1 : 1)
+}
+export function mergeRecentJobs(previous, candidates) {
+  const unique = new Map(previous.map(job => [job.job_id, job]))
+  for (const job of candidates) unique.set(job.job_id, job)
+  return [...unique.values()].sort((a, b) => compareRecentRanks(recentJobRank(a), recentJobRank(b)))
+    .slice(0, RECENT_HISTORY_WINDOW)
+}
+
 export const PAID_ONE_CLIP_PROFILE = 'wan26-single-5s-720p-v1'
-const HOSTED_DURATION_S = 5
-const HOSTED_ESTIMATE_CENTS = 50
+export const PAID_CLIP_DURATIONS = Object.freeze([5, 10, 15])
+const clipCents = seconds => seconds * 10
+const LEGACY_HOSTED_CLIP = Object.freeze({ duration_s: 5, estimated_cents: 50 })
 const LIMIT_KEYS = ['project_id', 'project_limit_cents', 'project_available_cents',
   'global_available_cents', 'available_cents', 'duration_limit_s',
   'remaining_duration_s', 'paid_path_enabled']
@@ -15,6 +35,40 @@ const nonnegativeBounded = value => Number.isSafeInteger(value) && value >= 0 &&
 const safeDescription = value => typeof value === 'string' && value.length > 0 &&
   value.length <= 240 && value === value.trim() && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)
 
+// A confirmed absence of the optional capability route means the older
+// hosted API or gateway. It still permits only the original 5-second clip.
+export function hostedPaidOptions(limits) {
+  if (limits?.paid_path_enabled !== true || !nonnegativeBounded(limits.available_cents) ||
+      !nonnegativeBounded(limits.remaining_duration_s)) return []
+  const choices = limits.paid_clip_options === undefined ? [LEGACY_HOSTED_CLIP] : limits.paid_clip_options
+  if (!Array.isArray(choices)) return []
+  return choices.filter(option => option && PAID_CLIP_DURATIONS.includes(option.duration_s) &&
+    option.estimated_cents === clipCents(option.duration_s) &&
+    option.estimated_cents <= limits.available_cents && option.duration_s <= limits.remaining_duration_s)
+}
+
+function validateHostedPaidLimits(data, id) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new VideoApiError(502, 'Hosted clip choices could not be verified.')
+  }
+  const { paid_clip_options: options, ...rest } = data
+  const limits = validateProjectLimits(rest, id)
+  const expected = limits.paid_path_enabled
+    ? PAID_CLIP_DURATIONS.map(duration_s => ({ duration_s, estimated_cents: clipCents(duration_s) }))
+      .filter(option => option.estimated_cents <= limits.available_cents &&
+        option.duration_s <= limits.remaining_duration_s)
+    : []
+  if (!Array.isArray(options) || options.length !== expected.length ||
+      (limits.paid_path_enabled && expected.length === 0) ||
+      options.some((option, index) => !option || typeof option !== 'object' ||
+        Object.keys(option).length !== 2 ||
+        option.duration_s !== expected[index].duration_s ||
+        option.estimated_cents !== expected[index].estimated_cents)) {
+    throw new VideoApiError(502, 'Hosted clip choices could not be verified.')
+  }
+  return { ...limits, paid_clip_options: expected }
+}
+
 // A reopened job is eligible for a separate explicit prepare click, not an
 // authorization. The API still enforces the exact job permit and ledgers.
 export function hostedQueueEligible(job, project, limits) {
@@ -22,12 +76,10 @@ export function hostedQueueEligible(job, project, limits) {
     canonicalUuid(project.id) && canonicalUuid(project.owner_id) &&
     job.owner_id === project.owner_id && limits.project_id === project.id &&
     job.status === 'created' && job.profile === PAID_ONE_CLIP_PROFILE &&
-    job.duration_s === HOSTED_DURATION_S && job.estimated_cents === HOSTED_ESTIMATE_CENTS &&
     typeof job.prompt_sha256 === 'string' && /^[0-9a-f]{64}$/.test(job.prompt_sha256) &&
     Number.isSafeInteger(job.draft_version) && job.draft_version >= 1 &&
-    limits.paid_path_enabled === true && nonnegativeBounded(limits.available_cents) &&
-    limits.available_cents >= HOSTED_ESTIMATE_CENTS && nonnegativeBounded(limits.remaining_duration_s) &&
-    limits.remaining_duration_s >= HOSTED_DURATION_S
+    hostedPaidOptions(limits).some(option => option.duration_s === job.duration_s &&
+      option.estimated_cents === job.estimated_cents)
 }
 
 function hostedQueueKey(projectId, jobId) {
@@ -283,10 +335,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     return { owner_id: row.owner_id, duration_s: row.duration_s, estimated_cents: row.estimated_cents, actual_cents: row.actual_cents }
   }
-  async function history(projectId, signal, after, admin) {
-    const cursor = after === null ? '' : validateProjectId(after)
-    const prefix = admin ? adminPath(projectId) : path(projectId)
-    const result = await request(prefix + (cursor ? '?after=' + cursor : ''), { signal, interactive: false })
+  function validateHistoryPage(result, cursor, admin) {
     if (!result || !Array.isArray(result.jobs) || result.jobs.length > HISTORY_SIZE) {
       throw new VideoApiError(502, 'Unexpected job history response.')
     }
@@ -308,6 +357,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       throw new VideoApiError(502, 'Unexpected job history response.')
     }
     return { jobs, next_after: result.next_after }
+  }
+  async function history(projectId, signal, after, admin) {
+    const cursor = after === null ? '' : validateProjectId(after)
+    const prefix = admin ? adminPath(projectId) : path(projectId)
+    const result = await request(prefix + (cursor ? '?after=' + cursor : ''), { signal, interactive: false })
+    return validateHistoryPage(result, cursor, admin)
   }
 
   return {
@@ -336,8 +391,67 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const id = validateProjectId(projectId)
       return validateProjectLimits(await request('/projects/' + id + '/limits', { signal, interactive: false }), id)
     },
+    async hostedProjectLimits(projectId, signal) {
+      const id = validateProjectId(projectId)
+      const options = { signal, interactive: false }
+      try {
+        return validateHostedPaidLimits(await request('/projects/' + id + '/paid-limits', options), id)
+      } catch (error) {
+        if (!(error instanceof VideoApiError) || error.status !== 404) throw error
+        const limits = validateProjectLimits(await request('/projects/' + id + '/limits', options), id)
+        return { ...limits, paid_clip_options: hostedPaidOptions(limits) }
+      }
+    },
     async myJobs(projectId, signal, after = null) {
       return history(projectId, signal, after, false)
+    },
+    async recentMyJobs(projectId, signal, before = null, resume = null) {
+      if ((before !== null && !RECENT_RANK.test(before)) ||
+          (resume !== null && !RECENT_CURSOR.test(resume))) {
+        throw new VideoApiError(400, 'Invalid job history cursor.')
+      }
+      const query = '?history=recent' + (before === null ? '' : '&before=' + before) +
+        (resume === null ? '' : '&resume=' + resume)
+      const firstPage = before === null && resume === null
+      let result
+      try {
+        result = await request(path(projectId) + query, { signal, interactive: false })
+      } catch (error) {
+        // The shipped gateway rejects the new query with 400. Only an initial
+        // read can fall back; authorization and availability errors propagate.
+        if (!firstPage || !(error instanceof VideoApiError) || error.status !== 400) throw error
+        signal?.throwIfAborted()
+        return history(projectId, signal, null, false)
+      }
+      // The shipped API may ignore the new query and return its original
+      // two-field page. Never reinterpret a recent continuation as a UUID.
+      if (firstPage && result && Object.keys(result).length === 2 &&
+          Object.hasOwn(result, 'jobs') && Object.hasOwn(result, 'next_after')) {
+        return validateHistoryPage(result, '', false)
+      }
+      const invalid = () => new VideoApiError(502, 'Unexpected job history response.')
+      if (!Array.isArray(result?.jobs) || result.jobs.length > RECENT_HISTORY_WINDOW ||
+          (result.next_scan !== null && (typeof result.next_scan !== 'string' ||
+            !RECENT_CURSOR.test(result.next_scan) || result.next_scan === resume))) {
+        throw invalid()
+      }
+      let boundary = before
+      const seen = new Set()
+      const jobs = result.jobs.map(row => {
+        if (!row || !canonicalUuid(row.job_id) || seen.has(row.job_id) ||
+            !STATES.has(row.status) || row.status === 'draft' ||
+            !(row.created_at === null || (typeof row.created_at === 'string' &&
+              RECENT_TIME.test(row.created_at) && Number.isFinite(Date.parse(row.created_at))))) {
+          throw invalid()
+        }
+        const item = { job_id: row.job_id, status: row.status, created_at: row.created_at }
+        const key = recentJobRank(item)
+        if (boundary !== null && compareRecentRanks(key, boundary) <= 0) throw invalid()
+        boundary = key
+        seen.add(item.job_id)
+        return item
+      })
+      return { jobs, next_scan: result.next_scan }
     },
     async adminAccess(projectId, signal) {
       const result = await request('/projects/' + validateProjectId(projectId) + '/studio-admin/access',
@@ -420,10 +534,10 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     async submit(projectId, prompt, signal, operationId, { recovery = false, confirmDuplicate = false, durationSeconds = 5, hostedPaid = false } = {}) {
       if (typeof prompt !== 'string' || prompt.trim().length < 1 ||
           prompt.length > 2000) throw new VideoApiError(422, 'Enter 1–2,000 characters.')
-      if (hostedPaid && (studioOneClip || durationSeconds !== 5 || confirmDuplicate)) {
-        throw new VideoApiError(422, 'Hosted paid Studio supports one 5-second clip.')
+      if (hostedPaid && (studioOneClip || !PAID_CLIP_DURATIONS.includes(durationSeconds) || confirmDuplicate)) {
+        throw new VideoApiError(422, 'Hosted paid Studio requires one supported clip without a duplicate override.')
       }
-      if (studioOneClip && ![5, 10, 15].includes(durationSeconds)) {
+      if (studioOneClip && !PAID_CLIP_DURATIONS.includes(durationSeconds)) {
         throw new VideoApiError(422, 'Choose a duration supported by the model.')
       }
       const operation = operationId === undefined ? undefined : validateProjectId(operationId)
@@ -440,7 +554,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         }))
         if (!recovery) validateDraft(job)
         if ((studioOneClip || hostedPaid) && (job.profile !== PAID_ONE_CLIP_PROFILE ||
-            job.duration_s !== durationSeconds || !Number.isSafeInteger(job.estimated_cents) || job.estimated_cents < 1)) {
+            job.duration_s !== durationSeconds || !Number.isSafeInteger(job.estimated_cents) ||
+            job.estimated_cents < 1 || (hostedPaid && job.estimated_cents !== clipCents(durationSeconds)))) {
           throw new VideoApiError(502, 'The paid profile or estimate did not match.')
         }
         // A recovery replay is matched on the server by the immutable creation
@@ -514,8 +629,8 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       }
       return result
     },
-    async status(projectId, jobId, signal) {
-      const job = validateJob(await request(path(projectId, jobId), { signal }))
+    async status(projectId, jobId, signal, interactive = true) {
+      const job = validateJob(await request(path(projectId, jobId), { signal, interactive }))
       if (job.job_id !== validateProjectId(jobId)) {
         throw new VideoApiError(502, 'Job response does not match the requested job.')
       }

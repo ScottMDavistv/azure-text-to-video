@@ -10,8 +10,9 @@ start a job, switch a route, reopen intake, or authorize cutover.
   identities, fixtures and endpoints did during the approved window.
 * ``verify_cutover_readiness`` is the only path toward a current decision. It
   requires a verified historical record plus an independently captured,
-  read-only control-plane snapshot no more than 120 seconds old at decision
-  time, bound to that same history and to the owner-approved intended state.
+  read-only control-plane snapshot whose oldest contributing read is no more
+  than 120 seconds old at decision time, bound to that same history and to
+  the owner-approved intended state.
   A consistent snapshot shows the security-relevant state has not drifted; it
   is never represented as new proof of any data-plane result.
 
@@ -28,7 +29,7 @@ Historical age / reuse policy (explicit, not an extension of the 120 s rule):
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
@@ -55,7 +56,7 @@ import v43_stage3_sources as src  # noqa: E402
 
 HISTORY_SCHEMA = "v43.stage3.history/1"
 INTENDED_SCHEMA = "v43.stage3.intended/1"
-SNAPSHOT_SCHEMA = "v43.stage3.readiness-snapshot/1"
+SNAPSHOT_SCHEMA = "v43.stage3.readiness-snapshot/2"
 VERIFIED = "HISTORICAL_EXECUTION_PROOF_VERIFIED"
 HOLD = "HOLD"
 # The current-readiness bound. Deliberately the same value as the original
@@ -456,8 +457,8 @@ def verify_cutover_readiness(history_raw, intended_raw, snapshot_raw, *, now):
         raise RestoreHeld("owner-approved historical reuse period has ended")
 
     snap = _object(snapshot_raw)
-    if set(snap) != {"schema", "source", "dataPlaneObserved", "capturedAtUtc", "historySha256",
-                     "intendedSha256", "planSha256", "scheduleSha256", "batch", "state"}:
+    if set(snap) != {"schema", "source", "dataPlaneObserved", "capturedAtUtc", "sectionObservedAtUtc",
+                     "historySha256", "intendedSha256", "planSha256", "scheduleSha256", "batch", "state"}:
         raise RestoreHeld("readiness snapshot has unexpected or missing fields")
     if (snap["schema"] != SNAPSHOT_SCHEMA or snap["source"] != "arm-readonly" or
             snap["dataPlaneObserved"] is not False):
@@ -469,8 +470,17 @@ def verify_cutover_readiness(history_raw, intended_raw, snapshot_raw, *, now):
     captured = _at(snap["capturedAtUtc"])
     if captured > now:
         raise RestoreHeld("readiness snapshot is from the future")
-    if now - captured > READINESS_MAX_AGE:
-        raise RestoreHeld("readiness snapshot is older than 120 seconds at decision")
+    section_times = snap["sectionObservedAtUtc"]
+    if type(section_times) is not dict or set(section_times) != set(_SECTIONS):
+        raise RestoreHeld("readiness snapshot is missing a section observation timestamp")
+    observations = [_at(section_times[section]) for section in _SECTIONS]
+    oldest = min(observations)
+    if max(observations) > captured:
+        raise RestoreHeld("readiness observation is after snapshot completion")
+    if oldest <= _at(history.get("lastObservationUtc")):
+        raise RestoreHeld("readiness observation is not newer than the historical batch")
+    if now - oldest > READINESS_MAX_AGE:
+        raise RestoreHeld("oldest readiness observation is older than 120 seconds at decision")
 
     state = snap["state"]
     if type(state) is not dict or set(state) != set(_SECTIONS):
@@ -481,7 +491,9 @@ def verify_cutover_readiness(history_raw, intended_raw, snapshot_raw, *, now):
         raise RestoreHeld("drift could not be ruled out in: " + ", ".join(drift))
     return {"status": "cutover_readiness_snapshot_consistent", "historySha256": history_sha,
             "snapshotSha256": hashlib.sha256(snapshot_raw).hexdigest(),
-            "snapshotAgeSeconds": _micro_seconds(now - captured),
+            "oldestReadAtUtc": _stamp(oldest), "snapshotCapturedAtUtc": _stamp(captured),
+            "snapshotAgeSeconds": _micro_seconds(now - oldest),
+            "freshnessAppliesTo": "oldest-current-control-plane-read",
             "dataPlaneProofRenewed": False, "cutoverAuthorized": False}
 
 
@@ -541,6 +553,7 @@ def _sanitize_main(a):
 
 def main(argv=None):
     import argparse
+    from pathlib import Path
     p = argparse.ArgumentParser(prog="python -B -m v43_stage3_history",
                                 description="Offline historical Stage 3 verification (no Azure calls). "
                                             "Supported: " + SUPPORTED_COMMAND)
@@ -558,9 +571,27 @@ def main(argv=None):
     s.add_argument("--resource-id", default="")
     s.add_argument("--from-utc")
     s.add_argument("--to-utc")
+    r = sub.add_parser("readiness", help="compare saved read-only state at the current UTC decision time")
+    for name in ("history", "intended", "snapshot"):
+        r.add_argument(name, type=Path)
     a = p.parse_args(argv)
     if a.command == "sanitize":
         return _sanitize_main(a)
+    if a.command == "readiness":
+        try:
+            raw = []
+            for path in (a.history, a.intended, a.snapshot):
+                with path.open("rb") as stream:
+                    raw.append(stream.read(512 * 1024 + 1))
+            if any(len(item) > 512 * 1024 for item in raw):
+                raise RestoreHeld("readiness input exceeds the size limit")
+            result = verify_cutover_readiness(*raw, now=datetime.now(timezone.utc))
+        except (OSError, RestoreHeld) as exc:
+            reason = str(exc) if isinstance(exc, RestoreHeld) else "could not read readiness input"
+            print(json.dumps({"verdict": HOLD, "reason": reason, "cutoverAuthorized": False}))
+            return 2
+        print(json.dumps(result, indent=1, sort_keys=True))
+        return 0
     saved = load_saved_batch(a.evidence_dir, journal_dir=a.journal_dir, staged_verified=a.staged_verified,
                              execution_gets_dir=a.execution_gets_dir, execution_lists_dir=a.execution_lists_dir,
                              replica_lists_dir=a.replica_lists_dir, job_write_logs_dir=a.job_write_logs_dir,

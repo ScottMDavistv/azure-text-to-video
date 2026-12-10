@@ -9,6 +9,11 @@ from dataclasses import dataclass
 
 UUID_RE = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _UUID_ONLY = re.compile(UUID_RE + r"\Z")
+# Exactly these fields, in this order, on the owner-bound job-list GET only.
+RECENT_QUERY_BYTES = 2140
+_RECENT_JOB_QUERY = re.compile(
+    rf"history=recent(?:&before=(?:[0-9]{{20}}|n)-{UUID_RE})?(?:&resume=[A-Za-z0-9_-]{{1,2048}})?\Z"
+)
 
 
 @dataclass(frozen=True)
@@ -17,7 +22,7 @@ class Route:
     pattern: re.Pattern
     project_bound: bool   # the path carries a project ID that must be the bound one
     kind: str             # "json" or "video"
-    query: str | None     # the only query parameter allowed, if any
+    query: str | None     # legacy one-parameter contract, if any
 
 
 ROUTES = (
@@ -60,7 +65,8 @@ def match(method, path, query, *, read_routes=ROUTES):
             if route.query is None:
                 raise RouteRefused(400, "query not allowed")
             name, sep, value = query.partition("=")
-            if name != route.query or not sep or not _UUID_ONLY.match(value):
+            recent_list = route.name == "job-list" and _RECENT_JOB_QUERY.fullmatch(query)
+            if not recent_list and (name != route.query or not sep or not _UUID_ONLY.match(value)):
                 raise RouteRefused(400, "query not allowed")
         project = found.groupdict().get("project")
         return route, project

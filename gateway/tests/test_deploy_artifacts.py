@@ -75,6 +75,7 @@ def test_add_cycle_fresh_read_recheck_and_verify():
     assert rp.check_unchanged(add, BASE)["unchanged"] is True
     out = rp.verify_added(add, _now(add["result"]))
     assert out["matchesPlan"] is True and out["entryPresentOnce"] is True
+    assert out["orderMatchesPlan"] is True and out["observedOrderSha256"] == out["resultSha256"]
     assert out["exclusivityProven"] is False and "sole writer" in out["exclusivity"]
 
 
@@ -93,12 +94,33 @@ def test_add_stops_on_pre_write_drift(spa):
     [LOCAL, CODESPACE, OTHER],                                  # entry not there
     [LOCAL, CODESPACE, rp.NEW_REDIRECT],                        # unrelated entry lost
     [LOCAL, CODESPACE, OTHER, rp.NEW_REDIRECT, ADDED_LATER],    # extra entry
-    [CODESPACE, LOCAL, OTHER, rp.NEW_REDIRECT],                 # order changed
+    [LOCAL, CODESPACE, OTHER, rp.NEW_REDIRECT + "/"],           # host variant, not the exact entry
 ])
 def test_add_stops_on_post_write_mismatch(spa):
     add = rp.plan_add(BASE, WRITER)
     with pytest.raises(rp.PreviewRefused, match="does not equal the planned result"):
         rp.verify_added(add, _now(spa))
+
+
+def test_post_patch_order_only_can_differ_in_both_directions():
+    add = rp.plan_add(BASE, WRITER)
+    graph_add = _now([rp.NEW_REDIRECT, LOCAL, CODESPACE, OTHER])
+    added = rp.verify_added(add, graph_add)
+    assert added["matchesPlan"] and added["entryPresentOnce"] and not added["orderMatchesPlan"]
+    assert added["resultSha256"] == add["resultSha256"]
+    assert added["observedOrderSha256"] == rp._list_digest(graph_add["spa"]) != added["resultSha256"]
+    removed_plan = rp.plan_remove(add, SHA, _now(graph_add["spa"] + [ADDED_LATER]), WRITER)
+    assert removed_plan["patchBody"]["spa"]["redirectUris"] == BASE["spa"] + [ADDED_LATER]
+    removed = rp.verify_removed(add, SHA, removed_plan, _now([ADDED_LATER, *BASE["spa"]]))
+    assert removed["matchesPlan"] and removed["entryAbsent"] and not removed["orderMatchesPlan"]
+    assert not removed["exclusivityProven"]
+    # Duplicate URLs, a different registration and URI spelling changes still stop.
+    with pytest.raises(rp.PreviewRefused, match="duplicates"):
+        rp.verify_added(add, _now(graph_add["spa"] + [OTHER]))
+    with pytest.raises(rp.PreviewRefused, match="not the Studio SPA"):
+        rp.verify_added(add, {**graph_add, "appId": "another-app"})
+    with pytest.raises(rp.PreviewRefused, match="does not equal"):
+        rp.verify_removed(add, SHA, removed_plan, _now([*BASE["spa"], ADDED_LATER + "/"]))
 
 
 def test_a_matching_post_write_read_cannot_establish_exclusivity():
@@ -159,7 +181,7 @@ def test_removal_stops_on_pre_write_drift_and_post_write_mismatch():
     plan = rp.plan_remove(add, SHA, now, WRITER)
     with pytest.raises(rp.PreviewRefused, match="changed since the plan"):
         rp.check_unchanged(plan, _now(now["spa"] + [ADDED_LATER]))
-    for after in (now["spa"], [LOCAL, CODESPACE, OTHER, ADDED_LATER], [CODESPACE, LOCAL, OTHER]):
+    for after in (now["spa"], [LOCAL, CODESPACE, OTHER, ADDED_LATER]):
         with pytest.raises(rp.PreviewRefused, match="planned result"):
             rp.verify_removed(add, SHA, plan, _now(after))
     with pytest.raises(rp.PreviewRefused, match="pre-window"):
@@ -359,10 +381,11 @@ def preflight(approval=APPROVAL, template=TEMPLATE_SHA, params=PARAMS, account=A
                         whatif() if plan is None else plan, NOW)
 
 
-def verify(record, template=TEMPLATE_SHA, params=PARAMS, account=ACCOUNT, dep=None, ops=None, shown=None):
+def verify(record, template=TEMPLATE_SHA, params=PARAMS, account=ACCOUNT, dep=None, ops=None, shown=None,
+           accepted_ok=None):
     return lc.verify_created(APPROVAL, APPROVAL_SHA, record, template, params, account,
                              deployment() if dep is None else dep, operations() if ops is None else ops,
-                             show() if shown is None else shown)
+                             show() if shown is None else shown, accepted_ok=accepted_ok)
 
 
 def predelete_(approval_sha, record, receipt, account, shown, writer=DEL_WRITER):
@@ -621,6 +644,52 @@ def test_verify_created_needs_the_approved_deployment_to_have_created_the_app(kw
         verify(record, **kwargs)
 
 
+def _environment_operation(kind="Read", state="Succeeded", code="OK", environment=ENV_ID):
+    return {"properties": {"targetResource": {"id": environment}, "provisioningOperation": kind,
+                           "provisioningState": state, "statusCode": code}}
+
+
+def test_scoped_environment_read_can_be_observed_without_allowing_any_other_operation():
+    record = preflight()
+    receipt = verify(record, ops=[_environment_operation(), *operations()])
+    assert receipt["creationEvidence"] == "arm-created-201"
+    assert receipt["approvedEnvironmentReads"] == 1
+    for operation in (_environment_operation("Create"), _environment_operation(state="Failed"),
+                      _environment_operation(code="Created"), _environment_operation(environment=APP_ID + "/other"),
+                      {"properties": {"provisioningOperation": "Delete", "provisioningState": "Succeeded"}}):
+        with pytest.raises(lc.Stop, match="other than the approved app"):
+            verify(record, ops=operations() + [operation])
+    with pytest.raises(lc.Stop, match="more than one approved environment read"):
+        verify(record, ops=operations() + [_environment_operation(), _environment_operation()])
+
+
+def test_ambiguous_create_ok_can_only_be_accepted_with_a_bound_separate_owner_decision():
+    record = preflight()
+    dep, ops, shown = deployment(), [_environment_operation(), *operations(code="OK")], show()
+    binding = lc._acceptance_binding(APPROVAL_SHA, record, dep, ops, shown)
+    with pytest.raises(lc.Stop, match="200 is ambiguous"):
+        verify(record, dep=dep, ops=ops, shown=shown)
+    accepted = {**binding, "soleWriter": WRITER, "continuousExclusivity": True, "ownerDecisionRef": "synthetic-record"}
+    receipt = verify(record, dep=dep, ops=ops, shown=shown, accepted_ok=accepted)
+    assert receipt["creationEvidence"] == "owner-accepted-200"
+    assert receipt["armStatusCode"] == "OK" and receipt["acceptedOkCanonicalSha256"] == lc._digest(accepted)
+    for key in binding:
+        with pytest.raises(lc.Stop, match="exact 200 captures"):
+            verify(record, dep=dep, ops=ops, shown=shown, accepted_ok={**accepted, key: "different"})
+    with pytest.raises(lc.Stop, match="decision reference"):
+        verify(record, dep=dep, ops=ops, shown=shown, accepted_ok={**accepted, "ownerDecisionRef": " "})
+    with pytest.raises(lc.Stop, match="continuous"):
+        verify(record, dep=dep, ops=ops, shown=shown, accepted_ok={**accepted, "continuousExclusivity": False})
+    with pytest.raises(lc.Stop, match="sole writer"):
+        verify(record, dep=dep, ops=ops, shown=shown, accepted_ok={**accepted, "soleWriter": ""})
+    with pytest.raises(lc.Stop, match="restricted to the observed"):
+        verify(record, dep=dep, shown=shown, accepted_ok=accepted)
+    changed = show(systemData={"createdAt": "2026-12-08T01:02:28Z"})
+    accepted_early = {**accepted, "showSha256": lc._digest(changed)}
+    with pytest.raises(lc.Stop, match="strictly within"):
+        verify(record, dep=dep, ops=ops, shown=changed, accepted_ok=accepted_early)
+
+
 @pytest.mark.parametrize("dep,shown", [
     (deployment(), show(systemData={"createdAt": "2026-12-08T01:03:07"})),                     # no zone = UTC
     (deployment(params={**PARAMS["parameters"], "location": {"value": "eastus"}}), show()),   # defaulted location
@@ -701,6 +770,19 @@ def test_lifecycle_cli_anchors_every_input_and_never_crashes(tmp_path, capsys):
     d, o, s = write("dep.json", dep), write("ops.json", operations()), write("show.json", shown)
     assert lc.main(["verify-created", a, a_sha, rec, r_sha, str(template), p, acct, d, o, s]) == 0
     rcp = write("receipt.json", json.loads(capsys.readouterr().out))
+    ok_ops = [_environment_operation(), *operations(code="OK")]
+    ok_ops_path = write("ok-ops.json", ok_ops)
+    ok_inputs = [a, a_sha, rec, r_sha, str(template), p, acct, d, ok_ops_path, s]
+    assert lc.main(["verify-created", *ok_inputs]) == 2
+    assert "200 is ambiguous" in capsys.readouterr().err
+    binding = lc._acceptance_binding(a_sha, json.loads(Path(rec).read_text()), dep, ok_ops, shown)
+    decision = write("accepted-ok.json", {**binding, "soleWriter": WRITER, "continuousExclusivity": True,
+                                         "ownerDecisionRef": "synthetic approval"})
+    decision_sha = lc._file_sha256(decision)
+    assert lc.main(["verify-created-accepted-ok", *ok_inputs, decision, "0" * 64]) == 2
+    assert "owner acceptance does not match its recorded SHA-256" in capsys.readouterr().err
+    assert lc.main(["verify-created-accepted-ok", *ok_inputs, decision, decision_sha]) == 0
+    assert json.loads(capsys.readouterr().out)["creationEvidence"] == "owner-accepted-200"
     plan = write("addplan.json", rp.plan_add(BASE, WRITER))
     assert lc.main(["check-origin", a, a_sha, rec, r_sha, rcp, lc._file_sha256(rcp), plan, lc._file_sha256(plan),
                     acct, s]) == 0

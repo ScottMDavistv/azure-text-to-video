@@ -32,6 +32,18 @@ test('brand terms, mixed-case names and short tokens are never flagged', () => {
   assert.ok(!flagged.includes('ok'))
 })
 
+test('R29 approved project vocabulary distinguishes an intentional brand spelling from typos', () => {
+  const prompt = 'A slow camra pan acros a gray cube for Starvng Man Design'
+  assert.ok(suggestSpelling(prompt).some(item => item.word === 'Starvng'))
+  const suggestions = suggestSpelling(prompt, { brandTerms: ['Starvng Man Design'] })
+  assert.ok(!suggestions.some(item => item.word === 'Starvng'))
+  const camera = suggestions.find(item => item.word === 'camra')
+  assert.ok(camera?.suggestions.includes('camera'))
+  assert.ok(suggestions.find(item => item.word === 'acros')?.suggestions.includes('across'))
+  assert.equal(applySuggestion(prompt, camera, 'camera'),
+    'A slow camera pan acros a gray cube for Starvng Man Design')
+})
+
 test('preserves capitalisation in suggestions and ignores correct words', () => {
   assert.deepEqual(suggestSpelling('A quiet lake at dawn'), [])
   const [item] = suggestSpelling('Mountian view')

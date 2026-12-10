@@ -5,7 +5,7 @@ credential. Exit 0 = proceed; exit 2 = HOLD (reason on stderr).
 
   check-plan <plan.json> <plan-sha256>
       Validates the approved plan against the pinned transfer and prints the exact
-      resources, scoped access, job parameters (non-secret), commands and cost bound.
+      resources, scoped access, job parameters (non-secret), start request and cost bound.
   stage-layout <docker.tar> <archive-sha256> <manifest-digest> <new-dir>
       From the verified archive, writes a minimal OCI layout holding only the pinned
       linux/amd64 manifest and its blobs, byte for byte, tagged with the plan tag.
@@ -128,6 +128,7 @@ def check_plan(plan, plan_sha):
     window = f"/subscriptions/{sub}/resourceGroups/{p['windowResourceGroup']}/providers/"
     destination = window + f"Microsoft.ContainerRegistry/registries/{p['destinationRegistry']}"
     job = f"job-v43-gwpub-{run}"
+    job_id = window + f"Microsoft.App/jobs/{job}"
     src, dst = f"{p['stagingRegistry']}.azurecr.io", f"{p['destinationRegistry']}.azurecr.io"
     tokens = [{"id": f"{staging}/tokens/v43gw-{run}-{k}", "scopeMap": f"{staging}/scopeMaps/v43gw-{run}-{k}",
                "actions": [f"repositories/{repo}/{a}" for a in actions], "createdStatus": "disabled"}
@@ -145,7 +146,14 @@ def check_plan(plan, plan_sha):
         raise Hold("cost bound exceeds the $0.20 cap")
     return {
         "status": "offline_gateway_publish_plan", "writesAuthorized": False, "planSha256": plan_sha,
-        "resources": {"job": window + f"Microsoft.App/jobs/{job}",
+        # Describe the exact no-overrides request only; this module cannot send it.
+        "startRequest": {
+            "method": "POST",
+            "url": f"https://management.azure.com{job_id}/start?api-version=2025-01-01",
+            "headers": {"Content-Type": "application/json"},
+            "bodyUtf8": "{}",
+        },
+        "resources": {"job": job_id,
                       "environment": window + f"Microsoft.App/managedEnvironments/{p['environment']}",
                       "identity": grant["principal"], "stagingRegistry": staging, "destinationRegistry": destination},
         "transfer": {"source": f"{src}/{p['repository']}@{p['manifestDigest']}",

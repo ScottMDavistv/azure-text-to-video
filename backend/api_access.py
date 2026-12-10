@@ -14,6 +14,7 @@ authentication or ownership authorization.
 import hmac
 import os
 
+from job_timeline import intake_closed
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
@@ -70,6 +71,7 @@ class JobApiAuthMiddleware(BaseHTTPMiddleware):
         # Enforce this on the server, including legacy and administrative routes.
         # Neither a trusted address nor an already-issued token can bypass it.
         if intake_paused() and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            intake_closed()
             return JSONResponse(
                 status_code=503,
                 content={"detail": {"code": "studio_intake_paused"}},

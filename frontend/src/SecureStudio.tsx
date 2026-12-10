@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { acquireApiToken, getSignedInAccount } from './entraAuth'
 import { STUDIO_OWNER_V43_ORIGIN } from './entraAuthCore'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import {
   createVideoApi, duplicateOverrideOffered, PAID_ONE_CLIP_PROFILE, validateProjectId,
-  hostedQueueEligible, hostedQueueAttempted, recordHostedQueueAttempt,
-  type ProjectLimits, type StudioProject, type VideoJob,
+  hostedQueueEligible, hostedQueueAttempted, recordHostedQueueAttempt, hostedPaidOptions,
+  PAID_CLIP_DURATIONS, type HostedProjectLimits, type StudioProject, type VideoJob,
 } from './secureJourney.mjs'
 
 import { shouldPauseStatusPolling } from './statusPolling.mjs'
@@ -14,6 +14,7 @@ import { answersKey, focusedQuestions, readyToConfirm, type QuestionResponse } f
 import { DEFAULT_BRAND_TERMS } from './composer/brandTerms.mjs'
 import { StudioJobList } from './StudioJobList'
 import { StudioAdmin } from './StudioAdmin'
+import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
@@ -64,6 +65,8 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [projects, setProjects] = useState<StudioProject[] | null>(null)
   const [projectListError, setProjectListError] = useState(false)
   const [projectListRevision, setProjectListRevision] = useState(0)
+  const manualProjectSelection = useRef(false)
+  const restoredJob = useRef(false)
   const projectRef = useRef(initialProject)
   projectRef.current = projectId
   const [uncertainProjects, setUncertainProjects] = useState<ReadonlySet<string>>(() => new Set())
@@ -86,11 +89,13 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const [prompt, setPrompt] = useState('')
   const [durationSeconds, setDurationSeconds] = useState(5)
   const [limitsRevision, setLimitsRevision] = useState(0)
-  const [limitsState, setLimitsState] = useState<{ key: string; limits: ProjectLimits | null } | null>(null)
+  const [limitsState, setLimitsState] = useState<{ key: string; limits: HostedProjectLimits | null } | null>(null)
   const [hostedOptInKey, setHostedOptInKey] = useState<string | null>(null)
   const [job, setJob] = useState<VideoJob | null>(null)
   const [jobToReopen, setJobToReopen] = useState('')
-  const [adminProject, setAdminProject] = useState<{ id: string; name: string } | null>(null)
+  const [adminCheck, setAdminCheck] = useState<{
+    key: string; result: 'verified'; name: string
+  } | { key: string; result: 'denied' | 'unavailable' } | null>(null)
   const [adminView, setAdminView] = useState(false)
   const [accessRevision, setAccessRevision] = useState(0)
   const [readOnlyJobId, setReadOnlyJobId] = useState<string | null>(null)
@@ -125,13 +130,13 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     inFlight.current?.abort()
     inFlight.current = null
   }
-  const begin = () => {
+  const begin = useCallback(() => {
     inFlight.current?.abort()
     const controller = new AbortController()
     inFlight.current = controller
     const version = ++generation.current
     return { controller, current: () => generation.current === version && !controller.signal.aborted }
-  }
+  }, [])
 
   useEffect(() => { if (error) errorSummary.current?.focus() }, [error])
 
@@ -162,16 +167,25 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   useEffect(() => {
     if (!projectPicker || !accountIdentity) return
     const task = new AbortController()
-    void api.myProjects(task.signal, projectListRevision > 0).then(list => {
-      if (!task.signal.aborted) setProjects(list)
+    void api.myProjects(task.signal, projectListRevision > 0).then(async list => {
+      const current = await getSignedInAccount()
+      if (task.signal.aborted || current?.homeAccountId !== accountIdentity) return
+      setProjects(list)
+      if (manualProjectSelection.current || projectRef.current) return
+      const saved = readSavedStudioJob(accountIdentity)
+      if (saved && list.some(project => project.id === saved.project)) {
+        setProjectId((previous: string) => previous || saved.project)
+      }
     }).catch(() => { if (!task.signal.aborted) setProjectListError(true) })
     return () => task.abort()
   }, [api, accountIdentity, projectListRevision])
   const selectedProject = projects?.find(project => project.id === projectId)
   const projectAllowed = !projectPicker || !!selectedProject
-  const loadMyJobs = useCallback(async (signal: AbortSignal, after: string | null) => {
-    const result = await api.myJobs(projectId, signal, after)
-    if ((await getSignedInAccount())?.homeAccountId !== accountIdentity) {
+  const loadMyJobs = useCallback(async (signal: AbortSignal, before: string | null, resume: string | null,
+    legacyAfter: string | null) => {
+    const result = legacyAfter === null ? await api.recentMyJobs(projectId, signal, before, resume) :
+      await api.myJobs(projectId, signal, legacyAfter)
+    if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal.aborted) {
       throw new Error('Authentication session changed')
     }
     return result
@@ -182,33 +196,53 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     : null
   const currentLimitsState = limitsState?.key === limitsKey ? limitsState : null
   const limits = currentLimitsState?.limits ?? null
-  const hostedPaidAvailable = durableStudio && limits?.paid_path_enabled === true &&
-    limits.available_cents > 0 && limits.remaining_duration_s >= 5
+  const hostedOptions = hostedPaidOptions(limits)
+  const hostedPaidAvailable = durableStudio && hostedOptions.length > 0
   const hostedPaidSelected = !!limitsKey && hostedOptInKey === limitsKey
+  const hostedSelectionAvailable = hostedPaidAvailable &&
+    hostedOptions.some(option => option.duration_s === durationSeconds)
   const hostedPaidJob = durableStudio && job?.profile === PAID_ONE_CLIP_PROFILE
-  const hostedJobWithinLimits = !hostedPaidJob || (hostedPaidAvailable && limits !== null &&
-    job?.duration_s === 5 && typeof job.estimated_cents === 'number' &&
-    job.estimated_cents > 0 && job.estimated_cents <= limits.available_cents)
+  const hostedJobWithinLimits = !hostedPaidJob || (hostedPaidAvailable && hostedOptions.some(
+    option => option.duration_s === job?.duration_s && option.estimated_cents === job?.estimated_cents))
+  const durationChoices: readonly number[] = studioOneClip ? PAID_CLIP_DURATIONS :
+    hostedOptions.map(option => option.duration_s)
   useEffect(() => {
     if (!limitsKey) return
     const task = new AbortController()
-    void api.projectLimits(projectId, task.signal).then(value => {
+    const readLimits = durableStudio ? api.hostedProjectLimits : api.projectLimits
+    void readLimits(projectId, task.signal).then(async value => {
+      if ((await getSignedInAccount())?.homeAccountId !== accountIdentity) return
       if (!task.signal.aborted) setLimitsState({ key: limitsKey, limits: value })
     }).catch(() => {
       if (!task.signal.aborted) setLimitsState({ key: limitsKey, limits: null })
     })
     return () => task.abort()
-  }, [api, projectId, limitsKey])
-  useEffect(() => {
-    if (!accountIdentity || !validHistoryProject) return
+  }, [api, projectId, limitsKey, accountIdentity])
+  const adminKey = adminView && accountIdentity && validHistoryProject && projectAllowed
+    ? JSON.stringify([accountIdentity, projectId, accessRevision])
+    : null
+  const currentAdminCheck = adminCheck?.key === adminKey ? adminCheck : null
+  useLayoutEffect(() => {
+    if (!adminKey) return
     const task = new AbortController()
-    void api.adminAccess(projectId, task.signal).then(async result => {
-      if ((await getSignedInAccount())?.homeAccountId === accountIdentity && !task.signal.aborted) {
-        setAdminProject({ id: projectId, name: result.project_name })
+    // Cancel in the commit that changes the account/project/view. Fetch's
+    // account check runs before body parsing, so check again before using it.
+    void (async () => {
+      try {
+        const result = await api.adminAccess(projectId, task.signal)
+        const current = await getSignedInAccount()
+        if (task.signal.aborted || current?.homeAccountId !== accountIdentity) return
+        setAdminCheck({ key: adminKey, result: 'verified', name: result.project_name })
+      } catch (cause) {
+        if (!task.signal.aborted) setAdminCheck({
+          key: adminKey,
+          result: cause instanceof Error && 'status' in cause && [401, 403].includes(Number(cause.status))
+            ? 'denied' : 'unavailable',
+        })
       }
-    }).catch(() => { if (!task.signal.aborted) setAdminProject(current => current?.id === projectId ? null : current) })
+    })()
     return () => task.abort()
-  }, [api, accountIdentity, projectId, validHistoryProject, accessRevision])
+  }, [api, accountIdentity, projectId, adminKey])
   async function refreshHistoryAccess() {
     const before = await getSignedInAccount()
     if (!accountIdentity || before?.homeAccountId !== accountIdentity) return
@@ -216,8 +250,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     if ((await getSignedInAccount())?.homeAccountId === accountIdentity) setAccessRevision(n => n + 1)
   }
   function selectProject(value: string) {
+    manualProjectSelection.current = true
+    restoredJob.current = true
     invalidate()
-    setAdminProject(null)
+    setAdminCheck(null)
     setHostedOptInKey(null)
     setLimitsRevision(n => n + 1)
     setProjectId(value)
@@ -260,7 +296,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       })
       try {
         const next = await Promise.race([cancelled, (async () => {
-          const result = await api.status(projectId, activeJobId, signal)
+          const result = await api.status(projectId, activeJobId, signal, activeJobId !== readOnlyJobId)
           return (await getSignedInAccount())?.homeAccountId === accountIdentity ? result : null
         })()])
         if (!current() || !next) return
@@ -287,7 +323,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     }
     timer = window.setTimeout(poll, 0)
     return () => { abort.abort(); window.clearTimeout(timer) }
-  }, [api, activeJobId, projectId, accountIdentity, busy, pollEpoch])
+  }, [api, activeJobId, projectId, accountIdentity, busy, pollEpoch, readOnlyJobId])
 
   async function queueJob(project: string, jobId: string, task: ReturnType<typeof begin>) {
     try {
@@ -343,7 +379,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     if (!studioOneClip) return
     await openSavedJob(jobToReopen.trim(), true)
   }
-  async function openSavedJob(jobId: string, onlyOneClip = false) {
+  const openSavedJob = useCallback(async (jobId: string, onlyOneClip = false, restore = false) => {
     if (!accountIdentity || inFlight.current) return
     const task = begin()
     setBusy(true)
@@ -351,10 +387,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     try {
       const project = validateProjectId(projectId)
       const id = validateProjectId(jobId)
-      const found = await api.status(project, id, task.controller.signal)
+      const found = await api.status(project, id, task.controller.signal, !restore)
       if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || !task.current()) return
       if ((onlyOneClip && found.profile !== 'wan26-single-5s-720p-v1') || found.status === 'draft') {
-        setError('Choose a confirmed job in this project.')
+        if (!restore) setError('Choose a confirmed job in this project.')
         return
       }
       // Reopen is an authenticated status read, not a create or queue action.
@@ -365,19 +401,35 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       setPollPaused(false)
       setReviewState(null)
       terminalPoll.current = null
+      rememberSavedStudioJob(accountIdentity, project, found.job_id)
       setReadOnlyJobId(found.job_id)
       setJob(found)
-      jobStatusHeading.current?.focus()
+      if (!restore) jobStatusHeading.current?.focus()
     } catch (cause) {
-      if (task.current()) setError(displayError(cause))
+      if (!restore && task.current()) setError(displayError(cause))
     } finally {
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
-  }
+  }, [api, accountIdentity, projectId, begin])
+
+  useEffect(() => {
+    if (!accountIdentity || adminView || !validHistoryProject || !projectAllowed || job ||
+        restoredJob.current || inFlight.current) return
+    const saved = readSavedStudioJob(accountIdentity)
+    if (!saved || saved.project !== projectId.toLowerCase()) return
+    // Defer until the current effects are mounted (StrictMode may clean up
+    // and remount them). Never restore across projects or a user selection.
+    const timer = window.setTimeout(() => {
+      if (restoredJob.current || inFlight.current) return
+      restoredJob.current = true
+      void openSavedJob(saved.job, false, true)
+    }, 0)
+    return () => window.clearTimeout(timer)
+  }, [accountIdentity, adminView, projectId, validHistoryProject, projectAllowed, job, openSavedJob])
   async function startCreation(confirmDuplicate: boolean) {
     if (!projectAllowed || inFlight.current || creationUncertain || pendingCreations.current.has(projectId.toLowerCase())) return
     if (confirmDuplicate && !duplicateOverride) return
-    if (hostedPaidSelected && !hostedPaidAvailable) {
+    if (hostedPaidSelected && !hostedSelectionAvailable) {
       setError('Hosted paid rendering is on hold until the selected project’s limits are verified.')
       return
     }
@@ -390,7 +442,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     const project = validateProjectId(projectId)
     const pending: PendingCreation = Object.freeze({ project, account: accountIdentity!,
       prompt, operationId: crypto.randomUUID(), retried: false, confirmDuplicate,
-      durationSeconds: hostedPaidSelected ? 5 : durationSeconds, hostedPaid: hostedPaidSelected })
+      durationSeconds, hostedPaid: hostedPaidSelected })
     rememberCreation(pending)
     const task = begin()
     setBusy(true)
@@ -437,7 +489,8 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     const pending = pendingCreations.current.get(projectId.toLowerCase())
     if (inFlight.current || !creationUncertain || !pending || pending.retried ||
         pending.account !== accountIdentity ||
-        (pending.hostedPaid && !hostedPaidAvailable)) return
+        (pending.hostedPaid && (!hostedPaidAvailable ||
+          !hostedOptions.some(option => option.duration_s === pending.durationSeconds)))) return
     // Spend the one explicit recovery attempt before awaiting anything.
     pendingCreations.current.set(pending.project, Object.freeze({ ...pending, retried: true }))
     setAvailableRecoveries(previous => {
@@ -725,17 +778,22 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         <input id="admin-project-id" value={projectId} onChange={event => selectProject(event.target.value)} />
       </> : null}
     </div>
-    {adminProject && adminProject.id === projectId && validHistoryProject ?
-      <StudioAdmin key={JSON.stringify([accountIdentity, projectId])} api={api}
-        accountIdentity={accountIdentity} project={projectId} projectName={adminProject.name} /> :
-      <p role="status">Admin access is not verified for this project.</p>}
+    {!adminKey ? <p role="status">Choose an authorized project to check Studio Admin access.</p> :
+      !currentAdminCheck ? <p role="status">Checking Studio Admin access…</p> :
+      currentAdminCheck.result === 'verified' ?
+        <StudioAdmin key={adminKey} api={api} accountIdentity={accountIdentity}
+          project={projectId} projectName={currentAdminCheck.name} /> :
+      currentAdminCheck.result === 'denied' ?
+        <p role="status">Your current account does not have Studio Admin access to this project.</p> :
+        <div><p role="status">Studio Admin access could not be checked.</p>
+          <button type="button" onClick={() => setAccessRevision(revision => revision + 1)}>Try access check again</button></div>}
   </div>
 
   return (
     <div className="dashboard">
-      {accountIdentity && adminProject?.id === projectId && validHistoryProject ?
+      {accountIdentity && !durableStudio && validHistoryProject && projectAllowed ?
         <div className="panel full"><button type="button" className="secondary" disabled={busy}
-          onClick={() => { setVideoUrl(null); setAdminView(true) }}>Open Studio Admin</button></div> : null}
+          onClick={() => { setVideoUrl(null); setAdminCheck(null); setAdminView(true) }}>Open Studio Admin</button></div> : null}
       <section className="panel" aria-labelledby="secure-prompt-heading">
         <h2 id="secure-prompt-heading">Authenticated video request</h2>
         <p className="muted">{studioOneClip || hostedPaidSelected ? 'Owner-only single-clip render. A separate approved run is required after confirmation.' : 'Microsoft Entra identity and project membership are verified by the backend. This request is synthetic.'}</p>
@@ -785,20 +843,22 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
                 setLimitsRevision(n => n + 1)
               }}>Refresh project limits</button> : null}
             {durableStudio && limits?.paid_path_enabled && !hostedPaidAvailable ?
-              <p role="status">Hosted paid work is on hold: no budget is available or fewer than 5 seconds remain.</p> : null}
+              <p role="status">Hosted paid work is on hold: no supported clip fits the project’s available budget and duration.</p> : null}
             {durableStudio && (hostedPaidAvailable || hostedPaidSelected) ?
               <label><input type="checkbox" checked={hostedPaidSelected}
                 disabled={busy || creationUncertain || (!hostedPaidAvailable && !hostedPaidSelected)}
                 onChange={event => setHostedOptInKey(event.target.checked ? limitsKey : null)} />
-                Prepare a paid 5-second Fal draft</label> : null}
+                Prepare a paid Fal draft</label> : null}
           </section> : null}
           <label htmlFor="secure-video-prompt" className="eyebrow">Video prompt</label>
           <textarea id="secure-video-prompt" aria-describedby="secure-prompt-limit" maxLength={2000} value={prompt} onChange={e => setPrompt(e.target.value)} placeholder="Describe your video..." />
-          {studioOneClip ? <label>Video duration <select value={durationSeconds} disabled={busy || creationUncertain}
+          {studioOneClip || hostedPaidSelected ? <label>Video duration <select value={durationSeconds} disabled={busy || creationUncertain}
             onChange={e => setDurationSeconds(Number(e.target.value))}>
-            {[5, 10, 15].map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
+            {!durationChoices.includes(durationSeconds) ?
+              <option value={durationSeconds} disabled>{durationSeconds} seconds (not available)</option> : null}
+            {durationChoices.map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
           </select></label> : null}
-          <div className="actions"><span id="secure-prompt-limit" className="muted">{prompt.length}/2,000 characters</span><button className="primary" type="submit" disabled={!accountIdentity || !projectAllowed || busy || creationUncertain || (hostedPaidSelected && !hostedPaidAvailable)}>{busy ? 'Working…' : creationUncertain ? 'Creation outcome unknown' : hostedPaidSelected ? 'Prepare paid draft' : 'Submit authenticated job'}</button></div>
+          <div className="actions"><span id="secure-prompt-limit" className="muted">{prompt.length}/2,000 characters</span><button className="primary" type="submit" disabled={!accountIdentity || !projectAllowed || busy || creationUncertain || (hostedPaidSelected && !hostedSelectionAvailable)}>{busy ? 'Working…' : creationUncertain ? 'Creation outcome unknown' : hostedPaidSelected ? 'Prepare paid draft' : 'Submit authenticated job'}</button></div>
         </form>
         {creationUncertain ? <p role="alert">Creation is paused for this project in this session. No confirmed ID was returned for the uncertain request. You may explicitly retry the original creation once using its unchanged operation ID and submitted prompt. Recovery only restores the job reference; it does not queue automatically. If recovery fails, ask an authorized operator to reconcile it before creating a replacement. Changing projects or reloading does not resolve the server outcome.</p> : null}
         {creationUncertain ? <button type="button" className="secondary" disabled={busy ||
@@ -853,7 +913,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           <p role="status">Paid confirmation is on hold. The exact estimate and duration must fit verified project and overall capacity.</p> : null}
         <button type="button" className="primary" disabled={busy || needsReview || !questionsReady || draftText !== draft.prompt || !hostedJobWithinLimits} onClick={confirmAndQueue}>Confirm prompt, duration and estimate</button>
       </section> : null}
-      {accountIdentity && validHistoryProject ? <StudioJobList
+      {accountIdentity && validHistoryProject && projectAllowed ? <StudioJobList
         key={JSON.stringify([accountIdentity, projectId])}
         load={loadMyJobs} open={id => void openSavedJob(id)} busy={busy}
         refreshAccess={refreshHistoryAccess}
@@ -865,7 +925,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           <input className="project-input" id="studio-job-id" value={jobToReopen}
             onChange={e => setJobToReopen(e.target.value)} maxLength={48} placeholder="Job UUID" />
           <button type="submit" className="secondary" disabled={!accountIdentity || busy || !jobToReopen.trim()}>Reopen job</button>
-          <p className="muted">Save the job ID to return after a refresh. Reopening never starts a render.</p>
+          <p className="muted">Your last reopened job is remembered in this tab. Reopening never starts a render.</p>
         </form> : null}
         {creationUncertain ? <p className="muted">Any job shown below is the last confirmed job, not the uncertain creation request.</p> : null}
         {job ? <>
@@ -894,7 +954,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           {job.status === 'cancelled' ? <p role="status">The job was cancelled. No video is available for this job.</p> : null}
           {job.status === 'failed' ? <p role="alert">The job failed. Review server-side evidence before retrying.</p> : null}
         </> : <div className="empty">No authorized job in this session.</div>}
-        <div className="stats"><div className="stat"><span className="muted">{studioOneClip || hostedPaidJob || hostedPaidSelected ? 'Video duration' : 'Synthetic target'}</span><strong>{studioOneClip || hostedPaidJob || hostedPaidSelected ? (job?.duration_s ?? (hostedPaidSelected ? 5 : durationSeconds)) + ' seconds' : '05:00'}</strong></div><div className="stat"><span className="muted">Paid requests</span><strong>{studioOneClip || hostedPaidJob || hostedPaidSelected ? 'Owner approval required' : 'Disabled'}</strong></div></div>
+        <div className="stats"><div className="stat"><span className="muted">{studioOneClip || hostedPaidJob || hostedPaidSelected ? 'Video duration' : 'Synthetic target'}</span><strong>{studioOneClip || hostedPaidJob || hostedPaidSelected ? (job?.duration_s ?? durationSeconds) + ' seconds' : '05:00'}</strong></div><div className="stat"><span className="muted">Paid requests</span><strong>{studioOneClip || hostedPaidJob || hostedPaidSelected ? 'Owner approval required' : 'Disabled'}</strong></div></div>
       </section>
       <section className="panel full" aria-labelledby="secure-scenes-heading">
         <div className="panel-heading"><h2 id="secure-scenes-heading">Scene plan preview</h2><span className="muted">{SCENES.length} scenes · {TOTAL_SECONDS}s</span></div>

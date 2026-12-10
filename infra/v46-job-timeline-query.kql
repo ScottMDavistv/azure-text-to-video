@@ -1,0 +1,57 @@
+// Operator query. Set one of targetJob or targetRequest; full environment
+// resource ID is mandatory. Use a bounded time range in the portal.
+// Populate verifiedExecution and azureAcceptedUtc only from independently verified
+// ARM evidence linking the execution to targetJob in approvedEnvironment.
+// For the platform rows, also provide the exact parent Azure job name and the
+// exact replica name verified for that execution by ARM. Never guess either.
+let targetJob = guid(null);
+let targetRequest = guid(null);
+let approvedEnvironment = "<full approved Container Apps environment resource ID>";
+let verifiedExecution = "";
+let azureAcceptedUtc = datetime(null);
+let verifiedAzureJobName = "";
+let verifiedReplicaName = "";
+let hasVerifiedStart = isnotnull(targetJob) and isnotempty(verifiedExecution) and isnotnull(azureAcceptedUtc);
+let canBindPlatform = hasVerifiedStart and isnotempty(verifiedAzureJobName) and isnotempty(verifiedReplicaName);
+let observations = materialize(
+    ContainerAppConsoleLogs
+    | where _ResourceId =~ approvedEnvironment and Stream == "stderr"
+    | extend d = parse_json(Log)
+    | where tostring(d.event) == "video.job.timeline.v1"
+    | project Observed=TimeGenerated, Occurred=todatetime(d.utc), EventId=toguid(d.event_id),
+        JobId=toguid(d.job_id), RequestId=toguid(d.request_id), AttemptId=toguid(d.attempt_id),
+        ProviderId=toguid(d.provider_request_id), Service=tostring(d.service),
+        Stage=tostring(d.stage), Outcome=tostring(d.outcome), Reason=tostring(d.reason),
+        ElapsedMs=tolong(d.elapsed_ms)
+    | where isnotnull(EventId) and isnotnull(Occurred)
+);
+let linkedRequests =
+    observations
+    | where isnotnull(targetJob) and JobId == targetJob and isnotnull(RequestId)
+    | distinct RequestId;
+let appEvents =
+    observations
+    | where (isnotnull(targetJob) and (JobId == targetJob or (isnull(JobId) and RequestId in (linkedRequests))))
+         or (isnull(targetJob) and isnotnull(targetRequest) and RequestId == targetRequest)
+    | summarize arg_min(Observed, *) by EventId;
+let armAccepted =
+    print Occurred=azureAcceptedUtc, JobId=targetJob, Service="azure",
+        Stage="azure_start", Outcome="accepted", Reason=""
+    | where hasVerifiedStart;
+let systemEvents = materialize(
+    ContainerAppSystemLogs
+    | where canBindPlatform
+    | where _ResourceId =~ approvedEnvironment and TimeGenerated >= azureAcceptedUtc
+    | where JobName == verifiedAzureJobName and ReplicaName == verifiedReplicaName
+    | project Observed=TimeGenerated, Occurred=TimeGenerated, JobId=targetJob,
+        Service="azure", Stage="platform", Outcome="observed", Reason
+);
+let hasMatchingPlatform = toscalar(systemEvents | count) > 0;
+let platformGap =
+    print Occurred=azureAcceptedUtc, JobId=targetJob, Service="azure",
+        Stage="platform", Outcome="unavailable",
+        Reason=iif(canBindPlatform, "no_exact_platform_rows", "missing_verified_binding")
+    | where isnotnull(JobId) and not(hasMatchingPlatform);
+union appEvents, armAccepted, systemEvents, platformGap
+| project Occurred, Observed, JobId, RequestId, AttemptId, ProviderId, Service, Stage, Outcome, Reason, ElapsedMs
+| order by Occurred asc, Observed asc

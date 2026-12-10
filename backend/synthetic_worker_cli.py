@@ -13,6 +13,7 @@ from project_models import validate_id
 from storage import get_jobs_table_client
 from synthetic_job_renderer import assert_offline, render_scene_plan, SyntheticRenderError
 from worker import process_attempted_synthetic_job
+import job_timeline as timeline
 
 def require_synthetic_readiness():
     assert_offline()
@@ -51,11 +52,18 @@ def process_owned_synthetic_job(job_id, *, renderer=render_scene_plan,
 def run_once(*, queue_client=None, renderer=render_scene_plan,
              artifact_writer=None):
     require_synthetic_readiness()
-    return consume_one(
-        processor=lambda job_id: process_owned_synthetic_job(
-            job_id, renderer=renderer, artifact_writer=artifact_writer),
-        queue_client=queue_client if queue_client is not None else get_synthetic_queue_client(),
-    )
+    with timeline.worker_channel(contained=False) as channel:
+        def process(job_id):
+            with timeline.worker_attempt(channel, "synthetic", job_id):
+                timeline.mark("worker", "started")
+                try:
+                    return process_owned_synthetic_job(job_id, renderer=renderer,
+                                                        artifact_writer=artifact_writer)
+                except Exception:
+                    timeline.mark("worker", "held", reason="worker_hold")
+                    raise
+        return consume_one(processor=process,
+            queue_client=queue_client if queue_client is not None else get_synthetic_queue_client())
 
 def main(argv=None):
     if argv is None:

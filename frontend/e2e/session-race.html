@@ -29,11 +29,11 @@ window.fetch = async (url, options) => {
       remaining_duration_s: 0, paid_path_enabled: false
     }), {headers:{'Content-Type':'application/json'}});
   }
-  if (options?.method === 'GET' && (/\/jobs(?:\?after=[0-9a-f-]+)?$/.test(path) || path.endsWith('/studio-admin/access'))) {
+  if (options?.method === 'GET' && (/\/jobs(?:\?after=[0-9a-f-]+|\?history=recent(?:&[^\s]+)?)?$/.test(path) || path.endsWith('/studio-admin/access'))) {
     window.__raceHistoryReads.push({url:path, auth:options.headers?.Authorization});
     if (options?.signal?.aborted) throw new DOMException('Aborted','AbortError');
     if (path.endsWith('/studio-admin/access')) return new Response('', {status:403});
-    return new Response(JSON.stringify({jobs:[],next_after:null}), {headers:{'Content-Type':'application/json'}});
+    return new Response(JSON.stringify({jobs:[],next_scan:null}), {headers:{'Content-Type':'application/json'}});
   }
   window.__raceRequests.push({url: String(url), signal: options?.signal, method: options?.method, body: options?.body, auth: options?.headers?.Authorization});
   if (options?.signal?.aborted) throw new DOMException('Aborted','AbortError');

@@ -6,6 +6,7 @@ on:
     branches: [main]
     paths:
       - 'frontend/**'
+      - 'gateway/**'
       - '.github/workflows/frontend-quality-gates.yml'
   workflow_dispatch:
 
@@ -62,6 +63,23 @@ jobs:
           CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser)"
           test -x "$CHROME_BIN"
           CHROME_BIN="$CHROME_BIN" node e2e/run-browser-race.mjs
+
+      - name: Smoke-test Studio bundles in the non-root gateway image
+        run: |
+          set -euo pipefail
+          context="$(mktemp -d)"
+          mkdir "$context/static"
+          cp gateway/Dockerfile.durable gateway/requirements.txt "$context/"
+          cp -R gateway/studio_owner_gateway gateway/studio_durable_gateway "$context/"
+          cp -a frontend/dist/. "$context/static/"
+          # Reproduce the restrictive nested-directory modes seen in the pilot.
+          find "$context/static" -mindepth 1 -type d -exec chmod 0700 {} +
+          docker build -f "$context/Dockerfile.durable" -t render-gateway-ci:static-smoke "$context"
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges -i \
+            -e STUDIO_DURABLE_MODE=owner-reads \
+            -e STUDIO_OWNER_ENTRA_OBJECT_ID=33333333-3333-4333-8333-333333333333 \
+            -e STUDIO_OWNER_PROJECT_ID=22222222-2222-4222-8222-222222222222 \
+            render-gateway-ci:static-smoke python - < gateway/tests/smoke_packaged_static.py
 
       - name: Confirm non-deploying security boundary
         run: |

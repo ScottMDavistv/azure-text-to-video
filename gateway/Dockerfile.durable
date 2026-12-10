@@ -7,6 +7,11 @@ RUN pip install --no-cache-dir --no-deps --require-hashes --only-binary=:all: -r
 COPY studio_owner_gateway ./studio_owner_gateway
 COPY studio_durable_gateway ./studio_durable_gateway
 COPY static ./static
+# Archived build contexts can preserve owner-only directory permissions.
+RUN test -d /app/static && test ! -L /app/static \
+    && test -z "$(find /app/static -type l -print -quit)" \
+    && find /app/static -type d -exec chmod 0755 {} + \
+    && find /app/static -type f -exec chmod 0644 {} +
 USER 10001:10001
 EXPOSE 8080
 CMD ["python", "-m", "uvicorn", "--factory", "studio_durable_gateway.app:create_app", \

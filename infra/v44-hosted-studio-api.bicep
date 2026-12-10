@@ -24,7 +24,13 @@ param hostedProjectId string = ''
 param hostedPermitJobId string = ''
 param hostedPermitPromptSha256 string = ''
 param hostedPermitCents int = 0
+param hostedPermitDurationSeconds int = 5
 param hostedPermitNotAfter string = ''
+
+@description('Opt in to fixed redacted R168 status lines. Does not change intake, provider or worker permissions.')
+param r168JobTimelineEnabled bool = false
+
+var r168Env = r168JobTimelineEnabled ? [{ name: 'STUDIO_JOB_TIMELINE', value: 'stderr' }] : []
 
 var appName = 'ca-textvideo-api-priv'
 var environmentName = 'cae-textvideo-priv'
@@ -39,7 +45,7 @@ var inputOk = scopeBound && length(runId) == 12 && empty(nonHex(runId)) && diges
 var effectiveIntakePaused = intakePaused
 var hostedScopeOk = !(hostedPaidEnabled || hostedPaidReads) || (canonicalUuid(hostedOwnerId) && canonicalUuid(hostedProjectId))
 var noPermit = empty(hostedPermitJobId) && empty(hostedPermitPromptSha256) && hostedPermitCents == 0 && empty(hostedPermitNotAfter)
-var hasPermit = hostedPaidEnabled && canonicalUuid(hostedPermitJobId) && length(hostedPermitPromptSha256) == 64 && empty(nonHex(hostedPermitPromptSha256)) && hostedPermitCents == 50 && length(hostedPermitNotAfter) == 20 && endsWith(hostedPermitNotAfter, 'Z')
+var hasPermit = hostedPaidEnabled && canonicalUuid(hostedPermitJobId) && length(hostedPermitPromptSha256) == 64 && empty(nonHex(hostedPermitPromptSha256)) && contains([5, 10, 15], hostedPermitDurationSeconds) && hostedPermitCents == 10 * hostedPermitDurationSeconds && length(hostedPermitNotAfter) == 20 && endsWith(hostedPermitNotAfter, 'Z')
 var hostedConfigOk = hostedScopeOk && (noPermit || hasPermit)
 
 resource runtimeEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' existing = {
@@ -82,7 +88,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (inputOk && hostedCon
           name: 'textvideo-api'
           image: apiImage
           resources: { cpu: json('0.5'), memory: '1Gi' }
-          env: [
+          env: concat([
             { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
             { name: 'AZURE_STORAGE_ACCOUNT', value: storageAccountName }
             { name: 'AZURE_JOBS_TABLE', value: 'R4w${runId}' }
@@ -111,8 +117,9 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (inputOk && hostedCon
             { name: 'STUDIO_HOSTED_FAL_JOB_ID', value: hostedPermitJobId }
             { name: 'STUDIO_HOSTED_FAL_PROMPT_SHA256', value: hostedPermitPromptSha256 }
             { name: 'STUDIO_HOSTED_FAL_APPROVED_CENTS', value: string(hostedPermitCents) }
+            { name: 'STUDIO_HOSTED_FAL_APPROVED_DURATION_SECONDS', value: string(hostedPermitDurationSeconds) }
             { name: 'STUDIO_HOSTED_FAL_NOT_AFTER', value: hostedPermitNotAfter }
-          ]
+          ], r168Env)
         }
       ]
       scale: { minReplicas: 0, maxReplicas: 1 }

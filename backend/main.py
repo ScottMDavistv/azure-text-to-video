@@ -35,6 +35,9 @@ app.include_router(one_clip_intake_router)
 from api_access import JobApiAuthMiddleware
 app.add_middleware(JobApiAuthMiddleware)
 
+from job_timeline import JobTimelineMiddleware
+app.add_middleware(JobTimelineMiddleware)
+
 
 class VideoJobRequest(BaseModel):
     prompt: str = Field(min_length=1, max_length=2000)

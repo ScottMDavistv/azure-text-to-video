@@ -1,0 +1,44 @@
+name: Validate Outside-Network Foundation Offline
+
+on:
+  pull_request:
+    paths:
+      - 'infra/a18-outside-foundation.bicep'
+      - 'tests/v43-outside/**'
+      - '.github/workflows/v43-outside-foundation.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  outside-foundation:
+    name: Outside-network Bicep snapshot (offline)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download and verify pinned Bicep
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir v43-outside-bicep
+          cd v43-outside-bicep
+          curl --fail --location --retry 3 --proto '=https' --tlsv1.2 \
+            --output bicep https://github.com/Azure/bicep/releases/download/v0.48.1/bicep-linux-x64
+          echo 'b09ec25a9d376c1f8e33ede6ed22b587f915ad68488d5db77a6f9541748c7f6e  bicep' | sha256sum --check --status
+          chmod 0755 bicep
+
+      - name: Evaluate synthetic snapshots without network access
+        run: |
+          set -euo pipefail
+          # Enter a network namespace, then drop back to the runner's user/group
+          # before loading any repository code. The tests use synthetic ARM IDs.
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" \
+            /usr/bin/env -i HOME="$HOME" PATH="$RUNNER_TEMP/v43-outside-bicep:/usr/bin:/bin" \
+            BICEP_TELEMETRY_OPTOUT=1 \
+            /usr/bin/python3 -I -B -m unittest discover -s tests/v43-outside -p 'test_*.py' -v

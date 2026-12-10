@@ -184,6 +184,8 @@ async function run() {
   assert(window.__raceDurableRows[0].prompt === 'Preserved uncertain prompt', 'Stored prompt changed')
   assert(document.querySelector('#secure-video-prompt').value === 'Preserved uncertain prompt', 'Owner prompt lost')
   assert(!window.__raceRequests.some(r => r.url.includes(window.__raceDurableRows[0].job_id)), 'Unknown job was queued or polled')
+  assert(window.__raceHistoryReads.every(row => !row.url.endsWith('/studio-admin/access')),
+    'normal Studio navigation never probes an Admin-only route')
   assert(window.__raceHistoryReads.length > 0 && window.__raceHistoryReads.every(r => r.auth?.startsWith('Bearer offline-mocked-')),
     'Background history and capability reads lost their scoped identity')
   const unknownRequests = window.__raceRequests.length

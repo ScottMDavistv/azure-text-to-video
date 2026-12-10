@@ -16,9 +16,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize(("cases", "expected"), [
-    (["tests/test_owner_gateway.py", "tests/test_deploy_artifacts.py"], 325),
+    (["tests/test_owner_gateway.py", "tests/test_deploy_artifacts.py"], 328),
     (["tests/test_durable_owner_gateway.py"], 76),
-    (["tests/test_hosted_owner_gateway.py"], 4),
+    (["tests/test_hosted_owner_gateway.py"], 8),
 ], ids=["temporary-read-only", "durable-owner", "hosted-paid-owner"])
 def test_v43_studio_owner_gateway_cases_in_isolation(cases, expected):
     env = {k: os.environ[k] for k in ("PATH", "SYSTEMROOT", "WINDIR") if k in os.environ}

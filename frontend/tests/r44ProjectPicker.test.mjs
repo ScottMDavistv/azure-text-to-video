@@ -62,7 +62,7 @@ test('limits reject missing, stale project and inconsistent spend or duration va
   }
 })
 
-test('hosted paid draft is explicit, uses a single 5-second profile and preserves exact recovery', async () => {
+test('hosted paid draft passes model durations exactly and preserves exact recovery', async () => {
   const calls = []
   const synthetic = { job_id: JOB, prompt: 'Preview scene', status: 'draft', created_at: 'today',
     profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0,
@@ -72,7 +72,10 @@ test('hosted paid draft is explicit, uses a single 5-second profile and preserve
     tokenProvider: async () => 'fixture',
     fetcher: async (_url, options) => {
       calls.push(JSON.parse(options.body))
-      return Response.json(calls.length === 1 ? synthetic : paid)
+      const seconds = calls.at(-1).duration_s
+      return Response.json(seconds === undefined ? synthetic : {
+        ...paid, duration_s: seconds, estimated_cents: seconds * 10,
+      })
     },
   })
   await api.submit(PROJECT, paid.prompt, undefined, JOB)
@@ -81,10 +84,18 @@ test('hosted paid draft is explicit, uses a single 5-second profile and preserve
   assert.deepEqual(calls[0], { prompt: paid.prompt, operation_id: JOB })
   assert.deepEqual(calls[1], { ...calls[0], profile: PAID_ONE_CLIP_PROFILE, duration_s: 5 })
   assert.deepEqual(calls[2], calls[1])
-  for (const invalid of [{ durationSeconds: 10 }, { durationSeconds: 30 }, { confirmDuplicate: true }]) {
+  for (const seconds of [10, 15]) {
+    const options = { hostedPaid: true, durationSeconds: seconds }
+    const { duration_s, estimated_cents } = await api.submit(PROJECT, paid.prompt, undefined, JOB, options)
+    assert.deepEqual([duration_s, estimated_cents], [seconds, seconds * 10])
+    assert.deepEqual(calls.at(-1), { ...calls[1], duration_s: seconds })
+    await api.submit(PROJECT, paid.prompt, undefined, JOB, { ...options, recovery: true })
+    assert.deepEqual(calls.at(-1), calls.at(-2))
+  }
+  for (const invalid of [{ durationSeconds: '10' }, { durationSeconds: 30 }, { confirmDuplicate: true }]) {
     await assert.rejects(api.submit(PROJECT, paid.prompt, undefined, JOB, { hostedPaid: true, ...invalid }), { status: 422 })
   }
-  assert.equal(calls.length, 3)
+  assert.equal(calls.length, 7)
 })
 
 test('Studio scopes paid opt-in to current signed-in project and does not auto-queue the hosted job', async () => {
@@ -95,4 +106,46 @@ test('Studio scopes paid opt-in to current signed-in project and does not auto-q
   assert.match(source, /if \(!task\.signal\.aborted\) setLimitsState/)
   assert.match(source, /if \(!hostedPaidJob\) await queueJob/)
   assert.match(source, /Job Owner: <strong>\{job\.owner_id \?\? 'Not available'\}/)
+})
+
+
+test('hosted duration discovery is read-only, validates quotes, and falls back only on a legacy 404', async () => {
+  const seen = []
+  const options = [5, 10, 15].map(duration_s => ({ duration_s, estimated_cents: duration_s * 10 }))
+  let status = 200
+  let rows = options
+  const api = createVideoApi({
+    tokenProvider: async () => 'fixture',
+    fetcher: async (url, init) => {
+      seen.push(url)
+      assert.equal(init.method, 'GET')
+      if (url.endsWith('/paid-limits')) {
+        return Response.json({ ...safe, paid_clip_options: rows }, { status })
+      }
+      assert.ok(url.endsWith('/limits'))
+      return Response.json(safe)
+    },
+  })
+  assert.deepEqual((await api.hostedProjectLimits(PROJECT)).paid_clip_options, options)
+  rows = [{ duration_s: 10, estimated_cents: 50 }]
+  await assert.rejects(api.hostedProjectLimits(PROJECT), { status: 502 })
+  status = 403
+  await assert.rejects(api.hostedProjectLimits(PROJECT), { status: 403 })
+  assert.ok(seen.every(url => url.endsWith('/paid-limits')))
+  status = 404
+  assert.deepEqual((await api.hostedProjectLimits(PROJECT)).paid_clip_options, [options[0]])
+  assert.ok(seen.at(-1).endsWith('/limits'))
+})
+
+test('a hosted draft fails closed when the server echoes the wrong quote', async () => {
+  const api = createVideoApi({
+    tokenProvider: async () => 'fixture',
+    fetcher: async () => Response.json({
+      job_id: JOB, prompt: 'Fixture', status: 'draft', created_at: 'today',
+      profile: PAID_ONE_CLIP_PROFILE, duration_s: 10, estimated_cents: 50,
+      prompt_sha256: 'b'.repeat(64), draft_version: 1,
+    }),
+  })
+  await assert.rejects(api.submit(PROJECT, 'Fixture', undefined, JOB,
+    { hostedPaid: true, durationSeconds: 10 }), { status: 502 })
 })

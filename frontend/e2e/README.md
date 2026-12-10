@@ -33,3 +33,14 @@ The repeat-permission check requires fresh UI completion and no new popup; it do
 **Live C1 is INCOMPLETE. Microsoft provider sign-out is UNVERIFIED.** Local sign-out tests verify cache and active-account clearing, unavailable token acquisition, and signed-out state after reload. They do not establish that the Microsoft SSO session ended. Issue #61 tracks remaining C1 evidence. #51 remains an open historical review-evidence item for merged PR #46; merge ancestry is not review evidence. #82 remains a merge gate for #60 and #74 and requires a real, supervised R11 pass. The most recent supplied run failed despite cleanup passing. Do not treat this document or the offline review as a waiver or authorization to make #60 Ready or merge it.
 
 For a future, separately authorized live run, use the [Tier 2 gates and procedure](TIER1-TIER2.md). Do not use the parked launcher or bypass R11 or the WebRTC egress gate. Share only sanitized results: exact checkout SHA, browser version, UTC time, test names and verdicts, and sanitized MSAL error codes. Never share bearer tokens, cookies, OAuth URLs, decoded JWT claims, HAR files, raw console output, traces, sign-in screenshots, or browser storage state.
+
+## Release 4.6 two-way API compatibility (rendered browser)
+
+`python e2e/compat-44-46.browser.py [path-to-4.4-frontend]` runs the 4.6 Studio
+against fixtures for the new API, the rolled-back 4.4 API (ignores new query
+parameters) and the 4.4 gateway (rejects them with 400), then the 4.4 Studio
+against the new API. It covers My Jobs paging and refresh, every job state,
+the exact legacy limits response, project and account switches, saved-job
+restore, and definite refusal (422) versus outcome unknown (503) with exactly
+one write. All API traffic is a `page.route` fixture; set `CHROMIUM_BINARY`.
+Without the 4.4 path its cases are reported NOT RUN.

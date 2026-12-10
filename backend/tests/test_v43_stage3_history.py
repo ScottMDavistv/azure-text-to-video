@@ -11,7 +11,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED = 72
+EXPECTED = 78
 
 
 def test_v43_stage3_history_cases_in_isolation():
