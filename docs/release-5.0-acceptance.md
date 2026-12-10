@@ -100,6 +100,19 @@ is an offline test input and not part of the Git candidate. To repeat,
 supply the local synthetic MP4 path through `LV06A_FIXTURE` and run
 `backend/tests/test_long_video_delivery.py`.
 
+## Local billing evidence proof (LV-08 subset)
+
+The pure evaluator dry-runs a complete ordered set of per-shot charges
+using the existing exact Fal request/billing evaluator at each approved
+shot's price and duration. Every receipt must bind the correct project,
+owner, quote, shot, attempt and provider request. An explicit zero for a
+verified failed request is different from missing evidence. Duplicate,
+foreign, stale, nonterminal, pending and missing receipts hold. No HTTP
+route, Key Vault read, provider call or ledger close is exposed by this
+module. A separate settlement-only adapter still must prove capture and
+durable-attempt provenance, safe atomic application and cancellation or
+replacement accounting.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
@@ -112,7 +125,7 @@ supply the local synthetic MP4 path through `LV06A_FIXTURE` and run
 | **LV-05: Assemble and publish** (R168.09/.10) | Isolated, deterministic, private export | Assemble a 60-second synthetic fixture in approved order with hard cuts and correct audio/silence. Verify duration, sync and playable MP4 against agreed tolerances; repeated assembly publishes at most one complete artifact. Failure publishes none. Assembly has no Fal key or provider calls. | Planned. |
 | **LV-06A: Private byte-range API** (R168.11) | Private large-media delivery without full buffering | On the actual staging client path, a known export above 100 MiB returns exact start and suffix bytes with `206` and matching `Content-Range`; unsatisfiable returns `416` and total length. Wrong owner/signed-out receives zero media bytes. Full download matches SHA-256. Peak service memory stays within an agreed fixed ceiling as file size increases. >100 MiB is a test fixture, not a minimum export size. | Offline streaming primitive passed; publisher binding, authenticated Azure staging route and runtime memory still open. Browser seeking and controls (LV-06B) are 5.1. |
 | **LV-07: Unchanged 4.6 Studio** (R60–61/R74–75/R77/R81/R168.12) | Clean back-end deployment keeps the pinned browser bundle and identity intact | Same artifact hash, configured hostname, registration and API audience. Signed-in owner can create, queue, check, play and download a single synthetic clip; signed-out and wrong-owner denied. Old API routes keep their previous request/response contracts. A new browser build or sign-in settings do not satisfy this gate. | Planned, 5.0 integration. |
-| **LV-08: Verified settlement and isolation** (R71/R121/R124/R168.13) | Per-shot verified accounting, replay protection, settlement-only Vault access | One verified charge/request per shot changes aggregate totals once; missing or ambiguous evidence holds the reservation. Verify pinned versions and positive reads; render, API and Studio cannot read those keys, and settlement cannot read the render key. | Planned. No paid spend in fixture checks. |
+| **LV-08: Verified settlement and isolation** (R71/R121/R124/R168.13) | Per-shot verified accounting, replay protection, settlement-only Vault access | One verified charge/request per shot changes aggregate totals once; missing or ambiguous evidence holds the reservation. Verify pinned versions and positive reads; render, API and Studio cannot read those keys, and settlement cannot read the render key. | Offline read-only charge verification tested. Verified Key Vault access, provenance and atomic application remain open. |
 | **LV-09: Azure Monitor lifecycle** (R78/R147/R165/R168.14) | Operator can trace ingress, parent, shot, worker, provider and export from redacted events | Prove live ingestion for one separately scoped synthetic run. No prompt, key, signed URL, or raw provider body is captured. Waiting cannot be reported as provider acceptance. | Planned. |
 | **LV-10 / LV-10A: Clean repeat, rollback and recovery** (R55–86/R168.15/.16) | Fresh app infrastructure, exact artifacts and recovery while work is in flight | Document the retained Studio/Entra prerequisites. Bootstrap, preview and repeat without overwriting protected data. Restore old routing while newer work is fenced or drained by a compatible worker; no duplicate dispatch, lost job, spend, or export. Prove private recovery before any separately approved cleanup. Validate R55–R86 individually, including approved-target checks and least privilege, not just the happy path. | Planned. |
 | **LV-11: One paid multi-shot job** (R83/R168.16) | Real private export and per-shot Fal billing proof | Obtain separate prior approval for the exact plan and total cap. One allowed submission per approved shot, matched requests and settled charges within cap. Deliver the verified private MP4 for Scott to review without using the test client. | Planned. No standing spend authority. |
