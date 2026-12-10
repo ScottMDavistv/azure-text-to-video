@@ -32,8 +32,9 @@ import time
 import job_timeline as timeline
 import long_video_attempt_journal as journal
 from long_video_attempt_proof import AttemptHeld
+import long_video_hosted as hosted
 from long_video_hosted import (
-    HostedHeld, admission_check, approved_quote, archive_shot, attestation_reader,
+    HostedHeld, admission_check, approved_quote, archive_shot,
     fence_refusals, install_synthetic_fence, intake_open, owner_active, role_config, write_attestation,
 )
 from long_video_providers import ProviderHeld, compose_prompt
@@ -72,6 +73,27 @@ def _position_view(jobs, cfg, position):
     return plan, scope, parent, bits, cancelled, row
 
 
+def attestation_reader(sources, cfg):
+    """read_attestation port for long_video_source.stage_original (worker image only)."""
+    from long_video_source import ShotSourceReceipt
+
+    def read(binding):
+        row = hosted.read_attestation_row(sources, binding.quote_id, binding.position)
+        if row is None:
+            return None
+        b = cfg.binding
+        expected = hosted.attestation_row(b, binding.position, binding.attempt_id, binding.request_id,
+                                    cfg.target, row.get("etag"), row.get("sizeBytes"), row.get("sha256"))
+        if ({k: row.get(k) for k in expected} != expected
+                or (binding.project_id, binding.owner_id, binding.quote_id, binding.quote_digest,
+                    binding.target, binding.private_key)
+                != (b.project_id, b.owner_id, b.quote_id, b.quote_digest, cfg.target, expected["privateKey"])):
+            return None
+        return ShotSourceReceipt(binding, row["etag"], row["sizeBytes"], row["sha256"])
+    return read
+
+
+
 # --------------------------------------------------------------------------
 # Worker
 # --------------------------------------------------------------------------
@@ -85,6 +107,10 @@ def worker_step(cfg, jobs, sources, container, provider, *, clock=utc_now, env=N
             if cancelled.phase != "open" or cancelled.bits & (1 << (position - 1)):
                 timeline.mark("job", "held", reason="refused")
                 return {"state": "cancelled", "position": position, "submission_authorized": False,
+                        "automatic_retry_allowed": False}
+            if cfg.drain:
+                timeline.mark("worker", "held", reason="refused")
+                return {"state": "drained", "position": position, "submission_authorized": False,
                         "automatic_retry_allowed": False}
             return _admit(cfg, jobs, q, position, provider, clock=clock, env=env)
         if row["state"] == "intent":
@@ -103,6 +129,8 @@ def worker_step(cfg, jobs, sources, container, provider, *, clock=utc_now, env=N
 
 def _admit(cfg, jobs, q, position, provider, *, clock, env):
     b = cfg.binding
+    if cfg.drain:
+        return _held("drain_cannot_submit", position=position)
     check = admission_check(jobs, cfg, clock=clock, env=env)
     if not check(b.project_id, b.owner_id, b.quote_id, position):
         timeline.mark("worker", "held", reason="intake_paused" if not intake_open(env) else "unauthorized")
@@ -212,11 +240,14 @@ def settlement_step(cfg, jobs, evidence, *, clock=utc_now):
     q = approved_quote(jobs, cfg)
     b = cfg.binding
     settled = released = 0
+    blocked = False
     for position in range(1, len(q.shots) + 1):
         _, _, _, _, cancelled, row = _position_view(jobs, cfg, position)
         if row is None and cancelled.bits & (1 << (position - 1)):
             released += 1  # Proved unattempted and already released by cancellation.
             continue
+        if row is None and blocked:
+            break  # A failed original blocks the plan; no later shot can ever start.
         if row is None or row["state"] in ("intent", "accepted"):
             break
         if row["state"] == "terminal":
@@ -242,10 +273,13 @@ def settlement_step(cfg, jobs, evidence, *, clock=utc_now):
         except settlement.SettlementHeld as error:
             return _held(str(error), position=position, settled=settled)
         settled += 1
+        blocked = row.get("outcome") == "failed"
     if settled == len(q.shots):
         state = "all_settled"
     elif settled + released == len(q.shots):
         state = "settled_after_cancellation"
+    elif blocked:
+        state = "settled_plan_blocked"
     else:
         state = "settled_so_far"
     return {"state": state, "settled": settled, "submission_authorized": False,
@@ -304,6 +338,11 @@ def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None,
     if cancel_state != "not_cancelled":
         timeline.mark("job", "held", reason="refused")
         return _held("plan_cancelled")
+    for position in range(1, len(q.shots) + 1):
+        row = _position_view(jobs, cfg, position)[5]
+        if row is not None and row.get("outcome") == "failed":
+            timeline.mark("job", "held", reason="worker_failed")
+            return _held("plan_has_failed_shot", position=position)
     for position in range(1, len(q.shots) + 1):
         try:
             done = settlement.read_settlement(jobs, project=b.project_id, owner=b.owner_id,
@@ -449,7 +488,7 @@ def main(argv=None):
         result = {"role": args.role, **_held("role_unavailable")}
     _say(result)
     return 0 if result["state"] in ("shots_complete", "all_settled", "settled_after_cancellation",
-                                    "published") else 3
+                                    "settled_plan_blocked", "drained", "published") else 3
 
 
 if __name__ == "__main__":

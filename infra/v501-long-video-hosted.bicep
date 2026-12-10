@@ -49,6 +49,10 @@ param notAfterUtc string = ''
 param renderSecretVersion string = ''
 param billingSecretVersion string = ''
 param requestsSecretVersion string = ''
+@description('Phase 2 only: create the Container Apps environment, API app and jobs. Phase 1 (false) creates network, data, registry and identities so images can be pushed first.')
+param deployRuntime bool = false
+@description('Phase 1 only: one public IPv4 allowed to push images to the registry (e.g. the Codespace egress IP). Empty keeps the registry private. Must be empty in phase 2.')
+param registryPushIp string = ''
 param r168JobTimelineEnabled bool = true
 param logDailyCapGb string = '0.2'
 
@@ -74,8 +78,11 @@ var bindingOk = canonicalUuid(projectId) && canonicalUuid(ownerId) && canonicalU
 var paidWorker = armedRole == 'worker' && provider == 'fal'
 var paidOk = !paidWorker || (approvedCents > 0 && length(notAfterUtc) == 20 && endsWith(notAfterUtc, 'Z') && hexPin(renderSecretVersion, 32))
 var settleOk = !(armedRole == 'settlement' && provider == 'fal') || (hexPin(billingSecretVersion, 32) && hexPin(requestsSecretVersion, 32))
-var armOk = armedRole == 'none' || (longVideoApiEnabled && bindingOk && paidOk && settleOk)
-var inPlan = scoped && imagesPinned && armOk
+var armOk = armedRole == 'none' || (deployRuntime && longVideoApiEnabled && bindingOk && paidOk && settleOk)
+var pushWindow = !empty(registryPushIp)
+var phaseOk = deployRuntime ? (imagesPinned && !pushWindow) : (armedRole == 'none' && !longVideoApiEnabled)
+var inPlan = scoped && phaseOk && armOk
+var runtime = inPlan && deployRuntime
 
 // ---------------------------------------------------------------- monitoring
 resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = if (inPlan) {
@@ -205,7 +212,8 @@ resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = if (inPl
   sku: { name: 'Premium' }
   properties: {
     adminUserEnabled: false
-    publicNetworkAccess: 'Disabled'
+    publicNetworkAccess: pushWindow ? 'Enabled' : 'Disabled'
+    networkRuleSet: pushWindow ? { defaultAction: 'Deny', ipRules: [{ action: 'Allow', value: registryPushIp }] } : null
     networkRuleBypassOptions: 'None'
     dataEndpointEnabled: true
   }
@@ -306,7 +314,7 @@ resource blobWriters 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for
 }]
 
 // ---------------------------------------------------------------- runtime
-resource cae 'Microsoft.App/managedEnvironments@2024-03-01' = if (inPlan) {
+resource cae 'Microsoft.App/managedEnvironments@2024-03-01' = if (runtime) {
   name: envName
   location: location
   tags: tags
@@ -346,7 +354,8 @@ var closedLegacy = [
   { name: 'VIDEO_RENDER_PROVIDER', value: 'disabled' }
 ]
 
-resource api 'Microsoft.App/containerApps@2024-03-01' = if (inPlan) {
+resource api 'Microsoft.App/containerApps@2024-03-01' = if (runtime) {
+  dependsOn: [pull, jobsGrant, apiBlobRead]
   name: 'ca-lv-api-${runId}'
   location: location
   tags: tags
@@ -399,7 +408,8 @@ var jobRoles = [
   { name: 'assembly', index: 3 }
 ]
 
-resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (inPlan) {
+resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (runtime) {
+  dependsOn: [pull, jobsGrant, sourceWrite, sourceRead, blobWriters]
   name: 'job-lv-${j.name}-${runId}'
   location: location
   tags: union(tags, { role: j.name })
@@ -462,8 +472,10 @@ resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (inPlan) 
 }]
 
 output inPlan bool = inPlan
-output armedRole string = inPlan ? armedRole : 'none'
-output paidSubmitArmed bool = inPlan && paidWorker
+output runtimeDeployed bool = runtime
+output registryPushWindowOpen bool = inPlan && pushWindow
+output armedRole string = runtime ? armedRole : 'none'
+output paidSubmitArmed bool = runtime && paidWorker
 output intakeClosed bool = !inPlan || intakePaused
 output registryServer string = registryServer
 output storageAccount string = storageName

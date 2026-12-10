@@ -660,3 +660,47 @@ def test_export_above_100_mib_ranges_and_bounded_reads(world, big_fixture):
     assert total == size and seen.hexdigest() == digest.hexdigest()
     assert w.container.max_read <= 2 * 1024 * 1024
     assert peak < 16 * 1024 * 1024, peak
+
+
+# --------------------------------------------------------------------------
+# Review follow-ups: drain mode and a failed original
+# --------------------------------------------------------------------------
+
+def test_drain_polls_known_request_and_never_admits(world):
+    w = world
+    approve(w)
+    first = worker.worker_step(_cfg(w), w.jobs, w.sources, w.container, _provider(w), env=w.role_env("worker"))
+    assert first["state"] == "submitted"
+    denv = w.role_env("worker", V50_LONG_VIDEO_DRAIN="true")
+    dcfg = hosted.role_config("worker", denv)
+    assert dcfg.drain is True
+    p = _provider(w)
+    assert worker.worker_step(dcfg, w.jobs, w.sources, w.container, p, env=denv)["state"] == "shot_completed"
+    assert worker.worker_step(dcfg, w.jobs, w.sources, w.container, p, env=denv)["state"] == "drained"
+    assert p.sent == 0 and len(w.sends()) == 1
+    assert w.run("worker", V50_LONG_VIDEO_DRAIN="true")["state"] == "drained" and len(w.sends()) == 1
+    for bad in ({"ENABLE_V50_LONG_VIDEO_PAID_SUBMIT": "true"}, ):
+        with pytest.raises(hosted.HostedHeld, match="^drain_cannot_submit$"):
+            hosted.role_config("worker", w.role_env("worker", V50_LONG_VIDEO_PROVIDER="fal",
+                                                     V50_LONG_VIDEO_DRAIN="true", **bad))
+    with pytest.raises(hosted.HostedHeld, match="^drain_flag_invalid$"):
+        hosted.role_config("settlement", w.role_env("settlement", V50_LONG_VIDEO_DRAIN="true"))
+
+
+@NEEDS_FFMPEG
+def test_failed_original_settles_and_blocks_plan_without_replacement(world):
+    w = world
+    approve(w)
+    cfg, env = _cfg(w), w.role_env("worker")
+    p = providers.SyntheticShotProvider(w.sources, clock=worker.utc_now, fail_positions={2})
+    states = [worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env) for _ in range(6)]
+    assert [s["state"] for s in states[:4]] == ["submitted", "shot_completed", "submitted", "shot_failed"]
+    assert states[4]["reason"] == states[5]["reason"] == "shot_failed_no_replacement"
+    assert len(w.sends()) == 2
+    done = w.run("settlement")
+    assert (done["state"], done["settled"]) == ("settled_plan_blocked", 2)
+    # Verified zero charge for the failed request; attempted seconds consumed; four holds kept.
+    assert money(w.jobs) == (100, 400, 20, 40)
+    held = w.run("assembly")
+    assert (held["state"], held["reason"]) == ("held", "plan_has_failed_shot")
+    assert not [n for n in w.container.objects if n.endswith("final.mp4")]

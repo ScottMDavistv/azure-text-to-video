@@ -109,6 +109,7 @@ class RoleConfig:
     client_id: str
     not_after: datetime | None
     approved_cents: int | None
+    drain: bool = False
 
     @property
     def target(self):
@@ -166,6 +167,11 @@ def role_config(role, env=None, *, now=None):
         if provider == "synthetic":
             _need(_off(env.get(PAID_FLAG)) and not any(k in env for k in _VAULT_ENV),
                   "synthetic_provider_access_refused")
+        elif role == "worker" and env.get("V50_LONG_VIDEO_DRAIN") == "true":
+            # Drain: poll known accepted requests to completion; never admit. Needs no
+            # paid flag or permit (and refuses one), so it works after the window ends.
+            _need(_off(env.get(PAID_FLAG)), "drain_cannot_submit")
+            _need(not any(k in env for k in _SETTLEMENT_VAULT_ENV), "render_role_settlement_key_refused")
         elif role == "worker":
             _need(env.get(PAID_FLAG) == "true", "paid_submit_disabled")
             _need(not any(k in env for k in _SETTLEMENT_VAULT_ENV), "render_role_settlement_key_refused")
@@ -178,8 +184,10 @@ def role_config(role, env=None, *, now=None):
         else:
             _need(_off(env.get(PAID_FLAG)), "settlement_cannot_submit")
             _need(not any(k in env for k in _RENDER_VAULT_ENV), "settlement_role_render_key_refused")
+    drain = role == "worker" and env.get("V50_LONG_VIDEO_DRAIN") == "true"
+    _need(drain or _off(env.get("V50_LONG_VIDEO_DRAIN")), "drain_flag_invalid")
     return RoleConfig(role, provider, binding, account, jobs, sources, container, client_id,
-                      not_after, approved)
+                      not_after, approved, drain)
 
 
 def export_settings(env=None):
@@ -353,7 +361,7 @@ def shot_key(project_id, quote_id, position, attempt_id):
     return f"long-videos/{project_id}/{quote_id}/shots/{position:03d}/{attempt_id}.mp4"
 
 
-def _attestation_row(b, position, attempt_id, request_id, target, etag, size, digest):
+def attestation_row(b, position, attempt_id, request_id, target, etag, size, digest):
     return {"PartitionKey": SOURCE_PARTITION, "RowKey": f"{b.quote_id}:{position:03d}",
             "kind": _SOURCE_KIND, "schemaVersion": 1, "projectId": b.project_id,
             "ownerId": b.owner_id, "quoteId": b.quote_id, "quoteDigest": b.quote_digest,
@@ -366,7 +374,7 @@ def write_attestation(sources, cfg, position, attempt_id, request_id, etag, size
     """Create once. An identical existing row is accepted; anything else holds."""
     _need(_STRONG_ETAG.fullmatch(etag or "") and type(size) is int and size > 0 and valid_digest(digest),
           "source_attestation_invalid")
-    row = _attestation_row(cfg.binding, position, attempt_id, request_id, cfg.target, etag, size, digest)
+    row = attestation_row(cfg.binding, position, attempt_id, request_id, cfg.target, etag, size, digest)
     try:
         sources.create_entity(row, retry_total=0)
     except ResourceExistsError:
@@ -381,26 +389,6 @@ def read_attestation_row(sources, quote_id, position):
         return sources.get_entity(partition_key=SOURCE_PARTITION, row_key=f"{quote_id}:{position:03d}")
     except ResourceNotFoundError:
         return None
-
-
-def attestation_reader(sources, cfg):
-    """Build the read_attestation port for long_video_source.stage_original."""
-    from long_video_source import ShotSourceReceipt
-
-    def read(binding):
-        row = read_attestation_row(sources, binding.quote_id, binding.position)
-        if row is None:
-            return None
-        b = cfg.binding
-        expected = _attestation_row(b, binding.position, binding.attempt_id, binding.request_id,
-                                    cfg.target, row.get("etag"), row.get("sizeBytes"), row.get("sha256"))
-        if ({k: row.get(k) for k in expected} != expected
-                or (binding.project_id, binding.owner_id, binding.quote_id, binding.quote_digest,
-                    binding.target, binding.private_key)
-                != (b.project_id, b.owner_id, b.quote_id, b.quote_digest, cfg.target, expected["privateKey"])):
-            return None
-        return ShotSourceReceipt(binding, row["etag"], row["sizeBytes"], row["sha256"])
-    return read
 
 
 # --------------------------------------------------------------------------

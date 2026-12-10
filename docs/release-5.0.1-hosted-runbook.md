@@ -49,8 +49,10 @@ and shared-key access off.
 **Monitor.** The environment writes console logs to the stack's Log Analytics
 workspace (30-day retention, daily cap). With `STUDIO_JOB_TIMELINE=stderr` every
 process emits the existing `video.job.timeline.v1` schema. Fields are fixed: no prompt,
-key, URL, path or provider body ever reaches them. Correlation key: `job_id` = quote ID.
-API events (intake, confirm, delivery) use service `api`. Roles use
+key, URL, path or provider body ever reaches them. Correlation key: `job_id` = quote ID
+for approval (`confirm`), every role event and the owner's export (`delivery`). The mint
+(`intake`) event and refused calls carry `job_id: null` by design: a URL alone never binds
+a job. Cancel routes are not yet in the timeline. API events use service `api`. Roles use
 `long-video-worker`, `long-video-settlement` and `long-video-assembly`.
 **Known gap:** the existing workspace transformation (`v46-job-timeline-console-transform.kql`)
 admits only the 4.6 service/container pairs. Admitting the three long-video services is
@@ -69,13 +71,19 @@ Every role refuses to start unless all of these hold. Default configuration
 * binding: `V50_LONG_VIDEO_PROJECT_ID`, `_OWNER_ID`, `_QUOTE_ID`, `_QUOTE_DIGEST`.
   The quote must still have its exact reserved parent hold.
 * storage: `AZURE_STORAGE_ACCOUNT`, `AZURE_JOBS_TABLE`, `V50_LONG_VIDEO_SOURCE_TABLE`
-  (must differ from the jobs table), `V50_LONG_VIDEO_CONTAINER`, `AZURE_CLIENT_ID`
+  (must differ from the jobs table)
+* drain mode (worker only): `V50_LONG_VIDEO_DRAIN=true` polls already-accepted
+  shots to their terminal record and never admits a new shot. It refuses the paid
+  flag and needs no permit window, so it works after the window ends. It still
+  needs the render key in a paid stack, because status and result reads are
+  authenticated., `V50_LONG_VIDEO_CONTAINER`, `AZURE_CLIENT_ID`
 * worker/settlement: `V50_LONG_VIDEO_PROVIDER` = `synthetic` or `fal`.
   Assembly must not have a provider or any vault variable.
-* synthetic: no paid flag, no vault variable. The process installs a DNS fence
-  that refuses every host except this account's table/blob hosts and loopback
-  identity. Any `*.fal.run`, `*.fal.ai` or `*.fal.media` lookup fails, even if Fal
-  code ran.
+* synthetic: no paid flag, no vault variable, no provider key. As defence in depth the
+  Python process installs a DNS fence that refuses every host except this account's
+  table/blob hosts and the loopback identity endpoint. It covers Python name lookups
+  only, not subprocesses or raw socket connects. The stack has no egress firewall;
+  adding one for the synthetic window is an open follow-up.
 * paid worker: `ENABLE_V50_LONG_VIDEO_PAID_SUBMIT=true`,
   `V50_LONG_VIDEO_APPROVED_CENTS` equal to the quote's cents, and
   `V50_LONG_VIDEO_NOT_AFTER` (UTC, ≤8 h ahead). Render vault variables only.
@@ -99,14 +107,27 @@ configuration is incomplete, or when any provider/vault/role variable is present
    docker run --rm lv-worker python long_video_worker.py --role worker --check     # expect refused
    docker run --rm lv-worker /usr/bin/ffmpeg -version                               # expect 5.1.x
    ```
-   Then push to the stack's ACR under `v501/api` and `v501/worker` (GATE: needs
-   the registry to exist; see step 4) and record both `@sha256:` digests.
+   Then push to the stack's ACR under `v501/api` and `v501/worker` during the
+   phase-1 push window (step 4) and record both `@sha256:` digests.
    Note: `backend/Dockerfile` (API) still uses the floating `python:3.12-slim`
    base. Pin it to a digest before the staging build.
-4. **GATE G1, foundation apply (dark).** `az deployment group what-if` then
-   `create` with `infra/v501-long-video-hosted.bicep`: `armedRole=none`,
-   `longVideoApiEnabled=false`, `intakePaused=true`. Expected: `inPlan=true`,
-   `paidSubmitArmed=false`, `intakeClosed=true`. Every job runs `--check` only.
+4. **GATE G1, two-phase foundation apply (dark).**
+   * Phase 1: `deployRuntime=false`, `registryPushIp=<Codespace egress IPv4>`. This
+     creates the network, data, vault, registry and identities, plus every role
+     grant. The registry is reachable only from that one IP. Push both images and
+     record their digests.
+   * Phase 2: `deployRuntime=true`, `registryPushIp=''` (closes the registry), and
+     the two digests, with `armedRole=none`, `longVideoApiEnabled=false` and
+     `intakePaused=true`. The API app and jobs depend on the AcrPull and storage
+     grants. Expected: `runtimeDeployed=true`, `paidSubmitArmed=false`,
+     `intakeClosed=true`. Every job runs `--check` only.
+   * Run `az deployment group what-if` before each `create`.
+   * The ABAC blob-path conditions have not been accepted by Azure yet. What-if
+     and apply validate them; if Azure rejects the grammar, stop.
+4a. **Test client inside the VNet.** The API has internal ingress only. Run the
+   authenticated test client as a one-off Container Apps job in the same
+   environment, or from a jump host in the VNet (separate approval). It gets
+   tokens for the existing 4.6 audience. The template provides neither.
 5. Seed the test project and owner membership rows and the finance limit rows
    (project, `global:fal`, project duration). Use the existing 4.6 provisioning
    path (`provision_limit`); never write finance rows by hand.
@@ -142,18 +163,24 @@ the previous revision/route captured before that change (record it first).
 
 ## 6. Fence and drain in-flight 5.x work before switching back
 
-Order matters: stop new admissions first, then let only known work finish.
+Order matters. The durable fence (cancellation) comes first, because a running
+worker reads intake from its start-time environment, and pausing intake also
+blocks the cancel POST.
 
-1. **Fence new work.** Set `STUDIO_INTAKE_PAUSED=true` on the API and the worker
-   job. The worker rechecks intake before the intent and again before the send,
-   so no new shot starts after the next step.
-2. **Cancel the plan** (owner `POST …/cancel`). This releases only proved-unattempted
+1. **Cancel the plan first** (owner `POST …/cancel`, while intake is still open).
+   Cancellation is durable and is checked on every admission, including inside a
+   worker execution that is already running. It releases only proved-unattempted
    positions. An intent with unknown outcome and any accepted shot keep their
-   hold. Confirm with `GET …/cancel`; after a lost acknowledgment use the GET,
-   never a second POST.
-3. **Drain known work.** Run the worker (still bound, intake paused) until every
-   accepted shot is terminal. It only polls known request IDs; it cannot submit.
-   Then run settlement until `all_settled` or `settled_after_cancellation`.
+   hold. Confirm with `GET …/cancel` (works with intake paused). After a lost
+   acknowledgment use the GET, never a second POST.
+2. **Stop running executions** (`az containerapp job stop` on the worker job). A
+   stop leaves at worst an intent, which holds without resubmission. Then set
+   `STUDIO_INTAKE_PAUSED=true` on the API and all jobs. That affects new
+   executions only.
+3. **Drain known work.** Start the worker once with `V50_LONG_VIDEO_DRAIN=true`
+   (no paid flag, no permit window). It polls known request IDs to a terminal
+   record and cannot admit or submit. Then run settlement until `all_settled`,
+   `settled_after_cancellation` or `settled_plan_blocked`.
 4. **Held unknowns stay held.** A row reported `submit_outcome_unknown` or
    `acceptance_unrecorded` is never resubmitted. Search Fal's request
    history for the attempt-ID tag (`vr-op=<attempt>`) using the settlement
@@ -199,7 +226,15 @@ approved window cap.
 The synthetic run (S4) has no Fal cost. Leaving the stack up costs about
 $3/day (mostly ACR Premium and private endpoints).
 
-## 9. Approvals needed later
+## 9. Synthetic accounting caveat
+
+Synthetic settlement writes verified-looking charges into the shared project and
+`global:fal` spend and seconds counters. The provider kind is not yet recorded on
+the quote or the attempt. Use a dedicated test project and test finance limits in
+the clean stack, never one shared with a paid run. Binding provider kind at
+approval is listed as a follow-up.
+
+## 10. Approvals needed later
 
 1. Independent review verdict on the exact candidate commit/tree and evidence.
 2. Image build in the Codespace and push (records the two digests).

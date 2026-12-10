@@ -46,7 +46,8 @@ def test_storage_vault_registry_private(arm):
     assert r["vault"]["properties"]["enableRbacAuthorization"] is True
     assert r["vault"]["properties"]["publicNetworkAccess"] == "Disabled"
     assert r["registry"]["properties"]["adminUserEnabled"] is False
-    assert r["registry"]["properties"]["publicNetworkAccess"] == "Disabled"
+    # Private unless a phase-1 push window names exactly one IP.
+    assert r["registry"]["properties"]["publicNetworkAccess"] == "[if(variables('pushWindow'), 'Enabled', 'Disabled')]"
     assert r["cae"]["properties"]["vnetConfiguration"]["internal"] is True
     assert r["api"]["properties"]["configuration"]["ingress"]["external"] is False
     assert r["storageLock"]["properties"]["level"] == "CanNotDelete"
@@ -68,3 +69,14 @@ def test_blob_writers_are_path_conditioned_and_cannot_delete(arm):
     assert "/delete" in v["noDelete"] and "deleteBlobVersion" in v["noDelete"]
     paths = [x["path"] for x in v["writers"]]
     assert paths == ["long-videos/*/shots/*", "long-videos/*/final.mp4"]
+
+
+def test_two_phase_deploy_and_grants_before_runtime(arm):
+    p = arm["parameters"]
+    assert (p["deployRuntime"]["defaultValue"], p["registryPushIp"]["defaultValue"]) == (False, "")
+    text = SOURCE.read_text()
+    assert "var phaseOk = deployRuntime ? (imagesPinned && !pushWindow) : (armedRole == 'none' && !longVideoApiEnabled)" in text
+    for name in ("api", "jobs"):
+        deps = json.dumps(arm["resources"][name].get("dependsOn", []))
+        assert "pull" in deps and "jobsGrant" in deps, name
+    assert "if (runtime)" in text.split("resource cae")[1].split("\n")[0]
