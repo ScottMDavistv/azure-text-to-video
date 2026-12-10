@@ -219,6 +219,25 @@ revocation after claim, unchanged historical entries, and lost acknowledgments.
 Cancellation must fence on the same durable parent row in hosted composition.
 Replacement dispatch, settlement and hold release are not wired or proven.
 
+## Offline API-to-export rehearsal (LV-12)
+
+Run `backend/tests/test_long_video_offline_acceptance.py` with `LV05_FIXTURES`
+set to the directory of six independent 10-second fixture clips and local
+FFmpeg available. The harness calls the real owner-gated quote and approval
+HTTP handlers, reloads a synthetic replay journal between acceptance and
+polling, binds the fixture hashes to those six exact attempts, assembles
+and verifies one 60-second MP4, then reads it via the real export router
+mounted **in the test app only**. It checks full SHA-256, a byte range,
+signed-out and nonowner denial, and exactly one private publication.
+A second case loses a synthetic submit acknowledgment; reloading the
+journal cannot submit again or publish anything, and the hold remains.
+
+The harness uses a fixture identity verifier, fixture media, fake persistence,
+and a synthetic provider; it does not access any network service. This is
+one repeatable integrated offline rehearsal, not hosted wiring, authentic
+provider or identity proof, key-vault access, settlement, a rollout, or
+a browser change. The existing independent component and live gates remain.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
@@ -235,6 +254,7 @@ Replacement dispatch, settlement and hold release are not wired or proven.
 | **LV-09: Azure Monitor lifecycle** (R78/R147/R165/R168.14) | Operator can trace ingress, parent, shot, worker, provider and export from redacted events | Prove live ingestion for one separately scoped synthetic run. No prompt, key, signed URL, or raw provider body is captured. Waiting cannot be reported as provider acceptance. | Planned. |
 | **LV-10 / LV-10A: Clean repeat, rollback and recovery** (R55–86/R168.15/.16) | Fresh app infrastructure, exact artifacts and recovery while work is in flight | Document the retained Studio/Entra prerequisites. Bootstrap, preview and repeat without overwriting protected data. Restore old routing while newer work is fenced or drained by a compatible worker; no duplicate dispatch, lost job, spend, or export. Prove private recovery before any separately approved cleanup. Validate R55–R86 individually, including approved-target checks and least privilege, not just the happy path. | Planned. |
 | **LV-11: One paid multi-shot job** (R83/R168.16) | Real private export and per-shot Fal billing proof | Obtain separate prior approval for the exact plan and total cap. One allowed submission per approved shot, matched requests and settled charges within cap. Deliver the verified private MP4 for Scott to review without using the test client. | Planned. No standing spend authority. |
+| **LV-12: Offline API-to-export rehearsal** (R168.03–.06/.09–.11) | One real local HTTP-to-media chain and one ambiguous restart | Owner approves six 10-second fixtures; replay admits exactly six synthetic requests despite journal reloads. Exactly one 60-second MP4 is published and owner export matches the SHA-256 and range; nonowner gets no media. Without durable acceptance, reload makes no second submit, publishes nothing, and retains the hold. | Offline test app, local FFmpeg and fake services only; no hosted acceptance implied. |
 
 Record each actual run with the test ID and name, exact source and image pins,
 UTC and local timestamp, setup, expected and actual result, pass/fail, and
