@@ -314,6 +314,32 @@ cancellation, revocation and invalid or missing receipts yield no assembly
 input. The authenticated hosted attestation producer and the final
 whole-plan/cutover checks are separate acceptance gates.
 
+## Integrated original journal to private export (LV-17)
+
+The local acceptance harness calls the real owner quote and approval API,
+then drives the actual original-attempt journal and settlement routines.
+Only the identity, storage and provider evidence are test doubles. Six
+original requests progress through intent, acceptance, terminal success
+and verified settlement. Each is reloaded from persisted fixture-table
+snapshots at the state transitions. Each 10-second shot moves one dollar
+and ten seconds from reserved to spent/used in the shared fixture ledger.
+Re-reading an already settled attempt changes nothing.
+
+The test stages only clips independently attested by the dummy source
+registry, assembles them with the actual FFmpeg path, and makes one private
+publication through the test app. The owner can fetch the exact 60-second
+MP4 and a byte range; a signed-out or non-owner caller receives no media.
+The test decodes all 1,440 video frames of the owner download to verify
+the six shots and cut order. A separate synthetic reply-loss check holds
+all reserved capacity, makes no second claim, and publishes nothing. A
+cancellation after two successful shots preserves their clips/charges,
+retains the third unknown hold, releases three unused holds, and prevents
+publication. A missing fifth clip or a same-duration, same-size fifth-clip
+substitution also produces no publication. No cloud service is contacted.
+
+This proves the offline composition, not a hosted scheduler, trusted
+live evidence production, whole-plan atomic cutover or live identity.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
@@ -335,6 +361,7 @@ whole-plan/cutover checks are separate acceptance gates.
 | **LV-14: Journal-backed accounting and replacement** (R168.07/.13) | Finance accepts only a fully bound, durable original attempt | A matched terminal chain and fresh billing evidence adjust the shared counters once. Missing, uncommitted, foreign or changed request and observation rows leave funds untouched and invalidate read-back. A separate approved replacement can reserve only while the original journal and settlement proof remain exact. | Offline conditional-write tests and actual Table SDK against a fake transport. No live identity, provider or Azure evidence. |
 | **LV-15: Release unattempted original holds** (R168.07) | Cancellation fences new work and releases only proved unused capacity | With one unknown attempt in a three-by-ten-second plan, return 20 seconds and the two matching original allocations only. Keep the first hold and allow its exact later settlement. No release after inventory uncertainty, lost acknowledgment or version races; verify committed evidence read-only. | Offline finance and queue-input guards only. Actual provider cancellation and deployed adapters are not tested. |
 | **LV-16: Verify the exact completed original private clip** (R168.06/.09–.11) | Only the attested private bytes for that original attempt reach assembly | A settled original with the exact receipt assembles locally. An equally long, equally sized replacement clip, HTTP 412, an interrupted range, wrong scope, cancelled plan or a revoked receipt yields no clip or publication candidate; there is no fallback. | Offline local FFmpeg and real Blob SDK fake transport; trusted hosted receipt producer, runtime network and publication remain open. |
+| **LV-17: Integrated journal, finance, verified source and private export** (R168.03–.07/.09–.13) | Real 5.0 API and core state code work together using isolated synthetic services | Six ordered 10-second originals settle exactly once against shared mock limits after storage restarts, and one SHA-matched 60-second MP4 serves exact owner byte ranges with every frame in order. An unknown reply, cancellation, missing clip or equal-size clip swap yields zero exports. | Offline integration only. Hosted dispatch/identity, evidence sources, rollback and stage remain open. |
 
 Record each actual run with the test ID and name, exact source and image pins,
 UTC and local timestamp, setup, expected and actual result, pass/fail, and
