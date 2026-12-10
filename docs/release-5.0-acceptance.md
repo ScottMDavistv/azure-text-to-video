@@ -81,6 +81,25 @@ shots are preserved. Confirmed failure holds; no replacement runs in this
 slice. Snapshot, authorization, actual artifact, billing and runtime
 evidence remain distinct in the later work.
 
+## Local large-file delivery proof (LV-06A, not deployed)
+
+The unmounted delivery helper requires a separately verified publication
+receipt and an already-authenticated owner. It reads only the canonical
+private export path and matches the Blob version, content length, type
+and SHA-256 metadata to the receipt. Each independent conditional Blob
+request is capped at 2 MiB. The first range is read before success headers;
+a later short read or version change aborts the stream.
+
+The local fixture was 128,282,981 bytes (60.000 s H.264/AAC; independent
+from the smaller assembly test). It passed single ranges, suffix range,
+unsatisfiable-range handling, full-stream SHA-256, unauthorized identity
+checks and interruption checks with a local file-backed Blob double.
+Python traced peak memory for the full stream was under 8 MiB. This
+does not prove Azure RSS or the authenticated staging route. The fixture
+is an offline test input and not part of the Git candidate. To repeat,
+supply the local synthetic MP4 path through `LV06A_FIXTURE` and run
+`backend/tests/test_long_video_delivery.py`.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
@@ -91,7 +110,7 @@ evidence remain distinct in the later work.
 | **LV-03: Restart, replay and uncertain submission** (R168.05/.06/.16) | Persistent ordered state, no repeated provider POST | Record three synthetic shots; restart after intent and after a known acceptance; reuse completed shots and poll exact known requests. An ambiguous POST holds without automatic retry, including after restart. Counter proves zero network calls to Fal in the synthetic path. | Offline journal reload, crash seams, and concurrent claim exercised; hosted runtime and real provider still open. |
 | **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Cancellation and failure hold tested offline; replacement and real settlement open. |
 | **LV-05: Assemble and publish** (R168.09/.10) | Isolated, deterministic, private export | Assemble a 60-second synthetic fixture in approved order with hard cuts and correct audio/silence. Verify duration, sync and playable MP4 against agreed tolerances; repeated assembly publishes at most one complete artifact. Failure publishes none. Assembly has no Fal key or provider calls. | Planned. |
-| **LV-06A: Private byte-range API** (R168.11) | Private large-media delivery without full buffering | On the actual staging client path, a known export above 100 MiB returns exact start and suffix bytes with `206` and matching `Content-Range`; unsatisfiable returns `416` and total length. Wrong owner/signed-out receives zero media bytes. Full download matches SHA-256. Peak service memory stays within an agreed fixed ceiling as file size increases. >100 MiB is a test fixture, not a minimum export size. | Planned, 5.0 integration runner. Browser seeking and long-video screen controls (LV-06B) are 5.1. |
+| **LV-06A: Private byte-range API** (R168.11) | Private large-media delivery without full buffering | On the actual staging client path, a known export above 100 MiB returns exact start and suffix bytes with `206` and matching `Content-Range`; unsatisfiable returns `416` and total length. Wrong owner/signed-out receives zero media bytes. Full download matches SHA-256. Peak service memory stays within an agreed fixed ceiling as file size increases. >100 MiB is a test fixture, not a minimum export size. | Offline streaming primitive passed; publisher binding, authenticated Azure staging route and runtime memory still open. Browser seeking and controls (LV-06B) are 5.1. |
 | **LV-07: Unchanged 4.6 Studio** (R60–61/R74–75/R77/R81/R168.12) | Clean back-end deployment keeps the pinned browser bundle and identity intact | Same artifact hash, configured hostname, registration and API audience. Signed-in owner can create, queue, check, play and download a single synthetic clip; signed-out and wrong-owner denied. Old API routes keep their previous request/response contracts. A new browser build or sign-in settings do not satisfy this gate. | Planned, 5.0 integration. |
 | **LV-08: Verified settlement and isolation** (R71/R121/R124/R168.13) | Per-shot verified accounting, replay protection, settlement-only Vault access | One verified charge/request per shot changes aggregate totals once; missing or ambiguous evidence holds the reservation. Verify pinned versions and positive reads; render, API and Studio cannot read those keys, and settlement cannot read the render key. | Planned. No paid spend in fixture checks. |
 | **LV-09: Azure Monitor lifecycle** (R78/R147/R165/R168.14) | Operator can trace ingress, parent, shot, worker, provider and export from redacted events | Prove live ingestion for one separately scoped synthetic run. No prompt, key, signed URL, or raw provider body is captured. Waiting cannot be reported as provider acceptance. | Planned. |
