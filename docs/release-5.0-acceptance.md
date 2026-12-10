@@ -170,6 +170,33 @@ module. A separate settlement-only adapter still must prove capture and
 durable-attempt provenance, safe atomic application and cancellation or
 replacement accounting.
 
+## Local original-shot settlement accounting (LV-08 subset)
+
+The dormant accounting path reads the frozen quote, verified parent hold and
+exact terminal original-attempt row. It rebuilds the per-shot charge from the
+bound request and billing captures; empty or nonterminal evidence moves no
+money. Recognized failure with an explicit zero charge is distinct from
+missing evidence. A verified attempted shot consumes its approved seconds
+under the legacy project duration policy; provider-billed seconds are tracked
+separately. Only that shot's share of the parent hold is consumed.
+
+A guarded create-only claim permits one current execution to apply the charge.
+One nine-entity conditional batch updates the three shared finance counters,
+parent aggregation, terminal attempt and settlement marker, and creates the
+same provider-request and receipt uniqueness keys used by the legacy path plus
+an audit record. No mutation is retried on a missing acknowledgment, contention
+or a pre-send cutoff after the successful claim. The exact marker, attempt,
+parent position, provider keys and matching audit are required for read-back;
+missing evidence does not reopen the claim. The initial quote reservation
+receipt remains the historical amount approved, not current unused capacity.
+
+Local doubles cover ETag races, lost acknowledgments, exact read-back, stale
+evidence, a 256-shot frozen plan, and the actual Table SDK's conditional
+batch and one-send behavior. No writer of real terminal attempt records,
+trusted Key Vault/provider capture composition, manual stale-claim recovery,
+unattempted cancellation release, or separately approved replacement exists
+in this slice. This module is not mounted, deployed or enabled.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |

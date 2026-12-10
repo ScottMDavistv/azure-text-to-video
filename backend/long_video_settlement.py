@@ -1,0 +1,264 @@
+"""Dormant LV-08 accounting for original shots only.
+
+Internal composition must independently authenticate both provider captures and
+provide access to the authoritative terminal attempt journal in this partition.
+Nothing here creates an attempt, calls Fal, grants rights, or settles a replacement.
+An existing settlement intent confers no new write authority, even after a crash.
+"""
+
+from datetime import datetime, timedelta
+import re
+from uuid import uuid4
+
+from azure.core.exceptions import AzureError, ResourceNotFoundError
+
+from deadline_send import DeadlineSend
+from finance_controls import (
+    AmbiguousCommit, FinanceConflict, FinanceDenied, PARTITION, audit, commit,
+    create, replace, scope_key,
+)
+from finance_recovery import provider_request_key, receipt_key
+from long_video_billing import AttemptBinding, ChargeHeld, verify_shot
+from long_video_plan import MAX_SHOTS_IN_REQUEST
+from long_video_reservations import (
+    AdmissionRejected, _counter, _id, _instant, _reservation_key,
+    exact_reserved_snapshot, utc_now,
+)
+from paid_admission import available_cents, duration_key
+
+
+class SettlementHeld(RuntimeError):
+    """Fixed safe reason codes; no SDK error details, captures or prompts."""
+
+
+_META = "long-video-shot-settlement-v1"
+_BITSET = re.compile(r"[0-9a-f]{64}")
+_COUNTERS = ("settledPositions", "verifiedCents", "billedSeconds")
+
+
+def _need(condition, code):
+    if not condition:
+        raise SettlementHeld(code)
+
+
+def _same(row, expected):
+    return all(type(row.get(k)) is type(v) and row.get(k) == v for k, v in expected.items())
+
+
+def _read(table, key, *, optional=False):
+    try:
+        row = table.get_entity(partition_key=PARTITION, row_key=key)
+    except ResourceNotFoundError:
+        if optional:
+            return None
+        raise SettlementHeld("settlement_record_missing") from None
+    except AzureError:
+        raise SettlementHeld("settlement_read_unavailable") from None
+    etag = (getattr(row, "metadata", None) or {}).get("etag")
+    _need(_same(row, {"PartitionKey": PARTITION, "RowKey": key})
+          and type(etag) is str and bool(etag) and etag != "*", "settlement_record_unverified")
+    return row
+
+
+def _original(table, project, owner, quote_id, position):
+    _need(type(position) is int and 1 <= position <= MAX_SHOTS_IN_REQUEST, "invalid_shot_position")
+    try:
+        q = exact_reserved_snapshot(table, project=project, owner=owner, quote_id=quote_id)
+    except (AdmissionRejected, AzureError, FinanceDenied):
+        raise SettlementHeld("reservation_unverified") from None
+    _need(position <= len(q.shots), "invalid_shot_position")
+    scope = {"projectId": q.project_id, "ownerId": q.owner_id, "quoteId": q.quote_id,
+             "quoteDigest": q.quote_digest, "planDigest": q.plan_digest, "position": position}
+    return q, scope, f"{q.quote_id}:{position}"
+
+
+def _attempt(table, scope, suffix):
+    row = _read(table, "long-active-attempt:" + suffix)
+    _need(_same(row, {**scope, "schemaVersion": 1, "kind": "long-video-original-attempt-v1"})
+          and row.get("outcome") in ("completed", "failed")
+          and row.get("state") in ("terminal", "settled"), "terminal_attempt_unverified")
+    try:
+        _id(row.get("attemptId"))
+        _instant(row.get("submittedIntentAt"))
+    except AdmissionRejected:
+        raise SettlementHeld("terminal_attempt_unverified") from None
+    return row
+
+
+def _progress(parent, q):
+    vals = tuple(parent.get(k) for k in _COUNTERS)
+    text, cents, seconds = vals
+    _need(type(text) is str and _BITSET.fullmatch(text), "parent_settlement_invalid")
+    applied = int(text, 16)
+    _need(applied < 1 << len(q.shots), "parent_settlement_invalid")
+    counted = [shot for index, shot in enumerate(q.shots) if applied & (1 << index)]
+    _need(type(cents) is int and 0 <= cents <= sum(s.estimated_cents for s in counted)
+          and type(seconds) is int and 0 <= seconds <= sum(s.duration_s for s in counted),
+          "parent_settlement_invalid")
+    return applied, cents, seconds
+
+
+def _parent(table, q):
+    hold = _read(table, _reservation_key(q.quote_id))
+    _need(_same(hold, {"schemaVersion": 1, "kind": "long-video-parent-v1", "state": "reserved",
+                       "currency": "USD", "quoteId": q.quote_id, "reservationId": q.quote_id,
+                       "quoteDigest": q.quote_digest, "planDigest": q.plan_digest,
+                       "projectId": q.project_id, "ownerId": q.owner_id, "shotCount": len(q.shots),
+                       "reservedCents": q.estimated_cents, "reservedSeconds": q.total_seconds}),
+          "reservation_unverified")
+    return hold
+
+
+def _finance(table, q, hold, shot, *, actual_cents):
+    prior, total_cents, total_seconds = _progress(hold, q)
+    remaining = [s for i, s in enumerate(q.shots) if not (prior & (1 << i))]
+    held_cents = sum(s.estimated_cents for s in remaining)
+    held_seconds = sum(s.duration_s for s in remaining)
+    updates = []
+    try:
+        for key in (scope_key(q.project_id), scope_key()):
+            limit = _read(table, key)
+            available_cents(limit)
+            _need(limit["reservedCents"] >= held_cents, "shared_hold_inconsistent")
+            updates.append(replace(limit, reservedCents=limit["reservedCents"] - shot.estimated_cents,
+                                   spentCents=limit["spentCents"] + actual_cents))
+        duration = _read(table, duration_key(q.project_id))
+        used, reserved, ceiling = (_counter(duration.get(k))
+                                   for k in ("usedSeconds", "reservedSeconds", "ceilingSeconds"))
+        _need(reserved >= held_seconds and used + reserved <= ceiling, "shared_hold_inconsistent")
+    except (AdmissionRejected, FinanceDenied):
+        raise SettlementHeld("shared_hold_inconsistent") from None
+    # Like the legacy settled-attempt policy, an attempted shot consumes
+    # the authorized duration quota even with an explicit zero USD charge.
+    # Provider billed seconds are tracked separately.
+    updates.append(replace(duration, reservedSeconds=reserved - shot.duration_s,
+                           usedSeconds=used + shot.duration_s))
+    return (prior, total_cents, total_seconds), updates
+
+
+def _shared_rows(fields):
+    req = provider_request_key("fal", fields["providerRequestId"])
+    rec = receipt_key("fal", fields["providerReceiptId"])
+    common = {**fields, "PartitionKey": PARTITION, "provider": "fal", "jobId": fields["attemptId"]}
+    return ({**common, "RowKey": req, "receiptKey": rec},
+            {**common, "RowKey": rec, "receiptId": fields["providerReceiptId"]})
+
+
+def _record(scope, attempt, charge, operation):
+    return {**scope, "schemaVersion": 1, "kind": _META, "operationId": operation,
+            "attemptId": charge.attempt_id, "providerRequestId": charge.request_id,
+            "providerReceiptId": charge.receipt_id, "actualCents": charge.cents,
+            "billedSeconds": charge.billed_seconds, "outcome": charge.terminal_state,
+            "submittedIntentAt": attempt["submittedIntentAt"]}
+
+
+def read_settlement(table, *, project, owner, quote_id, position):
+    """Read exact jointly committed evidence. A miss never authorizes a send."""
+    q, scope, suffix = _original(table, project, owner, quote_id, position)
+    key = "long-settle-intent:" + suffix
+    marker = _read(table, key, optional=True)
+    _need(marker is not None and _same(marker, {**scope, "schemaVersion": 1, "kind": _META,
+                                              "state": "settled"}), "settlement_unconfirmed")
+    attempt = _attempt(table, scope, suffix)
+    names = ("operationId", "attemptId", "providerRequestId", "providerReceiptId",
+             "actualCents", "billedSeconds", "outcome", "submittedIntentAt")
+    fields = {**scope, "schemaVersion": 1, "kind": _META, **{k: marker.get(k) for k in names}}
+    shot = q.shots[position - 1]
+    cents, billed = fields["actualCents"], fields["billedSeconds"]
+    try:
+        _id(fields["operationId"])
+        request, receipt = _shared_rows(fields)
+    except (AdmissionRejected, FinanceDenied):
+        raise SettlementHeld("settlement_unconfirmed") from None
+    _need(type(cents) is int and (cents == shot.estimated_cents
+          or cents == 0 and fields["outcome"] == "failed")
+          and type(billed) is int and billed == (shot.duration_s if cents else 0)
+          and _same(attempt, {**{k: fields[k] for k in names}, "state": "settled"}),
+          "settlement_unconfirmed")
+    parent_bits, parent_cents, parent_billed = _progress(_parent(table, q), q)
+    _need(parent_bits & (1 << (position - 1)) and parent_cents >= cents and parent_billed >= billed,
+          "settlement_unconfirmed")
+    for expected in (request, receipt):
+        _need(_same(_read(table, expected["RowKey"]), expected), "settlement_unconfirmed")
+    audit_row = _read(table, "audit:" + fields["operationId"])
+    _need(_same(audit_row, {"eventType": "long_video_shot_settled", "quoteId": q.quote_id,
+                            "projectId": q.project_id, "position": position, "amountCents": cents}),
+          "settlement_unconfirmed")
+    return {"state": "settled", "quote_id": q.quote_id, "position": position,
+            "actual_cents": cents, "billed_seconds": billed,
+            "all_original_shots_settled": parent_bits == (1 << len(q.shots)) - 1,
+            "submission_authorized": False, "automatic_retry_allowed": False}
+
+
+def settle_original(table, *, project, owner, quote_id, position, request_capture,
+                    billing_capture, deadline, clock=utc_now):
+    """Verify one already-terminal shot, claim once, then apply one atomic batch."""
+    q, scope, suffix = _original(table, project, owner, quote_id, position)
+    key = "long-settle-intent:" + suffix
+    existing = _read(table, key, optional=True)
+    if existing is not None:
+        # Includes attempted/unknown/failed sends. Can only verify a committed receipt.
+        return read_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)
+    attempt = _attempt(table, scope, suffix)
+    _need(attempt["state"] == "terminal", "settlement_unconfirmed")
+    now = clock()
+    _need(isinstance(now, datetime) and now.utcoffset() == timedelta(0)
+          and isinstance(deadline, datetime) and deadline.utcoffset() == timedelta(0)
+          and timedelta(seconds=4) <= deadline - now <= timedelta(seconds=60),
+          "settlement_window_invalid")
+    binding = AttemptBinding(q.quote_id, q.quote_digest, q.project_id, q.owner_id, position,
+                             attempt["attemptId"], attempt.get("providerRequestId"),
+                             attempt["submittedIntentAt"], attempt["outcome"])
+    try:
+        charge = verify_shot(q, binding, request_capture, billing_capture, now=now)
+        projected = verify_shot(q, binding, request_capture, billing_capture, now=deadline)
+    except ChargeHeld:
+        raise SettlementHeld("verified_charge_required") from None
+    _need(projected == charge, "verified_charge_required")
+    hold = _parent(table, q)
+    try:
+        _need(_instant(hold.get("approvedAt")) <= _instant(attempt["submittedIntentAt"]) <= now,
+              "terminal_attempt_unverified")
+    except AdmissionRejected:
+        raise SettlementHeld("terminal_attempt_unverified") from None
+    shot = q.shots[position - 1]
+    (bits, parent_cents, parent_billed), updates = _finance(table, q, hold, shot, actual_cents=charge.cents)
+    bit = 1 << (position - 1)
+    _need(not bits & bit, "settlement_unconfirmed")
+    operation = str(uuid4())
+    fields = _record(scope, attempt, charge, operation)
+    shared = _shared_rows(fields)
+    _need(all(_read(table, row["RowKey"], optional=True) is None for row in shared),
+          "provider_charge_already_claimed")
+    claimed = {**fields, "PartitionKey": PARTITION, "RowKey": key, "state": "claimed"}
+    try:
+        commit(table, [create(claimed)], send_guard=DeadlineSend(deadline, clock=clock))
+    except FinanceDenied:
+        raise SettlementHeld("settlement_claim_unconfirmed") from None
+    marker = _read(table, key)
+    _need(_same(marker, claimed), "settlement_claim_unconfirmed")
+    # Require evidence to stay fresh through the send cutoff, not just when
+    # the operator started verification. The guard enforces that cutoff.
+    try:
+        fresh = verify_shot(q, binding, request_capture, billing_capture, now=deadline)
+    except ChargeHeld:
+        raise SettlementHeld("verified_charge_required") from None
+    _need(fresh == charge, "verified_charge_required")
+    parent_update = replace(hold, settledPositions=f"{bits | bit:064x}",
+                            verifiedCents=parent_cents + charge.cents,
+                            billedSeconds=parent_billed + charge.billed_seconds)
+    try:
+        commit(table, [*updates, parent_update,
+                       replace(attempt, state="settled", **{k: fields[k] for k in (
+                           "operationId", "providerReceiptId", "actualCents", "billedSeconds")}),
+                       replace(marker, state="settled"), *(create(row) for row in shared),
+                       create(audit("long_video_shot_settled", op_id=operation, quoteId=q.quote_id,
+                                    projectId=q.project_id, position=position, amountCents=charge.cents))],
+               op_id=operation, send_guard=DeadlineSend(deadline, clock=clock))
+    except AmbiguousCommit:
+        raise SettlementHeld("settlement_unconfirmed") from None
+    except FinanceConflict:
+        raise SettlementHeld("settlement_contention_held") from None
+    except FinanceDenied:
+        raise SettlementHeld("settlement_rejected_held") from None
+    return read_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)

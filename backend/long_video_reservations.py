@@ -271,6 +271,7 @@ def approve(table, *, project, owner, quote_id, quote_digest, limits, reauthoriz
     hold = {
         "PartitionKey": PARTITION, "RowKey": _reservation_key(quote_id), "schemaVersion": 1,
         "kind": "long-video-parent-v1", "currency": "USD", "quoteId": quote_id, **proof,
+        "settledPositions": "0" * 64, "verifiedCents": 0, "billedSeconds": 0,
     }
     try:
         commit(table, [
