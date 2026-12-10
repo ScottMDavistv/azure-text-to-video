@@ -1,0 +1,211 @@
+# Release 5.0.1: hosted long-video staging and rollback runbook
+
+Status: **offline candidate only.** Nothing in this document has been applied to
+Azure, Entra or Fal. Every step marked **GATE** needs its own explicit approval,
+recorded against the exact candidate commit and image digests. An independent
+review of the exact candidate comes before any gate.
+
+Baseline: `v5.0.0` (`4133a7b4ff45230d8b13cb8ad54ca37f4671c52e`). The 4.6 Studio
+build, hostname, Entra registration, API audience and single-clip contract are
+unchanged by this release.
+
+## 1. What 5.0.1 connects
+
+```
+Owner (authenticated test client, inside the VNet)
+  │  POST /projects/{p}/long-video/quotes, /approve, /cancel; GET /export
+  ▼
+API container app (id-lv-api)            internal ingress only
+  │  quote + approval + parent hold (jobs table)     export: reads verified receipt,
+  │                                                   streams private bytes in ≤2 MiB ranges
+  ▼
+Jobs table ◄──── worker job (id-lv-worker)        one shot in flight, intent before send,
+   ▲             │  render key: fal-render only     acceptance/terminal journal,
+   │             ├─► private container: long-videos/{p}/{q}/shots/{nnn}/{attempt}.mp4
+   │             └─► sources table: source attestation per shot
+   │
+   ├──── settlement job (id-lv-settlement)   billing + request-history keys only;
+   │       exact request/billing evidence → per-shot settle once (spend + seconds)
+   │
+   └──── assembly job (id-lv-assembly)       no keys; stages attested shots, FFmpeg,
+           guarded publish once → long-videos/{p}/{q}/final.mp4 + verified receipt
+```
+
+| Process | Launch command | Identity | Storage | Vault |
+|---|---|---|---|---|
+| API | `uvicorn main:app` (unchanged) | id-lv-api | jobs table RW; container read | none |
+| Worker | `python long_video_worker.py --role worker --run` | id-lv-worker | jobs RW; sources RW; blob write `long-videos/*/shots/*` only | `fal-render` (paid run only) |
+| Settlement | `python long_video_worker.py --role settlement --run` | id-lv-settlement | jobs RW; sources read; no blob | `fal-billing-read`, `fal-requests-read` (paid run only) |
+| Assembly | `python long_video_worker.py --role assembly --run` | id-lv-assembly | jobs RW; sources read; blob write `long-videos/*/final.mp4` only | none |
+
+No role can delete a blob (ABAC condition). The storage account carries a
+`CanNotDelete` lock, blob soft delete and versioning (14 days).
+
+**Private networking.** One VNet: `apps` subnet (Container Apps environment,
+internal) and `endpoints` subnet. Private endpoints and DNS zones for blob, table,
+Key Vault and ACR. Storage, vault and registry have public network access disabled
+and shared-key access off.
+
+**Monitor.** The environment writes console logs to the stack's Log Analytics
+workspace (30-day retention, daily cap). With `STUDIO_JOB_TIMELINE=stderr` every
+process emits the existing `video.job.timeline.v1` schema. Fields are fixed: no prompt,
+key, URL, path or provider body ever reaches them. Correlation key: `job_id` = quote ID.
+API events (intake, confirm, delivery) use service `api`. Roles use
+`long-video-worker`, `long-video-settlement` and `long-video-assembly`.
+**Known gap:** the existing workspace transformation (`v46-job-timeline-console-transform.kql`)
+admits only the 4.6 service/container pairs. Admitting the three long-video services is
+Azure-side filter work owned by 5.4. Until then, LV-09 live ingestion of role events is
+unproven; the API events already match.
+
+## 2. Configuration reference
+
+Every role refuses to start unless all of these hold. Default configuration
+(no flags) refuses with `long_video_disabled`.
+
+* `ENABLE_V50_LONG_VIDEO_QUOTES=true`, `ENABLE_V50_LONG_VIDEO_RESERVATIONS=true`
+* exactly one of `ENABLE_V50_LONG_VIDEO_WORKER|SETTLEMENT|ASSEMBLY=true` and
+  `V50_LONG_VIDEO_ROLE` naming the same role. `ENABLE_V50_LONG_VIDEO_EXPORT` off.
+* all legacy one-clip and hosted single-clip flags off; no `FAL_*` key variables
+* binding: `V50_LONG_VIDEO_PROJECT_ID`, `_OWNER_ID`, `_QUOTE_ID`, `_QUOTE_DIGEST`.
+  The quote must still have its exact reserved parent hold.
+* storage: `AZURE_STORAGE_ACCOUNT`, `AZURE_JOBS_TABLE`, `V50_LONG_VIDEO_SOURCE_TABLE`
+  (must differ from the jobs table), `V50_LONG_VIDEO_CONTAINER`, `AZURE_CLIENT_ID`
+* worker/settlement: `V50_LONG_VIDEO_PROVIDER` = `synthetic` or `fal`.
+  Assembly must not have a provider or any vault variable.
+* synthetic: no paid flag, no vault variable. The process installs a DNS fence
+  that refuses every host except this account's table/blob hosts and loopback
+  identity. Any `*.fal.run`, `*.fal.ai` or `*.fal.media` lookup fails, even if Fal
+  code ran.
+* paid worker: `ENABLE_V50_LONG_VIDEO_PAID_SUBMIT=true`,
+  `V50_LONG_VIDEO_APPROVED_CENTS` equal to the quote's cents, and
+  `V50_LONG_VIDEO_NOT_AFTER` (UTC, ≤8 h ahead). Render vault variables only.
+* paid settlement: settlement vault variables only; no paid flag.
+
+The API refuses to start when `ENABLE_V50_LONG_VIDEO_EXPORT=true` and the export
+configuration is incomplete, or when any provider/vault/role variable is present.
+
+## 3. Prerequisites (clean test subscription)
+
+1. A clean resource group in the approved test subscription. Name it in the
+   deployment parameters (`expectedResourceGroup`).
+2. The existing 4.6 Entra tenant ID and API client ID (audience) only. No
+   registration change. The test client gets tokens for that same audience.
+3. Images built from the exact candidate in the Codespace (Docker Hub and the
+   Debian snapshot are unreachable from the offline sandbox):
+   ```bash
+   git checkout <candidate commit>
+   docker build --platform linux/amd64 -f backend/Dockerfile -t lv-api backend
+   docker build --platform linux/amd64 -f backend/Dockerfile.worker -t lv-worker backend
+   docker run --rm lv-worker python long_video_worker.py --role worker --check     # expect refused
+   docker run --rm lv-worker /usr/bin/ffmpeg -version                               # expect 5.1.x
+   ```
+   Then push to the stack's ACR under `v501/api` and `v501/worker` (GATE: needs
+   the registry to exist; see step 4) and record both `@sha256:` digests.
+   Note: `backend/Dockerfile` (API) still uses the floating `python:3.12-slim`
+   base. Pin it to a digest before the staging build.
+4. **GATE G1, foundation apply (dark).** `az deployment group what-if` then
+   `create` with `infra/v501-long-video-hosted.bicep`: `armedRole=none`,
+   `longVideoApiEnabled=false`, `intakePaused=true`. Expected: `inPlan=true`,
+   `paidSubmitArmed=false`, `intakeClosed=true`. Every job runs `--check` only.
+5. Seed the test project and owner membership rows and the finance limit rows
+   (project, `global:fal`, project duration). Use the existing 4.6 provisioning
+   path (`provision_limit`); never write finance rows by hand.
+6. Vault secrets for a paid run only: created separately (GATE G5) with the
+   shortest expiry, then granted per secret with
+   `infra/studio-fal-vault-access.bicep` (render principal → `fal-render`;
+   settlement principal → `fal-billing-read`, `fal-requests-read`).
+
+## 4. Staging sequence
+
+| Step | Gate | Action | Pass criterion | Stop/rollback trigger |
+|---|---|---|---|---|
+| S0 | review | Independent review of the exact candidate and evidence | no open High/Medium | any finding |
+| S1 | G1 | Foundation apply (dark) | outputs above; `--check` jobs print `refused`/`configuration_ok` | any public endpoint, any vault grant |
+| S2 | G2 | Redeploy with `longVideoApiEnabled=true`, intake still paused | quote preview 200; mint/approve 503 `studio_intake_paused`; export 404 | any 5xx other than intake |
+| S3 | G3 | Open test intake for the bound project only; owner mints and approves a six-by-10 s quote (`$6.00` hold, 60 s) | read-back shows `reserved`, `submission_authorized:false` | any second reservation |
+| S4 | G4 | Synthetic 60 s run, **Fal off**: arm worker (`provider=synthetic`), start the job once; then settlement; then assembly | worker `shots_complete`, 6 synthetic sends, `fence_refusals:0`; settlement `all_settled` (synthetic ledger); one `final.mp4`; owner export SHA matches; signed-out/non-owner zero bytes | any `provider unknown`, any second send for one attempt, any second final commit |
+| S5 | — | Disarm (`armedRole=none`), keep intake paused | all jobs back to `--check` | — |
+| S6 | G5, G6 | **Only if S4 is green**, separately approved: one paid multi-shot run with Fal on. Exact plan and cap, permit window, render/settlement secret versions | one Fal request per shot; per-shot settlement matches billing; private MP4 verified | any held unknown → stop and do **not** restart the worker |
+
+Synthetic settlement is labeled synthetic: its evidence comes from the
+synthetic ledger and never from Fal. It proves the accounting path only, not
+Fal billing.
+
+## 5. Unchanged 4.6 route
+
+The 4.6 Studio bundle, its hostname, its gateway and the 4.6 API revision keep
+serving single clips exactly as before. This stack adds a **separate** internal
+API app. Nothing routes Studio traffic to it. "Switching back" therefore means
+disarming and fencing the 5.x stack (below). It never means redeploying 4.6. If
+a future change does point a route at the 5.x API, the rollback is to restore
+the previous revision/route captured before that change (record it first).
+
+## 6. Fence and drain in-flight 5.x work before switching back
+
+Order matters: stop new admissions first, then let only known work finish.
+
+1. **Fence new work.** Set `STUDIO_INTAKE_PAUSED=true` on the API and the worker
+   job. The worker rechecks intake before the intent and again before the send,
+   so no new shot starts after the next step.
+2. **Cancel the plan** (owner `POST …/cancel`). This releases only proved-unattempted
+   positions. An intent with unknown outcome and any accepted shot keep their
+   hold. Confirm with `GET …/cancel`; after a lost acknowledgment use the GET,
+   never a second POST.
+3. **Drain known work.** Run the worker (still bound, intake paused) until every
+   accepted shot is terminal. It only polls known request IDs; it cannot submit.
+   Then run settlement until `all_settled` or `settled_after_cancellation`.
+4. **Held unknowns stay held.** A row reported `submit_outcome_unknown` or
+   `acceptance_unrecorded` is never resubmitted. Search Fal's request
+   history for the attempt-ID tag (`vr-op=<attempt>`) using the settlement
+   keys. Record a found request as evidence for a separate, approved
+   reconciliation. If nothing is found, the hold remains until that
+   separate decision.
+5. **Disarm** (`armedRole=none`, `longVideoApiEnabled=false`). Every job returns to `--check`.
+
+Rollback triggers (any one → steps 1–5): a `provider unknown` event; a fence
+refusal in a synthetic run; any settlement hold other than "evidence pending"
+lasting past the billing window; any delivery 5xx; any export SHA mismatch;
+any unexpected identity or vault access in the activity log; cost above the
+approved window cap.
+
+## 7. Recover private artifacts without another submit or charge
+
+* Completed shots stay at `long-videos/{p}/{q}/shots/{nnn}/{attempt}.mp4`. Their
+  attestations are in the sources table. Settled charges stay in the jobs table.
+  Cancellation never deletes them.
+* A published export with a verified receipt is served by `GET …/export`.
+* A publication claim without a verified receipt (`publication_unconfirmed`):
+  run `long_video_publisher.reconcile_existing` (verifies and certifies an
+  existing final object without writing it). Use `resume_unsealed_publication`
+  only for an unsealed claim. Never issue a second final write.
+* Deleted or overwritten objects: restore from blob soft delete or versioning
+  (14 days). The `CanNotDelete` lock prevents resource deletion until a separately
+  approved cleanup.
+* None of these paths calls Fal or the settlement ledger.
+
+## 8. Estimated cost (test stack, East US, list prices; verify in the calculator)
+
+| Item | Basis | 2-day window |
+|---|---|---|
+| ACR Premium | ≈$1.67/day | ≈$3.35 |
+| 4 private endpoints | ≈$0.01/h each | ≈$1.92 |
+| 4 private DNS zones | ≈$0.50/zone/month, billed monthly | ≈$2.00 |
+| Log Analytics | ≤0.2 GB/day cap × ≈$2.30/GB | ≤$0.92 |
+| Container Apps (consumption) | short jobs, API min 0 replicas | ≈$0.10 (likely within free grant) |
+| Storage, Key Vault, egress | a few hundred MB, few hundred operations | <$0.20 |
+| **Azure total incl. cleanup** | cleanup itself is free; soft-deleted vault/blobs cost ~0 | **≈$8.50 (budget $12)** |
+| Fal, paid run S6 only | 6 × 10 s × $0.10/s at the quoted rate | **$6.00 hold** |
+
+The synthetic run (S4) has no Fal cost. Leaving the stack up costs about
+$3/day (mostly ACR Premium and private endpoints).
+
+## 9. Approvals needed later
+
+1. Independent review verdict on the exact candidate commit/tree and evidence.
+2. Image build in the Codespace and push (records the two digests).
+3. G1 foundation apply in the named clean subscription/resource group.
+4. G2/G3 enabling the long-video API and opening test intake for one project.
+5. G4 the synthetic 60 s run with Fal off (no spend beyond the Azure window).
+6. G5 Fal key creation and per-secret vault grants (paid run only).
+7. G6 one paid multi-shot run: exact plan, `$6.00` cap, permit window.
+8. Cleanup/teardown (removes the lock): separate approval.

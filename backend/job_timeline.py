@@ -41,6 +41,8 @@ _UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 _PROJECT_JOB = re.compile(rf"/projects/{_UUID}/(?:one-clip-jobs|jobs)(?P<suffix>[^?]{{0,100}})\Z")
 _JOB_ROUTE = re.compile(rf"/(?P<job>{_UUID})(?P<operation>/confirm|/queue|/video|/video/metadata|/draft)\Z")
 _ADMIN_SETTLE = re.compile(rf"/projects/{_UUID}/studio-admin/jobs/(?P<job>{_UUID})/settlement\Z")
+# Release 5.0.1: the long-video quote, approval and export routes, correlated by quote ID.
+_LONG_VIDEO = re.compile(rf"/projects/{_UUID}/long-video/quotes(?:/(?P<job>{_UUID})(?P<operation>/approve|/export))?\Z")
 
 
 def enabled():
@@ -192,6 +194,12 @@ def _route(method, path):
     match = _ADMIN_SETTLE.fullmatch(path)
     if match and method == "POST":
         return "settlement_request", match["job"]
+    match = _LONG_VIDEO.fullmatch(path)
+    if match:
+        stage = {("POST", None): "intake", ("POST", "/approve"): "confirm",
+                 ("GET", "/export"): "delivery"}.get((method, match["operation"]))
+        if stage:
+            return stage, match["job"]
     return None
 
 

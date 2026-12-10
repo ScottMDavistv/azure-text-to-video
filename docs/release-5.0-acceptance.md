@@ -352,6 +352,41 @@ substitution also produces no publication. No cloud service is contacted.
 This proves the offline composition, not a hosted scheduler, trusted
 live evidence production, whole-plan atomic cutover or live identity.
 
+## Release 5.0.1 hosted composition (offline candidate)
+
+5.0.1 connects the pieces above into shipped entry points. It is off by
+default. Staging, rollback and recovery are in `docs/release-5.0.1-hosted-runbook.md`.
+
+* `main.py` mounts the owner-only export route. It answers 404 unless
+  `ENABLE_V50_LONG_VIDEO_EXPORT=true`, and startup fails closed on incomplete
+  export configuration. The publication candidate is rebuilt only from the
+  server's publication row and the stored approved quote.
+* `long_video_worker.py` is one launch command per role (worker, settlement,
+  assembly). `long_video_hosted.py` holds the role gates, the job binding,
+  owner/intake/hold/cancel rechecks, the managed-identity storage factories,
+  private shot archive, source attestations and the synthetic DNS fence.
+  `long_video_providers.py` holds the synthetic provider and the Fal provider:
+  render key only for the worker, billing and request-history keys only for
+  settlement.
+* Worker: approved frozen quote and confirmed parent hold. One shot in flight;
+  owner, intake, hold, cancellation and permit are rechecked before and after
+  the journal intent. One send per intent. An unknown outcome holds forever. A
+  known acceptance resumes by request ID. No replacement is dispatched.
+* Settlement: exact request/billing evidence per terminal attempt through the
+  existing guarded `settle_original`, so shared spend and seconds change once.
+* Assembly: attested private shots → FFmpeg → `publish_once` → verified receipt.
+  It runs only when every shot is settled and the plan is not cancelled.
+* `infra/v501-long-video-hosted.bicep`: dark, digest-pinned, private test stack
+  for one clean resource group. It has per-role identities and table-scoped,
+  path-conditioned storage grants. Vault grants are per secret and applied
+  separately.
+
+Offline evidence: `backend/tests/test_long_video_hosted.py` (real `main.app`,
+real role loop, local Table/Blob stand-ins, synthetic provider, zero sockets),
+`test_long_video_hosted_images.py` (Dockerfile COPY layouts and launch commands)
+and `test_v501_iac_static.py`. Live staging (LV-07, LV-09, LV-10, LV-11) is
+not run.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |

@@ -1,0 +1,70 @@
+"""Static checks of the Release 5.0.1 clean-subscription template. No Azure access."""
+
+import json
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+INFRA = Path(__file__).resolve().parents[2] / "infra"
+SOURCE = INFRA / "v501-long-video-hosted.bicep"
+
+
+@pytest.fixture(scope="module")
+def arm(tmp_path_factory):
+    if not shutil.which("bicep"):
+        pytest.skip("bicep CLI not on PATH")
+    out = subprocess.run(["bicep", "build", str(SOURCE), "--stdout"], capture_output=True, text=True, timeout=180)
+    assert out.returncode == 0, out.stderr[-3000:]
+    unexpected = [line for line in out.stderr.splitlines()
+                  if "Warning" in line and "BCP318" not in line and "BCP422" not in line]
+    assert not unexpected, unexpected   # Only conditional-resource nullability warnings remain.
+    return json.loads(out.stdout)
+
+
+def test_defaults_are_dark(arm):
+    p = arm["parameters"]
+    assert (p["intakePaused"]["defaultValue"], p["longVideoApiEnabled"]["defaultValue"],
+            p["armedRole"]["defaultValue"], p["provider"]["defaultValue"]) == (True, False, "none", "synthetic")
+    assert p["approvedCents"]["defaultValue"] == 0 and p["notAfterUtc"]["defaultValue"] == ""
+
+
+def test_jobs_never_retry_and_check_unless_armed(arm):
+    jobs = arm["resources"]["jobs"]
+    assert jobs["properties"]["configuration"]["replicaRetryLimit"] == 0
+    assert jobs["properties"]["configuration"]["manualTriggerConfig"]["parallelism"] == 1
+    assert jobs["properties"]["configuration"]["secrets"] == []
+    args = json.dumps(jobs["properties"]["template"]["containers"][0]["args"])
+    assert "'--run'" in args and "'--check'" in args and "parameters('armedRole')" in args
+
+
+def test_storage_vault_registry_private(arm):
+    r = arm["resources"]
+    s = r["storage"]["properties"]
+    assert (s["allowSharedKeyAccess"], s["allowBlobPublicAccess"], s["publicNetworkAccess"]) == (False, False, "Disabled")
+    assert r["vault"]["properties"]["enableRbacAuthorization"] is True
+    assert r["vault"]["properties"]["publicNetworkAccess"] == "Disabled"
+    assert r["registry"]["properties"]["adminUserEnabled"] is False
+    assert r["registry"]["properties"]["publicNetworkAccess"] == "Disabled"
+    assert r["cae"]["properties"]["vnetConfiguration"]["internal"] is True
+    assert r["api"]["properties"]["configuration"]["ingress"]["external"] is False
+    assert r["storageLock"]["properties"]["level"] == "CanNotDelete"
+
+
+def test_no_secret_values_no_vault_grants_and_api_has_no_provider_access():
+    text = SOURCE.read_text()
+    assert "4633458b-17de-408a-b874-0445c86b69e6" not in text   # Key Vault Secrets User applied separately.
+    api = text[text.index("resource api 'Microsoft.App/containerApps"):text.index("func roleFlags")]
+    for name in ("STUDIO_FAL_", "V50_LONG_VIDEO_PROVIDER", "PAID_SUBMIT", "FAL_KEY"):
+        assert name not in api
+    assert "secrets: []" in api and "listSecrets" not in text and "FAL_KEY" not in text
+
+
+def test_blob_writers_are_path_conditioned_and_cannot_delete(arm):
+    w = arm["resources"]["blobWriters"]["properties"]
+    assert w["conditionVersion"] == "2.0"
+    v = arm["variables"]
+    assert "/delete" in v["noDelete"] and "deleteBlobVersion" in v["noDelete"]
+    paths = [x["path"] for x in v["writers"]]
+    assert paths == ["long-videos/*/shots/*", "long-videos/*/final.mp4"]

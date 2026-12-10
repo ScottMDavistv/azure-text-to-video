@@ -1,0 +1,456 @@
+"""Release 5.0.1 hosted long-video roles: worker, settlement and assembly.
+
+Launch (one role per process and identity; see docs/release-5.0.1-hosted-runbook.md):
+
+    python long_video_worker.py --role worker --check        # configuration only
+    python long_video_worker.py --role worker --run          # bounded run
+    python long_video_worker.py --role settlement --run
+    python long_video_worker.py --role assembly --run
+
+Default configuration refuses every role. --check never opens storage. --run
+loops one bounded step at a time until the job holds, completes, or the run
+budget is spent, printing a heartbeat about every minute.
+
+Safety model (worker):
+* One original shot in flight per job. The next shot cannot be claimed until
+  the previous one has a recorded terminal success.
+* Owner, intake, parent hold, cancellation and the paid permit are checked
+  before the intent is committed and again after, immediately before the send.
+* The durable intent commits before the first provider byte. Only the process
+  that committed it in this call may send, and only once.
+* After restart an intent without a recorded acceptance holds forever; a known
+  accepted request is resumed by its exact request ID. Nothing resubmits.
+"""
+
+import argparse
+from contextlib import ExitStack, contextmanager, nullcontext
+from datetime import datetime, timedelta, timezone
+import os
+import sys
+import time
+
+import job_timeline as timeline
+import long_video_attempt_journal as journal
+from long_video_attempt_proof import AttemptHeld
+from long_video_hosted import (
+    HostedHeld, admission_check, approved_quote, archive_shot, attestation_reader,
+    fence_refusals, install_synthetic_fence, intake_open, owner_active, role_config, write_attestation,
+)
+from long_video_providers import ProviderHeld, compose_prompt
+
+
+_WINDOW = timedelta(seconds=30)
+_SERVICES = {"worker": "long-video-worker", "settlement": "long-video-settlement",
+             "assembly": "long-video-assembly"}
+
+
+def utc_now():
+    return datetime.now(timezone.utc)
+
+
+def _held(code, **more):
+    return {"state": "held", "reason": code, "submission_authorized": False,
+            "automatic_retry_allowed": False, **more}
+
+
+def _scope_only(cfg):
+    b = cfg.binding
+
+    def check(project, owner, quote_id, *_):
+        return (project, owner, quote_id) == (b.project_id, b.owner_id, b.quote_id)
+    return check
+
+
+def _position_view(jobs, cfg, position):
+    b = cfg.binding
+    try:
+        plan, scope, parent, bits, cancelled = journal._context(
+            jobs, b.project_id, b.owner_id, b.quote_id, position)
+        row = journal._get(jobs, scope, parent, optional=True)
+    except AttemptHeld as error:
+        raise HostedHeld(str(error)) from None
+    return plan, scope, parent, bits, cancelled, row
+
+
+# --------------------------------------------------------------------------
+# Worker
+# --------------------------------------------------------------------------
+
+def worker_step(cfg, jobs, sources, container, provider, *, clock=utc_now, env=None):
+    """Advance at most one shot by one transition. Never sends twice."""
+    q = approved_quote(jobs, cfg)
+    for position in range(1, len(q.shots) + 1):
+        _, _, _, _, cancelled, row = _position_view(jobs, cfg, position)
+        if row is None:
+            if cancelled.phase != "open" or cancelled.bits & (1 << (position - 1)):
+                timeline.mark("job", "held", reason="refused")
+                return {"state": "cancelled", "position": position, "submission_authorized": False,
+                        "automatic_retry_allowed": False}
+            return _admit(cfg, jobs, q, position, provider, clock=clock, env=env)
+        if row["state"] == "intent":
+            timeline.mark("provider", "unknown", reason="outcome_unconfirmed")
+            timeline.mark("worker", "held", reason="outcome_unconfirmed")
+            return _held("submit_outcome_unknown", position=position)
+        if row["state"] == "accepted":
+            return _poll(cfg, jobs, sources, container, provider, q, position, row, clock=clock)
+        if row.get("outcome") != "completed":
+            timeline.mark("worker", "held", reason="worker_failed")
+            return _held("shot_failed_no_replacement", position=position)
+    timeline.mark("worker", "ready")
+    return {"state": "shots_complete", "shots": len(q.shots), "submission_authorized": False,
+            "automatic_retry_allowed": False}
+
+
+def _admit(cfg, jobs, q, position, provider, *, clock, env):
+    b = cfg.binding
+    check = admission_check(jobs, cfg, clock=clock, env=env)
+    if not check(b.project_id, b.owner_id, b.quote_id, position):
+        timeline.mark("worker", "held", reason="intake_paused" if not intake_open(env) else "unauthorized")
+        return _held("admission_refused", position=position)
+    try:
+        prompt = compose_prompt(q, position)
+    except ProviderHeld as error:
+        timeline.mark("worker", "held", reason="validation")
+        return _held(str(error), position=position)
+    try:
+        claimed = journal.claim_original(jobs, project=b.project_id, owner=b.owner_id, quote_id=b.quote_id,
+                                         position=position, deadline=clock() + _WINDOW,
+                                         may_claim=check, clock=clock)
+    except AttemptHeld as error:
+        # A claim whose acknowledgment was lost reads back as an intent on the
+        # next step and then holds; it is never a send permit.
+        timeline.mark("worker", "held", reason="state_conflict")
+        return _held(str(error), position=position)
+    attempt = claimed["attempt_id"]
+    # Recheck everything after the durable intent, immediately before the send.
+    try:
+        approved_quote(jobs, cfg)
+        _, _, _, _, cancelled, row = _position_view(jobs, cfg, position)
+        ok = (cancelled.phase == "open" and row is not None and row["state"] == "intent"
+              and row["attemptId"] == attempt and check(b.project_id, b.owner_id, b.quote_id, position))
+    except HostedHeld:
+        ok = False
+    if not ok:
+        # The intent stays unknown and holds its slot; nothing was sent.
+        timeline.mark("worker", "held", reason="refused")
+        return _held("admission_revoked_after_intent", position=position)
+    timeline.mark("provider", "requested")
+    try:
+        request_id = provider.submit(prompt, attempt_id=attempt, position=position,
+                                     duration_s=q.shots[position - 1].duration_s)
+    except Exception:
+        timeline.mark("provider", "unknown", reason="outcome_unconfirmed")
+        return _held("submit_outcome_unknown", position=position)
+    del prompt
+    observed = clock()
+    obs = journal.ServerObservation(b.project_id, b.owner_id, b.quote_id, b.quote_digest, position,
+                                    attempt, request_id, observed.isoformat(), "accepted")
+    try:
+        journal.record_observation(jobs, obs, deadline=clock() + _WINDOW, may_record=_scope_only(cfg),
+                                   attest=lambda seen: seen == obs, clock=clock)
+    except AttemptHeld:
+        pass  # Verify from durable rows only.
+    try:
+        _, _, _, _, _, row = _position_view(jobs, cfg, position)
+    except HostedHeld:
+        row = None
+    if row is None or row.get("state") != "accepted" or row.get("providerRequestId") != request_id:
+        timeline.mark("provider", "unknown", reason="outcome_unconfirmed", provider_request_id=request_id)
+        return _held("acceptance_unrecorded", position=position)
+    timeline.mark("provider", "accepted", provider_request_id=request_id)
+    return {"state": "submitted", "position": position, "submission_authorized": False,
+            "automatic_retry_allowed": False}
+
+
+def _poll(cfg, jobs, sources, container, provider, q, position, row, *, clock):
+    b = cfg.binding
+    request_id, attempt = row["providerRequestId"], row["attemptId"]
+    try:
+        outcome = provider.status(request_id, position=position)
+    except ProviderHeld as error:
+        timeline.mark("worker", "held", reason="worker_hold")
+        return _held(str(error), position=position)
+    if outcome == "running":
+        return {"state": "running", "position": position, "submission_authorized": False,
+                "automatic_retry_allowed": False}
+    if outcome == "completed":
+        try:
+            data = provider.fetch(request_id, position=position, duration_s=q.shots[position - 1].duration_s)
+            etag, size, digest = archive_shot(container, cfg, position, attempt, data)
+            del data
+            write_attestation(sources, cfg, position, attempt, request_id, etag, size, digest)
+        except (ProviderHeld, HostedHeld) as error:
+            timeline.mark("worker", "held", reason="worker_hold")
+            return _held(str(error), position=position)
+        except Exception:
+            timeline.mark("worker", "held", reason="worker_hold")
+            return _held("shot_archive_unavailable", position=position)
+        timeline.mark("artifact", "verified")
+    obs = journal.ServerObservation(b.project_id, b.owner_id, b.quote_id, b.quote_digest, position,
+                                    attempt, request_id, clock().isoformat(), outcome)
+    try:
+        journal.record_observation(jobs, obs, deadline=clock() + _WINDOW, may_record=_scope_only(cfg),
+                                   attest=lambda seen: seen == obs, clock=clock)
+    except AttemptHeld:
+        pass
+    _, _, _, _, _, seen = _position_view(jobs, cfg, position)
+    if seen is None or seen.get("state") not in ("terminal", "settled") or seen.get("outcome") != outcome:
+        timeline.mark("worker", "held", reason="outcome_unconfirmed")
+        return _held("terminal_unrecorded", position=position)
+    timeline.mark("provider", "completed", provider_request_id=request_id)
+    return {"state": "shot_" + outcome, "position": position, "submission_authorized": False,
+            "automatic_retry_allowed": False}
+
+
+# --------------------------------------------------------------------------
+# Settlement
+# --------------------------------------------------------------------------
+
+def settlement_step(cfg, jobs, evidence, *, clock=utc_now):
+    """Settle every terminal original once from exact request and billing evidence."""
+    import long_video_settlement as settlement
+    q = approved_quote(jobs, cfg)
+    b = cfg.binding
+    settled = released = 0
+    for position in range(1, len(q.shots) + 1):
+        _, _, _, _, cancelled, row = _position_view(jobs, cfg, position)
+        if row is None and cancelled.bits & (1 << (position - 1)):
+            released += 1  # Proved unattempted and already released by cancellation.
+            continue
+        if row is None or row["state"] in ("intent", "accepted"):
+            break
+        if row["state"] == "terminal":
+            timeline.mark("settlement", "started")
+            req, bill = evidence.captures(request_id=row["providerRequestId"],
+                                          submitted_intent_at=row["submittedIntentAt"],
+                                          duration_s=q.shots[position - 1].duration_s,
+                                          outcome=row["outcome"])
+            if req is None or bill is None:
+                timeline.mark("settlement", "held", reason="outcome_unconfirmed")
+                return _held("settlement_evidence_unavailable", position=position, settled=settled)
+            try:
+                settlement.settle_original(jobs, project=b.project_id, owner=b.owner_id, quote_id=b.quote_id,
+                                           position=position, request_capture=req, billing_capture=bill,
+                                           deadline=clock() + _WINDOW, clock=clock)
+            except settlement.SettlementHeld as error:
+                timeline.mark("settlement", "held", reason="outcome_unconfirmed")
+                return _held(str(error), position=position, settled=settled)
+            timeline.mark("settlement", "settled", provider_request_id=row["providerRequestId"])
+        try:
+            settlement.read_settlement(jobs, project=b.project_id, owner=b.owner_id,
+                                       quote_id=b.quote_id, position=position)
+        except settlement.SettlementHeld as error:
+            return _held(str(error), position=position, settled=settled)
+        settled += 1
+    if settled == len(q.shots):
+        state = "all_settled"
+    elif settled + released == len(q.shots):
+        state = "settled_after_cancellation"
+    else:
+        state = "settled_so_far"
+    return {"state": state, "settled": settled, "submission_authorized": False,
+            "automatic_retry_allowed": False}
+
+
+# --------------------------------------------------------------------------
+# Assembly and guarded private publication
+# --------------------------------------------------------------------------
+
+def _max(env, name, default):
+    value = (env or os.environ).get(name, str(default))
+    if not value.isdigit() or not 0 < int(value) <= 8 * 1024 ** 3:
+        raise HostedHeld("assembly_policy_invalid")
+    return int(value)
+
+
+def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None, timeout_s=900):
+    """Assemble only a fully settled, uncancelled plan, and publish it exactly once."""
+    import long_video_cancel as cancellation
+    import long_video_settlement as settlement
+    from long_video_assembly import AssemblyHeld, assemble
+    from long_video_publication_proof import ProofHeld, bind_assembly
+    from long_video_publisher import PublicationHeld, publish_once, read_verified
+    from long_video_source import SourceHeld, stage_original
+    from long_video_hosted import load_candidate
+
+    q = approved_quote(jobs, cfg)
+    b = cfg.binding
+    max_in = _max(env, "V50_LONG_VIDEO_ASSEMBLY_MAX_INPUT_BYTES", 512 * 1024 * 1024)
+    max_out = _max(env, "V50_LONG_VIDEO_EXPORT_MAX_BYTES", 2 * 1024 ** 3)
+
+    def active_owner(project, owner):
+        return (project, owner) == (b.project_id, b.owner_id) and owner_active(jobs, project, owner)
+
+    def scope(project, owner, quote_id):
+        return (project, owner, quote_id) == (b.project_id, b.owner_id, b.quote_id) and active_owner(project, owner)
+
+    if not active_owner(b.project_id, b.owner_id):
+        return _held("owner_required")
+    existing = load_candidate(jobs, b.project_id, b.owner_id, b.quote_id)
+    if existing is not None:
+        try:
+            read_verified(jobs, existing, target=cfg.target, active_owner=active_owner, max_bytes=max_out)
+            return {"state": "published", "submission_authorized": False, "automatic_retry_allowed": False}
+        except PublicationHeld:
+            # A claim exists without a verified receipt. Never a second final write;
+            # the runbook's explicit reconcile/resume is the only way forward.
+            timeline.mark("job", "held", reason="outcome_unconfirmed")
+            return _held("publication_unconfirmed")
+    try:
+        cancel_state = cancellation.read_cancellation(jobs, project=b.project_id, owner=b.owner_id,
+                                                      quote_id=b.quote_id, may_read=scope)["state"]
+    except cancellation.CancellationHeld:
+        return _held("cancellation_unverified")
+    if cancel_state != "not_cancelled":
+        timeline.mark("job", "held", reason="refused")
+        return _held("plan_cancelled")
+    for position in range(1, len(q.shots) + 1):
+        try:
+            done = settlement.read_settlement(jobs, project=b.project_id, owner=b.owner_id,
+                                              quote_id=b.quote_id, position=position)
+        except settlement.SettlementHeld:
+            return _held("awaiting_settlement", position=position)
+    if not done["all_original_shots_settled"]:
+        return _held("awaiting_settlement")
+    attest = attestation_reader(sources, cfg)
+    try:
+        with ExitStack() as stack:
+            staged, proofs = [], []
+            for position in range(1, len(q.shots) + 1):
+                _, verified, shot = stack.enter_context(stage_original(
+                    jobs, container, project=b.project_id, owner=b.owner_id, quote_id=b.quote_id,
+                    position=position, target=cfg.target, active_owner=active_owner,
+                    read_attestation=attest, max_bytes=min(max_in, 512 * 1024 * 1024), timeout_s=300))
+                staged.append(shot)
+                proofs.append(verified)
+            with assemble(q, tuple(staged), max_input_bytes=max_in, max_output_bytes=max_out,
+                          timeout_s=timeout_s) as assembly:
+                candidate = bind_assembly(q, tuple(p.attempt_id for p in proofs), tuple(proofs), assembly,
+                                          max_input_bytes=max_in, max_output_bytes=max_out)
+                state = cancellation.read_cancellation(jobs, project=b.project_id, owner=b.owner_id,
+                                                       quote_id=b.quote_id, may_read=scope)["state"]
+                if state != "not_cancelled":
+                    return _held("plan_cancelled")
+                result = publish_once(jobs, container, candidate, assembly, target=cfg.target,
+                                      open_guarded_blob=open_guarded_blob, active_owner=active_owner,
+                                      max_bytes=max_out, timeout_seconds=600)
+    except (SourceHeld, AssemblyHeld, ProofHeld, PublicationHeld, cancellation.CancellationHeld) as error:
+        timeline.mark("job", "held", reason="worker_hold")
+        return _held(str(error))
+    timeline.mark("artifact", "verified")
+    timeline.mark("job", "completed")
+    return {"state": "published", "size_bytes": result.size_bytes, "submission_authorized": False,
+            "automatic_retry_allowed": False}
+
+
+# --------------------------------------------------------------------------
+# Process entry point
+# --------------------------------------------------------------------------
+
+def _say(payload):
+    import json
+    # Fixed keys and codes only; no prompt, key, URL or provider body ever reaches here.
+    safe = {k: payload[k] for k in ("role", "state", "reason", "position", "shots", "settled",
+                                    "size_bytes", "elapsed_s", "fence_refusals") if k in payload}
+    print(json.dumps(safe, sort_keys=True), flush=True)
+
+
+@contextmanager
+def _guarded_blob_factory(credential):
+    from long_video_publisher import guarded_export_blob
+
+    @contextmanager
+    def open_guarded_blob(target, key):
+        with guarded_export_blob(target=target, blob_key=key, credential=credential) as blob:
+            yield blob
+    yield open_guarded_blob
+
+
+def run(role, *, env=None, clock=utc_now, budget_s=1800, poll_s=15, ports=None, sleep=time.sleep):
+    """Bounded loop for one role. `ports` lets the offline harness inject local storage."""
+    env = os.environ if env is None else env
+    cfg = role_config(role, env)
+    if cfg.provider == "synthetic":
+        install_synthetic_fence(cfg, env)
+    started = last_beat = time.monotonic()
+    with ExitStack() as stack:
+        if ports is None:
+            from long_video_hosted import open_container, open_tables
+            jobs, sources, credential = stack.enter_context(open_tables(cfg))
+            container = stack.enter_context(open_container(cfg, credential)) if role != "settlement" else None
+            blob_factory = stack.enter_context(_guarded_blob_factory(credential)) if role == "assembly" else None
+        else:
+            jobs, sources, container, blob_factory = ports
+        if role == "worker":
+            from long_video_providers import build_worker_provider
+            provider = build_worker_provider(cfg, sources, clock=clock, env=env)
+        elif role == "settlement":
+            from long_video_providers import build_settlement_evidence
+            provider = build_settlement_evidence(cfg, sources, clock=clock, env=env)
+        sink = stack.enter_context(timeline.worker_channel())
+        result = {"state": "held", "reason": "not_started"}
+        while time.monotonic() - started < budget_s:
+            with (timeline.worker_attempt(sink, _SERVICES[role], cfg.binding.quote_id) if sink else nullcontext()):
+                timeline.mark("worker", "started")
+                try:
+                    if role == "worker":
+                        result = worker_step(cfg, jobs, sources, container, provider, clock=clock, env=env)
+                    elif role == "settlement":
+                        result = settlement_step(cfg, jobs, provider, clock=clock)
+                    else:
+                        result = assembly_step(cfg, jobs, sources, container, blob_factory, env=env)
+                except HostedHeld as error:
+                    result = _held(str(error))
+                except Exception:
+                    # Fixed code only: SDK and subprocess messages may carry paths or URLs.
+                    timeline.mark("worker", "failed", reason="worker_failed")
+                    result = _held("step_unavailable")
+            if time.monotonic() - last_beat >= 60:
+                last_beat = time.monotonic()
+                _say({"role": role, "state": "heartbeat", "elapsed_s": int(last_beat - started)})
+            state = result["state"]
+            if state in ("submitted", "shot_completed"):
+                continue  # Immediate next step: poll or claim the next shot.
+            if state in ("running", "settled_so_far") or (state == "held" and result.get("reason") in (
+                    "settlement_evidence_unavailable", "awaiting_settlement")):
+                sleep(poll_s)
+                continue
+            break
+        return {**result, "role": role, "fence_refusals": fence_refusals()}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Release 5.0.1 long-video hosted role")
+    parser.add_argument("--role", required=True, choices=("worker", "settlement", "assembly"))
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true")
+    mode.add_argument("--run", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        cfg = role_config(args.role)
+    except HostedHeld as error:
+        _say({"role": args.role, "state": "refused", "reason": str(error)})
+        return 2
+    if not args.run:
+        _say({"role": args.role, "state": "configuration_ok", "reason": cfg.provider or "no_provider"})
+        return 0
+    try:
+        budget = int(os.environ.get("V50_LONG_VIDEO_RUN_BUDGET_S", "1800"))
+    except ValueError:
+        budget = 0
+    if not 0 < budget <= 6 * 3600:
+        _say({"role": args.role, "state": "refused", "reason": "run_budget_invalid"})
+        return 2
+    try:
+        result = run(args.role, budget_s=budget)
+    except HostedHeld as error:
+        result = {"role": args.role, **_held(str(error))}
+    except Exception:
+        result = {"role": args.role, **_held("role_unavailable")}
+    _say(result)
+    return 0 if result["state"] in ("shots_complete", "all_settled", "settled_after_cancellation",
+                                    "published") else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
