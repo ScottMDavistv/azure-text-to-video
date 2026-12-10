@@ -13,7 +13,9 @@ from finance_controls import (
     AmbiguousCommit, FinanceConflict, FinanceDenied, PARTITION, audit, commit, create,
     load, replace, scope_key,
 )
-from long_video_plan import PlanQuote, PlanRejected, QuoteLimits, check_acknowledgment, make_quote
+from long_video_plan import (
+    PlanQuote, PlanRejected, QuoteLimits, _PRICING_VERSION, check_acknowledgment, make_quote, restore_quote,
+)
 from paid_admission import available_cents, duration_key
 
 
@@ -96,6 +98,8 @@ def persist_quote(table, quote):
         "projectId": quote.project_id, "ownerId": quote.owner_id, "state": "quoted",
         "issuedAt": quote.issued_at.isoformat(), "expiresAt": quote.expires_at.isoformat(),
         "planDigest": quote.plan_digest, "quoteDigest": quote.quote_digest,
+        "pricingVersion": quote.pricing_version,
+        "shotCents": json.dumps([shot.estimated_cents for shot in quote.shots], separators=(",", ":")),
         "planChunks": len(parts), **{f"plan{i}": part for i, part in enumerate(parts)},
     }
     try:
@@ -135,8 +139,17 @@ def _frozen_snapshot(row, *, quote_id, project, owner, limits):
     except (ValueError, RecursionError):
         raise AdmissionRejected("stored_quote_invalid") from None
     try:
-        frozen = make_quote(body, project_id=project, owner_id=owner, limits=limits,
-                            quote_id=quote_id, now=_instant(row.get("issuedAt")))
+        # Legacy rows have neither price field. Their digest already committed to v1's
+        # immutable terms. A partial price record never falls back to the legacy form.
+        keys = row.keys() & {"pricingVersion", "shotCents"}
+        if keys and len(keys) != 2:
+            raise PlanRejected("quote_pricing_invalid")
+        frozen = restore_quote(body, project_id=project, owner_id=owner, limits=limits,
+                               quote_id=quote_id, now=_instant(row.get("issuedAt")),
+                               pricing_version=row["pricingVersion"] if keys else _PRICING_VERSION)
+        if keys and row["shotCents"] != json.dumps(
+                [shot.estimated_cents for shot in frozen.shots], separators=(",", ":")):
+            raise PlanRejected("quote_pricing_invalid")
     except (PlanRejected, OverflowError):
         raise AdmissionRejected("quote_policy_or_snapshot_changed") from None
     if (serialized != _quote_payload(frozen)

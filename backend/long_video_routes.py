@@ -1,7 +1,7 @@
 """Additive Release 5.0 preview, exact owner approval and ledger-read API. No dispatch."""
 
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from deadline_send import guarded_table_client
+from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
 from long_video_reservations import (
     AdmissionRejected, approve, persist_quote, read_status, valid_digest,
@@ -29,6 +30,7 @@ router = APIRouter(prefix="/projects", tags=["long-video"])
 _NO_STORE = {"Cache-Control": "private, no-store"}
 _MAX_REQUEST_BYTES = 256 * 1024
 _MAX_JSON_DEPTH = 8
+_CANCEL_PATH = "/projects/{project_id}/long-video/quotes/{quote_id}/cancel"
 
 
 def _problem(status, code):
@@ -141,6 +143,30 @@ def _reservation_gate(*, write):
         raise _problem(503, "studio_intake_paused")
 
 
+def _cancel_is_mounted(request):
+    # Fail closed even if flags are on when a different app composition omits
+    # cancellation. Requiring the exact endpoint avoids a name-only placeholder.
+    def mounted(routes, seen):
+        for route in routes:
+            if id(route) in seen:
+                continue
+            seen.add(id(route))
+            if (getattr(route, "path", None) == _CANCEL_PATH
+                    and getattr(route, "endpoint", None) is cancel_quote
+                    and "POST" in (getattr(route, "methods", None) or ())):
+                return True
+            # Some FastAPI versions lazily wrap included routers.
+            inner = getattr(route, "original_router", None)
+            if inner is not None and not getattr(getattr(route, "include_context", None), "prefix", ""):
+                # An included router already carries its own /projects prefix.
+                if mounted(inner.routes, seen):
+                    return True
+        return False
+
+    if not mounted(request.app.routes, set()):
+        raise _problem(503, "reservation_cancellation_unavailable")
+
+
 def _authorization(request):
     values = request.headers.getlist("authorization")
     if len(values) != 1:
@@ -244,6 +270,7 @@ def _status(project_id, authorization, quote_id):
 @router.post("/{project_id}/long-video/quotes", status_code=201)
 async def create_quote(project_id: UUID, request: Request):
     _reservation_gate(write=True)
+    _cancel_is_mounted(request)
     authorization = _authorization(request)
     body = await _read_plan(request)
     result = await run_in_threadpool(_mint, str(project_id), authorization, body)
@@ -253,6 +280,7 @@ async def create_quote(project_id: UUID, request: Request):
 @router.post("/{project_id}/long-video/quotes/{quote_id}/approve")
 async def approve_quote(project_id: UUID, quote_id: UUID, request: Request):
     _reservation_gate(write=True)
+    _cancel_is_mounted(request)
     authorization = _authorization(request)
     body = await _read_plan(request, max_bytes=1024)
     if type(body) is not dict or set(body) != {"quote_digest"} or not valid_digest(body["quote_digest"]):
@@ -266,4 +294,42 @@ async def approve_quote(project_id: UUID, quote_id: UUID, request: Request):
 async def get_quote_status(project_id: UUID, quote_id: UUID, request: Request):
     _reservation_gate(write=False)
     result = await run_in_threadpool(_status, str(project_id), _authorization(request), str(quote_id))
+    return JSONResponse(result, headers=_NO_STORE)
+
+
+def _cancel(project_id, authorization, quote_id, *, write):
+    _reservation_gate(write=write)
+    try:
+        with _reservation_table() as table:
+            owner = _owner(project_id, authorization, table=table)
+
+            def authorized(project, actor, quote):
+                _reservation_gate(write=write)
+                return ((project, actor, quote) == (project_id, owner, quote_id)
+                        and _owner(project, authorization, table=table) == owner)
+
+            scope = dict(project=project_id, owner=owner, quote_id=quote_id)
+            if not write:
+                return read_cancellation(table, **scope, may_read=authorized)
+            return cancel_original(table, **scope, may_cancel=authorized,
+                                   deadline=datetime.now(timezone.utc) + timedelta(seconds=55))
+    except CancellationHeld as error:
+        code = str(error)
+        status = {"original_cancel_denied": 403, "original_cancel_contention": 409}.get(code, 503)
+        raise _problem(status, code) from None
+    except AzureError:
+        raise _problem(503, "original_cancel_read_unavailable") from None
+
+
+@router.post("/{project_id}/long-video/quotes/{quote_id}/cancel")
+async def cancel_quote(project_id: UUID, quote_id: UUID, request: Request):
+    _reservation_gate(write=True)
+    result = await run_in_threadpool(_cancel, str(project_id), _authorization(request), str(quote_id), write=True)
+    return JSONResponse(result, headers=_NO_STORE)
+
+
+@router.get("/{project_id}/long-video/quotes/{quote_id}/cancel")
+async def get_quote_cancellation(project_id: UUID, quote_id: UUID, request: Request):
+    _reservation_gate(write=False)
+    result = await run_in_threadpool(_cancel, str(project_id), _authorization(request), str(quote_id), write=False)
     return JSONResponse(result, headers=_NO_STORE)

@@ -94,9 +94,9 @@ def test_one_terminal_shot_changes_three_limits_once_and_keeps_other_holds():
     assert result["actual_cents"] == 100 and result["billed_seconds"] == 10
     assert not result["all_original_shots_settled"]
     assert result["automatic_retry_allowed"] is False and result["submission_authorized"] is False
-    assert [len(batch) for batch in table.calls] == [1, 12]
-    assert all(row[1]["PartitionKey"] == PARTITION for row in table.calls[1])
-    assert all(op[2]["etag"] != "*" for op in table.calls[1] if op[0] == "update")
+    assert [len(batch) for batch in table.calls] == [12]
+    assert all(row[1]["PartitionKey"] == PARTITION for row in table.calls[0])
+    assert all(op[2]["etag"] != "*" for op in table.calls[0] if op[0] == "update")
 
 
 def test_all_originals_settle_in_any_order_and_zero_is_not_missing():
@@ -153,8 +153,8 @@ def test_unverified_inputs_never_claim_or_write(alter):
     assert table.records == before and not table.calls
 
 
-@pytest.mark.parametrize(("batch", "did_commit"), [(1, True), (2, True), (2, False)])
-def test_lost_receipt_never_confers_a_second_send(monkeypatch, batch, did_commit):
+@pytest.mark.parametrize("did_commit", [True, False])
+def test_lost_receipt_never_confers_a_second_send(monkeypatch, did_commit):
     table, q = world()
     evidence = terminal(table, q)
     actual = table.submit_transaction
@@ -163,25 +163,24 @@ def test_lost_receipt_never_confers_a_second_send(monkeypatch, batch, did_commit
     def wire(ops, **options):
         nonlocal count
         count += 1
-        if count != batch or did_commit:
+        if did_commit:
             actual(ops, **options)
         else:
             emulate_dispatch(options)
-        if count == batch:
-            raise ServiceResponseError("private failure text")
+        raise ServiceResponseError("private failure text")
 
     monkeypatch.setattr(table, "submit_transaction", wire)
-    with pytest.raises(settlement.SettlementHeld) as held:
+    with pytest.raises(settlement.SettlementHeld, match="^settlement_unconfirmed$") as held:
         settle(table, q, evidence)
     assert "private failure" not in str(held.value)
-    if batch == 2 and did_commit:
+    if did_commit:
         assert read(table, q) == settle(table, q, evidence)
         assert finance(table) == (100, 200, 10, 20)
     else:
-        with pytest.raises(settlement.SettlementHeld, match="settlement_unconfirmed"):
-            settle(table, q, evidence)
+        with pytest.raises(settlement.SettlementHeld):
+            read(table, q)
         assert finance(table) == (0, 300, 0, 30)
-    assert count == batch
+    assert count == 1
 
 
 def test_two_claimants_can_only_send_one_accounting_batch():
@@ -197,8 +196,8 @@ def test_two_claimants_can_only_send_one_accounting_batch():
 
     with ThreadPoolExecutor(2) as workers:
         got = list(workers.map(lambda _: contender(), range(2)))
-    assert sorted(got) == ["settled", "settlement_claim_unconfirmed"]
-    assert sorted(len(batch) for batch in table.calls) == [1, 1, 12]
+    assert sorted(got) == ["settled", "settled"]
+    assert sorted(len(batch) for batch in table.calls) == [12, 12]
     assert finance(table) == (100, 200, 10, 20)
 
 
@@ -211,14 +210,17 @@ def _receipt_key(table, q, name):
 
 @pytest.mark.parametrize("contender", ["shared_limit", "attempt_version", "legacy_request",
                                       "journal_binding", "journal_acceptance", "journal_terminal"])
-def test_competing_mutation_rejects_entire_batch_and_keeps_the_latch(monkeypatch, contender):
+def test_competing_mutation_revalidates_or_rejects_without_stranding(monkeypatch, contender):
     table, q = world()
     rid = str(uuid4())
     evidence = terminal(table, q, req=rid)
     actual = table.submit_transaction
 
+    raced = []
+
     def wire(ops, **options):
-        if len(ops) > 1:
+        if not raced:
+            raced.append(True)
             # These mutations land after preflight, before the settling batch reaches storage.
             if contender == "shared_limit":
                 table.versions[scope_key()] += 1
@@ -234,12 +236,16 @@ def test_competing_mutation_rejects_entire_batch_and_keeps_the_latch(monkeypatch
         actual(ops, **options)
 
     monkeypatch.setattr(table, "submit_transaction", wire)
-    with pytest.raises(settlement.SettlementHeld, match="settlement_(contention|rejected)_held"):
-        settle(table, q, evidence)
-    assert finance(table) == (0, 300, 0, 30)
-    with pytest.raises(settlement.SettlementHeld, match="settlement_unconfirmed"):
-        settle(table, q, evidence)
-    assert [len(batch) for batch in table.calls] == [1, 12]
+    if contender == "legacy_request":
+        with pytest.raises(settlement.SettlementHeld, match="settlement_rejected_held"):
+            settle(table, q, evidence)
+        assert finance(table) == (0, 300, 0, 30)
+        assert [len(batch) for batch in table.calls] == [12]
+    else:
+        result = settle(table, q, evidence)
+        assert read(table, q) == settle(table, q, evidence) == result
+        assert finance(table) == (100, 200, 10, 20)
+        assert [len(batch) for batch in table.calls] == [12, 12]
 
 
 @pytest.mark.parametrize(("part", "change"), [
@@ -286,13 +292,13 @@ def test_partial_or_wrong_readback_is_not_proof(target):
         table.records[key]["ownerId"] = OTHER_OWNER
     with pytest.raises(settlement.SettlementHeld):
         read(table, q)
-    assert len(table.calls) == 2
+    assert len(table.calls) == 1
 
 
 def test_transaction_size_does_not_grow_with_a_256_shot_plan():
     table, q = world(256, policy=QuoteLimits(2560, 256, 1, 25_600))
     result = settle(table, q, terminal(table, q, 256), 256)
-    assert result["position"] == 256 and [len(batch) for batch in table.calls] == [1, 12]
+    assert result["position"] == 256 and [len(batch) for batch in table.calls] == [12]
     assert finance(table) == (100, 25_500, 10, 2550)
 
 
@@ -306,33 +312,27 @@ def test_evidence_must_remain_fresh_through_cutoff():
     assert finance(table) == (0, 300, 0, 30)
 
 
-def test_crossing_the_cutoff_after_the_claim_cannot_apply_the_charge(monkeypatch):
+def test_cutoff_before_atomic_settlement_can_be_recovered(monkeypatch):
     table, q = world()
     evidence = terminal(table, q)
-    actual = table.submit_transaction
     instant = [NOW]
     deadline = NOW + timedelta(seconds=30)
+    table.before_dispatch = lambda: instant.__setitem__(0, deadline)
 
-    def wire(ops, **options):
-        actual(ops, **options)
-        if len(ops) == 1:
-            instant[0] = deadline
-
-    monkeypatch.setattr(table, "submit_transaction", wire)
     with pytest.raises(settlement.SettlementHeld, match="settlement_rejected_held"):
         settle(table, q, evidence, clock=lambda: instant[0], deadline=deadline)
-    assert [len(batch) for batch in table.calls] == [1]
+    assert [len(batch) for batch in table.calls] == [12]
     assert finance(table) == (0, 300, 0, 30)
-    with pytest.raises(settlement.SettlementHeld, match="settlement_unconfirmed"):
-        settle(table, q, evidence)
-    assert [len(batch) for batch in table.calls] == [1]
+    table.before_dispatch = None
+    assert settle(table, q, evidence)["actual_cents"] == 100
+    assert [len(batch) for batch in table.calls] == [12, 12]
 
 
 @pytest.mark.parametrize(("status", "headers"), [(503, {}), (307, {"Location": "https://other.invalid/"})])
 def test_real_table_sdk_serializes_one_guarded_conditional_batch(status, headers):
     table, q = world()
     settle(table, q, terminal(table, q))
-    batch = table.calls[1]
+    batch = table.calls[0]
     wire = Wire(status, headers)
     with guarded_table_client(endpoint="https://fixture.table.core.windows.net", table_name="VideoJobs",
                               credential=FakeIdentity(), inner_transport=wire) as client:
@@ -344,6 +344,6 @@ def test_real_table_sdk_serializes_one_guarded_conditional_batch(status, headers
     assert (method, url) == ("POST", "https://fixture.table.core.windows.net/$batch")
     parts = data.lower().split(b"content-type: application/http")[1:]
     assert len(parts) == 12
-    assert sum(b"if-match:" in part for part in parts) == 9
+    assert sum(b"if-match:" in part for part in parts) == 8
     assert not any(b"if-match: *" in part for part in parts)
-    assert sum(b"\r\npost " in part for part in parts) == 3  # shared request, receipt, audit
+    assert sum(b"\r\npost " in part for part in parts) == 4  # marker, shared request, receipt, audit

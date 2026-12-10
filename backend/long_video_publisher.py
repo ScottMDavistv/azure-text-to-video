@@ -215,24 +215,32 @@ def _full_readback(blob, p, attempt, end):
     return etag
 
 
-def _record_verified(table, row, expected, etag, end):
-    _remaining(end)
-    final = {**expected, "state": "verified", "blob_etag": etag}
+def _replace_row(table, row, desired, end):
     row_etag = _row_etag(row)
-    _send(end, lambda **guard: table.update_entity(final, mode=UpdateMode.REPLACE, etag=row_etag,
+    _send(end, lambda **guard: table.update_entity(desired, mode=UpdateMode.REPLACE, etag=row_etag,
                                                    match_condition=MatchConditions.IfNotModified, **guard))
-    stored = _read(table, expected, end)
-    _require(dict(stored) == final, "publication_receipt_unverified")
+    stored = _read(table, desired, end)
+    _require(dict(stored) == desired, "publication_receipt_unverified")
+    return stored
+
+
+def _record_verified(table, row, expected, etag, end):
+    final = {**expected, "state": "verified", "blob_etag": etag}
+    _replace_row(table, row, final, end)
     return PublishedVideo(final["PartitionKey"].split(":", 1)[1], final["owner"], final["RowKey"],
                           int(final["bytes"]), final["sha256"], final["blob_etag"])
 
 
-def publish_once(table, container, candidate, assembly, *, target, open_guarded_blob, active_owner, max_bytes, timeout_seconds):
-    """Attempt one conditional final create. A second publisher never stages.
+def _uncommitted_blob(blob, end):
+    try:
+        blob.get_blob_properties(**_read_opts(end))
+    except ResourceNotFoundError:
+        return
+    raise PublicationHeld("publication_object_exists")
 
-    Absence of a final object after uncertainty does not make the attempt
-    eligible again. A deliberately separate read-back can establish a receipt.
-    """
+
+def _publish(table, container, candidate, assembly, *, target, open_guarded_blob, active_owner,
+             max_bytes, timeout_seconds, recover_unsealed):
     p = candidate
     _check(p, max_bytes)
     _authorize(p, active_owner)
@@ -245,34 +253,65 @@ def publish_once(table, container, candidate, assembly, *, target, open_guarded_
                          "publication_target_unverified")
                 attempt = str(uuid4())
                 expected = _row_for(p, target, attempt)
-                try:
-                    _send(end, lambda **guard: table.create_entity(expected, **guard))
-                except ResourceExistsError:
-                    raise PublicationHeld("publication_already_claimed") from None
-                row = _read(table, expected, end)
-                _require(dict(row) == expected, "publication_claim_unverified")
-                etag = _row_etag(row)
-                try:
-                    blob.get_blob_properties(**_read_opts(end))
-                except ResourceNotFoundError:
-                    pass
+                staging = {**expected, "state": "staging"}
+                if recover_unsealed:
+                    previous = _read(table, staging, end)
+                    prior = previous.get("attempt")
+                    _require(_id(prior) and prior != attempt
+                             and dict(previous) == {**staging, "attempt": prior},
+                             "publication_recovery_requires_unsealed_claim")
+                    _uncommitted_blob(blob, end)
+                    _authorize(p, active_owner)
+                    # CAS fences the old attempt before any recovery staging.
+                    # An older writer cannot seal or commit after it loses the ETag.
+                    row = _replace_row(table, previous, staging, end)
                 else:
-                    raise PublicationHeld("publication_object_exists")
+                    try:
+                        _send(end, lambda **guard: table.create_entity(staging, **guard))
+                    except ResourceExistsError:
+                        raise PublicationHeld("publication_already_claimed") from None
+                    row = _read(table, staging, end)
+                    _require(dict(row) == staging, "publication_claim_unverified")
+                    _uncommitted_blob(blob, end)
+                _row_etag(row)
                 blocks = _stage(blob, src, p, attempt, end)
                 _private(container, target, end)
                 _authorize(p, active_owner)
-                current = _read(table, expected, end)
-                _require(dict(current) == expected and _row_etag(current) == etag, "publication_claim_changed")
+                # A definite rejection here conveys no Blob-write authority.
+                # After successful sealing, only this winner may send once;
+                # neither this function nor recovery tries a second final write.
+                sealed = _replace_row(table, row, expected, end)
+                _private(container, target, end)
+                _authorize(p, active_owner)
                 _send_blob(end, lambda **guard: blob.commit_block_list(
                     blocks, content_settings=ContentSettings(content_type="video/mp4"),
                     metadata=_metadata(p, attempt), match_condition=MatchConditions.IfMissing, **guard))
                 final_etag = _full_readback(blob, p, attempt, end)
                 _private(container, target, end)
                 _authorize(p, active_owner)
-                return _record_verified(table, current, expected, final_etag, end)
+                return _record_verified(table, sealed, expected, final_etag, end)
     except (AzureError, OSError, NotSent, SentUncertain):
-        # Intentionally no automatic resend, lease reset, delete or overwrite.
         raise PublicationHeld("publication_outcome_unknown") from None
+
+
+def publish_once(table, container, candidate, assembly, *, target, open_guarded_blob, active_owner,
+                 max_bytes, timeout_seconds):
+    """One initial claim; a concurrent or repeated call never stages for this quote."""
+    return _publish(table, container, candidate, assembly, target=target, open_guarded_blob=open_guarded_blob,
+                    active_owner=active_owner, max_bytes=max_bytes, timeout_seconds=timeout_seconds,
+                    recover_unsealed=False)
+
+
+def resume_unsealed_publication(table, container, candidate, assembly, *, target,
+                                open_guarded_blob, active_owner, max_bytes, timeout_seconds):
+    """Explicit owner recovery of an abandoned staging claim, never a final commit retry.
+
+    Storage proves a staged attempt had no authority to commit. A sealed row
+    with no Blob still holds because an earlier final write may be in flight.
+    """
+    return _publish(table, container, candidate, assembly, target=target, open_guarded_blob=open_guarded_blob,
+                    active_owner=active_owner, max_bytes=max_bytes, timeout_seconds=timeout_seconds,
+                    recover_unsealed=True)
 
 
 def read_verified(table, candidate, *, target, active_owner, max_bytes, timeout_seconds=10):

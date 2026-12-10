@@ -8,13 +8,15 @@ import json
 import re
 from uuid import UUID, uuid4
 
-from duration_policy import STUDIO_DURATIONS, WAN26_PROFILE, plan_request
+from duration_policy import STUDIO_DURATIONS, WAN26_PROFILE, get_profile
 
 
 MAX_SHOTS_IN_REQUEST = 256
 _MAX_COUNTER = (1 << 31) - 1
 _MAX_TEXT = 2_000
 _PRICING_VERSION = "r50-wan26-quote-v1"
+_RATE_VERSION = re.compile(r"r50-wan26-linear-v1:([1-9][0-9]{0,9}):([0-9]{1,2}(?:,[0-9]{1,2})*)")
+_V1_DURATIONS = (5, 10, 15)  # Immutable terms for the initial quote schema.
 _QUOTE_LIFETIME = timedelta(minutes=10)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _PROFILE = "wan26-720p"
@@ -102,13 +104,14 @@ class PlanQuote:
     expires_at: datetime
     plan_digest: str = field(repr=False)
     quote_digest: str = field(repr=False)
+    pricing_version: str = _PRICING_VERSION
 
     def preview(self):
         return {
             "state": "quote_preview", "submission_authorized": False,
             "project_id": self.project_id, "quote_id": self.quote_id,
             "quote_digest": self.quote_digest,
-            "profile": _PROFILE, "currency": "USD", "pricing_version": _PRICING_VERSION,
+            "profile": _PROFILE, "currency": "USD", "pricing_version": self.pricing_version,
             "expires_at": self.expires_at.isoformat(),
             "shot_count": len(self.shots), "duration_s": self.total_seconds,
             "concurrency": self.concurrency, "estimated_cents": self.estimated_cents,
@@ -120,7 +123,35 @@ class PlanQuote:
 
 
 def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None):
-    """Calculate a preview; the caller supplies server-side policy and verified identity."""
+    """Calculate a new quote from current server-side terms only."""
+    rate = get_profile(WAN26_PROFILE).cents_per_second
+    durations = tuple(sorted(STUDIO_DURATIONS))
+    if not _positive(rate) or not durations or not all(_positive(d, 30) for d in durations):
+        raise PlanRejected("quote_policy_invalid")
+    version = (_PRICING_VERSION if (rate, durations) == (10, _V1_DURATIONS)
+               else f"r50-wan26-linear-v1:{rate}:" + ",".join(map(str, durations)))
+    return restore_quote(body, project_id=project_id, owner_id=owner_id, limits=limits,
+                         now=now, quote_id=quote_id, pricing_version=version)
+
+
+def pricing_terms(version):
+    """Decode versioned historical terms without consulting mutable live policy."""
+    if version == _PRICING_VERSION:
+        return 10, _V1_DURATIONS
+    if type(version) is str and len(version) <= 330 and (match := _RATE_VERSION.fullmatch(version)):
+        rate = int(match[1])
+        durations = tuple(int(d) for d in match[2].split(","))
+        if (_positive(rate) and all(_positive(d, 30) for d in durations)
+                and durations == tuple(sorted(set(durations)))
+                and ",".join(map(str, durations)) == match[2]
+                and (rate, durations) != (10, _V1_DURATIONS)):
+            return rate, durations
+    raise PlanRejected("quote_pricing_invalid")
+
+
+def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_version):
+    """Rebuild from version-bound prices; caller checks stored per-shot amounts and digest."""
+    rate, durations = pricing_terms(pricing_version)
     project_id, owner_id = _identity(project_id), _identity(owner_id)
     quote_id = _identity(str(uuid4()) if quote_id is None else quote_id)
     now = _utc(now)
@@ -135,7 +166,7 @@ def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None):
     if len(raw_shots) > limits.max_shots:
         raise PlanRejected("shot_limit")
     concurrency = body.get("concurrency", 1)
-    if not _positive(concurrency, min(limits.max_concurrency, len(raw_shots))):
+    if type(concurrency) is not int or concurrency != 1:
         raise PlanRejected("concurrency_limit")
     brief = _text(body.get("shared_brief", ""), required=False)
     seconds = cents = 0
@@ -145,13 +176,13 @@ def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None):
             raise PlanRejected("shot_shape_invalid")
         prompt = _text(raw["prompt"], required=True)
         duration = raw["duration_s"]
-        if type(duration) is not int or duration not in STUDIO_DURATIONS:
+        if type(duration) is not int or duration not in durations:
             raise PlanRejected("shot_duration_unsupported")
         # The shared brief is prepended with a blank line in the planned renderer.
         # Both the exact approved text and the effective provider prompt must fit.
         if brief and len(brief) + 2 + len(prompt) > _MAX_TEXT:
             raise PlanRejected("effective_prompt_too_long")
-        estimate = plan_request(WAN26_PROFILE, duration, studio=True).estimated_cents
+        estimate = rate * duration
         seconds += duration
         cents += estimate
         shots.append(Shot(prompt, duration, estimate))
@@ -168,12 +199,12 @@ def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None):
     })
     quote_digest = _canonical_hash({
         "schema": "r50-quote-v1", "quote_id": quote_id, "plan_digest": fingerprint,
-        "pricing_version": _PRICING_VERSION, "currency": "USD",
+        "pricing_version": pricing_version, "currency": "USD",
         "issued_at": now.isoformat(), "expires_at": expires.isoformat(),
         "shot_cents": [shot.estimated_cents for shot in shots], "quote_ceiling_cents": cents,
     })
     return PlanQuote(quote_id, project_id, owner_id, brief, tuple(shots), concurrency,
-                     seconds, cents, now, expires, fingerprint, quote_digest)
+                     seconds, cents, now, expires, fingerprint, quote_digest, pricing_version)
 
 
 def check_acknowledgment(server_quote, *, project_id, owner_id, quote_digest, now):

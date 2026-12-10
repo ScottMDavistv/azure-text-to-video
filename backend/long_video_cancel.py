@@ -1,10 +1,10 @@
-"""Dormant original-shot cancellation. No provider or production entry point."""
+"""Original-shot cancellation: fences future claims and releases only unattempted holds."""
 
 from datetime import datetime, timedelta
 from uuid import uuid4
 
 from deadline_send import DeadlineSend
-from finance_controls import FinanceDenied, audit, commit, create, replace, scope_key
+from finance_controls import FinanceConflict, FinanceDenied, audit, commit, create, replace, scope_key
 from long_video_attempt_proof import AttemptHeld, _key, _same, prove_attempt
 from long_video_cancel_proof import (
     CancellationHeld, cancel_audit_fields, cancellation_scope, cancel_totals, prove_cancellation,
@@ -52,6 +52,8 @@ def _context(table, project, owner, quote_id):
 def _send(table, actions, deadline, clock):
     try:
         commit(table, actions, send_guard=DeadlineSend(deadline, clock=clock))
+    except FinanceConflict:
+        raise
     except FinanceDenied:
         raise CancellationHeld("original_cancel_write_unconfirmed") from None
 
@@ -115,14 +117,23 @@ def _refund(table, plan, settled, released):
 
 
 def cancel_original(table, *, project, owner, quote_id, deadline, may_cancel, clock=utc_now):
-    """Fence new attempts first, then release only durable per-slot absences.
+    """Allow a fresh, bounded scan after a definite conflict. Never retry an unknown write."""
+    args = dict(project=project, owner=owner, quote_id=quote_id, deadline=deadline,
+                may_cancel=may_cancel, clock=clock)
+    for retry in (False, True):
+        try:
+            return _cancel(table, **args)
+        except FinanceConflict:
+            if retry:
+                raise CancellationHeld("original_cancel_contention") from None
 
-    Losing either acknowledgment does not authorize another write. The fence
-    and the pending read-back do not pretend that in-flight work has stopped.
-    """
+
+def _cancel(table, *, project, owner, quote_id, deadline, may_cancel, clock):
     _authorize(may_cancel, project, owner, quote_id)
     plan, scope, parent, settled, state = _context(table, project, owner, quote_id)
     if state.phase != "open":
+        # Old two-phase records cannot be interpreted as failed writes after a
+        # lost acknowledgment. No released funds are reported for a pending fence.
         _authorize(may_cancel, project, owner, quote_id)
         return _status(state)
     n = _window(deadline, clock)
@@ -131,27 +142,22 @@ def cancel_original(table, *, project, owner, quote_id, deadline, may_cancel, cl
     except (AdmissionRejected, KeyError):
         raise CancellationHeld("original_cancel_parent_unverified") from None
     operation = str(uuid4())
-    pin = {**cancellation_scope(plan, operation, n.isoformat()), "state": "requested"}
-    _authorize(may_cancel, project, owner, quote_id)
-    _send(table, [replace(parent, cancelState="requested", cancelOperationId=operation,
-                          cancelRequestedAt=n.isoformat()), create(pin)], deadline, clock)
-
-    # A later caller can only read back the fence. This winner alone can
-    # calculate and send the release, against the freshly verified parent ETag.
-    plan, scope, parent, settled, state = _context(table, project, owner, quote_id)
-    _guard(state.phase == "requested" and _same(state.rows[0], pin)
-           and set(state.rows[0]) == set(pin), "original_cancel_write_unconfirmed")
+    # Every operation that can add a claim or change settled slots updates
+    # this same parent ETag. Reading inventory first is safe: a claim that
+    # lands before the release invalidates the batch, and later claims see the
+    # cancellation or fail the parent ETag. Inventory rows need not fit a batch.
     released = _unattempted(table, plan, scope, parent, settled, deadline, clock)
     finance, totals = _refund(table, plan, settled, released)
     raw = f"{released:064x}"
-    fields = {**pin, "state": "released", "releasedPositions": raw, **totals}
+    fields = {**cancellation_scope(plan, operation, n.isoformat()), "state": "released",
+              "releasedPositions": raw, **totals}
     audit_data = cancel_audit_fields(fields)
     event = audit_data.pop("eventType")
     _authorize(may_cancel, project, owner, quote_id)
     _window(deadline, clock)
-    _send(table, [*finance, replace(parent, cancelState="released", releasedPositions=raw),
-                  replace(state.rows[0], state="released", releasedPositions=raw, **totals),
-                  create(audit(event, op_id=operation, **audit_data))], deadline, clock)
+    _send(table, [*finance, replace(parent, cancelState="released", cancelOperationId=operation,
+                                    cancelRequestedAt=n.isoformat(), releasedPositions=raw),
+                  create(fields), create(audit(event, op_id=operation, **audit_data))], deadline, clock)
     seen = _context(table, project, owner, quote_id)[4]
     _guard(seen.phase == "released" and set(seen.rows[0]) == set(fields)
            and _same(seen.rows[0], fields), "original_cancel_write_unconfirmed")

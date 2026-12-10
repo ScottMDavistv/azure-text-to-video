@@ -60,7 +60,7 @@ def test_cancel_unattempted_plan_releases_exact_hold_and_fences_new_work():
     assert finance(table) == (0, 0, 0, 0)
     with pytest.raises(journal.AttemptHeld, match="attempt_parent_cancelled"):
         claim(table, q, 1)
-    assert [len(batch) for batch in table.calls] == [2, 6]
+    assert [len(batch) for batch in table.calls] == [6]
     assert table.records[f"long-reservation:{q.quote_id}"]["reservedCents"] == 300
 
 
@@ -135,34 +135,33 @@ def test_cancellation_does_not_release_or_enable_separate_replacement(already_re
             reserve(table, q, quote)
 
 
-def test_new_intent_between_cancel_preflight_and_fence_blocks_release(monkeypatch):
+def test_new_intent_during_cancel_is_retained_after_revalidation(monkeypatch):
     table, q = world()
     tx = table.submit_transaction
     raced = []
 
     def wire(ops, **options):
-        if not raced and len(ops) == 2:
+        if not raced and len(ops) == 6:
             raced.append(True)
             claim(table, q)
         tx(ops, **options)
 
     monkeypatch.setattr(table, "submit_transaction", wire)
-    with pytest.raises(cancellation.CancellationHeld, match="original_cancel_write_unconfirmed"):
-        cancel(table, q)
-    assert read(table, q)["state"] == "not_cancelled"
-    assert finance(table) == (0, 300, 0, 30)
+    assert cancel(table, q)["released_cents"] == 200
+    assert read(table, q)["state"] == "cancelled"
+    assert finance(table) == (0, 100, 0, 10)
     assert table.records[key(q)]["state"] == "intent"
 
 
-def test_cancellation_fence_closes_claim_before_inventory_and_release(monkeypatch):
+def test_cancellation_commit_excludes_later_claim(monkeypatch):
     table, q = world()
     tx = table.submit_transaction
     observed = []
 
     def wire(ops, **options):
         tx(ops, **options)
-        if len(ops) == 2:
-            assert read(table, q)["state"] == "cancellation_requested"
+        if len(ops) == 6:
+            assert read(table, q)["state"] == "cancelled"
             with pytest.raises(journal.AttemptHeld, match="attempt_parent_cancelled"):
                 claim(table, q)
             observed.append(True)
@@ -184,63 +183,58 @@ def test_two_concurrent_cancellations_have_only_one_release():
 
     with ThreadPoolExecutor(2) as pool:
         outcomes = sorted(pool.map(attempt, range(2)))
-    assert outcomes == ["cancelled", "original_cancel_write_unconfirmed"]
-    assert sorted(len(batch) for batch in table.calls) == [2, 2, 6]
+    assert outcomes == ["cancelled", "cancelled"]
+    assert sorted(len(batch) for batch in table.calls) == [6, 6]
     assert finance(table) == (0, 0, 0, 0)
 
 
-@pytest.mark.parametrize("loses_at, commits", [(2, True), (6, True), (6, False)])
-def test_lost_ack_remains_read_only_after_durable_fence(monkeypatch, tmp_path, loses_at, commits):
+@pytest.mark.parametrize("commits", [True, False])
+def test_lost_cancellation_ack_requires_only_readback(monkeypatch, tmp_path, commits):
     table, q = world()
     tx = table.submit_transaction
     wire_lengths = []
 
     def wire(ops, **options):
-        n = len(ops)
-        wire_lengths.append(n)
-        if n != loses_at or commits:
+        wire_lengths.append(len(ops))
+        if commits:
             tx(ops, **options)
         else:
             emulate_dispatch(options)
-        if n == loses_at:
-            raise ServiceResponseError("never echo private transport failure")
+        raise ServiceResponseError("never echo private transport failure")
 
     monkeypatch.setattr(table, "submit_transaction", wire)
     with pytest.raises(cancellation.CancellationHeld, match="^original_cancel_write_unconfirmed$"):
         cancel(table, q)
     reopened = restore(table, tmp_path / "cancel-table.json")
-    got = cancel(reopened, q)
-    assert got == read(reopened, q) and not reopened.calls
-    if loses_at == 6 and commits:
+    got = read(reopened, q)
+    assert not reopened.calls and wire_lengths == [6]
+    if commits:
         assert got["state"] == "cancelled" and got["released_cents"] == 300
         assert finance(reopened) == (0, 0, 0, 0)
     else:
-        assert got["state"] == "cancellation_requested" and got["released_cents"] is None
+        assert got["state"] == "not_cancelled" and got["released_cents"] is None
         assert finance(reopened) == (0, 300, 0, 30)
-        with pytest.raises(journal.AttemptHeld, match="attempt_parent_cancelled"):
-            claim(reopened, q)
-    assert wire_lengths == ([2] if loses_at == 2 else [2, 6])
 
 
-@pytest.mark.parametrize("version_of", ["parent", "project", "global", "duration", "fence"])
-def test_release_loses_any_etag_race_and_preserves_reservation(monkeypatch, version_of):
+@pytest.mark.parametrize("version_of", ["parent", "project", "global", "duration"])
+def test_release_rechecks_after_etag_race_and_refunds_once(monkeypatch, version_of):
     table, q = world()
     tx = table.submit_transaction
     row = {"parent": f"long-reservation:{q.quote_id}", "project": scope_key(PROJECT),
-           "global": scope_key(), "duration": duration_key(PROJECT), "fence": cancel_key(q.quote_id)}[version_of]
+           "global": scope_key(), "duration": duration_key(PROJECT)}[version_of]
+    raced = []
 
     def wire(ops, **options):
-        if len(ops) == 6:
+        if not raced:
+            raced.append(True)
             table.versions[row] += 1
         tx(ops, **options)
 
     monkeypatch.setattr(table, "submit_transaction", wire)
-    with pytest.raises(cancellation.CancellationHeld, match="original_cancel_write_unconfirmed"):
-        cancel(table, q)
-    assert read(table, q)["state"] == "cancellation_requested"
-    assert cancel(table, q)["released_cents"] is None
-    assert finance(table) == (0, 300, 0, 30)
-    assert [len(batch) for batch in table.calls] == [2, 6]
+    assert cancel(table, q)["released_cents"] == 300
+    assert read(table, q) == cancel(table, q)
+    assert finance(table) == (0, 0, 0, 0)
+    assert [len(batch) for batch in table.calls] == [6, 6]
 
 
 def test_incomplete_inventory_cannot_release(monkeypatch):
@@ -255,26 +249,27 @@ def test_incomplete_inventory_cannot_release(monkeypatch):
     monkeypatch.setattr(table, "get_entity", deny)
     with pytest.raises(cancellation.CancellationHeld, match="^original_cancel_inventory_unverified$"):
         cancel(table, q)
-    assert read(table, q)["state"] == "cancellation_requested"
+    assert read(table, q)["state"] == "not_cancelled"
     assert finance(table) == (0, 300, 0, 30)
-    assert [len(batch) for batch in table.calls] == [2]
+    assert not table.calls
 
 
-def test_deadline_after_fence_cannot_release(monkeypatch):
+def test_deadline_before_atomic_release_leaves_no_fence(monkeypatch):
     table, q = world()
-    tx = table.submit_transaction
     now = [CANCEL_AT]
     deadline = CANCEL_AT + timedelta(seconds=12)
+    original = table.get_entity
 
-    def expire(ops, **options):
-        tx(ops, **options)
-        now[0] = deadline
+    def expire(partition_key, row_key, **options):
+        if row_key == key(q, 3):
+            now[0] = deadline
+        return original(partition_key=partition_key, row_key=row_key, **options)
 
-    monkeypatch.setattr(table, "submit_transaction", expire)
+    monkeypatch.setattr(table, "get_entity", expire)
     with pytest.raises(cancellation.CancellationHeld, match="original_cancel_window_closed"):
         cancel(table, q, clock=lambda: now[0], deadline=deadline)
-    assert read(table, q)["state"] == "cancellation_requested"
-    assert finance(table) == (0, 300, 0, 30)
+    assert read(table, q)["state"] == "not_cancelled"
+    assert finance(table) == (0, 300, 0, 30) and not table.calls
 
 
 @pytest.mark.parametrize("field", ["orphan_marker", "marker", "audit", "mask", "total"])
@@ -318,7 +313,7 @@ def test_full_256_shot_release_still_has_a_fixed_transaction_size():
     table, q = world(256, policy=QuoteLimits(2560, 256, 1, 25_600))
     result = cancel(table, q)
     assert (result["released_shots"], result["released_cents"], result["released_seconds"]) == (256, 25_600, 2560)
-    assert [len(batch) for batch in table.calls] == [2, 6]
+    assert [len(batch) for batch in table.calls] == [6]
 
 
 def test_concurrent_known_settlement_does_not_let_cancel_release_stale_budget(monkeypatch):
@@ -334,28 +329,20 @@ def test_concurrent_known_settlement_does_not_let_cancel_release_stale_budget(mo
         tx(ops, **options)
 
     monkeypatch.setattr(table, "submit_transaction", wire)
-    with pytest.raises(cancellation.CancellationHeld, match="original_cancel_write_unconfirmed"):
-        cancel(table, q)
-    assert finance(table) == (100, 200, 10, 20)
-    assert read(table, q)["released_cents"] is None
-    assert read(table, q)["state"] == "cancellation_requested"
-    assert [len(batch) for batch in table.calls] == [2, 1, 13, 6]
+    assert cancel(table, q)["released_cents"] == 200
+    assert finance(table) == (100, 0, 10, 0)
+    assert read(table, q)["state"] == "cancelled"
+    assert [len(batch) for batch in table.calls] == [12, 6, 6]
 
 
-def test_owner_revocation_after_durable_fence_cannot_release(monkeypatch):
+def test_owner_revocation_before_atomic_release_cannot_release():
     table, q = world()
-    tx = table.submit_transaction
-    authorized = [True]
+    authorized = iter((True, False))
 
-    def wire(ops, **options):
-        tx(ops, **options)
-        authorized[0] = False
-
-    monkeypatch.setattr(table, "submit_transaction", wire)
     with pytest.raises(cancellation.CancellationHeld, match="original_cancel_denied"):
-        cancel(table, q, may_cancel=lambda *_: authorized[0])
-    assert [len(batch) for batch in table.calls] == [2]
-    assert read(table, q)["state"] == "cancellation_requested"
+        cancel(table, q, may_cancel=lambda *_: next(authorized))
+    assert not table.calls
+    assert read(table, q)["state"] == "not_cancelled"
     assert finance(table) == (0, 300, 0, 30)
 
 
@@ -367,10 +354,10 @@ def test_real_table_client_emits_one_release_batch_with_exact_conditions():
                               credential=FakeIdentity(), inner_transport=wire) as client:
         guard = DeadlineSend(CANCEL_AT + timedelta(seconds=8), clock=lambda: CANCEL_AT)
         with pytest.raises(AmbiguousCommit):
-            commit(client, table.calls[1], send_guard=guard)
+            commit(client, table.calls[0], send_guard=guard)
     assert len(wire.sent) == 1
     method, url, _, data = wire.sent[0]
     assert (method, url) == ("POST", "https://fixture.table.core.windows.net/$batch")
     parts = data.lower().split(b"content-type: application/http")[1:]
-    assert len(parts) == 6 and sum(b"if-match:" in part for part in parts) == 5
+    assert len(parts) == 6 and sum(b"if-match:" in part for part in parts) == 4
     assert not any(b"if-match: *" in part for part in parts)

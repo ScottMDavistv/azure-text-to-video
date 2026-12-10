@@ -73,6 +73,7 @@ def test_exact_sixty_second_and_six_dollar_quote_is_immutable_and_redacted():
     (plan(), QuoteLimits(60, 6, 1, 599), "spend_limit"),
     ({**plan(), "concurrency": 2}, LIMITS, "concurrency_limit"),
     ({**plan(1), "concurrency": 2}, QuoteLimits(60, 6, 2, 600), "concurrency_limit"),
+    ({**plan(), "concurrency": 2}, QuoteLimits(60, 6, 2, 600), "concurrency_limit"),
     ({**plan(), "concurrency": True}, LIMITS, "concurrency_limit"),
     (plan(1, True), LIMITS, "shot_duration_unsupported"),
     (plan(1, 10.0), LIMITS, "shot_duration_unsupported"),
@@ -107,7 +108,6 @@ def test_each_material_change_invalidates_original_ack():
         quote({**body, "shared_brief": "New brief"}),
         quote(body, project_id=OTHER_PROJECT), quote(body, owner_id=OTHER_OWNER),
         quote(body, now=NOW + timedelta(seconds=1)),
-        quote({**body, "concurrency": 2}, limits=QuoteLimits(60, 6, 2, 600)),
     ]
     for changed in changes:
         assert changed.quote_digest != first.quote_digest

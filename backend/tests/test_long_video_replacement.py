@@ -69,7 +69,7 @@ def test_separate_quote_approval_reserves_once_and_preserves_original_ledger():
         if key not in {scope_key(PROJECT), scope_key(), duration_key(PROJECT)}:
             assert table.records[key] == row
     assert read(table, parent, q) == h == reserve(table, parent, q, clock=lambda: LATER + timedelta(hours=1))
-    assert [len(batch) for batch in table.calls] == [2, 1, 16]
+    assert [len(batch) for batch in table.calls] == [2, 16]
 
 
 @pytest.mark.parametrize("rule", ["successful", "unsettled", "wrong_owner", "parent_closed",
@@ -131,13 +131,13 @@ def test_two_proposals_for_the_same_position_cannot_both_reserve():
 
     with ThreadPoolExecutor(2) as workers:
         results = list(workers.map(run, proposals))
-    assert sorted(results) == ["replacement_claim_unconfirmed", "replacement_reserved"]
+    assert sorted(results) == ["replacement_reservation_unconfirmed", "replacement_reserved"]
     assert finance(table) == (0, 300, 10, 30)
-    assert sorted(len(batch) for batch in table.calls) == [1, 1, 16]
+    assert sorted(len(batch) for batch in table.calls) == [16, 16]
 
 
 @pytest.mark.parametrize("committed", [True, False])
-def test_lost_final_ack_preserves_latch_and_allows_only_exact_durable_readback(monkeypatch, committed):
+def test_lost_reservation_ack_allows_only_exact_durable_readback(monkeypatch, committed):
     table, parent = prepared()
     q = propose(table, parent)
     actual = table.submit_transaction
@@ -160,9 +160,9 @@ def test_lost_final_ack_preserves_latch_and_allows_only_exact_durable_readback(m
         assert finance(table) == (0, 300, 10, 30)
     else:
         with pytest.raises(replacement.ReplacementHeld, match="^replacement_reservation_unconfirmed$"):
-            reserve(table, parent, q)
+            read(table, parent, q)
         assert finance(table) == (0, 200, 10, 20)
-    assert sent == [1, 16]
+    assert sent == [16]
 
 
 @pytest.mark.parametrize("row_kind", [
@@ -170,13 +170,16 @@ def test_lost_final_ack_preserves_latch_and_allows_only_exact_durable_readback(m
     "journal_binding", "journal_acceptance", "journal_terminal", "long-settle-intent",
     "provider-request", "receipt", "audit",
 ])
-def test_version_change_after_claim_aborts_all_budget_updates(monkeypatch, row_kind):
+def test_version_change_revalidates_and_updates_budget_once(monkeypatch, row_kind):
     table, parent = prepared()
     q = propose(table, parent)
     actual = table.submit_transaction
 
+    raced = []
+
     def wire(ops, **options):
-        if len(ops) > 1:
+        if not raced:
+            raced.append(True)
             scope_rows = {"long-active-attempt": f"long-active-attempt:{parent.quote_id}:1",
                           "long-reservation": f"long-reservation:{parent.quote_id}",
                           "global": scope_key(), "project": scope_key(PROJECT),
@@ -191,40 +194,34 @@ def test_version_change_after_claim_aborts_all_budget_updates(monkeypatch, row_k
         actual(ops, **options)
 
     monkeypatch.setattr(table, "submit_transaction", wire)
-    with pytest.raises(replacement.ReplacementHeld):
-        reserve(table, parent, q)
-    assert finance(table) == (0, 200, 10, 20)
-    assert [len(batch) for batch in table.calls] == [2, 1, 16]
+    assert reserve(table, parent, q) == read(table, parent, q)
+    assert finance(table) == (0, 300, 10, 30)
+    assert [len(batch) for batch in table.calls] == [2, 16, 16]
 
 
 @pytest.mark.parametrize("check", ["owner", "parent", "deadline"])
-def test_revocation_or_cutoff_after_claim_never_applies_a_hold(monkeypatch, check):
+def test_revocation_or_cutoff_before_atomic_replacement_never_applies_hold(check):
     table, parent = prepared()
     q = propose(table, parent)
-    actual = table.submit_transaction
     current = [LATER + timedelta(seconds=2)]
-    eligible = [True]
+    counts = {"owner": 0, "parent": 0}
 
-    def wire(ops, **options):
-        actual(ops, **options)
-        if len(ops) == 1:
-            if check == "deadline":
-                current[0] += timedelta(minutes=10)
-            else:
-                eligible[0] = False
+    def gate(name):
+        def test(*_):
+            counts[name] += 1
+            return check != name or counts[name] == 1
+        return test
 
-    monkeypatch.setattr(table, "submit_transaction", wire)
-    opts = {"clock": lambda: current[0]}
-    if check == "owner":
-        opts["active_owner"] = lambda *_: eligible[0]
-    elif check == "parent":
-        opts["parent_available"] = lambda *_: eligible[0]
+    if check == "deadline":
+        table.before_dispatch = lambda: current.__setitem__(0, LATER + timedelta(minutes=10))
     with pytest.raises(replacement.ReplacementHeld):
-        reserve(table, parent, q, **opts)
+        reserve(table, parent, q, clock=lambda: current[0],
+                active_owner=gate("owner"), parent_available=gate("parent"))
     assert finance(table) == (0, 200, 10, 20)
-    assert [len(batch) for batch in table.calls] == [2, 1]
+    assert [len(batch) for batch in table.calls] == ([2, 16] if check == "deadline" else [2])
     with pytest.raises(replacement.ReplacementHeld):
         read(table, parent, q)
+
 
 def test_partial_replacement_receipt_is_not_usable():
     table, parent = prepared()
@@ -234,7 +231,7 @@ def test_partial_replacement_receipt_is_not_usable():
     table.records[key]["reservedCents"] = 0
     with pytest.raises(replacement.ReplacementHeld):
         read(table, parent, q)
-    assert [len(batch) for batch in table.calls] == [2, 1, 16]
+    assert [len(batch) for batch in table.calls] == [2, 16]
 
 
 @pytest.mark.parametrize("phase", ["acceptance", "terminal", "binding"])

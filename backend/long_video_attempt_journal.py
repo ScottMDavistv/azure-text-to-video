@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from uuid import uuid4
 
 from deadline_send import DeadlineSend
-from finance_controls import FinanceDenied, PARTITION, commit, create, replace, scope_key
+from finance_controls import FinanceConflict, FinanceDenied, PARTITION, commit, create, replace, scope_key
 from long_video_attempt_proof import (
     AttemptHeld, _KIND, _binding, _id_ok, _key, _need, _request, _same, _transition, _utc, prove_attempt,
 )
@@ -90,9 +90,13 @@ def _status(row):
             "automatic_retry_allowed": False}
 
 
-def _commit(table, actions, deadline, clock):
+def _commit(table, actions, deadline, clock, *, retry_conflict=False):
     try:
         commit(table, actions, send_guard=DeadlineSend(deadline, clock=clock))
+    except FinanceConflict:
+        if retry_conflict:
+            raise
+        raise AttemptHeld("attempt_write_unconfirmed") from None
     except FinanceDenied:
         raise AttemptHeld("attempt_write_unconfirmed") from None
 
@@ -154,6 +158,17 @@ def claim_original(table, *, project, owner, quote_id, position, deadline, may_c
 
 
 def record_observation(table, observation, *, deadline, may_record, attest, clock=utc_now):
+    """Retry a definite ETag rejection once; an uncertain send is read-back only."""
+    args = dict(deadline=deadline, may_record=may_record, attest=attest, clock=clock)
+    for retry in (False, True):
+        try:
+            return _record_observation(table, observation, **args)
+        except FinanceConflict:
+            if retry:
+                raise AttemptHeld("attempt_observation_contention") from None
+
+
+def _record_observation(table, observation, *, deadline, may_record, attest, clock):
     """Write one exact observation from a separately trusted server adapter.
 
     This function deliberately cannot submit. Existing accepted and terminal
@@ -199,16 +214,12 @@ def record_observation(table, observation, *, deadline, may_record, attest, cloc
 
     _window(deadline, clock)
     _need(at >= deadline - _FRESHNESS, "attempt_observation_stale")
-    pin = _transition(scope, o.attempt_id, o.request_id, o.observed_at, o.outcome, state="claimed")
-    # The latch is one-way, even if the second transmission times out before
-    # a database write. Later readers may only verify a committed transition.
+    pin = _transition(scope, o.attempt_id, o.request_id, o.observed_at, o.outcome, state="recorded")
+    # Any pre-existing legacy, non-recorded latch stays held. New transitions
+    # commit their marker, state and (for acceptance) unique request binding together.
     _need(_take(table, pin["RowKey"], optional=True) is None, "attempt_write_unconfirmed")
     _allowed(may_record, *args, reason="attempt_record_denied")
-    _commit(table, [create(pin)], deadline, clock)
-    latch = _take(table, pin["RowKey"])
-    _need(set(latch) == set(pin) and _same(latch, pin), "attempt_write_unconfirmed")
-    _allowed(may_record, *args, reason="attempt_record_denied")
-    _commit(table, [*actions, replace(latch, state="recorded")], deadline, clock)
+    _commit(table, [*actions, create(pin)], deadline, clock, retry_conflict=True)
     seen = _get(table, scope, parent)
     _need(_same(seen, {**updated, "attemptId": o.attempt_id,
                        "providerRequestId": o.request_id}), "attempt_write_unconfirmed")

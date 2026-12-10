@@ -78,7 +78,7 @@ def test_exact_journal_feeds_accounting_without_second_reservation():
     assert read(table, q)["state"] == "terminal"
     assert not read(table, q)["submission_authorized"] and not read(table, q)["automatic_retry_allowed"]
     assert a.request_id not in str(read(table, q))
-    assert [len(x) for x in table.calls] == [5, 1, 3, 1, 2]
+    assert [len(x) for x in table.calls] == [5, 3, 2]
     assert finance(table) == (0, 300, 0, 30)
     before = len(table.calls)
     assert record(table, a)["state"] == record(table, t)["state"] == "terminal"
@@ -227,7 +227,7 @@ def test_foreign_stale_or_untrusted_observation_cannot_advance_or_leak(case):
 
 @pytest.mark.parametrize("phase", ["acceptance", "terminal"])
 @pytest.mark.parametrize("did_commit", [True, False])
-def test_unknown_final_write_latches_transition_or_reconciles_read_only(monkeypatch, tmp_path, phase, did_commit):
+def test_unknown_atomic_write_reconciles_read_only(monkeypatch, tmp_path, phase, did_commit):
     table, q = world()
     a = observed(q, claim(table, q))
     if phase == "terminal":
@@ -255,10 +255,8 @@ def test_unknown_final_write_latches_transition_or_reconciles_read_only(monkeypa
         assert record(reopened, pending) == read(reopened, q)
         assert read(reopened, q)["state"] == ("accepted" if phase == "acceptance" else "terminal")
     else:
-        with pytest.raises(journal.AttemptHeld, match="attempt_write_unconfirmed"):
-            record(reopened, pending)
         assert read(reopened, q)["state"] == ("intent_unconfirmed" if phase == "acceptance" else "accepted")
-    assert not reopened.calls and sends == ([1, 3] if phase == "acceptance" else [1, 2])
+    assert not reopened.calls and sends == ([3] if phase == "acceptance" else [2])
 
 
 def test_competing_acceptance_callbacks_have_one_transition_winner():
@@ -275,28 +273,22 @@ def test_competing_acceptance_callbacks_have_one_transition_winner():
 
     with ThreadPoolExecutor(2) as pool:
         outcomes = sorted(pool.map(contender, range(2)))
-    assert outcomes == ["accepted", "attempt_write_unconfirmed"]
+    assert outcomes == ["accepted", "accepted"]
     assert read(table, q)["state"] == "accepted"
-    assert [len(x) for x in table.calls] == [1, 1, 3]
+    assert [len(x) for x in table.calls] == [3, 3]
 
 
-def test_cutoff_after_latching_cannot_publish_an_acceptance(monkeypatch):
+def test_cutoff_before_atomic_observation_leaves_no_latch():
     table, q = world()
     a = observed(q, claim(table, q))
     present = [ACCEPTED]
-    tx = table.submit_transaction
-
-    def latched(actions, **options):
-        tx(actions, **options)
-        present[0] += timedelta(seconds=21)
-
-    monkeypatch.setattr(table, "submit_transaction", latched)
+    table.before_dispatch = lambda: present.__setitem__(0, ACCEPTED + timedelta(seconds=21))
     with pytest.raises(journal.AttemptHeld, match="attempt_write_unconfirmed"):
         record(table, a, clock=lambda: present[0])
     assert read(table, q)["state"] == "intent_unconfirmed"
-    with pytest.raises(journal.AttemptHeld, match="attempt_write_unconfirmed"):
-        record(table, a)
-    assert [len(x) for x in table.calls] == [5, 1]
+    table.before_dispatch = None
+    assert record(table, a)["state"] == "accepted"
+    assert [len(x) for x in table.calls] == [5, 3, 3]
 
 
 def test_terminal_request_must_match_and_clock_cannot_go_back_on_next_slot():
@@ -308,7 +300,7 @@ def test_terminal_request_must_match_and_clock_cannot_go_back_on_next_slot():
     record(table, t)
     with pytest.raises(journal.AttemptHeld, match="attempt_wait_for_previous"):
         claim(table, q, position=2)
-    assert len(table.calls) == before + 2
+    assert len(table.calls) == before + 1
 
 
 def test_reserved_request_id_cannot_be_bound_to_a_second_attempt_case_insensitively():
@@ -333,7 +325,7 @@ def test_cannot_rewrite_acceptance_or_invert_a_terminal_outcome():
     with pytest.raises(journal.AttemptHeld, match="attempt_observation_conflict"):
         record(table, replace(t, outcome="failed"))
     assert read(table, q)["outcome"] == "completed"
-    assert [len(x) for x in table.calls] == [5, 1, 3, 1, 2]
+    assert [len(x) for x in table.calls] == [5, 3, 2]
 
 
 @pytest.mark.parametrize("tamper", ["request_map", "acceptance_latch", "terminal_latch", "unknown_field"])

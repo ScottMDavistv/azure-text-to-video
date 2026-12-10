@@ -9,6 +9,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 COPY one_clip_intake_routes.py .
 COPY long_video_plan.py long_video_reservations.py long_video_routes.py .
+COPY long_video_cancel.py long_video_cancel_proof.py long_video_settlement.py long_video_billing.py long_video_attempt_proof.py .
+COPY fal_settlement_evidence.py fal_capture_envelope.py .
 COPY video_routes.py .
 COPY job_admin_auth.py .
 COPY job_management.py .

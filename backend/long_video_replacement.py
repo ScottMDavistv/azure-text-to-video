@@ -10,8 +10,8 @@ from hmac import compare_digest
 from uuid import uuid4
 
 from deadline_send import DeadlineSend
-from finance_controls import FinanceDenied, PARTITION, audit, commit, create, replace, scope_key
-from long_video_plan import PlanRejected, QuoteLimits, _canonical_hash, make_quote
+from finance_controls import FinanceConflict, FinanceDenied, PARTITION, audit, commit, create, replace, scope_key
+from long_video_plan import PlanRejected, QuoteLimits, _PRICING_VERSION, _canonical_hash, make_quote, restore_quote
 from long_video_reservations import AdmissionRejected, _counter, _id, _instant, utc_now, valid_digest
 from long_video_settlement import SettlementHeld, _read, _same, settled_failed_attempt
 from paid_admission import available_cents, duration_key
@@ -76,27 +76,34 @@ def _source(table, project, owner, quote_id, position):
     }
 
 
-def _offer(parent, scope, proposal, *, limits, issued):
+def _offer(parent, scope, proposal, *, limits, issued, historical=None):
     shot = parent.shots[scope["position"] - 1]
     try:
-        plan = make_quote({"shared_brief": parent.shared_brief, "concurrency": 1,
-                           "shots": [{"duration_s": shot.duration_s, "prompt": shot.prompt}]},
-                          project_id=parent.project_id, owner_id=parent.owner_id,
-                          limits=limits, now=issued, quote_id=proposal)
+        body = {"shared_brief": parent.shared_brief, "concurrency": 1,
+                "shots": [{"duration_s": shot.duration_s, "prompt": shot.prompt}]}
+        args = dict(project_id=parent.project_id, owner_id=parent.owner_id,
+                    limits=limits, now=issued, quote_id=proposal)
+        plan = (make_quote(body, **args) if historical is None else
+                restore_quote(body, **args, pricing_version=historical.get("pricingVersion", _PRICING_VERSION)))
     except PlanRejected:
         raise ReplacementHeld("replacement_terms_unavailable") from None
     data = {**scope, "proposalId": proposal, "issuedAt": plan.issued_at.isoformat(),
             "expiresAt": plan.expires_at.isoformat(), "durationSeconds": plan.total_seconds,
             "maximumCents": plan.estimated_cents, "replacementPlanDigest": plan.plan_digest,
             "replacementQuoteDigest": plan.quote_digest}
+    if historical is None or "pricingVersion" in historical:
+        data["pricingVersion"] = plan.pricing_version
     return {**data, "offerDigest": _canonical_hash(data)}
 
 
-def _send_once(table, rows, *, deadline, clock, code):
+def _send_once(table, rows, *, deadline, clock, code, retry_conflict=False):
     try:
         commit(table, rows, send_guard=DeadlineSend(deadline, clock=clock))
+    except FinanceConflict:
+        if retry_conflict:
+            raise
+        raise ReplacementHeld(code) from None
     except FinanceDenied:
-        # Even a known conditional conflict does not give this API a second send.
         raise ReplacementHeld(code) from None
 
 
@@ -150,10 +157,10 @@ def _bound(table, *, project, owner, quote_id, position, proposal, offer_digest,
     shot = parent.shots[position - 1]
     try:
         issued = _instant(row.get("issuedAt"))
-        rules = limits if limits is not None else QuoteLimits(shot.duration_s, 1, 1, shot.estimated_cents)
+        rules = limits if limits is not None else QuoteLimits(shot.duration_s, 1, 1, _counter(row.get("maximumCents"), positive=True))
     except (AdmissionRejected, PlanRejected):
         raise ReplacementHeld("replacement_terms_unavailable") from None
-    offer = _offer(parent, scope, proposal, limits=rules, issued=issued)
+    offer = _offer(parent, scope, proposal, limits=rules, issued=issued, historical=row)
     _need(_same(row, offer) and valid_digest(offer_digest)
           and compare_digest(offer["offerDigest"], offer_digest), "replacement_proposal_mismatch")
     return row, offer, attempt, parent_hold, proof, cancel_phase
@@ -213,7 +220,20 @@ def read_reservation(table, *, project, owner, quote_id, position, proposal, off
 
 def reserve(table, *, project, owner, quote_id, position, proposal, offer_digest,
             limits, active_owner, parent_available, clock=utc_now):
-    """Apply a new quote acknowledgment once; retain a durable, non-retry latch."""
+    """A distinct approval can reserve once; uncertain writes use read_reservation."""
+    args = dict(project=project, owner=owner, quote_id=quote_id, position=position,
+                proposal=proposal, offer_digest=offer_digest, limits=limits, active_owner=active_owner,
+                parent_available=parent_available, clock=clock)
+    for retry in (False, True):
+        try:
+            return _reserve(table, **args)
+        except FinanceConflict:
+            if retry:
+                raise ReplacementHeld("replacement_reservation_contention") from None
+
+
+def _reserve(table, *, project, owner, quote_id, position, proposal, offer_digest,
+             limits, active_owner, parent_available, clock):
     _authorized(active_owner, project, owner)
     scope_args = dict(project=project, owner=owner, quote_id=quote_id, position=position,
                       proposal=proposal, offer_digest=offer_digest)
@@ -234,19 +254,14 @@ def reserve(table, *, project, owner, quote_id, position, proposal, offer_digest
     _deadline(offer, clock)
     ids = {"operationId": str(uuid4()), "replacementAttemptId": str(uuid4()),
            "replacementReservationId": str(uuid4()), "approvedAt": clock().isoformat()}
-    claim = {**offer, **ids, "PartitionKey": PARTITION, "RowKey": key, "state": "claimed"}
-    _send_once(table, [create(claim)], deadline=deadline, clock=clock, code="replacement_claim_unconfirmed")
-    latch = _read_row(table, key)
-    _need(_same(latch, claim), "replacement_claim_unconfirmed")
-    _authorized(active_owner, project, owner)
-    _eligible(parent_available, project, owner, quote_id, position)
+    slot = {**offer, **ids, "PartitionKey": PARTITION, "RowKey": key, "state": "reserved"}
     # Fence the exact journal, settlement, failed attempt and parent in the same batch.
     # The hosted cancellation writer must fence on this same parent row.
     _send_once(table, [*actions, replace(attempt), replace(parent_hold), *(replace(row) for row in proof),
-                       replace(proposal_row, **ids, state="reserved"), replace(latch, state="reserved"),
+                       replace(proposal_row, **ids, state="reserved"), create(slot),
                        create(_hold(offer, ids)),
                        create(audit("long_video_replacement_reserved", op_id=ids["operationId"], **ids,
                                     projectId=project, originalQuoteId=quote_id, position=position,
                                     proposalId=proposal, offerDigest=offer_digest))],
-               deadline=deadline, clock=clock, code="replacement_reservation_unconfirmed")
+               deadline=deadline, clock=clock, code="replacement_reservation_unconfirmed", retry_conflict=True)
     return read_reservation(table, **scope_args, active_owner=active_owner)

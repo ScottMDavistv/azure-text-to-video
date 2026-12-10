@@ -18,6 +18,8 @@ offline fixtures, live results, and unrun checks separately.
 pause. It uses the existing verified Entra identity and requires active project
 OWNER membership. It accepts an ordered `shots` list (each item has `prompt` and
 `duration_s`), optional `shared_brief`, and optional `concurrency` (default 1).
+Release 5.0 processes one shot at a time **per job**; both quote endpoints
+refuse any other concurrency before creating a quote or reserving capacity.
 There is no client-supplied price, owner, or approval. It uses the existing Wan
 2.6 Studio duration choices and planning rates, not a live Fal price lookup.
 
@@ -35,9 +37,9 @@ prompt. Anyone who changes material inputs must request a new quote.
 
 ## Second slice: immutable approval and reservation (dormant)
 
-All three routes require both flags, with
+These routes require both flags, with
 `ENABLE_V50_LONG_VIDEO_RESERVATIONS=true` absent by default, and the same
-verified active project OWNER. The two POST routes additionally require
+verified active project OWNER. The POST routes additionally require
 `STUDIO_INTAKE_PAUSED=false`, exact lower-case. Approval rechecks owner and
 intake immediately before attempting the ledger transaction. Membership is
 not in the finance partition and is not an atomic precondition on the batch;
@@ -47,7 +49,10 @@ any eventual dispatcher must reauthorize itself before sending.
   an expiring digest for a server-stored immutable snapshot. No reservation yet.
 - `POST .../long-video/quotes/{quote_id}/approve`: accepts only
   `{"quote_digest":"<server digest>"}`. Rebuilds and checks the stored plan,
-  duration, prices, identities and deadline. One ETag-conditional Table batch
+  duration, identities and deadline. A new snapshot stores a pricing version
+  and ordered per-shot cents. The version and amounts are covered by its quote
+  digest; the first version remains readable at its original rate even if the
+  current policy changes. One ETag-conditional Table batch
   reserves shared USD cents (project and global) and shared project seconds,
   then atomically records approval, parent hold and audit. No provider call.
 - `GET .../long-video/quotes/{quote_id}`: authenticated exact read-back;
@@ -55,9 +60,14 @@ any eventual dispatcher must reauthorize itself before sending.
   use this read, never automatically retry POST. A quote still appearing
   `quoted` is not proof that an in-flight write failed. A confirmed existing
   hold returns its same receipt, including after quote expiry.
-- Every response maintains `submission_authorized: false`. No render,
-  dispatch, settlement or release of the hold is wired in this slice. Keep
-  disabled outside local fixtures until remaining lifecycle gates are met.
+- `POST .../long-video/quotes/{quote_id}/cancel`: cancel the owner's approved
+  plan and release only verified unattempted original slots. `GET` at the same
+  path verifies the outcome read-only; use it after a lost acknowledgment.
+  Reservation writes fail closed if the actual owner cancellation POST is
+  missing from the app.
+- Every response maintains `submission_authorized: false`. Render, hosted
+  dispatch, settlement and replacement execution are not wired. Keep disabled
+  outside local fixtures until remaining lifecycle gates are met.
   Snapshots contain private prompt text in the existing scoped Table, never
   in responses or operation receipts. Retention/cleanup is still to be built.
 
@@ -117,14 +127,16 @@ No upload, object overwrite, hosted integration or Azure result is implied.
 
 ## Local private publication and authenticated delivery (LV-05/LV-06A subsets)
 
-The dormant publisher acquires a create-only Table intent for the exact project
-and quote. Losing a race or losing a write acknowledgment never grants another
-upload. A single writer stages attempt-specific blocks of at most 2 MiB and uses
-the transport deadline guard for a final If-None-Match: * request. It never
-overwrites a previous asset. Version-pinned range reads check the complete
-published bytes before a conditional Table replace records a delivery receipt.
-A separate reconciliation can verify previously written bytes but cannot
-create a Blob or release an unresolved intent after a 404.
+The dormant publisher acquires a create-only Table staging claim for the exact
+project and quote. It stages attempt-specific blocks of at most 2 MiB and
+conditionally seals the exact Table claim before the first and only final
+If-None-Match: * request. A separate, explicitly invoked recovery may replace
+an unsealed claim using its exact ETag and a new staging ID. A displaced writer
+cannot seal. A lost final acknowledgment, or a sealed claim with no Blob,
+never permits a second final write; absence is not evidence of failure.
+Version-pinned range reads verify the complete published bytes before a
+conditional Table update records the delivery receipt. Reconciliation verifies
+previously written bytes without committing or overwriting a Blob.
 
 The unmounted export route factory uses the same signed-in project owner check
 as the quote endpoints and independently rechecks it before reading the receipt.
@@ -180,18 +192,17 @@ missing evidence. A verified attempted shot consumes its approved seconds
 under the legacy project duration policy; provider-billed seconds are tracked
 separately. Only that shot's share of the parent hold is consumed.
 
-A guarded create-only claim permits one current execution to apply the charge.
-One conditional batch updates the three shared finance counters, parent
-aggregation, terminal attempt and settlement marker, and creates the same
-provider-request and receipt uniqueness keys used by the legacy path plus
-an audit record. The twelve base entities include conditions on the original
-request, acceptance and terminal observation versions. A cancelled plan adds
-one or two conditions for the exact cancellation evidence; a released position
-cannot be settled. No mutation is retried on a missing acknowledgment, contention
-or a pre-send cutoff after the successful claim. The exact marker, attempt,
-parent position, provider keys and matching audit are required for read-back;
-missing evidence does not reopen the claim. The initial quote reservation
-receipt remains the historical amount approved, not current unused capacity.
+One guarded conditional batch creates a unique settlement marker, updates the
+three shared finance counters, parent aggregation and terminal attempt,
+and creates the same provider-request and receipt uniqueness keys used by
+the legacy path plus an audit record. The twelve base entities include
+conditions on the original request, acceptance and terminal observation
+versions. A cancelled plan adds conditions for the exact cancellation
+evidence; a released position cannot be settled. A definite ETag rejection
+retries once after rereading all proofs and counters. An ambiguous write
+is not retried; only the exact durable marker, attempt, shared rows and
+audit prove success. Approval continues to reflect the historical amount,
+not the remaining unused capacity.
 
 Local doubles cover ETag races, lost acknowledgments, exact read-back, stale
 evidence, a 256-shot frozen plan, and the actual Table SDK's conditional
@@ -208,16 +219,16 @@ against current limits, and requires a separate acknowledgment of the new
 digest. A proposal alone never holds funds. It never borrows approval or
 money from the original attempt or changes completed shots.
 
-On approval, a create-only latch allows exactly one current holder of that
-replacement position. One sixteen-entity conditional batch reserves fresh USD
-cents and paid seconds using the shared controls, fences the original
-attempt and parent hold versions plus the seven journal and settlement
-proof rows, and records a separate quote, reservation and audit. A missing acknowledgment stays unknown unless exact read-back
-proves the committed hold. An existing or ambiguous latch cannot complete
-through a second write. No response authorizes provider submission.
+On approval, one sixteen-entity conditional batch creates the unique
+replacement position marker and reserves fresh USD cents and paid seconds.
+It fences the original attempt, parent hold, and journal and settlement
+proof versions, then records the offer approval, separate hold and audit.
+A definite ETag rejection may retry once using current proofs and limits.
+A missing acknowledgment stays unknown unless exact read-back proves the
+committed hold. No response authorizes provider submission.
 
 Tests cover competing proposals, current limits, version and cutoff races,
-revocation after claim, unchanged historical entries, and lost acknowledgments.
+revocation before the transaction, unchanged historical entries, and lost acknowledgments.
 Cancellation must fence on the same durable parent row in hosted composition.
 Replacement dispatch, settlement and hold release are not wired or proven.
 
@@ -251,9 +262,10 @@ acceptance remains unknown and never grants a submission right.
 
 The hosting adapter must independently authenticate observations and
 authorize recording. For an exact scope, intent, request and observed time,
-the journal uses separate create-only acceptance and terminal latches with
-conditional final writes. A request ID can bind to at most one original
-long-video attempt. Exact read-back verifies the latches and the binding.
+the journal records each unique observation marker in the same conditional
+transaction as its attempt transition. The acceptance transaction also records
+the request binding, which may name at most one original long-video attempt.
+Exact read-back verifies the markers and the binding.
 Missing, foreign, expired and ambiguous evidence cannot authorize retry,
 and a write with a lost acknowledgment is verified only from the exact
 durable rows. Terminal success or failure is immutable once recorded.
@@ -270,21 +282,21 @@ deduplication remains in the shared finance ledger.
 
 ## Offline cancellation and release of unattempted originals (LV-15)
 
-The local controller first writes a create-only cancellation marker and
-updates the exact parent version in one transaction. This immediately blocks
-new original attempts and replacement proposals or holds. Existing attempts
-can still be reconciled; the fence is not evidence that an in-flight
-provider request stopped.
+The controller checks each original position, up to the 256-shot plan limit,
+before recording cancellation and release together in one six-entity batch.
+Only a verified absent original-attempt row contributes to the release.
+Any existing intent, unknown result, accepted request or terminal attempt is
+retained. All original claims and relevant replacement/payment writes use
+the same parent ETag: a change during inventory rejects the entire batch,
+and later claims cannot bypass a stored cancellation.
 
-The controller then checks each original position, up to the 256-shot plan
-limit. Only a verified absent original-attempt row can contribute to the
-release. Any existing intent, unknown result, accepted request or terminal
-attempt is retained. The final six-entity batch checks the same parent,
-fence and finance versions and reduces reserved cents and seconds by just
-those unattempted shares. It neither changes the original approval totals
-nor touches other jobs, settled charges, completed artifacts or separately
-held replacement funds. A missing acknowledgment leaves only read-back
-available; a pending fence does not imply any amount was released.
+The unique cancellation marker, exact parent fence, three finance counters and
+audit either all commit or none do. A verified ETag rejection retries once with
+a fresh inventory and authorization, within the deadline. A lost acknowledgment
+uses read-back only. The cancellation never changes original approval totals,
+other jobs, settled charges, completed artifacts or separately held replacement
+funds. Pre-correction legacy pending fences, if found, still hold without
+claiming any refund. There is no migration or auto-clear for ambiguous records.
 
 Offline cases cover full, partial and zero release; owner revocation;
 incomplete evidence; a new attempt racing the fence; a prior settlement

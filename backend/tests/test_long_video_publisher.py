@@ -12,14 +12,16 @@ import os
 
 import pytest
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, ServiceResponseError
+from azure.core.exceptions import ResourceModifiedError, ResourceExistsError, ResourceNotFoundError, ServiceResponseError
 from azure.data.tables import UpdateMode
 from azure.storage.blob import BlockState
 
 from long_video_assembly import LocalAssembly
 from long_video_delivery import CHUNK_BYTES, PublishedVideo
 from long_video_publication_proof import PublicationCandidate
-from long_video_publisher import PublicationHeld, publish_once, read_verified, reconcile_existing
+from long_video_publisher import (
+    PublicationHeld, publish_once, read_verified, reconcile_existing, resume_unsealed_publication,
+)
 
 TARGET = 'https://fixture.blob.core.windows.net/private-exports'
 E = '"blob-v1"'
@@ -74,10 +76,12 @@ class Table:
         assert match_condition is MatchConditions.IfNotModified
         key = entity["PartitionKey"], entity["RowKey"]
         with self.lock:
-            assert etag == self.rows[key].metadata["etag"] == 'W/"1"'
-            self.rows[key] = Entity(entity, 2)
+            actual = self.rows[key]
+            if etag != actual.metadata["etag"]:
+                raise ResourceModifiedError()
+            self.rows[key] = Entity(entity, int(etag[3:-1]) + 1)
             self.replaced += 1
-            if self.ambiguous_update:
+            if self.ambiguous_update and entity["state"] == "verified":
                 raise ServiceResponseError("private fixture diagnostic")
 
 
@@ -85,6 +89,8 @@ class Blob:
     def __init__(self, path):
         self.path = path
         self.blocks, self.reads = [], []
+        self.staging_file, self.staged = path.with_suffix(".blocks"), {}
+        self.stage_lock = Lock()
         self.metadata = {}
         self.commits, self.stage_calls = 0, 0
         self.exists = False
@@ -99,14 +105,15 @@ class Blob:
         if self.fail_stage:
             raise ServiceResponseError("private fixture diagnostic")
         self.max_stage_bytes = max(self.max_stage_bytes, length)
-        with self.path.open("ab") as f:
+        with self.stage_lock, self.staging_file.open("ab") as f:
+            self.staged[key] = (f.tell(), length)
             f.write(data)
-        self.blocks.append(key)
+            self.blocks.append(key)
 
     def commit_block_list(self, block_list, *, content_settings, metadata, match_condition, **opts):
         assert match_condition is MatchConditions.IfMissing and opts["retry_total"] == 0
         assert all(b.state == BlockState.LATEST for b in block_list)
-        assert [b.id for b in block_list] == self.blocks
+        assert all(b.id in self.staged for b in block_list)
         assert content_settings.content_type == "video/mp4"
         self.commits += 1
         if self.competing_commit:
@@ -115,6 +122,11 @@ class Blob:
             raise ResourceExistsError()
         if self.fail_commit:
             raise ServiceResponseError("private fixture diagnostic")
+        with self.staging_file.open("rb") as source, self.path.open("wb") as output:
+            for block in block_list:
+                offset, size = self.staged[block.id]
+                source.seek(offset)
+                output.write(source.read(size))
         self.metadata = dict(metadata)
         self.exists = True
         if self.lost_commit_ack:
@@ -189,12 +201,13 @@ def options(**kw):
             "max_bytes": 500 * 1024 * 1024, **kw}
 
 
-def put(t, c, p, a, **kw):
+def put(t, c, p, a, *, resume=False, **kw):
     @contextmanager
     def open_blob(target, key):
         assert target == c.url
         yield c.get_blob_client(key)
-    return publish_once(t, c, p, a, open_guarded_blob=open_blob, timeout_seconds=40, **options(**kw))
+    publish = resume_unsealed_publication if resume else publish_once
+    return publish(t, c, p, a, open_guarded_blob=open_blob, timeout_seconds=40, **options(**kw))
 
 
 def recover(t, c, p):
@@ -206,7 +219,7 @@ def test_single_create_publication_read_back_and_durable_receipt(setup):
     v = put(*setup)
     assert v == PublishedVideo(p.project_id, p.owner_id, p.quote_id, p.size_bytes, p.sha256, E)
     assert read_verified(t, p, **options()) == v
-    assert (t.created, t.replaced, c.blob.commits) == (1, 1, 1)
+    assert (t.created, t.replaced, c.blob.commits) == (1, 2, 1)
     assert c.names == [p.blob_key] and len(c.blob.blocks) == len(c.blob.reads) == 2
     assert full_hash(c.blob.path) == p.sha256
     with pytest.raises(PublicationHeld, match="publication_already_claimed"):
@@ -228,7 +241,7 @@ def test_only_one_concurrent_writer_stages(setup):
         got = [f.result(timeout=15) for f in futures]
     assert sum(type(x) is PublishedVideo for x in got) == 1
     assert "publication_already_claimed" in got
-    assert (t.created, t.replaced, c.blob.stage_calls, c.blob.commits) == (1, 1, 2, 1)
+    assert (t.created, t.replaced, c.blob.stage_calls, c.blob.commits) == (1, 2, 2, 1)
 
 
 @pytest.mark.parametrize("mode", ["ambiguous_create", "ambiguous_update", "fail_stage", "fail_commit", "lost_commit_ack",
@@ -283,7 +296,7 @@ def test_blob_404_does_not_reset_intent(setup):
         recover(t, c, p)
     with pytest.raises(PublicationHeld, match="publication_already_claimed"):
         put(*setup)
-    assert c.blob.commits == 1 and t.replaced == 0
+    assert c.blob.commits == 1 and t.replaced == 1
 
 
 @pytest.mark.parametrize("mode", ["not_owner", "wrong_container", "public_blob", "foreign_key", "link", "short",
@@ -316,7 +329,7 @@ def test_policy_source_and_authorization_holds(setup, tmp_path, mode):
     with pytest.raises(PublicationHeld) as error:
         put(t, c, p, a, **kw)
     assert c.blob.commits == 0
-    assert t.replaced == 0 and not c.blob.exists
+    assert t.replaced == 1 and not c.blob.exists
     assert "do-not-echo" not in str(error.value)
     if mode not in {"same_length_changed", "revoked_midway"}:
         assert c.blob.stage_calls == 0

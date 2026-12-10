@@ -10,10 +10,9 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from duration_policy import WAN26_PROFILE, get_profile
 from fal_provider import ONE_CLIP_MODEL
 from fal_settlement_evidence import REQUEST_ID, SETTLE_READY, evaluate
-from long_video_plan import PlanQuote
+from long_video_plan import PlanQuote, PlanRejected, pricing_terms
 from long_video_reservations import valid_digest
 
 
@@ -88,8 +87,12 @@ def verify_shot(quote, binding, request_capture, billing_capture, *, now):
              and type(binding.terminal_state) is str and binding.terminal_state in {"completed", "failed"},
              "shot_binding_unverified")
     shot = quote.shots[binding.position - 1]
-    rate = get_profile(WAN26_PROFILE).cents_per_second
-    _require(type(rate) is int and rate > 0 and type(shot.duration_s) is int and shot.duration_s > 0
+    try:
+        rate, durations = pricing_terms(quote.pricing_version)
+    except PlanRejected:
+        raise ChargeHeld("shot_terms_unverified") from None
+    _require(type(shot.duration_s) is int and shot.duration_s in durations
+             and type(shot.estimated_cents) is int
              and shot.estimated_cents == rate * shot.duration_s, "shot_terms_unverified")
     intent = {"RowKey": binding.attempt_id, "providerRequestId": binding.request_id,
               "createdAt": binding.created_at, "state": "submitted"}

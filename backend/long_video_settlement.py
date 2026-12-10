@@ -3,7 +3,7 @@
 Internal composition must independently authenticate both provider captures and
 provide access to the authoritative terminal attempt journal in this partition.
 Nothing here creates an attempt, calls Fal, grants rights, or settles a replacement.
-An existing settlement intent confers no new write authority, even after a crash.
+After an uncertain write use read_settlement, never an automatic resend.
 """
 
 from datetime import datetime, timedelta
@@ -213,7 +213,18 @@ def settled_failed_attempt(table, *, project, owner, quote_id, position):
 
 def settle_original(table, *, project, owner, quote_id, position, request_capture,
                     billing_capture, deadline, clock=utc_now):
-    """Verify one already-terminal shot, claim once, then apply one atomic batch."""
+    """Retry only one definite ETag rejection, rereading all proofs and limits."""
+    args = dict(project=project, owner=owner, quote_id=quote_id, position=position,
+                request_capture=request_capture, billing_capture=billing_capture, deadline=deadline, clock=clock)
+    for retry in (False, True):
+        try:
+            return _settle(table, **args)
+        except FinanceConflict:
+            if retry:
+                raise SettlementHeld("settlement_contention_held") from None
+
+
+def _settle(table, *, project, owner, quote_id, position, request_capture, billing_capture, deadline, clock):
     q, scope, suffix = _original(table, project, owner, quote_id, position)
     key = "long-settle-intent:" + suffix
     existing = _read(table, key, optional=True)
@@ -256,20 +267,9 @@ def settle_original(table, *, project, owner, quote_id, position, request_captur
     shared = _shared_rows(fields)
     _need(all(_read(table, row["RowKey"], optional=True) is None for row in shared),
           "provider_charge_already_claimed")
-    claimed = {**fields, "PartitionKey": PARTITION, "RowKey": key, "state": "claimed"}
-    try:
-        commit(table, [create(claimed)], send_guard=DeadlineSend(deadline, clock=clock))
-    except FinanceDenied:
-        raise SettlementHeld("settlement_claim_unconfirmed") from None
-    marker = _read(table, key)
-    _need(_same(marker, claimed), "settlement_claim_unconfirmed")
-    # Require evidence to stay fresh through the send cutoff, not just when
-    # the operator started verification. The guard enforces that cutoff.
-    try:
-        fresh = verify_shot(q, binding, request_capture, billing_capture, now=deadline)
-    except ChargeHeld:
-        raise SettlementHeld("verified_charge_required") from None
-    _need(fresh == charge, "verified_charge_required")
+    # The unique settlement marker commits with the counters and proof rows.
+    # A rejected batch (or a crash before the send) cannot strand a claim.
+    marker = {**fields, "PartitionKey": PARTITION, "RowKey": key, "state": "settled"}
     parent_update = replace(hold, settledPositions=f"{bits | bit:064x}",
                             verifiedCents=parent_cents + charge.cents,
                             billedSeconds=parent_billed + charge.billed_seconds)
@@ -277,14 +277,18 @@ def settle_original(table, *, project, owner, quote_id, position, request_captur
         commit(table, [*updates, parent_update, *(replace(row) for row in (*attempt_proof, *cancelled.rows)),
                        replace(attempt, state="settled", **{k: fields[k] for k in (
                            "operationId", "providerReceiptId", "actualCents", "billedSeconds")}),
-                       replace(marker, state="settled"), *(create(row) for row in shared),
+                       create(marker), *(create(row) for row in shared),
                        create(audit("long_video_shot_settled", op_id=operation, quoteId=q.quote_id,
                                     projectId=q.project_id, position=position, amountCents=charge.cents))],
                op_id=operation, send_guard=DeadlineSend(deadline, clock=clock))
     except AmbiguousCommit:
         raise SettlementHeld("settlement_unconfirmed") from None
     except FinanceConflict:
-        raise SettlementHeld("settlement_contention_held") from None
+        raise
     except FinanceDenied:
+        # A concurrent creator may own the exact same operation. Read it, never
+        # reconcile a different request or try a second write on a create collision.
+        if _read(table, key, optional=True) is not None:
+            return read_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)
         raise SettlementHeld("settlement_rejected_held") from None
     return read_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)
