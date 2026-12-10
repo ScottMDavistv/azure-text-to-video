@@ -115,6 +115,29 @@ while staging, acquire the one-winner durable create intent, and verify the
 entire stored MP4 with same-version range reads before enabling delivery.
 No upload, object overwrite, hosted integration or Azure result is implied.
 
+## Local private publication and authenticated delivery (LV-05/LV-06A subsets)
+
+The dormant publisher acquires a create-only Table intent for the exact project
+and quote. Losing a race or losing a write acknowledgment never grants another
+upload. A single writer stages attempt-specific blocks of at most 2 MiB and uses
+the transport deadline guard for a final If-None-Match: * request. It never
+overwrites a previous asset. Version-pinned range reads check the complete
+published bytes before a conditional Table replace records a delivery receipt.
+A separate reconciliation can verify previously written bytes but cannot
+create a Blob or release an unresolved intent after a 404.
+
+The unmounted export route factory uses the same signed-in project owner check
+as the quote endpoints and independently rechecks it before reading the receipt.
+Only an exact verified receipt opens the private destination. A failed or
+disconnected stream closes its clients; partial bytes are not a complete export.
+The real pinned Blob and Table SDKs are exercised against an in-memory transport
+for request identity, conditional headers, retry and challenge behavior.
+The large-file real-MP4 fixture runs with a local file-backed storage double.
+No account, deployed identity, reachable private route, storage-network proof,
+Azure cost or shipped browser change is certified. The composition root still
+needs to supply authoritative durable inputs and clients, then mount the route
+behind a reviewed release gate.
+
 ## Local large-file delivery proof (LV-06A, not deployed)
 
 The unmounted delivery helper requires a separately verified publication
