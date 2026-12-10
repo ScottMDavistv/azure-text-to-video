@@ -45,6 +45,7 @@ class Entity(dict):
 class Table:
     def __init__(self):
         self.rows, self.lock = {}, Lock()
+        self.publication_events = []
         self.created = self.replaced = 0
         self.ambiguous_create = self.ambiguous_update = False
         self.tamper_read = False
@@ -56,6 +57,7 @@ class Table:
             if key in self.rows:
                 raise ResourceExistsError()
             self.rows[key] = Entity(entity, 1)
+            self.publication_events.append(("receipt", entity["state"], entity["attempt"]))
             self.created += 1
             if self.ambiguous_create:
                 raise ServiceResponseError("private fixture diagnostic")
@@ -80,6 +82,7 @@ class Table:
             if etag != actual.metadata["etag"]:
                 raise ResourceModifiedError()
             self.rows[key] = Entity(entity, int(etag[3:-1]) + 1)
+            self.publication_events.append(("receipt", entity["state"], entity["attempt"]))
             self.replaced += 1
             if self.ambiguous_update and entity["state"] == "verified":
                 raise ServiceResponseError("private fixture diagnostic")
@@ -88,6 +91,7 @@ class Table:
 class Blob:
     def __init__(self, path):
         self.path = path
+        self.publication_events = []
         self.blocks, self.reads = [], []
         self.staging_file, self.staged = path.with_suffix(".blocks"), {}
         self.stage_lock = Lock()
@@ -115,6 +119,7 @@ class Blob:
         assert all(b.state == BlockState.LATEST for b in block_list)
         assert all(b.id in self.staged for b in block_list)
         assert content_settings.content_type == "video/mp4"
+        self.publication_events.append(("commit", metadata["publication_attempt"]))
         self.commits += 1
         if self.competing_commit:
             self.exists = True
@@ -154,7 +159,12 @@ class Blob:
             data = bytes([data[0] ^ 1]) + data[1:]
         if self.short_read:
             data = data[:-1]
-        return SimpleNamespace(readall=lambda: data)
+
+        def readall():
+            self.publication_events.append(("readback", offset, len(data), etag))
+            return data
+
+        return SimpleNamespace(readall=readall)
 
 
 class Container:
@@ -205,13 +215,44 @@ def put(t, c, p, a, *, resume=False, **kw):
     @contextmanager
     def open_blob(target, key):
         assert target == c.url
-        yield c.get_blob_client(key)
+        blob = c.get_blob_client(key)
+        blob.publication_events = t.publication_events
+        yield blob
     publish = resume_unsealed_publication if resume else publish_once
     return publish(t, c, p, a, open_guarded_blob=open_blob, timeout_seconds=40, **options(**kw))
 
 
 def recover(t, c, p):
     return reconcile_existing(t, c, p, timeout_seconds=40, **options())
+
+
+def assert_publication_verified_once(table, container, result):
+    """The guarded seal precedes the only final commit; verification covers every byte."""
+    (receipt,) = table.rows.values()
+    blob = container.blob
+    attempt = receipt["attempt"]
+    assert receipt["state"] == "verified"
+    assert receipt["blob_etag"] == result.etag and receipt["sha256"] == result.sha256
+    assert blob.exists and blob.commits == 1
+    assert blob.metadata["publication_attempt"] == attempt
+
+    events = table.publication_events
+    assert events[:3] == [
+        ("receipt", "staging", attempt),
+        ("receipt", "publishing", attempt),
+        ("commit", attempt),
+    ]
+    verified = ("receipt", "verified", attempt)
+    assert events.count(verified) == 1
+    cutoff = events.index(verified)
+    verified_bytes = 0
+    for kind, offset, count, etag in events[3:cutoff]:
+        assert kind == "readback" and etag == result.etag
+        assert offset == verified_bytes and 0 < count <= CHUNK_BYTES
+        verified_bytes += count
+    assert verified_bytes == result.size_bytes
+    # Playback may read the same asset again; it must not advance publication.
+    assert all(event[0] == "readback" for event in events[cutoff + 1:])
 
 
 def test_single_create_publication_read_back_and_durable_receipt(setup):
@@ -328,11 +369,16 @@ def test_policy_source_and_authorization_holds(setup, tmp_path, mode):
         kw["active_owner"] = lambda *_: next(decisions)
     with pytest.raises(PublicationHeld) as error:
         put(t, c, p, a, **kw)
-    assert c.blob.commits == 0
-    assert t.replaced == 1 and not c.blob.exists
+    assert c.blob.commits == 0 and not c.blob.exists and not c.blob.path.exists()
+    assert t.replaced == 0
     assert "do-not-echo" not in str(error.value)
     if mode not in {"same_length_changed", "revoked_midway"}:
-        assert c.blob.stage_calls == 0
+        assert c.blob.stage_calls == 0 and not t.rows and not t.publication_events
+    else:
+        # These denials reach block staging, but must not seal a receipt or commit a Blob.
+        (receipt,) = t.rows.values()
+        assert receipt["state"] == "staging" and c.blob.stage_calls > 0
+        assert t.publication_events == [("receipt", "staging", receipt["attempt"])]
 
 
 def test_real_large_fixture_through_local_publication_and_readback(tmp_path):
@@ -376,4 +422,4 @@ def test_local_60_second_assembly_publication_reconciles_exact_shots(tmp_path):
         assert published.sha256 == full_hash(assembly.path) == full_hash(container.blob.path)
         local_path = assembly.path
     assert not local_path.exists()
-    assert container.blob.exists and container.blob.commits == table.replaced == 1
+    assert_publication_verified_once(table, container, published)

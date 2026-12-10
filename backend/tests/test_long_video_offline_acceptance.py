@@ -23,7 +23,7 @@ from project_models import Project, ProjectRole
 import long_video_replay as replay
 import long_video_routes as routes
 from test_long_video_assembly import local, staged
-from test_long_video_publisher import TARGET, Blob, Container, Table, full_hash, put
+from test_long_video_publisher import TARGET, Blob, Container, Table, assert_publication_verified_once, full_hash, put
 from test_long_video_quote import BRIEF, OTHER_OWNER, OWNER, PROJECT, PROMPT, plan
 from test_long_video_replay import restore
 from test_long_video_reservations import FakeTable, URL
@@ -181,7 +181,7 @@ def test_lv12_authenticated_quote_to_private_60s_export(harness, tmp_path):
     assert span.status_code == 206 and span.content == exported.content[3:15]
     assert span.headers["content-range"] == f"bytes 3-14/{len(exported.content)}"
     assert len(exported.content) == result.size_bytes
-    assert (publication_table.created, publication_table.replaced, container.blob.commits) == (1, 1, 1)
+    assert_publication_verified_once(publication_table, container, result)
     assert client.post(q_url + "/submit", headers=OWNER_HEADERS).status_code == 404
 
 

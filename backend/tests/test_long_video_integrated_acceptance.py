@@ -19,7 +19,7 @@ import long_video_settlement as settlement
 from long_video_source import ShotSourceBinding, ShotSourceReceipt, SourceHeld, stage_original
 from test_long_video_assembly import local, run
 from test_long_video_offline_acceptance import OTHER_HEADERS, OWNER_HEADERS, _approve, harness  # noqa: F401
-from test_long_video_publisher import full_hash, put
+from test_long_video_publisher import assert_publication_verified_once, full_hash, put
 from test_long_video_quote import OWNER, PROJECT
 from test_long_video_replay import restore
 from test_long_video_settlement import finance
@@ -236,7 +236,7 @@ def test_lv17_six_journaled_originals_settle_and_deliver_once(harness, tmp_path,
     assert sum(k.startswith("long-original-request:") for k in lane.table.records) == 6
     result = lane.export()
     assert lane.sources.blob_reads == lane.paths and not lane.table.calls
-    assert (lane.published.created, lane.published.replaced, lane.exports.blob.commits) == (1, 1, 1)
+    assert_publication_verified_once(lane.published, lane.exports, result)
     full = lane.client.get(lane.url + "/export", headers=OWNER_HEADERS)
     assert full.status_code == 200 and full.headers["content-type"] == "video/mp4"
     assert full.headers["cache-control"] == "private, no-store"
