@@ -61,14 +61,14 @@ def _eligible(parent_available, project, owner, quote_id, position):
 
 def _source(table, project, owner, quote_id, position):
     try:
-        parent, attempt, parent_hold = settled_failed_attempt(table, project=project, owner=owner,
-                                                              quote_id=quote_id, position=position)
+        parent, attempt, parent_hold, proof = settled_failed_attempt(
+            table, project=project, owner=owner, quote_id=quote_id, position=position)
     except SettlementHeld:
         raise ReplacementHeld("verified_settled_failure_required") from None
     binding = _canonical_hash({k: attempt[k] for k in (
         "operationId", "attemptId", "providerRequestId", "providerReceiptId",
         "actualCents", "billedSeconds", "submittedIntentAt", "outcome")})
-    return parent, attempt, parent_hold, {
+    return parent, attempt, parent_hold, proof, {
         "projectId": project, "ownerId": owner, "originalQuoteId": quote_id,
         "originalQuoteDigest": parent.quote_digest, "position": position,
         "sourceAttemptId": attempt["attemptId"], "failedBindingSha256": binding,
@@ -115,7 +115,7 @@ def propose(table, *, project, owner, quote_id, position, limits, active_owner, 
     _authorized(active_owner, project, owner)
     _need(type(limits) is QuoteLimits, "replacement_terms_unavailable")
     _eligible(parent_available, project, owner, quote_id, position)
-    parent, _, _, scope = _source(table, project, owner, quote_id, position)
+    parent, _, _, _, scope = _source(table, project, owner, quote_id, position)
     _need(_read_row(table, _slot_key(quote_id, position), optional=True) is None,
           "replacement_slot_already_claimed")
     offer = _offer(parent, scope, str(uuid4()), limits=limits, issued=clock())
@@ -143,7 +143,7 @@ def _deadline(fields, clock):
 
 
 def _bound(table, *, project, owner, quote_id, position, proposal, offer_digest, limits=None):
-    parent, attempt, parent_hold, scope = _source(table, project, owner, quote_id, position)
+    parent, attempt, parent_hold, proof, scope = _source(table, project, owner, quote_id, position)
     row = _read_row(table, _proposal_key(proposal), optional=True)
     _need(row is not None and _same(row, scope), "replacement_proposal_not_found")
     shot = parent.shots[position - 1]
@@ -155,7 +155,7 @@ def _bound(table, *, project, owner, quote_id, position, proposal, offer_digest,
     offer = _offer(parent, scope, proposal, limits=rules, issued=issued)
     _need(_same(row, offer) and valid_digest(offer_digest)
           and compare_digest(offer["offerDigest"], offer_digest), "replacement_proposal_mismatch")
-    return row, offer, attempt, parent_hold
+    return row, offer, attempt, parent_hold, proof
 
 
 def _budget(table, project, offer):
@@ -184,7 +184,7 @@ def _hold(offer, ids):
 def read_reservation(table, *, project, owner, quote_id, position, proposal, offer_digest, active_owner):
     """A read-only, exact commit receipt; a 404 or claimed slot is not a failure proof."""
     _authorized(active_owner, project, owner)
-    record, offer, _, _ = _bound(table, project=project, owner=owner, quote_id=quote_id,
+    record, offer, _, _, _ = _bound(table, project=project, owner=owner, quote_id=quote_id,
                               position=position, proposal=proposal, offer_digest=offer_digest)
     slot = _read_row(table, _slot_key(quote_id, position), optional=True)
     names = ("operationId", "replacementAttemptId", "replacementReservationId", "approvedAt")
@@ -216,14 +216,14 @@ def reserve(table, *, project, owner, quote_id, position, proposal, offer_digest
     _authorized(active_owner, project, owner)
     scope_args = dict(project=project, owner=owner, quote_id=quote_id, position=position,
                       proposal=proposal, offer_digest=offer_digest)
-    proposal_row, _, _, _ = _bound(table, **scope_args)
+    proposal_row, _, _, _, _ = _bound(table, **scope_args)
     key = _slot_key(quote_id, position)
     if _read_row(table, key, optional=True) is not None:
         return read_reservation(table, **scope_args, active_owner=active_owner)
     _need(proposal_row.get("state") == "proposed", "replacement_reservation_unconfirmed")
     _need(type(limits) is QuoteLimits, "replacement_terms_unavailable")
     _eligible(parent_available, project, owner, quote_id, position)
-    proposal_row, offer, attempt, parent_hold = _bound(table, **scope_args, limits=limits)
+    proposal_row, offer, attempt, parent_hold, proof = _bound(table, **scope_args, limits=limits)
     deadline = _deadline(offer, clock)
     actions = _budget(table, project, offer)
     _authorized(active_owner, project, owner)
@@ -237,9 +237,9 @@ def reserve(table, *, project, owner, quote_id, position, proposal, offer_digest
     _need(_same(latch, claim), "replacement_claim_unconfirmed")
     _authorized(active_owner, project, owner)
     _eligible(parent_available, project, owner, quote_id, position)
-    # Fence changes to the failed attempt and parent reservation in the same batch.
+    # Fence the exact journal, settlement, failed attempt and parent in the same batch.
     # The hosted cancellation writer must fence on this same parent row.
-    _send_once(table, [*actions, replace(attempt), replace(parent_hold),
+    _send_once(table, [*actions, replace(attempt), replace(parent_hold), *(replace(row) for row in proof),
                        replace(proposal_row, **ids, state="reserved"), replace(latch, state="reserved"),
                        create(_hold(offer, ids)),
                        create(audit("long_video_replacement_reserved", op_id=ids["operationId"], **ids,

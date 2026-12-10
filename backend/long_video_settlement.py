@@ -18,6 +18,7 @@ from finance_controls import (
     create, replace, scope_key,
 )
 from finance_recovery import provider_request_key, receipt_key
+from long_video_attempt_proof import AttemptHeld, _same, prove_attempt
 from long_video_billing import AttemptBinding, ChargeHeld, verify_shot
 from long_video_plan import MAX_SHOTS_IN_REQUEST
 from long_video_reservations import (
@@ -39,10 +40,6 @@ _COUNTERS = ("settledPositions", "verifiedCents", "billedSeconds")
 def _need(condition, code):
     if not condition:
         raise SettlementHeld(code)
-
-
-def _same(row, expected):
-    return all(type(row.get(k)) is type(v) and row.get(k) == v for k, v in expected.items())
 
 
 def _read(table, key, *, optional=False):
@@ -72,17 +69,14 @@ def _original(table, project, owner, quote_id, position):
     return q, scope, f"{q.quote_id}:{position}"
 
 
-def _attempt(table, scope, suffix):
+def _attempt(table, scope, suffix, parent):
     row = _read(table, "long-active-attempt:" + suffix)
-    _need(_same(row, {**scope, "schemaVersion": 1, "kind": "long-video-original-attempt-v1"})
-          and row.get("outcome") in ("completed", "failed")
-          and row.get("state") in ("terminal", "settled"), "terminal_attempt_unverified")
+    _need(row.get("state") in ("terminal", "settled"), "terminal_attempt_unverified")
     try:
-        _id(row.get("attemptId"))
-        _instant(row.get("submittedIntentAt"))
-    except AdmissionRejected:
-        raise SettlementHeld("terminal_attempt_unverified") from None
-    return row
+        proof = prove_attempt(lambda key: _read(table, key), scope, parent, row)
+    except (AttemptHeld, SettlementHeld):
+        raise SettlementHeld("terminal_journal_unverified") from None
+    return row, proof
 
 
 def _progress(parent, q):
@@ -159,7 +153,8 @@ def _verified_settlement(table, *, project, owner, quote_id, position):
     marker = _read(table, key, optional=True)
     _need(marker is not None and _same(marker, {**scope, "schemaVersion": 1, "kind": _META,
                                               "state": "settled"}), "settlement_unconfirmed")
-    attempt = _attempt(table, scope, suffix)
+    parent_hold = _parent(table, q)
+    attempt, attempt_proof = _attempt(table, scope, suffix, parent_hold)
     names = ("operationId", "attemptId", "providerRequestId", "providerReceiptId",
              "actualCents", "billedSeconds", "outcome", "submittedIntentAt")
     fields = {**scope, "schemaVersion": 1, "kind": _META, **{k: marker.get(k) for k in names}}
@@ -175,33 +170,36 @@ def _verified_settlement(table, *, project, owner, quote_id, position):
           and type(billed) is int and billed == (shot.duration_s if cents else 0)
           and _same(attempt, {**{k: fields[k] for k in names}, "state": "settled"}),
           "settlement_unconfirmed")
-    parent_hold = _parent(table, q)
     parent_bits, parent_cents, parent_billed = _progress(parent_hold, q)
     _need(parent_bits & (1 << (position - 1)) and parent_cents >= cents and parent_billed >= billed,
           "settlement_unconfirmed")
+    settlement_proof = [marker]
     for expected in (request, receipt):
-        _need(_same(_read(table, expected["RowKey"]), expected), "settlement_unconfirmed")
+        linked = _read(table, expected["RowKey"])
+        _need(_same(linked, expected), "settlement_unconfirmed")
+        settlement_proof.append(linked)
     audit_row = _read(table, "audit:" + fields["operationId"])
     _need(_same(audit_row, {"eventType": "long_video_shot_settled", "quoteId": q.quote_id,
                             "projectId": q.project_id, "position": position, "amountCents": cents}),
           "settlement_unconfirmed")
-    return q, attempt, parent_hold, {"state": "settled", "quote_id": q.quote_id, "position": position,
-            "actual_cents": cents, "billed_seconds": billed,
-            "all_original_shots_settled": parent_bits == (1 << len(q.shots)) - 1,
-            "submission_authorized": False, "automatic_retry_allowed": False}
+    public = {"state": "settled", "quote_id": q.quote_id, "position": position,
+              "actual_cents": cents, "billed_seconds": billed,
+              "all_original_shots_settled": parent_bits == (1 << len(q.shots)) - 1,
+              "submission_authorized": False, "automatic_retry_allowed": False}
+    return q, attempt, parent_hold, (*attempt_proof, *settlement_proof, audit_row), public
 
 
 def read_settlement(table, *, project, owner, quote_id, position):
     """Read exact jointly committed evidence. A miss never authorizes a send."""
-    return _verified_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)[3]
+    return _verified_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)[4]
 
 
 def settled_failed_attempt(table, *, project, owner, quote_id, position):
-    """Return exactly verified failed attempt and parent hold with their ETags."""
-    plan, attempt, parent_hold, _ = _verified_settlement(
+    """Return the verified failed attempt, parent, and proof entities with their ETags."""
+    plan, attempt, parent_hold, proof, _ = _verified_settlement(
         table, project=project, owner=owner, quote_id=quote_id, position=position)
     _need(attempt["outcome"] == "failed", "original_attempt_did_not_fail")
-    return plan, attempt, parent_hold
+    return plan, attempt, parent_hold, proof
 
 
 def settle_original(table, *, project, owner, quote_id, position, request_capture,
@@ -213,7 +211,8 @@ def settle_original(table, *, project, owner, quote_id, position, request_captur
     if existing is not None:
         # Includes attempted/unknown/failed sends. Can only verify a committed receipt.
         return read_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)
-    attempt = _attempt(table, scope, suffix)
+    hold = _parent(table, q)
+    attempt, attempt_proof = _attempt(table, scope, suffix, hold)
     _need(attempt["state"] == "terminal", "settlement_unconfirmed")
     now = clock()
     _need(isinstance(now, datetime) and now.utcoffset() == timedelta(0)
@@ -229,9 +228,9 @@ def settle_original(table, *, project, owner, quote_id, position, request_captur
     except ChargeHeld:
         raise SettlementHeld("verified_charge_required") from None
     _need(projected == charge, "verified_charge_required")
-    hold = _parent(table, q)
     try:
-        _need(_instant(hold.get("approvedAt")) <= _instant(attempt["submittedIntentAt"]) <= now,
+        _need(_instant(hold.get("approvedAt")) <= _instant(attempt["submittedIntentAt"])
+              <= _instant(attempt["terminalObservedAt"]) <= now,
               "terminal_attempt_unverified")
     except AdmissionRejected:
         raise SettlementHeld("terminal_attempt_unverified") from None
@@ -262,7 +261,7 @@ def settle_original(table, *, project, owner, quote_id, position, request_captur
                             verifiedCents=parent_cents + charge.cents,
                             billedSeconds=parent_billed + charge.billed_seconds)
     try:
-        commit(table, [*updates, parent_update,
+        commit(table, [*updates, parent_update, *(replace(row) for row in attempt_proof),
                        replace(attempt, state="settled", **{k: fields[k] for k in (
                            "operationId", "providerReceiptId", "actualCents", "billedSeconds")}),
                        replace(marker, state="settled"), *(create(row) for row in shared),

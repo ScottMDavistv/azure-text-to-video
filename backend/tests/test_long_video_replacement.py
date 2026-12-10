@@ -69,7 +69,7 @@ def test_separate_quote_approval_reserves_once_and_preserves_original_ledger():
         if key not in {scope_key(PROJECT), scope_key(), duration_key(PROJECT)}:
             assert table.records[key] == row
     assert read(table, parent, q) == h == reserve(table, parent, q, clock=lambda: LATER + timedelta(hours=1))
-    assert [len(batch) for batch in table.calls] == [1, 1, 9]
+    assert [len(batch) for batch in table.calls] == [1, 1, 16]
 
 
 @pytest.mark.parametrize("rule", ["successful", "unsettled", "wrong_owner", "parent_closed",
@@ -133,7 +133,7 @@ def test_two_proposals_for_the_same_position_cannot_both_reserve():
         results = list(workers.map(run, proposals))
     assert sorted(results) == ["replacement_claim_unconfirmed", "replacement_reserved"]
     assert finance(table) == (0, 300, 10, 30)
-    assert sorted(len(batch) for batch in table.calls) == [1, 1, 9]
+    assert sorted(len(batch) for batch in table.calls) == [1, 1, 16]
 
 
 @pytest.mark.parametrize("committed", [True, False])
@@ -162,10 +162,14 @@ def test_lost_final_ack_preserves_latch_and_allows_only_exact_durable_readback(m
         with pytest.raises(replacement.ReplacementHeld, match="^replacement_reservation_unconfirmed$"):
             reserve(table, parent, q)
         assert finance(table) == (0, 200, 10, 20)
-    assert sent == [1, 9]
+    assert sent == [1, 16]
 
 
-@pytest.mark.parametrize("row_kind", ["long-active-attempt", "long-reservation", "global", "project", "duration"])
+@pytest.mark.parametrize("row_kind", [
+    "long-active-attempt", "long-reservation", "global", "project", "duration",
+    "journal_binding", "journal_acceptance", "journal_terminal", "long-settle-intent",
+    "provider-request", "receipt", "audit",
+])
 def test_version_change_after_claim_aborts_all_budget_updates(monkeypatch, row_kind):
     table, parent = prepared()
     q = propose(table, parent)
@@ -173,10 +177,16 @@ def test_version_change_after_claim_aborts_all_budget_updates(monkeypatch, row_k
 
     def wire(ops, **options):
         if len(ops) > 1:
-            row = {"long-active-attempt": f"long-active-attempt:{parent.quote_id}:1",
-                   "long-reservation": f"long-reservation:{parent.quote_id}",
-                   "global": scope_key(), "project": scope_key(PROJECT),
-                   "duration": duration_key(PROJECT)}[row_kind]
+            scope_rows = {"long-active-attempt": f"long-active-attempt:{parent.quote_id}:1",
+                          "long-reservation": f"long-reservation:{parent.quote_id}",
+                          "global": scope_key(), "project": scope_key(PROJECT),
+                          "duration": duration_key(PROJECT),
+                          "journal_acceptance": f"long-original-observation:{parent.quote_id}:1:acceptance",
+                          "journal_terminal": f"long-original-observation:{parent.quote_id}:1:terminal",
+                          "audit": "audit:" + table.records[
+                              f"long-settle-intent:{parent.quote_id}:1"]["operationId"],
+                          "journal_binding": next(k for k in table.records if k.startswith("long-original-request:"))}
+            row = scope_rows.get(row_kind) or next(k for k in table.records if k.startswith(row_kind + ":"))
             table.versions[row] += 1
         actual(ops, **options)
 
@@ -184,7 +194,7 @@ def test_version_change_after_claim_aborts_all_budget_updates(monkeypatch, row_k
     with pytest.raises(replacement.ReplacementHeld):
         reserve(table, parent, q)
     assert finance(table) == (0, 200, 10, 20)
-    assert [len(batch) for batch in table.calls] == [1, 1, 9]
+    assert [len(batch) for batch in table.calls] == [1, 1, 16]
 
 
 @pytest.mark.parametrize("check", ["owner", "parent", "deadline"])
@@ -224,4 +234,24 @@ def test_partial_replacement_receipt_is_not_usable():
     table.records[key]["reservedCents"] = 0
     with pytest.raises(replacement.ReplacementHeld):
         read(table, parent, q)
-    assert [len(batch) for batch in table.calls] == [1, 1, 9]
+    assert [len(batch) for batch in table.calls] == [1, 1, 16]
+
+
+@pytest.mark.parametrize("phase", ["acceptance", "terminal", "binding"])
+@pytest.mark.parametrize("reserved", [False, True])
+def test_replacement_cannot_propose_approve_or_verify_without_original_journal(phase, reserved):
+    table, parent = prepared()
+    q = propose(table, parent)
+    if reserved:
+        reserve(table, parent, q)
+    counts = [len(batch) for batch in table.calls]
+    # The old attempt was settled, but its authoritative evidence is now missing.
+    key = (next(k for k in table.records if k.startswith("long-original-request:"))
+           if phase == "binding" else f"long-original-observation:{parent.quote_id}:1:{phase}")
+    del table.records[key]
+    prior = deepcopy(table.records)
+    for call in (lambda: propose(table, parent), lambda: reserve(table, parent, q),
+                 lambda: read(table, parent, q)):
+        with pytest.raises(replacement.ReplacementHeld, match="verified_settled_failure_required"):
+            call()
+    assert prior == table.records and [len(batch) for batch in table.calls] == counts

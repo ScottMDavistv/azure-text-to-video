@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import timedelta
+from hashlib import sha256
 from threading import Barrier
 from uuid import uuid4
 
@@ -36,15 +37,29 @@ def world(count=3, policy=None):
 def terminal(table, q, position=1, **evidence_options):
     binding, requests, billing = proof(q, position, **evidence_options)
     key = f"long-active-attempt:{q.quote_id}:{position}"
-    table.records[key] = {
-        "PartitionKey": PARTITION, "RowKey": key, "schemaVersion": 1, "state": "terminal",
-        "kind": "long-video-original-attempt-v1", "projectId": q.project_id, "ownerId": q.owner_id,
-        "quoteId": q.quote_id, "quoteDigest": q.quote_digest, "planDigest": q.plan_digest,
-        "position": position, "attemptId": binding.attempt_id,
-        "providerRequestId": binding.request_id, "submittedIntentAt": binding.created_at,
-        "outcome": binding.terminal_state,
-    }
-    table.versions[key] = 1
+    # Test fixture for already persisted observations, including accounting
+    # out-of-order experiments. The journal suite also drives the real writer.
+    scope = {"projectId": q.project_id, "ownerId": q.owner_id, "quoteId": q.quote_id,
+             "quoteDigest": q.quote_digest, "planDigest": q.plan_digest, "position": position}
+    accepted = (CREATED + timedelta(seconds=4)).isoformat()
+    result = (CREATED + timedelta(seconds=45)).isoformat()
+    base = {**scope, "PartitionKey": PARTITION, "schemaVersion": 1,
+            "attemptId": binding.attempt_id, "providerRequestId": binding.request_id}
+    rows = [{**base, "RowKey": key, "state": "terminal",
+             "kind": "long-video-original-attempt-v1", "submittedIntentAt": binding.created_at,
+             "acceptedObservedAt": accepted, "terminalObservedAt": result,
+             "outcome": binding.terminal_state}]
+    req = "long-original-request:" + sha256(binding.request_id.lower().encode("ascii")).hexdigest()
+    rows.append({**base, "RowKey": req, "kind": "long-video-original-request-v1",
+                 "acceptedObservedAt": accepted})
+    for stage, at, outcome in (("acceptance", accepted, "accepted"),
+                                ("terminal", result, binding.terminal_state)):
+        rows.append({**base, "RowKey": f"long-original-observation:{q.quote_id}:{position}:{stage}",
+                     "kind": "long-video-original-observation-v1", "state": "recorded",
+                     "observedAt": at, "outcome": outcome})
+    for row in rows:
+        table.records[row["RowKey"]] = row
+        table.versions[row["RowKey"]] = 1
     return requests, billing
 
 
@@ -79,7 +94,7 @@ def test_one_terminal_shot_changes_three_limits_once_and_keeps_other_holds():
     assert result["actual_cents"] == 100 and result["billed_seconds"] == 10
     assert not result["all_original_shots_settled"]
     assert result["automatic_retry_allowed"] is False and result["submission_authorized"] is False
-    assert [len(batch) for batch in table.calls] == [1, 9]
+    assert [len(batch) for batch in table.calls] == [1, 12]
     assert all(row[1]["PartitionKey"] == PARTITION for row in table.calls[1])
     assert all(op[2]["etag"] != "*" for op in table.calls[1] if op[0] == "update")
 
@@ -183,11 +198,19 @@ def test_two_claimants_can_only_send_one_accounting_batch():
     with ThreadPoolExecutor(2) as workers:
         got = list(workers.map(lambda _: contender(), range(2)))
     assert sorted(got) == ["settled", "settlement_claim_unconfirmed"]
-    assert sorted(len(batch) for batch in table.calls) == [1, 1, 9]
+    assert sorted(len(batch) for batch in table.calls) == [1, 1, 12]
     assert finance(table) == (100, 200, 10, 20)
 
 
-@pytest.mark.parametrize("contender", ["shared_limit", "attempt_version", "legacy_request"])
+def _receipt_key(table, q, name):
+    if name == "journal_binding":
+        return next(key for key in table.records if key.startswith("long-original-request:"))
+    stage = name.removeprefix("journal_")
+    return f"long-original-observation:{q.quote_id}:1:{stage}"
+
+
+@pytest.mark.parametrize("contender", ["shared_limit", "attempt_version", "legacy_request",
+                                      "journal_binding", "journal_acceptance", "journal_terminal"])
 def test_competing_mutation_rejects_entire_batch_and_keeps_the_latch(monkeypatch, contender):
     table, q = world()
     rid = str(uuid4())
@@ -201,10 +224,13 @@ def test_competing_mutation_rejects_entire_batch_and_keeps_the_latch(monkeypatch
                 table.versions[scope_key()] += 1
             elif contender == "attempt_version":
                 table.versions[f"long-active-attempt:{q.quote_id}:1"] += 1
-            else:
+            elif contender == "legacy_request":
                 key = provider_request_key("fal", rid)
                 table.records[key] = {"PartitionKey": PARTITION, "RowKey": key}
                 table.versions[key] = 1
+            else:
+                row_key = _receipt_key(table, q, contender)
+                table.versions[row_key] += 1
         actual(ops, **options)
 
     monkeypatch.setattr(table, "submit_transaction", wire)
@@ -213,14 +239,42 @@ def test_competing_mutation_rejects_entire_batch_and_keeps_the_latch(monkeypatch
     assert finance(table) == (0, 300, 0, 30)
     with pytest.raises(settlement.SettlementHeld, match="settlement_unconfirmed"):
         settle(table, q, evidence)
-    assert [len(batch) for batch in table.calls] == [1, 9]
+    assert [len(batch) for batch in table.calls] == [1, 12]
 
 
-@pytest.mark.parametrize("target", ["attempt", "parent", "request", "receipt", "audit"])
+@pytest.mark.parametrize(("part", "change"), [
+    ("journal_binding", "missing"), ("journal_binding", "foreign"),
+    ("journal_acceptance", "missing"), ("journal_acceptance", "uncommitted"),
+    ("journal_terminal", "missing"), ("journal_terminal", "uncommitted"),
+    ("journal_terminal", "different_outcome"),
+])
+def test_terminal_row_alone_cannot_authorize_any_finance_write(part, change):
+    table, q = world()
+    evidence = terminal(table, q)
+    key = _receipt_key(table, q, part)
+    if change == "missing":
+        del table.records[key]
+    elif change == "foreign":
+        table.records[key]["ownerId"] = OTHER_OWNER
+    elif change == "uncommitted":
+        table.records[key]["state"] = "claimed"
+    else:
+        table.records[key]["outcome"] = "failed"
+    before = deepcopy(table.records)
+    with pytest.raises(settlement.SettlementHeld, match="terminal_journal_unverified"):
+        settle(table, q, evidence)
+    assert not table.calls and table.records == before
+    assert finance(table) == (0, 300, 0, 30)
+
+
+@pytest.mark.parametrize("target", ["attempt", "parent", "request", "receipt", "audit",
+                                    "journal_binding", "journal_acceptance", "journal_terminal"])
 def test_partial_or_wrong_readback_is_not_proof(target):
     table, q = world()
     settle(table, q, terminal(table, q))
-    if target == "attempt":
+    if target.startswith("journal_"):
+        del table.records[_receipt_key(table, q, target)]
+    elif target == "attempt":
         table.records[f"long-active-attempt:{q.quote_id}:1"]["operationId"] = str(uuid4())
     elif target == "parent":
         table.records[f"long-reservation:{q.quote_id}"]["settledPositions"] = "0" * 64
@@ -238,7 +292,7 @@ def test_partial_or_wrong_readback_is_not_proof(target):
 def test_transaction_size_does_not_grow_with_a_256_shot_plan():
     table, q = world(256, policy=QuoteLimits(2560, 256, 1, 25_600))
     result = settle(table, q, terminal(table, q, 256), 256)
-    assert result["position"] == 256 and [len(batch) for batch in table.calls] == [1, 9]
+    assert result["position"] == 256 and [len(batch) for batch in table.calls] == [1, 12]
     assert finance(table) == (100, 25_500, 10, 2550)
 
 
@@ -289,7 +343,7 @@ def test_real_table_sdk_serializes_one_guarded_conditional_batch(status, headers
     method, url, _, data = wire.sent[0]
     assert (method, url) == ("POST", "https://fixture.table.core.windows.net/$batch")
     parts = data.lower().split(b"content-type: application/http")[1:]
-    assert len(parts) == 9
-    assert sum(b"if-match:" in part for part in parts) == 6
+    assert len(parts) == 12
+    assert sum(b"if-match:" in part for part in parts) == 9
     assert not any(b"if-match: *" in part for part in parts)
     assert sum(b"\r\npost " in part for part in parts) == 3  # shared request, receipt, audit

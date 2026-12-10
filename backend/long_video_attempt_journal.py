@@ -7,19 +7,16 @@ receipt. This module exposes no HTTP, queue, credential or render entry point.
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from hashlib import sha256
 from uuid import uuid4
 
 from deadline_send import DeadlineSend
-from fal_settlement_evidence import REQUEST_ID
 from finance_controls import FinanceDenied, PARTITION, commit, create, replace, scope_key
-from long_video_reservations import AdmissionRejected, _counter, _id, _instant, utc_now, valid_digest
-from long_video_settlement import SettlementHeld, _original, _parent, _progress, _read, _same
+from long_video_attempt_proof import (
+    AttemptHeld, _KIND, _binding, _id_ok, _key, _need, _request, _same, _transition, _utc, prove_attempt,
+)
+from long_video_reservations import AdmissionRejected, _counter, utc_now, valid_digest
+from long_video_settlement import SettlementHeld, _original, _parent, _progress, _read
 from paid_admission import available_cents, duration_key
-
-
-class AttemptHeld(RuntimeError):
-    """A fixed reason code; never includes provider, storage or prompt text."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,18 +32,7 @@ class ServerObservation:
     outcome: str  # accepted, completed, failed
 
 
-_KIND = "long-video-original-attempt-v1"
-_BINDING = "long-video-original-request-v1"
-_OBSERVATION = "long-video-original-observation-v1"
-_RECEIPT_FIELDS = {"providerRequestId", "acceptedObservedAt"}
-_TERMINAL_FIELDS = {"outcome", "terminalObservedAt"}
-_SETTLED_FIELDS = {"operationId", "providerReceiptId", "actualCents", "billedSeconds"}
 _FRESHNESS = timedelta(minutes=5)
-
-
-def _need(ok, code):
-    if not ok:
-        raise AttemptHeld(code)
 
 
 def _allowed(check, *args, reason):
@@ -55,13 +41,6 @@ def _allowed(check, *args, reason):
     except Exception:
         permitted = False
     _need(permitted, reason)
-
-
-def _utc(value):
-    try:
-        return _instant(value)
-    except AdmissionRejected:
-        raise AttemptHeld("attempt_time_unverified") from None
 
 
 def _now(clock):
@@ -96,78 +75,11 @@ def _take(table, key, *, optional=False):
         raise AttemptHeld("attempt_journal_unverified") from None
 
 
-def _request(value):
-    return type(value) is str and REQUEST_ID.fullmatch(value) is not None
-
-
-def _id_ok(value):
-    try:
-        _id(value)
-        return True
-    except AdmissionRejected:
-        return False
-
-
-def _key(scope):
-    return f'long-active-attempt:{scope["quoteId"]}:{scope["position"]}'
-
-
-def _binding(scope, attempt, request, accepted):
-    key = "long-original-request:" + sha256(request.lower().encode("ascii")).hexdigest()
-    return {**scope, "PartitionKey": PARTITION, "RowKey": key, "schemaVersion": 1,
-            "kind": _BINDING, "attemptId": attempt, "providerRequestId": request,
-            "acceptedObservedAt": accepted}
-
-
-def _transition(scope, attempt, request, observed_at, outcome, *, state):
-    phase = "acceptance" if outcome == "accepted" else "terminal"
-    key = f'long-original-observation:{scope["quoteId"]}:{scope["position"]}:{phase}'
-    return {**scope, "PartitionKey": PARTITION, "RowKey": key, "schemaVersion": 1,
-            "kind": _OBSERVATION, "attemptId": attempt, "providerRequestId": request,
-            "observedAt": observed_at, "outcome": outcome, "state": state}
-
-
-def _prove_transition(table, scope, row, seen_at, outcome):
-    expected = _transition(scope, row["attemptId"], row["providerRequestId"],
-                           seen_at, outcome, state="recorded")
-    row = _take(table, expected["RowKey"])
-    _need(set(row) == set(expected) and _same(row, expected), "attempt_observation_unverified")
-
-
-def _validate(table, scope, parent, row):
-    fixed = {**scope, "PartitionKey": PARTITION, "RowKey": _key(scope), "kind": _KIND,
-             "schemaVersion": 1}
-    _need(_same(row, fixed) and _id_ok(row.get("attemptId")), "attempt_journal_unverified")
-    recorded = _utc(row.get("submittedIntentAt"))
-    _need(_utc(parent.get("approvedAt")) <= recorded, "attempt_time_unverified")
-    base = set(fixed) | {"attemptId", "submittedIntentAt", "state"}
-    state = row.get("state")
-    if state == "intent":
-        _need(set(row) == base, "attempt_journal_unverified")
-        return row
-    _need(state in ("accepted", "terminal", "settled") and _request(row.get("providerRequestId")),
-          "attempt_journal_unverified")
-    accepted = _utc(row.get("acceptedObservedAt"))
-    _need(recorded <= accepted, "attempt_time_unverified")
-    binding = _binding(scope, row["attemptId"], row["providerRequestId"], row["acceptedObservedAt"])
-    proof = _take(table, binding["RowKey"])
-    _need(set(proof) == set(binding) and _same(proof, binding), "attempt_request_unverified")
-    _prove_transition(table, scope, row, row["acceptedObservedAt"], "accepted")
-    keys = base | _RECEIPT_FIELDS
-    if state in ("terminal", "settled"):
-        _need(row.get("outcome") in ("completed", "failed") and
-              accepted <= _utc(row.get("terminalObservedAt")), "attempt_terminal_unverified")
-        _prove_transition(table, scope, row, row["terminalObservedAt"], row["outcome"])
-        keys |= _TERMINAL_FIELDS
-    if state == "settled":
-        keys |= _SETTLED_FIELDS
-    _need(set(row) == keys, "attempt_journal_unverified")
-    return row
-
-
 def _get(table, scope, parent, *, optional=False):
     row = _take(table, _key(scope), optional=optional)
-    return _validate(table, scope, parent, row) if row is not None else None
+    if row is not None:
+        prove_attempt(lambda key: _take(table, key), scope, parent, row)
+    return row
 
 
 def _status(row):
