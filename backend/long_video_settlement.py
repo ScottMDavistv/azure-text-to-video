@@ -152,7 +152,7 @@ def _record(scope, attempt, charge, operation):
             "submittedIntentAt": attempt["submittedIntentAt"]}
 
 
-def read_settlement(table, *, project, owner, quote_id, position):
+def _verified_settlement(table, *, project, owner, quote_id, position):
     """Read exact jointly committed evidence. A miss never authorizes a send."""
     q, scope, suffix = _original(table, project, owner, quote_id, position)
     key = "long-settle-intent:" + suffix
@@ -175,7 +175,8 @@ def read_settlement(table, *, project, owner, quote_id, position):
           and type(billed) is int and billed == (shot.duration_s if cents else 0)
           and _same(attempt, {**{k: fields[k] for k in names}, "state": "settled"}),
           "settlement_unconfirmed")
-    parent_bits, parent_cents, parent_billed = _progress(_parent(table, q), q)
+    parent_hold = _parent(table, q)
+    parent_bits, parent_cents, parent_billed = _progress(parent_hold, q)
     _need(parent_bits & (1 << (position - 1)) and parent_cents >= cents and parent_billed >= billed,
           "settlement_unconfirmed")
     for expected in (request, receipt):
@@ -184,10 +185,23 @@ def read_settlement(table, *, project, owner, quote_id, position):
     _need(_same(audit_row, {"eventType": "long_video_shot_settled", "quoteId": q.quote_id,
                             "projectId": q.project_id, "position": position, "amountCents": cents}),
           "settlement_unconfirmed")
-    return {"state": "settled", "quote_id": q.quote_id, "position": position,
+    return q, attempt, parent_hold, {"state": "settled", "quote_id": q.quote_id, "position": position,
             "actual_cents": cents, "billed_seconds": billed,
             "all_original_shots_settled": parent_bits == (1 << len(q.shots)) - 1,
             "submission_authorized": False, "automatic_retry_allowed": False}
+
+
+def read_settlement(table, *, project, owner, quote_id, position):
+    """Read exact jointly committed evidence. A miss never authorizes a send."""
+    return _verified_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)[3]
+
+
+def settled_failed_attempt(table, *, project, owner, quote_id, position):
+    """Return exactly verified failed attempt and parent hold with their ETags."""
+    plan, attempt, parent_hold, _ = _verified_settlement(
+        table, project=project, owner=owner, quote_id=quote_id, position=position)
+    _need(attempt["outcome"] == "failed", "original_attempt_did_not_fail")
+    return plan, attempt, parent_hold
 
 
 def settle_original(table, *, project, owner, quote_id, position, request_capture,

@@ -194,8 +194,30 @@ Local doubles cover ETag races, lost acknowledgments, exact read-back, stale
 evidence, a 256-shot frozen plan, and the actual Table SDK's conditional
 batch and one-send behavior. No writer of real terminal attempt records,
 trusted Key Vault/provider capture composition, manual stale-claim recovery,
-unattempted cancellation release, or separately approved replacement exists
-in this slice. This module is not mounted, deployed or enabled.
+or unattempted cancellation release exists in this slice. This module is not
+mounted, deployed or enabled.
+
+## Local failed-shot replacement reservation (LV-04 subset)
+
+A dormant helper requires an exact verified, settled failure for the original
+shot, current project owner authority, and parent eligibility. It freezes a
+fresh one-shot offer from the existing prompt and duration, validates it
+against current limits, and requires a separate acknowledgment of the new
+digest. A proposal alone never holds funds. It never borrows approval or
+money from the original attempt or changes completed shots.
+
+On approval, a create-only latch allows exactly one current holder of that
+replacement position. One nine-entity conditional batch reserves fresh USD
+cents and paid seconds using the shared controls, fences the original
+attempt and parent hold versions, and records a separate quote, reservation
+and audit. A missing acknowledgment stays unknown unless exact read-back
+proves the committed hold. An existing or ambiguous latch cannot complete
+through a second write. No response authorizes provider submission.
+
+Tests cover competing proposals, current limits, version and cutoff races,
+revocation after claim, unchanged historical entries, and lost acknowledgments.
+Cancellation must fence on the same durable parent row in hosted composition.
+Replacement dispatch, settlement and hold release are not wired or proven.
 
 ## Acceptance matrix
 
@@ -205,7 +227,7 @@ in this slice. This module is not mounted, deployed or enabled.
 | **LV-01B: Persist and approve exactly once** (R168.03) | The server stores a frozen quote and records explicit owner approval | An expired or changed quote cannot be approved. Repeated identical acknowledgment returns the same receipt; conflicting acknowledgment is denied. Restart preserves the approval record. Preview alone does not authorize dispatch. | Offline API and stored snapshot tested; no hosted restart or deployment. |
 | **LV-02 / LV-02A: Shared reservation and race** (R168.04) | One bounded parent reservation shares project/global cents and project paid seconds with single clips | Race legacy and long-video requests against the same limit. No cap is exceeded; the loser makes zero provider calls. After a lost acknowledgment, dispatch remains held until exact read-back. Per-shot allocation never authorizes spend without the parent hold. Azure Table transaction stays under 100 entities and 4 MiB in one partition. | Offline six-entity transaction and ETag races tested; per-shot allocation and live service proof remain open. |
 | **LV-03: Restart, replay and uncertain submission** (R168.05/.06/.16) | Persistent ordered state, no repeated provider POST | Record three synthetic shots; restart after intent and after a known acceptance; reuse completed shots and poll exact known requests. An ambiguous POST holds without automatic retry, including after restart. Counter proves zero network calls to Fal in the synthetic path. | Offline journal reload, crash seams, and concurrent claim exercised; hosted runtime and real provider still open. |
-| **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Cancellation and failure hold tested offline; replacement and real settlement open. |
+| **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Offline cancellation model and replacement quote/hold tested. Hosted cancellation, release, replacement dispatch and settlement remain open. |
 | **LV-05: Assemble and publish** (R168.09/.10) | Isolated, deterministic, private export | Assemble a 60-second synthetic fixture in approved order with hard cuts and correct audio/silence. Verify duration, sync and playable MP4 against agreed tolerances; repeated assembly publishes at most one complete artifact. Failure publishes none. Assembly has no Fal key or provider calls. | Local adapter and fixtures exercised; worker sandbox and authenticated publication remain open. |
 | **LV-06A: Private byte-range API** (R168.11) | Private large-media delivery without full buffering | On the actual staging client path, a known export above 100 MiB returns exact start and suffix bytes with `206` and matching `Content-Range`; unsatisfiable returns `416` and total length. Wrong owner/signed-out receives zero media bytes. Full download matches SHA-256. Peak service memory stays within an agreed fixed ceiling as file size increases. >100 MiB is a test fixture, not a minimum export size. | Offline streaming primitive passed; publisher binding, authenticated Azure staging route and runtime memory still open. Browser seeking and controls (LV-06B) are 5.1. |
 | **LV-07: Unchanged 4.6 Studio** (R60–61/R74–75/R77/R81/R168.12) | Clean back-end deployment keeps the pinned browser bundle and identity intact | Same artifact hash, configured hostname, registration and API audience. Signed-in owner can create, queue, check, play and download a single synthetic clip; signed-out and wrong-owner denied. Old API routes keep their previous request/response contracts. A new browser build or sign-in settings do not satisfy this gate. | Planned, 5.0 integration. |
