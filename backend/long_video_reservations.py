@@ -13,7 +13,7 @@ from finance_controls import (
     AmbiguousCommit, FinanceConflict, FinanceDenied, PARTITION, audit, commit, create,
     load, replace, scope_key,
 )
-from long_video_plan import PlanQuote, PlanRejected, check_acknowledgment, make_quote
+from long_video_plan import PlanQuote, PlanRejected, QuoteLimits, check_acknowledgment, make_quote
 from paid_admission import available_cents, duration_key
 
 
@@ -122,7 +122,7 @@ def _read_quote(table, project, owner, quote_id):
     return row
 
 
-def _rebuild(row, *, quote_id, project, owner, limits, acknowledged_digest, clock):
+def _frozen_snapshot(row, *, quote_id, project, owner, limits):
     count = row.get("planChunks")
     if type(count) is not int or not 1 <= count <= MAX_CHUNKS:
         raise AdmissionRejected("stored_quote_invalid")
@@ -144,6 +144,11 @@ def _rebuild(row, *, quote_id, project, owner, limits, acknowledged_digest, cloc
             or not _matches(frozen.plan_digest, row["planDigest"])
             or not _matches(frozen.quote_digest, row["quoteDigest"])):
         raise AdmissionRejected("quote_policy_or_snapshot_changed")
+    return frozen
+
+
+def _rebuild(row, *, quote_id, project, owner, limits, acknowledged_digest, clock):
+    frozen = _frozen_snapshot(row, quote_id=quote_id, project=project, owner=owner, limits=limits)
     try:
         check_acknowledgment(frozen, project_id=project, owner_id=owner,
                              quote_digest=acknowledged_digest, now=clock())
@@ -196,6 +201,29 @@ def read_status(table, *, project, owner, quote_id):
     if row["state"] == "quoted":
         return {"state": "quoted", "quote_id": quote_id, "submission_authorized": False}
     return _receipt_from_pair(table, row, quote_id)
+
+
+def exact_reserved_snapshot(table, *, project, owner, quote_id):
+    """Rebuild immutable ordered plan using its proved historical hold.
+
+    Internal only. Not evidence of present owner authority, a current permit,
+    budget availability for replacement work, or a right to submit.
+    """
+    row = _read_quote(table, project, owner, quote_id)
+    if row["state"] != "reserved":
+        raise AdmissionRejected("reservation_unconfirmed")
+    receipt = _receipt_from_pair(table, row, quote_id)
+    try:
+        limits = QuoteLimits(receipt["reserved_seconds"], receipt["shot_count"],
+                            receipt["shot_count"], receipt["reserved_cents"])
+    except PlanRejected:
+        raise AdmissionRejected("reservation_unconfirmed") from None
+    plan = _frozen_snapshot(row, quote_id=quote_id, project=project, owner=owner, limits=limits)
+    if ((plan.total_seconds, len(plan.shots), plan.estimated_cents)
+            != (receipt["reserved_seconds"], receipt["shot_count"], receipt["reserved_cents"])):
+        raise AdmissionRejected("reservation_unconfirmed")
+    return plan
+
 
 
 def approve(table, *, project, owner, quote_id, quote_digest, limits, reauthorize,

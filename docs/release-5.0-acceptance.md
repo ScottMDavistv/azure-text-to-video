@@ -61,6 +61,26 @@ any eventual dispatcher must reauthorize itself before sending.
   Snapshots contain private prompt text in the existing scoped Table, never
   in responses or operation receipts. Retention/cleanup is still to be built.
 
+## Third slice: restart rehearsal, synthetic only
+
+`backend/long_video_replay.py` verifies the exact stored plan and parent
+reservation, then uses its own `long-sim-*` rows for the rehearsal. It has
+no HTTP entry point, hosting wiring, paid job, real submit adapter or
+permission for actual rendering. This model is sequential only.
+
+A worker must commit one ETag-conditional intent before the simulator can
+submit. Only that caller can proceed and only in the successful current
+call; an existing intent is never a second permit. Unknown outcomes
+hold without retry, even when a restarted worker has no request ID.
+After a simulated acceptance, the persistent execution stores a unique
+request-to-attempt binding atomically and looks up only that exact request.
+The next shot cannot start until the previous one completed. Cancellation
+fences later intents; a previously admitted attempt may be unknown or
+in flight and must be accounted for, not treated as stopped. Completed
+shots are preserved. Confirmed failure holds; no replacement runs in this
+slice. Snapshot, authorization, actual artifact, billing and runtime
+evidence remain distinct in the later work.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
@@ -68,8 +88,8 @@ any eventual dispatcher must reauthorize itself before sending.
 | **LV-01A: Plan and quote boundaries** (R168.01/.03) | Strict ordered plan and explicit limits, plus owner-only preview and unchanged intake fence | At-limit quote succeeds; any excess seconds, shots, concurrency or cents, unsupported duration or malformed input fails before a ledger write or dispatch. Preview, errors and logs do not echo prompts or briefs; missing flags/policy deny; signed-out, nonowner, wrong project and paused requests are denied. Material edits, owner/scope changes and expiry invalidate the old acknowledgment. | Executable offline slice: `backend/tests/test_long_video_quote.py`. Persistent approval lifecycle remains LV-01B. |
 | **LV-01B: Persist and approve exactly once** (R168.03) | The server stores a frozen quote and records explicit owner approval | An expired or changed quote cannot be approved. Repeated identical acknowledgment returns the same receipt; conflicting acknowledgment is denied. Restart preserves the approval record. Preview alone does not authorize dispatch. | Offline API and stored snapshot tested; no hosted restart or deployment. |
 | **LV-02 / LV-02A: Shared reservation and race** (R168.04) | One bounded parent reservation shares project/global cents and project paid seconds with single clips | Race legacy and long-video requests against the same limit. No cap is exceeded; the loser makes zero provider calls. After a lost acknowledgment, dispatch remains held until exact read-back. Per-shot allocation never authorizes spend without the parent hold. Azure Table transaction stays under 100 entities and 4 MiB in one partition. | Offline six-entity transaction and ETag races tested; per-shot allocation and live service proof remain open. |
-| **LV-03: Restart, replay and uncertain submission** (R168.05/.06/.16) | Persistent ordered state, no repeated provider POST | Record three synthetic shots; restart after intent and after a known acceptance; reuse completed shots and poll exact known requests. An ambiguous POST holds without automatic retry, including after restart. Counter proves zero network calls to Fal in the synthetic path. | Planned. |
-| **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Planned. |
+| **LV-03: Restart, replay and uncertain submission** (R168.05/.06/.16) | Persistent ordered state, no repeated provider POST | Record three synthetic shots; restart after intent and after a known acceptance; reuse completed shots and poll exact known requests. An ambiguous POST holds without automatic retry, including after restart. Counter proves zero network calls to Fal in the synthetic path. | Offline journal reload, crash seams, and concurrent claim exercised; hosted runtime and real provider still open. |
+| **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Cancellation and failure hold tested offline; replacement and real settlement open. |
 | **LV-05: Assemble and publish** (R168.09/.10) | Isolated, deterministic, private export | Assemble a 60-second synthetic fixture in approved order with hard cuts and correct audio/silence. Verify duration, sync and playable MP4 against agreed tolerances; repeated assembly publishes at most one complete artifact. Failure publishes none. Assembly has no Fal key or provider calls. | Planned. |
 | **LV-06A: Private byte-range API** (R168.11) | Private large-media delivery without full buffering | On the actual staging client path, a known export above 100 MiB returns exact start and suffix bytes with `206` and matching `Content-Range`; unsatisfiable returns `416` and total length. Wrong owner/signed-out receives zero media bytes. Full download matches SHA-256. Peak service memory stays within an agreed fixed ceiling as file size increases. >100 MiB is a test fixture, not a minimum export size. | Planned, 5.0 integration runner. Browser seeking and long-video screen controls (LV-06B) are 5.1. |
 | **LV-07: Unchanged 4.6 Studio** (R60–61/R74–75/R77/R81/R168.12) | Clean back-end deployment keeps the pinned browser bundle and identity intact | Same artifact hash, configured hostname, registration and API audience. Signed-in owner can create, queue, check, play and download a single synthetic clip; signed-out and wrong-owner denied. Old API routes keep their previous request/response contracts. A new browser build or sign-in settings do not satisfy this gate. | Planned, 5.0 integration. |
