@@ -20,6 +20,7 @@ from finance_controls import (
 from finance_recovery import provider_request_key, receipt_key
 from long_video_attempt_proof import AttemptHeld, _same, prove_attempt
 from long_video_billing import AttemptBinding, ChargeHeld, verify_shot
+from long_video_cancel_proof import CancellationHeld, prove_cancellation
 from long_video_plan import MAX_SHOTS_IN_REQUEST
 from long_video_reservations import (
     AdmissionRejected, _counter, _id, _instant, _reservation_key,
@@ -103,9 +104,16 @@ def _parent(table, q):
     return hold
 
 
-def _finance(table, q, hold, shot, *, actual_cents):
+def _cancel_view(table, q, hold, settled_bits):
+    try:
+        return prove_cancellation(lambda key: _read(table, key, optional=True), q, hold, settled_bits)
+    except CancellationHeld:
+        raise SettlementHeld("original_cancellation_unverified") from None
+
+
+def _finance(table, q, hold, shot, *, actual_cents, released):
     prior, total_cents, total_seconds = _progress(hold, q)
-    remaining = [s for i, s in enumerate(q.shots) if not (prior & (1 << i))]
+    remaining = [s for i, s in enumerate(q.shots) if not ((prior | released) & (1 << i))]
     held_cents = sum(s.estimated_cents for s in remaining)
     held_seconds = sum(s.duration_s for s in remaining)
     updates = []
@@ -171,6 +179,7 @@ def _verified_settlement(table, *, project, owner, quote_id, position):
           and _same(attempt, {**{k: fields[k] for k in names}, "state": "settled"}),
           "settlement_unconfirmed")
     parent_bits, parent_cents, parent_billed = _progress(parent_hold, q)
+    cancelled = _cancel_view(table, q, parent_hold, parent_bits)
     _need(parent_bits & (1 << (position - 1)) and parent_cents >= cents and parent_billed >= billed,
           "settlement_unconfirmed")
     settlement_proof = [marker]
@@ -186,7 +195,7 @@ def _verified_settlement(table, *, project, owner, quote_id, position):
               "actual_cents": cents, "billed_seconds": billed,
               "all_original_shots_settled": parent_bits == (1 << len(q.shots)) - 1,
               "submission_authorized": False, "automatic_retry_allowed": False}
-    return q, attempt, parent_hold, (*attempt_proof, *settlement_proof, audit_row), public
+    return q, attempt, parent_hold, (*attempt_proof, *settlement_proof, audit_row), public, cancelled.phase
 
 
 def read_settlement(table, *, project, owner, quote_id, position):
@@ -196,10 +205,10 @@ def read_settlement(table, *, project, owner, quote_id, position):
 
 def settled_failed_attempt(table, *, project, owner, quote_id, position):
     """Return the verified failed attempt, parent, and proof entities with their ETags."""
-    plan, attempt, parent_hold, proof, _ = _verified_settlement(
+    plan, attempt, parent_hold, proof, _, cancel_phase = _verified_settlement(
         table, project=project, owner=owner, quote_id=quote_id, position=position)
     _need(attempt["outcome"] == "failed", "original_attempt_did_not_fail")
-    return plan, attempt, parent_hold, proof
+    return plan, attempt, parent_hold, proof, cancel_phase
 
 
 def settle_original(table, *, project, owner, quote_id, position, request_capture,
@@ -212,6 +221,10 @@ def settle_original(table, *, project, owner, quote_id, position, request_captur
         # Includes attempted/unknown/failed sends. Can only verify a committed receipt.
         return read_settlement(table, project=project, owner=owner, quote_id=quote_id, position=position)
     hold = _parent(table, q)
+    prior, _, _ = _progress(hold, q)
+    cancelled = _cancel_view(table, q, hold, prior)
+    bit = 1 << (position - 1)
+    _need(not (cancelled.bits & bit), "released_shot_cannot_settle")
     attempt, attempt_proof = _attempt(table, scope, suffix, hold)
     _need(attempt["state"] == "terminal", "settlement_unconfirmed")
     now = clock()
@@ -235,8 +248,8 @@ def settle_original(table, *, project, owner, quote_id, position, request_captur
     except AdmissionRejected:
         raise SettlementHeld("terminal_attempt_unverified") from None
     shot = q.shots[position - 1]
-    (bits, parent_cents, parent_billed), updates = _finance(table, q, hold, shot, actual_cents=charge.cents)
-    bit = 1 << (position - 1)
+    (bits, parent_cents, parent_billed), updates = _finance(
+        table, q, hold, shot, actual_cents=charge.cents, released=cancelled.bits)
     _need(not bits & bit, "settlement_unconfirmed")
     operation = str(uuid4())
     fields = _record(scope, attempt, charge, operation)
@@ -261,7 +274,7 @@ def settle_original(table, *, project, owner, quote_id, position, request_captur
                             verifiedCents=parent_cents + charge.cents,
                             billedSeconds=parent_billed + charge.billed_seconds)
     try:
-        commit(table, [*updates, parent_update, *(replace(row) for row in attempt_proof),
+        commit(table, [*updates, parent_update, *(replace(row) for row in (*attempt_proof, *cancelled.rows)),
                        replace(attempt, state="settled", **{k: fields[k] for k in (
                            "operationId", "providerReceiptId", "actualCents", "billedSeconds")}),
                        replace(marker, state="settled"), *(create(row) for row in shared),

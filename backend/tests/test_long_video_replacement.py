@@ -69,7 +69,7 @@ def test_separate_quote_approval_reserves_once_and_preserves_original_ledger():
         if key not in {scope_key(PROJECT), scope_key(), duration_key(PROJECT)}:
             assert table.records[key] == row
     assert read(table, parent, q) == h == reserve(table, parent, q, clock=lambda: LATER + timedelta(hours=1))
-    assert [len(batch) for batch in table.calls] == [1, 1, 16]
+    assert [len(batch) for batch in table.calls] == [2, 1, 16]
 
 
 @pytest.mark.parametrize("rule", ["successful", "unsettled", "wrong_owner", "parent_closed",
@@ -114,7 +114,7 @@ def test_approval_fails_closed_before_claiming_when_terms_or_limits_have_changed
     with pytest.raises(replacement.ReplacementHeld):
         reserve(table, parent, q, **overrides)
     assert table.records == before
-    assert [len(batch) for batch in table.calls] == [1]
+    assert [len(batch) for batch in table.calls] == [2]
 
 
 def test_two_proposals_for_the_same_position_cannot_both_reserve():
@@ -194,7 +194,7 @@ def test_version_change_after_claim_aborts_all_budget_updates(monkeypatch, row_k
     with pytest.raises(replacement.ReplacementHeld):
         reserve(table, parent, q)
     assert finance(table) == (0, 200, 10, 20)
-    assert [len(batch) for batch in table.calls] == [1, 1, 16]
+    assert [len(batch) for batch in table.calls] == [2, 1, 16]
 
 
 @pytest.mark.parametrize("check", ["owner", "parent", "deadline"])
@@ -222,7 +222,7 @@ def test_revocation_or_cutoff_after_claim_never_applies_a_hold(monkeypatch, chec
     with pytest.raises(replacement.ReplacementHeld):
         reserve(table, parent, q, **opts)
     assert finance(table) == (0, 200, 10, 20)
-    assert [len(batch) for batch in table.calls] == [1, 1]
+    assert [len(batch) for batch in table.calls] == [2, 1]
     with pytest.raises(replacement.ReplacementHeld):
         read(table, parent, q)
 
@@ -234,7 +234,7 @@ def test_partial_replacement_receipt_is_not_usable():
     table.records[key]["reservedCents"] = 0
     with pytest.raises(replacement.ReplacementHeld):
         read(table, parent, q)
-    assert [len(batch) for batch in table.calls] == [1, 1, 16]
+    assert [len(batch) for batch in table.calls] == [2, 1, 16]
 
 
 @pytest.mark.parametrize("phase", ["acceptance", "terminal", "binding"])

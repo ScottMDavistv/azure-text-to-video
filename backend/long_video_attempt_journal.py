@@ -15,7 +15,7 @@ from long_video_attempt_proof import (
     AttemptHeld, _KIND, _binding, _id_ok, _key, _need, _request, _same, _transition, _utc, prove_attempt,
 )
 from long_video_reservations import AdmissionRejected, _counter, utc_now, valid_digest
-from long_video_settlement import SettlementHeld, _original, _parent, _progress, _read
+from long_video_settlement import SettlementHeld, _cancel_view, _original, _parent, _progress, _read
 from paid_admission import available_cents, duration_key
 
 
@@ -62,10 +62,11 @@ def _context(table, project, owner, quote_id, position):
         plan, scope, _ = _original(table, project, owner, quote_id, position)
         parent = _parent(table, plan)
         bits, _, _ = _progress(parent, plan)
+        cancelled = _cancel_view(table, plan, parent, bits)
     except SettlementHeld:
         raise AttemptHeld("attempt_parent_unverified") from None
     _need(plan.concurrency == 1, "attempt_sequential_plan_required")
-    return plan, scope, parent, bits
+    return plan, scope, parent, bits, cancelled
 
 
 def _take(table, key, *, optional=False):
@@ -118,7 +119,8 @@ def read_original(table, *, project, owner, quote_id, position, may_read):
     """Status only. An intent with no proven acceptance is permanently unknown here."""
     args = (project, owner, quote_id, position)
     _allowed(may_read, *args, reason="attempt_read_denied")
-    _, scope, parent, _ = _context(table, *args)
+    _, scope, parent, _, cancelled = _context(table, *args)
+    _need(not (cancelled.bits & (1 << (position - 1))), "attempt_slot_released")
     row = _get(table, scope, parent)
     _allowed(may_read, *args, reason="attempt_read_denied")
     return _status(row)
@@ -129,7 +131,8 @@ def claim_original(table, *, project, owner, quote_id, position, deadline, may_c
     args = (project, owner, quote_id, position)
     _allowed(may_claim, *args, reason="attempt_claim_denied")
     n = _window(deadline, clock)
-    plan, scope, parent, bits = _context(table, *args)
+    plan, scope, parent, bits, cancelled = _context(table, *args)
+    _need(cancelled.phase == "open", "attempt_parent_cancelled")
     _need(_utc(parent.get("approvedAt")) <= n, "attempt_time_unverified")
     _need(not (bits & (1 << (position - 1))) and _get(table, scope, parent, optional=True) is None,
           "attempt_slot_already_claimed")
@@ -164,7 +167,8 @@ def record_observation(table, observation, *, deadline, may_record, attest, cloc
     args = (o.project_id, o.owner_id, o.quote_id, o.position)
     _allowed(may_record, *args, reason="attempt_record_denied")
     n = _now(clock)
-    _, scope, parent, _ = _context(table, *args)
+    _, scope, parent, _, cancelled = _context(table, *args)
+    _need(not (cancelled.bits & (1 << (o.position - 1))), "attempt_slot_released")
     row = _get(table, scope, parent)
     at = _utc(o.observed_at)
     _need(row["attemptId"] == o.attempt_id and row["quoteDigest"] == o.quote_digest

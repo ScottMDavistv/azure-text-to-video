@@ -181,11 +181,13 @@ under the legacy project duration policy; provider-billed seconds are tracked
 separately. Only that shot's share of the parent hold is consumed.
 
 A guarded create-only claim permits one current execution to apply the charge.
-One twelve-entity conditional batch updates the three shared finance counters,
-parent aggregation, terminal attempt and settlement marker, and creates the
-same provider-request and receipt uniqueness keys used by the legacy path plus
-an audit record. Three conditions pin the exact unique original-request row and
-the recorded acceptance and terminal observations, without changing their facts. No mutation is retried on a missing acknowledgment, contention
+One conditional batch updates the three shared finance counters, parent
+aggregation, terminal attempt and settlement marker, and creates the same
+provider-request and receipt uniqueness keys used by the legacy path plus
+an audit record. The twelve base entities include conditions on the original
+request, acceptance and terminal observation versions. A cancelled plan adds
+one or two conditions for the exact cancellation evidence; a released position
+cannot be settled. No mutation is retried on a missing acknowledgment, contention
 or a pre-send cutoff after the successful claim. The exact marker, attempt,
 parent position, provider keys and matching audit are required for read-back;
 missing evidence does not reopen the claim. The initial quote reservation
@@ -193,9 +195,8 @@ receipt remains the historical amount approved, not current unused capacity.
 
 Local doubles cover ETag races, lost acknowledgments, exact read-back, stale
 evidence, a 256-shot frozen plan, and the actual Table SDK's conditional
-batch and one-send behavior. No writer of real terminal attempt records,
-trusted Key Vault/provider capture composition, manual stale-claim recovery,
-or unattempted cancellation release exists in this slice. This module is not
+batch and one-send behavior. No real terminal-attempt ingestion, trusted Key Vault/provider capture
+composition, or manual stale-claim recovery is wired. This module is not
 mounted, deployed or enabled.
 
 ## Local failed-shot replacement reservation (LV-04 subset)
@@ -267,6 +268,32 @@ authenticate the adapter, bind the trusted terminal journal to publication,
 and handle cancellation and in-flight work. Cross-legacy settlement
 deduplication remains in the shared finance ledger.
 
+## Offline cancellation and release of unattempted originals (LV-15)
+
+The local controller first writes a create-only cancellation marker and
+updates the exact parent version in one transaction. This immediately blocks
+new original attempts and replacement proposals or holds. Existing attempts
+can still be reconciled; the fence is not evidence that an in-flight
+provider request stopped.
+
+The controller then checks each original position, up to the 256-shot plan
+limit. Only a verified absent original-attempt row can contribute to the
+release. Any existing intent, unknown result, accepted request or terminal
+attempt is retained. The final six-entity batch checks the same parent,
+fence and finance versions and reduces reserved cents and seconds by just
+those unattempted shares. It neither changes the original approval totals
+nor touches other jobs, settled charges, completed artifacts or separately
+held replacement funds. A missing acknowledgment leaves only read-back
+available; a pending fence does not imply any amount was released.
+
+Offline cases cover full, partial and zero release; owner revocation;
+incomplete evidence; a new attempt racing the fence; a prior settlement
+racing the release; fees for a known prior attempt after cancellation;
+malformed/read-back evidence; no retry; and the actual Table SDK against a
+fake transport. This code is not mounted or enabled. Real worker/queue
+cancellation, independent provider evidence and hosted authorization still
+require integration; this controller never sends a cancellation to Fal.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
@@ -275,7 +302,7 @@ deduplication remains in the shared finance ledger.
 | **LV-01B: Persist and approve exactly once** (R168.03) | The server stores a frozen quote and records explicit owner approval | An expired or changed quote cannot be approved. Repeated identical acknowledgment returns the same receipt; conflicting acknowledgment is denied. Restart preserves the approval record. Preview alone does not authorize dispatch. | Offline API and stored snapshot tested; no hosted restart or deployment. |
 | **LV-02 / LV-02A: Shared reservation and race** (R168.04) | One bounded parent reservation shares project/global cents and project paid seconds with single clips | Race legacy and long-video requests against the same limit. No cap is exceeded; the loser makes zero provider calls. After a lost acknowledgment, dispatch remains held until exact read-back. Per-shot allocation never authorizes spend without the parent hold. Azure Table transaction stays under 100 entities and 4 MiB in one partition. | Offline six-entity transaction and ETag races tested; per-shot allocation and live service proof remain open. |
 | **LV-03: Restart, replay and uncertain submission** (R168.05/.06/.16) | Persistent ordered state, no repeated provider POST | Record three synthetic shots; restart after intent and after a known acceptance; reuse completed shots and poll exact known requests. An ambiguous POST holds without automatic retry, including after restart. Counter proves zero network calls to Fal in the synthetic path. | Offline journal reload, crash seams, and concurrent claim exercised; hosted runtime and real provider still open. |
-| **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Offline cancellation model and replacement quote/hold tested. Hosted cancellation, release, replacement dispatch and settlement remain open. |
+| **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Offline release of unattempted original holds and separate replacement quote/hold tested. Hosted scheduler fences, replacement dispatch and settlement remain open. |
 | **LV-05: Assemble and publish** (R168.09/.10) | Isolated, deterministic, private export | Assemble a 60-second synthetic fixture in approved order with hard cuts and correct audio/silence. Verify duration, sync and playable MP4 against agreed tolerances; repeated assembly publishes at most one complete artifact. Failure publishes none. Assembly has no Fal key or provider calls. | Local adapter and fixtures exercised; worker sandbox and authenticated publication remain open. |
 | **LV-06A: Private byte-range API** (R168.11) | Private large-media delivery without full buffering | On the actual staging client path, a known export above 100 MiB returns exact start and suffix bytes with `206` and matching `Content-Range`; unsatisfiable returns `416` and total length. Wrong owner/signed-out receives zero media bytes. Full download matches SHA-256. Peak service memory stays within an agreed fixed ceiling as file size increases. >100 MiB is a test fixture, not a minimum export size. | Offline streaming primitive passed; publisher binding, authenticated Azure staging route and runtime memory still open. Browser seeking and controls (LV-06B) are 5.1. |
 | **LV-07: Unchanged 4.6 Studio** (R60–61/R74–75/R77/R81/R168.12) | Clean back-end deployment keeps the pinned browser bundle and identity intact | Same artifact hash, configured hostname, registration and API audience. Signed-in owner can create, queue, check, play and download a single synthetic clip; signed-out and wrong-owner denied. Old API routes keep their previous request/response contracts. A new browser build or sign-in settings do not satisfy this gate. | Planned, 5.0 integration. |
@@ -284,8 +311,9 @@ deduplication remains in the shared finance ledger.
 | **LV-10 / LV-10A: Clean repeat, rollback and recovery** (R55–86/R168.15/.16) | Fresh app infrastructure, exact artifacts and recovery while work is in flight | Document the retained Studio/Entra prerequisites. Bootstrap, preview and repeat without overwriting protected data. Restore old routing while newer work is fenced or drained by a compatible worker; no duplicate dispatch, lost job, spend, or export. Prove private recovery before any separately approved cleanup. Validate R55–R86 individually, including approved-target checks and least privilege, not just the happy path. | Planned. |
 | **LV-11: One paid multi-shot job** (R83/R168.16) | Real private export and per-shot Fal billing proof | Obtain separate prior approval for the exact plan and total cap. One allowed submission per approved shot, matched requests and settled charges within cap. Deliver the verified private MP4 for Scott to review without using the test client. | Planned. No standing spend authority. |
 | **LV-12: Offline API-to-export rehearsal** (R168.03–.06/.09–.11) | One real local HTTP-to-media chain and one ambiguous restart | Owner approves six 10-second fixtures; replay admits exactly six synthetic requests despite journal reloads. Exactly one 60-second MP4 is published and owner export matches the SHA-256 and range; nonowner gets no media. Without durable acceptance, reload makes no second submit, publishes nothing, and retains the hold. | Offline test app, local FFmpeg and fake services only; no hosted acceptance implied. |
-| **LV-13: Durable original worker-attempt journal** (R168.04–.07/.13) | One approved original in order and exact durable acceptance/terminal records | One winner in concurrent claims or observations, no additional reservation, correct request pairing, no changes past cutoff, and unknown result stays held through restart; existing accounting consumes a proven completed or failed terminal record once. | Offline controller and simulated storage; authenticated worker adapter, settled-source enforcement and cancellation still open. |
+| **LV-13: Durable original worker-attempt journal** (R168.04–.07/.13) | One approved original in order and exact durable acceptance/terminal records | One winner in concurrent claims or observations, no additional reservation, correct request pairing, no changes past cutoff, and unknown result stays held through restart; existing accounting consumes a proven completed or failed terminal record once. | Offline controller and simulated storage; authenticated worker adapter and hosted cancellation remain open. |
 | **LV-14: Journal-backed accounting and replacement** (R168.07/.13) | Finance accepts only a fully bound, durable original attempt | A matched terminal chain and fresh billing evidence adjust the shared counters once. Missing, uncommitted, foreign or changed request and observation rows leave funds untouched and invalidate read-back. A separate approved replacement can reserve only while the original journal and settlement proof remain exact. | Offline conditional-write tests and actual Table SDK against a fake transport. No live identity, provider or Azure evidence. |
+| **LV-15: Release unattempted original holds** (R168.07) | Booking cancellation fences new work and releases only proved unused capacity | With one unknown attempt in a three-by-ten-second plan, return 20 seconds and the two matching original allocations only. Keep the first hold and allow its exact later settlement. No release after inventory uncertainty, lost acknowledgment or version races; verify committed evidence read-only. | Offline finance and queue-input guards only. Actual provider cancellation and deployed adapters are not tested. |
 
 Record each actual run with the test ID and name, exact source and image pins,
 UTC and local timestamp, setup, expected and actual result, pass/fail, and
