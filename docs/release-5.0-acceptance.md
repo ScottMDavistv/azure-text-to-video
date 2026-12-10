@@ -100,6 +100,21 @@ layouts. The optional `LV05_FIXTURES` lane takes six 10-second offline fixtures
 and storage quotas, authoritative source receipts, exactly-once private
 publication and its independent read-back remain separate gates.
 
+## Local publication input binding (LV-05 subset)
+
+The offline proof binds an already-authorized quote to its exact ordered active
+attempts, canonical private source keys, strong versions, sizes and hashes. It
+requires the assembly's ordered byte records to match, then derives one
+canonical final Blob key. Missing, foreign, reordered, stale-attempt, weak
+version or changed-byte evidence is held; no URL or caller path is accepted
+as a storage key. The result is a write candidate, not a publication receipt.
+
+The future server still has to independently authorize the active owner and
+read the current attempts and receipts, verify each private source version
+while staging, acquire the one-winner durable create intent, and verify the
+entire stored MP4 with same-version range reads before enabling delivery.
+No upload, object overwrite, hosted integration or Azure result is implied.
+
 ## Local large-file delivery proof (LV-06A, not deployed)
 
 The unmounted delivery helper requires a separately verified publication

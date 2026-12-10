@@ -56,6 +56,7 @@ class LocalAssembly:
     size_bytes: int
     sha256: str
     duration_s: int
+    ordered_bytes: tuple[tuple[int, int, str], ...]
 
 
 def _require(condition, reason):
@@ -215,4 +216,6 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
             size, digest = _hash_file(target, max_output_bytes, deadline)
         except OSError:
             raise AssemblyHeld("assembly_output_unverified") from None
-        yield LocalAssembly(quote.quote_id, quote.quote_digest, target, size, digest, quote.total_seconds)
+        ordered_bytes = tuple((shot.position, shot.size_bytes, shot.sha256) for shot in staged)
+        yield LocalAssembly(quote.quote_id, quote.quote_digest, target, size, digest,
+                            quote.total_seconds, ordered_bytes)

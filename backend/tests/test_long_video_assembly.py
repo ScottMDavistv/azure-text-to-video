@@ -14,6 +14,7 @@ import pytest
 
 from long_video_assembly import AssemblyHeld, StagedShot, assemble
 from long_video_plan import QuoteLimits, make_quote
+from long_video_publication_proof import CompletedShot, bind_assembly
 
 
 def quote(n=3, seconds=5):
@@ -87,6 +88,19 @@ def test_lv05_order_audio_pad_and_exact_digest(plan_inputs):
         assert result.path.is_file() and result.quote_digest == q.quote_digest
         with result.path.open("rb") as f:
             assert result.sha256 == file_digest(f, "sha256").hexdigest()
+        assert result.ordered_bytes == tuple((x.position, x.size_bytes, x.sha256) for x in inputs)
+        attempts = tuple(str(UUID(int=100 + x.position)) for x in inputs)
+        prefix = f"long-videos/{q.project_id}/{q.quote_id}"
+        receipts = tuple(
+            CompletedShot(q.quote_id, q.quote_digest, q.project_id, q.owner_id, x.position,
+                          attempt, "completed", f"{prefix}/shots/{x.position:03d}/{attempt}.mp4",
+                          '"local-fixture-version"', x.size_bytes, x.sha256)
+            for x, attempt in zip(inputs, attempts, strict=True)
+        )
+        candidate = bind_assembly(q, attempts, receipts, result,
+                                  max_input_bytes=25_000_000, max_output_bytes=30_000_000)
+        assert (candidate.blob_key, candidate.sha256, candidate.size_bytes) == (
+            f"{prefix}/final.mp4", result.sha256, result.size_bytes)
         verify_order_and_audio(result.path)
     assert not result.path.exists() and not result.path.parent.exists()
     with local(q, inputs) as repeated:
