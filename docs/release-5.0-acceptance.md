@@ -294,6 +294,26 @@ fake transport. This code is not mounted or enabled. Real worker/queue
 cancellation, independent provider evidence and hosted authorization still
 require integration; this controller never sends a cancellation to Fal.
 
+## Offline verification of private original-shot sources (LV-16)
+
+Staging reopens the reserved quote, the exact successful original attempt
+and the durable settlement proof. An independent server-side source
+attestation must bind that job, shot, attempt, provider request, target,
+strong version, byte length and digest. Blob metadata is a cross-check,
+not authority. The reader takes only the derived private path, checks
+conditional metadata before and after, reads bounded explicit ranges at
+that same version, and hashes every byte before releasing the local input.
+The pinned SDK is tested not to resend an interrupted range, follow an
+alternate URL, or retry transient responses in this path. Scope, authority,
+and the attestation are rechecked before return. Private temporary files are
+cleaned; no API route, output publication, provider call or mutation is made.
+
+A different valid MP4 of the same duration and byte length fails on the
+version condition or the full digest. Short reads, changed journal versions,
+cancellation, revocation and invalid or missing receipts yield no assembly
+input. The authenticated hosted attestation producer and the final
+whole-plan/cutover checks are separate acceptance gates.
+
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
@@ -313,7 +333,8 @@ require integration; this controller never sends a cancellation to Fal.
 | **LV-12: Offline API-to-export rehearsal** (R168.03–.06/.09–.11) | One real local HTTP-to-media chain and one ambiguous restart | Owner approves six 10-second fixtures; replay admits exactly six synthetic requests despite journal reloads. Exactly one 60-second MP4 is published and owner export matches the SHA-256 and range; nonowner gets no media. Without durable acceptance, reload makes no second submit, publishes nothing, and retains the hold. | Offline test app, local FFmpeg and fake services only; no hosted acceptance implied. |
 | **LV-13: Durable original worker-attempt journal** (R168.04–.07/.13) | One approved original in order and exact durable acceptance/terminal records | One winner in concurrent claims or observations, no additional reservation, correct request pairing, no changes past cutoff, and unknown result stays held through restart; existing accounting consumes a proven completed or failed terminal record once. | Offline controller and simulated storage; authenticated worker adapter and hosted cancellation remain open. |
 | **LV-14: Journal-backed accounting and replacement** (R168.07/.13) | Finance accepts only a fully bound, durable original attempt | A matched terminal chain and fresh billing evidence adjust the shared counters once. Missing, uncommitted, foreign or changed request and observation rows leave funds untouched and invalidate read-back. A separate approved replacement can reserve only while the original journal and settlement proof remain exact. | Offline conditional-write tests and actual Table SDK against a fake transport. No live identity, provider or Azure evidence. |
-| **LV-15: Release unattempted original holds** (R168.07) | Booking cancellation fences new work and releases only proved unused capacity | With one unknown attempt in a three-by-ten-second plan, return 20 seconds and the two matching original allocations only. Keep the first hold and allow its exact later settlement. No release after inventory uncertainty, lost acknowledgment or version races; verify committed evidence read-only. | Offline finance and queue-input guards only. Actual provider cancellation and deployed adapters are not tested. |
+| **LV-15: Release unattempted original holds** (R168.07) | Cancellation fences new work and releases only proved unused capacity | With one unknown attempt in a three-by-ten-second plan, return 20 seconds and the two matching original allocations only. Keep the first hold and allow its exact later settlement. No release after inventory uncertainty, lost acknowledgment or version races; verify committed evidence read-only. | Offline finance and queue-input guards only. Actual provider cancellation and deployed adapters are not tested. |
+| **LV-16: Verify the exact completed original private clip** (R168.06/.09–.11) | Only the attested private bytes for that original attempt reach assembly | A settled original with the exact receipt assembles locally. An equally long, equally sized replacement clip, HTTP 412, an interrupted range, wrong scope, cancelled plan or a revoked receipt yields no clip or publication candidate; there is no fallback. | Offline local FFmpeg and real Blob SDK fake transport; trusted hosted receipt producer, runtime network and publication remain open. |
 
 Record each actual run with the test ID and name, exact source and image pins,
 UTC and local timestamp, setup, expected and actual result, pass/fail, and
