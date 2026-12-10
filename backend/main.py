@@ -32,6 +32,9 @@ app.include_router(studio_project_limits_router)
 from one_clip_intake_routes import router as one_clip_intake_router
 app.include_router(one_clip_intake_router)
 
+from long_video_routes import router as long_video_router
+app.include_router(long_video_router)
+
 from api_access import JobApiAuthMiddleware
 app.add_middleware(JobApiAuthMiddleware)
 

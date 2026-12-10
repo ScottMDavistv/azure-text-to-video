@@ -1,0 +1,59 @@
+# Release 5.0: back-end acceptance
+
+Release 5.0 ships one integrated back-end change. The 4.6 browser bundle, its
+configured hostname, Entra registration, API audience, and existing single-clip
+contract stay unchanged. Release 5.1 owns the new Long Video Studio screens.
+The new 5.0 flow is exercised through an authenticated API client inside the
+approved boundary. No acceptance test is permission to deploy, change access,
+delete resources, or spend money.
+
+Baseline: `v4.6.0` (`2b838be6cbaa55d3598456338d7269c6ebec7f82`).
+Capture the actual candidate commit and image digests with each run. Label
+offline fixtures, live results, and unrun checks separately.
+
+## First slice: quote preview only
+
+`POST /projects/{project_id}/long-video/quote` is absent to callers unless
+`ENABLE_V50_LONG_VIDEO_QUOTES=true` and still respects the existing API intake
+pause. It uses the existing verified Entra identity and requires active project
+OWNER membership. It accepts an ordered `shots` list (each item has `prompt` and
+`duration_s`), optional `shared_brief`, and optional `concurrency` (default 1).
+There is no client-supplied price, owner, or approval. It uses the existing Wan
+2.6 Studio duration choices and planning rates, not a live Fal price lookup.
+
+The operator must explicitly configure all four quote limits:
+`V50_LONG_VIDEO_MAX_TOTAL_SECONDS`, `V50_LONG_VIDEO_MAX_SHOTS`,
+`V50_LONG_VIDEO_MAX_CONCURRENCY`, and `V50_LONG_VIDEO_MAX_CENTS`.
+No production values or enablement are introduced by this change. The app
+bounds request size, shot count, and JSON depth independently of duration.
+The preview returns a fixed ordered allocation, expiry, digest, duration,
+estimate and ceiling. It does not echo prompts or briefs, store a quote,
+reserve capacity, accept approval or dispatch. The digest is not a bearer
+credential. A future approval handler must compare it only to trusted server
+storage, recheck identity and use a current, atomic shared-ledger reservation.
+A future renderer must use the exact approved brief plus blank line plus shot
+prompt. Anyone who changes material inputs must request a new quote.
+
+## Acceptance matrix
+
+| Check | What it proves | Pass/fail criterion | Stage |
+|---|---|---|---|
+| **LV-01A: Plan and quote boundaries** (R168.01/.03) | Strict ordered plan and explicit limits, plus owner-only preview and unchanged intake fence | At-limit quote succeeds; any excess seconds, shots, concurrency or cents, unsupported duration or malformed input fails before a ledger write or dispatch. Preview, errors and logs do not echo prompts or briefs; missing flags/policy deny; signed-out, nonowner, wrong project and paused requests are denied. Material edits, owner/scope changes and expiry invalidate the old acknowledgment. | Executable offline slice: `backend/tests/test_long_video_quote.py`. Persistent approval lifecycle remains LV-01B. |
+| **LV-01B: Persist and approve exactly once** (R168.03) | The server stores a frozen quote and records explicit owner approval | An expired or changed quote cannot be approved. Repeated identical acknowledgment returns the same receipt; conflicting acknowledgment is denied. Restart preserves the approval record. Preview alone does not authorize dispatch. | Planned. |
+| **LV-02 / LV-02A: Shared reservation and race** (R168.04) | One bounded parent reservation shares project/global cents and project paid seconds with single clips | Race legacy and long-video requests against the same limit. No cap is exceeded; the loser makes zero provider calls. After a lost acknowledgment, dispatch remains held until exact read-back. Per-shot allocation never authorizes spend without the parent hold. Azure Table transaction stays under 100 entities and 4 MiB in one partition. | Planned. |
+| **LV-03: Restart, replay and uncertain submission** (R168.05/.06/.16) | Persistent ordered state, no repeated provider POST | Record three synthetic shots; restart after intent and after a known acceptance; reuse completed shots and poll exact known requests. An ambiguous POST holds without automatic retry, including after restart. Counter proves zero network calls to Fal in the synthetic path. | Planned. |
+| **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Planned. |
+| **LV-05: Assemble and publish** (R168.09/.10) | Isolated, deterministic, private export | Assemble a 60-second synthetic fixture in approved order with hard cuts and correct audio/silence. Verify duration, sync and playable MP4 against agreed tolerances; repeated assembly publishes at most one complete artifact. Failure publishes none. Assembly has no Fal key or provider calls. | Planned. |
+| **LV-06A: Private byte-range API** (R168.11) | Private large-media delivery without full buffering | On the actual staging client path, a known export above 100 MiB returns exact start and suffix bytes with `206` and matching `Content-Range`; unsatisfiable returns `416` and total length. Wrong owner/signed-out receives zero media bytes. Full download matches SHA-256. Peak service memory stays within an agreed fixed ceiling as file size increases. >100 MiB is a test fixture, not a minimum export size. | Planned, 5.0 integration runner. Browser seeking and long-video screen controls (LV-06B) are 5.1. |
+| **LV-07: Unchanged 4.6 Studio** (R60–61/R74–75/R77/R81/R168.12) | Clean back-end deployment keeps the pinned browser bundle and identity intact | Same artifact hash, configured hostname, registration and API audience. Signed-in owner can create, queue, check, play and download a single synthetic clip; signed-out and wrong-owner denied. Old API routes keep their previous request/response contracts. A new browser build or sign-in settings do not satisfy this gate. | Planned, 5.0 integration. |
+| **LV-08: Verified settlement and isolation** (R71/R121/R124/R168.13) | Per-shot verified accounting, replay protection, settlement-only Vault access | One verified charge/request per shot changes aggregate totals once; missing or ambiguous evidence holds the reservation. Verify pinned versions and positive reads; render, API and Studio cannot read those keys, and settlement cannot read the render key. | Planned. No paid spend in fixture checks. |
+| **LV-09: Azure Monitor lifecycle** (R78/R147/R165/R168.14) | Operator can trace ingress, parent, shot, worker, provider and export from redacted events | Prove live ingestion for one separately scoped synthetic run. No prompt, key, signed URL, or raw provider body is captured. Waiting cannot be reported as provider acceptance. | Planned. |
+| **LV-10 / LV-10A: Clean repeat, rollback and recovery** (R55–86/R168.15/.16) | Fresh app infrastructure, exact artifacts and recovery while work is in flight | Document the retained Studio/Entra prerequisites. Bootstrap, preview and repeat without overwriting protected data. Restore old routing while newer work is fenced or drained by a compatible worker; no duplicate dispatch, lost job, spend, or export. Prove private recovery before any separately approved cleanup. Validate R55–R86 individually, including approved-target checks and least privilege, not just the happy path. | Planned. |
+| **LV-11: One paid multi-shot job** (R83/R168.16) | Real private export and per-shot Fal billing proof | Obtain separate prior approval for the exact plan and total cap. One allowed submission per approved shot, matched requests and settled charges within cap. Deliver the verified private MP4 for Scott to review without using the test client. | Planned. No standing spend authority. |
+
+Record each actual run with the test ID and name, exact source and image pins,
+UTC and local timestamp, setup, expected and actual result, pass/fail, and
+redacted evidence reference. Thresholds such as launch limits, memory ceiling,
+and export timing tolerance must be recorded before the applicable run. Keep
+CI, staging and paid runs distinct. Claude independently reviews the exact
+candidate and acceptance evidence before any release decision.
