@@ -29,18 +29,45 @@ bounds request size, shot count, and JSON depth independently of duration.
 The preview returns a fixed ordered allocation, expiry, digest, duration,
 estimate and ceiling. It does not echo prompts or briefs, store a quote,
 reserve capacity, accept approval or dispatch. The digest is not a bearer
-credential. A future approval handler must compare it only to trusted server
-storage, recheck identity and use a current, atomic shared-ledger reservation.
+credential. The persisted quote endpoint below is the only source of approvals.
 A future renderer must use the exact approved brief plus blank line plus shot
 prompt. Anyone who changes material inputs must request a new quote.
+
+## Second slice: immutable approval and reservation (dormant)
+
+All three routes require both flags, with
+`ENABLE_V50_LONG_VIDEO_RESERVATIONS=true` absent by default, and the same
+verified active project OWNER. The two POST routes additionally require
+`STUDIO_INTAKE_PAUSED=false`, exact lower-case. Approval rechecks owner and
+intake immediately before attempting the ledger transaction. Membership is
+not in the finance partition and is not an atomic precondition on the batch;
+any eventual dispatcher must reauthorize itself before sending.
+
+- `POST .../long-video/quotes`: same plan schema as preview. Returns 201 and
+  an expiring digest for a server-stored immutable snapshot. No reservation yet.
+- `POST .../long-video/quotes/{quote_id}/approve`: accepts only
+  `{"quote_digest":"<server digest>"}`. Rebuilds and checks the stored plan,
+  duration, prices, identities and deadline. One ETag-conditional Table batch
+  reserves shared USD cents (project and global) and shared project seconds,
+  then atomically records approval, parent hold and audit. No provider call.
+- `GET .../long-video/quotes/{quote_id}`: authenticated exact read-back;
+  available with intake paused. A timed-out approval is `reservation_unconfirmed`;
+  use this read, never automatically retry POST. A quote still appearing
+  `quoted` is not proof that an in-flight write failed. A confirmed existing
+  hold returns its same receipt, including after quote expiry.
+- Every response maintains `submission_authorized: false`. No render,
+  dispatch, settlement or release of the hold is wired in this slice. Keep
+  disabled outside local fixtures until remaining lifecycle gates are met.
+  Snapshots contain private prompt text in the existing scoped Table, never
+  in responses or operation receipts. Retention/cleanup is still to be built.
 
 ## Acceptance matrix
 
 | Check | What it proves | Pass/fail criterion | Stage |
 |---|---|---|---|
 | **LV-01A: Plan and quote boundaries** (R168.01/.03) | Strict ordered plan and explicit limits, plus owner-only preview and unchanged intake fence | At-limit quote succeeds; any excess seconds, shots, concurrency or cents, unsupported duration or malformed input fails before a ledger write or dispatch. Preview, errors and logs do not echo prompts or briefs; missing flags/policy deny; signed-out, nonowner, wrong project and paused requests are denied. Material edits, owner/scope changes and expiry invalidate the old acknowledgment. | Executable offline slice: `backend/tests/test_long_video_quote.py`. Persistent approval lifecycle remains LV-01B. |
-| **LV-01B: Persist and approve exactly once** (R168.03) | The server stores a frozen quote and records explicit owner approval | An expired or changed quote cannot be approved. Repeated identical acknowledgment returns the same receipt; conflicting acknowledgment is denied. Restart preserves the approval record. Preview alone does not authorize dispatch. | Planned. |
-| **LV-02 / LV-02A: Shared reservation and race** (R168.04) | One bounded parent reservation shares project/global cents and project paid seconds with single clips | Race legacy and long-video requests against the same limit. No cap is exceeded; the loser makes zero provider calls. After a lost acknowledgment, dispatch remains held until exact read-back. Per-shot allocation never authorizes spend without the parent hold. Azure Table transaction stays under 100 entities and 4 MiB in one partition. | Planned. |
+| **LV-01B: Persist and approve exactly once** (R168.03) | The server stores a frozen quote and records explicit owner approval | An expired or changed quote cannot be approved. Repeated identical acknowledgment returns the same receipt; conflicting acknowledgment is denied. Restart preserves the approval record. Preview alone does not authorize dispatch. | Offline API and stored snapshot tested; no hosted restart or deployment. |
+| **LV-02 / LV-02A: Shared reservation and race** (R168.04) | One bounded parent reservation shares project/global cents and project paid seconds with single clips | Race legacy and long-video requests against the same limit. No cap is exceeded; the loser makes zero provider calls. After a lost acknowledgment, dispatch remains held until exact read-back. Per-shot allocation never authorizes spend without the parent hold. Azure Table transaction stays under 100 entities and 4 MiB in one partition. | Offline six-entity transaction and ETag races tested; per-shot allocation and live service proof remain open. |
 | **LV-03: Restart, replay and uncertain submission** (R168.05/.06/.16) | Persistent ordered state, no repeated provider POST | Record three synthetic shots; restart after intent and after a known acceptance; reuse completed shots and poll exact known requests. An ambiguous POST holds without automatic retry, including after restart. Counter proves zero network calls to Fal in the synthetic path. | Planned. |
 | **LV-04: Cancel and replace** (R168.07) | No new work after cancellation and no silent paid replacement | No later shot dispatches; preserve accepted requests, completed artifacts and charges. Replacement is possible only for a confirmed failure with a new quote and approval; successful shots are reused. | Planned. |
 | **LV-05: Assemble and publish** (R168.09/.10) | Isolated, deterministic, private export | Assemble a 60-second synthetic fixture in approved order with hard cuts and correct audio/silence. Verify duration, sync and playable MP4 against agreed tolerances; repeated assembly publishes at most one complete artifact. Failure publishes none. Assembly has no Fal key or provider calls. | Planned. |

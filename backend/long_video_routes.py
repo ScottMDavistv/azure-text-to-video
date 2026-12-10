@@ -1,21 +1,28 @@
-"""Additive Release 5.0 API. Exposes a non-persisted quote preview, not submission."""
+"""Additive Release 5.0 preview, exact owner approval and ledger-read API. No dispatch."""
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
+import re
 from uuid import UUID
 
 from azure.core.exceptions import AzureError
+from azure.identity import ManagedIdentityCredential
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
+from deadline_send import guarded_table_client
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
+from long_video_reservations import (
+    AdmissionRejected, approve, persist_quote, read_status, valid_digest,
+)
 from project_access import Actor
 from project_models import ProjectRole, ProjectStatus
 from project_store import get_membership_role, get_project
 from project_video_routes import verified_actor
-from storage import get_jobs_table_client
+from storage import JOBS_TABLE, STORAGE_ACCOUNT, get_jobs_table_client
 
 
 router = APIRouter(prefix="/projects", tags=["long-video"])
@@ -28,9 +35,10 @@ def _problem(status, code):
     return HTTPException(status, {"code": code}, headers=_NO_STORE)
 
 
-def _owner(project_id, authorization):
+def _owner(project_id, authorization, *, table=None):
     try:
-        table = get_jobs_table_client()
+        if table is None:
+            table = get_jobs_table_client()
         actor = verified_actor(table, authorization)
         if not isinstance(actor, Actor) or actor.authenticated is not True:
             raise _problem(403, "project_owner_required")
@@ -85,12 +93,12 @@ def _check_depth(raw):
                 raise ValueError("Unbalanced JSON")
 
 
-async def _read_plan(request):
+async def _read_plan(request, *, max_bytes=_MAX_REQUEST_BYTES):
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
         raise _problem(415, "json_required")
     raw = bytearray()
     async for chunk in request.stream():
-        if len(raw) + len(chunk) > _MAX_REQUEST_BYTES:
+        if len(raw) + len(chunk) > max_bytes:
             raise _problem(413, "plan_body_too_large")
         raw.extend(chunk)
     try:
@@ -123,3 +131,139 @@ async def quote_preview(project_id: UUID, request: Request):
             raise _problem(503, "quote_policy_unavailable") from None
         raise _problem(422, str(error)) from None
     return JSONResponse(quote.preview(), headers=_NO_STORE)
+
+
+def _reservation_gate(*, write):
+    if (os.getenv("ENABLE_V50_LONG_VIDEO_QUOTES") != "true"
+            or os.getenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS") != "true"):
+        raise _problem(404, "long_video_unavailable")
+    if write and os.getenv("STUDIO_INTAKE_PAUSED") != "false":
+        raise _problem(503, "studio_intake_paused")
+
+
+def _authorization(request):
+    values = request.headers.getlist("authorization")
+    if len(values) != 1:
+        raise _problem(401, "identity_required")
+    return values[0]
+
+
+@contextmanager
+def _reservation_table():
+    """Same table and identity as the API; no implicit account or dev credential."""
+    account = os.getenv("AZURE_STORAGE_ACCOUNT")
+    name = os.getenv("AZURE_JOBS_TABLE")
+    client_id = os.getenv("AZURE_CLIENT_ID")
+    try:
+        if (not account or account != STORAGE_ACCOUNT or not re.fullmatch(r"[a-z0-9]{3,24}", account)
+                or not name or name != JOBS_TABLE or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{2,62}", name)
+                or not client_id or not UUID(client_id).int or str(UUID(client_id)) != client_id):
+            raise ValueError
+    except ValueError:
+        raise _problem(503, "reservation_storage_unavailable") from None
+    with ManagedIdentityCredential(client_id=client_id) as credential:
+        with guarded_table_client(endpoint=f"https://{account}.table.core.windows.net",
+                                  table_name=name, credential=credential) as table:
+            yield table
+
+
+def _admission_error(error):
+    code = str(error)
+    for status, codes in (
+        (404, {"quote_not_found"}),
+        (413, {"stored_plan_too_large"}),
+        (422, {"invalid_quote_id", "quote_binding_invalid"}),
+        (409, {"quote_not_current", "quote_policy_or_snapshot_changed", "insufficient_budget",
+               "insufficient_paid_seconds", "reservation_contention"}),
+        (503, {"reservation_unconfirmed", "reservation_unavailable", "quote_storage_unavailable",
+               "stored_quote_invalid"}),
+    ):
+        if code in codes:
+            return _problem(status, code)
+    return _problem(503, "reservation_unavailable")
+
+
+def _limits():
+    try:
+        return QuoteLimits.from_env(os.environ)
+    except PlanRejected:
+        raise _problem(503, "quote_policy_unavailable") from None
+
+
+def _mint(project_id, authorization, body):
+    _reservation_gate(write=True)
+    try:
+        with _reservation_table() as table:
+            owner_id = _owner(project_id, authorization, table=table)
+            quote = make_quote(body, project_id=project_id, owner_id=owner_id,
+                               limits=_limits(), now=datetime.now(timezone.utc))
+            _reservation_gate(write=True)
+            persist_quote(table, quote)
+    except PlanRejected as error:
+        if str(error) in {"quote_binding_invalid", "quote_clock_invalid", "quote_policy_invalid"}:
+            raise _problem(503, "quote_policy_unavailable") from None
+        raise _problem(422, str(error)) from None
+    except AdmissionRejected as error:
+        raise _admission_error(error) from None
+    except AzureError:
+        raise _problem(503, "reservation_unavailable") from None
+    return {**quote.preview(), "state": "quoted"}
+
+
+def _approve(project_id, authorization, quote_id, digest):
+    _reservation_gate(write=True)
+    try:
+        with _reservation_table() as table:
+            owner_id = _owner(project_id, authorization, table=table)
+
+            def reauthorize():
+                _reservation_gate(write=True)
+                if _owner(project_id, authorization, table=table) != owner_id:
+                    raise _problem(403, "project_owner_required")
+
+            return approve(table, project=project_id, owner=owner_id, quote_id=quote_id,
+                           quote_digest=digest, limits=_limits(), reauthorize=reauthorize)
+    except AdmissionRejected as error:
+        raise _admission_error(error) from None
+    except AzureError:
+        raise _problem(503, "reservation_unavailable") from None
+
+
+def _status(project_id, authorization, quote_id):
+    _reservation_gate(write=False)
+    try:
+        with _reservation_table() as table:
+            owner_id = _owner(project_id, authorization, table=table)
+            return read_status(table, project=project_id, owner=owner_id, quote_id=quote_id)
+    except AdmissionRejected as error:
+        raise _admission_error(error) from None
+    except AzureError:
+        raise _problem(503, "reservation_unavailable") from None
+
+
+@router.post("/{project_id}/long-video/quotes", status_code=201)
+async def create_quote(project_id: UUID, request: Request):
+    _reservation_gate(write=True)
+    authorization = _authorization(request)
+    body = await _read_plan(request)
+    result = await run_in_threadpool(_mint, str(project_id), authorization, body)
+    return JSONResponse(result, status_code=201, headers=_NO_STORE)
+
+
+@router.post("/{project_id}/long-video/quotes/{quote_id}/approve")
+async def approve_quote(project_id: UUID, quote_id: UUID, request: Request):
+    _reservation_gate(write=True)
+    authorization = _authorization(request)
+    body = await _read_plan(request, max_bytes=1024)
+    if type(body) is not dict or set(body) != {"quote_digest"} or not valid_digest(body["quote_digest"]):
+        raise _problem(422, "quote_binding_invalid")
+    result = await run_in_threadpool(_approve, str(project_id), authorization, str(quote_id),
+                                     body["quote_digest"])
+    return JSONResponse(result, headers=_NO_STORE)
+
+
+@router.get("/{project_id}/long-video/quotes/{quote_id}")
+async def get_quote_status(project_id: UUID, quote_id: UUID, request: Request):
+    _reservation_gate(write=False)
+    result = await run_in_threadpool(_status, str(project_id), _authorization(request), str(quote_id))
+    return JSONResponse(result, headers=_NO_STORE)
