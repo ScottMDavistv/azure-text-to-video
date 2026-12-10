@@ -77,17 +77,17 @@ def test_l41_a_changed_but_settleable_event_on_a_verifier_read_is_named(monkeypa
     """Pre-review M1: the event changes on the verifier's read to one the evaluator would still settle
     (percent_discount 0 instead of null: a different digest and receipt ID): the hold names the change."""
     import copy
-    from test_one_clip_billing_source import prepared, source_for, captures, event
+    from test_one_clip_billing_source import prepared, source_for, captures, created_for, event
     from one_clip_receipts import settle_one_clip
     args, wire, bill, _ = prepared(monkeypatch, clip)
-    good = [event(wire.rid)]
+    good = [event(created_for(args), wire.rid)]
     moved = copy.deepcopy(good); moved[0]['percent_discount'] = 0
     src = source_for(args, wire.rid, good)
     calls = {'n': 0}
 
     def seq():
         calls['n'] += 1
-        return captures(wire.rid, moved if calls['n'] == 2 else good)
+        return captures(created_for(args), wire.rid, moved if calls['n'] == 2 else good)
     src.captures = seq
     bill['source'] = src
     before = copy.deepcopy(args['finance_table'].rows)
