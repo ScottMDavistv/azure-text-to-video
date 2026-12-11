@@ -83,10 +83,15 @@ Every role refuses to start unless all of these hold. Default configuration
   * per quote: before the first claim the worker writes a create-only
     `long-provider-binding:<quote>` row. Every later poll, drain and settlement must
     match it, or it holds with `provider_mode_mismatch`.
-* paid cutoff at dispatch: a Fal send must start at least 45 s before
-  `V50_LONG_VIDEO_NOT_AFTER` (the client's 30 s request bound plus margin). It is
-  checked immediately before the send, after every slower check. A late shot holds as
-  `paid_window_closed_before_send`; its intent stays held and is never sent.
+* paid cutoff, two checks:
+  * Before the claim: a shot is not claimed unless the claim window (30 s) plus the
+    send margin (45 s) still fits before `V50_LONG_VIDEO_NOT_AFTER`. Otherwise it holds
+    `paid_window_closing` with no intent written, so cancel can still release the slot.
+  * At dispatch: the send must start at least 45 s before the cutoff. This bounds when
+    a send begins, not when Fal's side finishes. A shot held here as
+    `paid_window_closed_before_send` keeps an intent that is never sent.
+* `provider` is a required template parameter with no default. Every redeploy must
+  name the ledger it targets.
 * drain mode (worker only): `V50_LONG_VIDEO_DRAIN=true` polls already-accepted
   shots to their terminal record and never admits a new shot. It refuses the paid
   flag and needs no permit window, so it works after the window ends. It still
@@ -142,15 +147,15 @@ configuration is incomplete, or when any provider/vault/role variable is present
      `guardPassed=false` nothing was changed and an existing stack keeps its old
      settings. Proceed only if all of these match the approved values:
      ```bash
-     az containerapp show -g <rg> -n ca-lv-api-<runId> \
-       --query "properties.template.containers[0].{args:args,env:env[?starts_with(name,'ENABLE_V50')||name=='STUDIO_INTAKE_PAUSED']}"
-     for r in worker settlement assembly; do
-       az containerapp job show -g <rg> -n job-lv-$r-<runId> \
-         --query "properties.template.containers[0].{args:args,env:env[?starts_with(name,'ENABLE_V50')||starts_with(name,'V50_LONG_VIDEO_P')||name=='STUDIO_INTAKE_PAUSED']}"
-     done
+     Q="properties.template.containers[0].{image:image,args:args,env:env[?starts_with(name,'ENABLE_V50')||starts_with(name,'V50_LONG_VIDEO_P')||name=='STUDIO_INTAKE_PAUSED'||name=='AZURE_JOBS_TABLE']}"
+     az containerapp show -g <rg> -n ca-lv-api-<runId> --query "$Q"
+     for r in worker settlement assembly; do az containerapp job show -g <rg> -n job-lv-$r-<runId> --query "$Q"; done
      ```
-     Check the API args include `--no-access-log` and the image digests are the
-     recorded ones.
+     Check all of these against the approved values:
+     * the image digests;
+     * `AZURE_JOBS_TABLE` is the intended ledger (`LvJobsS…` or `LvJobsF…`) on every
+       app and job;
+     * the API args include `--no-access-log`.
    * `registryPushIp` takes one public IPv4 address (no CIDR). Never re-run phase 1
      with a push IP once phase 2 is deployed: an incremental deployment would reopen
      the registry while the apps run. To update images later, run a new phase-1
@@ -158,30 +163,50 @@ configuration is incomplete, or when any provider/vault/role variable is present
      any run.
    * The ABAC blob-path conditions have not been accepted by Azure yet. What-if
      and apply validate them; if Azure rejects the grammar, stop.
-4a. **Private test client.** The API has internal ingress only. Phase 2 with
-   `clientEnabled=true` adds `job-lv-client-<runId>` (worker image,
-   `long_video_client.py`). It has its own identity with AcrPull only: no storage,
-   table or vault access. It sends fixed synthetic prompts and prints fixed keys only.
-   * **Token:** an owner access token for the existing 4.6 API audience, from the
-     owner's normal 4.6 Studio sign-in. No registration or audience change. The exact
-     capture method needs your approval at G3. The token lives about 1 hour and is
-     never a template value. For each call:
-     ```bash
-     az containerapp job secret set -g <rg> -n job-lv-client-<runId> --secrets owner-token=<token>
-     az containerapp job start -g <rg> -n job-lv-client-<runId> \
-       --env-vars LV_OWNER_TOKEN=secretref:owner-token \
-       --args long_video_client.py mint            # or preview|approve|status|cancel|cancel-status|export-head
-     az containerapp job secret remove -g <rg> -n job-lv-client-<runId> --secret-names owner-token
-     ```
-5. **Owner setup** in this stack's mode-specific jobs table (`LvJobsS<runId>` for synthetic):
-   * Map the owner's Entra identity with the existing administrator-approved
-     onboarding (`restricted_onboarding_cli.py` / `first_user_onboarding.py`). The
-     onboarding writes the `project-oidc-users` mapping (issuer and subject digest →
-     internal user ID), the project, and that user's `OWNER` membership.
-   * Use a dedicated test project that is never used for a paid run.
-   * Provision the finance limits (project, `global:fal`, project duration) with
-     `provision_limit`. Never write finance rows by hand.
-   * A Fal-mode stack (`LvJobsF…`) needs its own onboarding and limits.
+4a. **One-off jobs and tokens.** Two optional phase-2 jobs run inside the private
+   environment (`clientEnabled=true`, `setupEnabled=true`):
+   * `job-lv-client-<runId>`: `long_video_client.py`. AcrPull only: no storage, table
+     or vault access. Fixed synthetic prompts; fixed output keys.
+   * `job-lv-setup-<runId>`: `long_video_stack_setup.py`. AcrPull plus Table Data
+     Contributor on THIS stack's jobs table only. It refuses the production 4.6 account
+     and table by name and shape.
+
+   Each job's action comes from a template parameter (`clientArgs` / `setupArgs`), set
+   by redeploying phase 2. The start itself uses no overrides. Whether
+   `az containerapp job start --args/--env-vars` overrides behave as wanted is
+   unverified, so this runbook doesn't rely on them.
+
+   Tokens go into placeholder job secrets (`unset`) just before one start, and are
+   reset straight after. Every redeploy also resets them. Keep tokens out of shell
+   history:
+   ```bash
+   read -rs LV_TOKEN            # paste; not echoed, not in history
+   az containerapp job secret set -g <rg> -n job-lv-client-<runId> --secrets owner-token="$LV_TOKEN"; unset LV_TOKEN
+   az containerapp job start      -g <rg> -n job-lv-client-<runId>
+   az containerapp job secret set -g <rg> -n job-lv-client-<runId> --secrets owner-token=unset
+   ```
+   * The value briefly appears in that local `az` process's arguments; run it from the
+     trusted operator workstation only.
+   * Tokens are access tokens for the existing 4.6 API audience, captured from normal
+     4.6 Studio sign-ins. No registration or audience change. The capture method is
+     approved at G3.
+5. **Owner and limits, in this stack only** (all via `job-lv-setup-<runId>`; never
+   the 4.6 CLIs, which are bound to the production table):
+   1. `setupArgs=[…, 'enroll-propose', '--enrollment', E, '--project-name', N]`,
+      with admin A's token as `admin-token` and the owner's as `owner-token`.
+   2. `setupArgs=[…, 'enroll-approve', '--enrollment', E]`, with admin B's token as
+      `admin-token`.
+   3. `setupArgs=[…, 'enroll-execute', '--enrollment', E]`, with the operator's token as
+      `admin-token` and the owner's as `owner-token`.
+
+   This is the existing two-person enrollment (`restricted_onboarding.py`). It writes
+   the `project-oidc-users` mapping, the project and the owner's `OWNER` membership.
+   `adminDigests` lists at least two allowed administrator digests.
+
+   4. `setupArgs=[…, 'limits', '--project', P, '--cents', '600', '--seconds', '60']`.
+      This is create-only: existing rows are never overwritten, only checked.
+   5. Use a dedicated test project, never one used for a paid run. A Fal-mode ledger
+      (`LvJobsF…`) needs its own enrollment and limits.
 6. Vault secrets for a paid run only: created separately (GATE G5) with the
    shortest expiry, then granted per secret with
    `infra/studio-fal-vault-access.bicep` (render principal → `fal-render`;

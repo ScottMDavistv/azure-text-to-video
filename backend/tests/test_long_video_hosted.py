@@ -730,7 +730,7 @@ def test_real_stderr_events_from_all_three_roles_under_containment():
         assert expected in services, expected
     assert len({e["job_id"] for e in events}) == 1 and None not in {e["job_id"] for e in events}
     blob = done.stdout + done.stderr
-    for secret in (PROMPT, BRIEF, "fal.", "Traceback", "ffmpeg", "blob.core.windows.net", "long-videos/"):
+    for secret in (PROMPT, BRIEF, "fal.", "Traceback", "ffmpeg", "blob.core.windows.net", "long-videos/", "NOISE"):
         assert secret not in blob, secret
 
 
@@ -824,20 +824,39 @@ def _fal_cfg(w, not_after):
     return hosted.role_config("worker", env), env
 
 
-def test_paid_cutoff_is_enforced_at_dispatch(world):
+def test_paid_cutoff_refuses_claim_near_the_window_end(world):
     w = world
     approve(w)
-    real_now = worker.utc_now()
-    cutoff = (real_now + timedelta(minutes=30)).replace(microsecond=0)
+    cutoff = (worker.utc_now() + timedelta(minutes=30)).replace(microsecond=0)
     cfg, env = _fal_cfg(w, cutoff)
     fal = RecordingFal()
-    # Every earlier check passes (clock < cutoff), but too little time is left to send.
-    late = lambda: cutoff - timedelta(seconds=40)  # noqa: E731
-    out = worker.worker_step(cfg, w.jobs, w.sources, w.container, fal, clock=late, env=env)
+    late = lambda: cutoff - timedelta(seconds=60)  # noqa: E731  (< 30 s window + 45 s margin)
+    for _ in range(2):
+        out = worker.worker_step(cfg, w.jobs, w.sources, w.container, fal, clock=late, env=env)
+        assert out["reason"] == "paid_window_closing" and fal.sent == 0
+    # No intent was written, so the slot is not stranded and cancel can release it.
+    assert not any(k[1].startswith("long-active-attempt:") for k in w.jobs.rows)
+    done = cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=w.quote["quote_id"],
+                                        may_cancel=lambda *a: True, deadline=worker.utc_now() + timedelta(seconds=20))
+    assert done["released_cents"] == 600
+
+
+def test_paid_cutoff_is_enforced_again_at_dispatch(world, monkeypatch):
+    w = world
+    approve(w)
+    cutoff = (worker.utc_now() + timedelta(minutes=30)).replace(microsecond=0)
+    cfg, env = _fal_cfg(w, cutoff)
+    fal = RecordingFal()
+    now = {"t": cutoff - timedelta(minutes=10)}
+    real_claim = journal.claim_original
+
+    def slow_claim(*a, **k):
+        out = real_claim(*a, **k)
+        now["t"] = cutoff - timedelta(seconds=40)   # the claim and rechecks ran long
+        return out
+    monkeypatch.setattr(journal, "claim_original", slow_claim)
+    out = worker.worker_step(cfg, w.jobs, w.sources, w.container, fal, clock=lambda: now["t"], env=env)
     assert out["reason"] == "paid_window_closed_before_send" and fal.sent == 0
-    # The intent stays held (never a send permit); no second chance at the cutoff edge.
-    again = worker.worker_step(cfg, w.jobs, w.sources, w.container, fal, clock=late, env=env)
-    assert again["reason"] == "submit_outcome_unknown" and fal.sent == 0
 
 
 def test_provider_mode_is_bound_to_the_quote_and_its_attempts(world):
@@ -901,3 +920,65 @@ def test_paused_intake_refuses_every_long_video_write(world, monkeypatch):
     for path in ("/quote", "/quotes"):
         r = w.client.post(root + path, json=plan(), headers=OWNER_H)
         assert (r.status_code, r.json()["detail"]["code"]) == (503, "studio_intake_paused"), path
+
+
+# --------------------------------------------------------------------------
+# Stack-scoped owner and limit setup (review H1)
+# --------------------------------------------------------------------------
+
+def _setup_env(**more):
+    env = {"AZURE_STORAGE_ACCOUNT": "stlv0123456789ab", "AZURE_JOBS_TABLE": "LvJobsS0123456789ab",
+           "AZURE_CLIENT_ID": str(UUID(int=0x5E7)), "ENABLE_V50_LONG_VIDEO_SETUP": "true",
+           "PROJECT_OIDC_ISSUER": "https://login.microsoftonline.com/t/v2.0",
+           "PROJECT_OIDC_JWKS_URL": "https://login.microsoftonline.com/t/discovery/v2.0/keys",
+           "PROJECT_OIDC_AUDIENCE": str(UUID(int=0xA0D))}
+    env.update(more)
+    return {k: v for k, v in env.items() if v is not None}
+
+
+@pytest.mark.parametrize("more,code", [
+    ({"AZURE_STORAGE_ACCOUNT": "sttextvideo1794671698", "AZURE_JOBS_TABLE": "VideoJobs"}, "production_target_refused"),
+    ({"AZURE_JOBS_TABLE": "VideoJobs"}, "stack_target_invalid"),
+    ({"AZURE_JOBS_TABLE": "LvJobsSffffffffffff"}, "stack_target_invalid"),
+    ({"ENABLE_V50_LONG_VIDEO_SETUP": None}, "setup_disabled"),
+    ({"PROJECT_OIDC_AUDIENCE": None}, "oidc_configuration_missing"),
+])
+def test_stack_setup_refuses_production_and_foreign_targets(more, code):
+    import long_video_stack_setup as setup
+    with pytest.raises(setup.SetupRefused, match=f"^{code}$"):
+        setup.target(_setup_env(**more))
+
+
+def test_stack_setup_limits_are_create_only_and_idempotent():
+    import long_video_stack_setup as setup
+    from types import SimpleNamespace
+    t = MemTable()
+    args = SimpleNamespace(project=PROJECT, cents=600, seconds=60)
+    assert setup.run("limits", args, env=_setup_env(), table=t)["rows"] == ["created"] * 3
+    assert money(t) == (0, 0, 0, 0) and t.finance(scope_key())["ceilingCents"] == 600
+    assert t.finance(duration_key(PROJECT))["ceilingSeconds"] == 60
+    t.rows[("render-finance-v1", scope_key())]["reservedCents"] = 100
+    assert setup.run("limits", SimpleNamespace(project=PROJECT, cents=999, seconds=99),
+                     env=_setup_env(), table=t)["rows"] == ["existing"] * 3
+    assert t.finance(scope_key())["ceilingCents"] == 600          # never overwritten
+
+
+def test_stack_setup_enrollment_reuses_two_person_flow_on_the_stack_table(monkeypatch):
+    import long_video_stack_setup as setup
+    import restricted_onboarding as onboarding
+    from types import SimpleNamespace
+    seen = []
+    for name in ("propose_enrollment", "approve_enrollment", "execute_enrollment"):
+        monkeypatch.setattr(onboarding, name, lambda table, _n=name, **kw: seen.append((_n, table, kw)) or {"state": _n})
+    t = MemTable()
+    env = _setup_env(LV_ADMIN_DIGESTS="a" * 64 + "," + "b" * 64, LV_ADMIN_TOKEN="admin-token-value-0001",
+                     LV_OWNER_TOKEN="owner-token-value-00001")
+    enrollment = str(UUID(int=0xE1))
+    for action in ("enroll-propose", "enroll-approve", "enroll-execute"):
+        out = setup.run(action, SimpleNamespace(enrollment=enrollment, project_name="LV test"), env=env, table=t)
+        assert "token" not in json.dumps(out)
+    assert [n for n, _, _ in seen] == ["propose_enrollment", "approve_enrollment", "execute_enrollment"]
+    assert all(tbl is t and kw["allowed_admin_digests"] == frozenset({"a" * 64, "b" * 64}) for _, tbl, kw in seen)
+    with pytest.raises(setup.SetupRefused, match="^admin_policy_invalid$"):
+        setup.run("enroll-approve", SimpleNamespace(enrollment=enrollment), table=t,
+                  env=_setup_env(LV_ADMIN_DIGESTS="a" * 64, LV_ADMIN_TOKEN="admin-token-value-0001"))

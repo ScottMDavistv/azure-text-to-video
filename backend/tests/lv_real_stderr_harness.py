@@ -21,7 +21,26 @@ from test_long_video_hosted import (  # noqa: E402
 )
 
 
+def _noisy_media():
+    """Inside a real step: every kind of console noise a dependency could make."""
+    import logging
+    import warnings
+    import long_video_providers as providers
+    real = providers.synthetic_media
+
+    def noisy(*a, **k):
+        print("NOISE-STDOUT print")
+        sys.stderr.write("NOISE-STDERR write\n")
+        logging.getLogger("azure.core").error("NOISE-LOGGING error")
+        warnings.warn("NOISE-WARNING")
+        os.write(1, b"NOISE-FD1\n")
+        os.write(2, b"NOISE-FD2\n")
+        return real(*a, **k)
+    providers.synthetic_media = noisy
+
+
 def main():
+    _noisy_media()
     jobs, sources = seeded_table(), MemTable()
     container = MemContainer(TARGET, Path(tempfile.mkdtemp(prefix="lv-stderr-")))
     limits = QuoteLimits(60, 6, 1, 600)
@@ -37,7 +56,6 @@ def main():
     for role in ("worker", "settlement", "assembly"):
         env = {**w.role_env(role), "STUDIO_JOB_TIMELINE": "stderr"}
         worker.contained_run(role, env=env, ports=ports[role], budget_s=300, poll_s=0, sleep=lambda _s: None)
-    # Deliberately noisy after the runs: none of this may be mistaken for an event.
     return 0
 
 

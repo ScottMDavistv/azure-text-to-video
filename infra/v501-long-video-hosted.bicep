@@ -27,6 +27,14 @@ param expectedResourceGroupId string
 param expectedTenantId string
 @description('Optional one-off private test client job (no storage or vault access). The owner token is set as a job secret just before one start.')
 param clientEnabled bool = false
+@description('Fixed arguments for the next client start, e.g. [\'long_video_client.py\', \'mint\'].')
+param clientArgs array = ['long_video_client.py', '--check']
+@description('Optional one-off stack setup job: owner enrollment (existing two-person flow) and create-only limits, in THIS stack table only.')
+param setupEnabled bool = false
+@description('Fixed arguments for the next setup start, e.g. [\'long_video_stack_setup.py\', \'limits\', \'--project\', \'<id>\', \'--cents\', \'600\', \'--seconds\', \'60\'].')
+param setupArgs array = ['long_video_stack_setup.py', '--check']
+@description('Two or more allowed administrator identity digests (comma-separated) for stack enrollment.')
+param adminDigests string = ''
 @description('Digest-pinned API image in this stack\'s registry: <acr>.azurecr.io/v501/api@sha256:<64 hex>.')
 param apiImage string
 @description('Digest-pinned worker image (worker, settlement and assembly roles).')
@@ -41,8 +49,9 @@ param longVideoApiEnabled bool = false
 @description('Role to arm for --run. none keeps every job at --check.')
 @allowed(['none', 'worker', 'settlement', 'assembly'])
 param armedRole string = 'none'
+@description('Required on every deployment, no default: names the ledger (table names) every role uses, so a redeploy can never silently switch synthetic and Fal ledgers.')
 @allowed(['synthetic', 'fal'])
-param provider string = 'synthetic'
+param provider string
 param projectId string = ''
 param ownerId string = ''
 param quoteId string = ''
@@ -519,9 +528,11 @@ resource clientJob 'Microsoft.App/jobs@2024-03-01' = if (runtime && clientEnable
       replicaRetryLimit: 0
       replicaTimeout: 300
       registries: [{ server: registryServer, identity: clientIdentity.id }]
-      // The owner token is added with `az containerapp job secret set` just before one
-      // start and removed right after; it is never a template value or parameter.
-      secrets: []
+      // Placeholder only. The owner token replaces it with `az containerapp job secret set`
+      // just before one start and is reset to the placeholder right after. Every
+      // redeploy also resets it. The client refuses the placeholder.
+      #disable-next-line use-secure-value-for-secure-inputs
+      secrets: [{ name: 'owner-token', value: 'unset' }] // non-credential placeholder
     }
     template: {
       containers: [
@@ -529,11 +540,75 @@ resource clientJob 'Microsoft.App/jobs@2024-03-01' = if (runtime && clientEnable
           name: 'long-video-client'
           image: workerImage
           command: ['python']
-          args: ['long_video_client.py', '--check']
+          args: clientArgs
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
           env: [
             { name: 'LV_API_BASE', value: 'https://${api.properties.configuration.ingress.fqdn}' }
             { name: 'V50_LONG_VIDEO_PROJECT_ID', value: projectId }
+            { name: 'LV_OWNER_TOKEN', secretRef: 'owner-token' }
+          ]
+        }
+      ]
+    }
+  }
+}
+
+resource setupIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (inPlan && setupEnabled) {
+  name: 'id-lv-setup-${runId}'
+  location: location
+  tags: tags
+}
+
+// Setup writes only this stack's mode-specific jobs table (enrollment rows and limits).
+resource setupPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (inPlan && setupEnabled) {
+  name: guid(registry.id, 'setup', acrPull)
+  scope: registry
+  properties: { principalId: setupIdentity.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: acrPull }
+}
+resource setupTable 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (inPlan && setupEnabled) {
+  name: guid(storage::tableService::jobs.id, 'setup', tableContributor)
+  scope: storage::tableService::jobs
+  properties: { principalId: setupIdentity.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: tableContributor }
+}
+
+resource setupJob 'Microsoft.App/jobs@2024-03-01' = if (runtime && setupEnabled) {
+  name: 'job-lv-setup-${runId}'
+  location: location
+  tags: union(tags, { role: 'setup' })
+  dependsOn: [setupPull, setupTable]
+  identity: { type: 'UserAssigned', userAssignedIdentities: { '${setupIdentity.id}': {} } }
+  properties: {
+    environmentId: cae.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      triggerType: 'Manual'
+      manualTriggerConfig: { parallelism: 1, replicaCompletionCount: 1 }
+      replicaRetryLimit: 0
+      replicaTimeout: 300
+      registries: [{ server: registryServer, identity: setupIdentity.id }]
+      // Placeholders, replaced per start with `az containerapp job secret set` and reset after.
+      #disable-next-line use-secure-value-for-secure-inputs
+      secrets: [{ name: 'admin-token', value: 'unset' }, { name: 'owner-token', value: 'unset' }] // placeholders
+    }
+    template: {
+      containers: [
+        {
+          name: 'long-video-setup'
+          image: workerImage
+          command: ['python']
+          args: setupArgs
+          resources: { cpu: json('0.25'), memory: '0.5Gi' }
+          env: [
+            { name: 'ENABLE_V50_LONG_VIDEO_SETUP', value: 'true' }
+            { name: 'AZURE_CLIENT_ID', value: setupIdentity.properties.clientId }
+            { name: 'AZURE_STORAGE_ACCOUNT', value: storageName }
+            { name: 'AZURE_JOBS_TABLE', value: jobsTable }
+            { name: 'PROJECT_OIDC_ISSUER', value: '${environment().authentication.loginEndpoint}${entraTenantId}/v2.0' }
+            { name: 'PROJECT_OIDC_JWKS_URL', value: '${environment().authentication.loginEndpoint}${entraTenantId}/discovery/v2.0/keys' }
+            { name: 'PROJECT_OIDC_AUDIENCE', value: apiClientId }
+            { name: 'LV_ADMIN_DIGESTS', value: adminDigests }
+            { name: 'LV_ADMIN_TOKEN', secretRef: 'admin-token' }
+            { name: 'LV_OWNER_TOKEN', secretRef: 'owner-token' }
           ]
         }
       ]

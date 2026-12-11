@@ -26,7 +26,10 @@ def arm(tmp_path_factory):
 def test_defaults_are_dark(arm):
     p = arm["parameters"]
     assert (p["intakePaused"]["defaultValue"], p["longVideoApiEnabled"]["defaultValue"],
-            p["armedRole"]["defaultValue"], p["provider"]["defaultValue"]) == (True, False, "none", "synthetic")
+            p["armedRole"]["defaultValue"]) == (True, False, "none")
+    # No default: every deployment must name its ledger, so a redeploy can't switch it silently.
+    assert "defaultValue" not in p["provider"]
+    assert (p["clientEnabled"]["defaultValue"], p["setupEnabled"]["defaultValue"]) == (False, False)
     assert p["approvedCents"]["defaultValue"] == 0 and p["notAfterUtc"]["defaultValue"] == ""
 
 
@@ -117,10 +120,26 @@ def test_api_access_log_off_and_mode_specific_tables(arm):
 def test_client_job_is_optional_and_has_no_data_access(arm):
     assert arm["parameters"]["clientEnabled"]["defaultValue"] is False
     job = arm["resources"]["clientJob"]
-    assert job["properties"]["configuration"]["secrets"] == []
-    assert job["properties"]["template"]["containers"][0]["args"] == ["long_video_client.py", "--check"]
+    assert job["properties"]["configuration"]["secrets"] == [{"name": "owner-token", "value": "unset"}]
+    assert arm["parameters"]["clientArgs"]["defaultValue"] == ["long_video_client.py", "--check"]
     to_client = [k for k, r in arm["resources"].items()
                  if r.get("type") == "Microsoft.Authorization/roleAssignments"
                  and "clientIdentity" in json.dumps(r["properties"]["principalId"])]
     assert to_client == ["clientPull"]                    # image pull only
     assert "acrPull" in json.dumps(arm["resources"]["clientPull"]["properties"]["roleDefinitionId"])
+
+
+def test_setup_job_writes_only_this_stack_table(arm):
+    r = arm["resources"]
+    grants = [k for k, v in r.items() if v.get("type") == "Microsoft.Authorization/roleAssignments"
+              and "setupIdentity" in json.dumps(v["properties"]["principalId"])]
+    assert sorted(grants) == ["setupPull", "setupTable"]
+    assert r["setupTable"]["scope"] == ("[resourceId('Microsoft.Storage/storageAccounts/tableServices/tables', "
+                                        "variables('storageName'), 'default', variables('jobsTable'))]")
+    assert "tableContributor" in json.dumps(r["setupTable"]["properties"]["roleDefinitionId"])
+    secrets = r["setupJob"]["properties"]["configuration"]["secrets"]
+    assert {x["value"] for x in secrets} == {"unset"}
+    env = {e["name"]: e for e in r["setupJob"]["properties"]["template"]["containers"][0]["env"]}
+    assert env["LV_ADMIN_TOKEN"]["secretRef"] == "admin-token" and "value" not in env["LV_ADMIN_TOKEN"]
+    assert "jobsTable" in json.dumps(env["AZURE_JOBS_TABLE"])
+    assert arm["parameters"]["setupArgs"]["defaultValue"] == ["long_video_stack_setup.py", "--check"]

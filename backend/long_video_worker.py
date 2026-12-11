@@ -41,8 +41,9 @@ from long_video_providers import ProviderHeld, compose_prompt
 
 
 _WINDOW = timedelta(seconds=30)
-# A paid send must start at least this long before the permit cutoff: the Fal
-# client's own request bound (30 s) plus margin, so no send can outlive the window.
+# A paid send must START at least this long before the permit cutoff (the Fal
+# client's 30 s request timeout plus margin). This bounds when a send may begin,
+# not when the remote side finishes: connect/read timeouts apply separately.
 _SEND_MARGIN = timedelta(seconds=45)
 _SERVICES = {"worker": "long-video-worker", "settlement": "long-video-settlement",
              "assembly": "long-video-assembly"}
@@ -138,6 +139,11 @@ def _admit(cfg, jobs, q, position, provider, *, clock, env):
     if not check(b.project_id, b.owner_id, b.quote_id, position):
         timeline.mark("worker", "held", reason="intake_paused" if not intake_open(env) else "unauthorized")
         return _held("admission_refused", position=position)
+    # Never claim a shot that could not be sent in time: the claim's own window
+    # plus the dispatch margin must still fit before the paid cutoff.
+    if cfg.not_after is not None and not clock() + _WINDOW + _SEND_MARGIN <= cfg.not_after:
+        timeline.mark("worker", "held", reason="refused")
+        return _held("paid_window_closing", position=position)
     try:
         prompt = compose_prompt(q, position)
         hosted.provider_binding(jobs, cfg, create=True)
@@ -256,7 +262,8 @@ def settlement_step(cfg, jobs, evidence, *, clock=utc_now):
     q = approved_quote(jobs, cfg)
     b = cfg.binding
     # Synthetic evidence can never settle a Fal-bound quote, nor the reverse.
-    if _position_view(jobs, cfg, 1)[5] is not None:
+    # Checked whenever any binding or attempt exists.
+    if _position_view(jobs, cfg, 1)[5] is not None or hosted.provider_binding_exists(jobs, cfg):
         hosted.provider_binding(jobs, cfg, create=False)
     settled = released = 0
     blocked = False

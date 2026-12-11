@@ -326,6 +326,15 @@ def _provider_row(cfg):
             "quoteId": b.quote_id, "quoteDigest": b.quote_digest, "provider": cfg.provider}
 
 
+def provider_binding_exists(jobs, cfg):
+    row = _provider_row(cfg)
+    try:
+        jobs.get_entity(partition_key=row["PartitionKey"], row_key=row["RowKey"])
+        return True
+    except ResourceNotFoundError:
+        return False
+
+
 def provider_binding(jobs, cfg, *, create):
     """Synthetic and Fal never share a quote. The worker binds the mode create-only
     before the first claim; every later worker, drain and settlement must match it."""
