@@ -35,9 +35,9 @@ build() {
     local role="$1" image="$2" recipe="$3"
     docker build "${offline_wheels[@]}" --platform linux/amd64 --iidfile "$out/$role.iid" -f "$context/$recipe" -t "$image" "$context" \
         2>&1 | tee "$out/$role-build.log"
-    docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .Config.User}}' "$image" \
+    docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$image" \
         | tee "$out/$role-image.txt"
-    grep -q '^sha256:.* linux/amd64 ' "$out/$role-image.txt"
+    grep -q '^sha256:.* linux/amd64$' "$out/$role-image.txt"
     [[ "$(cut -d ' ' -f1 "$out/$role-image.txt")" == "$(cat "$out/$role.iid")" ]]
 }
 
