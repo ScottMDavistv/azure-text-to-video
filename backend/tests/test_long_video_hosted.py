@@ -982,3 +982,19 @@ def test_stack_setup_enrollment_reuses_two_person_flow_on_the_stack_table(monkey
     with pytest.raises(setup.SetupRefused, match="^admin_policy_invalid$"):
         setup.run("enroll-approve", SimpleNamespace(enrollment=enrollment), table=t,
                   env=_setup_env(LV_ADMIN_DIGESTS="a" * 64, LV_ADMIN_TOKEN="admin-token-value-0001"))
+
+
+def test_paid_claim_deadline_ends_before_send_margin(world, monkeypatch):
+    w = world
+    approve(w)
+    cutoff = (worker.utc_now() + timedelta(minutes=30)).replace(microsecond=0)
+    cfg, env = _fal_cfg(w, cutoff)
+    seen = {}
+
+    def capture(*a, **k):
+        seen["deadline"] = k["deadline"]
+        raise journal.AttemptHeld("attempt_write_unconfirmed")
+    monkeypatch.setattr(journal, "claim_original", capture)
+    worker.worker_step(cfg, w.jobs, w.sources, w.container, RecordingFal(),
+                       clock=lambda: cutoff - timedelta(seconds=80), env=env)
+    assert seen["deadline"] == cutoff - worker._SEND_MARGIN - worker._RECHECK

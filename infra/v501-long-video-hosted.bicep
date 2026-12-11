@@ -27,12 +27,12 @@ param expectedResourceGroupId string
 param expectedTenantId string
 @description('Optional one-off private test client job (no storage or vault access). The owner token is set as a job secret just before one start.')
 param clientEnabled bool = false
-@description('Fixed arguments for the next client start, e.g. [\'long_video_client.py\', \'mint\'].')
-param clientArgs array = ['long_video_client.py', '--check']
+@description('Arguments for the next client start, after the pinned script, e.g. [\'mint\'].')
+param clientArgs array = ['--check']
 @description('Optional one-off stack setup job: owner enrollment (existing two-person flow) and create-only limits, in THIS stack table only.')
 param setupEnabled bool = false
-@description('Fixed arguments for the next setup start, e.g. [\'long_video_stack_setup.py\', \'limits\', \'--project\', \'<id>\', \'--cents\', \'600\', \'--seconds\', \'60\'].')
-param setupArgs array = ['long_video_stack_setup.py', '--check']
+@description('Arguments for the next setup start, after the pinned script, e.g. [\'limits\', \'--project\', \'<id>\', \'--cents\', \'600\', \'--seconds\', \'60\'].')
+param setupArgs array = ['--check']
 @description('Two or more allowed administrator identity digests (comma-separated) for stack enrollment.')
 param adminDigests string = ''
 @description('Digest-pinned API image in this stack\'s registry: <acr>.azurecr.io/v501/api@sha256:<64 hex>.')
@@ -540,7 +540,7 @@ resource clientJob 'Microsoft.App/jobs@2024-03-01' = if (runtime && clientEnable
           name: 'long-video-client'
           image: workerImage
           command: ['python']
-          args: clientArgs
+          args: concat(['long_video_client.py'], clientArgs)   // script pinned
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
           env: [
             { name: 'LV_API_BASE', value: 'https://${api.properties.configuration.ingress.fqdn}' }
@@ -596,7 +596,7 @@ resource setupJob 'Microsoft.App/jobs@2024-03-01' = if (runtime && setupEnabled)
           name: 'long-video-setup'
           image: workerImage
           command: ['python']
-          args: setupArgs
+          args: concat(['long_video_stack_setup.py'], setupArgs)   // script pinned
           resources: { cpu: json('0.25'), memory: '0.5Gi' }
           env: [
             { name: 'ENABLE_V50_LONG_VIDEO_SETUP', value: 'true' }

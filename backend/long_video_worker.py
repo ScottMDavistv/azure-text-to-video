@@ -45,6 +45,8 @@ _WINDOW = timedelta(seconds=30)
 # client's 30 s request timeout plus margin). This bounds when a send may begin,
 # not when the remote side finishes: connect/read timeouts apply separately.
 _SEND_MARGIN = timedelta(seconds=45)
+# Budget for the post-claim rechecks (parent hold, journal and owner reads) before dispatch.
+_RECHECK = timedelta(seconds=15)
 _SERVICES = {"worker": "long-video-worker", "settlement": "long-video-settlement",
              "assembly": "long-video-assembly"}
 
@@ -139,11 +141,6 @@ def _admit(cfg, jobs, q, position, provider, *, clock, env):
     if not check(b.project_id, b.owner_id, b.quote_id, position):
         timeline.mark("worker", "held", reason="intake_paused" if not intake_open(env) else "unauthorized")
         return _held("admission_refused", position=position)
-    # Never claim a shot that could not be sent in time: the claim's own window
-    # plus the dispatch margin must still fit before the paid cutoff.
-    if cfg.not_after is not None and not clock() + _WINDOW + _SEND_MARGIN <= cfg.not_after:
-        timeline.mark("worker", "held", reason="refused")
-        return _held("paid_window_closing", position=position)
     try:
         prompt = compose_prompt(q, position)
         hosted.provider_binding(jobs, cfg, create=True)
@@ -153,9 +150,17 @@ def _admit(cfg, jobs, q, position, provider, *, clock, env):
     except HostedHeld as error:
         timeline.mark("worker", "held", reason="configuration")
         return _held(str(error), position=position)
+    # Never claim a shot that could not be sent in time. Checked immediately before
+    # the claim, and the claim's own write deadline ends before the send margin.
+    deadline = clock() + _WINDOW
+    if cfg.not_after is not None:
+        deadline = min(deadline, cfg.not_after - _SEND_MARGIN - _RECHECK)
+        if deadline - clock() < timedelta(seconds=5):
+            timeline.mark("worker", "held", reason="refused")
+            return _held("paid_window_closing", position=position)
     try:
         claimed = journal.claim_original(jobs, project=b.project_id, owner=b.owner_id, quote_id=b.quote_id,
-                                         position=position, deadline=clock() + _WINDOW,
+                                         position=position, deadline=deadline,
                                          may_claim=check, clock=clock)
     except AttemptHeld as error:
         # A claim whose acknowledgment was lost reads back as an intent on the

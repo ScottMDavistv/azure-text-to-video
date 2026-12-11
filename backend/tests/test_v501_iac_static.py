@@ -121,7 +121,9 @@ def test_client_job_is_optional_and_has_no_data_access(arm):
     assert arm["parameters"]["clientEnabled"]["defaultValue"] is False
     job = arm["resources"]["clientJob"]
     assert job["properties"]["configuration"]["secrets"] == [{"name": "owner-token", "value": "unset"}]
-    assert arm["parameters"]["clientArgs"]["defaultValue"] == ["long_video_client.py", "--check"]
+    assert arm["parameters"]["clientArgs"]["defaultValue"] == ["--check"]
+    assert "concat(createArray('long_video_client.py'), parameters('clientArgs'))" in json.dumps(
+        job["properties"]["template"]["containers"][0]["args"])
     to_client = [k for k, r in arm["resources"].items()
                  if r.get("type") == "Microsoft.Authorization/roleAssignments"
                  and "clientIdentity" in json.dumps(r["properties"]["principalId"])]
@@ -142,4 +144,6 @@ def test_setup_job_writes_only_this_stack_table(arm):
     env = {e["name"]: e for e in r["setupJob"]["properties"]["template"]["containers"][0]["env"]}
     assert env["LV_ADMIN_TOKEN"]["secretRef"] == "admin-token" and "value" not in env["LV_ADMIN_TOKEN"]
     assert "jobsTable" in json.dumps(env["AZURE_JOBS_TABLE"])
-    assert arm["parameters"]["setupArgs"]["defaultValue"] == ["long_video_stack_setup.py", "--check"]
+    assert arm["parameters"]["setupArgs"]["defaultValue"] == ["--check"]
+    assert "concat(createArray('long_video_stack_setup.py'), parameters('setupArgs'))" in json.dumps(
+        r["setupJob"]["properties"]["template"]["containers"][0]["args"])

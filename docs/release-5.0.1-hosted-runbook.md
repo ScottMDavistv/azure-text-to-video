@@ -84,9 +84,11 @@ Every role refuses to start unless all of these hold. Default configuration
     `long-provider-binding:<quote>` row. Every later poll, drain and settlement must
     match it, or it holds with `provider_mode_mismatch`.
 * paid cutoff, two checks:
-  * Before the claim: a shot is not claimed unless the claim window (30 s) plus the
-    send margin (45 s) still fits before `V50_LONG_VIDEO_NOT_AFTER`. Otherwise it holds
-    `paid_window_closing` with no intent written, so cancel can still release the slot.
+  * At the claim: the claim's write deadline is capped at cutoff − 45 s send margin −
+    15 s recheck budget. With less than 5 s left, it holds `paid_window_closing` with no
+    intent written, so cancel can still release the slot. Residual risk: post-claim
+    rechecks running longer than 15 s can still leave a never-sent intent held at
+    dispatch. That fails safe and needs manual reconciliation.
   * At dispatch: the send must start at least 45 s before the cutoff. This bounds when
     a send begins, not when Fal's side finishes. A shot held here as
     `paid_window_closed_before_send` keeps an intent that is never sent.
@@ -172,7 +174,8 @@ configuration is incomplete, or when any provider/vault/role variable is present
      and table by name and shape.
 
    Each job's action comes from a template parameter (`clientArgs` / `setupArgs`), set
-   by redeploying phase 2. The start itself uses no overrides. Whether
+   by redeploying phase 2. The script name is pinned in the template, so these
+   parameters can only choose an action of that one script. The start itself uses no overrides. Whether
    `az containerapp job start --args/--env-vars` overrides behave as wanted is
    unverified, so this runbook doesn't rely on them.
 
@@ -182,7 +185,10 @@ configuration is incomplete, or when any provider/vault/role variable is present
    ```bash
    read -rs LV_TOKEN            # paste; not echoed, not in history
    az containerapp job secret set -g <rg> -n job-lv-client-<runId> --secrets owner-token="$LV_TOKEN"; unset LV_TOKEN
-   az containerapp job start      -g <rg> -n job-lv-client-<runId>
+   EX=$(az containerapp job start -g <rg> -n job-lv-client-<runId> --query name -o tsv)
+   # Reset only after the execution has finished; the replica reads the secret when it starts.
+   until az containerapp job execution show -g <rg> -n job-lv-client-<runId> --job-execution-name "$EX" \
+           --query "properties.status" -o tsv | grep -qE '^(Succeeded|Failed|Stopped)$'; do sleep 10; done
    az containerapp job secret set -g <rg> -n job-lv-client-<runId> --secrets owner-token=unset
    ```
    * The value briefly appears in that local `az` process's arguments; run it from the
@@ -192,18 +198,18 @@ configuration is incomplete, or when any provider/vault/role variable is present
      approved at G3.
 5. **Owner and limits, in this stack only** (all via `job-lv-setup-<runId>`; never
    the 4.6 CLIs, which are bound to the production table):
-   1. `setupArgs=[…, 'enroll-propose', '--enrollment', E, '--project-name', N]`,
+   1. `setupArgs=['enroll-propose', '--enrollment', E, '--project-name', N]`,
       with admin A's token as `admin-token` and the owner's as `owner-token`.
-   2. `setupArgs=[…, 'enroll-approve', '--enrollment', E]`, with admin B's token as
+   2. `setupArgs=['enroll-approve', '--enrollment', E]`, with admin B's token as
       `admin-token`.
-   3. `setupArgs=[…, 'enroll-execute', '--enrollment', E]`, with the operator's token as
+   3. `setupArgs=['enroll-execute', '--enrollment', E]`, with the operator's token as
       `admin-token` and the owner's as `owner-token`.
 
    This is the existing two-person enrollment (`restricted_onboarding.py`). It writes
    the `project-oidc-users` mapping, the project and the owner's `OWNER` membership.
    `adminDigests` lists at least two allowed administrator digests.
 
-   4. `setupArgs=[…, 'limits', '--project', P, '--cents', '600', '--seconds', '60']`.
+   4. `setupArgs=['limits', '--project', P, '--cents', '600', '--seconds', '60']`.
       This is create-only: existing rows are never overwritten, only checked.
    5. Use a dedicated test project, never one used for a paid run. A Fal-mode ledger
       (`LvJobsF…`) needs its own enrollment and limits.
