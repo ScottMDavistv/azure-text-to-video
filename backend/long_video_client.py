@@ -1,7 +1,7 @@
 """Isolated synthetic acceptance from an approved private Dev operator host.
 
 There is no hosted credential relay. Preflight requests carry no token; other
-requests use an independently signed-in Dev-only profile, in memory.
+requests use an independently approved Dev-only sign-in, in memory.
 """
 import argparse
 from hashlib import sha256

@@ -342,6 +342,19 @@ resource cae 'Microsoft.App/managedEnvironments@2024-03-01' = if (runtime) {
   }
 }
 
+// The name and IP are runtime properties. A nested deployment makes them inputs
+// before its DNS zone is named. Nothing is linked in phase 1 or for a Fal run.
+var operatorDnsEnabled = runtime && privateOperatorIngress
+module operatorDns 'v501-private-operator-dns.bicep' = if (operatorDnsEnabled) {
+  name: 'lv-operator-dns-${runId}'
+  params: {
+    zoneName: operatorDnsEnabled ? cae!.properties.defaultDomain : ''
+    privateIp: operatorDnsEnabled ? cae!.properties.staticIp : ''
+    operatorVnetId: vnet.id
+    tags: tags
+  }
+}
+
 var flag = longVideoApiEnabled ? 'true' : 'false'
 var timeline = r168JobTimelineEnabled ? [{ name: 'STUDIO_JOB_TIMELINE', value: 'stderr' }] : []
 var limits = [

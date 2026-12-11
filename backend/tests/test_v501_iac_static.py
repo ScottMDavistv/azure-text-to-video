@@ -127,3 +127,32 @@ def test_dev_operator_has_no_hosted_token_relay(arm):
         assert marker not in text
     assert arm["parameters"]["privateOperatorIngress"]["defaultValue"] is False
     assert "var operatorOk = !privateOperatorIngress || (deployRuntime && provider == 'synthetic')" in text
+
+
+def test_operator_dns_is_private_synthetic_only_and_uses_environment_readback(arm):
+    resources = arm["resources"]
+    dns = resources["operatorDns"]
+    assert dns["condition"] == "[variables('operatorDnsEnabled')]"
+    assert arm["variables"]["operatorDnsEnabled"] == "[and(variables('runtime'), parameters('privateOperatorIngress'))]"
+    assert set(dns["dependsOn"]) == {"cae", "vnet"}
+    assert "variables('inPlan')" in arm["variables"]["runtime"] and "variables('operatorOk')" in arm["variables"]["inPlan"]
+    assert "synthetic" in arm["variables"]["operatorOk"]
+    props = dns["properties"]
+    params = props["parameters"]
+    for parameter, field in (("zoneName", "defaultDomain"), ("privateIp", "staticIp")):
+        assert params[parameter] == (
+            f"[if(variables('operatorDnsEnabled'), createObject('value', reference('cae').{field}),"
+            " createObject('value', ''))]"
+        )
+    assert params["operatorVnetId"]["value"] == (
+        "[resourceId('Microsoft.Network/virtualNetworks', format('vnet-lv-{0}', parameters('runId')))]"
+    )
+    items = {item["type"]: item for item in props["template"]["resources"]}
+    zone = "Microsoft.Network/privateDnsZones"
+    assert set(items) == {zone, f"{zone}/A", f"{zone}/virtualNetworkLinks"}
+    assert items[zone]["name"] == "[parameters('zoneName')]"
+    assert items[f"{zone}/A"]["name"].endswith(", '*')]")
+    assert items[f"{zone}/A"]["properties"]["aRecords"] == [{"ipv4Address": "[parameters('privateIp')]"}]
+    assert items[f"{zone}/virtualNetworkLinks"]["properties"] == {
+        "registrationEnabled": False, "virtualNetwork": {"id": "[parameters('operatorVnetId')]"},
+    }

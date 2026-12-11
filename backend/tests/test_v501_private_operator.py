@@ -238,33 +238,79 @@ def test_actual_setup_end_to_end_with_signed_dummy_identities(monkeypatch):
         do("limits", "alice")
 
 
-def test_native_credential_keeps_token_in_memory_and_checks_exact_subject(monkeypatch, tmp_path):
-    import os
-    import azure.identity
+@pytest.mark.parametrize(("fault", "reason"), [
+    (None, None), ("client", "dev_delegated_identity_unavailable"),
+    ("scope", "dev_delegated_identity_unavailable"), ("expired", "dev_delegated_identity_unavailable"),
+    ("object", "wrong_dev_object"), ("subject", "wrong_dev_subject"),
+    ("tenant", "wrong_dev_tenant"), ("refresh", "dev_delegated_identity_unavailable"),
+    ("provider", "dev_delegated_identity_unavailable"),
+])
+def test_native_signin_verified_in_process_without_persistent_cache(monkeypatch, tmp_path, fault, reason):
+    import msal
 
-    profile = tmp_path / "dev-cli"
-    profile.mkdir()
-    monkeypatch.setenv("AZURE_CONFIG_DIR", "original-profile")
-    subject = "dev-owner-only"
-    wanted = sha256(f"{ISSUER}|{subject}".encode()).hexdigest()
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AZURE_CONFIG_DIR", str(tmp_path / "do-not-use"))
+    started = []
+    subject, obj, azp = "approved-dev-owner", uid(301), uid(302)
+    approved = sha256(f"{ISSUER}|{subject}".encode()).hexdigest()
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = int(datetime.now(timezone.utc).timestamp())
+    bearer = jwt.encode({
+        "iss": ISSUER, "aud": AUDIENCE, "tid": TENANT, "sub": "foreign" if fault == "subject" else subject,
+        "oid": uid(201) if fault == "object" else obj, "azp": uid(202) if fault == "client" else azp,
+        "scp": "not_access_as_user" if fault == "scope" else "other access_as_user",
+        "iat": now - 600, "exp": now - 300 if fault == "expired" else now + 180,
+    }, key, algorithm="RS256", headers={"kid": "dummy-key"})
+    monkeypatch.setenv("PROJECT_OIDC_ISSUER", ISSUER)
+    monkeypatch.setenv("PROJECT_OIDC_JWKS_URL", f"https://login.microsoftonline.com/{TENANT}/discovery/v2.0/keys")
+    monkeypatch.setenv("PROJECT_OIDC_AUDIENCE", AUDIENCE)
+    monkeypatch.setattr(project_oidc.CACHE, "get", lambda *_: key.public_key())
 
-    class Cli:
-        def __init__(self, **kwargs):
-            assert kwargs == {"tenant_id": TENANT, "process_timeout": 15}
+    class DevNative:
+        def __init__(self, client, **kwargs):
+            assert client == azp and kwargs.pop("authority") == f"https://login.microsoftonline.com/{TENANT}"
+            assert type(kwargs.pop("token_cache")) is msal.TokenCache
+            assert kwargs.pop("http_cache") == {}
+            assert kwargs.pop("exclude_scopes") == ["offline_access"]
+            assert kwargs == {f"enable_broker_on_{os}": False for os in ("windows", "mac", "linux", "wsl")} | {
+                "enable_pii_log": False
+            }
+            started.append(True)
 
-        def get_token(self, scope):
-            assert os.environ["AZURE_CONFIG_DIR"] == str(profile)
-            assert scope == f"api://{AUDIENCE}/.default"
-            return SimpleNamespace(token="dummy-native-token-not-an-input")
+        def acquire_token_interactive(self, **kwargs):
+            assert kwargs == {"scopes": [f"api://{AUDIENCE}/access_as_user"], "prompt": "login"}
+            if fault == "provider":
+                raise RuntimeError("dummy provider text " + bearer)
+            if fault == "refresh":
+                return {"access_token": bearer, "refresh_token": "dummy-must-not-use"}
+            return {"access_token": bearer}
 
-    monkeypatch.setattr(azure.identity, "AzureCliCredential", Cli)
-    monkeypatch.setattr(identity, "oidc_config", lambda: (ISSUER, AUDIENCE, "fixed-jwks"))
-    monkeypatch.setattr(identity, "verify_entra_access_claims",
-                        lambda token_value: {"issuer": ISSUER, "subject": subject})
-    config = env(LV_OWNER_CLI_PROFILE=str(profile), LV_OWNER_SUBJECT_DIGEST=wanted)
-    assert identity.delegated_token(config, "owner") == "dummy-native-token-not-an-input"
-    assert os.environ["AZURE_CONFIG_DIR"] == "original-profile"
-    with pytest.raises(identity.LocalIdentityRefused, match="wrong_dev_subject"):
-        identity.delegated_token({**config, "LV_OWNER_SUBJECT_DIGEST": "0" * 64}, "owner")
-    assert os.environ["AZURE_CONFIG_DIR"] == "original-profile"
-    assert not list(profile.iterdir())
+    monkeypatch.setattr(msal, "PublicClientApplication", DevNative)
+    config = env(LV_OWNER_ENTRA_OBJECT_ID=obj, LV_OWNER_SUBJECT_DIGEST=approved, LV_APPROVED_NATIVE_CLIENT_ID=azp,
+                 LV_APPROVED_DEV_TENANT=uid(203) if fault == "tenant" else TENANT)
+    if reason:
+        with pytest.raises(identity.LocalIdentityRefused) as e:
+            identity.delegated_token(config, "owner")
+        assert str(e.value) == reason and bearer not in str(e.value)
+    else:
+        assert identity.delegated_token(config, "owner") == bearer
+    assert bool(started) is (fault != "tenant")
+    assert not list(tmp_path.iterdir())
+
+
+def test_role_receipt_only_releases_digest(monkeypatch, capsys):
+    def acquire(_env, role, require_subject):
+        assert role == "admin" and require_subject is False
+        return "dummy-must-not-print", "b" * 64
+    monkeypatch.setattr(identity, "_acquire", acquire)
+    assert identity.main(["admin"]) == 0
+    result = capsys.readouterr()
+    assert json.loads(result.out) == {"role": "admin", "subject_digest": "b" * 64}
+    assert result.err == ""
+
+
+def test_setup_refuses_same_admin_owner_object_before_connections():
+    with pytest.raises(setup.SetupRefused, match="distinct_admin_owner_required"):
+        setup.run("limits", SimpleNamespace(), env=setup_env(LV_ADMIN_ENTRA_OBJECT_ID=uid(500),
+                                                             LV_OWNER_ENTRA_OBJECT_ID=uid(500)),
+                  token_source=never)

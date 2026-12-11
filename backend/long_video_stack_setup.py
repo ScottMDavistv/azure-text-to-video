@@ -1,8 +1,8 @@
 """Private-host setup for one approved synthetic stack; never invoked as a job.
 
 The setup host has a separately approved managed identity scoped to its exact
-Dev table. It obtains delegated tokens from independently signed-in Dev-only
-profiles, in memory. The established two-administrator enrollment is unchanged.
+Dev table. It uses separately approved Dev-only identities with
+interactive in-memory authorization. The established two-administrator enrollment is unchanged.
 """
 import argparse
 import json
@@ -174,8 +174,8 @@ def run(action, args, *, env=None, table=None, token_source=identity.delegated_t
     if table is not None:
         return _execute(table, action, args, env, token_source)
     if action in ("enroll-propose", "enroll-execute", "limits"):
-        _need(identity.profile_path(env.get("LV_ADMIN_CLI_PROFILE", "")) !=
-              identity.profile_path(env.get("LV_OWNER_CLI_PROFILE", ""))
+        admin_oid, owner_oid = (env.get(f"LV_{role}_ENTRA_OBJECT_ID") for role in ("ADMIN", "OWNER"))
+        _need(_uuid(admin_oid) and _uuid(owner_oid) and admin_oid != owner_oid
               and env.get("LV_ADMIN_SUBJECT_DIGEST") != env.get("LV_OWNER_SUBJECT_DIGEST"),
               "distinct_admin_owner_required")
     host = f"{account}.table.core.windows.net"

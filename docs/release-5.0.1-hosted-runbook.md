@@ -175,8 +175,14 @@ configuration is incomplete, or when any provider/vault/role variable is present
     Separately approve a private operator host and, only for this synthetic window,
     `privateOperatorIngress=true`. The Container Apps environment stays **internal**:
     the app becomes reachable at the environment's private VNet load balancer, not from
-    the Internet. TLS verification stays on. Confirm Azure's read-back, the exact API
-    FQDN and image, private DNS, no public reachability and a clean operator network.
+    the Internet. The gated private DNS module creates a zone for the environment's
+    reported `defaultDomain`, a wildcard A record to its private `staticIp`, and a
+    non-registering link to this stack's VNet. Incremental disarm does not delete
+    the DNS zone or link; remove them only in separately approved cleanup.
+    Before sending any request, read back
+    the environment domain and IP, record and VNet link; the exact API FQDN must
+    resolve from the operator host to that IP. Require working TLS with the FQDN,
+    no outside access, and the approved image. If any check fails, stop.
     A workstation without the approved private VNet route is not a test client.
 
     Run `long_video_client.py preflight` from that host with no sign-in. Set
@@ -186,19 +192,34 @@ configuration is incomplete, or when any provider/vault/role variable is present
     exactly two bearer-free 503 `studio_intake_paused` responses. Platform 404,
     connection error, or 401 is not proof of this gate.
 
-    Positive checks use a separately approved Dev-only user, not a routine 4.6
-    Studio identity or administrator. Obtain delegated authorization through an
-    isolated native Azure CLI login profile on the private host. The tool gets and
-    verifies the native credential in memory; no bearer goes into a job secret,
-    configuration, input file, argument, pasted prompt or console. The native login
-    tool manages its own cache in the isolated profile; close the session after use.
-    Set `LV_OWNER_CLI_PROFILE` and the approved issuer/subject digest
-    `LV_OWNER_SUBJECT_DIGEST`, plus exact `PROJECT_OIDC_*` issuer, JWKS and audience.
-    Use `LV_NONOWNER_CLI_PROFILE` and `LV_NONOWNER_SUBJECT_DIGEST` for a distinct
-    authorized test identity without owner rights. If the existing client cannot
-    obtain that delegated API scope with the existing registration, stop. Do not
-    extract a Studio token, fall back to a privileged account or change Entra to
-    pass the test. This run does not pass LV-07.
+    Positive checks use separately approved Dev-only users, never regular 4.6
+    Studio or admin sessions. Use a clean browser session for this test and
+    sign in yourself at the interactive prompt for your own approved identity.
+    The operator process uses a native Entra public client, a localhost
+    authorization-code/PKCE redirect, in-memory MSAL caches, and no broker,
+    Azure CLI login, cached session or requested `offline_access`. No access
+    or refresh token may be captured, relayed, printed or put in any file, job
+    secret, environment variable, argument or transcript. Close the process
+    and its clean browser session immediately after the operation.
+
+    Use the separately approved existing native client's UUID in
+    `LV_APPROVED_NATIVE_CLIENT_ID`, the approved tenant in
+    `LV_APPROVED_DEV_TENANT`, and the exact `PROJECT_OIDC_*` issuer,
+    JWKS and unchanged API audience. Set each role's
+    `LV_<ROLE>_ENTRA_OBJECT_ID` from the approved Dev identity inventory
+    before sign-in; never choose an account based on an unverified token.
+    The token must match tenant, delegated `access_as_user`, audience,
+    native-client ID and the user object ID. The existing registration and
+    consent must support this flow and approved client. If not, stop; do not
+    add a redirect, grant consent, register an app, call a token command,
+    extract a Studio token, or fall back to a privileged account.
+
+    To establish the subject digests, the approved holder may run
+    `long_video_dev_identity.py owner` (also `admin` and `nonowner`).
+    It emits only the role and the verified subject digest. Bind each subsequent
+    operation with the corresponding `LV_<ROLE>_SUBJECT_DIGEST`. Use digests
+    from this exact native client, not Studio-derived ones. Non-owner must be a
+    distinct approved user without owner rights. This run does not pass LV-07.
 
 5. **Owner and limits, synthetic Dev only.** Run `long_video_stack_setup.py` locally
    on the approved private host, never on a Container Apps job. An approved
@@ -212,10 +233,11 @@ configuration is incomplete, or when any provider/vault/role variable is present
    `enroll-propose --enrollment E --project-name N` as Dev admin A,
    `enroll-approve --enrollment E` as distinct Dev admin B, then
    `enroll-execute --enrollment E` as the approved operator, with the target
-   Dev owner present for propose/execute. Each administrator uses their own
-   native profile and verified subject digest (`LV_ADMIN_CLI_PROFILE`,
-   `LV_ADMIN_SUBJECT_DIGEST`, `LV_ADMIN_DIGESTS`). No one shares tokens or
-   operates another person's signed-in profile. If the independently approved
+   Dev owner present for propose/execute. Each administrator signs in for their
+   own operation with their approved object ID and verified subject digest
+   (`LV_ADMIN_ENTRA_OBJECT_ID`, `LV_ADMIN_SUBJECT_DIGEST`, `LV_ADMIN_DIGESTS`).
+   Limits require one approved administrator and completed two-person enrollment.
+   No one shares tokens or uses another person's session. If the independently approved
    Dev identities or secure private operator session are unavailable, stop.
    Use returned `project_id` and `user_id` as the exact project and owner pins.
    Run `limits --enrollment E --project P --cents 600 --seconds 60`; it verifies
@@ -235,10 +257,10 @@ configuration is incomplete, or when any provider/vault/role variable is present
 | S2 | G2 | Redeploy with `longVideoApiEnabled=true`, intake **still paused**; read back state | private bearer-free `preflight`: health 200; preview and mint both 503 `studio_intake_paused`; no enrollment or token required | any 2xx write, any other 5xx |
 | S3 | G3 | Approved test window: open test intake for the dedicated project; client `preview` (200, no prompt echoed), then `mint` and `approve` a six-by-10 s quote (`$6.00` hold, 60 s); `status` | `reserved`, `submission_authorized:false` | any second reservation |
 | S4 | G4 | Synthetic 60 s run, **Fal off**: arm worker (`provider=synthetic`), start the job once; then settlement; then assembly | worker `shots_complete`, 6 synthetic sends, `fence_refusals:0`; settlement `all_settled` (synthetic ledger); one `final.mp4`; streamed owner size/SHA matches verified assembly receipt; both ranges 206, invalid range 416, signed-out 401/non-owner 403 and zero media | any `provider unknown`, any second send for one attempt, any second final commit |
-| S5 | — | Disarm (`armedRole=none`), keep intake paused and set `privateOperatorIngress=false`; separately close the test login/grants | all jobs back to `--check` | — |
+| S5 | — | Disarm (`armedRole=none`), pause intake, disable private operator ingress, exit sign-in processes, and close test sessions; remove temporary grants and DNS only under approved cleanup | jobs back to `--check`; verify operator access closed | any host still has unintended access |
 | S6 | G5, G6 | **Only if S4 is green**, separately approved: one paid multi-shot run with Fal on. Exact plan and cap, permit window, render/settlement secret versions | one Fal request per shot; per-shot settlement matches billing; private MP4 verified | any held unknown → stop and do **not** restart the worker |
 
-With the positively verified owner profile, invoke
+With the positively verified Dev owner identity, invoke
 `verify-export --quote Q --bytes <assembly size> --digest <assembly SHA-256>`.
 The oracle is the verified assembly receipt, not a checksum supplied by the
 download itself. Then run `deny-signed-out --quote Q` and
