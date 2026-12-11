@@ -167,6 +167,16 @@ configuration is incomplete, or when any provider/vault/role variable is present
      any run.
    * The ABAC blob-path conditions have not been accepted by Azure yet. What-if
      and apply validate them; if Azure rejects the grammar, stop.
+   * Local builds use the pinned official base images. If Docker cannot fetch
+     Python wheels, fetch the required wheels on an authorized Linux machine
+     over verified HTTPS, using the unchanged requirements files and the
+     worker's existing hash checks. Pass a wheel-only tar archive via the
+     optional read-only BuildKit mount (`V501_WHEELHOUSE` and
+     `V501_WHEELHOUSE_SHA256` when using the smoke script).
+     The build verifies the archive hash and installs from it without an
+     index; the archive is not part of the image. Never disable TLS verification
+     or substitute a different base, worker dependency, or Debian snapshot.
+
 4a. **Private operator, synthetic only.** No credential relay or setup job is deployed.
     Use a clean Dev resource group. An incremental ARM apply does not remove old jobs:
     if prior token-bearing client/setup jobs, secrets, public routes or unexpected grants

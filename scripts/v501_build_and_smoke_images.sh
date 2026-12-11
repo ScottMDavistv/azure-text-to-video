@@ -9,6 +9,17 @@ out="$2"
 pin="$3"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
+offline_wheels=()
+context="$src/backend"
+if [[ -n "${V501_WHEELHOUSE:-}${V501_WHEELHOUSE_SHA256:-}" ]]; then
+    [[ -f "${V501_WHEELHOUSE:-}" && "${V501_WHEELHOUSE_SHA256:-}" =~ ^[0-9a-f]{64}$ ]] || usage
+    printf '%s  %s\n' "$V501_WHEELHOUSE_SHA256" "$V501_WHEELHOUSE" | sha256sum --check --strict
+    context="$out/build-context"
+    mkdir "$context"
+    cp -a "$src/backend/." "$context/"
+    cp -- "$V501_WHEELHOUSE" "$context/v501_wheelhouse.tar"
+    offline_wheels=(--build-arg "V501_WHEELHOUSE_SHA256=$V501_WHEELHOUSE_SHA256")
+fi
 export DOCKER_CONFIG="$out/docker-config"
 mkdir -p "$DOCKER_CONFIG"
 api="video-render-v501-api:local-$pin"
@@ -22,7 +33,7 @@ grep -qx 'linux/amd64' "$out/docker-platform.txt"
 
 build() {
     local role="$1" image="$2" recipe="$3"
-    docker build --platform linux/amd64 --iidfile "$out/$role.iid" -f "$src/backend/$recipe" -t "$image" "$src/backend" \
+    docker build "${offline_wheels[@]}" --platform linux/amd64 --iidfile "$out/$role.iid" -f "$context/$recipe" -t "$image" "$context" \
         2>&1 | tee "$out/$role-build.log"
     docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{json .Config.User}}' "$image" \
         | tee "$out/$role-image.txt"
@@ -59,6 +70,7 @@ for method, operation in (("GET", "/export"), ("POST", "/approve")):
     c.request(method, path + operation)
     assert c.getresponse().status == 404, operation
     c.close()
+assert not Path("/tmp/v501-wheels").exists() and not Path("/app/v501_wheelhouse.tar").exists()
 assert not any(Path("/app", n + ".py").exists() for n in (
     "long_video_client", "long_video_dev_identity", "long_video_stack_setup", "long_video_worker"))
 print("PASS: API starts, /health 200, dark approve/export 404, operator and worker code absent")
@@ -107,6 +119,7 @@ smoke_worker() {
     done
     docker run --pull never --rm --network none "$worker" sh -ec '
         test "$(id -u)" = 10001
+        test ! -e /tmp/v501-wheels && test ! -e /app/v501_wheelhouse.tar
         for mod in long_video_client long_video_dev_identity long_video_stack_setup; do
             test ! -e "/app/$mod.py"
         done

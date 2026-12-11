@@ -5,7 +5,22 @@ WORKDIR /app
 
 COPY requirements.txt .
 
-RUN pip install --no-cache-dir -r requirements.txt
+# Optional local wheel archive when the builder cannot reach PyPI.
+# Its SHA-256 is a build input (and cache key); archive contents are not saved in a layer.
+ARG V501_WHEELHOUSE_SHA256=""
+RUN --mount=type=bind,source=.,target=/mnt/v501-build \
+    set -eu; \
+    if [ -f /mnt/v501-build/v501_wheelhouse.tar ]; then \
+        test -n "$V501_WHEELHOUSE_SHA256"; \
+        printf '%s  /mnt/v501-build/v501_wheelhouse.tar\n' "$V501_WHEELHOUSE_SHA256" | sha256sum --check --strict --status; \
+        mkdir -p /tmp/v501-wheels; \
+        tar --no-same-owner --no-same-permissions -xf /mnt/v501-build/v501_wheelhouse.tar -C /tmp/v501-wheels; \
+        export PIP_NO_INDEX=1 PIP_FIND_LINKS=/tmp/v501-wheels; \
+    else \
+        test -z "$V501_WHEELHOUSE_SHA256"; \
+    fi; \
+    pip install --no-cache-dir -r requirements.txt; \
+    rm -rf /tmp/v501-wheels
 
 COPY main.py .
 COPY one_clip_intake_routes.py .
