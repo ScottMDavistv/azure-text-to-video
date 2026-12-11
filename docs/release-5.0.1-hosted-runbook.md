@@ -57,8 +57,10 @@ a job. Cancel routes are not yet in the timeline. API events use service `api`. 
 Each role runs inside the 4.6 workers' fail-closed console containment (`one_clip_output._quiet`):
 SDK logging, warnings, FFmpeg output and tracebacks go nowhere. Timeline events leave only
 through the reserved stderr channel, and the heartbeat and the one result line leave through a
-receipt descriptor on stdout. The API runs with uvicorn's access log off, so request lines are
-never forwarded.
+receipt descriptor on stdout. The API runs with uvicorn's access log off. Separately verify the selected Dev
+log destination and effective diagnostic settings: allow only the intended console/system
+categories; exclude raw ingress HTTP logs and any category group that includes them.
+Capture source stderr and ingested evidence separately, using dummy data only.
 **Known gap:** the existing workspace transformation (`v46-job-timeline-console-transform.kql`)
 admits only the 4.6 service/container pairs. Admitting the three long-video services is
 Azure-side filter work owned by 5.4. Until then, LV-09 live ingestion of role events is
@@ -133,8 +135,8 @@ configuration is incomplete, or when any provider/vault/role variable is present
    ```
    Then push to the stack's ACR under `v501/api` and `v501/worker` during the
    phase-1 push window (step 4) and record both `@sha256:` digests.
-   Note: `backend/Dockerfile` (API) still uses the floating `python:3.12-slim`
-   base. Pin it to a digest before the staging build.
+   The API base pins the Docker Official `python:3.12-slim` linux/amd64 manifest
+   (`4a68d316…`). Smoke-test both real built images before publication.
 4. **GATE G1, two-phase foundation apply (dark).**
    * Phase 1: `deployRuntime=false`, `registryPushIp=<Codespace egress IPv4>`. This
      creates the network, data, vault, registry and identities, plus every role
@@ -165,54 +167,60 @@ configuration is incomplete, or when any provider/vault/role variable is present
      any run.
    * The ABAC blob-path conditions have not been accepted by Azure yet. What-if
      and apply validate them; if Azure rejects the grammar, stop.
-4a. **One-off jobs and tokens.** Two optional phase-2 jobs run inside the private
-   environment (`clientEnabled=true`, `setupEnabled=true`):
-   * `job-lv-client-<runId>`: `long_video_client.py`. AcrPull only: no storage, table
-     or vault access. Fixed synthetic prompts; fixed output keys.
-   * `job-lv-setup-<runId>`: `long_video_stack_setup.py`. AcrPull plus Table Data
-     Contributor on THIS stack's jobs table only. It refuses the production 4.6 account
-     and table by name and shape.
+4a. **Private operator, synthetic only.** No credential relay or setup job is deployed.
+    Use a clean Dev resource group. An incremental ARM apply does not remove old jobs:
+    if prior token-bearing client/setup jobs, secrets, public routes or unexpected grants
+    exist, stop. Do not reuse them. Cleanup requires its own approval.
 
-   Each job's action comes from a template parameter (`clientArgs` / `setupArgs`), set
-   by redeploying phase 2. The script name is pinned in the template, so these
-   parameters can only choose an action of that one script. The start itself uses no overrides. Whether
-   `az containerapp job start --args/--env-vars` overrides behave as wanted is
-   unverified, so this runbook doesn't rely on them.
+    Separately approve a private operator host and, only for this synthetic window,
+    `privateOperatorIngress=true`. The Container Apps environment stays **internal**:
+    the app becomes reachable at the environment's private VNet load balancer, not from
+    the Internet. TLS verification stays on. Confirm Azure's read-back, the exact API
+    FQDN and image, private DNS, no public reachability and a clean operator network.
+    A workstation without the approved private VNet route is not a test client.
 
-   Tokens go into placeholder job secrets (`unset`) just before one start, and are
-   reset straight after. Every redeploy also resets them. Keep tokens out of shell
-   history:
-   ```bash
-   read -rs LV_TOKEN            # paste; not echoed, not in history
-   az containerapp job secret set -g <rg> -n job-lv-client-<runId> --secrets owner-token="$LV_TOKEN"; unset LV_TOKEN
-   EX=$(az containerapp job start -g <rg> -n job-lv-client-<runId> --query name -o tsv)
-   # Reset only after the execution has finished; the replica reads the secret when it starts.
-   until az containerapp job execution show -g <rg> -n job-lv-client-<runId> --job-execution-name "$EX" \
-           --query "properties.status" -o tsv | grep -qE '^(Succeeded|Failed|Stopped)$'; do sleep 10; done
-   az containerapp job secret set -g <rg> -n job-lv-client-<runId> --secrets owner-token=unset
-   ```
-   * The value briefly appears in that local `az` process's arguments; run it from the
-     trusted operator workstation only.
-   * Tokens are access tokens for the existing 4.6 API audience, captured from normal
-     4.6 Studio sign-ins. No registration or audience change. The capture method is
-     approved at G3.
-5. **Owner and limits, in this stack only** (all via `job-lv-setup-<runId>`; never
-   the 4.6 CLIs, which are bound to the production table):
-   1. `setupArgs=['enroll-propose', '--enrollment', E, '--project-name', N]`,
-      with admin A's token as `admin-token` and the owner's as `owner-token`.
-   2. `setupArgs=['enroll-approve', '--enrollment', E]`, with admin B's token as
-      `admin-token`.
-   3. `setupArgs=['enroll-execute', '--enrollment', E]`, with the operator's token as
-      `admin-token` and the owner's as `owner-token`.
+    Run `long_video_client.py preflight` from that host with no sign-in. Set
+    `LV_OPERATOR_DEV_ONLY=true`, `LV_RUN_ID`, the explicitly approved Dev API HTTPS address
+    in `LV_APPROVED_API_BASE` and `LV_API_BASE`, and the planned project UUID in
+    `V50_LONG_VIDEO_PROJECT_ID`. The check verifies the app's health response and
+    exactly two bearer-free 503 `studio_intake_paused` responses. Platform 404,
+    connection error, or 401 is not proof of this gate.
 
-   This is the existing two-person enrollment (`restricted_onboarding.py`). It writes
-   the `project-oidc-users` mapping, the project and the owner's `OWNER` membership.
-   `adminDigests` lists at least two allowed administrator digests.
+    Positive checks use a separately approved Dev-only user, not a routine 4.6
+    Studio identity or administrator. Obtain delegated authorization through an
+    isolated native Azure CLI login profile on the private host. The tool gets and
+    verifies the native credential in memory; no bearer goes into a job secret,
+    configuration, input file, argument, pasted prompt or console. The native login
+    tool manages its own cache in the isolated profile; close the session after use.
+    Set `LV_OWNER_CLI_PROFILE` and the approved issuer/subject digest
+    `LV_OWNER_SUBJECT_DIGEST`, plus exact `PROJECT_OIDC_*` issuer, JWKS and audience.
+    Use `LV_NONOWNER_CLI_PROFILE` and `LV_NONOWNER_SUBJECT_DIGEST` for a distinct
+    authorized test identity without owner rights. If the existing client cannot
+    obtain that delegated API scope with the existing registration, stop. Do not
+    extract a Studio token, fall back to a privileged account or change Entra to
+    pass the test. This run does not pass LV-07.
 
-   4. `setupArgs=['limits', '--project', P, '--cents', '600', '--seconds', '60']`.
-      This is create-only: existing rows are never overwritten, only checked.
-   5. Use a dedicated test project, never one used for a paid run. A Fal-mode ledger
-      (`LvJobsF…`) needs its own enrollment and limits.
+5. **Owner and limits, synthetic Dev only.** Run `long_video_stack_setup.py` locally
+   on the approved private host, never on a Container Apps job. An approved
+   host managed identity needs a temporary table data grant to the exact
+   `LvJobsS<runId>` table only, verified by read-back. Don't use the 4.6 CLIs.
+   Set `ENABLE_V50_LONG_VIDEO_SETUP=true`, `LV_APPROVED_DEV_SUBSCRIPTION`,
+   `LV_APPROVED_DEV_TENANT`, `LV_APPROVED_RG_ID`, `LV_APPROVED_TABLE_ID`,
+   the three `PROJECT_OIDC_*` values and the exact account, table and client ID
+   (`AZURE_STORAGE_ACCOUNT`, `AZURE_JOBS_TABLE`, `AZURE_CLIENT_ID`).
+   Enroll through the existing independent-administrator flow:
+   `enroll-propose --enrollment E --project-name N` as Dev admin A,
+   `enroll-approve --enrollment E` as distinct Dev admin B, then
+   `enroll-execute --enrollment E` as the approved operator, with the target
+   Dev owner present for propose/execute. Each administrator uses their own
+   native profile and verified subject digest (`LV_ADMIN_CLI_PROFILE`,
+   `LV_ADMIN_SUBJECT_DIGEST`, `LV_ADMIN_DIGESTS`). No one shares tokens or
+   operates another person's signed-in profile. If the independently approved
+   Dev identities or secure private operator session are unavailable, stop.
+   Use returned `project_id` and `user_id` as the exact project and owner pins.
+   Run `limits --enrollment E --project P --cents 600 --seconds 60`; it verifies
+   enrollment, approved admin and owner membership, and rejects a different
+   ceiling rather than treating an existing row as approval.
 6. Vault secrets for a paid run only: created separately (GATE G5) with the
    shortest expiry, then granted per secret with
    `infra/studio-fal-vault-access.bicep` (render principal → `fal-render`;
@@ -224,11 +232,20 @@ configuration is incomplete, or when any provider/vault/role variable is present
 |---|---|---|---|---|
 | S0 | review | Independent review of the exact candidate and evidence | no open High/Medium | any finding |
 | S1 | G1 | Foundation apply (dark) | outputs above; `--check` jobs print `refused`/`configuration_ok` | any public endpoint, any vault grant |
-| S2 | G2 | Redeploy with `longVideoApiEnabled=true`, intake **still paused**; read back state | client `preview` and `mint` both 503 `studio_intake_paused` (the API refuses every non-GET write while paused); `export-head` 404 | any 2xx write, any other 5xx |
+| S2 | G2 | Redeploy with `longVideoApiEnabled=true`, intake **still paused**; read back state | private bearer-free `preflight`: health 200; preview and mint both 503 `studio_intake_paused`; no enrollment or token required | any 2xx write, any other 5xx |
 | S3 | G3 | Approved test window: open test intake for the dedicated project; client `preview` (200, no prompt echoed), then `mint` and `approve` a six-by-10 s quote (`$6.00` hold, 60 s); `status` | `reserved`, `submission_authorized:false` | any second reservation |
-| S4 | G4 | Synthetic 60 s run, **Fal off**: arm worker (`provider=synthetic`), start the job once; then settlement; then assembly | worker `shots_complete`, 6 synthetic sends, `fence_refusals:0`; settlement `all_settled` (synthetic ledger); one `final.mp4`; owner export SHA matches; signed-out/non-owner zero bytes | any `provider unknown`, any second send for one attempt, any second final commit |
-| S5 | — | Disarm (`armedRole=none`), keep intake paused | all jobs back to `--check` | — |
+| S4 | G4 | Synthetic 60 s run, **Fal off**: arm worker (`provider=synthetic`), start the job once; then settlement; then assembly | worker `shots_complete`, 6 synthetic sends, `fence_refusals:0`; settlement `all_settled` (synthetic ledger); one `final.mp4`; streamed owner size/SHA matches verified assembly receipt; both ranges 206, invalid range 416, signed-out 401/non-owner 403 and zero media | any `provider unknown`, any second send for one attempt, any second final commit |
+| S5 | — | Disarm (`armedRole=none`), keep intake paused and set `privateOperatorIngress=false`; separately close the test login/grants | all jobs back to `--check` | — |
 | S6 | G5, G6 | **Only if S4 is green**, separately approved: one paid multi-shot run with Fal on. Exact plan and cap, permit window, render/settlement secret versions | one Fal request per shot; per-shot settlement matches billing; private MP4 verified | any held unknown → stop and do **not** restart the worker |
+
+With the positively verified owner profile, invoke
+`verify-export --quote Q --bytes <assembly size> --digest <assembly SHA-256>`.
+The oracle is the verified assembly receipt, not a checksum supplied by the
+download itself. Then run `deny-signed-out --quote Q` and
+`deny-wrong-owner --quote Q`. Verify the correlated API events for this
+Dev quote. Use separately approved large media for the >100 MiB live proof;
+the same streaming check can verify that media without a full-file buffer.
+A missed mutation response holds for read-back, never a retry.
 
 Synthetic settlement is labeled synthetic: its evidence comes from the
 synthetic ledger and never from Fal. It proves the accounting path only, not
@@ -315,7 +332,7 @@ approved window cap.
 | **Azure total incl. cleanup** | cleanup itself is free; soft-deleted vault/blobs cost ~0 | **≈$8.50 (budget $12)** |
 | Fal, paid run S6 only | 6 × 10 s × $0.10/s at the quoted rate | **$6.00 hold** |
 
-The synthetic run (S4) has no Fal cost. Leaving the stack up costs about
+The synthetic run (S4) has no Fal cost. The estimate does not include provisioning a new operator host, VPN or Bastion; document and approve that separately if needed. Leaving the stack up costs about
 $3/day (mostly ACR Premium and private endpoints).
 
 ## 9. Synthetic accounting
@@ -329,10 +346,10 @@ $3/day (mostly ACR Premium and private endpoints).
 
 ## 10. Approvals needed later
 
-1. Independent review verdict on the exact candidate commit/tree and evidence.
+1. Independent fixes-only review verdict on the exact patch and focused tests.
 2. Image build in the Codespace and push (records the two digests).
 3. G1 foundation apply in the named clean subscription/resource group.
-4. G2/G3 enabling the long-video API and opening test intake for one project.
+4. Separately scoped private operator host/route, dedicated Dev identities and temporary exact-table grant; then G2 closed-intake preflight and G3 opening test intake for one seeded synthetic project. No credential handoff.
 5. G4 the synthetic 60 s run with Fal off (no spend beyond the Azure window).
 6. G5 Fal key creation and per-secret vault grants (paid run only).
 7. G6 one paid multi-shot run: exact plan, `$6.00` cap, permit window.

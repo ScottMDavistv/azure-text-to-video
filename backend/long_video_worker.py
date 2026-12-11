@@ -354,8 +354,9 @@ def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None,
     existing = load_candidate(jobs, b.project_id, b.owner_id, b.quote_id)
     if existing is not None:
         try:
-            read_verified(jobs, existing, target=cfg.target, active_owner=active_owner, max_bytes=max_out)
-            return {"state": "published", "submission_authorized": False, "automatic_retry_allowed": False}
+            verified = read_verified(jobs, existing, target=cfg.target, active_owner=active_owner, max_bytes=max_out)
+            return {"state": "published", "size_bytes": verified.size_bytes, "sha256": verified.sha256,
+                    "submission_authorized": False, "automatic_retry_allowed": False}
         except PublicationHeld:
             # A claim exists without a verified receipt. Never a second final write;
             # the runbook's explicit reconcile/resume is the only way forward.
@@ -419,7 +420,8 @@ def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None,
         return _held(str(error))
     timeline.mark("artifact", "verified")
     timeline.mark("job", "completed")
-    return {"state": "published", "size_bytes": result.size_bytes, "submission_authorized": False,
+    return {"state": "published", "size_bytes": result.size_bytes, "sha256": result.sha256,
+            "submission_authorized": False,
             "automatic_retry_allowed": False}
 
 
@@ -431,7 +433,7 @@ def _line(payload):
     import json
     # Fixed keys and codes only; no prompt, key, URL or provider body ever reaches here.
     safe = {k: payload[k] for k in ("role", "state", "reason", "position", "shots", "settled",
-                                    "size_bytes", "elapsed_s", "fence_refusals") if k in payload}
+                                    "size_bytes", "sha256", "elapsed_s", "fence_refusals") if k in payload}
     return json.dumps(safe, sort_keys=True)
 
 

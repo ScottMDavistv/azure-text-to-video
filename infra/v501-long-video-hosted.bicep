@@ -25,16 +25,8 @@ param runId string
 param expectedResourceGroupId string
 @description('Approved Entra tenant of that subscription. The deployment refuses any other tenant.')
 param expectedTenantId string
-@description('Optional one-off private test client job (no storage or vault access). The owner token is set as a job secret just before one start.')
-param clientEnabled bool = false
-@description('Arguments for the next client start, after the pinned script, e.g. [\'mint\'].')
-param clientArgs array = ['--check']
-@description('Optional one-off stack setup job: owner enrollment (existing two-person flow) and create-only limits, in THIS stack table only.')
-param setupEnabled bool = false
-@description('Arguments for the next setup start, after the pinned script, e.g. [\'limits\', \'--project\', \'<id>\', \'--cents\', \'600\', \'--seconds\', \'60\'].')
-param setupArgs array = ['--check']
-@description('Two or more allowed administrator identity digests (comma-separated) for stack enrollment.')
-param adminDigests string = ''
+@description('Separately approved synthetic test only: expose the internal environment load balancer to its private VNet operator. Never internet ingress.')
+param privateOperatorIngress bool = false
 @description('Digest-pinned API image in this stack\'s registry: <acr>.azurecr.io/v501/api@sha256:<64 hex>.')
 param apiImage string
 @description('Digest-pinned worker image (worker, settlement and assembly roles).')
@@ -90,7 +82,7 @@ var tags = { release: 'v5.0.1', run: runId, purpose: 'long-video-test' }
 
 func pinned(image string, server string, repo string) bool => length(split(image, '@sha256:')) == 2 && first(split(image, '@sha256:')) == '${server}/v501/${repo}' && hexPin(last(split(image, '@sha256:')), 64)
 
-var scoped = toLower(resourceGroup().id) == toLower(expectedResourceGroupId) && tenant().tenantId == expectedTenantId && subscription().tenantId == expectedTenantId && hexPin(runId, 12)
+var scoped = toLower(resourceGroup().id) == toLower(expectedResourceGroupId) && tenant().tenantId == expectedTenantId && subscription().tenantId == expectedTenantId && entraTenantId == expectedTenantId && hexPin(runId, 12)
 var imagesPinned = pinned(apiImage, registryServer, 'api') && pinned(workerImage, registryServer, 'worker')
 var bindingOk = canonicalUuid(projectId) && canonicalUuid(ownerId) && canonicalUuid(quoteId) && hexPin(quoteDigest, 64)
 var paidWorker = armedRole == 'worker' && provider == 'fal'
@@ -102,7 +94,8 @@ var pushWindow = !empty(registryPushIp)
 var pushIpOk = !pushWindow || ipv4(registryPushIp)
 var drainOk = !drainWorker || (deployRuntime && armedRole == 'none' && bindingOk && longVideoApiEnabled && (provider == 'synthetic' || hexPin(renderSecretVersion, 32)))
 var phaseOk = deployRuntime ? (imagesPinned && !pushWindow) : (armedRole == 'none' && !longVideoApiEnabled)
-var inPlan = scoped && phaseOk && armOk && pushIpOk && drainOk
+var operatorOk = !privateOperatorIngress || (deployRuntime && provider == 'synthetic')
+var inPlan = scoped && phaseOk && armOk && pushIpOk && drainOk && operatorOk
 var runtime = inPlan && deployRuntime
 
 // ---------------------------------------------------------------- monitoring
@@ -388,7 +381,7 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = if (runtime) {
       activeRevisionsMode: 'Single'
       secrets: []
       registries: [{ server: registryServer, identity: identities[0].id }]
-      ingress: { external: false, allowInsecure: false, targetPort: 8000, transport: 'auto' }
+      ingress: { external: privateOperatorIngress, allowInsecure: false, targetPort: 8000, transport: 'auto' }
     }
     template: {
       containers: [
@@ -500,121 +493,8 @@ resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (runtime)
 // guardPassed=false means NOTHING in this deployment was created or changed, and an
 // existing stack keeps its previous settings. Never read the outputs below as the
 // live state: read the actual app and job configuration back (runbook §3).
-resource clientIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (inPlan && clientEnabled) {
-  name: 'id-lv-client-${runId}'
-  location: location
-  tags: tags
-}
-
-// Image pull only: the client has no storage, table or vault grant.
-resource clientPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (inPlan && clientEnabled) {
-  name: guid(registry.id, 'client', acrPull)
-  scope: registry
-  properties: { principalId: clientIdentity.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: acrPull }
-}
-
-resource clientJob 'Microsoft.App/jobs@2024-03-01' = if (runtime && clientEnabled) {
-  name: 'job-lv-client-${runId}'
-  location: location
-  tags: union(tags, { role: 'client' })
-  dependsOn: [clientPull]
-  identity: { type: 'UserAssigned', userAssignedIdentities: { '${clientIdentity.id}': {} } }
-  properties: {
-    environmentId: cae.id
-    workloadProfileName: 'Consumption'
-    configuration: {
-      triggerType: 'Manual'
-      manualTriggerConfig: { parallelism: 1, replicaCompletionCount: 1 }
-      replicaRetryLimit: 0
-      replicaTimeout: 300
-      registries: [{ server: registryServer, identity: clientIdentity.id }]
-      // Placeholder only. The owner token replaces it with `az containerapp job secret set`
-      // just before one start and is reset to the placeholder right after. Every
-      // redeploy also resets it. The client refuses the placeholder.
-      #disable-next-line use-secure-value-for-secure-inputs
-      secrets: [{ name: 'owner-token', value: 'unset' }] // non-credential placeholder
-    }
-    template: {
-      containers: [
-        {
-          name: 'long-video-client'
-          image: workerImage
-          command: ['python']
-          args: concat(['long_video_client.py'], clientArgs)   // script pinned
-          resources: { cpu: json('0.25'), memory: '0.5Gi' }
-          env: [
-            { name: 'LV_API_BASE', value: 'https://${api.properties.configuration.ingress.fqdn}' }
-            { name: 'V50_LONG_VIDEO_PROJECT_ID', value: projectId }
-            { name: 'LV_OWNER_TOKEN', secretRef: 'owner-token' }
-          ]
-        }
-      ]
-    }
-  }
-}
-
-resource setupIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (inPlan && setupEnabled) {
-  name: 'id-lv-setup-${runId}'
-  location: location
-  tags: tags
-}
-
-// Setup writes only this stack's mode-specific jobs table (enrollment rows and limits).
-resource setupPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (inPlan && setupEnabled) {
-  name: guid(registry.id, 'setup', acrPull)
-  scope: registry
-  properties: { principalId: setupIdentity.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: acrPull }
-}
-resource setupTable 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (inPlan && setupEnabled) {
-  name: guid(storage::tableService::jobs.id, 'setup', tableContributor)
-  scope: storage::tableService::jobs
-  properties: { principalId: setupIdentity.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: tableContributor }
-}
-
-resource setupJob 'Microsoft.App/jobs@2024-03-01' = if (runtime && setupEnabled) {
-  name: 'job-lv-setup-${runId}'
-  location: location
-  tags: union(tags, { role: 'setup' })
-  dependsOn: [setupPull, setupTable]
-  identity: { type: 'UserAssigned', userAssignedIdentities: { '${setupIdentity.id}': {} } }
-  properties: {
-    environmentId: cae.id
-    workloadProfileName: 'Consumption'
-    configuration: {
-      triggerType: 'Manual'
-      manualTriggerConfig: { parallelism: 1, replicaCompletionCount: 1 }
-      replicaRetryLimit: 0
-      replicaTimeout: 300
-      registries: [{ server: registryServer, identity: setupIdentity.id }]
-      // Placeholders, replaced per start with `az containerapp job secret set` and reset after.
-      #disable-next-line use-secure-value-for-secure-inputs
-      secrets: [{ name: 'admin-token', value: 'unset' }, { name: 'owner-token', value: 'unset' }] // placeholders
-    }
-    template: {
-      containers: [
-        {
-          name: 'long-video-setup'
-          image: workerImage
-          command: ['python']
-          args: concat(['long_video_stack_setup.py'], setupArgs)   // script pinned
-          resources: { cpu: json('0.25'), memory: '0.5Gi' }
-          env: [
-            { name: 'ENABLE_V50_LONG_VIDEO_SETUP', value: 'true' }
-            { name: 'AZURE_CLIENT_ID', value: setupIdentity.properties.clientId }
-            { name: 'AZURE_STORAGE_ACCOUNT', value: storageName }
-            { name: 'AZURE_JOBS_TABLE', value: jobsTable }
-            { name: 'PROJECT_OIDC_ISSUER', value: '${environment().authentication.loginEndpoint}${entraTenantId}/v2.0' }
-            { name: 'PROJECT_OIDC_JWKS_URL', value: '${environment().authentication.loginEndpoint}${entraTenantId}/discovery/v2.0/keys' }
-            { name: 'PROJECT_OIDC_AUDIENCE', value: apiClientId }
-            { name: 'LV_ADMIN_DIGESTS', value: adminDigests }
-            { name: 'LV_ADMIN_TOKEN', secretRef: 'admin-token' }
-            { name: 'LV_OWNER_TOKEN', secretRef: 'owner-token' }
-          ]
-        }
-      ]
-    }
-  }
-}
+// Enrollment and authenticated acceptance run from the private operator host.
+// No job is allowed to receive, store or relay a delegated user credential.
 
 // ---------------------------------------------------------------- outputs
 output guardPassed bool = inPlan

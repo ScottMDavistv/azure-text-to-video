@@ -20,13 +20,14 @@ BACKEND = Path(__file__).resolve().parents[1]
 
 def _copy_sources(dockerfile):
     files = []
+    ignored = set((BACKEND / ".dockerignore").read_text().splitlines())
     for line in (BACKEND / dockerfile).read_text().splitlines():
         parts = shlex.split(line.split("#", 1)[0]) if line.startswith("COPY ") else []
         if not parts or any(p.startswith("--") for p in parts):
             continue
         for src in parts[1:-1]:
             files.extend(sorted(BACKEND.glob(src)) if "*" in src else [BACKEND / src.rstrip("/")])
-    return files
+    return [p for p in files if p.name not in ignored]
 
 
 def _layout(tmp_path, dockerfile):
@@ -104,3 +105,10 @@ def test_worker_image_layout_runs_each_role_launch_command(tmp_path, role):
     assert ok.returncode == 0, ok.stdout + ok.stderr[-2000:]
     assert json.loads(ok.stdout) == {"reason": "synthetic" if role != "assembly" else "no_provider",
                                      "role": role, "state": "configuration_ok"}
+
+def test_operator_only_modules_are_excluded_from_hosted_images():
+    names = {"long_video_client.py", "long_video_stack_setup.py", "long_video_dev_identity.py"}
+    for name in ("Dockerfile", "Dockerfile.worker"):
+        assert not names & {p.name for p in _copy_sources(name)}
+    root = (BACKEND / "Dockerfile").read_text()
+    assert "FROM python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217" in root

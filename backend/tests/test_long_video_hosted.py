@@ -392,6 +392,36 @@ def test_hosted_six_shot_synthetic_end_to_end(world, monkeypatch, capsys):
         assert r.status_code == status and r.headers["content-type"].startswith("application/json")
     assert len(w.container.reads) == reads              # Zero media bytes for refused callers.
     assert w.client.post(w.export_url().replace("/export", "/submit"), headers=OWNER_H).status_code in (404, 405)
+
+    # Drive the shipped private operator verifier through the real export router.
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    import long_video_client as lvc
+
+    run_id = "0123456789ab"
+    base = f"https://ca-lv-api-{run_id}.fixture.eastus.azurecontainerapps.io"
+    cfg = {"LV_OPERATOR_DEV_ONLY": "true", "LV_RUN_ID": run_id, "LV_API_BASE": base,
+           "LV_APPROVED_API_BASE": base, "V50_LONG_VIDEO_PROJECT_ID": PROJECT,
+           "LV_OWNER_SUBJECT_DIGEST": "a" * 64, "LV_NONOWNER_SUBJECT_DIGEST": "b" * 64}
+
+    @contextmanager
+    def relay(method, url, json=None, headers=None, **opts):
+        assert url.startswith(base) and opts["stream"] is True and opts["verify"] is True
+        with w.client.stream(method, url[len(base):], json=json, headers=headers) as response:
+            yield SimpleNamespace(status_code=response.status_code, headers=response.headers,
+                                  iter_content=lambda chunk_size: response.iter_bytes(chunk_size=chunk_size))
+
+    def fixture_credential(_env, role):
+        return (OWNER_H if role == "owner" else OTHER_H)["Authorization"].split()[1]
+
+    for action in ("verify-export", "deny-signed-out", "deny-wrong-owner"):
+        receipt = lvc.call(action, quote=q["quote_id"], digest=published["sha256"], size=published["size_bytes"],
+                           env=cfg, session=SimpleNamespace(request=relay), token_source=fixture_credential)
+        if action == "verify-export":
+            assert receipt["sha256"] == sha256(full.content).hexdigest(), receipt
+            assert (receipt["start_range"], receipt["suffix_range"], receipt["invalid_range"]) == (206, 206, 416)
+        else:
+            assert receipt["media_bytes"] == 0, receipt
     assert hosted.fence_refusals() == 0
 
     # Correlated, redacted status from ingress through export (LV-09 source side).
@@ -887,32 +917,6 @@ def test_provider_mode_is_bound_to_the_quote_and_its_attempts(world):
 # Private test client (review finding 2)
 # --------------------------------------------------------------------------
 
-def test_private_client_drives_the_shipped_api_without_leaking(world, monkeypatch):
-    import long_video_client as lvc
-    w = world
-    base = "https://ca-lv-api-0123456789ab.internal.purple-sky-1234.eastus.azurecontainerapps.io"
-    token = "fixture-owner-token-value"
-
-    class Relay:
-        trust_env = True
-
-        def request(self, method, url, json=None, headers=None, **_):
-            assert url.startswith(base) and headers["Authorization"] == "Bearer " + token
-            return w.client.request(method, url[len(base):], json=json,
-                                    headers={**headers, "Authorization": OWNER_H["Authorization"]})
-    env = {"LV_API_BASE": base, "V50_LONG_VIDEO_PROJECT_ID": PROJECT, "LV_OWNER_TOKEN": token}
-    assert lvc.call("preview", env=env, session=Relay())["status"] == 200
-    minted = lvc.call("mint", env=env, session=Relay())
-    assert minted["status"] == 201 and minted["state"] == "quoted"
-    ok = lvc.call("approve", quote=minted["quote_id"], digest=minted["quote_digest"], env=env, session=Relay())
-    assert ok["status"] == 200 and ok["reserved_cents"] == 600 and ok["submission_authorized"] is False
-    assert lvc.call("export-head", quote=minted["quote_id"], env=env, session=Relay())["status"] == 404
-    for bad in ({**env, "LV_API_BASE": "https://evil.example.com"}, {**env, "LV_OWNER_TOKEN": ""}):
-        assert lvc.call("preview", env=bad, session=Relay())["code"] == "client_configuration_invalid"
-    text = json.dumps([minted, ok])
-    assert token not in text and "Synthetic shot" not in text and "Synthetic acceptance" not in text
-
-
 def test_paused_intake_refuses_every_long_video_write(world, monkeypatch):
     w = world
     monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
@@ -923,67 +927,6 @@ def test_paused_intake_refuses_every_long_video_write(world, monkeypatch):
 
 
 # --------------------------------------------------------------------------
-# Stack-scoped owner and limit setup (review H1)
-# --------------------------------------------------------------------------
-
-def _setup_env(**more):
-    env = {"AZURE_STORAGE_ACCOUNT": "stlv0123456789ab", "AZURE_JOBS_TABLE": "LvJobsS0123456789ab",
-           "AZURE_CLIENT_ID": str(UUID(int=0x5E7)), "ENABLE_V50_LONG_VIDEO_SETUP": "true",
-           "PROJECT_OIDC_ISSUER": "https://login.microsoftonline.com/t/v2.0",
-           "PROJECT_OIDC_JWKS_URL": "https://login.microsoftonline.com/t/discovery/v2.0/keys",
-           "PROJECT_OIDC_AUDIENCE": str(UUID(int=0xA0D))}
-    env.update(more)
-    return {k: v for k, v in env.items() if v is not None}
-
-
-@pytest.mark.parametrize("more,code", [
-    ({"AZURE_STORAGE_ACCOUNT": "sttextvideo1794671698", "AZURE_JOBS_TABLE": "VideoJobs"}, "production_target_refused"),
-    ({"AZURE_JOBS_TABLE": "VideoJobs"}, "stack_target_invalid"),
-    ({"AZURE_JOBS_TABLE": "LvJobsSffffffffffff"}, "stack_target_invalid"),
-    ({"ENABLE_V50_LONG_VIDEO_SETUP": None}, "setup_disabled"),
-    ({"PROJECT_OIDC_AUDIENCE": None}, "oidc_configuration_missing"),
-])
-def test_stack_setup_refuses_production_and_foreign_targets(more, code):
-    import long_video_stack_setup as setup
-    with pytest.raises(setup.SetupRefused, match=f"^{code}$"):
-        setup.target(_setup_env(**more))
-
-
-def test_stack_setup_limits_are_create_only_and_idempotent():
-    import long_video_stack_setup as setup
-    from types import SimpleNamespace
-    t = MemTable()
-    args = SimpleNamespace(project=PROJECT, cents=600, seconds=60)
-    assert setup.run("limits", args, env=_setup_env(), table=t)["rows"] == ["created"] * 3
-    assert money(t) == (0, 0, 0, 0) and t.finance(scope_key())["ceilingCents"] == 600
-    assert t.finance(duration_key(PROJECT))["ceilingSeconds"] == 60
-    t.rows[("render-finance-v1", scope_key())]["reservedCents"] = 100
-    assert setup.run("limits", SimpleNamespace(project=PROJECT, cents=999, seconds=99),
-                     env=_setup_env(), table=t)["rows"] == ["existing"] * 3
-    assert t.finance(scope_key())["ceilingCents"] == 600          # never overwritten
-
-
-def test_stack_setup_enrollment_reuses_two_person_flow_on_the_stack_table(monkeypatch):
-    import long_video_stack_setup as setup
-    import restricted_onboarding as onboarding
-    from types import SimpleNamespace
-    seen = []
-    for name in ("propose_enrollment", "approve_enrollment", "execute_enrollment"):
-        monkeypatch.setattr(onboarding, name, lambda table, _n=name, **kw: seen.append((_n, table, kw)) or {"state": _n})
-    t = MemTable()
-    env = _setup_env(LV_ADMIN_DIGESTS="a" * 64 + "," + "b" * 64, LV_ADMIN_TOKEN="admin-token-value-0001",
-                     LV_OWNER_TOKEN="owner-token-value-00001")
-    enrollment = str(UUID(int=0xE1))
-    for action in ("enroll-propose", "enroll-approve", "enroll-execute"):
-        out = setup.run(action, SimpleNamespace(enrollment=enrollment, project_name="LV test"), env=env, table=t)
-        assert "token" not in json.dumps(out)
-    assert [n for n, _, _ in seen] == ["propose_enrollment", "approve_enrollment", "execute_enrollment"]
-    assert all(tbl is t and kw["allowed_admin_digests"] == frozenset({"a" * 64, "b" * 64}) for _, tbl, kw in seen)
-    with pytest.raises(setup.SetupRefused, match="^admin_policy_invalid$"):
-        setup.run("enroll-approve", SimpleNamespace(enrollment=enrollment), table=t,
-                  env=_setup_env(LV_ADMIN_DIGESTS="a" * 64, LV_ADMIN_TOKEN="admin-token-value-0001"))
-
-
 def test_paid_claim_deadline_ends_before_send_margin(world, monkeypatch):
     w = world
     approve(w)

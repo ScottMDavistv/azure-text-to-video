@@ -1,22 +1,9 @@
-"""Release 5.0.1 stack-scoped owner and limit setup (worker image only).
+"""Private-host setup for one approved synthetic stack; never invoked as a job.
 
-Runs as the one-off job `job-lv-setup-<runId>` inside the test stack's private
-environment, with its own identity: Table Data Contributor on THIS stack's
-mode-specific jobs table and nothing else. It refuses the production 4.6
-account and table by name and shape, so setup can never land in production.
-
-Actions (one per start; tokens come from job secrets, never argv or output):
-
-    --check
-    enroll-propose   --enrollment E --project-name N   (admin A token + owner token)
-    enroll-approve   --enrollment E                     (admin B token)
-    enroll-execute   --enrollment E                     (operator token + owner token)
-    limits           --project P --cents C --seconds S  (create-only; never overwrites)
-
-Enrollment reuses the existing administrator-approved two-person flow
-(restricted_onboarding.py) unchanged. Output is one JSON line with fixed keys.
+The setup host has a separately approved managed identity scoped to its exact
+Dev table. It obtains delegated tokens from independently signed-in Dev-only
+profiles, in memory. The established two-administrator enrollment is unchanged.
 """
-
 import argparse
 import json
 import os
@@ -24,8 +11,8 @@ import re
 import sys
 from uuid import UUID, uuid4
 
-_STACK_ACCOUNT = re.compile(r"stlv[0-9a-f]{12}")
-_STACK_TABLE = re.compile(r"LvJobs[SF][0-9a-f]{12}")
+import long_video_dev_identity as identity
+
 _PRODUCTION = {("sttextvideo1794671698", "VideoJobs")}
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -47,13 +34,28 @@ def _uuid(value):
 
 
 def target(env):
-    account, table, client = env.get("AZURE_STORAGE_ACCOUNT", ""), env.get("AZURE_JOBS_TABLE", ""), env.get("AZURE_CLIENT_ID", "")
+    identity.operator_process(env)
+    account, table, client = (env.get(key, "") for key in
+                              ("AZURE_STORAGE_ACCOUNT", "AZURE_JOBS_TABLE", "AZURE_CLIENT_ID"))
     _need((account, table) not in _PRODUCTION, "production_target_refused")
-    _need(bool(_STACK_ACCOUNT.fullmatch(account) and _STACK_TABLE.fullmatch(table))
-          and account[4:] == table[7:] and _uuid(client), "stack_target_invalid")
+    run = env.get("LV_RUN_ID", "")
+    _need(re.fullmatch(r"[0-9a-f]{12}", run) is not None
+          and account == f"stlv{run}" and table == f"LvJobsS{run}" and _uuid(client),
+          "stack_target_invalid")
+    group = env.get("LV_APPROVED_RG_ID", "")
+    match = re.fullmatch(r"/subscriptions/([^/]+)/resourceGroups/([a-zA-Z0-9_.()-]+)", group)
+    _need(match is not None and _uuid(match[1]) and match[1] == env.get("LV_APPROVED_DEV_SUBSCRIPTION"),
+          "stack_target_invalid")
+    expected = (f"{group}/providers/Microsoft.Storage/storageAccounts/{account}"
+                f"/tableServices/default/tables/{table}")
+    _need(env.get("LV_APPROVED_TABLE_ID", "").lower() == expected.lower(),
+          "stack_target_invalid")
     _need(env.get("ENABLE_V50_LONG_VIDEO_SETUP") == "true", "setup_disabled")
-    for key in ("PROJECT_OIDC_ISSUER", "PROJECT_OIDC_JWKS_URL", "PROJECT_OIDC_AUDIENCE"):
-        _need(bool(env.get(key)), "oidc_configuration_missing")
+    tenant = env.get("LV_APPROVED_DEV_TENANT")
+    _need(_uuid(tenant) and
+          env.get("PROJECT_OIDC_ISSUER") == f"https://login.microsoftonline.com/{tenant}/v2.0" and
+          env.get("PROJECT_OIDC_JWKS_URL") == f"https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys" and
+          _uuid(env.get("PROJECT_OIDC_AUDIENCE")), "oidc_configuration_missing")
     return account, table, client
 
 
@@ -64,12 +66,6 @@ def _digests(env):
     return frozenset(values)
 
 
-def _token(env, name):
-    value = env.get(name, "")
-    _need(20 <= len(value) <= 8192 and " " not in value, "token_missing")
-    return value
-
-
 def provision_stack_limits(table, *, project_id, cents, seconds):
     """Create the three limit rows once (USD project and global cents, project seconds).
 
@@ -78,67 +74,120 @@ def provision_stack_limits(table, *, project_id, cents, seconds):
     from azure.core.exceptions import ResourceNotFoundError
     from finance_controls import PARTITION, FinanceDenied, audit, commit, create, scope_key
     from paid_admission import duration_key
-    _need(_uuid(project_id) and type(cents) is int and 0 < cents <= 100_000
-          and type(seconds) is int and 0 < seconds <= 86_400, "limit_request_invalid")
+    _need(_uuid(project_id) and type(cents) is int and cents == 600
+          and type(seconds) is int and seconds == 60, "limit_request_invalid")
     rows = [{"PartitionKey": PARTITION, "RowKey": key, "ceilingCents": cents, "reservedCents": 0,
              "spentCents": 0, "schemaVersion": 1, "currency": "USD"}
             for key in (scope_key(project_id), scope_key())]
     rows.append({"PartitionKey": PARTITION, "RowKey": duration_key(project_id), "ceilingSeconds": seconds,
                  "reservedSeconds": 0, "usedSeconds": 0})
-    states = []
-    for row in rows:
+    def read(row):
         try:
-            existing = table.get_entity(partition_key=PARTITION, row_key=row["RowKey"])
+            return table.get_entity(partition_key=PARTITION, row_key=row["RowKey"])
         except ResourceNotFoundError:
-            existing = None
+            return None
+
+    def exact(row, existing):
+        counts = ("reservedCents", "spentCents") if "ceilingCents" in row else ("reservedSeconds", "usedSeconds")
+        _need(all(existing.get(k) == v and type(existing[k]) is type(v) for k, v in row.items() if k not in counts)
+              and all(type(existing.get(k)) is int and existing[k] >= 0 for k in counts)
+              and sum(existing[k] for k in counts) <= (cents if "ceilingCents" in row else seconds),
+              "existing_limit_inconsistent")
+
+    states, missing = [], []
+    for row in rows:
+        existing = read(row)
         if existing is None:
-            op = str(uuid4())
-            try:
-                commit(table, [create(row), create(audit("long_video_stack_limit_provisioned", op_id=op,
-                                                         scope=row["RowKey"]))], op_id=op)
-            except FinanceDenied:
-                pass  # Decide from the read-back below; never retry an uncertain write.
-            existing = table.get_entity(partition_key=PARTITION, row_key=row["RowKey"])
-            _need(all(existing.get(k) == v for k, v in row.items()), "limit_readback_mismatch")
             states.append("created")
+            missing.append(row)
         else:
-            ceiling = existing.get("ceilingCents", existing.get("ceilingSeconds"))
-            used = sum(existing.get(k, 0) for k in ("reservedCents", "spentCents", "reservedSeconds", "usedSeconds"))
-            _need(type(ceiling) is int and 0 <= used <= ceiling, "existing_limit_inconsistent")
+            exact(row, existing)
             states.append("existing")
+    if missing:
+        op = str(uuid4())
+        try:
+            commit(table, [*(create(row) for row in missing),
+                           create(audit("long_video_stack_limits_provisioned", op_id=op, projectId=project_id,
+                                        ceilingCents=cents, ceilingSeconds=seconds))], op_id=op)
+        except FinanceDenied:
+            pass  # Verify from read-back only; never retry an uncertain write.
+        for row in rows:
+            existing = read(row)
+            _need(existing is not None, "limit_readback_missing")
+            exact(row, existing)
     return states
 
 
-def run(action, args, *, env=None, table=None):
+def _execute(table, action, args, env, token_source):
     import restricted_onboarding as onboarding
-    env = os.environ if env is None else env
-    account, table_name, client = target(env)
-    if table is None:
-        from azure.identity import ManagedIdentityCredential
-        from azure.data.tables import TableClient
-        table = TableClient(endpoint=f"https://{account}.table.core.windows.net", table_name=table_name,
-                            credential=ManagedIdentityCredential(client_id=client), retry_total=0)
-    if action == "limits":
-        return {"action": action, "rows": provision_stack_limits(
-            table, project_id=args.project, cents=args.cents, seconds=args.seconds)}
+
+    _need(action in ("enroll-propose", "enroll-approve", "enroll-execute", "limits"),
+          "setup_action_invalid")
     _need(_uuid(args.enrollment), "enrollment_invalid")
     allowed = _digests(env)
-    if action == "enroll-propose":
-        _need(bool(args.project_name) and len(args.project_name) <= 80, "project_name_invalid")
-        result = onboarding.propose_enrollment(
-            table, enrollment_id=args.enrollment, project_name=args.project_name,
-            proposer_token=_token(env, "LV_ADMIN_TOKEN"), target_token=_token(env, "LV_OWNER_TOKEN"),
-            allowed_admin_digests=allowed)
-    elif action == "enroll-approve":
+    admin = token_source(env, "admin")
+    if action == "limits":
+        from long_video_hosted import owner_active
+        from project_oidc import verify_project_token
+        from project_models import validate_id
+
+        administrator = onboarding.trusted_admin_identity(admin, allowed)
+        owner = verify_project_token(token_source(env, "owner"), table).user_id
+        expected_project = onboarding.project_id_for_enrollment(args.enrollment)
+        _need(args.project == expected_project and _uuid(args.project) and owner_active(table, args.project, owner),
+              "approved_project_owner_required")
+        audit = table.get_entity(partition_key="project-onboarding-audit",
+                                 row_key="first-owner-completed:" + args.enrollment)
+        _need(audit.get("eventType") == "first_owner_onboarding_completed"
+              and audit.get("projectId") == expected_project and audit.get("userId") == owner
+              and _DIGEST.fullmatch(administrator) is not None and validate_id(owner) == owner,
+              "approved_enrollment_required")
+        return {"action": action, "project_id": expected_project, "owner_id": owner,
+                "rows": provision_stack_limits(table, project_id=args.project, cents=args.cents, seconds=args.seconds),
+                "ceiling_cents": 600, "ceiling_seconds": 60}
+    if action == "enroll-approve":
         result = onboarding.approve_enrollment(
-            table, enrollment_id=args.enrollment, approver_token=_token(env, "LV_ADMIN_TOKEN"),
-            allowed_admin_digests=allowed)
+            table, enrollment_id=args.enrollment, approver_token=admin, allowed_admin_digests=allowed)
     else:
-        result = onboarding.execute_enrollment(
-            table, enrollment_id=args.enrollment, operator_token=_token(env, "LV_ADMIN_TOKEN"),
-            target_token=_token(env, "LV_OWNER_TOKEN"), allowed_admin_digests=allowed)
-    keep = ("state", "enrollmentId", "projectId", "status")
-    return {"action": action, **({k: result[k] for k in keep if k in result} if isinstance(result, dict) else {})}
+        owner_proof = token_source(env, "owner")
+        if action == "enroll-propose":
+            _need(bool(args.project_name) and len(args.project_name) <= 80, "project_name_invalid")
+            result = onboarding.propose_enrollment(
+                table, enrollment_id=args.enrollment, project_name=args.project_name,
+                proposer_token=admin, target_token=owner_proof, allowed_admin_digests=allowed)
+        else:
+            result = onboarding.execute_enrollment(
+                table, enrollment_id=args.enrollment, operator_token=admin,
+                target_token=owner_proof, allowed_admin_digests=allowed)
+    receipt = {"action": action}
+    if result.get("status") in ("proposed", "approved", "onboarded"):
+        receipt["status"] = result["status"]
+    for k in ("enrollment_id", "project_id", "user_id"):
+        if _uuid(result.get(k)):
+            receipt[k] = result[k]
+    return receipt
+
+
+def run(action, args, *, env=None, table=None, token_source=identity.delegated_token):
+    env = os.environ if env is None else env
+    account, name, client = target(env)
+    if table is not None:
+        return _execute(table, action, args, env, token_source)
+    if action in ("enroll-propose", "enroll-execute", "limits"):
+        _need(identity.profile_path(env.get("LV_ADMIN_CLI_PROFILE", "")) !=
+              identity.profile_path(env.get("LV_OWNER_CLI_PROFILE", ""))
+              and env.get("LV_ADMIN_SUBJECT_DIGEST") != env.get("LV_OWNER_SUBJECT_DIGEST"),
+              "distinct_admin_owner_required")
+    host = f"{account}.table.core.windows.net"
+    identity.private_destination(host)
+    from azure.identity import ManagedIdentityCredential
+    from azure.data.tables import TableClient
+
+    with ManagedIdentityCredential(client_id=client, retry_total=0) as credential:
+        with TableClient(endpoint=f"https://{host}", table_name=name,
+                         credential=credential, retry_total=0, connection_timeout=5,
+                         read_timeout=10) as scoped:
+            return _execute(scoped, action, args, env, token_source)
 
 
 def main(argv=None):
@@ -158,7 +207,7 @@ def main(argv=None):
             out = {"action": "check", "state": "configuration_ok"}
         else:
             out = run(args.action, args)
-    except SetupRefused as error:
+    except (SetupRefused, identity.LocalIdentityRefused) as error:
         out = {"action": args.action, "state": "refused", "reason": str(error)}
     except Exception:
         out = {"action": args.action, "state": "held", "reason": "setup_step_failed"}

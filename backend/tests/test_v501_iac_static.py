@@ -29,7 +29,7 @@ def test_defaults_are_dark(arm):
             p["armedRole"]["defaultValue"]) == (True, False, "none")
     # No default: every deployment must name its ledger, so a redeploy can't switch it silently.
     assert "defaultValue" not in p["provider"]
-    assert (p["clientEnabled"]["defaultValue"], p["setupEnabled"]["defaultValue"]) == (False, False)
+    assert p["privateOperatorIngress"]["defaultValue"] is False
     assert p["approvedCents"]["defaultValue"] == 0 and p["notAfterUtc"]["defaultValue"] == ""
 
 
@@ -52,7 +52,7 @@ def test_storage_vault_registry_private(arm):
     # Private unless a phase-1 push window names exactly one IP.
     assert r["registry"]["properties"]["publicNetworkAccess"] == "[if(variables('pushWindow'), 'Enabled', 'Disabled')]"
     assert r["cae"]["properties"]["vnetConfiguration"]["internal"] is True
-    assert r["api"]["properties"]["configuration"]["ingress"]["external"] is False
+    assert r["api"]["properties"]["configuration"]["ingress"]["external"] == "[parameters('privateOperatorIngress')]"
     assert r["storageLock"]["properties"]["level"] == "CanNotDelete"
 
 
@@ -88,7 +88,7 @@ def test_two_phase_deploy_and_grants_before_runtime(arm):
 
 def test_push_ip_and_drain_switch_are_guarded():
     text = SOURCE.read_text()
-    assert "var inPlan = scoped && phaseOk && armOk && pushIpOk && drainOk" in text
+    assert "var inPlan = scoped && phaseOk && armOk && pushIpOk && drainOk && operatorOk" in text
     assert "!contains(v, '/')" in text      # no CIDR, so never 0.0.0.0/0
     assert "drainWorker && j.name == 'worker'" in text
     assert "roleFlags(drainWorker ? 'worker' : armedRole, j.name)" in text
@@ -100,7 +100,7 @@ def test_scope_binds_resource_group_id_and_tenant_not_a_name(arm):
     text = SOURCE.read_text()
     assert "expectedResourceGroup " not in text and "resourceGroup().name" not in text
     assert ("var scoped = toLower(resourceGroup().id) == toLower(expectedResourceGroupId) && "
-            "tenant().tenantId == expectedTenantId && subscription().tenantId == expectedTenantId") in text
+            "tenant().tenantId == expectedTenantId && subscription().tenantId == expectedTenantId && entraTenantId == expectedTenantId") in text
 
 
 def test_outputs_never_claim_live_state(arm):
@@ -117,33 +117,13 @@ def test_api_access_log_off_and_mode_specific_tables(arm):
     assert "variables('modeTag')" in json.dumps(v["jobsTable"]) and "variables('modeTag')" in json.dumps(v["sourceTable"])
 
 
-def test_client_job_is_optional_and_has_no_data_access(arm):
-    assert arm["parameters"]["clientEnabled"]["defaultValue"] is False
-    job = arm["resources"]["clientJob"]
-    assert job["properties"]["configuration"]["secrets"] == [{"name": "owner-token", "value": "unset"}]
-    assert arm["parameters"]["clientArgs"]["defaultValue"] == ["--check"]
-    assert "concat(createArray('long_video_client.py'), parameters('clientArgs'))" in json.dumps(
-        job["properties"]["template"]["containers"][0]["args"])
-    to_client = [k for k, r in arm["resources"].items()
-                 if r.get("type") == "Microsoft.Authorization/roleAssignments"
-                 and "clientIdentity" in json.dumps(r["properties"]["principalId"])]
-    assert to_client == ["clientPull"]                    # image pull only
-    assert "acrPull" in json.dumps(arm["resources"]["clientPull"]["properties"]["roleDefinitionId"])
-
-
-def test_setup_job_writes_only_this_stack_table(arm):
+def test_dev_operator_has_no_hosted_token_relay(arm):
     r = arm["resources"]
-    grants = [k for k, v in r.items() if v.get("type") == "Microsoft.Authorization/roleAssignments"
-              and "setupIdentity" in json.dumps(v["properties"]["principalId"])]
-    assert sorted(grants) == ["setupPull", "setupTable"]
-    assert r["setupTable"]["scope"] == ("[resourceId('Microsoft.Storage/storageAccounts/tableServices/tables', "
-                                        "variables('storageName'), 'default', variables('jobsTable'))]")
-    assert "tableContributor" in json.dumps(r["setupTable"]["properties"]["roleDefinitionId"])
-    secrets = r["setupJob"]["properties"]["configuration"]["secrets"]
-    assert {x["value"] for x in secrets} == {"unset"}
-    env = {e["name"]: e for e in r["setupJob"]["properties"]["template"]["containers"][0]["env"]}
-    assert env["LV_ADMIN_TOKEN"]["secretRef"] == "admin-token" and "value" not in env["LV_ADMIN_TOKEN"]
-    assert "jobsTable" in json.dumps(env["AZURE_JOBS_TABLE"])
-    assert arm["parameters"]["setupArgs"]["defaultValue"] == ["--check"]
-    assert "concat(createArray('long_video_stack_setup.py'), parameters('setupArgs'))" in json.dumps(
-        r["setupJob"]["properties"]["template"]["containers"][0]["args"])
+    assert {k for k, v in r.items() if v.get("type") == "Microsoft.App/jobs"} == {"jobs"}
+    assert r["api"]["properties"]["configuration"]["secrets"] == []
+    assert r["jobs"]["properties"]["configuration"]["secrets"] == []
+    text = SOURCE.read_text()
+    for marker in ("clientJob", "setupJob", "secretRef", "LV_OWNER_TOKEN", "LV_ADMIN_TOKEN", "setupTable"):
+        assert marker not in text
+    assert arm["parameters"]["privateOperatorIngress"]["defaultValue"] is False
+    assert "var operatorOk = !privateOperatorIngress || (deployRuntime && provider == 'synthetic')" in text

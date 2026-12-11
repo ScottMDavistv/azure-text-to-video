@@ -1,4 +1,5 @@
-FROM python:3.12-slim
+# Docker Official Image, linux/amd64 manifest for the existing 3.12-slim family.
+FROM python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
 
 WORKDIR /app
 
