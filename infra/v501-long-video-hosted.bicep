@@ -53,6 +53,8 @@ param requestsSecretVersion string = ''
 param deployRuntime bool = false
 @description('Phase 1 only: one public IPv4 allowed to push images to the registry (e.g. the Codespace egress IP). Empty keeps the registry private. Must be empty in phase 2.')
 param registryPushIp string = ''
+@description('Phase 2 only: run the worker job in drain mode (polls accepted shots, never admits, no paid flag or permit). Requires armedRole none.')
+param drainWorker bool = false
 param r168JobTimelineEnabled bool = true
 param logDailyCapGb string = '0.2'
 
@@ -79,9 +81,12 @@ var paidWorker = armedRole == 'worker' && provider == 'fal'
 var paidOk = !paidWorker || (approvedCents > 0 && length(notAfterUtc) == 20 && endsWith(notAfterUtc, 'Z') && hexPin(renderSecretVersion, 32))
 var settleOk = !(armedRole == 'settlement' && provider == 'fal') || (hexPin(billingSecretVersion, 32) && hexPin(requestsSecretVersion, 32))
 var armOk = armedRole == 'none' || (deployRuntime && longVideoApiEnabled && bindingOk && paidOk && settleOk)
+func ipv4(v string) bool => length(split(v, '.')) == 4 && !contains(v, '/') && empty(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(replace(v, '0', ''), '1', ''), '2', ''), '3', ''), '4', ''), '5', ''), '6', ''), '7', ''), '8', ''), '9', ''), '.', '')) && !startsWith(v, '0.') && !startsWith(v, '10.') && !startsWith(v, '127.') && !startsWith(v, '192.168.') && v != '255.255.255.255'
 var pushWindow = !empty(registryPushIp)
+var pushIpOk = !pushWindow || ipv4(registryPushIp)
+var drainOk = !drainWorker || (deployRuntime && armedRole == 'none' && bindingOk && longVideoApiEnabled && (provider == 'synthetic' || hexPin(renderSecretVersion, 32)))
 var phaseOk = deployRuntime ? (imagesPinned && !pushWindow) : (armedRole == 'none' && !longVideoApiEnabled)
-var inPlan = scoped && phaseOk && armOk
+var inPlan = scoped && phaseOk && armOk && pushIpOk && drainOk
 var runtime = inPlan && deployRuntime
 
 // ---------------------------------------------------------------- monitoring
@@ -432,7 +437,7 @@ resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (runtime)
           name: 'long-video-${j.name}'
           image: workerImage
           command: ['python']
-          args: ['long_video_worker.py', '--role', j.name, armedRole == j.name ? '--run' : '--check']
+          args: ['long_video_worker.py', '--role', j.name, armedRole == j.name || (drainWorker && j.name == 'worker') ? '--run' : '--check']
           resources: { cpu: json(j.name == 'assembly' ? '2.0' : '0.5'), memory: j.name == 'assembly' ? '4Gi' : '1Gi' }
           env: concat([
             { name: 'AZURE_CLIENT_ID', value: identities[j.index].properties.clientId }
@@ -447,8 +452,9 @@ resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (runtime)
             { name: 'V50_LONG_VIDEO_QUOTE_ID', value: quoteId }
             { name: 'V50_LONG_VIDEO_QUOTE_DIGEST', value: quoteDigest }
             { name: 'V50_LONG_VIDEO_RUN_BUDGET_S', value: '3300' }
-          ], roleFlags(armedRole, j.name), storageEnv, closedLegacy, timeline,
+          ], roleFlags(drainWorker ? 'worker' : armedRole, j.name), storageEnv, closedLegacy, timeline,
             j.name == 'assembly' ? [] : [{ name: 'V50_LONG_VIDEO_PROVIDER', value: provider }],
+            j.name == 'worker' && drainWorker ? [{ name: 'V50_LONG_VIDEO_DRAIN', value: 'true' }] : [],
             j.name == 'worker' && provider == 'fal' ? [
               { name: 'ENABLE_V50_LONG_VIDEO_PAID_SUBMIT', value: paidWorker ? 'true' : 'false' }
               { name: 'V50_LONG_VIDEO_APPROVED_CENTS', value: string(approvedCents) }

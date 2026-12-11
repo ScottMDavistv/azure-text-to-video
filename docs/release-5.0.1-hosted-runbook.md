@@ -71,12 +71,12 @@ Every role refuses to start unless all of these hold. Default configuration
 * binding: `V50_LONG_VIDEO_PROJECT_ID`, `_OWNER_ID`, `_QUOTE_ID`, `_QUOTE_DIGEST`.
   The quote must still have its exact reserved parent hold.
 * storage: `AZURE_STORAGE_ACCOUNT`, `AZURE_JOBS_TABLE`, `V50_LONG_VIDEO_SOURCE_TABLE`
-  (must differ from the jobs table)
+  (must differ from the jobs table), `V50_LONG_VIDEO_CONTAINER`, `AZURE_CLIENT_ID`
 * drain mode (worker only): `V50_LONG_VIDEO_DRAIN=true` polls already-accepted
   shots to their terminal record and never admits a new shot. It refuses the paid
   flag and needs no permit window, so it works after the window ends. It still
   needs the render key in a paid stack, because status and result reads are
-  authenticated., `V50_LONG_VIDEO_CONTAINER`, `AZURE_CLIENT_ID`
+  authenticated. In the template, set `drainWorker=true` (with `armedRole=none`).
 * worker/settlement: `V50_LONG_VIDEO_PROVIDER` = `synthetic` or `fal`.
   Assembly must not have a provider or any vault variable.
 * synthetic: no paid flag, no vault variable, no provider key. As defence in depth the
@@ -122,6 +122,11 @@ configuration is incomplete, or when any provider/vault/role variable is present
      grants. Expected: `runtimeDeployed=true`, `paidSubmitArmed=false`,
      `intakeClosed=true`. Every job runs `--check` only.
    * Run `az deployment group what-if` before each `create`.
+   * `registryPushIp` takes one public IPv4 address (no CIDR). Never re-run phase 1
+     with a push IP once phase 2 is deployed: an incremental deployment would reopen
+     the registry while the apps run. To update images later, run a new phase-1
+     push window only after disarming (`armedRole=none`), and close it again before
+     any run.
    * The ABAC blob-path conditions have not been accepted by Azure yet. What-if
      and apply validate them; if Azure rejects the grammar, stop.
 4a. **Test client inside the VNet.** The API has internal ingress only. Run the
@@ -177,8 +182,9 @@ blocks the cancel POST.
    stop leaves at worst an intent, which holds without resubmission. Then set
    `STUDIO_INTAKE_PAUSED=true` on the API and all jobs. That affects new
    executions only.
-3. **Drain known work.** Start the worker once with `V50_LONG_VIDEO_DRAIN=true`
-   (no paid flag, no permit window). It polls known request IDs to a terminal
+3. **Drain known work.** Redeploy phase 2 with `drainWorker=true` and `armedRole=none`.
+   This sets `--run` and `V50_LONG_VIDEO_DRAIN=true` with no paid flag and no permit
+   window, and keeps the render vault variables. Start the worker job once. It polls known request IDs to a terminal
    record and cannot admit or submit. Then run settlement until `all_settled`,
    `settled_after_cancellation` or `settled_plan_blocked`.
 4. **Held unknowns stay held.** A row reported `submit_outcome_unknown` or

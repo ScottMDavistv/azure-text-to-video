@@ -76,7 +76,18 @@ def test_two_phase_deploy_and_grants_before_runtime(arm):
     assert (p["deployRuntime"]["defaultValue"], p["registryPushIp"]["defaultValue"]) == (False, "")
     text = SOURCE.read_text()
     assert "var phaseOk = deployRuntime ? (imagesPinned && !pushWindow) : (armedRole == 'none' && !longVideoApiEnabled)" in text
-    for name in ("api", "jobs"):
-        deps = json.dumps(arm["resources"][name].get("dependsOn", []))
-        assert "pull" in deps and "jobsGrant" in deps, name
+    expected = {"api": {"pull", "jobsGrant", "apiBlobRead"},
+                "jobs": {"pull", "jobsGrant", "sourceWrite", "sourceRead", "blobWriters"}}
+    for name, needs in expected.items():
+        assert needs <= set(arm["resources"][name].get("dependsOn", [])), name
     assert "if (runtime)" in text.split("resource cae")[1].split("\n")[0]
+
+
+def test_push_ip_and_drain_switch_are_guarded():
+    text = SOURCE.read_text()
+    assert "var inPlan = scoped && phaseOk && armOk && pushIpOk && drainOk" in text
+    assert "!contains(v, '/')" in text      # no CIDR, so never 0.0.0.0/0
+    assert "drainWorker && j.name == 'worker'" in text
+    assert "roleFlags(drainWorker ? 'worker' : armedRole, j.name)" in text
+    drain = text.split("var drainOk =")[1].split("\n")[0]
+    assert "armedRole == 'none'" in drain and "deployRuntime" in drain
