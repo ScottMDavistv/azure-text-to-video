@@ -113,8 +113,10 @@ class World:
                  "assembly": (self.jobs, self.sources, self.container, self.container.guarded)}[role]
         if provider is not None:
             self.mp.setattr(providers, "build_worker_provider", lambda *a, **k: provider)
-        return worker.run(role, env=self.role_env(role, **env_more), ports=ports, budget_s=20,
-                          poll_s=0, sleep=lambda _s: None)
+        import job_timeline
+        with job_timeline.worker_channel() as channel:
+            return worker.run(role, env=self.role_env(role, **env_more), ports=ports, budget_s=20,
+                              poll_s=0, sleep=lambda _s: None, sink=channel)
 
     def restart(self):
         self.jobs = self.jobs.restore(self.jobs.snapshot())
@@ -158,6 +160,7 @@ def world(monkeypatch, tmp_path):
                     HTTPException(401))
     monkeypatch.setattr(routes, "verified_actor", actor)
     monkeypatch.setattr(routes, "_reservation_table", lambda: nullcontext(w.jobs))
+    monkeypatch.setattr(routes, "get_jobs_table_client", lambda: w.jobs)   # preview's direct read
     monkeypatch.setattr(hosted, "open_export_container", lambda target, env=None: nullcontext(w.container))
     import main
     main = importlib.reload(main)  # Rebuild the shipped composition with the export flag on.
@@ -704,3 +707,197 @@ def test_failed_original_settles_and_blocks_plan_without_replacement(world):
     held = w.run("assembly")
     assert (held["state"], held["reason"]) == ("held", "plan_has_failed_shot")
     assert not [n for n in w.container.objects if n.endswith("final.mp4")]
+
+
+@NEEDS_FFMPEG
+def test_real_stderr_events_from_all_three_roles_under_containment():
+    """No writer substitution: the shipped contained_run in a subprocess, stderr a real pipe."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("ENABLE_V50", "V50_", "FAL_"))}
+    env["STUDIO_JOB_TIMELINE"] = "stderr"
+    done = subprocess.run([sys.executable, str(BACKEND / "tests" / "lv_real_stderr_harness.py")],
+                          cwd=BACKEND, env=env, capture_output=True, text=True, timeout=600)
+    assert done.returncode == 0, done.stderr[-1500:]
+    results = [json.loads(x) for x in done.stdout.splitlines() if x.strip()]
+    finals = [(r["role"], r["state"]) for r in results if r["state"] != "heartbeat"]
+    assert finals == [("worker", "shots_complete"), ("settlement", "all_settled"), ("assembly", "published")]
+    lines = [x for x in done.stderr.splitlines() if x.strip()]
+    events = [json.loads(x) for x in lines]          # every stderr line is a timeline event
+    assert all(e["event"] == "video.job.timeline.v1" for e in events)
+    services = {(e["service"], e["stage"], e["outcome"]) for e in events}
+    for expected in (("long-video-worker", "provider", "requested"), ("long-video-worker", "provider", "accepted"),
+                     ("long-video-worker", "artifact", "verified"), ("long-video-settlement", "settlement", "settled"),
+                     ("long-video-assembly", "job", "completed")):
+        assert expected in services, expected
+    assert len({e["job_id"] for e in events}) == 1 and None not in {e["job_id"] for e in events}
+    blob = done.stdout + done.stderr
+    for secret in (PROMPT, BRIEF, "fal.", "Traceback", "ffmpeg", "blob.core.windows.net", "long-videos/"):
+        assert secret not in blob, secret
+
+
+# --------------------------------------------------------------------------
+# Cancellation vs final publication (review finding 4)
+# --------------------------------------------------------------------------
+
+def _all_shots_settled(w):
+    assert w.run("worker")["state"] == "shots_complete"
+    assert w.run("settlement")["state"] == "all_settled"
+
+
+def _is_fence(ops):
+    return any(op[1]["RowKey"].startswith("long-publish-intent:") for op in ops)
+
+
+@NEEDS_FFMPEG
+def test_cancel_landing_before_final_commit_publishes_nothing(world):
+    w = world
+    approve(w)
+    _all_shots_settled(w)
+
+    def cancel_first(ops):
+        assert _is_fence(ops)
+        cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=w.quote["quote_id"],
+                                     may_cancel=lambda *a: True,
+                                     deadline=worker.utc_now() + timedelta(seconds=20))
+    w.jobs.before_batch = cancel_first
+    held = w.run("assembly")
+    assert (held["state"], held["reason"]) == ("held", "plan_cancelled")
+    assert w.container.final_commits == 0 and not [n for n in w.container.objects if n.endswith("final.mp4")]
+    assert w.client.get(w.export_url(), headers=OWNER_H).status_code == 404
+    assert money(w.jobs) == (600, 0, 60, 0)          # Settled work is kept; nothing left to release.
+
+
+@NEEDS_FFMPEG
+def test_cancel_after_publication_fence_is_refused_explicitly(world):
+    w = world
+    approve(w)
+    _all_shots_settled(w)
+    url = f"/projects/{PROJECT}/long-video/quotes/{w.quote['quote_id']}/cancel"
+    seen = {}
+
+    def cancel_after(ops):
+        seen["fence"] = _is_fence(ops)
+    w.jobs.before_batch = cancel_after
+    # Fence commits, then a cancel arrives while the final commit is in flight.
+    import long_video_publisher
+    real = long_video_publisher.publish_once
+
+    def racing_publish(*a, **k):
+        r = w.client.post(url, headers=OWNER_H)
+        seen["cancel"] = (r.status_code, r.json()["detail"]["code"])
+        return real(*a, **k)
+    w.mp.setattr(long_video_publisher, "publish_once", racing_publish)
+    done = w.run("assembly")
+    assert seen == {"fence": True, "cancel": (409, "original_cancel_publication_committed")}
+    assert done["state"] == "published" and w.container.final_commits == 1
+    assert w.client.get(f"{url}", headers=OWNER_H).json()["state"] == "not_cancelled"
+    assert w.client.get(w.export_url(), headers=OWNER_H).status_code == 200
+
+
+@NEEDS_FFMPEG
+def test_publication_fence_lost_ack_reads_back(world):
+    w = world
+    approve(w)
+    _all_shots_settled(w)
+    w.jobs.lose_ack_after = _is_fence
+    assert w.run("assembly")["state"] == "published" and w.container.final_commits == 1
+
+
+# --------------------------------------------------------------------------
+# Paid cutoff at dispatch and provider-mode binding (review finding 5)
+# --------------------------------------------------------------------------
+
+class RecordingFal:
+    kind = "fal"
+
+    def __init__(self):
+        self.sent = 0
+
+    def submit(self, *a, **k):
+        self.sent += 1
+        raise AssertionError("no paid send expected")
+
+
+def _fal_cfg(w, not_after):
+    env = w.role_env("worker", V50_LONG_VIDEO_PROVIDER="fal", ENABLE_V50_LONG_VIDEO_PAID_SUBMIT="true",
+                     V50_LONG_VIDEO_APPROVED_CENTS="600",
+                     V50_LONG_VIDEO_NOT_AFTER=not_after.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    return hosted.role_config("worker", env), env
+
+
+def test_paid_cutoff_is_enforced_at_dispatch(world):
+    w = world
+    approve(w)
+    real_now = worker.utc_now()
+    cutoff = (real_now + timedelta(minutes=30)).replace(microsecond=0)
+    cfg, env = _fal_cfg(w, cutoff)
+    fal = RecordingFal()
+    # Every earlier check passes (clock < cutoff), but too little time is left to send.
+    late = lambda: cutoff - timedelta(seconds=40)  # noqa: E731
+    out = worker.worker_step(cfg, w.jobs, w.sources, w.container, fal, clock=late, env=env)
+    assert out["reason"] == "paid_window_closed_before_send" and fal.sent == 0
+    # The intent stays held (never a send permit); no second chance at the cutoff edge.
+    again = worker.worker_step(cfg, w.jobs, w.sources, w.container, fal, clock=late, env=env)
+    assert again["reason"] == "submit_outcome_unknown" and fal.sent == 0
+
+
+def test_provider_mode_is_bound_to_the_quote_and_its_attempts(world):
+    w = world
+    approve(w)
+    syn = _cfg(w)
+    p = _provider(w)
+    assert worker.worker_step(syn, w.jobs, w.sources, w.container, p, env=w.role_env("worker"))["state"] == "submitted"
+    binding = w.jobs.finance(f"long-provider-binding:{w.quote['quote_id']}")
+    assert binding["provider"] == "synthetic"
+    cutoff = (worker.utc_now() + timedelta(hours=1)).replace(microsecond=0)
+    fal_cfg, fal_env = _fal_cfg(w, cutoff)
+    fal = RecordingFal()
+    # A Fal worker can neither poll the synthetic attempt nor admit the next shot.
+    out = worker.worker_step(fal_cfg, w.jobs, w.sources, w.container, fal, env=fal_env)
+    assert out["reason"] == "provider_mode_mismatch" and fal.sent == 0
+    worker.worker_step(syn, w.jobs, w.sources, w.container, p, env=w.role_env("worker"))
+    out = worker.worker_step(fal_cfg, w.jobs, w.sources, w.container, fal, env=fal_env)
+    assert out["reason"] == "provider_mode_mismatch" and fal.sent == 0
+    # Fal settlement evidence can never settle the synthetic-bound attempt.
+    fal_settle = hosted.role_config("settlement", w.role_env("settlement", V50_LONG_VIDEO_PROVIDER="fal"))
+    with pytest.raises(hosted.HostedHeld, match="^provider_mode_mismatch$"):
+        worker.settlement_step(fal_settle, w.jobs, evidence=None)
+    assert money(w.jobs) == (0, 600, 0, 60)
+
+
+# --------------------------------------------------------------------------
+# Private test client (review finding 2)
+# --------------------------------------------------------------------------
+
+def test_private_client_drives_the_shipped_api_without_leaking(world, monkeypatch):
+    import long_video_client as lvc
+    w = world
+    base = "https://ca-lv-api-0123456789ab.internal.purple-sky-1234.eastus.azurecontainerapps.io"
+    token = "fixture-owner-token-value"
+
+    class Relay:
+        trust_env = True
+
+        def request(self, method, url, json=None, headers=None, **_):
+            assert url.startswith(base) and headers["Authorization"] == "Bearer " + token
+            return w.client.request(method, url[len(base):], json=json,
+                                    headers={**headers, "Authorization": OWNER_H["Authorization"]})
+    env = {"LV_API_BASE": base, "V50_LONG_VIDEO_PROJECT_ID": PROJECT, "LV_OWNER_TOKEN": token}
+    assert lvc.call("preview", env=env, session=Relay())["status"] == 200
+    minted = lvc.call("mint", env=env, session=Relay())
+    assert minted["status"] == 201 and minted["state"] == "quoted"
+    ok = lvc.call("approve", quote=minted["quote_id"], digest=minted["quote_digest"], env=env, session=Relay())
+    assert ok["status"] == 200 and ok["reserved_cents"] == 600 and ok["submission_authorized"] is False
+    assert lvc.call("export-head", quote=minted["quote_id"], env=env, session=Relay())["status"] == 404
+    for bad in ({**env, "LV_API_BASE": "https://evil.example.com"}, {**env, "LV_OWNER_TOKEN": ""}):
+        assert lvc.call("preview", env=bad, session=Relay())["code"] == "client_configuration_invalid"
+    text = json.dumps([minted, ok])
+    assert token not in text and "Synthetic shot" not in text and "Synthetic acceptance" not in text
+
+
+def test_paused_intake_refuses_every_long_video_write(world, monkeypatch):
+    w = world
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
+    root = f"/projects/{PROJECT}/long-video"
+    for path in ("/quote", "/quotes"):
+        r = w.client.post(root + path, json=plan(), headers=OWNER_H)
+        assert (r.status_code, r.json()["detail"]["code"]) == (503, "studio_intake_paused"), path

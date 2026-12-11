@@ -21,8 +21,12 @@ param location string = 'eastus'
 @minLength(12)
 @maxLength(12)
 param runId string
-@description('Resource group the clean test stack is pinned to. Must equal the deployment resource group.')
-param expectedResourceGroup string
+@description('Full resource ID of the approved clean test resource group (/subscriptions/<id>/resourceGroups/<name>). Binds subscription and group.')
+param expectedResourceGroupId string
+@description('Approved Entra tenant of that subscription. The deployment refuses any other tenant.')
+param expectedTenantId string
+@description('Optional one-off private test client job (no storage or vault access). The owner token is set as a job secret just before one start.')
+param clientEnabled bool = false
 @description('Digest-pinned API image in this stack\'s registry: <acr>.azurecr.io/v501/api@sha256:<64 hex>.')
 param apiImage string
 @description('Digest-pinned worker image (worker, settlement and assembly roles).')
@@ -66,15 +70,18 @@ var registryName = 'acrlv${runId}'
 var registryServer = '${registryName}.azurecr.io'
 var storageName = 'stlv${runId}'
 var vaultName = 'kv-lv-${runId}'
-var jobsTable = 'LvJobs${runId}'
-var sourceTable = 'LvSrc${runId}'
+// Provider mode is part of the table names: synthetic and Fal approvals, holds and
+// accounting never share a ledger. Switching mode starts on new, empty tables.
+var modeTag = provider == 'fal' ? 'F' : 'S'
+var jobsTable = 'LvJobs${modeTag}${runId}'
+var sourceTable = 'LvSrc${modeTag}${runId}'
 var containerName = 'long-video-private'
 var envName = 'cae-lv-${runId}'
 var tags = { release: 'v5.0.1', run: runId, purpose: 'long-video-test' }
 
 func pinned(image string, server string, repo string) bool => length(split(image, '@sha256:')) == 2 && first(split(image, '@sha256:')) == '${server}/v501/${repo}' && hexPin(last(split(image, '@sha256:')), 64)
 
-var scoped = resourceGroup().name == expectedResourceGroup && hexPin(runId, 12)
+var scoped = toLower(resourceGroup().id) == toLower(expectedResourceGroupId) && tenant().tenantId == expectedTenantId && subscription().tenantId == expectedTenantId && hexPin(runId, 12)
 var imagesPinned = pinned(apiImage, registryServer, 'api') && pinned(workerImage, registryServer, 'worker')
 var bindingOk = canonicalUuid(projectId) && canonicalUuid(ownerId) && canonicalUuid(quoteId) && hexPin(quoteDigest, 64)
 var paidWorker = armedRole == 'worker' && provider == 'fal'
@@ -379,6 +386,10 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = if (runtime) {
         {
           name: 'textvideo-api'
           image: apiImage
+          // Same entry point as the image CMD, minus uvicorn's access log: its
+          // request lines are not part of the redacted timeline and are not forwarded.
+          command: ['uvicorn']
+          args: ['main:app', '--host', '0.0.0.0', '--port', '8000', '--no-access-log']
           resources: { cpu: json('0.5'), memory: '1Gi' }
           env: concat([
             { name: 'AZURE_CLIENT_ID', value: identities[0].properties.clientId }
@@ -477,12 +488,67 @@ resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (runtime)
   }
 }]
 
-output inPlan bool = inPlan
+// guardPassed=false means NOTHING in this deployment was created or changed, and an
+// existing stack keeps its previous settings. Never read the outputs below as the
+// live state: read the actual app and job configuration back (runbook §3).
+resource clientIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (inPlan && clientEnabled) {
+  name: 'id-lv-client-${runId}'
+  location: location
+  tags: tags
+}
+
+// Image pull only: the client has no storage, table or vault grant.
+resource clientPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (inPlan && clientEnabled) {
+  name: guid(registry.id, 'client', acrPull)
+  scope: registry
+  properties: { principalId: clientIdentity.properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: acrPull }
+}
+
+resource clientJob 'Microsoft.App/jobs@2024-03-01' = if (runtime && clientEnabled) {
+  name: 'job-lv-client-${runId}'
+  location: location
+  tags: union(tags, { role: 'client' })
+  dependsOn: [clientPull]
+  identity: { type: 'UserAssigned', userAssignedIdentities: { '${clientIdentity.id}': {} } }
+  properties: {
+    environmentId: cae.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      triggerType: 'Manual'
+      manualTriggerConfig: { parallelism: 1, replicaCompletionCount: 1 }
+      replicaRetryLimit: 0
+      replicaTimeout: 300
+      registries: [{ server: registryServer, identity: clientIdentity.id }]
+      // The owner token is added with `az containerapp job secret set` just before one
+      // start and removed right after; it is never a template value or parameter.
+      secrets: []
+    }
+    template: {
+      containers: [
+        {
+          name: 'long-video-client'
+          image: workerImage
+          command: ['python']
+          args: ['long_video_client.py', '--check']
+          resources: { cpu: json('0.25'), memory: '0.5Gi' }
+          env: [
+            { name: 'LV_API_BASE', value: 'https://${api.properties.configuration.ingress.fqdn}' }
+            { name: 'V50_LONG_VIDEO_PROJECT_ID', value: projectId }
+          ]
+        }
+      ]
+    }
+  }
+}
+
+// ---------------------------------------------------------------- outputs
+output guardPassed bool = inPlan
 output runtimeDeployed bool = runtime
 output registryPushWindowOpen bool = inPlan && pushWindow
-output armedRole string = runtime ? armedRole : 'none'
-output paidSubmitArmed bool = runtime && paidWorker
-output intakeClosed bool = !inPlan || intakePaused
+output requestedArmedRole string = runtime ? armedRole : 'not-applied'
+output requestedPaidSubmit bool = runtime && paidWorker
+output requestedIntakePaused bool = intakePaused
+output jobsTable string = jobsTable
 output registryServer string = registryServer
 output storageAccount string = storageName
 output vaultName string = vaultName

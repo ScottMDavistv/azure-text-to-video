@@ -315,7 +315,8 @@ def _cancel(project_id, authorization, quote_id, *, write):
                                    deadline=datetime.now(timezone.utc) + timedelta(seconds=55))
     except CancellationHeld as error:
         code = str(error)
-        status = {"original_cancel_denied": 403, "original_cancel_contention": 409}.get(code, 503)
+        status = {"original_cancel_denied": 403, "original_cancel_contention": 409,
+                  "original_cancel_publication_committed": 409}.get(code, 503)
         raise _problem(status, code) from None
     except AzureError:
         raise _problem(503, "original_cancel_read_unavailable") from None

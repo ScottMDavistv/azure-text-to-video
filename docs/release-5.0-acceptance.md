@@ -381,6 +381,12 @@ default. Staging, rollback and recovery are in `docs/release-5.0.1-hosted-runboo
   path-conditioned storage grants. Vault grants are per secret and applied
   separately.
 
+Review fixes: roles run inside the 4.6 console containment, and their timeline events are
+tested on a real stderr pipe for all three roles. A durable publication fence coordinates
+cancel with the final commit. The paid cutoff is enforced at dispatch. Provider mode is
+bound per stack (table names) and per quote (binding row). A private test client job and
+exact resource-group/tenant binding are added.
+
 Offline evidence: `backend/tests/test_long_video_hosted.py` (real `main.app`,
 real role loop, local Table/Blob stand-ins, synthetic provider, zero sockets),
 `test_long_video_hosted_images.py` (Dockerfile COPY layouts and launch commands)

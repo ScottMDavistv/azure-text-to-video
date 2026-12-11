@@ -312,6 +312,45 @@ def admission_check(table, cfg, *, clock, env=None):
 
 
 # --------------------------------------------------------------------------
+# Provider mode, bound once per approved quote before its first attempt
+# --------------------------------------------------------------------------
+
+_BINDING_KIND = "long-video-provider-binding-v1"
+
+
+def _provider_row(cfg):
+    from finance_controls import PARTITION
+    b = cfg.binding
+    return {"PartitionKey": PARTITION, "RowKey": "long-provider-binding:" + b.quote_id,
+            "schemaVersion": 1, "kind": _BINDING_KIND, "projectId": b.project_id, "ownerId": b.owner_id,
+            "quoteId": b.quote_id, "quoteDigest": b.quote_digest, "provider": cfg.provider}
+
+
+def provider_binding(jobs, cfg, *, create):
+    """Synthetic and Fal never share a quote. The worker binds the mode create-only
+    before the first claim; every later worker, drain and settlement must match it."""
+    expected = _provider_row(cfg)
+    _need(cfg.provider in PROVIDERS, "provider_mode_unbound")
+
+    def read():
+        try:
+            return jobs.get_entity(partition_key=expected["PartitionKey"], row_key=expected["RowKey"])
+        except ResourceNotFoundError:
+            return None
+
+    row = read()
+    if row is None and create:
+        try:
+            jobs.create_entity(expected, retry_total=0)
+        except ResourceExistsError:
+            pass
+        row = read()
+    _need(row is not None, "provider_mode_unbound")
+    _need({k: row.get(k) for k in expected} == expected, "provider_mode_mismatch")
+    return cfg.provider
+
+
+# --------------------------------------------------------------------------
 # Storage factories (managed identity only; no implicit account or dev credential)
 # --------------------------------------------------------------------------
 

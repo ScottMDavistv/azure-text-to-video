@@ -54,6 +54,11 @@ for approval (`confirm`), every role event and the owner's export (`delivery`). 
 (`intake`) event and refused calls carry `job_id: null` by design: a URL alone never binds
 a job. Cancel routes are not yet in the timeline. API events use service `api`. Roles use
 `long-video-worker`, `long-video-settlement` and `long-video-assembly`.
+Each role runs inside the 4.6 workers' fail-closed console containment (`one_clip_output._quiet`):
+SDK logging, warnings, FFmpeg output and tracebacks go nowhere. Timeline events leave only
+through the reserved stderr channel, and the heartbeat and the one result line leave through a
+receipt descriptor on stdout. The API runs with uvicorn's access log off, so request lines are
+never forwarded.
 **Known gap:** the existing workspace transformation (`v46-job-timeline-console-transform.kql`)
 admits only the 4.6 service/container pairs. Admitting the three long-video services is
 Azure-side filter work owned by 5.4. Until then, LV-09 live ingestion of role events is
@@ -72,6 +77,16 @@ Every role refuses to start unless all of these hold. Default configuration
   The quote must still have its exact reserved parent hold.
 * storage: `AZURE_STORAGE_ACCOUNT`, `AZURE_JOBS_TABLE`, `V50_LONG_VIDEO_SOURCE_TABLE`
   (must differ from the jobs table), `V50_LONG_VIDEO_CONTAINER`, `AZURE_CLIENT_ID`
+* provider mode is bound twice:
+  * per stack: the template's table names carry the mode (`LvJobsS…` synthetic,
+    `LvJobsF…` Fal), so approvals, holds and accounting never share a ledger;
+  * per quote: before the first claim the worker writes a create-only
+    `long-provider-binding:<quote>` row. Every later poll, drain and settlement must
+    match it, or it holds with `provider_mode_mismatch`.
+* paid cutoff at dispatch: a Fal send must start at least 45 s before
+  `V50_LONG_VIDEO_NOT_AFTER` (the client's 30 s request bound plus margin). It is
+  checked immediately before the send, after every slower check. A late shot holds as
+  `paid_window_closed_before_send`; its intent stays held and is never sent.
 * drain mode (worker only): `V50_LONG_VIDEO_DRAIN=true` polls already-accepted
   shots to their terminal record and never admits a new shot. It refuses the paid
   flag and needs no permit window, so it works after the window ends. It still
@@ -94,8 +109,10 @@ configuration is incomplete, or when any provider/vault/role variable is present
 
 ## 3. Prerequisites (clean test subscription)
 
-1. A clean resource group in the approved test subscription. Name it in the
-   deployment parameters (`expectedResourceGroup`).
+1. A clean resource group in the approved test subscription. Pass its full ID
+   (`expectedResourceGroupId=/subscriptions/<sub>/resourceGroups/<rg>`) and the
+   approved tenant (`expectedTenantId`). Any other subscription, group or tenant gives
+   `guardPassed=false` and changes nothing.
 2. The existing 4.6 Entra tenant ID and API client ID (audience) only. No
    registration change. The test client gets tokens for that same audience.
 3. Images built from the exact candidate in the Codespace (Docker Hub and the
@@ -119,9 +136,21 @@ configuration is incomplete, or when any provider/vault/role variable is present
    * Phase 2: `deployRuntime=true`, `registryPushIp=''` (closes the registry), and
      the two digests, with `armedRole=none`, `longVideoApiEnabled=false` and
      `intakePaused=true`. The API app and jobs depend on the AcrPull and storage
-     grants. Expected: `runtimeDeployed=true`, `paidSubmitArmed=false`,
-     `intakeClosed=true`. Every job runs `--check` only.
+       grants. Expected outputs: `guardPassed=true` and `runtimeDeployed=true`.
    * Run `az deployment group what-if` before each `create`.
+   * **Read back the live state after every apply.** Do not rely on outputs: when
+     `guardPassed=false` nothing was changed and an existing stack keeps its old
+     settings. Proceed only if all of these match the approved values:
+     ```bash
+     az containerapp show -g <rg> -n ca-lv-api-<runId> \
+       --query "properties.template.containers[0].{args:args,env:env[?starts_with(name,'ENABLE_V50')||name=='STUDIO_INTAKE_PAUSED']}"
+     for r in worker settlement assembly; do
+       az containerapp job show -g <rg> -n job-lv-$r-<runId> \
+         --query "properties.template.containers[0].{args:args,env:env[?starts_with(name,'ENABLE_V50')||starts_with(name,'V50_LONG_VIDEO_P')||name=='STUDIO_INTAKE_PAUSED']}"
+     done
+     ```
+     Check the API args include `--no-access-log` and the image digests are the
+     recorded ones.
    * `registryPushIp` takes one public IPv4 address (no CIDR). Never re-run phase 1
      with a push IP once phase 2 is deployed: an incremental deployment would reopen
      the registry while the apps run. To update images later, run a new phase-1
@@ -129,13 +158,30 @@ configuration is incomplete, or when any provider/vault/role variable is present
      any run.
    * The ABAC blob-path conditions have not been accepted by Azure yet. What-if
      and apply validate them; if Azure rejects the grammar, stop.
-4a. **Test client inside the VNet.** The API has internal ingress only. Run the
-   authenticated test client as a one-off Container Apps job in the same
-   environment, or from a jump host in the VNet (separate approval). It gets
-   tokens for the existing 4.6 audience. The template provides neither.
-5. Seed the test project and owner membership rows and the finance limit rows
-   (project, `global:fal`, project duration). Use the existing 4.6 provisioning
-   path (`provision_limit`); never write finance rows by hand.
+4a. **Private test client.** The API has internal ingress only. Phase 2 with
+   `clientEnabled=true` adds `job-lv-client-<runId>` (worker image,
+   `long_video_client.py`). It has its own identity with AcrPull only: no storage,
+   table or vault access. It sends fixed synthetic prompts and prints fixed keys only.
+   * **Token:** an owner access token for the existing 4.6 API audience, from the
+     owner's normal 4.6 Studio sign-in. No registration or audience change. The exact
+     capture method needs your approval at G3. The token lives about 1 hour and is
+     never a template value. For each call:
+     ```bash
+     az containerapp job secret set -g <rg> -n job-lv-client-<runId> --secrets owner-token=<token>
+     az containerapp job start -g <rg> -n job-lv-client-<runId> \
+       --env-vars LV_OWNER_TOKEN=secretref:owner-token \
+       --args long_video_client.py mint            # or preview|approve|status|cancel|cancel-status|export-head
+     az containerapp job secret remove -g <rg> -n job-lv-client-<runId> --secret-names owner-token
+     ```
+5. **Owner setup** in this stack's mode-specific jobs table (`LvJobsS<runId>` for synthetic):
+   * Map the owner's Entra identity with the existing administrator-approved
+     onboarding (`restricted_onboarding_cli.py` / `first_user_onboarding.py`). The
+     onboarding writes the `project-oidc-users` mapping (issuer and subject digest →
+     internal user ID), the project, and that user's `OWNER` membership.
+   * Use a dedicated test project that is never used for a paid run.
+   * Provision the finance limits (project, `global:fal`, project duration) with
+     `provision_limit`. Never write finance rows by hand.
+   * A Fal-mode stack (`LvJobsF…`) needs its own onboarding and limits.
 6. Vault secrets for a paid run only: created separately (GATE G5) with the
    shortest expiry, then granted per secret with
    `infra/studio-fal-vault-access.bicep` (render principal → `fal-render`;
@@ -147,8 +193,8 @@ configuration is incomplete, or when any provider/vault/role variable is present
 |---|---|---|---|---|
 | S0 | review | Independent review of the exact candidate and evidence | no open High/Medium | any finding |
 | S1 | G1 | Foundation apply (dark) | outputs above; `--check` jobs print `refused`/`configuration_ok` | any public endpoint, any vault grant |
-| S2 | G2 | Redeploy with `longVideoApiEnabled=true`, intake still paused | quote preview 200; mint/approve 503 `studio_intake_paused`; export 404 | any 5xx other than intake |
-| S3 | G3 | Open test intake for the bound project only; owner mints and approves a six-by-10 s quote (`$6.00` hold, 60 s) | read-back shows `reserved`, `submission_authorized:false` | any second reservation |
+| S2 | G2 | Redeploy with `longVideoApiEnabled=true`, intake **still paused**; read back state | client `preview` and `mint` both 503 `studio_intake_paused` (the API refuses every non-GET write while paused); `export-head` 404 | any 2xx write, any other 5xx |
+| S3 | G3 | Approved test window: open test intake for the dedicated project; client `preview` (200, no prompt echoed), then `mint` and `approve` a six-by-10 s quote (`$6.00` hold, 60 s); `status` | `reserved`, `submission_authorized:false` | any second reservation |
 | S4 | G4 | Synthetic 60 s run, **Fal off**: arm worker (`provider=synthetic`), start the job once; then settlement; then assembly | worker `shots_complete`, 6 synthetic sends, `fence_refusals:0`; settlement `all_settled` (synthetic ledger); one `final.mp4`; owner export SHA matches; signed-out/non-owner zero bytes | any `provider unknown`, any second send for one attempt, any second final commit |
 | S5 | — | Disarm (`armedRole=none`), keep intake paused | all jobs back to `--check` | — |
 | S6 | G5, G6 | **Only if S4 is green**, separately approved: one paid multi-shot run with Fal on. Exact plan and cap, permit window, render/settlement secret versions | one Fal request per shot; per-shot settlement matches billing; private MP4 verified | any held unknown → stop and do **not** restart the worker |
@@ -156,6 +202,15 @@ configuration is incomplete, or when any provider/vault/role variable is present
 Synthetic settlement is labeled synthetic: its evidence comes from the
 synthetic ledger and never from Fal. It proves the accounting path only, not
 Fal billing.
+
+**Cancel versus final publication.** Assembly commits a durable publication fence
+(`long-publish-intent:<quote>`) against the parent hold's ETag before the final MP4
+commit:
+* A cancel that lands first wins. The fence batch fails, assembly holds
+  `plan_cancelled`, and nothing is published.
+* A cancel that arrives after the fence gets `409 original_cancel_publication_committed`.
+  By then every shot is settled, so there is nothing left to release. The verified
+  private MP4 is still owner-only.
 
 ## 5. Unchanged 4.6 route
 
@@ -232,13 +287,14 @@ approved window cap.
 The synthetic run (S4) has no Fal cost. Leaving the stack up costs about
 $3/day (mostly ACR Premium and private endpoints).
 
-## 9. Synthetic accounting caveat
+## 9. Synthetic accounting
 
-Synthetic settlement writes verified-looking charges into the shared project and
-`global:fal` spend and seconds counters. The provider kind is not yet recorded on
-the quote or the attempt. Use a dedicated test project and test finance limits in
-the clean stack, never one shared with a paid run. Binding provider kind at
-approval is listed as a follow-up.
+* Synthetic charges land only in the synthetic-mode tables (`LvJobsS…`). Their
+  project and `global:fal` counters are separate from the Fal-mode tables.
+* The per-quote provider binding stops Fal evidence or a Fal worker from touching a
+  synthetic quote, and the reverse.
+* Before production, narrow the four roles' write access to the shared jobs table.
+  Today Table RBAC is table-wide, so any role identity could write any row.
 
 ## 10. Approvals needed later
 

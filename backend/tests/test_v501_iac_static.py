@@ -91,3 +91,36 @@ def test_push_ip_and_drain_switch_are_guarded():
     assert "roleFlags(drainWorker ? 'worker' : armedRole, j.name)" in text
     drain = text.split("var drainOk =")[1].split("\n")[0]
     assert "armedRole == 'none'" in drain and "deployRuntime" in drain
+
+
+def test_scope_binds_resource_group_id_and_tenant_not_a_name(arm):
+    text = SOURCE.read_text()
+    assert "expectedResourceGroup " not in text and "resourceGroup().name" not in text
+    assert ("var scoped = toLower(resourceGroup().id) == toLower(expectedResourceGroupId) && "
+            "tenant().tenantId == expectedTenantId && subscription().tenantId == expectedTenantId") in text
+
+
+def test_outputs_never_claim_live_state(arm):
+    outputs = arm["outputs"]
+    assert "intakeClosed" not in outputs and "guardPassed" in outputs
+    assert {"requestedArmedRole", "requestedPaidSubmit", "requestedIntakePaused"} <= set(outputs)
+
+
+def test_api_access_log_off_and_mode_specific_tables(arm):
+    api = arm["resources"]["api"]["properties"]["template"]["containers"][0]
+    assert api["command"] == ["uvicorn"] and "--no-access-log" in api["args"]
+    v = arm["variables"]
+    assert "parameters('provider')" in json.dumps(v["modeTag"])
+    assert "variables('modeTag')" in json.dumps(v["jobsTable"]) and "variables('modeTag')" in json.dumps(v["sourceTable"])
+
+
+def test_client_job_is_optional_and_has_no_data_access(arm):
+    assert arm["parameters"]["clientEnabled"]["defaultValue"] is False
+    job = arm["resources"]["clientJob"]
+    assert job["properties"]["configuration"]["secrets"] == []
+    assert job["properties"]["template"]["containers"][0]["args"] == ["long_video_client.py", "--check"]
+    to_client = [k for k, r in arm["resources"].items()
+                 if r.get("type") == "Microsoft.Authorization/roleAssignments"
+                 and "clientIdentity" in json.dumps(r["properties"]["principalId"])]
+    assert to_client == ["clientPull"]                    # image pull only
+    assert "acrPull" in json.dumps(arm["resources"]["clientPull"]["properties"]["roleDefinitionId"])
