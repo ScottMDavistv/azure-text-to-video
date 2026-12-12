@@ -322,7 +322,7 @@ def test_intake_paused_constant_matches_the_api_fence_exactly():
         if not isinstance(called.func, ast.Name) or called.func.id != "JSONResponse":
             continue
         fields = {key.arg: key.value for key in called.keywords}
-        if isinstance(fields.get("status_code"), ast.Constant) and fields["status_code"].value == 503:
+        if "content" in fields and ast.literal_eval(fields["content"]) == json.loads(PAUSED_BYTES):
             responses.append({key: ast.literal_eval(fields[key])
                               for key in ("status_code", "content", "headers")})
     assert responses == [{"status_code": 503, "content": json.loads(PAUSED_BYTES),
