@@ -6,3 +6,8 @@ __pycache__/
 .env
 .env.*
 *.log
+
+# Operator-only Dev acceptance. Never package a delegated-auth client in a hosted image.
+long_video_client.py
+long_video_dev_identity.py
+long_video_stack_setup.py

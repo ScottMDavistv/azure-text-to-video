@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import os
 from uuid import UUID, uuid4
 
 from azure.core.exceptions import ResourceNotFoundError
@@ -34,6 +35,33 @@ app.include_router(one_clip_intake_router)
 
 from long_video_routes import router as long_video_router
 app.include_router(long_video_router)
+
+
+def _mount_long_video_export():
+    """Release 5.0.1 owner-only export. Answers 404 unless ENABLE_V50_LONG_VIDEO_EXPORT=true.
+
+    When enabled, invalid export configuration stops startup instead of serving
+    an unverified path. Storage opens per request with the API's own identity.
+    """
+    import long_video_hosted as hosted
+    from long_video_export_routes import build_export_router
+    import long_video_routes
+
+    settings = hosted.export_settings()
+    target, cap = settings if settings is not None else (None, None)
+
+    return build_export_router(open_table=lambda: long_video_routes._reservation_table(),
+                               load_candidate=lambda *a: hosted.load_candidate(*a),
+                               open_container=lambda: hosted.open_export_container(target),
+                               target=target, max_bytes=cap)
+
+
+app.include_router(_mount_long_video_export())
+
+# Dev candidate enrollment is absent from the default API and its API schema.
+if os.getenv("ENABLE_V501_DEV_ENROLLMENT") == "true":
+    from long_video_dev_enrollment import router as dev_enrollment_router
+    app.include_router(dev_enrollment_router)
 
 from api_access import JobApiAuthMiddleware
 app.add_middleware(JobApiAuthMiddleware)

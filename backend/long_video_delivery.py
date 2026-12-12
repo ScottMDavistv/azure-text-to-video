@@ -11,8 +11,6 @@ from uuid import UUID
 
 from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceModifiedError, ResourceNotFoundError
-from fastapi import HTTPException
-from fastapi.responses import StreamingResponse
 
 from long_video_reservations import valid_digest
 
@@ -45,6 +43,9 @@ def _uuid(value):
 
 
 def _error(status, reason, **more):
+    # HTTP-only dependency: the assembly worker imports just the receipt types.
+    from fastapi import HTTPException
+
     return HTTPException(status, {"code": reason}, headers={**_NO_STORE, **more})
 
 
@@ -166,5 +167,7 @@ def deliver(container, receipt, *, project_id, owner_id, ranges=(), if_ranges=()
                "ETag": receipt.etag, "Content-Disposition": f'inline; filename="{receipt.video_id}.mp4"'}
     if partial:
         headers["Content-Range"] = f"bytes {start}-{start + length - 1}/{receipt.size_bytes}"
+    from fastapi.responses import StreamingResponse
+
     return StreamingResponse(chunks(first), status_code=206 if partial else 200,
                              media_type="video/mp4", headers=headers)

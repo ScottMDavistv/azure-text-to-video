@@ -71,7 +71,7 @@ def validate_delegated_scope(claims):
         raise ProjectScopeDenied("Required delegated API scope missing")
 
 
-def verify_entra_access_claims(token, *, jwks_client_factory=None):
+def verify_entra_access_claims(token, *, jwks_client_factory=None, expected_client_id=None):
     """Verify a signed Entra API access token without requiring user mapping."""
     issuer, audience, jwks_url = oidc_config()
     if not isinstance(token, str) or not 1 <= len(token) <= 8192:
@@ -97,6 +97,8 @@ def verify_entra_access_claims(token, *, jwks_client_factory=None):
     if claims.get("tid") != expected_tenant:
         raise ProjectIdentityError("Access token is from a different tenant")
     validate_delegated_scope(claims)
+    if expected_client_id is not None and claims.get("azp") != expected_client_id:
+        raise ProjectScopeDenied("Unexpected delegated client")
 
     subject = claims.get("sub")
     if not isinstance(subject, str) or not 1 <= len(subject) <= 256:

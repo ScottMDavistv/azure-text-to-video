@@ -1,4 +1,5 @@
 """Offline durable Studio contract tests. All requests use synthetic identities."""
+import ast
 import asyncio
 import json
 from pathlib import Path
@@ -308,9 +309,24 @@ class BrokenRead(FakeResponse):
 
 def test_intake_paused_constant_matches_the_api_fence_exactly():
     repo = Path(__file__).resolve().parents[2]
-    fence = (repo / "backend/api_access.py").read_text()
-    assert ('status_code=503,\n                content={"detail": {"code": "studio_intake_paused"}},\n'
-            '                headers={"Cache-Control": "no-store"},') in fence
+    module = ast.parse((repo / "backend/api_access.py").read_text())
+    middleware = next(node for node in module.body
+                      if isinstance(node, ast.ClassDef) and node.name == "JobApiAuthMiddleware")
+    dispatch = next(node for node in middleware.body
+                    if isinstance(node, ast.AsyncFunctionDef) and node.name == "dispatch")
+    responses = []
+    for node in ast.walk(dispatch):
+        if not isinstance(node, ast.Return) or not isinstance(node.value, ast.Call):
+            continue
+        called = node.value
+        if not isinstance(called.func, ast.Name) or called.func.id != "JSONResponse":
+            continue
+        fields = {key.arg: key.value for key in called.keywords}
+        if "content" in fields and ast.literal_eval(fields["content"]) == json.loads(PAUSED_BYTES):
+            responses.append({key: ast.literal_eval(fields[key])
+                              for key in ("status_code", "content", "headers")})
+    assert responses == [{"status_code": 503, "content": json.loads(PAUSED_BYTES),
+                          "headers": {"Cache-Control": "no-store"}}]
     assert app.INTAKE_PAUSED_BODY == PAUSED_BYTES and len(PAUSED_BYTES) == 42
     assert json.loads(PAUSED_BYTES) == app.INTAKE_PAUSED
 

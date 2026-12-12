@@ -1,15 +1,35 @@
-FROM python:3.12-slim
+# Docker Official Image, linux/amd64 manifest for the existing 3.12-slim family.
+FROM python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
 
 WORKDIR /app
 
 COPY requirements.txt .
 
-RUN pip install --no-cache-dir -r requirements.txt
+# Optional local wheel archive when the builder cannot reach PyPI.
+# Its SHA-256 is a build input (and cache key); archive contents are not saved in a layer.
+ARG V501_WHEELHOUSE_SHA256=""
+RUN --mount=type=bind,source=.,target=/mnt/v501-build \
+    set -eu; \
+    if [ -f /mnt/v501-build/v501_wheelhouse.tar ]; then \
+        test -n "$V501_WHEELHOUSE_SHA256"; \
+        printf '%s  /mnt/v501-build/v501_wheelhouse.tar\n' "$V501_WHEELHOUSE_SHA256" | sha256sum --check --strict --status; \
+        mkdir -p /tmp/v501-wheels; \
+        tar --no-same-owner --no-same-permissions -xf /mnt/v501-build/v501_wheelhouse.tar -C /tmp/v501-wheels; \
+        export PIP_NO_INDEX=1 PIP_FIND_LINKS=/tmp/v501-wheels; \
+    else \
+        test -z "$V501_WHEELHOUSE_SHA256"; \
+    fi; \
+    pip install --no-cache-dir -r requirements.txt; \
+    rm -rf /tmp/v501-wheels
 
 COPY main.py .
 COPY one_clip_intake_routes.py .
 COPY long_video_plan.py long_video_reservations.py long_video_routes.py .
 COPY long_video_cancel.py long_video_cancel_proof.py long_video_settlement.py long_video_billing.py long_video_attempt_proof.py .
+# Release 5.0.1: owner-only private export route and its verified-receipt dependencies.
+# The API image has no FFmpeg, provider adapters or worker entry point.
+COPY long_video_export_routes.py long_video_delivery.py long_video_publisher.py long_video_publication_proof.py long_video_assembly.py long_video_hosted.py .
+COPY long_video_dev_enrollment.py first_user_onboarding.py .
 COPY fal_settlement_evidence.py fal_capture_envelope.py .
 COPY video_routes.py .
 COPY job_admin_auth.py .

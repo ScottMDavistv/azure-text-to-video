@@ -151,11 +151,11 @@ def test_worker_build_input_checker_accepts_committed_pins_and_refuses_drift(tmp
     checker = runpy.run_path(str(BACKEND.parent / "scripts" / "check_worker_build_inputs.py"))
     lock = BACKEND / "worker-requirements.lock"
     pinned = (BACKEND / "Dockerfile.worker").read_text()
-    # Preserve the A4 base/dependency pins; the recipe also copies the opt-in v4.3 probe.
+    # Preserve the base/dependency pins and the verified local wheel archive path.
     assert "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d" in pinned
     assert pinned.count("/20261127T000000Z ") == 2 and "ffmpeg=7:5.1.9-0+deb12u1" in pinned
     assert hashlib.sha256(pinned.encode()).hexdigest() == \
-        "0e7efbbeb77a17b4fdefbd8a802dc933c3c429f6198baa118022a5e196465001"
+        "d08d9d60c735797fd46505f3be62800b13f7c5d6e9aeb8e8d60509b2f4be2419"
     assert checker["problems"](BACKEND / "Dockerfile.worker", lock) == []
     bad_file = tmp_path / "Dockerfile.worker"
     digest = "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d"
