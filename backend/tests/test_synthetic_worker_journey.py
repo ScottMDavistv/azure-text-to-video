@@ -88,7 +88,7 @@ def test_worker_dockerfile_continuations_are_valid():
     # A Dockerfile instruction continued by two literal backslashes instead
     # creates an invalid instruction on its following line.
     assert not any(line.rstrip().endswith("\\\\") for line in lines)
-    instructions = {"FROM", "ENV", "WORKDIR", "COPY", "RUN", "USER", "CMD"}
+    instructions = {"FROM", "ARG", "ENV", "WORKDIR", "COPY", "RUN", "USER", "CMD"}
     continued = False
     for line in lines:
         stripped = line.strip()
