@@ -29,6 +29,7 @@ COPY long_video_cancel.py long_video_cancel_proof.py long_video_settlement.py lo
 # Release 5.0.1: owner-only private export route and its verified-receipt dependencies.
 # The API image has no FFmpeg, provider adapters or worker entry point.
 COPY long_video_export_routes.py long_video_delivery.py long_video_publisher.py long_video_publication_proof.py long_video_assembly.py long_video_hosted.py .
+COPY long_video_dev_enrollment.py first_user_onboarding.py .
 COPY fal_settlement_evidence.py fal_capture_envelope.py .
 COPY video_routes.py .
 COPY job_admin_auth.py .

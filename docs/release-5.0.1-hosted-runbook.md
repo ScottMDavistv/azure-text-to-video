@@ -202,6 +202,29 @@ configuration is incomplete, or when any provider/vault/role variable is present
     exactly two bearer-free 503 `studio_intake_paused` responses. Platform 404,
     connection error, or 401 is not proof of this gate.
 
+    **Optional browser route (synthetic Dev only).** The default is
+    `privateOperatorBrowserCors=false`. Only a separately approved browser check
+    may enable it, with `privateOperatorIngress=true` on the private synthetic
+    runtime. This does not change Entra, enable API features, open intake, or
+    authorize users. The loopback client origin is exactly
+    `http://localhost:5173`, in the browser running on the private operator host.
+    Requests go directly to the verified Dev API HTTPS FQDN. Do not proxy,
+    persist or export credentials; do not use cookies, wildcard origins,
+    browser security overrides or TLS exceptions. The existing sign-in probe on
+    that origin does not call this API and is not a hosted test.
+
+    Before signed-in checks, read back the API ingress and CORS policy: GET/POST
+    only, request headers Authorization/Content-Type/Range/If-Range, response
+    headers Accept-Ranges/Content-Range/ETag exposed, credentials off, max age
+    zero. From the approved private host, verify in the browser that health and
+    paused preview/mint behave as above and that a different origin cannot read
+    a response or send a preflighted write. Outside the Dev network, the API
+    must not be reachable. CORS is not a substitute for the signed-out and
+    nonmember API denials or for independent two-person owner enrollment. On
+    disarm, read back both private ingress and the browser policy as off;
+    verify the operator host can no longer reach the API over that path.
+    A compiled template or loopback fixture is not proof of Azure behavior.
+
     Positive checks use separately approved Dev-only users, never regular 4.6
     Studio or admin sessions. Use a clean browser session for this test and
     sign in yourself at the interactive prompt for your own approved identity.
@@ -231,7 +254,47 @@ configuration is incomplete, or when any provider/vault/role variable is present
     from this exact native client, not Studio-derived ones. Non-owner must be a
     distinct approved user without owner rights. This run does not pass LV-07.
 
-5. **Owner and limits, synthetic Dev only.** Run `long_video_stack_setup.py` locally
+5. **Single-approver owner setup for this 5.0.1 Dev acceptance lane.** Scott is the
+   sole approver. Keep the existing private-host, two-administrator process
+   below unchanged for uses outside this lane. Do not add a second admin or
+   reopen Graph consent. Use the existing Dev browser registration. Scott and
+   the named ordinary Dev owner use separate clean sessions and each signs in
+   only as their own account. The owner is accepting the assignment, not approving it.
+
+   First verify the normal G2 closed-intake checks. Separately approve the
+   exact G3 enrollment window with no jobs armed or draining and Fal off.
+   When opening that synthetic Dev window, use the existing private operator
+   ingress and browser CORS flags plus `devSingleApproverEnrollment=true`.
+   Set `devEnrollmentNotAfterUtc` to a UTC second-precision cutoff at most 20
+   minutes away. The template only enables the API route in Video Render Dev
+   on the pinned Dev tenant and API registration. Confirm the live revision,
+   exact scoped account/table, private DNS, FQDN/TLS, cutoff, open test intake,
+   no Fal permissions, and no other stack on that ledger. The shared paused
+   intake gate still blocks every POST when closed.
+
+   From the exact approved loopback page on the private host, Scott explicitly
+   approves via POST `/dev/v501/enrollment/approve`. Verify the scope and fixed
+   project ID from the approved plan before sending. Then the named owner
+   claims via POST `/dev/v501/enrollment/claim` in a separate private session.
+   Both requests take an empty body and no query arguments. Each browser sends
+   its own Entra bearer directly to the pinned HTTPS Dev API; no copying,
+   relay, cached file, CLI token, or credential sharing is allowed. The
+   signed-in-only diagnostic does not send these POSTs. Prepare and test a
+   scoped browser client before any live enrollment.
+
+   The service checks tenant, API audience, browser client, delegated scope and
+   signed object identity. It fixes the project from the stack run and group,
+   writes one immutable Scott approval, binds the owner proof once, and
+   initializes only the synthetic 600-cent/60-second limits. Read back the
+   project ID, owner membership, 600/60 limits and matching approval evidence.
+   Stop on any held or ambiguous result and reconcile read-only before deciding
+   whether a new manual action is needed; never restart automatically. If the
+   window expires before completion, hold. Turn off `devSingleApproverEnrollment`
+   and read back the deployed revision before quoting or arming a job. Ticket
+   90 gets no membership or enrollment. No production or Fal path changes.
+
+   **Existing native path (unchanged; not used for Scott's one-approver test).**
+   Run `long_video_stack_setup.py` locally
    on the approved private host, never on a Container Apps job. An approved
    host managed identity needs a temporary table data grant to the exact
    `LvJobsS<runId>` table only, verified by read-back. Don't use the 4.6 CLIs.
@@ -265,6 +328,7 @@ configuration is incomplete, or when any provider/vault/role variable is present
 | S0 | review | Independent review of the exact candidate and evidence | no open High/Medium | any finding |
 | S1 | G1 | Foundation apply (dark) | outputs above; `--check` jobs print `refused`/`configuration_ok` | any public endpoint, any vault grant |
 | S2 | G2 | Redeploy with `longVideoApiEnabled=true`, intake **still paused**; read back state | private bearer-free `preflight`: health 200; preview and mint both 503 `studio_intake_paused`; no enrollment or token required | any 2xx write, any other 5xx |
+| S2a | G3 approval required | Use the single-approver Dev enrollment window, jobs unarmed; disarm enrollment before any quote | one Scott approval, named owner only, exact 600/60 synthetic limits; route then off | wrong scope, second project, ambiguous write, or unexpected membership |
 | S3 | G3 | Approved test window: open test intake for the dedicated project; client `preview` (200, no prompt echoed), then `mint` and `approve` a six-by-10 s quote (`$6.00` hold, 60 s); `status` | `reserved`, `submission_authorized:false` | any second reservation |
 | S4 | G4 | Synthetic 60 s run, **Fal off**: arm worker (`provider=synthetic`), start the job once; then settlement; then assembly | worker `shots_complete`, 6 synthetic sends, `fence_refusals:0`; settlement `all_settled` (synthetic ledger); one `final.mp4`; streamed owner size/SHA matches verified assembly receipt; both ranges 206, invalid range 416, signed-out 401/non-owner 403 and zero media | any `provider unknown`, any second send for one attempt, any second final commit |
 | S5 | — | Disarm (`armedRole=none`), pause intake, disable private operator ingress, exit sign-in processes, and close test sessions; remove temporary grants and DNS only under approved cleanup | jobs back to `--check`; verify operator access closed | any host still has unintended access |

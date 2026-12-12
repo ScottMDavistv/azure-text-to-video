@@ -27,6 +27,12 @@ param expectedResourceGroupId string
 param expectedTenantId string
 @description('Separately approved synthetic test only: expose the internal environment load balancer to its private VNet operator. Never internet ingress.')
 param privateOperatorIngress bool = false
+@description('Separately approved localhost browser test only. Requires the private synthetic runtime and never enables ingress by itself.')
+param privateOperatorBrowserCors bool = false
+@description('One-time Scott-only enrollment on the approved Dev subscription, private synthetic window only. No new Entra grant.')
+param devSingleApproverEnrollment bool = false
+@description('UTC expiry for the single-approver enrollment, ISO second precision. Default empty.')
+param devEnrollmentNotAfterUtc string = ''
 @description('Digest-pinned API image in this stack\'s registry: <acr>.azurecr.io/v501/api@sha256:<64 hex>.')
 param apiImage string
 @description('Digest-pinned worker image (worker, settlement and assembly roles).')
@@ -355,6 +361,27 @@ module operatorDns 'v501-private-operator-dns.bicep' = if (operatorDnsEnabled) {
   }
 }
 
+// CORS grants browser access to response headers, not authorization or network access.
+var browserCorsEnabled = operatorDnsEnabled && provider == 'synthetic' && privateOperatorBrowserCors
+var browserCorsPolicy = {
+  allowedOrigins: ['http://localhost:5173']
+  allowedMethods: ['GET', 'POST']
+  allowedHeaders: ['Authorization', 'Content-Type', 'Range', 'If-Range']
+  exposeHeaders: ['Accept-Ranges', 'Content-Range', 'ETag']
+  allowCredentials: false
+  maxAge: 0
+}
+
+// Private 5.0.1 test overlay only. The scope comes from ARM, not the client.
+var devEnrollmentEnabled = browserCorsEnabled && deployRuntime && provider == 'synthetic' && devSingleApproverEnrollment && longVideoApiEnabled && !intakePaused && armedRole == 'none' && !drainWorker && subscription().subscriptionId == '9cc39db6-29da-4971-9b3c-4e1a4feb83dc' && tenant().tenantId == '773e9051-c546-4b75-9432-90f4f8242660' && apiClientId == 'a5a09b74-aead-455f-9de7-9b844c8a8465' && length(devEnrollmentNotAfterUtc) == 20 && endsWith(devEnrollmentNotAfterUtc, 'Z')
+var devEnrollmentEnv = devEnrollmentEnabled ? [
+  { name: 'ENABLE_V501_DEV_ENROLLMENT', value: 'true' }
+  { name: 'V501_DEV_ENROLLMENT_RUN', value: runId }
+  { name: 'V501_DEV_ENROLLMENT_PROVIDER', value: provider }
+  { name: 'V501_DEV_ENROLLMENT_SCOPE', value: resourceGroup().id }
+  { name: 'V501_DEV_ENROLLMENT_NOT_AFTER', value: devEnrollmentNotAfterUtc }
+] : []
+
 var flag = longVideoApiEnabled ? 'true' : 'false'
 var timeline = r168JobTimelineEnabled ? [{ name: 'STUDIO_JOB_TIMELINE', value: 'stderr' }] : []
 var limits = [
@@ -394,7 +421,13 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = if (runtime) {
       activeRevisionsMode: 'Single'
       secrets: []
       registries: [{ server: registryServer, identity: identities[0].id }]
-      ingress: { external: privateOperatorIngress, allowInsecure: false, targetPort: 8000, transport: 'auto' }
+      ingress: {
+        external: privateOperatorIngress
+        allowInsecure: false
+        targetPort: 8000
+        transport: 'auto'
+        corsPolicy: browserCorsEnabled ? browserCorsPolicy : null
+      }
     }
     template: {
       containers: [
@@ -419,7 +452,7 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = if (runtime) {
             { name: 'ENABLE_V50_LONG_VIDEO_QUOTES', value: flag }
             { name: 'ENABLE_V50_LONG_VIDEO_RESERVATIONS', value: flag }
             { name: 'ENABLE_V50_LONG_VIDEO_EXPORT', value: flag }
-          ], storageEnv, limits, closedLegacy, timeline)
+          ], storageEnv, limits, closedLegacy, timeline, devEnrollmentEnv)
         }
       ]
       scale: { minReplicas: 0, maxReplicas: 1 }

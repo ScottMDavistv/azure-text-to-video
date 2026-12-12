@@ -1,6 +1,7 @@
 """Static checks of the Release 5.0.1 clean-subscription template. No Azure access."""
 
 import json
+from functools import reduce
 from pathlib import Path
 import shutil
 import subprocess
@@ -156,3 +157,54 @@ def test_operator_dns_is_private_synthetic_only_and_uses_environment_readback(ar
     assert items[f"{zone}/virtualNetworkLinks"]["properties"] == {
         "registrationEnabled": False, "virtualNetwork": {"id": "[parameters('operatorVnetId')]"},
     }
+
+
+def test_browser_cors_only_on_opted_in_private_synthetic_runtime(arm):
+    assert arm["parameters"]["privateOperatorBrowserCors"]["defaultValue"] is False
+    variables = arm["variables"]
+    assert variables["browserCorsEnabled"] == (
+        "[and(and(variables('operatorDnsEnabled'), equals(parameters('provider'), 'synthetic')),"
+        " parameters('privateOperatorBrowserCors'))]"
+    )
+    api = arm["resources"]["api"]
+    assert api["condition"] == "[variables('runtime')]"
+    ingress = api["properties"]["configuration"]["ingress"]
+    assert ingress["corsPolicy"] == "[if(variables('browserCorsEnabled'), variables('browserCorsPolicy'), null())]"
+    assert ingress["external"] == "[parameters('privateOperatorIngress')]"
+    assert ingress["allowInsecure"] is False
+    assert arm["resources"]["cae"]["properties"]["vnetConfiguration"]["internal"] is True
+
+
+def test_browser_cors_allows_only_required_origin_methods_and_headers(arm):
+    assert arm["variables"]["browserCorsPolicy"] == {
+        "allowedOrigins": ["http://localhost:5173"],
+        "allowedMethods": ["GET", "POST"],
+        "allowedHeaders": ["Authorization", "Content-Type", "Range", "If-Range"],
+        "exposeHeaders": ["Accept-Ranges", "Content-Range", "ETag"],
+        "allowCredentials": False,
+        "maxAge": 0,
+    }
+
+
+def test_single_approver_is_dark_and_only_exact_dev_api_gets_settings(arm):
+    assert arm["parameters"]["devSingleApproverEnrollment"]["defaultValue"] is False
+    assert arm["parameters"]["devEnrollmentNotAfterUtc"]["defaultValue"] == ""
+    v = arm["variables"]
+    expression = v["devEnrollmentEnabled"]
+    terms = (
+        "variables('browserCorsEnabled')", "parameters('deployRuntime')",
+        "equals(parameters('provider'), 'synthetic')", "parameters('devSingleApproverEnrollment')",
+        "parameters('longVideoApiEnabled')", "not(parameters('intakePaused'))",
+        "equals(parameters('armedRole'), 'none')", "not(parameters('drainWorker'))",
+        "equals(subscription().subscriptionId, '9cc39db6-29da-4971-9b3c-4e1a4feb83dc')",
+        "equals(tenant().tenantId, '773e9051-c546-4b75-9432-90f4f8242660')",
+        "equals(parameters('apiClientId'), 'a5a09b74-aead-455f-9de7-9b844c8a8465')",
+        "equals(length(parameters('devEnrollmentNotAfterUtc')), 20)",
+        "endsWith(parameters('devEnrollmentNotAfterUtc'), 'Z')",
+    )
+    assert expression == "[" + reduce(lambda left, right: f"and({left}, {right})", terms) + "]"
+    env = v["devEnrollmentEnv"]
+    assert env.startswith("[if(variables('devEnrollmentEnabled'),") and env.endswith(", createArray())]")
+    assert "'V501_DEV_ENROLLMENT_SCOPE', 'value', resourceGroup().id" in env
+    assert "variables('devEnrollmentEnv')" in json.dumps(arm["resources"]["api"])
+    assert "devEnrollmentEnv" not in json.dumps(arm["resources"]["jobs"])

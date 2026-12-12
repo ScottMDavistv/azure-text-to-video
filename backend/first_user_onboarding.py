@@ -1,7 +1,7 @@
 """Administrator-approved, replay-safe first-user project onboarding.
 
-No HTTP route or background worker exposes this operation. All identity and
-administrator checks must succeed before the first storage write. The storage
+This helper does not mount an HTTP route or background worker. Callers enforce
+their own trusted operator policy before any storage write. The storage
 model spans multiple partitions: create-only deterministic entities and an
 audit-start record enable conflict detection and safe recovery, NOT atomicity.
 Never log or persist access tokens.

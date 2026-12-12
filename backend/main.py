@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import os
 from uuid import UUID, uuid4
 
 from azure.core.exceptions import ResourceNotFoundError
@@ -56,6 +57,11 @@ def _mount_long_video_export():
 
 
 app.include_router(_mount_long_video_export())
+
+# Dev candidate enrollment is absent from the default API and its API schema.
+if os.getenv("ENABLE_V501_DEV_ENROLLMENT") == "true":
+    from long_video_dev_enrollment import router as dev_enrollment_router
+    app.include_router(dev_enrollment_router)
 
 from api_access import JobApiAuthMiddleware
 app.add_middleware(JobApiAuthMiddleware)

@@ -64,11 +64,12 @@ def test_api_image_layout_mounts_export_route_and_has_no_worker_code(tmp_path):
              "p = '/projects/00000000-0000-0000-0000-000000000001/long-video/quotes/00000000-0000-0000-0000-000000000002'\n"
              "print(json.dumps([c.get(p + '/export', headers={'Authorization': 'Bearer x'}).status_code,\n"
              "                  c.post(p + '/approve', json={}).status_code,\n"
+             "                  c.post('/dev/v501/enrollment/approve').status_code,\n"
              "                  c.get('/health').json()['status']]))\n")
     out = subprocess.run([sys.executable, "-c", probe], cwd=root, env=_clean_env(), capture_output=True,
                          text=True, timeout=120)
     assert out.returncode == 0, out.stderr[-2000:]
-    assert json.loads(out.stdout.strip().splitlines()[-1]) == [404, 404, "healthy"]
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == [404, 404, 404, "healthy"]
 
 
 def test_api_image_refuses_to_start_with_invalid_export_configuration(tmp_path):
@@ -112,3 +113,13 @@ def test_operator_only_modules_are_excluded_from_hosted_images():
         assert not names & {p.name for p in _copy_sources(name)}
     root = (BACKEND / "Dockerfile").read_text()
     assert "FROM python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217" in root
+
+
+def test_api_layout_mounts_dev_only_router_when_flagged(tmp_path):
+    root = _layout(tmp_path, "Dockerfile")
+    code = "from main import app; from fastapi.testclient import TestClient; " \
+           "r=TestClient(app).post('/dev/v501/enrollment/approve'); print(r.json())"
+    out = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True,
+                         text=True, env=_clean_env(ENABLE_V501_DEV_ENROLLMENT="true", STUDIO_INTAKE_PAUSED="false"), timeout=120)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert 'dev_enrollment_not_available' in out.stdout
