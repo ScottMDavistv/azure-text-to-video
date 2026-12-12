@@ -329,10 +329,36 @@ configuration is incomplete, or when any provider/vault/role variable is present
 | S1 | G1 | Foundation apply (dark) | outputs above; `--check` jobs print `refused`/`configuration_ok` | any public endpoint, any vault grant |
 | S2 | G2 | Redeploy with `longVideoApiEnabled=true`, intake **still paused**; read back state | private bearer-free `preflight`: health 200; preview and mint both 503 `studio_intake_paused`; no enrollment or token required | any 2xx write, any other 5xx |
 | S2a | G3 approval required | Use the single-approver Dev enrollment window, jobs unarmed; disarm enrollment before any quote | one Scott approval, named owner only, exact 600/60 synthetic limits; route then off | wrong scope, second project, ambiguous write, or unexpected membership |
-| S3 | G3 | Approved test window: open test intake for the dedicated project; client `preview` (200, no prompt echoed), then `mint` and `approve` a six-by-10 s quote (`$6.00` hold, 60 s); `status` | `reserved`, `submission_authorized:false` | any second reservation |
-| S4 | G4 | Synthetic 60 s run, **Fal off**: arm worker (`provider=synthetic`), start the job once; then settlement; then assembly | worker `shots_complete`, 6 synthetic sends, `fence_refusals:0`; settlement `all_settled` (synthetic ledger); one `final.mp4`; streamed owner size/SHA matches verified assembly receipt; both ranges 206, invalid range 416, signed-out 401/non-owner 403 and zero media | any `provider unknown`, any second send for one attempt, any second final commit |
+| S3 | G3 | Approved Dev quote-only window: keep normal intake paused; client `preview` (200, no prompt echoed), then `mint` and `approve` six 10-second shots (600 simulated cents, 60 s); close the window and verify `status` | `reserved`, `submission_authorized:false` | any second reservation or unrelated write |
+| S4 | G4 | Synthetic 60 s run, **Fal off**: use the validated one-time start request for the worker, then settlement, then assembly; use the same approved quote for all three | worker `shots_complete`, 6 synthetic sends, `fence_refusals:0`; settlement `all_settled` (synthetic ledger); one `final.mp4`; streamed owner size/SHA matches verified assembly receipt; both ranges 206, invalid range 416, signed-out 401/non-owner 403 and zero media | any `provider unknown`, any second send for one attempt, any second final commit |
 | S5 | — | Disarm (`armedRole=none`), pause intake, disable private operator ingress, exit sign-in processes, and close test sessions; remove temporary grants and DNS only under approved cleanup | jobs back to `--check`; verify operator access closed | any host still has unintended access |
 | S6 | G5, G6 | **Only if S4 is green**, separately approved: one paid multi-shot run with Fal on. Exact plan and cap, permit window, render/settlement secret versions | one Fal request per shot; per-shot settlement matches billing; private MP4 verified | any held unknown → stop and do **not** restart the worker |
+
+**Dev quote-only configuration.** Only after enrollment is verified closed,
+keep `STUDIO_INTAKE_PAUSED=true` and leave both
+`ENABLE_AUTHENTICATED_VIDEO_JOBS` and `ENABLE_PROJECT_ROUTES` true so the API
+can identify the owner. A separately approved window can enable
+`ENABLE_V501_DEV_QUOTE_ONLY` with `V501_DEV_QUOTE_RUN`, `V501_DEV_QUOTE_SCOPE`,
+`V501_DEV_QUOTE_OWNER_ID` and `V501_DEV_QUOTE_NOT_AFTER` (UTC, at most 20
+minutes). It is limited to the pinned private Dev stack, its synthetic table,
+the enrolled project and owner, the exact loopback origin, and the three quote
+POSTs. Keep export and all render/settlement roles disarmed for reservation,
+with all Fal credentials absent. After any result, disable the quote-only flag
+and read back both it and the standard pause. Never set this flag in Production.
+
+**Required job start preflight.** Verify the exact Dev job and pinned image
+digest, then construct a new override body for Azure Container Apps Jobs API
+`2024-03-01`. The JSON root contains only `containers`; the one container
+supplies name, image, command, args, literal env entries, CPU and memory.
+Never replay a GET template or include `volumes`, `ephemeralStorage` or
+`initContainers`. Run `python3 scripts/v501_job_start_payload.py <request.json>`
+and record its SHA-256 before sending. This check validates only the wire
+shape; independently verify the approved job, role, quote, owner, table,
+image and expiry and that the job definition is still check-only, with no
+automatic replica retry. Send one JSON POST without redirects or retries.
+An HTTP 200 or 202 acknowledges Azure's control plane only; confirm the
+matching execution and application receipt before starting the next role.
+On timeout or ambiguity reconcile that execution read-only, never resend.
 
 With the positively verified Dev owner identity, invoke
 `verify-export --quote Q --bytes <assembly size> --digest <assembly SHA-256>`.

@@ -87,6 +87,8 @@ PY
     [[ $code -ne 0 ]]
     grep -q 'export_configuration_invalid' "$out/api-invalid-start.log"
     echo "PASS: invalid export config refuses startup"
+    docker run --pull never --rm --network none -i "$api" python - \
+        <"$src/scripts/v501_dev_quote_smoke.py" | tee "$out/api-dev-quote-smoke.log"
 }
 
 smoke_worker() {
@@ -130,6 +132,8 @@ smoke_worker() {
             -of default=noprint_wrappers=1:nokey=1 /tmp/v501-smoke.mp4)" = h264
     '
     echo "PASS: worker runs as uid 10001, operator code absent, and pinned FFmpeg encodes H.264"
+    docker run --pull never --rm --network none -i "$worker" python - \
+        <"$src/scripts/v501_assembly_smoke.py" | tee "$out/worker-assembly-smoke.log"
 }
 
 api_status=0

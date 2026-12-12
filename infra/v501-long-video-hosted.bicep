@@ -279,7 +279,6 @@ var acrPull = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 
 var tableContributor = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3')
 var tableReader = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '76199698-9eea-4c19-bc75-cec21354c6b6')
 var blobReader = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1')
-var blobContributor = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'ba92f5b4-2d11-453d-a403-e96b0029c9fe')
 
 resource pull 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (r, i) in roleNames: if (inPlan) {
   name: guid(registry.id, r, acrPull)
@@ -312,9 +311,28 @@ resource apiBlobRead 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
   properties: { principalId: identities[0].properties.principalId, principalType: 'ServicePrincipal', roleDefinitionId: blobReader }
 }
 
-// Path-conditioned writers (ABAC). Delete is never allowed; writes only under the role's own prefix.
+// Blob Data Contributor also permits container deletion; a blob condition cannot remove it.
+// Only read container metadata and read/create/write blob objects. Keep writes path-conditioned.
+resource blobObjectWriterRole 'Microsoft.Authorization/roleDefinitions@2022-04-01' = if (inPlan) {
+  name: guid(resourceGroup().id, 'v501-long-video-blob-object-writer')
+  properties: {
+    roleName: 'Video Render 5.0.1 Blob Object Writer ${runId}'
+    description: 'Check container privacy and read/create/write blob objects only. Assign with the per-writer path condition.'
+    type: 'CustomRole'
+    assignableScopes: [resourceGroup().id]
+    permissions: [{
+      actions: ['Microsoft.Storage/storageAccounts/blobServices/containers/read']
+      notActions: []
+      dataActions: [
+        'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read'
+        'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/write'
+        'Microsoft.Storage/storageAccounts/blobServices/containers/blobs/add/action'
+      ]
+      notDataActions: []
+    }]
+  }
+}
 var blobAction = 'Microsoft.Storage/storageAccounts/blobServices/containers/blobs'
-var noDelete = '(!(ActionMatches{\'${blobAction}/delete\'}) AND !(ActionMatches{\'${blobAction}/deleteBlobVersion/action\'}))'
 var noWrite = '(!(ActionMatches{\'${blobAction}/write\'}) AND !(ActionMatches{\'${blobAction}/add/action\'}))'
 var pathKey = '@Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path]'
 var writers = [
@@ -322,14 +340,14 @@ var writers = [
   { index: 3, name: 'assembly', path: 'long-videos/*/final.mp4' }
 ]
 resource blobWriters 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for w in writers: if (inPlan) {
-  name: guid(storage::blobService::privateContainer.id, w.name, blobContributor)
+  name: guid(storage::blobService::privateContainer.id, w.name, blobObjectWriterRole.id)
   scope: storage::blobService::privateContainer
   properties: {
     principalId: identities[w.index].properties.principalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: blobContributor
+    roleDefinitionId: blobObjectWriterRole.id
     conditionVersion: '2.0'
-    condition: '${noDelete} AND (${noWrite} OR (${pathKey} StringLike \'${w.path}\'))'
+    condition: '(${noWrite} OR (${pathKey} StringLike \'${w.path}\'))'
   }
 }]
 

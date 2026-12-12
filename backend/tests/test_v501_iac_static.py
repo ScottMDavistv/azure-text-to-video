@@ -66,13 +66,46 @@ def test_no_secret_values_no_vault_grants_and_api_has_no_provider_access():
     assert "secrets: []" in api and "listSecrets" not in text and "FAL_KEY" not in text
 
 
-def test_blob_writers_are_path_conditioned_and_cannot_delete(arm):
-    w = arm["resources"]["blobWriters"]["properties"]
-    assert w["conditionVersion"] == "2.0"
+def test_blob_writers_role_is_group_bound_and_has_no_delete_or_container_management(arm):
+    resources = arm["resources"]
+    role = resources["blobObjectWriterRole"]
+    assert role["type"] == "Microsoft.Authorization/roleDefinitions"
+    assert role["condition"] == "[variables('inPlan')]"
+    assert role["properties"]["type"] == "CustomRole"
+    assert role["properties"]["assignableScopes"] == ["[resourceGroup().id]"]
+    # The jobs check container privacy with Get Container Properties.
+    container = "Microsoft.Storage/storageAccounts/blobServices/containers"
+    assert role["properties"]["permissions"] == [{
+        "actions": [f"{container}/read"],
+        "notActions": [],
+        "dataActions": [f"{container}/blobs/{op}" for op in ("read", "write", "add/action")],
+        "notDataActions": [],
+    }]
+    assert "ba92f5b4-2d11-453d-a403-e96b0029c9fe" not in json.dumps(arm)
+    refs = [key for key, res in resources.items()
+            if res["type"] == "Microsoft.Authorization/roleAssignments"
+            and "roleDefinitions" in res["properties"]["roleDefinitionId"]
+            and "v501-long-video-blob-object-writer" in res["properties"]["roleDefinitionId"]]
+    assert refs == ["blobWriters"]
+
+
+def test_blob_writers_are_path_conditioned_in_private_container(arm):
+    resources = arm["resources"]
+    assignment = resources["blobWriters"]
+    assert assignment["scope"] == resources["apiBlobRead"]["scope"] == (
+        "[resourceId('Microsoft.Storage/storageAccounts/blobServices/containers',"
+        " variables('storageName'), 'default', variables('containerName'))]"
+    )
+    assert "blobObjectWriterRole" in assignment["dependsOn"]
+    w = assignment["properties"]
+    assert w["principalType"] == "ServicePrincipal" and w["conditionVersion"] == "2.0"
     v = arm["variables"]
-    assert "/delete" in v["noDelete"] and "deleteBlobVersion" in v["noDelete"]
-    paths = [x["path"] for x in v["writers"]]
-    assert paths == ["long-videos/*/shots/*", "long-videos/*/final.mp4"]
+    assert "/write" in v["noWrite"] and "/add/action" in v["noWrite"]
+    assert "variables('noWrite')" in w["condition"] and "StringLike" in w["condition"]
+    assert v["writers"] == [
+        {"index": 1, "name": "worker", "path": "long-videos/*/shots/*"},
+        {"index": 3, "name": "assembly", "path": "long-videos/*/final.mp4"},
+    ]
 
 
 def test_two_phase_deploy_and_grants_before_runtime(arm):

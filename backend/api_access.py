@@ -11,8 +11,12 @@ This is a temporary service credential, not per-user
 authentication or ownership authorization.
 """
 
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import hmac
 import os
+import re
+from uuid import UUID, uuid5
 
 from job_timeline import intake_closed
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -65,18 +69,140 @@ def intake_paused():
     """A deployment can keep the API readable while withholding every mutation."""
     return os.getenv("STUDIO_INTAKE_PAUSED", "false") != "false"
 
+# Only the isolated Dev acceptance lane may admit these three mutations while
+# ordinary intake stays paused. Production never sets this test-only flag.
+_DEV_QUOTE_FLAG = "ENABLE_V501_DEV_QUOTE_ONLY"
+_DEV_QUOTE_STATE = "v501_dev_quote_permit"
+_DEV_SUBSCRIPTION = "9cc39db6-29da-4971-9b3c-4e1a4feb83dc"
+_DEV_TENANT = "773e9051-c546-4b75-9432-90f4f8242660"
+_DEV_AUDIENCE = "a5a09b74-aead-455f-9de7-9b844c8a8465"
+_DEV_ORIGIN = "http://localhost:5173"
+_DEV_ENROLLMENT_NAMESPACE = UUID("8848eead-6233-41e2-af03-81b64f39b288")
+_CANONICAL_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
+_UTC = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", re.ASCII)
+_DEV_OFF = (
+    "ENABLE_V501_DEV_ENROLLMENT", "ENABLE_V50_LONG_VIDEO_EXPORT",
+    "ENABLE_V50_LONG_VIDEO_WORKER", "ENABLE_V50_LONG_VIDEO_SETTLEMENT",
+    "ENABLE_V50_LONG_VIDEO_ASSEMBLY", "ENABLE_V50_LONG_VIDEO_PAID_SUBMIT",
+    "ENABLE_LOCAL_STUDIO_ONE_CLIP", "ENABLE_ONE_CLIP_INTAKE",
+    "STUDIO_HOSTED_FAL_ENABLED", "STUDIO_HOSTED_FAL_WORKER",
+    "STUDIO_HOSTED_FAL_SETTLEMENT", "ENABLE_FAL_ONE_CLIP", "ENABLE_PAID_FAL_WORKER",
+)
+_DEV_NO_CREDENTIALS = (
+    "API_ACCESS_TOKEN", "FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY",
+    "STUDIO_FAL_VAULT_NAME", "STUDIO_FAL_RENDER_SECRET_VERSION",
+    "STUDIO_FAL_BILLING_SECRET_VERSION", "STUDIO_FAL_REQUESTS_SECRET_VERSION",
+    "V50_LONG_VIDEO_PROVIDER",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class DevQuotePermit:
+    action: str
+    project_id: str
+    owner_id: str
+    quote_id: str | None
+    expires_at: datetime
+
+    def permits(self, action, project_id, quote_id=None, *, now=None):
+        now = datetime.now(timezone.utc) if now is None else now
+        return (self.action, self.project_id, self.quote_id) == (action, project_id, quote_id) and (
+            now < self.expires_at <= now + timedelta(minutes=20)
+        )
+
+
+def dev_quote_request_permit(request):
+    permit = request.scope.get("state", {}).get(_DEV_QUOTE_STATE)
+    return permit if isinstance(permit, DevQuotePermit) else None
+
+
+def _dev_quote_mode_requested():
+    return os.getenv(_DEV_QUOTE_FLAG, "false") not in {"", "false"}
+
+
+def _dev_quote_permit(request, *, env=None, now=None):
+    env = os.environ if env is None else env
+    now = datetime.now(timezone.utc) if now is None else now
+    run = env.get("V501_DEV_QUOTE_RUN", "")
+    scope = f"/subscriptions/{_DEV_SUBSCRIPTION}/resourcegroups/rg-video-render-dev-v501-{run}"
+    owner = env.get("V501_DEV_QUOTE_OWNER_ID", "")
+    end = env.get("V501_DEV_QUOTE_NOT_AFTER", "")
+    if (env.get(_DEV_QUOTE_FLAG) != "true"
+            or re.fullmatch(r"[0-9a-f]{12}", run, re.ASCII) is None
+            or _CANONICAL_ID.fullmatch(owner) is None or not UUID(owner).int
+            or _UTC.fullmatch(end) is None):
+        return None
+    expect = {
+        "V501_DEV_QUOTE_SCOPE": scope,
+        "CONTAINER_APP_NAME": f"ca-lv-api-{run}",
+        "AZURE_STORAGE_ACCOUNT": f"stlv{run}",
+        "AZURE_JOBS_TABLE": f"LvJobsS{run}",
+        "STUDIO_INTAKE_PAUSED": "true",
+        "REQUIRE_JOB_API_AUTH": "true",
+        "ALLOW_UNAUTHENTICATED_DEV": "false",
+        "ENABLE_AUTHENTICATED_VIDEO_JOBS": "true",
+        "ENABLE_PROJECT_ROUTES": "true",
+        "ENABLE_V50_LONG_VIDEO_QUOTES": "true",
+        "ENABLE_V50_LONG_VIDEO_RESERVATIONS": "true",
+        "V50_LONG_VIDEO_MAX_TOTAL_SECONDS": "60",
+        "V50_LONG_VIDEO_MAX_SHOTS": "6",
+        "V50_LONG_VIDEO_MAX_CONCURRENCY": "1",
+        "V50_LONG_VIDEO_MAX_CENTS": "600",
+        "PROJECT_OIDC_AUDIENCE": _DEV_AUDIENCE,
+        "PROJECT_OIDC_ISSUER": f"https://login.microsoftonline.com/{_DEV_TENANT}/v2.0",
+        "PROJECT_OIDC_JWKS_URL": f"https://login.microsoftonline.com/{_DEV_TENANT}/discovery/v2.0/keys",
+    }
+    if (any(env.get(k) != v for k, v in expect.items())
+            or any(env.get(k, "false") != "false" for k in _DEV_OFF)
+            or any(k in env for k in _DEV_NO_CREDENTIALS)):
+        return None
+    try:
+        expiry = datetime.strptime(end, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    if not now < expiry <= now + timedelta(minutes=20):
+        return None
+    if (request.method != "POST" or request.headers.getlist("origin") != [_DEV_ORIGIN]
+            or request.scope.get("query_string") != b"" or request.scope.get("root_path", "")):
+        return None
+
+    from first_user_onboarding import project_id_for_enrollment
+
+    enrollment = str(uuid5(_DEV_ENROLLMENT_NAMESPACE, f"{scope}:{run}"))
+    project = project_id_for_enrollment(enrollment)
+    path = request.scope.get("path", "")
+    raw = request.scope.get("raw_path")
+    if not isinstance(raw, bytes) or not path.isascii() or raw != path.encode("ascii"):
+        return None
+    base = f"/projects/{project}/long-video"
+    if path == f"{base}/quote":
+        return DevQuotePermit("preview", project, owner, None, expiry)
+    if path == f"{base}/quotes":
+        return DevQuotePermit("mint", project, owner, None, expiry)
+    prefix, suffix = f"{base}/quotes/", "/approve"
+    if path.startswith(prefix) and path.endswith(suffix):
+        quote = path[len(prefix):-len(suffix)]
+        if _CANONICAL_ID.fullmatch(quote) and UUID(quote).int:
+            return DevQuotePermit("approve", project, owner, quote, expiry)
+    return None
+
 
 class JobApiAuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         # Enforce this on the server, including legacy and administrative routes.
         # Neither a trusted address nor an already-issued token can bypass it.
-        if intake_paused() and request.method not in {"GET", "HEAD", "OPTIONS"}:
-            intake_closed()
-            return JSONResponse(
-                status_code=503,
-                content={"detail": {"code": "studio_intake_paused"}},
-                headers={"Cache-Control": "no-store"},
-            )
+        if request.method not in {"GET", "HEAD", "OPTIONS"} and (
+            intake_paused() or _dev_quote_mode_requested()
+        ):
+            permit = _dev_quote_permit(request)
+            if permit is None:
+                intake_closed()
+                return JSONResponse(
+                    status_code=503,
+                    content={"detail": {"code": "studio_intake_paused"}},
+                    headers={"Cache-Control": "no-store"},
+                )
+            request.scope.setdefault("state", {})[_DEV_QUOTE_STATE] = permit
         if not protected_job_path(request.url.path):
             return await call_next(request)
 
