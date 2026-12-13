@@ -9,7 +9,7 @@ import { createVideoApi, duplicateOverrideOffered, isIntakePausedAnswer } from '
 const PROJECT = 'c7e6a845-cb0c-468c-9a18-1e9df0b20545'
 const JOB = '14588b13-6c3b-4dd0-8e8b-0d22d3e26f2c'
 const OPERATION = '00000000-0000-4000-8000-000000000111'
-const DURABLE = 'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io'
+const DURABLE = 'https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io'
 const PAUSED = { detail: { code: 'studio_intake_paused' } }
 const draft = { job_id: JOB, prompt: 'Morning light', status: 'draft', created_at: '2026-11-16T00:00:00Z',
   profile: 'synthetic-300s', duration_s: 300, estimated_cents: 0, prompt_sha256: 'a'.repeat(64), draft_version: 1 }

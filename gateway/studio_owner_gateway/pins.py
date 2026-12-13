@@ -21,13 +21,13 @@ TOKEN_LEEWAY_SECONDS = 30
 MAX_TOKEN_BYTES = 8192
 
 # The one upstream. HTTPS only, default port, no path prefix.
-UPSTREAM_HOST = "ca-textvideo-api-priv.internal.livelystone-efc4330f.eastus.azurecontainerapps.io"
+UPSTREAM_HOST = "ca-textvideo-api-v44-pilot.internal.livelystone-efc4330f.eastus.azurecontainerapps.io"
 UPSTREAM_PORT = 443
 UPSTREAM_ORIGIN = "https://" + UPSTREAM_HOST
 UPSTREAM_TIMEOUT_SECONDS = 20.0
 
 # This entry's own public origin (used for security headers only).
-STUDIO_ORIGIN = "https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io"
+STUDIO_ORIGIN = "https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io"
 
 # Response bounds. The video bound matches backend/video_routes.py.
 MAX_JSON_BYTES = 1024 * 1024
