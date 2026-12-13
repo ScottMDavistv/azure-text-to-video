@@ -11,7 +11,7 @@ import json
 import re
 
 from studio_owner_gateway import pins, routes
-from . import timeline
+from . import billing, timeline
 from studio_owner_gateway.app import OwnerGateway
 from studio_owner_gateway.config import OwnerBinding, canonical_uuid
 from studio_owner_gateway.tokens import (
@@ -36,6 +36,10 @@ LIMITS_ROUTE = routes.Route(
     True, "json", None)
 PAID_LIMITS_ROUTE = routes.Route(
     "project-paid-limits", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/paid-limits\Z"),
+    True, "json", None)
+
+BILLING_ROUTE = routes.Route(
+    "studio-billing", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/studio-billing\Z"),
     True, "json", None)
 
 MAX_INPUT = 16 * 1024
@@ -353,9 +357,32 @@ class DurableOwnerGateway(OwnerGateway):
         self.timeline_enabled = timeline.enabled(environ)
         self.model_quotes_enabled = environ.get("STUDIO_ENABLE_LONG_VIDEO_QUOTES") == "true"
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
+        self.billing_config = billing.settings(environ)
 
     def _match_read_route(self, method, path, query):
-        return routes.match(method, path, query, read_routes=(*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE))
+        read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE)
+        if self.billing_config is not None:
+            read_routes += (BILLING_ROUTE,)
+        return routes.match(method, path, query, read_routes=read_routes)
+
+    async def _forward_json(self, send, route, response):
+        if route.name != BILLING_ROUTE.name:
+            return await super()._forward_json(send, route, response)
+        try:
+            content_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+            declared = response.headers.get("content-length")
+            if content_type != "application/json" or (
+                    declared is not None and (not re.fullmatch(r"[0-9]{1,4}", declared) or int(declared) > 4096)):
+                raise ValueError("unexpected billing content")
+            body = await asyncio.to_thread(response.read, 4097)
+            if len(body) > 4096 or (declared is not None and len(body) != int(declared)):
+                raise ValueError("unexpected billing content size")
+            answer = billing.sanitize(_json_object(body), self.binding.project_id, self.billing_config)
+        except (ValueError, OSError, http.client.HTTPException, RecursionError):
+            await self._deny(send, 502, "Billing unavailable.")
+            return route.name, 502, "unverified-billing"
+        await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
+        return route.name, 200, "forwarded"
 
     def _limit_document(self, doc, *, include_clip_options=False):
         fields = {"project_limit_cents", "project_available_cents", "global_available_cents",
@@ -425,6 +452,12 @@ class DurableOwnerGateway(OwnerGateway):
 
     async def _handle_durable(self, scope, receive, send, method):
         path = scope.get("path")
+        if isinstance(path, str) and BILLING_ROUTE.pattern.fullmatch(path) and method == "GET":
+            headers = _header_map(scope)
+            if (headers is None or headers.get(b"origin", pins.STUDIO_ORIGIN.encode()) != pins.STUDIO_ORIGIN.encode()
+                    or headers.get(b"sec-fetch-site", b"same-origin") != b"same-origin"):
+                await self._deny(send, 403, "Request must come from this Studio.")
+                return BILLING_ROUTE.name, 403, "origin-or-headers-refused"
         if method == "GET" or not isinstance(path, str) or not routes.is_project_path(path):
             return await super()._handle(scope, receive, send, method)
         if self.durable_mode not in {SYNTHETIC, HOSTED_PAID}:

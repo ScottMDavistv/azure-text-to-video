@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { readSpendingSnapshot } from '../src/studioSpending.mjs'
+import { readSpendingSnapshot, readStudioBilling } from '../src/studioSpending.mjs'
 
 const now = Date.parse('2026-12-11T12:00:00.000Z')
 const fal = { kind: 'fal-credit', scopeId: 'my-dev-fal', scopeLabel: 'Dev Fal Team', environment: 'dev' }
@@ -39,7 +39,7 @@ test('stale data is bounded; non-actual and prior-month Azure data cannot become
   const hour = 3_600_000
   assert.equal(readSpendingSnapshot(sample(fal, 2200, hour), fal, now).state, 'stale')
   assert.equal(readSpendingSnapshot(sample(fal, 2200, 25 * hour), fal, now).state, 'unavailable')
-  assert.equal(readSpendingSnapshot(sample(azure, 80, 7 * hour), azure, now).state, 'stale')
+  assert.equal(readSpendingSnapshot(sample(azure, 80, 27 * hour), azure, now).state, 'stale')
   assert.equal(readSpendingSnapshot(sample(azure, 80, 49 * hour), azure, now).state, 'unavailable')
   assert.equal(readSpendingSnapshot({ ...sample(azure), basis: 'forecast' }, azure, now).state, 'unavailable')
   assert.equal(readSpendingSnapshot({ ...sample(azure), period_start: '2026-11-01' }, azure, now).state, 'unavailable')
@@ -47,4 +47,20 @@ test('stale data is bounded; non-actual and prior-month Azure data cannot become
   assert.equal(readSpendingSnapshot({
     ...sample(azure), checked_at: '2026-12-31T23:59:00.000Z',
   }, azure, boundary).state, 'unavailable')
+})
+
+test('billing envelope binds the active project and environment and keeps the sources independent', () => {
+  const projectId = '82300000-1234-4abc-8abc-01234567890a'
+  const data = { project_id: projectId, environment: 'dev',
+    fal: { binding: { ...fal, scopeLabel: 'Dev Fal account' }, snapshot: sample(fal, 0) },
+    azure: { binding: { ...azure, scopeLabel: 'Dev subscription' }, snapshot: sample(azure, 1743) },
+  }
+  assert.equal(readStudioBilling(data, projectId, 'dev', now).fal.snapshot.amount_cents, 0)
+  assert.equal(readStudioBilling(data, projectId, 'dev', now).azure.snapshot.amount_cents, 1743)
+  assert.deepEqual(readStudioBilling(data, projectId, 'production', now), {})
+  assert.deepEqual(readStudioBilling(data, 'foreign', 'dev', now), {})
+  assert.deepEqual(readStudioBilling({ ...data, azure: null }, projectId, 'dev', now), { fal: data.fal })
+  assert.deepEqual(readStudioBilling({ ...data, fal: null }, projectId, 'dev', now), { azure: data.azure })
+  const bad = { ...data, azure: { ...data.azure, snapshot: { ...data.azure.snapshot, scope_id: projectId } } }
+  assert.deepEqual(readStudioBilling(bad, projectId, 'dev', now), { fal: data.fal })
 })

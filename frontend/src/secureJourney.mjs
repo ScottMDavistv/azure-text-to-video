@@ -1,3 +1,4 @@
+import { readStudioBilling } from './studioSpending.mjs'
 import { makePreviewPlan, readBoundQuote, readDraftPreview, readQuoteReservation } from './longVideoDraft.mjs'
 
 // Entra-backed video API client. No token persistence or service credentials.
@@ -388,6 +389,13 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           ...(row.owner_id === undefined ? {} : { owner_id: row.owner_id }),
           ...(row.short_description === undefined ? {} : { short_description: row.short_description }) }
       })
+    },
+    async studioBilling(projectId, environment, signal) {
+      const id = validateProjectId(projectId)
+      if (environment !== 'dev' && environment !== 'production') return {}
+      const data = await request('/projects/' + id + '/studio-billing', { signal, interactive: false })
+      signal?.throwIfAborted()
+      return readStudioBilling(data, id, environment)
     },
     async longVideoPreview(projectId, plan, signal) {
       const id = validateProjectId(projectId)

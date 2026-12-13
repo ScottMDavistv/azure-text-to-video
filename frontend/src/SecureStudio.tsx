@@ -21,6 +21,8 @@ const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
   window.location.hostname === 'localhost'
 const projectPicker = import.meta.env.VITE_ENABLE_STUDIO_PROJECT_PICKER === 'true'
+const billingEnvironment = import.meta.env.VITE_STUDIO_BILLING_ENV ?? ''
+const billingReadsEnabled = import.meta.env.VITE_ENABLE_STUDIO_BILLING_READS === 'true'
 const longVideoDraftEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_DRAFT === 'true'
 // 4.3 durable Studio (served from its gateway origin) forbids the duplicate override.
 const durableStudio = !apiOrigin && window.location.origin === STUDIO_OWNER_V43_ORIGIN
@@ -773,11 +775,17 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
   }
+  const readBilling = useCallback(async (signal: AbortSignal) => {
+    const result = await api.studioBilling(projectId, billingEnvironment, signal)
+    if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal.aborted) return {}
+    return result
+  }, [api, projectId, accountIdentity])
   const canOpenLongVideo = longVideoDraftEnabled && !!accountIdentity && !!projectId &&
     validHistoryProject && projectAllowed && !studioOneClip && !creationUncertain
   if (canOpenLongVideo && draftProject === projectId) return (
-    <LongVideoStudio key={projectId} projectName={selectedProject?.name ?? projectId}
+    <LongVideoStudio key={accountIdentity + ":" + projectId} projectName={selectedProject?.name ?? projectId}
       estimate={(plan, signal) => api.longVideoPreview(projectId, plan, signal)}
+      readBilling={billingReadsEnabled ? readBilling : undefined}
       quoteConnection={import.meta.env.VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES === 'true' ? {
         mint: (plan, signal) => api.longVideoMint(projectId, plan, signal),
         approve: (quote, signal) => api.longVideoApprove(projectId, quote, signal),

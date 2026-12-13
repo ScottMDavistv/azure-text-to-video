@@ -63,6 +63,11 @@ if os.getenv("ENABLE_V501_DEV_ENROLLMENT") == "true":
     from long_video_dev_enrollment import router as dev_enrollment_router
     app.include_router(dev_enrollment_router)
 
+# Billing readers are absent from the default API, even in its OpenAPI schema.
+if os.getenv("ENABLE_STUDIO_BILLING_READS") == "true":
+    from studio_billing_routes import router as studio_billing_router
+    app.include_router(studio_billing_router)
+
 from api_access import JobApiAuthMiddleware
 app.add_middleware(JobApiAuthMiddleware)
 

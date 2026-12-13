@@ -23,6 +23,7 @@ RUN --mount=type=bind,source=.,target=/mnt/v501-build \
     rm -rf /tmp/v501-wheels
 
 COPY main.py .
+COPY studio_billing_snapshot.py studio_billing_routes.py .
 COPY one_clip_intake_routes.py .
 COPY long_video_plan.py long_video_reservations.py long_video_routes.py .
 COPY long_video_cancel.py long_video_cancel_proof.py long_video_settlement.py long_video_billing.py long_video_attempt_proof.py .

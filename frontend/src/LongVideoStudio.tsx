@@ -3,6 +3,7 @@ import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, past
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel } from './longVideoDraft.mjs'
 import { VideoApiError } from './secureJourney.mjs'
 import { StudioSpending } from './StudioSpending'
+import type { StudioBilling } from './studioSpending.mjs'
 import './LongVideoStudio.css'
 
 type EditableShot = DraftShot & { id: number }
@@ -23,7 +24,7 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
-export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection }: {
+export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling }: {
   projectName: string
   estimate: (plan: DraftPlan, signal: AbortSignal) => Promise<DraftPreview>
   quoteConnection?: {
@@ -32,6 +33,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     fixture: boolean
   }
   onClose: () => void
+  readBilling?: (signal: AbortSignal) => Promise<StudioBilling>
 }) {
   const nextId = useRef(2)
   const [sharedBrief, setBrief] = useState('')
@@ -44,6 +46,18 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [quote, setQuote] = useState<BoundQuote | null>(null)
   const [approval, setApproval] = useState<'idle' | 'busy' | 'reserved' | 'unknown'>('idle')
   const inFlight = useRef<AbortController | null>(null)
+  const [billing, setBilling] = useState<StudioBilling>({})
+
+  useEffect(() => {
+    if (!readBilling) return
+    const request = new AbortController()
+    void readBilling(request.signal).then(result => {
+      if (!request.signal.aborted) setBilling(result)
+    }).catch(() => {
+      if (!request.signal.aborted) setBilling({})
+    })
+    return () => request.abort()
+  }, [readBilling])
 
   useEffect(() => () => inFlight.current?.abort(), [])
   useEffect(() => {
@@ -215,7 +229,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>
         {quote && approval === 'idle' && <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
       </section> : null}
-      <StudioSpending />
+      <StudioSpending {...billing} />
     </section>
   </div>
 }

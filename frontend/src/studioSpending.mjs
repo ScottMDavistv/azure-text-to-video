@@ -1,9 +1,9 @@
 // These are sanitized Studio snapshots, not raw provider payloads. The
-// backend that eventually supplies them must authorize billing access and
+// backend that supplies them must authorize billing access and
 // bind account/subscription server-side, separately from project membership.
 const AGES = Object.freeze({
   'fal-credit': { fresh: 30 * 60_000, maximum: 24 * 60 * 60_000 },
-  'azure-month-to-date': { fresh: 6 * 60 * 60_000, maximum: 48 * 60 * 60_000 },
+  'azure-month-to-date': { fresh: 26 * 60 * 60_000, maximum: 48 * 60 * 60_000 },
 })
 const UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -61,4 +61,24 @@ export function readSpendingSnapshot(snapshot, binding, now = Date.now()) {
     checkedAt: snapshot.checked_at, amount: currencyFormat.format(snapshot.amount_cents / 100),
     scopeLabel: binding.scopeLabel, periodStart,
   }
+}
+
+// Billing is private to the active signed-in deployment and project. The API
+// binds scopes independently before returning the two optional snapshots.
+export function readStudioBilling(document, projectId, environment, now = Date.now()) {
+  const result = {}
+  if (!exactKeys(document, ['project_id', 'environment', 'fal', 'azure']) ||
+      document.project_id !== projectId || document.environment !== environment ||
+      (environment !== 'dev' && environment !== 'production')) return result
+  for (const [source, kind] of [['fal', 'fal-credit'], ['azure', 'azure-month-to-date']]) {
+    const item = document[source]
+    const label = (environment === 'dev' ? 'Dev' : 'Production') +
+      (source === 'fal' ? ' Fal account' : ' subscription')
+    if (!exactKeys(item, ['binding', 'snapshot']) ||
+        !exactKeys(item.binding, ['kind', 'scopeId', 'scopeLabel', 'environment']) ||
+        item.binding.kind !== kind || item.binding.environment !== environment ||
+        item.binding.scopeLabel !== label || readSpendingSnapshot(item.snapshot, item.binding, now).state === 'unavailable') continue
+    result[source] = item
+  }
+  return result
 }

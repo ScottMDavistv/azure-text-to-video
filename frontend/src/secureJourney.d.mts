@@ -1,3 +1,4 @@
+import type { StudioBilling } from './studioSpending.mjs'
 import type { BoundQuote, DraftPlan, DraftPreview } from './longVideoDraft.mjs'
 
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; constructor(status: number, message: string) }
@@ -42,6 +43,7 @@ export function createVideoApi(options: {
   studioOneClip?: boolean
 }): {
   myProjects(signal?: AbortSignal, interactive?: boolean): Promise<StudioProject[]>
+  studioBilling(projectId: string, environment: string, signal?: AbortSignal): Promise<StudioBilling>
   longVideoPreview(projectId: string, plan: DraftPlan, signal?: AbortSignal): Promise<DraftPreview>
   longVideoMint(projectId: string, plan: DraftPlan, signal?: AbortSignal): Promise<BoundQuote>
   longVideoApprove(projectId: string, quote: BoundQuote, signal?: AbortSignal): Promise<void>

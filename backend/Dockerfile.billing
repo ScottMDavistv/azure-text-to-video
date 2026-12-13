@@ -1,0 +1,23 @@
+# Only the snapshot contract and isolated collector; no API or render modules.
+FROM python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+WORKDIR /app
+COPY worker-requirements.lock .
+ARG V501_WHEELHOUSE_SHA256=""
+RUN --mount=type=bind,source=.,target=/mnt/v501-build \
+    set -eu; \
+    if [ -f /mnt/v501-build/v501_wheelhouse.tar ]; then \
+        test -n "$V501_WHEELHOUSE_SHA256"; \
+        printf '%s  %s\n' "$V501_WHEELHOUSE_SHA256" /mnt/v501-build/v501_wheelhouse.tar | sha256sum --check --strict --status; \
+        mkdir -p /tmp/v501-wheels; \
+        tar --no-same-owner --no-same-permissions -xf /mnt/v501-build/v501_wheelhouse.tar -C /tmp/v501-wheels; \
+        export PIP_NO_INDEX=1 PIP_FIND_LINKS=/tmp/v501-wheels; \
+    else \
+        test -z "$V501_WHEELHOUSE_SHA256"; \
+    fi; \
+    pip install --no-cache-dir --require-hashes --only-binary=:all: --no-deps -r worker-requirements.lock; \
+    rm -rf /tmp/v501-wheels
+COPY studio_billing_snapshot.py .
+COPY studio_billing_collect/ ./studio_billing_collect/
+USER 10001:10001
+CMD ["python", "-m", "studio_billing_collect", "--check", "azure"]

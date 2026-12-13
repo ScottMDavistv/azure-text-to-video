@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
-import { readSpendingSnapshot, type SpendingBinding, type SpendingRead } from './studioSpending.mjs'
+import { readSpendingSnapshot, type StudioBilling, type SpendingRead } from './studioSpending.mjs'
 
-type Source = { snapshot: unknown; binding: SpendingBinding }
 function SpendingValue({ value }: { value: SpendingRead }) {
   if (value.state === 'unavailable') return <p>Unavailable</p>
   return <div>
@@ -11,7 +10,7 @@ function SpendingValue({ value }: { value: SpendingRead }) {
   </div>
 }
 
-export function StudioSpending({ fal, azure }: { fal?: Source; azure?: Source }) {
+export function StudioSpending({ fal, azure }: StudioBilling) {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     if (!fal && !azure) return
