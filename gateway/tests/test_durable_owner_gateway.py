@@ -372,3 +372,41 @@ def test_lookalike_or_lost_intake_answer_stays_uncertain(r):
     assert status == 502 and "outcome unconfirmed" in detail["detail"]
     assert log[-1]["decision"] == "mutation-outcome-unconfirmed" and len(up.requests) == 1
     assert r is None or r.closed
+
+def test_51_quote_gateway_requires_exact_owner_origin_flag_and_receipt():
+    url = f"/projects/{PROJECT}/long-video/quotes"
+    a, b = "wan26-720p", "wan27-720p-fixture"
+    payload = {"model_id": a, "shots": [{"prompt": "synthetic fixture", "duration_s": 10}]}
+    mint = {"submission_authorized": False, "state": "quoted", "project_id": PROJECT,
+            "quote_id": JOB, "quote_digest": "a" * 64, "profile": a, "model_id": a,
+            "endpoint_id": app.MODEL_QUOTES[a], "resolution": "720p", "currency": "USD",
+            "pricing_version": "fixture", "expires_at": "2026-12-12T21:00:00Z", "shot_count": 1,
+            "duration_s": 10, "concurrency": 1, "estimated_cents": 100, "quote_ceiling_cents": 100,
+            "shots": [{"position": 1, "duration_s": 10, "estimated_cents": 100}],
+            "private_field": "must never leave"}
+    off = RecordingUpstream(response(201, mint))
+    g, _ = gateway(off)
+    assert send_to_gateway(g, "POST", url, payload)[0] == 405 and not off.requests
+    env = {**MODE, "STUDIO_ENABLE_LONG_VIDEO_QUOTES": "true"}
+    up = RecordingUpstream(response(201, mint))
+    g, _ = gateway(up, env)
+    assert send_to_gateway(g, "POST", url, payload, origin=(b"origin", b"https://false.example"))[0] == 403
+    assert send_to_gateway(g, "POST", url, payload, token=False)[0] == 401
+    assert not up.requests
+    status, doc = send_to_gateway(g, "POST", url, payload)
+    assert status == 201 and doc["quote_digest"] == mint["quote_digest"] and "private_field" not in doc
+    assert len(up.requests) == 1
+    up.response = response(201, {**mint, "endpoint_id": app.MODEL_QUOTES[b]})
+    assert send_to_gateway(g, "POST", url, payload)[0] == 502 and len(up.requests) == 2
+    approval = {"state": "reserved", "quote_id": JOB, "reservation_id": JOB,
+                "quote_digest": "a" * 64, "project_id": PROJECT, "approved_at": "2026-12-12T20:55:00Z",
+                "shot_count": 1, "reserved_seconds": 10, "reserved_cents": 100, "currency": "USD",
+                "submission_authorized": False}
+    up.response = response(200, approval)
+    path = f"{url}/{JOB}/approve"
+    assert send_to_gateway(g, "POST", path, {"quote_digest": "a" * 64}) == (200, approval)
+    assert send_to_gateway(g, "POST", path, {"quote_digest": "b" * 64})[0] == 502
+    assert len(up.requests) == 4
+    h, _ = gateway(up, {**env, app.MODE_KEY: app.HOSTED_PAID, app.HOSTED_OWNER_KEY: OWNER})
+    assert send_to_gateway(h, "POST", url, {**payload, "model_id": b})[0] == 422
+    assert len(up.requests) == 4

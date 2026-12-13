@@ -92,13 +92,15 @@ test('unregistered origins are rejected before any MSAL client exists', async ()
   for (const origin of [
     'https://localhost:5173', 'http://localhost:5174', 'http://evil.example',
     'https://turbo-halibut-g4pq966pxp5vf9wxw-5173.app.github.dev', 'null', '',
-    // Near misses of the 4.3 owner entry: scheme, port, trailing slash, case, suffix, sibling app.
-    'http://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io',
-    'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io:443',
-    'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io/',
-    'https://CA-TEXTVIDEO-STUDIO-OWNER-V43.livelystone-efc4330f.eastus.azurecontainerapps.io',
-    'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io.evil.example',
-    'https://ca-textvideo-api-priv.internal.livelystone-efc4330f.eastus.azurecontainerapps.io',
+    // Near misses of the Production owner entry: scheme, port, trailing slash, case, suffix, sibling apps,
+    // and the retired 4.3 owner entry, which is no longer a registered origin.
+    'http://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io',
+    'https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io:443',
+    'https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io/',
+    'https://CA-TEXTVIDEO-STUDIO-V44-PILOT.livelystone-efc4330f.eastus.azurecontainerapps.io',
+    'https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io.evil.example',
+    'https://ca-textvideo-api-v44-pilot.internal.livelystone-efc4330f.eastus.azurecontainerapps.io',
+    'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io',
   ]) {
     assert.throws(() => getRedirectUri(origin), /Unregistered frontend origin/)
     const { auth, configs } = setup({ origin })
@@ -290,8 +292,8 @@ test('the real wiring is popup-only and never names persistent browser storage',
   }
 })
 
-test('the 4.3 owner Studio entry redirects to exactly its own origin', () => {
-  const origin = 'https://ca-textvideo-studio-owner-v43.livelystone-efc4330f.eastus.azurecontainerapps.io'
+test('the Production owner Studio entry redirects to exactly its own origin', () => {
+  const origin = 'https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io'
   assert.equal(STUDIO_OWNER_V43_ORIGIN, origin)
   assert.equal(getRedirectUri(origin), origin)
   const config = buildMsalConfig(CLIENT_ID, TENANT_ID, origin)

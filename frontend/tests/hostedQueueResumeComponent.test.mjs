@@ -102,6 +102,7 @@ function fixture({ entries = new Map(), fail = false, paid = true, synthetic = f
     './studioSavedJob': savedJobExports,
     './StudioJobList': { StudioJobList: MyJobs },
     './StudioAdmin': { StudioAdmin: Admin },
+    './LongVideoStudio': { default() { throw new Error('The default-off Long Video draft must not mount') } },
   }
   const exports = {}
   runInNewContext(js, { exports, require: name => {

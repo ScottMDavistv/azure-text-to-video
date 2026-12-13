@@ -264,3 +264,55 @@ Azurite resources, and substitutes a test identity at the MSAL and token
 verification boundaries. Project membership, HTTP responses, dispatch,
 worker execution, rendering, and MP4 delivery are real. Paid providers
 are disabled. This does not validate live Entra.
+
+### Release 5.1 Long Video draft (off by default)
+
+The separate Long Video workspace keeps drafts in the active account and project
+session only. It supports adding, pasting, reordering and removing shots and
+setting a shared visual brief. The single-clip path stays the default. With
+VITE_ENABLE_LONG_VIDEO_DRAFT=true, signed-in users can open it for a selected
+project. The server independently decides if the caller is the project owner.
+
+The only action is a nonpersisting estimate via the existing 5.0.1 POST
+/projects/{project_id}/long-video/quote route. Nothing creates or approves a
+stored quote, reserves funds, submits Fal work, or reuses a preview as an approval.
+The candidate contract is fixed to the Fal Wan 2.6 720p preview profile. An
+authorized direct API path must exist to use the estimate; this change does not
+add or relax a hosted gateway route. An unavailable or mismatched response
+cannot be shown as a successful estimate.
+
+Run the unit checks with npm test and the local browser fixture with
+python3 e2e/long-video-draft.browser.py from frontend (CHROMIUM_BIN can point
+to a local Chromium executable). The fixture uses fake identity and a bounded
+localhost-only route; it never uses keys or contacts any external service.
+
+The draft shows separate read-only Fal credit and Azure month-to-date
+billing cards, both Unavailable in this release checkpoint. There is no
+billing request yet. A future server route must independently verify the viewer's
+billing authorization and bind the exact configured environment, Fal account and
+Azure subscription. The Studio snapshot adapter accepts only small sanitized USD
+data with exact scope, amount, period and retrieval time; it does not take billing
+credentials, infer scope from project membership, or turn absent data into zero.
+
+### Release 5.1 model-bound quote connection
+
+The opt-in Studio path shows the chosen model and the server's exact quote before
+approval. The browser forwards only the saved quote digest to the approval route.
+Editing a model, shot or shared brief invalidates the quote. An unconfirmed
+approval is not retried automatically. A confirmed approval reserves budget;
+it does not start rendering.
+
+This adds only the exact owner-only mint and approval paths at the durable gateway
+behind `STUDIO_ENABLE_LONG_VIDEO_QUOTES`. The API additionally requires
+`ENABLE_V51_LONG_VIDEO_MODEL_QUOTES` and its existing quote/reservation and
+intake gates. Existing preview-only and single-clip routes are unchanged by default.
+`wan27-720p-fixture` is available only in the isolated Dev permit and with
+`ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL`; the paid worker and paid gateway refuse
+that fixture. It is not an enabled paid model. Server-side snapshots keep the
+720p output profile, endpoint, ordered shots and frozen price bound to approval.
+
+Offline coverage: the existing draft and single-clip browser checks, plus
+`e2e/long-video-model-quotes.browser.py` using local fake sign-in and a strict
+fake API. The backend fixture separately verifies the digest, worker restart,
+wrong-endpoint evidence rejection and settlement. Do not put real provider keys
+or user tokens in browser configuration.

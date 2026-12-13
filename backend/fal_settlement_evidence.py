@@ -20,7 +20,8 @@ import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from fal_capture_envelope import CaptureHold, canonical_url, chained_items, window_start
+from fal_capture_envelope import (CaptureHold, FAL_WAN27_FIXTURE_ENDPOINT, canonical_url,
+                                  chained_items, window_start)
 from finance_controls import check_id
 from fal_provider import ONE_CLIP_MODEL
 
@@ -86,14 +87,14 @@ def number(value, code):
     return Decimal(str(value))
 
 
-def terminal_record(items, request_id):
+def terminal_record(items, request_id, *, endpoint=ENDPOINT):
     rows = [r for r in items if type(r) is dict and r.get('request_id') == request_id]
     need(len(rows) == len(items), 'HOLD_WRONG_REQUEST_RECORD')
     if not rows:
         return None
     need(len(rows) == 1, 'HOLD_DUPLICATE_REQUEST_RECORD')
     row = rows[0]
-    need(row.get('endpoint_id') == ENDPOINT, 'HOLD_WRONG_ENDPOINT')
+    need(row.get('endpoint_id') == endpoint, 'HOLD_WRONG_ENDPOINT')
     started = utc(row.get('started_at'))
     ended = row.get('ended_at')
     status = row.get('status_code')
@@ -105,10 +106,10 @@ def terminal_record(items, request_id):
     return {'terminal': True, 'started': started, 'ended': ended, 'status_code': status}
 
 
-def event_charge(event, request_id, terms, *, allow_zero_quantity):
+def event_charge(event, request_id, terms, *, allow_zero_quantity, endpoint=ENDPOINT):
     need(type(event) is dict, 'HOLD_EVIDENCE')
     need(event.get('request_id') == request_id, 'HOLD_WRONG_REQUEST_USAGE')
-    need(event.get('endpoint_id') == ENDPOINT, 'HOLD_WRONG_ENDPOINT')
+    need(event.get('endpoint_id') == endpoint, 'HOLD_WRONG_ENDPOINT')
     quantity = number(event.get('quantity'), 'HOLD_INCONSISTENT_EVENT')
     price = number(event.get('unit_price'), 'HOLD_INCONSISTENT_EVENT')
     subtotal = number(event.get('cost_subtotal'), 'HOLD_INCONSISTENT_EVENT')
@@ -135,11 +136,13 @@ def event_charge(event, request_id, terms, *, allow_zero_quantity):
     return -(-nano // 10000000), nano
 
 
-def canonical_queries(request_id, created):
+def canonical_queries(request_id, created, *, endpoint=ENDPOINT):
     """The only two Fal reads settlement accepts, derived from the durable intent."""
     need(type(request_id) is str and REQUEST_ID.fullmatch(request_id), 'HOLD_EVIDENCE')
-    return (canonical_url('requests/by-endpoint', [('endpoint_id', ENDPOINT), ('request_id', request_id)]),
-            canonical_url('billing-events', [('endpoint_id', ENDPOINT), ('request_id', request_id),
+    need(type(endpoint) is str and endpoint in (ENDPOINT, FAL_WAN27_FIXTURE_ENDPOINT),
+         'HOLD_WRONG_ENDPOINT')
+    return (canonical_url('requests/by-endpoint', [('endpoint_id', endpoint), ('request_id', request_id)]),
+            canonical_url('billing-events', [('endpoint_id', endpoint), ('request_id', request_id),
                                              ('start', window_start(created))]))
 
 
@@ -154,7 +157,7 @@ def pilot_event_ok(event):
 
 
 def evaluate(intent, reservation, request_capture, billing_capture, *, now, terms=PILOT_TERMS,
-             ledger_state_checked=True, pinned_event=False):
+             ledger_state_checked=True, pinned_event=False, endpoint=ENDPOINT):
     """Return one decision. Never raises; never resubmits; never releases funds.
 
     ledger_state_checked=False is for the receipt source used by settle_one_clip,
@@ -176,10 +179,10 @@ def evaluate(intent, reservation, request_capture, billing_capture, *, now, term
              type(reservation.get('reservedCents')) is int, 'HOLD_RESERVATION')
         created = utc(intent.get('createdAt'))
 
-        request_url, billing_url = canonical_queries(request_id, created)
+        request_url, billing_url = canonical_queries(request_id, created, endpoint=endpoint)
         items, req_time = chained_items(request_capture, kind='fal_request_record', base_url=request_url,
                                         items_key='items', now=now)
-        record = terminal_record(items, request_id)
+        record = terminal_record(items, request_id, endpoint=endpoint)
         if record is None:
             return decision('PENDING_REQUEST_RECORD', job_id=job_id, request_id=request_id)
         need(record['started'] >= created - CLOCK_SKEW, 'HOLD_STALE_EVIDENCE')
@@ -206,14 +209,14 @@ def evaluate(intent, reservation, request_capture, billing_capture, *, now, term
         when = utc(event.get('timestamp'))
         need(created - CLOCK_SKEW <= when <= bill_time + CLOCK_SKEW, 'HOLD_STALE_EVIDENCE')
         cents, nano = event_charge(event, request_id, terms,
-                                   allow_zero_quantity=outcome == 'failed_or_cancelled')
+                                   allow_zero_quantity=outcome == 'failed_or_cancelled', endpoint=endpoint)
         need(cents <= reservation['reservedCents'], 'HOLD_OVER_RESERVATION')
         if pinned_event:
             need(cents == PILOT_CENTS and nano == PILOT_EVENT['cost_estimate_nano_usd'], 'HOLD_PILOT_EVENT_MISMATCH')
         canonical = json.dumps(event, sort_keys=True, separators=(',', ':'))
         digest = hashlib.sha256(canonical.encode()).hexdigest()
         receipt = {'provider': 'fal', 'job_id': job_id, 'request_id': request_id,
-                   'endpoint_id': ENDPOINT, 'receipt_id': 'fal-billing-v1:' + request_id + ':' + digest[:32],
+                   'endpoint_id': endpoint, 'receipt_id': 'fal-billing-v1:' + request_id + ':' + digest[:32],
                    'amount_cents': cents, 'cost_nano_usd': nano, 'event_sha256': digest,
                    'terminal_status_code': record['status_code'], 'outcome': outcome}
         return decision(SETTLE_READY, job_id=job_id, request_id=request_id, receipt=receipt)

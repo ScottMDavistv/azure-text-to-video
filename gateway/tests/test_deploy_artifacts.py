@@ -236,11 +236,19 @@ def test_redirect_cli_binds_every_plan_by_file_digest(tmp_path, capsys):
     assert rp.main(["apply", add]) == 2 and rp.main(["add", before]) == 2
 
 
+def _v44_studio_origin():
+    """Production Studio is the 4.4 app; the 4.3 owner app and its tooling are retired."""
+    text = (ROOT / "infra" / "v44-pilot-gateway.bicep").read_text()
+    app_name = re.search(r"^var appName = '([a-z0-9-]+)'$", text, re.M).group(1)
+    return "https://" + app_name + "." + DOMAIN
+
+
 def test_preview_redirect_matches_frontend_and_gateway_pins():
     from studio_owner_gateway import pins
     core = (ROOT / "frontend" / "src" / "entraAuthCore.ts").read_text()
-    assert f"'{rp.NEW_REDIRECT}'" in core
-    assert rp.NEW_REDIRECT == pins.STUDIO_ORIGIN
+    assert pins.STUDIO_ORIGIN == _v44_studio_origin()
+    assert f"'{pins.STUDIO_ORIGIN}'" in core
+    assert f"'{rp.NEW_REDIRECT}'" not in core   # the retired 4.3 origin is no longer a redirect
     assert rp.STUDIO_SPA_CLIENT_ID == pins.STUDIO_SPA_CLIENT_ID
 
 
@@ -820,7 +828,9 @@ def test_lifecycle_cli_anchors_every_input_and_never_crashes(tmp_path, capsys):
 
 def test_origin_pins_agree():
     from studio_owner_gateway import pins
-    assert lc.PINNED_ORIGIN == ORIGIN == rp.NEW_REDIRECT == pins.STUDIO_ORIGIN
+    assert lc.PINNED_ORIGIN == ORIGIN == rp.NEW_REDIRECT   # retired 4.3 tooling stays self-consistent
+    assert pins.STUDIO_ORIGIN == _v44_studio_origin() != ORIGIN
+    assert pins.UPSTREAM_HOST == "ca-textvideo-api-v44-pilot.internal." + DOMAIN
 
 
 @pytest.mark.parametrize("value", [None, "", DOMAIN.upper(), "other-env.eastus.azurecontainerapps.io",

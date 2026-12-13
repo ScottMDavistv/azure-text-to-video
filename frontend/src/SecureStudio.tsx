@@ -14,12 +14,16 @@ import { answersKey, focusedQuestions, readyToConfirm, type QuestionResponse } f
 import { DEFAULT_BRAND_TERMS } from './composer/brandTerms.mjs'
 import { StudioJobList } from './StudioJobList'
 import { StudioAdmin } from './StudioAdmin'
+import LongVideoStudio from './LongVideoStudio'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
   window.location.hostname === 'localhost'
 const projectPicker = import.meta.env.VITE_ENABLE_STUDIO_PROJECT_PICKER === 'true'
+const billingEnvironment = import.meta.env.VITE_STUDIO_BILLING_ENV ?? ''
+const billingReadsEnabled = import.meta.env.VITE_ENABLE_STUDIO_BILLING_READS === 'true'
+const longVideoDraftEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_DRAFT === 'true'
 // 4.3 durable Studio (served from its gateway origin) forbids the duplicate override.
 const durableStudio = !apiOrigin && window.location.origin === STUDIO_OWNER_V43_ORIGIN
 const duplicateOverride = duplicateOverrideOffered(window.location.origin, STUDIO_OWNER_V43_ORIGIN, studioOneClip)
@@ -97,6 +101,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     key: string; result: 'verified'; name: string
   } | { key: string; result: 'denied' | 'unavailable' } | null>(null)
   const [adminView, setAdminView] = useState(false)
+  const [draftProject, setDraftProject] = useState<string | null>(null)
   const [accessRevision, setAccessRevision] = useState(0)
   const [readOnlyJobId, setReadOnlyJobId] = useState<string | null>(null)
   const [selectedScene, setSelectedScene] = useState(0)
@@ -770,6 +775,25 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       if (task.current()) { setBusy(false); inFlight.current = null }
     }
   }
+  const readBilling = useCallback(async (signal: AbortSignal) => {
+    const result = await api.studioBilling(projectId, billingEnvironment, signal)
+    if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal.aborted) return {}
+    return result
+  }, [api, projectId, accountIdentity])
+  const canOpenLongVideo = longVideoDraftEnabled && !!accountIdentity && !!projectId &&
+    validHistoryProject && projectAllowed && !studioOneClip && !creationUncertain
+  if (canOpenLongVideo && draftProject === projectId) return (
+    <LongVideoStudio key={accountIdentity + ":" + projectId} projectName={selectedProject?.name ?? projectId}
+      estimate={(plan, signal) => api.longVideoPreview(projectId, plan, signal)}
+      readBilling={billingReadsEnabled ? readBilling : undefined}
+      quoteConnection={import.meta.env.VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES === 'true' ? {
+        mint: (plan, signal) => api.longVideoMint(projectId, plan, signal),
+        approve: (quote, signal) => api.longVideoApprove(projectId, quote, signal),
+        fixture: import.meta.env.VITE_ENABLE_LONG_VIDEO_FIXTURE_MODEL === 'true',
+      } : undefined}
+      onClose={() => setDraftProject(null)} />
+  )
+
   if (adminView && accountIdentity) return <div>
     <div className="actions">
       <button type="button" onClick={() => setAdminView(false)}>Back to Studio</button>
@@ -791,6 +815,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
 
   return (
     <div className="dashboard">
+      {canOpenLongVideo ?
+        <div className="panel full"><button type="button" className="secondary" disabled={busy}
+          onClick={() => setDraftProject(projectId)}>Open Long Video draft</button></div> : null}
       {accountIdentity && !durableStudio && validHistoryProject && projectAllowed ?
         <div className="panel full"><button type="button" className="secondary" disabled={busy}
           onClick={() => { setVideoUrl(null); setAdminCheck(null); setAdminView(true) }}>Open Studio Admin</button></div> : null}

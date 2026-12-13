@@ -502,7 +502,7 @@ def test_default_upstream_connection_is_pinned_and_unconnected():
     assert isinstance(conn, http.client.HTTPSConnection)
     assert (conn.host, conn.port) == (pins.UPSTREAM_HOST, 443)
     assert conn.sock is None and conn._tunnel_host is None   # never connected, no proxy tunnel
-    assert pins.UPSTREAM_ORIGIN == "https://ca-textvideo-api-priv.internal.livelystone-efc4330f.eastus.azurecontainerapps.io"
+    assert pins.UPSTREAM_ORIGIN == "https://ca-textvideo-api-v44-pilot.internal.livelystone-efc4330f.eastus.azurecontainerapps.io"
 
 
 def test_jwks_fetch_is_pinned_and_refuses_redirects(monkeypatch):

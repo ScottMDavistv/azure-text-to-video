@@ -15,6 +15,8 @@ from urllib.parse import urlencode
 
 API = 'https://api.fal.ai/v1/models/'
 CAPTURED_BY = 'owner-billing-capture-v1'
+# Test-only endpoint: receipt matching never enables a real provider submit.
+FAL_WAN27_FIXTURE_ENDPOINT = 'fal-ai/wan/v2.7/text-to-video'
 MAX_PAGES = 100
 MAX_CAPTURE_AGE = timedelta(hours=2)
 AGGREGATE_KEYS = frozenset({'time_series', 'summary', 'results', 'bucket'})
