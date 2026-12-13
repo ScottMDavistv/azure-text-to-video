@@ -112,9 +112,12 @@ def intake_scope_open(scope, environ=None):
     """True when a write in this scope may proceed: intake fully open, or paused
     (not hard-stopped) with the scope named."""
     env = os.environ if environ is None else environ
-    if scope not in INTAKE_SCOPE_ROUTES or intake_hard_stopped(env):
+    paused = env.get("STUDIO_INTAKE_PAUSED")
+    # Unset is not "open" here: the long-video route gate has always refused
+    # writes without an explicit "false" (pre-review Medium, 2026-12-13).
+    if scope not in INTAKE_SCOPE_ROUTES or paused is None or paused == INTAKE_HARD_STOP:
         return False
-    if env.get("STUDIO_INTAKE_PAUSED", "false") == "false":
+    if paused == "false":
         return True
     return scope in intake_scopes(env)
 

@@ -182,18 +182,23 @@ def test_scope_helpers():
     assert intake_scope_open(SCOPE, {**env, "STUDIO_INTAKE_PAUSED": "all"}) is False
     assert intake_scope_open(SCOPE, {"STUDIO_INTAKE_PAUSED": "true"}) is False
     assert intake_scope_open(SCOPE, {"STUDIO_INTAKE_PAUSED": "false"}) is True
-    assert intake_scope_open(SCOPE, {}) is True  # unset pause = open, as before
+    assert intake_scope_open(SCOPE, {}) is False  # unset is never "open" for the scope
+    assert intake_scope_open(SCOPE, {"STUDIO_INTAKE_SCOPES": SCOPE}) is False
     assert api_access.intake_paused.__module__ == "api_access"
 
 
 @pytest.mark.parametrize("pause,scopes,ok", [
+    (None, "", False), (None, SCOPE, False),  # unset: refused, exactly as at adee739
     ("true", SCOPE, True), ("true", "", False), ("true", "unknown", False),
     ("all", SCOPE, False), ("false", "", True), ("yes", SCOPE, True), ("yes", "", False),
 ])
 def test_reservation_gate_follows_the_scope(monkeypatch, pause, scopes, ok):
     monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_QUOTES", "true")
     monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS", "true")
-    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
+    if pause is None:
+        monkeypatch.delenv("STUDIO_INTAKE_PAUSED", raising=False)
+    else:
+        monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", scopes)
     if ok:
         long_video_routes._reservation_gate(write=True)
@@ -223,3 +228,11 @@ def test_plain_path_fails_closed():
     assert plain({"path": path, "raw_path": path.replace("/quotes", "/quote%73").encode()}) is None
     assert plain({"path": path, "raw_path": "/projects/é".encode()}) is None
     assert plain({"path": path, "raw_path": (path + "x").encode()}) is None
+
+
+@pytest.mark.parametrize("method,path", sorted(m for m in ALL_WRITES if not m[1].startswith("/jobs")))
+def test_unset_pause_middleware_is_unchanged(monkeypatch, web, method, path):
+    # Unset STUDIO_INTAKE_PAUSED: the middleware admits writes exactly as at
+    # adee739; scopes play no part (the route gate decides, see above).
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
+    assert _admitted(web[0], method, path) is True
