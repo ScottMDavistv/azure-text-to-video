@@ -1,0 +1,22 @@
+# Durable owner Studio, built where PyPI is unreachable. Identical to Dockerfile.durable except that the
+# hash-pinned wheels come from a read-only bind of the build context's wheels/ directory (no layer, no index).
+FROM python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 STUDIO_STATIC_ROOT=/app/static
+WORKDIR /app
+COPY requirements.txt .
+RUN --mount=type=bind,source=wheels,target=/wheels \
+    pip install --no-cache-dir --no-deps --require-hashes --only-binary=:all: --no-index --find-links=/wheels \
+    -r requirements.txt
+COPY studio_owner_gateway ./studio_owner_gateway
+COPY studio_durable_gateway ./studio_durable_gateway
+COPY static ./static
+# Archived build contexts can preserve owner-only directory permissions.
+RUN test -d /app/static && test ! -L /app/static \
+    && test -z "$(find /app/static -type l -print -quit)" \
+    && find /app/static -type d -exec chmod 0755 {} + \
+    && find /app/static -type f -exec chmod 0644 {} +
+USER 10001:10001
+EXPOSE 8080
+CMD ["python", "-m", "uvicorn", "--factory", "studio_durable_gateway.app:create_app", \
+     "--host", "0.0.0.0", "--port", "8080", "--no-server-header", "--no-proxy-headers", \
+     "--no-access-log", "--timeout-keep-alive", "5", "--h11-max-incomplete-event-size", "16384"]
