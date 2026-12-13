@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from api_access import dev_quote_request_permit
+from api_access import dev_quote_request_permit, intake_scope_open
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
@@ -163,7 +163,12 @@ def _reservation_gate(*, write, permit=None, action=None, project=None, quote=No
             or os.getenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS") != "true"):
         raise _problem(404, "long_video_unavailable")
     if write and (os.getenv("STUDIO_INTAKE_PAUSED") != "false" or permit is not None):
-        if permit is None or not permit.permits(action, project, quote):
+        if permit is not None:
+            if not permit.permits(action, project, quote):
+                raise _problem(503, "studio_intake_paused")
+        elif not intake_scope_open("long-video-quotes"):
+            # Release 5.2: paused intake admits these writes only through the
+            # named long-video-quotes scope; the hard stop ignores every scope.
             raise _problem(503, "studio_intake_paused")
 
 
