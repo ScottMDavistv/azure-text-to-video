@@ -288,6 +288,11 @@ def approved_quote(table, cfg):
     except (AdmissionRejected, AzureError, Exception):
         raise HostedHeld("parent_hold_unverified") from None
     _need(q.quote_digest == b.quote_digest and q.concurrency == 1, "parent_hold_unverified")
+    # Fixture-only catalog entries cannot reach the real adapter or its keys.
+    if cfg.provider == "fal":
+        from fal_provider import ONE_CLIP_MODEL
+        _need(q.model_id in (None, "wan26-720p") and q.model_endpoint == ONE_CLIP_MODEL,
+              "model_not_enabled_for_fal")
     if cfg.approved_cents is not None:
         _need(q.estimated_cents == cfg.approved_cents, "paid_permit_mismatch")
     return q

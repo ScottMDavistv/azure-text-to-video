@@ -112,6 +112,11 @@ async def _read_plan(request, *, max_bytes=_MAX_REQUEST_BYTES):
         raise _problem(422, "invalid_plan_json") from None
 
 
+def _model_quote_flags(permit):
+    return {"model_quotes": os.getenv("ENABLE_V51_LONG_VIDEO_MODEL_QUOTES") == "true",
+            "fixture_model": permit is not None and os.getenv("ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL") == "true"}
+
+
 @router.post("/{project_id}/long-video/quote")
 async def quote_preview(project_id: UUID, request: Request):
     if os.getenv("ENABLE_V50_LONG_VIDEO_QUOTES") != "true":
@@ -130,7 +135,7 @@ async def quote_preview(project_id: UUID, request: Request):
     _dev_quote_constraints(permit, "preview", pid, owner_id, body)
     try:
         quote = make_quote(body, project_id=pid, owner_id=owner_id, limits=limits,
-                           now=datetime.now(timezone.utc))
+                           now=datetime.now(timezone.utc), **_model_quote_flags(permit))
     except PlanRejected as error:
         if str(error) in {"quote_binding_invalid", "quote_clock_invalid", "quote_policy_invalid"}:
             raise _problem(503, "quote_policy_unavailable") from None
@@ -243,7 +248,7 @@ def _mint(project_id, authorization, body, *, permit=None):
             owner_id = _owner(project_id, authorization, table=table)
             _dev_quote_constraints(permit, "mint", project_id, owner_id, body)
             quote = make_quote(body, project_id=project_id, owner_id=owner_id,
-                               limits=_limits(), now=datetime.now(timezone.utc))
+                               limits=_limits(), now=datetime.now(timezone.utc), **_model_quote_flags(permit))
             _reservation_gate(write=True, **gate)
             persist_quote(table, quote)
     except PlanRejected as error:
@@ -270,8 +275,17 @@ def _approve(project_id, authorization, quote_id, digest, *, permit=None):
                 if _owner(project_id, authorization, table=table) != owner_id:
                     raise _problem(403, "project_owner_required")
 
+            def quote_gate(quote):
+                flags = _model_quote_flags(permit)
+                if quote.model_id is not None and (
+                    not flags["model_quotes"] or
+                    (quote.model_id != "wan26-720p" and not flags["fixture_model"])
+                ):
+                    raise _problem(403, "model_quote_unavailable")
+
             return approve(table, project=project_id, owner=owner_id, quote_id=quote_id,
-                           quote_digest=digest, limits=_limits(), reauthorize=reauthorize)
+                           quote_digest=digest, limits=_limits(), reauthorize=reauthorize,
+                           quote_gate=quote_gate)
     except AdmissionRejected as error:
         raise _admission_error(error) from None
     except AzureError:

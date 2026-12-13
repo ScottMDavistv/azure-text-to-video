@@ -251,3 +251,17 @@ def test_brackets_inside_escaped_prompt_do_not_count_as_nesting(web):
     body = plan(1)
     body["shots"][0]["prompt"] = ('quoted "[{ abc ]' * 100).strip()
     assert web.post(URL, json=body, headers=AUTH).status_code == 200
+
+
+def test_51_model_binding_changes_digest_even_with_identical_clock_id_and_price():
+    a = quote({**plan(), "model_id": "wan26-720p"}, model_quotes=True)
+    b = quote({**plan(), "model_id": "wan27-720p-fixture"}, model_quotes=True, fixture_model=True)
+    assert a.quote_id == b.quote_id and a.issued_at == b.issued_at
+    assert a.estimated_cents == b.estimated_cents == 600
+    assert a.plan_digest != b.plan_digest and a.quote_digest != b.quote_digest
+    with pytest.raises(PlanRejected, match="quote_binding_invalid"):
+        ack(b, quote_digest=a.quote_digest)
+    with pytest.raises(PlanRejected, match="plan_shape_invalid"):
+        quote({**plan(), "model_id": "wan26-720p", "resolution": "1080p"}, model_quotes=True)
+    with pytest.raises(PlanRejected, match="shot_duration_unsupported"):
+        quote({**plan(duration=7), "model_id": "wan27-720p-fixture"}, model_quotes=True, fixture_model=True)

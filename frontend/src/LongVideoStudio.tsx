@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
-  type DraftPlan, type DraftPreview, type DraftShot } from './longVideoDraft.mjs'
+import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
+  type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel } from './longVideoDraft.mjs'
 import { VideoApiError } from './secureJourney.mjs'
 import { StudioSpending } from './StudioSpending'
 import './LongVideoStudio.css'
@@ -23,9 +23,14 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
-export default function LongVideoStudio({ projectName, estimate, onClose }: {
+export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection }: {
   projectName: string
   estimate: (plan: DraftPlan, signal: AbortSignal) => Promise<DraftPreview>
+  quoteConnection?: {
+    mint: (plan: DraftPlan, signal: AbortSignal) => Promise<BoundQuote>
+    approve: (quote: BoundQuote, signal: AbortSignal) => Promise<void>
+    fixture: boolean
+  }
   onClose: () => void
 }) {
   const nextId = useRef(2)
@@ -35,6 +40,9 @@ export default function LongVideoStudio({ projectName, estimate, onClose }: {
   const [preview, setPreview] = useState<DraftPreview | null>(null)
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
+  const [model, setModel] = useState<FalQuoteModel>('wan26-720p')
+  const [quote, setQuote] = useState<BoundQuote | null>(null)
+  const [approval, setApproval] = useState<'idle' | 'busy' | 'reserved' | 'unknown'>('idle')
   const inFlight = useRef<AbortController | null>(null)
 
   useEffect(() => () => inFlight.current?.abort(), [])
@@ -42,7 +50,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose }: {
     if (!preview) return
     const timer = window.setTimeout(() => {
       setPreview(null)
-      setNotice('This estimate expired. Request a fresh one.')
+      setQuote(null)
+      setNotice(current => current || 'This quote or estimate expired. Request a fresh one.')
     }, Math.max(0, preview.expires - Date.now()))
     return () => window.clearTimeout(timer)
   }, [preview])
@@ -52,6 +61,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose }: {
     inFlight.current = null
     setBusy(false)
     setPreview(null)
+    setQuote(null)
     setNotice('')
   }
 
@@ -78,10 +88,10 @@ export default function LongVideoStudio({ projectName, estimate, onClose }: {
 
   async function requestEstimate(event: FormEvent) {
     event.preventDefault()
-    if (inFlight.current) return
+    if (inFlight.current || approval !== 'idle') return
     let plan
     try {
-      plan = makePreviewPlan(sharedBrief, shots)
+      plan = makePreviewPlan(sharedBrief, shots, quoteConnection ? model : undefined)
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'This draft could not be verified.')
       return
@@ -91,8 +101,16 @@ export default function LongVideoStudio({ projectName, estimate, onClose }: {
     inFlight.current = task
     setBusy(true)
     try {
-      const result = await estimate(plan, task.signal)
-      if (inFlight.current === task && !task.signal.aborted) setPreview(result)
+      if (quoteConnection) {
+        const exact = await quoteConnection.mint(plan, task.signal)
+        if (inFlight.current === task && !task.signal.aborted) {
+          setPreview(exact)
+          setQuote(exact)
+        }
+      } else {
+        const result = await estimate(plan, task.signal)
+        if (inFlight.current === task && !task.signal.aborted) setPreview(result)
+      }
     } catch (error) {
       if (inFlight.current === task && !task.signal.aborted) setNotice(previewProblem(error))
     } finally {
@@ -103,17 +121,49 @@ export default function LongVideoStudio({ projectName, estimate, onClose }: {
     }
   }
 
+  async function approveCurrentQuote() {
+    if (!quoteConnection || !quote || quote.model_id !== model || quote.expires <= Date.now() ||
+        approval !== 'idle' || inFlight.current) return
+    const task = new AbortController()
+    inFlight.current = task
+    setApproval('busy')
+    setNotice('')
+    try {
+      await quoteConnection.approve(quote, task.signal)
+      if (!task.signal.aborted && inFlight.current === task) {
+        setApproval('reserved')
+        setNotice('Quote approved and budget reserved. No render was started from this screen.')
+      }
+    } catch {
+      if (!task.signal.aborted && inFlight.current === task) {
+        setApproval('unknown')
+        setNotice('Approval was not confirmed. Check the existing quote before taking another action.')
+      }
+    } finally {
+      if (inFlight.current === task) inFlight.current = null
+    }
+  }
+
   const duration = shots.reduce((total, shot) => total + shot.duration_s, 0)
   return <div className="dashboard long-video">
     <section className="panel full" aria-labelledby="long-video-heading">
       <div className="panel-heading">
         <h2 id="long-video-heading">Long Video</h2>
-        <button type="button" className="secondary" onClick={onClose}>Back to single-clip Studio</button>
+        <button type="button" className="secondary" disabled={approval === 'busy'} onClick={onClose}>Back to single-clip Studio</button>
       </div>
       <p className="muted">Project: {projectName}. Drafts are kept only while this screen is open.</p>
-      <p className="demo-flag">Draft and estimate only. Nothing here approves, reserves or starts a render.</p>
-      <p><strong>Fal only</strong> · Wan 2.6, 720p preview profile. Changing models is not available yet.</p>
-      <form onSubmit={requestEstimate} aria-busy={busy}>
+      <p className="demo-flag">{quoteConnection
+        ? 'Approving an exact quote reserves budget. This screen does not start rendering.'
+        : 'Draft and estimate only. Nothing here approves, reserves or starts a render.'}</p>
+      <p><strong>Fal only</strong>{!quoteConnection && ' · Wan 2.6, 720p preview profile.'}</p>
+      <form onSubmit={requestEstimate} aria-busy={busy || approval === 'busy'}>
+        <fieldset disabled={approval !== 'idle'}>
+        {quoteConnection && <label>Fal model{' '}
+          <select value={model} onChange={event => { invalidate(); setModel(event.target.value as FalQuoteModel) }}>
+            <option value="wan26-720p">{FAL_QUOTE_MODELS['wan26-720p'].label}</option>
+            {quoteConnection.fixture && <option value="wan27-720p-fixture">{FAL_QUOTE_MODELS['wan27-720p-fixture'].label}</option>}
+          </select>
+        </label>}
         <label htmlFor="lv-brief">Shared visual brief (optional)</label>
         <textarea id="lv-brief" value={sharedBrief} maxLength={4000}
           onChange={event => { invalidate(); setBrief(event.target.value) }}
@@ -151,16 +201,19 @@ export default function LongVideoStudio({ projectName, estimate, onClose }: {
           <button type="button" className="secondary" disabled={shots.length >= MAX_DRAFT_SHOTS}
             onClick={() => changeShots([...shots, newShot({ prompt: '', duration_s: 10 })])}>Add a shot</button>
           <span>{shots.length} {shots.length === 1 ? 'shot' : 'shots'} · {duration} seconds</span>
-          <button type="submit" className="primary" disabled={busy}>{busy ? 'Checking estimate…' : 'Get server estimate'}</button>
+          <button type="submit" className="primary" disabled={busy}>{busy ? 'Checking…' : quoteConnection ? 'Get exact quote' : 'Get server estimate'}</button>
         </div>
+        </fieldset>
       </form>
       {notice ? <p role="status">{notice}</p> : null}
       {preview ? <section className="long-video-preview" aria-label="Server estimate" aria-live="polite">
         <h3>Estimated render cost: {usd(preview.estimated_cents)}</h3>
-        <p>{preview.duration_s} seconds · Not approved or billed · Expires <time dateTime={new Date(preview.expires).toISOString()}>
+        {quote && <p>Model: {FAL_QUOTE_MODELS[quote.model_id].label}. Quote ID: {quote.id}</p>}
+        <p>{preview.duration_s} seconds · {approval === 'reserved' ? 'Budget reserved' : 'Not billed'} · Expires <time dateTime={new Date(preview.expires).toISOString()}>
           {new Date(preview.expires).toLocaleTimeString()}
         </time></p>
         <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>
+        {quote && approval === 'idle' && <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
       </section> : null}
       <StudioSpending />
     </section>

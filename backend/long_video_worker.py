@@ -47,6 +47,13 @@ _WINDOW = timedelta(seconds=30)
 _SEND_MARGIN = timedelta(seconds=45)
 # Budget for the post-claim rechecks (parent hold, journal and owner reads) before dispatch.
 _RECHECK = timedelta(seconds=15)
+def _fixture_model(cfg, quote):
+    # Legacy injectable providers retain their exact call shape; paid production
+    # always uses the fixed Wan 2.6 adapter, checked by approved_quote.
+    return ({"model_endpoint": quote.model_endpoint}
+            if cfg.provider == "synthetic" and quote.model_id is not None else {})
+
+
 _SERVICES = {"worker": "long-video-worker", "settlement": "long-video-settlement",
              "assembly": "long-video-assembly"}
 
@@ -187,7 +194,7 @@ def _admit(cfg, jobs, q, position, provider, *, clock, env):
     timeline.mark("provider", "requested")
     try:
         request_id = provider.submit(prompt, attempt_id=attempt, position=position,
-                                     duration_s=q.shots[position - 1].duration_s)
+                                     duration_s=q.shots[position - 1].duration_s, **_fixture_model(cfg, q))
     except Exception:
         timeline.mark("provider", "unknown", reason="outcome_unconfirmed")
         return _held("submit_outcome_unknown", position=position)
@@ -221,7 +228,7 @@ def _poll(cfg, jobs, sources, container, provider, q, position, row, *, clock):
         return _held(str(error), position=position)
     request_id, attempt = row["providerRequestId"], row["attemptId"]
     try:
-        outcome = provider.status(request_id, position=position)
+        outcome = provider.status(request_id, position=position, **_fixture_model(cfg, q))
     except ProviderHeld as error:
         timeline.mark("worker", "held", reason="worker_hold")
         return _held(str(error), position=position)
@@ -230,7 +237,8 @@ def _poll(cfg, jobs, sources, container, provider, q, position, row, *, clock):
                 "automatic_retry_allowed": False}
     if outcome == "completed":
         try:
-            data = provider.fetch(request_id, position=position, duration_s=q.shots[position - 1].duration_s)
+            data = provider.fetch(request_id, position=position, duration_s=q.shots[position - 1].duration_s,
+                                  **_fixture_model(cfg, q))
             etag, size, digest = archive_shot(container, cfg, position, attempt, data)
             del data
             write_attestation(sources, cfg, position, attempt, request_id, etag, size, digest)
@@ -472,6 +480,8 @@ def run(role, *, env=None, clock=utc_now, budget_s=1800, poll_s=15, ports=None, 
             blob_factory = stack.enter_context(_guarded_blob_factory(credential)) if role == "assembly" else None
         else:
             jobs, sources, container, blob_factory = ports
+        if cfg.provider == "fal" and role in ("worker", "settlement"):
+            approved_quote(jobs, cfg)  # Bind the model before loading any provider keys.
         if role == "worker":
             from long_video_providers import build_worker_provider
             provider = build_worker_provider(cfg, sources, clock=clock, env=env)

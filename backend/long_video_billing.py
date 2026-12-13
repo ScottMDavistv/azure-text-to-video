@@ -10,7 +10,6 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
-from fal_provider import ONE_CLIP_MODEL
 from fal_settlement_evidence import REQUEST_ID, SETTLE_READY, evaluate
 from long_video_plan import PlanQuote, PlanRejected, pricing_terms
 from long_video_reservations import valid_digest
@@ -99,12 +98,12 @@ def verify_shot(quote, binding, request_capture, billing_capture, *, now):
     partition_reservation = {"state": "reserved", "reservedCents": shot.estimated_cents}
     terms = {"unit": "seconds", "quantity": Decimal(shot.duration_s), "unit_price": Decimal(rate) / 100}
     result = evaluate(intent, partition_reservation, request_capture, billing_capture,
-                      now=now, terms=terms, pinned_event=False)
+                      now=now, terms=terms, pinned_event=False, endpoint=quote.model_endpoint)
     _require(result["code"] == SETTLE_READY, "trusted_charge_unverified")
     receipt = result["receipt"]
     expected_outcome = "success" if binding.terminal_state == "completed" else "failed_or_cancelled"
     _require((receipt.get("job_id"), receipt.get("request_id"), receipt.get("endpoint_id"), receipt.get("outcome"))
-             == (binding.attempt_id, binding.request_id, ONE_CLIP_MODEL, expected_outcome)
+             == (binding.attempt_id, binding.request_id, quote.model_endpoint, expected_outcome)
              and type(receipt.get("amount_cents")) is int and valid_digest(receipt.get("event_sha256")),
              "charge_does_not_match_attempt")
     cents = receipt["amount_cents"]

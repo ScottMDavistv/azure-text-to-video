@@ -941,3 +941,85 @@ def test_paid_claim_deadline_ends_before_send_margin(world, monkeypatch):
     worker.worker_step(cfg, w.jobs, w.sources, w.container, RecordingFal(),
                        clock=lambda: cutoff - timedelta(seconds=80), env=env)
     assert seen["deadline"] == cutoff - worker._SEND_MARGIN - worker._RECHECK
+
+@NEEDS_FFMPEG
+def test_51_same_price_model_requires_the_new_exact_approval_and_evidence(world, monkeypatch):
+    from api_access import DevQuotePermit
+    from dataclasses import replace
+    from long_video_plan import FAL_WAN26_ENDPOINT, FAL_WAN27_FIXTURE_ENDPOINT
+    w = world
+    prefix = f"/projects/{PROJECT}/long-video/quotes"
+    same_shots = plan()
+    a_body = {**same_shots, "model_id": "wan26-720p"}
+    b_body = {**same_shots, "model_id": "wan27-720p-fixture"}
+    # The new contract is dark by default. The fixture is separately gated.
+    assert w.client.post(prefix, json=a_body, headers=OWNER_H).status_code == 422
+    monkeypatch.setenv("ENABLE_V51_LONG_VIDEO_MODEL_QUOTES", "true")
+    monkeypatch.setenv("ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL", "true")
+    assert w.client.post(prefix, json=b_body, headers=OWNER_H).status_code == 422
+
+    # Inject only the independently already-verified Dev permit; API and storage
+    # code, owner checks, canonical digest, approval and ledger are real.
+    def permit(request):
+        approve_path = request.url.path.endswith("/approve")
+        qid = request.url.path.split("/")[-2] if approve_path else None
+        return DevQuotePermit("approve" if approve_path else "mint", PROJECT, OWNER, qid,
+                              datetime.now(timezone.utc) + timedelta(minutes=5))
+    monkeypatch.setattr(routes, "dev_quote_request_permit", permit)
+
+    a = w.client.post(prefix, json=a_body, headers=OWNER_H)
+    b = w.client.post(prefix, json=b_body, headers=OWNER_H)
+    assert a.status_code == b.status_code == 201, (a.text, b.text)
+    a, b = a.json(), b.json()
+    assert a["estimated_cents"] == b["estimated_cents"] == 600
+    assert a["resolution"] == b["resolution"] == "720p"
+    assert a["endpoint_id"] == FAL_WAN26_ENDPOINT and b["endpoint_id"] == FAL_WAN27_FIXTURE_ENDPOINT
+    assert a["quote_digest"] != b["quote_digest"]
+    before = w.jobs.snapshot()
+    b_url = prefix + "/" + b["quote_id"] + "/approve"
+    assert w.client.post(b_url, json={"quote_digest": a["quote_digest"]}, headers=OWNER_H).status_code == 422
+    assert w.jobs.snapshot() == before and money(w.jobs) == (0, 0, 0, 0) and not w.sends()
+    assert w.client.post(b_url, json={"quote_digest": b["quote_digest"]}, headers=OTHER_H).status_code == 403
+    monkeypatch.setenv("ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL", "false")
+    assert w.client.post(b_url, json={"quote_digest": b["quote_digest"]}, headers=OWNER_H).status_code == 403
+    assert w.jobs.snapshot() == before
+    monkeypatch.setenv("ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL", "true")
+    approved = w.client.post(b_url, json={"quote_digest": b["quote_digest"]}, headers=OWNER_H)
+    assert approved.status_code == 200 and approved.json()["quote_digest"] == b["quote_digest"]
+    w.quote = b
+    assert money(w.jobs) == (0, 600, 0, 60)
+
+    # The approved fixture cannot be handed to the real paid adapter.
+    conf = hosted.role_config("worker", w.role_env("worker"))
+    with pytest.raises(hosted.HostedHeld, match="model_not_enabled_for_fal"):
+        hosted.approved_quote(w.jobs, replace(conf, provider="fal"))
+
+    # Persist one accepted request, then simulate a process restart.
+    kwargs = {"env": w.role_env("worker")}
+    local_provider = providers.SyntheticShotProvider(w.sources, clock=worker.utc_now)
+    assert worker.worker_step(conf, w.jobs, w.sources, w.container, local_provider, **kwargs)["state"] == "submitted"
+    assert len(w.sends()) == 1  # The restart polls this request, it never sends it again.
+    w.restart()
+    assert w.run("worker")["state"] == "shots_complete"
+    assert len(w.sends()) == 6 and len({row["attemptId"] for row in w.sends()}) == 6
+    assert all(row["modelEndpoint"] == FAL_WAN27_FIXTURE_ENDPOINT and row["resolution"] == "720p" for row in w.sends())
+
+    correct = providers.SyntheticSettlementEvidence(w.sources, clock=worker.utc_now)
+
+    class SameCostWrongEndpoint:
+        def captures(self, **kwargs):
+            req, bill = correct.captures(**kwargs)
+            event = bill["pages"][0]["response"]["billing_events"][0]
+            assert event["cost_total"] == 1.0
+            event["endpoint_id"] = FAL_WAN26_ENDPOINT
+            return req, bill
+
+    before = w.jobs.snapshot()
+    settled_cfg = hosted.role_config("settlement", w.role_env("settlement"))
+    refused = worker.settlement_step(settled_cfg, w.jobs, SameCostWrongEndpoint())
+    assert refused["state"] == "held" and refused["reason"] == "verified_charge_required"
+    assert w.jobs.snapshot() == before and money(w.jobs) == (0, 600, 0, 60)
+    assert w.run("settlement")["state"] == "all_settled"
+    final = w.jobs.snapshot()
+    assert w.run("settlement")["state"] == "all_settled"
+    assert w.jobs.snapshot() == final and money(w.jobs) == (600, 0, 60, 0)

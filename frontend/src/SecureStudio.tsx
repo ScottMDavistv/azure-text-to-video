@@ -778,6 +778,11 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   if (canOpenLongVideo && draftProject === projectId) return (
     <LongVideoStudio key={projectId} projectName={selectedProject?.name ?? projectId}
       estimate={(plan, signal) => api.longVideoPreview(projectId, plan, signal)}
+      quoteConnection={import.meta.env.VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES === 'true' ? {
+        mint: (plan, signal) => api.longVideoMint(projectId, plan, signal),
+        approve: (quote, signal) => api.longVideoApprove(projectId, quote, signal),
+        fixture: import.meta.env.VITE_ENABLE_LONG_VIDEO_FIXTURE_MODEL === 'true',
+      } : undefined}
       onClose={() => setDraftProject(null)} />
   )
 

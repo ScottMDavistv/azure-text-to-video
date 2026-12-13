@@ -49,6 +49,14 @@ MUTATIONS = (
     ("POST", re.compile(rf"/projects/(?P<project>{ID})/jobs/(?P<job>{ID})/confirm\Z"), "confirm", 200),
     ("POST", re.compile(rf"/projects/(?P<project>{ID})/jobs/(?P<job>{ID})/queue\Z"), "queue", 200),
 )
+MODEL_QUOTES = {
+    "wan26-720p": "wan/v2.6/text-to-video",
+    "wan27-720p-fixture": "fal-ai/wan/v2.7/text-to-video",
+}
+LONG_VIDEO_MUTATIONS = (
+    (re.compile(rf"/projects/(?P<project>{ID})/long-video/quotes\Z"), "lv-mint", 201),
+    (re.compile(rf"/projects/(?P<project>{ID})/long-video/quotes/(?P<job>{ID})/approve\Z"), "lv-approve", 200),
+)
 STATES = frozenset({"draft", "created", "queued", "processing", "completed", "failed", "cancelled"})
 SIGNED_HEADERS = frozenset({
     b"authorization", b"origin", b"content-length", b"content-type",
@@ -73,11 +81,15 @@ class Mutation:
     status: int
 
 
-def _mutation(method, path):
+def _mutation(method, path, *, long_video=False):
     for verb, pattern, name, status in MUTATIONS:
         match = pattern.fullmatch(path) if method == verb else None
         if match:
             return Mutation(name, match["project"], match.groupdict().get("job"), status)
+    if long_video and method == "POST":
+        for pattern, name, status in LONG_VIDEO_MUTATIONS:
+            if match := pattern.fullmatch(path):
+                return Mutation(name, match["project"], match.groupdict().get("job"), status)
     return None
 
 
@@ -147,6 +159,22 @@ def _paid_plan(d):
 def _payload_ok(route, d, *, hosted=False):
     keys = set(d)
     paid = hosted and _paid_plan(d)
+    if route == "lv-approve":
+        return keys == {"quote_digest"} and _digest_ok(d["quote_digest"])
+    if route == "lv-mint":
+        model = d.get("model_id")
+        shots = d.get("shots")
+        brief = d.get("shared_brief", "")
+        return (keys <= {"model_id", "shared_brief", "concurrency", "shots"}
+                and type(model) is str and model in MODEL_QUOTES
+                and (not hosted or model == "wan26-720p")
+                and type(d.get("concurrency", 1)) is int and d.get("concurrency", 1) == 1
+                and type(brief) is str and len(brief) <= 2000
+                and type(shots) is list and 1 <= len(shots) <= 256
+                and all(type(x) is dict and set(x) == {"prompt", "duration_s"}
+                        and type(x["prompt"]) is str and 1 <= len(x["prompt"]) <= 2000
+                        and type(x["duration_s"]) is int and x["duration_s"] in (5, 10, 15)
+                        for x in shots))
     if route == "create":
         required = {"prompt", "operation_id"}
         if paid:
@@ -253,6 +281,44 @@ def _known_conflict(doc):
     return {"detail": "Job state changed; check the existing job."}
 
 
+def _digest_ok(value):
+    return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def _long_video_receipt(spec, doc, sent):
+    """Only allowlisted data leaves the owner-only boundary, never echoed prompts."""
+    if (doc.get("project_id") != spec.project or not canonical_uuid(doc.get("quote_id"))
+            or not _digest_ok(doc.get("quote_digest")) or doc.get("currency") != "USD"
+            or doc.get("submission_authorized") is not False):
+        raise ValueError("unexpected long-video quote identity")
+    if spec.name == "lv-mint":
+        model = sent["model_id"]
+        items = doc.get("shots")
+        if (doc.get("state") != "quoted" or doc.get("profile") != model or doc.get("model_id") != model
+                or doc.get("endpoint_id") != MODEL_QUOTES[model] or doc.get("resolution") != "720p"
+                or type(items) is not list or len(items) != len(sent["shots"])):
+            raise ValueError("unexpected long-video model quote")
+        for i, (actual, expected) in enumerate(zip(items, sent["shots"]), 1):
+            if (type(actual) is not dict or set(actual) != {"position", "duration_s", "estimated_cents"}
+                    or type(actual["position"]) is not int or actual["position"] != i
+                    or type(actual["duration_s"]) is not int or actual["duration_s"] != expected["duration_s"]
+                    or not _natural(actual["estimated_cents"])):
+                raise ValueError("unexpected long-video shot quote")
+        fields = ("state", "submission_authorized", "project_id", "quote_id", "quote_digest", "profile",
+                  "model_id", "endpoint_id", "resolution", "currency", "pricing_version", "expires_at",
+                  "shot_count", "duration_s", "concurrency", "estimated_cents", "quote_ceiling_cents", "shots")
+    else:
+        if (doc.get("state") != "reserved" or doc.get("quote_id") != spec.job
+                or doc.get("reservation_id") != spec.job or doc["quote_digest"] != sent["quote_digest"]
+                or not all(_natural(doc.get(k)) for k in ("reserved_seconds", "reserved_cents", "shot_count"))):
+            raise ValueError("unexpected long-video approval receipt")
+        fields = ("state", "quote_id", "reservation_id", "project_id", "approved_at", "quote_digest",
+                  "shot_count", "reserved_seconds", "reserved_cents", "currency", "submission_authorized")
+    if not all(k in doc for k in fields):
+        raise ValueError("incomplete long-video receipt")
+    return {k: doc[k] for k in fields}
+
+
 def _mutation_receipt(spec, doc, *, paid_duration=None):
     jid = canonical_uuid(doc.get("job_id"))
     if not jid or (spec.job is not None and jid != spec.job):
@@ -285,6 +351,7 @@ class DurableOwnerGateway(OwnerGateway):
                          upstream=upstream if upstream is not None else DurableUpstream(), **kwargs)
         self.durable_mode, self.binding = _durable_binding(environ)
         self.timeline_enabled = timeline.enabled(environ)
+        self.model_quotes_enabled = environ.get("STUDIO_ENABLE_LONG_VIDEO_QUOTES") == "true"
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
 
     def _match_read_route(self, method, path, query):
@@ -362,7 +429,7 @@ class DurableOwnerGateway(OwnerGateway):
             return await super()._handle(scope, receive, send, method)
         if self.durable_mode not in {SYNTHETIC, HOSTED_PAID}:
             return await super()._handle(scope, receive, send, method)
-        spec = _mutation(method, path)
+        spec = _mutation(method, path, long_video=self.model_quotes_enabled)
         if spec is None:
             await self._deny(send, 405, "This Studio action is unavailable.")
             return "projects", 405, "method-refused"
@@ -397,7 +464,7 @@ class DurableOwnerGateway(OwnerGateway):
             await self._deny(send, 400, "Invalid request length.")
             return spec.name, 400, "body-refused"
         length = None if raw_length is None else int(raw_length)
-        limit = 0 if spec.name == "queue" else MAX_INPUT
+        limit = {"queue": 0, "lv-mint": 256 * 1024, "lv-approve": 1024}.get(spec.name, MAX_INPUT)
         if length is not None and length > limit:
             await self._deny(send, 413, "Request too large.")
             return spec.name, 413, "body-refused"
@@ -418,9 +485,11 @@ class DurableOwnerGateway(OwnerGateway):
                       else "This action requires a valid Studio request.")
             await self._deny(send, 422, detail)
             return spec.name, 422, "body-refused"
+        if spec.name.startswith("lv-"):
+            return await self._forward_mutation(send, spec, method, path, bearer, body, long_video_document=document)
         return await self._forward_mutation(send, spec, method, path, bearer, body, paid_duration=paid_duration)
 
-    async def _forward_mutation(self, send, spec, method, path, bearer, body, *, paid_duration=None):
+    async def _forward_mutation(self, send, spec, method, path, bearer, body, *, paid_duration=None, long_video_document=None):
         r = None
         try:
             r = await asyncio.to_thread(self.upstream.mutate, method, path, bearer, body)
@@ -432,13 +501,14 @@ class DurableOwnerGateway(OwnerGateway):
             elif r.status in {400, 401, 403, 404, 405, 409, 413, 422}:
                 result, code = {"detail": "The Studio API refused this action."}, r.status
             elif r.status == spec.status:
-                result = _mutation_receipt(spec, await asyncio.to_thread(_response_object, r),
-                                           paid_duration=paid_duration)
+                answer = await asyncio.to_thread(_response_object, r)
+                result = (_long_video_receipt(spec, answer, long_video_document) if long_video_document is not None
+                          else _mutation_receipt(spec, answer, paid_duration=paid_duration))
                 if paid_duration is not None and result.get("owner_id") != self.hosted_owner_id:
                     raise ValueError("unexpected hosted job owner")
                 code = r.status
                 trace = timeline.TRACE.get()
-                if trace is not None:
+                if trace is not None and long_video_document is None:
                     trace["job"] = result["job_id"]
             else:
                 raise ValueError("unknown upstream outcome")

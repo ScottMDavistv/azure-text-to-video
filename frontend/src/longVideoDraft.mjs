@@ -1,5 +1,10 @@
 // Release 5.1 draft editing and wire validation for the 5.0.1 preview-only route.
 export const FAL_PREVIEW_PROFILE = 'wan26-720p'
+export const FAL_QUOTE_MODELS = Object.freeze({
+  'wan26-720p': Object.freeze({ label: 'Wan 2.6 (720p)', endpoint: 'wan/v2.6/text-to-video' }),
+  'wan27-720p-fixture': Object.freeze({ label: 'Wan 2.7 (synthetic fixture only)', endpoint: 'fal-ai/wan/v2.7/text-to-video' }),
+})
+const QUOTE_DIGEST = /^[0-9a-f]{64}$/
 export const SHOT_DURATIONS = Object.freeze([5, 10, 15])
 export const MAX_DRAFT_SHOTS = 256
 const MAX_TEXT = 2000
@@ -14,7 +19,8 @@ const validText = value => typeof value === 'string' && length(value) <= MAX_TEX
 const cents = value => Number.isInteger(value) && value >= 1 && value <= MAX_CENTS
 const projectIdValid = id => typeof id === 'string' && ID.test(id) && id !== '00000000-0000-0000-0000-000000000000'
 
-export function makePreviewPlan(sharedBrief, shots) {
+export function makePreviewPlan(sharedBrief, shots, modelId) {
+  if (modelId !== undefined && !Object.hasOwn(FAL_QUOTE_MODELS, modelId)) throw new Error('Choose an available Fal model.')
   if (!Array.isArray(shots) || shots.length < 1 || shots.length > MAX_DRAFT_SHOTS) {
     throw new Error('Use between 1 and 256 shots in this draft.')
   }
@@ -32,6 +38,7 @@ export function makePreviewPlan(sharedBrief, shots) {
     if (!SHOT_DURATIONS.includes(shot.duration_s)) throw new Error('Choose a supported shot duration.')
     return { prompt, duration_s: shot.duration_s }
   }), concurrency: 1 }
+  if (modelId !== undefined) plan.model_id = modelId
   if (new TextEncoder().encode(JSON.stringify(plan)).length > MAX_PLAN_BYTES) {
     throw new Error('The draft is too large for one estimate.')
   }
@@ -61,7 +68,10 @@ export function readDraftPreview(value, projectId, plan, now = Date.now()) {
     ? Date.parse(value.expires_at) : NaN
   if (!projectIdValid(projectId) || value?.project_id !== projectId ||
       value.state !== 'quote_preview' || value.submission_authorized !== false ||
-      value.profile !== FAL_PREVIEW_PROFILE || value.currency !== 'USD' ||
+      value.profile !== (plan.model_id ?? FAL_PREVIEW_PROFILE) || value.currency !== 'USD' ||
+      (plan.model_id !== undefined && (!Object.hasOwn(FAL_QUOTE_MODELS, plan.model_id) ||
+        value.model_id !== plan.model_id || value.endpoint_id !== FAL_QUOTE_MODELS[plan.model_id].endpoint ||
+        value.resolution !== '720p')) ||
       !Number.isFinite(expires) || expires <= now || expires > now + 15 * 60_000 ||
       value.concurrency !== 1 || !cents(value.estimated_cents) ||
       value.quote_ceiling_cents !== value.estimated_cents ||
@@ -84,4 +94,25 @@ export function readDraftPreview(value, projectId, plan, now = Date.now()) {
     throw new Error('The estimate totals did not match the shot estimates.')
   }
   return { duration_s, estimated_cents, shots, expires, currency: 'USD' }
+}
+
+export function readBoundQuote(value, projectId, plan, now = Date.now()) {
+  if (!Object.hasOwn(FAL_QUOTE_MODELS, plan.model_id) || value?.state !== 'quoted' ||
+      !projectIdValid(value.quote_id) || typeof value.quote_digest !== 'string' ||
+      !QUOTE_DIGEST.test(value.quote_digest)) {
+    throw new Error('The server did not return an approvable model quote.')
+  }
+  const preview = readDraftPreview({ ...value, state: 'quote_preview' }, projectId, plan, now)
+  return { ...preview, id: value.quote_id, digest: value.quote_digest, model_id: plan.model_id }
+}
+
+export function readQuoteReservation(value, projectId, quote) {
+  if (!projectIdValid(projectId) || !projectIdValid(quote.id) || typeof quote.digest !== 'string' ||
+      !QUOTE_DIGEST.test(quote.digest) || value?.state !== 'reserved' ||
+      value.quote_id !== quote.id || value.reservation_id !== quote.id || value.project_id !== projectId ||
+      value.quote_digest !== quote.digest || value.reserved_cents !== quote.estimated_cents ||
+      value.reserved_seconds !== quote.duration_s || value.shot_count !== quote.shots.length ||
+      value.currency !== 'USD' || value.submission_authorized !== false) {
+    throw new Error('The reservation did not match the approved model quote.')
+  }
 }

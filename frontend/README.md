@@ -293,3 +293,26 @@ billing authorization and bind the exact configured environment, Fal account and
 Azure subscription. The Studio snapshot adapter accepts only small sanitized USD
 data with exact scope, amount, period and retrieval time; it does not take billing
 credentials, infer scope from project membership, or turn absent data into zero.
+
+### Release 5.1 model-bound quote connection
+
+The opt-in Studio path shows the chosen model and the server's exact quote before
+approval. The browser forwards only the saved quote digest to the approval route.
+Editing a model, shot or shared brief invalidates the quote. An unconfirmed
+approval is not retried automatically. A confirmed approval reserves budget;
+it does not start rendering.
+
+This adds only the exact owner-only mint and approval paths at the durable gateway
+behind `STUDIO_ENABLE_LONG_VIDEO_QUOTES`. The API additionally requires
+`ENABLE_V51_LONG_VIDEO_MODEL_QUOTES` and its existing quote/reservation and
+intake gates. Existing preview-only and single-clip routes are unchanged by default.
+`wan27-720p-fixture` is available only in the isolated Dev permit and with
+`ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL`; the paid worker and paid gateway refuse
+that fixture. It is not an enabled paid model. Server-side snapshots keep the
+720p output profile, endpoint, ordered shots and frozen price bound to approval.
+
+Offline coverage: the existing draft and single-clip browser checks, plus
+`e2e/long-video-model-quotes.browser.py` using local fake sign-in and a strict
+fake API. The backend fixture separately verifies the digest, worker restart,
+wrong-endpoint evidence rejection and settlement. Do not put real provider keys
+or user tokens in browser configuration.

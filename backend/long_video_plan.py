@@ -7,8 +7,10 @@ from hmac import compare_digest
 import json
 import re
 from uuid import UUID, uuid4
+from types import MappingProxyType
 
 from duration_policy import STUDIO_DURATIONS, WAN26_PROFILE, get_profile
+from fal_capture_envelope import FAL_WAN27_FIXTURE_ENDPOINT
 
 
 MAX_SHOTS_IN_REQUEST = 256
@@ -20,6 +22,12 @@ _V1_DURATIONS = (5, 10, 15)  # Immutable terms for the initial quote schema.
 _QUOTE_LIFETIME = timedelta(minutes=10)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _PROFILE = "wan26-720p"
+FAL_WAN26_ENDPOINT = "wan/v2.6/text-to-video"
+_MODEL_TERMS = MappingProxyType({
+    _PROFILE: (FAL_WAN26_ENDPOINT, "r51-wan26-720p-v1", 10, _V1_DURATIONS),
+    "wan27-720p-fixture": (FAL_WAN27_FIXTURE_ENDPOINT, "r51-wan27-fixture-720p-v1", 10, _V1_DURATIONS),
+})
+MODEL_ENDPOINTS = frozenset(terms[0] for terms in _MODEL_TERMS.values())
 _POLICY_ENV = ("V50_LONG_VIDEO_MAX_TOTAL_SECONDS", "V50_LONG_VIDEO_MAX_SHOTS",
                "V50_LONG_VIDEO_MAX_CONCURRENCY", "V50_LONG_VIDEO_MAX_CENTS")
 
@@ -106,12 +114,20 @@ class PlanQuote:
     quote_digest: str = field(repr=False)
     pricing_version: str = _PRICING_VERSION
 
+    model_id: str | None = None
+
+    @property
+    def model_endpoint(self):
+        return FAL_WAN26_ENDPOINT if self.model_id is None else _MODEL_TERMS[self.model_id][0]
+
     def preview(self):
         return {
+            **({"model_id": self.model_id, "endpoint_id": self.model_endpoint, "resolution": "720p"}
+               if self.model_id is not None else {}),
             "state": "quote_preview", "submission_authorized": False,
             "project_id": self.project_id, "quote_id": self.quote_id,
             "quote_digest": self.quote_digest,
-            "profile": _PROFILE, "currency": "USD", "pricing_version": self.pricing_version,
+            "profile": self.model_id or _PROFILE, "currency": "USD", "pricing_version": self.pricing_version,
             "expires_at": self.expires_at.isoformat(),
             "shot_count": len(self.shots), "duration_s": self.total_seconds,
             "concurrency": self.concurrency, "estimated_cents": self.estimated_cents,
@@ -122,8 +138,20 @@ class PlanQuote:
         }
 
 
-def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None):
+def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None, model_quotes=False, fixture_model=False):
     """Calculate a new quote from current server-side terms only."""
+    if type(body) is dict and "model_id" in body:
+        if not model_quotes:
+            raise PlanRejected("plan_shape_invalid")
+        model = body["model_id"]
+        if type(model) is not str or model not in _MODEL_TERMS or (model != _PROFILE and not fixture_model):
+            raise PlanRejected("model_unavailable")
+        _, version, rate, durations = _MODEL_TERMS[model]
+        if model == _PROFILE and (rate != get_profile(WAN26_PROFILE).cents_per_second
+                                  or durations != tuple(sorted(STUDIO_DURATIONS))):
+            raise PlanRejected("quote_policy_invalid")
+        return restore_quote(body, project_id=project_id, owner_id=owner_id, limits=limits,
+                             now=now, quote_id=quote_id, pricing_version=version)
     rate = get_profile(WAN26_PROFILE).cents_per_second
     durations = tuple(sorted(STUDIO_DURATIONS))
     if not _positive(rate) or not durations or not all(_positive(d, 30) for d in durations):
@@ -136,6 +164,9 @@ def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None):
 
 def pricing_terms(version):
     """Decode versioned historical terms without consulting mutable live policy."""
+    for _, model_version, rate, durations in _MODEL_TERMS.values():
+        if version == model_version:
+            return rate, durations
     if version == _PRICING_VERSION:
         return 10, _V1_DURATIONS
     if type(version) is str and len(version) <= 330 and (match := _RATE_VERSION.fullmatch(version)):
@@ -157,8 +188,10 @@ def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_
     now = _utc(now)
     if not isinstance(limits, QuoteLimits):
         raise PlanRejected("quote_policy_invalid")
-    if (type(body) is not dict or "shots" not in body
-            or set(body) - {"shared_brief", "shots", "concurrency"}):
+    model = next((key for key, terms in _MODEL_TERMS.items() if terms[1] == pricing_version), None)
+    fields = {"shared_brief", "shots", "concurrency"} | ({"model_id"} if model else set())
+    if (type(body) is not dict or "shots" not in body or set(body) - fields
+            or (model is not None and body.get("model_id") != model)):
         raise PlanRejected("plan_shape_invalid")
     raw_shots = body["shots"]
     if type(raw_shots) is not list or not raw_shots:
@@ -193,7 +226,10 @@ def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_
 
     expires = now + _QUOTE_LIFETIME
     fingerprint = _canonical_hash({
-        "schema": "r50-plan-v1", "profile": _PROFILE, "project_id": project_id,
+        **({"model_id": model, "endpoint_id": _MODEL_TERMS[model][0], "provider": "fal",
+            "resolution": "720p", "aspect_ratio": "16:9"} if model else {}),
+        "schema": "r51-plan-v1" if model else "r50-plan-v1",
+        "profile": model or _PROFILE, "project_id": project_id,
         "owner_id": owner_id, "concurrency": concurrency, "shared_brief": brief,
         "shots": [[shot.duration_s, shot.prompt] for shot in shots],
     })
@@ -204,7 +240,7 @@ def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_
         "shot_cents": [shot.estimated_cents for shot in shots], "quote_ceiling_cents": cents,
     })
     return PlanQuote(quote_id, project_id, owner_id, brief, tuple(shots), concurrency,
-                     seconds, cents, now, expires, fingerprint, quote_digest, pricing_version)
+                     seconds, cents, now, expires, fingerprint, quote_digest, pricing_version, model)
 
 
 def check_acknowledgment(server_quote, *, project_id, owner_id, quote_digest, now):

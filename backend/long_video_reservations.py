@@ -80,6 +80,7 @@ def _reservation_key(quote_id):
 
 def _quote_payload(quote):
     return json.dumps({
+        **({"model_id": quote.model_id} if quote.model_id is not None else {}),
         "shared_brief": quote.shared_brief,
         "concurrency": quote.concurrency,
         "shots": [{"duration_s": item.duration_s, "prompt": item.prompt} for item in quote.shots],
@@ -240,7 +241,7 @@ def exact_reserved_snapshot(table, *, project, owner, quote_id):
 
 
 def approve(table, *, project, owner, quote_id, quote_digest, limits, reauthorize,
-            clock=utc_now, guard_factory=DeadlineSend):
+            clock=utc_now, guard_factory=DeadlineSend, quote_gate=None):
     """One bounded write; exact status is read-only, including after a lost ACK."""
     row = _read_quote(table, project, owner, quote_id)
     if not _matches(quote_digest, row["quoteDigest"]):
@@ -249,6 +250,8 @@ def approve(table, *, project, owner, quote_id, quote_digest, limits, reauthoriz
         return _receipt_from_pair(table, row, quote_id)
     quote = _rebuild(row, quote_id=quote_id, project=project, owner=owner,
                      acknowledged_digest=quote_digest, limits=limits, clock=clock)
+    if quote_gate is not None:
+        quote_gate(quote)
     try:
         plimit = _scoped_limit(table, scope_key(project))
         glimit = _scoped_limit(table, scope_key())
@@ -268,6 +271,8 @@ def approve(table, *, project, owner, quote_id, quote_digest, limits, reauthoriz
     # Membership is in a separate Table partition. Recheck before committing,
     # and require the eventual dispatcher to recheck it again before any send.
     reauthorize()
+    if quote_gate is not None:
+        quote_gate(quote)
     stamp = clock()
     try:
         check_acknowledgment(quote, project_id=project, owner_id=owner,

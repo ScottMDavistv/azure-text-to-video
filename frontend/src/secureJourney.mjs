@@ -1,4 +1,4 @@
-import { makePreviewPlan, readDraftPreview } from './longVideoDraft.mjs'
+import { makePreviewPlan, readBoundQuote, readDraftPreview, readQuoteReservation } from './longVideoDraft.mjs'
 
 // Entra-backed video API client. No token persistence or service credentials.
 // Caller must acquire a fresh delegated token for each request.
@@ -396,6 +396,26 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         method: 'POST', body, signal, interactive: false,
       })
       return readDraftPreview(data, id, body)
+    },
+    async longVideoMint(projectId, plan, signal) {
+      const id = validateProjectId(projectId)
+      const body = makePreviewPlan(plan.shared_brief, plan.shots, plan.model_id)
+      if (!body.model_id) throw new Error('Choose a Fal model before requesting a quote.')
+      const data = await request('/projects/' + id + '/long-video/quotes', {
+        method: 'POST', body, signal, interactive: false,
+      })
+      return readBoundQuote(data, id, body)
+    },
+    async longVideoApprove(projectId, quote, signal) {
+      const id = validateProjectId(projectId)
+      const quoteId = validateProjectId(quote.id)
+      if (typeof quote.digest !== 'string' || !/^[0-9a-f]{64}$/.test(quote.digest) || quote.expires <= Date.now()) {
+        throw new Error('Request a fresh quote before approving.')
+      }
+      const data = await request('/projects/' + id + '/long-video/quotes/' + quoteId + '/approve', {
+        method: 'POST', body: { quote_digest: quote.digest }, signal, interactive: false,
+      })
+      readQuoteReservation(data, id, quote)
     },
     async projectLimits(projectId, signal) {
       const id = validateProjectId(projectId)

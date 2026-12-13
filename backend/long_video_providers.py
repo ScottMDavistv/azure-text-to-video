@@ -96,7 +96,9 @@ class SyntheticShotProvider:
         except ResourceNotFoundError:
             raise ProviderHeld("synthetic_request_unknown") from None
 
-    def submit(self, prompt, *, attempt_id, position, duration_s):
+    def submit(self, prompt, *, attempt_id, position, duration_s, model_endpoint=None):
+        from long_video_plan import MODEL_ENDPOINTS
+        _need(model_endpoint is None or model_endpoint in MODEL_ENDPOINTS, "synthetic_model_invalid")
         _need(type(prompt) is str and prompt, "synthetic_prompt_missing")
         request_id = str(uuid4())
         self.sent += 1
@@ -104,18 +106,22 @@ class SyntheticShotProvider:
         self.sources.create_entity({
             "PartitionKey": SYNTHETIC_PARTITION, "RowKey": request_id, "attemptId": attempt_id,
             "position": position, "durationSeconds": duration_s,
+            **({"modelEndpoint": model_endpoint, "resolution": "720p"} if model_endpoint else {}),
             "submittedAt": _stamp(self.clock()),
             "outcome": "failed" if position in self.fail_positions else "completed"}, retry_total=0)
         return request_id
 
-    def status(self, request_id, *, position):
+    def status(self, request_id, *, position, model_endpoint=None):
         row = self._row(request_id)
-        _need(row.get("position") == position, "synthetic_request_mismatch")
+        _need(row.get("position") == position and row.get("modelEndpoint") == model_endpoint
+              and (model_endpoint is None or row.get("resolution") == "720p"), "synthetic_request_mismatch")
         return row["outcome"]
 
-    def fetch(self, request_id, *, position, duration_s):
+    def fetch(self, request_id, *, position, duration_s, model_endpoint=None):
         row = self._row(request_id)
-        _need(row.get("position") == position and row.get("outcome") == "completed",
+        _need(row.get("position") == position and row.get("outcome") == "completed"
+              and row.get("modelEndpoint") == model_endpoint
+              and (model_endpoint is None or row.get("resolution") == "720p"),
               "synthetic_media_unavailable")
         if self.media_dir:
             return (Path(self.media_dir) / f"fixture-{position:02d}.mp4").read_bytes()
@@ -143,15 +149,19 @@ class SyntheticSettlementEvidence:
             return None, None  # Missing evidence holds; it is never a zero charge.
         created = utc(submitted_intent_at)
         now = self.clock()
-        request_url, billing_url = canonical_queries(request_id, created)
+        from long_video_plan import MODEL_ENDPOINTS
+        endpoint = row.get("modelEndpoint", ONE_CLIP_MODEL)
+        if type(endpoint) is not str or endpoint not in MODEL_ENDPOINTS:
+            return None, None
+        request_url, billing_url = canonical_queries(request_id, created, endpoint=endpoint)
         # Synthetic timing: the request runs from its intent to this capture.
         start, end = created, max(created, now)
         ok = row.get("outcome") == "completed"
-        record = {"request_id": request_id, "endpoint_id": ONE_CLIP_MODEL, "started_at": _stamp(start),
+        record = {"request_id": request_id, "endpoint_id": endpoint, "started_at": _stamp(start),
                   "sent_at": _stamp(start), "ended_at": _stamp(end), "status_code": 200 if ok else 500}
         quantity = duration_s if ok else 0
         total = round(quantity * 0.10, 9)
-        event = {"request_id": request_id, "endpoint_id": ONE_CLIP_MODEL, "timestamp": _stamp(end),
+        event = {"request_id": request_id, "endpoint_id": endpoint, "timestamp": _stamp(end),
                  "quantity": quantity, "output_units": quantity, "unit": "seconds", "unit_price": 0.10,
                  "percent_discount": None, "cost_subtotal": total, "cost_discount": 0,
                  "cost_total": total, "cost_estimate_nano_usd": int(round(total * 1e9))}
