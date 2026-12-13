@@ -264,3 +264,32 @@ Azurite resources, and substitutes a test identity at the MSAL and token
 verification boundaries. Project membership, HTTP responses, dispatch,
 worker execution, rendering, and MP4 delivery are real. Paid providers
 are disabled. This does not validate live Entra.
+
+### Release 5.1 Long Video draft (off by default)
+
+The separate Long Video workspace keeps drafts in the active account and project
+session only. It supports adding, pasting, reordering and removing shots and
+setting a shared visual brief. The single-clip path stays the default. With
+VITE_ENABLE_LONG_VIDEO_DRAFT=true, signed-in users can open it for a selected
+project. The server independently decides if the caller is the project owner.
+
+The only action is a nonpersisting estimate via the existing 5.0.1 POST
+/projects/{project_id}/long-video/quote route. Nothing creates or approves a
+stored quote, reserves funds, submits Fal work, or reuses a preview as an approval.
+The candidate contract is fixed to the Fal Wan 2.6 720p preview profile. An
+authorized direct API path must exist to use the estimate; this change does not
+add or relax a hosted gateway route. An unavailable or mismatched response
+cannot be shown as a successful estimate.
+
+Run the unit checks with npm test and the local browser fixture with
+python3 e2e/long-video-draft.browser.py from frontend (CHROMIUM_BIN can point
+to a local Chromium executable). The fixture uses fake identity and a bounded
+localhost-only route; it never uses keys or contacts any external service.
+
+The draft shows separate read-only Fal credit and Azure month-to-date
+billing cards, both Unavailable in this release checkpoint. There is no
+billing request yet. A future server route must independently verify the viewer's
+billing authorization and bind the exact configured environment, Fal account and
+Azure subscription. The Studio snapshot adapter accepts only small sanitized USD
+data with exact scope, amount, period and retrieval time; it does not take billing
+credentials, infer scope from project membership, or turn absent data into zero.

@@ -1,3 +1,5 @@
+import { makePreviewPlan, readDraftPreview } from './longVideoDraft.mjs'
+
 // Entra-backed video API client. No token persistence or service credentials.
 // Caller must acquire a fresh delegated token for each request.
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -386,6 +388,14 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           ...(row.owner_id === undefined ? {} : { owner_id: row.owner_id }),
           ...(row.short_description === undefined ? {} : { short_description: row.short_description }) }
       })
+    },
+    async longVideoPreview(projectId, plan, signal) {
+      const id = validateProjectId(projectId)
+      const body = makePreviewPlan(plan.shared_brief, plan.shots)
+      const data = await request('/projects/' + id + '/long-video/quote', {
+        method: 'POST', body, signal, interactive: false,
+      })
+      return readDraftPreview(data, id, body)
     },
     async projectLimits(projectId, signal) {
       const id = validateProjectId(projectId)
