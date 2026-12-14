@@ -143,7 +143,7 @@ export function readQuoteCancellation(value, projectId, quoteId, { status = fals
 // may still be submitted; any charge comes from settlement, not from Studio.
 export function stopNotice(result) {
   if (result.state === 'not_cancelled') {
-    return 'No stop is recorded for this plan as of this check. An earlier unconfirmed stop may still take effect; pressing Stop rendering again is safe.'
+    return 'No stop is recorded for this plan as of this check. If you pressed Stop earlier and it was not confirmed, it may still take effect; pressing Stop rendering again is safe.'
   }
   const tail = ' A shot that had already passed the stop check may still be submitted; any charge is settled from Fal\'s records.'
   return result.state === 'cancelled'

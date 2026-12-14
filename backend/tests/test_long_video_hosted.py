@@ -753,7 +753,7 @@ def test_repeated_or_racing_stop_is_recorded_once_and_releases_once(world):
     assert money(w.jobs) == after_first and len(w.jobs.rows) == rows_after_first
 
 
-def test_racing_stop_loses_on_the_parent_etag_and_reports_the_winner(world):
+def test_racing_stop_loses_on_an_etag_conflict_and_reports_the_winner(world):
     w = world
     approve(w)
     quote = w.quote["quote_id"]
@@ -762,7 +762,8 @@ def test_racing_stop_loses_on_the_parent_etag_and_reports_the_winner(world):
 
     def slow_owner_check(*_args):
         # Called before reading and again just before sending: let the other
-        # stop win in between, so this one's batch hits a changed parent ETag.
+        # stop win in between, so this one's batch hits a changed ETag (the
+        # batch conditions the scope rows and the parent on what it read).
         calls["n"] += 1
         if calls["n"] == 2:
             cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
@@ -774,10 +775,15 @@ def test_racing_stop_loses_on_the_parent_etag_and_reports_the_winner(world):
     winner = cancellation.read_cancellation(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
                                             may_read=lambda *a: True)
     # Checks: start and pre-send (the other stop lands there), then the retry after
-    # the parent-ETag conflict, which finds the stop recorded (two more checks).
+    # the ETag conflict, which finds the stop recorded (two more checks).
     assert calls["n"] == 4 and loser == winner and winner["state"] == "cancelled"
-    released = winner["released_cents"]
-    assert released > 0 and before != money(w.jobs)
+    released, seconds = winner["released_cents"], winner["released_seconds"]
+    spent, reserved, used, reserved_s = money(w.jobs)
+    # Exactly one release: reserved fell by exactly the reported amounts.
+    assert released > 0 and (spent, reserved, used, reserved_s) == (
+        before[0], before[1] - released, before[2], before[3] - seconds)
+    markers = [k for k in w.jobs.rows if k[1].startswith("long-original-cancellation:")]
+    assert len(markers) == 1
     # Exactly one release: a third stop changes nothing either.
     after = money(w.jobs)
     cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,

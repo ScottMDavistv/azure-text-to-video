@@ -221,7 +221,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       const result = await stopStatus(quoteId, task.signal)
       setStopNotice({ quote: quoteId, text: stopNotice(result) })
     } catch {
-      setStopNotice({ quote: quoteId, text: 'Stop status is unavailable right now. Any earlier stop for this plan is still unconfirmed.' })
+      setStopNotice({ quote: quoteId, text: 'Stop status is unavailable right now. If you pressed Stop earlier, it is not yet confirmed.' })
     } finally {
       setStopBusy(false)
     }
@@ -311,7 +311,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         <button type="button" className={stopArmed ? 'danger' : undefined} onClick={stopPlan}
           disabled={stopBusy || !QUOTE_ID.test(selectedQuote)}>
           {stopBusy ? 'Stopping…' : stopArmed ? 'Confirm stop' : 'Stop rendering'}</button>
-        {stopArmed && <button type="button" onClick={() => setStopArmed(false)}>Keep rendering</button>}
+        {stopArmed && <button type="button" onClick={() => { setStopArmed(false); armedQuote.current = '' }}>Keep rendering</button>}
         {stopStatus && <button type="button" onClick={checkStop}
           disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>Check stop status</button>}
         {stopNoticeFor && stopNoticeFor.quote === selectedQuote ? <p role="status">{stopNoticeFor.text}</p> : null}
