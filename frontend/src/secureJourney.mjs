@@ -176,6 +176,9 @@ export function duplicateOverrideOffered(pageOrigin, durableStudioOrigin, studio
   return studioOneClip !== true && pageOrigin !== durableStudioOrigin
 }
 
+// Release 5.2.2: the most a long-video download may be (the gateway enforces the same).
+export const LONG_VIDEO_MAX_BYTES = 512 * 1024 * 1024
+
 export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false }) {
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 120000) {
     throw new Error('Request deadline must be between 1 and 120000 milliseconds')
@@ -194,7 +197,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     origin = url.origin
   }
-  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, onDispatch, interactive = true } = {}) {
+  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, videoLimit = 0, onDispatch, interactive = true } = {}) {
     const token = await tokenProvider(interactive)
     if (typeof token !== 'string' || !token.trim()) {
       throw new VideoApiError(401, 'Microsoft API permission is required.')
@@ -260,12 +263,16 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       throw new VideoApiError(response.status, messages[response.status] ||
         'Video API request failed.')
     }
-    if (video) {
+    if (video || videoLimit) {
       const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
       if (type !== 'video/mp4') throw new VideoApiError(502, 'Unexpected video format.')
       const claimed = response.headers.get('content-length')
+      // Release 5.2.2: a long-video export has no metadata read first, so its
+      // declared length is the expected size, within a fixed limit.
+      const expected = videoLimit && claimed !== null && /^[0-9]{1,10}$/.test(claimed) ? Number(claimed) : video
       // Reject a declared mismatch before allocating any MP4 response body.
-      if (claimed === null || !/^[0-9]+$/.test(claimed) || Number(claimed) !== video) {
+      if (claimed === null || !/^[0-9]+$/.test(claimed) || Number(claimed) !== expected ||
+          (videoLimit && !(expected > 0 && expected <= videoLimit))) {
         throw new VideoApiError(502, 'Video response size conflicts with authorized metadata.')
       }
       // Do not trust Content-Length to bound allocation: enforce the authorized
@@ -282,11 +289,11 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
           const { done, value } = await reader.read()
           if (done) break
           size += value.byteLength
-          if (size > video) throw new VideoApiError(502, 'Video size is invalid.')
+          if (size > expected) throw new VideoApiError(502, 'Video size is invalid.')
           chunks.push(value)
         }
         if (signal.aborted) throw signal.reason
-        if (size !== video) throw new VideoApiError(502, 'Video size is invalid.')
+        if (size !== expected) throw new VideoApiError(502, 'Video size is invalid.')
         return new Blob(chunks, { type: 'video/mp4' })
       } catch (error) {
         cancel()
@@ -303,9 +310,13 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     const abort = () => controller.abort(options.signal.reason)
     if (options.signal?.aborted) abort()
     else options.signal?.addEventListener('abort', abort, { once: true })
+    // Only a read may ask for a longer limit (a long-video download); never a write.
+    const limit = options.readTimeoutMs && (options.method ?? 'GET') === 'GET' &&
+      Number.isInteger(options.readTimeoutMs) && options.readTimeoutMs > 0 && options.readTimeoutMs <= 600000
+      ? options.readTimeoutMs : requestTimeoutMs
     const timer = setTimeout(() => controller.abort(new VideoApiError(0,
       'The request timed out. Its outcome may be unknown. Check job status before retrying.')),
-    requestTimeoutMs)
+    limit)
     let rejectOnAbort
     const cancelled = new Promise((_, reject) => {
       rejectOnAbort = () => reject(controller.signal.reason)
@@ -433,6 +444,15 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         method: 'POST', signal, interactive: false,
       })
       return readQuoteCancellation(data, id, quote)
+    },
+    // Release 5.2.2: the owner's private download of a published long video.
+    // Read-only; the API checks ownership and the verified publication receipt.
+    async longVideoExport(projectId, quoteId, signal) {
+      const id = validateProjectId(projectId)
+      const quote = validateProjectId(quoteId)
+      return request('/projects/' + id + '/long-video/quotes/' + quote + '/export', {
+        videoLimit: LONG_VIDEO_MAX_BYTES, readTimeoutMs: 300000, signal, interactive: false,
+      })
     },
     // Read-only: resolves an uncertain stop without repeating the write.
     async longVideoStopStatus(projectId, quoteId, signal) {

@@ -50,6 +50,15 @@ CANCEL_STATUS_ROUTE = routes.Route(
     re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/quotes/(?P<quote>{routes.UUID_RE})/cancel\Z"),
     True, "json", None)
 STATUS_STATES = frozenset({"not_cancelled", "cancellation_requested", "cancelled"})
+
+# Release 5.2.2: the owner's download of a published long video. Read-only,
+# off unless STUDIO_ENABLE_LONG_VIDEO_EXPORT=true; the API checks ownership and
+# the verified publication receipt. Streamed whole (no Range), like one-clip.
+EXPORT_ROUTE = routes.Route(
+    "lv-export",
+    re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/quotes/{routes.UUID_RE}/export\Z"),
+    True, "video", None)
+LONG_VIDEO_MAX_BYTES = 512 * 1024 * 1024
 _STATUS_QUOTE = contextvars.ContextVar("lv_cancel_status_quote", default=None)
 
 MAX_INPUT = 16 * 1024
@@ -415,6 +424,7 @@ class DurableOwnerGateway(OwnerGateway):
         self.durable_mode, self.binding = _durable_binding(environ)
         self.timeline_enabled = timeline.enabled(environ)
         self.model_quotes_enabled = environ.get("STUDIO_ENABLE_LONG_VIDEO_QUOTES") == "true"
+        self.export_enabled = environ.get("STUDIO_ENABLE_LONG_VIDEO_EXPORT") == "true"
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
         self.billing_config = billing.settings(environ)
 
@@ -422,7 +432,12 @@ class DurableOwnerGateway(OwnerGateway):
         read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE, CANCEL_STATUS_ROUTE)
         if self.billing_config is not None:
             read_routes += (BILLING_ROUTE,)
+        if self.export_enabled:
+            read_routes += (EXPORT_ROUTE,)
         return routes.match(method, path, query, read_routes=read_routes)
+
+    def _video_limit(self, route):
+        return LONG_VIDEO_MAX_BYTES if route.name == EXPORT_ROUTE.name else super()._video_limit(route)
 
     async def _forward_json(self, send, route, response):
         if route.name == CANCEL_STATUS_ROUTE.name:

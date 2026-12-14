@@ -223,6 +223,9 @@ class OwnerGateway:
     def _match_read_route(self, method, path, query):
         return routes.match(method, path, query)
 
+    def _video_limit(self, route):
+        return pins.MAX_VIDEO_BYTES
+
     async def _forward_json(self, send, route, response):
         ctype = response.headers.get("content-type", "")
         if ctype.split(";")[0].strip().lower() != "application/json":
@@ -282,7 +285,7 @@ class OwnerGateway:
         ctype = response.headers.get("content-type", "")
         disposition = response.headers.get("content-disposition")
         if (ctype.strip().lower() != "video/mp4" or not _DIGITS.match(declared) or
-                not 0 < int(declared) <= pins.MAX_VIDEO_BYTES or
+                not 0 < int(declared) <= self._video_limit(route) or
                 (disposition is not None and not _DISPOSITION.match(disposition))):
             await self._deny(send, 502, "Unexpected Studio API response; held.")
             return route.name, 502, "upstream-unexpected"

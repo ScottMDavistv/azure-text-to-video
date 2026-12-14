@@ -29,7 +29,20 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
-export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop, stopStatus }: {
+function downloadProblem(cause: unknown) {
+  if (cause instanceof VideoApiError) {
+    switch (cause.status) {
+      case 401: return 'Connect your Microsoft session in Studio to download this video.'
+      case 403: return 'Only the project owner can download this video.'
+      case 404: return 'This video is not published yet. Check again after every shot is settled and the video is assembled.'
+      case 409: return 'The published video could not be verified, so nothing was downloaded.'
+      case 502: return 'The download did not match the published video and was discarded.'
+    }
+  }
+  return 'The download did not finish. Nothing was changed; you can try again.'
+}
+
+export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop, stopStatus, download }: {
   projectName: string
   estimate: (plan: DraftPlan, signal: AbortSignal) => Promise<DraftPreview>
   quoteConnection?: {
@@ -40,6 +53,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   // Release 5.2.1: the owner's stop, offered whatever the quote flags are.
   stop?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
   stopStatus?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
+  // Release 5.2.2: the owner's private download of a published long video.
+  download?: (quoteId: string, signal: AbortSignal) => Promise<Blob>
   onClose: () => void
   readBilling?: (signal: AbortSignal) => Promise<StudioBilling>
 }) {
@@ -72,6 +87,15 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   // never replaces it (a recorded stop cannot be undone).
   const [verifiedStops, setVerifiedStops] = useState<Record<string, string>>({})
   const [billing, setBilling] = useState<StudioBilling>({})
+  // Release 5.2.2: download of a published plan (read-only; no money moves).
+  const [downloadId, setDownloadId] = useState('')
+  const [downloadBusy, setDownloadBusy] = useState(false)
+  const [downloadNotice, setDownloadNotice] = useState('')
+  const [downloaded, setDownloaded] = useState<{ quote: string; url: string } | null>(null)
+  const downloadTask = useRef<AbortController | null>(null)
+  useEffect(() => () => downloadTask.current?.abort(), [])
+  // Release the previous private object URL whenever it is replaced, and on close.
+  useEffect(() => () => { if (downloaded) URL.revokeObjectURL(downloaded.url) }, [downloaded])
 
   useEffect(() => {
     if (!readBilling) return
@@ -245,6 +269,26 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
+  const selectedDownload = downloadId.trim().toLowerCase()
+  async function downloadVideo() {
+    const quoteId = selectedDownload
+    if (!download || downloadBusy || downloadTask.current || !QUOTE_ID.test(quoteId)) return
+    const task = new AbortController()
+    downloadTask.current = task
+    setDownloadBusy(true)
+    setDownloadNotice('')
+    setDownloaded(null)
+    try {
+      const blob = await download(quoteId, task.signal)
+      if (!task.signal.aborted) setDownloaded({ quote: quoteId, url: URL.createObjectURL(blob) })
+    } catch (cause) {
+      if (!task.signal.aborted) setDownloadNotice(downloadProblem(cause))
+    } finally {
+      if (downloadTask.current === task) downloadTask.current = null
+      setDownloadBusy(false)
+    }
+  }
+
   // ChatGPT 5.2.1 v5: a held Enter key auto-repeats; a repeat must never turn
   // the arming press into the confirming one. A fresh press is required.
   function ignoreRepeatedKeys(event: KeyboardEvent<HTMLButtonElement>) {
@@ -324,6 +368,9 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {quote && approval === 'reserved' && stop &&
           <button type="button" onClick={() => { setStopId(quote.id); setStopArmed(false); armedQuote.current = '' }}>
             Stop this plan…</button>}
+        {quote && approval === 'reserved' && download &&
+          <button type="button" onClick={() => { setDownloadId(quote.id); setDownloadNotice('') }}>
+            Download this video…</button>}
       </section> : null}
       {stop ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
         <h3 id="long-video-stop-heading">Stop an approved plan</h3>
@@ -340,6 +387,21 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {stopStatus && <button type="button" onClick={checkStop}
           disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>Check stop status</button>}
         {stopNoticeFor && stopNoticeFor.quote === selectedQuote ? <p role="status">{stopNoticeFor.text}</p> : null}
+      </section> : null}
+      {download ? <section className="long-video-download" aria-labelledby="long-video-download-heading">
+        <h3 id="long-video-download-heading">Download a finished video</h3>
+        <p>Available once every shot is settled and the final video is assembled. Only the project owner can download it.</p>
+        <label>Quote ID{' '}
+          <input value={downloadId} spellCheck={false} autoComplete="off" disabled={downloadBusy}
+            onChange={event => { setDownloadId(event.target.value); setDownloadNotice('') }} />
+        </label>{' '}
+        <button type="button" onClick={downloadVideo} disabled={downloadBusy || !QUOTE_ID.test(selectedDownload)}>
+          {downloadBusy ? 'Downloading…' : 'Get video'}</button>
+        {downloadNotice ? <p role="status">{downloadNotice}</p> : null}
+        {downloaded && downloaded.quote === selectedDownload ? <div className="long-video-result">
+          <video controls preload="metadata" src={downloaded.url} aria-label="Finished long video" />
+          <p><a href={downloaded.url} download={'long-video-' + downloaded.quote + '.mp4'}>Save MP4</a></p>
+        </div> : null}
       </section> : null}
       <StudioSpending {...billing} />
     </section>
