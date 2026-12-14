@@ -28,12 +28,11 @@ import sys
 from uuid import UUID, uuid4
 
 ENABLE_FLAG = "ENABLE_V52_LONG_VIDEO_LEDGER_SETUP"
-LEDGER_TABLE_ENV = "V52_LONG_VIDEO_LEDGER_TABLE"
+LEDGER_TABLE_ENV = "V52_LONG_VIDEO_LEDGER_TABLE"  # kept for callers; validated in long_video_storage_names
 PILOT_CEILING_CENTS = 1200     # 8 x 15 s at 10 cents per second (Wan 2.6 720p); Scott, 2026-12-14
 PILOT_CEILING_SECONDS = 120
 ROLE = "ledger-setup"
 _ACCOUNT = re.compile(r"[a-z0-9]{3,24}")
-_TABLE = re.compile(r"[A-Za-z][A-Za-z0-9]{2,62}")
 _EXECUTION = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 # Nothing that could render, settle, publish or hold a provider key may be set here.
 _REFUSED_FLAGS = ("ENABLE_V50_LONG_VIDEO_WORKER", "ENABLE_V50_LONG_VIDEO_SETTLEMENT",
@@ -64,14 +63,24 @@ def _uuid(value):
 
 def setup_config(env=None):
     """Validate everything before any storage is opened. Default configuration refuses."""
+    from long_video_hosted import LEGACY_LANE_FLAGS
+    from long_video_storage_names import REQUIRE_SPLIT_ENV, StorageNamesInvalid, table_names
     env = os.environ if env is None else env
     _need(env.get(ENABLE_FLAG) == "true", "ledger_setup_disabled")
-    _need(all(env.get(k) in (None, "", "false") for k in _REFUSED_FLAGS)
+    # ChatGPT ed6f317 Low: the hosted roles' legacy one-clip list is refused too.
+    _need(all(env.get(k) in (None, "", "false") for k in (*_REFUSED_FLAGS, *LEGACY_LANE_FLAGS))
           and not any(k in env for k in _REFUSED_PRESENT), "ledger_setup_isolation_refused")
-    account, jobs, ledger = (env.get(k, "") for k in ("AZURE_STORAGE_ACCOUNT", "AZURE_JOBS_TABLE",
-                                                      LEDGER_TABLE_ENV))
-    _need(_ACCOUNT.fullmatch(account) and _TABLE.fullmatch(jobs) and _TABLE.fullmatch(ledger)
-          and jobs.lower() != ledger.lower() and _uuid(env.get("AZURE_CLIENT_ID", "")),
+    # ChatGPT ed6f317 Medium 2: the same validator as the API and the jobs. All
+    # three tables (jobs, ledger, sources) must be named, valid and pairwise
+    # distinct case-insensitively, and the pilot split requirement must be on,
+    # all before any storage is opened.
+    _need(env.get(REQUIRE_SPLIT_ENV) == "true", "storage_configuration_invalid")
+    try:
+        jobs, ledger, _sources = table_names(env, need_sources=True, need_split=True)
+    except StorageNamesInvalid:
+        raise SetupHeld("storage_configuration_invalid") from None
+    account = env.get("AZURE_STORAGE_ACCOUNT", "")
+    _need(_ACCOUNT.fullmatch(account) and _uuid(env.get("AZURE_CLIENT_ID", "")),
           "storage_configuration_invalid")
     project, owner = env.get("V50_LONG_VIDEO_PROJECT_ID", ""), env.get("V50_LONG_VIDEO_OWNER_ID", "")
     _need(_uuid(project) and _uuid(owner), "binding_invalid")
@@ -138,14 +147,43 @@ def provision(ledger, owners, cfg):
             fields["executionName"] = cfg["execution"]
         try:
             commit(ledger, [*(create(row) for row in missing),
-                            create(audit("long_video_pilot_limits_provisioned", op_id=op, **fields))], op_id=op)
+                            create(audit(AUDIT_EVENT, op_id=op, **fields))], op_id=op)
         except FinanceDenied:
-            pass  # Decided by the read-back below; an uncertain write is never retried.
+            pass  # Decided by the read-backs below; an uncertain write is never retried.
+        # ChatGPT ed6f317 Medium 3: matching limit rows do not prove that THIS
+        # run's batch committed (a concurrent run may have won). Only this
+        # operation's own audit row, naming this execution, does.
+        mine = _own_receipt(ledger, op, fields)
         for row in rows:
             existing = read(row)
             _need(existing is not None, "limit_readback_missing")
             _exact(row, existing)
+        if not mine:
+            states = {name: "existing" for name in states}
+        else:
+            states = {**states, "operation": op}
     return states
+
+
+AUDIT_EVENT = "long_video_pilot_limits_provisioned"
+
+
+def _own_receipt(ledger, op, fields):
+    """True if this operation's audit row exists and matches; False if it does not exist.
+
+    Any other read outcome, or a row that differs, holds: the result is unknown.
+    """
+    from azure.core.exceptions import ResourceNotFoundError
+    from finance_controls import PARTITION
+    try:
+        row = ledger.get_entity(partition_key=PARTITION, row_key="audit:" + op)
+    except ResourceNotFoundError:
+        return False
+    except Exception:
+        raise SetupHeld("setup_outcome_unverified") from None
+    _need(row.get("eventType") == AUDIT_EVENT
+          and all(row.get(k) == v for k, v in fields.items()), "setup_receipt_mismatch")
+    return True
 
 
 def _open(cfg):
@@ -193,8 +231,13 @@ def main(argv=None, *, env=None, open_tables=None, say=None):
         # Fixed code only: SDK messages may carry hosts or paths.
         say({**base, "state": "held", "reason": "ledger_setup_unavailable"})
         return 2
-    created = any(v == "created" for v in states.values())
-    say({**base, "state": "provisioned" if created else "already_provisioned", "limits": states})
+    operation = states.pop("operation", None)
+    created = operation is not None and any(v == "created" for v in states.values())
+    line = {**base, "state": "provisioned" if created else "already_provisioned", "limits": states}
+    if created:
+        line["operation"] = operation
+        line["execution"] = cfg["execution"]
+    say(line)
     return 0
 
 

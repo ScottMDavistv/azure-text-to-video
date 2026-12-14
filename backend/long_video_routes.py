@@ -18,6 +18,9 @@ from intake_scope import DEV_QUOTE_FLAG
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
+from long_video_storage_names import (
+    LEDGER_TABLE_ENV, TABLE_NAME, StorageNamesInvalid, split_required, table_names,
+)
 from long_video_reservations import (
     AdmissionRejected, approve, persist_quote, read_status, valid_digest,
 )
@@ -220,13 +223,15 @@ def _authorization(request):
     return values[0]
 
 
-_TABLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]{2,62}")
+_TABLE_NAME = TABLE_NAME
 # Release 5.2.2: the long-video ledger may live in its own table. When this
 # setting is present, quote, reservation, cancel, attempt, settlement and export
 # rows are read and written only there, and the jobs table (history, projects,
 # memberships) is read for owner checks only, so the API needs no write access
-# to it. Absent, the 5.2.1 behaviour is unchanged: one shared table.
-LEDGER_TABLE_ENV = "V52_LONG_VIDEO_LEDGER_TABLE"
+# to it. Absent (and not required), the 5.2.1 behaviour is unchanged: one
+# shared table. With V52_LONG_VIDEO_REQUIRE_LEDGER_SPLIT=true a missing ledger
+# refuses instead of falling back (ChatGPT ed6f317 Medium 1). Names are checked
+# by the validator the jobs and the setup role share (Medium 2).
 
 
 def _same_table(a, b):
@@ -235,13 +240,14 @@ def _same_table(a, b):
 
 
 def _ledger_table_name():
-    """None for the shared 5.2.1 table, else a valid table distinct from the jobs table."""
-    if LEDGER_TABLE_ENV not in os.environ:
-        return None
-    name = os.environ[LEDGER_TABLE_ENV]
-    if (not _TABLE_NAME.fullmatch(name) or _same_table(name, JOBS_TABLE)
-            or _same_table(name, os.getenv("AZURE_JOBS_TABLE") or "")
-            or _same_table(name, os.getenv("V50_LONG_VIDEO_SOURCE_TABLE") or "")):
+    """None for the shared 5.2.1 table, else a valid table distinct from the jobs and source tables."""
+    try:
+        if not split_required(os.environ) and LEDGER_TABLE_ENV not in os.environ:
+            return None
+        _jobs, name, _sources = table_names(os.environ)
+    except StorageNamesInvalid:
+        raise _problem(503, "reservation_storage_unavailable") from None
+    if name is None or _same_table(name, JOBS_TABLE):
         raise _problem(503, "reservation_storage_unavailable")
     return name
 

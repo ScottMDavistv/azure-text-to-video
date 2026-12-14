@@ -18,9 +18,10 @@ from test_r522_ledger_split import ReadOnlyTable
 
 BACKEND = Path(__file__).resolve().parents[1]
 PROJECT, OWNER, OTHER = (str(UUID(int=0x5220 + i)) for i in range(3))
-JOBS, LEDGER = "StudioLiveJobs", "LvLedgerF0123456789ab"
+JOBS, LEDGER, SOURCES = "StudioLiveJobs", "LvLedgerF0123456789ab", "LvSrcF0123456789ab"
 ENV = {setup.ENABLE_FLAG: "true", "AZURE_STORAGE_ACCOUNT": "stvrfixture", "AZURE_JOBS_TABLE": JOBS,
-       setup.LEDGER_TABLE_ENV: LEDGER, "AZURE_CLIENT_ID": str(UUID(int=0x9500)),
+       setup.LEDGER_TABLE_ENV: LEDGER, "V50_LONG_VIDEO_SOURCE_TABLE": SOURCES,
+       "V52_LONG_VIDEO_REQUIRE_LEDGER_SPLIT": "true", "AZURE_CLIENT_ID": str(UUID(int=0x9500)),
        "V50_LONG_VIDEO_PROJECT_ID": PROJECT, "V50_LONG_VIDEO_OWNER_ID": OWNER,
        "CONTAINER_APP_JOB_EXECUTION_NAME": "job-v522-lv-setup-abc1234"}
 

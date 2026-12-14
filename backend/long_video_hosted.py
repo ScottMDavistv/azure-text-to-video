@@ -30,6 +30,7 @@ from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFo
 
 from intake_scope import RENDER_SCOPE, intake_scope_allows
 from long_video_reservations import AdmissionRejected, exact_reserved_snapshot, valid_digest
+from long_video_storage_names import LEDGER_TABLE_ENV, StorageNamesInvalid, table_names
 
 
 class HostedHeld(RuntimeError):
@@ -42,6 +43,11 @@ ROLE_FLAGS = {"worker": "ENABLE_V50_LONG_VIDEO_WORKER",
               "assembly": "ENABLE_V50_LONG_VIDEO_ASSEMBLY"}
 API_FLAGS = ("ENABLE_V50_LONG_VIDEO_QUOTES", "ENABLE_V50_LONG_VIDEO_RESERVATIONS")
 EXPORT_FLAG = "ENABLE_V50_LONG_VIDEO_EXPORT"
+# Legacy one-clip and hosted single-clip lanes. Every hosted role and the 5.2.2
+# ledger setup role refuse to start with any of them on (ChatGPT ed6f317 Low).
+LEGACY_LANE_FLAGS = ("ENABLE_LOCAL_STUDIO_ONE_CLIP", "ENABLE_ONE_CLIP_INTAKE",
+                     "STUDIO_HOSTED_FAL_ENABLED", "STUDIO_HOSTED_FAL_WORKER",
+                     "STUDIO_HOSTED_FAL_SETTLEMENT", "ENABLE_FAL_ONE_CLIP", "ENABLE_PAID_FAL_WORKER")
 PAID_FLAG = "ENABLE_V50_LONG_VIDEO_PAID_SUBMIT"
 PROVIDERS = ("synthetic", "fal")
 SOURCE_PARTITION = "long-video-sources-v1"
@@ -121,9 +127,6 @@ class RoleConfig:
         return f"https://{self.account}.blob.core.windows.net/{self.container}"
 
 
-LEDGER_TABLE_ENV = "V52_LONG_VIDEO_LEDGER_TABLE"
-
-
 def _storage(env):
     """(account, ledger, sources, container, client_id, owner_table).
 
@@ -132,17 +135,18 @@ def _storage(env):
     table and AZURE_JOBS_TABLE is only read for owner checks. All three tables
     must differ (Azure table names are case-insensitive).
     """
-    account, jobs, sources = (env.get(k, "") for k in (
-        "AZURE_STORAGE_ACCOUNT", "AZURE_JOBS_TABLE", "V50_LONG_VIDEO_SOURCE_TABLE"))
+    account = env.get("AZURE_STORAGE_ACCOUNT", "")
     container, client_id = env.get("V50_LONG_VIDEO_CONTAINER", ""), env.get("AZURE_CLIENT_ID", "")
-    split = LEDGER_TABLE_ENV in env
-    ledger = env[LEDGER_TABLE_ENV] if split else jobs
-    names = [jobs, ledger, sources] if split else [jobs, sources]
-    _need(_ACCOUNT.fullmatch(account) and all(type(n) is str and _TABLE.fullmatch(n) for n in names)
-          and len({n.lower() for n in names}) == len(names)
-          and _CONTAINER.fullmatch(container) and "--" not in container
+    try:
+        # Shared with the API and the setup role (ChatGPT ed6f317 Mediums 1-2):
+        # with V52_LONG_VIDEO_REQUIRE_LEDGER_SPLIT=true a missing ledger refuses.
+        jobs, ledger, sources = table_names(env, need_sources=True)
+    except StorageNamesInvalid:
+        raise HostedHeld("storage_configuration_invalid") from None
+    _need(_ACCOUNT.fullmatch(account) and _CONTAINER.fullmatch(container) and "--" not in container
           and _uuid(client_id), "storage_configuration_invalid")
-    return account, ledger, sources, container, client_id, (jobs if split else None)
+    split = ledger is not None
+    return account, (ledger if split else jobs), sources, container, client_id, (jobs if split else None)
 
 
 def _binding(env):
@@ -168,10 +172,7 @@ def role_config(role, env=None, *, now=None):
           and _off(env.get(EXPORT_FLAG)), "role_flags_conflict")
     _need(env.get("V50_LONG_VIDEO_ROLE") == role, "role_mismatch")
     # Legacy one-clip and hosted single-clip lanes must stay off in these processes.
-    _need(all(_off(env.get(k)) for k in ("ENABLE_LOCAL_STUDIO_ONE_CLIP", "ENABLE_ONE_CLIP_INTAKE",
-                                         "STUDIO_HOSTED_FAL_ENABLED", "STUDIO_HOSTED_FAL_WORKER",
-                                         "STUDIO_HOSTED_FAL_SETTLEMENT", "ENABLE_FAL_ONE_CLIP",
-                                         "ENABLE_PAID_FAL_WORKER")), "legacy_lane_enabled")
+    _need(all(_off(env.get(k)) for k in LEGACY_LANE_FLAGS), "legacy_lane_enabled")
     _need(not any(k in env for k in _PROVIDER_KEY_ENV), "pasted_provider_key_refused")
     binding = _binding(env)
     account, jobs, sources, container, client_id, owner_table = _storage(env)

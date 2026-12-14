@@ -107,6 +107,21 @@ def attestation_reader(sources, cfg):
 
 
 
+def _owner_port(cfg, jobs, owners, sources=None):
+    """The table read for owner checks.
+
+    5.2.1 (no separate ledger): the ledger table itself, as before. Split mode
+    (cfg.owner_table set): a distinct owner client is required; a missing,
+    null or aliased one (the ledger or the source table) holds instead of
+    falling back to reading owners from the ledger (ChatGPT ed6f317 Low).
+    """
+    if cfg.owner_table is None:
+        return jobs if owners is None else owners
+    if owners is None or owners is jobs or (sources is not None and owners is sources):
+        raise HostedHeld("owner_table_required")
+    return owners
+
+
 # --------------------------------------------------------------------------
 # Worker
 # --------------------------------------------------------------------------
@@ -129,7 +144,7 @@ def worker_step(cfg, jobs, sources, container, provider, *, clock=utc_now, env=N
                 return {"state": "drained", "position": position, "submission_authorized": False,
                         "automatic_retry_allowed": False}
             return _admit(cfg, jobs, q, position, provider, clock=clock, env=env,
-                          owners=jobs if owners is None else owners)
+                          owners=_owner_port(cfg, jobs, owners, sources))
         if row["state"] == "intent":
             timeline.mark("provider", "unknown", reason="outcome_unconfirmed")
             timeline.mark("worker", "held", reason="outcome_unconfirmed")
@@ -358,7 +373,7 @@ def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None,
     max_in = _max(env, "V50_LONG_VIDEO_ASSEMBLY_MAX_INPUT_BYTES", 512 * 1024 * 1024)
     max_out = _max(env, "V50_LONG_VIDEO_EXPORT_MAX_BYTES", 2 * 1024 ** 3)
 
-    owner_rows = jobs if owners is None else owners
+    owner_rows = _owner_port(cfg, jobs, owners, sources)
 
     def active_owner(project, owner):
         return (project, owner) == (b.project_id, b.owner_id) and owner_active(owner_rows, project, owner)
@@ -493,6 +508,8 @@ def run(role, *, env=None, clock=utc_now, budget_s=1800, poll_s=15, ports=None, 
             if len(rest) > 1 or (cfg.owner_table is not None and not rest):
                 raise ValueError("ports")
             owners = rest[0] if rest else jobs
+            if cfg.owner_table is not None and (owners is None or owners is jobs or owners is sources):
+                raise ValueError("ports")
         if cfg.provider == "fal" and role in ("worker", "settlement"):
             approved_quote(jobs, cfg)  # Bind the model before loading any provider keys.
         if role == "worker":

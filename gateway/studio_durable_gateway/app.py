@@ -59,6 +59,7 @@ EXPORT_ROUTE = routes.Route(
     re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/quotes/{routes.UUID_RE}/export\Z"),
     True, "video", None)
 LONG_VIDEO_MAX_BYTES = 512 * 1024 * 1024
+LONG_VIDEO_STREAM_DEADLINE_S = 300
 _STATUS_QUOTE = contextvars.ContextVar("lv_cancel_status_quote", default=None)
 
 MAX_INPUT = 16 * 1024
@@ -438,6 +439,11 @@ class DurableOwnerGateway(OwnerGateway):
 
     def _video_limit(self, route):
         return LONG_VIDEO_MAX_BYTES if route.name == EXPORT_ROUTE.name else super()._video_limit(route)
+
+    def _video_stream_policy(self, route):
+        # ChatGPT ed6f317 Medium 4: the long-video export stops on disconnect and
+        # within the same total time Studio allows for this read. One-clip: unchanged.
+        return LONG_VIDEO_STREAM_DEADLINE_S if route.name == EXPORT_ROUTE.name else super()._video_stream_policy(route)
 
     async def _forward_json(self, send, route, response):
         if route.name == CANCEL_STATUS_ROUTE.name:

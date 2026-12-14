@@ -117,6 +117,10 @@ class OwnerGateway:
         route_name, status, decision = "none", 500, "error"
         try:
             route_name, status, decision = await self._handle(scope, receive, send, method)
+        except StreamInterrupted as stopped:
+            # Headers were sent; the connection is aborted, and the log says why.
+            route_name, status, decision = stopped.route, 200, stopped.decision
+            raise
         finally:
             self.log({"method": method[:10], "route": route_name, "status": status,
                       "decision": decision, "ms": int((time.monotonic() - started) * 1000)})
@@ -193,10 +197,10 @@ class OwnerGateway:
         # 3g. Forward.
         target = path + ("?" + query_text if query_text else "")
         accept = "video/mp4" if route.kind == "video" else "application/json"
-        return await self._forward(send, route, target, bearer, accept)
+        return await self._forward(send, route, target, bearer, accept, receive=receive)
 
     # ---- forwarding -------------------------------------------------------
-    async def _forward(self, send, route, target, bearer, accept):
+    async def _forward(self, send, route, target, bearer, accept, *, receive=None):
         try:
             response = await asyncio.to_thread(self.upstream.get, target, bearer, accept)
         except UpstreamUnavailable:
@@ -216,6 +220,9 @@ class OwnerGateway:
                 return route.name, 502, "upstream-unexpected"
             if route.kind == "json":
                 return await self._forward_json(send, route, response)
+            policy = self._video_stream_policy(route)
+            if policy is not None:
+                return await self._forward_video_watched(send, route, response, receive, policy)
             return await self._forward_video(send, route, response)
         finally:
             await asyncio.to_thread(response.close)
@@ -225,6 +232,11 @@ class OwnerGateway:
 
     def _video_limit(self, route):
         return pins.MAX_VIDEO_BYTES
+
+    def _video_stream_policy(self, route):
+        """None: the one-clip stream, unchanged. Otherwise a total deadline in seconds
+        for a watched stream that stops on client disconnect (Release 5.2.2)."""
+        return None
 
     async def _forward_json(self, send, route, response):
         ctype = response.headers.get("content-type", "")
@@ -279,6 +291,93 @@ class OwnerGateway:
                 return route.name, 502, "upstream-unexpected"
         await self._plain(send, 200, body, b"application/json", cache=b"private, no-store")
         return route.name, 200, "forwarded"
+
+    def _video_headers(self, route, response):
+        """(length, headers) for an acceptable video answer, else None."""
+        declared = response.headers.get("content-length", "")
+        ctype = response.headers.get("content-type", "")
+        disposition = response.headers.get("content-disposition")
+        if (ctype.strip().lower() != "video/mp4" or not _DIGITS.match(declared) or
+                not 0 < int(declared) <= self._video_limit(route) or
+                (disposition is not None and not _DISPOSITION.match(disposition))):
+            return None
+        headers = [(b"content-type", b"video/mp4"), (b"content-length", declared.encode()),
+                   (b"cache-control", b"private, no-store"), (b"accept-ranges", b"none"),
+                   *SECURITY_HEADERS]
+        if disposition:
+            headers.append((b"content-disposition", disposition.encode()))
+        return int(declared), headers
+
+    async def _forward_video_watched(self, send, route, response, receive, deadline_s):
+        """Release 5.2.2 (ChatGPT ed6f317 Medium 4): the long-video export stream.
+
+        Stops reading the upstream as soon as the client disconnects or the total
+        deadline passes; the caller then closes the upstream. An interrupted
+        stream is never logged as forwarded: StreamInterrupted carries its own
+        decision (client-disconnected, stream-deadline or length-mismatch).
+        """
+        accepted = self._video_headers(route, response)
+        if accepted is None:
+            await self._deny(send, 502, "Unexpected Studio API response; held.")
+            return route.name, 502, "upstream-unexpected"
+        length, headers = accepted
+        loop = asyncio.get_running_loop()
+        stop_at = loop.time() + deadline_s
+        gone = asyncio.Event()
+
+        async def watch():
+            if receive is None:
+                return
+            body_complete = False
+            while True:
+                message = await receive()
+                kind = message.get("type")
+                if kind == "http.disconnect":
+                    gone.set()
+                    return
+                if kind != "http.request":
+                    return
+                if not message.get("more_body", False):
+                    # Per ASGI, receive() now blocks until disconnect. A server that
+                    # answers again instead is not watched further; the deadline still holds.
+                    if body_complete:
+                        return
+                    body_complete = True
+
+        watcher = asyncio.ensure_future(watch())
+        gone_wait = asyncio.ensure_future(gone.wait())
+        try:
+            await send({"type": "http.response.start", "status": 200, "headers": headers})
+            total = 0
+            while True:
+                if gone.is_set():
+                    raise StreamInterrupted(route.name, "client-disconnected")
+                remaining = stop_at - loop.time()
+                if remaining <= 0:
+                    raise StreamInterrupted(route.name, "stream-deadline")
+                read = asyncio.ensure_future(asyncio.to_thread(response.read, min(CHUNK, length - total + 1)))
+                read.add_done_callback(_consume)
+                done, _ = await asyncio.wait({read, gone_wait}, timeout=remaining,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if read not in done:
+                    raise StreamInterrupted(route.name, "client-disconnected" if gone.is_set() else "stream-deadline")
+                try:
+                    chunk = read.result()
+                except (OSError, http.client.HTTPException):
+                    chunk = None
+                if chunk is None or (not chunk and total != length) or total + len(chunk) > length:
+                    raise StreamInterrupted(route.name, "length-mismatch")
+                if not chunk:
+                    break
+                total += len(chunk)
+                if gone.is_set():
+                    raise StreamInterrupted(route.name, "client-disconnected")
+                await send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await send({"type": "http.response.body", "body": b"", "more_body": False})
+            return route.name, 200, "forwarded"
+        finally:
+            watcher.cancel()
+            gone_wait.cancel()
 
     async def _forward_video(self, send, route, response):
         declared = response.headers.get("content-length", "")
@@ -341,6 +440,21 @@ class OwnerGateway:
         if authenticate:
             extra.append((b"www-authenticate", b"Bearer"))
         await self._plain(send, status, body, b"application/json", extra=extra)
+
+
+class StreamInterrupted(ConnectionAbortedError):
+    """A watched video stream stopped before its declared length. Fixed decision only."""
+
+    def __init__(self, route, decision):
+        super().__init__(decision)
+        self.route, self.decision = route, decision
+
+
+def _consume(future):
+    # A read abandoned after a disconnect or deadline may still fail when the
+    # upstream is closed; retrieve that so it is never reported as unhandled.
+    if not future.cancelled():
+        future.exception()
 
 
 def _headers(scope):

@@ -264,8 +264,16 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         'Video API request failed.')
     }
     if (video || videoLimit) {
+      // ChatGPT ed6f317 Low: a refused video answer's body is cancelled, never left open.
+      const refuse = (message) => {
+        try { void response.body?.cancel?.().catch(() => {}) } catch { /* already closed */ }
+        return new VideoApiError(502, message)
+      }
+      // ChatGPT ed6f317 Low: a long-video export must be the whole file (200),
+      // never a partial (206) answer taken as complete.
+      if (videoLimit && response.status !== 200) throw refuse('Only a whole video can be downloaded.')
       const type = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()
-      if (type !== 'video/mp4') throw new VideoApiError(502, 'Unexpected video format.')
+      if (type !== 'video/mp4') throw refuse('Unexpected video format.')
       const claimed = response.headers.get('content-length')
       // Release 5.2.2: a long-video export has no metadata read first, so its
       // declared length is the expected size, within a fixed limit.
@@ -273,11 +281,11 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       // Reject a declared mismatch before allocating any MP4 response body.
       if (claimed === null || !/^[0-9]+$/.test(claimed) || Number(claimed) !== expected ||
           (videoLimit && !(expected > 0 && expected <= videoLimit))) {
-        throw new VideoApiError(502, 'Video response size conflicts with authorized metadata.')
+        throw refuse('Video response size conflicts with authorized metadata.')
       }
       // Do not trust Content-Length to bound allocation: enforce the authorized
       // byte limit while reading, before constructing the private Blob URL.
-      if (!response.body?.getReader) throw new VideoApiError(502, 'Video body is unavailable.')
+      if (!response.body?.getReader) throw refuse('Video body is unavailable.')
       const reader = response.body.getReader()
       const chunks = []
       let size = 0

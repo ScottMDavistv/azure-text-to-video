@@ -795,7 +795,15 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       } : undefined}
       stop={(quoteId, signal) => api.longVideoCancel(projectId, quoteId, signal)}
       stopStatus={(quoteId, signal) => api.longVideoStopStatus(projectId, quoteId, signal)}
-      download={longVideoExportEnabled ? (quoteId, signal) => api.longVideoExport(projectId, quoteId, signal) : undefined}
+      download={longVideoExportEnabled ? async (quoteId, signal) => {
+        const video = await api.longVideoExport(projectId, quoteId, signal)
+        // ChatGPT ed6f317 Medium 5: as for one-clip, recheck the signed-in account
+        // before any private URL is made from the bytes.
+        if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal.aborted) {
+          throw new Error('Authentication session changed')
+        }
+        return video
+      } : undefined}
       onClose={() => setDraftProject(null)} />
   )
 
