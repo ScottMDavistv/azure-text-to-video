@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from api_access import dev_quote_request_permit
+from api_access import dev_quote_mode_requested, dev_quote_request_permit, intake_scope_allows
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
@@ -158,13 +158,24 @@ def _dev_quote_constraints(permit, action, project, owner, body=None, quote=None
             raise _problem(422, "dev_quote_requires_six_ten_second_shots")
 
 
-def _reservation_gate(*, write, permit=None, action=None, project=None, quote=None):
+def _reservation_gate(*, write, permit=None, action=None, project=None, quote=None, scope_action=None):
     if (os.getenv("ENABLE_V50_LONG_VIDEO_QUOTES") != "true"
             or os.getenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS") != "true"):
         raise _problem(404, "long_video_unavailable")
-    if write and (os.getenv("STUDIO_INTAKE_PAUSED") != "false" or permit is not None):
+    if not write:
+        return
+    paused = os.getenv("STUDIO_INTAKE_PAUSED")
+    # Release 5.2 (ChatGPT review Low 2): this gate stands on its own rather
+    # than relying on the middleware. The hard stop refuses before any permit
+    # is considered; Dev quote mode always needs its exact permit; otherwise
+    # paused (or unset) intake admits only the named scope's listed actions.
+    if paused == "all":
+        raise _problem(503, "studio_intake_paused")
+    if permit is not None or dev_quote_mode_requested():
         if permit is None or not permit.permits(action, project, quote):
             raise _problem(503, "studio_intake_paused")
+    elif paused != "false" and not intake_scope_allows("long-video-quotes", scope_action):
+        raise _problem(503, "studio_intake_paused")
 
 
 def _cancel_is_mounted(request):
@@ -242,14 +253,14 @@ def _limits():
 
 def _mint(project_id, authorization, body, *, permit=None):
     gate = dict(permit=permit, action="mint", project=project_id) if permit else {}
-    _reservation_gate(write=True, **gate)
+    _reservation_gate(write=True, scope_action="mint", **gate)
     try:
         with _reservation_table() as table:
             owner_id = _owner(project_id, authorization, table=table)
             _dev_quote_constraints(permit, "mint", project_id, owner_id, body)
             quote = make_quote(body, project_id=project_id, owner_id=owner_id,
                                limits=_limits(), now=datetime.now(timezone.utc), **_model_quote_flags(permit))
-            _reservation_gate(write=True, **gate)
+            _reservation_gate(write=True, scope_action="mint", **gate)
             persist_quote(table, quote)
     except PlanRejected as error:
         if str(error) in {"quote_binding_invalid", "quote_clock_invalid", "quote_policy_invalid"}:
@@ -264,14 +275,14 @@ def _mint(project_id, authorization, body, *, permit=None):
 
 def _approve(project_id, authorization, quote_id, digest, *, permit=None):
     gate = dict(permit=permit, action="approve", project=project_id, quote=quote_id) if permit else {}
-    _reservation_gate(write=True, **gate)
+    _reservation_gate(write=True, scope_action="approve", **gate)
     try:
         with _reservation_table() as table:
             owner_id = _owner(project_id, authorization, table=table)
             _dev_quote_constraints(permit, "approve", project_id, owner_id, quote=quote_id)
 
             def reauthorize():
-                _reservation_gate(write=True, **gate)
+                _reservation_gate(write=True, scope_action="approve", **gate)
                 if _owner(project_id, authorization, table=table) != owner_id:
                     raise _problem(403, "project_owner_required")
 
@@ -308,7 +319,7 @@ def _status(project_id, authorization, quote_id):
 async def create_quote(project_id: UUID, request: Request):
     permit = dev_quote_request_permit(request)
     gate = dict(permit=permit, action="mint", project=str(project_id)) if permit else {}
-    _reservation_gate(write=True, **gate)
+    _reservation_gate(write=True, scope_action="mint", **gate)
     _cancel_is_mounted(request)
     authorization = _authorization(request)
     body = await _read_plan(request)
@@ -321,7 +332,7 @@ async def create_quote(project_id: UUID, request: Request):
 async def approve_quote(project_id: UUID, quote_id: UUID, request: Request):
     permit = dev_quote_request_permit(request)
     gate = dict(permit=permit, action="approve", project=str(project_id), quote=str(quote_id)) if permit else {}
-    _reservation_gate(write=True, **gate)
+    _reservation_gate(write=True, scope_action="approve", **gate)
     _cancel_is_mounted(request)
     authorization = _authorization(request)
     body = await _read_plan(request, max_bytes=1024)
@@ -341,13 +352,13 @@ async def get_quote_status(project_id: UUID, quote_id: UUID, request: Request):
 
 
 def _cancel(project_id, authorization, quote_id, *, write):
-    _reservation_gate(write=write)
+    _reservation_gate(write=write, scope_action="cancel")
     try:
         with _reservation_table() as table:
             owner = _owner(project_id, authorization, table=table)
 
             def authorized(project, actor, quote):
-                _reservation_gate(write=write)
+                _reservation_gate(write=write, scope_action="cancel")
                 return ((project, actor, quote) == (project_id, owner, quote_id)
                         and _owner(project, authorization, table=table) == owner)
 
@@ -367,7 +378,7 @@ def _cancel(project_id, authorization, quote_id, *, write):
 
 @router.post("/{project_id}/long-video/quotes/{quote_id}/cancel")
 async def cancel_quote(project_id: UUID, quote_id: UUID, request: Request):
-    _reservation_gate(write=True)
+    _reservation_gate(write=True, scope_action="cancel")
     result = await run_in_threadpool(_cancel, str(project_id), _authorization(request), str(quote_id), write=True)
     return JSONResponse(result, headers=_NO_STORE)
 

@@ -227,7 +227,7 @@ def test_single_approver_is_dark_and_only_exact_dev_api_gets_settings(arm):
     terms = (
         "variables('browserCorsEnabled')", "parameters('deployRuntime')",
         "equals(parameters('provider'), 'synthetic')", "parameters('devSingleApproverEnrollment')",
-        "parameters('longVideoApiEnabled')", "not(parameters('intakePaused'))",
+        "parameters('longVideoApiEnabled')", "not(variables('effectiveIntakePaused'))",
         "equals(parameters('armedRole'), 'none')", "not(parameters('drainWorker'))",
         "equals(subscription().subscriptionId, '9cc39db6-29da-4971-9b3c-4e1a4feb83dc')",
         "equals(tenant().tenantId, '773e9051-c546-4b75-9432-90f4f8242660')",
@@ -236,6 +236,8 @@ def test_single_approver_is_dark_and_only_exact_dev_api_gets_settings(arm):
         "endsWith(parameters('devEnrollmentNotAfterUtc'), 'Z')",
     )
     assert expression == "[" + reduce(lambda left, right: f"and({left}, {right})", terms) + "]"
+    # Release 5.2: the intake hard stop also keeps Dev enrollment dark.
+    assert v["effectiveIntakePaused"] == "[or(parameters('intakePaused'), parameters('intakeHardStop'))]"
     env = v["devEnrollmentEnv"]
     assert env.startswith("[if(variables('devEnrollmentEnabled'),") and env.endswith(", createArray())]")
     assert "'V501_DEV_ENROLLMENT_SCOPE', 'value', resourceGroup().id" in env
