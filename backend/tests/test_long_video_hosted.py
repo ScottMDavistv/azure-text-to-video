@@ -737,6 +737,54 @@ def test_stop_boundary_is_the_final_pre_send_check(world):
     assert shots > 1
 
 
+def test_repeated_or_racing_stop_is_recorded_once_and_releases_once(world):
+    # 5.2.1 (ChatGPT v4): Studio has no client lock because a repeated stop is
+    # safe. A second cancel, sequential or racing, writes nothing new and never
+    # releases money twice: every cancel conditions on the parent ETag.
+    w = world
+    approve(w)
+    url = f"/projects/{PROJECT}/long-video/quotes/{w.quote['quote_id']}/cancel"
+    first = w.client.post(url, headers=OWNER_H)
+    assert first.status_code == 200, first.text
+    after_first = money(w.jobs)
+    rows_after_first = len(w.jobs.rows)
+    again = w.client.post(url, headers=OWNER_H)
+    assert again.status_code == 200 and again.json() == first.json()
+    assert money(w.jobs) == after_first and len(w.jobs.rows) == rows_after_first
+
+
+def test_racing_stop_loses_on_the_parent_etag_and_reports_the_winner(world):
+    w = world
+    approve(w)
+    quote = w.quote["quote_id"]
+    deadline = lambda: worker.utc_now() + timedelta(seconds=20)
+    calls = {"n": 0}
+
+    def slow_owner_check(*_args):
+        # Called before reading and again just before sending: let the other
+        # stop win in between, so this one's batch hits a changed parent ETag.
+        calls["n"] += 1
+        if calls["n"] == 2:
+            cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
+                                         may_cancel=lambda *a: True, deadline=deadline())
+        return True
+    before = money(w.jobs)
+    loser = cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
+                                         may_cancel=slow_owner_check, deadline=deadline())
+    winner = cancellation.read_cancellation(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
+                                            may_read=lambda *a: True)
+    # Checks: start and pre-send (the other stop lands there), then the retry after
+    # the parent-ETag conflict, which finds the stop recorded (two more checks).
+    assert calls["n"] == 4 and loser == winner and winner["state"] == "cancelled"
+    released = winner["released_cents"]
+    assert released > 0 and before != money(w.jobs)
+    # Exactly one release: a third stop changes nothing either.
+    after = money(w.jobs)
+    cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
+                                 may_cancel=lambda *a: True, deadline=deadline())
+    assert money(w.jobs) == after
+
+
 def test_missing_foreign_and_stale_settlement_evidence_hold(world):
     w = world
     approve(w)

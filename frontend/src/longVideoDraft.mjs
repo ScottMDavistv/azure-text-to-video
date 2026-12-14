@@ -120,8 +120,9 @@ export function readQuoteReservation(value, projectId, quote) {
 const CANCEL_STATES = new Set(['cancellation_requested', 'cancelled'])
 const wholeCount = n => Number.isSafeInteger(n) && n >= 0
 
-// Release 5.2.1: the owner's cancel is the durable stop for rendering. It
-// fences new shots; shots already accepted still finish and are billed.
+// Release 5.2.1: the owner's cancel is the durable stop for rendering. After it
+// no new shot is claimed; a shot that already passed the worker's cancellation
+// read may still be submitted, and any charge is decided by settlement.
 export function readQuoteCancellation(value, projectId, quoteId, { status = false } = {}) {
   if (!projectIdValid(projectId) || !projectIdValid(quoteId) || value?.project_id !== projectId ||
       value.quote_id !== quoteId || typeof value.state !== 'string' ||
@@ -142,38 +143,10 @@ export function readQuoteCancellation(value, projectId, quoteId, { status = fals
 // may still be submitted; any charge comes from settlement, not from Studio.
 export function stopNotice(result) {
   if (result.state === 'not_cancelled') {
-    return 'No stop is recorded for this plan as of this check. Nothing was changed.'
+    return 'No stop is recorded for this plan as of this check. An earlier unconfirmed stop may still take effect; pressing Stop rendering again is safe.'
   }
   const tail = ' A shot that had already passed the stop check may still be submitted; any charge is settled from Fal\'s records.'
   return result.state === 'cancelled'
     ? `Plan stopped. No new shots will be claimed. Released unused budget: ${(result.released_cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })}.` + tail
     : 'Stop recorded. No new shots will be claimed.' + tail + ' Any unused budget is shown once the stop completes; use “Check stop status”.'
-}
-
-// An unconfirmed stop may still land for up to about a minute (the API's own
-// 55 s cancel deadline starts after its owner lookup, and a write sent just
-// before it can commit just after), so a "not stopped" read keeps the lock for
-// 90 s after the unconfirmed attempt ended.
-export const STOP_SETTLE_MS = 90_000
-
-// Per-quote locks for unconfirmed stops, as an immutable map of quote ID to
-// the time the unconfirmed attempt ended. The component is keyed by account and
-// project, so a new account or project starts with no locks.
-export function lockStop(locks, quote, now) {
-  return { ...locks, [quote]: now }
-}
-
-export function stopConfirmed(locks, quote) {
-  const next = { ...locks }
-  delete next[quote]
-  return next
-}
-
-// A read resolves only its own quote: a recorded stop always does; "not
-// stopped" does only once the earlier attempt's cancel window has passed.
-export function stopStatusRead(locks, quote, state, now) {
-  if (!Object.hasOwn(locks, quote)) return { locks, resolved: true }
-  const resolved = state === 'cancellation_requested' || state === 'cancelled' ||
-    (state === 'not_cancelled' && now - locks[quote] >= STOP_SETTLE_MS)
-  return { locks: resolved ? stopConfirmed(locks, quote) : locks, resolved }
 }

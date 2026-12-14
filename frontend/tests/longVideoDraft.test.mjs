@@ -167,30 +167,15 @@ test('stop status is a read-only GET that also accepts not_cancelled', async () 
   }
 })
 
-test('stop locks are per quote and a not_cancelled read only clears after the cancel window', async () => {
-  const { lockStop, stopConfirmed, stopStatusRead, STOP_SETTLE_MS, stopNotice } = await import('../src/longVideoDraft.mjs')
-  const a = quoteId, b = project
-  let locks = lockStop({}, a, 1_000)
-  assert.ok(Object.hasOwn(locks, a))
-  locks = stopConfirmed(locks, b)                     // a stop on B never unlocks A
-  assert.ok(Object.hasOwn(locks, a))
-  let read = stopStatusRead(locks, b, 'not_cancelled', 1_000)
-  assert.equal(read.resolved, true)
-  assert.ok(Object.hasOwn(read.locks, a))
-  read = stopStatusRead(locks, a, 'not_cancelled', 1_000 + STOP_SETTLE_MS - 1)   // may still land
-  assert.equal(read.resolved, false)
-  assert.ok(Object.hasOwn(read.locks, a))
-  read = stopStatusRead(locks, a, 'not_cancelled', 1_000 + STOP_SETTLE_MS)
-  assert.equal(read.resolved, true)
-  assert.ok(!Object.hasOwn(read.locks, a))
-  assert.equal(stopStatusRead(locks, a, 'cancellation_requested', 1_000).resolved, true)
-  assert.equal(stopStatusRead(locks, a, 'cancelled', 1_000).resolved, true)
-  assert.ok(Object.hasOwn(locks, a))                  // the inputs were never mutated
-  // Wording never promises a recall or a charge the receipt did not show.
+test('stop wording never promises a recall, a charge or a release the receipt did not show', async () => {
+  const { stopNotice } = await import('../src/longVideoDraft.mjs')
   const requested = stopNotice({ state: 'cancellation_requested', released_cents: null })
   assert.match(requested, /No new shots will be claimed/)
   assert.match(requested, /may still be submitted/)
   assert.doesNotMatch(requested, /Released unused budget/)
   assert.match(stopNotice({ state: 'cancelled', released_cents: 300 }), /\$3\.00/)
-  assert.match(stopNotice({ state: 'not_cancelled', released_cents: null }), /as of this check/)
+  const none = stopNotice({ state: 'not_cancelled', released_cents: null })
+  assert.match(none, /as of this check/)
+  assert.match(none, /again is safe/)
+  assert.doesNotMatch(none, /Nothing was changed/)
 })

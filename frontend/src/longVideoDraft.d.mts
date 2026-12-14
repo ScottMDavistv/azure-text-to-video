@@ -19,8 +19,3 @@ export function pasteShotLines(value: string, availableSlots: number): DraftShot
 export function moveDraftShot<T extends DraftShot>(shots: T[], from: number, to: number): T[]
 export function readDraftPreview(value: unknown, projectId: string, plan: DraftPlan, now?: number): DraftPreview
 export function stopNotice(result: QuoteCancellation): string
-export const STOP_SETTLE_MS: number
-export type StopLocks = Readonly<Record<string, number>>
-export function lockStop(locks: StopLocks, quote: string, now: number): StopLocks
-export function stopConfirmed(locks: StopLocks, quote: string): StopLocks
-export function stopStatusRead(locks: StopLocks, quote: string, state: QuoteCancellation['state'], now: number): { locks: StopLocks; resolved: boolean }
