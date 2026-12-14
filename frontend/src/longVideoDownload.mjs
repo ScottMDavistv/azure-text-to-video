@@ -38,15 +38,24 @@ export function createDownloadSlot({ download, describe, publish, makeUrl, revok
     task = null
   }
 
+  const reset = (value) => {
+    stop()
+    selected = String(value).trim().toLowerCase()
+    notice = null
+    dropVideo()
+    emit()
+  }
+
   return {
-    /** The only way to change the quote: abort, clear the notice, revoke the video. */
+    /** The only way to change the quote: abort, clear the notice, revoke the video.
+     *  Re-selecting the same quote keeps its download or finished video (pre-review Low 4). */
     select(value) {
-      if (closed) return
-      stop()
-      selected = String(value).trim().toLowerCase()
-      notice = null
-      dropVideo()
-      emit()
+      if (closed || String(value).trim().toLowerCase() === selected) return
+      reset(value)
+    },
+    /** Start over on value (a new slot taking over a kept selection; pre-review Low 5). */
+    reset(value) {
+      if (!closed) reset(value)
     },
     async start() {
       const quoteId = selected

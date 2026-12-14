@@ -129,3 +129,143 @@ def test_one_clip_delivery_keeps_its_unwatched_stream(monkeypatch):
     assert log[-1]["decision"] == "forwarded"
     assert g._video_stream_policy(type("R", (), {"name": "job-video"})()) is None
     assert g._video_stream_policy(app.EXPORT_ROUTE) == app.LONG_VIDEO_STREAM_DEADLINE_S
+
+
+# ---- Pre-review of cd46453: Lows 1-3 ----------------------------------------
+
+def _run_with(g, recv, capture):
+    scope = {"type": "http", "method": "GET", "path": EXPORT, "raw_path": EXPORT.encode(), "query_string": b"",
+             "headers": [(b"authorization", ("Bearer " + make_token()).encode()), (b"content-length", b"0")]}
+    problems = []
+
+    async def main():
+        asyncio.get_running_loop().set_exception_handler(lambda _loop, context: problems.append(context))
+        try:
+            await g(scope, recv, capture)
+        except ConnectionAbortedError:
+            pass
+        await asyncio.sleep(0.3)
+        mine = asyncio.current_task()
+        return [t for t in asyncio.all_tasks() if t is not mine and not t.done()]
+
+    started = time.monotonic()
+    leftovers = asyncio.run(main())
+    import gc
+    gc.collect()
+    return leftovers, problems, time.monotonic() - started
+
+
+async def _request_then_wait_forever():
+    yield {"type": "http.request", "body": b"", "more_body": False}
+    await asyncio.Event().wait()
+
+
+def _receiver(gen):
+    async def recv():
+        return await gen.__anext__()
+    return recv
+
+
+def test_a_client_that_stops_reading_is_cut_at_the_deadline(monkeypatch):
+    monkeypatch.setattr(app, "LONG_VIDEO_STREAM_DEADLINE_S", 0.3)
+    response = SlowResponse(10 * CHUNK)
+    g, log = gateway(RecordingUpstream(response), ON)
+    sent = []
+
+    async def stalled_send(event):
+        sent.append(event)
+        if event["type"] == "http.response.body":
+            await asyncio.Event().wait()        # zero receive window: never drains
+
+    leftovers, problems, elapsed = _run_with(g, _receiver(_request_then_wait_forever()), stalled_send)
+    assert elapsed < 2.0 and log[-1]["decision"] == "stream-deadline" and response.closed.is_set()
+    assert leftovers == [] and problems == []
+
+
+def test_a_disconnect_during_a_stalled_send_is_noticed():
+    response = SlowResponse(10 * CHUNK)
+    g, log = gateway(RecordingUpstream(response), ON)
+
+    async def recv_then_disconnect():
+        yield {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.sleep(0.2)
+        yield {"type": "http.disconnect"}
+
+    async def stalled_send(event):
+        if event["type"] == "http.response.body":
+            await asyncio.Event().wait()
+
+    leftovers, problems, elapsed = _run_with(g, _receiver(recv_then_disconnect()), stalled_send)
+    assert elapsed < 2.0 and log[-1]["decision"] == "client-disconnected" and response.closed.is_set()
+    assert leftovers == [] and problems == []
+
+
+def test_a_failing_receive_channel_stops_the_stream_without_stray_errors():
+    response = SlowResponse(20 * CHUNK, delay=0.05)
+    g, log = gateway(RecordingUpstream(response), ON)
+    calls = {"n": 0}
+
+    async def recv():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await asyncio.sleep(0.1)
+        raise RuntimeError("fixture receive channel broke")
+
+    async def capture(_event):
+        pass
+
+    leftovers, problems, _ = _run_with(g, recv, capture)
+    assert log[-1]["decision"] == "client-disconnected" and response.bytes_read < 20 * CHUNK
+    assert leftovers == [] and problems == []
+
+
+def test_a_finished_stream_leaves_no_running_tasks():
+    g, log = gateway(RecordingUpstream(SlowResponse(2 * CHUNK)), ON)
+
+    async def capture(_event):
+        pass
+
+    leftovers, problems, _ = _run_with(g, _receiver(_request_then_wait_forever()), capture)
+    assert log[-1]["decision"] == "forwarded" and leftovers == [] and problems == []
+
+
+def test_closing_a_real_upstream_unblocks_a_stalled_body_read():
+    """Against a real socket: close() must end a read blocked on a stalled body."""
+    import http.client
+    import socket
+    from studio_owner_gateway.upstream import FixedUpstream
+
+    # A connected pair needs no connect() (the offline harness refuses every one).
+    client_side, server_side = socket.socketpair()
+
+    def serve():
+        server_side.recv(65536)
+        server_side.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1000000\r\n"
+                            b"Connection: close\r\n\r\n" + b"v" * 10)   # then stall
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    def connection():
+        conn = http.client.HTTPConnection("upstream.invalid", timeout=20)
+        conn.sock = client_side
+        return conn
+
+    upstream = FixedUpstream(connection)
+    response = upstream.get(f"/projects/{PROJECT}/long-video/quotes/{JOB}/export", "fixture", "video/mp4")
+    assert response.read(10) == b"v" * 10
+    finished = threading.Event()
+
+    def blocked_read():
+        try:
+            response.read(1000)
+        except Exception:
+            pass
+        finished.set()
+
+    threading.Thread(target=blocked_read, daemon=True).start()
+    time.sleep(0.2)
+    assert not finished.is_set()
+    response.close()
+    assert finished.wait(2.0), "close() did not unblock the stalled upstream read"
+    server_side.close()

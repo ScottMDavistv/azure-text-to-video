@@ -6,6 +6,7 @@ scratch: only the caller's bearer token and a fixed Accept go upstream.
 """
 
 import http.client
+import socket
 import ssl
 
 from . import pins
@@ -67,15 +68,34 @@ class FixedUpstream:
         conn = self._factory()
         try:
             conn.request("GET", path_and_query, headers=build_request_headers(bearer, accept))
+            # With "Connection: close" getresponse() detaches the socket from the
+            # connection, so conn.close() alone would not unblock a stalled body
+            # read. Keep the socket to shut it down on close (Release 5.2.2
+            # pre-review of cd46453, Low 1).
+            sock = getattr(conn, "sock", None)
             response = conn.getresponse()
         except (OSError, http.client.HTTPException) as exc:
             conn.close()
             raise UpstreamUnavailable("upstream unavailable") from exc
+
+        def close():
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            try:
+                closer = getattr(response, "close", None)
+                if closer is not None:
+                    closer()
+            finally:
+                conn.close()
+
         headers = {}
         for name, value in response.getheaders():
             key = name.lower()
             if key in headers and key in _SINGLE_HEADERS:
-                conn.close()
+                close()
                 raise UpstreamUnexpected("repeated response header")
             headers[key] = value
-        return UpstreamResponse(response.status, headers, response.read, conn.close)
+        return UpstreamResponse(response.status, headers, response.read, close)

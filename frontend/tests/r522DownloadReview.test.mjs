@@ -152,3 +152,26 @@ test('a header refusal cancels the body before anything is read', async () => {
     assert.equal(pulled, 0)
   }
 })
+
+// ---- Pre-review of cd46453: Lows 4 and 5 ----
+
+test('re-selecting the same quote keeps its download running and its video shown', async () => {
+  const h = harness()
+  h.slot.select(A)
+  const run = h.slot.start()
+  h.slot.select(A.toUpperCase())                   // the shortcut for the same quote
+  assert.equal(h.pending[A].signal.aborted, false)
+  h.pending[A].resolve(new Blob(['a']))
+  await run
+  h.slot.select(A + ' ')
+  assert.deepEqual(h.last().video, { quote: A, url: 'blob:1' })
+  assert.deepEqual(h.revoked, [])
+})
+
+test('reset takes over a kept selection with a cleared view, so start works', async () => {
+  const h = harness()
+  h.slot.reset(B)
+  assert.deepEqual(h.last(), { selected: B, busy: false, notice: null, video: null })
+  void h.slot.start()
+  assert.deepEqual(Object.keys(h.pending), [B])
+})

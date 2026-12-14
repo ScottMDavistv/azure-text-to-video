@@ -330,7 +330,13 @@ class OwnerGateway:
                 return
             body_complete = False
             while True:
-                message = await receive()
+                try:
+                    message = await receive()
+                except Exception:
+                    # A broken receive channel means the client is gone (pre-review Low 3:
+                    # never leave this task with an unretrieved exception).
+                    gone.set()
+                    return
                 kind = message.get("type")
                 if kind == "http.disconnect":
                     gone.set()
@@ -346,8 +352,25 @@ class OwnerGateway:
 
         watcher = asyncio.ensure_future(watch())
         gone_wait = asyncio.ensure_future(gone.wait())
+
+        async def bounded_send(event):
+            # Pre-review Low 2: a client that stops reading cannot hold the stream
+            # (and the upstream) past the deadline or after a disconnect.
+            remaining = stop_at - loop.time()
+            if gone.is_set():
+                raise StreamInterrupted(route.name, "client-disconnected")
+            if remaining <= 0:
+                raise StreamInterrupted(route.name, "stream-deadline")
+            sending = asyncio.ensure_future(send(event))
+            done, _ = await asyncio.wait({sending, gone_wait}, timeout=remaining,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if sending not in done:
+                sending.cancel()
+                raise StreamInterrupted(route.name, "client-disconnected" if gone.is_set() else "stream-deadline")
+            sending.result()
+
         try:
-            await send({"type": "http.response.start", "status": 200, "headers": headers})
+            await bounded_send({"type": "http.response.start", "status": 200, "headers": headers})
             total = 0
             while True:
                 if gone.is_set():
@@ -372,12 +395,14 @@ class OwnerGateway:
                 total += len(chunk)
                 if gone.is_set():
                     raise StreamInterrupted(route.name, "client-disconnected")
-                await send({"type": "http.response.body", "body": chunk, "more_body": True})
-            await send({"type": "http.response.body", "body": b"", "more_body": False})
+                await bounded_send({"type": "http.response.body", "body": chunk, "more_body": True})
+            await bounded_send({"type": "http.response.body", "body": b"", "more_body": False})
             return route.name, 200, "forwarded"
         finally:
             watcher.cancel()
             gone_wait.cancel()
+            for task in (watcher, gone_wait):
+                task.add_done_callback(_consume)
 
     async def _forward_video(self, send, route, response):
         declared = response.headers.get("content-length", "")

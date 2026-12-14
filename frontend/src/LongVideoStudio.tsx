@@ -96,7 +96,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [downloadView, setDownloadView] = useState<DownloadView>({ selected: '', busy: false, notice: null, video: null })
   const downloadSlot = useRef<DownloadSlot | null>(null)
   const downloadRef = useRef(download)
-  useEffect(() => { downloadRef.current = download })
+  const downloadIdRef = useRef('')
+  useEffect(() => { downloadRef.current = download; downloadIdRef.current = downloadId })
   useEffect(() => {
     const slot = createDownloadSlot({
       download: (quoteId, signal) => {
@@ -107,6 +108,10 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       publish: setDownloadView,
     })
     downloadSlot.current = slot
+    // Pre-review Low 5: a slot created while a quote is already typed (an
+    // effect re-run that kept state) takes over that selection with a cleared
+    // view, so the button works and no revoked URL is shown.
+    slot.reset(downloadIdRef.current)
     return () => {
       slot.close()
       if (downloadSlot.current === slot) downloadSlot.current = null
