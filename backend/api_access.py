@@ -74,8 +74,8 @@ def intake_paused():
 # module so the worker image can share them; re-exported here unchanged.
 from intake_scope import (  # noqa: E402,F401
     DEV_QUOTE_FLAG as _DEV_QUOTE_FLAG, INTAKE_HARD_STOP, INTAKE_SCOPE_ACTIONS, INTAKE_SCOPE_ROUTES,
-    INTAKE_SCOPES_ENV, intake_hard_stopped, intake_scope_allows, intake_scope_for, intake_scope_open,
-    intake_scopes,
+    INTAKE_SCOPES_ENV, INTAKE_STOP_ROUTES, intake_hard_stopped, intake_scope_allows, intake_scope_for,
+    intake_scope_open, intake_scopes, intake_stop_route,
 )
 
 
@@ -223,10 +223,15 @@ class JobApiAuthMiddleware(BaseHTTPMiddleware):
         ):
             # A named scope admits only its exact routes, never in Dev quote
             # mode (which keeps its own permit) and never under the hard stop.
-            scope = intake_scope_for(request.method, _plain_path(request.scope))
+            path = _plain_path(request.scope)
+            scope = intake_scope_for(request.method, path)
             scoped = (not _dev_quote_mode_requested() and scope is not None
                       and intake_scope_open(scope))
-            if not scoped:
+            # Release 5.2.1: the owner's long-video cancel (the live stop) is
+            # admitted in every intake state, the hard stop included. The route
+            # still requires the project owner and its feature flags.
+            stop = not _dev_quote_mode_requested() and intake_stop_route(request.method, path)
+            if not scoped and not stop:
                 permit = _dev_quote_permit(request)
                 if permit is None:
                     intake_closed()

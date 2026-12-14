@@ -7,8 +7,13 @@ every mutating API method (anything but GET, HEAD, OPTIONS) is refused. It is no
 a storage write freeze: audited Admin reads still record their access-audit row,
 and running jobs and reconciliation are not stopped. Only the exact lower-case
 "all" is the hard stop; any other non-"false" value is "paused" and still admits
-a validly configured scope. Anything other than a comma-separated list of known,
-distinct scope names opens nothing.
+a validly configured scope. While intake is paused, anything other than a
+comma-separated list of known, distinct scope names opens nothing. When intake
+is fully open (exactly "false") the scope list is not consulted at all, so a
+malformed list neither opens nor closes anything there (as in 5.2.0).
+
+Stop routes (Release 5.2.1): the owner's long-video cancel is admitted in every
+intake state, the hard stop included, because it only stops work.
 
 Scopes:
 - long-video-quotes (API): the four long-video quote POST routes.
@@ -46,6 +51,15 @@ INTAKE_SCOPE_ACTIONS = {
     RENDER_SCOPE: frozenset({"admit"}),
 }
 _SCOPE_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}", re.ASCII)
+# Release 5.2.1 (ChatGPT Medium 1): the owner's long-video cancel is the
+# durable live stop. It fences future shot claims (the worker reads the
+# cancellation before every claim and dispatch), lets accepted work finish and
+# releases only unattempted holds. It only reduces work, so it is admitted in
+# every intake state, including the "all" hard stop, and needs no scope. Dev
+# quote mode keeps its own permit and is not changed.
+INTAKE_STOP_ROUTES = (
+    re.compile(rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/cancel", re.ASCII),
+)
 
 
 def _env(environ):
@@ -98,3 +112,9 @@ def intake_scope_for(method, path):
     found = [scope for scope, routes in INTAKE_SCOPE_ROUTES.items()
              if any(route.fullmatch(path) for route in routes)]
     return found[0] if len(found) == 1 else None
+
+
+def intake_stop_route(method, path):
+    """True only for an exact POST to a stop route (the long-video cancel)."""
+    return (method == "POST" and isinstance(path, str)
+            and any(route.fullmatch(path) for route in INTAKE_STOP_ROUTES))

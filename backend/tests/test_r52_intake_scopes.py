@@ -29,6 +29,9 @@ IN_SCOPE = {
     f"/projects/{P}/long-video/quotes/{Q}/approve",
     f"/projects/{P}/long-video/quotes/{Q}/cancel",
 }
+# Release 5.2.1 (ChatGPT Medium 1): the owner's cancel is the durable live
+# stop and is admitted in every intake state, outside Dev quote mode.
+STOP = {f"/projects/{P}/long-video/quotes/{Q}/cancel"}
 # Every write route of the real app (OpenAPI at v5.1.0) plus the env-gated Dev
 # enrollment writes, with concrete IDs.
 ALL_WRITES = {
@@ -97,14 +100,15 @@ def test_paused_with_scope_admits_only_the_scope_routes(monkeypatch, web, method
 @pytest.mark.parametrize("method,path", sorted(ALL_WRITES))
 def test_paused_without_scope_refuses_every_write(monkeypatch, web, method, path):
     monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
-    assert _admitted(web[0], method, path) is False
+    assert _admitted(web[0], method, path) is (method == "POST" and path in STOP)
 
 
 @pytest.mark.parametrize("method,path", sorted(ALL_WRITES))
 def test_hard_stop_ignores_the_scope(monkeypatch, web, method, path):
     monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "all")
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
-    assert _admitted(web[0], method, path) is False
+    # Only the stop (owner cancel) passes the hard stop.
+    assert _admitted(web[0], method, path) is (method == "POST" and path in STOP)
 
 
 @pytest.mark.parametrize("method,path", sorted(m for m in ALL_WRITES if not m[1].startswith("/jobs")))
@@ -124,7 +128,7 @@ def test_malformed_scope_settings_open_nothing(monkeypatch, web, value):
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", value)
     assert intake_scopes() == frozenset()
     for path in IN_SCOPE:
-        assert _admitted(web[0], "POST", path) is False
+        assert _admitted(web[0], "POST", path) is (path in STOP)
 
 
 @pytest.mark.parametrize("path", [
@@ -180,12 +184,13 @@ def test_render_scope_never_admits_an_http_request(monkeypatch, web, scopes):
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", scopes)
     quotes = SCOPE in scopes.split(",")
     for method, path in sorted(ALL_WRITES):
-        assert _admitted(web[0], method, path) is (quotes and path in IN_SCOPE), (scopes, path)
+        assert _admitted(web[0], method, path) is ((quotes and path in IN_SCOPE) or path in STOP), (scopes, path)
     _flags(monkeypatch)
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", "long-video-render")
-    for action in ("mint", "approve", "cancel", "admit"):
+    for action in ("mint", "approve", "admit"):
         with pytest.raises(HTTPException):
             long_video_routes._reservation_gate(write=True, scope_action=action)
+    long_video_routes._reservation_gate(write=True, scope_action="cancel")  # the stop is never scoped
 
 
 def test_intake_scope_module_needs_no_web_framework():
@@ -232,7 +237,8 @@ def test_reservation_gate_follows_the_scope(monkeypatch, pause, scopes, ok):
     else:
         monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", scopes)
-    for action in ("mint", "approve", "cancel"):
+    long_video_routes._reservation_gate(write=True, scope_action="cancel")  # the stop: always
+    for action in ("mint", "approve"):
         if ok:
             long_video_routes._reservation_gate(write=True, scope_action=action)
         else:
@@ -424,18 +430,20 @@ def test_other_pause_values_are_paused_and_admit_only_the_scope(monkeypatch, web
     _flags(monkeypatch)
     long_video_routes._reservation_gate(write=True, scope_action="mint")
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", "")
-    assert all(_admitted(web[0], m, p) is False for m, p in ALL_WRITES)
+    assert all(_admitted(web[0], m, p) is (m == "POST" and p in STOP) for m, p in ALL_WRITES)
 
 
 @functools.lru_cache(maxsize=None)
 def _compiled(template):
-    import json
+    from pathlib import Path
+    return _compile_source(Path(__file__).resolve().parents[2] / "infra" / template)
+
+
+def _compile_source(source):
     import shutil
     import subprocess
-    from pathlib import Path
     if not shutil.which("bicep"):
         pytest.skip("bicep CLI not on PATH")
-    source = Path(__file__).resolve().parents[2] / "infra" / template
     out = subprocess.run(["bicep", "build", str(source), "--stdout"], capture_output=True, text=True, timeout=180)
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
@@ -556,7 +564,8 @@ class _Arm:
     def __init__(self, arm, params, copy_index=None, context=None):
         self.arm, self.params, self.copy_index = arm, params, copy_index
         self.context = {"subscriptionId": "00000000-0000-4000-8000-00000000c0de",
-                        "tenantId": "00000000-0000-4000-8000-00000000c0df", **(context or {})}
+                        "tenantId": "00000000-0000-4000-8000-00000000c0df", "resourceGroupName": "rg-test",
+                        **(context or {})}
         self.functions = {f"{ns['namespace']}.{name}": body
                           for ns in arm.get("functions", []) for name, body in ns["members"].items()}
 
@@ -643,7 +652,8 @@ class _Arm:
             "subscription": lambda: {"subscriptionId": self.context["subscriptionId"],
                                      "tenantId": self.context["tenantId"]},
             "tenant": lambda: {"tenantId": self.context["tenantId"]},
-            "resourceGroup": lambda: {"name": "rg-test", "location": "eastus", "id": "/rg-test"},
+            "resourceGroup": lambda: {"name": self.context["resourceGroupName"], "location": "eastus",
+                                      "id": "/" + self.context["resourceGroupName"]},
         }
         if name == "reduce":
             items, acc, fn = a
@@ -671,6 +681,13 @@ def _named_containers(arm, params, context=None):
             copies = range(_Arm(arm, params, context=context).value(resource["copy"]["count"]))
         for index in copies:
             ev = _Arm(arm, params, index, context)
+            # ChatGPT 5.2.1 Medium 2: a resource whose condition is false is not
+            # deployed, so its existing settings stay as they are. Report only
+            # containers this deployment would actually write.
+            deployed = ev.value(resource.get("condition", True))
+            assert isinstance(deployed, bool), f"condition not understood: {deployed!r}"
+            if not deployed:
+                continue
             for container in resource["properties"]["template"]["containers"]:
                 env = ev.value(container.get("env", []))
                 assert isinstance(env, list) and all(isinstance(e, dict) for e in env), container["name"]
@@ -739,9 +756,9 @@ def test_v501_each_container_gets_exactly_its_own_intake_values(paused, hard, ex
 @pytest.mark.parametrize("scopes", ["", "long-video-quotes"])
 def test_v44_api_container_gets_exactly_its_intake_values(paused, hard, expect_pause, scopes):
     arm = _compiled("v44-pilot-api.bicep")
-    got = _named_containers(arm, _v501_params(arm, {"intakePaused": paused, "intakeHardStop": hard,
-                                                    "intakeScopes": scopes}))
-    assert len(got) == 1
+    got = _named_containers(arm, _v44_params(arm, {"intakePaused": paused, "intakeHardStop": hard,
+                                                   "intakeScopes": scopes}), _V44_CONTEXT)
+    assert len(got) == 1  # in plan: the app is really written
     assert list(got.values())[0] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": scopes}
     assert "renderScopeEnabled" not in arm["parameters"]  # the API stack has no worker
 
@@ -792,6 +809,7 @@ def test_v501_intake_values_hold_on_every_branch(provider, armed, drain, timelin
     # 5.2.1 delta review M1: evaluate the Fal, drain, armed-role, timeline and Dev
     # enrollment branches too, not only the defaults.
     arm = _compiled("v501-long-video-hosted.bicep")
+    in_plan_cases = []
     for paused, hard, expect_pause in _PAUSE_CASES:
         for scopes, render in (("", False), ("long-video-quotes", True)):
             extra = {"provider": provider, "armedRole": armed, "drainWorker": drain,
@@ -807,6 +825,12 @@ def test_v501_intake_values_hold_on_every_branch(provider, armed, drain, timelin
             params = _v501_params(arm, extra, context)
             got = _named_containers(arm, params, context)
             case = (provider, armed, drain, timeline, dev, paused, hard, scopes, render)
+            runtime = _Arm(arm, params, context=context).value("[variables('runtime')]")
+            if not runtime:
+                # Out of plan: nothing is written (and nothing reported).
+                assert got == {}, case
+                continue
+            in_plan_cases.append(case)
             assert got["textvideo-api"] == {"STUDIO_INTAKE_PAUSED": expect_pause,
                                             "STUDIO_INTAKE_SCOPES": scopes}, case
             assert got["long-video-worker"] == {
@@ -815,6 +839,10 @@ def test_v501_intake_values_hold_on_every_branch(provider, armed, drain, timelin
             for role in ("settlement", "assembly"):
                 assert got[f"long-video-{role}"] == {"STUDIO_INTAKE_PAUSED": expect_pause,
                                                      "STUDIO_INTAKE_SCOPES": ""}, case
+    # Every in-plan combination is checked; out-of-plan ones are only those the
+    # template itself refuses (drain with an armed role; operator ingress on Fal).
+    valid = (not (drain and armed != "none")) and not (dev and provider == "fal")
+    assert bool(in_plan_cases) is valid, (provider, armed, drain, timeline, dev)
 
 
 def test_dev_branch_is_really_evaluated():
@@ -848,3 +876,109 @@ def test_intake_settings_appear_only_in_the_expected_container_entries(template,
     for section in ("variables", "functions", "outputs"):
         assert re.findall(r"STUDIO_INTAKE_[A-Z_]+", json.dumps(arm.get(section))) == [], section
     assert re.findall(r"STUDIO_INTAKE_[A-Z_]+", json.dumps(arm["resources"])) == expected
+
+
+_V44_CONTEXT = {"resourceGroupName": "rg-textvideo-r4-window"}
+
+
+def _v44_params(arm, extra):
+    params = {"runId": "441208ae0001", "windowEndUtc": "2026-12-14T12:00:00Z", "storageAccountName": "st",
+              "registryServer": "acrv437adb5497afca.azurecr.io",
+              "apiImage": "acrv437adb5497afca.azurecr.io/v43/7ba0f1e07b76/api@sha256:" + "a" * 64,
+              "entraTenantId": "00000000-0000-4000-8000-00000000c0df",
+              "apiClientId": "00000000-0000-4000-8000-0000000000aa"}
+    params.update(extra)
+    assert not set(params) - set(arm["parameters"])
+    return params
+
+
+def _hard_stop_reaches(arm, params, context, expected):
+    """Medium 2: with the hard stop requested, every expected container is
+    really written by this deployment and receives "all"."""
+    got = _named_containers(arm, params, context)
+    return set(got) == expected and all(v["STUDIO_INTAKE_PAUSED"] == "all" for v in got.values())
+
+
+_V501_ALL = {"textvideo-api", "long-video-worker", "long-video-settlement", "long-video-assembly"}
+
+
+@pytest.mark.parametrize("extra", [
+    {}, {"provider": "fal", "armedRole": "worker", "renderSecretVersion": "a" * 32},
+    {"drainWorker": True}, {"renderScopeEnabled": True, "intakeScopes": "long-video-quotes"},
+])
+def test_hard_stop_is_written_to_every_container(extra):
+    # ChatGPT 5.2.1 Medium 2: requesting the hard stop must update the API and
+    # all three jobs; a deployment that skipped them would leave old settings.
+    arm = _compiled("v501-long-video-hosted.bicep")
+    params = _v501_params(arm, {"deployRuntime": True, "longVideoApiEnabled": True, "intakeHardStop": True,
+                                **extra})
+    assert _hard_stop_reaches(arm, params, None, _V501_ALL)
+    v44 = _compiled("v44-pilot-api.bicep")
+    assert _hard_stop_reaches(v44, _v44_params(v44, {"intakeHardStop": True}), _V44_CONTEXT, {"textvideo-api"})
+
+
+def test_hard_stop_regression_jobs_skipped_when_stopping(tmp_path):
+    # Keep ChatGPT's mutation: jobs omitted when the hard stop is requested.
+    # The evaluator must see that they are not written, and the check must fail.
+    import shutil
+    from pathlib import Path
+    infra = tmp_path / "infra"
+    shutil.copytree(Path(__file__).resolve().parents[2] / "infra", infra)  # modules resolve relatively
+    source = (infra / "v501-long-video-hosted.bicep").read_text()
+    needle = "resource jobs 'Microsoft.App/jobs@"
+    start = source.index(needle)
+    cond = source.index("if (runtime)", start)
+    assert cond - start < 200, "jobs resource condition moved; update this regression test"
+    mutated = source[:cond] + "if (runtime && !intakeHardStop)" + source[cond + len("if (runtime)"):]
+    path = infra / "v501-mutated.bicep"
+    path.write_text(mutated)
+    arm = _compile_source(path)
+    params = _v501_params(arm, {"deployRuntime": True, "longVideoApiEnabled": True, "intakeHardStop": True})
+    got = _named_containers(arm, params)
+    assert set(got) == {"textvideo-api"}  # the jobs are not written
+    assert not _hard_stop_reaches(arm, params, None, _V501_ALL)
+    # Without the hard stop the mutated template still writes all four.
+    assert set(_named_containers(arm, {**params, "intakeHardStop": False})) == _V501_ALL
+
+
+
+@pytest.mark.parametrize("pause", [None, "", "true", "yes", "all", "false"])
+@pytest.mark.parametrize("scopes", ["", SCOPE, "long-video-render", "x,x"])
+def test_cancel_is_the_stop_in_every_intake_state(monkeypatch, web, pause, scopes):
+    # ChatGPT 5.2.1 Medium 1: the owner's cancel fences future shot claims
+    # durably; it must never be blocked by intake, not even by the hard stop.
+    if pause is None:
+        monkeypatch.delenv("STUDIO_INTAKE_PAUSED", raising=False)
+    else:
+        monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", scopes)
+    for path in STOP:
+        assert _admitted(web[0], "POST", path) is True
+    _flags(monkeypatch)
+    long_video_routes._reservation_gate(write=True, scope_action="cancel")
+
+
+@pytest.mark.parametrize("path", [
+    f"/projects/{P}/long-video/quotes/{Q}/cancel/",
+    f"/projects/{P.upper()}/long-video/quotes/{Q}/cancel",
+    f"/projects/{P}/long-video/quotes/{Q}/cancelx",
+    f"/projects/{P}/long-video/quotes/{Q}/approve",
+    f"/projects/{P}/long-video/quotes/x/cancel",
+    f"/admin/jobs/{J}/cancel",
+    f"/projects/{P}/holds/{J}/cancel",
+])
+def test_stop_route_is_exact(monkeypatch, web, path):
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "all")
+    assert _admitted(web[0], "POST", path) is False
+    assert _admitted(web[0], "PUT", f"/projects/{P}/long-video/quotes/{Q}/cancel") is False
+
+
+def test_stop_route_keeps_dev_quote_mode_unchanged(monkeypatch, web):
+    # Dev quote mode keeps its own permit for every write, cancel included.
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
+    monkeypatch.setenv("ENABLE_V501_DEV_QUOTE_ONLY", "true")
+    for path in STOP:
+        assert _admitted(web[0], "POST", path) is False
+    _flags(monkeypatch)
+    with pytest.raises(HTTPException):
+        long_video_routes._reservation_gate(write=True, scope_action="cancel")

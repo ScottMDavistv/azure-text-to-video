@@ -630,6 +630,11 @@ def test_worker_intake_open_matrix():
     for dev in ("true", "1"):
         assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "ENABLE_V501_DEV_QUOTE_ONLY": dev}) is False
     assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "ENABLE_V501_DEV_QUOTE_ONLY": "false"}) is True
+    # ChatGPT 5.2.1 Low: malformed scope lists cannot open paused intake; with
+    # intake fully open the list is not consulted (unchanged from 5.2.0).
+    for bad in ("long-video-render,long-video-render", "long-video-render ", "Long-Video-Render", "x", ","):
+        assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "true", "STUDIO_INTAKE_SCOPES": bad}) is False
+        assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "STUDIO_INTAKE_SCOPES": bad}) is True
     assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "STUDIO_INTAKE_SCOPES": ""}) is True
     assert hosted.intake_open({}) is False
     assert hosted.intake_open({**ok, "STUDIO_INTAKE_PAUSED": "all"}) is False
@@ -661,6 +666,36 @@ def test_cancel_after_two_shots_keeps_accepted_work_and_releases_only_unused(wor
     held = w.run("assembly")
     assert (held["state"], held["reason"]) == ("held", "plan_cancelled") and not [n for n in w.container.objects if n.endswith("final.mp4")]
     assert w.client.get(w.export_url(), headers=OWNER_H).status_code == 404
+
+
+@pytest.mark.parametrize("api_pause,api_scopes", [("all", ""), ("true", ""), ("true", "long-video-quotes")])
+def test_owner_cancel_is_the_live_stop_for_a_running_worker(world, monkeypatch, api_pause, api_scopes):
+    # ChatGPT 5.2.1 Medium 1: the running worker keeps its own environment
+    # (render scope still named), yet the owner's cancel through the API, even
+    # under the hard stop, stops the next claim durably. Accepted work finishes.
+    w = world
+    approve(w)
+    cfg = _cfg(w)
+    env = w.role_env("worker", STUDIO_INTAKE_PAUSED="true", STUDIO_INTAKE_SCOPES="long-video-render")
+    p = _provider(w)
+    for _ in range(2):   # shot 1 submit + complete
+        worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "submitted"
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", api_pause)
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", api_scopes)
+    url = f"/projects/{PROJECT}/long-video/quotes/{w.quote['quote_id']}/cancel"
+    assert w.client.post(url, headers=OTHER_H).status_code == 403  # owner only
+    stop = w.client.post(url, headers=OWNER_H)
+    assert stop.status_code == 200, stop.text
+    assert stop.json()["state"] in {"cancellation_requested", "cancelled"}
+    # The worker's environment never changed: the stop is read from storage.
+    assert env["STUDIO_INTAKE_SCOPES"] == "long-video-render"
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "shot_completed"
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "cancelled"
+    assert len(w.sends()) == 2
+    for _ in range(3):
+        assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "cancelled"
+    assert len(w.sends()) == 2
 
 
 def test_missing_foreign_and_stale_settlement_evidence_hold(world):

@@ -166,6 +166,11 @@ def _reservation_gate(*, write, permit=None, action=None, project=None, quote=No
     if not write:
         return
     paused = os.getenv("STUDIO_INTAKE_PAUSED")
+    # Release 5.2.1 (ChatGPT Medium 1): cancel is the durable live stop. It is
+    # admitted in every intake state, the hard stop included, outside Dev quote
+    # mode. Ownership is still checked inside the cancel itself.
+    if scope_action == "cancel" and permit is None and not dev_quote_mode_requested():
+        return
     # Release 5.2 (ChatGPT review Low 2): this gate stands on its own rather
     # than relying on the middleware. The hard stop refuses before any permit
     # is considered; Dev quote mode always needs its exact permit; otherwise
