@@ -212,6 +212,11 @@ def _dev_quote_mode_requested():
     return os.getenv(_DEV_QUOTE_FLAG, "false") not in {"", "false"}
 
 
+def dev_quote_mode_requested():
+    """Public read of the Dev quote flag for route-level gates."""
+    return _dev_quote_mode_requested()
+
+
 def _dev_quote_permit(request, *, env=None, now=None):
     env = os.environ if env is None else env
     now = datetime.now(timezone.utc) if now is None else now

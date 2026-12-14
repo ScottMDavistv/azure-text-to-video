@@ -56,9 +56,13 @@ def persist(db,q):
     assert db is sentinel and q.project_id==P and q.owner_id==OWNER
     writes.append("mint");minted[q.quote_id]=q
 lv.persist_quote=persist
-def approve(db,*,project,owner,quote_id,quote_digest,limits,reauthorize):
+def approve(db,*,project,owner,quote_id,quote_digest,limits,reauthorize,quote_gate=None):
     assert db is sentinel and project==P and owner==OWNER
     assert minted[quote_id].quote_digest==quote_digest
+    # Release 5.2 (ChatGPT review Low 5): the route passes quote_gate since 5.1;
+    # require it and run it against the minted quote, as the real approve does.
+    assert callable(quote_gate)
+    quote_gate(minted[quote_id])
     reauthorize()
     writes.append("approve")
     return {"state":"reserved","quote_id":quote_id,"reserved_cents":600,"reserved_seconds":60,"submission_authorized":False}

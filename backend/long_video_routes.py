@@ -13,7 +13,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from api_access import dev_quote_request_permit, intake_scope_allows
+from api_access import dev_quote_mode_requested, dev_quote_request_permit, intake_scope_allows
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
@@ -162,15 +162,20 @@ def _reservation_gate(*, write, permit=None, action=None, project=None, quote=No
     if (os.getenv("ENABLE_V50_LONG_VIDEO_QUOTES") != "true"
             or os.getenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS") != "true"):
         raise _problem(404, "long_video_unavailable")
-    if write and (os.getenv("STUDIO_INTAKE_PAUSED") != "false" or permit is not None):
-        if permit is not None:
-            if not permit.permits(action, project, quote):
-                raise _problem(503, "studio_intake_paused")
-        elif not intake_scope_allows("long-video-quotes", scope_action):
-            # Release 5.2: paused intake admits these writes only through the
-            # named long-video-quotes scope, for its listed actions only; the
-            # hard stop and Dev quote mode ignore every scope.
+    if not write:
+        return
+    paused = os.getenv("STUDIO_INTAKE_PAUSED")
+    # Release 5.2 (ChatGPT review Low 2): this gate stands on its own rather
+    # than relying on the middleware. The hard stop refuses before any permit
+    # is considered; Dev quote mode always needs its exact permit; otherwise
+    # paused (or unset) intake admits only the named scope's listed actions.
+    if paused == "all":
+        raise _problem(503, "studio_intake_paused")
+    if permit is not None or dev_quote_mode_requested():
+        if permit is None or not permit.permits(action, project, quote):
             raise _problem(503, "studio_intake_paused")
+    elif paused != "false" and not intake_scope_allows("long-video-quotes", scope_action):
+        raise _problem(503, "studio_intake_paused")
 
 
 def _cancel_is_mounted(request):

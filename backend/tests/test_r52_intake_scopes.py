@@ -287,4 +287,108 @@ def test_api_templates_carry_scope_and_hard_stop(template):
     assert re.search(r"@allowed\(\[\s*''\s*'long-video-quotes'\s*\]\)\s*param intakeScopes", text)
     assert "{ name: 'STUDIO_INTAKE_SCOPES', value: intakeScopes }" in text
     assert "intakeHardStop ? 'all' : (effectiveIntakePaused ? 'true' : 'false')" in text
-    assert "? 'true' : 'false' }" not in text.split("STUDIO_INTAKE_PAUSED", 1)[1].split("\n", 1)[0]
+    # Wiring into the containers is checked on compiled ARM below (review Low 3).
+
+
+def _flags(monkeypatch):
+    monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_QUOTES", "true")
+    monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS", "true")
+
+
+class _Permit:
+    def __init__(self, ok):
+        self.ok = ok
+
+    def permits(self, *_args):
+        return self.ok
+
+
+@pytest.mark.parametrize("permit_ok", [True, False])
+def test_route_gate_hard_stop_refuses_before_any_permit(monkeypatch, permit_ok):
+    # ChatGPT review Low 2: "all" is checked before a Dev permit is considered.
+    _flags(monkeypatch)
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "all")
+    monkeypatch.setenv("ENABLE_V501_DEV_QUOTE_ONLY", "true")
+    with pytest.raises(HTTPException) as caught:
+        long_video_routes._reservation_gate(write=True, permit=_Permit(permit_ok), action="mint",
+                                            project=P, scope_action="mint")
+    assert caught.value.status_code == 503
+
+
+@pytest.mark.parametrize("pause", ["false", "true", None])
+def test_route_gate_dev_mode_always_needs_its_permit(monkeypatch, pause):
+    # ChatGPT review Low 2: with Dev quote mode requested the gate never admits
+    # a write without the exact permit, even when intake is fully open.
+    _flags(monkeypatch)
+    monkeypatch.setenv("ENABLE_V501_DEV_QUOTE_ONLY", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
+    if pause is None:
+        monkeypatch.delenv("STUDIO_INTAKE_PAUSED", raising=False)
+    else:
+        monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
+    for permit in (None, _Permit(False)):
+        with pytest.raises(HTTPException) as caught:
+            long_video_routes._reservation_gate(write=True, permit=permit, action="mint",
+                                                project=P, scope_action="mint")
+        assert caught.value.status_code == 503
+    long_video_routes._reservation_gate(write=True, permit=_Permit(True), action="mint",
+                                        project=P, scope_action="mint")
+    long_video_routes._reservation_gate(write=False)
+
+
+@pytest.mark.parametrize("pause", ["", "TRUE", "yes", "paused", "All", "ALL"])
+def test_other_pause_values_are_paused_and_admit_only_the_scope(monkeypatch, web, pause):
+    # ChatGPT review L-b: only exact lower-case "all" is the hard stop. Any other
+    # non-"false" value is paused: a valid scope is admitted, nothing else is.
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
+    for method, path in sorted(ALL_WRITES):
+        assert _admitted(web[0], method, path) is (path in IN_SCOPE), (pause, path)
+    _flags(monkeypatch)
+    long_video_routes._reservation_gate(write=True, scope_action="mint")
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", "")
+    assert all(_admitted(web[0], m, p) is False for m, p in ALL_WRITES)
+
+
+def _compiled(template):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+    if not shutil.which("bicep"):
+        pytest.skip("bicep CLI not on PATH")
+    source = Path(__file__).resolve().parents[2] / "infra" / template
+    out = subprocess.run(["bicep", "build", str(source), "--stdout"], capture_output=True, text=True, timeout=180)
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def _env_values(arm, name):
+    import json
+    # Plain env objects ({"name": ..., "value": "[expr]"}) and env built with
+    # concat (createObject('name', ..., 'value', expr)) both normalise to expr.
+    text = json.dumps(arm["resources"])
+    plain = [v.strip("[]") for v in re.findall(r'"name": "' + name + r'", "value": "([^"]*)"', text)]
+    built = re.findall(r"createObject\('name', '" + name + r"', 'value', ((?:[a-z]+\('[A-Za-z]+'\))|'[^']*')\)", text)
+    return plain + built
+
+
+@pytest.mark.parametrize("template,containers", [
+    ("v44-pilot-api.bicep", 1), ("v501-long-video-hosted.bicep", 2),
+])
+def test_compiled_templates_wire_the_hard_stop_and_scope(template, containers):
+    # ChatGPT review Low 3: check the compiled ARM container settings, not the
+    # Bicep source text, so a disconnected hard stop cannot pass.
+    arm = _compiled(template)
+    expected = "variables('intakePausedValue')"
+    assert arm["variables"]["intakePausedValue"] == (
+        "[if(parameters('intakeHardStop'), 'all', if(variables('effectiveIntakePaused'), 'true', 'false'))]")
+    assert arm["variables"]["effectiveIntakePaused"] == (
+        "[or(parameters('intakePaused'), parameters('intakeHardStop'))]")
+    assert _env_values(arm, "STUDIO_INTAKE_PAUSED") == [expected] * containers
+    assert _env_values(arm, "STUDIO_INTAKE_SCOPES") == ["parameters('intakeScopes')"]
+    params = arm["parameters"]
+    assert params["intakeHardStop"]["defaultValue"] is False
+    assert params["intakePaused"]["defaultValue"] is True
+    assert params["intakeScopes"]["defaultValue"] == ""
+    assert params["intakeScopes"]["allowedValues"] == ["", "long-video-quotes"]
