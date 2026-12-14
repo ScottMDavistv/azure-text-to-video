@@ -5,6 +5,7 @@ exactly the four long-video quote POST routes and nothing else. The hard stop
 (STUDIO_INTAKE_PAUSED=all) ignores every scope, malformed scope settings open
 nothing, and Dev quote mode keeps its own permit.
 """
+import functools
 import json
 import re
 
@@ -426,6 +427,7 @@ def test_other_pause_values_are_paused_and_admit_only_the_scope(monkeypatch, web
     assert all(_admitted(web[0], m, p) is False for m, p in ALL_WRITES)
 
 
+@functools.lru_cache(maxsize=None)
 def _compiled(template):
     import json
     import shutil
@@ -530,13 +532,31 @@ def _parse(toks, i):
     return node, i
 
 
+def _arm_string(x):
+    # Azure renders string(true) as "True"; refuse rather than guess (5.2.1 review L1).
+    assert not isinstance(x, bool), "string() of a boolean is not modelled"
+    return x if isinstance(x, (str, _Opaque)) else json.dumps(x)
+
+
+def _strict(x):
+    assert isinstance(x, bool), f"boolean operator on {x!r}"
+    return x
+
+
 def _same(a, b):
-    return type(a) is type(b) and a == b  # ARM equals(): no True == 1
+    # ARM equals(): no True == 1, at any depth.
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return type(a) is type(b) and a == b
 
 
 class _Arm:
-    def __init__(self, arm, params, copy_index=None):
+    def __init__(self, arm, params, copy_index=None, context=None):
         self.arm, self.params, self.copy_index = arm, params, copy_index
+        self.context = {"subscriptionId": "00000000-0000-4000-8000-00000000c0de",
+                        "tenantId": "00000000-0000-4000-8000-00000000c0df", **(context or {})}
         self.functions = {f"{ns['namespace']}.{name}": body
                           for ns in arm.get("functions", []) for name, body in ns["members"].items()}
 
@@ -605,13 +625,13 @@ class _Arm:
         if any(isinstance(v, _Opaque) for v in a) and name not in {"createObject", "createArray", "string"}:
             return _Opaque(name)
         fns = {
-            "equals": lambda x, y: _same(x, y), "and": lambda *x: all(x), "or": lambda *x: any(x),
-            "not": lambda x: not x, "true": lambda: True, "false": lambda: False, "null": lambda: None,
+            "equals": lambda x, y: _same(x, y), "and": lambda *x: all(map(_strict, x)),
+            "or": lambda *x: any(map(_strict, x)), "not": lambda x: not _strict(x), "true": lambda: True, "false": lambda: False, "null": lambda: None,
             "length": len, "empty": lambda x: len(x) == 0, "first": lambda x: x[0], "last": lambda x: x[-1],
             "split": lambda x, sep: x.split(sep), "substring": lambda x, i, n=None: x[i:] if n is None else x[i:i + n],
             "replace": lambda x, old, new: x.replace(old, new), "toLower": str.lower, "toUpper": str.upper,
             "contains": lambda x, y: y in x, "startsWith": str.startswith, "endsWith": str.endswith,
-            "string": lambda x: x if isinstance(x, (str, _Opaque)) else json.dumps(x),
+            "string": _arm_string,
             "int": int, "json": json.loads, "greater": lambda x, y: x > y, "less": lambda x, y: x < y,
             "greaterOrEquals": lambda x, y: x >= y, "lessOrEquals": lambda x, y: x <= y,
             "add": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y,
@@ -620,9 +640,9 @@ class _Arm:
             "createObject": lambda *kv: {kv[i]: kv[i + 1] for i in range(0, len(kv), 2)},
             "format": lambda f, *x: re.sub(r"\{(\d+)\}", lambda m: str(x[int(m.group(1))]), f),
             "coalesce": lambda *x: next((v for v in x if v is not None), None),
-            "subscription": lambda: {"subscriptionId": "00000000-0000-4000-8000-00000000c0de",
-                                     "tenantId": "00000000-0000-4000-8000-00000000c0df"},
-            "tenant": lambda: {"tenantId": "00000000-0000-4000-8000-00000000c0df"},
+            "subscription": lambda: {"subscriptionId": self.context["subscriptionId"],
+                                     "tenantId": self.context["tenantId"]},
+            "tenant": lambda: {"tenantId": self.context["tenantId"]},
             "resourceGroup": lambda: {"name": "rg-test", "location": "eastus", "id": "/rg-test"},
         }
         if name == "reduce":
@@ -634,18 +654,23 @@ class _Arm:
         return fns[name](*a)
 
 
-def _named_containers(arm, params):
-    """(container name, {var: value}) for each concrete container, jobs per role.
-    The whole env array is evaluated; each intake variable must appear at most once."""
-    out = []
+def _named_containers(arm, params, context=None):
+    """{container name: {var: value}} for each concrete container, jobs per role.
+    The whole env array is evaluated; each intake variable must appear at most
+    once, container names must be unique, and nested deployments are refused."""
+    out = {}
     for resource in arm["resources"].values():
+        if resource["type"] == "Microsoft.Resources/deployments":
+            # Modules are not evaluated; none may create a container app or job.
+            assert '"Microsoft.App/' not in json.dumps(resource), "container resource inside a module"
+            continue
         if resource["type"] not in {"Microsoft.App/containerApps", "Microsoft.App/jobs"}:
             continue
         copies = [None]
         if "copy" in resource:
-            copies = range(_Arm(arm, params).value(resource["copy"]["count"]))
+            copies = range(_Arm(arm, params, context=context).value(resource["copy"]["count"]))
         for index in copies:
-            ev = _Arm(arm, params, index)
+            ev = _Arm(arm, params, index, context)
             for container in resource["properties"]["template"]["containers"]:
                 env = ev.value(container.get("env", []))
                 assert isinstance(env, list) and all(isinstance(e, dict) for e in env), container["name"]
@@ -654,17 +679,36 @@ def _named_containers(arm, params):
                     found = [e.get("value") for e in env if e.get("name") == var]
                     assert len(found) <= 1, (ev.value(container["name"]), var, found)
                     values[var] = found[0] if found else None
-                out.append((ev.value(container["name"]), values))
+                name = ev.value(container["name"])
+                assert name not in out, f"duplicate container name {name}"
+                out[name] = values
     return out
 
 
-# Required template parameters get synthetic values; the evaluator needs them.
-def _v501_params(arm, extra):
-    params = {}
+# A synthetic but in-plan parameter set, so `runtime` and the branches behind it
+# (operator DNS, Dev enrollment) evaluate as they would in a real deployment.
+_RUN = "0123456789ab"
+
+
+def _v501_params(arm, extra, context=None):
+    tenant = {**_Arm(arm, {}).context, **(context or {})}["tenantId"]
+    digest = "d" * 64
+    params = {
+        "runId": _RUN, "expectedResourceGroupId": "/rg-test", "expectedTenantId": tenant,
+        "entraTenantId": tenant, "apiClientId": "00000000-0000-4000-8000-0000000000aa", "provider": "synthetic",
+        "apiImage": f"acrlv{_RUN}.azurecr.io/v501/api@sha256:{digest}",
+        "workerImage": f"acrlv{_RUN}.azurecr.io/v501/worker@sha256:{digest}",
+        "projectId": "00000000-0000-4000-8000-0000000000a1", "ownerId": "00000000-0000-4000-8000-0000000000a2",
+        "quoteId": "00000000-0000-4000-8000-0000000000a3", "quoteDigest": "e" * 64,
+        "approvedCents": 1200, "notAfterUtc": "2026-12-14T12:00:00Z",
+    }
+    params = {k: v for k, v in params.items() if k in arm["parameters"]}  # v44 has fewer
     for key, definition in arm["parameters"].items():
-        if "defaultValue" not in definition:
+        if "defaultValue" not in definition and key not in params:
             params[key] = {"string": "x", "int": 0, "bool": False}.get(definition["type"].lower(), "x")
     params.update(extra)
+    unknown = set(params) - set(arm["parameters"])
+    assert not unknown, f"not template parameters: {sorted(unknown)}"
     return params
 
 
@@ -678,7 +722,7 @@ def test_v501_each_container_gets_exactly_its_own_intake_values(paused, hard, ex
     arm = _compiled("v501-long-video-hosted.bicep")
     params = _v501_params(arm, {"intakePaused": paused, "intakeHardStop": hard, "intakeScopes": scopes,
                                 "renderScopeEnabled": render, "deployRuntime": True})
-    got = dict(_named_containers(arm, params))
+    got = _named_containers(arm, params)
     assert set(got) == {"textvideo-api", "long-video-worker", "long-video-settlement", "long-video-assembly"}
     assert got["textvideo-api"] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": scopes}
     assert got["long-video-worker"] == {
@@ -698,7 +742,7 @@ def test_v44_api_container_gets_exactly_its_intake_values(paused, hard, expect_p
     got = _named_containers(arm, _v501_params(arm, {"intakePaused": paused, "intakeHardStop": hard,
                                                     "intakeScopes": scopes}))
     assert len(got) == 1
-    assert got[0][1] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": scopes}
+    assert list(got.values())[0] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": scopes}
     assert "renderScopeEnabled" not in arm["parameters"]  # the API stack has no worker
 
 
@@ -725,10 +769,82 @@ def test_dev_quote_smoke_runs_real_permit_issuance_through_the_gate():
     import sys
     from pathlib import Path
     repo = Path(__file__).resolve().parents[2]
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("STUDIO_", "ENABLE_", "V501_", "V50_"))}
+    # A minimal environment: the Dev permit refuses any credential-named
+    # variable (even empty), which CI sets for every test.
+    env = {k: v for k, v in os.environ.items() if k in {"PATH", "HOME", "LANG", "SYSTEMROOT", "TMPDIR"}}
     env["PYTHONPATH"] = str(repo / "backend")
     out = subprocess.run([sys.executable, str(repo / "scripts" / "v501_dev_quote_smoke.py")],
                          capture_output=True, text=True, timeout=300, env=env, cwd=repo)
     assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
     assert out.stdout.strip().splitlines()[-1].startswith("PASS: 56 real API HTTP assertions"), out.stdout[-500:]
+
+
+_DEV_CONTEXT = {"subscriptionId": "9cc39db6-29da-4971-9b3c-4e1a4feb83dc",
+                "tenantId": "773e9051-c546-4b75-9432-90f4f8242660"}
+
+
+@pytest.mark.parametrize("provider", ["synthetic", "fal"])
+@pytest.mark.parametrize("armed", ["none", "worker", "settlement", "assembly"])
+@pytest.mark.parametrize("drain", [False, True])
+@pytest.mark.parametrize("timeline", [False, True])
+@pytest.mark.parametrize("dev", [False, True])
+def test_v501_intake_values_hold_on_every_branch(provider, armed, drain, timeline, dev):
+    # 5.2.1 delta review M1: evaluate the Fal, drain, armed-role, timeline and Dev
+    # enrollment branches too, not only the defaults.
+    arm = _compiled("v501-long-video-hosted.bicep")
+    for paused, hard, expect_pause in _PAUSE_CASES:
+        for scopes, render in (("", False), ("long-video-quotes", True)):
+            extra = {"provider": provider, "armedRole": armed, "drainWorker": drain,
+                     "r168JobTimelineEnabled": timeline, "deployRuntime": True, "longVideoApiEnabled": True,
+                     "intakePaused": paused, "intakeHardStop": hard, "intakeScopes": scopes,
+                     "renderScopeEnabled": render, "renderSecretVersion": "a" * 32,
+                     "billingSecretVersion": "b" * 32, "requestsSecretVersion": "c" * 32}
+            if dev:
+                extra.update(devSingleApproverEnrollment=True, apiClientId="a5a09b74-aead-455f-9de7-9b844c8a8465",
+                             devEnrollmentNotAfterUtc="2026-12-14T12:00:00Z", privateOperatorIngress=True,
+                             privateOperatorBrowserCors=True)
+            context = _DEV_CONTEXT if dev else None
+            params = _v501_params(arm, extra, context)
+            got = _named_containers(arm, params, context)
+            case = (provider, armed, drain, timeline, dev, paused, hard, scopes, render)
+            assert got["textvideo-api"] == {"STUDIO_INTAKE_PAUSED": expect_pause,
+                                            "STUDIO_INTAKE_SCOPES": scopes}, case
+            assert got["long-video-worker"] == {
+                "STUDIO_INTAKE_PAUSED": expect_pause,
+                "STUDIO_INTAKE_SCOPES": "long-video-render" if render else ""}, case
+            for role in ("settlement", "assembly"):
+                assert got[f"long-video-{role}"] == {"STUDIO_INTAKE_PAUSED": expect_pause,
+                                                     "STUDIO_INTAKE_SCOPES": ""}, case
+
+
+def test_dev_branch_is_really_evaluated():
+    # Guard the guard: with the Dev context the Dev enrollment env is present.
+    arm = _compiled("v501-long-video-hosted.bicep")
+    extra = {
+        "provider": "synthetic", "deployRuntime": True, "longVideoApiEnabled": True, "intakePaused": False,
+        "devSingleApproverEnrollment": True, "apiClientId": "a5a09b74-aead-455f-9de7-9b844c8a8465",
+        "devEnrollmentNotAfterUtc": "2026-12-14T12:00:00Z", "privateOperatorIngress": True,
+        "privateOperatorBrowserCors": True,
+    }
+    ev = _Arm(arm, _v501_params(arm, extra, _DEV_CONTEXT), context=_DEV_CONTEXT)
+    assert ev.value("[variables('runtime')]") is True
+    assert ev.value("[variables('devEnrollmentEnabled')]") is True
+    # And the in-plan Fal, drain and armed paths reach runtime as well.
+    for more in ({"provider": "fal", "armedRole": "worker", "renderSecretVersion": "a" * 32},
+                 {"drainWorker": True}, {"armedRole": "settlement", "provider": "fal",
+                                         "billingSecretVersion": "b" * 32, "requestsSecretVersion": "c" * 32}):
+        base = {"deployRuntime": True, "longVideoApiEnabled": True, **more}
+        assert _Arm(arm, _v501_params(arm, base)).value("[variables('runtime')]") is True, more
+
+
+@pytest.mark.parametrize("template,expected", [
+    ("v44-pilot-api.bicep", ["STUDIO_INTAKE_PAUSED", "STUDIO_INTAKE_SCOPES"]),
+    ("v501-long-video-hosted.bicep", ["STUDIO_INTAKE_PAUSED", "STUDIO_INTAKE_SCOPES"] * 2),
+])
+def test_intake_settings_appear_only_in_the_expected_container_entries(template, expected):
+    # 5.2.1 delta review M1: no intake setting may hide in a variable, a user
+    # function, an output or a branch the evaluator does not take.
+    arm = _compiled(template)
+    for section in ("variables", "functions", "outputs"):
+        assert re.findall(r"STUDIO_INTAKE_[A-Z_]+", json.dumps(arm.get(section))) == [], section
+    assert re.findall(r"STUDIO_INTAKE_[A-Z_]+", json.dumps(arm["resources"])) == expected
