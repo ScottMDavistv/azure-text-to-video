@@ -214,3 +214,21 @@ def test_provisioned_limits_admit_one_eight_by_fifteen_plan(monkeypatch):
     assert (p["reservedCents"], g["reservedCents"], d["reservedSeconds"]) == (1200, 1200, 120)
     with pytest.raises(AdmissionRejected):
         quote_and_approve()   # A second plan finds no budget left.
+
+
+def test_an_existing_row_over_its_ceiling_holds():
+    ledger = MemTable()
+    assert run(ledger, owners_table())[0] == 0
+    key = (PARTITION, scope_key(PROJECT))
+    ledger.rows[key] = dict(ledger.rows[key], reservedCents=700, spentCents=600)
+    batches = len(ledger.batches)
+    code, line = run(ledger, owners_table())
+    assert (code, line["reason"]) == (2, "existing_limit_inconsistent") and len(ledger.batches) == batches
+
+
+def test_run_requires_the_job_execution_name():
+    for value in (None, "", "Bad_Name"):
+        env = {k: v for k, v in {**ENV, "CONTAINER_APP_JOB_EXECUTION_NAME": value}.items() if v is not None}
+        ledger = MemTable()
+        code, line = run(ledger, owners_table(), env=env)
+        assert (code, line["reason"]) == (2, "execution_name_required") and ledger.rows == {}

@@ -393,7 +393,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         <p>Available once every shot is settled and the final video is assembled. Only the project owner can download it.</p>
         <label>Quote ID{' '}
           <input value={downloadId} spellCheck={false} autoComplete="off" disabled={downloadBusy}
-            onChange={event => { setDownloadId(event.target.value); setDownloadNotice('') }} />
+            onChange={event => { setDownloadId(event.target.value); setDownloadNotice(''); setDownloaded(null) }} />
         </label>{' '}
         <button type="button" onClick={downloadVideo} disabled={downloadBusy || !QUOTE_ID.test(selectedDownload)}>
           {downloadBusy ? 'Downloading…' : 'Get video'}</button>

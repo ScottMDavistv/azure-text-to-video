@@ -490,7 +490,7 @@ def run(role, *, env=None, clock=utc_now, budget_s=1800, poll_s=15, ports=None, 
         else:
             # Offline harness: (ledger, sources, container, blob) or the same plus an owner table.
             jobs, sources, container, blob_factory, *rest = ports
-            if len(rest) > 1:
+            if len(rest) > 1 or (cfg.owner_table is not None and not rest):
                 raise ValueError("ports")
             owners = rest[0] if rest else jobs
         if cfg.provider == "fal" and role in ("worker", "settlement"):

@@ -178,6 +178,10 @@ def main(argv=None, *, env=None, open_tables=None, say=None):
     if args.check:
         say({**base, "state": "configuration_ok"})
         return 0
+    if cfg["execution"] is None:
+        # The audit row must name the approved job execution.
+        say({**base, "state": "refused", "reason": "execution_name_required"})
+        return 2
     try:
         stack, ledger, owners = (open_tables or _open)(cfg)
         with stack:

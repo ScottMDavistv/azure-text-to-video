@@ -240,7 +240,8 @@ def _ledger_table_name():
         return None
     name = os.environ[LEDGER_TABLE_ENV]
     if (not _TABLE_NAME.fullmatch(name) or _same_table(name, JOBS_TABLE)
-            or _same_table(name, os.getenv("AZURE_JOBS_TABLE") or "")):
+            or _same_table(name, os.getenv("AZURE_JOBS_TABLE") or "")
+            or _same_table(name, os.getenv("V50_LONG_VIDEO_SOURCE_TABLE") or "")):
         raise _problem(503, "reservation_storage_unavailable")
     return name
 

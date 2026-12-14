@@ -263,3 +263,21 @@ def test_owner_stop_in_split_mode_releases_from_the_ledger_only(split):
     assert stop.status_code == 200, stop.text
     assert money(w.jobs) == (0, 0, 0, 0)
     assert run_split(w, "worker")["state"] == "cancelled" and w.sends() == []
+
+
+def test_api_ledger_may_not_be_the_source_table(monkeypatch):
+    monkeypatch.setenv("AZURE_JOBS_TABLE", JOBS)
+    monkeypatch.setattr(routes, "JOBS_TABLE", JOBS)
+    monkeypatch.setenv("V50_LONG_VIDEO_SOURCE_TABLE", "LvSrcF0123456789ab")
+    monkeypatch.setenv(routes.LEDGER_TABLE_ENV, "lvsrcf0123456789AB")
+    with pytest.raises(HTTPException):
+        routes._ledger_table_name()
+
+
+def test_split_roles_refuse_harness_ports_without_an_owner_table(split):
+    w = split
+    approve(w)
+    env = w.role_env("worker", **{hosted.LEDGER_TABLE_ENV: LEDGER, "AZURE_JOBS_TABLE": JOBS})
+    with pytest.raises(ValueError):
+        worker.run("worker", env=env, ports=(w.jobs, w.sources, w.container, None), budget_s=1, poll_s=0,
+                   sleep=lambda _s: None)
