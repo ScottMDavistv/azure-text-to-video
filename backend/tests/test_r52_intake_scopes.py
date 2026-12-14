@@ -170,8 +170,38 @@ def test_scoped_writes_still_need_the_legacy_job_token_only_where_they_did(monke
     assert calls == [f"projects/{P}/long-video/quotes"]
 
 
+@pytest.mark.parametrize("scopes", ["long-video-render", "long-video-render,long-video-quotes"])
+def test_render_scope_never_admits_an_http_request(monkeypatch, web, scopes):
+    # Release 5.2.1: the worker-only scope has no routes. Naming it on the API
+    # opens nothing beyond what the quote scope (if also named) already opens.
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", scopes)
+    quotes = SCOPE in scopes.split(",")
+    for method, path in sorted(ALL_WRITES):
+        assert _admitted(web[0], method, path) is (quotes and path in IN_SCOPE), (scopes, path)
+    _flags(monkeypatch)
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", "long-video-render")
+    for action in ("mint", "approve", "cancel", "admit"):
+        with pytest.raises(HTTPException):
+            long_video_routes._reservation_gate(write=True, scope_action=action)
+
+
+def test_intake_scope_module_needs_no_web_framework():
+    # The worker image has no FastAPI/Starlette; the shared module must import alone.
+    import subprocess
+    import sys
+    from pathlib import Path
+    backend = Path(__file__).resolve().parents[1]
+    code = ("import sys; sys.path.insert(0, %r); import intake_scope; "
+            "print(sorted({m.split('.')[0] for m in sys.modules} & {'fastapi', 'starlette', 'pydantic', 'azure'}))"
+            % str(backend))
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0 and out.stdout.strip() == "[]", (out.stdout, out.stderr)
+
+
 def test_scope_helpers():
-    assert set(INTAKE_SCOPE_ROUTES) == {SCOPE}
+    assert set(INTAKE_SCOPE_ROUTES) == {SCOPE, "long-video-render"}
+    assert INTAKE_SCOPE_ROUTES["long-video-render"] == ()  # worker-only: no HTTP route
     for path in IN_SCOPE:
         assert intake_scope_for("POST", path) == SCOPE
         assert intake_scope_for("GET", path) is None
@@ -331,9 +361,54 @@ def test_route_gate_dev_mode_always_needs_its_permit(monkeypatch, pause):
             long_video_routes._reservation_gate(write=True, permit=permit, action="mint",
                                                 project=P, scope_action="mint")
         assert caught.value.status_code == 503
+    # R2-L1: even a passing permit is trusted only with the pause exactly "true".
+    if pause == "true":
+        long_video_routes._reservation_gate(write=True, permit=_Permit(True), action="mint",
+                                            project=P, scope_action="mint")
+    else:
+        with pytest.raises(HTTPException) as caught:
+            long_video_routes._reservation_gate(write=True, permit=_Permit(True), action="mint",
+                                                project=P, scope_action="mint")
+        assert caught.value.status_code == 503
+    long_video_routes._reservation_gate(write=False)
+
+
+@pytest.mark.parametrize("dev,pause", [
+    (None, "true"), ("false", "true"), ("", "true"), ("1", "true"), ("yes", "true"), ("TRUE", "true"),
+    ("true", None), ("true", "false"), ("true", ""), ("true", "yes"), ("true", "TRUE"),
+    (None, None), (None, "false"),
+])
+@pytest.mark.parametrize("scopes", ["", SCOPE])
+def test_route_gate_refuses_a_passing_permit_outside_exact_dev_mode(monkeypatch, dev, pause, scopes):
+    # ChatGPT re-review R2-L1: the gate re-checks what the middleware checked
+    # before issuing a permit. A direct caller holding a passing permit is
+    # refused unless the Dev flag is exactly "true" and the pause exactly "true";
+    # the scope never substitutes for the permit's conditions.
+    _flags(monkeypatch)
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", scopes)
+    for name, value in (("ENABLE_V501_DEV_QUOTE_ONLY", dev), ("STUDIO_INTAKE_PAUSED", pause)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    for action in ("mint", "approve", "cancel"):
+        with pytest.raises(HTTPException) as caught:
+            long_video_routes._reservation_gate(write=True, permit=_Permit(True), action=action,
+                                                project=P, scope_action=action)
+        assert caught.value.status_code == 503, (dev, pause, scopes, action)
+    long_video_routes._reservation_gate(write=False)
+
+
+def test_route_gate_admits_a_passing_permit_in_exact_dev_mode(monkeypatch):
+    _flags(monkeypatch)
+    monkeypatch.setenv("ENABLE_V501_DEV_QUOTE_ONLY", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
+    monkeypatch.delenv("STUDIO_INTAKE_SCOPES", raising=False)
     long_video_routes._reservation_gate(write=True, permit=_Permit(True), action="mint",
                                         project=P, scope_action="mint")
-    long_video_routes._reservation_gate(write=False)
+    with pytest.raises(HTTPException):
+        long_video_routes._reservation_gate(write=True, permit=_Permit(False), action="mint",
+                                            project=P, scope_action="mint")
 
 
 @pytest.mark.parametrize("pause", ["", "TRUE", "yes", "paused", "All", "ALL"])
@@ -392,3 +467,178 @@ def test_compiled_templates_wire_the_hard_stop_and_scope(template, containers):
     assert params["intakePaused"]["defaultValue"] is True
     assert params["intakeScopes"]["defaultValue"] == ""
     assert params["intakeScopes"]["allowedValues"] == ["", "long-video-quotes"]
+
+
+# --- ChatGPT re-review R2-L2: per-container values, not a count of matches ---
+# A tiny evaluator for the ARM expression subset these env values use, so each
+# named container's STUDIO_INTAKE_PAUSED / STUDIO_INTAKE_SCOPES is computed for
+# concrete parameters. A scope moved to the wrong container changes a value and
+# fails, where a count of matching expressions would not.
+_TOKEN = re.compile(r"\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>\d+)|(?P<id>[A-Za-z_][A-Za-z0-9_]*)|(?P<p>[(),\[\].]))")
+
+
+def _tokens(text):
+    pos, out = 0, []
+    while pos < len(text):
+        m = _TOKEN.match(text, pos)
+        assert m and m.end() > pos, text[pos:pos + 40]
+        kind = m.lastgroup
+        out.append((kind, m.group(kind)))
+        pos = m.end()
+    return out
+
+
+class _Arm:
+    def __init__(self, arm, params, copy_index=None):
+        self.arm, self.params, self.copy_index = arm, params, copy_index
+
+    def value(self, raw):
+        if isinstance(raw, str) and raw.startswith("[") and not raw.startswith("[["):
+            toks = _tokens(raw[1:-1])
+            result, end = self._expr(toks, 0)
+            assert end == len(toks), raw
+            return result
+        return raw
+
+    def _expr(self, toks, i):
+        kind, text = toks[i]
+        if kind == "str":
+            val, i = text[1:-1].replace("''", "'"), i + 1
+        elif kind == "num":
+            val, i = int(text), i + 1
+        else:
+            assert kind == "id" and toks[i + 1] == ("p", "("), toks[i:i + 3]
+            name, i, args = text, i + 2, []
+            while toks[i] != ("p", ")"):
+                arg, i = self._expr(toks, i)
+                args.append(arg)
+                if toks[i] == ("p", ","):
+                    i += 1
+            i += 1
+            val = self._call(name, args)
+        while i < len(toks) and toks[i] in {("p", "["), ("p", ".")}:
+            if toks[i] == ("p", "["):
+                index, i = self._expr(toks, i + 1)
+                assert toks[i] == ("p", "]")
+                val, i = val[index], i + 1
+            else:
+                val, i = val[toks[i + 1][1]], i + 2
+        return val, i
+
+    def _call(self, name, args):
+        if name == "parameters":
+            (key,) = args
+            if key in self.params:
+                return self.params[key]
+            return self.value(self.arm["parameters"][key]["defaultValue"])
+        if name == "variables":
+            return self.value(self.arm["variables"][args[0]])
+        if name == "copyIndex":
+            assert self.copy_index is not None
+            return self.copy_index
+        simple = {
+            "if": lambda c, a, b: a if c else b, "equals": lambda a, b: a == b,
+            "and": lambda *a: all(a), "or": lambda *a: any(a), "not": lambda a: not a,
+            "true": lambda: True, "false": lambda: False, "length": len,
+            "format": lambda f, *a: re.sub(r"\{(\d+)\}", lambda m: str(a[int(m.group(1))]), f),
+        }
+        assert name in simple, f"unsupported ARM function in env value: {name}"
+        return simple[name](*args)
+
+
+def _arg_end(text, start):
+    depth, i, quoted = 0, start, False
+    while i < len(text):
+        ch = text[i]
+        if quoted:
+            if ch == "'" and text[i + 1:i + 2] == "'":
+                i += 1
+            elif ch == "'":
+                quoted = False
+        elif ch == "'":
+            quoted = True
+        elif ch in "([":
+            depth += 1
+        elif ch in ")]":
+            if depth == 0:
+                return i
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return i
+        i += 1
+    raise AssertionError("unbalanced ARM expression")
+
+
+def _container_env(container, name):
+    """Every raw value expression this one container gives the named variable."""
+    env = container.get("env", [])
+    if isinstance(env, list):
+        return [item["value"] for item in env if item.get("name") == name]
+    marker = f"createObject('name', '{name}', 'value', "
+    found, pos = [], env.find(marker)
+    while pos != -1:
+        start = pos + len(marker)
+        found.append("[" + env[start:_arg_end(env, start)] + "]")
+        pos = env.find(marker, start)
+    return found
+
+
+def _named_containers(arm, params):
+    """(container name, {var: value}) for each concrete container, jobs per role."""
+    out = []
+    for resource in arm["resources"].values():
+        if resource["type"] not in {"Microsoft.App/containerApps", "Microsoft.App/jobs"}:
+            continue
+        copies = [None]
+        if "copy" in resource:
+            copies = range(_Arm(arm, params).value(resource["copy"]["count"]))
+        for index in copies:
+            ev = _Arm(arm, params, index)
+            for container in resource["properties"]["template"]["containers"]:
+                values = {}
+                for var in ("STUDIO_INTAKE_PAUSED", "STUDIO_INTAKE_SCOPES"):
+                    raws = _container_env(container, var)
+                    assert len(raws) <= 1, (container["name"], var, raws)
+                    values[var] = ev.value(raws[0]) if raws else None
+                out.append((ev.value(container["name"]), values))
+    return out
+
+
+_PAUSE_CASES = [(True, False, "true"), (False, False, "false"), (True, True, "all"), (False, True, "all")]
+
+
+@pytest.mark.parametrize("paused,hard,expect_pause", _PAUSE_CASES)
+@pytest.mark.parametrize("scopes", ["", "long-video-quotes"])
+@pytest.mark.parametrize("render", [False, True])
+def test_v501_each_container_gets_exactly_its_own_intake_values(paused, hard, expect_pause, scopes, render):
+    arm = _compiled("v501-long-video-hosted.bicep")
+    params = {"intakePaused": paused, "intakeHardStop": hard, "intakeScopes": scopes,
+              "renderScopeEnabled": render}
+    got = dict(_named_containers(arm, params))
+    assert set(got) == {"textvideo-api", "long-video-worker", "long-video-settlement", "long-video-assembly"}
+    assert got["textvideo-api"] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": scopes}
+    assert got["long-video-worker"] == {
+        "STUDIO_INTAKE_PAUSED": expect_pause,
+        "STUDIO_INTAKE_SCOPES": "long-video-render" if render else ""}
+    for role in ("settlement", "assembly"):
+        assert got[f"long-video-{role}"] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": ""}
+    params_def = arm["parameters"]
+    assert params_def["renderScopeEnabled"]["defaultValue"] is False
+    assert params_def["intakeScopes"]["allowedValues"] == ["", "long-video-quotes"]  # API scope only
+
+
+@pytest.mark.parametrize("paused,hard,expect_pause", _PAUSE_CASES)
+@pytest.mark.parametrize("scopes", ["", "long-video-quotes"])
+def test_v44_api_container_gets_exactly_its_intake_values(paused, hard, expect_pause, scopes):
+    arm = _compiled("v44-pilot-api.bicep")
+    got = _named_containers(arm, {"intakePaused": paused, "intakeHardStop": hard, "intakeScopes": scopes})
+    assert len(got) == 1
+    assert got[0][1] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": scopes}
+    assert "renderScopeEnabled" not in arm["parameters"]  # the API stack has no worker
+
+
+def test_arm_evaluator_rejects_what_it_does_not_understand():
+    with pytest.raises(AssertionError):
+        _Arm({"parameters": {}, "variables": {}}, {}).value("[toUpper('x')]")
+    assert _Arm({"parameters": {}, "variables": {}}, {}).value("[if(equals('a', 'a'), 'it''s', 'no')]") == "it's"
+

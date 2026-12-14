@@ -1,0 +1,100 @@
+"""Named intake scopes (Release 5.2): dependency-free, shared by the API and workers.
+
+While intake is paused, STUDIO_INTAKE_SCOPES may name capabilities that are still
+admitted; everything else stays refused. STUDIO_INTAKE_PAUSED=all is the hard
+stop: it is "paused" to every existing check and also ignores every scope, so
+every mutating API method (anything but GET, HEAD, OPTIONS) is refused. It is not
+a storage write freeze: audited Admin reads still record their access-audit row,
+and running jobs and reconciliation are not stopped. Only the exact lower-case
+"all" is the hard stop; any other non-"false" value is "paused" and still admits
+a validly configured scope. Anything other than a comma-separated list of known,
+distinct scope names opens nothing.
+
+Scopes:
+- long-video-quotes (API): the four long-video quote POST routes.
+- long-video-render (worker job, Release 5.2.1): lets the long-video worker admit
+  a new paid or synthetic shot while intake is paused. It has no HTTP routes, so
+  the API middleware never admits a request through it.
+
+This module imports only the standard library so the worker image (which has no
+web framework) can use it. api_access re-exports these names.
+"""
+import os
+import re
+
+INTAKE_SCOPES_ENV = "STUDIO_INTAKE_SCOPES"
+INTAKE_HARD_STOP = "all"
+# Only the isolated Dev acceptance lane sets this test-only flag; Production never does.
+DEV_QUOTE_FLAG = "ENABLE_V501_DEV_QUOTE_ONLY"
+QUOTE_SCOPE = "long-video-quotes"
+RENDER_SCOPE = "long-video-render"
+_SCOPE_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+INTAKE_SCOPE_ROUTES = {
+    QUOTE_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (
+        rf"/projects/{_SCOPE_ID}/long-video/quote",
+        rf"/projects/{_SCOPE_ID}/long-video/quotes",
+        rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/approve",
+        rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/cancel",
+    )),
+    # No HTTP route: only the worker's admission check consults this scope.
+    RENDER_SCOPE: (),
+}
+# Route-level actions each scope may open (pre-review L2): a route gate must
+# name its action, so a future write reusing the gate stays closed by default.
+INTAKE_SCOPE_ACTIONS = {
+    QUOTE_SCOPE: frozenset({"mint", "approve", "cancel"}),
+    RENDER_SCOPE: frozenset({"admit"}),
+}
+_SCOPE_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}", re.ASCII)
+
+
+def _env(environ):
+    return os.environ if environ is None else environ
+
+
+def intake_hard_stopped(environ=None):
+    return _env(environ).get("STUDIO_INTAKE_PAUSED", "false") == INTAKE_HARD_STOP
+
+
+def intake_scopes(environ=None):
+    """The configured scopes, or none at all if the setting is malformed."""
+    raw = _env(environ).get(INTAKE_SCOPES_ENV, "")
+    if raw == "":
+        return frozenset()
+    names = raw.split(",")
+    if (len(names) != len(set(names))
+            or any(_SCOPE_NAME.fullmatch(name) is None or name not in INTAKE_SCOPE_ROUTES
+                   for name in names)):
+        return frozenset()
+    return frozenset(names)
+
+
+def intake_scope_open(scope, environ=None):
+    """True when work in this scope may proceed: intake fully open, or paused
+    (not hard-stopped) with the scope named."""
+    env = _env(environ)
+    paused = env.get("STUDIO_INTAKE_PAUSED")
+    # Unset is not "open" here: the long-video route gate and the worker have
+    # always refused without an explicit "false" (pre-review Medium, 2026-12-13).
+    if (scope not in INTAKE_SCOPE_ROUTES or paused is None or paused == INTAKE_HARD_STOP
+            or env.get(DEV_QUOTE_FLAG, "false") not in {"", "false"}):
+        # Dev quote mode keeps its own permit and never uses scopes (pre-review L1).
+        return False
+    if paused == "false":
+        return True
+    return scope in intake_scopes(env)
+
+
+def intake_scope_allows(scope, action, environ=None):
+    """Route-level check: the scope is open and covers this exact action."""
+    return (isinstance(action, str) and action in INTAKE_SCOPE_ACTIONS.get(scope, ())
+            and intake_scope_open(scope, environ))
+
+
+def intake_scope_for(method, path):
+    """The single scope whose exact route list contains this POST, or None."""
+    if method != "POST" or not isinstance(path, str):
+        return None
+    found = [scope for scope, routes in INTAKE_SCOPE_ROUTES.items()
+             if any(route.fullmatch(path) for route in routes)]
+    return found[0] if len(found) == 1 else None

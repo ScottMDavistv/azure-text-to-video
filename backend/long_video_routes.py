@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from api_access import dev_quote_mode_requested, dev_quote_request_permit, intake_scope_allows
+from intake_scope import DEV_QUOTE_FLAG
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
@@ -172,7 +173,12 @@ def _reservation_gate(*, write, permit=None, action=None, project=None, quote=No
     if paused == "all":
         raise _problem(503, "studio_intake_paused")
     if permit is not None or dev_quote_mode_requested():
-        if permit is None or not permit.permits(action, project, quote):
+        # ChatGPT re-review R2-L1: re-check what the middleware checked before it
+        # issued the permit (exact Dev flag, intake paused "true"), so a direct
+        # caller holding a passing permit cannot write with Dev mode off or with
+        # the pause unset or open.
+        if (permit is None or os.getenv(DEV_QUOTE_FLAG) != "true" or paused != "true"
+                or not permit.permits(action, project, quote)):
             raise _problem(503, "studio_intake_paused")
     elif paused != "false" and not intake_scope_allows("long-video-quotes", scope_action):
         raise _problem(503, "studio_intake_paused")

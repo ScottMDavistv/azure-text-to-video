@@ -569,6 +569,68 @@ def test_admission_rechecks_owner_and_intake(world, revoke):
     assert not any(k[1].startswith("long-active-attempt:") for k in w.jobs.rows)
 
 
+@pytest.mark.parametrize("pause,scopes,admits", [
+    ("true", "long-video-render", True),                       # Release 5.2.1 render scope
+    ("true", "long-video-quotes,long-video-render", True),
+    ("yes", "long-video-render", True),                        # any non-"false", non-"all" is paused
+    ("true", "", False), ("true", "long-video-quotes", False),  # the API scope never admits a shot
+    ("all", "long-video-render", False),                       # the hard stop ignores every scope
+    ("true", "long-video-render,long-video-render", False),    # malformed opens nothing
+    ("true", "long-video-render ", False), ("true", "Long-Video-Render", False),
+    (None, "long-video-render", False),                        # unset is never open
+])
+def test_worker_admission_follows_the_render_scope(world, pause, scopes, admits):
+    w = world
+    approve(w)
+    cfg = _cfg(w)
+    env = w.role_env("worker", STUDIO_INTAKE_SCOPES=scopes)
+    if pause is None:
+        env.pop("STUDIO_INTAKE_PAUSED")
+    else:
+        env["STUDIO_INTAKE_PAUSED"] = pause
+    out = worker.worker_step(cfg, w.jobs, w.sources, w.container, _provider(w), env=env)
+    if admits:
+        assert out["state"] == "submitted" and len(w.sends()) == 1
+    else:
+        assert out["reason"] == "admission_refused" and not w.sends()
+        assert not any(k[1].startswith("long-active-attempt:") for k in w.jobs.rows)
+
+
+def test_render_scope_is_rechecked_before_every_shot(world):
+    # Removing the scope (or setting the hard stop) between shots stops the
+    # next admission; accepted work is kept, nothing new is sent.
+    w = world
+    approve(w)
+    cfg = _cfg(w)
+    env = w.role_env("worker", STUDIO_INTAKE_PAUSED="true", STUDIO_INTAKE_SCOPES="long-video-render")
+    p = _provider(w)
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "submitted"
+    for _ in range(3):
+        if len(w.sends()) == 2:
+            break
+        worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)
+    sent = len(w.sends())
+    for stop in ({"STUDIO_INTAKE_SCOPES": ""}, {"STUDIO_INTAKE_PAUSED": "all"}):
+        held_env = {**env, **stop}
+        for _ in range(3):
+            out = worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=held_env)
+            if out.get("reason") == "admission_refused":
+                break
+        assert out.get("reason") == "admission_refused", out
+        assert len(w.sends()) == sent
+
+
+def test_worker_intake_open_matrix():
+    ok = {"STUDIO_INTAKE_PAUSED": "true", "STUDIO_INTAKE_SCOPES": "long-video-render"}
+    assert hosted.intake_open(ok) is True
+    assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false"}) is True  # unchanged from 5.2.0
+    assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "STUDIO_INTAKE_SCOPES": ""}) is True
+    assert hosted.intake_open({}) is False
+    assert hosted.intake_open({**ok, "STUDIO_INTAKE_PAUSED": "all"}) is False
+    assert hosted.intake_open({**ok, "ENABLE_V501_DEV_QUOTE_ONLY": "true"}) is False
+    assert hosted.intake_open({**ok, "STUDIO_INTAKE_SCOPES": "long-video-quotes"}) is False
+
+
 @NEEDS_FFMPEG
 def test_cancel_after_two_shots_keeps_accepted_work_and_releases_only_unused(world):
     w = world
@@ -966,6 +1028,12 @@ def test_51_same_price_model_requires_the_new_exact_approval_and_evidence(world,
         return DevQuotePermit("approve" if approve_path else "mint", PROJECT, OWNER, qid,
                               datetime.now(timezone.utc) + timedelta(minutes=5))
     monkeypatch.setattr(routes, "dev_quote_request_permit", permit)
+    # ChatGPT re-review R2-L1: the route gate trusts a Dev permit only in exact
+    # Dev quote mode with intake paused "true", as the middleware issues it.
+    import api_access
+    monkeypatch.setattr(api_access, "_dev_quote_permit", lambda request, **_k: permit(request))
+    monkeypatch.setenv("ENABLE_V501_DEV_QUOTE_ONLY", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
 
     a = w.client.post(prefix, json=a_body, headers=OWNER_H)
     b = w.client.post(prefix, json=b_body, headers=OWNER_H)
