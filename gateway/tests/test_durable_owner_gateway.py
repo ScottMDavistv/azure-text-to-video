@@ -463,6 +463,8 @@ def test_521_owner_cancel_is_relayed_as_the_live_stop():
     {**CANCEL_OK, "state": "cancelled", "released_cents": 0, "released_seconds": "0", "released_shots": 0},
     {k: v for k, v in CANCEL_OK.items() if k != "released_cents"},
     {**CANCEL_OK, "state": "not_cancelled"},
+    {k: v for k, v in {**CANCEL_OK, "state": "cancelled", "released_cents": 0, "released_seconds": 0}.items()
+     if k != "released_shots"},                                 # released with a missing count
 ])
 def test_521_unexpected_cancel_answer_stays_unconfirmed(bad):
     path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"

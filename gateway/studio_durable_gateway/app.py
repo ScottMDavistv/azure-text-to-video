@@ -301,7 +301,8 @@ def _whole(n):
 def _long_video_cancel_receipt(spec, doc):
     """The cancel answer carries no identity of its own; the gateway adds the
     exact project and quote it relayed, and passes only checked fields."""
-    released = [doc.get(k, 0) for k in ("released_cents", "released_seconds", "released_shots")]
+    missing = object()  # a missing key is neither null nor a count
+    released = [doc.get(k, missing) for k in ("released_cents", "released_seconds", "released_shots")]
     # The API reports amounts only once released; while the cancel is only
     # requested all three are null (long_video_cancel._status).
     if (doc.get("state") not in CANCEL_STATES
