@@ -173,6 +173,7 @@ test('stop wording never promises a recall, a charge or a release the receipt di
   assert.match(requested, /No new shots will be claimed/)
   assert.match(requested, /may still be submitted/)
   assert.doesNotMatch(requested, /Released unused budget/)
+  assert.match(requested, /No unused budget release has been verified/)
   assert.match(stopNotice({ state: 'cancelled', released_cents: 300 }), /\$3\.00/)
   const none = stopNotice({ state: 'not_cancelled', released_cents: null })
   assert.match(none, /as of this check/)

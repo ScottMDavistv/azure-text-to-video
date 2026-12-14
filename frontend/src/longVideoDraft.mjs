@@ -148,5 +148,5 @@ export function stopNotice(result) {
   const tail = ' A shot that had already passed the stop check may still be submitted; any charge is settled from Fal\'s records.'
   return result.state === 'cancelled'
     ? `Plan stopped. No new shots will be claimed. Released unused budget: ${(result.released_cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })}.` + tail
-    : 'Stop recorded. No new shots will be claimed.' + tail + ' Any unused budget is shown once the stop completes; use “Check stop status”.'
+    : 'Stop recorded. No new shots will be claimed.' + tail + ' No unused budget release has been verified.'
 }
