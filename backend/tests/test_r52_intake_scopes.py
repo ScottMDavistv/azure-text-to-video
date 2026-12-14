@@ -200,12 +200,13 @@ def test_reservation_gate_follows_the_scope(monkeypatch, pause, scopes, ok):
     else:
         monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", scopes)
-    if ok:
-        long_video_routes._reservation_gate(write=True)
-    else:
-        with pytest.raises(HTTPException) as caught:
-            long_video_routes._reservation_gate(write=True)
-        assert caught.value.status_code == 503
+    for action in ("mint", "approve", "cancel"):
+        if ok:
+            long_video_routes._reservation_gate(write=True, scope_action=action)
+        else:
+            with pytest.raises(HTTPException) as caught:
+                long_video_routes._reservation_gate(write=True, scope_action=action)
+            assert caught.value.status_code == 503
     long_video_routes._reservation_gate(write=False)  # reads never depend on intake
 
 
@@ -215,7 +216,7 @@ def test_reservation_gate_still_needs_both_feature_flags(monkeypatch):
     monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_QUOTES", "true")
     monkeypatch.delenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS", raising=False)
     with pytest.raises(HTTPException) as caught:
-        long_video_routes._reservation_gate(write=True)
+        long_video_routes._reservation_gate(write=True, scope_action="mint")
     assert caught.value.status_code == 404
 
 
@@ -236,3 +237,54 @@ def test_unset_pause_middleware_is_unchanged(monkeypatch, web, method, path):
     # adee739; scopes play no part (the route gate decides, see above).
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
     assert _admitted(web[0], method, path) is True
+
+
+@pytest.mark.parametrize("action", [None, "", "preview", "replace", "settle", "MINT", object()])
+def test_route_gate_refuses_actions_outside_the_scope(monkeypatch, action):
+    # Pre-review L2: the scope opens only its listed route-level actions.
+    monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_QUOTES", "true")
+    monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
+    with pytest.raises(HTTPException) as caught:
+        long_video_routes._reservation_gate(write=True, scope_action=action)
+    assert caught.value.status_code == 503
+
+
+@pytest.mark.parametrize("dev", ["true", "1", "yes"])
+def test_route_gate_ignores_the_scope_in_dev_quote_mode(monkeypatch, dev):
+    # Pre-review L1: Dev quote mode never uses scopes, at either layer.
+    monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_QUOTES", "true")
+    monkeypatch.setenv("ENABLE_V50_LONG_VIDEO_RESERVATIONS", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
+    monkeypatch.setenv("ENABLE_V501_DEV_QUOTE_ONLY", dev)
+    assert intake_scope_open(SCOPE) is False
+    with pytest.raises(HTTPException) as caught:
+        long_video_routes._reservation_gate(write=True, scope_action="mint")
+    assert caught.value.status_code == 503
+
+
+def test_every_write_gate_call_names_a_scoped_action():
+    import inspect
+    source = inspect.getsource(long_video_routes)
+    calls = re.findall(r"_reservation_gate\((write=[a-zA-Z]+)([^)]*)\)", source)
+    writes = [rest for kind, rest in calls if kind != "write=False"]
+    assert len(writes) == 9
+    for rest in writes:
+        action = re.search(r'scope_action="([a-z]+)"', rest)
+        assert action and action.group(1) in api_access.INTAKE_SCOPE_ACTIONS[SCOPE], rest
+
+
+@pytest.mark.parametrize("template", ["v44-pilot-api.bicep", "v501-long-video-hosted.bicep"])
+def test_api_templates_carry_scope_and_hard_stop(template):
+    # Pre-review L3: both API templates can set the scope and the hard stop;
+    # defaults keep today's behaviour (paused, no scope, no hard stop).
+    from pathlib import Path
+    text = (Path(__file__).resolve().parents[2] / "infra" / template).read_text()
+    assert "param intakeHardStop bool = false" in text
+    assert "param intakeScopes string = ''" in text
+    assert re.search(r"@allowed\(\[\s*''\s*'long-video-quotes'\s*\]\)\s*param intakeScopes", text)
+    assert "{ name: 'STUDIO_INTAKE_SCOPES', value: intakeScopes }" in text
+    assert "intakeHardStop ? 'all' : (effectiveIntakePaused ? 'true' : 'false')" in text
+    assert "? 'true' : 'false' }" not in text.split("STUDIO_INTAKE_PAUSED", 1)[1].split("\n", 1)[0]

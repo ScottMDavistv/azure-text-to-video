@@ -86,6 +86,11 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/cancel",
     )),
 }
+# Route-level actions each scope may open (pre-review L2): a route gate must
+# name its action, so a future write reusing the gate stays closed by default.
+INTAKE_SCOPE_ACTIONS = {
+    "long-video-quotes": frozenset({"mint", "approve", "cancel"}),
+}
 _SCOPE_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}", re.ASCII)
 
 
@@ -115,7 +120,9 @@ def intake_scope_open(scope, environ=None):
     paused = env.get("STUDIO_INTAKE_PAUSED")
     # Unset is not "open" here: the long-video route gate has always refused
     # writes without an explicit "false" (pre-review Medium, 2026-12-13).
-    if scope not in INTAKE_SCOPE_ROUTES or paused is None or paused == INTAKE_HARD_STOP:
+    if (scope not in INTAKE_SCOPE_ROUTES or paused is None or paused == INTAKE_HARD_STOP
+            or env.get(_DEV_QUOTE_FLAG, "false") not in {"", "false"}):
+        # Dev quote mode keeps its own permit and never uses scopes (pre-review L1).
         return False
     if paused == "false":
         return True
@@ -133,6 +140,12 @@ def _plain_path(asgi_scope):
     except UnicodeDecodeError:
         return None
     return path if "%" not in text and text == path else None
+
+
+def intake_scope_allows(scope, action, environ=None):
+    """Route-level check: the scope is open and covers this exact action."""
+    return (isinstance(action, str) and action in INTAKE_SCOPE_ACTIONS.get(scope, ())
+            and intake_scope_open(scope, environ))
 
 
 def intake_scope_for(method, path):

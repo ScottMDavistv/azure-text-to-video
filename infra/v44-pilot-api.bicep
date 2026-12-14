@@ -17,6 +17,14 @@ param apiImage string
 param entraTenantId string
 param apiClientId string
 param intakePaused bool = true
+@description('Release 5.2 hard stop: STUDIO_INTAKE_PAUSED=all refuses every write and ignores every intake scope.')
+param intakeHardStop bool = false
+@description('Release 5.2 named intake scopes admitted while intake is paused. Empty opens nothing.')
+@allowed([
+  ''
+  'long-video-quotes'
+])
+param intakeScopes string = ''
 param hostedPaidEnabled bool = false
 param hostedPaidReads bool = false
 param hostedOwnerId string = ''
@@ -36,7 +44,8 @@ var digest = last(parts)
 var digestValid = length(digest) == 64 && length(parts) == 2 && first(parts) == '${registryServer}/v43/7ba0f1e07b76/api'
 var scopeBound = resourceGroup().name == 'rg-textvideo-r4-window'
 var inputOk = scopeBound && runId == '441208ae0001' && digestValid && empty(nonHex(digest))
-var effectiveIntakePaused = intakePaused
+var effectiveIntakePaused = intakePaused || intakeHardStop
+var intakePausedValue = intakeHardStop ? 'all' : (effectiveIntakePaused ? 'true' : 'false')
 var hostedScopeOk = !(hostedPaidEnabled || hostedPaidReads) || (canonicalUuid(hostedOwnerId) && canonicalUuid(hostedProjectId))
 var noPermit = empty(hostedPermitJobId) && empty(hostedPermitPromptSha256) && hostedPermitCents == 0 && empty(hostedPermitNotAfter)
 var hasPermit = hostedPaidEnabled && canonicalUuid(hostedPermitJobId) && length(hostedPermitPromptSha256) == 64 && empty(nonHex(hostedPermitPromptSha256)) && hostedPermitCents == 50 && length(hostedPermitNotAfter) == 20 && endsWith(hostedPermitNotAfter, 'Z')
@@ -97,7 +106,8 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (inputOk && hostedCon
             { name: 'PROJECT_OIDC_AUDIENCE', value: apiClientId }
             { name: 'REQUIRE_JOB_API_AUTH', value: 'true' }
             { name: 'ALLOW_UNAUTHENTICATED_DEV', value: 'false' }
-            { name: 'STUDIO_INTAKE_PAUSED', value: effectiveIntakePaused ? 'true' : 'false' }
+            { name: 'STUDIO_INTAKE_PAUSED', value: intakePausedValue }
+            { name: 'STUDIO_INTAKE_SCOPES', value: intakeScopes }
             { name: 'ENABLE_AUTHENTICATED_VIDEO_JOBS', value: 'true' }
             { name: 'ENABLE_PROJECT_ROUTES', value: 'true' }
             { name: 'ENABLE_STUDIO_PROJECT_PICKER', value: 'true' }
@@ -124,5 +134,6 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = if (inputOk && hostedCon
   }
 }
 output appInPlan bool = inputOk && hostedConfigOk
+output studioIntakeScopes string = intakeScopes
 output studioIntakePaused bool = !(inputOk && hostedConfigOk) || effectiveIntakePaused
 output hostedPaidDrafts bool = inputOk && hostedConfigOk && !effectiveIntakePaused && hostedPaidEnabled

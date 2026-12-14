@@ -42,6 +42,14 @@ param entraTenantId string
 param apiClientId string
 @description('Production intake stays closed unless a separate approval opens it for the test.')
 param intakePaused bool = true
+@description('Release 5.2 hard stop: STUDIO_INTAKE_PAUSED=all refuses every write and ignores every intake scope.')
+param intakeHardStop bool = false
+@description('Release 5.2 named intake scopes admitted while intake is paused. Empty opens nothing.')
+@allowed([
+  ''
+  'long-video-quotes'
+])
+param intakeScopes string = ''
 @description('Enables the long-video API routes (quote, approval, cancel, export) in this stack only.')
 param longVideoApiEnabled bool = false
 @description('Role to arm for --run. none keeps every job at --check.')
@@ -73,6 +81,9 @@ func nonHex(v string) string => reduce(range(0, 16), v, (acc, idx) => replace(ac
 func hexPin(v string, n int) bool => length(v) == n && empty(nonHex(v))
 func canonicalUuid(v string) bool => length(v) == 36 && v != '00000000-0000-0000-0000-000000000000' && empty(nonHex(replace(v, '-', ''))) && substring(v, 8, 1) == '-' && substring(v, 13, 1) == '-' && substring(v, 18, 1) == '-' && substring(v, 23, 1) == '-' && length(split(v, '-')) == 5
 
+// Release 5.2: the hard stop also reads as paused to every existing check.
+var effectiveIntakePaused = intakePaused || intakeHardStop
+var intakePausedValue = intakeHardStop ? 'all' : (effectiveIntakePaused ? 'true' : 'false')
 var registryName = 'acrlv${runId}'
 var registryServer = '${registryName}.azurecr.io'
 var storageName = 'stlv${runId}'
@@ -391,7 +402,7 @@ var browserCorsPolicy = {
 }
 
 // Private 5.0.1 test overlay only. The scope comes from ARM, not the client.
-var devEnrollmentEnabled = browserCorsEnabled && deployRuntime && provider == 'synthetic' && devSingleApproverEnrollment && longVideoApiEnabled && !intakePaused && armedRole == 'none' && !drainWorker && subscription().subscriptionId == '9cc39db6-29da-4971-9b3c-4e1a4feb83dc' && tenant().tenantId == '773e9051-c546-4b75-9432-90f4f8242660' && apiClientId == 'a5a09b74-aead-455f-9de7-9b844c8a8465' && length(devEnrollmentNotAfterUtc) == 20 && endsWith(devEnrollmentNotAfterUtc, 'Z')
+var devEnrollmentEnabled = browserCorsEnabled && deployRuntime && provider == 'synthetic' && devSingleApproverEnrollment && longVideoApiEnabled && !effectiveIntakePaused && armedRole == 'none' && !drainWorker && subscription().subscriptionId == '9cc39db6-29da-4971-9b3c-4e1a4feb83dc' && tenant().tenantId == '773e9051-c546-4b75-9432-90f4f8242660' && apiClientId == 'a5a09b74-aead-455f-9de7-9b844c8a8465' && length(devEnrollmentNotAfterUtc) == 20 && endsWith(devEnrollmentNotAfterUtc, 'Z')
 var devEnrollmentEnv = devEnrollmentEnabled ? [
   { name: 'ENABLE_V501_DEV_ENROLLMENT', value: 'true' }
   { name: 'V501_DEV_ENROLLMENT_RUN', value: runId }
@@ -466,7 +477,8 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = if (runtime) {
             { name: 'ALLOW_UNAUTHENTICATED_DEV', value: 'false' }
             { name: 'ENABLE_AUTHENTICATED_VIDEO_JOBS', value: 'true' }
             { name: 'ENABLE_PROJECT_ROUTES', value: 'true' }
-            { name: 'STUDIO_INTAKE_PAUSED', value: intakePaused ? 'true' : 'false' }
+            { name: 'STUDIO_INTAKE_PAUSED', value: intakePausedValue }
+            { name: 'STUDIO_INTAKE_SCOPES', value: intakeScopes }
             { name: 'ENABLE_V50_LONG_VIDEO_QUOTES', value: flag }
             { name: 'ENABLE_V50_LONG_VIDEO_RESERVATIONS', value: flag }
             { name: 'ENABLE_V50_LONG_VIDEO_EXPORT', value: flag }
@@ -523,7 +535,7 @@ resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (runtime)
             { name: 'ENABLE_V50_LONG_VIDEO_QUOTES', value: flag }
             { name: 'ENABLE_V50_LONG_VIDEO_RESERVATIONS', value: flag }
             { name: 'ENABLE_V50_LONG_VIDEO_EXPORT', value: 'false' }
-            { name: 'STUDIO_INTAKE_PAUSED', value: intakePaused ? 'true' : 'false' }
+            { name: 'STUDIO_INTAKE_PAUSED', value: intakePausedValue }
             { name: 'V50_LONG_VIDEO_PROJECT_ID', value: projectId }
             { name: 'V50_LONG_VIDEO_OWNER_ID', value: ownerId }
             { name: 'V50_LONG_VIDEO_QUOTE_ID', value: quoteId }
@@ -566,7 +578,8 @@ output runtimeDeployed bool = runtime
 output registryPushWindowOpen bool = inPlan && pushWindow
 output requestedArmedRole string = runtime ? armedRole : 'not-applied'
 output requestedPaidSubmit bool = runtime && paidWorker
-output requestedIntakePaused bool = intakePaused
+output requestedIntakePaused bool = effectiveIntakePaused
+output requestedIntakeScopes string = intakeScopes
 output jobsTable string = jobsTable
 output registryServer string = registryServer
 output storageAccount string = storageName
