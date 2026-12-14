@@ -51,7 +51,7 @@ def _mount_long_video_export():
     target, cap = settings if settings is not None else (None, None)
 
     return build_export_router(open_tables=lambda: long_video_routes._ledger_tables(),
-                               load_candidate=lambda *a: hosted.load_candidate(*a),
+                               load_candidate=lambda *a, **k: hosted.load_candidate(*a, **k),
                                open_container=lambda: hosted.open_export_container(target),
                                target=target, max_bytes=cap)
 

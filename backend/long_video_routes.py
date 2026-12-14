@@ -19,7 +19,7 @@ from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
 from long_video_storage_names import (
-    LEDGER_TABLE_ENV, TABLE_NAME, StorageNamesInvalid, split_required, table_names,
+    LEDGER_TABLE_ENV, TABLE_NAME, StorageNamesInvalid, split_required, storage_binding, table_names,
 )
 from long_video_reservations import (
     AdmissionRejected, approve, persist_quote, read_status, valid_digest,
@@ -130,6 +130,10 @@ async def quote_preview(project_id: UUID, request: Request):
         raise _problem(401, "identity_required")
     pid = str(project_id)
     owner_id = await run_in_threadpool(_owner, pid, authorization[0])
+    # ChatGPT ed2dfea M6: the preview saves nothing, but it answers from the same
+    # storage readiness as mint, so a misconfigured pilot API refuses everywhere.
+    _ledger_table_name()
+    _storage_binding()
     try:
         limits = QuoteLimits.from_env(os.environ)
     except PlanRejected:
@@ -234,6 +238,14 @@ _TABLE_NAME = TABLE_NAME
 # by the validator the jobs and the setup role share (Medium 2).
 
 
+def _storage_binding():
+    """The pilot storage fingerprint for this API (None outside pilot mode); 503 when invalid."""
+    try:
+        return storage_binding(os.environ)
+    except StorageNamesInvalid:
+        raise _problem(503, "reservation_storage_unavailable") from None
+
+
 def _same_table(a, b):
     # Azure table names are case-insensitive.
     return a.lower() == b.lower()
@@ -299,7 +311,7 @@ def _admission_error(error):
         (409, {"quote_not_current", "quote_policy_or_snapshot_changed", "insufficient_budget",
                "insufficient_paid_seconds", "reservation_contention"}),
         (503, {"reservation_unconfirmed", "reservation_unavailable", "quote_storage_unavailable",
-               "stored_quote_invalid"}),
+               "stored_quote_invalid", "storage_binding_mismatch"}),
     ):
         if code in codes:
             return _problem(status, code)
@@ -323,7 +335,7 @@ def _mint(project_id, authorization, body, *, permit=None):
             quote = make_quote(body, project_id=project_id, owner_id=owner_id,
                                limits=_limits(), now=datetime.now(timezone.utc), **_model_quote_flags(permit))
             _reservation_gate(write=True, scope_action="mint", **gate)
-            persist_quote(ledger, quote)
+            persist_quote(ledger, quote, storage_binding=_storage_binding())
     except PlanRejected as error:
         if str(error) in {"quote_binding_invalid", "quote_clock_invalid", "quote_policy_invalid"}:
             raise _problem(503, "quote_policy_unavailable") from None
@@ -358,7 +370,7 @@ def _approve(project_id, authorization, quote_id, digest, *, permit=None):
 
             return approve(ledger, project=project_id, owner=owner_id, quote_id=quote_id,
                            quote_digest=digest, limits=_limits(), reauthorize=reauthorize,
-                           quote_gate=quote_gate)
+                           quote_gate=quote_gate, storage_binding=_storage_binding())
     except AdmissionRejected as error:
         raise _admission_error(error) from None
     except AzureError:

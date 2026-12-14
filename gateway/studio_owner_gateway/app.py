@@ -26,13 +26,14 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 
 from . import pins, routes
 from .config import canonical_uuid, load_owner_binding
 from .tokens import (KeysUnavailable, SigningKeys, TokenForbidden, TokenInvalid,
                      bearer_from_header, verify_access_token)
-from .upstream import FixedUpstream, UpstreamUnavailable, UpstreamUnexpected
+from .upstream import FixedUpstream, OpenHandle, UpstreamUnavailable, UpstreamUnexpected
 
 CHUNK = 64 * 1024
 DENIAL_STATUSES = {401: "Sign in again.", 403: "Access denied.", 404: "Not found.",
@@ -201,6 +202,9 @@ class OwnerGateway:
 
     # ---- forwarding -------------------------------------------------------
     async def _forward(self, send, route, target, bearer, accept, *, receive=None):
+        policy = self._video_stream_policy(route) if route.kind == "video" else None
+        if policy is not None:
+            return await self._forward_watched(send, route, target, bearer, accept, receive, policy)
         try:
             response = await asyncio.to_thread(self.upstream.get, target, bearer, accept)
         except UpstreamUnavailable:
@@ -220,9 +224,6 @@ class OwnerGateway:
                 return route.name, 502, "upstream-unexpected"
             if route.kind == "json":
                 return await self._forward_json(send, route, response)
-            policy = self._video_stream_policy(route)
-            if policy is not None:
-                return await self._forward_video_watched(send, route, response, receive, policy)
             return await self._forward_video(send, route, response)
         finally:
             await asyncio.to_thread(response.close)
@@ -308,19 +309,18 @@ class OwnerGateway:
             headers.append((b"content-disposition", disposition.encode()))
         return int(declared), headers
 
-    async def _forward_video_watched(self, send, route, response, receive, deadline_s):
-        """Release 5.2.2 (ChatGPT ed6f317 Medium 4): the long-video export stream.
+    async def _forward_watched(self, send, route, target, bearer, accept, receive, deadline_s):
+        """Release 5.2.2: the long-video export, watched from the first moment.
 
-        Stops reading the upstream as soon as the client disconnects or the total
-        deadline passes; the caller then closes the upstream. An interrupted
-        stream is never logged as forwarded: StreamInterrupted carries its own
-        decision (client-disconnected, stream-deadline or length-mismatch).
+        ChatGPT ed6f317 M4 and ed2dfea M8. The disconnect watch and ONE absolute
+        deadline start before the export is opened and bound every step: the
+        open, each read and each send. An open still running when the client
+        leaves or time runs out is aborted (its socket shut down) and abandoned;
+        a late answer is closed when it arrives. The answer's socket is shut down
+        from the event loop itself, never queued in the thread pool behind the
+        read it has to interrupt; the rest of the close runs on its own thread.
+        Interrupted exports are never logged as forwarded.
         """
-        accepted = self._video_headers(route, response)
-        if accepted is None:
-            await self._deny(send, 502, "Unexpected Studio API response; held.")
-            return route.name, 502, "upstream-unexpected"
-        length, headers = accepted
         loop = asyncio.get_running_loop()
         stop_at = loop.time() + deadline_s
         gone = asyncio.Event()
@@ -333,8 +333,7 @@ class OwnerGateway:
                 try:
                     message = await receive()
                 except Exception:
-                    # A broken receive channel means the client is gone (pre-review Low 3:
-                    # never leave this task with an unretrieved exception).
+                    # A broken receive channel means the client is gone.
                     gone.set()
                     return
                 kind = message.get("type")
@@ -353,39 +352,89 @@ class OwnerGateway:
         watcher = asyncio.ensure_future(watch())
         gone_wait = asyncio.ensure_future(gone.wait())
 
-        async def bounded_send(event):
-            # Pre-review Low 2: a client that stops reading cannot hold the stream
-            # (and the upstream) past the deadline or after a disconnect.
-            remaining = stop_at - loop.time()
-            if gone.is_set():
-                raise StreamInterrupted(route.name, "client-disconnected")
-            if remaining <= 0:
-                raise StreamInterrupted(route.name, "stream-deadline")
-            sending = asyncio.ensure_future(send(event))
-            done, _ = await asyncio.wait({sending, gone_wait}, timeout=remaining,
-                                         return_when=asyncio.FIRST_COMPLETED)
-            if sending not in done:
-                sending.cancel()
-                raise StreamInterrupted(route.name, "client-disconnected" if gone.is_set() else "stream-deadline")
-            sending.result()
+        def interrupted():
+            return StreamInterrupted(route.name, "client-disconnected" if gone.is_set() else "stream-deadline")
 
+        async def bounded(awaitable, *, cancel=True):
+            """Await within the deadline unless the client leaves. A thread-backed
+            step (cancel=False) is abandoned, not cancelled; its owner cleans up."""
+            step = asyncio.ensure_future(awaitable)
+            remaining = stop_at - loop.time()
+            if gone.is_set() or remaining <= 0:
+                if cancel:
+                    step.cancel()
+                step.add_done_callback(_consume)
+                raise interrupted()
+            done, _ = await asyncio.wait({step, gone_wait}, timeout=remaining,
+                                         return_when=asyncio.FIRST_COMPLETED)
+            if step not in done:
+                if cancel:
+                    step.cancel()
+                step.add_done_callback(_consume)
+                raise interrupted()
+            return step.result()
+
+        handle = OpenHandle()
+        response = None
+        started = False
+        opener = getattr(self.upstream, "open_abortable", None)
+
+        # Whoever finishes second closes a late answer: the opening thread when the
+        # request was already abandoned, else the event loop. Neither waits on the other.
+        claim = threading.Lock()
+        fate = {"abandoned": False, "delivered": False}
+
+        def open_upstream():
+            if opener is not None:
+                answer = opener(target, bearer, accept, handle)
+            else:
+                answer = self.upstream.get(target, bearer, accept)
+            with claim:
+                late = fate["abandoned"]
+                fate["delivered"] = not late
+            if late:
+                _abort_and_close(answer)
+                raise UpstreamUnavailable("abandoned")
+            return answer
+
+        opening = asyncio.ensure_future(asyncio.to_thread(open_upstream))
         try:
-            await bounded_send({"type": "http.response.start", "status": 200, "headers": headers})
+            try:
+                response = await bounded(opening, cancel=False)
+            except StreamInterrupted:
+                handle.abort()
+                with claim:
+                    fate["abandoned"] = True
+                    delivered = fate["delivered"]
+                if delivered:
+                    opening.add_done_callback(_close_late)
+                raise
+            except UpstreamUnavailable:
+                await bounded(self._deny(send, 503, "Studio API unavailable; nothing was changed."))
+                return route.name, 503, "upstream-unavailable"
+            except UpstreamUnexpected:
+                await bounded(self._deny(send, 502, "Unexpected Studio API response; held."))
+                return route.name, 502, "upstream-unexpected"
+            if response.status in DENIAL_STATUSES:
+                await bounded(self._deny(send, response.status, DENIAL_STATUSES[response.status],
+                                         authenticate=response.status == 401))
+                return route.name, response.status, "upstream-denied"
+            accepted = self._video_headers(route, response)
+            if (response.status != 200 or response.headers.get("transfer-encoding")
+                    or response.headers.get("content-encoding") or "location" in response.headers
+                    or accepted is None):
+                await bounded(self._deny(send, 502, "Unexpected Studio API response; held."))
+                return route.name, 502, "upstream-unexpected"
+            length, headers = accepted
+            await bounded(send({"type": "http.response.start", "status": 200, "headers": headers}))
+            started = True
             total = 0
             while True:
-                if gone.is_set():
-                    raise StreamInterrupted(route.name, "client-disconnected")
-                remaining = stop_at - loop.time()
-                if remaining <= 0:
-                    raise StreamInterrupted(route.name, "stream-deadline")
-                read = asyncio.ensure_future(asyncio.to_thread(response.read, min(CHUNK, length - total + 1)))
-                read.add_done_callback(_consume)
-                done, _ = await asyncio.wait({read, gone_wait}, timeout=remaining,
-                                             return_when=asyncio.FIRST_COMPLETED)
-                if read not in done:
-                    raise StreamInterrupted(route.name, "client-disconnected" if gone.is_set() else "stream-deadline")
+                read = asyncio.to_thread(response.read, min(CHUNK, length - total + 1))
                 try:
-                    chunk = read.result()
+                    chunk = await bounded(read, cancel=False)
+                except StreamInterrupted:
+                    raise
                 except (OSError, http.client.HTTPException):
                     chunk = None
                 if chunk is None or (not chunk and total != length) or total + len(chunk) > length:
@@ -393,16 +442,28 @@ class OwnerGateway:
                 if not chunk:
                     break
                 total += len(chunk)
-                if gone.is_set():
-                    raise StreamInterrupted(route.name, "client-disconnected")
-                await bounded_send({"type": "http.response.body", "body": chunk, "more_body": True})
-            await bounded_send({"type": "http.response.body", "body": b"", "more_body": False})
+                await bounded(send({"type": "http.response.body", "body": chunk, "more_body": True}))
+            await bounded(send({"type": "http.response.body", "body": b"", "more_body": False}))
             return route.name, 200, "forwarded"
+        except StreamInterrupted as stopped:
+            if started:
+                raise                      # headers went out: abort the connection
+            # Nothing was sent yet. A client that left gets nothing; one that is
+            # still there gets a short 503 when time ran out.
+            if stopped.decision == "stream-deadline" and not gone.is_set():
+                try:
+                    await asyncio.wait_for(self._deny(send, 503, "Studio API unavailable; nothing was changed."), 1)
+                except (asyncio.TimeoutError, Exception):
+                    pass
+                return route.name, 503, "stream-deadline"
+            return route.name, 499, "client-disconnected"
         finally:
             watcher.cancel()
             gone_wait.cancel()
             for task in (watcher, gone_wait):
                 task.add_done_callback(_consume)
+            if response is not None:
+                _abort_and_close(response)
 
     async def _forward_video(self, send, route, response):
         declared = response.headers.get("content-length", "")
@@ -473,6 +534,31 @@ class StreamInterrupted(ConnectionAbortedError):
     def __init__(self, route, decision):
         super().__init__(decision)
         self.route, self.decision = route, decision
+
+
+def _close_late(opening):
+    # An abandoned open that still produced an answer: close it on its own thread.
+    if not opening.cancelled() and opening.exception() is None:
+        _abort_and_close(opening.result())
+
+
+def _abort_and_close(response):
+    """Shut the socket down here and now (never blocks), then finish the close on
+    a dedicated thread, never queued behind reads in the shared pool."""
+    abort = getattr(response, "abort", None)
+    if abort is not None:
+        try:
+            abort()
+        except Exception:
+            pass
+    threading.Thread(target=_quiet_close, args=(response,), daemon=True).start()
+
+
+def _quiet_close(response):
+    try:
+        response.close()
+    except Exception:
+        pass
 
 
 def _consume(future):

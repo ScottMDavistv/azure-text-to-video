@@ -383,7 +383,7 @@ def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None,
 
     if not active_owner(b.project_id, b.owner_id):
         return _held("owner_required")
-    existing = load_candidate(jobs, b.project_id, b.owner_id, b.quote_id)
+    existing = load_candidate(jobs, b.project_id, b.owner_id, b.quote_id, storage_binding=cfg.storage_binding)
     if existing is not None:
         try:
             verified = read_verified(jobs, existing, target=cfg.target, active_owner=active_owner, max_bytes=max_out)

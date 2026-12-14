@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from long_video_delivery import deliver
 from long_video_publication_proof import PublicationCandidate
 from long_video_publisher import PublicationHeld, read_verified
-from long_video_routes import _authorization, _owner, _problem
+from long_video_routes import _authorization, _owner, _problem, _storage_binding
 
 
 class _ManagedStream(StreamingResponse):
@@ -63,7 +63,10 @@ def build_export_router(*, open_table=None, load_candidate, open_container, targ
         try:
             owners, table = tables(resources)
             owner_id = _owner(pid, authorization, table=owners)
-            candidate = load_candidate(table, pid, owner_id, qid)
+            # ChatGPT ed2dfea M7: in pilot mode the approved quote must carry this API's storage stamp.
+            binding = _storage_binding()
+            candidate = (load_candidate(table, pid, owner_id, qid) if binding is None
+                         else load_candidate(table, pid, owner_id, qid, storage_binding=binding))
             if (type(candidate) is not PublicationCandidate
                     or (candidate.project_id, candidate.owner_id, candidate.quote_id) != (pid, owner_id, qid)):
                 raise _problem(404, "export_unavailable")

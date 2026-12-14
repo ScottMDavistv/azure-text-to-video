@@ -15,9 +15,16 @@ Pilot requirement
   mandatory: a process with the requirement on and no ledger setting refuses
   instead of falling back to the jobs table. In that mode the source table must
   also be named, and all three names must be valid and pairwise distinct
-  (Azure table names are case-insensitive). Absent or "false": the 5.2.1
-  behaviour (ledger optional; without it the jobs table is the ledger). Any
-  other value refuses.
+  (Azure table names are case-insensitive). Absent or exactly "false": the
+  5.2.1 behaviour (ledger optional; without it the jobs table is the ledger).
+  Any other value, including a blank one, refuses (ChatGPT ed2dfea, M6).
+
+Storage binding (ChatGPT ed2dfea, M7)
+  With the requirement on, the API stamps every quote it saves with a
+  fingerprint of the storage account and the three canonical names. The API
+  (approve, export) and every hosted role check that stamp against their own
+  configuration before loading keys or dispatching, so a copy of a reservation
+  in another table, or another account, holds.
 
 Cross-process agreement is not something one process can prove. The runbook
 reads back the same account and the same three names on the API revision and
@@ -25,6 +32,7 @@ all jobs before arming; in-band, a job whose ledger differs from the API's
 cannot find the approved quote and holds before any dispatch.
 """
 
+import hashlib
 import re
 
 JOBS_TABLE_ENV = "AZURE_JOBS_TABLE"
@@ -32,6 +40,8 @@ LEDGER_TABLE_ENV = "V52_LONG_VIDEO_LEDGER_TABLE"
 SOURCE_TABLE_ENV = "V50_LONG_VIDEO_SOURCE_TABLE"
 REQUIRE_SPLIT_ENV = "V52_LONG_VIDEO_REQUIRE_LEDGER_SPLIT"
 TABLE_NAME = re.compile(r"[A-Za-z][A-Za-z0-9]{2,62}")
+ACCOUNT_NAME = re.compile(r"[a-z0-9]{3,24}")
+BINDING_FIELD = "storageBinding"
 
 
 class StorageNamesInvalid(ValueError):
@@ -39,8 +49,10 @@ class StorageNamesInvalid(ValueError):
 
 
 def split_required(env):
-    value = env.get(REQUIRE_SPLIT_ENV)
-    if value in (None, "", "false"):
+    if REQUIRE_SPLIT_ENV not in env:
+        return False
+    value = env[REQUIRE_SPLIT_ENV]
+    if value == "false":
         return False
     if value == "true":
         return True
@@ -71,3 +83,19 @@ def table_names(env, *, need_sources=False, need_split=False):
     if len({n.lower() for n in names}) != len(names):
         raise StorageNamesInvalid("table_names_collide")
     return jobs, ledger, sources
+
+
+def storage_binding(env):
+    """The pilot storage fingerprint, or None when the split is not required.
+
+    sha256 over a fixed label, the storage account and the three canonical
+    (lower-cased) table names. Never contains or echoes a name itself.
+    """
+    if not split_required(env):
+        return None
+    jobs, ledger, sources = table_names(env)
+    account = env.get("AZURE_STORAGE_ACCOUNT", "")
+    if type(account) is not str or not ACCOUNT_NAME.fullmatch(account):
+        raise StorageNamesInvalid("storage_account_invalid")
+    text = "|".join(("lv-storage-binding-v1", account, jobs.lower(), ledger.lower(), sources.lower()))
+    return hashlib.sha256(text.encode()).hexdigest()

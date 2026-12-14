@@ -30,7 +30,7 @@ from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFo
 
 from intake_scope import RENDER_SCOPE, intake_scope_allows
 from long_video_reservations import AdmissionRejected, exact_reserved_snapshot, valid_digest
-from long_video_storage_names import LEDGER_TABLE_ENV, StorageNamesInvalid, table_names
+from long_video_storage_names import LEDGER_TABLE_ENV, StorageNamesInvalid, storage_binding, table_names
 
 
 class HostedHeld(RuntimeError):
@@ -121,6 +121,9 @@ class RoleConfig:
     # itself (5.2.1); otherwise jobs_table is the separate long-video ledger and
     # this is AZURE_JOBS_TABLE, which the role only reads.
     owner_table: str | None = None
+    # Release 5.2.2 (ChatGPT ed2dfea M7): the pilot storage fingerprint every
+    # approved quote must carry; None outside pilot mode.
+    storage_binding: str | None = None
 
     @property
     def target(self):
@@ -206,8 +209,12 @@ def role_config(role, env=None, *, now=None):
             _need(not any(k in env for k in _RENDER_VAULT_ENV), "settlement_role_render_key_refused")
     drain = role == "worker" and env.get("V50_LONG_VIDEO_DRAIN") == "true"
     _need(drain or _off(env.get("V50_LONG_VIDEO_DRAIN")), "drain_flag_invalid")
+    try:
+        fingerprint = storage_binding(env)
+    except StorageNamesInvalid:
+        raise HostedHeld("storage_configuration_invalid") from None
     return RoleConfig(role, provider, binding, account, jobs, sources, container, client_id,
-                      not_after, approved, drain, owner_table)
+                      not_after, approved, drain, owner_table, fingerprint)
 
 
 def export_settings(env=None):
@@ -306,8 +313,14 @@ def approved_quote(table, cfg):
     """The exact stored quote whose parent hold is still reserved for this binding."""
     b = cfg.binding
     try:
-        q = exact_reserved_snapshot(table, project=b.project_id, owner=b.owner_id, quote_id=b.quote_id)
-    except (AdmissionRejected, AzureError, Exception):
+        q = exact_reserved_snapshot(table, project=b.project_id, owner=b.owner_id, quote_id=b.quote_id,
+                                    storage_binding=cfg.storage_binding)
+    except AdmissionRejected as error:
+        # ChatGPT ed2dfea M7: a quote stamped for other storage holds with its own reason.
+        if str(error) == "storage_binding_mismatch":
+            raise HostedHeld("storage_binding_mismatch") from None
+        raise HostedHeld("parent_hold_unverified") from None
+    except (AzureError, Exception):
         raise HostedHeld("parent_hold_unverified") from None
     _need(q.quote_digest == b.quote_digest and q.concurrency == 1, "parent_hold_unverified")
     # Fixture-only catalog entries cannot reach the real adapter or its keys.
@@ -477,7 +490,7 @@ def read_attestation_row(sources, quote_id, position):
 # Durable publication candidate (API export route) -- only from server rows
 # --------------------------------------------------------------------------
 
-def load_candidate(table, project_id, owner_id, quote_id):
+def load_candidate(table, project_id, owner_id, quote_id, *, storage_binding=None):
     """Rebuild the publication candidate from the server's own publication row.
 
     The quote digest must still match the stored approved quote. No request
@@ -486,7 +499,8 @@ def load_candidate(table, project_id, owner_id, quote_id):
     from long_video_publication_proof import PublicationCandidate
     try:
         row = table.get_entity(partition_key=f"long-exports:{project_id}", row_key=quote_id)
-        q = exact_reserved_snapshot(table, project=project_id, owner=owner_id, quote_id=quote_id)
+        q = exact_reserved_snapshot(table, project=project_id, owner=owner_id, quote_id=quote_id,
+                                    storage_binding=storage_binding)
     except ResourceNotFoundError:
         return None
     except (AdmissionRejected, AzureError, Exception):

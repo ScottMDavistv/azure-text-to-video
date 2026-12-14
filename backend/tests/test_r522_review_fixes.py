@@ -68,7 +68,7 @@ def test_api_pilot_requirement_with_all_three_names_uses_the_ledger(monkeypatch)
     assert routes._ledger_table_name() == LEDGER
 
 
-@pytest.mark.parametrize("requirement", [None, "", "false"])
+@pytest.mark.parametrize("requirement", [None, "false"])
 def test_api_without_the_requirement_keeps_the_5_2_1_fallback(monkeypatch, requirement):
     _api_env(monkeypatch, **({} if requirement is None else {REQUIRE_SPLIT_ENV: requirement}))
     assert routes._ledger_table_name() is None

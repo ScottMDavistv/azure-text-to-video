@@ -9,6 +9,7 @@ from uuid import UUID, uuid4
 from azure.core.exceptions import AzureError, ResourceNotFoundError
 
 from deadline_send import DeadlineSend
+from long_video_storage_names import BINDING_FIELD
 from finance_controls import (
     AmbiguousCommit, FinanceConflict, FinanceDenied, PARTITION, audit, commit, create,
     load, replace, scope_key,
@@ -87,8 +88,11 @@ def _quote_payload(quote):
     }, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
-def persist_quote(table, quote):
+def persist_quote(table, quote, *, storage_binding=None):
+    """storage_binding: the pilot storage fingerprint to stamp (5.2.2), or None (5.2.1 row)."""
     if not isinstance(quote, PlanQuote):
+        raise AdmissionRejected("stored_quote_invalid")
+    if storage_binding is not None and not valid_digest(storage_binding):
         raise AdmissionRejected("stored_quote_invalid")
     payload = _quote_payload(quote)
     if len(payload) > CHUNK * MAX_CHUNKS:
@@ -103,6 +107,8 @@ def persist_quote(table, quote):
         "shotCents": json.dumps([shot.estimated_cents for shot in quote.shots], separators=(",", ":")),
         "planChunks": len(parts), **{f"plan{i}": part for i, part in enumerate(parts)},
     }
+    if storage_binding is not None:
+        row[BINDING_FIELD] = storage_binding
     try:
         table.create_entity(entity=row, retry_total=0)
     except AzureError:
@@ -125,6 +131,13 @@ def _read_quote(table, project, owner, quote_id):
             or not valid_digest(row.get("quoteDigest")) or not valid_digest(row.get("planDigest"))):
         raise AdmissionRejected("stored_quote_invalid")
     return row
+
+
+def _check_storage_binding(row, storage_binding):
+    """Release 5.2.2 (ChatGPT ed2dfea, M7): in pilot mode the row must carry the
+    reader's own storage fingerprint; a copy in another table or account holds."""
+    if storage_binding is not None and row.get(BINDING_FIELD) != storage_binding:
+        raise AdmissionRejected("storage_binding_mismatch")
 
 
 def _frozen_snapshot(row, *, quote_id, project, owner, limits):
@@ -217,13 +230,14 @@ def read_status(table, *, project, owner, quote_id):
     return _receipt_from_pair(table, row, quote_id)
 
 
-def exact_reserved_snapshot(table, *, project, owner, quote_id):
+def exact_reserved_snapshot(table, *, project, owner, quote_id, storage_binding=None):
     """Rebuild immutable ordered plan using its proved historical hold.
 
     Internal only. Not evidence of present owner authority, a current permit,
     budget availability for replacement work, or a right to submit.
     """
     row = _read_quote(table, project, owner, quote_id)
+    _check_storage_binding(row, storage_binding)
     if row["state"] != "reserved":
         raise AdmissionRejected("reservation_unconfirmed")
     receipt = _receipt_from_pair(table, row, quote_id)
@@ -241,9 +255,10 @@ def exact_reserved_snapshot(table, *, project, owner, quote_id):
 
 
 def approve(table, *, project, owner, quote_id, quote_digest, limits, reauthorize,
-            clock=utc_now, guard_factory=DeadlineSend, quote_gate=None):
+            clock=utc_now, guard_factory=DeadlineSend, quote_gate=None, storage_binding=None):
     """One bounded write; exact status is read-only, including after a lost ACK."""
     row = _read_quote(table, project, owner, quote_id)
+    _check_storage_binding(row, storage_binding)
     if not _matches(quote_digest, row["quoteDigest"]):
         raise AdmissionRejected("quote_binding_invalid")
     if row["state"] == "reserved":

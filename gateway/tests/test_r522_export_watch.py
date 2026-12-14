@@ -123,7 +123,7 @@ def test_a_complete_download_is_still_forwarded_whole():
 def test_one_clip_delivery_keeps_its_unwatched_stream(monkeypatch):
     def refuse(*_a, **_k):
         pytest.fail("one-clip used the watched long-video stream")
-    monkeypatch.setattr(app.DurableOwnerGateway, "_forward_video_watched", refuse)
+    monkeypatch.setattr(app.DurableOwnerGateway, "_forward_watched", refuse)
     g, log = gateway(RecordingUpstream(video(b"y" * 1000)), ON)
     sent, _ = drive(g, f"/projects/{PROJECT}/jobs/{JOB}/video")
     assert log[-1]["decision"] == "forwarded"
@@ -269,3 +269,145 @@ def test_closing_a_real_upstream_unblocks_a_stalled_body_read():
     response.close()
     assert finished.wait(2.0), "close() did not unblock the stalled upstream read"
     server_side.close()
+
+
+# ---- ChatGPT re-review of ed2dfea, M8: the open is watched; cleanup never queues --
+
+def _socket_upstream(answer=None):
+    """A real FixedUpstream over a socket pair (no connect). The fake API reads the
+    request, then sends `answer` (bytes) or nothing, and records when it sees EOF."""
+    import http.client
+    import socket
+    from studio_owner_gateway.upstream import FixedUpstream
+
+    client_side, server_side = socket.socketpair()
+    seen_eof = threading.Event()
+
+    def serve():
+        server_side.recv(65536)
+        if answer:
+            server_side.sendall(answer)
+        server_side.settimeout(10)
+        try:
+            while server_side.recv(65536):
+                pass
+        except OSError:
+            pass
+        seen_eof.set()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    def connection():
+        conn = http.client.HTTPConnection("upstream.invalid", timeout=20)
+        conn.sock = client_side
+        return conn
+
+    return FixedUpstream(connection), seen_eof, server_side
+
+
+def drive_with_pool(g, *, workers=None, disconnect_after_s=None):
+    """drive(), optionally with a tiny default thread pool for the event loop."""
+    from concurrent.futures import ThreadPoolExecutor
+    scope = {"type": "http", "method": "GET", "path": EXPORT, "raw_path": EXPORT.encode(), "query_string": b"",
+             "headers": [(b"authorization", ("Bearer " + make_token()).encode()), (b"content-length", b"0")]}
+    sent = []
+
+    async def main():
+        if workers:
+            asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=workers))
+        first = True
+
+        async def recv():
+            nonlocal first
+            if first:
+                first = False
+                return {"type": "http.request", "body": b"", "more_body": False}
+            if disconnect_after_s is None:
+                await asyncio.Event().wait()
+            await asyncio.sleep(disconnect_after_s)
+            return {"type": "http.disconnect"}
+
+        async def capture(event):
+            sent.append(event)
+
+        began = time.monotonic()
+        try:
+            await g(scope, recv, capture)
+        except ConnectionAbortedError:
+            sent.append({"type": "aborted"})
+        handler_s.append(time.monotonic() - began)
+
+    handler_s = []
+    started = time.monotonic()
+    asyncio.run(main())   # also waits for the pool's threads, so this bounds them too
+    drive_with_pool.handler_s = handler_s[0]
+    return sent, time.monotonic() - started
+
+
+def test_a_disconnect_while_the_export_is_still_opening_aborts_the_open():
+    upstream, seen_eof, server = _socket_upstream(answer=None)    # the API never answers
+    g, log = gateway(upstream, ON)
+    sent, elapsed = drive_with_pool(g, disconnect_after_s=0.2)
+    assert elapsed < 2.0 and sent == []
+    assert (log[-1]["decision"], log[-1]["status"]) == ("client-disconnected", 499)
+    assert seen_eof.wait(2.0), "the abandoned open kept its upstream connection"
+    server.close()
+
+
+def test_the_deadline_covers_the_open(monkeypatch):
+    monkeypatch.setattr(app, "LONG_VIDEO_STREAM_DEADLINE_S", 0.3)
+    upstream, seen_eof, server = _socket_upstream(answer=None)
+    g, log = gateway(upstream, ON)
+    sent, elapsed = drive_with_pool(g)
+    assert elapsed < 2.5
+    assert (log[-1]["decision"], log[-1]["status"]) == ("stream-deadline", 503)
+    assert sent[0]["type"] == "http.response.start" and sent[0]["status"] == 503
+    assert seen_eof.wait(2.0)
+    server.close()
+
+
+class LateUpstream:
+    """An open that ignores aborts and answers late; the answer must still be closed."""
+
+    def __init__(self, response, delay):
+        self.response, self.delay = response, delay
+
+    def open_abortable(self, path, bearer, accept, handle):
+        time.sleep(self.delay)
+        return self.response
+
+
+def test_a_late_answer_to_an_abandoned_open_is_closed():
+    response = SlowResponse(4 * CHUNK)
+    g, log = gateway(LateUpstream(response, 0.6), ON)
+    sent, _ = drive_with_pool(g, disconnect_after_s=0.1)
+    assert drive_with_pool.handler_s < 0.5 and sent == [] and log[-1]["decision"] == "client-disconnected"
+    assert response.closed.wait(2.0) and response.bytes_read == 0
+
+
+def test_cleanup_does_not_queue_behind_a_blocked_read_in_a_full_pool():
+    """ChatGPT's fixture: the only pool thread is blocked reading a stalled body.
+    The shutdown runs on the event loop, so the read ends and the request closes."""
+    head = (b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 1000000\r\n"
+            b"Connection: close\r\n\r\n" + b"v" * 10)
+    upstream, seen_eof, server = _socket_upstream(answer=head)
+    g, log = gateway(upstream, ON)
+    sent, elapsed = drive_with_pool(g, workers=1, disconnect_after_s=0.4)
+    assert elapsed < 3.0 and sent[-1] == {"type": "aborted"}
+    assert log[-1]["decision"] == "client-disconnected"
+    assert seen_eof.wait(2.0)
+    server.close()
+
+
+def test_a_client_stalled_before_the_headers_is_cut_at_the_deadline(monkeypatch):
+    monkeypatch.setattr(app, "LONG_VIDEO_STREAM_DEADLINE_S", 0.3)
+    response = SlowResponse(2 * CHUNK)
+    g, log = gateway(RecordingUpstream(response), ON)
+
+    async def stalled_start(event):
+        if event["type"] == "http.response.start":
+            await asyncio.Event().wait()
+
+    leftovers, problems, elapsed = _run_with(g, _receiver(_request_then_wait_forever()), stalled_start)
+    assert elapsed < 2.0 and log[-1]["decision"] == "stream-deadline" and response.closed.is_set()
+    assert response.bytes_read == 0 and leftovers == [] and problems == []
