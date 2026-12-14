@@ -5,6 +5,7 @@ exactly the four long-video quote POST routes and nothing else. The hard stop
 (STUDIO_INTAKE_PAUSED=all) ignores every scope, malformed scope settings open
 nothing, and Dev quote mode keeps its own permit.
 """
+import json
 import re
 
 from fastapi import FastAPI, HTTPException
@@ -470,121 +471,172 @@ def test_compiled_templates_wire_the_hard_stop_and_scope(template, containers):
 
 
 # --- ChatGPT re-review R2-L2: per-container values, not a count of matches ---
-# A tiny evaluator for the ARM expression subset these env values use, so each
-# named container's STUDIO_INTAKE_PAUSED / STUDIO_INTAKE_SCOPES is computed for
-# concrete parameters. A scope moved to the wrong container changes a value and
-# fails, where a count of matching expressions would not.
-_TOKEN = re.compile(r"\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>\d+)|(?P<id>[A-Za-z_][A-Za-z0-9_]*)|(?P<p>[(),\[\].]))")
+# A small evaluator for the ARM expression language as Bicep 0.48 compiles these
+# templates. Each named container's whole env array is evaluated for concrete
+# parameters, so a scope moved to the wrong container, or a second entry added
+# through a variable or user function, changes the result and fails. Anything
+# the evaluator does not understand raises instead of being skipped.
+_TOKEN = re.compile(r"\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>-?\d+)|(?P<id>[A-Za-z_][A-Za-z0-9_]*)|(?P<p>[(),\[\].]))")
+
+
+class _Opaque:
+    """A deploy-time value (reference(), resourceId()) the test cannot know."""
+
+    def __init__(self, what):
+        self.what = what
+
+    def __getitem__(self, _key):
+        return self
 
 
 def _tokens(text):
     pos, out = 0, []
     while pos < len(text):
+        if text[pos:].strip() == "":
+            break
         m = _TOKEN.match(text, pos)
         assert m and m.end() > pos, text[pos:pos + 40]
-        kind = m.lastgroup
-        out.append((kind, m.group(kind)))
+        out.append((m.lastgroup, m.group(m.lastgroup)))
         pos = m.end()
     return out
+
+
+def _parse(toks, i):
+    kind, text = toks[i]
+    if kind == "str":
+        node, i = ("lit", text[1:-1].replace("''", "'")), i + 1
+    elif kind == "num":
+        node, i = ("lit", int(text)), i + 1
+    else:
+        assert kind == "id", toks[i:i + 3]
+        name, i = text, i + 1
+        if toks[i] == ("p", "."):  # namespaced user function, e.g. __bicep.roleFlags
+            name, i = name + "." + toks[i + 1][1], i + 2
+        assert toks[i] == ("p", "("), (name, toks[i:i + 2])
+        i, args = i + 1, []
+        while toks[i] != ("p", ")"):
+            arg, i = _parse(toks, i)
+            args.append(arg)
+            if toks[i] == ("p", ","):
+                i += 1
+        node, i = ("call", name, args), i + 1
+    while i < len(toks) and toks[i] in {("p", "["), ("p", ".")}:
+        if toks[i] == ("p", "["):
+            index, i = _parse(toks, i + 1)
+            assert toks[i] == ("p", "]")
+            node, i = ("index", node, index), i + 1
+        else:
+            node, i = ("index", node, ("lit", toks[i + 1][1])), i + 2
+    return node, i
+
+
+def _same(a, b):
+    return type(a) is type(b) and a == b  # ARM equals(): no True == 1
 
 
 class _Arm:
     def __init__(self, arm, params, copy_index=None):
         self.arm, self.params, self.copy_index = arm, params, copy_index
+        self.functions = {f"{ns['namespace']}.{name}": body
+                          for ns in arm.get("functions", []) for name, body in ns["members"].items()}
 
-    def value(self, raw):
+    def value(self, raw, scope=None):
+        """Evaluate a template value: expression strings, and arrays/objects of them."""
         if isinstance(raw, str) and raw.startswith("[") and not raw.startswith("[["):
             toks = _tokens(raw[1:-1])
-            result, end = self._expr(toks, 0)
+            node, end = _parse(toks, 0)
             assert end == len(toks), raw
-            return result
+            return self._eval(node, scope or {})
+        if isinstance(raw, list):
+            return [self.value(item, scope) for item in raw]
+        if isinstance(raw, dict):
+            return {key: self.value(item, scope) for key, item in raw.items()}
         return raw
 
-    def _expr(self, toks, i):
-        kind, text = toks[i]
-        if kind == "str":
-            val, i = text[1:-1].replace("''", "'"), i + 1
-        elif kind == "num":
-            val, i = int(text), i + 1
-        else:
-            assert kind == "id" and toks[i + 1] == ("p", "("), toks[i:i + 3]
-            name, i, args = text, i + 2, []
-            while toks[i] != ("p", ")"):
-                arg, i = self._expr(toks, i)
-                args.append(arg)
-                if toks[i] == ("p", ","):
-                    i += 1
-            i += 1
-            val = self._call(name, args)
-        while i < len(toks) and toks[i] in {("p", "["), ("p", ".")}:
-            if toks[i] == ("p", "["):
-                index, i = self._expr(toks, i + 1)
-                assert toks[i] == ("p", "]")
-                val, i = val[index], i + 1
-            else:
-                val, i = val[toks[i + 1][1]], i + 2
-        return val, i
+    def _eval(self, node, scope):
+        if node[0] == "lit":
+            return node[1]
+        if node[0] == "index":
+            base, key = self._eval(node[1], scope), self._eval(node[2], scope)
+            return base if isinstance(base, _Opaque) else base[key]
+        _, name, args = node
+        if name == "if":
+            cond = self._eval(args[0], scope)
+            assert isinstance(cond, bool), f"if() condition not understood: {cond!r}"
+            return self._eval(args[1] if cond else args[2], scope)
+        if name == "lambda":
+            *names, body = args
+            return ("lambda", [self._eval(n, scope) for n in names], body, scope)
+        values = [self._eval(arg, scope) for arg in args]
+        return self._call(name, values, scope)
 
-    def _call(self, name, args):
+    def _apply(self, fn, values):
+        _, names, body, scope = fn
+        return self._eval(body, {**scope, "__lambda": dict(zip(names, values))})
+
+    def _call(self, name, a, scope):
+        if name in self.functions:
+            body = self.functions[name]
+            local = {p["name"]: v for p, v in zip(body["parameters"], a)}
+            return self.value(body["output"]["value"], {"__params": local})
         if name == "parameters":
-            (key,) = args
-            if key in self.params:
-                return self.params[key]
-            return self.value(self.arm["parameters"][key]["defaultValue"])
+            local = scope.get("__params")
+            if local is not None:
+                return local[a[0]]
+            if a[0] in self.params:
+                return self.params[a[0]]
+            definition = self.arm["parameters"][a[0]]
+            assert "defaultValue" in definition, f"test must supply parameter {a[0]}"
+            return self.value(definition["defaultValue"])
         if name == "variables":
-            return self.value(self.arm["variables"][args[0]])
+            return self.value(self.arm["variables"][a[0]])
+        if name == "lambdaVariables":
+            return scope["__lambda"][a[0]]
         if name == "copyIndex":
             assert self.copy_index is not None
-            return self.copy_index
-        simple = {
-            "if": lambda c, a, b: a if c else b, "equals": lambda a, b: a == b,
-            "and": lambda *a: all(a), "or": lambda *a: any(a), "not": lambda a: not a,
-            "true": lambda: True, "false": lambda: False, "length": len,
-            "format": lambda f, *a: re.sub(r"\{(\d+)\}", lambda m: str(a[int(m.group(1))]), f),
+            return self.copy_index + (a[0] if a else 0)
+        if name in {"reference", "resourceId", "listKeys", "uniqueString", "environment"}:
+            return _Opaque(name)
+        if name == "concat":
+            assert not any(isinstance(v, _Opaque) for v in a), "concat() of an unknown value"
+            if all(isinstance(v, list) for v in a):
+                return [item for v in a for item in v]
+            return "".join(str(v) for v in a)
+        if any(isinstance(v, _Opaque) for v in a) and name not in {"createObject", "createArray", "string"}:
+            return _Opaque(name)
+        fns = {
+            "equals": lambda x, y: _same(x, y), "and": lambda *x: all(x), "or": lambda *x: any(x),
+            "not": lambda x: not x, "true": lambda: True, "false": lambda: False, "null": lambda: None,
+            "length": len, "empty": lambda x: len(x) == 0, "first": lambda x: x[0], "last": lambda x: x[-1],
+            "split": lambda x, sep: x.split(sep), "substring": lambda x, i, n=None: x[i:] if n is None else x[i:i + n],
+            "replace": lambda x, old, new: x.replace(old, new), "toLower": str.lower, "toUpper": str.upper,
+            "contains": lambda x, y: y in x, "startsWith": str.startswith, "endsWith": str.endswith,
+            "string": lambda x: x if isinstance(x, (str, _Opaque)) else json.dumps(x),
+            "int": int, "json": json.loads, "greater": lambda x, y: x > y, "less": lambda x, y: x < y,
+            "greaterOrEquals": lambda x, y: x >= y, "lessOrEquals": lambda x, y: x <= y,
+            "add": lambda x, y: x + y, "sub": lambda x, y: x - y, "mul": lambda x, y: x * y,
+            "div": lambda x, y: x // y, "mod": lambda x, y: x % y, "range": lambda start, n: list(range(start, start + n)),
+            "createArray": lambda *x: list(x),
+            "createObject": lambda *kv: {kv[i]: kv[i + 1] for i in range(0, len(kv), 2)},
+            "format": lambda f, *x: re.sub(r"\{(\d+)\}", lambda m: str(x[int(m.group(1))]), f),
+            "coalesce": lambda *x: next((v for v in x if v is not None), None),
+            "subscription": lambda: {"subscriptionId": "00000000-0000-4000-8000-00000000c0de",
+                                     "tenantId": "00000000-0000-4000-8000-00000000c0df"},
+            "tenant": lambda: {"tenantId": "00000000-0000-4000-8000-00000000c0df"},
+            "resourceGroup": lambda: {"name": "rg-test", "location": "eastus", "id": "/rg-test"},
         }
-        assert name in simple, f"unsupported ARM function in env value: {name}"
-        return simple[name](*args)
-
-
-def _arg_end(text, start):
-    depth, i, quoted = 0, start, False
-    while i < len(text):
-        ch = text[i]
-        if quoted:
-            if ch == "'" and text[i + 1:i + 2] == "'":
-                i += 1
-            elif ch == "'":
-                quoted = False
-        elif ch == "'":
-            quoted = True
-        elif ch in "([":
-            depth += 1
-        elif ch in ")]":
-            if depth == 0:
-                return i
-            depth -= 1
-        elif ch == "," and depth == 0:
-            return i
-        i += 1
-    raise AssertionError("unbalanced ARM expression")
-
-
-def _container_env(container, name):
-    """Every raw value expression this one container gives the named variable."""
-    env = container.get("env", [])
-    if isinstance(env, list):
-        return [item["value"] for item in env if item.get("name") == name]
-    marker = f"createObject('name', '{name}', 'value', "
-    found, pos = [], env.find(marker)
-    while pos != -1:
-        start = pos + len(marker)
-        found.append("[" + env[start:_arg_end(env, start)] + "]")
-        pos = env.find(marker, start)
-    return found
+        if name == "reduce":
+            items, acc, fn = a
+            for item in items:
+                acc = self._apply(fn, [acc, item])
+            return acc
+        assert name in fns, f"unsupported ARM function in env value: {name}"
+        return fns[name](*a)
 
 
 def _named_containers(arm, params):
-    """(container name, {var: value}) for each concrete container, jobs per role."""
+    """(container name, {var: value}) for each concrete container, jobs per role.
+    The whole env array is evaluated; each intake variable must appear at most once."""
     out = []
     for resource in arm["resources"].values():
         if resource["type"] not in {"Microsoft.App/containerApps", "Microsoft.App/jobs"}:
@@ -595,13 +647,25 @@ def _named_containers(arm, params):
         for index in copies:
             ev = _Arm(arm, params, index)
             for container in resource["properties"]["template"]["containers"]:
+                env = ev.value(container.get("env", []))
+                assert isinstance(env, list) and all(isinstance(e, dict) for e in env), container["name"]
                 values = {}
                 for var in ("STUDIO_INTAKE_PAUSED", "STUDIO_INTAKE_SCOPES"):
-                    raws = _container_env(container, var)
-                    assert len(raws) <= 1, (container["name"], var, raws)
-                    values[var] = ev.value(raws[0]) if raws else None
+                    found = [e.get("value") for e in env if e.get("name") == var]
+                    assert len(found) <= 1, (ev.value(container["name"]), var, found)
+                    values[var] = found[0] if found else None
                 out.append((ev.value(container["name"]), values))
     return out
+
+
+# Required template parameters get synthetic values; the evaluator needs them.
+def _v501_params(arm, extra):
+    params = {}
+    for key, definition in arm["parameters"].items():
+        if "defaultValue" not in definition:
+            params[key] = {"string": "x", "int": 0, "bool": False}.get(definition["type"].lower(), "x")
+    params.update(extra)
+    return params
 
 
 _PAUSE_CASES = [(True, False, "true"), (False, False, "false"), (True, True, "all"), (False, True, "all")]
@@ -612,8 +676,8 @@ _PAUSE_CASES = [(True, False, "true"), (False, False, "false"), (True, True, "al
 @pytest.mark.parametrize("render", [False, True])
 def test_v501_each_container_gets_exactly_its_own_intake_values(paused, hard, expect_pause, scopes, render):
     arm = _compiled("v501-long-video-hosted.bicep")
-    params = {"intakePaused": paused, "intakeHardStop": hard, "intakeScopes": scopes,
-              "renderScopeEnabled": render}
+    params = _v501_params(arm, {"intakePaused": paused, "intakeHardStop": hard, "intakeScopes": scopes,
+                                "renderScopeEnabled": render, "deployRuntime": True})
     got = dict(_named_containers(arm, params))
     assert set(got) == {"textvideo-api", "long-video-worker", "long-video-settlement", "long-video-assembly"}
     assert got["textvideo-api"] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": scopes}
@@ -631,14 +695,40 @@ def test_v501_each_container_gets_exactly_its_own_intake_values(paused, hard, ex
 @pytest.mark.parametrize("scopes", ["", "long-video-quotes"])
 def test_v44_api_container_gets_exactly_its_intake_values(paused, hard, expect_pause, scopes):
     arm = _compiled("v44-pilot-api.bicep")
-    got = _named_containers(arm, {"intakePaused": paused, "intakeHardStop": hard, "intakeScopes": scopes})
+    got = _named_containers(arm, _v501_params(arm, {"intakePaused": paused, "intakeHardStop": hard,
+                                                    "intakeScopes": scopes}))
     assert len(got) == 1
     assert got[0][1] == {"STUDIO_INTAKE_PAUSED": expect_pause, "STUDIO_INTAKE_SCOPES": scopes}
     assert "renderScopeEnabled" not in arm["parameters"]  # the API stack has no worker
 
 
 def test_arm_evaluator_rejects_what_it_does_not_understand():
+    ev = _Arm({"parameters": {}, "variables": {}}, {})
     with pytest.raises(AssertionError):
-        _Arm({"parameters": {}, "variables": {}}, {}).value("[toUpper('x')]")
-    assert _Arm({"parameters": {}, "variables": {}}, {}).value("[if(equals('a', 'a'), 'it''s', 'no')]") == "it's"
+        ev.value("[pickZones('x')]")
+    with pytest.raises(AssertionError):
+        ev.value("[concat(createArray(), reference('x'))]")  # cannot hide entries
+    with pytest.raises(AssertionError):
+        ev.value("[if(reference('x').on, 'a', 'b')]")
+    assert ev.value("[if(equals('a', 'a'), 'it''s', 'no')]") == "it's"
+    assert ev.value("[equals(true(), 1)]") is False
+    assert ev.value("[concat(createArray(createObject('name', 'A', 'value', 'b')), createArray())]") == [
+        {"name": "A", "value": "b"}]
 
+
+
+def test_dev_quote_smoke_runs_real_permit_issuance_through_the_gate():
+    # Pre-review Low (5.2.1): test 51 stubs permit issuance, so keep one CI path
+    # where the real middleware issues the Dev permit and the R2-L1 gate accepts it.
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+    repo = Path(__file__).resolve().parents[2]
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("STUDIO_", "ENABLE_", "V501_", "V50_"))}
+    env["PYTHONPATH"] = str(repo / "backend")
+    out = subprocess.run([sys.executable, str(repo / "scripts" / "v501_dev_quote_smoke.py")],
+                         capture_output=True, text=True, timeout=300, env=env, cwd=repo)
+    assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-2000:]
+    assert out.stdout.strip().splitlines()[-1].startswith("PASS: 56 real API HTTP assertions"), out.stdout[-500:]

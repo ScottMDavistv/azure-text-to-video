@@ -573,6 +573,7 @@ def test_admission_rechecks_owner_and_intake(world, revoke):
     ("true", "long-video-render", True),                       # Release 5.2.1 render scope
     ("true", "long-video-quotes,long-video-render", True),
     ("yes", "long-video-render", True),                        # any non-"false", non-"all" is paused
+    ("", "long-video-render", True),                           # empty is paused too (was closed in 5.2.0)
     ("true", "", False), ("true", "long-video-quotes", False),  # the API scope never admits a shot
     ("all", "long-video-render", False),                       # the hard stop ignores every scope
     ("true", "long-video-render,long-video-render", False),    # malformed opens nothing
@@ -623,7 +624,12 @@ def test_render_scope_is_rechecked_before_every_shot(world):
 def test_worker_intake_open_matrix():
     ok = {"STUDIO_INTAKE_PAUSED": "true", "STUDIO_INTAKE_SCOPES": "long-video-render"}
     assert hosted.intake_open(ok) is True
-    assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false"}) is True  # unchanged from 5.2.0
+    assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false"}) is True  # as in 5.2.0
+    # Changed from 5.2.0 (fails closed): Dev quote mode never admits a worker
+    # shot, even with intake fully open. No template gives the jobs that flag.
+    for dev in ("true", "1"):
+        assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "ENABLE_V501_DEV_QUOTE_ONLY": dev}) is False
+    assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "ENABLE_V501_DEV_QUOTE_ONLY": "false"}) is True
     assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "STUDIO_INTAKE_SCOPES": ""}) is True
     assert hosted.intake_open({}) is False
     assert hosted.intake_open({**ok, "STUDIO_INTAKE_PAUSED": "all"}) is False
