@@ -9,7 +9,8 @@ import './LongVideoStudio.css'
 
 type EditableShot = DraftShot & { id: number }
 // Event-time clock for the stop controls (never called while rendering).
-const eventTime = () => Date.now()
+// A monotonic clock, so a wall-clock change can't shorten the settle window.
+const eventTime = () => performance.now()
 const QUOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const usd = (amount: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
 
@@ -213,9 +214,11 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     const task = new AbortController()
     try {
       const result = await stopStatus(quoteId, task.signal)
-      const read = stopStatusRead(locks, quoteId, result.state, eventTime())
+      // One clock reading decides both the notice and the lock.
+      const now = eventTime()
+      const read = stopStatusRead(locks, quoteId, result.state, now)
       const resolved = read.resolved
-      setLocks(current => stopStatusRead(current, quoteId, result.state, eventTime()).locks)
+      setLocks(current => stopStatusRead(current, quoteId, result.state, now).locks)
       setStopNotice({ quote: quoteId, text: resolved ? stopNotice(result)
         : 'No stop is recorded yet, but the earlier attempt may still land. Check again in a minute.' })
     } catch {

@@ -147,12 +147,14 @@ export function stopNotice(result) {
   const tail = ' A shot that had already passed the stop check may still be submitted; any charge is settled from Fal\'s records.'
   return result.state === 'cancelled'
     ? `Plan stopped. No new shots will be claimed. Released unused budget: ${(result.released_cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })}.` + tail
-    : 'Stop recorded. No new shots will be claimed.' + tail + ' Unused budget is released when the stop completes.'
+    : 'Stop recorded. No new shots will be claimed.' + tail + ' Any unused budget is shown once the stop completes; use “Check stop status”.'
 }
 
-// An unconfirmed stop may still land for up to a minute (the API's own cancel
-// window), so a "not stopped" read inside that minute keeps the lock.
-export const STOP_SETTLE_MS = 60_000
+// An unconfirmed stop may still land for up to about a minute (the API's own
+// 55 s cancel deadline starts after its owner lookup, and a write sent just
+// before it can commit just after), so a "not stopped" read keeps the lock for
+// 90 s after the unconfirmed attempt ended.
+export const STOP_SETTLE_MS = 90_000
 
 // Per-quote locks for unconfirmed stops, as an immutable map of quote ID to
 // the time the unconfirmed attempt ended. The component is keyed by account and
