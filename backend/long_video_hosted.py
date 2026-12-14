@@ -111,20 +111,38 @@ class RoleConfig:
     not_after: datetime | None
     approved_cents: int | None
     drain: bool = False
+    # Release 5.2.2: the table read for owner checks. None means jobs_table
+    # itself (5.2.1); otherwise jobs_table is the separate long-video ledger and
+    # this is AZURE_JOBS_TABLE, which the role only reads.
+    owner_table: str | None = None
 
     @property
     def target(self):
         return f"https://{self.account}.blob.core.windows.net/{self.container}"
 
 
+LEDGER_TABLE_ENV = "V52_LONG_VIDEO_LEDGER_TABLE"
+
+
 def _storage(env):
+    """(account, ledger, sources, container, client_id, owner_table).
+
+    Without V52_LONG_VIDEO_LEDGER_TABLE the ledger is AZURE_JOBS_TABLE and
+    owner_table is None (5.2.1). With it, every long-video row goes to that
+    table and AZURE_JOBS_TABLE is only read for owner checks. All three tables
+    must differ (Azure table names are case-insensitive).
+    """
     account, jobs, sources = (env.get(k, "") for k in (
         "AZURE_STORAGE_ACCOUNT", "AZURE_JOBS_TABLE", "V50_LONG_VIDEO_SOURCE_TABLE"))
     container, client_id = env.get("V50_LONG_VIDEO_CONTAINER", ""), env.get("AZURE_CLIENT_ID", "")
-    _need(_ACCOUNT.fullmatch(account) and _TABLE.fullmatch(jobs) and _TABLE.fullmatch(sources)
-          and jobs != sources and _CONTAINER.fullmatch(container) and "--" not in container
+    split = LEDGER_TABLE_ENV in env
+    ledger = env[LEDGER_TABLE_ENV] if split else jobs
+    names = [jobs, ledger, sources] if split else [jobs, sources]
+    _need(_ACCOUNT.fullmatch(account) and all(type(n) is str and _TABLE.fullmatch(n) for n in names)
+          and len({n.lower() for n in names}) == len(names)
+          and _CONTAINER.fullmatch(container) and "--" not in container
           and _uuid(client_id), "storage_configuration_invalid")
-    return account, jobs, sources, container, client_id
+    return account, ledger, sources, container, client_id, (jobs if split else None)
 
 
 def _binding(env):
@@ -156,7 +174,7 @@ def role_config(role, env=None, *, now=None):
                                          "ENABLE_PAID_FAL_WORKER")), "legacy_lane_enabled")
     _need(not any(k in env for k in _PROVIDER_KEY_ENV), "pasted_provider_key_refused")
     binding = _binding(env)
-    account, jobs, sources, container, client_id = _storage(env)
+    account, jobs, sources, container, client_id, owner_table = _storage(env)
     provider = env.get("V50_LONG_VIDEO_PROVIDER")
     not_after = approved = None
     if role == "assembly":
@@ -188,7 +206,7 @@ def role_config(role, env=None, *, now=None):
     drain = role == "worker" and env.get("V50_LONG_VIDEO_DRAIN") == "true"
     _need(drain or _off(env.get("V50_LONG_VIDEO_DRAIN")), "drain_flag_invalid")
     return RoleConfig(role, provider, binding, account, jobs, sources, container, client_id,
-                      not_after, approved, drain)
+                      not_after, approved, drain, owner_table)
 
 
 def export_settings(env=None):
@@ -373,6 +391,8 @@ def provider_binding(jobs, cfg, *, create):
 
 @contextmanager
 def open_tables(cfg):
+    """(ledger, sources, credential, owners). owners is the ledger itself unless
+    a separate ledger is configured; then it is the jobs table, read only."""
     from azure.identity import ManagedIdentityCredential
     from deadline_send import guarded_table_client
     endpoint = f"https://{cfg.account}.table.core.windows.net"
@@ -381,7 +401,12 @@ def open_tables(cfg):
                                   credential=credential) as jobs:
             with guarded_table_client(endpoint=endpoint, table_name=cfg.source_table,
                                       credential=credential) as sources:
-                yield jobs, sources, credential
+                if cfg.owner_table is None:
+                    yield jobs, sources, credential, jobs
+                    return
+                with guarded_table_client(endpoint=endpoint, table_name=cfg.owner_table,
+                                          credential=credential) as owners:
+                    yield jobs, sources, credential, owners
 
 
 @contextmanager

@@ -36,27 +36,40 @@ class _ManagedStream(StreamingResponse):
                 await run_in_threadpool(self.resources.close)
 
 
-def build_export_router(*, open_table, load_candidate, open_container, target, max_bytes):
+def build_export_router(*, open_table=None, load_candidate, open_container, target, max_bytes,
+                        open_tables=None):
     """Build but do not register a strict owner-only route.
 
     load_candidate(table, project_id, owner_id, quote_id) can only load from
     an authoritative server store, never from client request fields or Blob metadata.
     The composition root must prove that store and the authorization/network path.
+
+    Storage comes from exactly one of open_table (one table for owner checks and
+    the publication rows) or open_tables (Release 5.2.2: an (owner table, ledger
+    table) pair, so owner checks only read the jobs table).
     """
+    if (open_table is None) == (open_tables is None):
+        raise ValueError("exactly one of open_table or open_tables is required")
     router = APIRouter(prefix="/projects", tags=["long-video-export"])
+
+    def tables(resources):
+        if open_tables is not None:
+            return resources.enter_context(open_tables())
+        table = resources.enter_context(open_table())
+        return table, table
 
     def open_export(pid, qid, authorization, ranges, if_ranges):
         resources = ExitStack()
         try:
-            table = resources.enter_context(open_table())
-            owner_id = _owner(pid, authorization, table=table)
+            owners, table = tables(resources)
+            owner_id = _owner(pid, authorization, table=owners)
             candidate = load_candidate(table, pid, owner_id, qid)
             if (type(candidate) is not PublicationCandidate
                     or (candidate.project_id, candidate.owner_id, candidate.quote_id) != (pid, owner_id, qid)):
                 raise _problem(404, "export_unavailable")
 
             def owner_still_active(project, owner):
-                return (project, owner) == (pid, owner_id) and _owner(pid, authorization, table=table) == owner_id
+                return (project, owner) == (pid, owner_id) and _owner(pid, authorization, table=owners) == owner_id
 
             receipt = read_verified(table, candidate, target=target, active_owner=owner_still_active,
                                     max_bytes=max_bytes)
