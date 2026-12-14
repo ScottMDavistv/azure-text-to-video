@@ -315,8 +315,10 @@ class OwnerGateway:
         ChatGPT ed6f317 M4 and ed2dfea M8. The disconnect watch and ONE absolute
         deadline start before the export is opened and bound every step: the
         open, each read and each send. An open still running when the client
-        leaves or time runs out is aborted (its socket shut down) and abandoned;
-        a late answer is closed when it arrives. The answer's socket is shut down
+        leaves, time runs out or the task is cancelled is abandoned and aborted
+        where possible (a socket sending the request or awaiting the answer is
+        shut down; a connect or TLS handshake runs to its own 20 s timeout); a
+        late answer is closed when it arrives. The answer's socket is shut down
         from the event loop itself, never queued in the thread pool behind the
         read it has to interrupt; the rest of the close runs on its own thread.
         Interrupted exports are never logged as forwarded.
@@ -377,6 +379,14 @@ class OwnerGateway:
         handle = OpenHandle()
         response = None
         started = False
+        # Pre-review of 90773c4, L-e: any response start that went out (video or
+        # error), so a fallback 503 is never sent after one.
+        first_status = []
+
+        async def send_tracked(event):
+            if event.get("type") == "http.response.start":
+                first_status.append(event.get("status"))
+            await send(event)
         opener = getattr(self.upstream, "open_abortable", None)
 
         # Whoever finishes second closes a late answer: the opening thread when the
@@ -401,7 +411,9 @@ class OwnerGateway:
         try:
             try:
                 response = await bounded(opening, cancel=False)
-            except StreamInterrupted:
+            except (StreamInterrupted, asyncio.CancelledError):
+                # Also on cancellation (gateway shutdown; pre-review of 90773c4, L-c):
+                # the open is aborted and its late answer is still closed.
                 handle.abort()
                 with claim:
                     fate["abandoned"] = True
@@ -410,23 +422,23 @@ class OwnerGateway:
                     opening.add_done_callback(_close_late)
                 raise
             except UpstreamUnavailable:
-                await bounded(self._deny(send, 503, "Studio API unavailable; nothing was changed."))
+                await bounded(self._deny(send_tracked, 503, "Studio API unavailable; nothing was changed."))
                 return route.name, 503, "upstream-unavailable"
             except UpstreamUnexpected:
-                await bounded(self._deny(send, 502, "Unexpected Studio API response; held."))
+                await bounded(self._deny(send_tracked, 502, "Unexpected Studio API response; held."))
                 return route.name, 502, "upstream-unexpected"
             if response.status in DENIAL_STATUSES:
-                await bounded(self._deny(send, response.status, DENIAL_STATUSES[response.status],
+                await bounded(self._deny(send_tracked, response.status, DENIAL_STATUSES[response.status],
                                          authenticate=response.status == 401))
                 return route.name, response.status, "upstream-denied"
             accepted = self._video_headers(route, response)
             if (response.status != 200 or response.headers.get("transfer-encoding")
                     or response.headers.get("content-encoding") or "location" in response.headers
                     or accepted is None):
-                await bounded(self._deny(send, 502, "Unexpected Studio API response; held."))
+                await bounded(self._deny(send_tracked, 502, "Unexpected Studio API response; held."))
                 return route.name, 502, "upstream-unexpected"
             length, headers = accepted
-            await bounded(send({"type": "http.response.start", "status": 200, "headers": headers}))
+            await bounded(send_tracked({"type": "http.response.start", "status": 200, "headers": headers}))
             started = True
             total = 0
             while True:
@@ -447,7 +459,11 @@ class OwnerGateway:
             return route.name, 200, "forwarded"
         except StreamInterrupted as stopped:
             if started:
-                raise                      # headers went out: abort the connection
+                raise                      # video headers went out: abort the connection
+            if first_status:
+                # An error answer had already started: never send a second start;
+                # log what the client actually received.
+                return route.name, first_status[0], stopped.decision
             # Nothing was sent yet. A client that left gets nothing; one that is
             # still there gets a short 503 when time ran out.
             if stopped.decision == "stream-deadline" and not gone.is_set():

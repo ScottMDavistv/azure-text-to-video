@@ -411,3 +411,47 @@ def test_a_client_stalled_before_the_headers_is_cut_at_the_deadline(monkeypatch)
     leftovers, problems, elapsed = _run_with(g, _receiver(_request_then_wait_forever()), stalled_start)
     assert elapsed < 2.0 and log[-1]["decision"] == "stream-deadline" and response.closed.is_set()
     assert response.bytes_read == 0 and leftovers == [] and problems == []
+
+
+# ---- Pre-review of 90773c4: L-c (cancel while opening) and L-e (one start only) --
+
+def test_cancelling_the_request_while_the_export_opens_still_closes_the_late_answer():
+    response = SlowResponse(4 * CHUNK)
+    g, log = gateway(LateUpstream(response, 0.4), ON)
+    scope = {"type": "http", "method": "GET", "path": EXPORT, "raw_path": EXPORT.encode(), "query_string": b"",
+             "headers": [(b"authorization", ("Bearer " + make_token()).encode()), (b"content-length", b"0")]}
+
+    async def main():
+        async def recv():
+            await asyncio.Event().wait()
+
+        async def capture(_event):
+            pass
+
+        task = asyncio.ensure_future(g(scope, recv, capture))
+        await asyncio.sleep(0.1)
+        task.cancel()                                  # gateway shutting down mid-open
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(main())
+    assert response.closed.wait(2.0) and response.bytes_read == 0
+
+
+def test_a_deadline_during_an_error_answer_sends_no_second_start(monkeypatch):
+    monkeypatch.setattr(app, "LONG_VIDEO_STREAM_DEADLINE_S", 0.3)
+    denied = SlowResponse(10)
+    denied.status = 404
+    g, log = gateway(RecordingUpstream(denied), ON)
+    starts = []
+
+    async def stalled_body(event):
+        if event["type"] == "http.response.start":
+            starts.append(event["status"])
+        else:
+            await asyncio.Event().wait()                # the error body never drains
+
+    leftovers, problems, elapsed = _run_with(g, _receiver(_request_then_wait_forever()), stalled_body)
+    assert elapsed < 2.0 and starts == [404]
+    assert (log[-1]["status"], log[-1]["decision"]) == (404, "stream-deadline")
+    assert leftovers == [] and problems == []

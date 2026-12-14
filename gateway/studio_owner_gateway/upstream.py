@@ -76,7 +76,8 @@ class FixedUpstream:
 
     def open_abortable(self, path_and_query, bearer, accept, handle):
         """get(), with an OpenHandle the event loop can abort while this thread is
-        still connecting, sending or waiting for the answer (ChatGPT ed2dfea M8)."""
+        sending the request or waiting for the answer (ChatGPT ed2dfea M8). An
+        abort during connect or the TLS handshake takes effect at the next check."""
         if not path_and_query.startswith("/projects/"):
             raise UpstreamUnavailable("refusing non-project path")
         conn = self._factory()
@@ -135,8 +136,13 @@ class OpenHandle:
     """Lets the event loop abort an upstream open running in a worker thread.
 
     abort() never blocks: it marks the handle and shuts down the connection's
-    socket if one exists, which makes a blocked send or receive fail at once.
-    The worker thread checks the mark after connecting and after the answer.
+    socket if one exists, which makes a blocked send or receive (sending the
+    request, waiting for the answer) fail at once. It cannot interrupt the TCP
+    connect (no socket yet) or the TLS handshake (the socket is being wrapped):
+    those stay bounded by pins.UPSTREAM_TIMEOUT_SECONDS. The gateway does not
+    wait for them; it has already answered the client, and the worker thread
+    sees the mark at its next check (after the request, after the answer) and
+    closes everything (pre-review of 90773c4, L-d).
     """
 
     def __init__(self):

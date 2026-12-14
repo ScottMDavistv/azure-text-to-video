@@ -246,6 +246,11 @@ def _storage_binding():
         raise _problem(503, "reservation_storage_unavailable") from None
 
 
+def _binding_kw():
+    binding = _storage_binding()
+    return {} if binding is None else {"storage_binding": binding}
+
+
 def _same_table(a, b):
     # Azure table names are case-insensitive.
     return a.lower() == b.lower()
@@ -335,7 +340,9 @@ def _mint(project_id, authorization, body, *, permit=None):
             quote = make_quote(body, project_id=project_id, owner_id=owner_id,
                                limits=_limits(), now=datetime.now(timezone.utc), **_model_quote_flags(permit))
             _reservation_gate(write=True, scope_action="mint", **gate)
-            persist_quote(ledger, quote, storage_binding=_storage_binding())
+            binding = _storage_binding()
+            # Outside pilot mode the call is exactly 5.2.1's.
+            persist_quote(ledger, quote, **({} if binding is None else {"storage_binding": binding}))
     except PlanRejected as error:
         if str(error) in {"quote_binding_invalid", "quote_clock_invalid", "quote_policy_invalid"}:
             raise _problem(503, "quote_policy_unavailable") from None
@@ -370,7 +377,7 @@ def _approve(project_id, authorization, quote_id, digest, *, permit=None):
 
             return approve(ledger, project=project_id, owner=owner_id, quote_id=quote_id,
                            quote_digest=digest, limits=_limits(), reauthorize=reauthorize,
-                           quote_gate=quote_gate, storage_binding=_storage_binding())
+                           quote_gate=quote_gate, **_binding_kw())
     except AdmissionRejected as error:
         raise _admission_error(error) from None
     except AzureError:

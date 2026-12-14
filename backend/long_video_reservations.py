@@ -133,10 +133,23 @@ def _read_quote(table, project, owner, quote_id):
     return row
 
 
+# exact_reserved_snapshot(..., storage_binding=CHECKED_AT_ENTRY): an internal re-read
+# by a step whose entry point (approved_quote) already checked the stamp.
+CHECKED_AT_ENTRY = object()
+
+
 def _check_storage_binding(row, storage_binding):
     """Release 5.2.2 (ChatGPT ed2dfea, M7): in pilot mode the row must carry the
-    reader's own storage fingerprint; a copy in another table or account holds."""
-    if storage_binding is not None and row.get(BINDING_FIELD) != storage_binding:
+    reader's own storage fingerprint; a copy in another table or account holds.
+    A stamped (pilot) row is also refused by a reader outside pilot mode
+    (pre-review of 90773c4, L-a), so dropping the requirement cannot bypass it."""
+    if storage_binding is CHECKED_AT_ENTRY:
+        return
+    if storage_binding is None:
+        if BINDING_FIELD in row:
+            raise AdmissionRejected("storage_binding_mismatch")
+        return
+    if row.get(BINDING_FIELD) != storage_binding:
         raise AdmissionRejected("storage_binding_mismatch")
 
 
@@ -230,7 +243,7 @@ def read_status(table, *, project, owner, quote_id):
     return _receipt_from_pair(table, row, quote_id)
 
 
-def exact_reserved_snapshot(table, *, project, owner, quote_id, storage_binding=None):
+def exact_reserved_snapshot(table, *, project, owner, quote_id, storage_binding=CHECKED_AT_ENTRY):
     """Rebuild immutable ordered plan using its proved historical hold.
 
     Internal only. Not evidence of present owner authority, a current permit,

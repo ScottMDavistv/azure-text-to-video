@@ -199,3 +199,54 @@ def test_full_pilot_run_with_the_stamp_publishes_and_exports(pilot):
     url = f"/projects/{PROJECT}/long-video/quotes/{q['quote_id']}/export"
     full = w.client.get(url, headers=OWNER_H)
     assert full.status_code == 200 and sha256(full.content).hexdigest() == published["sha256"]
+
+
+# --------------------------------------------------------------------------
+# Pre-review of 90773c4: L-a (stamped quotes need pilot mode) and L-b (tests)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("role", ["worker", "settlement", "assembly"])
+def test_a_role_outside_pilot_mode_refuses_a_stamped_quote(pilot, role):
+    """ChatGPT's M7 copy, with the requirement also dropped on the job."""
+    w = pilot
+    approve(w)
+    w.jobs = w.jobs.restore(w.jobs.snapshot())
+    held = run_split(w, role, **{routes.LEDGER_TABLE_ENV: "LvLedgerOther01"})   # no requirement
+    assert (held["state"], held["reason"]) == ("held", "storage_binding_mismatch") and w.sends() == []
+
+
+def test_an_api_outside_pilot_mode_refuses_to_approve_a_stamped_quote(pilot, monkeypatch):
+    w = pilot
+    url = f"/projects/{PROJECT}/long-video/quotes"
+    q = w.client.post(url, json=plan(), headers=OWNER_H).json()
+    monkeypatch.delenv(REQUIRE_SPLIT_ENV)
+    ok = w.client.post(f"{url}/{q['quote_id']}/approve", json={"quote_digest": q["quote_digest"]}, headers=OWNER_H)
+    assert ok.status_code == 503 and ok.json()["detail"]["code"] == "storage_binding_mismatch"
+
+
+def test_the_pilot_preview_refuses_an_invalid_storage_account(pilot, monkeypatch):
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "Bad-Account")
+    r = pilot.client.post(f"/projects/{PROJECT}/long-video/quote", json=plan(), headers=OWNER_H)
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "reservation_storage_unavailable"
+
+
+def test_the_preview_refuses_a_blank_ledger_without_the_requirement(split, monkeypatch):
+    monkeypatch.delenv(REQUIRE_SPLIT_ENV, raising=False)
+    monkeypatch.setenv(routes.LEDGER_TABLE_ENV, "")
+    r = split.client.post(f"/projects/{PROJECT}/long-video/quote", json=plan(), headers=OWNER_H)
+    assert r.status_code == 503 and r.json()["detail"]["code"] == "reservation_storage_unavailable"
+
+
+@NEEDS_FFMPEG
+def test_the_export_refuses_a_published_video_stamped_for_other_storage(pilot, monkeypatch):
+    w = pilot
+    q = approve(w)
+    for role in ("worker", "settlement", "assembly"):
+        assert run_pilot(w, role)["state"] in ("shots_complete", "all_settled", "published")
+        restart(w)
+    url = f"/projects/{PROJECT}/long-video/quotes/{q['quote_id']}/export"
+    assert w.client.get(url, headers=OWNER_H).status_code == 200
+    reads = len(w.container.reads)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "stvrotheraccount")    # the API now names other storage
+    refused = w.client.get(url, headers=OWNER_H)
+    assert refused.status_code == 404 and len(w.container.reads) == reads
