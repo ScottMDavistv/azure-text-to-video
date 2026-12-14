@@ -60,7 +60,11 @@ MODEL_QUOTES = {
 LONG_VIDEO_MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/long-video/quotes\Z"), "lv-mint", 201),
     (re.compile(rf"/projects/(?P<project>{ID})/long-video/quotes/(?P<job>{ID})/approve\Z"), "lv-approve", 200),
+    # Release 5.2.1: the owner's cancel is the durable live stop (no body).
+    (re.compile(rf"/projects/(?P<project>{ID})/long-video/quotes/(?P<job>{ID})/cancel\Z"), "lv-cancel", 200),
 )
+NO_BODY = frozenset({"queue", "lv-cancel"})
+CANCEL_STATES = frozenset({"cancellation_requested", "cancelled"})
 STATES = frozenset({"draft", "created", "queued", "processing", "completed", "failed", "cancelled"})
 SIGNED_HEADERS = frozenset({
     b"authorization", b"origin", b"content-length", b"content-type",
@@ -289,8 +293,30 @@ def _digest_ok(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
 
 
+def _whole(n):
+    return type(n) is int and 0 <= n < 2**53
+
+
+def _long_video_cancel_receipt(spec, doc):
+    """The cancel answer carries no identity of its own; the gateway adds the
+    exact project and quote it relayed, and passes only checked fields."""
+    if (doc.get("state") not in CANCEL_STATES or not _whole(doc.get("released_cents"))
+            or not _whole(doc.get("released_seconds"))
+            or not (doc.get("released_shots") is None or _whole(doc.get("released_shots")))
+            or (doc["state"] == "cancelled") is (doc.get("released_shots") is None)
+            or doc.get("running_attempts_stopped") is not False
+            or doc.get("submission_authorized") is not False
+            or doc.get("automatic_retry_allowed") is not False):
+        raise ValueError("unexpected long-video cancel receipt")
+    fields = ("state", "released_cents", "released_seconds", "released_shots", "running_attempts_stopped",
+              "submission_authorized", "automatic_retry_allowed")
+    return {"project_id": spec.project, "quote_id": spec.job, **{k: doc[k] for k in fields}}
+
+
 def _long_video_receipt(spec, doc, sent):
     """Only allowlisted data leaves the owner-only boundary, never echoed prompts."""
+    if spec.name == "lv-cancel":
+        return _long_video_cancel_receipt(spec, doc)
     if (doc.get("project_id") != spec.project or not canonical_uuid(doc.get("quote_id"))
             or not _digest_ok(doc.get("quote_digest")) or doc.get("currency") != "USD"
             or doc.get("submission_authorized") is not False):
@@ -497,20 +523,20 @@ class DurableOwnerGateway(OwnerGateway):
             await self._deny(send, 400, "Invalid request length.")
             return spec.name, 400, "body-refused"
         length = None if raw_length is None else int(raw_length)
-        limit = {"queue": 0, "lv-mint": 256 * 1024, "lv-approve": 1024}.get(spec.name, MAX_INPUT)
+        limit = {"queue": 0, "lv-cancel": 0, "lv-mint": 256 * 1024, "lv-approve": 1024}.get(spec.name, MAX_INPUT)
         if length is not None and length > limit:
             await self._deny(send, 413, "Request too large.")
             return spec.name, 413, "body-refused"
         ctype = h.get(b"content-type", b"").lower()
-        if (spec.name == "queue" and ctype) or (spec.name != "queue" and
+        if (spec.name in NO_BODY and ctype) or (spec.name not in NO_BODY and
                 ctype not in {b"application/json", b"application/json; charset=utf-8"}):
             await self._deny(send, 422, "This Studio action has an invalid body type.")
             return spec.name, 422, "body-refused"
         try:
             body = await _read_body(receive, length, limit)
-            document = _json_object(body) if spec.name != "queue" else {}
+            document = _json_object(body) if spec.name not in NO_BODY else {}
             hosted = self.durable_mode == HOSTED_PAID
-            if spec.name != "queue" and not _payload_ok(spec.name, document, hosted=hosted):
+            if spec.name not in NO_BODY and not _payload_ok(spec.name, document, hosted=hosted):
                 raise ValueError("invalid Studio payload")
             paid_duration = document["duration_s"] if hosted and _paid_plan(document) else None
         except (ValueError, TimeoutError, RecursionError):

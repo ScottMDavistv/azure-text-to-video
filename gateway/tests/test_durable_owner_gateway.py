@@ -410,3 +410,59 @@ def test_51_quote_gateway_requires_exact_owner_origin_flag_and_receipt():
     h, _ = gateway(up, {**env, app.MODE_KEY: app.HOSTED_PAID, app.HOSTED_OWNER_KEY: OWNER})
     assert send_to_gateway(h, "POST", url, {**payload, "model_id": b})[0] == 422
     assert len(up.requests) == 4
+
+
+CANCEL_OK = {"state": "cancellation_requested", "released_cents": 300, "released_seconds": 30,
+             "released_shots": None, "running_attempts_stopped": False, "submission_authorized": False,
+             "automatic_retry_allowed": False}
+
+
+def test_521_owner_cancel_is_relayed_as_the_live_stop():
+    # Release 5.2.1 (ChatGPT Medium 1): Studio can reach the durable stop.
+    path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"
+    off = RecordingUpstream(response(200, CANCEL_OK))
+    g, _ = gateway(off)
+    assert send_to_gateway(g, "POST", path)[0] == 405 and not off.requests  # quotes flag off
+    env = {**MODE, "STUDIO_ENABLE_LONG_VIDEO_QUOTES": "true"}
+    up = RecordingUpstream(response(200, {**CANCEL_OK, "private_field": "x"}))
+    g, log = gateway(up, env)
+    assert send_to_gateway(g, "POST", path, origin=(b"origin", b"https://false.example"))[0] == 403
+    assert send_to_gateway(g, "POST", path, token=False)[0] == 401
+    assert send_to_gateway(g, "POST", path, {})[0] == 413          # no body allowed
+    assert send_to_gateway(g, "POST", path, headers=[(b"content-length", b"0"),
+                                                     (b"content-type", b"application/json")])[0] == 422
+    assert send_to_gateway(g, "POST", path, raw_body=b"x", headers=[(b"content-length", b"1")])[0] == 413
+    assert send_to_gateway(g, "PUT", path)[0] == 405
+    other = f"/projects/{JOB}/long-video/quotes/{JOB}/cancel"
+    assert send_to_gateway(g, "POST", other)[0] == 403              # another project
+    assert not up.requests
+    status, doc = send_to_gateway(g, "POST", path)
+    assert status == 200 and doc == {"project_id": PROJECT, "quote_id": JOB, **CANCEL_OK}
+    assert log[-1]["decision"] == "mutation-confirmed" and len(up.requests) == 1
+    done = {**CANCEL_OK, "state": "cancelled", "released_shots": 3}
+    up.response = response(200, done)
+    assert send_to_gateway(g, "POST", path) == (200, {"project_id": PROJECT, "quote_id": JOB, **done})
+    h, _ = gateway(RecordingUpstream(response(200, CANCEL_OK)),
+                   {**env, app.MODE_KEY: app.HOSTED_PAID, app.HOSTED_OWNER_KEY: OWNER})
+    assert send_to_gateway(h, "POST", path)[0] == 200
+
+
+@pytest.mark.parametrize("bad", [
+    {**CANCEL_OK, "state": "open"},
+    {**CANCEL_OK, "submission_authorized": True},
+    {**CANCEL_OK, "running_attempts_stopped": True},
+    {**CANCEL_OK, "automatic_retry_allowed": True},
+    {**CANCEL_OK, "released_cents": -1},
+    {**CANCEL_OK, "released_cents": True},
+    {**CANCEL_OK, "released_seconds": "30"},
+    {**CANCEL_OK, "released_shots": 2},                          # requested but already counted
+    {**CANCEL_OK, "state": "cancelled"},                         # released without a count
+    {k: v for k, v in CANCEL_OK.items() if k != "released_cents"},
+])
+def test_521_unexpected_cancel_answer_stays_unconfirmed(bad):
+    path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"
+    up = RecordingUpstream(response(200, bad))
+    g, log = gateway(up, {**MODE, "STUDIO_ENABLE_LONG_VIDEO_QUOTES": "true"})
+    status, detail = send_to_gateway(g, "POST", path)
+    assert status == 502 and "outcome unconfirmed" in detail["detail"]
+    assert log[-1]["decision"] == "mutation-outcome-unconfirmed"
