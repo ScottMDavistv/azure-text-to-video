@@ -605,3 +605,16 @@ def test_521_stop_status_is_owner_and_project_bound():
     assert send_to_gateway(g, "GET", path)[0] in {403, 404}
     assert send_to_gateway(g, "GET", f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel", token=False)[0] == 401
     assert not up.requests
+
+
+def test_521_adapter_and_handler_share_one_body_cap():
+    # ChatGPT 5.2.1 v3 Low: the adapter alone must refuse what the handler refuses.
+    u = app.DurableUpstream(connection_factory=lambda: pytest.fail("no connection may open"))
+    approve = f"/projects/{PROJECT}/long-video/quotes/{JOB}/approve"
+    with pytest.raises((UpstreamUnavailable, UpstreamUnexpected)):
+        u.mutate("POST", approve, "opaque", b"x" * (app.BODY_LIMITS["lv-approve"] + 1))
+    mint = f"/projects/{PROJECT}/long-video/quotes"
+    with pytest.raises((UpstreamUnavailable, UpstreamUnexpected)):
+        u.mutate("POST", mint, "opaque", b"x" * (app.BODY_LIMITS["lv-mint"] + 1))
+    with pytest.raises((UpstreamUnavailable, UpstreamUnexpected)):
+        u.mutate("POST", ROOT, "opaque", b"x" * (app.MAX_INPUT + 1))

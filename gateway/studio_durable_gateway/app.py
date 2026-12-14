@@ -74,6 +74,12 @@ LONG_VIDEO_MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/long-video/quotes/(?P<job>{ID})/cancel\Z"), "lv-cancel", 200),
 )
 NO_BODY = frozenset({"queue", "lv-cancel"})
+# One per-route body cap, enforced by the handler and the adapter alike.
+BODY_LIMITS = {"queue": 0, "lv-cancel": 0, "lv-mint": 256 * 1024, "lv-approve": 1024}
+
+
+def _body_limit(name):
+    return BODY_LIMITS.get(name, MAX_INPUT)
 CANCEL_STATES = frozenset({"cancellation_requested", "cancelled"})
 STATES = frozenset({"draft", "created", "queued", "processing", "completed", "failed", "cancelled"})
 SIGNED_HEADERS = frozenset({
@@ -238,7 +244,7 @@ class DurableUpstream(FixedUpstream):
         # ChatGPT 5.2.1 High: the adapter must accept exactly the shapes the
         # handler relays (long-video included) with the same no-body rule.
         spec = _mutation(method, path, long_video=True)
-        if (spec is None or len(body) > {"lv-mint": 256 * 1024}.get(spec.name, MAX_INPUT)
+        if (spec is None or len(body) > _body_limit(spec.name)
                 or (bool(body) != (spec.name not in NO_BODY))):
             raise UpstreamUnexpected("invalid mutation")
         headers = build_request_headers(bearer, "application/json")
@@ -569,7 +575,7 @@ class DurableOwnerGateway(OwnerGateway):
             await self._deny(send, 400, "Invalid request length.")
             return spec.name, 400, "body-refused"
         length = None if raw_length is None else int(raw_length)
-        limit = {"queue": 0, "lv-cancel": 0, "lv-mint": 256 * 1024, "lv-approve": 1024}.get(spec.name, MAX_INPUT)
+        limit = _body_limit(spec.name)
         if length is not None and length > limit:
             await self._deny(send, 413, "Request too large.")
             return spec.name, 413, "body-refused"

@@ -704,10 +704,10 @@ def test_owner_cancel_is_the_live_stop_for_a_running_worker(world, monkeypatch, 
 
 
 def test_stop_boundary_is_the_final_pre_send_check(world):
-    # ChatGPT 5.2.1 Medium: a cancel that lands after the worker's last check
-    # (immediately before the provider call) does not recall that one shot: it
-    # is sent and stays billable. No later shot is claimed, its hold is kept for
-    # settlement, and only untouched shots are released. Studio says so.
+    # ChatGPT 5.2.1 Medium: a cancel that lands after the worker's post-claim
+    # cancellation read does not recall that one shot: it may still be
+    # submitted, and any charge is decided by settlement. No later shot is
+    # claimed, its hold is kept, and only untouched shots are released.
     w = world
     approve(w)
     cfg = _cfg(w)

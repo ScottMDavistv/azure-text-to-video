@@ -16,10 +16,12 @@ malformed list neither opens nor closes anything there (as in 5.2.0).
 Stop routes (Release 5.2.1): the owner's long-video cancel is admitted in every
 intake state, the hard stop included, because it only stops work. It does write
 the finance ledger (cancel marker, audit, released holds), so "all" is not a
-ledger freeze; a storage migration needs its own freeze. The stop takes effect
-at the worker's final check immediately before each provider call: a shot that
-is already past that check (or already running) is still sent and billed, and
-its hold is kept for settlement. Only untouched shots are released.
+ledger freeze; a storage migration needs its own freeze. After the stop no new
+shot is claimed. The worker reads the cancellation after each claim, before its
+last ownership checks and the provider call; a shot that already passed that
+read may still be submitted, and any charge is decided by settlement (a refused
+or unconfirmed submit leaves an unconfirmed hold, not a proved charge). Its hold
+is kept for settlement; only untouched shots are released.
 
 Scopes:
 - long-video-quotes (API): the four long-video quote POST routes.

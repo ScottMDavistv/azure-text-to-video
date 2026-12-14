@@ -1,22 +1,15 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
-  type QuoteCancellation } from './longVideoDraft.mjs'
+  lockStop, stopConfirmed, stopNotice, stopStatusRead, type QuoteCancellation, type StopLocks } from './longVideoDraft.mjs'
 import { VideoApiError } from './secureJourney.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
 import './LongVideoStudio.css'
 
 type EditableShot = DraftShot & { id: number }
-// The stop takes effect before each provider call; a shot already being sent
-// or running is not recalled and is billed (ChatGPT 5.2.1 Medium).
-function stopMessage(result: QuoteCancellation) {
-  return result.state === 'cancelled'
-    ? `Plan stopped. ${usd(result.released_cents ?? 0)} of unused budget was released. ` +
-      'A shot that was already being sent or running still finishes and is billed.'
-    : 'Stop recorded. No new shots will start. A shot that was already being sent or running ' +
-      'still finishes and is billed; unused budget is released when it settles.'
-}
+// Event-time clock for the stop controls (never called while rendering).
+const eventTime = () => Date.now()
 const QUOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const usd = (amount: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
 
@@ -65,9 +58,11 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [stopArmed, setStopArmed] = useState(false)
   const armedAt = useRef(0)
   const [stopBusy, setStopBusy] = useState(false)
-  const [stopNotice, setStopNotice] = useState('')
-  // The quote whose stop is unconfirmed: Stop stays disabled for it until its status is read.
-  const [uncertainQuote, setUncertainQuote] = useState('')
+  // Each notice names the quote it was verified for and shows only while that
+  // quote is selected, so a stale or switched answer never reads as this quote's.
+  const [stopNoticeFor, setStopNotice] = useState<{ quote: string; text: string } | null>(null)
+  // Unconfirmed stops, per quote: Stop stays locked for each until its status is read.
+  const [locks, setLocks] = useState<StopLocks>({})
   const [billing, setBilling] = useState<StudioBilling>({})
 
   useEffect(() => {
@@ -180,43 +175,51 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
+  const selectedQuote = stopId.trim().toLowerCase()
+  const stopLocked = !!stopStatus && Object.hasOwn(locks, selectedQuote)
+
   async function stopPlan() {
-    const quoteId = stopId.trim().toLowerCase()
-    if (!stop || stopBusy || !QUOTE_ID.test(quoteId)) return
-    if (!stopArmed) { armedAt.current = Date.now(); setStopArmed(true); setStopNotice(''); return }
+    const quoteId = selectedQuote
+    // The lock is enforced here as well as on the button.
+    if (!stop || stopBusy || !QUOTE_ID.test(quoteId) || stopLocked) return
+    if (!stopArmed) { armedAt.current = eventTime(); setStopArmed(true); setStopNotice(null); return }
     // A fast double-tap must not arm and confirm in one gesture.
-    if (Date.now() - armedAt.current < 600) return
+    if (eventTime() - armedAt.current < 600) return
     setStopArmed(false)
     setStopBusy(true)
     const task = new AbortController()
     try {
       const result = await stop(quoteId, task.signal)
-      setUncertainQuote('')
-      setStopNotice(stopMessage(result))
+      setLocks(current => stopConfirmed(current, quoteId))
+      setStopNotice({ quote: quoteId, text: stopNotice(result) })
     } catch (cause) {
       const forbidden = cause instanceof VideoApiError && cause.status === 403
-      if (!forbidden) setUncertainQuote(quoteId)
-      setStopNotice(forbidden
+      if (!forbidden) {
+        const ended = eventTime()
+        setLocks(current => lockStop(current, quoteId, ended))
+      }
+      setStopNotice({ quote: quoteId, text: forbidden
         ? 'Only the project owner can stop this plan.'
-        : 'The stop was not confirmed. Use “Check stop status” before trying again.')
+        : 'The stop was not confirmed. Use “Check stop status” before trying again.' })
     } finally {
       setStopBusy(false)
     }
   }
 
   async function checkStop() {
-    const quoteId = stopId.trim().toLowerCase()
+    const quoteId = selectedQuote
     if (!stopStatus || stopBusy || !QUOTE_ID.test(quoteId)) return
     setStopBusy(true)
     const task = new AbortController()
     try {
       const result = await stopStatus(quoteId, task.signal)
-      if (uncertainQuote === quoteId) setUncertainQuote('')
-      setStopNotice(result.state === 'not_cancelled'
-        ? 'This plan is not stopped. Nothing was changed; you can try Stop rendering again.'
-        : stopMessage(result))
+      const read = stopStatusRead(locks, quoteId, result.state, eventTime())
+      const resolved = read.resolved
+      setLocks(current => stopStatusRead(current, quoteId, result.state, eventTime()).locks)
+      setStopNotice({ quote: quoteId, text: resolved ? stopNotice(result)
+        : 'No stop is recorded yet, but the earlier attempt may still land. Check again in a minute.' })
     } catch {
-      setStopNotice('Stop status is unavailable right now. Nothing was changed.')
+      setStopNotice({ quote: quoteId, text: 'Stop status is unavailable right now. Nothing was changed.' })
     } finally {
       setStopBusy(false)
     }
@@ -293,24 +296,23 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>
         {quote && approval === 'idle' && <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
         {quote && approval === 'reserved' && stop &&
-          <button type="button" onClick={() => { setStopId(quote.id); setStopArmed(false); setStopNotice('') }}>
+          <button type="button" onClick={() => { setStopId(quote.id); setStopArmed(false) }}>
             Stop this plan…</button>}
       </section> : null}
       {stop ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
         <h3 id="long-video-stop-heading">Stop an approved plan</h3>
-        <p>No new shots start after the stop. A shot already being sent or running still finishes and is billed; unused budget is released.</p>
+        <p>After the stop, no new shots are claimed. A shot that had already passed the stop check may still be submitted; any charge is settled from Fal’s records.</p>
         <label>Quote ID{' '}
           <input value={stopId} spellCheck={false} autoComplete="off" disabled={stopBusy}
             onChange={event => { setStopId(event.target.value); setStopArmed(false) }} />
         </label>{' '}
         <button type="button" className={stopArmed ? 'danger' : undefined} onClick={stopPlan}
-          disabled={stopBusy || (!!stopStatus && uncertainQuote === stopId.trim().toLowerCase()) ||
-            !QUOTE_ID.test(stopId.trim().toLowerCase())}>
+          disabled={stopBusy || stopLocked || !QUOTE_ID.test(selectedQuote)}>
           {stopBusy ? 'Stopping…' : stopArmed ? 'Confirm stop' : 'Stop rendering'}</button>
         {stopArmed && <button type="button" onClick={() => setStopArmed(false)}>Keep rendering</button>}
         {stopStatus && <button type="button" onClick={checkStop}
           disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>Check stop status</button>}
-        {stopNotice ? <p role="status">{stopNotice}</p> : null}
+        {stopNoticeFor && stopNoticeFor.quote === selectedQuote ? <p role="status">{stopNoticeFor.text}</p> : null}
       </section> : null}
       <StudioSpending {...billing} />
     </section>
