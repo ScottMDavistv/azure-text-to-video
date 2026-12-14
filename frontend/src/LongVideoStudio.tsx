@@ -1,12 +1,17 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
-  type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel } from './longVideoDraft.mjs'
+  type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
+  stopNotice, type QuoteCancellation } from './longVideoDraft.mjs'
 import { VideoApiError } from './secureJourney.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
 import './LongVideoStudio.css'
 
 type EditableShot = DraftShot & { id: number }
+// Event-time clock for the stop controls (never called while rendering).
+// Event-time clock for the stop controls (never called while rendering).
+const eventTime = () => performance.now()
+const QUOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const usd = (amount: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
 
 function previewProblem(cause: unknown) {
@@ -24,7 +29,7 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
-export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling }: {
+export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop, stopStatus }: {
   projectName: string
   estimate: (plan: DraftPlan, signal: AbortSignal) => Promise<DraftPreview>
   quoteConnection?: {
@@ -32,6 +37,9 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     approve: (quote: BoundQuote, signal: AbortSignal) => Promise<void>
     fixture: boolean
   }
+  // Release 5.2.1: the owner's stop, offered whatever the quote flags are.
+  stop?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
+  stopStatus?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
   onClose: () => void
   readBilling?: (signal: AbortSignal) => Promise<StudioBilling>
 }) {
@@ -46,6 +54,23 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [quote, setQuote] = useState<BoundQuote | null>(null)
   const [approval, setApproval] = useState<'idle' | 'busy' | 'reserved' | 'unknown'>('idle')
   const inFlight = useRef<AbortController | null>(null)
+  // Release 5.2.1: the owner's live stop. Two steps, so a stray tap can't stop a plan.
+  const [stopId, setStopId] = useState('')
+  const [stopArmed, setStopArmed] = useState(false)
+  const armedAt = useRef(0)
+  const [stopBusy, setStopBusy] = useState(false)
+  // Each notice names the quote it was verified for and shows only while that
+  // quote is selected, so a stale or switched answer never reads as this quote's.
+  const [stopNoticeFor, setStopNotice] = useState<{ quote: string; text: string } | null>(null)
+  // A repeated stop is safe (the API records it once and never releases money
+  // twice), so there is no lock; this only stops one gesture sending two writes.
+  // One synchronous slot for both stop and status, so a read can never overlap
+  // (and overwrite) a stop, and vice versa.
+  const stopInFlight = useRef(false)
+  const armedQuote = useRef('')
+  // The last stop the server confirmed, per quote: a later failed or stale read
+  // never replaces it (a recorded stop cannot be undone).
+  const [verifiedStops, setVerifiedStops] = useState<Record<string, string>>({})
   const [billing, setBilling] = useState<StudioBilling>({})
 
   useEffect(() => {
@@ -158,6 +183,74 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
+  const selectedQuote = stopId.trim().toLowerCase()
+  async function stopPlan() {
+    const quoteId = selectedQuote
+    if (!stop || stopBusy || stopInFlight.current || !QUOTE_ID.test(quoteId)) return
+    if (!stopArmed || armedQuote.current !== quoteId) {
+      armedAt.current = eventTime()
+      armedQuote.current = quoteId
+      setStopArmed(true)
+      setStopNotice(null)
+      return
+    }
+    // A fast double-tap must not arm and confirm in one gesture.
+    if (eventTime() - armedAt.current < 600) return
+    // Consume the confirmation and claim the slot synchronously, before any
+    // re-render, so two confirm events can never send two requests.
+    armedQuote.current = ''
+    stopInFlight.current = true
+    setStopArmed(false)
+    setStopBusy(true)
+    const task = new AbortController()
+    try {
+      const result = await stop(quoteId, task.signal)
+      const text = stopNotice(result)
+      setVerifiedStops(current => ({ ...current, [quoteId]: text }))
+      setStopNotice({ quote: quoteId, text })
+    } catch (cause) {
+      const forbidden = cause instanceof VideoApiError && cause.status === 403
+      setStopNotice({ quote: quoteId, text: forbidden
+        ? 'Only the project owner can stop this plan.'
+        : 'The stop was not confirmed and may still take effect. Use “Check stop status”; pressing Stop rendering again is safe and never releases money twice.' })
+    } finally {
+      stopInFlight.current = false
+      setStopBusy(false)
+    }
+  }
+
+  async function checkStop() {
+    const quoteId = selectedQuote
+    if (!stopStatus || stopBusy || stopInFlight.current || !QUOTE_ID.test(quoteId)) return
+    stopInFlight.current = true
+    setStopBusy(true)
+    const task = new AbortController()
+    try {
+      const result = await stopStatus(quoteId, task.signal)
+      if (result.state === 'not_cancelled' && Object.hasOwn(verifiedStops, quoteId)) {
+        // A recorded stop never reverts; keep the verified answer.
+        setStopNotice({ quote: quoteId, text: verifiedStops[quoteId] })
+      } else {
+        const text = stopNotice(result)
+        if (result.state !== 'not_cancelled') setVerifiedStops(current => ({ ...current, [quoteId]: text }))
+        setStopNotice({ quote: quoteId, text })
+      }
+    } catch {
+      setStopNotice({ quote: quoteId, text: Object.hasOwn(verifiedStops, quoteId)
+        ? verifiedStops[quoteId] + ' (Status refresh failed just now; the stop confirmed earlier still stands.)'
+        : 'Stop status is unavailable right now. If you pressed Stop earlier, it is not yet confirmed.' })
+    } finally {
+      stopInFlight.current = false
+      setStopBusy(false)
+    }
+  }
+
+  // ChatGPT 5.2.1 v5: a held Enter key auto-repeats; a repeat must never turn
+  // the arming press into the confirming one. A fresh press is required.
+  function ignoreRepeatedKeys(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+  }
+
   const duration = shots.reduce((total, shot) => total + shot.duration_s, 0)
   return <div className="dashboard long-video">
     <section className="panel full" aria-labelledby="long-video-heading">
@@ -228,6 +321,25 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         </time></p>
         <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>
         {quote && approval === 'idle' && <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
+        {quote && approval === 'reserved' && stop &&
+          <button type="button" onClick={() => { setStopId(quote.id); setStopArmed(false); armedQuote.current = '' }}>
+            Stop this plan…</button>}
+      </section> : null}
+      {stop ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
+        <h3 id="long-video-stop-heading">Stop an approved plan</h3>
+        <p>After the stop, no new shots are claimed. A shot that had already passed the stop check may still be submitted; any charge is settled from Fal’s records.</p>
+        <label>Quote ID{' '}
+          <input value={stopId} spellCheck={false} autoComplete="off" disabled={stopBusy}
+            onChange={event => { setStopId(event.target.value); setStopArmed(false); armedQuote.current = '' }} />
+        </label>{' '}
+        <button type="button" className={stopArmed ? 'danger' : undefined} onClick={stopPlan}
+          onKeyDown={ignoreRepeatedKeys}
+          disabled={stopBusy || !QUOTE_ID.test(selectedQuote)}>
+          {stopBusy ? 'Stopping…' : stopArmed ? 'Confirm stop' : 'Stop rendering'}</button>
+        {stopArmed && <button type="button" onClick={() => { setStopArmed(false); armedQuote.current = '' }}>Don’t send stop</button>}
+        {stopStatus && <button type="button" onClick={checkStop}
+          disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>Check stop status</button>}
+        {stopNoticeFor && stopNoticeFor.quote === selectedQuote ? <p role="status">{stopNoticeFor.text}</p> : null}
       </section> : null}
       <StudioSpending {...billing} />
     </section>

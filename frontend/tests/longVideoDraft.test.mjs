@@ -93,3 +93,90 @@ test('gate or transport failures cannot fabricate a quote or retry', async () =>
   await assert.rejects(api.longVideoPreview(project, plan))
   assert.equal(count, 1)
 })
+
+// Release 5.2.1: the owner's stop (cancel) is one POST with no body, no retry,
+// and only a checked answer counts as confirmed.
+const quoteId = '6f0c1d2e-0000-4000-8000-0000000000b2'
+// Exactly the API's requested-phase answer (long_video_cancel._status): amounts are null.
+const cancelDoc = (over = {}) => ({ project_id: project, quote_id: quoteId, state: 'cancellation_requested',
+  released_cents: null, released_seconds: null, released_shots: null, running_attempts_stopped: false,
+  submission_authorized: false, automatic_retry_allowed: false, ...over })
+
+test('stop sends exactly one bodiless owner cancel and reads a checked answer', async () => {
+  const requests = []
+  const api = createVideoApi({
+    tokenProvider: async interactive => { assert.equal(interactive, false); return 'fixture-token' },
+    fetcher: async (path, options) => {
+      requests.push([path, options.method])
+      assert.equal(options.body, undefined)
+      assert.equal(options.headers['Content-Type'], undefined)
+      assert.equal(options.redirect, 'error')
+      return Response.json(cancelDoc())
+    },
+  })
+  assert.deepEqual(await api.longVideoCancel(project, quoteId),
+    { state: 'cancellation_requested', released_cents: null })
+  assert.deepEqual(requests, [['/projects/' + project + '/long-video/quotes/' + quoteId + '/cancel', 'POST']])
+  await assert.rejects(api.longVideoCancel(project, 'not-a-quote'))
+  await assert.rejects(api.longVideoCancel('not-a-project', quoteId))
+  assert.equal(requests.length, 1)
+})
+
+test('an unexpected or failed stop answer is never shown as confirmed', async () => {
+  for (const doc of [
+    cancelDoc({ state: 'open' }), cancelDoc({ quote_id: project }), cancelDoc({ project_id: quoteId }),
+    cancelDoc({ submission_authorized: true }), cancelDoc({ running_attempts_stopped: true }),
+    cancelDoc({ automatic_retry_allowed: true }), cancelDoc({ released_cents: 300 }),
+    cancelDoc({ released_shots: 1 }), cancelDoc({ state: 'cancelled' }),
+    cancelDoc({ state: 'cancelled', released_cents: -1, released_seconds: 0, released_shots: 0 }), {},
+  ]) {
+    const api = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: async () => Response.json(doc) })
+    await assert.rejects(api.longVideoCancel(project, quoteId))
+  }
+  const done = createVideoApi({ tokenProvider: async () => 'fixture',
+    fetcher: async () => Response.json(cancelDoc({ state: 'cancelled', released_cents: 300,
+      released_seconds: 30, released_shots: 3 })) })
+  assert.equal((await done.longVideoCancel(project, quoteId)).state, 'cancelled')
+  for (const status of [401, 403, 404, 405, 409, 503]) {
+    let count = 0
+    const api = createVideoApi({ tokenProvider: async () => 'fixture',
+      fetcher: async () => { count++; return Response.json({ detail: 'private fixture' }, { status }) } })
+    await assert.rejects(api.longVideoCancel(project, quoteId), error => error.status === status)
+    assert.equal(count, 1)
+  }
+})
+
+test('stop status is a read-only GET that also accepts not_cancelled', async () => {
+  const requests = []
+  const api = createVideoApi({
+    tokenProvider: async () => 'fixture',
+    fetcher: async (path, options) => {
+      requests.push([path, options.method ?? 'GET', options.body])
+      return Response.json(cancelDoc({ state: 'not_cancelled' }))
+    },
+  })
+  assert.equal((await api.longVideoStopStatus(project, quoteId)).state, 'not_cancelled')
+  assert.deepEqual(requests, [['/projects/' + project + '/long-video/quotes/' + quoteId + '/cancel', 'GET', undefined]])
+  // The write path never accepts not_cancelled as a stop.
+  const write = createVideoApi({ tokenProvider: async () => 'fixture',
+    fetcher: async () => Response.json(cancelDoc({ state: 'not_cancelled' })) })
+  await assert.rejects(write.longVideoCancel(project, quoteId))
+  for (const doc of [cancelDoc({ state: ['cancelled'] }), cancelDoc({ quote_id: project }), cancelDoc({ state: 'open' })]) {
+    const bad = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: async () => Response.json(doc) })
+    await assert.rejects(bad.longVideoStopStatus(project, quoteId))
+  }
+})
+
+test('stop wording never promises a recall, a charge or a release the receipt did not show', async () => {
+  const { stopNotice } = await import('../src/longVideoDraft.mjs')
+  const requested = stopNotice({ state: 'cancellation_requested', released_cents: null })
+  assert.match(requested, /No new shots will be claimed/)
+  assert.match(requested, /may still be submitted/)
+  assert.doesNotMatch(requested, /Released unused budget/)
+  assert.match(requested, /No unused budget release has been verified/)
+  assert.match(stopNotice({ state: 'cancelled', released_cents: 300 }), /\$3\.00/)
+  const none = stopNotice({ state: 'not_cancelled', released_cents: null })
+  assert.match(none, /as of this check/)
+  assert.match(none, /again is safe/)
+  assert.doesNotMatch(none, /Nothing was changed/)
+})

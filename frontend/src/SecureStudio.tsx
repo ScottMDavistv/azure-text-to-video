@@ -791,6 +791,8 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         approve: (quote, signal) => api.longVideoApprove(projectId, quote, signal),
         fixture: import.meta.env.VITE_ENABLE_LONG_VIDEO_FIXTURE_MODEL === 'true',
       } : undefined}
+      stop={(quoteId, signal) => api.longVideoCancel(projectId, quoteId, signal)}
+      stopStatus={(quoteId, signal) => api.longVideoStopStatus(projectId, quoteId, signal)}
       onClose={() => setDraftProject(null)} />
   )
 

@@ -28,6 +28,7 @@ from uuid import UUID
 from azure.core import MatchConditions
 from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFoundError
 
+from intake_scope import RENDER_SCOPE, intake_scope_allows
 from long_video_reservations import AdmissionRejected, exact_reserved_snapshot, valid_digest
 
 
@@ -276,8 +277,10 @@ def owner_active(table, project_id, owner_id):
 
 
 def intake_open(env=None):
-    env = os.environ if env is None else env
-    return env.get("STUDIO_INTAKE_PAUSED") == "false"
+    """Worker admission: intake fully open ("false"), or paused (not the "all"
+    hard stop) with the long-video-render scope named (Release 5.2.1). Unset,
+    "all", a malformed scope list or Dev quote mode keep admission closed."""
+    return intake_scope_allows(RENDER_SCOPE, "admit", os.environ if env is None else env)
 
 
 def approved_quote(table, cfg):

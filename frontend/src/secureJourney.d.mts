@@ -1,5 +1,5 @@
 import type { StudioBilling } from './studioSpending.mjs'
-import type { BoundQuote, DraftPlan, DraftPreview } from './longVideoDraft.mjs'
+import type { BoundQuote, DraftPlan, DraftPreview, QuoteCancellation } from './longVideoDraft.mjs'
 
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; constructor(status: number, message: string) }
 export const PAID_ONE_CLIP_PROFILE: "wan26-single-5s-720p-v1"
@@ -47,6 +47,8 @@ export function createVideoApi(options: {
   longVideoPreview(projectId: string, plan: DraftPlan, signal?: AbortSignal): Promise<DraftPreview>
   longVideoMint(projectId: string, plan: DraftPlan, signal?: AbortSignal): Promise<BoundQuote>
   longVideoApprove(projectId: string, quote: BoundQuote, signal?: AbortSignal): Promise<void>
+  longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
+  longVideoStopStatus(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   projectLimits(projectId: string, signal?: AbortSignal): Promise<ProjectLimits>
   hostedProjectLimits(projectId: string, signal?: AbortSignal): Promise<HostedProjectLimits>
   myJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<JobHistory>

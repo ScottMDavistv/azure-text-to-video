@@ -361,3 +361,29 @@ def test_real_table_client_emits_one_release_batch_with_exact_conditions():
     parts = data.lower().split(b"content-type: application/http")[1:]
     assert len(parts) == 6 and sum(b"if-match:" in part for part in parts) == 4
     assert not any(b"if-match: *" in part for part in parts)
+
+
+@pytest.mark.parametrize("commits", [True, False])
+def test_second_stop_after_a_lost_ack_writes_at_most_once(monkeypatch, tmp_path, commits):
+    # 5.2.1: Studio lets the owner press Stop again after an unconfirmed stop.
+    # Whether or not the first batch committed, the second stop ends with
+    # exactly one release and never a second batch on top of a committed one.
+    table, q = world()
+    tx = table.submit_transaction
+
+    def wire(ops, **options):
+        if commits:
+            tx(ops, **options)
+        else:
+            emulate_dispatch(options)
+        raise ServiceResponseError("never echo private transport failure")
+
+    monkeypatch.setattr(table, "submit_transaction", wire)
+    with pytest.raises(cancellation.CancellationHeld, match="^original_cancel_write_unconfirmed$"):
+        cancel(table, q)
+    reopened = restore(table, tmp_path / "cancel-table.json")
+    again = cancel(reopened, q)
+    assert again["state"] == "cancelled" and again["released_cents"] == 300
+    assert len(reopened.calls) == (0 if commits else 1)   # no second batch over a committed one
+    assert finance(reopened) == (0, 0, 0, 0)
+    assert cancel(reopened, q) == again and len(reopened.calls) == (0 if commits else 1)

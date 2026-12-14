@@ -116,3 +116,37 @@ export function readQuoteReservation(value, projectId, quote) {
     throw new Error('The reservation did not match the approved model quote.')
   }
 }
+
+const CANCEL_STATES = new Set(['cancellation_requested', 'cancelled'])
+const wholeCount = n => Number.isSafeInteger(n) && n >= 0
+
+// Release 5.2.1: the owner's cancel is the durable stop for rendering. After it
+// no new shot is claimed; a shot that already passed the worker's cancellation
+// read may still be submitted, and any charge is decided by settlement.
+export function readQuoteCancellation(value, projectId, quoteId, { status = false } = {}) {
+  if (!projectIdValid(projectId) || !projectIdValid(quoteId) || value?.project_id !== projectId ||
+      value.quote_id !== quoteId || typeof value.state !== 'string' ||
+      !(CANCEL_STATES.has(value.state) || (status && value.state === 'not_cancelled')) ||
+      // Amounts are reported once released; while only requested, all are null.
+      !(value.state === 'cancelled'
+        ? [value.released_cents, value.released_seconds, value.released_shots].every(wholeCount)
+        : [value.released_cents, value.released_seconds, value.released_shots].every(n => n === null)) ||
+      value.running_attempts_stopped !== false || value.submission_authorized !== false ||
+      value.automatic_retry_allowed !== false) {
+    throw new Error('The stop was not confirmed. Check the plan before taking another action.')
+  }
+  return { state: value.state, released_cents: value.released_cents ?? null }
+}
+
+// ChatGPT 5.2.1 v3: what the stop can honestly promise. The worker reads the
+// cancellation before its last checks, so a shot that already passed that read
+// may still be submitted; any charge comes from settlement, not from Studio.
+export function stopNotice(result) {
+  if (result.state === 'not_cancelled') {
+    return 'No stop is recorded for this plan as of this check. If you pressed Stop earlier and it was not confirmed, it may still take effect; pressing Stop rendering again is safe.'
+  }
+  const tail = ' A shot that had already passed the stop check may still be submitted; any charge is settled from Fal\'s records.'
+  return result.state === 'cancelled'
+    ? `Plan stopped. No new shots will be claimed. Released unused budget: ${(result.released_cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })}.` + tail
+    : 'Stop recorded. No new shots will be claimed.' + tail + ' No unused budget release has been verified.'
+}

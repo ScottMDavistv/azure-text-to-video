@@ -42,7 +42,7 @@ param entraTenantId string
 param apiClientId string
 @description('Production intake stays closed unless a separate approval opens it for the test.')
 param intakePaused bool = true
-@description('Release 5.2 hard stop: STUDIO_INTAKE_PAUSED=all refuses every mutating API request and ignores every intake scope. Audited Admin reads still write access-audit rows; running jobs are not stopped.')
+@description('Release 5.2 hard stop: STUDIO_INTAKE_PAUSED=all refuses every mutating API request except the owner\'s long-video cancel (the 5.2.1 live stop, which writes finance rows to release holds), and ignores every intake scope. Not a ledger freeze. Audited Admin reads still write access-audit rows; running jobs are not stopped by it.')
 param intakeHardStop bool = false
 @description('Release 5.2 named intake scopes admitted while intake is paused. Empty opens nothing.')
 @allowed([
@@ -50,6 +50,8 @@ param intakeHardStop bool = false
   'long-video-quotes'
 ])
 param intakeScopes string = ''
+@description('Release 5.2.1: name the long-video-render scope on the worker job only, so it may admit new shots while intake is paused. The hard stop still refuses. Settlement and assembly never receive it.')
+param renderScopeEnabled bool = false
 @description('Enables the long-video API routes (quote, approval, cancel, export) in this stack only.')
 param longVideoApiEnabled bool = false
 @description('Role to arm for --run. none keeps every job at --check.')
@@ -536,6 +538,7 @@ resource jobs 'Microsoft.App/jobs@2024-03-01' = [for j in jobRoles: if (runtime)
             { name: 'ENABLE_V50_LONG_VIDEO_RESERVATIONS', value: flag }
             { name: 'ENABLE_V50_LONG_VIDEO_EXPORT', value: 'false' }
             { name: 'STUDIO_INTAKE_PAUSED', value: intakePausedValue }
+            { name: 'STUDIO_INTAKE_SCOPES', value: j.name == 'worker' && renderScopeEnabled ? 'long-video-render' : '' }
             { name: 'V50_LONG_VIDEO_PROJECT_ID', value: projectId }
             { name: 'V50_LONG_VIDEO_OWNER_ID', value: ownerId }
             { name: 'V50_LONG_VIDEO_QUOTE_ID', value: quoteId }
@@ -580,6 +583,7 @@ output requestedArmedRole string = runtime ? armedRole : 'not-applied'
 output requestedPaidSubmit bool = runtime && paidWorker
 output requestedIntakePaused bool = effectiveIntakePaused
 output requestedIntakeScopes string = intakeScopes
+output requestedRenderScope bool = runtime && renderScopeEnabled
 output jobsTable string = jobsTable
 output registryServer string = registryServer
 output storageAccount string = storageName

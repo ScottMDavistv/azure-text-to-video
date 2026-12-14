@@ -1,5 +1,5 @@
 import { readStudioBilling } from './studioSpending.mjs'
-import { makePreviewPlan, readBoundQuote, readDraftPreview, readQuoteReservation } from './longVideoDraft.mjs'
+import { makePreviewPlan, readBoundQuote, readDraftPreview, readQuoteCancellation, readQuoteReservation } from './longVideoDraft.mjs'
 
 // Entra-backed video API client. No token persistence or service credentials.
 // Caller must acquire a fresh delegated token for each request.
@@ -424,6 +424,22 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         method: 'POST', body: { quote_digest: quote.digest }, signal, interactive: false,
       })
       readQuoteReservation(data, id, quote)
+    },
+    async longVideoCancel(projectId, quoteId, signal) {
+      const id = validateProjectId(projectId)
+      const quote = validateProjectId(quoteId)
+      // No body: the gateway relays the owner's cancel only without one.
+      const data = await request('/projects/' + id + '/long-video/quotes/' + quote + '/cancel', {
+        method: 'POST', signal, interactive: false,
+      })
+      return readQuoteCancellation(data, id, quote)
+    },
+    // Read-only: resolves an uncertain stop without repeating the write.
+    async longVideoStopStatus(projectId, quoteId, signal) {
+      const id = validateProjectId(projectId)
+      const quote = validateProjectId(quoteId)
+      const data = await request('/projects/' + id + '/long-video/quotes/' + quote + '/cancel', { signal, interactive: false })
+      return readQuoteCancellation(data, id, quote, { status: true })
     },
     async projectLimits(projectId, signal) {
       const id = validateProjectId(projectId)

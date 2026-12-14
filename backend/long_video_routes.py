@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from api_access import dev_quote_mode_requested, dev_quote_request_permit, intake_scope_allows
+from intake_scope import DEV_QUOTE_FLAG
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
@@ -165,6 +166,11 @@ def _reservation_gate(*, write, permit=None, action=None, project=None, quote=No
     if not write:
         return
     paused = os.getenv("STUDIO_INTAKE_PAUSED")
+    # Release 5.2.1 (ChatGPT Medium 1): cancel is the durable live stop. It is
+    # admitted in every intake state, the hard stop included, outside Dev quote
+    # mode. Ownership is still checked inside the cancel itself.
+    if scope_action == "cancel" and permit is None and not dev_quote_mode_requested():
+        return
     # Release 5.2 (ChatGPT review Low 2): this gate stands on its own rather
     # than relying on the middleware. The hard stop refuses before any permit
     # is considered; Dev quote mode always needs its exact permit; otherwise
@@ -172,7 +178,12 @@ def _reservation_gate(*, write, permit=None, action=None, project=None, quote=No
     if paused == "all":
         raise _problem(503, "studio_intake_paused")
     if permit is not None or dev_quote_mode_requested():
-        if permit is None or not permit.permits(action, project, quote):
+        # ChatGPT re-review R2-L1: re-check what the middleware checked before it
+        # issued the permit (exact Dev flag, intake paused "true"), so a direct
+        # caller holding a passing permit cannot write with Dev mode off or with
+        # the pause unset or open.
+        if (permit is None or os.getenv(DEV_QUOTE_FLAG) != "true" or paused != "true"
+                or not permit.permits(action, project, quote)):
             raise _problem(503, "studio_intake_paused")
     elif paused != "false" and not intake_scope_allows("long-video-quotes", scope_action):
         raise _problem(503, "studio_intake_paused")
@@ -364,9 +375,13 @@ def _cancel(project_id, authorization, quote_id, *, write):
 
             scope = dict(project=project_id, owner=owner, quote_id=quote_id)
             if not write:
-                return read_cancellation(table, **scope, may_read=authorized)
-            return cancel_original(table, **scope, may_cancel=authorized,
-                                   deadline=datetime.now(timezone.utc) + timedelta(seconds=55))
+                result = read_cancellation(table, **scope, may_read=authorized)
+            else:
+                result = cancel_original(table, **scope, may_cancel=authorized,
+                                         deadline=datetime.now(timezone.utc) + timedelta(seconds=55))
+            # ChatGPT 5.2.1 Low: bind the answer to the exact project and quote,
+            # so a relay can require the pair it sent.
+            return {**result, "project_id": project_id, "quote_id": quote_id}
     except CancellationHeld as error:
         code = str(error)
         status = {"original_cancel_denied": 403, "original_cancel_contention": 409,

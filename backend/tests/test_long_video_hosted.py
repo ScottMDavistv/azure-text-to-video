@@ -569,6 +569,79 @@ def test_admission_rechecks_owner_and_intake(world, revoke):
     assert not any(k[1].startswith("long-active-attempt:") for k in w.jobs.rows)
 
 
+@pytest.mark.parametrize("pause,scopes,admits", [
+    ("true", "long-video-render", True),                       # Release 5.2.1 render scope
+    ("true", "long-video-quotes,long-video-render", True),
+    ("yes", "long-video-render", True),                        # any non-"false", non-"all" is paused
+    ("", "long-video-render", True),                           # empty is paused too (was closed in 5.2.0)
+    ("true", "", False), ("true", "long-video-quotes", False),  # the API scope never admits a shot
+    ("all", "long-video-render", False),                       # the hard stop ignores every scope
+    ("true", "long-video-render,long-video-render", False),    # malformed opens nothing
+    ("true", "long-video-render ", False), ("true", "Long-Video-Render", False),
+    (None, "long-video-render", False),                        # unset is never open
+])
+def test_worker_admission_follows_the_render_scope(world, pause, scopes, admits):
+    w = world
+    approve(w)
+    cfg = _cfg(w)
+    env = w.role_env("worker", STUDIO_INTAKE_SCOPES=scopes)
+    if pause is None:
+        env.pop("STUDIO_INTAKE_PAUSED")
+    else:
+        env["STUDIO_INTAKE_PAUSED"] = pause
+    out = worker.worker_step(cfg, w.jobs, w.sources, w.container, _provider(w), env=env)
+    if admits:
+        assert out["state"] == "submitted" and len(w.sends()) == 1
+    else:
+        assert out["reason"] == "admission_refused" and not w.sends()
+        assert not any(k[1].startswith("long-active-attempt:") for k in w.jobs.rows)
+
+
+def test_render_scope_is_rechecked_before_every_shot(world):
+    # Removing the scope (or setting the hard stop) between shots stops the
+    # next admission; accepted work is kept, nothing new is sent.
+    w = world
+    approve(w)
+    cfg = _cfg(w)
+    env = w.role_env("worker", STUDIO_INTAKE_PAUSED="true", STUDIO_INTAKE_SCOPES="long-video-render")
+    p = _provider(w)
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "submitted"
+    for _ in range(3):
+        if len(w.sends()) == 2:
+            break
+        worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)
+    sent = len(w.sends())
+    for stop in ({"STUDIO_INTAKE_SCOPES": ""}, {"STUDIO_INTAKE_PAUSED": "all"}):
+        held_env = {**env, **stop}
+        for _ in range(3):
+            out = worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=held_env)
+            if out.get("reason") == "admission_refused":
+                break
+        assert out.get("reason") == "admission_refused", out
+        assert len(w.sends()) == sent
+
+
+def test_worker_intake_open_matrix():
+    ok = {"STUDIO_INTAKE_PAUSED": "true", "STUDIO_INTAKE_SCOPES": "long-video-render"}
+    assert hosted.intake_open(ok) is True
+    assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false"}) is True  # as in 5.2.0
+    # Changed from 5.2.0 (fails closed): Dev quote mode never admits a worker
+    # shot, even with intake fully open. No template gives the jobs that flag.
+    for dev in ("true", "1"):
+        assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "ENABLE_V501_DEV_QUOTE_ONLY": dev}) is False
+    assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "ENABLE_V501_DEV_QUOTE_ONLY": "false"}) is True
+    # ChatGPT 5.2.1 Low: malformed scope lists cannot open paused intake; with
+    # intake fully open the list is not consulted (unchanged from 5.2.0).
+    for bad in ("long-video-render,long-video-render", "long-video-render ", "Long-Video-Render", "x", ","):
+        assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "true", "STUDIO_INTAKE_SCOPES": bad}) is False
+        assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "STUDIO_INTAKE_SCOPES": bad}) is True
+    assert hosted.intake_open({"STUDIO_INTAKE_PAUSED": "false", "STUDIO_INTAKE_SCOPES": ""}) is True
+    assert hosted.intake_open({}) is False
+    assert hosted.intake_open({**ok, "STUDIO_INTAKE_PAUSED": "all"}) is False
+    assert hosted.intake_open({**ok, "ENABLE_V501_DEV_QUOTE_ONLY": "true"}) is False
+    assert hosted.intake_open({**ok, "STUDIO_INTAKE_SCOPES": "long-video-quotes"}) is False
+
+
 @NEEDS_FFMPEG
 def test_cancel_after_two_shots_keeps_accepted_work_and_releases_only_unused(world):
     w = world
@@ -593,6 +666,129 @@ def test_cancel_after_two_shots_keeps_accepted_work_and_releases_only_unused(wor
     held = w.run("assembly")
     assert (held["state"], held["reason"]) == ("held", "plan_cancelled") and not [n for n in w.container.objects if n.endswith("final.mp4")]
     assert w.client.get(w.export_url(), headers=OWNER_H).status_code == 404
+
+
+@pytest.mark.parametrize("api_pause,api_scopes", [("all", ""), ("true", ""), ("true", "long-video-quotes")])
+def test_owner_cancel_is_the_live_stop_for_a_running_worker(world, monkeypatch, api_pause, api_scopes):
+    # ChatGPT 5.2.1 Medium 1: the running worker keeps its own environment
+    # (render scope still named), yet the owner's cancel through the API, even
+    # under the hard stop, stops the next claim durably. Accepted work finishes.
+    w = world
+    approve(w)
+    cfg = _cfg(w)
+    env = w.role_env("worker", STUDIO_INTAKE_PAUSED="true", STUDIO_INTAKE_SCOPES="long-video-render")
+    p = _provider(w)
+    for _ in range(2):   # shot 1 submit + complete
+        worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "submitted"
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", api_pause)
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", api_scopes)
+    url = f"/projects/{PROJECT}/long-video/quotes/{w.quote['quote_id']}/cancel"
+    assert w.client.post(url, headers=OTHER_H).status_code == 403  # owner only
+    stop = w.client.post(url, headers=OWNER_H)
+    assert stop.status_code == 200, stop.text
+    assert stop.json()["state"] in {"cancellation_requested", "cancelled"}
+    # The answer is bound to the exact project and quote (ChatGPT 5.2.1 Low).
+    assert (stop.json()["project_id"], stop.json()["quote_id"]) == (PROJECT, w.quote["quote_id"])
+    status = w.client.get(url, headers=OWNER_H)       # the read-only status the Studio uses
+    assert status.status_code == 200 and status.json()["state"] == stop.json()["state"]
+    assert (status.json()["project_id"], status.json()["quote_id"]) == (PROJECT, w.quote["quote_id"])
+    # The worker's environment never changed: the stop is read from storage.
+    assert env["STUDIO_INTAKE_SCOPES"] == "long-video-render"
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "shot_completed"
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "cancelled"
+    assert len(w.sends()) == 2
+    for _ in range(3):
+        assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "cancelled"
+    assert len(w.sends()) == 2
+
+
+def test_stop_boundary_is_the_final_pre_send_check(world):
+    # ChatGPT 5.2.1 Medium: a cancel that lands after the worker's post-claim
+    # cancellation read does not recall that one shot: it may still be
+    # submitted, and any charge is decided by settlement. No later shot is
+    # claimed, its hold is kept, and only untouched shots are released.
+    w = world
+    approve(w)
+    cfg = _cfg(w)
+    env = w.role_env("worker", STUDIO_INTAKE_PAUSED="true", STUDIO_INTAKE_SCOPES="long-video-render")
+
+    class CancelDuringDispatch(providers.SyntheticShotProvider):
+        def submit(self, *args, **kwargs):
+            if not getattr(self, "done", False):
+                self.done = True
+                self.stop = cancellation.cancel_original(
+                    w.jobs, project=PROJECT, owner=OWNER, quote_id=w.quote["quote_id"],
+                    may_cancel=lambda *a: True, deadline=worker.utc_now() + timedelta(seconds=20))
+            return super().submit(*args, **kwargs)
+
+    p = CancelDuringDispatch(w.sources, clock=worker.utc_now)
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "submitted"
+    assert len(w.sends()) == 1                       # the dispatching shot went out
+    shots = len(w.quote["shots"])
+    assert p.stop["state"] in {"cancellation_requested", "cancelled"}
+    for _ in range(4):
+        out = worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)
+        if out["state"] == "cancelled":
+            break
+    assert out["state"] == "cancelled" and len(w.sends()) == 1
+    done = w.run("settlement")
+    assert done["state"] == "settled_after_cancellation" and done["settled"] == 1
+    assert shots > 1
+
+
+def test_repeated_or_racing_stop_is_recorded_once_and_releases_once(world):
+    # 5.2.1 (ChatGPT v4): Studio has no client lock because a repeated stop is
+    # safe. A second cancel, sequential or racing, writes nothing new and never
+    # releases money twice: every cancel conditions on the parent ETag.
+    w = world
+    approve(w)
+    url = f"/projects/{PROJECT}/long-video/quotes/{w.quote['quote_id']}/cancel"
+    first = w.client.post(url, headers=OWNER_H)
+    assert first.status_code == 200, first.text
+    after_first = money(w.jobs)
+    rows_after_first = len(w.jobs.rows)
+    again = w.client.post(url, headers=OWNER_H)
+    assert again.status_code == 200 and again.json() == first.json()
+    assert money(w.jobs) == after_first and len(w.jobs.rows) == rows_after_first
+
+
+def test_racing_stop_loses_on_an_etag_conflict_and_reports_the_winner(world):
+    w = world
+    approve(w)
+    quote = w.quote["quote_id"]
+    deadline = lambda: worker.utc_now() + timedelta(seconds=20)
+    calls = {"n": 0}
+
+    def slow_owner_check(*_args):
+        # Called before reading and again just before sending: let the other
+        # stop win in between, so this one's batch hits a changed ETag (the
+        # batch conditions the scope rows and the parent on what it read).
+        calls["n"] += 1
+        if calls["n"] == 2:
+            cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
+                                         may_cancel=lambda *a: True, deadline=deadline())
+        return True
+    before = money(w.jobs)
+    loser = cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
+                                         may_cancel=slow_owner_check, deadline=deadline())
+    winner = cancellation.read_cancellation(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
+                                            may_read=lambda *a: True)
+    # Checks: start and pre-send (the other stop lands there), then the retry after
+    # the ETag conflict, which finds the stop recorded (two more checks).
+    assert calls["n"] == 4 and loser == winner and winner["state"] == "cancelled"
+    released, seconds = winner["released_cents"], winner["released_seconds"]
+    spent, reserved, used, reserved_s = money(w.jobs)
+    # Exactly one release: reserved fell by exactly the reported amounts.
+    assert released > 0 and (spent, reserved, used, reserved_s) == (
+        before[0], before[1] - released, before[2], before[3] - seconds)
+    markers = [k for k in w.jobs.rows if k[1].startswith("long-original-cancellation:")]
+    assert len(markers) == 1
+    # Exactly one release: a third stop changes nothing either.
+    after = money(w.jobs)
+    cancellation.cancel_original(w.jobs, project=PROJECT, owner=OWNER, quote_id=quote,
+                                 may_cancel=lambda *a: True, deadline=deadline())
+    assert money(w.jobs) == after
 
 
 def test_missing_foreign_and_stale_settlement_evidence_hold(world):
@@ -966,6 +1162,12 @@ def test_51_same_price_model_requires_the_new_exact_approval_and_evidence(world,
         return DevQuotePermit("approve" if approve_path else "mint", PROJECT, OWNER, qid,
                               datetime.now(timezone.utc) + timedelta(minutes=5))
     monkeypatch.setattr(routes, "dev_quote_request_permit", permit)
+    # ChatGPT re-review R2-L1: the route gate trusts a Dev permit only in exact
+    # Dev quote mode with intake paused "true", as the middleware issues it.
+    import api_access
+    monkeypatch.setattr(api_access, "_dev_quote_permit", lambda request, **_k: permit(request))
+    monkeypatch.setenv("ENABLE_V501_DEV_QUOTE_ONLY", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
 
     a = w.client.post(prefix, json=a_body, headers=OWNER_H)
     b = w.client.post(prefix, json=b_body, headers=OWNER_H)

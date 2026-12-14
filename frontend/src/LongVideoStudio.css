@@ -6,3 +6,7 @@
 .long-video-shot-tools { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
 .long-video-shot-tools select { color: #f6faff; background: #0b172b; border: 1px solid #405370; border-radius: 6px; padding: 8px; }
 .long-video-preview { margin-top: 24px; border-top: 1px solid #405370; }
+
+/* Release 5.2.1: the owner's stop control. */
+.long-video .long-video-stop { margin-top: 1rem; }
+.long-video .long-video-stop button.danger { background: #b3261e; color: #fff; border-color: #b3261e; }
