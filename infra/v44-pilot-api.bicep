@@ -17,7 +17,7 @@ param apiImage string
 param entraTenantId string
 param apiClientId string
 param intakePaused bool = true
-@description('Release 5.2 hard stop: STUDIO_INTAKE_PAUSED=all refuses every write and ignores every intake scope.')
+@description('Release 5.2 hard stop: STUDIO_INTAKE_PAUSED=all refuses every mutating API request and ignores every intake scope. Audited Admin reads still write access-audit rows; running jobs are not stopped.')
 param intakeHardStop bool = false
 @description('Release 5.2 named intake scopes admitted while intake is paused. Empty opens nothing.')
 @allowed([

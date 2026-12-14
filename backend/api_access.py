@@ -73,8 +73,13 @@ def intake_paused():
 # Named intake scopes (Release 5.2). While intake is paused, STUDIO_INTAKE_SCOPES
 # may name capabilities whose exact write routes are still admitted; every other
 # mutation stays refused. STUDIO_INTAKE_PAUSED=all is the hard stop: it is
-# "paused" to every existing check and also ignores every scope. Anything other
-# than a comma-separated list of known, distinct scope names opens nothing.
+# "paused" to every existing check and also ignores every scope, so every
+# mutating API method (anything but GET, HEAD, OPTIONS) is refused. It is not a
+# storage write freeze: audited Admin reads still record their access-audit
+# row, and running jobs and reconciliation are not stopped. Only the exact
+# lower-case "all" is the hard stop; any other non-"false" value is "paused"
+# and still admits a validly configured scope. Anything other than a
+# comma-separated list of known, distinct scope names opens nothing.
 INTAKE_SCOPES_ENV = "STUDIO_INTAKE_SCOPES"
 INTAKE_HARD_STOP = "all"
 _SCOPE_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"

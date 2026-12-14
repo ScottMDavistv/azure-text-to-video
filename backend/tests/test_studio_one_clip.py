@@ -1174,3 +1174,25 @@ def test_worker_report_distinguishes_fal_submission_states(owner_app, clip, monk
         repeated = cli.run(*(args[k] for k in scope), enable_paid_run=True, deps=deps)
         assert repeated["fal_submission"] == "outcome_unknown" and repeated["phase"] == "submission_readback"
         assert len([x for x in wire.calls if x[0] == "POST"]) == 1
+
+
+@pytest.mark.parametrize("pause", ["true", "all"])
+def test_paused_and_hard_stop_refuse_writes_but_keep_admin_read_audit(admin_app, monkeypatch, pause):
+    # Release 5.2 (ChatGPT review of 72a3d9a, Medium 1): STUDIO_INTAKE_PAUSED=all
+    # refuses every mutating API request and every intake scope. It is not a
+    # storage write freeze: an audited Admin read (GET) still records its
+    # studio-admin-access row before releasing the prompt, by design.
+    a = admin_app
+    other = str(uuid4())
+    history_row(a, other, createdBy=a.other, durationSeconds=10, estimatedCents=100)
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", "long-video-quotes")
+    refused = a.http.post(f"/projects/{a.pid}/jobs", headers=a.headers, json={})
+    assert refused.status_code == 503 and refused.json() == {"detail": {"code": "studio_intake_paused"}}
+    quote = a.http.post(f"/projects/{a.pid}/long-video/quotes", headers=a.headers, json={})
+    assert (quote.status_code == 503) is (pause == "all")
+    before = [k for k in a.jobs.rows if k[0] == "studio-admin-access"]
+    opened = a.http.get(a.admin + "/jobs/" + other, headers=a.headers)
+    assert opened.status_code == 200 and opened.json()["prompt"] == "private fixture prompt"
+    after = [v for k, v in a.jobs.rows.items() if k[0] == "studio-admin-access"]
+    assert len(after) == len(before) + 1 and after[-1]["action"] == "open"
