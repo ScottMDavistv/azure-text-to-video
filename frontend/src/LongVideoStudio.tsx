@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
-  type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel } from './longVideoDraft.mjs'
+  type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
+  type QuoteCancellation } from './longVideoDraft.mjs'
 import { VideoApiError } from './secureJourney.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
 import './LongVideoStudio.css'
 
 type EditableShot = DraftShot & { id: number }
+const QUOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const usd = (amount: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
 
 function previewProblem(cause: unknown) {
@@ -30,6 +32,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   quoteConnection?: {
     mint: (plan: DraftPlan, signal: AbortSignal) => Promise<BoundQuote>
     approve: (quote: BoundQuote, signal: AbortSignal) => Promise<void>
+    stop?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
     fixture: boolean
   }
   onClose: () => void
@@ -46,6 +49,11 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [quote, setQuote] = useState<BoundQuote | null>(null)
   const [approval, setApproval] = useState<'idle' | 'busy' | 'reserved' | 'unknown'>('idle')
   const inFlight = useRef<AbortController | null>(null)
+  // Release 5.2.1: the owner's live stop. Two steps, so a stray tap can't stop a plan.
+  const [stopId, setStopId] = useState('')
+  const [stopArmed, setStopArmed] = useState(false)
+  const [stopBusy, setStopBusy] = useState(false)
+  const [stopNotice, setStopNotice] = useState('')
   const [billing, setBilling] = useState<StudioBilling>({})
 
   useEffect(() => {
@@ -158,6 +166,27 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
+  async function stopPlan() {
+    const quoteId = stopId.trim().toLowerCase()
+    if (!quoteConnection?.stop || stopBusy || !QUOTE_ID.test(quoteId)) return
+    if (!stopArmed) { setStopArmed(true); setStopNotice(''); return }
+    setStopArmed(false)
+    setStopBusy(true)
+    const task = new AbortController()
+    try {
+      const result = await quoteConnection.stop(quoteId, task.signal)
+      setStopNotice(result.state === 'cancelled'
+        ? `Plan stopped. ${usd(result.released_cents)} of unused budget was released.`
+        : 'Stop recorded. No new shots will start; shots already accepted will finish and are billed.')
+    } catch (cause) {
+      setStopNotice(cause instanceof VideoApiError && cause.status === 403
+        ? 'Only the project owner can stop this plan.'
+        : 'The stop was not confirmed. Check the plan before taking another action.')
+    } finally {
+      setStopBusy(false)
+    }
+  }
+
   const duration = shots.reduce((total, shot) => total + shot.duration_s, 0)
   return <div className="dashboard long-video">
     <section className="panel full" aria-labelledby="long-video-heading">
@@ -228,6 +257,22 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         </time></p>
         <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>
         {quote && approval === 'idle' && <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
+        {quote && approval === 'reserved' && quoteConnection?.stop &&
+          <button type="button" onClick={() => { setStopId(quote.id); setStopArmed(false); setStopNotice('') }}>
+            Stop this plan…</button>}
+      </section> : null}
+      {quoteConnection?.stop ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
+        <h3 id="long-video-stop-heading">Stop an approved plan</h3>
+        <p>New shots stop at once. Shots already accepted finish and are billed; unused budget is released.</p>
+        <label>Quote ID{' '}
+          <input value={stopId} spellCheck={false} autoComplete="off" disabled={stopBusy}
+            onChange={event => { setStopId(event.target.value); setStopArmed(false) }} />
+        </label>{' '}
+        <button type="button" className={stopArmed ? 'danger' : undefined} onClick={stopPlan}
+          disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>
+          {stopBusy ? 'Stopping…' : stopArmed ? 'Confirm stop' : 'Stop rendering'}</button>
+        {stopArmed && <button type="button" onClick={() => setStopArmed(false)}>Keep rendering</button>}
+        {stopNotice ? <p role="status">{stopNotice}</p> : null}
       </section> : null}
       <StudioSpending {...billing} />
     </section>

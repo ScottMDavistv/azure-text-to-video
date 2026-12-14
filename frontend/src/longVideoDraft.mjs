@@ -116,3 +116,21 @@ export function readQuoteReservation(value, projectId, quote) {
     throw new Error('The reservation did not match the approved model quote.')
   }
 }
+
+const CANCEL_STATES = new Set(['cancellation_requested', 'cancelled'])
+const wholeCount = n => Number.isSafeInteger(n) && n >= 0
+
+// Release 5.2.1: the owner's cancel is the durable stop for rendering. It
+// fences new shots; shots already accepted still finish and are billed.
+export function readQuoteCancellation(value, projectId, quoteId) {
+  if (!projectIdValid(projectId) || !projectIdValid(quoteId) || value?.project_id !== projectId ||
+      value.quote_id !== quoteId || !CANCEL_STATES.has(value.state) ||
+      !wholeCount(value.released_cents) || !wholeCount(value.released_seconds) ||
+      (value.state === 'cancelled' ? !wholeCount(value.released_shots) : value.released_shots !== null) ||
+      value.running_attempts_stopped !== false || value.submission_authorized !== false ||
+      value.automatic_retry_allowed !== false) {
+    throw new Error('The stop was not confirmed. Check the plan before taking another action.')
+  }
+  return { state: value.state, released_cents: value.released_cents }
+}
+
