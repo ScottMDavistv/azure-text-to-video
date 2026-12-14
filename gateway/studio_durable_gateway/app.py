@@ -94,9 +94,10 @@ def _mutation(method, path, *, long_video=False):
         match = pattern.fullmatch(path) if method == verb else None
         if match:
             return Mutation(name, match["project"], match.groupdict().get("job"), status)
-    if long_video and method == "POST":
+    if method == "POST":
         for pattern, name, status in LONG_VIDEO_MUTATIONS:
-            if match := pattern.fullmatch(path):
+            # The owner's stop stays reachable when quote flags are turned off.
+            if (long_video or name == "lv-cancel") and (match := pattern.fullmatch(path)):
                 return Mutation(name, match["project"], match.groupdict().get("job"), status)
     return None
 
@@ -300,10 +301,12 @@ def _whole(n):
 def _long_video_cancel_receipt(spec, doc):
     """The cancel answer carries no identity of its own; the gateway adds the
     exact project and quote it relayed, and passes only checked fields."""
-    if (doc.get("state") not in CANCEL_STATES or not _whole(doc.get("released_cents"))
-            or not _whole(doc.get("released_seconds"))
-            or not (doc.get("released_shots") is None or _whole(doc.get("released_shots")))
-            or (doc["state"] == "cancelled") is (doc.get("released_shots") is None)
+    released = [doc.get(k, 0) for k in ("released_cents", "released_seconds", "released_shots")]
+    # The API reports amounts only once released; while the cancel is only
+    # requested all three are null (long_video_cancel._status).
+    if (doc.get("state") not in CANCEL_STATES
+            or not (all(_whole(n) for n in released) if doc["state"] == "cancelled"
+                    else all(n is None for n in released))
             or doc.get("running_attempts_stopped") is not False
             or doc.get("submission_authorized") is not False
             or doc.get("automatic_retry_allowed") is not False):

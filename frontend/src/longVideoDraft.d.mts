@@ -13,7 +13,7 @@ export type BoundQuote = DraftPreview & { id: string; digest: string; model_id: 
 export function makePreviewPlan(sharedBrief: string, shots: readonly DraftShot[], model?: FalQuoteModel): DraftPlan
 export function readBoundQuote(value: unknown, projectId: string, plan: DraftPlan, now?: number): BoundQuote
 export function readQuoteReservation(value: unknown, projectId: string, quote: BoundQuote): void
-export type QuoteCancellation = { state: 'cancellation_requested' | 'cancelled'; released_cents: number }
+export type QuoteCancellation = { state: 'cancellation_requested' | 'cancelled'; released_cents: number | null }
 export function readQuoteCancellation(value: unknown, projectId: string, quoteId: string): QuoteCancellation
 export function pasteShotLines(value: string, availableSlots: number): DraftShot[]
 export function moveDraftShot<T extends DraftShot>(shots: T[], from: number, to: number): T[]

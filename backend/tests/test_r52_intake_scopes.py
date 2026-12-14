@@ -982,3 +982,73 @@ def test_stop_route_keeps_dev_quote_mode_unchanged(monkeypatch, web):
     _flags(monkeypatch)
     with pytest.raises(HTTPException):
         long_video_routes._reservation_gate(write=True, scope_action="cancel")
+
+
+
+@pytest.mark.parametrize("raw_path,path,query", [
+    (f"/projects/{P}/long-video/quotes/{Q}/%63ancel".encode(), f"/projects/{P}/long-video/quotes/{Q}/cancel", b""),
+    (f"//projects/{P}/long-video/quotes/{Q}/cancel".encode(), f"//projects/{P}/long-video/quotes/{Q}/cancel", b""),
+    (f"/projects/{P}/long-video/quotes/{Q}/approve".encode(), f"/projects/{P}/long-video/quotes/{Q}/cancel", b""),
+    (f"/projects/{P}/long-video/quotes/{Q}/cancel\n".encode(), f"/projects/{P}/long-video/quotes/{Q}/cancel\n", b""),
+])
+def test_stop_route_refuses_encoded_and_mismatched_paths(monkeypatch, raw_path, path, query):
+    # 5.2.1 review Low: lock what the manual probe showed (raw ASGI requests).
+    import asyncio
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "all")
+    reached = []
+
+    async def app(scope, receive, send):
+        reached.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"{}"})
+    mw = JobApiAuthMiddleware(app)
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(event):
+        sent.append(event)
+    scope = {"type": "http", "method": "POST", "path": path, "raw_path": raw_path, "query_string": query,
+             "headers": [], "scheme": "http", "server": ("t", 80), "client": ("c", 1), "root_path": "",
+             "http_version": "1.1"}
+    asyncio.run(mw(scope, receive, send))
+    assert not reached and sent[0]["status"] == 503
+
+
+def test_stop_admission_reaches_only_the_real_cancel_route(monkeypatch):
+    # Against the real app's routes: under the hard stop, the admitted path
+    # resolves to the long-video cancel endpoint and nothing else.
+    import main
+    from starlette.routing import Match
+    path = f"/projects/{P}/long-video/quotes/{Q}/cancel"
+    scope = {"type": "http", "method": "POST", "path": path, "root_path": ""}
+
+    def leaves(routes, seen=None):
+        seen = set() if seen is None else seen
+        for route in routes:
+            if id(route) in seen:
+                continue
+            seen.add(id(route))
+            inner = getattr(route, "original_router", None)
+            if inner is not None:
+                yield from leaves(inner.routes, seen)
+            elif hasattr(route, "endpoint"):
+                yield route
+    all_routes = list(leaves(main.app.router.routes))
+    assert len(all_routes) > 20  # the walk really found the app
+    full = [r for r in all_routes if r.matches(scope)[0] is Match.FULL]
+    assert [r.endpoint for r in full] == [long_video_routes.cancel_quote]
+
+
+def test_cancel_status_shapes_match_the_relay_checks():
+    # The gateway and Studio accept exactly these two shapes (review Medium).
+    import long_video_cancel
+    from types import SimpleNamespace
+    requested = long_video_cancel._status(SimpleNamespace(phase="requested", cents=None, seconds=None, bits=0))
+    assert requested == {"state": "cancellation_requested", "released_cents": None, "released_seconds": None,
+                         "released_shots": None, "running_attempts_stopped": False,
+                         "submission_authorized": False, "automatic_retry_allowed": False}
+    released = long_video_cancel._status(SimpleNamespace(phase="released", cents=300, seconds=30, bits=0b111))
+    assert (released["state"], released["released_cents"], released["released_seconds"],
+            released["released_shots"]) == ("cancelled", 300, 30, 3)

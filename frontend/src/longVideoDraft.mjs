@@ -125,12 +125,14 @@ const wholeCount = n => Number.isSafeInteger(n) && n >= 0
 export function readQuoteCancellation(value, projectId, quoteId) {
   if (!projectIdValid(projectId) || !projectIdValid(quoteId) || value?.project_id !== projectId ||
       value.quote_id !== quoteId || !CANCEL_STATES.has(value.state) ||
-      !wholeCount(value.released_cents) || !wholeCount(value.released_seconds) ||
-      (value.state === 'cancelled' ? !wholeCount(value.released_shots) : value.released_shots !== null) ||
+      // Amounts are reported once released; while only requested, all are null.
+      !(value.state === 'cancelled'
+        ? [value.released_cents, value.released_seconds, value.released_shots].every(wholeCount)
+        : [value.released_cents, value.released_seconds, value.released_shots].every(n => n === null)) ||
       value.running_attempts_stopped !== false || value.submission_authorized !== false ||
       value.automatic_retry_allowed !== false) {
     throw new Error('The stop was not confirmed. Check the plan before taking another action.')
   }
-  return { state: value.state, released_cents: value.released_cents }
+  return { state: value.state, released_cents: value.released_cents ?? null }
 }
 

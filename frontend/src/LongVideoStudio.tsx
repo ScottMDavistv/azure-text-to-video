@@ -26,15 +26,16 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
-export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling }: {
+export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop }: {
   projectName: string
   estimate: (plan: DraftPlan, signal: AbortSignal) => Promise<DraftPreview>
   quoteConnection?: {
     mint: (plan: DraftPlan, signal: AbortSignal) => Promise<BoundQuote>
     approve: (quote: BoundQuote, signal: AbortSignal) => Promise<void>
-    stop?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
     fixture: boolean
   }
+  // Release 5.2.1: the owner's stop, offered whatever the quote flags are.
+  stop?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
   onClose: () => void
   readBilling?: (signal: AbortSignal) => Promise<StudioBilling>
 }) {
@@ -52,6 +53,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   // Release 5.2.1: the owner's live stop. Two steps, so a stray tap can't stop a plan.
   const [stopId, setStopId] = useState('')
   const [stopArmed, setStopArmed] = useState(false)
+  const armedAt = useRef(0)
   const [stopBusy, setStopBusy] = useState(false)
   const [stopNotice, setStopNotice] = useState('')
   const [billing, setBilling] = useState<StudioBilling>({})
@@ -168,15 +170,17 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
 
   async function stopPlan() {
     const quoteId = stopId.trim().toLowerCase()
-    if (!quoteConnection?.stop || stopBusy || !QUOTE_ID.test(quoteId)) return
-    if (!stopArmed) { setStopArmed(true); setStopNotice(''); return }
+    if (!stop || stopBusy || !QUOTE_ID.test(quoteId)) return
+    if (!stopArmed) { armedAt.current = Date.now(); setStopArmed(true); setStopNotice(''); return }
+    // A fast double-tap must not arm and confirm in one gesture.
+    if (Date.now() - armedAt.current < 600) return
     setStopArmed(false)
     setStopBusy(true)
     const task = new AbortController()
     try {
-      const result = await quoteConnection.stop(quoteId, task.signal)
+      const result = await stop(quoteId, task.signal)
       setStopNotice(result.state === 'cancelled'
-        ? `Plan stopped. ${usd(result.released_cents)} of unused budget was released.`
+        ? `Plan stopped. ${usd(result.released_cents ?? 0)} of unused budget was released.`
         : 'Stop recorded. No new shots will start; shots already accepted will finish and are billed.')
     } catch (cause) {
       setStopNotice(cause instanceof VideoApiError && cause.status === 403
@@ -257,11 +261,11 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         </time></p>
         <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>
         {quote && approval === 'idle' && <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
-        {quote && approval === 'reserved' && quoteConnection?.stop &&
+        {quote && approval === 'reserved' && stop &&
           <button type="button" onClick={() => { setStopId(quote.id); setStopArmed(false); setStopNotice('') }}>
             Stop this plan…</button>}
       </section> : null}
-      {quoteConnection?.stop ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
+      {stop ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
         <h3 id="long-video-stop-heading">Stop an approved plan</h3>
         <p>New shots stop at once. Shots already accepted finish and are billed; unused budget is released.</p>
         <label>Quote ID{' '}

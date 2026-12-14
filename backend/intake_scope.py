@@ -3,7 +3,8 @@
 While intake is paused, STUDIO_INTAKE_SCOPES may name capabilities that are still
 admitted; everything else stays refused. STUDIO_INTAKE_PAUSED=all is the hard
 stop: it is "paused" to every existing check and also ignores every scope, so
-every mutating API method (anything but GET, HEAD, OPTIONS) is refused. It is not
+every mutating API method (anything but GET, HEAD, OPTIONS) is refused except the
+owner's long-video cancel (see Stop routes). It is not
 a storage write freeze: audited Admin reads still record their access-audit row,
 and running jobs and reconciliation are not stopped. Only the exact lower-case
 "all" is the hard stop; any other non-"false" value is "paused" and still admits
@@ -13,7 +14,9 @@ is fully open (exactly "false") the scope list is not consulted at all, so a
 malformed list neither opens nor closes anything there (as in 5.2.0).
 
 Stop routes (Release 5.2.1): the owner's long-video cancel is admitted in every
-intake state, the hard stop included, because it only stops work.
+intake state, the hard stop included, because it only stops work. It does write
+the finance ledger (cancel marker, audit, released holds), so "all" is not a
+ledger freeze; a storage migration needs its own freeze.
 
 Scopes:
 - long-video-quotes (API): the four long-video quote POST routes.

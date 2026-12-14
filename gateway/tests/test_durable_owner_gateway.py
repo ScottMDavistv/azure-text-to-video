@@ -412,7 +412,8 @@ def test_51_quote_gateway_requires_exact_owner_origin_flag_and_receipt():
     assert len(up.requests) == 4
 
 
-CANCEL_OK = {"state": "cancellation_requested", "released_cents": 300, "released_seconds": 30,
+# Exactly long_video_cancel._status for the requested phase: amounts are null.
+CANCEL_OK = {"state": "cancellation_requested", "released_cents": None, "released_seconds": None,
              "released_shots": None, "running_attempts_stopped": False, "submission_authorized": False,
              "automatic_retry_allowed": False}
 
@@ -420,9 +421,11 @@ CANCEL_OK = {"state": "cancellation_requested", "released_cents": 300, "released
 def test_521_owner_cancel_is_relayed_as_the_live_stop():
     # Release 5.2.1 (ChatGPT Medium 1): Studio can reach the durable stop.
     path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"
+    # The stop does not depend on the quote flag (review Low): relayed either way.
     off = RecordingUpstream(response(200, CANCEL_OK))
     g, _ = gateway(off)
-    assert send_to_gateway(g, "POST", path)[0] == 405 and not off.requests  # quotes flag off
+    assert send_to_gateway(g, "POST", path)[0] == 200 and len(off.requests) == 1
+    assert send_to_gateway(g, "POST", f"/projects/{PROJECT}/long-video/quotes")[0] == 405  # mint stays off
     env = {**MODE, "STUDIO_ENABLE_LONG_VIDEO_QUOTES": "true"}
     up = RecordingUpstream(response(200, {**CANCEL_OK, "private_field": "x"}))
     g, log = gateway(up, env)
@@ -439,7 +442,7 @@ def test_521_owner_cancel_is_relayed_as_the_live_stop():
     status, doc = send_to_gateway(g, "POST", path)
     assert status == 200 and doc == {"project_id": PROJECT, "quote_id": JOB, **CANCEL_OK}
     assert log[-1]["decision"] == "mutation-confirmed" and len(up.requests) == 1
-    done = {**CANCEL_OK, "state": "cancelled", "released_shots": 3}
+    done = {**CANCEL_OK, "state": "cancelled", "released_cents": 300, "released_seconds": 30, "released_shots": 3}
     up.response = response(200, done)
     assert send_to_gateway(g, "POST", path) == (200, {"project_id": PROJECT, "quote_id": JOB, **done})
     h, _ = gateway(RecordingUpstream(response(200, CANCEL_OK)),
@@ -452,12 +455,14 @@ def test_521_owner_cancel_is_relayed_as_the_live_stop():
     {**CANCEL_OK, "submission_authorized": True},
     {**CANCEL_OK, "running_attempts_stopped": True},
     {**CANCEL_OK, "automatic_retry_allowed": True},
-    {**CANCEL_OK, "released_cents": -1},
-    {**CANCEL_OK, "released_cents": True},
-    {**CANCEL_OK, "released_seconds": "30"},
-    {**CANCEL_OK, "released_shots": 2},                          # requested but already counted
-    {**CANCEL_OK, "state": "cancelled"},                         # released without a count
+    {**CANCEL_OK, "released_cents": 300},                       # requested but already counted
+    {**CANCEL_OK, "released_shots": 2},
+    {**CANCEL_OK, "state": "cancelled"},                         # released without amounts
+    {**CANCEL_OK, "state": "cancelled", "released_cents": -1, "released_seconds": 0, "released_shots": 0},
+    {**CANCEL_OK, "state": "cancelled", "released_cents": True, "released_seconds": 0, "released_shots": 0},
+    {**CANCEL_OK, "state": "cancelled", "released_cents": 0, "released_seconds": "0", "released_shots": 0},
     {k: v for k, v in CANCEL_OK.items() if k != "released_cents"},
+    {**CANCEL_OK, "state": "not_cancelled"},
 ])
 def test_521_unexpected_cancel_answer_stays_unconfirmed(bad):
     path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"
