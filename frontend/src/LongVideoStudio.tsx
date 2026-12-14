@@ -66,7 +66,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const armedAt = useRef(0)
   const [stopBusy, setStopBusy] = useState(false)
   const [stopNotice, setStopNotice] = useState('')
-  const [stopUncertain, setStopUncertain] = useState(false)
+  // The quote whose stop is unconfirmed: Stop stays disabled for it until its status is read.
+  const [uncertainQuote, setUncertainQuote] = useState('')
   const [billing, setBilling] = useState<StudioBilling>({})
 
   useEffect(() => {
@@ -190,11 +191,11 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     const task = new AbortController()
     try {
       const result = await stop(quoteId, task.signal)
-      setStopUncertain(false)
+      setUncertainQuote('')
       setStopNotice(stopMessage(result))
     } catch (cause) {
       const forbidden = cause instanceof VideoApiError && cause.status === 403
-      setStopUncertain(!forbidden)
+      if (!forbidden) setUncertainQuote(quoteId)
       setStopNotice(forbidden
         ? 'Only the project owner can stop this plan.'
         : 'The stop was not confirmed. Use “Check stop status” before trying again.')
@@ -210,7 +211,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     const task = new AbortController()
     try {
       const result = await stopStatus(quoteId, task.signal)
-      setStopUncertain(false)
+      if (uncertainQuote === quoteId) setUncertainQuote('')
       setStopNotice(result.state === 'not_cancelled'
         ? 'This plan is not stopped. Nothing was changed; you can try Stop rendering again.'
         : stopMessage(result))
@@ -300,10 +301,11 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         <p>No new shots start after the stop. A shot already being sent or running still finishes and is billed; unused budget is released.</p>
         <label>Quote ID{' '}
           <input value={stopId} spellCheck={false} autoComplete="off" disabled={stopBusy}
-            onChange={event => { setStopId(event.target.value); setStopArmed(false); setStopUncertain(false) }} />
+            onChange={event => { setStopId(event.target.value); setStopArmed(false) }} />
         </label>{' '}
         <button type="button" className={stopArmed ? 'danger' : undefined} onClick={stopPlan}
-          disabled={stopBusy || (stopUncertain && !!stopStatus) || !QUOTE_ID.test(stopId.trim().toLowerCase())}>
+          disabled={stopBusy || (!!stopStatus && uncertainQuote === stopId.trim().toLowerCase()) ||
+            !QUOTE_ID.test(stopId.trim().toLowerCase())}>
           {stopBusy ? 'Stopping…' : stopArmed ? 'Confirm stop' : 'Stop rendering'}</button>
         {stopArmed && <button type="button" onClick={() => setStopArmed(false)}>Keep rendering</button>}
         {stopStatus && <button type="button" onClick={checkStop}
