@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 @pytest.mark.parametrize(("cases", "expected"), [
     (["tests/test_owner_gateway.py", "tests/test_deploy_artifacts.py"], 328),
-    (["tests/test_durable_owner_gateway.py"], 91),  # 5.2.1: +14 owner-cancel relay cases
+    (["tests/test_durable_owner_gateway.py"], 110),  # 5.2.1: +33 owner stop, status read and real-adapter cases
     (["tests/test_hosted_owner_gateway.py"], 8),
 ], ids=["temporary-read-only", "durable-owner", "hosted-paid-owner"])
 def test_v43_studio_owner_gateway_cases_in_isolation(cases, expected):

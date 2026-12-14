@@ -5,6 +5,7 @@ enforces intake, ownership and synthetic dispatch. This gateway never starts
 the worker, follows a redirect, retries a mutation, or logs a request body.
 """
 import asyncio
+import contextvars
 from dataclasses import dataclass
 import http.client
 import json
@@ -41,6 +42,15 @@ PAID_LIMITS_ROUTE = routes.Route(
 BILLING_ROUTE = routes.Route(
     "studio-billing", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/studio-billing\Z"),
     True, "json", None)
+
+# Release 5.2.1 (ChatGPT Medium): the owner's read-only stop status, so an
+# uncertain stop can be resolved without repeating the write.
+CANCEL_STATUS_ROUTE = routes.Route(
+    "lv-cancel-status",
+    re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/quotes/(?P<quote>{routes.UUID_RE})/cancel\Z"),
+    True, "json", None)
+STATUS_STATES = frozenset({"not_cancelled", "cancellation_requested", "cancelled"})
+_STATUS_QUOTE = contextvars.ContextVar("lv_cancel_status_quote", default=None)
 
 MAX_INPUT = 16 * 1024
 MAX_CHUNKS = 64
@@ -225,8 +235,11 @@ class DurableUpstream(FixedUpstream):
     """Only the four mutation shapes, on the same single pinned TLS target."""
 
     def mutate(self, method, path, bearer, body):
-        spec = _mutation(method, path)
-        if spec is None or len(body) > MAX_INPUT or (bool(body) != (spec.name != "queue")):
+        # ChatGPT 5.2.1 High: the adapter must accept exactly the shapes the
+        # handler relays (long-video included) with the same no-body rule.
+        spec = _mutation(method, path, long_video=True)
+        if (spec is None or len(body) > {"lv-mint": 256 * 1024}.get(spec.name, MAX_INPUT)
+                or (bool(body) != (spec.name not in NO_BODY))):
             raise UpstreamUnexpected("invalid mutation")
         headers = build_request_headers(bearer, "application/json")
         trace = timeline.TRACE.get()
@@ -301,20 +314,30 @@ def _whole(n):
 def _long_video_cancel_receipt(spec, doc):
     """The cancel answer carries no identity of its own; the gateway adds the
     exact project and quote it relayed, and passes only checked fields."""
+    return _cancel_document(doc, spec.project, spec.job, CANCEL_STATES)
+
+
+def _cancel_document(doc, project, quote, states):
+    """Checked cancel answer (write receipt or status read). The API binds it
+    to the actual project and quote (ChatGPT 5.2.1 Low); both must equal the
+    exact pair relayed. Amounts are reported only once released; otherwise all
+    three are null (long_video_cancel._status). Anything else raises ValueError."""
+    if not isinstance(doc, dict):
+        raise ValueError("unexpected long-video cancel answer")
     missing = object()  # a missing key is neither null nor a count
     released = [doc.get(k, missing) for k in ("released_cents", "released_seconds", "released_shots")]
-    # The API reports amounts only once released; while the cancel is only
-    # requested all three are null (long_video_cancel._status).
-    if (doc.get("state") not in CANCEL_STATES
-            or not (all(_whole(n) for n in released) if doc["state"] == "cancelled"
+    state = doc.get("state")
+    if (type(state) is not str or state not in states
+            or doc.get("project_id") != project or doc.get("quote_id") != quote
+            or not (all(_whole(n) for n in released) if state == "cancelled"
                     else all(n is None for n in released))
             or doc.get("running_attempts_stopped") is not False
             or doc.get("submission_authorized") is not False
             or doc.get("automatic_retry_allowed") is not False):
-        raise ValueError("unexpected long-video cancel receipt")
+        raise ValueError("unexpected long-video cancel answer")
     fields = ("state", "released_cents", "released_seconds", "released_shots", "running_attempts_stopped",
               "submission_authorized", "automatic_retry_allowed")
-    return {"project_id": spec.project, "quote_id": spec.job, **{k: doc[k] for k in fields}}
+    return {"project_id": project, "quote_id": quote, **{k: doc[k] for k in fields}}
 
 
 def _long_video_receipt(spec, doc, sent):
@@ -390,12 +413,14 @@ class DurableOwnerGateway(OwnerGateway):
         self.billing_config = billing.settings(environ)
 
     def _match_read_route(self, method, path, query):
-        read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE)
+        read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE, CANCEL_STATUS_ROUTE)
         if self.billing_config is not None:
             read_routes += (BILLING_ROUTE,)
         return routes.match(method, path, query, read_routes=read_routes)
 
     async def _forward_json(self, send, route, response):
+        if route.name == CANCEL_STATUS_ROUTE.name:
+            return await self._forward_cancel_status(send, route, response)
         if route.name != BILLING_ROUTE.name:
             return await super()._forward_json(send, route, response)
         try:
@@ -411,6 +436,17 @@ class DurableOwnerGateway(OwnerGateway):
         except (ValueError, OSError, http.client.HTTPException, RecursionError):
             await self._deny(send, 502, "Billing unavailable.")
             return route.name, 502, "unverified-billing"
+        await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
+        return route.name, 200, "forwarded"
+
+    async def _forward_cancel_status(self, send, route, response):
+        quote = _STATUS_QUOTE.get()
+        try:
+            document = await asyncio.to_thread(_response_object, response)
+            answer = _cancel_document(document, self.binding.project_id, quote, STATUS_STATES)
+        except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
+            await self._deny(send, 502, "Stop status unavailable.")
+            return route.name, 502, "upstream-unexpected"
         await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
         return route.name, 200, "forwarded"
 
@@ -488,6 +524,12 @@ class DurableOwnerGateway(OwnerGateway):
                     or headers.get(b"sec-fetch-site", b"same-origin") != b"same-origin"):
                 await self._deny(send, 403, "Request must come from this Studio.")
                 return BILLING_ROUTE.name, 403, "origin-or-headers-refused"
+        if method == "GET" and isinstance(path, str) and (status := CANCEL_STATUS_ROUTE.pattern.fullmatch(path)):
+            token = _STATUS_QUOTE.set(status["quote"])
+            try:
+                return await super()._handle(scope, receive, send, method)
+            finally:
+                _STATUS_QUOTE.reset(token)
         if method == "GET" or not isinstance(path, str) or not routes.is_project_path(path):
             return await super()._handle(scope, receive, send, method)
         if self.durable_mode not in {SYNTHETIC, HOSTED_PAID}:
@@ -575,7 +617,8 @@ class DurableOwnerGateway(OwnerGateway):
                     trace["job"] = result["job_id"]
             else:
                 raise ValueError("unknown upstream outcome")
-        except (UpstreamUnavailable, UpstreamUnexpected, OSError, http.client.HTTPException, ValueError, RecursionError):
+        except (UpstreamUnavailable, UpstreamUnexpected, OSError, http.client.HTTPException, ValueError, RecursionError,
+                KeyError, TypeError):
             await self._deny(send, 502, "Action outcome unconfirmed. Check the existing job before doing anything else.")
             return spec.name, 502, "mutation-outcome-unconfirmed"
         finally:

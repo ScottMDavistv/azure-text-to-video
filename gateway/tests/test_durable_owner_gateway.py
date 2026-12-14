@@ -8,7 +8,7 @@ import pytest
 
 from studio_owner_gateway import pins, tokens
 from studio_owner_gateway.app import OwnerGateway
-from studio_owner_gateway.upstream import UpstreamUnavailable
+from studio_owner_gateway.upstream import UpstreamUnavailable, UpstreamUnexpected
 from studio_durable_gateway import app
 from test_owner_gateway import (
     OWNER, OTHER, PROJECT, JOB, FakeResponse, make_token, JWK,
@@ -413,7 +413,8 @@ def test_51_quote_gateway_requires_exact_owner_origin_flag_and_receipt():
 
 
 # Exactly long_video_cancel._status for the requested phase: amounts are null.
-CANCEL_OK = {"state": "cancellation_requested", "released_cents": None, "released_seconds": None,
+CANCEL_OK = {"project_id": PROJECT, "quote_id": JOB,
+             "state": "cancellation_requested", "released_cents": None, "released_seconds": None,
              "released_shots": None, "running_attempts_stopped": False, "submission_authorized": False,
              "automatic_retry_allowed": False}
 
@@ -440,11 +441,11 @@ def test_521_owner_cancel_is_relayed_as_the_live_stop():
     assert send_to_gateway(g, "POST", other)[0] == 403              # another project
     assert not up.requests
     status, doc = send_to_gateway(g, "POST", path)
-    assert status == 200 and doc == {"project_id": PROJECT, "quote_id": JOB, **CANCEL_OK}
+    assert status == 200 and doc == CANCEL_OK
     assert log[-1]["decision"] == "mutation-confirmed" and len(up.requests) == 1
     done = {**CANCEL_OK, "state": "cancelled", "released_cents": 300, "released_seconds": 30, "released_shots": 3}
     up.response = response(200, done)
-    assert send_to_gateway(g, "POST", path) == (200, {"project_id": PROJECT, "quote_id": JOB, **done})
+    assert send_to_gateway(g, "POST", path) == (200, done)
     h, _ = gateway(RecordingUpstream(response(200, CANCEL_OK)),
                    {**env, app.MODE_KEY: app.HOSTED_PAID, app.HOSTED_OWNER_KEY: OWNER})
     assert send_to_gateway(h, "POST", path)[0] == 200
@@ -463,6 +464,11 @@ def test_521_owner_cancel_is_relayed_as_the_live_stop():
     {**CANCEL_OK, "state": "cancelled", "released_cents": 0, "released_seconds": "0", "released_shots": 0},
     {k: v for k, v in CANCEL_OK.items() if k != "released_cents"},
     {**CANCEL_OK, "state": "not_cancelled"},
+    {**CANCEL_OK, "quote_id": PROJECT},                         # API bound a different quote
+    {**CANCEL_OK, "project_id": JOB},
+    {k: v for k, v in CANCEL_OK.items() if k != "quote_id"},
+    {**CANCEL_OK, "state": ["cancelled"]},                       # unhashable state: no crash
+    {**CANCEL_OK, "state": 1},
     {k: v for k, v in {**CANCEL_OK, "state": "cancelled", "released_cents": 0, "released_seconds": 0}.items()
      if k != "released_shots"},                                 # released with a missing count
 ])
@@ -473,3 +479,129 @@ def test_521_unexpected_cancel_answer_stays_unconfirmed(bad):
     status, detail = send_to_gateway(g, "POST", path)
     assert status == 502 and "outcome unconfirmed" in detail["detail"]
     assert log[-1]["decision"] == "mutation-outcome-unconfirmed"
+
+
+
+class _Conn:
+    """Only the connection is fake: the shipped DurableUpstream adapter runs."""
+
+    def __init__(self, status, document):
+        self.data = json.dumps(document).encode()
+        self.status = status
+        self.calls = []
+        self.closed = False
+
+    def request(self, method, path, *, body=None, headers):
+        self.calls.append((method, path, body, headers))
+
+    def getresponse(self):
+        conn = self
+
+        class Incoming:
+            status = conn.status
+
+            def getheaders(self):
+                return [("Content-Type", "application/json"), ("Content-Length", str(len(conn.data)))]
+
+            def read(self, size=-1):
+                return conn.data
+        return Incoming()
+
+    def close(self):
+        self.closed = True
+
+
+def _real(conn, env):
+    return gateway(app.DurableUpstream(connection_factory=lambda: conn), env)
+
+
+def test_521_real_adapter_relays_exactly_one_bodyless_cancel():
+    # ChatGPT 5.2.1 High: tests must use the shipped adapter, not a stand-in.
+    path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"
+    conn = _Conn(200, CANCEL_OK)
+    g, log = _real(conn, MODE)
+    assert send_to_gateway(g, "POST", path) == (200, CANCEL_OK)
+    assert len(conn.calls) == 1 and conn.closed
+    method, sent_path, body, headers = conn.calls[0]
+    assert (method, sent_path, body) == ("POST", path, b"")
+    assert headers["Content-Length"] == "0" and "Content-Type" not in headers
+    assert log[-1]["decision"] == "mutation-confirmed"
+    # Unexpected answers through the real adapter stay unconfirmed, never a crash.
+    for bad in ({**CANCEL_OK, "quote_id": PROJECT}, {**CANCEL_OK, "state": ["x"]}, []):
+        conn = _Conn(200, bad)
+        g, log = _real(conn, MODE)
+        status, detail = send_to_gateway(g, "POST", path)
+        assert status == 502 and "outcome unconfirmed" in detail["detail"] and len(conn.calls) == 1
+
+
+def test_521_real_adapter_relays_long_video_mint_and_approve():
+    # The same adapter defect blocked mint and approve (found while fixing the
+    # High): with the quote flag on, each is sent once, with its JSON body.
+    url = f"/projects/{PROJECT}/long-video/quotes"
+    a = "wan26-720p"
+    payload = {"model_id": a, "shots": [{"prompt": "synthetic fixture", "duration_s": 10}]}
+    mint = {"submission_authorized": False, "state": "quoted", "project_id": PROJECT,
+            "quote_id": JOB, "quote_digest": "a" * 64, "profile": a, "model_id": a,
+            "endpoint_id": app.MODEL_QUOTES[a], "resolution": "720p", "currency": "USD",
+            "pricing_version": "fixture", "expires_at": "2026-12-12T21:00:00Z", "shot_count": 1,
+            "duration_s": 10, "concurrency": 1, "estimated_cents": 100, "quote_ceiling_cents": 100,
+            "shots": [{"position": 1, "duration_s": 10, "estimated_cents": 100}]}
+    env = {**MODE, "STUDIO_ENABLE_LONG_VIDEO_QUOTES": "true"}
+    conn = _Conn(201, mint)
+    g, _ = _real(conn, env)
+    status, doc = send_to_gateway(g, "POST", url, payload)
+    assert status == 201 and doc["quote_id"] == JOB and len(conn.calls) == 1
+    assert json.loads(conn.calls[0][2]) == payload and conn.calls[0][3]["Content-Type"] == "application/json"
+    approval = {"state": "reserved", "quote_id": JOB, "reservation_id": JOB, "quote_digest": "a" * 64,
+                "project_id": PROJECT, "approved_at": "2026-12-12T20:55:00Z", "shot_count": 1,
+                "reserved_seconds": 10, "reserved_cents": 100, "currency": "USD", "submission_authorized": False}
+    conn = _Conn(200, approval)
+    g, _ = _real(conn, env)
+    assert send_to_gateway(g, "POST", f"{url}/{JOB}/approve", {"quote_digest": "a" * 64}) == (200, approval)
+    assert len(conn.calls) == 1
+
+
+def test_521_real_adapter_refuses_a_cancel_body_or_other_shapes():
+    u = app.DurableUpstream(connection_factory=lambda: pytest.fail("no connection may open"))
+    path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"
+    for method, p, body in (("POST", path, b"{}"), ("PUT", path, b""), ("POST", path + "/", b""),
+                            ("POST", f"/projects/{PROJECT}/long-video/quotes", b""),
+                            ("POST", f"/projects/{PROJECT}/long-video/quote", b"{}")):
+        with pytest.raises((UpstreamUnavailable, UpstreamUnexpected)):
+            u.mutate(method, p, "opaque", body)
+
+
+STATUS = {**CANCEL_OK, "state": "not_cancelled"}
+
+
+@pytest.mark.parametrize("doc", [STATUS, CANCEL_OK,
+                                 {**CANCEL_OK, "state": "cancelled", "released_cents": 300,
+                                  "released_seconds": 30, "released_shots": 3}])
+def test_521_owner_can_read_stop_status_without_writing(doc):
+    # ChatGPT 5.2.1 Medium: resolve an uncertain stop with a read, not a retry.
+    path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"
+    up = RecordingUpstream(response(200, {**doc, "extra": "never surfaced"}))
+    g, log = gateway(up, MODE)   # independent of the quote flag
+    assert send_to_gateway(g, "GET", path) == (200, doc)
+    assert up.requests == [("GET", path, up.requests[0][2], up.requests[0][3])]
+    assert log[-1]["decision"] == "forwarded"
+
+
+@pytest.mark.parametrize("doc", [
+    {**STATUS, "quote_id": PROJECT}, {**STATUS, "project_id": JOB}, {**STATUS, "state": "open"},
+    {**STATUS, "released_cents": 0}, {**STATUS, "submission_authorized": True}, [], {**STATUS, "state": None},
+])
+def test_521_unexpected_stop_status_is_unavailable(doc):
+    path = f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel"
+    g, log = gateway(RecordingUpstream(response(200, doc)), MODE)
+    assert send_to_gateway(g, "GET", path)[0] == 502
+    assert log[-1]["decision"] == "upstream-unexpected"
+
+
+def test_521_stop_status_is_owner_and_project_bound():
+    path = f"/projects/{JOB}/long-video/quotes/{JOB}/cancel"     # not the bound project
+    up = RecordingUpstream(response(200, STATUS))
+    g, _ = gateway(up, MODE)
+    assert send_to_gateway(g, "GET", path)[0] in {403, 404}
+    assert send_to_gateway(g, "GET", f"/projects/{PROJECT}/long-video/quotes/{JOB}/cancel", token=False)[0] == 401
+    assert not up.requests

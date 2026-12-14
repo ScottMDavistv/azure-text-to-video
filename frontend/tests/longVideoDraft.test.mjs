@@ -145,3 +145,24 @@ test('an unexpected or failed stop answer is never shown as confirmed', async ()
     assert.equal(count, 1)
   }
 })
+
+test('stop status is a read-only GET that also accepts not_cancelled', async () => {
+  const requests = []
+  const api = createVideoApi({
+    tokenProvider: async () => 'fixture',
+    fetcher: async (path, options) => {
+      requests.push([path, options.method ?? 'GET', options.body])
+      return Response.json(cancelDoc({ state: 'not_cancelled' }))
+    },
+  })
+  assert.equal((await api.longVideoStopStatus(project, quoteId)).state, 'not_cancelled')
+  assert.deepEqual(requests, [['/projects/' + project + '/long-video/quotes/' + quoteId + '/cancel', 'GET', undefined]])
+  // The write path never accepts not_cancelled as a stop.
+  const write = createVideoApi({ tokenProvider: async () => 'fixture',
+    fetcher: async () => Response.json(cancelDoc({ state: 'not_cancelled' })) })
+  await assert.rejects(write.longVideoCancel(project, quoteId))
+  for (const doc of [cancelDoc({ state: ['cancelled'] }), cancelDoc({ quote_id: project }), cancelDoc({ state: 'open' })]) {
+    const bad = createVideoApi({ tokenProvider: async () => 'fixture', fetcher: async () => Response.json(doc) })
+    await assert.rejects(bad.longVideoStopStatus(project, quoteId))
+  }
+})

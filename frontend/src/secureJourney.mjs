@@ -434,6 +434,13 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       })
       return readQuoteCancellation(data, id, quote)
     },
+    // Read-only: resolves an uncertain stop without repeating the write.
+    async longVideoStopStatus(projectId, quoteId, signal) {
+      const id = validateProjectId(projectId)
+      const quote = validateProjectId(quoteId)
+      const data = await request('/projects/' + id + '/long-video/quotes/' + quote + '/cancel', { signal, interactive: false })
+      return readQuoteCancellation(data, id, quote, { status: true })
+    },
     async projectLimits(projectId, signal) {
       const id = validateProjectId(projectId)
       return validateProjectLimits(await request('/projects/' + id + '/limits', { signal, interactive: false }), id)

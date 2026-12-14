@@ -48,6 +48,7 @@ export function createVideoApi(options: {
   longVideoMint(projectId: string, plan: DraftPlan, signal?: AbortSignal): Promise<BoundQuote>
   longVideoApprove(projectId: string, quote: BoundQuote, signal?: AbortSignal): Promise<void>
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
+  longVideoStopStatus(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   projectLimits(projectId: string, signal?: AbortSignal): Promise<ProjectLimits>
   hostedProjectLimits(projectId: string, signal?: AbortSignal): Promise<HostedProjectLimits>
   myJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<JobHistory>

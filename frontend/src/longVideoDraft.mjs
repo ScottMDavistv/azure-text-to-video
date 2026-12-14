@@ -122,9 +122,10 @@ const wholeCount = n => Number.isSafeInteger(n) && n >= 0
 
 // Release 5.2.1: the owner's cancel is the durable stop for rendering. It
 // fences new shots; shots already accepted still finish and are billed.
-export function readQuoteCancellation(value, projectId, quoteId) {
+export function readQuoteCancellation(value, projectId, quoteId, { status = false } = {}) {
   if (!projectIdValid(projectId) || !projectIdValid(quoteId) || value?.project_id !== projectId ||
-      value.quote_id !== quoteId || !CANCEL_STATES.has(value.state) ||
+      value.quote_id !== quoteId || typeof value.state !== 'string' ||
+      !(CANCEL_STATES.has(value.state) || (status && value.state === 'not_cancelled')) ||
       // Amounts are reported once released; while only requested, all are null.
       !(value.state === 'cancelled'
         ? [value.released_cents, value.released_seconds, value.released_shots].every(wholeCount)

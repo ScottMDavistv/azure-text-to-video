@@ -375,9 +375,13 @@ def _cancel(project_id, authorization, quote_id, *, write):
 
             scope = dict(project=project_id, owner=owner, quote_id=quote_id)
             if not write:
-                return read_cancellation(table, **scope, may_read=authorized)
-            return cancel_original(table, **scope, may_cancel=authorized,
-                                   deadline=datetime.now(timezone.utc) + timedelta(seconds=55))
+                result = read_cancellation(table, **scope, may_read=authorized)
+            else:
+                result = cancel_original(table, **scope, may_cancel=authorized,
+                                         deadline=datetime.now(timezone.utc) + timedelta(seconds=55))
+            # ChatGPT 5.2.1 Low: bind the answer to the exact project and quote,
+            # so a relay can require the pair it sent.
+            return {**result, "project_id": project_id, "quote_id": quote_id}
     except CancellationHeld as error:
         code = str(error)
         status = {"original_cancel_denied": 403, "original_cancel_contention": 409,

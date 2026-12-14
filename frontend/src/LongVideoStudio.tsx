@@ -8,6 +8,15 @@ import type { StudioBilling } from './studioSpending.mjs'
 import './LongVideoStudio.css'
 
 type EditableShot = DraftShot & { id: number }
+// The stop takes effect before each provider call; a shot already being sent
+// or running is not recalled and is billed (ChatGPT 5.2.1 Medium).
+function stopMessage(result: QuoteCancellation) {
+  return result.state === 'cancelled'
+    ? `Plan stopped. ${usd(result.released_cents ?? 0)} of unused budget was released. ` +
+      'A shot that was already being sent or running still finishes and is billed.'
+    : 'Stop recorded. No new shots will start. A shot that was already being sent or running ' +
+      'still finishes and is billed; unused budget is released when it settles.'
+}
 const QUOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const usd = (amount: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
 
@@ -26,7 +35,7 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
-export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop }: {
+export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop, stopStatus }: {
   projectName: string
   estimate: (plan: DraftPlan, signal: AbortSignal) => Promise<DraftPreview>
   quoteConnection?: {
@@ -36,6 +45,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   }
   // Release 5.2.1: the owner's stop, offered whatever the quote flags are.
   stop?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
+  stopStatus?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
   onClose: () => void
   readBilling?: (signal: AbortSignal) => Promise<StudioBilling>
 }) {
@@ -56,6 +66,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const armedAt = useRef(0)
   const [stopBusy, setStopBusy] = useState(false)
   const [stopNotice, setStopNotice] = useState('')
+  const [stopUncertain, setStopUncertain] = useState(false)
   const [billing, setBilling] = useState<StudioBilling>({})
 
   useEffect(() => {
@@ -179,13 +190,32 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     const task = new AbortController()
     try {
       const result = await stop(quoteId, task.signal)
-      setStopNotice(result.state === 'cancelled'
-        ? `Plan stopped. ${usd(result.released_cents ?? 0)} of unused budget was released.`
-        : 'Stop recorded. No new shots will start; shots already accepted will finish and are billed.')
+      setStopUncertain(false)
+      setStopNotice(stopMessage(result))
     } catch (cause) {
-      setStopNotice(cause instanceof VideoApiError && cause.status === 403
+      const forbidden = cause instanceof VideoApiError && cause.status === 403
+      setStopUncertain(!forbidden)
+      setStopNotice(forbidden
         ? 'Only the project owner can stop this plan.'
-        : 'The stop was not confirmed. Check the plan before taking another action.')
+        : 'The stop was not confirmed. Use “Check stop status” before trying again.')
+    } finally {
+      setStopBusy(false)
+    }
+  }
+
+  async function checkStop() {
+    const quoteId = stopId.trim().toLowerCase()
+    if (!stopStatus || stopBusy || !QUOTE_ID.test(quoteId)) return
+    setStopBusy(true)
+    const task = new AbortController()
+    try {
+      const result = await stopStatus(quoteId, task.signal)
+      setStopUncertain(false)
+      setStopNotice(result.state === 'not_cancelled'
+        ? 'This plan is not stopped. Nothing was changed; you can try Stop rendering again.'
+        : stopMessage(result))
+    } catch {
+      setStopNotice('Stop status is unavailable right now. Nothing was changed.')
     } finally {
       setStopBusy(false)
     }
@@ -267,15 +297,17 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       </section> : null}
       {stop ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
         <h3 id="long-video-stop-heading">Stop an approved plan</h3>
-        <p>New shots stop at once. Shots already accepted finish and are billed; unused budget is released.</p>
+        <p>No new shots start after the stop. A shot already being sent or running still finishes and is billed; unused budget is released.</p>
         <label>Quote ID{' '}
           <input value={stopId} spellCheck={false} autoComplete="off" disabled={stopBusy}
-            onChange={event => { setStopId(event.target.value); setStopArmed(false) }} />
+            onChange={event => { setStopId(event.target.value); setStopArmed(false); setStopUncertain(false) }} />
         </label>{' '}
         <button type="button" className={stopArmed ? 'danger' : undefined} onClick={stopPlan}
-          disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>
+          disabled={stopBusy || (stopUncertain && !!stopStatus) || !QUOTE_ID.test(stopId.trim().toLowerCase())}>
           {stopBusy ? 'Stopping…' : stopArmed ? 'Confirm stop' : 'Stop rendering'}</button>
         {stopArmed && <button type="button" onClick={() => setStopArmed(false)}>Keep rendering</button>}
+        {stopStatus && <button type="button" onClick={checkStop}
+          disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>Check stop status</button>}
         {stopNotice ? <p role="status">{stopNotice}</p> : null}
       </section> : null}
       <StudioSpending {...billing} />

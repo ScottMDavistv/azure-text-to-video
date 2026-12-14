@@ -688,6 +688,11 @@ def test_owner_cancel_is_the_live_stop_for_a_running_worker(world, monkeypatch, 
     stop = w.client.post(url, headers=OWNER_H)
     assert stop.status_code == 200, stop.text
     assert stop.json()["state"] in {"cancellation_requested", "cancelled"}
+    # The answer is bound to the exact project and quote (ChatGPT 5.2.1 Low).
+    assert (stop.json()["project_id"], stop.json()["quote_id"]) == (PROJECT, w.quote["quote_id"])
+    status = w.client.get(url, headers=OWNER_H)       # the read-only status the Studio uses
+    assert status.status_code == 200 and status.json()["state"] == stop.json()["state"]
+    assert (status.json()["project_id"], status.json()["quote_id"]) == (PROJECT, w.quote["quote_id"])
     # The worker's environment never changed: the stop is read from storage.
     assert env["STUDIO_INTAKE_SCOPES"] == "long-video-render"
     assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "shot_completed"
@@ -696,6 +701,40 @@ def test_owner_cancel_is_the_live_stop_for_a_running_worker(world, monkeypatch, 
     for _ in range(3):
         assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "cancelled"
     assert len(w.sends()) == 2
+
+
+def test_stop_boundary_is_the_final_pre_send_check(world):
+    # ChatGPT 5.2.1 Medium: a cancel that lands after the worker's last check
+    # (immediately before the provider call) does not recall that one shot: it
+    # is sent and stays billable. No later shot is claimed, its hold is kept for
+    # settlement, and only untouched shots are released. Studio says so.
+    w = world
+    approve(w)
+    cfg = _cfg(w)
+    env = w.role_env("worker", STUDIO_INTAKE_PAUSED="true", STUDIO_INTAKE_SCOPES="long-video-render")
+
+    class CancelDuringDispatch(providers.SyntheticShotProvider):
+        def submit(self, *args, **kwargs):
+            if not getattr(self, "done", False):
+                self.done = True
+                self.stop = cancellation.cancel_original(
+                    w.jobs, project=PROJECT, owner=OWNER, quote_id=w.quote["quote_id"],
+                    may_cancel=lambda *a: True, deadline=worker.utc_now() + timedelta(seconds=20))
+            return super().submit(*args, **kwargs)
+
+    p = CancelDuringDispatch(w.sources, clock=worker.utc_now)
+    assert worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)["state"] == "submitted"
+    assert len(w.sends()) == 1                       # the dispatching shot went out
+    shots = len(w.quote["shots"])
+    assert p.stop["state"] in {"cancellation_requested", "cancelled"}
+    for _ in range(4):
+        out = worker.worker_step(cfg, w.jobs, w.sources, w.container, p, env=env)
+        if out["state"] == "cancelled":
+            break
+    assert out["state"] == "cancelled" and len(w.sends()) == 1
+    done = w.run("settlement")
+    assert done["state"] == "settled_after_cancellation" and done["settled"] == 1
+    assert shots > 1
 
 
 def test_missing_foreign_and_stale_settlement_evidence_hold(world):
