@@ -1,5 +1,7 @@
 """R168.03/.04: dormant, atomic parent admission; never queues or calls a provider."""
 
+from contextlib import contextmanager
+import contextvars
 from datetime import datetime, timedelta, timezone
 from hmac import compare_digest
 import json
@@ -133,18 +135,37 @@ def _read_quote(table, project, owner, quote_id):
     return row
 
 
-# exact_reserved_snapshot(..., storage_binding=CHECKED_AT_ENTRY): an internal re-read
-# by a step whose entry point (approved_quote) already checked the stamp.
-CHECKED_AT_ENTRY = object()
+# Release 5.2.2 (ChatGPT 1bd1ff2, M9): every read of a quote checks its storage
+# stamp; nothing skips it. Each entry point (the API's ledger tables, each hosted
+# role run) declares its own fingerprint once with storage_binding_scope(); every
+# quote read inside, including status, Stop and internal re-reads, checks against
+# it. With no scope declared the reader counts as legacy (None).
+_ACTIVE_BINDING = contextvars.ContextVar("long_video_storage_binding", default=None)
+_FROM_SCOPE = object()
 
 
-def _check_storage_binding(row, storage_binding):
+@contextmanager
+def storage_binding_scope(storage_binding):
+    """Declare this process's pilot fingerprint (or None outside pilot mode)."""
+    if storage_binding is not None and not valid_digest(storage_binding):
+        raise AdmissionRejected("storage_binding_mismatch")
+    # Restore by value, not by token: the export holds its tables open across
+    # thread hops, so the exit may run in a different context than the entry.
+    previous = _ACTIVE_BINDING.get()
+    _ACTIVE_BINDING.set(storage_binding)
+    try:
+        yield
+    finally:
+        _ACTIVE_BINDING.set(previous)
+
+
+def _check_storage_binding(row, storage_binding=_FROM_SCOPE):
     """Release 5.2.2 (ChatGPT ed2dfea, M7): in pilot mode the row must carry the
     reader's own storage fingerprint; a copy in another table or account holds.
     A stamped (pilot) row is also refused by a reader outside pilot mode
     (pre-review of 90773c4, L-a), so dropping the requirement cannot bypass it."""
-    if storage_binding is CHECKED_AT_ENTRY:
-        return
+    if storage_binding is _FROM_SCOPE:
+        storage_binding = _ACTIVE_BINDING.get()
     if storage_binding is None:
         if BINDING_FIELD in row:
             raise AdmissionRejected("storage_binding_mismatch")
@@ -236,14 +257,15 @@ def _receipt_from_pair(table, row, quote_id):
     }
 
 
-def read_status(table, *, project, owner, quote_id):
+def read_status(table, *, project, owner, quote_id, storage_binding=_FROM_SCOPE):
     row = _read_quote(table, project, owner, quote_id)
+    _check_storage_binding(row, storage_binding)
     if row["state"] == "quoted":
         return {"state": "quoted", "quote_id": quote_id, "submission_authorized": False}
     return _receipt_from_pair(table, row, quote_id)
 
 
-def exact_reserved_snapshot(table, *, project, owner, quote_id, storage_binding=CHECKED_AT_ENTRY):
+def exact_reserved_snapshot(table, *, project, owner, quote_id, storage_binding=_FROM_SCOPE):
     """Rebuild immutable ordered plan using its proved historical hold.
 
     Internal only. Not evidence of present owner authority, a current permit,
@@ -268,7 +290,7 @@ def exact_reserved_snapshot(table, *, project, owner, quote_id, storage_binding=
 
 
 def approve(table, *, project, owner, quote_id, quote_digest, limits, reauthorize,
-            clock=utc_now, guard_factory=DeadlineSend, quote_gate=None, storage_binding=None):
+            clock=utc_now, guard_factory=DeadlineSend, quote_gate=None, storage_binding=_FROM_SCOPE):
     """One bounded write; exact status is read-only, including after a lost ACK."""
     row = _read_quote(table, project, owner, quote_id)
     _check_storage_binding(row, storage_binding)

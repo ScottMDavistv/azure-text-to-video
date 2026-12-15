@@ -455,3 +455,72 @@ def test_a_deadline_during_an_error_answer_sends_no_second_start(monkeypatch):
     assert elapsed < 2.0 and starts == [404]
     assert (log[-1]["status"], log[-1]["decision"]) == (404, "stream-deadline")
     assert leftovers == [] and problems == []
+
+
+# ---- ChatGPT 1bd1ff2, Low: cancellation leaves no stray task or exception -----
+
+class FailingLateUpstream:
+    """An open that fails after a delay, once its request has been abandoned."""
+
+    def __init__(self, delay):
+        self.delay = delay
+
+    def open_abortable(self, path, bearer, accept, handle):
+        time.sleep(self.delay)
+        from studio_owner_gateway.upstream import UpstreamUnavailable
+        raise UpstreamUnavailable("fixture: the API went away")
+
+
+def _cancel_mid_request(g, after_s, send=None, settle_s=0.8):
+    scope = {"type": "http", "method": "GET", "path": EXPORT, "raw_path": EXPORT.encode(), "query_string": b"",
+             "headers": [(b"authorization", ("Bearer " + make_token()).encode()), (b"content-length", b"0")]}
+    problems = []
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: problems.append(context))
+
+        async def recv():
+            await asyncio.Event().wait()
+
+        async def capture(_event):
+            pass
+
+        task = asyncio.ensure_future(g(scope, recv, send or capture))
+        await asyncio.sleep(after_s)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.sleep(settle_s)                # let the abandoned work finish
+        import gc
+        gc.collect()
+        await asyncio.sleep(0)
+        mine = asyncio.current_task()
+        return [t for t in asyncio.all_tasks() if t is not mine and not t.done()]
+
+    leftovers = asyncio.run(main())
+    import gc
+    gc.collect()
+    return leftovers, problems
+
+
+def test_cancelling_while_opening_collects_the_open_s_later_failure():
+    g, _log = gateway(FailingLateUpstream(0.3), ON)
+    leftovers, problems = _cancel_mid_request(g, 0.1)
+    assert leftovers == [] and problems == []
+
+
+def test_cancelling_during_a_stalled_denial_send_leaves_no_send_running():
+    denied = SlowResponse(10)
+    denied.status = 404
+    g, _log = gateway(RecordingUpstream(denied), ON)
+    sends = []
+
+    async def stalled(event):
+        sends.append(event["type"])
+        if event["type"] == "http.response.body":
+            await asyncio.Event().wait()
+
+    leftovers, problems = _cancel_mid_request(g, 0.2, send=stalled, settle_s=0.2)
+    assert "http.response.start" in sends
+    assert leftovers == [] and problems == []

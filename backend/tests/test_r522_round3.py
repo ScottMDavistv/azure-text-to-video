@@ -36,6 +36,11 @@ def pilot(split, monkeypatch):
     """The split world in pilot mode: requirement on, all three names on the API."""
     monkeypatch.setenv(REQUIRE_SPLIT_ENV, "true")
     monkeypatch.setenv(SOURCE_TABLE_ENV, SOURCES)
+    # The storage settings mint checks before opening storage (the pinned account
+    # and a managed identity), so the pilot preview's readiness check passes.
+    monkeypatch.setattr(routes, "STORAGE_ACCOUNT", ACCOUNT)
+    monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", ACCOUNT)
+    monkeypatch.setenv("AZURE_CLIENT_ID", "00000000-0000-4000-8000-0000000a5001")
     return split
 
 
@@ -250,3 +255,119 @@ def test_the_export_refuses_a_published_video_stamped_for_other_storage(pilot, m
     monkeypatch.setenv("AZURE_STORAGE_ACCOUNT", "stvrotheraccount")    # the API now names other storage
     refused = w.client.get(url, headers=OWNER_H)
     assert refused.status_code == 404 and len(w.container.reads) == reads
+
+
+# --------------------------------------------------------------------------
+# ChatGPT 1bd1ff2, M9: status, Stop status, the Stop write and its readback
+# check the stamp; nothing skips it
+# --------------------------------------------------------------------------
+
+def _urls(q):
+    base = f"/projects/{PROJECT}/long-video/quotes/{q['quote_id']}"
+    return base, base + "/cancel"
+
+
+def test_a_pilot_api_reads_status_and_stops_its_own_quote(pilot):
+    w = pilot
+    q = approve(w)
+    status_url, stop_url = _urls(q)
+    assert w.client.get(status_url, headers=OWNER_H).status_code == 200
+    stop = w.client.post(stop_url, headers=OWNER_H)
+    assert stop.status_code == 200, stop.text
+    assert w.client.get(stop_url, headers=OWNER_H).json()["state"] == stop.json()["state"]
+
+
+def test_an_api_outside_pilot_mode_refuses_status_and_stop_for_a_stamped_quote(pilot, monkeypatch):
+    w = pilot
+    q = approve(w)
+    status_url, stop_url = _urls(q)
+    before = w.jobs.snapshot()
+    monkeypatch.setenv(REQUIRE_SPLIT_ENV, "false")
+    status = w.client.get(status_url, headers=OWNER_H)
+    assert status.status_code == 503 and status.json()["detail"]["code"] == "storage_binding_mismatch"
+    assert w.client.get(stop_url, headers=OWNER_H).status_code == 503        # Stop status
+    assert w.client.post(stop_url, headers=OWNER_H).status_code == 503       # Stop write
+    assert w.jobs.snapshot() == before                                       # nothing released
+
+
+def test_a_stop_on_a_stale_copy_of_the_ledger_is_refused_and_changes_nothing(pilot, monkeypatch):
+    """ChatGPT's scenario: the API points at a copy; Stop must not release holds there."""
+    w = pilot
+    q = approve(w)
+    from contextlib import nullcontext
+    copy = w.jobs.restore(w.jobs.snapshot())            # the API now reads and writes a copy
+    monkeypatch.setenv(routes.LEDGER_TABLE_ENV, "LvLedgerOther01")
+    monkeypatch.setattr(routes, "_reservation_table", lambda ledger_name=None: nullcontext(
+        copy if ledger_name == "LvLedgerOther01" else w.owners))
+    w.jobs = copy
+    before = copy.snapshot()
+    status_url, stop_url = _urls(q)
+    assert w.client.post(stop_url, headers=OWNER_H).status_code == 503
+    assert w.client.get(stop_url, headers=OWNER_H).status_code == 503
+    status = w.client.get(status_url, headers=OWNER_H)
+    assert status.status_code == 503 and status.json()["detail"]["code"] == "storage_binding_mismatch"
+    assert copy.snapshot() == before
+
+
+def test_quote_reads_outside_any_scope_refuse_a_stamped_quote(pilot):
+    from long_video_reservations import read_status, storage_binding_scope
+    w = pilot
+    q = approve(w)
+    with pytest.raises(AdmissionRejected, match="^storage_binding_mismatch$"):
+        read_status(w.jobs, project=PROJECT, owner=OWNER, quote_id=q["quote_id"])
+    with pytest.raises(AdmissionRejected, match="^storage_binding_mismatch$"):
+        exact_reserved_snapshot(w.jobs, project=PROJECT, owner=OWNER, quote_id=q["quote_id"])
+    good = storage_binding({**BASE, "AZURE_STORAGE_ACCOUNT": ACCOUNT})
+    with storage_binding_scope(good):
+        assert read_status(w.jobs, project=PROJECT, owner=OWNER, quote_id=q["quote_id"])["state"] == "reserved"
+        exact_reserved_snapshot(w.jobs, project=PROJECT, owner=OWNER, quote_id=q["quote_id"])
+    with storage_binding_scope("1" * 64), pytest.raises(AdmissionRejected):
+        read_status(w.jobs, project=PROJECT, owner=OWNER, quote_id=q["quote_id"])
+
+
+def test_the_stop_path_inside_a_role_checks_the_stamp(pilot):
+    """Internal re-reads (the worker's Stop view) use the role's own fingerprint."""
+    import long_video_cancel as cancellation
+    from long_video_reservations import storage_binding_scope
+    w = pilot
+    q = approve(w)
+    allow = lambda *_a: True  # noqa: E731
+    with storage_binding_scope("2" * 64), pytest.raises(Exception):
+        cancellation.read_cancellation(w.jobs, project=PROJECT, owner=OWNER, quote_id=q["quote_id"],
+                                       may_read=allow)
+    good = storage_binding({**BASE, "AZURE_STORAGE_ACCOUNT": ACCOUNT})
+    with storage_binding_scope(good):
+        assert cancellation.read_cancellation(w.jobs, project=PROJECT, owner=OWNER, quote_id=q["quote_id"],
+                                              may_read=allow)["state"]
+
+
+# --------------------------------------------------------------------------
+# ChatGPT 1bd1ff2, Low: the pilot preview refuses whenever mint would
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("change", [
+    {"AZURE_CLIENT_ID": None},
+    {"AZURE_CLIENT_ID": "not-a-uuid"},
+    {"AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000000"},
+    {"AZURE_STORAGE_ACCOUNT": "stvrotheraccount"},       # valid syntax, not the pinned account
+    {"AZURE_JOBS_TABLE": "OtherJobs"},                  # not the pinned jobs table
+])
+def test_the_pilot_preview_refuses_whenever_mint_would(pilot, monkeypatch, change):
+    for key, value in change.items():
+        if value is None:
+            monkeypatch.delenv(key, raising=False)
+        else:
+            monkeypatch.setenv(key, value)
+    with pytest.raises(HTTPException) as mint_check:                 # mint opens both tables
+        routes._reservation_settings()
+        routes._reservation_settings(routes._ledger_table_name())
+    r = pilot.client.post(f"/projects/{PROJECT}/long-video/quote", json=plan(), headers=OWNER_H)
+    assert r.status_code == mint_check.value.status_code == 503
+    assert r.json()["detail"]["code"] == "reservation_storage_unavailable"
+
+
+def test_the_legacy_preview_keeps_its_5_2_1_behaviour_without_storage_settings(world, monkeypatch):  # noqa: F811
+    for key in ("AZURE_CLIENT_ID", REQUIRE_SPLIT_ENV, routes.LEDGER_TABLE_ENV):
+        monkeypatch.delenv(key, raising=False)
+    assert world.client.post(f"/projects/{PROJECT}/long-video/quote", json=plan(),
+                             headers=OWNER_H).status_code == 200

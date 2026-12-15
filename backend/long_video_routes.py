@@ -22,7 +22,7 @@ from long_video_storage_names import (
     LEDGER_TABLE_ENV, TABLE_NAME, StorageNamesInvalid, split_required, storage_binding, table_names,
 )
 from long_video_reservations import (
-    AdmissionRejected, approve, persist_quote, read_status, valid_digest,
+    AdmissionRejected, approve, persist_quote, read_status, storage_binding_scope, valid_digest,
 )
 from project_access import Actor
 from project_models import ProjectRole, ProjectStatus
@@ -130,10 +130,9 @@ async def quote_preview(project_id: UUID, request: Request):
         raise _problem(401, "identity_required")
     pid = str(project_id)
     owner_id = await run_in_threadpool(_owner, pid, authorization[0])
-    # ChatGPT ed2dfea M6: the preview saves nothing, but it answers from the same
-    # storage readiness as mint, so a misconfigured pilot API refuses everywhere.
-    _ledger_table_name()
-    _storage_binding()
+    # ChatGPT ed2dfea M6 and 1bd1ff2 Low: the preview saves nothing, but it answers
+    # from exactly the storage readiness mint checks, so it refuses whenever mint would.
+    _storage_ready()
     try:
         limits = QuoteLimits.from_env(os.environ)
     except PlanRejected:
@@ -270,11 +269,12 @@ def _ledger_table_name():
 
 
 @contextmanager
-def _reservation_table(ledger_name=None):
-    """One table, the API's own identity; no implicit account or dev credential.
+def _reservation_settings(ledger_name=None):
+    """(account, table name, client id) for one table, or 503; no I/O.
 
-    Without a name: the jobs table (AZURE_JOBS_TABLE). With a name: the separate
-    long-video ledger, which must differ from the jobs table.
+    The exact checks _reservation_table applies before opening anything, shared
+    with the non-persisting preview so it refuses whenever mint would
+    (ChatGPT 1bd1ff2, Low on preview readiness).
     """
     account = os.getenv("AZURE_STORAGE_ACCOUNT")
     jobs = os.getenv("AZURE_JOBS_TABLE")
@@ -289,6 +289,27 @@ def _reservation_table(ledger_name=None):
             raise ValueError
     except ValueError:
         raise _problem(503, "reservation_storage_unavailable") from None
+    return account, name, client_id
+
+
+def _storage_ready():
+    """In pilot mode, everything mint checks before opening storage (account,
+    table names, managed identity), without opening it. Outside pilot mode the
+    preview keeps its 5.2.1 behaviour: only the split names are validated."""
+    ledger_name = _ledger_table_name()
+    if _storage_binding() is None:
+        return
+    _reservation_settings()
+    _reservation_settings(ledger_name)
+
+
+def _reservation_table(ledger_name=None):
+    """One table, the API's own identity; no implicit account or dev credential.
+
+    Without a name: the jobs table (AZURE_JOBS_TABLE). With a name: the separate
+    long-video ledger, which must differ from the jobs table.
+    """
+    account, name, client_id = _reservation_settings(ledger_name)
     with ManagedIdentityCredential(client_id=client_id) as credential:
         with guarded_table_client(endpoint=f"https://{account}.table.core.windows.net",
                                   table_name=name, credential=credential) as table:
@@ -297,14 +318,20 @@ def _reservation_table(ledger_name=None):
 
 @contextmanager
 def _ledger_tables():
-    """(owner table, ledger table): one client for both when no separate ledger is set."""
+    """(owner table, ledger table): one client for both when no separate ledger is set.
+
+    Every quote read inside (status, approve, Stop and its readback, export)
+    checks the quote's storage stamp against this API's own (ChatGPT 1bd1ff2, M9).
+    """
     ledger_name = _ledger_table_name()
-    if ledger_name is None:
-        with _reservation_table() as table:
-            yield table, table
-        return
-    with _reservation_table() as owners, _reservation_table(ledger_name) as ledger:
-        yield owners, ledger
+    binding = _storage_binding()
+    with storage_binding_scope(binding):
+        if ledger_name is None:
+            with _reservation_table() as table:
+                yield table, table
+            return
+        with _reservation_table() as owners, _reservation_table(ledger_name) as ledger:
+            yield owners, ledger
 
 
 def _admission_error(error):

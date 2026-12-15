@@ -497,6 +497,11 @@ def run(role, *, env=None, clock=utc_now, budget_s=1800, poll_s=15, ports=None, 
         install_synthetic_fence(cfg, env)
     started = last_beat = time.monotonic()
     with ExitStack() as stack:
+        # ChatGPT 1bd1ff2 M9: every quote read in this run (admission, journal,
+        # settlement, Stop view, assembly) checks the stamp against this role's
+        # own fingerprint; there is no skip.
+        from long_video_reservations import storage_binding_scope
+        stack.enter_context(storage_binding_scope(cfg.storage_binding))
         if ports is None:
             from long_video_hosted import open_container, open_tables
             jobs, sources, credential, owners = stack.enter_context(open_tables(cfg))

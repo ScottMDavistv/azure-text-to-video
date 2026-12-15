@@ -367,8 +367,16 @@ class OwnerGateway:
                     step.cancel()
                 step.add_done_callback(_consume)
                 raise interrupted()
-            done, _ = await asyncio.wait({step, gone_wait}, timeout=remaining,
-                                         return_when=asyncio.FIRST_COMPLETED)
+            try:
+                done, _ = await asyncio.wait({step, gone_wait}, timeout=remaining,
+                                             return_when=asyncio.FIRST_COMPLETED)
+            except asyncio.CancelledError:
+                # The handler itself is being cancelled (ChatGPT 1bd1ff2 Low / L4 on
+                # this path): never leave a send running; collect whatever it ends with.
+                if cancel:
+                    step.cancel()
+                step.add_done_callback(_consume)
+                raise
             if step not in done:
                 if cancel:
                     step.cancel()
@@ -418,8 +426,10 @@ class OwnerGateway:
                 with claim:
                     fate["abandoned"] = True
                     delivered = fate["delivered"]
-                if delivered:
-                    opening.add_done_callback(_close_late)
+                # Exactly one closer for a late answer (the loop if it was already
+                # delivered, else the opening thread), and the open's outcome is
+                # always collected (ChatGPT 1bd1ff2 Low).
+                opening.add_done_callback(_close_late if delivered else _consume)
                 raise
             except UpstreamUnavailable:
                 await bounded(self._deny(send_tracked, 503, "Studio API unavailable; nothing was changed."))
