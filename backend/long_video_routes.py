@@ -268,7 +268,6 @@ def _ledger_table_name():
     return name
 
 
-@contextmanager
 def _reservation_settings(ledger_name=None):
     """(account, table name, client id) for one table, or 503; no I/O.
 
@@ -303,6 +302,7 @@ def _storage_ready():
     _reservation_settings(ledger_name)
 
 
+@contextmanager
 def _reservation_table(ledger_name=None):
     """One table, the API's own identity; no implicit account or dev credential.
 

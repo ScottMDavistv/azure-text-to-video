@@ -358,6 +358,7 @@ def approve(table, *, project, owner, quote_id, quote_digest, limits, reauthoriz
         # Never resend. Permit an exact read-back of a simultaneous identical
         # approval (including after expiry); unrelated limit contention is 409.
         current = _read_quote(table, project, owner, quote_id)
+        _check_storage_binding(current, storage_binding)    # every quote read (pre-review of 4f13b35)
         if current["state"] == "reserved" and _matches(quote_digest, current["quoteDigest"]):
             return _receipt_from_pair(table, current, quote_id)
         raise AdmissionRejected("reservation_contention") from None

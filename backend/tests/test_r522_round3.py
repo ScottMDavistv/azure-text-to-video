@@ -371,3 +371,49 @@ def test_the_legacy_preview_keeps_its_5_2_1_behaviour_without_storage_settings(w
         monkeypatch.delenv(key, raising=False)
     assert world.client.post(f"/projects/{PROJECT}/long-video/quote", json=plan(),
                              headers=OWNER_H).status_code == 200
+
+
+# --------------------------------------------------------------------------
+# Pre-review of 4f13b35: approve's conflict readback and the Stop readback
+# --------------------------------------------------------------------------
+
+def test_approve_conflict_readback_checks_the_stamp(monkeypatch):
+    import long_video_reservations as reservations
+    from finance_controls import FinanceConflict
+    from test_long_video_reservations import FakeTable, approve as approve_quote, frozen
+    table = FakeTable()
+    quote = frozen(table)
+    key = next(k for k in table.records if k.startswith("long-quote:"))
+    stamp = "4" * 64
+    table.records[key]["storageBinding"] = stamp
+    real_commit = reservations.commit
+
+    def commit_then_conflict(*args, **kwargs):
+        # The batch lands, then the answer is a conflict; meanwhile the row's
+        # stamp is no longer this reader's (a stale copy answering the readback).
+        real_commit(*args, **kwargs)
+        table.records[key]["storageBinding"] = "5" * 64
+        raise FinanceConflict("fixture conflict")
+
+    monkeypatch.setattr(reservations, "commit", commit_then_conflict)
+    with pytest.raises(AdmissionRejected, match="^storage_binding_mismatch$"):
+        approve_quote(table, quote, storage_binding=stamp)
+
+
+def test_the_stop_write_readback_checks_the_stamp(pilot, monkeypatch):
+    """The Stop is written, then confirmed by reading it back; that readback must
+    also check the stamp, so a binding change in between is never confirmed."""
+    import long_video_cancel as cancellation
+    import long_video_reservations as reservations
+    w = pilot
+    q = approve(w)
+    real_send = cancellation._send
+
+    def send_then_switch(*args, **kwargs):
+        result = real_send(*args, **kwargs)
+        reservations._ACTIVE_BINDING.set("3" * 64)      # the readback now runs under other storage
+        return result
+
+    monkeypatch.setattr(cancellation, "_send", send_then_switch)
+    stop = w.client.post(_urls(q)[1], headers=OWNER_H)
+    assert stop.status_code == 503 and stop.json()["detail"]["code"] == "original_cancel_parent_unverified"
