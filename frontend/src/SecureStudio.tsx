@@ -24,6 +24,8 @@ const projectPicker = import.meta.env.VITE_ENABLE_STUDIO_PROJECT_PICKER === 'tru
 const billingEnvironment = import.meta.env.VITE_STUDIO_BILLING_ENV ?? ''
 const billingReadsEnabled = import.meta.env.VITE_ENABLE_STUDIO_BILLING_READS === 'true'
 const longVideoDraftEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_DRAFT === 'true'
+// Release 5.2.2: the owner's download of a published long video (default off).
+const longVideoExportEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_EXPORT === 'true'
 // 4.3 durable Studio (served from its gateway origin) forbids the duplicate override.
 const durableStudio = !apiOrigin && window.location.origin === STUDIO_OWNER_V43_ORIGIN
 const duplicateOverride = duplicateOverrideOffered(window.location.origin, STUDIO_OWNER_V43_ORIGIN, studioOneClip)
@@ -793,6 +795,15 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       } : undefined}
       stop={(quoteId, signal) => api.longVideoCancel(projectId, quoteId, signal)}
       stopStatus={(quoteId, signal) => api.longVideoStopStatus(projectId, quoteId, signal)}
+      download={longVideoExportEnabled ? async (quoteId, signal) => {
+        const video = await api.longVideoExport(projectId, quoteId, signal)
+        // ChatGPT ed6f317 Medium 5: as for one-clip, recheck the signed-in account
+        // before any private URL is made from the bytes.
+        if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal.aborted) {
+          throw new Error('Authentication session changed')
+        }
+        return video
+      } : undefined}
       onClose={() => setDraftProject(null)} />
   )
 

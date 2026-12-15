@@ -18,8 +18,11 @@ from intake_scope import DEV_QUOTE_FLAG
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
 from long_video_plan import PlanRejected, QuoteLimits, make_quote
+from long_video_storage_names import (
+    LEDGER_TABLE_ENV, TABLE_NAME, StorageNamesInvalid, split_required, storage_binding, table_names,
+)
 from long_video_reservations import (
-    AdmissionRejected, approve, persist_quote, read_status, valid_digest,
+    AdmissionRejected, approve, persist_quote, read_status, storage_binding_scope, valid_digest,
 )
 from project_access import Actor
 from project_models import ProjectRole, ProjectStatus
@@ -127,6 +130,9 @@ async def quote_preview(project_id: UUID, request: Request):
         raise _problem(401, "identity_required")
     pid = str(project_id)
     owner_id = await run_in_threadpool(_owner, pid, authorization[0])
+    # ChatGPT ed2dfea M6 and 1bd1ff2 Low: the preview saves nothing, but it answers
+    # from exactly the storage readiness mint checks, so it refuses whenever mint would.
+    _storage_ready()
     try:
         limits = QuoteLimits.from_env(os.environ)
     except PlanRejected:
@@ -220,23 +226,112 @@ def _authorization(request):
     return values[0]
 
 
-@contextmanager
-def _reservation_table():
-    """Same table and identity as the API; no implicit account or dev credential."""
+_TABLE_NAME = TABLE_NAME
+# Release 5.2.2: the long-video ledger may live in its own table. When this
+# setting is present, quote, reservation, cancel, attempt, settlement and export
+# rows are read and written only there, and the jobs table (history, projects,
+# memberships) is read for owner checks only, so the API needs no write access
+# to it. Absent (and not required), the 5.2.1 behaviour is unchanged: one
+# shared table. With V52_LONG_VIDEO_REQUIRE_LEDGER_SPLIT=true a missing ledger
+# refuses instead of falling back (ChatGPT ed6f317 Medium 1). Names are checked
+# by the validator the jobs and the setup role share (Medium 2).
+
+
+def _storage_binding():
+    """The pilot storage fingerprint for this API (None outside pilot mode); 503 when invalid."""
+    try:
+        return storage_binding(os.environ)
+    except StorageNamesInvalid:
+        raise _problem(503, "reservation_storage_unavailable") from None
+
+
+def _binding_kw():
+    binding = _storage_binding()
+    return {} if binding is None else {"storage_binding": binding}
+
+
+def _same_table(a, b):
+    # Azure table names are case-insensitive.
+    return a.lower() == b.lower()
+
+
+def _ledger_table_name():
+    """None for the shared 5.2.1 table, else a valid table distinct from the jobs and source tables."""
+    try:
+        if not split_required(os.environ) and LEDGER_TABLE_ENV not in os.environ:
+            return None
+        _jobs, name, _sources = table_names(os.environ)
+    except StorageNamesInvalid:
+        raise _problem(503, "reservation_storage_unavailable") from None
+    if name is None or _same_table(name, JOBS_TABLE):
+        raise _problem(503, "reservation_storage_unavailable")
+    return name
+
+
+def _reservation_settings(ledger_name=None):
+    """(account, table name, client id) for one table, or 503; no I/O.
+
+    The exact checks _reservation_table applies before opening anything, shared
+    with the non-persisting preview so it refuses whenever mint would
+    (ChatGPT 1bd1ff2, Low on preview readiness).
+    """
     account = os.getenv("AZURE_STORAGE_ACCOUNT")
-    name = os.getenv("AZURE_JOBS_TABLE")
+    jobs = os.getenv("AZURE_JOBS_TABLE")
+    name = jobs if ledger_name is None else ledger_name
     client_id = os.getenv("AZURE_CLIENT_ID")
     try:
         if (not account or account != STORAGE_ACCOUNT or not re.fullmatch(r"[a-z0-9]{3,24}", account)
-                or not name or name != JOBS_TABLE or not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{2,62}", name)
+                or not name or not _TABLE_NAME.fullmatch(name)
+                or (ledger_name is None and name != JOBS_TABLE)
+                or (ledger_name is not None and (_same_table(name, JOBS_TABLE) or _same_table(name, jobs or "")))
                 or not client_id or not UUID(client_id).int or str(UUID(client_id)) != client_id):
             raise ValueError
     except ValueError:
         raise _problem(503, "reservation_storage_unavailable") from None
+    return account, name, client_id
+
+
+def _storage_ready():
+    """In pilot mode, everything mint checks before opening storage (account,
+    table names, managed identity), without opening it. Outside pilot mode the
+    preview keeps its 5.2.1 behaviour: only the split names are validated."""
+    ledger_name = _ledger_table_name()
+    if _storage_binding() is None:
+        return
+    _reservation_settings()
+    _reservation_settings(ledger_name)
+
+
+@contextmanager
+def _reservation_table(ledger_name=None):
+    """One table, the API's own identity; no implicit account or dev credential.
+
+    Without a name: the jobs table (AZURE_JOBS_TABLE). With a name: the separate
+    long-video ledger, which must differ from the jobs table.
+    """
+    account, name, client_id = _reservation_settings(ledger_name)
     with ManagedIdentityCredential(client_id=client_id) as credential:
         with guarded_table_client(endpoint=f"https://{account}.table.core.windows.net",
                                   table_name=name, credential=credential) as table:
             yield table
+
+
+@contextmanager
+def _ledger_tables():
+    """(owner table, ledger table): one client for both when no separate ledger is set.
+
+    Every quote read inside (status, approve, Stop and its readback, export)
+    checks the quote's storage stamp against this API's own (ChatGPT 1bd1ff2, M9).
+    """
+    ledger_name = _ledger_table_name()
+    binding = _storage_binding()
+    with storage_binding_scope(binding):
+        if ledger_name is None:
+            with _reservation_table() as table:
+                yield table, table
+            return
+        with _reservation_table() as owners, _reservation_table(ledger_name) as ledger:
+            yield owners, ledger
 
 
 def _admission_error(error):
@@ -248,7 +343,7 @@ def _admission_error(error):
         (409, {"quote_not_current", "quote_policy_or_snapshot_changed", "insufficient_budget",
                "insufficient_paid_seconds", "reservation_contention"}),
         (503, {"reservation_unconfirmed", "reservation_unavailable", "quote_storage_unavailable",
-               "stored_quote_invalid"}),
+               "stored_quote_invalid", "storage_binding_mismatch"}),
     ):
         if code in codes:
             return _problem(status, code)
@@ -266,13 +361,15 @@ def _mint(project_id, authorization, body, *, permit=None):
     gate = dict(permit=permit, action="mint", project=project_id) if permit else {}
     _reservation_gate(write=True, scope_action="mint", **gate)
     try:
-        with _reservation_table() as table:
-            owner_id = _owner(project_id, authorization, table=table)
+        with _ledger_tables() as (owners, ledger):
+            owner_id = _owner(project_id, authorization, table=owners)
             _dev_quote_constraints(permit, "mint", project_id, owner_id, body)
             quote = make_quote(body, project_id=project_id, owner_id=owner_id,
                                limits=_limits(), now=datetime.now(timezone.utc), **_model_quote_flags(permit))
             _reservation_gate(write=True, scope_action="mint", **gate)
-            persist_quote(table, quote)
+            binding = _storage_binding()
+            # Outside pilot mode the call is exactly 5.2.1's.
+            persist_quote(ledger, quote, **({} if binding is None else {"storage_binding": binding}))
     except PlanRejected as error:
         if str(error) in {"quote_binding_invalid", "quote_clock_invalid", "quote_policy_invalid"}:
             raise _problem(503, "quote_policy_unavailable") from None
@@ -288,13 +385,13 @@ def _approve(project_id, authorization, quote_id, digest, *, permit=None):
     gate = dict(permit=permit, action="approve", project=project_id, quote=quote_id) if permit else {}
     _reservation_gate(write=True, scope_action="approve", **gate)
     try:
-        with _reservation_table() as table:
-            owner_id = _owner(project_id, authorization, table=table)
+        with _ledger_tables() as (owners, ledger):
+            owner_id = _owner(project_id, authorization, table=owners)
             _dev_quote_constraints(permit, "approve", project_id, owner_id, quote=quote_id)
 
             def reauthorize():
                 _reservation_gate(write=True, scope_action="approve", **gate)
-                if _owner(project_id, authorization, table=table) != owner_id:
+                if _owner(project_id, authorization, table=owners) != owner_id:
                     raise _problem(403, "project_owner_required")
 
             def quote_gate(quote):
@@ -305,9 +402,9 @@ def _approve(project_id, authorization, quote_id, digest, *, permit=None):
                 ):
                     raise _problem(403, "model_quote_unavailable")
 
-            return approve(table, project=project_id, owner=owner_id, quote_id=quote_id,
+            return approve(ledger, project=project_id, owner=owner_id, quote_id=quote_id,
                            quote_digest=digest, limits=_limits(), reauthorize=reauthorize,
-                           quote_gate=quote_gate)
+                           quote_gate=quote_gate, **_binding_kw())
     except AdmissionRejected as error:
         raise _admission_error(error) from None
     except AzureError:
@@ -317,9 +414,9 @@ def _approve(project_id, authorization, quote_id, digest, *, permit=None):
 def _status(project_id, authorization, quote_id):
     _reservation_gate(write=False)
     try:
-        with _reservation_table() as table:
-            owner_id = _owner(project_id, authorization, table=table)
-            return read_status(table, project=project_id, owner=owner_id, quote_id=quote_id)
+        with _ledger_tables() as (owners, ledger):
+            owner_id = _owner(project_id, authorization, table=owners)
+            return read_status(ledger, project=project_id, owner=owner_id, quote_id=quote_id)
     except AdmissionRejected as error:
         raise _admission_error(error) from None
     except AzureError:
@@ -365,19 +462,19 @@ async def get_quote_status(project_id: UUID, quote_id: UUID, request: Request):
 def _cancel(project_id, authorization, quote_id, *, write):
     _reservation_gate(write=write, scope_action="cancel")
     try:
-        with _reservation_table() as table:
-            owner = _owner(project_id, authorization, table=table)
+        with _ledger_tables() as (owners, ledger):
+            owner = _owner(project_id, authorization, table=owners)
 
             def authorized(project, actor, quote):
                 _reservation_gate(write=write, scope_action="cancel")
                 return ((project, actor, quote) == (project_id, owner, quote_id)
-                        and _owner(project, authorization, table=table) == owner)
+                        and _owner(project, authorization, table=owners) == owner)
 
             scope = dict(project=project_id, owner=owner, quote_id=quote_id)
             if not write:
-                result = read_cancellation(table, **scope, may_read=authorized)
+                result = read_cancellation(ledger, **scope, may_read=authorized)
             else:
-                result = cancel_original(table, **scope, may_cancel=authorized,
+                result = cancel_original(ledger, **scope, may_cancel=authorized,
                                          deadline=datetime.now(timezone.utc) + timedelta(seconds=55))
             # ChatGPT 5.2.1 Low: bind the answer to the exact project and quote,
             # so a relay can require the pair it sent.

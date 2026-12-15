@@ -3,12 +3,12 @@ import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, past
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
   stopNotice, type QuoteCancellation } from './longVideoDraft.mjs'
 import { VideoApiError } from './secureJourney.mjs'
+import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
 import './LongVideoStudio.css'
 
 type EditableShot = DraftShot & { id: number }
-// Event-time clock for the stop controls (never called while rendering).
 // Event-time clock for the stop controls (never called while rendering).
 const eventTime = () => performance.now()
 const QUOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -29,7 +29,20 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
-export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop, stopStatus }: {
+function downloadProblem(cause: unknown) {
+  if (cause instanceof VideoApiError) {
+    switch (cause.status) {
+      case 401: return 'Connect your Microsoft session in Studio to download this video.'
+      case 403: return 'Only the project owner can download this video.'
+      case 404: return 'This video is not published yet. Check again after every shot is settled and the video is assembled.'
+      case 409: return 'The published video could not be verified, so nothing was downloaded.'
+      case 502: return 'The download did not match the published video and was discarded.'
+    }
+  }
+  return 'The download did not finish. Nothing was changed; you can try again.'
+}
+
+export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop, stopStatus, download }: {
   projectName: string
   estimate: (plan: DraftPlan, signal: AbortSignal) => Promise<DraftPreview>
   quoteConnection?: {
@@ -40,6 +53,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   // Release 5.2.1: the owner's stop, offered whatever the quote flags are.
   stop?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
   stopStatus?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
+  // Release 5.2.2: the owner's private download of a published long video.
+  download?: (quoteId: string, signal: AbortSignal) => Promise<Blob>
   onClose: () => void
   readBilling?: (signal: AbortSignal) => Promise<StudioBilling>
 }) {
@@ -72,6 +87,36 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   // never replaces it (a recorded stop cannot be undone).
   const [verifiedStops, setVerifiedStops] = useState<Record<string, string>>({})
   const [billing, setBilling] = useState<StudioBilling>({})
+  // Release 5.2.2: download of a published plan (read-only; no money moves).
+  // ChatGPT ed6f317 Medium 5: one slot owns the download's task, notice and
+  // private URL (longVideoDownload.mjs). Every quote change goes through
+  // select(); results and notices name their quote; URLs are revoked when
+  // replaced and on close.
+  const [downloadId, setDownloadId] = useState('')
+  const [downloadView, setDownloadView] = useState<DownloadView>({ selected: '', busy: false, notice: null, video: null })
+  const downloadSlot = useRef<DownloadSlot | null>(null)
+  const downloadRef = useRef(download)
+  const downloadIdRef = useRef('')
+  useEffect(() => { downloadRef.current = download; downloadIdRef.current = downloadId })
+  useEffect(() => {
+    const slot = createDownloadSlot({
+      download: (quoteId, signal) => {
+        const read = downloadRef.current
+        return read ? read(quoteId, signal) : Promise.reject(new Error('Download is unavailable'))
+      },
+      describe: downloadProblem,
+      publish: setDownloadView,
+    })
+    downloadSlot.current = slot
+    // Pre-review Low 5: a slot created while a quote is already typed (an
+    // effect re-run that kept state) takes over that selection with a cleared
+    // view, so the button works and no revoked URL is shown.
+    slot.reset(downloadIdRef.current)
+    return () => {
+      slot.close()
+      if (downloadSlot.current === slot) downloadSlot.current = null
+    }
+  }, [])
 
   useEffect(() => {
     if (!readBilling) return
@@ -245,6 +290,20 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
+  const selectedDownload = downloadId.trim().toLowerCase()
+  // The one way to change the download quote, typed or by the shortcut.
+  function selectDownloadQuote(value: string) {
+    setDownloadId(value)
+    downloadSlot.current?.select(value)
+  }
+  const downloadBusy = downloadView.busy
+  const downloadNotice = downloadView.notice && downloadView.notice.quote === selectedDownload ? downloadView.notice : null
+  const downloaded = downloadView.video && downloadView.video.quote === selectedDownload ? downloadView.video : null
+  function downloadVideo() {
+    if (!download || downloadBusy || !QUOTE_ID.test(selectedDownload)) return
+    void downloadSlot.current?.start()
+  }
+
   // ChatGPT 5.2.1 v5: a held Enter key auto-repeats; a repeat must never turn
   // the arming press into the confirming one. A fresh press is required.
   function ignoreRepeatedKeys(event: KeyboardEvent<HTMLButtonElement>) {
@@ -324,6 +383,9 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {quote && approval === 'reserved' && stop &&
           <button type="button" onClick={() => { setStopId(quote.id); setStopArmed(false); armedQuote.current = '' }}>
             Stop this plan…</button>}
+        {quote && approval === 'reserved' && download &&
+          <button type="button" onClick={() => selectDownloadQuote(quote.id)}>
+            Download this video…</button>}
       </section> : null}
       {stop ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
         <h3 id="long-video-stop-heading">Stop an approved plan</h3>
@@ -340,6 +402,21 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {stopStatus && <button type="button" onClick={checkStop}
           disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>Check stop status</button>}
         {stopNoticeFor && stopNoticeFor.quote === selectedQuote ? <p role="status">{stopNoticeFor.text}</p> : null}
+      </section> : null}
+      {download ? <section className="long-video-download" aria-labelledby="long-video-download-heading">
+        <h3 id="long-video-download-heading">Download a finished video</h3>
+        <p>Available once every shot is settled and the final video is assembled. Only the project owner can download it.</p>
+        <label>Quote ID{' '}
+          <input value={downloadId} spellCheck={false} autoComplete="off" disabled={downloadBusy}
+            onChange={event => selectDownloadQuote(event.target.value)} />
+        </label>{' '}
+        <button type="button" onClick={downloadVideo} disabled={downloadBusy || !QUOTE_ID.test(selectedDownload)}>
+          {downloadBusy ? 'Downloading…' : 'Get video'}</button>
+        {downloadNotice ? <p role="status">{downloadNotice.text}</p> : null}
+        {downloaded ? <div className="long-video-result">
+          <video controls preload="metadata" src={downloaded.url} aria-label="Finished long video" />
+          <p><a href={downloaded.url} download={'long-video-' + downloaded.quote + '.mp4'}>Save MP4</a></p>
+        </div> : null}
       </section> : null}
       <StudioSpending {...billing} />
     </section>

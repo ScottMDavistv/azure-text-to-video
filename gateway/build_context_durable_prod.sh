@@ -2,9 +2,17 @@
 # Assemble the Production durable owner Studio build context (5.1) offline. Network: the npm registry for
 # `npm ci` (lockfile-pinned, scripts ignored) and PyPI for `pip download` (hash-pinned wheels only).
 # Does not build or publish an image.
-#   usage: gateway/build_context_durable_prod.sh <output-dir>   (run from the repository root; needs python3.12)
+#   usage: gateway/build_context_durable_prod.sh <output-dir> [pilot]   (run from the repository root; needs python3.12)
+#   5.2.2: "pilot" builds the owner pilot Studio: server quotes and the long-video download ON
+#   (the gateway still relays them only with STUDIO_ENABLE_LONG_VIDEO_QUOTES / _EXPORT=true on the app).
+#   Without it the flags are exactly the 5.1 build's.
 set -euo pipefail
 out=${1:?output directory required}
+case "${2:-}" in
+  "") quotes=false; export_video=false ;;
+  pilot) quotes=true; export_video=true ;;
+  *) echo "refusing: second argument must be empty or 'pilot'" >&2; exit 2 ;;
+esac
 [ ! -e "$out" ] || { echo "refusing: $out exists" >&2; exit 2; }
 root=$(git rev-parse --show-toplevel)
 cd "$root/frontend"
@@ -19,7 +27,8 @@ VITE_VIDEO_API_ORIGIN= \
 VITE_VIDEO_PROJECT_ID= \
 VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP=false \
 VITE_ENABLE_LONG_VIDEO_DRAFT=true \
-VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES=false \
+VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES=$quotes \
+VITE_ENABLE_LONG_VIDEO_EXPORT=$export_video \
 VITE_ENABLE_LONG_VIDEO_FIXTURE_MODEL=false \
 VITE_ENABLE_STUDIO_BILLING_READS=false \
 VITE_STUDIO_BILLING_ENV= \

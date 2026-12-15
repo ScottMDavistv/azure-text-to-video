@@ -4,6 +4,7 @@ import type { BoundQuote, DraftPlan, DraftPreview, QuoteCancellation } from './l
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; constructor(status: number, message: string) }
 export const PAID_ONE_CLIP_PROFILE: "wan26-single-5s-720p-v1"
 export const PAID_CLIP_DURATIONS: readonly [5, 10, 15]
+export const LONG_VIDEO_MAX_BYTES: number
 export type VideoJob = { job_id: string; owner_id?: string; prompt: string; status: 'draft' | 'created' | 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled'; created_at: string; profile?: string; duration_s?: number; estimated_cents?: number; prompt_sha256?: string; draft_version?: number; artifact_status?: 'recorded'; billing_status?: 'awaiting_verified_charge'; settlement_evidence?: { request_id: string; sha256: string; bytes: number } }
 export function validateDraft(data: unknown): VideoJob
 export type VideoMetadata = { job_id: string; status: string; available: true; content_type: 'video/mp4'; size_bytes: number; download_endpoint: string }
@@ -49,6 +50,7 @@ export function createVideoApi(options: {
   longVideoApprove(projectId: string, quote: BoundQuote, signal?: AbortSignal): Promise<void>
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoStopStatus(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
+  longVideoExport(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Blob>
   projectLimits(projectId: string, signal?: AbortSignal): Promise<ProjectLimits>
   hostedProjectLimits(projectId: string, signal?: AbortSignal): Promise<HostedProjectLimits>
   myJobs(projectId: string, signal?: AbortSignal, after?: string | null): Promise<JobHistory>

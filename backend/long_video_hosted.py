@@ -30,6 +30,7 @@ from azure.core.exceptions import AzureError, ResourceExistsError, ResourceNotFo
 
 from intake_scope import RENDER_SCOPE, intake_scope_allows
 from long_video_reservations import AdmissionRejected, exact_reserved_snapshot, valid_digest
+from long_video_storage_names import LEDGER_TABLE_ENV, StorageNamesInvalid, storage_binding, table_names
 
 
 class HostedHeld(RuntimeError):
@@ -42,6 +43,11 @@ ROLE_FLAGS = {"worker": "ENABLE_V50_LONG_VIDEO_WORKER",
               "assembly": "ENABLE_V50_LONG_VIDEO_ASSEMBLY"}
 API_FLAGS = ("ENABLE_V50_LONG_VIDEO_QUOTES", "ENABLE_V50_LONG_VIDEO_RESERVATIONS")
 EXPORT_FLAG = "ENABLE_V50_LONG_VIDEO_EXPORT"
+# Legacy one-clip and hosted single-clip lanes. Every hosted role and the 5.2.2
+# ledger setup role refuse to start with any of them on (ChatGPT ed6f317 Low).
+LEGACY_LANE_FLAGS = ("ENABLE_LOCAL_STUDIO_ONE_CLIP", "ENABLE_ONE_CLIP_INTAKE",
+                     "STUDIO_HOSTED_FAL_ENABLED", "STUDIO_HOSTED_FAL_WORKER",
+                     "STUDIO_HOSTED_FAL_SETTLEMENT", "ENABLE_FAL_ONE_CLIP", "ENABLE_PAID_FAL_WORKER")
 PAID_FLAG = "ENABLE_V50_LONG_VIDEO_PAID_SUBMIT"
 PROVIDERS = ("synthetic", "fal")
 SOURCE_PARTITION = "long-video-sources-v1"
@@ -111,6 +117,13 @@ class RoleConfig:
     not_after: datetime | None
     approved_cents: int | None
     drain: bool = False
+    # Release 5.2.2: the table read for owner checks. None means jobs_table
+    # itself (5.2.1); otherwise jobs_table is the separate long-video ledger and
+    # this is AZURE_JOBS_TABLE, which the role only reads.
+    owner_table: str | None = None
+    # Release 5.2.2 (ChatGPT ed2dfea M7): the pilot storage fingerprint every
+    # approved quote must carry; None outside pilot mode.
+    storage_binding: str | None = None
 
     @property
     def target(self):
@@ -118,13 +131,25 @@ class RoleConfig:
 
 
 def _storage(env):
-    account, jobs, sources = (env.get(k, "") for k in (
-        "AZURE_STORAGE_ACCOUNT", "AZURE_JOBS_TABLE", "V50_LONG_VIDEO_SOURCE_TABLE"))
+    """(account, ledger, sources, container, client_id, owner_table).
+
+    Without V52_LONG_VIDEO_LEDGER_TABLE the ledger is AZURE_JOBS_TABLE and
+    owner_table is None (5.2.1). With it, every long-video row goes to that
+    table and AZURE_JOBS_TABLE is only read for owner checks. All three tables
+    must differ (Azure table names are case-insensitive).
+    """
+    account = env.get("AZURE_STORAGE_ACCOUNT", "")
     container, client_id = env.get("V50_LONG_VIDEO_CONTAINER", ""), env.get("AZURE_CLIENT_ID", "")
-    _need(_ACCOUNT.fullmatch(account) and _TABLE.fullmatch(jobs) and _TABLE.fullmatch(sources)
-          and jobs != sources and _CONTAINER.fullmatch(container) and "--" not in container
+    try:
+        # Shared with the API and the setup role (ChatGPT ed6f317 Mediums 1-2):
+        # with V52_LONG_VIDEO_REQUIRE_LEDGER_SPLIT=true a missing ledger refuses.
+        jobs, ledger, sources = table_names(env, need_sources=True)
+    except StorageNamesInvalid:
+        raise HostedHeld("storage_configuration_invalid") from None
+    _need(_ACCOUNT.fullmatch(account) and _CONTAINER.fullmatch(container) and "--" not in container
           and _uuid(client_id), "storage_configuration_invalid")
-    return account, jobs, sources, container, client_id
+    split = ledger is not None
+    return account, (ledger if split else jobs), sources, container, client_id, (jobs if split else None)
 
 
 def _binding(env):
@@ -150,13 +175,10 @@ def role_config(role, env=None, *, now=None):
           and _off(env.get(EXPORT_FLAG)), "role_flags_conflict")
     _need(env.get("V50_LONG_VIDEO_ROLE") == role, "role_mismatch")
     # Legacy one-clip and hosted single-clip lanes must stay off in these processes.
-    _need(all(_off(env.get(k)) for k in ("ENABLE_LOCAL_STUDIO_ONE_CLIP", "ENABLE_ONE_CLIP_INTAKE",
-                                         "STUDIO_HOSTED_FAL_ENABLED", "STUDIO_HOSTED_FAL_WORKER",
-                                         "STUDIO_HOSTED_FAL_SETTLEMENT", "ENABLE_FAL_ONE_CLIP",
-                                         "ENABLE_PAID_FAL_WORKER")), "legacy_lane_enabled")
+    _need(all(_off(env.get(k)) for k in LEGACY_LANE_FLAGS), "legacy_lane_enabled")
     _need(not any(k in env for k in _PROVIDER_KEY_ENV), "pasted_provider_key_refused")
     binding = _binding(env)
-    account, jobs, sources, container, client_id = _storage(env)
+    account, jobs, sources, container, client_id, owner_table = _storage(env)
     provider = env.get("V50_LONG_VIDEO_PROVIDER")
     not_after = approved = None
     if role == "assembly":
@@ -187,8 +209,12 @@ def role_config(role, env=None, *, now=None):
             _need(not any(k in env for k in _RENDER_VAULT_ENV), "settlement_role_render_key_refused")
     drain = role == "worker" and env.get("V50_LONG_VIDEO_DRAIN") == "true"
     _need(drain or _off(env.get("V50_LONG_VIDEO_DRAIN")), "drain_flag_invalid")
+    try:
+        fingerprint = storage_binding(env)
+    except StorageNamesInvalid:
+        raise HostedHeld("storage_configuration_invalid") from None
     return RoleConfig(role, provider, binding, account, jobs, sources, container, client_id,
-                      not_after, approved, drain)
+                      not_after, approved, drain, owner_table, fingerprint)
 
 
 def export_settings(env=None):
@@ -287,8 +313,14 @@ def approved_quote(table, cfg):
     """The exact stored quote whose parent hold is still reserved for this binding."""
     b = cfg.binding
     try:
-        q = exact_reserved_snapshot(table, project=b.project_id, owner=b.owner_id, quote_id=b.quote_id)
-    except (AdmissionRejected, AzureError, Exception):
+        q = exact_reserved_snapshot(table, project=b.project_id, owner=b.owner_id, quote_id=b.quote_id,
+                                    storage_binding=cfg.storage_binding)
+    except AdmissionRejected as error:
+        # ChatGPT ed2dfea M7: a quote stamped for other storage holds with its own reason.
+        if str(error) == "storage_binding_mismatch":
+            raise HostedHeld("storage_binding_mismatch") from None
+        raise HostedHeld("parent_hold_unverified") from None
+    except (AzureError, Exception):
         raise HostedHeld("parent_hold_unverified") from None
     _need(q.quote_digest == b.quote_digest and q.concurrency == 1, "parent_hold_unverified")
     # Fixture-only catalog entries cannot reach the real adapter or its keys.
@@ -373,6 +405,8 @@ def provider_binding(jobs, cfg, *, create):
 
 @contextmanager
 def open_tables(cfg):
+    """(ledger, sources, credential, owners). owners is the ledger itself unless
+    a separate ledger is configured; then it is the jobs table, read only."""
     from azure.identity import ManagedIdentityCredential
     from deadline_send import guarded_table_client
     endpoint = f"https://{cfg.account}.table.core.windows.net"
@@ -381,7 +415,12 @@ def open_tables(cfg):
                                   credential=credential) as jobs:
             with guarded_table_client(endpoint=endpoint, table_name=cfg.source_table,
                                       credential=credential) as sources:
-                yield jobs, sources, credential
+                if cfg.owner_table is None:
+                    yield jobs, sources, credential, jobs
+                    return
+                with guarded_table_client(endpoint=endpoint, table_name=cfg.owner_table,
+                                          credential=credential) as owners:
+                    yield jobs, sources, credential, owners
 
 
 @contextmanager
@@ -451,7 +490,7 @@ def read_attestation_row(sources, quote_id, position):
 # Durable publication candidate (API export route) -- only from server rows
 # --------------------------------------------------------------------------
 
-def load_candidate(table, project_id, owner_id, quote_id):
+def load_candidate(table, project_id, owner_id, quote_id, *, storage_binding=None):
     """Rebuild the publication candidate from the server's own publication row.
 
     The quote digest must still match the stored approved quote. No request
@@ -460,7 +499,8 @@ def load_candidate(table, project_id, owner_id, quote_id):
     from long_video_publication_proof import PublicationCandidate
     try:
         row = table.get_entity(partition_key=f"long-exports:{project_id}", row_key=quote_id)
-        q = exact_reserved_snapshot(table, project=project_id, owner=owner_id, quote_id=quote_id)
+        q = exact_reserved_snapshot(table, project=project_id, owner=owner_id, quote_id=quote_id,
+                                    storage_binding=storage_binding)
     except ResourceNotFoundError:
         return None
     except (AdmissionRejected, AzureError, Exception):

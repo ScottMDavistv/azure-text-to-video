@@ -50,8 +50,8 @@ def _mount_long_video_export():
     settings = hosted.export_settings()
     target, cap = settings if settings is not None else (None, None)
 
-    return build_export_router(open_table=lambda: long_video_routes._reservation_table(),
-                               load_candidate=lambda *a: hosted.load_candidate(*a),
+    return build_export_router(open_tables=lambda: long_video_routes._ledger_tables(),
+                               load_candidate=lambda *a, **k: hosted.load_candidate(*a, **k),
                                open_container=lambda: hosted.open_export_container(target),
                                target=target, max_bytes=cap)
 

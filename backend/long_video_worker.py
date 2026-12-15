@@ -107,12 +107,30 @@ def attestation_reader(sources, cfg):
 
 
 
+def _owner_port(cfg, jobs, owners, sources=None):
+    """The table read for owner checks.
+
+    5.2.1 (no separate ledger): the ledger table itself, as before. Split mode
+    (cfg.owner_table set): a distinct owner client is required; a missing,
+    null or aliased one (the ledger or the source table) holds instead of
+    falling back to reading owners from the ledger (ChatGPT ed6f317 Low).
+    """
+    if cfg.owner_table is None:
+        return jobs if owners is None else owners
+    if owners is None or owners is jobs or (sources is not None and owners is sources):
+        raise HostedHeld("owner_table_required")
+    return owners
+
+
 # --------------------------------------------------------------------------
 # Worker
 # --------------------------------------------------------------------------
 
-def worker_step(cfg, jobs, sources, container, provider, *, clock=utc_now, env=None):
-    """Advance at most one shot by one transition. Never sends twice."""
+def worker_step(cfg, jobs, sources, container, provider, *, clock=utc_now, env=None, owners=None):
+    """Advance at most one shot by one transition. Never sends twice.
+
+    owners: the table read for owner checks (Release 5.2.2); None means jobs.
+    """
     q = approved_quote(jobs, cfg)
     for position in range(1, len(q.shots) + 1):
         _, _, _, _, cancelled, row = _position_view(jobs, cfg, position)
@@ -125,7 +143,8 @@ def worker_step(cfg, jobs, sources, container, provider, *, clock=utc_now, env=N
                 timeline.mark("worker", "held", reason="refused")
                 return {"state": "drained", "position": position, "submission_authorized": False,
                         "automatic_retry_allowed": False}
-            return _admit(cfg, jobs, q, position, provider, clock=clock, env=env)
+            return _admit(cfg, jobs, q, position, provider, clock=clock, env=env,
+                          owners=_owner_port(cfg, jobs, owners, sources))
         if row["state"] == "intent":
             timeline.mark("provider", "unknown", reason="outcome_unconfirmed")
             timeline.mark("worker", "held", reason="outcome_unconfirmed")
@@ -140,11 +159,11 @@ def worker_step(cfg, jobs, sources, container, provider, *, clock=utc_now, env=N
             "automatic_retry_allowed": False}
 
 
-def _admit(cfg, jobs, q, position, provider, *, clock, env):
+def _admit(cfg, jobs, q, position, provider, *, clock, env, owners):
     b = cfg.binding
     if cfg.drain:
         return _held("drain_cannot_submit", position=position)
-    check = admission_check(jobs, cfg, clock=clock, env=env)
+    check = admission_check(owners, cfg, clock=clock, env=env)
     if not check(b.project_id, b.owner_id, b.quote_id, position):
         timeline.mark("worker", "held", reason="intake_paused" if not intake_open(env) else "unauthorized")
         return _held("admission_refused", position=position)
@@ -336,8 +355,11 @@ def _max(env, name, default):
     return int(value)
 
 
-def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None, timeout_s=900):
-    """Assemble only a fully settled, uncancelled plan, and publish it exactly once."""
+def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None, timeout_s=900, owners=None):
+    """Assemble only a fully settled, uncancelled plan, and publish it exactly once.
+
+    owners: the table read for owner checks (Release 5.2.2); None means jobs.
+    """
     import long_video_cancel as cancellation
     import long_video_settlement as settlement
     from long_video_assembly import AssemblyHeld, assemble
@@ -351,15 +373,17 @@ def assembly_step(cfg, jobs, sources, container, open_guarded_blob, *, env=None,
     max_in = _max(env, "V50_LONG_VIDEO_ASSEMBLY_MAX_INPUT_BYTES", 512 * 1024 * 1024)
     max_out = _max(env, "V50_LONG_VIDEO_EXPORT_MAX_BYTES", 2 * 1024 ** 3)
 
+    owner_rows = _owner_port(cfg, jobs, owners, sources)
+
     def active_owner(project, owner):
-        return (project, owner) == (b.project_id, b.owner_id) and owner_active(jobs, project, owner)
+        return (project, owner) == (b.project_id, b.owner_id) and owner_active(owner_rows, project, owner)
 
     def scope(project, owner, quote_id):
         return (project, owner, quote_id) == (b.project_id, b.owner_id, b.quote_id) and active_owner(project, owner)
 
     if not active_owner(b.project_id, b.owner_id):
         return _held("owner_required")
-    existing = load_candidate(jobs, b.project_id, b.owner_id, b.quote_id)
+    existing = load_candidate(jobs, b.project_id, b.owner_id, b.quote_id, storage_binding=cfg.storage_binding)
     if existing is not None:
         try:
             verified = read_verified(jobs, existing, target=cfg.target, active_owner=active_owner, max_bytes=max_out)
@@ -473,13 +497,24 @@ def run(role, *, env=None, clock=utc_now, budget_s=1800, poll_s=15, ports=None, 
         install_synthetic_fence(cfg, env)
     started = last_beat = time.monotonic()
     with ExitStack() as stack:
+        # ChatGPT 1bd1ff2 M9: every quote read in this run (admission, journal,
+        # settlement, Stop view, assembly) checks the stamp against this role's
+        # own fingerprint; there is no skip.
+        from long_video_reservations import storage_binding_scope
+        stack.enter_context(storage_binding_scope(cfg.storage_binding))
         if ports is None:
             from long_video_hosted import open_container, open_tables
-            jobs, sources, credential = stack.enter_context(open_tables(cfg))
+            jobs, sources, credential, owners = stack.enter_context(open_tables(cfg))
             container = stack.enter_context(open_container(cfg, credential)) if role != "settlement" else None
             blob_factory = stack.enter_context(_guarded_blob_factory(credential)) if role == "assembly" else None
         else:
-            jobs, sources, container, blob_factory = ports
+            # Offline harness: (ledger, sources, container, blob) or the same plus an owner table.
+            jobs, sources, container, blob_factory, *rest = ports
+            if len(rest) > 1 or (cfg.owner_table is not None and not rest):
+                raise ValueError("ports")
+            owners = rest[0] if rest else jobs
+            if cfg.owner_table is not None and (owners is None or owners is jobs or owners is sources):
+                raise ValueError("ports")
         if cfg.provider == "fal" and role in ("worker", "settlement"):
             approved_quote(jobs, cfg)  # Bind the model before loading any provider keys.
         if role == "worker":
@@ -494,11 +529,13 @@ def run(role, *, env=None, clock=utc_now, budget_s=1800, poll_s=15, ports=None, 
                 timeline.mark("worker", "started")
                 try:
                     if role == "worker":
-                        result = worker_step(cfg, jobs, sources, container, provider, clock=clock, env=env)
+                        result = worker_step(cfg, jobs, sources, container, provider, clock=clock, env=env,
+                                             owners=owners)
                     elif role == "settlement":
                         result = settlement_step(cfg, jobs, provider, clock=clock)
                     else:
-                        result = assembly_step(cfg, jobs, sources, container, blob_factory, env=env)
+                        result = assembly_step(cfg, jobs, sources, container, blob_factory, env=env,
+                                               owners=owners)
                 except HostedHeld as error:
                     result = _held(str(error))
                 except Exception:
