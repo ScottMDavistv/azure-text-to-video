@@ -1282,6 +1282,28 @@ class Ledger:
         self._finish(acct, ops, unmatchedNano=str(_n(acct.get("unmatchedNano", "0")) - released))
         return {"released": released, "remaining": len(candidates) - len(chunk)}
 
+    def pending_release_work(self, caller):
+        """Step-1m review: the restart-safe sweep. Read-only. Every request ID that is bound to an item
+        and still has an ordinary provisional hold whose exact source bill is credited to that item,
+        found from durable ledger rows alone (no in-memory work list), including requests bound by
+        record_send_result. Settlement calls it on every start and every tick, then runs
+        release_credited_holds for each ID until ``remaining`` is 0. An empty result means no
+        eligible releases; disputed and manual holds are never in it and stay held."""
+        self._role(caller, ROLE_SETTLE)
+        out = set()
+        for prov in self._rows("prov:"):
+            rid = prov.get("requestId")
+            if _n(prov["amountNano"]) <= 0 or rid in out:
+                continue
+            bound = self._get("reqbind:" + rid)
+            bill = self._get(prov.get("sourceBill", ""))
+            item = self._get(bound["item"]) if bound is not None else None
+            if (item is not None and bill is not None and bill.get("request_id") == rid
+                    and prov["RowKey"] == "prov:" + bill["key"] and bill.get("endpoint_id") == item["endpoint"]
+                    and bill_amount(bill) is not None):
+                out.add(rid)
+        return sorted(out)
+
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
         rows = self._evidence("tag") if rows is None else rows

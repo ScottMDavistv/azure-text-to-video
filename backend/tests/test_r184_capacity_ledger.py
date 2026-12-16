@@ -1543,3 +1543,48 @@ def test_release_requires_the_holds_exact_source_row_and_request():         # st
     acct["unmatchedNano"] = str(int(acct["unmatchedNano"]) + 2 * USD)
     release(w, "req-a1-0")
     assert w.table.rows[(f"fal:{ACCOUNT}", "prov:req-a1-0:r1x")]["amountNano"] == str(2 * USD)
+
+
+# =========================================================================== step-1m review
+def _restart(w):
+    """A fresh ledger instance over only the persisted rows: nothing survives in memory."""
+    w.table = w.table.restore(w.table.snapshot())
+    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, clock=w.clock, shapes=SPEC,
+                      owner_oids=[OWNER], tag_secret=b"k")
+
+
+def _sweep(w):
+    for rid in w.ledger.pending_release_work(w.settle):
+        release(w, rid)
+
+
+def test_release_work_is_rediscovered_after_a_restart():                   # step-1m review
+    w = World(balance_usd=200)
+    att = _unknown_shot(w)
+    for k in range(0, 100, 20):
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[
+            _bill_row("req-M", f"req-M:{j:03d}", int(0.01 * USD)) for j in range(k, k + 20)])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[_tag_row(w, att, "req-M")])
+    _restart(w)                                              # dies right after binding
+    assert w.ledger.pending_release_work(w.settle) == ["req-M"]
+    w.ledger.release_credited_holds(w.settle, request_id="req-M")   # first chunk commits
+    _restart(w)                                              # dies after the first chunk
+    assert w.ledger.pending_release_work(w.settle) == ["req-M"]
+    _sweep(w)
+    assert w.ledger.pending_release_work(w.settle) == []
+    assert int(w.acct()["unmatchedNano"]) == 0 and int(w.acct()["postedNano"]) == 1 * USD
+
+
+def test_sweep_finds_requests_bound_by_send_result_and_skips_disputed_and_manual():
+    w = World(balance_usd=30)
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i, _ = send(w, worker, "item:a1:000")
+    w.bill("req-0", 1.00)                                    # billed before the response is recorded
+    w.bill("req-0", 2.00, row="d", endpoint="some/other-model")   # disputed
+    w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id="req-0")
+    _restart(w)
+    assert w.ledger.pending_release_work(w.settle) == ["req-0"]
+    _sweep(w)
+    assert w.ledger.pending_release_work(w.settle) == []
+    assert int(w.acct()["unmatchedNano"]) == 2 * USD        # the disputed row stays held
