@@ -15,7 +15,7 @@ import pytest
 from fal_capacity_ledger import (
     ABORTED, BURNED, NANO_PER_USD, PAUSED_PRICE, RELEASED, ROLE_API, ROLE_DISPATCH, ROLE_SETTLE,
     SENDING, UNKNOWN, UNRESOLVED, Caller, Ledger, LedgerConflict, LedgerRefused, OwnerToken, confirm_hash,
-    shot_bound_nano,
+    shot_bound_nano, spec_digest,
 )
 from hosted_lv_fakes import MemTable
 
@@ -24,7 +24,9 @@ ACCOUNT, ENV = "acct-fp-1", "prod"
 OWNER = "owner-oid"
 SHAPE = "wan26-720p-15s"
 ENDPOINT = "wan/v2.6/text-to-video"
-SPEC = {SHAPE: {"endpoint": ENDPOINT, "units": 15, "billing": {"duration": "15", "resolution": "720p"}}}
+SPEC = {SHAPE: {"endpoint": ENDPOINT, "units": 15, "billing": {"duration": "15", "resolution": "720p"},
+                "allowed": ["prompt", "duration", "resolution"]}}
+SPEC_DIGEST = spec_digest(SPEC[SHAPE])
 
 
 def P(i, duration="15"):
@@ -89,7 +91,7 @@ class World:
             "PartitionKey": f"obs:{ACCOUNT}", "RowKey": f"e{(epoch or self.epoch):010d}-g{self.gen:012d}",
             "ok": True, "accountFp": ACCOUNT, "env": ENV, "currency": "USD",
             "balanceNano": str(int(balance_usd * USD)), "receivedAt": self.clock().isoformat(),
-            "prices": json.dumps({SHAPE: {"unit": unit, "unitPrice": price,
+            "prices": json.dumps({SHAPE: {"unit": unit, "unitPrice": price, "specDigest": SPEC_DIGEST,
                                           "estimateNano": int(float(estimate_usd) * USD)}})})
 
     def quiet_evidence(self, request_count=0):
@@ -133,7 +135,7 @@ class World:
     def approve(self, approval_id, shots, lane="long-video", fresh=()):
         total = sum(shot_bound_nano(15, "0.10", int(1.5 * USD)) for s in shots)
         values = {"lane": lane, "project": "p1", "cutoff": self.cutoff(), "maxChargeNano": str(total),
-                  "shots": [[s["logicalShotId"], s["digest"], s["shape"], 15] for s in shots],
+                  "shots": [[s["logicalShotId"], s["digest"], s["shape"], 15, SPEC_DIGEST] for s in shots],
                   "freshRender": sorted(fresh)}
         tok = self.token("approve", ["approval:" + approval_id] + [s["logicalShotId"] for s in shots], values)
         return self.ledger.approve(self.api, tok, approval_id=approval_id, lane=lane, project="p1",
@@ -291,7 +293,7 @@ def test_owner_token_single_use_hash_age_and_identity():              # proofs 2
     shots = w.shots(1)
     total = str(shot_bound_nano(15, "0.10", int(1.5 * USD)))
     values = {"lane": "long-video", "project": "p1", "cutoff": w.cutoff(), "maxChargeNano": total,
-              "shots": [["shot-0", DG(0), SHAPE, 15]], "freshRender": []}
+              "shots": [["shot-0", DG(0), SHAPE, 15, SPEC_DIGEST]], "freshRender": []}
     tok = w.token("approve", ["approval:a1", "shot-0"], values)
     kwargs = dict(lane="long-video", project="p1", cutoff=w.cutoff(), shots=shots)
     w.ledger.approve(w.api, tok, approval_id="a1", **kwargs)
@@ -592,12 +594,14 @@ def test_two_request_ids_keep_one_maximum_each_by_delta():              # review
 def resolve(w, item):
     row = w.row(item)
     values = {"conflictVersion": int(row.get("conflictVersion", 0)), "requests": json.loads(row["requests"]),
+              "rejectedRequests": json.loads(row.get("rejectedRequests", "[]")),
               "anomalies": json.loads(row.get("anomalies", "[]"))}
     w.ledger.resolve_conflict(w.api, w.token("resolveConflict", [item], values), item_key=item)
 
 
-def resume(w):
-    w.ledger.resume(w.api, w.token("resume", ["account"], {}))
+def resume(w, version=None):
+    v = int(w.acct().get("stopVersion", 0)) if version is None else version
+    w.ledger.resume(w.api, w.token("resume", ["account"], {"stopVersion": v}))
 
 
 def test_late_ids_after_closure_each_need_their_own_resolution():   # review H2, step-1c H1
@@ -618,7 +622,7 @@ def test_late_ids_after_closure_each_need_their_own_resolution():   # review H2,
     assert int(w.acct()["postedNano"]) == int(4.5 * USD) and w.acct()["dispatchStopped"] is True
     with pytest.raises(LedgerRefused, match="conflict_unresolved"):
         resume(w)
-    stale = {"conflictVersion": 1, "requests": ["req-a1-0", "req-late"], "anomalies": []}
+    stale = {"conflictVersion": 1, "requests": ["req-a1-0", "req-late"], "rejectedRequests": [], "anomalies": []}
     with pytest.raises(LedgerRefused, match="confirm_mismatch"):   # a confirmation of the old evidence
         w.ledger.resolve_conflict(w.api, w.token("resolveConflict", ["item:a1:000"], stale),
                                   item_key="item:a1:000")
@@ -807,3 +811,123 @@ def test_per_request_debit_never_falls_even_if_evidence_disappears():     # step
     w.ledger.post_debit(w.settle, item_key="item:a1:000")
     assert int(w.row("item:a1:000")["holdNano"]) == hold - int(0.10 * USD)
     assert json.loads(w.row("item:a1:000")["debits"])["req-A"] == 2 * USD
+
+
+# =========================================================================== step-1d review
+def test_spec_removed_or_changed_after_approval_refuses_the_send():       # step-1d H1
+    w = World()
+    w.approve("a1", w.shots(2))
+    worker = w.worker()
+    i0 = intent(w, worker, "item:a1:000")
+    i1 = intent(w, worker, "item:a1:001")                 # both prepared before the rollout
+    saved = w.ledger.shapes[SHAPE]
+    del w.ledger.shapes[SHAPE]                            # writer rollout drops the shape
+    res = w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload=P(0))
+    assert res["state"] == ABORTED and res["reason"] in ("price_stale", "spec_changed")
+    w.ledger.shapes[SHAPE] = dict(saved, units=30)          # same name, different spec
+    res = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
+    assert res["state"] == ABORTED and res["reason"] in ("price_stale", "spec_changed")
+
+
+def test_spec_changed_with_a_matching_fresh_price_still_refuses():         # step-1d H1
+    w = World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i0 = intent(w, worker, "item:a1:000")
+    changed = dict(w.ledger.shapes[SHAPE], billing={"duration": "15", "resolution": "1080p"})
+    w.ledger.shapes[SHAPE] = changed
+    w.obs.create_entity({                                   # collector already prices the new spec
+        "PartitionKey": f"obs:{ACCOUNT}", "RowKey": f"e{w.epoch:010d}-g{w.gen + 1:012d}", "ok": True,
+        "accountFp": ACCOUNT, "env": ENV, "currency": "USD", "balanceNano": str(20 * USD),
+        "receivedAt": w.clock().isoformat(),
+        "prices": json.dumps({SHAPE: {"unit": "second", "unitPrice": "0.10", "specDigest": spec_digest(changed),
+                                      "estimateNano": int(1.5 * USD)}})})
+    w.gen += 1
+    res = w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload=P(0))
+    assert res["state"] == ABORTED and res["reason"] in ("price_stale", "spec_changed")
+
+
+def test_unknown_fields_duplicate_keys_and_bad_json_are_refused():         # step-1d H1
+    w = World()
+    extra = json.dumps({"prompt": "scene 0", "duration": "15", "resolution": "720p", "num_videos": 4},
+                       sort_keys=True).encode()
+    dup = b'{"prompt":"scene 1","duration":"15","resolution":"720p","duration":"30"}'
+    bad = b'\xff\xfe not json'
+    shots = [{"logicalShotId": f"s{k}", "digest": sha256(b).hexdigest(), "shape": SHAPE}
+             for k, b in enumerate((extra, dup, bad))]
+    w.approve("a1", shots)
+    worker = w.worker()
+    reasons = []
+    for k, body in enumerate((extra, dup, bad)):
+        i = intent(w, worker, f"item:a1:{k:03d}")
+        reasons.append(w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"],
+                                             payload=body)["reason"])
+    assert reasons == ["payload_unknown_field", "payload_malformed", "payload_malformed"]
+
+
+def test_authorization_names_the_bound_endpoint_and_digest():
+    w = World()
+    w.approve("a1", w.shots(1))
+    _, res = send(w, w.worker(), "item:a1:000")
+    assert res["authorization"]["endpoint"] == ENDPOINT and res["authorization"]["payloadDigest"] == DG(0)
+
+
+def test_malformed_spec_cannot_be_approved():
+    w = World()
+    w.ledger.shapes["bad"] = {"endpoint": ENDPOINT, "units": 15, "billing": {}, "allowed": []}
+    with pytest.raises(LedgerRefused, match="shape_not_allowed"):
+        w.approve("a1", [{"logicalShotId": "s", "digest": DG(0), "shape": "bad"}])
+
+
+def test_delayed_resume_confirmation_cannot_clear_a_newer_stop():          # step-1d M2
+    w = World()
+    w.ledger.stop(w.api)
+    first = int(w.acct()["stopVersion"])
+    old = w.token("resume", ["account"], {"stopVersion": first})   # prepared, not yet submitted
+    w.ledger.stop(w.api)
+    with pytest.raises(LedgerRefused, match="confirm_mismatch"):
+        w.ledger.resume(w.api, old)
+    resume(w)
+    assert w.acct()["dispatchStopped"] is False
+
+
+def test_safety_latch_also_advances_the_stop_version():                    # step-1d M2
+    w = World()
+    submitted(w)
+    before = int(w.acct().get("stopVersion", 0))
+    w.bill("req-a1-0", 2.00)                                   # over maximum: latch
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")
+    assert int(w.acct()["stopVersion"]) == before + 1
+    with pytest.raises(LedgerRefused, match="confirm_mismatch"):
+        resume(w, version=before)
+
+
+def test_resolution_confirms_rejected_ids_too():                           # step-1d Low 3
+    w = World(balance_usd=40)
+    worker, _ = submitted(w)
+    w.approve("a2", w.shots(1, "z"))
+    i, _ = send(w, worker, "item:a2:000")
+    w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id="req-own")
+    w.reconcile("a2")
+    w.tag(i["attempt"], "req-a1-0")
+    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
+    row = w.row("item:a2:000")
+    blind = {"conflictVersion": int(row["conflictVersion"]), "requests": json.loads(row["requests"]),
+             "rejectedRequests": [], "anomalies": []}
+    with pytest.raises(LedgerRefused, match="confirm_mismatch"):
+        w.ledger.resolve_conflict(w.api, w.token("resolveConflict", ["item:a2:000"], blind), item_key="item:a2:000")
+    resolve(w, "item:a2:000")
+
+
+def test_price_observed_for_another_spec_is_not_used():                    # step-1d H1
+    w = World()
+    other = dict(SPEC[SHAPE], units=5)                     # a collector still pricing an old spec
+    w.obs.create_entity({
+        "PartitionKey": f"obs:{ACCOUNT}", "RowKey": f"e{w.epoch:010d}-g{w.gen + 1:012d}", "ok": True,
+        "accountFp": ACCOUNT, "env": ENV, "currency": "USD", "balanceNano": str(20 * USD),
+        "receivedAt": w.clock().isoformat(),
+        "prices": json.dumps({SHAPE: {"unit": "second", "unitPrice": "0.01", "specDigest": spec_digest(other),
+                                      "estimateNano": 1}})})
+    w.gen += 1
+    with pytest.raises(LedgerRefused, match="price_unavailable"):
+        w.approve("a1", w.shots(1))

@@ -115,6 +115,36 @@ def shot_bound_nano(units, unit_price, estimate_nano):
     return max(int(listed), int(estimate_nano))
 
 
+def spec_digest(spec):
+    """The immutable identity of a billing spec (step-1d review High 1). None if malformed."""
+    try:
+        endpoint, units, billing, allowed = spec["endpoint"], spec["units"], spec["billing"], spec["allowed"]
+    except (KeyError, TypeError):
+        return None
+    if not (isinstance(endpoint, str) and endpoint and type(units) is int and units > 0
+            and isinstance(billing, dict) and billing and isinstance(allowed, (list, tuple))
+            and set(billing) <= set(allowed)
+            and all(isinstance(k, str) and isinstance(v, str) for k, v in billing.items())):
+        return None
+    body = {"endpoint": endpoint, "units": units, "billing": billing, "allowed": sorted(allowed)}
+    return sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _strict_json(payload):
+    """Parse exact request bytes; refuse duplicate keys, non-objects and non-UTF-8."""
+    def pairs(items):
+        out = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("duplicate key")
+            out[k] = v
+        return out
+    body = json.loads(bytes(payload).decode("utf-8"), object_pairs_hook=pairs)
+    if not isinstance(body, dict):
+        raise ValueError("not an object")
+    return body
+
+
 def confirm_hash(command, environment, object_ids, values):
     """P7: what the Admin saw. Studio and the writer both compute it."""
     body = json.dumps({"c": command, "e": environment, "o": sorted(object_ids), "v": values},
@@ -139,10 +169,12 @@ class OwnerToken:
 class Ledger:
     def __init__(self, table, *, account, environment, obs_table, clock, shapes,
                  reserve_nano=DEFAULT_RESERVE_NANO, owner_oids=(), tag_secret=b""):
-        """``shapes``: server-owned billing specs (step-1c review M4),
-        {shape: {"endpoint": str, "units": int, "billing": {payload_key: exact_value}}}.
-        Endpoint and billed units are derived from the spec, never supplied by a caller, and the
-        authorizing markSending checks the exact payload bytes against ``billing``."""
+        """``shapes``: server-owned billing specs (step-1c M4, step-1d H1),
+        {shape: {"endpoint": str, "units": int, "billing": {key: exact str value},
+                 "allowed": [every permitted payload key]}}.
+        Endpoint and billed units come from the spec. Approval, price observations and the
+        authorizing markSending are all bound to the spec's immutable digest; a missing,
+        malformed or changed spec refuses. Payloads may carry only ``allowed`` keys."""
         self.t, self.obs = table, obs_table
         self.account, self.env = account, environment
         self.pk = "fal:" + account
@@ -192,6 +224,10 @@ class Ledger:
 
     def _finish(self, acct, ops, **account_changes):
         """Commit ``ops`` plus the account update (seq + 1) under the account ETag."""
+        if account_changes.get("admissionStopped") is True or account_changes.get("dispatchStopped") is True:
+            # step-1d M2: every Stop, pause or safety latch is a new stop version; a Resume
+            # confirmation covers only the version the owner saw.
+            account_changes = dict(account_changes, stopVersion=int(acct.get("stopVersion", 0)) + 1)
         ops = [self._upd(acct, seq=int(acct.get("seq", 0)) + 1, **account_changes)] + list(ops)
         if len(ops) > 100:
             raise LedgerRefused("batch_too_large")
@@ -271,7 +307,7 @@ class Ledger:
             for shape, p in json.loads(r.get("prices", "{}")).items():
                 prices[shape] = {"unit": p["unit"], "unitPrice": str(p["unitPrice"]),
                                  "estimateNano": str(int(p["estimateNano"])), "receivedAt": _iso(received),
-                                 "epoch": epoch}
+                                 "epoch": epoch, "specDigest": p.get("specDigest")}
             hist = (hist + [[_iso(received), str(balance), epoch]])[-HISTORY:]
         if last != int(acct.get("lastObsGeneration", 0)):
             changes.update(lastObsGeneration=last, providerLowNano=str(low),
@@ -292,9 +328,17 @@ class Ledger:
             return False
         return self.clock() - _utc(cur["lastObsReceivedAt"]) <= BALANCE_FRESH
 
-    def _price(self, cur, shape, max_age):
+    def _spec(self, shape):
+        spec = self.shapes.get(shape)
+        return spec_digest(spec) if spec is not None else None
+
+    def _price(self, cur, shape, max_age, spec=None):
+        """A fresh price for ``shape`` observed under the current epoch AND the bound spec."""
         p = json.loads(cur.get("prices", "{}")).get(shape)
         if p is None or int(p.get("epoch", 0)) != int(cur.get("collectorEpoch", 0)):
+            return None
+        want = spec if spec is not None else self._spec(shape)
+        if want is None or p.get("specDigest") != want:
             return None
         if self.clock() - _utc(p["receivedAt"]) > max_age:
             return None
@@ -430,7 +474,7 @@ class Ledger:
 
     def resume(self, caller, token):
         acct = self._begin()
-        uti = self._owner(caller, token, "resume", ["account"], {})
+        uti = self._owner(caller, token, "resume", ["account"], {"stopVersion": int(acct.get("stopVersion", 0))})
         if self._open_conflicts():
             raise LedgerRefused("conflict_unresolved")
         self._finish(acct, uti + [self._audit("resume", caller, uti=token.uti)],
@@ -444,6 +488,7 @@ class Ledger:
         version = int(item.get("conflictVersion", 0))
         uti = self._owner(caller, token, "resolveConflict", [item_key],
                           {"conflictVersion": version, "requests": json.loads(item.get("requests", "[]")),
+                           "rejectedRequests": json.loads(item.get("rejectedRequests", "[]")),
                            "anomalies": json.loads(item.get("anomalies", "[]"))})
         if item.get("conflict") is not True or item["state"] not in CLOSED:
             raise LedgerRefused("conflict_not_closable")
@@ -457,7 +502,7 @@ class Ledger:
         acct = self._begin()
         if lane not in LANES or not 1 <= len(shots) <= MAX_SHOTS:
             raise LedgerRefused("invalid_request")
-        if any(s["shape"] not in self.shapes or "units" in s for s in shots):
+        if any(s["shape"] not in self.shapes or "units" in s or self._spec(s["shape"]) is None for s in shots):
             raise LedgerRefused("shape_not_allowed")
         cur, folded = self._state(acct)
         bounds = []
@@ -468,8 +513,8 @@ class Ledger:
             bounds.append(shot_bound_nano(self.shapes[s["shape"]]["units"], p["unitPrice"], p["estimateNano"]))
         total = sum(bounds)
         values = {"lane": lane, "project": project, "cutoff": cutoff, "maxChargeNano": str(total),
-                  "shots": [[s["logicalShotId"], s["digest"], s["shape"], self.shapes[s["shape"]]["units"]]
-                            for s in shots], "freshRender": sorted(fresh_render)}
+                  "shots": [[s["logicalShotId"], s["digest"], s["shape"], self.shapes[s["shape"]]["units"],
+                             self._spec(s["shape"])] for s in shots], "freshRender": sorted(fresh_render)}
         uti = self._owner(caller, token, "approve",
                           ["approval:" + approval_id] + [s["logicalShotId"] for s in shots], values)
         if not self._ready(cur):
@@ -497,7 +542,7 @@ class Ledger:
             ops.append(self._new(
                 f"item:{approval_id}:{i:03d}", approval=approval_id, lane=lane, logicalShotId=s["logicalShotId"],
                 digest=s["digest"], shape=s["shape"], endpoint=self.shapes[s["shape"]]["endpoint"],
-                units=str(self.shapes[s["shape"]]["units"]),
+                units=str(self.shapes[s["shape"]]["units"]), specDigest=self._spec(s["shape"]),
                 unit=p["unit"], unitPrice=p["unitPrice"], maxChargeNano=str(bound), holdNano=str(bound),
                 appliedDebitNano="0", state=ADMITTED, sent=False, attempts=0, activeAttempt="",
                 requests="[]", conflict=False, renderGen=gens[s["logicalShotId"]]))
@@ -595,13 +640,21 @@ class Ledger:
         return {"attempt": key, "sendCommandId": send_command, "tag": "vr-op=" + token}
 
     def _billing_ok(self, item, payload):
-        """Step-1c review M4: the exact request bytes must carry the shape's billing parameters."""
+        """Step-1c M4 / step-1d H1: the current spec must be the approved one, and the exact bytes
+        must be a strict JSON object with only allowed keys and every billing value exact."""
+        spec = self.shapes.get(item["shape"])
+        if spec is None or spec_digest(spec) is None or spec_digest(spec) != item.get("specDigest") \
+                or spec["endpoint"] != item["endpoint"]:
+            return "spec_changed"
         try:
-            body = json.loads(payload)
-        except (ValueError, TypeError):
-            return False
-        spec = self.shapes.get(item["shape"], {}).get("billing", {})
-        return isinstance(body, dict) and all(body.get(k) == v for k, v in spec.items())
+            body = _strict_json(payload)
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return "payload_malformed"
+        if not set(body) <= set(spec["allowed"]):
+            return "payload_unknown_field"
+        if any(body.get(k) != v for k, v in spec["billing"].items()):
+            return "billing_mismatch"
+        return None
 
     def mark_sending(self, caller, *, attempt_key, command_id, payload):
         """``payload``: the exact request bytes the worker will POST (it sends these bytes)."""
@@ -628,7 +681,7 @@ class Ledger:
         item = self._must(att["item"], "item_missing")
         approval = self._must("approval:" + item["approval"], "approval_missing")
         cur, folded = self._state(acct)
-        price = self._price(cur, item["shape"], PRICE_FRESH_SEND)
+        price = self._price(cur, item["shape"], PRICE_FRESH_SEND, spec=item.get("specDigest"))
         reason = None
         if cur.get("dispatchStopped") is True:
             reason = "dispatch_stopped"
@@ -642,8 +695,8 @@ class Ledger:
             reason = "shot_already_sent"
         elif not hmac.compare_digest(payload_digest, item["digest"]):
             reason = "payload_mismatch"
-        elif not self._billing_ok(item, payload):
-            reason = "billing_mismatch"
+        elif (bad := self._billing_ok(item, payload)) is not None:
+            reason = bad
         elif not self._ready(cur):
             reason = "not_ready"
         elif price is None:
@@ -675,7 +728,8 @@ class Ledger:
             self._new("cmd:" + command_id, result=json.dumps(stored), **cmd_fields),
             self._audit("markSending", caller, attempt=attempt_key)], **folded)
         return {**stored, "authorization": {"attempt": attempt_key, "executionId": caller.execution_id,
-                                            "nonce": nonce, "ttlSeconds": AUTH_TTL_SECONDS}}
+                                            "nonce": nonce, "ttlSeconds": AUTH_TTL_SECONDS,
+                                            "endpoint": item["endpoint"], "payloadDigest": payload_digest}}
 
     def _leave_sending(self, acct, att, lane, caller, command, **att_changes):
         """sending -> submitted | unknown | burned, freeing the lane slot in the same batch."""
