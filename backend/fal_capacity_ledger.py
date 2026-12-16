@@ -67,7 +67,12 @@ ROLE_DISPATCH = {"one-clip": "Ledger.DispatchOneClip", "long-video": "Ledger.Dis
 ROLE_SETTLE = "Ledger.Settle"
 ROLE_COLLECT = "Ledger.Collect"
 EVIDENCE_KINDS = ("obs", "bill", "tag", "quiet")
-MAX_EVIDENCE_ROWS = 40
+# Step-1h M4: worst case per published row is one evidence create, one item update and one
+# request-binding create (3 ops), plus the account update and one audit row: 3 x 20 + 2 = 62,
+# inside the 100-operation entity-group limit. The collector publishes at most 20 rows per batch;
+# a refused batch changes nothing, and the collector retries it in smaller chunks in order
+# without ever skipping past it (evidence keys are create-only, so a retry is idempotent).
+MAX_EVIDENCE_ROWS = 20
 
 # Attempt states (design §4.1)
 CREATED, SENDING, SUBMITTED, UNKNOWN, BURNED, ABORTED = (
@@ -260,7 +265,6 @@ class Ledger:
         authorizing markSending are all bound to the spec's immutable digest; a missing,
         malformed or changed spec refuses. Payloads may carry only ``allowed`` keys."""
         self.t = table
-        self._staged = []
         self.account, self.env = account, environment
         self.pk = "fal:" + account
         self.clock = clock
@@ -289,11 +293,11 @@ class Ledger:
         return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
                 if r["RowKey"].startswith(prefix)]
 
-    def _evidence(self, kind):
-        """Effective evidence of ``kind``: rows the ledger itself recorded (``ev:<kind>:<key>`` in the
-        account partition), plus rows staged by the publish_evidence command now committing."""
-        rows = [r for r in self._rows(f"ev:{kind}:")] + [r for r in self._staged if r["kind"] == kind]
-        return rows
+    def _evidence(self, kind, staged=()):
+        """Effective evidence of ``kind``: rows the ledger itself recorded (``ev:<kind>:<key>``), plus,
+        ONLY inside publish_evidence, the rows that same command is committing (passed explicitly;
+        step-1h High 1: no shared instance state, so no other command can see uncommitted rows)."""
+        return list(self._rows(f"ev:{kind}:")) + [r for r in staged if r["kind"] == kind]
 
     @staticmethod
     def _upd(row, **changes):
@@ -366,14 +370,14 @@ class Ledger:
         ceiling = min(baseline - posted, _n(acct["providerLowNano"]))
         return ceiling - _n(acct["exposureNano"]) - self.reserve
 
-    def _fold(self, acct):
+    def _fold(self, acct, staged=()):
         """P6/P13: fold every unapplied observation of the ledger's collector epoch in generation
         order. Returns account changes. Observation rows are immutable, create-only evidence."""
         epoch = int(acct.get("collectorEpoch", 0))
         if epoch <= 0:
             return {}
         last = int(acct.get("lastObsGeneration", 0))
-        rows = [r for r in self._evidence("obs") if r["key"].startswith(f"e{epoch:010d}-g")]
+        rows = [r for r in self._evidence("obs", staged) if r["key"].startswith(f"e{epoch:010d}-g")]
         rows.sort(key=lambda r: int(r["key"].split("-g")[1]))
         changes = {}
         low = _n(acct["providerLowNano"])
@@ -494,45 +498,63 @@ class Ledger:
             raise LedgerRefused("epoch_stale")
         if not 1 <= len(rows) <= MAX_EVIDENCE_ROWS:
             raise LedgerRefused("evidence_batch_size")
-        staged, keys = [], set()
+        staged, keys, faults = [], set(), []
         for r in rows:
             kind, key = r.get("kind"), r.get("key")
             if kind not in EVIDENCE_KINDS or not isinstance(key, str) or not key or len(key) > 200 \
-                    or (kind, key) in keys or self._get(f"ev:{kind}:{key}") is not None:
+                    or (kind, key) in keys:
                 raise LedgerRefused("evidence_invalid")
-            if kind == "obs" and not key.startswith(f"e{int(epoch):010d}-g"):
-                raise LedgerRefused("evidence_invalid")
+            if kind == "obs":
+                gen = r.get("gen")
+                # step-1h High 3: one canonical key per (epoch, generation)
+                if type(gen) is not int or gen <= 0 or key != f"e{int(epoch):010d}-g{gen:012d}":
+                    raise LedgerRefused("evidence_invalid")
             keys.add((kind, key))
-            staged.append({**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch)})
-        self._staged = staged
-        try:
-            working = dict(acct)
-            working.update(self._fold(acct))
-            ops = [self._new(r["RowKey"], **{k: v for k, v in r.items() if k != "RowKey"}) for r in staged]
-            for item in self._affected_items(staged):
-                attempt_ids = {}
-                for att in self._rows("attempt:"):
-                    if att["item"] == item["RowKey"] and att["state"] in SENT_STATES and att.get("sendingAt"):
-                        attempt_ids[att["RowKey"]] = (att, self._tagged_ids(att, item))
-                seen = set(json.loads(item.get("requests", "[]"))) | set(json.loads(item.get("rejectedRequests", "[]")))
-                new = [(att, rid) for att, ids in attempt_ids.values() for rid in ids if rid not in seen]
-                if new:
-                    ops, changes = self._bind_requests(working, item, new[0][0], [rid for _, rid in new], ops)
-                else:
-                    ops, changes = self._settle_item(working, item, ops, {})
-                event = working.get("safetyEvent") is True or changes.pop("safetyEvent", False) is True
-                working.update(changes)
-                if event:
-                    working["safetyEvent"] = True
-            ops.append(self._audit("publishEvidence", caller, epoch=int(epoch), rows=sorted(f"{k}:{v}" for k, v in keys)))
-            event = working.pop("safetyEvent", False) is True
-            account_changes = {k: v for k, v in working.items()
-                               if k not in ("PartitionKey", "RowKey") and acct.get(k) != v}
-            if event:  # a new safety event advances the stop version even if already stopped
-                account_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
-            self._finish(acct, ops, **account_changes)
-        finally:
-            self._staged = []
+            row = {**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch)}
+            existing = self._get(row["RowKey"])
+            if existing is not None:
+                same = all(existing.get(k) == v for k, v in row.items() if k != "RowKey")
+                if not same:
+                    faults.append(row["RowKey"])   # conflicting content for recorded evidence
+                continue                           # an exact replay is idempotent
+            staged.append(row)
+        if faults:
+            # Step-1h High 3: conflicting evidence is a fault that blocks admission and dispatch.
+            self._finish(acct, [self._audit("evidenceConflict", caller, rows=sorted(faults))],
+                         admissionStopped=True, dispatchStopped=True, safetyEvent=True, obsGap=True)
+            return {"recorded": 0, "faults": sorted(faults)}
+        if not staged:
+            return {"recorded": 0, "faults": []}
+        working = dict(acct)
+        working.update(self._fold(acct, staged))
+        ops = [self._new(r["RowKey"], **{k: v for k, v in r.items() if k != "RowKey"}) for r in staged]
+        tags = self._evidence("tag", staged)
+        batch_binds = {}
+        for item in self._affected_items(staged):
+            attempt_ids = {}
+            for att in self._rows("attempt:"):
+                if att["item"] == item["RowKey"] and att["state"] in SENT_STATES and att.get("sendingAt"):
+                    attempt_ids[att["RowKey"]] = (att, self._tagged_ids(att, item, tags))
+            seen = set(json.loads(item.get("requests", "[]"))) | set(json.loads(item.get("rejectedRequests", "[]")))
+            new = [(att, rid) for att, ids in attempt_ids.values() for rid in ids if rid not in seen]
+            if new:
+                ops, changes = self._bind_requests(working, item, new[0][0], [rid for _, rid in new], ops,
+                                                   staged=staged, batch_binds=batch_binds)
+            else:
+                ops, changes = self._settle_item(working, item, ops, {}, staged=staged)
+            event = working.get("safetyEvent") is True or changes.pop("safetyEvent", False) is True
+            working.update(changes)
+            if event:
+                working["safetyEvent"] = True
+        ops.append(self._audit("publishEvidence", caller, epoch=int(epoch),
+                               rows=sorted(f"{k}:{v}" for k, v in keys)))
+        event = working.pop("safetyEvent", False) is True
+        account_changes = {k: v for k, v in working.items()
+                           if k not in ("PartitionKey", "RowKey") and acct.get(k) != v}
+        if event:  # a new safety event advances the stop version even if already stopped
+            account_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
+        self._finish(acct, ops, **account_changes)
+        return {"recorded": len(staged), "faults": []}
 
     def _affected_items(self, staged):
         """Sent items whose billing or tag evidence is in this batch."""
@@ -1000,14 +1022,14 @@ class Ledger:
         self._finish(acct, ops, **changes)
 
     # ------------------------------------------------------------------ settlement (P1, P10, P12)
-    def _debits(self, item):
+    def _debits(self, item, staged=()):
         """P1 / step-1c review H2: per request ID, the union of valid billing rows (approved
         endpoint, account, environment, integer cost >= 0), never below the largest value already
         recorded for that request. Invalid rows (negative, malformed, wrong endpoint) never count;
         they are returned as anomalies and quarantined as a conflict."""
         stored = json.loads(item.get("debits", "{}"))
         out, anomalies = {}, []
-        rows = [r for r in self._evidence("bill")
+        rows = [r for r in self._evidence("bill", staged)
                 if r.get("accountFp") == self.account and r.get("env") == self.env]
         for rid in json.loads(item.get("requests", "[]")):
             seen = {}
@@ -1032,7 +1054,7 @@ class Ledger:
             return mx
         return sum(max(mx, debits.get(r, 0)) for r in reqs)
 
-    def _settle_item(self, acct, item, ops, item_changes, *, close=False):
+    def _settle_item(self, acct, item, ops, item_changes, *, close=False, staged=()):
         """Recompute one item's posted debit and hold; return (ops, account changes).
 
         Open item: posted = sum of observed debits (by delta); hold = obligation - posted.
@@ -1040,7 +1062,7 @@ class Ledger:
         Latch both stops on an over-maximum debit, or on any increase after closure."""
         merged = dict(item)
         merged.update(item_changes)
-        debits, anomalies = self._debits(merged)
+        debits, anomalies = self._debits(merged, staged)
         known_anomalies = json.loads(item.get("anomalies", "[]"))
         if set(anomalies) - set(known_anomalies):
             item_changes = dict(item_changes, anomalies=json.dumps(sorted(set(anomalies) | set(known_anomalies))),
@@ -1075,7 +1097,7 @@ class Ledger:
         ops = list(ops) + [self._upd(item, **merged_changes)]
         return ops, acct_changes
 
-    def _bind_requests(self, acct, item, att, request_ids, ops):
+    def _bind_requests(self, acct, item, att, request_ids, ops, *, staged=(), batch_binds=None):
         """Bind each new request ID to this item (create-only). A request already bound to a
         different item, or more than one ID per item, is a conflict (P12), never swallowed. Any
         new evidence on a conflicted item bumps ``conflictVersion``, so an earlier owner
@@ -1085,14 +1107,18 @@ class Ledger:
         new = [r for r in sorted(set(request_ids)) if r not in known and r not in rejected]
         conflict = item.get("conflict") is True
         changed = False
+        batch_binds = {} if batch_binds is None else batch_binds
         for rid in new:
             bound = self._get("reqbind:" + rid)
-            if bound is not None and bound["item"] != item["RowKey"]:
+            owner = bound["item"] if bound is not None else batch_binds.get(rid)
+            if owner is not None and owner != item["RowKey"]:
+                # bound to another item, already or earlier in this same batch (step-1h High 2)
                 conflict, changed = True, True
                 rejected.append(rid)
                 continue
-            if bound is None:
+            if owner is None:
                 ops = list(ops) + [self._new("reqbind:" + rid, item=item["RowKey"], attempt=att["RowKey"])]
+                batch_binds[rid] = item["RowKey"]
             known.append(rid)
             changed = True
         if len(known) > 1:
@@ -1103,7 +1129,7 @@ class Ledger:
             changes["conflictVersion"] = int(item.get("conflictVersion", 0)) + 1
         if len(known) == 1 and not item.get("requestId"):
             changes["requestId"] = known[0]
-        return self._settle_item(acct, item, ops, changes)
+        return self._settle_item(acct, item, ops, changes, staged=staged)
 
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)

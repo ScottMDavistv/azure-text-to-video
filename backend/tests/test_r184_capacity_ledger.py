@@ -91,7 +91,7 @@ class World:
 
     def obs_row(self, balance_nano, prices, gen=None, epoch=None):
         self.gen = gen if gen is not None else self.gen + 1
-        return {"kind": "obs", "key": f"e{(epoch or self.epoch):010d}-g{self.gen:012d}", "ok": True,
+        return {"kind": "obs", "key": f"e{(epoch or self.epoch):010d}-g{self.gen:012d}", "gen": self.gen, "ok": True,
                 "accountFp": ACCOUNT, "env": ENV, "currency": "USD", "balanceNano": balance_nano,
                 "receivedAt": self.clock().isoformat(), "prices": prices}
 
@@ -586,8 +586,7 @@ def test_two_request_ids_keep_one_maximum_each_by_delta():              # review
     w.bill("req-B", 2.00)                                                  # one request over its maximum
     assert int(w.acct()["postedNano"]) == int(2.5 * USD)
     assert int(w.row("item:a1:000")["holdNano"]) == 1 * USD               # floor 1.50 + 2.00 = 3.50
-    with pytest.raises(LedgerRefused, match="evidence_invalid"):                  # replay: create-only
-        w.bill("req-B", 2.00)
+    assert w.bill("req-B", 2.00)["postedDeltaNano"] == 0                           # exact replay: idempotent
     w.reconcile("a1")
     assert int(w.acct()["postedNano"]) == int(3.5 * USD) and int(w.acct()["exposureNano"]) == 0
 
@@ -1155,3 +1154,88 @@ def test_negative_estimate_is_never_stored_and_zero_bounds_are_refused():  # ste
                                        "specDigest": SPEC_DIGEST}})
     with pytest.raises(LedgerRefused, match="price_invalid"):
         w.approve("a1", w.shots(1))
+
+
+# =========================================================================== step-1h review
+def test_uncommitted_evidence_is_invisible_to_a_concurrent_send():         # step-1h High 1
+    w = World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i = intent(w, worker, "item:a1:000")
+    w.new_epoch()                                         # no committed price or balance for epoch 2
+    seen = {}
+    w.table.before_batch = lambda ops: seen.setdefault("res", w.ledger.mark_sending(
+        worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0)))
+    with pytest.raises(LedgerConflict):
+        w.observe(20)                                     # the publication loses to the send's commit
+    assert "authorization" not in seen["res"] and seen["res"]["state"] == ABORTED
+    assert (f"fal:{ACCOUNT}", f"ev:obs:e{w.epoch:010d}-g{w.gen:012d}") not in w.table.rows
+
+
+def test_send_committing_first_then_publication_retries_cleanly():          # step-1h High 1, other order
+    w = World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i = intent(w, worker, "item:a1:000")
+    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
+    assert res["state"] == SENDING
+    w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id="req-0")
+    assert w.bill("req-0", 2.00)["latched"] is True
+
+
+def test_one_batch_tagging_one_request_to_two_items_latches_not_aborts():   # step-1h High 2
+    w = World(balance_usd=30)
+    w.approve("a1", w.shots(3))
+    worker = w.worker()
+    atts = []
+    for k in range(2):
+        i, _ = send(w, worker, f"item:a1:{k:03d}")
+        w.ledger.record_unknown(worker, attempt_key=i["attempt"])
+        atts.append(i["attempt"])
+    toks = [w.table.rows[(f"fal:{ACCOUNT}", a)]["tagToken"] for a in atts]
+    rows = [{"kind": "tag", "key": f"{t}:req-X", "token": t, "request_id": "req-X", "accountFp": ACCOUNT,
+             "env": ENV, "endpoint_id": ENDPOINT, "readComplete": True, "timestamp": w.clock().isoformat()}
+            for t in toks]
+    holds = [int(w.row(f"item:a1:{k:03d}")["holdNano"]) for k in range(2)]
+    assert w.publish(*rows)["latched"] is True
+    a, b = w.row("item:a1:000"), w.row("item:a1:001")
+    assert json.loads(a["requests"]) == ["req-X"] and json.loads(b["rejectedRequests"]) == ["req-X"]
+    assert b["conflict"] is True and w.acct()["dispatchStopped"] is True
+    assert [int(a["holdNano"]), int(b["holdNano"])] == holds
+
+
+def test_observation_keys_are_canonical_and_conflicts_are_faults():         # step-1h High 3
+    w = World(balance_usd=20)
+    row = w.obs_row(str(5 * USD), "{}")
+    bad = dict(row, key=f"e{w.epoch}-g{w.gen}")                     # unpadded key for the same generation
+    with pytest.raises(LedgerRefused, match="evidence_invalid"):
+        w.publish(bad)
+    w.publish(dict(row))
+    assert w.publish(dict(row))["postedDeltaNano"] == 0             # exact replay is idempotent
+    before = int(w.acct().get("stopVersion", 0))
+    conflicting = dict(row, balanceNano=str(30 * USD))
+    w.publish(conflicting)                                          # same generation, different content
+    assert w.acct()["dispatchStopped"] is True and int(w.acct()["stopVersion"]) == before + 1
+    with pytest.raises(LedgerRefused, match="not_ready"):
+        w.approve("a1", w.shots(1))
+
+
+def test_evidence_batches_stay_inside_the_transaction_budget():             # step-1h M4
+    w = World(balance_usd=40)
+    w.approve("a1", w.shots(20))
+    worker = w.worker()
+    atts = []
+    for k in range(20):
+        i, _ = send(w, worker, f"item:a1:{k:03d}")
+        w.ledger.record_unknown(worker, attempt_key=i["attempt"])
+        atts.append(i["attempt"])
+        if k % 5 == 4:
+            w.observe(40)
+    def tag_row(att, rid):
+        t = w.table.rows[(f"fal:{ACCOUNT}", att)]["tagToken"]
+        return {"kind": "tag", "key": f"{t}:{rid}", "token": t, "request_id": rid, "accountFp": ACCOUNT,
+                "env": ENV, "endpoint_id": ENDPOINT, "readComplete": True, "timestamp": w.clock().isoformat()}
+    w.publish(*[tag_row(a, f"r{k}") for k, a in enumerate(atts)])             # 20 rows, 62 ops worst case
+    assert all(json.loads(w.row(f"item:a1:{k:03d}")["requests"]) == [f"r{k}"] for k in range(20))
+    with pytest.raises(LedgerRefused, match="evidence_batch_size"):
+        w.publish(*[tag_row(atts[0], f"extra{k}") for k in range(21)])
