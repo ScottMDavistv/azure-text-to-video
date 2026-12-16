@@ -139,7 +139,10 @@ class OwnerToken:
 class Ledger:
     def __init__(self, table, *, account, environment, obs_table, clock, shapes,
                  reserve_nano=DEFAULT_RESERVE_NANO, owner_oids=(), tag_secret=b""):
-        """``shapes``: {shape: endpoint} allowlist; the endpoint is derived, never caller-supplied."""
+        """``shapes``: server-owned billing specs (step-1c review M4),
+        {shape: {"endpoint": str, "units": int, "billing": {payload_key: exact_value}}}.
+        Endpoint and billed units are derived from the spec, never supplied by a caller, and the
+        authorizing markSending checks the exact payload bytes against ``billing``."""
         self.t, self.obs = table, obs_table
         self.account, self.env = account, environment
         self.pk = "fal:" + account
@@ -336,19 +339,22 @@ class Ledger:
         return changes
 
     # ------------------------------------------------------------------ owner: cutover and baseline (P9)
-    def record_cutover(self, caller, token, *, legacy_exposure_nano, inventory_digest):
+    def record_cutover(self, caller, token, *, legacy_exposure_nano, inventory_digest, inventory_complete):
         """§7.2 steps 1-4, recorded once: the owner's verified inventory digest and the total
         legacy exposure to carry (non-terminal, terminal-unbilled and unknown-ID legacy work)."""
         acct = self._begin()
-        values = {"legacyExposureNano": str(legacy_exposure_nano), "inventory": inventory_digest}
+        values = {"legacyExposureNano": str(legacy_exposure_nano), "inventory": inventory_digest,
+                  "complete": inventory_complete}
         uti = self._owner(caller, token, "recordCutover", ["cutover"], values)
+        if inventory_complete is not True:
+            raise LedgerRefused("legacy_exposure_unknown")  # unknown legacy exposure blocks the baseline
         if self._get("cutover") is not None:
             raise LedgerRefused("cutover_recorded")
         self._finish(acct, uti + [self._new("cutover", legacyExposureNano=str(_n(legacy_exposure_nano)),
                                             inventory=inventory_digest, at=_iso(self.clock())),
                                   self._audit("recordCutover", caller, **values)])
 
-    def _quiet_pair(self, cur):
+    def _quiet_pair(self, cur, since=None):
         """Step-1 review Medium 7: a fresh final reading and an earlier same-epoch reading at least
         5 min before it, with every reading in between equal."""
         epoch = int(cur.get("collectorEpoch", 0))
@@ -357,13 +363,15 @@ class Ledger:
             return None
         t2, b2 = _utc(hist[-1][0]), hist[-1][1]
         for t, b, _ in reversed(hist[:-1]):
+            if since is not None and _utc(t) < since:
+                return None
             if b != b2:
                 return None
             if t2 - _utc(t) >= QUIET_READ_GAP:
                 return b2
         return None
 
-    def _quiet_evidence(self):
+    def _quiet_evidence(self, since):
         rows = [r for r in self._evidence("quiet:" + self.account)
                 if r.get("accountFp") == self.account and r.get("env") == self.env]
         if not rows:
@@ -372,7 +380,7 @@ class Ledger:
         end, start = _utc(q["windowEnd"]), _utc(q["windowStart"])
         now = self.clock()
         if not (q.get("complete") is True and int(q.get("requestCount", -1)) == 0
-                and end - start >= QUIET_WINDOW and end <= now + FUTURE_SKEW
+                and end - start >= QUIET_WINDOW and end <= now and start >= since
                 and now - end <= timedelta(minutes=5)):
             return None
         return q
@@ -382,18 +390,19 @@ class Ledger:
         for the whole account, and a corroborated balance. Legacy exposure is carried as a hold."""
         acct = self._begin()
         cur, folded = self._state(acct)
-        balance = self._quiet_pair(cur)
+        cutover = self._get("cutover")
+        since = _utc(cutover["at"]) if cutover is not None else None
+        balance = self._quiet_pair(cur, since) if since is not None else None
         uti = self._owner(caller, token, "quietPeriodStart", ["account"], {"balanceNano": balance})
         if cur.get("baselineSet") is True:
             raise LedgerRefused("baseline_already_set")
-        cutover = self._get("cutover")
         if cutover is None:
             raise LedgerRefused("cutover_missing")
         if _n(cur["exposureNano"]) != 0 or self._rows("item:"):
             raise LedgerRefused("work_open")
         if balance is None or not self._balance_fresh(cur):
             raise LedgerRefused("balance_not_corroborated")
-        q = self._quiet_evidence()
+        q = self._quiet_evidence(since)
         if q is None:
             raise LedgerRefused("not_quiet")
         b, legacy = _n(balance), _n(cutover["legacyExposureNano"])
@@ -403,16 +412,21 @@ class Ledger:
                         "exposureNano": str(legacy), "legacyHoldNano": str(legacy), "baselineSet": True})
 
     # ------------------------------------------------------------------ stop / resume (P4, P12)
-    def stop(self, caller, *, dispatch=True):
+    def stop(self, caller):
+        """The owner's Stop rendering control: always latches dispatch (step-1c review Low 5)."""
         self._role(caller, ROLE_API)
         acct = self._begin()
-        changes = {"admissionStopped": True}
-        if dispatch:
-            changes["dispatchStopped"] = True
-        self._finish(acct, [self._audit("stop", caller, dispatch=dispatch)], **changes)
+        self._finish(acct, [self._audit("stop", caller)], admissionStopped=True, dispatchStopped=True)
+
+    def pause_admission(self, caller):
+        """An admission-only pause: no new approvals or intents; prepared sends may still go."""
+        self._role(caller, ROLE_API)
+        acct = self._begin()
+        self._finish(acct, [self._audit("pauseAdmission", caller)], admissionStopped=True)
 
     def _open_conflicts(self):
-        return [r for r in self._rows("item:") if r.get("conflict") is True and r.get("conflictResolved") is not True]
+        return [r for r in self._rows("item:") if r.get("conflict") is True
+                and int(r.get("resolvedVersion", -1)) != int(r.get("conflictVersion", 0))]
 
     def resume(self, caller, token):
         acct = self._begin()
@@ -426,11 +440,14 @@ class Ledger:
         """P12: the owner accounts for a conflict once the item is closed (its full obligation,
         one maximum per distinct request, is posted)."""
         acct = self._begin()
-        uti = self._owner(caller, token, "resolveConflict", [item_key], {})
         item = self._must(item_key, "item_missing")
+        version = int(item.get("conflictVersion", 0))
+        uti = self._owner(caller, token, "resolveConflict", [item_key],
+                          {"conflictVersion": version, "requests": json.loads(item.get("requests", "[]")),
+                           "anomalies": json.loads(item.get("anomalies", "[]"))})
         if item.get("conflict") is not True or item["state"] not in CLOSED:
             raise LedgerRefused("conflict_not_closable")
-        self._finish(acct, uti + [self._upd(item, conflictResolved=True),
+        self._finish(acct, uti + [self._upd(item, resolvedVersion=version),
                                   self._audit("resolveConflict", caller, item=item_key, uti=token.uti)])
 
     # ------------------------------------------------------------------ approve = admit (§3.1)
@@ -440,7 +457,7 @@ class Ledger:
         acct = self._begin()
         if lane not in LANES or not 1 <= len(shots) <= MAX_SHOTS:
             raise LedgerRefused("invalid_request")
-        if any(s["shape"] not in self.shapes for s in shots):
+        if any(s["shape"] not in self.shapes or "units" in s for s in shots):
             raise LedgerRefused("shape_not_allowed")
         cur, folded = self._state(acct)
         bounds = []
@@ -448,10 +465,11 @@ class Ledger:
             p = self._price(cur, s["shape"], PRICE_FRESH_INTENT)
             if p is None:
                 raise LedgerRefused("price_unavailable")
-            bounds.append(shot_bound_nano(s["units"], p["unitPrice"], p["estimateNano"]))
+            bounds.append(shot_bound_nano(self.shapes[s["shape"]]["units"], p["unitPrice"], p["estimateNano"]))
         total = sum(bounds)
         values = {"lane": lane, "project": project, "cutoff": cutoff, "maxChargeNano": str(total),
-                  "shots": [[s["logicalShotId"], s["digest"]] for s in shots], "freshRender": sorted(fresh_render)}
+                  "shots": [[s["logicalShotId"], s["digest"], s["shape"], self.shapes[s["shape"]]["units"]]
+                            for s in shots], "freshRender": sorted(fresh_render)}
         uti = self._owner(caller, token, "approve",
                           ["approval:" + approval_id] + [s["logicalShotId"] for s in shots], values)
         if not self._ready(cur):
@@ -478,7 +496,8 @@ class Ledger:
             p = prices[s["shape"]]
             ops.append(self._new(
                 f"item:{approval_id}:{i:03d}", approval=approval_id, lane=lane, logicalShotId=s["logicalShotId"],
-                digest=s["digest"], shape=s["shape"], endpoint=self.shapes[s["shape"]], units=str(s["units"]),
+                digest=s["digest"], shape=s["shape"], endpoint=self.shapes[s["shape"]]["endpoint"],
+                units=str(self.shapes[s["shape"]]["units"]),
                 unit=p["unit"], unitPrice=p["unitPrice"], maxChargeNano=str(bound), holdNano=str(bound),
                 appliedDebitNano="0", state=ADMITTED, sent=False, attempts=0, activeAttempt="",
                 requests="[]", conflict=False, renderGen=gens[s["logicalShotId"]]))
@@ -575,7 +594,20 @@ class Ledger:
             self._audit("createIntent", caller, attempt=key)], **folded)
         return {"attempt": key, "sendCommandId": send_command, "tag": "vr-op=" + token}
 
-    def mark_sending(self, caller, *, attempt_key, command_id, payload_digest):
+    def _billing_ok(self, item, payload):
+        """Step-1c review M4: the exact request bytes must carry the shape's billing parameters."""
+        try:
+            body = json.loads(payload)
+        except (ValueError, TypeError):
+            return False
+        spec = self.shapes.get(item["shape"], {}).get("billing", {})
+        return isinstance(body, dict) and all(body.get(k) == v for k, v in spec.items())
+
+    def mark_sending(self, caller, *, attempt_key, command_id, payload):
+        """``payload``: the exact request bytes the worker will POST (it sends these bytes)."""
+        if not isinstance(payload, (bytes, bytearray)):
+            raise LedgerRefused("payload_bytes_required")
+        payload_digest = sha256(payload).hexdigest()
         """§4.2: the last check. The single-use authorization is returned only to the committing
         call. A replay returns state only, and only to the same identity AND execution."""
         acct = self._begin()
@@ -608,8 +640,10 @@ class Ledger:
             reason = "lane_inflight"
         elif self._get(self._shot_guard(item)) is not None:
             reason = "shot_already_sent"
-        elif not hmac.compare_digest(str(payload_digest), item["digest"]):
+        elif not hmac.compare_digest(payload_digest, item["digest"]):
             reason = "payload_mismatch"
+        elif not self._billing_ok(item, payload):
+            reason = "billing_mismatch"
         elif not self._ready(cur):
             reason = "not_ready"
         elif price is None:
@@ -734,15 +768,26 @@ class Ledger:
 
     # ------------------------------------------------------------------ settlement (P1, P10, P12)
     def _debits(self, item):
-        """P1: union of distinct billing-row identities per request ID, dollars only."""
-        out = {}
+        """P1 / step-1c review H2: per request ID, the union of valid billing rows (approved
+        endpoint, account, environment, integer cost >= 0), never below the largest value already
+        recorded for that request. Invalid rows (negative, malformed, wrong endpoint) never count;
+        they are returned as anomalies and quarantined as a conflict."""
+        stored = json.loads(item.get("debits", "{}"))
+        out, anomalies = {}, []
+        rows = [r for r in self._evidence("bill:" + self.account)
+                if r.get("accountFp") == self.account and r.get("env") == self.env]
         for rid in json.loads(item.get("requests", "[]")):
             seen = {}
-            for r in self._evidence("bill:" + self.account):
-                if r.get("request_id") == rid and r.get("accountFp") == self.account and r.get("env") == self.env:
-                    seen[r["RowKey"]] = int(r["cost_estimate_nano_usd"])
-            out[rid] = sum(seen.values())
-        return out
+            for r in rows:
+                if r.get("request_id") != rid:
+                    continue
+                cost = r.get("cost_estimate_nano_usd")
+                if r.get("endpoint_id") != item["endpoint"] or type(cost) is not int or cost < 0:
+                    anomalies.append(r["RowKey"])
+                    continue
+                seen[r["RowKey"]] = cost
+            out[rid] = max(sum(seen.values()), int(stored.get(rid, 0)))
+        return out, sorted(set(anomalies))
 
     def _obligation(self, item, debits):
         """P10/P12: one full maximum per distinct request (or one implicit request) at least."""
@@ -762,7 +807,13 @@ class Ledger:
         Latch both stops on an over-maximum debit, or on any increase after closure."""
         merged = dict(item)
         merged.update(item_changes)
-        debits = self._debits(merged)
+        debits, anomalies = self._debits(merged)
+        known_anomalies = json.loads(item.get("anomalies", "[]"))
+        if set(anomalies) - set(known_anomalies):
+            item_changes = dict(item_changes, anomalies=json.dumps(sorted(set(anomalies) | set(known_anomalies))),
+                                conflict=True,
+                                conflictVersion=int(merged.get("conflictVersion", 0)) + 1)
+            merged.update(item_changes)
         obligation = self._obligation(merged, debits)
         applied, hold = _n(item["appliedDebitNano"]), _n(item["holdNano"])
         closed = merged["state"] in CLOSED
@@ -773,35 +824,44 @@ class Ledger:
             new_applied = max(applied, sum(debits.values()))
             new_hold = max(obligation - new_applied, 0)
         latch = any(d > mx for d in debits.values()) or (closed and new_applied > applied) \
-            or merged.get("conflict") is True
+            or (merged.get("conflict") is True
+                and int(merged.get("resolvedVersion", -1)) != int(merged.get("conflictVersion", 0)))
         acct_changes = {}
         acct_changes["postedNano"] = str(_n(acct["postedNano"]) + new_applied - applied)
         acct_changes["exposureNano"] = str(_n(acct["exposureNano"]) - hold + new_hold)
         if latch:
             acct_changes.update(admissionStopped=True, dispatchStopped=True)
-        merged_changes = dict(item_changes, appliedDebitNano=str(new_applied), holdNano=str(new_hold))
+        merged_changes = dict(item_changes, appliedDebitNano=str(new_applied), holdNano=str(new_hold),
+                              debits=json.dumps(debits, sort_keys=True))
         ops = list(ops) + [self._upd(item, **merged_changes)]
         return ops, acct_changes
 
     def _bind_requests(self, acct, item, att, request_ids, ops):
         """Bind each new request ID to this item (create-only). A request already bound to a
-        different item, or more than one ID per item, is a conflict (P12), never swallowed."""
+        different item, or more than one ID per item, is a conflict (P12), never swallowed. Any
+        new evidence on a conflicted item bumps ``conflictVersion``, so an earlier owner
+        resolution no longer covers it (step-1c review H1)."""
         known = json.loads(item.get("requests", "[]"))
-        new = [r for r in sorted(set(request_ids)) if r not in known]
+        rejected = json.loads(item.get("rejectedRequests", "[]"))
+        new = [r for r in sorted(set(request_ids)) if r not in known and r not in rejected]
         conflict = item.get("conflict") is True
+        changed = False
         for rid in new:
             bound = self._get("reqbind:" + rid)
             if bound is not None and bound["item"] != item["RowKey"]:
-                conflict = True
+                conflict, changed = True, True
+                rejected.append(rid)
                 continue
             if bound is None:
                 ops = list(ops) + [self._new("reqbind:" + rid, item=item["RowKey"], attempt=att["RowKey"])]
             known.append(rid)
+            changed = True
         if len(known) > 1:
             conflict = True
-        changes = {"requests": json.dumps(sorted(known)), "conflict": conflict}
-        if conflict and item.get("conflict") is not True:
-            changes["conflictResolved"] = False
+        changes = {"requests": json.dumps(sorted(known)), "rejectedRequests": json.dumps(sorted(rejected)),
+                   "conflict": conflict}
+        if conflict and changed:
+            changes["conflictVersion"] = int(item.get("conflictVersion", 0)) + 1
         if len(known) == 1 and not item.get("requestId"):
             changes["requestId"] = known[0]
         return self._settle_item(acct, item, ops, changes)

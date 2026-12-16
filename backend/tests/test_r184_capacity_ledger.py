@@ -7,6 +7,7 @@ headers) are step 2-3 tests.
 """
 
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import json
 
 import pytest
@@ -23,7 +24,17 @@ ACCOUNT, ENV = "acct-fp-1", "prod"
 OWNER = "owner-oid"
 SHAPE = "wan26-720p-15s"
 ENDPOINT = "wan/v2.6/text-to-video"
-D0 = f"{0:064x}"
+SPEC = {SHAPE: {"endpoint": ENDPOINT, "units": 15, "billing": {"duration": "15", "resolution": "720p"}}}
+
+
+def P(i, duration="15"):
+    """The exact request bytes for shot ``i``."""
+    return json.dumps({"prompt": f"scene {i}", "duration": duration, "resolution": "720p"},
+                      sort_keys=True).encode()
+
+
+def DG(i, duration="15"):
+    return sha256(P(i, duration)).hexdigest()
 
 
 class Clock:
@@ -42,19 +53,23 @@ class World:
         self.clock = Clock()
         self.table, self.obs = MemTable(), MemTable()
         self.ledger = Ledger(self.table, account=ACCOUNT, environment=ENV, obs_table=self.obs, clock=self.clock,
-                             shapes={SHAPE: ENDPOINT}, owner_oids=[OWNER], tag_secret=b"k")
+                             shapes=SPEC, owner_oids=[OWNER], tag_secret=b"k")
         self.ledger.init_account()
         self.gen, self.epoch, self.uti = 0, 0, 0
         self.api = Caller("api-oid", ROLE_API)
         self.settle = Caller("settle-oid", ROLE_SETTLE)
         self.new_epoch()
-        for _ in range(6):                      # continuous one-minute polling
+        self.cutover(legacy_usd)                # old senders fenced; the quiet hour starts now
+        self.poll(balance_usd)
+        self.quiet_evidence()
+        self.quiet_start()
+
+    def poll(self, balance_usd, minutes=61):
+        """Continuous one-minute polling for ``minutes`` minutes, ending with a fresh reading."""
+        for _ in range(minutes):
             self.observe(balance_usd)
             self.clock.step(minutes=1)
         self.observe(balance_usd)
-        self.cutover(legacy_usd)
-        self.quiet_evidence()
-        self.quiet_start()
 
     # collector ---------------------------------------------------------------
     def new_epoch(self):
@@ -101,23 +116,25 @@ class World:
                           confirm_hash(command, ENV, object_ids, values))
 
     def cutover(self, legacy_usd=0):
-        values = {"legacyExposureNano": str(int(legacy_usd * USD)), "inventory": "inv-digest"}
+        values = {"legacyExposureNano": str(int(legacy_usd * USD)), "inventory": "inv-digest", "complete": True}
         self.ledger.record_cutover(self.api, self.token("recordCutover", ["cutover"], values),
-                                   legacy_exposure_nano=int(legacy_usd * USD), inventory_digest="inv-digest")
+                                   legacy_exposure_nano=int(legacy_usd * USD), inventory_digest="inv-digest",
+                                   inventory_complete=True)
 
     def quiet_start(self):
         cur, _ = self.ledger._state(self.ledger.account_row())
-        bal = self.ledger._quiet_pair(cur)
+        cut = self.table.rows.get((f"fal:{ACCOUNT}", "cutover"))
+        bal = self.ledger._quiet_pair(cur, datetime.fromisoformat(cut["at"])) if cut else None
         self.ledger.quiet_period_start(self.api, self.token("quietPeriodStart", ["account"], {"balanceNano": bal}))
 
     def shots(self, n, prefix="shot"):
-        return [{"logicalShotId": f"{prefix}-{i}", "digest": f"{i:064x}", "shape": SHAPE, "units": 15}
-                for i in range(n)]
+        return [{"logicalShotId": f"{prefix}-{i}", "digest": DG(i), "shape": SHAPE} for i in range(n)]
 
     def approve(self, approval_id, shots, lane="long-video", fresh=()):
-        total = sum(shot_bound_nano(s["units"], "0.10", int(1.5 * USD)) for s in shots)
+        total = sum(shot_bound_nano(15, "0.10", int(1.5 * USD)) for s in shots)
         values = {"lane": lane, "project": "p1", "cutoff": self.cutoff(), "maxChargeNano": str(total),
-                  "shots": [[s["logicalShotId"], s["digest"]] for s in shots], "freshRender": sorted(fresh)}
+                  "shots": [[s["logicalShotId"], s["digest"], s["shape"], 15] for s in shots],
+                  "freshRender": sorted(fresh)}
         tok = self.token("approve", ["approval:" + approval_id] + [s["logicalShotId"] for s in shots], values)
         return self.ledger.approve(self.api, tok, approval_id=approval_id, lane=lane, project="p1",
                                    cutoff=self.cutoff(), shots=shots, fresh_render=fresh)
@@ -150,10 +167,11 @@ def intent(w, worker, item):
     return w.ledger.create_intent(worker, item_key=item)
 
 
-def send(w, worker, item, digest=None):
+def send(w, worker, item, payload=None):
     i = intent(w, worker, item)
+    index = int(item.rsplit(":", 1)[1])
     res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"],
-                                payload_digest=digest or w.row(item)["digest"])
+                                payload=payload or P(index))
     return i, res
 
 
@@ -199,53 +217,58 @@ def test_single_baseline_for_the_pilot():                           # v5 review 
     assert w.capacity() == int(16.5 * USD)
 
 
-def test_quiet_start_needs_cutover_and_collector_quiet_evidence():
+def _bare_world():
     w = World.__new__(World)
     w.clock, w.table, w.obs = Clock(), MemTable(), MemTable()
     w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, obs_table=w.obs, clock=w.clock,
-                      shapes={SHAPE: ENDPOINT}, owner_oids=[OWNER])
+                      shapes=SPEC, owner_oids=[OWNER])
     w.ledger.init_account()
     w.gen, w.epoch, w.uti = 0, 0, 0
     w.api, w.settle = Caller("api", ROLE_API), Caller("settle", ROLE_SETTLE)
     w.new_epoch()
-    for _ in range(6):
-        w.observe(20)
-        w.clock.step(minutes=1)
-    w.observe(20)
+    return w
+
+
+def test_quiet_start_needs_cutover_and_post_cutover_quiet_evidence():     # review H4, step-1c M3
+    w = _bare_world()
+    w.poll(20)
+    w.quiet_evidence()
     with pytest.raises(LedgerRefused, match="cutover_missing"):
         w.quiet_start()
-    w.cutover()
-    with pytest.raises(LedgerRefused, match="not_quiet"):
+    w.cutover()                                   # recorded now: the earlier quiet read predates it
+    with pytest.raises(LedgerRefused, match="balance_not_corroborated|not_quiet"):
         w.quiet_start()
+    w.poll(20)
+    with pytest.raises(LedgerRefused, match="not_quiet"):
+        w.quiet_start()                           # the only quiet read still predates the cutover
     w.quiet_evidence(request_count=1)
     with pytest.raises(LedgerRefused, match="not_quiet"):
         w.quiet_start()
     w.clock.step(seconds=30)
-    w.quiet_evidence()
     w.observe(20)
+    w.quiet_evidence()
     w.quiet_start()
-    with pytest.raises(LedgerRefused):
-        w.approve("x", w.shots(41))
+
+
+def test_unknown_legacy_exposure_blocks_the_cutover():                    # step-1c M3
+    w = _bare_world()
+    values = {"legacyExposureNano": "0", "inventory": "inv", "complete": False}
+    with pytest.raises(LedgerRefused, match="legacy_exposure_unknown"):
+        w.ledger.record_cutover(w.api, w.token("recordCutover", ["cutover"], values), legacy_exposure_nano=0,
+                                inventory_digest="inv", inventory_complete=False)
 
 
 def test_balance_change_inside_the_window_is_not_corroborated():
-    w = World.__new__(World)
-    w.clock, w.table, w.obs = Clock(), MemTable(), MemTable()
-    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, obs_table=w.obs, clock=w.clock,
-                      shapes={SHAPE: ENDPOINT}, owner_oids=[OWNER])
-    w.ledger.init_account()
-    w.gen, w.epoch, w.uti = 0, 0, 0
-    w.api, w.settle = Caller("api", ROLE_API), Caller("settle", ROLE_SETTLE)
-    w.new_epoch()
-    for b in (20, 20, 20, 8, 20, 20, 20):           # a dip inside the last five minutes
+    w = _bare_world()
+    w.cutover()
+    w.poll(20, minutes=55)
+    for b in (20, 8, 20, 20, 20, 20):             # a dip inside the last five minutes
         w.observe(b)
         w.clock.step(minutes=1)
     w.observe(20)
-    w.cutover()
     w.quiet_evidence()
     with pytest.raises(LedgerRefused, match="balance_not_corroborated"):
         w.quiet_start()
-
 
 # =========================================================================== admission
 def test_capacity_and_racing_approvals():                            # proof 6
@@ -268,7 +291,7 @@ def test_owner_token_single_use_hash_age_and_identity():              # proofs 2
     shots = w.shots(1)
     total = str(shot_bound_nano(15, "0.10", int(1.5 * USD)))
     values = {"lane": "long-video", "project": "p1", "cutoff": w.cutoff(), "maxChargeNano": total,
-              "shots": [["shot-0", D0]], "freshRender": []}
+              "shots": [["shot-0", DG(0), SHAPE, 15]], "freshRender": []}
     tok = w.token("approve", ["approval:a1", "shot-0"], values)
     kwargs = dict(lane="long-video", project="p1", cutoff=w.cutoff(), shots=shots)
     w.ledger.approve(w.api, tok, approval_id="a1", **kwargs)
@@ -291,11 +314,11 @@ def test_authorization_once_and_replay_bound_to_execution():          # proof 22
     worker = w.worker()
     i, res = send(w, worker, "item:a1:000")
     assert res["state"] == SENDING and res["authorization"]["nonce"]
-    again = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+    again = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     assert "authorization" not in again and again["authorizationIssued"] is True
     twin = Caller(worker.oid, worker.role, "another-execution")
     with pytest.raises(LedgerRefused, match="command_owner_mismatch"):
-        w.ledger.mark_sending(twin, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+        w.ledger.mark_sending(twin, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
 
 
 def test_only_the_issued_command_id_can_authorize():
@@ -304,13 +327,13 @@ def test_only_the_issued_command_id_can_authorize():
     worker = w.worker()
     i = intent(w, worker, "item:a1:000")
     with pytest.raises(LedgerRefused, match="command_not_issued"):
-        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id="made-up", payload_digest=D0)
+        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id="made-up", payload=P(0))
 
 
 def test_payload_digest_must_match_approval():                        # proof 25
     w = World()
     w.approve("a1", w.shots(1))
-    _, res = send(w, w.worker(), "item:a1:000", digest="f" * 64)
+    _, res = send(w, w.worker(), "item:a1:000", payload=P(7))
     assert res == {"state": ABORTED, "reason": "payload_mismatch"}
 
 
@@ -321,8 +344,8 @@ def test_cancel_winning_before_authorize_blocks_it():                 # review H
     i = intent(w, worker, "item:a1:000")
     w.table.before_batch = lambda ops: w.ledger.cancel(w.api, approval_id="a1")
     with pytest.raises(LedgerConflict):
-        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
-    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
+    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     assert res == {"state": ABORTED, "reason": "approval_inactive"}
 
 
@@ -332,7 +355,7 @@ def test_authorize_winning_before_cancel_is_the_documented_exception():   # revi
     worker = w.worker()
     i = intent(w, worker, "item:a1:000")
     w.table.before_batch = lambda ops: None
-    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     w.ledger.cancel(w.api, approval_id="a1")
     assert res["state"] == SENDING                       # authorized before cancel committed; held and settled
 
@@ -344,8 +367,8 @@ def test_stop_racing_authorize_blocks_it():                           # proofs 4
     i = intent(w, worker, "item:a1:000")
     w.table.before_batch = lambda ops: w.ledger.stop(w.api)
     with pytest.raises(LedgerConflict):
-        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
-    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
+    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     assert res == {"state": ABORTED, "reason": "dispatch_stopped"}
 
 
@@ -354,9 +377,9 @@ def test_two_prepared_shots_on_one_lane_cannot_both_be_in_flight():    # review 
     w.approve("a1", w.shots(2))
     worker = w.worker()
     i0, i1 = intent(w, worker, "item:a1:000"), intent(w, worker, "item:a1:001")
-    r0 = w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload_digest=D0)
+    r0 = w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload=P(0))
     r1 = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"],
-                               payload_digest=f"{1:064x}")
+                               payload=P(1))
     assert r0["state"] == SENDING and r1 == {"state": ABORTED, "reason": "lane_inflight"}
     w.ledger.record_send_result(worker, attempt_key=i0["attempt"], request_id="req-0")
     _, r1b = send(w, worker, "item:a1:001")
@@ -373,7 +396,7 @@ def test_stale_lane_lease_cannot_authorize_after_takeover():           # review 
         w.observe(20)
     new = w.worker(oid="worker-2")
     with pytest.raises(LedgerRefused, match="lane_not_held"):
-        w.ledger.mark_sending(old, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+        w.ledger.mark_sending(old, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     w.ledger.abort_stale_unsent(new, attempt_key=i["attempt"])
     assert w.row(i["attempt"])["state"] == ABORTED
     _, res = send(w, new, "item:a1:000")
@@ -387,7 +410,7 @@ def test_lower_balance_between_created_and_sending_blocks():           # proofs 
     i = intent(w, worker, "item:a1:000")
     w.observe(10)
     w.observe(25)
-    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     assert res["reason"] == "insufficient_capacity"
     assert int(w.acct()["providerLowNano"]) == 10 * USD
 
@@ -412,7 +435,7 @@ def test_committed_reply_lost_burns_and_never_replaces():              # proof 1
     i = intent(w, worker, "item:a1:000")
     w.table.lose_ack_after = lambda ops: True
     with pytest.raises(Exception):
-        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     assert w.ledger.abandon_attempt(worker, attempt_key=i["attempt"]) == {"state": BURNED}
     with pytest.raises(LedgerRefused):
         intent(w, worker, "item:a1:000")
@@ -425,7 +448,7 @@ def test_not_committed_reply_lost_tombstones_first():                  # proof 2
     worker = w.worker()
     i = intent(w, worker, "item:a1:000")
     assert w.ledger.abandon_attempt(worker, attempt_key=i["attempt"]) == {"state": ABORTED}
-    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     assert "authorization" not in res
     assert intent(w, worker, "item:a1:000")["attempt"].endswith(":02")
 
@@ -462,9 +485,9 @@ def test_two_prepared_attempts_cannot_both_send_one_shot():            # v5 revi
     w.approve("a2", w.shots(1))
     worker = w.worker()
     i1, i2 = intent(w, worker, "item:a1:000"), intent(w, worker, "item:a2:000")
-    r1 = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload_digest=D0)
+    r1 = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(0))
     w.ledger.record_send_result(worker, attempt_key=i1["attempt"], request_id="r1")
-    r2 = w.ledger.mark_sending(worker, attempt_key=i2["attempt"], command_id=i2["sendCommandId"], payload_digest=D0)
+    r2 = w.ledger.mark_sending(worker, attempt_key=i2["attempt"], command_id=i2["sendCommandId"], payload=P(0))
     assert r1["state"] == SENDING and r2 == {"state": ABORTED, "reason": "shot_already_sent"}
 
 
@@ -509,7 +532,7 @@ def test_new_epoch_without_fresh_evidence_is_unready():                # review 
     worker = w.worker()
     i = intent(w, worker, "item:a1:000")
     w.new_epoch()                                         # no epoch-2 observation yet
-    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload_digest=D0)
+    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
     assert res["reason"] in ("not_ready", "price_stale")
     with pytest.raises(LedgerRefused, match="not_ready|price_unavailable"):
         w.approve("a2", w.shots(1, "x"))
@@ -566,7 +589,18 @@ def test_two_request_ids_keep_one_maximum_each_by_delta():              # review
     assert int(w.acct()["postedNano"]) == int(3.5 * USD) and int(w.acct()["exposureNano"]) == 0
 
 
-def test_late_third_id_after_closure_posts_and_blocks_resume():          # review H2, P12
+def resolve(w, item):
+    row = w.row(item)
+    values = {"conflictVersion": int(row.get("conflictVersion", 0)), "requests": json.loads(row["requests"]),
+              "anomalies": json.loads(row.get("anomalies", "[]"))}
+    w.ledger.resolve_conflict(w.api, w.token("resolveConflict", [item], values), item_key=item)
+
+
+def resume(w):
+    w.ledger.resume(w.api, w.token("resume", ["account"], {}))
+
+
+def test_late_ids_after_closure_each_need_their_own_resolution():   # review H2, step-1c H1
     w = World()
     worker, (att,) = submitted(w)
     w.reconcile("a1")
@@ -575,11 +609,64 @@ def test_late_third_id_after_closure_posts_and_blocks_resume():          # revie
     w.ledger.adopt_tagged(w.settle, attempt_key=att)
     assert int(w.acct()["postedNano"]) == 3 * USD and w.acct()["dispatchStopped"] is True
     with pytest.raises(LedgerRefused, match="conflict_unresolved"):
-        w.ledger.resume(w.api, w.token("resume", ["account"], {}))
-    w.ledger.resolve_conflict(w.api, w.token("resolveConflict", ["item:a1:000"], {}), item_key="item:a1:000")
-    w.ledger.resume(w.api, w.token("resume", ["account"], {}))
+        resume(w)
+    resolve(w, "item:a1:000")
+    resume(w)
     assert w.acct()["dispatchStopped"] is False
+    w.tag(att, "req-third")                             # new evidence after the resolution
+    w.ledger.adopt_tagged(w.settle, attempt_key=att)
+    assert int(w.acct()["postedNano"]) == int(4.5 * USD) and w.acct()["dispatchStopped"] is True
+    with pytest.raises(LedgerRefused, match="conflict_unresolved"):
+        resume(w)
+    stale = {"conflictVersion": 1, "requests": ["req-a1-0", "req-late"], "anomalies": []}
+    with pytest.raises(LedgerRefused, match="confirm_mismatch"):   # a confirmation of the old evidence
+        w.ledger.resolve_conflict(w.api, w.token("resolveConflict", ["item:a1:000"], stale),
+                                  item_key="item:a1:000")
+    resolve(w, "item:a1:000")
+    resume(w)
 
+
+def test_rejected_rebind_also_invalidates_a_resolution():          # step-1c H1
+    w = World(balance_usd=40)
+    worker, (att0,) = submitted(w)
+    w.approve("a2", w.shots(1, "z"))
+    i, _ = send(w, worker, "item:a2:000")
+    w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id="req-own")
+    w.reconcile("a2")
+    w.tag(i["attempt"], "req-a1-0")                       # bound to another item: rejected, still a conflict
+    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
+    assert w.row("item:a2:000")["conflict"] is True
+    with pytest.raises(LedgerRefused, match="conflict_unresolved"):
+        resume(w)
+
+
+def test_negative_malformed_or_wrong_endpoint_rows_never_free_capacity():   # step-1c H2
+    w = World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_unknown(worker, attempt_key=i["attempt"])
+    w.tag(i["attempt"], "req-A")
+    w.tag(i["attempt"], "req-B")
+    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
+    w.bill("req-A", 2.00)
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")
+    before = (int(w.acct()["postedNano"]), int(w.row("item:a1:000")["holdNano"]), w.capacity())
+    assert before[:2] == (2 * USD, int(1.5 * USD))
+    w.bill("req-A", -0.80, row="adj")                      # negative adjustment
+    w.obs.create_entity({"PartitionKey": f"bill:{ACCOUNT}", "RowKey": "req-A:bad", "request_id": "req-A",
+                         "accountFp": ACCOUNT, "env": ENV, "endpoint_id": ENDPOINT,
+                         "cost_estimate_nano_usd": "oops"})   # malformed
+    w.obs.create_entity({"PartitionKey": f"bill:{ACCOUNT}", "RowKey": "req-B:other", "request_id": "req-B",
+                         "accountFp": ACCOUNT, "env": ENV, "endpoint_id": "some/other",
+                         "cost_estimate_nano_usd": int(0.3 * USD)})   # wrong endpoint
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")          # replay
+    after = (int(w.acct()["postedNano"]), int(w.row("item:a1:000")["holdNano"]), w.capacity())
+    assert after == before
+    row = w.row("item:a1:000")
+    assert sorted(json.loads(row["anomalies"])) == ["req-A:adj", "req-A:bad", "req-B:other"]
+    assert w.acct()["dispatchStopped"] is True
 
 def test_tag_evidence_is_bound_to_endpoint_and_sent_attempts():          # review M6
     w = World()
@@ -588,7 +675,7 @@ def test_tag_evidence_is_bound_to_endpoint_and_sent_attempts():          # revie
     i0 = intent(w, worker, "item:a1:000")
     with pytest.raises(LedgerRefused, match="attempt_never_sent"):
         w.ledger.adopt_tagged(w.settle, attempt_key=i0["attempt"])
-    w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload_digest=D0)
+    w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload=P(0))
     w.ledger.record_unknown(worker, attempt_key=i0["attempt"])
     w.tag(i0["attempt"], "req-other-endpoint", endpoint="some/other-model")
     w.tag(i0["attempt"], "req-incomplete", complete=False)
@@ -628,7 +715,7 @@ def test_reconcile_racing_a_new_send_conflicts():                         # revi
     w.ledger.abandon_attempt(worker, attempt_key=i1["attempt"])
     i1 = intent(w, worker, "item:a1:001")
     w.table.before_batch = lambda ops: w.ledger.mark_sending(
-        worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload_digest=f"{1:064x}")
+        worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
     with pytest.raises((LedgerConflict, LedgerRefused)):
         w.reconcile("a1")
     with pytest.raises(LedgerRefused, match="job_still_running"):
@@ -660,3 +747,63 @@ def test_sweep_only_cancelled_or_expired_never_sent():                     # pro
     with pytest.raises(LedgerRefused, match="not_sweepable"):
         w.ledger.sweep(w.settle, item_key="item:a1:001")
     assert w.row("item:a1:000")["state"] == RELEASED
+
+
+def test_billing_units_come_from_the_server_spec_not_the_caller():        # step-1c M4
+    w = World()
+    with pytest.raises(LedgerRefused, match="shape_not_allowed"):
+        w.ledger.approve(w.api, w.token("approve", [], {}), approval_id="u", lane="long-video", project="p1",
+                         cutoff=w.cutoff(), shots=[{"logicalShotId": "s", "digest": DG(0), "shape": SHAPE,
+                                                    "units": 1}])
+    shots = [{"logicalShotId": "shot-0", "digest": DG(0, duration="5"), "shape": SHAPE}]
+    w.approve("a1", shots)                                # digest approved, but for a 5-second payload
+    _, res = send(w, w.worker(), "item:a1:000", payload=P(0, duration="5"))
+    assert res == {"state": ABORTED, "reason": "billing_mismatch"}
+
+
+def test_stop_always_latches_dispatch_and_pause_only_admission():           # step-1c Low 5
+    w = World()
+    w.approve("a1", w.shots(2))
+    worker = w.worker()
+    i0 = intent(w, worker, "item:a1:000")
+    w.ledger.pause_admission(w.api)
+    with pytest.raises(LedgerRefused, match="stopped"):
+        intent(w, worker, "item:a1:001")
+    res = w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload=P(0))
+    assert res["state"] == SENDING                         # a prepared send may still go under a pause
+    w.ledger.record_send_result(worker, attempt_key=i0["attempt"], request_id="r0")
+    w.ledger.stop(w.api)
+    assert w.acct()["dispatchStopped"] is True and w.acct()["admissionStopped"] is True
+
+
+def test_quiet_window_must_start_after_the_cutover():                     # step-1c M3
+    w = _bare_world()
+    w.poll(20, minutes=40)
+    w.cutover()
+    w.poll(20, minutes=30)
+    w.quiet_evidence()                     # a fresh 61-minute window that began before the cutover
+    with pytest.raises(LedgerRefused, match="not_quiet"):
+        w.quiet_start()
+    cur, _ = w.ledger._state(w.ledger.account_row())
+    assert w.ledger._quiet_pair(cur, w.clock() - timedelta(minutes=2)) is None   # pair must follow cutover
+    assert w.ledger._quiet_pair(cur, w.clock() - timedelta(minutes=20)) is not None
+
+
+def test_per_request_debit_never_falls_even_if_evidence_disappears():     # step-1c H2
+    w = World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_unknown(worker, attempt_key=i["attempt"])
+    w.tag(i["attempt"], "req-A")
+    w.tag(i["attempt"], "req-B")
+    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
+    w.bill("req-A", 2.00)                                   # over its maximum: obligation 2.00 + 1.50
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")
+    hold = int(w.row("item:a1:000")["holdNano"])
+    assert hold == int(1.5 * USD)
+    del w.obs.rows[(f"bill:{ACCOUNT}", "req-A:r1")]         # the row vanishes from the evidence table
+    w.bill("req-B", 0.10)                                   # forces a recompute and a commit
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")
+    assert int(w.row("item:a1:000")["holdNano"]) == hold - int(0.10 * USD)
+    assert json.loads(w.row("item:a1:000")["debits"])["req-A"] == 2 * USD
