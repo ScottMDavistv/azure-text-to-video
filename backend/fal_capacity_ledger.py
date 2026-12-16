@@ -261,9 +261,11 @@ def valid_price(p, spec):
         return None
 
 
-def confirm_hash(command, environment, object_ids, values):
-    """P7: what the Admin saw. Studio and the writer both compute it."""
-    body = json.dumps({"c": command, "e": environment, "o": sorted(object_ids), "v": values},
+def confirm_hash(command, account, environment, object_ids, values):
+    """P7: what the Admin saw. Studio and the writer both compute it. Step-2a High: the hash
+    binds the exact Fal account fingerprint as well as the environment, so one owner token and
+    confirmation can never be accepted by a writer for a different account."""
+    body = json.dumps({"a": account, "c": command, "e": environment, "o": sorted(object_ids), "v": values},
                       sort_keys=True, separators=(",", ":"))
     return sha256(body.encode()).hexdigest()
 
@@ -378,7 +380,7 @@ class Ledger:
         age = self.clock() - token.issued_at
         if age > OWNER_TOKEN_MAX_AGE or age < -FUTURE_SKEW:
             raise LedgerRefused("owner_token_stale")
-        if not hmac.compare_digest(token.confirm, confirm_hash(command, self.env, object_ids, values)):
+        if not hmac.compare_digest(token.confirm, confirm_hash(command, self.account, self.env, object_ids, values)):
             raise LedgerRefused("confirm_mismatch")
         if self._get("uti:" + token.uti) is not None:
             raise LedgerRefused("owner_token_used")

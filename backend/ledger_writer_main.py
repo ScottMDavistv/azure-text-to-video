@@ -24,7 +24,8 @@ def build_app():
     cfg = WriterConfig.from_env()
     table = TableServiceClient(
         endpoint=f"https://{os.environ['LEDGER_STORAGE_ACCOUNT']}.table.core.windows.net",
-        credential=get_credential()).get_table_client(os.environ["LEDGER_TABLE"])
+        credential=get_credential(),
+        connection_timeout=5, read_timeout=10).get_table_client      # bounded I/O (step-2a Medium)(os.environ["LEDGER_TABLE"])
     secret = os.environ["LEDGER_TAG_SECRET"].encode()
     if len(secret) < 32:
         raise RuntimeError("LEDGER_TAG_SECRET must be at least 32 bytes")

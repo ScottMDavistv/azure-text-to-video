@@ -121,7 +121,7 @@ class World:
     def token(self, command, object_ids, values, *, oid=OWNER, age=0):
         self.uti += 1
         return OwnerToken(f"uti-{self.uti}", oid, self.clock() - timedelta(seconds=age),
-                          confirm_hash(command, ENV, object_ids, values))
+                          confirm_hash(command, ACCOUNT, ENV, object_ids, values))
 
     def cutover(self, legacy_usd=0):
         values = {"legacyExposureNano": str(int(legacy_usd * USD)), "inventory": "inv-digest", "complete": True}

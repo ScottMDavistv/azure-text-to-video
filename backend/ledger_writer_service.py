@@ -24,26 +24,49 @@ Response rules:
   same commandId where the command defines one; a lost markSending reply is abandoned, never
   re-sent); identity -> 401; permission -> 403; malformed request -> 400 or 413.
 - No token, nonce, payload or prompt is ever logged or echoed in an error.
+
+Step-2a review fixes (step 2b):
+- High: every /v1 request names its target ledger in X-Ledger-Account and X-Ledger-Environment;
+  both must equal this writer's pinned account fingerprint and environment before any ledger
+  access, and the owner confirm hash binds both (fal_capacity_ledger.confirm_hash).
+- Reads: the role is checked before any lookup; dispatch callers see only their own lane, and
+  an attempt only with the writer-issued execution ID it was created under. A row the caller may
+  not see answers exactly like a missing row.
+- Blocking storage and key work runs off the event loop; Stop, pause and cancel have their own
+  worker slots so a saturated pool of ordinary requests cannot starve them.
+- An ASGI boundary enforces the body limit while streaming, sets no-store on every response
+  (including framework 404/405 and 500), and replaces any unexpected error with a fixed body.
+  Nested arguments are validated exactly; duplicate JSON keys are refused.
 """
 
 import base64
 from datetime import datetime, timezone
+import hmac
 import json
 import os
 import re
+import weakref
 from uuid import UUID
 
+import anyio
+import anyio.to_thread
+from azure.core.exceptions import AzureError
 import jwt
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from fal_capacity_ledger import (
-    ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, Caller, Ledger, LedgerAmbiguous, LedgerConflict,
-    LedgerRefused, OwnerToken, _capacity_view,
+    LANES, MAX_EVIDENCE_ROWS, MAX_SHOTS, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, Caller, Ledger,
+    LedgerAmbiguous, LedgerConflict, LedgerRefused, OwnerToken, _capacity_view,
 )
 
 MAX_BODY = 256 * 1024
 MAX_TOKEN = 8192
+MAX_STR = 200
+MAX_NANO = 2 ** 63 - 1
+MAX_AMOUNTS = 1000
+CONTROL_COMMANDS = frozenset({"stop", "pause_admission", "cancel"})
+CONTROL_SLOTS, GENERAL_SLOTS = 4, 16
 OWNER_SCOPE = "Ledger.Owner"
 ALL_ROLES = (ROLE_API, ROLE_SETTLE, ROLE_COLLECT) + tuple(ROLE_DISPATCH.values())
 DISPATCH_ROLES = tuple(ROLE_DISPATCH.values())
@@ -66,13 +89,18 @@ class KeysUnavailable(Exception):
     """HTTP 503: the signing keys could not be fetched; nothing is decided or written."""
 
 
+class WrongLedger(Exception):
+    """HTTP 421: the request names another account or environment; nothing is read or written."""
+
+
 class CachedJwks:
     """Adapter from the repo's hardened SigningKeyCache (project_signing_keys) to the
     get_signing_key_from_jwt interface. A key-fetch failure is 503, never 401 or a pass."""
 
     def __init__(self, url, cache=None):
-        from project_signing_keys import CACHE
-        self.url, self.cache = url, cache or CACHE
+        # the writer's own cache instance: a refresh is bounded (5 s deadline, at most every 30 s)
+        from project_signing_keys import SigningKeyCache
+        self.url, self.cache = url, cache or SigningKeyCache()
 
     def get_signing_key_from_jwt(self, token):
         from project_signing_keys import KeyDependencyError
@@ -172,8 +200,47 @@ def _b64(value):
         raise BadRequest("payload_b64") from exc
 
 
-S, I, B, L, D = str, int, bool, list, dict
-# name -> (roles, owner, required args, optional args, needs execution id)
+def _str(v):
+    return type(v) is str and 1 <= len(v) <= MAX_STR
+
+
+def _nano(v):
+    return type(v) is int and 0 <= v <= MAX_NANO
+
+
+def _shots(v):
+    keys = {"logicalShotId", "digest", "shape"}
+    return (type(v) is list and 1 <= len(v) <= MAX_SHOTS
+            and all(type(s) is dict and set(s) == keys and all(_str(s[k]) for k in keys) for s in v))
+
+
+def _fresh(v):
+    return type(v) is list and len(v) <= MAX_SHOTS and all(_str(x) for x in v)
+
+
+def _amounts(v):
+    return type(v) is dict and len(v) <= MAX_AMOUNTS and all(_str(k) and _nano(x) for k, x in v.items())
+
+
+def _rows(v):
+    # the ledger validates every row against EVIDENCE_SCHEMA; here only the envelope
+    return type(v) is list and 1 <= len(v) <= MAX_EVIDENCE_ROWS and all(type(r) is dict for r in v)
+
+
+def _bool(v):
+    return type(v) is bool
+
+
+def _lane(v):
+    return v in LANES
+
+
+def _payload(v):
+    return type(v) is str and 1 <= len(v) <= 200_000
+
+
+S, N, B = _str, _nano, _bool
+# name -> (roles, owner, required args, optional args, needs execution id); every value a validator
 COMMANDS = {
     # API (owner commands need the Admin token and confirm hash)
     "stop": ((ROLE_API,), False, {}, {}, False),
@@ -181,18 +248,18 @@ COMMANDS = {
     "cancel": ((ROLE_API,), False, {"approval_id": S}, {}, False),
     "resume": ((ROLE_API,), True, {}, {}, False),
     "record_cutover": ((ROLE_API,), True,
-                       {"legacy_exposure_nano": I, "inventory_digest": S, "inventory_complete": B}, {}, False),
+                       {"legacy_exposure_nano": N, "inventory_digest": S, "inventory_complete": B}, {}, False),
     "quiet_period_start": ((ROLE_API,), True, {}, {}, False),
-    "resolve_bill_anomaly": ((ROLE_API,), True, {"row_key": S, "amount_nano": I}, {}, False),
+    "resolve_bill_anomaly": ((ROLE_API,), True, {"row_key": S, "amount_nano": N}, {}, False),
     "resolve_conflict": ((ROLE_API,), True, {"item_key": S}, {}, False),
-    "approve": ((ROLE_API,), True, {"approval_id": S, "lane": S, "project": S, "cutoff": S, "shots": L},
-                {"fresh_render": L}, False),
-    "reconcile_job": ((ROLE_API,), True, {"approval_id": S, "amounts": D}, {}, False),
+    "approve": ((ROLE_API,), True, {"approval_id": S, "lane": _lane, "project": S, "cutoff": S, "shots": _shots},
+                {"fresh_render": _fresh}, False),
+    "reconcile_job": ((ROLE_API,), True, {"approval_id": S, "amounts": _amounts}, {}, False),
     # dispatch (lane workers)
-    "acquire_lane_lock": (DISPATCH_ROLES, False, {"lane": S}, {}, False),
-    "release_lane": (DISPATCH_ROLES, False, {"lane": S}, {}, True),
+    "acquire_lane_lock": (DISPATCH_ROLES, False, {"lane": _lane}, {}, False),
+    "release_lane": (DISPATCH_ROLES, False, {"lane": _lane}, {}, True),
     "create_intent": (DISPATCH_ROLES, False, {"item_key": S}, {}, True),
-    "mark_sending": (DISPATCH_ROLES, False, {"attempt_key": S, "command_id": S, "payload_b64": S}, {}, True),
+    "mark_sending": (DISPATCH_ROLES, False, {"attempt_key": S, "command_id": S, "payload_b64": _payload}, {}, True),
     "abandon_attempt": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
     "burn_authorization": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
     "record_send_result": (DISPATCH_ROLES, False, {"attempt_key": S, "request_id": S}, {}, True),
@@ -205,21 +272,21 @@ COMMANDS = {
     "sweep": ((ROLE_SETTLE,), False, {"item_key": S}, {}, False),
     # collector
     "collector_start": ((ROLE_COLLECT,), False, {}, {}, False),
-    "publish_evidence": ((ROLE_COLLECT,), False, {"epoch": I, "rows": L}, {}, False),
+    "publish_evidence": ((ROLE_COLLECT,), False, {"epoch": N, "rows": _rows}, {}, False),
 }
 
 
 def _args(name, body):
     roles, owner, required, optional, needs_exec = COMMANDS[name]
-    if not isinstance(body, dict):
+    if type(body) is not dict:
         raise BadRequest("body must be an object")
     allowed = set(required) | set(optional) | ({"execution_id"} if needs_exec else set())
     if set(body) - allowed or set(required) - set(body):
         raise BadRequest("arguments")
-    for k, t in {**required, **optional}.items():
-        if k in body and type(body[k]) is not t:
+    for k, valid in {**required, **optional}.items():
+        if k in body and not valid(body[k]):
             raise BadRequest("arguments")
-    if needs_exec and not (isinstance(body.get("execution_id"), str) and 1 <= len(body["execution_id"]) <= 64):
+    if needs_exec and not (type(body.get("execution_id")) is str and 1 <= len(body["execution_id"]) <= 64):
         raise BadRequest("execution_id")
     out = {k: v for k, v in body.items() if k != "execution_id"}
     if name == "mark_sending":
@@ -227,27 +294,124 @@ def _args(name, body):
     return out, body.get("execution_id")
 
 
+def _parse(raw):
+    """Strict JSON: an object at the top, no duplicate keys anywhere."""
+    def no_dups(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                raise BadRequest("duplicate key")
+            obj[k] = v
+        return obj
+    try:
+        body = json.loads(raw, object_pairs_hook=no_dups) if raw else {}
+    except (ValueError, RecursionError) as exc:
+        raise BadRequest("json") from exc
+    if type(body) is not dict:
+        raise BadRequest("body must be an object")
+    return body
+
+
+# ----------------------------------------------------------------------------- ASGI boundary
+def _fixed(status, code):
+    body = json.dumps({"code": code}).encode()
+    return ({"type": "http.response.start", "status": status,
+             "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+                         (b"cache-control", b"no-store")]},
+            {"type": "http.response.body", "body": body})
+
+
+class Boundary:
+    """Outermost ASGI layer: streaming body limit, no-store on every response, and a fixed,
+    non-echoing body for any error the routes did not map."""
+
+    def __init__(self, app, max_body=MAX_BODY):
+        self.app, self.max_body = app, max_body
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        started = False
+
+        async def send_no_store(msg):
+            nonlocal started
+            if msg["type"] == "http.response.start":
+                started = True
+                headers = [(k, v) for k, v in msg.get("headers", []) if k.lower() != b"cache-control"]
+                msg = {**msg, "headers": headers + [(b"cache-control", b"no-store")]}
+            await send(msg)
+
+        async def refuse(status, code):
+            for msg in _fixed(status, code):
+                await send(msg)
+
+        for k, v in scope.get("headers", []):
+            if k.lower() == b"content-length":
+                if not v.isdigit():
+                    return await refuse(400, "bad_request")
+                if int(v) > self.max_body:
+                    return await refuse(413, "too_large")
+        chunks, size = [], 0
+        while True:
+            msg = await receive()
+            if msg["type"] == "http.disconnect":
+                return
+            chunk = msg.get("body", b"")
+            size += len(chunk)
+            if size > self.max_body:
+                return await refuse(413, "too_large")
+            chunks.append(chunk)
+            if not msg.get("more_body"):
+                break
+        body, delivered = b"".join(chunks), False
+
+        async def replay():
+            nonlocal delivered
+            if not delivered:
+                delivered = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        try:
+            await self.app(scope, replay, send_no_store)
+        except Exception:
+            if not started:
+                await refuse(500, "internal")
+
+
 # ----------------------------------------------------------------------------- app
 def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    limiters = weakref.WeakKeyDictionary()   # per event loop: {"control"|"general": CapacityLimiter}
+
+    def limiter(kind):
+        import asyncio
+        per_loop = limiters.setdefault(asyncio.get_running_loop(), {})
+        if kind not in per_loop:
+            per_loop[kind] = anyio.CapacityLimiter(CONTROL_SLOTS if kind == "control" else GENERAL_SLOTS)
+        return per_loop[kind]
 
     def reply(status, body):
         return JSONResponse(body, status_code=status, headers={"Cache-Control": "no-store"})
 
-    async def body_json(request):
-        raw = await request.body()
-        if len(raw) > MAX_BODY:
-            return None, reply(413, {"code": "too_large"})
-        try:
-            return (json.loads(raw) if raw else {}), None
-        except ValueError:
-            return None, reply(400, {"code": "bad_json"})
+    @app.exception_handler(Exception)
+    async def internal(request, exc):           # never echo the exception
+        return reply(500, {"code": "internal"})
 
     def bearer(request):
         h = request.headers.get("authorization", "")
         if not h.startswith("Bearer "):
             raise IdentityError("missing")
         return h[7:]
+
+    def same(a, b):
+        return isinstance(a, str) and hmac.compare_digest(a.encode(), b.encode())
+
+    def this_ledger(request):
+        """Step-2a High: the request must name exactly this writer's account and environment."""
+        if not (same(request.headers.get("x-ledger-account"), ledger.account)
+                and same(request.headers.get("x-ledger-environment"), ledger.env)):
+            raise WrongLedger()
 
     def guarded(fn):
         try:
@@ -258,6 +422,8 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             return reply(401, {"code": "unauthenticated"})
         except PermissionDenied:
             return reply(403, {"code": "forbidden"})
+        except WrongLedger:
+            return reply(421, {"code": "wrong_ledger"})
         except BadRequest:
             return reply(400, {"code": "bad_request"})
         except LedgerConflict:
@@ -266,6 +432,11 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             return reply(422, {"code": exc.code})
         except LedgerAmbiguous:
             return reply(503, {"code": "outcome_unknown"})
+        except AzureError:                      # a read failed before any write was attempted
+            return reply(503, {"code": "storage_unavailable"})
+
+    async def off_loop(kind, fn):
+        return await anyio.to_thread.run_sync(lambda: guarded(fn), limiter=limiter(kind))
 
     @app.get("/healthz")
     def healthz():
@@ -275,16 +446,15 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
     async def command(name: str, request: Request):
         if name not in COMMANDS:
             return reply(404, {"code": "unknown_command"})
-        body, err = await body_json(request)
-        if err is not None:
-            return err
+        raw = await request.body()
 
         def run():
             roles, owner, *_ = COMMANDS[name]
             caller = app_caller(bearer(request), cfg, jwks_client)
             if caller.role not in roles:
                 raise PermissionDenied("role")
-            args, execution_id = _args(name, body)
+            this_ledger(request)
+            args, execution_id = _args(name, _parse(raw))
             caller.execution_id = execution_id
             call = getattr(ledger, name)
             if owner:
@@ -294,36 +464,57 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             else:
                 result = call(caller, **args)
             return reply(200, {"result": result})
-        return guarded(run)
+        return await off_loop("control" if name in CONTROL_COMMANDS else "general", run)
 
     @app.post("/v1/read/{kind}")
     async def read(kind: str, request: Request):
-        body, err = await body_json(request)
-        if err is not None:
-            return err
+        if kind not in READ_ROLES:
+            return reply(404, {"code": "unknown_read"})
+        raw = await request.body()
 
         def run():
             caller = app_caller(bearer(request), cfg, jwks_client)
-            if kind == "account":
-                if caller.role not in (ROLE_API, ROLE_SETTLE):
-                    raise PermissionDenied("role")
-                return reply(200, {"result": _capacity_view(ledger)})
-            if kind not in ("approval", "item", "attempt") or not isinstance(body.get("key"), str):
-                raise BadRequest("read")
-            row = ledger._get(f"{kind}:{body['key']}" if not body["key"].startswith(kind + ":") else body["key"])
-            if row is None:
-                raise LedgerRefused("not_found")
-            if kind == "attempt" and caller.role in DISPATCH_ROLES and row.get("callerOid") != caller.oid:
-                raise PermissionDenied("not your attempt")
-            if caller.role == ROLE_COLLECT:
+            if caller.role not in READ_ROLES[kind]:          # before any lookup: no existence oracle
                 raise PermissionDenied("role")
-            safe = {k: v for k, v in row.items() if k in SAFE_FIELDS[kind]}
-            return reply(200, {"result": safe})
-        return guarded(run)
+            this_ledger(request)
+            body = _parse(raw)
+            dispatch = caller.role in DISPATCH_ROLES
+            if kind == "account":
+                if body:
+                    raise BadRequest("read")
+                return reply(200, {"result": _capacity_view(ledger)})
+            allowed = {"key", "execution_id"} if (kind == "attempt" and dispatch) else {"key"}
+            if set(body) != allowed or not _str(body["key"]):
+                raise BadRequest("read")
+            if "execution_id" in body and not (type(body["execution_id"]) is str
+                                               and 1 <= len(body["execution_id"]) <= 64):
+                raise BadRequest("read")
+            key = body["key"] if body["key"].startswith(kind + ":") else f"{kind}:{body['key']}"
+            row = ledger._get(key)
+            if row is None or (dispatch and not _visible(kind, row, caller, body.get("execution_id"))):
+                raise LedgerRefused("not_found")          # hidden answers exactly like missing
+            return reply(200, {"result": {k: v for k, v in row.items() if k in SAFE_FIELDS[kind]}})
+        return await off_loop("general", run)
 
-    return app
+    return Boundary(app)
 
 
+def _visible(kind, row, caller, execution_id):
+    """A dispatch caller sees only its own lane; an attempt only under its own execution."""
+    if ROLE_DISPATCH.get(row.get("lane")) != caller.role:
+        return False
+    if kind == "attempt":
+        return (row.get("callerOid") == caller.oid and isinstance(execution_id, str)
+                and hmac.compare_digest(str(row.get("executionId", "")).encode(), execution_id.encode()))
+    return True
+
+
+READ_ROLES = {
+    "account": (ROLE_API, ROLE_SETTLE),
+    "approval": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
+    "item": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
+    "attempt": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
+}
 SAFE_FIELDS = {
     "approval": {"RowKey", "lane", "project", "cutoff", "state", "maxChargeNano"},
     "item": {"RowKey", "approval", "lane", "logicalShotId", "shape", "endpoint", "state", "sent",
