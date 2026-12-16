@@ -1319,3 +1319,63 @@ def test_bill_replayed_after_collector_restart_is_idempotent():            # ste
     assert acct["dispatchStopped"] is False and acct["obsGap"] is False
     assert int(acct.get("stopVersion", 0)) == version
     assert int(acct["unmatchedNano"]) == int(0.5 * USD)               # counted once
+
+
+# =========================================================================== step-1j review
+def test_disputed_provisional_charge_survives_binding_and_resolution():   # step-1j H1
+    w = World(balance_usd=20)
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_unknown(worker, attempt_key=i["attempt"])
+    w.bill("req-X", 2.00, endpoint="some/other-model")             # trusted amount, wrong endpoint
+    assert int(w.acct()["unmatchedNano"]) == 2 * USD
+    w.tag(i["attempt"], "req-X")                                   # binds; the row is quarantined
+    assert int(w.acct()["unmatchedNano"]) == 2 * USD               # disputed: not released
+    w.reconcile("a1")
+    resolve(w, "item:a1:000")
+    resume(w)
+    assert w.capacity() == int(14.5 * USD)                         # 20 - 1.50 posted - 2 disputed - 2
+    with pytest.raises(LedgerRefused, match="insufficient_capacity"):
+        w.approve("a2", w.shots(11, "b"))                          # $16.50 does not fit
+
+
+def test_untrusted_amount_for_no_known_shot_stops_until_owner_accounts():  # step-1j H2
+    w = World(balance_usd=20)
+    w.bill("req-Y", 0, cost="2000000000")                          # amount as a string: untrusted
+    acct = w.acct()
+    assert acct["dispatchStopped"] is True and acct["admissionStopped"] is True
+    with pytest.raises(LedgerRefused):
+        w.approve("a1", w.shots(11))
+    with pytest.raises(LedgerRefused, match="bill_anomaly_unresolved"):
+        resume(w)
+    key = "req-Y:r1"
+    values = {"row": key, "requestId": "req-Y", "amountNano": str(2 * USD)}
+    w.ledger.resolve_bill_anomaly(w.api, w.token("resolveBillAnomaly", ["billanomaly:" + key], values),
+                                  row_key=key, amount_nano=2 * USD)
+    resume(w)
+    assert w.capacity() == 16 * USD
+    with pytest.raises(LedgerRefused, match="insufficient_capacity"):
+        w.approve("a1", w.shots(11))
+
+
+@pytest.mark.parametrize("bad", [{"a": 1}, [1], None, 2**70, -5, "12", 10**13 * USD, 1.5])
+def test_untrusted_amounts_are_stored_safely_and_latch(bad):               # step-1j M3
+    w = World(balance_usd=20)
+    w.publish({"kind": "bill", "key": "req-Z:r1", "request_id": "req-Z", "accountFp": ACCOUNT, "env": ENV,
+               "endpoint_id": ENDPOINT, "cost_estimate_nano_usd": bad})
+    row = w.row("ev:bill:req-Z:r1")
+    assert row["cost_estimate_nano_usd"] == "untrusted" and w.acct()["dispatchStopped"] is True
+
+
+def test_every_stored_row_passes_the_azure_tables_serializer():            # step-1j M3
+    from azure.data.tables._serialize import _add_entity_properties
+    w = World(balance_usd=30)
+    worker, (att,) = submitted(w)
+    w.bill("req-a1-0", 1.20)
+    w.bill("req-free", 2.00)
+    w.bill("req-bad", 0, cost={"x": 1})
+    w.tag(att, "req-other")
+    w.reconcile("a1")
+    for key, entity in w.table.rows.items():
+        _add_entity_properties(dict(entity))                       # raises on an unstorable value

@@ -86,6 +86,20 @@ EVIDENCE_SCHEMA = {
 # a refused batch changes nothing, and the collector retries it in smaller chunks in order
 # without ever skipping past it (evidence keys are create-only, so a retry is idempotent).
 MAX_EVIDENCE_ROWS = 20
+MAX_BILL_NANO = 1000 * NANO_PER_USD   # a single request's billing row above this is untrusted
+MAX_EVIDENCE_STR = 4096
+MAX_INT32 = 2**31 - 1
+UNTRUSTED = "untrusted"
+
+
+def bill_amount(row):
+    """Step-1j: the trusted nano-USD amount of a stored billing row, or None if untrusted. Amounts
+    are stored as decimal strings (Azure Tables cannot store an int above Int32)."""
+    v = row.get("cost_estimate_nano_usd")
+    if isinstance(v, str) and v.isdigit() and len(v) <= 15:
+        n = int(v)
+        return n if n <= MAX_BILL_NANO else None
+    return None
 
 # Attempt states (design §4.1)
 CREATED, SENDING, SUBMITTED, UNKNOWN, BURNED, ABORTED = (
@@ -524,6 +538,10 @@ class Ledger:
             if set(r) != set(schema) | {"kind", "key"} or any(
                     t is not object and type(r[f]) is not t for f, t in schema.items()):
                 raise LedgerRefused("evidence_invalid")   # step-1i M3: exact field set and types
+            if any((type(v) is str and len(v) > MAX_EVIDENCE_STR)
+                   or (type(v) is int and t is int and not 0 <= v <= MAX_INT32)
+                   for f, t in schema.items() for v in [r[f]]):
+                raise LedgerRefused("evidence_invalid")   # step-1j M3: storable bounds
             if kind == "obs" and (r["gen"] <= 0 or key != f"e{int(epoch):010d}-g{r['gen']:012d}"):
                 raise LedgerRefused("evidence_invalid")   # step-1h H3: one canonical key per generation
             canon = self._canon(kind, r)
@@ -534,10 +552,15 @@ class Ledger:
                 continue
             incoming[(kind, key)] = canon
             keys.add((kind, key))
-            row = {**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch)}
+            row = {**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch), "canon": canon}
+            if kind == "bill":
+                # step-1j M3: a storage-safe representation; an untrusted amount is kept as a marker
+                cost = r["cost_estimate_nano_usd"]
+                trusted = type(cost) is int and 0 <= cost <= MAX_BILL_NANO
+                row["cost_estimate_nano_usd"] = str(cost) if trusted else UNTRUSTED
             existing = self._get(row["RowKey"])
             if existing is not None:
-                if self._canon(kind, existing) != canon:
+                if existing.get("canon") != canon:
                     faults.append(row["RowKey"])   # conflicting content for recorded evidence
                 continue                           # an exact replay (any epoch for bill/tag/quiet)
             staged.append(row)
@@ -570,16 +593,22 @@ class Ledger:
             if event:
                 working["safetyEvent"] = True
         # Step-1i H1: billing rows for requests not bound to any shot are a provisional debit now.
-        unmatched = {}
+        unmatched, untrusted = {}, []
         for r in staged:
-            cost = r.get("cost_estimate_nano_usd")
-            if r["kind"] != "bill" or type(cost) is not int or cost < 0 \
-                    or r.get("accountFp") != self.account or r.get("env") != self.env:
+            if r["kind"] != "bill" or r.get("accountFp") != self.account or r.get("env") != self.env:
                 continue
             rid = r["request_id"]
             if rid in batch_binds or self._get("reqbind:" + rid) is not None:
                 continue
+            cost = bill_amount(r)
+            if cost is None:
+                untrusted.append(r)   # step-1j H2: an amount we can't trust, for no known shot
+                continue
             unmatched[rid] = unmatched.get(rid, 0) + cost
+        for r in untrusted:
+            ops.append(self._new("billanomaly:" + r["key"], request_id=r["request_id"], resolved=False))
+        if untrusted:
+            working["safetyEvent"] = True
         for rid, amount in sorted(unmatched.items()):
             row = self._get("unmatched:" + rid)
             if row is None:
@@ -723,9 +752,28 @@ class Ledger:
         uti = self._owner(caller, token, "resume", ["account"], {"stopVersion": int(acct.get("stopVersion", 0))})
         if self._open_conflicts():
             raise LedgerRefused("conflict_unresolved")
+        if [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]:
+            raise LedgerRefused("bill_anomaly_unresolved")
 
         self._finish(acct, uti + [self._audit("resume", caller, uti=token.uti)],
                      admissionStopped=False, dispatchStopped=False)
+
+    def resolve_bill_anomaly(self, caller, token, *, row_key, amount_nano):
+        """Step-1j H2: the owner accounts for an untrusted billing row that matches no known shot by
+        entering the charge the Fal dashboard shows for that request. It becomes a durable
+        provisional debit (never released); the anomaly is marked resolved."""
+        acct = self._begin()
+        row = self._must("billanomaly:" + row_key, "anomaly_missing")
+        values = {"row": row_key, "requestId": row["request_id"], "amountNano": str(amount_nano)}
+        uti = self._owner(caller, token, "resolveBillAnomaly", ["billanomaly:" + row_key], values)
+        if row.get("resolved") is True:
+            raise LedgerRefused("anomaly_resolved")
+        if type(amount_nano) is not int or not 0 <= amount_nano <= MAX_BILL_NANO:
+            raise LedgerRefused("invalid_amount")
+        ops = uti + [self._upd(row, resolved=True, amountNano=str(amount_nano)),
+                     self._new("unmatched:anomaly:" + row_key, amountNano=str(amount_nano), disputedNano=str(amount_nano)),
+                     self._audit("resolveBillAnomaly", caller, **values, uti=token.uti)]
+        self._finish(acct, ops, unmatchedNano=str(_n(acct.get("unmatchedNano", "0")) + amount_nano))
 
     def resolve_conflict(self, caller, token, *, item_key):
         """P12: the owner accounts for a conflict once the item is closed (its full obligation,
@@ -1087,8 +1135,8 @@ class Ledger:
             for r in rows:
                 if r.get("request_id") != rid:
                     continue
-                cost = r.get("cost_estimate_nano_usd")
-                if r.get("endpoint_id") != item["endpoint"] or type(cost) is not int or cost < 0:
+                cost = bill_amount(r)
+                if r.get("endpoint_id") != item["endpoint"] or cost is None:
                     anomalies.append(r["key"])
                     continue
                 seen[r["key"]] = cost
@@ -1158,7 +1206,7 @@ class Ledger:
         new = [r for r in sorted(set(request_ids)) if r not in known and r not in rejected]
         conflict = item.get("conflict") is True
         changed = False
-        released = 0
+        to_release = {}
         batch_binds = {} if batch_binds is None else batch_binds
         for rid in new:
             bound = self._get("reqbind:" + rid)
@@ -1173,8 +1221,7 @@ class Ledger:
                 batch_binds[rid] = item["RowKey"]
                 pending = self._get("unmatched:" + rid)
                 if pending is not None and _n(pending["amountNano"]) > 0:
-                    released += _n(pending["amountNano"])
-                    ops = list(ops) + [self._upd(pending, amountNano="0", boundTo=item["RowKey"])]
+                    to_release[rid] = pending
             known.append(rid)
             changed = True
         if len(known) > 1:
@@ -1186,9 +1233,22 @@ class Ledger:
         if len(known) == 1 and not item.get("requestId"):
             changes["requestId"] = known[0]
         ops, acct_changes = self._settle_item(acct, item, ops, changes, staged=staged)
-        if released:
-            # the provisional debit moves into the item's own debit in this same transaction
-            acct_changes["unmatchedNano"] = str(_n(acct.get("unmatchedNano", "0")) - released)
+        if to_release:
+            # Step-1j H1: the provisional debit moves into the item ONLY for the amount the item's own
+            # debit now credits (valid rows for the approved endpoint). Any disputed remainder stays
+            # as a durable provisional hold; resolving the item's conflict never releases it.
+            merged = dict(item)
+            merged.update(changes)
+            credited, _ = self._debits(merged, staged)
+            released = 0
+            for rid, pending in sorted(to_release.items()):
+                amount = _n(pending["amountNano"])
+                take = min(amount, int(credited.get(rid, 0)))
+                released += take
+                ops = list(ops) + [self._upd(pending, amountNano=str(amount - take), boundTo=item["RowKey"],
+                                             disputedNano=str(amount - take))]
+            if released:
+                acct_changes["unmatchedNano"] = str(_n(acct.get("unmatchedNano", "0")) - released)
         return ops, acct_changes
 
     def _tagged_ids(self, att, item, rows=None):
