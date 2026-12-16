@@ -656,7 +656,8 @@ def test_negative_malformed_or_wrong_endpoint_rows_never_free_capacity():   # st
     w.bill("req-A", 0, row="bad", cost="oops")             # malformed
     w.bill("req-B", 0.30, row="other", endpoint="some/other")   # wrong endpoint
     after = (int(w.acct()["postedNano"]), int(w.row("item:a1:000")["holdNano"]), w.capacity())
-    assert after == before
+    assert after[:2] == before[:2]
+    assert after[2] == before[2] - int(0.3 * USD)       # step-1k: the wrong-endpoint row is held, not dropped
     row = w.row("item:a1:000")
     assert sorted(json.loads(row["anomalies"])) == ["req-A:adj", "req-A:bad", "req-B:other"]
     assert w.acct()["dispatchStopped"] is True
@@ -1379,3 +1380,99 @@ def test_every_stored_row_passes_the_azure_tables_serializer():            # ste
     w.reconcile("a1")
     for key, entity in w.table.rows.items():
         _add_entity_properties(dict(entity))                       # raises on an unstorable value
+
+
+# =========================================================================== step-1k review
+def _unknown_shot(w):
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_unknown(worker, attempt_key=i["attempt"])
+    return i["attempt"]
+
+
+def _bill_row(rid, key, cost, endpoint=ENDPOINT):
+    return {"kind": "bill", "key": key, "request_id": rid, "accountFp": ACCOUNT, "env": ENV,
+            "endpoint_id": endpoint, "cost_estimate_nano_usd": cost}
+
+
+def _tag_row(w, att, rid):
+    t = w.table.rows[(f"fal:{ACCOUNT}", att)]["tagToken"]
+    return {"kind": "tag", "key": f"{t}:{rid}", "token": t, "request_id": rid, "accountFp": ACCOUNT,
+            "env": ENV, "endpoint_id": ENDPOINT, "readComplete": True, "timestamp": w.clock().isoformat()}
+
+
+def _outcome(w):
+    acct, item = w.acct(), w.row("item:a1:000")
+    return (w.capacity(), int(acct["unmatchedNano"]), int(acct["postedNano"]), int(item["holdNano"]),
+            sorted(r["RowKey"] for r in w.ledger._rows("billanomaly:")),
+            sorted((r["RowKey"], r["amountNano"]) for r in w.ledger._rows("prov:") if r["amountNano"] != "0"),
+            acct["dispatchStopped"])
+
+
+def test_billing_outcome_is_the_same_in_every_arrival_order():              # step-1k H1/H2/H3
+    import itertools
+    outcomes = set()
+    batchings = [[[x] for x in p] for p in itertools.permutations("TADM")]
+    batchings += [[list("TADM")], [list("TA"), list("DM")], [list("DM"), list("TA")], [list("AD"), list("MT")]]
+    for plan in batchings:
+        w = World(balance_usd=20)
+        att = _unknown_shot(w)
+        rows = {"T": _tag_row(w, att, "req-X"),
+                "A": _bill_row("req-X", "req-X:valid", int(1.0 * USD)),
+                "D": _bill_row("req-X", "req-X:disputed", 2 * USD, endpoint="some/other-model"),
+                "M": _bill_row("req-X", "req-X:malformed", "2000000000")}
+        for batch in plan:
+            w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[rows[k] for k in batch])
+        outcomes.add(json.dumps(_outcome(w)))
+    assert len(outcomes) == 1, outcomes
+    cap, unmatched, posted, hold, anomalies, provs, stopped = json.loads(outcomes.pop())
+    assert unmatched == 2 * USD and posted == 1 * USD and hold == int(0.5 * USD)
+    assert anomalies == ["billanomaly:req-X:malformed"] and stopped is True
+    assert cap == 20 * USD - 1 * USD - int(0.5 * USD) - 2 * USD - 2 * USD
+
+
+def test_a_valid_bill_never_releases_a_different_disputed_bill():         # step-1k H3
+    w = World(balance_usd=20)
+    att = _unknown_shot(w)
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch,
+                              rows=[_bill_row("req-X", "req-X:d", 2 * USD, endpoint="some/other-model")])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch,
+                              rows=[_tag_row(w, att, "req-X"), _bill_row("req-X", "req-X:v", 2 * USD)])
+    assert int(w.acct()["unmatchedNano"]) == 2 * USD and int(w.acct()["postedNano"]) == 2 * USD
+    w.reconcile("a1")
+    resolve(w, "item:a1:000")
+    resume(w)
+    assert w.capacity() == 14 * USD
+    with pytest.raises(LedgerRefused, match="insufficient_capacity"):
+        w.approve("a2", w.shots(10, "b"))                     # $15 > $14
+
+
+def test_malformed_bill_after_binding_also_needs_owner_resolution():        # step-1k H2
+    w = World(balance_usd=20)
+    worker, (att,) = submitted(w)
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[_bill_row("req-a1-0", "req-a1-0:m", "bad")])
+    assert w.ledger._rows("billanomaly:")
+    w.reconcile("a1")
+    resolve(w, "item:a1:000")
+    with pytest.raises(LedgerRefused, match="bill_anomaly_unresolved"):
+        resume(w)
+
+
+def test_oversized_invalid_evidence_has_a_bounded_identity_and_spares_valid_rows():   # step-1k M
+    w = World(balance_usd=20)
+    huge = {"nested": ["x" * 100_000]}
+    long_endpoint = "e" * 5000
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[
+        _bill_row("req-H", "req-H:1", huge),
+        _bill_row("req-L", "req-L:1", int(1.0 * USD), endpoint=long_endpoint),
+        _bill_row("req-V", "req-V:1", int(1.0 * USD))])
+    rows = {k: w.row(f"ev:bill:{k}") for k in ("req-H:1", "req-L:1", "req-V:1")}
+    assert all(len(r["canon"]) == 64 for r in rows.values())
+    assert rows["req-L:1"]["endpoint_id"].startswith("oversize:")
+    assert int(w.acct()["unmatchedNano"]) == 1 * USD           # the valid row is accounted for
+    assert sorted(r["RowKey"] for r in w.ledger._rows("billanomaly:")) == [
+        "billanomaly:req-H:1", "billanomaly:req-L:1"]
+    from azure.data.tables._serialize import _add_entity_properties
+    for entity in w.table.rows.values():
+        _add_entity_properties(dict(entity))
