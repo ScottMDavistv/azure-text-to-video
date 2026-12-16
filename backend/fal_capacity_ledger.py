@@ -35,6 +35,7 @@ from decimal import Decimal, ROUND_CEILING
 from hashlib import sha256
 import hmac
 import json
+import math
 import secrets
 import uuid
 
@@ -56,6 +57,10 @@ QUIET_WINDOW = timedelta(minutes=60)
 QUIET_READ_GAP = timedelta(minutes=5)
 HISTORY = 30
 MAX_SHOTS = 40
+MAX_UNIT_PRICE = Decimal("10")            # USD per billing unit: above this a price is implausible
+MAX_ESTIMATE_NANO = 100 * NANO_PER_USD    # per shot
+MAX_BALANCE_NANO = 1_000_000 * NANO_PER_USD
+MAX_INTEGER = 2**53
 LANES = ("one-clip", "long-video")
 
 ROLE_API = "Ledger.Api"
@@ -116,24 +121,41 @@ def shot_bound_nano(units, unit_price, estimate_nano):
 
 
 FIELD_TYPES = ("string", "integer", "number", "boolean")
+BILLING_UNITS = ("second", "video", "image")
+
+
+def _field_rule(rule):
+    """An allowed-field rule: a type name, or {"type": "integer"|"number", "min": n, "max": n}.
+    Returns (type, min, max) or None if malformed. Numbers always get a finite range."""
+    if isinstance(rule, str):
+        if rule not in FIELD_TYPES:
+            return None
+        return (rule, -MAX_INTEGER, MAX_INTEGER) if rule in ("integer", "number") else (rule, None, None)
+    if not isinstance(rule, dict) or set(rule) != {"type", "min", "max"} or rule["type"] not in ("integer", "number"):
+        return None
+    lo, hi = rule["min"], rule["max"]
+    if type(lo) is not int or type(hi) is not int or not -MAX_INTEGER <= lo <= hi <= MAX_INTEGER:
+        return None
+    return rule["type"], lo, hi
 
 
 def spec_digest(spec):
-    """The immutable identity of a billing spec (step-1d H1, step-1e Low 3). None if malformed:
-    never raises on malformed configuration."""
+    """The immutable identity of a billing spec (step-1d H1, step-1e Low 3, step-1f High). None if
+    malformed; never raises on malformed configuration."""
     try:
-        endpoint, units, billing, allowed = spec["endpoint"], spec["units"], spec["billing"], spec["allowed"]
+        endpoint, units, unit = spec["endpoint"], spec["units"], spec["unit"]
+        billing, allowed = spec["billing"], spec["allowed"]
     except (KeyError, TypeError):
         return None
-    if not (isinstance(endpoint, str) and endpoint and type(units) is int and units > 0):
+    if not (isinstance(endpoint, str) and endpoint and type(units) is int and units > 0 and unit in BILLING_UNITS):
         return None
     if not (isinstance(allowed, dict) and allowed
-            and all(type(k) is str and k and v in FIELD_TYPES for k, v in allowed.items())):
+            and all(type(k) is str and k and _field_rule(v) is not None for k, v in allowed.items())):
         return None
     if not (isinstance(billing, dict) and billing
             and all(type(k) is str and type(v) is str and allowed.get(k) == "string" for k, v in billing.items())):
         return None
-    body = {"endpoint": endpoint, "units": units, "billing": billing, "allowed": allowed}
+    body = {"endpoint": endpoint, "units": units, "unit": unit, "billing": billing, "allowed": allowed}
     return sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -141,9 +163,22 @@ def _no_constant(name):
     raise ValueError("non-JSON number " + name)
 
 
+def _finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("number overflow")   # e.g. 1e400 (step-1f Medium 3)
+    return value
+
+
+def _bounded_int(text):
+    if len(text.lstrip("-")) > 16:
+        raise ValueError("integer too large")
+    return int(text)
+
+
 def _strict_json(payload):
-    """Parse exact request bytes: UTF-8, a JSON object, no duplicate keys, no NaN/Infinity at any
-    depth (step-1e M2)."""
+    """Parse exact request bytes: UTF-8, a JSON object, no duplicate keys, no NaN/Infinity and no
+    overflowing numbers at any depth (step-1e M2, step-1f M3)."""
     def pairs(items):
         out = {}
         for k, v in items:
@@ -151,20 +186,41 @@ def _strict_json(payload):
                 raise ValueError("duplicate key")
             out[k] = v
         return out
-    body = json.loads(bytes(payload).decode("utf-8"), object_pairs_hook=pairs, parse_constant=_no_constant)
+    body = json.loads(bytes(payload).decode("utf-8"), object_pairs_hook=pairs, parse_constant=_no_constant,
+                      parse_float=_finite_float, parse_int=_bounded_int)
     if not isinstance(body, dict):
         raise ValueError("not an object")
     return body
 
 
-def _typed(value, kind):
+def _typed(value, rule):
+    kind, lo, hi = _field_rule(rule)
     if kind == "string":
         return type(value) is str
-    if kind == "integer":
-        return type(value) is int
-    if kind == "number":
-        return type(value) in (int, float)
-    return type(value) is bool
+    if kind == "boolean":
+        return type(value) is bool
+    if kind == "integer" and type(value) is not int:
+        return False
+    if kind == "number" and (type(value) not in (int, float) or not math.isfinite(value)):
+        return False
+    return lo <= value <= hi
+
+
+def valid_price(p, spec):
+    """Step-1f High: a price observation is usable only if its unit is the spec's billing unit and
+    both amounts are finite, non-negative and bounded. Returns (unit_price_str, estimate) or None."""
+    try:
+        if p.get("unit") != spec["unit"]:
+            return None
+        price = Decimal(str(p["unitPrice"]))
+        estimate = p["estimateNano"]
+        if not price.is_finite() or price < 0 or price > MAX_UNIT_PRICE:
+            return None
+        if type(estimate) is not int or not 0 <= estimate <= MAX_ESTIMATE_NANO:
+            return None
+        return str(price), estimate
+    except (KeyError, TypeError, ArithmeticError, ValueError, AttributeError):
+        return None
 
 
 def confirm_hash(command, environment, object_ids, values):
@@ -327,15 +383,29 @@ class Ledger:
             received = _utc(r["receivedAt"])
             if received - now > FUTURE_SKEW:
                 continue
-            balance = _n(r["balanceNano"])
+            raw = r.get("balanceNano")
+            try:
+                balance = int(raw) if isinstance(raw, str) and raw.isdigit() else None
+            except ValueError:
+                balance = None
+            if balance is None or balance > MAX_BALANCE_NANO:
+                continue  # a malformed balance never counts and never renews freshness
             if acct.get("baselineSet") is True:
                 low = min(low, balance)
             changes["lastObsReceivedAt"] = _iso(received)
             changes["lastObsEpoch"] = epoch
-            for shape, p in json.loads(r.get("prices", "{}")).items():
-                prices[shape] = {"unit": p["unit"], "unitPrice": str(p["unitPrice"]),
-                                 "estimateNano": str(int(p["estimateNano"])), "receivedAt": _iso(received),
-                                 "epoch": epoch, "specDigest": p.get("specDigest")}
+            try:
+                observed = json.loads(r.get("prices", "{}"))
+            except ValueError:
+                observed = {}
+            for shape, p in (observed.items() if isinstance(observed, dict) else ()):
+                spec = self.shapes.get(shape)
+                ok = valid_price(p, spec) if isinstance(p, dict) and spec is not None else None
+                if ok is None:
+                    prices.pop(shape, None)  # an invalid price makes the shape unpriced, never cheaper
+                    continue
+                prices[shape] = {"unit": p["unit"], "unitPrice": ok[0], "estimateNano": str(ok[1]),
+                                 "receivedAt": _iso(received), "epoch": epoch, "specDigest": p.get("specDigest")}
             hist = (hist + [[_iso(received), str(balance), epoch]])[-HISTORY:]
         if last != int(acct.get("lastObsGeneration", 0)):
             changes.update(lastObsGeneration=last, providerLowNano=str(low),
@@ -367,6 +437,9 @@ class Ledger:
             return None
         want = spec if spec is not None else self._spec(shape)
         if want is None or p.get("specDigest") != want:
+            return None
+        current = self.shapes.get(shape)
+        if current is None or valid_price({**p, "estimateNano": int(p["estimateNano"])}, current) is None:
             return None
         if self.clock() - _utc(p["receivedAt"]) > max_age:
             return None
@@ -506,6 +579,8 @@ class Ledger:
         uti = self._owner(caller, token, "resume", ["account"], {"stopVersion": int(acct.get("stopVersion", 0))})
         if self._open_conflicts():
             raise LedgerRefused("conflict_unresolved")
+        if self._pending_safety():
+            raise LedgerRefused("unapplied_safety_evidence")
         self._finish(acct, uti + [self._audit("resume", caller, uti=token.uti)],
                      admissionStopped=False, dispatchStopped=False)
 
@@ -540,6 +615,8 @@ class Ledger:
             if p is None:
                 raise LedgerRefused("price_unavailable")
             bounds.append(shot_bound_nano(self.shapes[s["shape"]]["units"], p["unitPrice"], p["estimateNano"]))
+        if any(type(b) is not int or b <= 0 for b in bounds):
+            raise LedgerRefused("price_invalid")  # step-1f High: never a zero or negative hold
         total = sum(bounds)
         values = {"lane": lane, "project": project, "cutoff": cutoff, "maxChargeNano": str(total),
                   "shots": [[s["logicalShotId"], s["digest"], s["shape"], self.shapes[s["shape"]]["units"],
@@ -722,6 +799,8 @@ class Ledger:
             reason = "cutoff_passed"
         elif lane.get("inflight"):
             reason = "lane_inflight"
+        elif self._pending_safety():
+            reason = "unapplied_safety_evidence"
         elif self._get(self._shot_guard(item)) is not None:
             reason = "shot_already_sent"
         elif not hmac.compare_digest(payload_digest, item["digest"]):
@@ -970,6 +1049,38 @@ class Ledger:
         self._finish(acct, ops, **changes)
         return {"postedDeltaNano": delta, "latched": changes.get("safetyEvent") is True}
 
+    def _tagged_ids(self, att, item, rows=None):
+        floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
+        rows = self._evidence("tag:" + self.account) if rows is None else rows
+        return [r["request_id"] for r in rows
+                if r.get("token") == att["tagToken"] and r.get("accountFp") == self.account
+                and r.get("env") == self.env and r.get("endpoint_id") == item["endpoint"]
+                and r.get("readComplete") is True and _utc(r["timestamp"]) >= floor]
+
+    def _pending_safety(self):
+        """Step-1f M2: published evidence that settlement has not applied yet and that WOULD latch
+        a stop: a new over-maximum debit, a new anomaly, an increase on a closed item, or a new
+        tagged request ID. Resume and the authorizing markSending fail closed while it exists."""
+        items = {r["RowKey"]: r for r in self._rows("item:") if r.get("sent") is True}
+        for item in items.values():
+            debits, anomalies = self._debits(item)
+            if set(anomalies) - set(json.loads(item.get("anomalies", "[]"))):
+                return True
+            stored, mx = json.loads(item.get("debits", "{}")), _n(item["maxChargeNano"])
+            if any(d > mx and d > int(stored.get(r, 0)) for r, d in debits.items()):
+                return True
+            if item["state"] in CLOSED and self._obligation(item, debits) > _n(item["appliedDebitNano"]):
+                return True
+        tags = self._evidence("tag:" + self.account)
+        for att in self._rows("attempt:"):
+            item = items.get(att["item"])
+            if item is None or att["state"] not in SENT_STATES or not att.get("sendingAt"):
+                continue
+            seen = set(json.loads(item.get("requests", "[]"))) | set(json.loads(item.get("rejectedRequests", "[]")))
+            if set(self._tagged_ids(att, item, tags)) - seen:
+                return True
+        return False
+
     def adopt_tagged(self, caller, *, attempt_key):
         """§4.6 / step-1 review M6: request IDs come only from complete collector tag evidence for
         this attempt's own token, bound to the account, environment, approved endpoint and the
@@ -980,11 +1091,7 @@ class Ledger:
         if att["state"] not in SENT_STATES or not att.get("sendingAt"):
             raise LedgerRefused("attempt_never_sent")
         item = self._must(att["item"], "item_missing")
-        floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
-        ids = [r["request_id"] for r in self._evidence("tag:" + self.account)
-               if r.get("token") == att["tagToken"] and r.get("accountFp") == self.account
-               and r.get("env") == self.env and r.get("endpoint_id") == item["endpoint"]
-               and r.get("readComplete") is True and _utc(r["timestamp"]) >= floor]
+        ids = self._tagged_ids(att, item)
         known = set(json.loads(item.get("requests", "[]")))
         if not set(ids) - known:
             return {"requests": sorted(known)}

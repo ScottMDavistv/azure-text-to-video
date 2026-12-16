@@ -24,7 +24,7 @@ ACCOUNT, ENV = "acct-fp-1", "prod"
 OWNER = "owner-oid"
 SHAPE = "wan26-720p-15s"
 ENDPOINT = "wan/v2.6/text-to-video"
-SPEC = {SHAPE: {"endpoint": ENDPOINT, "units": 15, "billing": {"duration": "15", "resolution": "720p"},
+SPEC = {SHAPE: {"endpoint": ENDPOINT, "units": 15, "unit": "second", "billing": {"duration": "15", "resolution": "720p"},
                 "allowed": {"prompt": "string", "duration": "string", "resolution": "string"}}}
 SPEC_DIGEST = spec_digest(SPEC[SHAPE])
 
@@ -874,7 +874,7 @@ def test_authorization_names_the_bound_endpoint_and_digest():
 
 def test_malformed_spec_cannot_be_approved():
     w = World()
-    w.ledger.shapes["bad"] = {"endpoint": ENDPOINT, "units": 15, "billing": {}, "allowed": {}}
+    w.ledger.shapes["bad"] = {"endpoint": ENDPOINT, "units": 15, "unit": "second", "billing": {}, "allowed": {}}
     with pytest.raises(LedgerRefused, match="shape_not_allowed"):
         w.approve("a1", [{"logicalShotId": "s", "digest": DG(0), "shape": "bad"}])
 
@@ -1004,8 +1004,124 @@ def test_nan_infinity_and_wrong_types_are_refused():                        # st
 
 def test_malformed_specs_fail_closed_and_are_rejected_at_startup():         # step-1e Low 3
     for allowed in ({1: "string"}, {"prompt": ["string"]}, ["prompt"], {"prompt": "object"}):
-        spec = {"endpoint": ENDPOINT, "units": 15, "billing": {"duration": "15"}, "allowed": allowed}
+        spec = {"endpoint": ENDPOINT, "units": 15, "unit": "second", "billing": {"duration": "15"},
+                "allowed": allowed}
         assert spec_digest(spec) is None
         with pytest.raises(ValueError, match="malformed billing spec"):
             Ledger(MemTable(), account=ACCOUNT, environment=ENV, obs_table=MemTable(), clock=Clock(),
                    shapes={"bad": spec})
+
+
+# =========================================================================== step-1f review
+def raw_obs(w, balance_nano, prices):
+    w.gen += 1
+    w.obs.create_entity({
+        "PartitionKey": f"obs:{ACCOUNT}", "RowKey": f"e{w.epoch:010d}-g{w.gen:012d}", "ok": True,
+        "accountFp": ACCOUNT, "env": ENV, "currency": "USD", "balanceNano": balance_nano,
+        "receivedAt": w.clock().isoformat(), "prices": json.dumps(prices)})
+
+
+def test_negative_or_wrong_unit_prices_are_never_used():                    # step-1f High
+    w = World(balance_usd=20)
+    w.approve("a1", w.shots(8))                                  # $12 held
+    for bad in ({"unit": "second", "unitPrice": "-0.10", "estimateNano": -int(1.5 * USD)},
+                {"unit": "frame", "unitPrice": "0.10", "estimateNano": int(1.5 * USD)},
+                {"unit": "second", "unitPrice": "NaN", "estimateNano": int(1.5 * USD)},
+                {"unit": "second", "unitPrice": "0.10", "estimateNano": "150"},
+                {"unit": "second", "unitPrice": "99", "estimateNano": int(1.5 * USD)}):
+        raw_obs(w, str(20 * USD), {SHAPE: {**bad, "specDigest": SPEC_DIGEST}})
+        with pytest.raises(LedgerRefused, match="price_unavailable"):
+            w.approve("neg", w.shots(5, "n"))
+        assert int(w.acct()["exposureNano"]) == 12 * USD
+    w.observe(20)                                                # the valid price is restored
+    with pytest.raises(LedgerRefused, match="insufficient_capacity"):
+        w.approve("a2", w.shots(6, "x"))                         # $9 > $6 available
+
+
+def test_wrong_unit_price_cannot_authorize_a_prepared_shot():               # step-1f High
+    w = World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i = intent(w, worker, "item:a1:000")
+    raw_obs(w, str(20 * USD), {SHAPE: {"unit": "frame", "unitPrice": "0.10", "estimateNano": int(1.5 * USD),
+                                       "specDigest": SPEC_DIGEST}})
+    res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
+    assert res["state"] == ABORTED and res["reason"] == "price_stale"
+
+
+def test_malformed_balance_is_ignored():
+    w = World(balance_usd=20)
+    raw_obs(w, "-5000000000", {})
+    raw_obs(w, "abc", {})
+    w.ledger.apply_observations(w.settle)
+    assert int(w.acct()["providerLowNano"]) == 20 * USD
+
+
+def test_resume_refused_while_overcharge_evidence_is_unapplied():           # step-1f M2
+    w = World(balance_usd=30)
+    w.approve("a1", w.shots(2))
+    worker = w.worker()
+    i0, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_send_result(worker, attempt_key=i0["attempt"], request_id="req-0")
+    i1 = intent(w, worker, "item:a1:001")                        # shot two prepared
+    w.ledger.stop(w.api)
+    w.bill("req-0", 2.00)                                        # published, not yet posted
+    with pytest.raises(LedgerRefused, match="unapplied_safety_evidence"):
+        resume(w)
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")        # settlement applies it: a new stop
+    res = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
+    assert "authorization" not in res and res["reason"] == "dispatch_stopped"
+
+
+def test_send_refused_while_safety_evidence_is_unapplied():                 # step-1f M2
+    w = World(balance_usd=30)
+    w.approve("a1", w.shots(2))
+    worker = w.worker()
+    i0, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_unknown(worker, attempt_key=i0["attempt"])
+    i1 = intent(w, worker, "item:a1:001")
+    w.tag(i0["attempt"], "req-A")                                # a new tagged ID, not yet adopted
+    res = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
+    assert res == {"state": ABORTED, "reason": "unapplied_safety_evidence"}
+
+
+def test_numeric_overflow_and_out_of_range_values_are_refused():            # step-1f M3
+    seed_spec = {"endpoint": ENDPOINT, "units": 15, "unit": "second",
+                 "billing": {"duration": "15", "resolution": "720p"},
+                 "allowed": {"prompt": "string", "duration": "string", "resolution": "string",
+                             "seed": {"type": "integer", "min": 0, "max": 4294967295}}}
+    w = World()
+    w.ledger.shapes[SHAPE] = seed_spec
+    digest = spec_digest(seed_spec)
+    w.observe(20)
+    w.obs.rows[(f"obs:{ACCOUNT}", f"e{w.epoch:010d}-g{w.gen:012d}")]["prices"] = json.dumps(
+        {SHAPE: {"unit": "second", "unitPrice": "0.10", "specDigest": digest, "estimateNano": int(1.5 * USD)}})
+    base = '{"prompt":"x","duration":"15","resolution":"720p","seed":%s}'
+    bodies = [(base % v).encode() for v in ("1e400", "99999999999", "12345678901234567890", "-1", "7")]
+    shots = [{"logicalShotId": f"s{k}", "digest": sha256(b).hexdigest(), "shape": SHAPE} for k, b in enumerate(bodies)]
+    total = 5 * int(1.5 * USD)
+    values = {"lane": "long-video", "project": "p1", "cutoff": w.cutoff(), "maxChargeNano": str(total),
+              "shots": [[s["logicalShotId"], s["digest"], SHAPE, 15, digest] for s in shots], "freshRender": []}
+    w.ledger.approve(w.api, w.token("approve", ["approval:a1"] + [s["logicalShotId"] for s in shots], values),
+                     approval_id="a1", lane="long-video", project="p1", cutoff=w.cutoff(), shots=shots)
+    worker = w.worker()
+    out = []
+    for k, body in enumerate(bodies):
+        i = intent(w, worker, f"item:a1:{k:03d}")
+        res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=body)
+        out.append(res.get("reason", res["state"]))
+        if res["state"] == SENDING:
+            w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id=f"r{k}")
+    assert out == ["payload_malformed", "payload_field_type", "payload_malformed", "payload_field_type", SENDING]
+
+
+def test_negative_estimate_is_never_stored_and_zero_bounds_are_refused():  # step-1f High
+    w = World()
+    raw_obs(w, str(20 * USD), {SHAPE: {"unit": "second", "unitPrice": "0.10", "estimateNano": -1,
+                                       "specDigest": SPEC_DIGEST}})
+    w.ledger.apply_observations(w.settle)
+    assert SHAPE not in json.loads(w.acct()["prices"])
+    raw_obs(w, str(20 * USD), {SHAPE: {"unit": "second", "unitPrice": "0", "estimateNano": 0,
+                                       "specDigest": SPEC_DIGEST}})
+    with pytest.raises(LedgerRefused, match="price_invalid"):
+        w.approve("a1", w.shots(1))
