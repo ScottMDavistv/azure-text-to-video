@@ -25,7 +25,7 @@ OWNER = "owner-oid"
 SHAPE = "wan26-720p-15s"
 ENDPOINT = "wan/v2.6/text-to-video"
 SPEC = {SHAPE: {"endpoint": ENDPOINT, "units": 15, "billing": {"duration": "15", "resolution": "720p"},
-                "allowed": ["prompt", "duration", "resolution"]}}
+                "allowed": {"prompt": "string", "duration": "string", "resolution": "string"}}}
 SPEC_DIGEST = spec_digest(SPEC[SHAPE])
 
 
@@ -874,7 +874,7 @@ def test_authorization_names_the_bound_endpoint_and_digest():
 
 def test_malformed_spec_cannot_be_approved():
     w = World()
-    w.ledger.shapes["bad"] = {"endpoint": ENDPOINT, "units": 15, "billing": {}, "allowed": []}
+    w.ledger.shapes["bad"] = {"endpoint": ENDPOINT, "units": 15, "billing": {}, "allowed": {}}
     with pytest.raises(LedgerRefused, match="shape_not_allowed"):
         w.approve("a1", [{"logicalShotId": "s", "digest": DG(0), "shape": "bad"}])
 
@@ -931,3 +931,81 @@ def test_price_observed_for_another_spec_is_not_used():                    # ste
     w.gen += 1
     with pytest.raises(LedgerRefused, match="price_unavailable"):
         w.approve("a1", w.shots(1))
+
+
+# =========================================================================== step-1e review
+def test_new_overcharge_while_stopped_advances_the_stop_version():         # step-1e M1
+    w = World(balance_usd=30)
+    w.approve("a1", w.shots(2))
+    worker = w.worker()
+    i0, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_send_result(worker, attempt_key=i0["attempt"], request_id="req-0")
+    w.ledger.release_lane(worker, lane="long-video")
+    w.ledger.stop(w.api)
+    old = w.token("resume", ["account"], {"stopVersion": int(w.acct()["stopVersion"])})
+    w.bill("req-0", 2.00)                                    # new over-maximum evidence while stopped
+    w.reconcile("a1")
+    assert int(w.acct()["postedNano"]) == 2 * USD
+    with pytest.raises(LedgerRefused, match="confirm_mismatch"):
+        w.ledger.resume(w.api, old)
+
+
+def test_new_overcharge_via_post_debit_while_stopped_advances_too():        # step-1e M1
+    w = World(balance_usd=30)
+    w.approve("a1", w.shots(2))
+    worker = w.worker()
+    i0, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_send_result(worker, attempt_key=i0["attempt"], request_id="req-0")
+    i1 = intent(w, worker, "item:a1:001")                    # a prepared shot
+    w.ledger.stop(w.api)
+    old = w.token("resume", ["account"], {"stopVersion": int(w.acct()["stopVersion"])})
+    w.bill("req-0", 2.00)
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")
+    with pytest.raises(LedgerRefused, match="confirm_mismatch"):
+        w.ledger.resume(w.api, old)
+    res = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
+    assert "authorization" not in res and res["reason"] == "dispatch_stopped"
+
+
+def test_historical_charge_does_not_re_stop_or_advance():                  # step-1e M1
+    w = World()
+    submitted(w)
+    w.bill("req-a1-0", 2.00)
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")
+    version = int(w.acct()["stopVersion"])
+    resume(w)
+    w.ledger.post_debit(w.settle, item_key="item:a1:000")    # the same historical charge, read again
+    assert w.acct()["dispatchStopped"] is False and int(w.acct()["stopVersion"]) == version
+
+
+def test_normal_reconcile_is_not_a_safety_event():
+    w = World()
+    submitted(w)
+    version = int(w.acct().get("stopVersion", 0))
+    w.reconcile("a1")
+    assert w.acct()["dispatchStopped"] is False and int(w.acct().get("stopVersion", 0)) == version
+
+
+def test_nan_infinity_and_wrong_types_are_refused():                        # step-1e M2
+    w = World()
+    bodies = [b'{"prompt":NaN,"duration":"15","resolution":"720p"}',
+              b'{"prompt":"x","duration":"15","resolution":"720p","n":{"a":-Infinity}}',
+              b'{"prompt":5,"duration":"15","resolution":"720p"}']
+    shots = [{"logicalShotId": f"s{k}", "digest": sha256(b).hexdigest(), "shape": SHAPE} for k, b in enumerate(bodies)]
+    w.approve("a1", shots)
+    worker = w.worker()
+    reasons = []
+    for k, body in enumerate(bodies):
+        i = intent(w, worker, f"item:a1:{k:03d}")
+        reasons.append(w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"],
+                                             payload=body)["reason"])
+    assert reasons == ["payload_malformed", "payload_malformed", "payload_field_type"]
+
+
+def test_malformed_specs_fail_closed_and_are_rejected_at_startup():         # step-1e Low 3
+    for allowed in ({1: "string"}, {"prompt": ["string"]}, ["prompt"], {"prompt": "object"}):
+        spec = {"endpoint": ENDPOINT, "units": 15, "billing": {"duration": "15"}, "allowed": allowed}
+        assert spec_digest(spec) is None
+        with pytest.raises(ValueError, match="malformed billing spec"):
+            Ledger(MemTable(), account=ACCOUNT, environment=ENV, obs_table=MemTable(), clock=Clock(),
+                   shapes={"bad": spec})

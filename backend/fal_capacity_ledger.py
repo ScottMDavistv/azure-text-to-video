@@ -115,23 +115,35 @@ def shot_bound_nano(units, unit_price, estimate_nano):
     return max(int(listed), int(estimate_nano))
 
 
+FIELD_TYPES = ("string", "integer", "number", "boolean")
+
+
 def spec_digest(spec):
-    """The immutable identity of a billing spec (step-1d review High 1). None if malformed."""
+    """The immutable identity of a billing spec (step-1d H1, step-1e Low 3). None if malformed:
+    never raises on malformed configuration."""
     try:
         endpoint, units, billing, allowed = spec["endpoint"], spec["units"], spec["billing"], spec["allowed"]
     except (KeyError, TypeError):
         return None
-    if not (isinstance(endpoint, str) and endpoint and type(units) is int and units > 0
-            and isinstance(billing, dict) and billing and isinstance(allowed, (list, tuple))
-            and set(billing) <= set(allowed)
-            and all(isinstance(k, str) and isinstance(v, str) for k, v in billing.items())):
+    if not (isinstance(endpoint, str) and endpoint and type(units) is int and units > 0):
         return None
-    body = {"endpoint": endpoint, "units": units, "billing": billing, "allowed": sorted(allowed)}
+    if not (isinstance(allowed, dict) and allowed
+            and all(type(k) is str and k and v in FIELD_TYPES for k, v in allowed.items())):
+        return None
+    if not (isinstance(billing, dict) and billing
+            and all(type(k) is str and type(v) is str and allowed.get(k) == "string" for k, v in billing.items())):
+        return None
+    body = {"endpoint": endpoint, "units": units, "billing": billing, "allowed": allowed}
     return sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _no_constant(name):
+    raise ValueError("non-JSON number " + name)
+
+
 def _strict_json(payload):
-    """Parse exact request bytes; refuse duplicate keys, non-objects and non-UTF-8."""
+    """Parse exact request bytes: UTF-8, a JSON object, no duplicate keys, no NaN/Infinity at any
+    depth (step-1e M2)."""
     def pairs(items):
         out = {}
         for k, v in items:
@@ -139,10 +151,20 @@ def _strict_json(payload):
                 raise ValueError("duplicate key")
             out[k] = v
         return out
-    body = json.loads(bytes(payload).decode("utf-8"), object_pairs_hook=pairs)
+    body = json.loads(bytes(payload).decode("utf-8"), object_pairs_hook=pairs, parse_constant=_no_constant)
     if not isinstance(body, dict):
         raise ValueError("not an object")
     return body
+
+
+def _typed(value, kind):
+    if kind == "string":
+        return type(value) is str
+    if kind == "integer":
+        return type(value) is int
+    if kind == "number":
+        return type(value) in (int, float)
+    return type(value) is bool
 
 
 def confirm_hash(command, environment, object_ids, values):
@@ -180,6 +202,9 @@ class Ledger:
         self.pk = "fal:" + account
         self.clock = clock
         self.shapes = dict(shapes)
+        bad = sorted(str(k) for k, v in self.shapes.items() if spec_digest(v) is None)
+        if bad:
+            raise ValueError("malformed billing spec: " + ", ".join(bad))
         self.reserve = reserve_nano
         self.owner_oids = frozenset(owner_oids)
         self.tag_secret = tag_secret
@@ -224,10 +249,13 @@ class Ledger:
 
     def _finish(self, acct, ops, **account_changes):
         """Commit ``ops`` plus the account update (seq + 1) under the account ETag."""
-        if account_changes.get("admissionStopped") is True or account_changes.get("dispatchStopped") is True:
-            # step-1d M2: every Stop, pause or safety latch is a new stop version; a Resume
-            # confirmation covers only the version the owner saw.
-            account_changes = dict(account_changes, stopVersion=int(acct.get("stopVersion", 0)) + 1)
+        account_changes = dict(account_changes)
+        event = account_changes.pop("safetyEvent", False) is True
+        sets = [f for f in ("admissionStopped", "dispatchStopped") if account_changes.get(f) is True]
+        if sets and (event or any(acct.get(f) is not True for f in sets)):
+            # step-1d M2 / step-1e M1: every Stop, pause or NEW safety event is a new stop version,
+            # even while already stopped; a Resume confirmation covers only the version the owner saw.
+            account_changes["stopVersion"] = int(acct.get("stopVersion", 0)) + 1
         ops = [self._upd(acct, seq=int(acct.get("seq", 0)) + 1, **account_changes)] + list(ops)
         if len(ops) > 100:
             raise LedgerRefused("batch_too_large")
@@ -460,13 +488,14 @@ class Ledger:
         """The owner's Stop rendering control: always latches dispatch (step-1c review Low 5)."""
         self._role(caller, ROLE_API)
         acct = self._begin()
-        self._finish(acct, [self._audit("stop", caller)], admissionStopped=True, dispatchStopped=True)
+        self._finish(acct, [self._audit("stop", caller)], admissionStopped=True, dispatchStopped=True,
+                     safetyEvent=True)
 
     def pause_admission(self, caller):
         """An admission-only pause: no new approvals or intents; prepared sends may still go."""
         self._role(caller, ROLE_API)
         acct = self._begin()
-        self._finish(acct, [self._audit("pauseAdmission", caller)], admissionStopped=True)
+        self._finish(acct, [self._audit("pauseAdmission", caller)], admissionStopped=True, safetyEvent=True)
 
     def _open_conflicts(self):
         return [r for r in self._rows("item:") if r.get("conflict") is True
@@ -652,6 +681,8 @@ class Ledger:
             return "payload_malformed"
         if not set(body) <= set(spec["allowed"]):
             return "payload_unknown_field"
+        if any(not _typed(v, spec["allowed"][k]) for k, v in body.items()):
+            return "payload_field_type"
         if any(body.get(k) != v for k, v in spec["billing"].items()):
             return "billing_mismatch"
         return None
@@ -871,20 +902,26 @@ class Ledger:
         obligation = self._obligation(merged, debits)
         applied, hold = _n(item["appliedDebitNano"]), _n(item["holdNano"])
         closed = merged["state"] in CLOSED
+        was_closed = item["state"] in CLOSED
         mx = _n(item["maxChargeNano"])
         if closed or close:
             new_applied, new_hold = max(applied, obligation), 0
         else:
             new_applied = max(applied, sum(debits.values()))
             new_hold = max(obligation - new_applied, 0)
-        latch = any(d > mx for d in debits.values()) or (closed and new_applied > applied) \
-            or (merged.get("conflict") is True
-                and int(merged.get("resolvedVersion", -1)) != int(merged.get("conflictVersion", 0)))
+        # Step-1e M1: latch only on NEW evidence, so a repeated read of a historical charge never
+        # re-stops a resumed account, and every new event advances the stop version even while
+        # already stopped. Closing a job normally is not an event.
+        stored = json.loads(item.get("debits", "{}"))
+        over_new = any(d > mx and d > int(stored.get(r, 0)) for r, d in debits.items())
+        closed_increase = was_closed and new_applied > applied
+        conflict_new = int(merged.get("conflictVersion", 0)) != int(item.get("conflictVersion", 0))
+        latch = over_new or closed_increase or conflict_new
         acct_changes = {}
         acct_changes["postedNano"] = str(_n(acct["postedNano"]) + new_applied - applied)
         acct_changes["exposureNano"] = str(_n(acct["exposureNano"]) - hold + new_hold)
         if latch:
-            acct_changes.update(admissionStopped=True, dispatchStopped=True)
+            acct_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
         merged_changes = dict(item_changes, appliedDebitNano=str(new_applied), holdNano=str(new_hold),
                               debits=json.dumps(debits, sort_keys=True))
         ops = list(ops) + [self._upd(item, **merged_changes)]
@@ -928,10 +965,10 @@ class Ledger:
         item = self._must(item_key, "item_missing")
         ops, changes = self._settle_item(acct, item, [self._audit("postDebit", caller, item=item_key)], {})
         delta = _n(changes["postedNano"]) - _n(acct["postedNano"])
-        if delta == 0 and changes["exposureNano"] == acct["exposureNano"] and "dispatchStopped" not in changes:
+        if delta == 0 and changes["exposureNano"] == acct["exposureNano"] and not changes.get("safetyEvent"):
             return {"postedDeltaNano": 0, "latched": False}
         self._finish(acct, ops, **changes)
-        return {"postedDeltaNano": delta, "latched": "dispatchStopped" in changes}
+        return {"postedDeltaNano": delta, "latched": changes.get("safetyEvent") is True}
 
     def adopt_tagged(self, caller, *, attempt_key):
         """§4.6 / step-1 review M6: request IDs come only from complete collector tag evidence for
@@ -985,9 +1022,8 @@ class Ledger:
             working.update(changes)
         ops.append(self._audit("reconcileJob", caller, approval=approval_id, uti=token.uti, amounts=values))
         account_changes = {k: working[k] for k in ("postedNano", "exposureNano") if working[k] != acct[k]}
-        for flag in ("admissionStopped", "dispatchStopped"):
-            if working.get(flag) is True and acct.get(flag) is not True:
-                account_changes[flag] = True
+        if working.get("safetyEvent") is True:
+            account_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
         self._finish(acct, ops, **account_changes)
         return {"postedNano": int(working["postedNano"]), "exposureNano": int(working["exposureNano"])}
 
