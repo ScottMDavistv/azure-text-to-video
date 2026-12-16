@@ -1,29 +1,39 @@
 """R184: capacity-admitted Fal spend ledger. Pure state machine; never calls Fal.
 
-Design: claude/release-5.x-R184-always-on-rendering-design-v5-2026-12-16.md (v4 body,
-v5 "pilot money rules" P1-P8 override). Only the ledger writer service calls this
-module; every public method is one typed command and one entity-group transaction in
-the account partition ``fal:<account fingerprint>`` of the ledger table.
+Spec: claude/release-5.x-R184-always-on-rendering-design-v6-2026-12-16.md. The v6
+pilot rules (P9-P14) override the v5 rules (P1-P8), which override the v4 body.
+Only the ledger writer service calls this module. Each public method is one typed
+command and one entity-group transaction in the account partition ``fal:<account>``.
 
-Pilot rules enforced here:
-- P1 no automatic release; debits posted by delta; the union of billing rows is
-  dollars only, never completion evidence.
-- P2 per-job owner reconciliation with request-bound amounts; an attempt with no
-  request ID is charged at its full maximum and never freed.
-- P3 no automatic credit; a top-up re-runs ``quiet_period_start`` with zero exposure.
-- P4 overcharge, late charge or tag conflict latches both stop flags.
-- P6 every unapplied observation of the current epoch is folded in generation order.
-- P7 owner commands carry a single-use token id (uti) and a confirm hash.
-- P8 one send per logical shot across requotes unless the owner approves a fresh render.
+Serialization (step 1 code review, High 1 and Medium 5): every command reads the
+account row FIRST and its batch always updates that row under its ETag (``seq``).
+Any two commands that overlap therefore conflict (HTTP 412 -> LedgerConflict, reread
+and retry), so every decision a command takes from query reads (items, attempts,
+lanes, guards) is protected by the account ETag, not only the rows it writes.
 
-All money is integer nano-USD, stored as decimal strings (Azure Tables Int32 limit).
+Pilot money rules enforced here:
+- P1/P10 debits post by delta; no automatic release; every sent item's obligation is
+  the sum over its request IDs of max(approved maximum, observed debit), with one
+  implicit request when no ID is known; reconciliation posts that obligation.
+- P4/P12 an over-maximum, post-closure or multi-request result latches both stops and
+  a persistent conflict; resume is refused until the owner resolves each conflict.
+- P6/P13 observations fold in generation order; a gap is unready; a new collector
+  epoch invalidates the old balance and prices until fresh same-epoch evidence.
+- P7 owner commands carry a fresh single-use token id (uti) and a confirm hash.
+- P9 one baseline for the pilot, from collector quiet evidence and a recorded cutover
+  that carries legacy exposure; no top-up ever adds capacity.
+- P11 a permanent guard per (logical shot, render generation), created by the
+  authorizing markSending; one in-flight send per lane (lane slot).
+
+Proofs that need the HTTP writer, the collector or the outbound worker (token
+signature checks, the 20 s client TTL, outbound headers and bytes) are step 2-3 tests.
+All money is integer nano-USD stored as decimal strings (Azure Tables Int32 limit).
 """
 
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 from hashlib import sha256
 import hmac
-from hmac import compare_digest
 import json
 import secrets
 import uuid
@@ -37,17 +47,18 @@ DEFAULT_RESERVE_NANO = 2 * NANO_PER_USD
 BALANCE_FRESH = timedelta(minutes=10)
 PRICE_FRESH_INTENT = timedelta(minutes=10)
 PRICE_FRESH_SEND = timedelta(minutes=2)
+QUIET_FINAL_READING = timedelta(minutes=2)
 AUTH_TTL_SECONDS = 20
 LANE_LEASE = timedelta(minutes=10)
 OWNER_TOKEN_MAX_AGE = timedelta(minutes=5)
 FUTURE_SKEW = timedelta(seconds=60)
 QUIET_WINDOW = timedelta(minutes=60)
 QUIET_READ_GAP = timedelta(minutes=5)
+HISTORY = 30
 MAX_SHOTS = 40
 LANES = ("one-clip", "long-video")
 
 ROLE_API = "Ledger.Api"
-ROLE_OWNER = "Ledger.Owner"            # delegated; always alongside Ledger.Api
 ROLE_DISPATCH = {"one-clip": "Ledger.DispatchOneClip", "long-video": "Ledger.DispatchLong"}
 ROLE_SETTLE = "Ledger.Settle"
 
@@ -56,8 +67,9 @@ CREATED, SENDING, SUBMITTED, UNKNOWN, BURNED, ABORTED = (
     "created", "sending", "submitted", "unknown", "burned", "aborted_unsent")
 SENT_STATES = (SENDING, SUBMITTED, UNKNOWN, BURNED)
 # Item states
-ADMITTED, PAUSED_PRICE, RELEASED, FINAL, UNRESOLVED, CONFLICT = (
-    "admitted", "paused_price", "released", "final", "unresolved", "conflict")
+ADMITTED, PAUSED_PRICE, RELEASED, FINAL, UNRESOLVED = (
+    "admitted", "paused_price", "released", "final", "unresolved")
+CLOSED = (FINAL, UNRESOLVED)
 
 
 class LedgerRefused(Exception):
@@ -69,7 +81,7 @@ class LedgerRefused(Exception):
 
 
 class LedgerConflict(LedgerRefused):
-    """A concurrent change won (HTTP 412/409). Nothing was written; reread and retry."""
+    """A concurrent command won (HTTP 412/409). Nothing was written; reread and retry."""
 
     def __init__(self):
         super().__init__("concurrent_update")
@@ -91,7 +103,6 @@ def _iso(t):
 
 
 def _n(value):
-    """Decimal-string nano amount -> int (non-negative)."""
     v = int(value)
     if v < 0:
         raise ValueError("negative amount")
@@ -126,12 +137,14 @@ class OwnerToken:
 
 
 class Ledger:
-    def __init__(self, table, *, account, environment, obs_table, clock,
+    def __init__(self, table, *, account, environment, obs_table, clock, shapes,
                  reserve_nano=DEFAULT_RESERVE_NANO, owner_oids=(), tag_secret=b""):
+        """``shapes``: {shape: endpoint} allowlist; the endpoint is derived, never caller-supplied."""
         self.t, self.obs = table, obs_table
         self.account, self.env = account, environment
         self.pk = "fal:" + account
         self.clock = clock
+        self.shapes = dict(shapes)
         self.reserve = reserve_nano
         self.owner_oids = frozenset(owner_oids)
         self.tag_secret = tag_secret
@@ -139,16 +152,22 @@ class Ledger:
     # ------------------------------------------------------------------ storage
     def _get(self, key):
         try:
-            row = self.t.get_entity(partition_key=self.pk, row_key=key)
+            return self.t.get_entity(partition_key=self.pk, row_key=key)
         except ResourceNotFoundError:
             return None
-        return row
 
     def _must(self, key, code):
         row = self._get(key)
         if row is None:
             raise LedgerRefused(code)
         return row
+
+    def _rows(self, prefix):
+        return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
+                if r["RowKey"].startswith(prefix)]
+
+    def _evidence(self, partition):
+        return list(self.obs.query_entities(query_filter=f"PartitionKey eq '{partition}'"))
 
     @staticmethod
     def _upd(row, **changes):
@@ -162,9 +181,17 @@ class Ledger:
 
     def _audit(self, command, caller, **fields):
         return self._new("audit:" + uuid.uuid4().hex, command=command, callerOid=caller.oid,
-                         at=_iso(self.clock()), detail=json.dumps(fields, sort_keys=True))
+                         at=_iso(self.clock()), detail=json.dumps(fields, sort_keys=True, default=str))
 
-    def _commit(self, ops):
+    def _begin(self):
+        """Every command starts here: the account row whose ETag serializes all commands."""
+        return self._must("account", "account_missing")
+
+    def _finish(self, acct, ops, **account_changes):
+        """Commit ``ops`` plus the account update (seq + 1) under the account ETag."""
+        ops = [self._upd(acct, seq=int(acct.get("seq", 0)) + 1, **account_changes)] + list(ops)
+        if len(ops) > 100:
+            raise LedgerRefused("batch_too_large")
         try:
             self.t.submit_transaction(ops, retry_total=0)
         except HttpResponseError as exc:
@@ -174,73 +201,58 @@ class Ledger:
         except AzureError as exc:
             raise LedgerAmbiguous("ledger write outcome unknown") from exc
 
-    # ------------------------------------------------------------------ command rows
-    def _replay(self, command_id, caller, payload_hash):
-        row = self._get("cmd:" + command_id)
-        if row is None:
-            return None
-        if row["callerOid"] != caller.oid:
-            raise LedgerRefused("command_owner_mismatch")
-        if row["payloadHash"] == "abandoned":
-            return json.loads(row["result"])  # tombstone: the original can never commit now
-        if row["payloadHash"] != payload_hash:
-            raise LedgerRefused("command_payload_mismatch")
-        return json.loads(row["result"])
-
-    def _cmd(self, command_id, caller, payload_hash, result, command):
-        return self._new("cmd:" + command_id, callerOid=caller.oid, payloadHash=payload_hash,
-                         result=json.dumps(result, sort_keys=True), command=command)
-
-    @staticmethod
-    def _hash(*parts):
-        return sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
-
+    # ------------------------------------------------------------------ authorization helpers
     def _role(self, caller, *roles):
         if caller.role not in roles:
             raise LedgerRefused("role_denied")
 
     def _owner(self, caller, token, command, object_ids, values):
-        """P7: Ledger.Api caller + the Admin's fresh, single-use token with a matching confirm hash."""
+        """P7: Ledger.Api caller plus the Admin's fresh, single-use token with a matching hash."""
         self._role(caller, ROLE_API)
         if token is None or token.oid not in self.owner_oids:
             raise LedgerRefused("owner_required")
         age = self.clock() - token.issued_at
         if age > OWNER_TOKEN_MAX_AGE or age < -FUTURE_SKEW:
             raise LedgerRefused("owner_token_stale")
-        expected = confirm_hash(command, self.env, object_ids, values)
-        if not compare_digest(token.confirm, expected):
+        if not hmac.compare_digest(token.confirm, confirm_hash(command, self.env, object_ids, values)):
             raise LedgerRefused("confirm_mismatch")
+        if self._get("uti:" + token.uti) is not None:
+            raise LedgerRefused("owner_token_used")
         return [self._new("uti:" + token.uti, oid=token.oid, command=command, at=_iso(self.clock()))]
 
-    # ------------------------------------------------------------------ account and observations
+    @staticmethod
+    def _hash(*parts):
+        return sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+    # ------------------------------------------------------------------ capacity and observations
     def account_row(self):
-        return self._must("account", "account_missing")
+        return self._begin()
 
     def _capacity(self, acct):
         baseline, posted = _n(acct["baselineNano"]), _n(acct["postedNano"])
         ceiling = min(baseline - posted, _n(acct["providerLowNano"]))
         return ceiling - _n(acct["exposureNano"]) - self.reserve
 
-    def _fold_observations(self, acct):
-        """P6: fold every unapplied observation of the ledger's collector epoch, in generation
-        order. Returns the account changes (dict). Observations are immutable create-only rows."""
+    def _fold(self, acct):
+        """P6/P13: fold every unapplied observation of the ledger's collector epoch in generation
+        order. Returns account changes. Observation rows are immutable, create-only evidence."""
         epoch = int(acct.get("collectorEpoch", 0))
         if epoch <= 0:
             return {}
         last = int(acct.get("lastObsGeneration", 0))
-        rows = [r for r in self.obs.query_entities(query_filter=f"PartitionKey eq 'obs:{self.account}'")
-                if r["RowKey"].startswith(f"e{epoch:010d}-g")]
+        rows = [r for r in self._evidence("obs:" + self.account) if r["RowKey"].startswith(f"e{epoch:010d}-g")]
         rows.sort(key=lambda r: int(r["RowKey"].split("-g")[1]))
         changes = {}
         low = _n(acct["providerLowNano"])
         prices = json.loads(acct.get("prices", "{}"))
+        hist = json.loads(acct.get("balanceHistory", "[]"))
         now = self.clock()
         for r in rows:
             gen = int(r["RowKey"].split("-g")[1])
             if gen <= last:
                 continue
             if gen != last + 1:
-                changes["obsGap"] = True  # v5 review M5: a known gap is unready until a new epoch
+                changes["obsGap"] = True
             last = gen
             if r.get("ok") is not True or r.get("accountFp") != self.account or r.get("env") != self.env \
                     or r.get("currency") != "USD":
@@ -251,150 +263,186 @@ class Ledger:
             balance = _n(r["balanceNano"])
             if acct.get("baselineSet") is True:
                 low = min(low, balance)
-            changes["lastBalanceNano"] = str(balance)
             changes["lastObsReceivedAt"] = _iso(received)
-            changes["lastObsGenerationOk"] = gen
+            changes["lastObsEpoch"] = epoch
             for shape, p in json.loads(r.get("prices", "{}")).items():
                 prices[shape] = {"unit": p["unit"], "unitPrice": str(p["unitPrice"]),
                                  "estimateNano": str(int(p["estimateNano"])), "receivedAt": _iso(received),
-                                 "gen": gen}
-            hist = json.loads(changes.get("balanceHistory", acct.get("balanceHistory", "[]")))
-            hist = (hist + [[_iso(received), str(balance)]])[-4:]
-            changes["balanceHistory"] = json.dumps(hist)
+                                 "epoch": epoch}
+            hist = (hist + [[_iso(received), str(balance), epoch]])[-HISTORY:]
         if last != int(acct.get("lastObsGeneration", 0)):
-            changes["lastObsGeneration"] = last
-            changes["providerLowNano"] = str(low)
-            changes["prices"] = json.dumps(prices, sort_keys=True)
+            changes.update(lastObsGeneration=last, providerLowNano=str(low),
+                           prices=json.dumps(prices, sort_keys=True), balanceHistory=json.dumps(hist))
         return changes
 
-    def _fresh_account(self):
-        """Account row plus folded observations (not yet committed) for a command transaction."""
-        acct = self.account_row()
-        merged = dict(acct)
-        merged.update(self._fold_observations(acct))
-        return acct, merged
+    def _state(self, acct):
+        """The account as this command sees it: stored row plus folded observations."""
+        changes = self._fold(acct)
+        cur = dict(acct)
+        cur.update(changes)
+        return cur, changes
 
-    def _balance_fresh(self, acct):
-        if acct.get("obsGap") is True:
+    def _balance_fresh(self, cur):
+        if cur.get("obsGap") is True or not cur.get("lastObsReceivedAt"):
             return False
-        at = acct.get("lastObsReceivedAt")
-        return at is not None and self.clock() - _utc(at) <= BALANCE_FRESH
+        if int(cur.get("lastObsEpoch", 0)) != int(cur.get("collectorEpoch", 0)):
+            return False
+        return self.clock() - _utc(cur["lastObsReceivedAt"]) <= BALANCE_FRESH
 
-    def _price(self, acct, shape, max_age):
-        p = json.loads(acct.get("prices", "{}")).get(shape)
-        if p is None or self.clock() - _utc(p["receivedAt"]) > max_age:
+    def _price(self, cur, shape, max_age):
+        p = json.loads(cur.get("prices", "{}")).get(shape)
+        if p is None or int(p.get("epoch", 0)) != int(cur.get("collectorEpoch", 0)):
+            return None
+        if self.clock() - _utc(p["receivedAt"]) > max_age:
             return None
         return p
 
-    def init_account(self):
-        """Create the empty account row (no baseline: no admission until quiet_period_start)."""
-        self._commit([self._new("account", baselineNano="0", postedNano="0", exposureNano="0",
-                                providerLowNano="0", baselineSet=False, collectorEpoch=0,
-                                lastObsGeneration=0, prices="{}", balanceHistory="[]",
-                                admissionStopped=False, dispatchStopped=False)])
+    def _ready(self, cur):
+        return self._balance_fresh(cur) and cur.get("baselineSet") is True
 
-    def adopt_collector_epoch(self, caller, lease):
-        """Design §2.5: advance the ledger-side fence to the lease's epoch (Settle role).
-        ``lease`` is the lease row read from LvFalObs by the writer."""
+    def init_account(self):
+        self.t.submit_transaction([self._new(
+            "account", seq=0, baselineNano="0", postedNano="0", exposureNano="0", providerLowNano="0",
+            legacyHoldNano="0", baselineSet=False, collectorEpoch=0, lastObsGeneration=0, lastObsEpoch=0,
+            lastObsReceivedAt="", obsGap=False, prices="{}", balanceHistory="[]",
+            admissionStopped=False, dispatchStopped=False)], retry_total=0)
+
+    def adopt_collector_epoch(self, caller):
+        """§2.5 / step-1 review High 3: advance the ledger-side fence to the lease epoch, read by
+        the writer from collector storage itself. The old balance and prices become ineligible;
+        providerLow is kept as a floor."""
         self._role(caller, ROLE_SETTLE)
-        acct = self.account_row()
+        acct = self._begin()
+        try:
+            lease = self.obs.get_entity(partition_key="lease", row_key=self.account)
+        except ResourceNotFoundError:
+            raise LedgerRefused("lease_missing") from None
         epoch = int(lease["epoch"])
         if epoch <= int(acct.get("collectorEpoch", 0)):
             raise LedgerRefused("epoch_not_newer")
-        if _utc(lease["expiresAt"]) <= self.clock():
-            raise LedgerRefused("lease_expired")
-        if lease.get("holderRole") != "collector":
-            raise LedgerRefused("lease_holder_invalid")
-        # The existing providerLow is carried through; a new epoch starts a clean generation run.
-        self._commit([self._upd(acct, collectorEpoch=epoch, lastObsGeneration=0, obsGap=False),
-                      self._audit("adoptCollectorEpoch", caller, epoch=epoch)])
+        if _utc(lease["expiresAt"]) <= self.clock() or lease.get("holderRole") != "collector" \
+                or lease.get("accountFp") != self.account:
+            raise LedgerRefused("lease_invalid")
+        self._finish(acct, [self._audit("adoptCollectorEpoch", caller, epoch=epoch)],
+                     collectorEpoch=epoch, lastObsGeneration=0, lastObsEpoch=0, obsGap=False,
+                     lastObsReceivedAt="", prices="{}", balanceHistory="[]")
 
     def apply_observations(self, caller):
-        """Settlement's periodic backstop; commands also fold on demand."""
         self._role(caller, ROLE_SETTLE)
-        acct = self.account_row()
-        changes = self._fold_observations(acct)
+        acct = self._begin()
+        changes = self._fold(acct)
         if changes:
-            self._commit([self._upd(acct, **changes)])
+            self._finish(acct, [], **changes)
         return changes
 
-    # ------------------------------------------------------------------ owner: baseline (P3)
-    def quiet_period_start(self, caller, token, *, quiet_evidence):
-        """P3 / §2.3. ``quiet_evidence``: collector read of the whole account's billing events,
-        {"windowStart": iso, "windowEnd": iso, "complete": bool, "requestCount": int}."""
-        acct, cur = self._fresh_account()
-        hist = json.loads(cur.get("balanceHistory", "[]"))
-        if len(hist) < 2:
-            raise LedgerRefused("need_two_readings")
-        (t1, b1), (t2, b2) = hist[-2], hist[-1]
-        values = {"balanceNano": b2}
-        uti = self._owner(caller, token, "quietPeriodStart", ["account"], values)
-        if cur.get("baselineSet") is True:
-            raise LedgerRefused("baseline_already_set")  # v5 review H1: one baseline for the pilot
-        if _n(cur["exposureNano"]) != 0:
-            raise LedgerRefused("exposure_open")
-        if self._open_items() or self._lanes_held():
-            raise LedgerRefused("work_open")
-        if b1 != b2 or _utc(t2) - _utc(t1) < QUIET_READ_GAP or not self._balance_fresh(cur):
-            raise LedgerRefused("balance_not_corroborated")
-        q = quiet_evidence
-        if not (q.get("complete") is True and q.get("requestCount") == 0
-                and _utc(q["windowEnd"]) - _utc(q["windowStart"]) >= QUIET_WINDOW
-                and self.clock() - _utc(q["windowEnd"]) <= timedelta(minutes=5)):
-            raise LedgerRefused("not_quiet")
-        b = _n(b2)
-        ops = uti + [self._upd(acct, **{**cur, "baselineNano": str(b), "postedNano": "0",
-                                         "providerLowNano": str(b), "baselineSet": True}),
-                     self._audit("quietPeriodStart", caller, balanceNano=b, oldBaseline=cur["baselineNano"],
-                                 oldPosted=cur["postedNano"], uti=token.uti)]
-        self._commit(ops)
+    # ------------------------------------------------------------------ owner: cutover and baseline (P9)
+    def record_cutover(self, caller, token, *, legacy_exposure_nano, inventory_digest):
+        """§7.2 steps 1-4, recorded once: the owner's verified inventory digest and the total
+        legacy exposure to carry (non-terminal, terminal-unbilled and unknown-ID legacy work)."""
+        acct = self._begin()
+        values = {"legacyExposureNano": str(legacy_exposure_nano), "inventory": inventory_digest}
+        uti = self._owner(caller, token, "recordCutover", ["cutover"], values)
+        if self._get("cutover") is not None:
+            raise LedgerRefused("cutover_recorded")
+        self._finish(acct, uti + [self._new("cutover", legacyExposureNano=str(_n(legacy_exposure_nano)),
+                                            inventory=inventory_digest, at=_iso(self.clock())),
+                                  self._audit("recordCutover", caller, **values)])
 
-    def _rows(self, prefix):
-        return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
-                if r["RowKey"].startswith(prefix)]
+    def _quiet_pair(self, cur):
+        """Step-1 review Medium 7: a fresh final reading and an earlier same-epoch reading at least
+        5 min before it, with every reading in between equal."""
+        epoch = int(cur.get("collectorEpoch", 0))
+        hist = [h for h in json.loads(cur.get("balanceHistory", "[]")) if int(h[2]) == epoch]
+        if not hist or self.clock() - _utc(hist[-1][0]) > QUIET_FINAL_READING:
+            return None
+        t2, b2 = _utc(hist[-1][0]), hist[-1][1]
+        for t, b, _ in reversed(hist[:-1]):
+            if b != b2:
+                return None
+            if t2 - _utc(t) >= QUIET_READ_GAP:
+                return b2
+        return None
 
-    def _items(self):
-        return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
-                if r["RowKey"].startswith("item:")]
-
-    def _open_items(self):
-        return [r for r in self._items() if r["state"] in (ADMITTED, PAUSED_PRICE, CONFLICT)
-                or int(r.get("holdNano", "0")) > 0]
-
-    def _lanes_held(self):
+    def _quiet_evidence(self):
+        rows = [r for r in self._evidence("quiet:" + self.account)
+                if r.get("accountFp") == self.account and r.get("env") == self.env]
+        if not rows:
+            return None
+        q = max(rows, key=lambda r: r["windowEnd"])
+        end, start = _utc(q["windowEnd"]), _utc(q["windowStart"])
         now = self.clock()
-        out = []
-        for lane in LANES:
-            row = self._get("lane:" + lane)
-            if row is not None and row.get("executionId") and _utc(row["expiresAt"]) > now:
-                out.append(lane)
-        return out
+        if not (q.get("complete") is True and int(q.get("requestCount", -1)) == 0
+                and end - start >= QUIET_WINDOW and end <= now + FUTURE_SKEW
+                and now - end <= timedelta(minutes=5)):
+            return None
+        return q
 
-    # ------------------------------------------------------------------ stop / resume (P4)
+    def quiet_period_start(self, caller, token):
+        """P9: the pilot's one baseline. Requires the recorded cutover, collector quiet evidence
+        for the whole account, and a corroborated balance. Legacy exposure is carried as a hold."""
+        acct = self._begin()
+        cur, folded = self._state(acct)
+        balance = self._quiet_pair(cur)
+        uti = self._owner(caller, token, "quietPeriodStart", ["account"], {"balanceNano": balance})
+        if cur.get("baselineSet") is True:
+            raise LedgerRefused("baseline_already_set")
+        cutover = self._get("cutover")
+        if cutover is None:
+            raise LedgerRefused("cutover_missing")
+        if _n(cur["exposureNano"]) != 0 or self._rows("item:"):
+            raise LedgerRefused("work_open")
+        if balance is None or not self._balance_fresh(cur):
+            raise LedgerRefused("balance_not_corroborated")
+        q = self._quiet_evidence()
+        if q is None:
+            raise LedgerRefused("not_quiet")
+        b, legacy = _n(balance), _n(cutover["legacyExposureNano"])
+        self._finish(acct, uti + [self._audit("quietPeriodStart", caller, balanceNano=b, legacyNano=legacy,
+                                              quietWindowEnd=q["windowEnd"], uti=token.uti)],
+                     **{**folded, "baselineNano": str(b), "postedNano": "0", "providerLowNano": str(b),
+                        "exposureNano": str(legacy), "legacyHoldNano": str(legacy), "baselineSet": True})
+
+    # ------------------------------------------------------------------ stop / resume (P4, P12)
     def stop(self, caller, *, dispatch=True):
         self._role(caller, ROLE_API)
-        acct = self.account_row()
+        acct = self._begin()
         changes = {"admissionStopped": True}
         if dispatch:
             changes["dispatchStopped"] = True
-        self._commit([self._upd(acct, **changes), self._audit("stop", caller, dispatch=dispatch)])
+        self._finish(acct, [self._audit("stop", caller, dispatch=dispatch)], **changes)
+
+    def _open_conflicts(self):
+        return [r for r in self._rows("item:") if r.get("conflict") is True and r.get("conflictResolved") is not True]
 
     def resume(self, caller, token):
-        acct = self.account_row()
+        acct = self._begin()
         uti = self._owner(caller, token, "resume", ["account"], {})
-        if [r for r in self._items() if r["state"] == CONFLICT]:
-            raise LedgerRefused("conflict_unreconciled")
-        self._commit(uti + [self._upd(acct, admissionStopped=False, dispatchStopped=False),
-                            self._audit("resume", caller, uti=token.uti)])
+        if self._open_conflicts():
+            raise LedgerRefused("conflict_unresolved")
+        self._finish(acct, uti + [self._audit("resume", caller, uti=token.uti)],
+                     admissionStopped=False, dispatchStopped=False)
+
+    def resolve_conflict(self, caller, token, *, item_key):
+        """P12: the owner accounts for a conflict once the item is closed (its full obligation,
+        one maximum per distinct request, is posted)."""
+        acct = self._begin()
+        uti = self._owner(caller, token, "resolveConflict", [item_key], {})
+        item = self._must(item_key, "item_missing")
+        if item.get("conflict") is not True or item["state"] not in CLOSED:
+            raise LedgerRefused("conflict_not_closable")
+        self._finish(acct, uti + [self._upd(item, conflictResolved=True),
+                                  self._audit("resolveConflict", caller, item=item_key, uti=token.uti)])
 
     # ------------------------------------------------------------------ approve = admit (§3.1)
     def approve(self, caller, token, *, approval_id, lane, project, cutoff, shots, fresh_render=()):
-        """``shots``: list of {logicalShotId, digest, shape, units}. Creates the approval, one item
-        per shot, and their holds, if capacity covers the total maximum. Owner command."""
+        """``shots``: [{logicalShotId, digest, shape, units}]. Owner command. Creates the approval,
+        one item per shot and its hold, if capacity covers the total maximum."""
+        acct = self._begin()
         if lane not in LANES or not 1 <= len(shots) <= MAX_SHOTS:
             raise LedgerRefused("invalid_request")
-        acct, cur = self._fresh_account()
-        object_ids = ["approval:" + approval_id] + [s["logicalShotId"] for s in shots]
+        if any(s["shape"] not in self.shapes for s in shots):
+            raise LedgerRefused("shape_not_allowed")
+        cur, folded = self._state(acct)
         bounds = []
         for s in shots:
             p = self._price(cur, s["shape"], PRICE_FRESH_INTENT)
@@ -403,15 +451,13 @@ class Ledger:
             bounds.append(shot_bound_nano(s["units"], p["unitPrice"], p["estimateNano"]))
         total = sum(bounds)
         values = {"lane": lane, "project": project, "cutoff": cutoff, "maxChargeNano": str(total),
-                  "shots": [[s["logicalShotId"], s["digest"]] for s in shots],
-                  "freshRender": sorted(fresh_render)}
-        uti = self._owner(caller, token, "approve", object_ids, values)
-        if cur.get("baselineSet") is not True:
-            raise LedgerRefused("no_baseline")
+                  "shots": [[s["logicalShotId"], s["digest"]] for s in shots], "freshRender": sorted(fresh_render)}
+        uti = self._owner(caller, token, "approve",
+                          ["approval:" + approval_id] + [s["logicalShotId"] for s in shots], values)
+        if not self._ready(cur):
+            raise LedgerRefused("not_ready")
         if cur.get("admissionStopped") is True:
             raise LedgerRefused("admission_stopped")
-        if not self._balance_fresh(cur):
-            raise LedgerRefused("balance_stale")
         if self._get("approval:" + approval_id) is not None:
             raise LedgerRefused("approval_exists")
         if total > self._capacity(cur):
@@ -424,55 +470,50 @@ class Ledger:
                 gens[sid] = max(taken, default=0) + 1
             else:
                 gens[sid] = 0
-        ops = uti + [self._upd(acct, **{**cur, "exposureNano": str(_n(cur["exposureNano"]) + total)}),
-                     self._new("approval:" + approval_id, lane=lane, project=project, cutoff=cutoff,
-                               state="active", maxChargeNano=str(total), ownerOid=token.oid,
-                               freshRender=json.dumps(sorted(fresh_render)))]
+        prices = json.loads(cur["prices"])
+        ops = uti + [self._new("approval:" + approval_id, lane=lane, project=project, cutoff=cutoff,
+                               state="active", maxChargeNano=str(total), ownerOid=token.oid)]
         ops += [self._new(f"gen:{sid}:{g}", approval=approval_id) for sid, g in gens.items() if g > 0]
         for i, (s, bound) in enumerate(zip(shots, bounds)):
-            p = json.loads(cur["prices"])[s["shape"]]
-            ops.append(self._new(f"item:{approval_id}:{i:03d}", approval=approval_id, lane=lane,
-                                 logicalShotId=s["logicalShotId"], digest=s["digest"], shape=s["shape"],
-                                 units=str(s["units"]), unit=p["unit"], unitPrice=p["unitPrice"],
-                                 maxChargeNano=str(bound), holdNano=str(bound), appliedDebitNano="0",
-                                 state=ADMITTED, attempts=0, activeAttempt="", requestId="",
-                                 renderGen=gens[s["logicalShotId"]]))
+            p = prices[s["shape"]]
+            ops.append(self._new(
+                f"item:{approval_id}:{i:03d}", approval=approval_id, lane=lane, logicalShotId=s["logicalShotId"],
+                digest=s["digest"], shape=s["shape"], endpoint=self.shapes[s["shape"]], units=str(s["units"]),
+                unit=p["unit"], unitPrice=p["unitPrice"], maxChargeNano=str(bound), holdNano=str(bound),
+                appliedDebitNano="0", state=ADMITTED, sent=False, attempts=0, activeAttempt="",
+                requests="[]", conflict=False, renderGen=gens[s["logicalShotId"]]))
         ops.append(self._audit("approve", caller, approval=approval_id, total=total, uti=token.uti))
-        self._commit(ops)
+        self._finish(acct, ops, **folded, exposureNano=str(_n(cur["exposureNano"]) + total))
         return {"approvalId": approval_id, "maxChargeNano": total}
 
     def cancel(self, caller, *, approval_id):
+        """Safety-increasing; serialized with every send through the account ETag."""
         self._role(caller, ROLE_API)
+        acct = self._begin()
         row = self._must("approval:" + approval_id, "approval_missing")
-        self._commit([self._upd(row, state="cancelled"),
-                      self._audit("cancel", caller, approval=approval_id)])
+        self._finish(acct, [self._upd(row, state="cancelled"), self._audit("cancel", caller, approval=approval_id)])
 
-    # ------------------------------------------------------------------ lanes and attempts (§4)
+    # ------------------------------------------------------------------ lanes (§4)
     def acquire_lane_lock(self, caller, *, lane):
         self._role(caller, ROLE_DISPATCH.get(lane, "-"))
+        acct = self._begin()
         now = self.clock()
         row = self._get("lane:" + lane)
         execution = uuid.uuid4().hex
         fields = dict(executionId=execution, holderOid=caller.oid, expiresAt=_iso(now + LANE_LEASE))
         if row is None:
-            self._commit([self._new("lane:" + lane, epoch=1, **fields)])
+            self._finish(acct, [self._new("lane:" + lane, epoch=1, inflight="", **fields)])
             return {"executionId": execution, "epoch": 1}
         if row.get("executionId") and _utc(row["expiresAt"]) > now:
             raise LedgerRefused("lane_busy")
-        if self._lane_sending(lane):
-            raise LedgerRefused("lane_sending")
+        if row.get("inflight"):
+            raise LedgerRefused("lane_inflight")
         epoch = int(row["epoch"]) + 1
-        self._commit([self._upd(row, epoch=epoch, **fields)])
+        self._finish(acct, [self._upd(row, epoch=epoch, **fields)])
         return {"executionId": execution, "epoch": epoch}
 
-    def _lane_sending(self, lane):
-        return [a for a in self._attempts() if a["lane"] == lane and a["state"] == SENDING]
-
-    def _attempts(self):
-        return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
-                if r["RowKey"].startswith("attempt:")]
-
-    def _lane_check(self, caller, lane):
+    def _lane_held(self, caller, lane):
+        """The caller's own live lane lease (role, identity, execution, unexpired)."""
         self._role(caller, ROLE_DISPATCH.get(lane, "-"))
         row = self._must("lane:" + lane, "lane_not_held")
         if (row.get("executionId") != caller.execution_id or row.get("holderOid") != caller.oid
@@ -480,77 +521,97 @@ class Ledger:
             raise LedgerRefused("lane_not_held")
         return row
 
+    def release_lane(self, caller, *, lane):
+        acct = self._begin()
+        row = self._lane_held(caller, lane)
+        if row.get("inflight"):
+            raise LedgerRefused("lane_inflight")
+        self._finish(acct, [self._upd(row, executionId="", holderOid="")])
+
+    def _own_attempt(self, caller, attempt_key):
+        """The attempt, its item and lane, checked as the ORIGINAL execution's (step-1 review M5)."""
+        att = self._must(attempt_key, "attempt_missing")
+        lane = self._lane_held(caller, att["lane"])
+        if att["callerOid"] != caller.oid or att["executionId"] != caller.execution_id \
+                or int(att["laneEpoch"]) != int(lane["epoch"]):
+            raise LedgerRefused("attempt_owner_mismatch")
+        return att, lane
+
+    # ------------------------------------------------------------------ attempts and authorization (§4)
     def _shot_guard(self, item):
-        """v5 review H3: one permanent create-only guard per (logical shot, render generation),
-        created atomically by the markSending that authorizes it."""
         return f"shotsent:{item['logicalShotId']}:{int(item.get('renderGen', 0))}"
 
     def create_intent(self, caller, *, item_key):
+        acct = self._begin()
         item = self._must(item_key, "item_missing")
-        lane = self._lane_check(caller, item["lane"])
+        lane = self._lane_held(caller, item["lane"])
         approval = self._must("approval:" + item["approval"], "approval_missing")
-        acct, cur = self._fresh_account()
+        cur, folded = self._state(acct)
         if cur.get("admissionStopped") is True or cur.get("dispatchStopped") is True:
             raise LedgerRefused("stopped")
-        if item["state"] != ADMITTED or approval["state"] != "active":
+        if item["state"] != ADMITTED or approval["state"] != "active" or item.get("sent") is True:
             raise LedgerRefused("item_not_admitted")
         if _utc(approval["cutoff"]) <= self.clock():
             raise LedgerRefused("cutoff_passed")
         if item.get("activeAttempt"):
-            active = self._must(item["activeAttempt"], "attempt_missing")
-            if active["state"] != ABORTED:
+            if self._must(item["activeAttempt"], "attempt_missing")["state"] != ABORTED:
                 raise LedgerRefused("attempt_open")
         if self._get(self._shot_guard(item)) is not None:
             raise LedgerRefused("shot_already_sent")
-        if not self._balance_fresh(cur) or self._capacity(cur) < 0:
+        if not self._ready(cur) or self._capacity(cur) < 0:
             raise LedgerRefused("insufficient_capacity")
         if self._price(cur, item["shape"], PRICE_FRESH_INTENT) is None:
             raise LedgerRefused("price_unavailable")
         n = int(item["attempts"]) + 1
         key = f"attempt:{item_key[5:]}:{n:02d}"
-        token = self._tag(key)
-        ops = [self._upd(acct, **cur), self._upd(item, attempts=n, activeAttempt=key),
-               self._new(key, item=item_key, approval=item["approval"], lane=item["lane"],
-                         logicalShotId=item["logicalShotId"], state=CREATED, callerOid=caller.oid,
-                         executionId=caller.execution_id, laneEpoch=int(lane["epoch"]),
-                         createdAt=_iso(self.clock()), tagToken=token, requestId=""),
-               self._audit("createIntent", caller, attempt=key)]
-        self._commit(ops)
-        return {"attempt": key, "tag": "vr-op=" + token}
-
-    def _tag(self, attempt_key):
-        return hmac.new(self.tag_secret, attempt_key.encode(), sha256).hexdigest()[:24]
+        send_command = uuid.uuid4().hex
+        token = hmac.new(self.tag_secret, key.encode(), sha256).hexdigest()[:24]
+        self._finish(acct, [
+            self._upd(item, attempts=n, activeAttempt=key),
+            self._new(key, item=item_key, approval=item["approval"], lane=item["lane"],
+                      logicalShotId=item["logicalShotId"], state=CREATED, callerOid=caller.oid,
+                      executionId=caller.execution_id, laneEpoch=int(lane["epoch"]), sendCommandId=send_command,
+                      createdAt=_iso(self.clock()), sendingAt="", tagToken=token, requestId=""),
+            self._audit("createIntent", caller, attempt=key)], **folded)
+        return {"attempt": key, "sendCommandId": send_command, "tag": "vr-op=" + token}
 
     def mark_sending(self, caller, *, attempt_key, command_id, payload_digest):
-        """§4.2: the last check. Returns the single-use authorization only to the committing call."""
+        """§4.2: the last check. The single-use authorization is returned only to the committing
+        call. A replay returns state only, and only to the same identity AND execution."""
+        acct = self._begin()
         h = self._hash("markSending", attempt_key, payload_digest)
-        replay = self._replay(command_id, caller, h)
-        if replay is not None:
-            return replay  # state only; never a nonce
-        att = self._must(attempt_key, "attempt_missing")
-        item = self._must(att["item"], "item_missing")
-        lane = self._lane_check(caller, att["lane"])
-        if att["callerOid"] != caller.oid or att["executionId"] != caller.execution_id \
-                or int(att["laneEpoch"]) != int(lane["epoch"]):
-            raise LedgerRefused("attempt_owner_mismatch")
+        prior = self._get("cmd:" + command_id)
+        if prior is not None:
+            if prior["callerOid"] != caller.oid or prior["executionId"] != (caller.execution_id or "") \
+                    or prior["attempt"] != attempt_key:
+                raise LedgerRefused("command_owner_mismatch")
+            if prior["payloadHash"] not in (h, "abandoned"):
+                raise LedgerRefused("command_payload_mismatch")
+            return json.loads(prior["result"])
+        att, lane = self._own_attempt(caller, attempt_key)
+        if command_id != att["sendCommandId"]:
+            raise LedgerRefused("command_not_issued")
         if att["state"] != CREATED:
             raise LedgerRefused("attempt_not_created")
+        item = self._must(att["item"], "item_missing")
         approval = self._must("approval:" + item["approval"], "approval_missing")
-        acct, cur = self._fresh_account()
-        reason = None
+        cur, folded = self._state(acct)
         price = self._price(cur, item["shape"], PRICE_FRESH_SEND)
+        reason = None
         if cur.get("dispatchStopped") is True:
             reason = "dispatch_stopped"
-        elif approval["state"] != "active" or item["state"] != ADMITTED:
+        elif approval["state"] != "active" or item["state"] != ADMITTED or item.get("activeAttempt") != attempt_key:
             reason = "approval_inactive"
         elif _utc(approval["cutoff"]) <= self.clock():
             reason = "cutoff_passed"
+        elif lane.get("inflight"):
+            reason = "lane_inflight"
         elif self._get(self._shot_guard(item)) is not None:
             reason = "shot_already_sent"
-        elif not compare_digest(str(payload_digest), item["digest"]):
+        elif not hmac.compare_digest(str(payload_digest), item["digest"]):
             reason = "payload_mismatch"
-        elif not self._balance_fresh(cur):
-            reason = "balance_stale"
+        elif not self._ready(cur):
+            reason = "not_ready"
         elif price is None:
             reason = "price_stale"
         elif (price["unit"] != item["unit"] or price["unitPrice"] != item["unitPrice"]
@@ -559,243 +620,277 @@ class Ledger:
             reason = "price_changed"
         elif self._capacity(cur) < 0:
             reason = "insufficient_capacity"
+        cmd_fields = dict(callerOid=caller.oid, executionId=caller.execution_id, attempt=attempt_key,
+                          payloadHash=h, command="markSending")
         if reason is not None:
             result = {"state": ABORTED, "reason": reason}
-            item_changes = {"state": PAUSED_PRICE} if reason == "price_changed" else {}
-            ops = [self._upd(acct, **cur), self._upd(att, state=ABORTED, reason=reason),
-                   self._cmd(command_id, caller, h, result, "markSending"),
+            ops = [self._upd(att, state=ABORTED, reason=reason),
+                   self._new("cmd:" + command_id, result=json.dumps(result), **cmd_fields),
                    self._audit("markSending", caller, attempt=attempt_key, refused=reason)]
-            if item_changes:
-                ops.append(self._upd(item, **item_changes))
-            self._commit(ops)
+            if reason == "price_changed":
+                ops.append(self._upd(item, state=PAUSED_PRICE))
+            self._finish(acct, ops, **folded)
             return result
         nonce = secrets.token_hex(16)
         stored = {"state": SENDING, "authorizationIssued": True}
-        self._commit([self._upd(acct, **cur),
-                      self._upd(att, state=SENDING, sendingAt=_iso(self.clock())),
-                      self._new(self._shot_guard(item), attempt=attempt_key, approval=item["approval"]),
-                      self._cmd(command_id, caller, h, stored, "markSending"),
-                      self._audit("markSending", caller, attempt=attempt_key)])
+        self._finish(acct, [
+            self._upd(att, state=SENDING, sendingAt=_iso(self.clock())),
+            self._upd(item, sent=True),
+            self._upd(lane, inflight=attempt_key),
+            self._new(self._shot_guard(item), attempt=attempt_key, approval=item["approval"]),
+            self._new("cmd:" + command_id, result=json.dumps(stored), **cmd_fields),
+            self._audit("markSending", caller, attempt=attempt_key)], **folded)
         return {**stored, "authorization": {"attempt": attempt_key, "executionId": caller.execution_id,
                                             "nonce": nonce, "ttlSeconds": AUTH_TTL_SECONDS}}
 
-    def abandon_attempt(self, caller, *, attempt_key, command_id):
-        """§4.3 / P8: a lost markSending reply. Tombstone the command first; if the original
-        committed, the attempt is burned (never reclassified as unsent)."""
-        att = self._must(attempt_key, "attempt_missing")
-        self._lane_check(caller, att["lane"])
-        if att["callerOid"] != caller.oid:
-            raise LedgerRefused("attempt_owner_mismatch")
-        existing = self._get("cmd:" + command_id)
-        if existing is None and att["state"] == CREATED:
-            try:
-                self._commit([self._new("cmd:" + command_id, callerOid=caller.oid, payloadHash="abandoned",
-                                        result=json.dumps({"state": ABORTED, "reason": "abandoned"}),
-                                        command="markSending"),
-                              self._upd(att, state=ABORTED, reason="abandoned"),
-                              self._audit("abandonAttempt", caller, attempt=attempt_key)])
-                return {"state": ABORTED}
-            except LedgerConflict:
-                att = self._must(attempt_key, "attempt_missing")
-                existing = self._get("cmd:" + command_id)
+    def _leave_sending(self, acct, att, lane, caller, command, **att_changes):
+        """sending -> submitted | unknown | burned, freeing the lane slot in the same batch."""
+        ops = [self._upd(att, **att_changes), self._audit(command, caller, attempt=att["RowKey"])]
+        if lane is not None and lane.get("inflight") == att["RowKey"]:
+            ops.append(self._upd(lane, inflight=""))
+        return ops
+
+    def abandon_attempt(self, caller, *, attempt_key):
+        """§4.3: a lost markSending reply. Only the original execution, only its issued command.
+        Tombstone first; if the original committed, the attempt is burned, never unsent."""
+        acct = self._begin()
+        att, lane = self._own_attempt(caller, attempt_key)
+        command_id = att["sendCommandId"]
+        if att["state"] == CREATED and self._get("cmd:" + command_id) is None:
+            self._finish(acct, [
+                self._new("cmd:" + command_id, callerOid=caller.oid, executionId=caller.execution_id,
+                          attempt=attempt_key, payloadHash="abandoned", command="markSending",
+                          result=json.dumps({"state": ABORTED, "reason": "abandoned"})),
+                self._upd(att, state=ABORTED, reason="abandoned"),
+                self._audit("abandonAttempt", caller, attempt=attempt_key)])
+            return {"state": ABORTED}
         if att["state"] == SENDING:
-            self._commit([self._upd(att, state=BURNED, reason="reply_lost"),
-                          self._audit("abandonAttempt", caller, attempt=attempt_key, burned=True)])
+            self._finish(acct, self._leave_sending(acct, att, lane, caller, "abandonAttempt",
+                                                   state=BURNED, reason="reply_lost"))
             return {"state": BURNED}
         return {"state": att["state"]}
 
     def burn_authorization(self, caller, *, attempt_key):
-        att = self._must(attempt_key, "attempt_missing")
-        self._lane_check(caller, att["lane"])
-        if att["callerOid"] != caller.oid or att["executionId"] != caller.execution_id:
-            raise LedgerRefused("attempt_owner_mismatch")
+        acct = self._begin()
+        att, lane = self._own_attempt(caller, attempt_key)
         if att["state"] != SENDING:
             raise LedgerRefused("attempt_not_sending")
-        self._commit([self._upd(att, state=BURNED, reason="authorization_unused"),
-                      self._audit("burnAuthorization", caller, attempt=attempt_key)])
+        self._finish(acct, self._leave_sending(acct, att, lane, caller, "burnAuthorization",
+                                               state=BURNED, reason="authorization_unused"))
 
     def record_send_result(self, caller, *, attempt_key, request_id):
-        att = self._must(attempt_key, "attempt_missing")
-        self._lane_check(caller, att["lane"])
-        if att["callerOid"] != caller.oid or att["state"] != SENDING:
+        acct = self._begin()
+        att, lane = self._own_attempt(caller, attempt_key)
+        if att["state"] != SENDING:
             raise LedgerRefused("attempt_not_sending")
         item = self._must(att["item"], "item_missing")
-        self._commit([self._upd(att, state=SUBMITTED, requestId=request_id),
-                      self._upd(item, requestId=request_id),
-                      self._new("reqbind:" + request_id, item=att["item"], attempt=attempt_key),
-                      self._audit("recordSendResult", caller, attempt=attempt_key, request=request_id)])
+        ops = self._leave_sending(acct, att, lane, caller, "recordSendResult", state=SUBMITTED, requestId=request_id)
+        ops, changes = self._bind_requests(acct, item, att, [request_id], ops)
+        self._finish(acct, ops, **changes)
 
     def record_unknown(self, caller, *, attempt_key):
-        att = self._must(attempt_key, "attempt_missing")
-        self._lane_check(caller, att["lane"])
-        if att["callerOid"] != caller.oid or att["state"] != SENDING:
+        acct = self._begin()
+        att, lane = self._own_attempt(caller, attempt_key)
+        if att["state"] != SENDING:
             raise LedgerRefused("attempt_not_sending")
-        self._commit([self._upd(att, state=UNKNOWN, reason="no_response"),
-                      self._audit("recordUnknown", caller, attempt=attempt_key)])
-
-    def release_lane(self, caller, *, lane):
-        row = self._lane_check(caller, lane)
-        if self._lane_sending(lane):
-            raise LedgerRefused("lane_sending")
-        self._commit([self._upd(row, executionId="", holderOid="")])
+        item = self._must(att["item"], "item_missing")
+        ops = self._leave_sending(acct, att, lane, caller, "recordUnknown", state=UNKNOWN, reason="no_response")
+        ops, changes = self._settle_item(acct, item, ops, {})
+        self._finish(acct, ops, **changes)
 
     def abort_stale_unsent(self, caller, *, attempt_key):
-        """A dead worker's ``created`` attempt, after its lane lease expired."""
+        """Recovery rule: a different execution of the lane, after the original's lease ended,
+        may abort a ``created`` attempt (provably unsent: nothing POSTs outside ``sending``)."""
+        acct = self._begin()
         att = self._must(attempt_key, "attempt_missing")
-        self._lane_check(caller, att["lane"])
+        lane = self._lane_held(caller, att["lane"])
         if att["state"] != CREATED:
             raise LedgerRefused("attempt_not_created")
         if att["executionId"] == caller.execution_id:
             raise LedgerRefused("own_attempt")
-        self._commit([self._upd(att, state=ABORTED, reason="stale"),
-                      self._audit("abortStaleUnsent", caller, attempt=attempt_key)])
+        if int(att["laneEpoch"]) >= int(lane["epoch"]):
+            raise LedgerRefused("original_lease_current")
+        self._finish(acct, [self._new("cmd:" + att["sendCommandId"], callerOid=caller.oid,
+                                      executionId=caller.execution_id, attempt=attempt_key,
+                                      payloadHash="abandoned", command="markSending",
+                                      result=json.dumps({"state": ABORTED, "reason": "stale"})),
+                            self._upd(att, state=ABORTED, reason="stale"),
+                            self._audit("abortStaleUnsent", caller, attempt=attempt_key)])
 
     def expire_sending(self, caller, *, attempt_key):
-        """Settle role: a worker crashed in ``sending``; once its lane lease expired -> unknown."""
+        """Settle role recovery: a worker lost in ``sending``; once its lane lease ended -> unknown."""
         self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
         att = self._must(attempt_key, "attempt_missing")
         lane = self._must("lane:" + att["lane"], "lane_missing")
         if att["state"] != SENDING:
             raise LedgerRefused("attempt_not_sending")
         if lane.get("executionId") == att["executionId"] and _utc(lane["expiresAt"]) > self.clock():
             raise LedgerRefused("lane_still_held")
-        self._commit([self._upd(att, state=UNKNOWN, reason="worker_lost"),
-                      self._audit("expireSending", caller, attempt=attempt_key)])
-
-    # ------------------------------------------------------------------ settlement (P1, P2, P4)
-    def _billing_rows(self, request_id):
-        return [r for r in self.obs.query_entities(query_filter=f"PartitionKey eq 'bill:{self.account}'")
-                if r.get("request_id") == request_id and r.get("accountFp") == self.account]
-
-    def _debit(self, rows, endpoint):
-        """P1: union of distinct row identities, dollars only."""
-        seen = {}
-        for r in rows:
-            if r.get("endpoint_id") != endpoint:
-                raise LedgerRefused("evidence_endpoint_mismatch")
-            seen[r["RowKey"]] = int(r["cost_estimate_nano_usd"])
-        return sum(seen.values())
-
-    def post_debit(self, caller, *, item_key, endpoint):
-        """P1: post the union debit by delta. Never releases a hold below maxCharge - debit."""
-        self._role(caller, ROLE_SETTLE)
-        item = self._must(item_key, "item_missing")
-        request_id = item.get("requestId")
-        if not request_id:
-            raise LedgerRefused("no_request_id")
-        bind = self._must("reqbind:" + request_id, "request_unbound")
-        if bind["item"] != item_key:
-            raise LedgerRefused("request_bound_elsewhere")
-        debit = self._debit(self._billing_rows(request_id), endpoint)
-        applied = _n(item["appliedDebitNano"])
-        if debit <= applied:
-            return {"postedDeltaNano": 0}
-        acct = self.account_row()
-        delta = debit - applied
-        max_charge = _n(item["maxChargeNano"])
-        hold = _n(item["holdNano"])
-        new_hold = 0 if item["state"] in (FINAL, UNRESOLVED) else max(max_charge - debit, 0)
-        changes = {"postedNano": str(_n(acct["postedNano"]) + delta),
-                   "exposureNano": str(_n(acct["exposureNano"]) - hold + new_hold)}
-        latch = debit > max_charge or item["state"] in (FINAL, UNRESOLVED)
-        if latch:  # P4
-            changes.update(admissionStopped=True, dispatchStopped=True)
-        self._commit([self._upd(acct, **changes),
-                      self._upd(item, appliedDebitNano=str(debit), holdNano=str(new_hold)),
-                      self._audit("postDebit", caller, item=item_key, delta=delta, latched=latch)])
-        return {"postedDeltaNano": delta, "latched": latch}
-
-    def adopt_request_id(self, caller, *, attempt_key, request_ids):
-        """§4.6 / P2 / v5 review M4: every distinct request ID found under this attempt's tag is
-        accounted for. More than one -> conflict: one full maximum held (or posted, once the item
-        is closed) per distinct ID, both stops latched, resume refused until reconciled."""
-        self._role(caller, ROLE_SETTLE)
-        att = self._must(attempt_key, "attempt_missing")
         item = self._must(att["item"], "item_missing")
-        known = set(json.loads(item.get("conflictIds", "[]")))
-        if att.get("requestId"):
-            known.add(att["requestId"])
-        ids = known | set(request_ids)
-        if not request_ids or ids == known and len(ids) <= 1 and att.get("requestId"):
-            return {"state": item["state"]}
-        acct = self.account_row()
-        max_charge = _n(item["maxChargeNano"])
-        if len(ids) == 1 and not att.get("requestId"):
-            rid = next(iter(ids))
-            self._commit([self._upd(att, requestId=rid), self._upd(item, requestId=rid),
-                          self._new("reqbind:" + rid, item=att["item"], attempt=attempt_key),
-                          self._audit("adoptRequestId", caller, attempt=attempt_key, request=rid)])
-            return {"state": att["state"], "requestId": rid}
-        need = max_charge * len(ids)
-        hold, applied = _n(item["holdNano"]), _n(item["appliedDebitNano"])
-        acct_changes = {"admissionStopped": True, "dispatchStopped": True}
-        if item["state"] in (FINAL, UNRESOLVED):
-            extra = max(need - applied, 0)
-            acct_changes["postedNano"] = str(_n(acct["postedNano"]) + extra)
-            item_changes = {"appliedDebitNano": str(applied + extra), "conflictIds": json.dumps(sorted(ids))}
+        ops = self._leave_sending(acct, att, lane, caller, "expireSending", state=UNKNOWN, reason="worker_lost")
+        ops, changes = self._settle_item(acct, item, ops, {})
+        self._finish(acct, ops, **changes)
+
+    # ------------------------------------------------------------------ settlement (P1, P10, P12)
+    def _debits(self, item):
+        """P1: union of distinct billing-row identities per request ID, dollars only."""
+        out = {}
+        for rid in json.loads(item.get("requests", "[]")):
+            seen = {}
+            for r in self._evidence("bill:" + self.account):
+                if r.get("request_id") == rid and r.get("accountFp") == self.account and r.get("env") == self.env:
+                    seen[r["RowKey"]] = int(r["cost_estimate_nano_usd"])
+            out[rid] = sum(seen.values())
+        return out
+
+    def _obligation(self, item, debits):
+        """P10/P12: one full maximum per distinct request (or one implicit request) at least."""
+        if item.get("sent") is not True:
+            return _n(item["maxChargeNano"]) if item["state"] in (ADMITTED, PAUSED_PRICE) else 0
+        mx = _n(item["maxChargeNano"])
+        reqs = json.loads(item.get("requests", "[]"))
+        if not reqs:
+            return mx
+        return sum(max(mx, debits.get(r, 0)) for r in reqs)
+
+    def _settle_item(self, acct, item, ops, item_changes, *, close=False):
+        """Recompute one item's posted debit and hold; return (ops, account changes).
+
+        Open item: posted = sum of observed debits (by delta); hold = obligation - posted.
+        Closed (or closing) item: posted = max(posted, obligation); hold = 0.
+        Latch both stops on an over-maximum debit, or on any increase after closure."""
+        merged = dict(item)
+        merged.update(item_changes)
+        debits = self._debits(merged)
+        obligation = self._obligation(merged, debits)
+        applied, hold = _n(item["appliedDebitNano"]), _n(item["holdNano"])
+        closed = merged["state"] in CLOSED
+        mx = _n(item["maxChargeNano"])
+        if closed or close:
+            new_applied, new_hold = max(applied, obligation), 0
         else:
-            new_hold = max(need - applied, hold)
-            acct_changes["exposureNano"] = str(_n(acct["exposureNano"]) - hold + new_hold)
-            item_changes = {"state": CONFLICT, "holdNano": str(new_hold), "conflictIds": json.dumps(sorted(ids))}
-        self._commit([self._upd(item, **item_changes), self._upd(acct, **acct_changes),
-                      self._audit("adoptRequestId", caller, attempt=attempt_key, conflict=sorted(ids))])
-        return {"state": item_changes.get("state", item["state"]), "requests": sorted(ids)}
+            new_applied = max(applied, sum(debits.values()))
+            new_hold = max(obligation - new_applied, 0)
+        latch = any(d > mx for d in debits.values()) or (closed and new_applied > applied) \
+            or merged.get("conflict") is True
+        acct_changes = {}
+        acct_changes["postedNano"] = str(_n(acct["postedNano"]) + new_applied - applied)
+        acct_changes["exposureNano"] = str(_n(acct["exposureNano"]) - hold + new_hold)
+        if latch:
+            acct_changes.update(admissionStopped=True, dispatchStopped=True)
+        merged_changes = dict(item_changes, appliedDebitNano=str(new_applied), holdNano=str(new_hold))
+        ops = list(ops) + [self._upd(item, **merged_changes)]
+        return ops, acct_changes
+
+    def _bind_requests(self, acct, item, att, request_ids, ops):
+        """Bind each new request ID to this item (create-only). A request already bound to a
+        different item, or more than one ID per item, is a conflict (P12), never swallowed."""
+        known = json.loads(item.get("requests", "[]"))
+        new = [r for r in sorted(set(request_ids)) if r not in known]
+        conflict = item.get("conflict") is True
+        for rid in new:
+            bound = self._get("reqbind:" + rid)
+            if bound is not None and bound["item"] != item["RowKey"]:
+                conflict = True
+                continue
+            if bound is None:
+                ops = list(ops) + [self._new("reqbind:" + rid, item=item["RowKey"], attempt=att["RowKey"])]
+            known.append(rid)
+        if len(known) > 1:
+            conflict = True
+        changes = {"requests": json.dumps(sorted(known)), "conflict": conflict}
+        if conflict and item.get("conflict") is not True:
+            changes["conflictResolved"] = False
+        if len(known) == 1 and not item.get("requestId"):
+            changes["requestId"] = known[0]
+        return self._settle_item(acct, item, ops, changes)
+
+    def post_debit(self, caller, *, item_key):
+        """P1: post observed billing for every bound request of the item, by delta. The endpoint
+        and account come from immutable approved data and evidence rows, not the caller."""
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        item = self._must(item_key, "item_missing")
+        ops, changes = self._settle_item(acct, item, [self._audit("postDebit", caller, item=item_key)], {})
+        delta = _n(changes["postedNano"]) - _n(acct["postedNano"])
+        if delta == 0 and changes["exposureNano"] == acct["exposureNano"] and "dispatchStopped" not in changes:
+            return {"postedDeltaNano": 0, "latched": False}
+        self._finish(acct, ops, **changes)
+        return {"postedDeltaNano": delta, "latched": "dispatchStopped" in changes}
+
+    def adopt_tagged(self, caller, *, attempt_key):
+        """§4.6 / step-1 review M6: request IDs come only from complete collector tag evidence for
+        this attempt's own token, bound to the account, environment, approved endpoint and the
+        send time. Only attempts that reached ``sending`` are eligible."""
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        att = self._must(attempt_key, "attempt_missing")
+        if att["state"] not in SENT_STATES or not att.get("sendingAt"):
+            raise LedgerRefused("attempt_never_sent")
+        item = self._must(att["item"], "item_missing")
+        floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
+        ids = [r["request_id"] for r in self._evidence("tag:" + self.account)
+               if r.get("token") == att["tagToken"] and r.get("accountFp") == self.account
+               and r.get("env") == self.env and r.get("endpoint_id") == item["endpoint"]
+               and r.get("readComplete") is True and _utc(r["timestamp"]) >= floor]
+        known = set(json.loads(item.get("requests", "[]")))
+        if not set(ids) - known:
+            return {"requests": sorted(known)}
+        ops = [self._audit("adoptTagged", caller, attempt=attempt_key, ids=sorted(set(ids)))]
+        ops, changes = self._bind_requests(acct, item, att, ids, ops)
+        self._finish(acct, ops, **changes)
+        return {"requests": sorted(set(ids) | known)}
 
     def reconcile_job(self, caller, token, *, approval_id, amounts):
-        """P2: owner reconciliation of a finished job. ``amounts``: {request_id: nano} as the Fal
-        dashboard shows for that exact request (0 = failed, no charge)."""
+        """P10: owner closes a finished job. Every sent item posts its full obligation; dashboard
+        ``amounts`` ({request_id: nano}) are recorded for the audit only. Idempotent per job."""
+        acct = self._begin()
         approval = self._must("approval:" + approval_id, "approval_missing")
-        items = sorted((r for r in self._items() if r["approval"] == approval_id), key=lambda r: r["RowKey"])
         values = {"amounts": {k: str(v) for k, v in sorted(amounts.items())}}
         uti = self._owner(caller, token, "reconcileJob", ["approval:" + approval_id], values)
         if approval["state"] == "reconciled":
-            return {"state": "reconciled"}  # whole-job idempotent
-        attempts = [a for a in self._attempts() if a["approval"] == approval_id]
+            return {"state": "reconciled"}
+        items = sorted((r for r in self._rows("item:") if r["approval"] == approval_id), key=lambda r: r["RowKey"])
+        attempts = [a for a in self._rows("attempt:") if a["approval"] == approval_id]
         if [a for a in attempts if a["state"] in (CREATED, SENDING)]:
             raise LedgerRefused("job_still_running")
-        acct = self.account_row()
-        posted, exposure = _n(acct["postedNano"]), _n(acct["exposureNano"])
-        ops = []
+        ops = uti + [self._upd(approval, state="reconciled")]
+        working = dict(acct)
         for item in items:
-            if item["state"] in (FINAL, UNRESOLVED, RELEASED):
+            if item["state"] in CLOSED + (RELEASED,):
                 continue
-            sent = [a for a in attempts if a["item"] == item["RowKey"] and a["state"] in SENT_STATES]
-            hold, applied = _n(item["holdNano"]), _n(item["appliedDebitNano"])
-            requests = max(1, len(json.loads(item.get("conflictIds", "[]"))))
-            if not sent:
-                state, charge = RELEASED, applied
-            else:
-                # v5 review H2: no dashboard screen is taken as final-charge evidence in the pilot.
-                # Every sent item consumes its full approved maximum (per distinct request) as an
-                # internal capacity debit; the owner's amount is recorded for the audit only.
-                state = FINAL if item.get("requestId") and item["state"] != CONFLICT else UNRESOLVED
-                charge = max(applied, _n(item["maxChargeNano"]) * requests)
-            posted += charge - applied
-            exposure -= hold
-            ops.append(self._upd(item, state=state, holdNano="0", appliedDebitNano=str(charge)))
-        if len(ops) + 3 > 100:
-            raise LedgerRefused("job_too_large")
-        ops = uti + [self._upd(acct, postedNano=str(posted), exposureNano=str(exposure)),
-                     self._upd(approval, state="reconciled")] + ops
+            if item.get("sent") is not True:
+                hold = _n(item["holdNano"])
+                ops.append(self._upd(item, state=RELEASED, holdNano="0"))
+                working["exposureNano"] = str(_n(working["exposureNano"]) - hold)
+                continue
+            state = FINAL if json.loads(item.get("requests", "[]")) and item.get("conflict") is not True \
+                else UNRESOLVED
+            ops, changes = self._settle_item(working, item, ops, {"state": state}, close=True)
+            working.update(changes)
         ops.append(self._audit("reconcileJob", caller, approval=approval_id, uti=token.uti, amounts=values))
-        self._commit(ops)
-        return {"postedNano": posted, "exposureNano": exposure}
+        account_changes = {k: working[k] for k in ("postedNano", "exposureNano") if working[k] != acct[k]}
+        for flag in ("admissionStopped", "dispatchStopped"):
+            if working.get(flag) is True and acct.get(flag) is not True:
+                account_changes[flag] = True
+        self._finish(acct, ops, **account_changes)
+        return {"postedNano": int(working["postedNano"]), "exposureNano": int(working["exposureNano"])}
 
     # ------------------------------------------------------------------ sweep (§7.1)
     def sweep(self, caller, *, item_key):
         self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
         item = self._must(item_key, "item_missing")
         approval = self._must("approval:" + item["approval"], "approval_missing")
-        if item["state"] not in (ADMITTED, PAUSED_PRICE):
+        if item["state"] not in (ADMITTED, PAUSED_PRICE) or item.get("sent") is True:
             raise LedgerRefused("not_sweepable")
-        attempts = [a for a in self._attempts() if a["item"] == item_key]
-        if any(a["state"] != ABORTED for a in attempts):
+        if any(a["state"] != ABORTED for a in self._rows("attempt:") if a["item"] == item_key):
             raise LedgerRefused("not_sweepable")
         if approval["state"] != "cancelled" and _utc(approval["cutoff"]) > self.clock():
             raise LedgerRefused("not_sweepable")
-        acct = self.account_row()
         hold = _n(item["holdNano"])
-        self._commit([self._upd(item, state=RELEASED, holdNano="0"),
-                      self._upd(acct, exposureNano=str(_n(acct["exposureNano"]) - hold)),
-                      self._audit("sweep", caller, item=item_key, released=hold)])
+        self._finish(acct, [self._upd(item, state=RELEASED, holdNano="0"),
+                            self._audit("sweep", caller, item=item_key, released=hold)],
+                     exposureNano=str(_n(acct["exposureNano"]) - hold))
         return {"releasedNano": hold}
