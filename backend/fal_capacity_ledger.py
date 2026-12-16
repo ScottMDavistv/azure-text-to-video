@@ -35,7 +35,6 @@ from decimal import Decimal, ROUND_CEILING
 from hashlib import sha256
 import hmac
 import json
-import math
 import secrets
 import uuid
 
@@ -66,6 +65,9 @@ LANES = ("one-clip", "long-video")
 ROLE_API = "Ledger.Api"
 ROLE_DISPATCH = {"one-clip": "Ledger.DispatchOneClip", "long-video": "Ledger.DispatchLong"}
 ROLE_SETTLE = "Ledger.Settle"
+ROLE_COLLECT = "Ledger.Collect"
+EVIDENCE_KINDS = ("obs", "bill", "tag", "quiet")
+MAX_EVIDENCE_ROWS = 40
 
 # Attempt states (design §4.1)
 CREATED, SENDING, SUBMITTED, UNKNOWN, BURNED, ABORTED = (
@@ -163,10 +165,14 @@ def _no_constant(name):
     raise ValueError("non-JSON number " + name)
 
 
-def _finite_float(text):
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError("number overflow")   # e.g. 1e400 (step-1f Medium 3)
+def _exact_decimal(text):
+    """Step-1f M3 / step-1g Low: JSON fractions and exponents are kept as exact Decimals, so bounds
+    are checked on the exact value (no rounding to 1.0 or -0.0, no overflow to infinity)."""
+    if len(text) > 40:
+        raise ValueError("number too long")
+    value = Decimal(text)
+    if not value.is_finite():
+        raise ValueError("non-finite number")
     return value
 
 
@@ -187,7 +193,7 @@ def _strict_json(payload):
             out[k] = v
         return out
     body = json.loads(bytes(payload).decode("utf-8"), object_pairs_hook=pairs, parse_constant=_no_constant,
-                      parse_float=_finite_float, parse_int=_bounded_int)
+                      parse_float=_exact_decimal, parse_int=_bounded_int)
     if not isinstance(body, dict):
         raise ValueError("not an object")
     return body
@@ -201,7 +207,7 @@ def _typed(value, rule):
         return type(value) is bool
     if kind == "integer" and type(value) is not int:
         return False
-    if kind == "number" and (type(value) not in (int, float) or not math.isfinite(value)):
+    if kind == "number" and type(value) not in (int, Decimal):
         return False
     return lo <= value <= hi
 
@@ -245,7 +251,7 @@ class OwnerToken:
 
 
 class Ledger:
-    def __init__(self, table, *, account, environment, obs_table, clock, shapes,
+    def __init__(self, table, *, account, environment, clock, shapes,
                  reserve_nano=DEFAULT_RESERVE_NANO, owner_oids=(), tag_secret=b""):
         """``shapes``: server-owned billing specs (step-1c M4, step-1d H1),
         {shape: {"endpoint": str, "units": int, "billing": {key: exact str value},
@@ -253,7 +259,8 @@ class Ledger:
         Endpoint and billed units come from the spec. Approval, price observations and the
         authorizing markSending are all bound to the spec's immutable digest; a missing,
         malformed or changed spec refuses. Payloads may carry only ``allowed`` keys."""
-        self.t, self.obs = table, obs_table
+        self.t = table
+        self._staged = []
         self.account, self.env = account, environment
         self.pk = "fal:" + account
         self.clock = clock
@@ -282,8 +289,11 @@ class Ledger:
         return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
                 if r["RowKey"].startswith(prefix)]
 
-    def _evidence(self, partition):
-        return list(self.obs.query_entities(query_filter=f"PartitionKey eq '{partition}'"))
+    def _evidence(self, kind):
+        """Effective evidence of ``kind``: rows the ledger itself recorded (``ev:<kind>:<key>`` in the
+        account partition), plus rows staged by the publish_evidence command now committing."""
+        rows = [r for r in self._rows(f"ev:{kind}:")] + [r for r in self._staged if r["kind"] == kind]
+        return rows
 
     @staticmethod
     def _upd(row, **changes):
@@ -292,8 +302,8 @@ class Ledger:
         return ("update", entity, {"mode": UpdateMode.REPLACE, "etag": row.metadata["etag"],
                                    "match_condition": MatchConditions.IfNotModified})
 
-    def _new(self, key, **fields):
-        return ("create", {"PartitionKey": self.pk, "RowKey": key, **fields})
+    def _new(self, row_key, /, **fields):
+        return ("create", {"PartitionKey": self.pk, "RowKey": row_key, **fields})
 
     def _audit(self, command, caller, **fields):
         return self._new("audit:" + uuid.uuid4().hex, command=command, callerOid=caller.oid,
@@ -363,15 +373,15 @@ class Ledger:
         if epoch <= 0:
             return {}
         last = int(acct.get("lastObsGeneration", 0))
-        rows = [r for r in self._evidence("obs:" + self.account) if r["RowKey"].startswith(f"e{epoch:010d}-g")]
-        rows.sort(key=lambda r: int(r["RowKey"].split("-g")[1]))
+        rows = [r for r in self._evidence("obs") if r["key"].startswith(f"e{epoch:010d}-g")]
+        rows.sort(key=lambda r: int(r["key"].split("-g")[1]))
         changes = {}
         low = _n(acct["providerLowNano"])
         prices = json.loads(acct.get("prices", "{}"))
         hist = json.loads(acct.get("balanceHistory", "[]"))
         now = self.clock()
         for r in rows:
-            gen = int(r["RowKey"].split("-g")[1])
+            gen = int(r["key"].split("-g")[1])
             if gen <= last:
                 continue
             if gen != last + 1:
@@ -396,9 +406,12 @@ class Ledger:
             changes["lastObsEpoch"] = epoch
             try:
                 observed = json.loads(r.get("prices", "{}"))
-            except ValueError:
+            except (ValueError, TypeError):
+                observed = None
+            if not isinstance(observed, dict):
+                prices = {}       # step-1g M3: an invalid envelope unprices every shape until a valid poll
                 observed = {}
-            for shape, p in (observed.items() if isinstance(observed, dict) else ()):
+            for shape, p in observed.items():
                 spec = self.shapes.get(shape)
                 ok = valid_price(p, spec) if isinstance(p, dict) and spec is not None else None
                 if ok is None:
@@ -455,33 +468,91 @@ class Ledger:
             lastObsReceivedAt="", obsGap=False, prices="{}", balanceHistory="[]",
             admissionStopped=False, dispatchStopped=False)], retry_total=0)
 
-    def adopt_collector_epoch(self, caller):
-        """§2.5 / step-1 review High 3: advance the ledger-side fence to the lease epoch, read by
-        the writer from collector storage itself. The old balance and prices become ineligible;
-        providerLow is kept as a floor."""
-        self._role(caller, ROLE_SETTLE)
+    def collector_start(self, caller):
+        """§2.5 / step-1g M2: a collector (Collect role) starts a new epoch. The ledger itself holds
+        the epoch; the old balance, prices and history become ineligible; providerLow is kept as a
+        floor. A collector of an older epoch can no longer publish."""
+        self._role(caller, ROLE_COLLECT)
         acct = self._begin()
-        try:
-            lease = self.obs.get_entity(partition_key="lease", row_key=self.account)
-        except ResourceNotFoundError:
-            raise LedgerRefused("lease_missing") from None
-        epoch = int(lease["epoch"])
-        if epoch <= int(acct.get("collectorEpoch", 0)):
-            raise LedgerRefused("epoch_not_newer")
-        if _utc(lease["expiresAt"]) <= self.clock() or lease.get("holderRole") != "collector" \
-                or lease.get("accountFp") != self.account:
-            raise LedgerRefused("lease_invalid")
-        self._finish(acct, [self._audit("adoptCollectorEpoch", caller, epoch=epoch)],
+        epoch = int(acct.get("collectorEpoch", 0)) + 1
+        self._finish(acct, [self._audit("collectorStart", caller, epoch=epoch)],
                      collectorEpoch=epoch, lastObsGeneration=0, lastObsEpoch=0, obsGap=False,
                      lastObsReceivedAt="", prices="{}", balanceHistory="[]")
+        return {"epoch": epoch}
 
-    def apply_observations(self, caller):
-        self._role(caller, ROLE_SETTLE)
+    def publish_evidence(self, caller, *, epoch, rows):
+        """Step-1g High and M2: the ONLY way evidence enters the ledger. In one account transaction
+        the writer records the rows (create-only ``ev:<kind>:<key>``) and applies their effects:
+        observations are folded; billing rows post by delta; tagged request IDs are adopted;
+        latches and stop versions advance. Evidence is effective exactly when this commits, so
+        every approval, Resume and send is serialized against it by the account ETag.
+
+        ``rows``: [{"kind": "obs"|"bill"|"tag"|"quiet", "key": str, ...fields}]."""
+        self._role(caller, ROLE_COLLECT)
         acct = self._begin()
-        changes = self._fold(acct)
-        if changes:
-            self._finish(acct, [], **changes)
-        return changes
+        if int(epoch) != int(acct.get("collectorEpoch", 0)) or int(epoch) <= 0:
+            raise LedgerRefused("epoch_stale")
+        if not 1 <= len(rows) <= MAX_EVIDENCE_ROWS:
+            raise LedgerRefused("evidence_batch_size")
+        staged, keys = [], set()
+        for r in rows:
+            kind, key = r.get("kind"), r.get("key")
+            if kind not in EVIDENCE_KINDS or not isinstance(key, str) or not key or len(key) > 200 \
+                    or (kind, key) in keys or self._get(f"ev:{kind}:{key}") is not None:
+                raise LedgerRefused("evidence_invalid")
+            if kind == "obs" and not key.startswith(f"e{int(epoch):010d}-g"):
+                raise LedgerRefused("evidence_invalid")
+            keys.add((kind, key))
+            staged.append({**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch)})
+        self._staged = staged
+        try:
+            working = dict(acct)
+            working.update(self._fold(acct))
+            ops = [self._new(r["RowKey"], **{k: v for k, v in r.items() if k != "RowKey"}) for r in staged]
+            for item in self._affected_items(staged):
+                attempt_ids = {}
+                for att in self._rows("attempt:"):
+                    if att["item"] == item["RowKey"] and att["state"] in SENT_STATES and att.get("sendingAt"):
+                        attempt_ids[att["RowKey"]] = (att, self._tagged_ids(att, item))
+                seen = set(json.loads(item.get("requests", "[]"))) | set(json.loads(item.get("rejectedRequests", "[]")))
+                new = [(att, rid) for att, ids in attempt_ids.values() for rid in ids if rid not in seen]
+                if new:
+                    ops, changes = self._bind_requests(working, item, new[0][0], [rid for _, rid in new], ops)
+                else:
+                    ops, changes = self._settle_item(working, item, ops, {})
+                event = working.get("safetyEvent") is True or changes.pop("safetyEvent", False) is True
+                working.update(changes)
+                if event:
+                    working["safetyEvent"] = True
+            ops.append(self._audit("publishEvidence", caller, epoch=int(epoch), rows=sorted(f"{k}:{v}" for k, v in keys)))
+            event = working.pop("safetyEvent", False) is True
+            account_changes = {k: v for k, v in working.items()
+                               if k not in ("PartitionKey", "RowKey") and acct.get(k) != v}
+            if event:  # a new safety event advances the stop version even if already stopped
+                account_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
+            self._finish(acct, ops, **account_changes)
+        finally:
+            self._staged = []
+
+    def _affected_items(self, staged):
+        """Sent items whose billing or tag evidence is in this batch."""
+        bills = {r["request_id"] for r in staged if r["kind"] == "bill"}
+        tokens = {r["token"] for r in staged if r["kind"] == "tag"}
+        if not bills and not tokens:
+            return []
+        out = {}
+        for item in self._rows("item:"):
+            if item.get("sent") is not True:
+                continue
+            if bills & set(json.loads(item.get("requests", "[]"))):
+                out[item["RowKey"]] = item
+        if tokens:
+            for att in self._rows("attempt:"):
+                if att.get("tagToken") in tokens and att["state"] in SENT_STATES:
+                    item = self._get(att["item"])
+                    if item is not None:
+                        out[item["RowKey"]] = item
+        return [out[k] for k in sorted(out)]
 
     # ------------------------------------------------------------------ owner: cutover and baseline (P9)
     def record_cutover(self, caller, token, *, legacy_exposure_nano, inventory_digest, inventory_complete):
@@ -517,7 +588,7 @@ class Ledger:
         return None
 
     def _quiet_evidence(self, since):
-        rows = [r for r in self._evidence("quiet:" + self.account)
+        rows = [r for r in self._evidence("quiet")
                 if r.get("accountFp") == self.account and r.get("env") == self.env]
         if not rows:
             return None
@@ -579,8 +650,7 @@ class Ledger:
         uti = self._owner(caller, token, "resume", ["account"], {"stopVersion": int(acct.get("stopVersion", 0))})
         if self._open_conflicts():
             raise LedgerRefused("conflict_unresolved")
-        if self._pending_safety():
-            raise LedgerRefused("unapplied_safety_evidence")
+
         self._finish(acct, uti + [self._audit("resume", caller, uti=token.uti)],
                      admissionStopped=False, dispatchStopped=False)
 
@@ -799,8 +869,7 @@ class Ledger:
             reason = "cutoff_passed"
         elif lane.get("inflight"):
             reason = "lane_inflight"
-        elif self._pending_safety():
-            reason = "unapplied_safety_evidence"
+
         elif self._get(self._shot_guard(item)) is not None:
             reason = "shot_already_sent"
         elif not hmac.compare_digest(payload_digest, item["digest"]):
@@ -938,7 +1007,7 @@ class Ledger:
         they are returned as anomalies and quarantined as a conflict."""
         stored = json.loads(item.get("debits", "{}"))
         out, anomalies = {}, []
-        rows = [r for r in self._evidence("bill:" + self.account)
+        rows = [r for r in self._evidence("bill")
                 if r.get("accountFp") == self.account and r.get("env") == self.env]
         for rid in json.loads(item.get("requests", "[]")):
             seen = {}
@@ -947,9 +1016,9 @@ class Ledger:
                     continue
                 cost = r.get("cost_estimate_nano_usd")
                 if r.get("endpoint_id") != item["endpoint"] or type(cost) is not int or cost < 0:
-                    anomalies.append(r["RowKey"])
+                    anomalies.append(r["key"])
                     continue
-                seen[r["RowKey"]] = cost
+                seen[r["key"]] = cost
             out[rid] = max(sum(seen.values()), int(stored.get(rid, 0)))
         return out, sorted(set(anomalies))
 
@@ -1036,69 +1105,13 @@ class Ledger:
             changes["requestId"] = known[0]
         return self._settle_item(acct, item, ops, changes)
 
-    def post_debit(self, caller, *, item_key):
-        """P1: post observed billing for every bound request of the item, by delta. The endpoint
-        and account come from immutable approved data and evidence rows, not the caller."""
-        self._role(caller, ROLE_SETTLE)
-        acct = self._begin()
-        item = self._must(item_key, "item_missing")
-        ops, changes = self._settle_item(acct, item, [self._audit("postDebit", caller, item=item_key)], {})
-        delta = _n(changes["postedNano"]) - _n(acct["postedNano"])
-        if delta == 0 and changes["exposureNano"] == acct["exposureNano"] and not changes.get("safetyEvent"):
-            return {"postedDeltaNano": 0, "latched": False}
-        self._finish(acct, ops, **changes)
-        return {"postedDeltaNano": delta, "latched": changes.get("safetyEvent") is True}
-
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
-        rows = self._evidence("tag:" + self.account) if rows is None else rows
+        rows = self._evidence("tag") if rows is None else rows
         return [r["request_id"] for r in rows
                 if r.get("token") == att["tagToken"] and r.get("accountFp") == self.account
                 and r.get("env") == self.env and r.get("endpoint_id") == item["endpoint"]
                 and r.get("readComplete") is True and _utc(r["timestamp"]) >= floor]
-
-    def _pending_safety(self):
-        """Step-1f M2: published evidence that settlement has not applied yet and that WOULD latch
-        a stop: a new over-maximum debit, a new anomaly, an increase on a closed item, or a new
-        tagged request ID. Resume and the authorizing markSending fail closed while it exists."""
-        items = {r["RowKey"]: r for r in self._rows("item:") if r.get("sent") is True}
-        for item in items.values():
-            debits, anomalies = self._debits(item)
-            if set(anomalies) - set(json.loads(item.get("anomalies", "[]"))):
-                return True
-            stored, mx = json.loads(item.get("debits", "{}")), _n(item["maxChargeNano"])
-            if any(d > mx and d > int(stored.get(r, 0)) for r, d in debits.items()):
-                return True
-            if item["state"] in CLOSED and self._obligation(item, debits) > _n(item["appliedDebitNano"]):
-                return True
-        tags = self._evidence("tag:" + self.account)
-        for att in self._rows("attempt:"):
-            item = items.get(att["item"])
-            if item is None or att["state"] not in SENT_STATES or not att.get("sendingAt"):
-                continue
-            seen = set(json.loads(item.get("requests", "[]"))) | set(json.loads(item.get("rejectedRequests", "[]")))
-            if set(self._tagged_ids(att, item, tags)) - seen:
-                return True
-        return False
-
-    def adopt_tagged(self, caller, *, attempt_key):
-        """§4.6 / step-1 review M6: request IDs come only from complete collector tag evidence for
-        this attempt's own token, bound to the account, environment, approved endpoint and the
-        send time. Only attempts that reached ``sending`` are eligible."""
-        self._role(caller, ROLE_SETTLE)
-        acct = self._begin()
-        att = self._must(attempt_key, "attempt_missing")
-        if att["state"] not in SENT_STATES or not att.get("sendingAt"):
-            raise LedgerRefused("attempt_never_sent")
-        item = self._must(att["item"], "item_missing")
-        ids = self._tagged_ids(att, item)
-        known = set(json.loads(item.get("requests", "[]")))
-        if not set(ids) - known:
-            return {"requests": sorted(known)}
-        ops = [self._audit("adoptTagged", caller, attempt=attempt_key, ids=sorted(set(ids)))]
-        ops, changes = self._bind_requests(acct, item, att, ids, ops)
-        self._finish(acct, ops, **changes)
-        return {"requests": sorted(set(ids) | known)}
 
     def reconcile_job(self, caller, token, *, approval_id, amounts):
         """P10: owner closes a finished job. Every sent item posts its full obligation; dashboard

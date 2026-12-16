@@ -14,7 +14,7 @@ import pytest
 
 from fal_capacity_ledger import (
     ABORTED, BURNED, NANO_PER_USD, PAUSED_PRICE, RELEASED, ROLE_API, ROLE_DISPATCH, ROLE_SETTLE,
-    SENDING, UNKNOWN, UNRESOLVED, Caller, Ledger, LedgerConflict, LedgerRefused, OwnerToken, confirm_hash,
+    ROLE_COLLECT, SENDING, UNKNOWN, UNRESOLVED, Caller, Ledger, LedgerConflict, LedgerRefused, OwnerToken, confirm_hash,
     shot_bound_nano, spec_digest,
 )
 from hosted_lv_fakes import MemTable
@@ -53,13 +53,15 @@ class Clock:
 class World:
     def __init__(self, balance_usd=20, legacy_usd=0):
         self.clock = Clock()
-        self.table, self.obs = MemTable(), MemTable()
-        self.ledger = Ledger(self.table, account=ACCOUNT, environment=ENV, obs_table=self.obs, clock=self.clock,
+        self.table = MemTable()
+        self.ledger = Ledger(self.table, account=ACCOUNT, environment=ENV, clock=self.clock,
                              shapes=SPEC, owner_oids=[OWNER], tag_secret=b"k")
         self.ledger.init_account()
         self.gen, self.epoch, self.uti = 0, 0, 0
         self.api = Caller("api-oid", ROLE_API)
         self.settle = Caller("settle-oid", ROLE_SETTLE)
+        self.collector = Caller("collector-oid", ROLE_COLLECT)
+        self.last = None
         self.new_epoch()
         self.cutover(legacy_usd)                # old senders fenced; the quiet hour starts now
         self.poll(balance_usd)
@@ -73,43 +75,47 @@ class World:
             self.clock.step(minutes=1)
         self.observe(balance_usd)
 
-    # collector ---------------------------------------------------------------
-    def new_epoch(self):
-        self.epoch += 1
-        self.gen = 0
-        lease = {"PartitionKey": "lease", "RowKey": ACCOUNT, "epoch": self.epoch, "holderRole": "collector",
-                 "accountFp": ACCOUNT, "expiresAt": (self.clock() + timedelta(minutes=5)).isoformat()}
-        if ("lease", ACCOUNT) in self.obs.rows:
-            self.obs.rows[("lease", ACCOUNT)] = lease
-        else:
-            self.obs.create_entity(lease)
-        self.ledger.adopt_collector_epoch(self.settle)
+    # collector: every row enters through the ledger's publish_evidence --------
+    def publish(self, *rows, epoch=None):
+        """Publish evidence; return what it did to the account (posted delta, latch)."""
+        before = self.ledger.account_row()
+        self.ledger.publish_evidence(self.collector, epoch=self.epoch if epoch is None else epoch, rows=list(rows))
+        after = self.ledger.account_row()
+        self.last = {"postedDeltaNano": int(after["postedNano"]) - int(before["postedNano"]),
+                     "latched": int(after.get("stopVersion", 0)) > int(before.get("stopVersion", 0))}
+        return self.last
 
-    def observe(self, balance_usd, *, price="0.10", estimate_usd="1.50", gen=None, epoch=None, unit="second"):
+    def new_epoch(self):
+        self.epoch = self.ledger.collector_start(self.collector)["epoch"]
+        self.gen = 0
+
+    def obs_row(self, balance_nano, prices, gen=None, epoch=None):
         self.gen = gen if gen is not None else self.gen + 1
-        self.obs.create_entity({
-            "PartitionKey": f"obs:{ACCOUNT}", "RowKey": f"e{(epoch or self.epoch):010d}-g{self.gen:012d}",
-            "ok": True, "accountFp": ACCOUNT, "env": ENV, "currency": "USD",
-            "balanceNano": str(int(balance_usd * USD)), "receivedAt": self.clock().isoformat(),
-            "prices": json.dumps({SHAPE: {"unit": unit, "unitPrice": price, "specDigest": SPEC_DIGEST,
-                                          "estimateNano": int(float(estimate_usd) * USD)}})})
+        return {"kind": "obs", "key": f"e{(epoch or self.epoch):010d}-g{self.gen:012d}", "ok": True,
+                "accountFp": ACCOUNT, "env": ENV, "currency": "USD", "balanceNano": balance_nano,
+                "receivedAt": self.clock().isoformat(), "prices": prices}
+
+    def observe(self, balance_usd, *, price="0.10", estimate_usd="1.50", gen=None, unit="second"):
+        prices = json.dumps({SHAPE: {"unit": unit, "unitPrice": price, "specDigest": SPEC_DIGEST,
+                                     "estimateNano": int(float(estimate_usd) * USD)}})
+        return self.publish(self.obs_row(str(int(balance_usd * USD)), prices, gen=gen))
 
     def quiet_evidence(self, request_count=0):
-        self.obs.create_entity({"PartitionKey": f"quiet:{ACCOUNT}", "RowKey": self.clock().isoformat(),
-                                "accountFp": ACCOUNT, "env": ENV, "complete": True, "requestCount": request_count,
-                                "windowStart": (self.clock() - timedelta(minutes=61)).isoformat(),
-                                "windowEnd": self.clock().isoformat()})
+        return self.publish({"kind": "quiet", "key": self.clock().isoformat() + f"-{request_count}",
+                             "accountFp": ACCOUNT, "env": ENV, "complete": True, "requestCount": request_count,
+                             "windowStart": (self.clock() - timedelta(minutes=61)).isoformat(),
+                             "windowEnd": self.clock().isoformat()})
 
-    def bill(self, request_id, cost_usd, row="r1"):
-        self.obs.create_entity({"PartitionKey": f"bill:{ACCOUNT}", "RowKey": f"{request_id}:{row}",
-                                "request_id": request_id, "accountFp": ACCOUNT, "env": ENV, "endpoint_id": ENDPOINT,
-                                "cost_estimate_nano_usd": int(cost_usd * USD)})
+    def bill(self, request_id, cost_usd, row="r1", endpoint=ENDPOINT, cost=None):
+        return self.publish({"kind": "bill", "key": f"{request_id}:{row}", "request_id": request_id,
+                             "accountFp": ACCOUNT, "env": ENV, "endpoint_id": endpoint,
+                             "cost_estimate_nano_usd": int(cost_usd * USD) if cost is None else cost})
 
     def tag(self, attempt, request_id, endpoint=ENDPOINT, complete=True):
         token = self.table.rows[(f"fal:{ACCOUNT}", attempt)]["tagToken"]
-        self.obs.create_entity({"PartitionKey": f"tag:{ACCOUNT}", "RowKey": f"{token}:{request_id}", "token": token,
-                                "request_id": request_id, "accountFp": ACCOUNT, "env": ENV, "endpoint_id": endpoint,
-                                "readComplete": complete, "timestamp": self.clock().isoformat()})
+        return self.publish({"kind": "tag", "key": f"{token}:{request_id}", "token": token,
+                             "request_id": request_id, "accountFp": ACCOUNT, "env": ENV, "endpoint_id": endpoint,
+                             "readComplete": complete, "timestamp": self.clock().isoformat()})
 
     # owner -------------------------------------------------------------------
     def token(self, command, object_ids, values, *, oid=OWNER, age=0):
@@ -221,12 +227,12 @@ def test_single_baseline_for_the_pilot():                           # v5 review 
 
 def _bare_world():
     w = World.__new__(World)
-    w.clock, w.table, w.obs = Clock(), MemTable(), MemTable()
-    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, obs_table=w.obs, clock=w.clock,
-                      shapes=SPEC, owner_oids=[OWNER])
+    w.clock, w.table = Clock(), MemTable()
+    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, clock=w.clock, shapes=SPEC, owner_oids=[OWNER])
     w.ledger.init_account()
-    w.gen, w.epoch, w.uti = 0, 0, 0
+    w.gen, w.epoch, w.uti, w.last = 0, 0, 0, None
     w.api, w.settle = Caller("api", ROLE_API), Caller("settle", ROLE_SETTLE)
+    w.collector = Caller("collector", ROLE_COLLECT)
     w.new_epoch()
     return w
 
@@ -284,7 +290,6 @@ def test_capacity_and_racing_approvals():                            # proof 6
 def test_higher_reading_never_adds_capacity():                       # proofs 1, 5
     w = World(balance_usd=20)
     w.observe(50)
-    w.ledger.apply_observations(w.settle)
     assert w.capacity() == 18 * USD
 
 
@@ -513,20 +518,20 @@ def test_cross_lane_and_wrong_role_denied():                           # proof 1
     with pytest.raises(LedgerRefused):
         intent(w, one_clip, "item:a1:000")
     with pytest.raises(LedgerRefused, match="role_denied"):
-        w.ledger.post_debit(Caller("x", ROLE_DISPATCH["long-video"]), item_key="item:a1:000")
+        w.ledger.publish_evidence(Caller("x", ROLE_DISPATCH["long-video"]), epoch=w.epoch, rows=[])
     with pytest.raises(LedgerRefused, match="role_denied"):
         w.ledger.sweep(w.api, item_key="item:a1:000")
 
 
 # =========================================================================== observations (P6, P13)
-def test_old_epoch_observation_is_ignored_after_adoption():            # proof 13
+def test_old_epoch_collector_cannot_publish_after_a_new_epoch():          # proof 13
     w = World(balance_usd=20)
+    old = w.epoch
     w.new_epoch()
     w.observe(20)
-    w.observe(5, epoch=1, gen=999)
-    w.ledger.apply_observations(w.settle)
+    with pytest.raises(LedgerRefused, match="epoch_stale"):
+        w.publish(w.obs_row(str(5 * USD), "{}", gen=999, epoch=old), epoch=old)
     assert int(w.acct()["providerLowNano"]) == 20 * USD
-
 
 def test_new_epoch_without_fresh_evidence_is_unready():                # review H3
     w = World()
@@ -545,7 +550,6 @@ def test_new_epoch_without_fresh_evidence_is_unready():                # review 
 def test_observation_gap_is_unready_until_new_epoch():                  # proof 35
     w = World()
     w.observe(20, gen=w.gen + 2)
-    w.ledger.apply_observations(w.settle)
     with pytest.raises(LedgerRefused, match="not_ready"):
         w.approve("a1", w.shots(1))
     w.new_epoch()
@@ -559,11 +563,10 @@ def test_partial_billing_posts_by_delta_and_keeps_the_floor():          # proofs
     submitted(w)
     item = "item:a1:000"
     w.bill("req-a1-0", 0.40)
-    w.ledger.post_debit(w.settle, item_key=item)
     assert int(w.acct()["postedNano"]) == int(0.40 * USD)
     assert int(w.row(item)["holdNano"]) == int(1.10 * USD)
     w.bill("req-a1-0", 1.20, row="r2")                     # union 1.60 > 1.50: P4 latch
-    res = w.ledger.post_debit(w.settle, item_key=item)
+    res = w.last
     assert res["postedDeltaNano"] == int(1.20 * USD) and res["latched"] is True
     assert int(w.row(item)["holdNano"]) == 0 and w.acct()["dispatchStopped"] is True
 
@@ -576,17 +579,15 @@ def test_two_request_ids_keep_one_maximum_each_by_delta():              # review
     w.ledger.record_unknown(worker, attempt_key=i["attempt"])
     w.tag(i["attempt"], "req-A")
     w.tag(i["attempt"], "req-B")
-    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
     assert int(w.row("item:a1:000")["holdNano"]) == 3 * USD and w.row("item:a1:000")["conflict"] is True
     w.bill("req-A", 0.50)
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
     assert int(w.acct()["postedNano"]) == int(0.5 * USD)
     assert int(w.row("item:a1:000")["holdNano"]) == int(2.5 * USD)        # B's maximum survives
     w.bill("req-B", 2.00)                                                  # one request over its maximum
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
     assert int(w.acct()["postedNano"]) == int(2.5 * USD)
     assert int(w.row("item:a1:000")["holdNano"]) == 1 * USD               # floor 1.50 + 2.00 = 3.50
-    assert w.ledger.post_debit(w.settle, item_key="item:a1:000")["postedDeltaNano"] == 0   # replay
+    with pytest.raises(LedgerRefused, match="evidence_invalid"):                  # replay: create-only
+        w.bill("req-B", 2.00)
     w.reconcile("a1")
     assert int(w.acct()["postedNano"]) == int(3.5 * USD) and int(w.acct()["exposureNano"]) == 0
 
@@ -610,7 +611,6 @@ def test_late_ids_after_closure_each_need_their_own_resolution():   # review H2,
     w.reconcile("a1")
     assert int(w.acct()["postedNano"]) == int(1.5 * USD)
     w.tag(att, "req-late")
-    w.ledger.adopt_tagged(w.settle, attempt_key=att)
     assert int(w.acct()["postedNano"]) == 3 * USD and w.acct()["dispatchStopped"] is True
     with pytest.raises(LedgerRefused, match="conflict_unresolved"):
         resume(w)
@@ -618,7 +618,6 @@ def test_late_ids_after_closure_each_need_their_own_resolution():   # review H2,
     resume(w)
     assert w.acct()["dispatchStopped"] is False
     w.tag(att, "req-third")                             # new evidence after the resolution
-    w.ledger.adopt_tagged(w.settle, attempt_key=att)
     assert int(w.acct()["postedNano"]) == int(4.5 * USD) and w.acct()["dispatchStopped"] is True
     with pytest.raises(LedgerRefused, match="conflict_unresolved"):
         resume(w)
@@ -638,7 +637,6 @@ def test_rejected_rebind_also_invalidates_a_resolution():          # step-1c H1
     w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id="req-own")
     w.reconcile("a2")
     w.tag(i["attempt"], "req-a1-0")                       # bound to another item: rejected, still a conflict
-    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
     assert w.row("item:a2:000")["conflict"] is True
     with pytest.raises(LedgerRefused, match="conflict_unresolved"):
         resume(w)
@@ -652,20 +650,12 @@ def test_negative_malformed_or_wrong_endpoint_rows_never_free_capacity():   # st
     w.ledger.record_unknown(worker, attempt_key=i["attempt"])
     w.tag(i["attempt"], "req-A")
     w.tag(i["attempt"], "req-B")
-    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
     w.bill("req-A", 2.00)
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
     before = (int(w.acct()["postedNano"]), int(w.row("item:a1:000")["holdNano"]), w.capacity())
     assert before[:2] == (2 * USD, int(1.5 * USD))
     w.bill("req-A", -0.80, row="adj")                      # negative adjustment
-    w.obs.create_entity({"PartitionKey": f"bill:{ACCOUNT}", "RowKey": "req-A:bad", "request_id": "req-A",
-                         "accountFp": ACCOUNT, "env": ENV, "endpoint_id": ENDPOINT,
-                         "cost_estimate_nano_usd": "oops"})   # malformed
-    w.obs.create_entity({"PartitionKey": f"bill:{ACCOUNT}", "RowKey": "req-B:other", "request_id": "req-B",
-                         "accountFp": ACCOUNT, "env": ENV, "endpoint_id": "some/other",
-                         "cost_estimate_nano_usd": int(0.3 * USD)})   # wrong endpoint
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")          # replay
+    w.bill("req-A", 0, row="bad", cost="oops")             # malformed
+    w.bill("req-B", 0.30, row="other", endpoint="some/other")   # wrong endpoint
     after = (int(w.acct()["postedNano"]), int(w.row("item:a1:000")["holdNano"]), w.capacity())
     assert after == before
     row = w.row("item:a1:000")
@@ -677,13 +667,15 @@ def test_tag_evidence_is_bound_to_endpoint_and_sent_attempts():          # revie
     w.approve("a1", w.shots(2))
     worker = w.worker()
     i0 = intent(w, worker, "item:a1:000")
-    with pytest.raises(LedgerRefused, match="attempt_never_sent"):
-        w.ledger.adopt_tagged(w.settle, attempt_key=i0["attempt"])
+    w.tag(i0["attempt"], "req-before-send")                 # an unsent attempt adopts nothing
+    assert json.loads(w.row("item:a1:000")["requests"]) == []
+    w.clock.step(minutes=2)                                 # that row now predates the send window
+    w.observe(20)
     w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload=P(0))
     w.ledger.record_unknown(worker, attempt_key=i0["attempt"])
     w.tag(i0["attempt"], "req-other-endpoint", endpoint="some/other-model")
     w.tag(i0["attempt"], "req-incomplete", complete=False)
-    assert w.ledger.adopt_tagged(w.settle, attempt_key=i0["attempt"]) == {"requests": []}
+    assert json.loads(w.row("item:a1:000")["requests"]) == []
 
 
 def test_request_bound_to_another_item_is_a_conflict_not_swallowed():   # review M6
@@ -730,10 +722,9 @@ def test_charge_above_maximum_after_reconcile_latches():                   # pro
     w = World()
     submitted(w)
     w.reconcile("a1", {"req-a1-0": 0})
-    w.bill("req-a1-0", 1.0)
-    assert w.ledger.post_debit(w.settle, item_key="item:a1:000")["postedDeltaNano"] == 0
+    assert w.bill("req-a1-0", 1.0)["postedDeltaNano"] == 0
     w.bill("req-a1-0", 1.0, row="r2")
-    res = w.ledger.post_debit(w.settle, item_key="item:a1:000")
+    res = w.last
     assert res["latched"] is True and res["postedDeltaNano"] == int(0.5 * USD)
     assert w.acct()["admissionStopped"] is True and w.acct()["dispatchStopped"] is True
 
@@ -801,14 +792,11 @@ def test_per_request_debit_never_falls_even_if_evidence_disappears():     # step
     w.ledger.record_unknown(worker, attempt_key=i["attempt"])
     w.tag(i["attempt"], "req-A")
     w.tag(i["attempt"], "req-B")
-    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
     w.bill("req-A", 2.00)                                   # over its maximum: obligation 2.00 + 1.50
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
     hold = int(w.row("item:a1:000")["holdNano"])
     assert hold == int(1.5 * USD)
-    del w.obs.rows[(f"bill:{ACCOUNT}", "req-A:r1")]         # the row vanishes from the evidence table
+    del w.table.rows[(f"fal:{ACCOUNT}", "ev:bill:req-A:r1")]         # the row vanishes from the evidence table
     w.bill("req-B", 0.10)                                   # forces a recompute and a commit
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
     assert int(w.row("item:a1:000")["holdNano"]) == hold - int(0.10 * USD)
     assert json.loads(w.row("item:a1:000")["debits"])["req-A"] == 2 * USD
 
@@ -836,13 +824,9 @@ def test_spec_changed_with_a_matching_fresh_price_still_refuses():         # ste
     i0 = intent(w, worker, "item:a1:000")
     changed = dict(w.ledger.shapes[SHAPE], billing={"duration": "15", "resolution": "1080p"})
     w.ledger.shapes[SHAPE] = changed
-    w.obs.create_entity({                                   # collector already prices the new spec
-        "PartitionKey": f"obs:{ACCOUNT}", "RowKey": f"e{w.epoch:010d}-g{w.gen + 1:012d}", "ok": True,
-        "accountFp": ACCOUNT, "env": ENV, "currency": "USD", "balanceNano": str(20 * USD),
-        "receivedAt": w.clock().isoformat(),
-        "prices": json.dumps({SHAPE: {"unit": "second", "unitPrice": "0.10", "specDigest": spec_digest(changed),
-                                      "estimateNano": int(1.5 * USD)}})})
-    w.gen += 1
+    w.publish(w.obs_row(str(20 * USD), json.dumps(           # collector already prices the new spec
+        {SHAPE: {"unit": "second", "unitPrice": "0.10", "specDigest": spec_digest(changed),
+                 "estimateNano": int(1.5 * USD)}})))
     res = w.ledger.mark_sending(worker, attempt_key=i0["attempt"], command_id=i0["sendCommandId"], payload=P(0))
     assert res["state"] == ABORTED and res["reason"] in ("price_stale", "spec_changed")
 
@@ -896,7 +880,6 @@ def test_safety_latch_also_advances_the_stop_version():                    # ste
     submitted(w)
     before = int(w.acct().get("stopVersion", 0))
     w.bill("req-a1-0", 2.00)                                   # over maximum: latch
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
     assert int(w.acct()["stopVersion"]) == before + 1
     with pytest.raises(LedgerRefused, match="confirm_mismatch"):
         resume(w, version=before)
@@ -910,7 +893,6 @@ def test_resolution_confirms_rejected_ids_too():                           # ste
     w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id="req-own")
     w.reconcile("a2")
     w.tag(i["attempt"], "req-a1-0")
-    w.ledger.adopt_tagged(w.settle, attempt_key=i["attempt"])
     row = w.row("item:a2:000")
     blind = {"conflictVersion": int(row["conflictVersion"]), "requests": json.loads(row["requests"]),
              "rejectedRequests": [], "anomalies": []}
@@ -922,13 +904,8 @@ def test_resolution_confirms_rejected_ids_too():                           # ste
 def test_price_observed_for_another_spec_is_not_used():                    # step-1d H1
     w = World()
     other = dict(SPEC[SHAPE], units=5)                     # a collector still pricing an old spec
-    w.obs.create_entity({
-        "PartitionKey": f"obs:{ACCOUNT}", "RowKey": f"e{w.epoch:010d}-g{w.gen + 1:012d}", "ok": True,
-        "accountFp": ACCOUNT, "env": ENV, "currency": "USD", "balanceNano": str(20 * USD),
-        "receivedAt": w.clock().isoformat(),
-        "prices": json.dumps({SHAPE: {"unit": "second", "unitPrice": "0.01", "specDigest": spec_digest(other),
-                                      "estimateNano": 1}})})
-    w.gen += 1
+    w.publish(w.obs_row(str(20 * USD), json.dumps(
+        {SHAPE: {"unit": "second", "unitPrice": "0.01", "specDigest": spec_digest(other), "estimateNano": 1}})))
     with pytest.raises(LedgerRefused, match="price_unavailable"):
         w.approve("a1", w.shots(1))
 
@@ -950,7 +927,7 @@ def test_new_overcharge_while_stopped_advances_the_stop_version():         # ste
         w.ledger.resume(w.api, old)
 
 
-def test_new_overcharge_via_post_debit_while_stopped_advances_too():        # step-1e M1
+def test_new_overcharge_published_while_stopped_advances_too():        # step-1e M1
     w = World(balance_usd=30)
     w.approve("a1", w.shots(2))
     worker = w.worker()
@@ -960,7 +937,6 @@ def test_new_overcharge_via_post_debit_while_stopped_advances_too():        # st
     w.ledger.stop(w.api)
     old = w.token("resume", ["account"], {"stopVersion": int(w.acct()["stopVersion"])})
     w.bill("req-0", 2.00)
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
     with pytest.raises(LedgerRefused, match="confirm_mismatch"):
         w.ledger.resume(w.api, old)
     res = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
@@ -971,10 +947,8 @@ def test_historical_charge_does_not_re_stop_or_advance():                  # ste
     w = World()
     submitted(w)
     w.bill("req-a1-0", 2.00)
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")
     version = int(w.acct()["stopVersion"])
     resume(w)
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")    # the same historical charge, read again
     assert w.acct()["dispatchStopped"] is False and int(w.acct()["stopVersion"]) == version
 
 
@@ -1008,17 +982,13 @@ def test_malformed_specs_fail_closed_and_are_rejected_at_startup():         # st
                 "allowed": allowed}
         assert spec_digest(spec) is None
         with pytest.raises(ValueError, match="malformed billing spec"):
-            Ledger(MemTable(), account=ACCOUNT, environment=ENV, obs_table=MemTable(), clock=Clock(),
+            Ledger(MemTable(), account=ACCOUNT, environment=ENV, clock=Clock(),
                    shapes={"bad": spec})
 
 
 # =========================================================================== step-1f review
 def raw_obs(w, balance_nano, prices):
-    w.gen += 1
-    w.obs.create_entity({
-        "PartitionKey": f"obs:{ACCOUNT}", "RowKey": f"e{w.epoch:010d}-g{w.gen:012d}", "ok": True,
-        "accountFp": ACCOUNT, "env": ENV, "currency": "USD", "balanceNano": balance_nano,
-        "receivedAt": w.clock().isoformat(), "prices": json.dumps(prices)})
+    return w.publish(w.obs_row(balance_nano, prices if isinstance(prices, str) else json.dumps(prices)))
 
 
 def test_negative_or_wrong_unit_prices_are_never_used():                    # step-1f High
@@ -1053,11 +1023,10 @@ def test_malformed_balance_is_ignored():
     w = World(balance_usd=20)
     raw_obs(w, "-5000000000", {})
     raw_obs(w, "abc", {})
-    w.ledger.apply_observations(w.settle)
     assert int(w.acct()["providerLowNano"]) == 20 * USD
 
 
-def test_resume_refused_while_overcharge_evidence_is_unapplied():           # step-1f M2
+def test_overcharge_published_while_stopped_invalidates_a_prepared_resume():   # step-1f M2 / step-1g
     w = World(balance_usd=30)
     w.approve("a1", w.shots(2))
     worker = w.worker()
@@ -1065,25 +1034,88 @@ def test_resume_refused_while_overcharge_evidence_is_unapplied():           # st
     w.ledger.record_send_result(worker, attempt_key=i0["attempt"], request_id="req-0")
     i1 = intent(w, worker, "item:a1:001")                        # shot two prepared
     w.ledger.stop(w.api)
-    w.bill("req-0", 2.00)                                        # published, not yet posted
-    with pytest.raises(LedgerRefused, match="unapplied_safety_evidence"):
-        resume(w)
-    w.ledger.post_debit(w.settle, item_key="item:a1:000")        # settlement applies it: a new stop
+    old = w.token("resume", ["account"], {"stopVersion": int(w.acct()["stopVersion"])})
+    assert w.bill("req-0", 2.00)["latched"] is True              # effective the moment it is published
+    with pytest.raises(LedgerRefused, match="confirm_mismatch"):
+        w.ledger.resume(w.api, old)
     res = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
     assert "authorization" not in res and res["reason"] == "dispatch_stopped"
 
 
-def test_send_refused_while_safety_evidence_is_unapplied():                 # step-1f M2
+def test_published_overcharge_reduces_capacity_before_any_approval():       # step-1g High
+    w = World(balance_usd=20)
+    submitted(w)                                                 # $1.50 held
+    w.bill("req-a1-0", 2.00)                                     # $2.00 posted, $0 held for it
+    assert w.capacity() == 16 * USD                              # 20 - 2.00 - 2 reserve
+    with pytest.raises(LedgerRefused, match="insufficient_capacity|admission_stopped"):
+        w.approve("a2", w.shots(11, "x"))                        # $16.50 would not fit
+    assert w.capacity() >= 0
+
+
+def test_evidence_published_between_reads_and_commit_blocks_the_send():    # step-1g M2
     w = World(balance_usd=30)
     w.approve("a1", w.shots(2))
     worker = w.worker()
     i0, _ = send(w, worker, "item:a1:000")
-    w.ledger.record_unknown(worker, attempt_key=i0["attempt"])
+    w.ledger.record_send_result(worker, attempt_key=i0["attempt"], request_id="req-0")
     i1 = intent(w, worker, "item:a1:001")
-    w.tag(i0["attempt"], "req-A")                                # a new tagged ID, not yet adopted
+    w.table.before_batch = lambda ops: w.bill("req-0", 2.00)     # lands after shot two's reads
+    with pytest.raises(LedgerConflict):
+        w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
     res = w.ledger.mark_sending(worker, attempt_key=i1["attempt"], command_id=i1["sendCommandId"], payload=P(1))
-    assert res == {"state": ABORTED, "reason": "unapplied_safety_evidence"}
+    assert "authorization" not in res and res["reason"] == "dispatch_stopped"
 
+
+def test_evidence_published_during_resume_blocks_it():                      # step-1g M2
+    w = World(balance_usd=30)
+    submitted(w)
+    w.ledger.stop(w.api)
+    tok = w.token("resume", ["account"], {"stopVersion": int(w.acct()["stopVersion"])})
+    w.table.before_batch = lambda ops: w.bill("req-a1-0", 2.00)
+    with pytest.raises(LedgerConflict):
+        w.ledger.resume(w.api, tok)
+    with pytest.raises(LedgerRefused, match="confirm_mismatch|owner_token_used"):
+        w.ledger.resume(w.api, tok)
+    assert w.acct()["dispatchStopped"] is True
+
+
+def test_malformed_price_envelope_unprices_every_shape():                   # step-1g M3
+    w = World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i = intent(w, worker, "item:a1:000")
+    for envelope in ("{not json", "[1, 2]"):
+        raw_obs(w, str(20 * USD), envelope)
+        res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
+        assert res == {"state": ABORTED, "reason": "price_stale"}
+        w.observe(20)
+        i = intent(w, worker, "item:a1:000")
+
+
+def test_exact_decimal_bounds_at_the_edge():                                 # step-1g Low
+    seed_spec = {"endpoint": ENDPOINT, "units": 15, "unit": "second",
+                 "billing": {"duration": "15", "resolution": "720p"},
+                 "allowed": {"prompt": "string", "duration": "string", "resolution": "string",
+                             "seed": {"type": "number", "min": 0, "max": 1}}}
+    w = World()
+    w.ledger.shapes[SHAPE] = seed_spec
+    digest = spec_digest(seed_spec)
+    raw_obs(w, str(20 * USD), {SHAPE: {"unit": "second", "unitPrice": "0.10", "specDigest": digest,
+                                       "estimateNano": int(1.5 * USD)}})
+    base = '{"prompt":"x","duration":"15","resolution":"720p","seed":%s}'
+    bodies = [(base % v).encode() for v in ("1.00000000000000001", "-1e-400", "0.5")]
+    shots = [{"logicalShotId": f"s{k}", "digest": sha256(b).hexdigest(), "shape": SHAPE} for k, b in enumerate(bodies)]
+    values = {"lane": "long-video", "project": "p1", "cutoff": w.cutoff(), "maxChargeNano": str(3 * int(1.5 * USD)),
+              "shots": [[s["logicalShotId"], s["digest"], SHAPE, 15, digest] for s in shots], "freshRender": []}
+    w.ledger.approve(w.api, w.token("approve", ["approval:a1"] + [s["logicalShotId"] for s in shots], values),
+                     approval_id="a1", lane="long-video", project="p1", cutoff=w.cutoff(), shots=shots)
+    worker = w.worker()
+    out = []
+    for k, body in enumerate(bodies):
+        i = intent(w, worker, f"item:a1:{k:03d}")
+        res = w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=body)
+        out.append(res.get("reason", res["state"]))
+    assert out == ["payload_field_type", "payload_field_type", SENDING]
 
 def test_numeric_overflow_and_out_of_range_values_are_refused():            # step-1f M3
     seed_spec = {"endpoint": ENDPOINT, "units": 15, "unit": "second",
@@ -1093,9 +1125,8 @@ def test_numeric_overflow_and_out_of_range_values_are_refused():            # st
     w = World()
     w.ledger.shapes[SHAPE] = seed_spec
     digest = spec_digest(seed_spec)
-    w.observe(20)
-    w.obs.rows[(f"obs:{ACCOUNT}", f"e{w.epoch:010d}-g{w.gen:012d}")]["prices"] = json.dumps(
-        {SHAPE: {"unit": "second", "unitPrice": "0.10", "specDigest": digest, "estimateNano": int(1.5 * USD)}})
+    raw_obs(w, str(20 * USD), {SHAPE: {"unit": "second", "unitPrice": "0.10", "specDigest": digest,
+                                       "estimateNano": int(1.5 * USD)}})
     base = '{"prompt":"x","duration":"15","resolution":"720p","seed":%s}'
     bodies = [(base % v).encode() for v in ("1e400", "99999999999", "12345678901234567890", "-1", "7")]
     shots = [{"logicalShotId": f"s{k}", "digest": sha256(b).hexdigest(), "shape": SHAPE} for k, b in enumerate(bodies)]
@@ -1112,14 +1143,13 @@ def test_numeric_overflow_and_out_of_range_values_are_refused():            # st
         out.append(res.get("reason", res["state"]))
         if res["state"] == SENDING:
             w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id=f"r{k}")
-    assert out == ["payload_malformed", "payload_field_type", "payload_malformed", "payload_field_type", SENDING]
+    assert out == ["payload_field_type", "payload_field_type", "payload_malformed", "payload_field_type", SENDING]
 
 
 def test_negative_estimate_is_never_stored_and_zero_bounds_are_refused():  # step-1f High
     w = World()
     raw_obs(w, str(20 * USD), {SHAPE: {"unit": "second", "unitPrice": "0.10", "estimateNano": -1,
                                        "specDigest": SPEC_DIGEST}})
-    w.ledger.apply_observations(w.settle)
     assert SHAPE not in json.loads(w.acct()["prices"])
     raw_obs(w, str(20 * USD), {SHAPE: {"unit": "second", "unitPrice": "0", "estimateNano": 0,
                                        "specDigest": SPEC_DIGEST}})
