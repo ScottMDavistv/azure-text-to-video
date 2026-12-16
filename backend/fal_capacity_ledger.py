@@ -612,7 +612,8 @@ class Ledger:
                 continue
             if self._credited(r, batch_binds):
                 continue
-            ops.append(self._new("prov:" + r["key"], requestId=r["request_id"], amountNano=str(bill_amount(r))))
+            ops.append(self._new("prov:" + r["key"], requestId=r["request_id"], sourceBill=r["RowKey"],
+                                 amountNano=str(bill_amount(r))))
             prov_total += bill_amount(r)
         if prov_total:
             working["unmatchedNano"] = str(_n(working.get("unmatchedNano", "0")) + prov_total)
@@ -788,7 +789,7 @@ class Ledger:
         if type(amount_nano) is not int or not 0 <= amount_nano <= MAX_BILL_NANO:
             raise LedgerRefused("invalid_amount")
         ops = uti + [self._upd(row, resolved=True, amountNano=str(amount_nano)),
-                     self._new("prov:anomaly:" + row_key, requestId=row["request_id"], amountNano=str(amount_nano)),
+                     self._new("manualhold:" + row_key, requestId=row["request_id"], amountNano=str(amount_nano)),
                      self._audit("resolveBillAnomaly", caller, **values, uti=token.uti)]
         self._finish(acct, ops, unmatchedNano=str(_n(acct.get("unmatchedNano", "0")) + amount_nano))
 
@@ -1223,7 +1224,6 @@ class Ledger:
         new = [r for r in sorted(set(request_ids)) if r not in known and r not in rejected]
         conflict = item.get("conflict") is True
         changed = False
-        to_release = {}   # prov row key -> provisional hold for a billing row of a newly bound request
         batch_binds = {} if batch_binds is None else batch_binds
         for rid in new:
             bound = self._get("reqbind:" + rid)
@@ -1236,9 +1236,6 @@ class Ledger:
             if owner is None:
                 ops = list(ops) + [self._new("reqbind:" + rid, item=item["RowKey"], attempt=att["RowKey"])]
                 batch_binds[rid] = item["RowKey"]
-                for prov in self._rows("prov:"):
-                    if prov.get("requestId") == rid and _n(prov["amountNano"]) > 0:
-                        to_release[prov["RowKey"]] = prov
             known.append(rid)
             changed = True
         if len(known) > 1:
@@ -1250,21 +1247,40 @@ class Ledger:
         if len(known) == 1 and not item.get("requestId"):
             changes["requestId"] = known[0]
         ops, acct_changes = self._settle_item(acct, item, ops, changes, staged=staged)
-        if to_release:
-            # Step-1k H1/H3: release provisional holds by EXACT billing row, and only rows that this
-            # item's debit now credits (trusted amount, approved endpoint). A disputed row keeps its
-            # own hold; a different, valid row can never release it.
-            released = 0
-            for key, prov in sorted(to_release.items()):
-                bill = self._get("ev:bill:" + key[len("prov:"):])
-                if bill is not None and bill.get("endpoint_id") == item["endpoint"] and bill_amount(bill) is not None:
-                    released += _n(prov["amountNano"])
-                    ops = list(ops) + [self._upd(prov, amountNano="0", creditedTo=item["RowKey"])]
-                else:
-                    ops = list(ops) + [self._upd(prov, disputedFor=item["RowKey"])]
-            if released:
-                acct_changes["unmatchedNano"] = str(_n(acct.get("unmatchedNano", "0")) - released)
         return ops, acct_changes
+
+    MAX_RELEASE_ROWS = 90
+
+    def release_credited_holds(self, caller, *, request_id):
+        """Step-1l M: binding a request keeps its provisional holds (conservative: a credited row is
+        then counted twice until released). This bounded, idempotent command releases, by exact
+        source row, only ordinary holds whose billing row is now credited to the request's bound
+        item. Manual (owner-entered) holds live in another namespace and are never released here.
+        Returns how many remain, so settlement repeats it until zero (safe after a lost reply)."""
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        bound = self._get("reqbind:" + request_id)
+        if bound is None:
+            return {"released": 0, "remaining": 0}
+        item = self._must(bound["item"], "item_missing")
+        candidates = []
+        for prov in self._rows("prov:"):
+            if prov.get("requestId") != request_id or _n(prov["amountNano"]) <= 0:
+                continue
+            bill = self._get(prov.get("sourceBill", ""))
+            if (bill is not None and bill.get("request_id") == request_id
+                    and prov["RowKey"] == "prov:" + bill["key"]
+                    and bill.get("endpoint_id") == item["endpoint"] and bill_amount(bill) is not None
+                    and bill.get("accountFp") == self.account and bill.get("env") == self.env):
+                candidates.append(prov)
+        chunk = sorted(candidates, key=lambda r: r["RowKey"])[:self.MAX_RELEASE_ROWS]
+        if not chunk:
+            return {"released": 0, "remaining": 0}
+        released = sum(_n(p["amountNano"]) for p in chunk)
+        ops = [self._upd(p, amountNano="0", creditedTo=item["RowKey"]) for p in chunk]
+        ops.append(self._audit("releaseCreditedHolds", caller, request=request_id, rows=len(chunk)))
+        self._finish(acct, ops, unmatchedNano=str(_n(acct.get("unmatchedNano", "0")) - released))
+        return {"released": released, "remaining": len(candidates) - len(chunk)}
 
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)

@@ -171,6 +171,12 @@ class World:
         return self.ledger._capacity(self.acct())
 
 
+def release(w, request_id):
+    """What settlement does after a binding: release credited provisional holds until none remain."""
+    while w.ledger.release_credited_holds(w.settle, request_id=request_id)["remaining"]:
+        pass
+
+
 def intent(w, worker, item):
     return w.ledger.create_intent(worker, item_key=item)
 
@@ -1255,6 +1261,7 @@ def test_unmatched_published_charge_reduces_capacity_until_bound():       # step
     with pytest.raises(LedgerRefused, match="insufficient_capacity"):
         w.approve("a2", w.shots(11, "b"))                             # $16.50 no longer fits
     w.tag(i["attempt"], "req-X")                                     # the tag links the charge
+    release(w, "req-X")
     acct = w.acct()
     assert int(acct["unmatchedNano"]) == 0 and int(acct["postedNano"]) == 2 * USD
     assert w.capacity() == 16 * USD                                  # $20 - $2 posted - $2 reserve, no double count
@@ -1268,6 +1275,9 @@ def test_unmatched_charge_bound_by_the_send_result_moves_once():          # step
     i, _ = send(w, worker, "item:a1:000")
     w.bill("req-0", 1.00)                                            # billed before the response is recorded
     w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id="req-0")
+    assert int(w.acct()["unmatchedNano"]) == 1 * USD                  # kept until released: counted twice
+    release(w, "req-0")
+    release(w, "req-0")                                              # idempotent
     acct = w.acct()
     assert int(acct["unmatchedNano"]) == 0 and int(acct["postedNano"]) == 1 * USD
     assert int(w.row("item:a1:000")["holdNano"]) == int(0.5 * USD)
@@ -1424,6 +1434,7 @@ def test_billing_outcome_is_the_same_in_every_arrival_order():              # st
                 "M": _bill_row("req-X", "req-X:malformed", "2000000000")}
         for batch in plan:
             w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[rows[k] for k in batch])
+        release(w, "req-X")
         outcomes.add(json.dumps(_outcome(w)))
     assert len(outcomes) == 1, outcomes
     cap, unmatched, posted, hold, anomalies, provs, stopped = json.loads(outcomes.pop())
@@ -1476,3 +1487,59 @@ def test_oversized_invalid_evidence_has_a_bounded_identity_and_spares_valid_rows
     from azure.data.tables._serialize import _add_entity_properties
     for entity in w.table.rows.values():
         _add_entity_properties(dict(entity))
+
+
+
+# =========================================================================== step-1l review
+def test_manual_hold_is_never_released_by_another_requests_bill():        # step-1l High
+    w = World(balance_usd=30)
+    worker, (att0,) = submitted(w)                       # req-a1-0 bound to item a1
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch,
+                              rows=[_bill_row("req-a1-0", "anomaly:bad", int(1.0 * USD))])   # colliding key
+    w.approve("a2", w.shots(1, "z"))
+    i, _ = send(w, worker, "item:a2:000")
+    w.ledger.record_unknown(worker, attempt_key=i["attempt"])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[_bill_row("req-Q", "bad", "malformed")])
+    values = {"row": "bad", "requestId": "req-Q", "amountNano": str(2 * USD)}
+    w.ledger.resolve_bill_anomaly(w.api, w.token("resolveBillAnomaly", ["billanomaly:bad"], values),
+                                  row_key="bad", amount_nano=2 * USD)
+    held = int(w.acct()["unmatchedNano"])
+    w.tag(i["attempt"], "req-Q")                         # binds req-Q to item a2
+    release(w, "req-Q")
+    release(w, "req-a1-0")
+    assert int(w.acct()["unmatchedNano"]) == held        # the owner-entered $2 hold stays
+    assert w.ledger._rows("manualhold:")[0]["amountNano"] == str(2 * USD)
+
+
+def test_one_tag_with_many_bills_binds_then_releases_in_bounded_chunks():  # step-1l Medium
+    w = World(balance_usd=200)
+    att = _unknown_shot(w)
+    for k in range(0, 100, 20):
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[
+            _bill_row("req-M", f"req-M:{j:03d}", int(0.01 * USD)) for j in range(k, k + 20)])
+    assert int(w.acct()["unmatchedNano"]) == 1 * USD
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[_tag_row(w, att, "req-M")])   # one-row batch binds
+    assert json.loads(w.row("item:a1:000")["requests"]) == ["req-M"]
+    w.table.lose_ack_after = lambda ops: True             # lost reply on the first chunk
+    with pytest.raises(Exception):
+        w.ledger.release_credited_holds(w.settle, request_id="req-M")
+    first = w.ledger.release_credited_holds(w.settle, request_id="req-M")
+    assert first["remaining"] == 0                        # 90 were released by the lost-reply call
+    release(w, "req-M")
+    assert int(w.acct()["unmatchedNano"]) == 0
+    assert int(w.acct()["postedNano"]) == 1 * USD          # posted once, by the item's debit
+
+
+def test_release_requires_the_holds_exact_source_row_and_request():         # step-1l High
+    w = World(balance_usd=30)
+    worker, (att0,) = submitted(w)
+    w.bill("req-a1-0", 1.0)                                          # credited to item a1
+    # a hold whose key suffix and source point at that credited bill, but for another request
+    w.table.rows[(f"fal:{ACCOUNT}", "prov:req-a1-0:r1x")] = {
+        "PartitionKey": f"fal:{ACCOUNT}", "RowKey": "prov:req-a1-0:r1x", "requestId": "req-a1-0",
+        "sourceBill": "ev:bill:req-a1-0:r1", "amountNano": str(2 * USD)}
+    w.table.versions[(f"fal:{ACCOUNT}", "prov:req-a1-0:r1x")] = 1
+    acct = w.table.rows[(f"fal:{ACCOUNT}", "account")]
+    acct["unmatchedNano"] = str(int(acct["unmatchedNano"]) + 2 * USD)
+    release(w, "req-a1-0")
+    assert w.table.rows[(f"fal:{ACCOUNT}", "prov:req-a1-0:r1x")]["amountNano"] == str(2 * USD)
