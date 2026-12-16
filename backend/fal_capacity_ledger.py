@@ -1363,3 +1363,17 @@ class Ledger:
                             self._audit("sweep", caller, item=item_key, released=hold)],
                      exposureNano=str(_n(acct["exposureNano"]) - hold))
         return {"releasedNano": hold}
+
+
+def _capacity_view(ledger):
+    """Read-only account summary for the writer service's /v1/read/account (no command, no write)."""
+    acct = ledger.account_row()
+    cur, _ = ledger._state(acct)
+    return {
+        "capacityNano": str(ledger._capacity(cur)), "baselineSet": cur.get("baselineSet") is True,
+        "ready": ledger._ready(cur), "postedNano": cur["postedNano"], "exposureNano": cur["exposureNano"],
+        "unmatchedNano": cur.get("unmatchedNano", "0"), "reserveNano": str(ledger.reserve),
+        "admissionStopped": cur.get("admissionStopped") is True,
+        "dispatchStopped": cur.get("dispatchStopped") is True,
+        "stopVersion": int(cur.get("stopVersion", 0)), "collectorEpoch": int(cur.get("collectorEpoch", 0)),
+    }
