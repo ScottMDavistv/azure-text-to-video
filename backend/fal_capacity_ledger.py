@@ -239,6 +239,8 @@ class Ledger:
             gen = int(r["RowKey"].split("-g")[1])
             if gen <= last:
                 continue
+            if gen != last + 1:
+                changes["obsGap"] = True  # v5 review M5: a known gap is unready until a new epoch
             last = gen
             if r.get("ok") is not True or r.get("accountFp") != self.account or r.get("env") != self.env \
                     or r.get("currency") != "USD":
@@ -273,6 +275,8 @@ class Ledger:
         return acct, merged
 
     def _balance_fresh(self, acct):
+        if acct.get("obsGap") is True:
+            return False
         at = acct.get("lastObsReceivedAt")
         return at is not None and self.clock() - _utc(at) <= BALANCE_FRESH
 
@@ -301,7 +305,8 @@ class Ledger:
             raise LedgerRefused("lease_expired")
         if lease.get("holderRole") != "collector":
             raise LedgerRefused("lease_holder_invalid")
-        self._commit([self._upd(acct, collectorEpoch=epoch, lastObsGeneration=0),
+        # The existing providerLow is carried through; a new epoch starts a clean generation run.
+        self._commit([self._upd(acct, collectorEpoch=epoch, lastObsGeneration=0, obsGap=False),
                       self._audit("adoptCollectorEpoch", caller, epoch=epoch)])
 
     def apply_observations(self, caller):
@@ -324,6 +329,8 @@ class Ledger:
         (t1, b1), (t2, b2) = hist[-2], hist[-1]
         values = {"balanceNano": b2}
         uti = self._owner(caller, token, "quietPeriodStart", ["account"], values)
+        if cur.get("baselineSet") is True:
+            raise LedgerRefused("baseline_already_set")  # v5 review H1: one baseline for the pilot
         if _n(cur["exposureNano"]) != 0:
             raise LedgerRefused("exposure_open")
         if self._open_items() or self._lanes_held():
@@ -341,6 +348,10 @@ class Ledger:
                      self._audit("quietPeriodStart", caller, balanceNano=b, oldBaseline=cur["baselineNano"],
                                  oldPosted=cur["postedNano"], uti=token.uti)]
         self._commit(ops)
+
+    def _rows(self, prefix):
+        return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
+                if r["RowKey"].startswith(prefix)]
 
     def _items(self):
         return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
@@ -371,6 +382,8 @@ class Ledger:
     def resume(self, caller, token):
         acct = self.account_row()
         uti = self._owner(caller, token, "resume", ["account"], {})
+        if [r for r in self._items() if r["state"] == CONFLICT]:
+            raise LedgerRefused("conflict_unreconciled")
         self._commit(uti + [self._upd(acct, admissionStopped=False, dispatchStopped=False),
                             self._audit("resume", caller, uti=token.uti)])
 
@@ -403,17 +416,27 @@ class Ledger:
             raise LedgerRefused("approval_exists")
         if total > self._capacity(cur):
             raise LedgerRefused("insufficient_capacity")
+        gens = {}
+        for s in shots:
+            sid = s["logicalShotId"]
+            if sid in fresh_render:
+                taken = [int(r["RowKey"].rsplit(":", 1)[1]) for r in self._rows("gen:" + sid + ":")]
+                gens[sid] = max(taken, default=0) + 1
+            else:
+                gens[sid] = 0
         ops = uti + [self._upd(acct, **{**cur, "exposureNano": str(_n(cur["exposureNano"]) + total)}),
                      self._new("approval:" + approval_id, lane=lane, project=project, cutoff=cutoff,
                                state="active", maxChargeNano=str(total), ownerOid=token.oid,
                                freshRender=json.dumps(sorted(fresh_render)))]
+        ops += [self._new(f"gen:{sid}:{g}", approval=approval_id) for sid, g in gens.items() if g > 0]
         for i, (s, bound) in enumerate(zip(shots, bounds)):
             p = json.loads(cur["prices"])[s["shape"]]
             ops.append(self._new(f"item:{approval_id}:{i:03d}", approval=approval_id, lane=lane,
                                  logicalShotId=s["logicalShotId"], digest=s["digest"], shape=s["shape"],
                                  units=str(s["units"]), unit=p["unit"], unitPrice=p["unitPrice"],
                                  maxChargeNano=str(bound), holdNano=str(bound), appliedDebitNano="0",
-                                 state=ADMITTED, attempts=0, activeAttempt="", requestId=""))
+                                 state=ADMITTED, attempts=0, activeAttempt="", requestId="",
+                                 renderGen=gens[s["logicalShotId"]]))
         ops.append(self._audit("approve", caller, approval=approval_id, total=total, uti=token.uti))
         self._commit(ops)
         return {"approvalId": approval_id, "maxChargeNano": total}
@@ -457,14 +480,10 @@ class Ledger:
             raise LedgerRefused("lane_not_held")
         return row
 
-    def _shot_sent(self, logical_shot_id, approval):
-        fresh = json.loads(approval.get("freshRender", "[]"))
-        if logical_shot_id in fresh:
-            # a fresh render was approved for THIS approval: only earlier approvals' sends are excused
-            return [a for a in self._attempts() if a["logicalShotId"] == logical_shot_id
-                    and a["state"] in SENT_STATES and a["approval"] == approval["RowKey"].split(":", 1)[1]]
-        return [a for a in self._attempts() if a["logicalShotId"] == logical_shot_id
-                and a["state"] in SENT_STATES]
+    def _shot_guard(self, item):
+        """v5 review H3: one permanent create-only guard per (logical shot, render generation),
+        created atomically by the markSending that authorizes it."""
+        return f"shotsent:{item['logicalShotId']}:{int(item.get('renderGen', 0))}"
 
     def create_intent(self, caller, *, item_key):
         item = self._must(item_key, "item_missing")
@@ -481,7 +500,7 @@ class Ledger:
             active = self._must(item["activeAttempt"], "attempt_missing")
             if active["state"] != ABORTED:
                 raise LedgerRefused("attempt_open")
-        if self._shot_sent(item["logicalShotId"], approval):
+        if self._get(self._shot_guard(item)) is not None:
             raise LedgerRefused("shot_already_sent")
         if not self._balance_fresh(cur) or self._capacity(cur) < 0:
             raise LedgerRefused("insufficient_capacity")
@@ -526,6 +545,8 @@ class Ledger:
             reason = "approval_inactive"
         elif _utc(approval["cutoff"]) <= self.clock():
             reason = "cutoff_passed"
+        elif self._get(self._shot_guard(item)) is not None:
+            reason = "shot_already_sent"
         elif not compare_digest(str(payload_digest), item["digest"]):
             reason = "payload_mismatch"
         elif not self._balance_fresh(cur):
@@ -552,6 +573,7 @@ class Ledger:
         stored = {"state": SENDING, "authorizationIssued": True}
         self._commit([self._upd(acct, **cur),
                       self._upd(att, state=SENDING, sendingAt=_iso(self.clock())),
+                      self._new(self._shot_guard(item), attempt=attempt_key, approval=item["approval"]),
                       self._cmd(command_id, caller, h, stored, "markSending"),
                       self._audit("markSending", caller, attempt=attempt_key)])
         return {**stored, "authorization": {"attempt": attempt_key, "executionId": caller.execution_id,
@@ -684,28 +706,40 @@ class Ledger:
         return {"postedDeltaNano": delta, "latched": latch}
 
     def adopt_request_id(self, caller, *, attempt_key, request_ids):
-        """§4.6 / P2: request IDs found by the complete tagged lookup for this attempt's token."""
+        """§4.6 / P2 / v5 review M4: every distinct request ID found under this attempt's tag is
+        accounted for. More than one -> conflict: one full maximum held (or posted, once the item
+        is closed) per distinct ID, both stops latched, resume refused until reconciled."""
         self._role(caller, ROLE_SETTLE)
         att = self._must(attempt_key, "attempt_missing")
         item = self._must(att["item"], "item_missing")
-        ids = sorted(set(request_ids))
-        bound = att.get("requestId") or ""
+        known = set(json.loads(item.get("conflictIds", "[]")))
+        if att.get("requestId"):
+            known.add(att["requestId"])
+        ids = known | set(request_ids)
+        if not request_ids or ids == known and len(ids) <= 1 and att.get("requestId"):
+            return {"state": item["state"]}
         acct = self.account_row()
-        if (len(ids) > 1) or (bound and ids and ids != [bound]):
-            hold = _n(item["holdNano"])
-            restore = _n(item["maxChargeNano"])
-            self._commit([self._upd(item, state=CONFLICT, holdNano=str(max(hold, restore))),
-                          self._upd(acct, exposureNano=str(_n(acct["exposureNano"]) - hold + max(hold, restore)),
-                                    admissionStopped=True, dispatchStopped=True),
-                          self._audit("adoptRequestId", caller, attempt=attempt_key, conflict=ids)])
-            return {"state": CONFLICT}
-        if not ids or bound:
-            return {"state": att["state"]}
-        rid = ids[0]
-        self._commit([self._upd(att, requestId=rid), self._upd(item, requestId=rid),
-                      self._new("reqbind:" + rid, item=att["item"], attempt=attempt_key),
-                      self._audit("adoptRequestId", caller, attempt=attempt_key, request=rid)])
-        return {"state": att["state"], "requestId": rid}
+        max_charge = _n(item["maxChargeNano"])
+        if len(ids) == 1 and not att.get("requestId"):
+            rid = next(iter(ids))
+            self._commit([self._upd(att, requestId=rid), self._upd(item, requestId=rid),
+                          self._new("reqbind:" + rid, item=att["item"], attempt=attempt_key),
+                          self._audit("adoptRequestId", caller, attempt=attempt_key, request=rid)])
+            return {"state": att["state"], "requestId": rid}
+        need = max_charge * len(ids)
+        hold, applied = _n(item["holdNano"]), _n(item["appliedDebitNano"])
+        acct_changes = {"admissionStopped": True, "dispatchStopped": True}
+        if item["state"] in (FINAL, UNRESOLVED):
+            extra = max(need - applied, 0)
+            acct_changes["postedNano"] = str(_n(acct["postedNano"]) + extra)
+            item_changes = {"appliedDebitNano": str(applied + extra), "conflictIds": json.dumps(sorted(ids))}
+        else:
+            new_hold = max(need - applied, hold)
+            acct_changes["exposureNano"] = str(_n(acct["exposureNano"]) - hold + new_hold)
+            item_changes = {"state": CONFLICT, "holdNano": str(new_hold), "conflictIds": json.dumps(sorted(ids))}
+        self._commit([self._upd(item, **item_changes), self._upd(acct, **acct_changes),
+                      self._audit("adoptRequestId", caller, attempt=attempt_key, conflict=sorted(ids))])
+        return {"state": item_changes.get("state", item["state"]), "requests": sorted(ids)}
 
     def reconcile_job(self, caller, token, *, approval_id, amounts):
         """P2: owner reconciliation of a finished job. ``amounts``: {request_id: nano} as the Fal
@@ -714,6 +748,8 @@ class Ledger:
         items = sorted((r for r in self._items() if r["approval"] == approval_id), key=lambda r: r["RowKey"])
         values = {"amounts": {k: str(v) for k, v in sorted(amounts.items())}}
         uti = self._owner(caller, token, "reconcileJob", ["approval:" + approval_id], values)
+        if approval["state"] == "reconciled":
+            return {"state": "reconciled"}  # whole-job idempotent
         attempts = [a for a in self._attempts() if a["approval"] == approval_id]
         if [a for a in attempts if a["state"] in (CREATED, SENDING)]:
             raise LedgerRefused("job_still_running")
@@ -725,12 +761,15 @@ class Ledger:
                 continue
             sent = [a for a in attempts if a["item"] == item["RowKey"] and a["state"] in SENT_STATES]
             hold, applied = _n(item["holdNano"]), _n(item["appliedDebitNano"])
+            requests = max(1, len(json.loads(item.get("conflictIds", "[]"))))
             if not sent:
                 state, charge = RELEASED, applied
-            elif item.get("requestId") and item["requestId"] in amounts and item["state"] != CONFLICT:
-                state, charge = FINAL, max(applied, int(amounts[item["requestId"]]))
             else:
-                state, charge = UNRESOLVED, max(applied, _n(item["maxChargeNano"]))
+                # v5 review H2: no dashboard screen is taken as final-charge evidence in the pilot.
+                # Every sent item consumes its full approved maximum (per distinct request) as an
+                # internal capacity debit; the owner's amount is recorded for the audit only.
+                state = FINAL if item.get("requestId") and item["state"] != CONFLICT else UNRESOLVED
+                charge = max(applied, _n(item["maxChargeNano"]) * requests)
             posted += charge - applied
             exposure -= hold
             ops.append(self._upd(item, state=state, holdNano="0", appliedDebitNano=str(charge)))

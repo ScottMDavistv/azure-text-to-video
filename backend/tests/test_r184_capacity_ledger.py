@@ -329,52 +329,6 @@ def test_partial_billing_never_frees_more_than_the_debit():      # proofs 9, 31 
     assert acct["dispatchStopped"] is True                          # 1.60 > 1.50 bound: P4 latch
 
 
-def test_reconcile_job_request_bound_and_lost_id_charged_in_full():  # proofs 32 / P2
-    w = World(balance_usd=30)
-    worker, atts = _submitted(w, n=2)
-    w.approve("a2", w.shots(1, "lost"))
-    att = w.ledger.create_intent(worker, item_key="item:a2:000")["attempt"]
-    w.ledger.mark_sending(worker, attempt_key=att, command_id="cx", payload_digest=f"{0:064x}")
-    w.ledger.record_unknown(worker, attempt_key=att)
-    amounts = {"req-0": int(1.5 * USD), "req-1": 0}
-    tok = w.token("reconcileJob", ["approval:a1"], {"amounts": {k: str(v) for k, v in sorted(amounts.items())}})
-    w.ledger.reconcile_job(w.api, tok, approval_id="a1", amounts=amounts)
-    assert int(w.acct()["postedNano"]) == int(1.5 * USD)
-    tok = w.token("reconcileJob", ["approval:a2"], {"amounts": {}})
-    w.ledger.reconcile_job(w.api, tok, approval_id="a2", amounts={})
-    row = w.table.rows[(f"fal:{ACCOUNT}", "item:a2:000")]
-    assert row["state"] == UNRESOLVED and int(row["appliedDebitNano"]) == int(1.5 * USD)
-    assert int(w.acct()["postedNano"]) == 3 * USD and int(w.acct()["exposureNano"]) == 0
-    # a later tagged row for the lost attempt never lowers what was posted
-    w.ledger.adopt_request_id(w.settle, attempt_key=att, request_ids=["req-late"])
-    w.bill("req-late", 1.0)
-    assert w.ledger.post_debit(w.settle, item_key="item:a2:000",
-                               endpoint="wan/v2.6/text-to-video")["postedDeltaNano"] == 0
-
-
-def test_late_charge_after_reconcile_latches_both_stops():      # proofs 15, 27 / P4
-    w = World()
-    _submitted(w)
-    tok = w.token("reconcileJob", ["approval:a1"], {"amounts": {"req-0": "0"}})
-    w.ledger.reconcile_job(w.api, tok, approval_id="a1", amounts={"req-0": 0})
-    w.bill("req-0", 1.0)
-    res = w.ledger.post_debit(w.settle, item_key="item:a1:000", endpoint="wan/v2.6/text-to-video")
-    assert res["latched"] is True
-    assert w.acct()["admissionStopped"] is True and w.acct()["dispatchStopped"] is True
-
-
-def test_tag_conflict_restores_hold_and_stops():                # proof 33
-    w = World()
-    w.approve("a1", w.shots(1))
-    worker = w.worker()
-    att, _ = send_one(w, worker, "item:a1:000")
-    w.ledger.record_unknown(worker, attempt_key=att)
-    w.ledger.adopt_request_id(w.settle, attempt_key=att, request_ids=["req-A"])
-    res = w.ledger.adopt_request_id(w.settle, attempt_key=att, request_ids=["req-B"])
-    assert res["state"] == CONFLICT and w.acct()["dispatchStopped"] is True
-    assert int(w.table.rows[(f"fal:{ACCOUNT}", "item:a1:000")]["holdNano"]) == int(1.5 * USD)
-
-
 def test_request_cannot_settle_two_holds():
     w = World()
     worker, (att,) = _submitted(w)
@@ -386,20 +340,6 @@ def test_request_cannot_settle_two_holds():
 
 
 # --------------------------------------------------------------------------- top-ups (P3) and sweep
-def test_topup_only_by_quiet_restart_with_zero_exposure():       # proof 34
-    w = World()
-    w.approve("a1", w.shots(1))
-    w.observe(30)
-    w.clock.step(minutes=6)
-    w.observe(30)
-    with pytest.raises(LedgerRefused, match="exposure_open|work_open"):
-        w.quiet_start()
-    w.ledger.cancel(w.api, approval_id="a1")
-    w.ledger.sweep(w.settle, item_key="item:a1:000")
-    w.quiet_start()
-    assert int(w.acct()["baselineNano"]) == 30 * USD and w.capacity() == 28 * USD
-
-
 def test_sweep_only_cancelled_or_expired_and_never_sent():        # proofs 11, 2
     w = World()
     w.approve("a1", w.shots(2))
@@ -429,3 +369,115 @@ def test_higher_reading_never_adds_capacity():                      # proofs 1, 
     w.observe(50)
     w.ledger.apply_observations(w.settle)
     assert w.capacity() == 18 * USD
+
+
+# --------------------------------------------------------------------------- v5 review fixes
+def test_reconcile_consumes_full_maximum_for_every_sent_item():   # v5 review H2, proof 32
+    w = World(balance_usd=30)
+    worker, atts = _submitted(w, n=2)
+    w.approve("a2", w.shots(1, "lost"))
+    att = w.ledger.create_intent(worker, item_key="item:a2:000")["attempt"]
+    w.ledger.mark_sending(worker, attempt_key=att, command_id="cx", payload_digest=f"{0:064x}")
+    w.ledger.record_unknown(worker, attempt_key=att)
+    amounts = {"req-0": int(1.2 * USD), "req-1": 0}      # "failed, no charge" is not final evidence
+    tok = w.token("reconcileJob", ["approval:a1"], {"amounts": {k: str(v) for k, v in sorted(amounts.items())}})
+    w.ledger.reconcile_job(w.api, tok, approval_id="a1", amounts=amounts)
+    assert int(w.acct()["postedNano"]) == 3 * USD
+    again = w.token("reconcileJob", ["approval:a1"], {"amounts": {k: str(v) for k, v in sorted(amounts.items())}})
+    assert w.ledger.reconcile_job(w.api, again, approval_id="a1", amounts=amounts) == {"state": "reconciled"}
+    tok = w.token("reconcileJob", ["approval:a2"], {"amounts": {}})
+    w.ledger.reconcile_job(w.api, tok, approval_id="a2", amounts={})
+    row = w.table.rows[(f"fal:{ACCOUNT}", "item:a2:000")]
+    assert row["state"] == UNRESOLVED and int(row["appliedDebitNano"]) == int(1.5 * USD)
+    assert int(w.acct()["postedNano"]) == int(4.5 * USD) and int(w.acct()["exposureNano"]) == 0
+
+
+def test_charge_above_maximum_after_reconcile_latches_both_stops():   # proofs 15, 27 / P4
+    w = World()
+    _submitted(w)
+    tok = w.token("reconcileJob", ["approval:a1"], {"amounts": {"req-0": "0"}})
+    w.ledger.reconcile_job(w.api, tok, approval_id="a1", amounts={"req-0": 0})
+    w.bill("req-0", 1.0)
+    assert w.ledger.post_debit(w.settle, item_key="item:a1:000",
+                               endpoint="wan/v2.6/text-to-video")["postedDeltaNano"] == 0
+    w.bill("req-0", 1.0, row="r2")                         # union 2.00 > 1.50 maximum
+    res = w.ledger.post_debit(w.settle, item_key="item:a1:000", endpoint="wan/v2.6/text-to-video")
+    assert res["latched"] is True and res["postedDeltaNano"] == int(0.5 * USD)
+    assert w.acct()["admissionStopped"] is True and w.acct()["dispatchStopped"] is True
+
+
+def test_tag_conflict_holds_one_maximum_per_request_and_blocks_resume():   # v5 review M4, proof 33
+    w = World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    att, _ = send_one(w, worker, "item:a1:000")
+    w.ledger.record_unknown(worker, attempt_key=att)
+    w.ledger.adopt_request_id(w.settle, attempt_key=att, request_ids=["req-A"])
+    res = w.ledger.adopt_request_id(w.settle, attempt_key=att, request_ids=["req-B"])
+    assert res["state"] == CONFLICT and w.acct()["dispatchStopped"] is True
+    assert int(w.table.rows[(f"fal:{ACCOUNT}", "item:a1:000")]["holdNano"]) == 3 * USD
+    with pytest.raises(LedgerRefused, match="conflict_unreconciled"):
+        w.ledger.resume(w.api, w.token("resume", ["account"], {}))
+    tok = w.token("reconcileJob", ["approval:a1"], {"amounts": {}})
+    w.ledger.reconcile_job(w.api, tok, approval_id="a1", amounts={})
+    assert int(w.acct()["postedNano"]) == 3 * USD and int(w.acct()["exposureNano"]) == 0
+
+
+def test_new_request_id_after_reconcile_posts_another_maximum():   # v5 review M4
+    w = World()
+    worker, (att,) = _submitted(w)
+    tok = w.token("reconcileJob", ["approval:a1"], {"amounts": {}})
+    w.ledger.reconcile_job(w.api, tok, approval_id="a1", amounts={})
+    w.ledger.adopt_request_id(w.settle, attempt_key=att, request_ids=["req-0", "req-late"])
+    assert int(w.acct()["postedNano"]) == 3 * USD and w.acct()["dispatchStopped"] is True
+
+
+def test_single_baseline_for_the_pilot():                     # v5 review H1, proof 34
+    w = World()
+    worker, _ = _submitted(w)
+    tok = w.token("reconcileJob", ["approval:a1"], {"amounts": {}})
+    w.ledger.reconcile_job(w.api, tok, approval_id="a1", amounts={})
+    w.ledger.release_lane(worker, lane="long-video")
+    w.observe(30)                                         # a top-up shows; the $1.50 may be missing
+    w.clock.step(minutes=6)
+    w.observe(30)
+    with pytest.raises(LedgerRefused, match="baseline_already_set"):
+        w.quiet_start()
+    assert w.capacity() == int(16.5 * USD)                # 20 - 1.50 - 2: the top-up adds nothing
+
+
+def test_two_prepared_attempts_cannot_both_send_one_shot():    # v5 review H3
+    w = World(balance_usd=40)
+    w.approve("a1", w.shots(1))
+    w.approve("a2", w.shots(1))                           # ordinary requote: same logical shot
+    worker = w.worker()
+    a1 = w.ledger.create_intent(worker, item_key="item:a1:000")["attempt"]
+    a2 = w.ledger.create_intent(worker, item_key="item:a2:000")["attempt"]
+    r1 = w.ledger.mark_sending(worker, attempt_key=a1, command_id="m1", payload_digest=f"{0:064x}")
+    r2 = w.ledger.mark_sending(worker, attempt_key=a2, command_id="m2", payload_digest=f"{0:064x}")
+    assert r1["state"] == SENDING and r2 == {"state": ABORTED, "reason": "shot_already_sent"}
+
+
+def test_fresh_render_generation_is_minted_once():
+    w = World(balance_usd=40)
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    send_one(w, worker, "item:a1:000")
+    w.approve("a2", w.shots(1), fresh=("shot-0",))
+    with pytest.raises(LedgerConflict):                    # a generation row is create-only
+        w.ledger._commit([w.ledger._new("gen:shot-0:1", approval="dup")])
+    att = w.ledger.create_intent(worker, item_key="item:a2:000")["attempt"]
+    res = w.ledger.mark_sending(worker, attempt_key=att, command_id="m2", payload_digest=f"{0:064x}")
+    assert res["state"] == SENDING
+
+
+def test_observation_gap_is_unready_until_new_epoch():        # v5 review M5, proof 35
+    w = World()
+    w.observe(20, gen=w.gen + 2)                          # generation skipped
+    w.ledger.apply_observations(w.settle)
+    with pytest.raises(LedgerRefused, match="balance_stale"):
+        w.approve("a1", w.shots(1))
+    w.ledger.adopt_collector_epoch(w.settle, {"epoch": 2, "holderRole": "collector",
+                                              "expiresAt": (w.clock() + timedelta(minutes=5)).isoformat()})
+    w.observe(20, epoch=2, gen=1)
+    assert w.approve("a1", w.shots(1))["maxChargeNano"] == int(1.5 * USD)
