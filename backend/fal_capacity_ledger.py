@@ -67,8 +67,21 @@ ROLE_DISPATCH = {"one-clip": "Ledger.DispatchOneClip", "long-video": "Ledger.Dis
 ROLE_SETTLE = "Ledger.Settle"
 ROLE_COLLECT = "Ledger.Collect"
 EVIDENCE_KINDS = ("obs", "bill", "tag", "quiet")
-# Step-1h M4: worst case per published row is one evidence create, one item update and one
-# request-binding create (3 ops), plus the account update and one audit row: 3 x 20 + 2 = 62,
+# Step-1i M3: the exact field set of each evidence kind (besides "kind" and "key"); ``object``
+# means any JSON value (billing amounts are validated later and quarantined as anomalies).
+EVIDENCE_SCHEMA = {
+    "obs": {"gen": int, "ok": bool, "accountFp": str, "env": str, "currency": str, "balanceNano": str,
+            "receivedAt": str, "prices": str},
+    "bill": {"request_id": str, "accountFp": str, "env": str, "endpoint_id": str,
+             "cost_estimate_nano_usd": object},
+    "tag": {"token": str, "request_id": str, "accountFp": str, "env": str, "endpoint_id": str,
+            "readComplete": bool, "timestamp": str},
+    "quiet": {"accountFp": str, "env": str, "complete": bool, "requestCount": int, "windowStart": str,
+              "windowEnd": str},
+}
+# Step-1h M4 / step-1i H1: worst case per published row is one evidence create, one item update,
+# one request-binding create and one unmatched-charge row update (4 ops), plus the account update
+# and one audit row: 4 x 20 + 2 = 82,
 # inside the 100-operation entity-group limit. The collector publishes at most 20 rows per batch;
 # a refused batch changes nothing, and the collector retries it in smaller chunks in order
 # without ever skipping past it (evidence keys are create-only, so a retry is idempotent).
@@ -366,9 +379,11 @@ class Ledger:
         return self._begin()
 
     def _capacity(self, acct):
+        """Step-1i H1: published charges not yet matched to a shot (``unmatchedNano``) count against
+        capacity as a provisional debit until a binding moves them into the item."""
         baseline, posted = _n(acct["baselineNano"]), _n(acct["postedNano"])
         ceiling = min(baseline - posted, _n(acct["providerLowNano"]))
-        return ceiling - _n(acct["exposureNano"]) - self.reserve
+        return ceiling - _n(acct["exposureNano"]) - _n(acct.get("unmatchedNano", "0")) - self.reserve
 
     def _fold(self, acct, staged=()):
         """P6/P13: fold every unapplied observation of the ledger's collector epoch in generation
@@ -468,7 +483,7 @@ class Ledger:
     def init_account(self):
         self.t.submit_transaction([self._new(
             "account", seq=0, baselineNano="0", postedNano="0", exposureNano="0", providerLowNano="0",
-            legacyHoldNano="0", baselineSet=False, collectorEpoch=0, lastObsGeneration=0, lastObsEpoch=0,
+            legacyHoldNano="0", unmatchedNano="0", baselineSet=False, collectorEpoch=0, lastObsGeneration=0, lastObsEpoch=0,
             lastObsReceivedAt="", obsGap=False, prices="{}", balanceHistory="[]",
             admissionStopped=False, dispatchStopped=False)], retry_total=0)
 
@@ -498,25 +513,33 @@ class Ledger:
             raise LedgerRefused("epoch_stale")
         if not 1 <= len(rows) <= MAX_EVIDENCE_ROWS:
             raise LedgerRefused("evidence_batch_size")
-        staged, keys, faults = [], set(), []
+        staged, keys, faults, incoming = [], set(), [], {}
         for r in rows:
-            kind, key = r.get("kind"), r.get("key")
-            if kind not in EVIDENCE_KINDS or not isinstance(key, str) or not key or len(key) > 200 \
-                    or (kind, key) in keys:
+            if not isinstance(r, dict):
                 raise LedgerRefused("evidence_invalid")
-            if kind == "obs":
-                gen = r.get("gen")
-                # step-1h High 3: one canonical key per (epoch, generation)
-                if type(gen) is not int or gen <= 0 or key != f"e{int(epoch):010d}-g{gen:012d}":
-                    raise LedgerRefused("evidence_invalid")
+            kind, key = r.get("kind"), r.get("key")
+            if kind not in EVIDENCE_KINDS or not isinstance(key, str) or not key or len(key) > 200:
+                raise LedgerRefused("evidence_invalid")
+            schema = EVIDENCE_SCHEMA[kind]
+            if set(r) != set(schema) | {"kind", "key"} or any(
+                    t is not object and type(r[f]) is not t for f, t in schema.items()):
+                raise LedgerRefused("evidence_invalid")   # step-1i M3: exact field set and types
+            if kind == "obs" and (r["gen"] <= 0 or key != f"e{int(epoch):010d}-g{r['gen']:012d}"):
+                raise LedgerRefused("evidence_invalid")   # step-1h H3: one canonical key per generation
+            canon = self._canon(kind, r)
+            if (kind, key) in incoming:
+                # step-1i H2: a repeated key within this batch: coalesce exact copies, fault conflicts
+                if incoming[(kind, key)] != canon:
+                    faults.append(f"ev:{kind}:{key}")
+                continue
+            incoming[(kind, key)] = canon
             keys.add((kind, key))
             row = {**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch)}
             existing = self._get(row["RowKey"])
             if existing is not None:
-                same = all(existing.get(k) == v for k, v in row.items() if k != "RowKey")
-                if not same:
+                if self._canon(kind, existing) != canon:
                     faults.append(row["RowKey"])   # conflicting content for recorded evidence
-                continue                           # an exact replay is idempotent
+                continue                           # an exact replay (any epoch for bill/tag/quiet)
             staged.append(row)
         if faults:
             # Step-1h High 3: conflicting evidence is a fault that blocks admission and dispatch.
@@ -546,6 +569,25 @@ class Ledger:
             working.update(changes)
             if event:
                 working["safetyEvent"] = True
+        # Step-1i H1: billing rows for requests not bound to any shot are a provisional debit now.
+        unmatched = {}
+        for r in staged:
+            cost = r.get("cost_estimate_nano_usd")
+            if r["kind"] != "bill" or type(cost) is not int or cost < 0 \
+                    or r.get("accountFp") != self.account or r.get("env") != self.env:
+                continue
+            rid = r["request_id"]
+            if rid in batch_binds or self._get("reqbind:" + rid) is not None:
+                continue
+            unmatched[rid] = unmatched.get(rid, 0) + cost
+        for rid, amount in sorted(unmatched.items()):
+            row = self._get("unmatched:" + rid)
+            if row is None:
+                ops.append(self._new("unmatched:" + rid, amountNano=str(amount)))
+            else:
+                ops.append(self._upd(row, amountNano=str(_n(row["amountNano"]) + amount)))
+        if unmatched:
+            working["unmatchedNano"] = str(_n(working.get("unmatchedNano", "0")) + sum(unmatched.values()))
         ops.append(self._audit("publishEvidence", caller, epoch=int(epoch),
                                rows=sorted(f"{k}:{v}" for k, v in keys)))
         event = working.pop("safetyEvent", False) is True
@@ -555,6 +597,15 @@ class Ledger:
             account_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
         self._finish(acct, ops, **account_changes)
         return {"recorded": len(staged), "faults": []}
+
+    @staticmethod
+    def _canon(kind, row):
+        """Step-1i M3/M4: the content identity of an evidence row: its schema fields only, with exact
+        values and types. The writer-added epoch is excluded for stable provider rows (bill, tag,
+        quiet), so a restarted collector replaying the same row is idempotent; an observation's
+        epoch is part of its key."""
+        return json.dumps({f: [type(row.get(f)).__name__, row.get(f)] for f in EVIDENCE_SCHEMA[kind]},
+                          sort_keys=True, default=str)
 
     def _affected_items(self, staged):
         """Sent items whose billing or tag evidence is in this batch."""
@@ -1107,6 +1158,7 @@ class Ledger:
         new = [r for r in sorted(set(request_ids)) if r not in known and r not in rejected]
         conflict = item.get("conflict") is True
         changed = False
+        released = 0
         batch_binds = {} if batch_binds is None else batch_binds
         for rid in new:
             bound = self._get("reqbind:" + rid)
@@ -1119,6 +1171,10 @@ class Ledger:
             if owner is None:
                 ops = list(ops) + [self._new("reqbind:" + rid, item=item["RowKey"], attempt=att["RowKey"])]
                 batch_binds[rid] = item["RowKey"]
+                pending = self._get("unmatched:" + rid)
+                if pending is not None and _n(pending["amountNano"]) > 0:
+                    released += _n(pending["amountNano"])
+                    ops = list(ops) + [self._upd(pending, amountNano="0", boundTo=item["RowKey"])]
             known.append(rid)
             changed = True
         if len(known) > 1:
@@ -1129,7 +1185,11 @@ class Ledger:
             changes["conflictVersion"] = int(item.get("conflictVersion", 0)) + 1
         if len(known) == 1 and not item.get("requestId"):
             changes["requestId"] = known[0]
-        return self._settle_item(acct, item, ops, changes, staged=staged)
+        ops, acct_changes = self._settle_item(acct, item, ops, changes, staged=staged)
+        if released:
+            # the provisional debit moves into the item's own debit in this same transaction
+            acct_changes["unmatchedNano"] = str(_n(acct.get("unmatchedNano", "0")) - released)
+        return ops, acct_changes
 
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)

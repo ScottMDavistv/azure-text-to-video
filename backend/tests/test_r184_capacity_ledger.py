@@ -1239,3 +1239,83 @@ def test_evidence_batches_stay_inside_the_transaction_budget():             # st
     assert all(json.loads(w.row(f"item:a1:{k:03d}")["requests"]) == [f"r{k}"] for k in range(20))
     with pytest.raises(LedgerRefused, match="evidence_batch_size"):
         w.publish(*[tag_row(atts[0], f"extra{k}") for k in range(21)])
+
+
+# =========================================================================== step-1i review
+def test_unmatched_published_charge_reduces_capacity_until_bound():       # step-1i H1
+    w = World(balance_usd=20)
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i, _ = send(w, worker, "item:a1:000")
+    w.ledger.record_unknown(worker, attempt_key=i["attempt"])        # $1.50 held, outcome unknown
+    assert w.capacity() == int(16.5 * USD)
+    w.bill("req-X", 2.00)                                            # regular feed, not yet tagged
+    assert w.capacity() == int(14.5 * USD)                           # provisional debit, conservative
+    with pytest.raises(LedgerRefused, match="insufficient_capacity"):
+        w.approve("a2", w.shots(11, "b"))                             # $16.50 no longer fits
+    w.tag(i["attempt"], "req-X")                                     # the tag links the charge
+    acct = w.acct()
+    assert int(acct["unmatchedNano"]) == 0 and int(acct["postedNano"]) == 2 * USD
+    assert w.capacity() == 16 * USD                                  # $20 - $2 posted - $2 reserve, no double count
+    assert acct["dispatchStopped"] is True                           # over the $1.50 maximum
+
+
+def test_unmatched_charge_bound_by_the_send_result_moves_once():          # step-1i H1
+    w = World(balance_usd=20)
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i, _ = send(w, worker, "item:a1:000")
+    w.bill("req-0", 1.00)                                            # billed before the response is recorded
+    w.ledger.record_send_result(worker, attempt_key=i["attempt"], request_id="req-0")
+    acct = w.acct()
+    assert int(acct["unmatchedNano"]) == 0 and int(acct["postedNano"]) == 1 * USD
+    assert int(w.row("item:a1:000")["holdNano"]) == int(0.5 * USD)
+
+
+def test_conflicting_copies_in_one_batch_latch_a_fault():                  # step-1i H2
+    w = World(balance_usd=20)
+    a = w.obs_row(str(20 * USD), "{}")
+    b = dict(a, balanceNano=str(5 * USD))                            # same canonical key, $5
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[a, b])
+    acct = w.acct()
+    assert acct["dispatchStopped"] is True and acct["obsGap"] is True
+    with pytest.raises(LedgerRefused):
+        w.approve("a1", w.shots(4))
+
+
+def test_exact_copies_in_one_batch_coalesce():
+    w = World(balance_usd=20)
+    a = w.obs_row(str(20 * USD), "{}")
+    assert w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[a, dict(a)])["recorded"] == 1
+    assert w.acct()["dispatchStopped"] is False
+
+
+def test_incomplete_or_extra_field_copies_are_refused():                   # step-1i M3
+    w = World(balance_usd=20)
+    w.bill("req-1", 0.50)
+    incomplete = {"kind": "bill", "key": "req-1:r1", "request_id": "req-1", "accountFp": ACCOUNT, "env": ENV,
+                  "endpoint_id": ENDPOINT}                            # amount omitted
+    with pytest.raises(LedgerRefused, match="evidence_invalid"):
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[incomplete])
+    extra = dict(incomplete, cost_estimate_nano_usd=int(0.5 * USD), note="x")
+    with pytest.raises(LedgerRefused, match="evidence_invalid"):
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[extra])
+    wrong_type = dict(incomplete, cost_estimate_nano_usd=int(0.5 * USD), accountFp=7)
+    with pytest.raises(LedgerRefused, match="evidence_invalid"):
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[wrong_type])
+    typed_copy = dict(incomplete, cost_estimate_nano_usd=str(int(0.5 * USD)))   # same value, other type
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[typed_copy])
+    assert w.acct()["dispatchStopped"] is True                       # a conflicting copy, not a replay
+
+
+def test_bill_replayed_after_collector_restart_is_idempotent():            # step-1i M4
+    w = World(balance_usd=20)
+    w.bill("req-1", 0.50)
+    version = int(w.acct().get("stopVersion", 0))
+    w.new_epoch()
+    w.observe(20)
+    w.bill("req-1", 0.50)                                            # overlapping lookback, next epoch
+    acct = w.acct()
+    assert acct["dispatchStopped"] is False and acct["obsGap"] is False
+    assert int(acct.get("stopVersion", 0)) == version
+    assert int(acct["unmatchedNano"]) == int(0.5 * USD)               # counted once
