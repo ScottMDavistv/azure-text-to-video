@@ -1306,6 +1306,23 @@ class Ledger:
                 out.add(rid)
         return sorted(out)
 
+    def pending_expiry_work(self, caller):
+        """Step-2e review: the restart-safe discovery of abandoned sends. Read-only. Every attempt
+        still in ``sending`` whose sender no longer holds a live lease on its lane (the lane's
+        execution differs, or the lease has ended): exactly the attempts ``expire_sending`` will
+        accept. Settlement calls it on every start and tick and expires each one, so a worker that
+        disappears mid-send never leaves its lane blocked (lane_inflight) or its outcome open."""
+        self._role(caller, ROLE_SETTLE)
+        now, out = self.clock(), []
+        for att in self._rows("attempt:"):
+            if att.get("state") != SENDING:
+                continue
+            lane = self._get("lane:" + att["lane"]) or {}
+            if not (lane.get("executionId") == att["executionId"] and lane.get("expiresAt")
+                    and _utc(lane["expiresAt"]) > now):
+                out.append(att["RowKey"])
+        return sorted(out)
+
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
         rows = self._evidence("tag") if rows is None else rows

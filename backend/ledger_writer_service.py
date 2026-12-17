@@ -380,6 +380,7 @@ COMMANDS = {
     "expire_sending": ((ROLE_SETTLE,), False, {"attempt_key": S}, {}, False),
     "release_credited_holds": ((ROLE_SETTLE,), False, {"request_id": S}, {}, False),
     "pending_release_work": ((ROLE_SETTLE,), False, {}, {}, False),
+    "pending_expiry_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "sweep": ((ROLE_SETTLE,), False, {"item_key": S}, {}, False),
     # collector
     "collector_start": ((ROLE_COLLECT,), False, {}, {}, False),

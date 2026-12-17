@@ -112,7 +112,11 @@ Types:
 ### `record_cutover`
 - roles: Api. owner: **yes**. args: `{legacy_exposure_nano: nano, inventory_digest: str, inventory_complete: bool}`.
 - refusals: `cutover_recorded`, `legacy_exposure_unknown`.
-- unknown outcome: read `account`. Committed if and only if `cutover.inventoryDigest` equals the digest sent. If `cutover` is null, get a fresh confirmation.
+- unknown outcome: read `account`. Committed if and only if **both** of these hold:
+  - `cutover.inventoryDigest` equals the digest sent;
+  - `cutover.legacyExposureNano` (a decimal string) equals `str(legacy_exposure_nano)` exactly.
+
+  If `cutover` is null, get a fresh confirmation. If a cutover exists but either field differs, it is **not** a receipt. It is an existing cutover that the owner must reconcile, and the client never retries over it.
 
 ### `quiet_period_start`
 - roles: Api. owner: **yes**. args: `{}`.
@@ -201,6 +205,12 @@ Types:
 - result: `{released, remaining}`.
 - unknown outcome: retry (idempotent; exact-key releases). The settlement tick's report (`repliedReleasedNano`, `replyLost`, `complete`, `remaining`) is progress, not a receipt.
 
+### `pending_expiry_work`
+- roles: Settle. owner: no. args: `{}`.
+- result: `[attempt_key]`: every attempt still in `sending` whose sender no longer holds a live lease on its lane. These are exactly the attempts `expire_sending` will accept. The list is built from durable ledger rows alone, so a restarted settlement client needs no saved key.
+- unknown outcome: retry (read-only).
+- The scheduled settlement tick (`ledger_settlement.settlement_tick`) calls this first on every start and every tick, then `expire_sending` for each attempt, then the release work. In the tick's report, `expired` is a committed 200. `settled` means 422 `attempt_not_sending`: the attempt has left `sending`, but that refusal is not a receipt, and the next discovery pass shows whether the attempt is still pending. `lane_still_held` is re-checked on the next tick. A 409 or 503 `outcome_unknown` / `storage_unavailable` is retried (`expire_sending` only ever moves `sending` to `unknown`), and anything else halts the tick.
+
 ### `pending_release_work`
 - roles: Settle. owner: no. args: `{}`.
 - result: `[request_id]`.
@@ -219,11 +229,18 @@ Types:
 
 ### `publish_evidence`
 - roles: Collect. owner: no. args: `{epoch: nano, rows: [object ×1..MAX_EVIDENCE_ROWS]}`. Each row is validated by the ledger against `EVIDENCE_SCHEMA`.
-- result: `{recorded, faults}`. A row listed in `faults` was **not** published.
+- result: `{recorded, faults}`. If `faults` is non-empty, **the whole batch was rejected**: `recorded` is 0 and no row in the batch was published, not only the listed ones. In the same transaction, admission and dispatch latch (a safety event). The collector must not advance its generation or cursor past that batch. It reports the fault, and the batch stays unpublished until the owner resolves it.
 - refusals: `epoch_stale`, `evidence_batch_size`, `evidence_invalid`.
 - unknown outcome: retry the same batch (evidence keys are create-only, and an exact replay is skipped). Never skip a generation.
 
 ## 5. Reads
+
+Wire types follow `ledger_writer_protocol.json` → `wireTypes`:
+- Nano amounts are decimal strings.
+- `requests` and `rejectedRequests` are **JSON-encoded string arrays**: decode them before use.
+- Versions and counts are integers.
+- A field that the row does not have yet is absent (for example `rejectedRequests` before any send result, or `resolvedVersion` before any conflict resolution).
+- `cutover` is null until it is recorded.
 
 Reads are role-scoped before any lookup. A row the caller may not see answers exactly like a missing row (422 `not_found`).
 
@@ -258,7 +275,7 @@ Reads are role-scoped before any lookup. A row the caller may not see answers ex
 | none, or aborted_unsent | any | `none` |
 | created or sending | the creating execution, still holding its lane at the same epoch | `abandon_attempt` |
 | created | the creating execution, lease ended | `reacquire_lane` (then read again as the new execution) |
-| sending | the creating execution, lease ended | `settlement` (the lane is `lane_inflight` until Settle's `expire_sending` moves the attempt to `unknown`; the hold stays; never a resend) |
+| sending | the creating execution, lease ended | `settlement`. The lane stays `lane_inflight` until the settlement tick discovers the attempt (`pending_expiry_work`) and expires it to `unknown`. The hold stays, and there is never a resend. |
 | created | a newer execution holding the lane | `abort_stale_unsent` |
 | created | anyone else | `wait` |
 | sending (another execution), submitted, unknown, burned | — | `settlement` (never a resend) |

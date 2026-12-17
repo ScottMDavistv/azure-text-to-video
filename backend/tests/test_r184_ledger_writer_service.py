@@ -332,9 +332,9 @@ def test_settlement_tick_releases_credited_holds_through_the_service(svc):
             base._bill_row("req-M", f"req-M:{j:03d}", int(0.01 * base.USD)) for j in range(k, k + 20)])
     w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[base._tag_row(w, att, "req-M")])
     report = settlement_tick(_settle_call(client))
-    assert report == {"req-M": {"repliedReleasedNano": 1 * base.USD, "replyLost": False, "complete": True,
-                                "remaining": 0}}
-    assert settlement_tick(_settle_call(client)) == {}               # nothing left: idempotent
+    assert report == {"expired": {}, "releases": {"req-M": {"repliedReleasedNano": 1 * base.USD, "replyLost": False,
+                                                            "complete": True, "remaining": 0}}}
+    assert settlement_tick(_settle_call(client)) == {"expired": {}, "releases": {}}   # idempotent
     assert int(w.acct()["unmatchedNano"]) == 0
 
 
@@ -350,8 +350,8 @@ def test_settlement_tick_retries_conflicts_and_unknown_outcomes(svc):
     result = settlement_tick(_settle_call(client))
     assert int(w.acct()["unmatchedNano"]) == 0
     # the committed chunk's reply was lost: the report says so instead of posing as a receipt
-    assert result["req-R"]["replyLost"] is True and result["req-R"]["complete"] is True
-    assert result["req-R"]["repliedReleasedNano"] in (0, int(0.5 * base.USD))
+    assert result["releases"]["req-R"]["replyLost"] is True and result["releases"]["req-R"]["complete"] is True
+    assert result["releases"]["req-R"]["repliedReleasedNano"] in (0, int(0.5 * base.USD))
 
 
 def test_signing_key_outage_is_503_not_401(svc, monkeypatch):
@@ -600,11 +600,14 @@ def test_settlement_tick_reports_incomplete_work_at_the_chunk_cap(monkeypatch):
     monkeypatch.setattr(ledger_settlement, "MAX_CHUNKS_PER_REQUEST", 2)
 
     def call(name, body):
+        if name == "pending_expiry_work":
+            return 200, {"result": []}
         if name == "pending_release_work":
             return 200, {"result": ["req-Z"]}
         return 200, {"result": {"released": "5", "remaining": 3}}
     report = ledger_settlement.settlement_tick(call)
-    assert report == {"req-Z": {"repliedReleasedNano": 10, "replyLost": False, "complete": False, "remaining": 3}}
+    assert report["releases"] == {"req-Z": {"repliedReleasedNano": 10, "replyLost": False, "complete": False,
+                                            "remaining": 3}}
 
 
 def test_settlement_tick_halts_on_identity_failure():
@@ -1140,8 +1143,12 @@ def test_results_and_reads_match_the_contract(svc):
             "payload_b64": base64.b64encode(base.P(0)).decode(), "execution_id": ex}).json()["result"]
     assert sorted(m["authorization"]) == c["results"]["mark_sending.authorization"]
     assert type(m["authorization"]["ttlSeconds"]) is int and type(m["authorization"]["nonce"]) is str
-    assert sorted(client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]) == \
-        c["reads"]["account"]["fields"]
+    acct = client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]
+    assert sorted(acct) == c["reads"]["account"]["fields"]
+    for field, wire in c["wireTypes"]["account"].items():
+        assert type(acct[field]).__name__ == wire, field
+    for field, wire in c["wireTypes"]["cutover"].items():
+        assert type(acct["cutover"][field]).__name__ == wire, field
     rec = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
     assert sorted(rec) == c["reads"]["recovery"]["fields"] and rec["action"] in c["recoveryActions"]
     for kind, key in (("item", "item:a1:000"), ("approval", "a1")):
@@ -1222,3 +1229,130 @@ def test_stop_pays_the_cold_key_cost_itself_with_every_other_pool_proven_full(sv
         gate.set()
     assert r.status_code == 200 and w.acct()["dispatchStopped"] is True
     assert len(fetches) == 2 and 1.0 <= elapsed < 4                     # Stop paid the refresh itself
+
+
+# ============================================================================ step-2e review fixes (step 2f)
+def _sending_then_vanish(w, client):
+    approve(w, client)
+    long_role = ROLE_DISPATCH["long-video"]
+    ex = lane(client)
+    i = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    b = {"attempt_key": i["attempt"], "command_id": i["sendCommandId"],
+         "payload_b64": base64.b64encode(base.P(0)).decode(), "execution_id": ex}
+    assert cmd(client, "mark_sending", hdr(long_role), b).status_code == 200
+    return i["attempt"], ex                                  # the worker disappears here
+
+
+def test_a_fresh_settlement_tick_finds_and_expires_an_abandoned_send(svc):
+    """Step-2e Medium: a restarted settlement client, handed no attempt key, discovers the
+    abandoned send from durable rows, expires it, frees the lane, keeps the hold, never resends."""
+    from ledger_settlement import settlement_tick
+    w, client = svc
+    attempt, ex = _sending_then_vanish(w, client)
+    hold, exposure = w.ledger._get("item:a1:000")["holdNano"], w.acct()["exposureNano"]
+    # while the sender's lease is live, the attempt is not expirable and not listed
+    assert cmd(client, "pending_expiry_work", hdr(ROLE_SETTLE)).json()["result"] == []
+    assert settlement_tick(_settle_call(client))["expired"] == {}
+    w.clock.step(minutes=11)
+    assert cmd(client, "pending_expiry_work", hdr(ROLE_SETTLE)).json()["result"] == [attempt]
+    report = settlement_tick(_settle_call(client))                   # a fresh tick: no key handed in
+    assert report["expired"] == {attempt: "expired"}
+    att = client.post("/v1/read/attempt", headers=hdr(ROLE_SETTLE), json={"key": attempt}).json()["result"]
+    assert att["state"] == "unknown"
+    assert w.ledger._get("item:a1:000")["holdNano"] == hold and w.acct()["exposureNano"] == exposure
+    ex2 = lane(client)                                                # the lane is free again
+    view = _recovery(client, ROLE_DISPATCH["long-video"], {"item_key": "item:a1:000", "execution_id": ex2}).json()["result"]
+    assert view["action"] == "settlement"                            # never a resend
+    r = cmd(client, "create_intent", hdr(ROLE_DISPATCH["long-video"]), {"item_key": "item:a1:000", "execution_id": ex2})
+    assert r.status_code == 422
+    assert settlement_tick(_settle_call(client))["expired"] == {}    # nothing left
+
+
+def test_expiry_tick_treats_a_refusal_as_not_a_receipt_and_retries_unknowns():
+    import ledger_settlement
+    calls = []
+
+    def call(name, body):
+        calls.append(name)
+        if name == "pending_expiry_work":
+            return 200, {"result": ["attempt:a", "attempt:b", "attempt:c"]}
+        key = body["attempt_key"]
+        if key == "attempt:a":
+            return (503, {"code": "outcome_unknown"}) if calls.count("expire_sending") == 1 else (200, {"result": None})
+        if key == "attempt:b":
+            return 422, {"code": "attempt_not_sending"}
+        return 422, {"code": "lane_still_held"}
+    assert ledger_settlement.expiry_tick(call) == {"attempt:a": "expired", "attempt:b": "settled",
+                                                   "attempt:c": "lane_still_held"}
+    with pytest.raises(ledger_settlement.SettlementHalt):
+        ledger_settlement.expiry_tick(lambda n, b: (200, {"result": ["attempt:x"]}) if n == "pending_expiry_work"
+                                      else (403, {"code": "forbidden"}))
+
+
+def test_cutover_read_back_matches_digest_and_exact_amount(svc):
+    """Step-2e Medium: the cutover receipt is the digest AND the exact carried nano-USD amount,
+    as a decimal string; the same digest with a different amount is not a receipt."""
+    w, client = svc
+    acct = client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]
+    requested = {"inventory_digest": "inv-digest", "legacy_exposure_nano": 0}
+    assert _cutover_committed(acct, requested) is True                           # the World's own cutover
+    assert _cutover_committed(acct, {**requested, "legacy_exposure_nano": 5 * base.USD}) is False
+    assert _cutover_committed(acct, {**requested, "inventory_digest": "other"}) is False
+    assert type(acct["cutover"]["legacyExposureNano"]) is str                    # wire type: decimal string
+
+
+def _cutover_committed(acct, requested):
+    """The protocol's record_cutover read-back rule, as a step 3 client implements it."""
+    c = acct.get("cutover")
+    return (c is not None and c["inventoryDigest"] == requested["inventory_digest"]
+            and c["legacyExposureNano"] == str(requested["legacy_exposure_nano"]))
+
+
+def test_owner_receipts_positive_bill_anomaly(svc):
+    """Step-2d partial: a positive owner receipt, end to end over HTTP."""
+    w, client = svc
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[base._bill_row("req-Y", "req-Y:r1", "2000000000")])
+    acct = client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]
+    assert acct["openBillAnomalies"] == 1
+    values = {"row": "req-Y:r1", "requestId": "req-Y", "amountNano": str(2 * base.USD)}
+    h = owner_hdr(w, "resolveBillAnomaly", ["billanomaly:req-Y:r1"], values)
+    assert cmd(client, "resolve_bill_anomaly", h, {"row_key": "req-Y:r1", "amount_nano": 2 * base.USD}).status_code == 200
+    a = client.post("/v1/read/anomaly", headers=hdr(ROLE_API), json={"key": "req-Y:r1"}).json()["result"]
+    assert a["resolved"] is True and a["amountNano"] == str(2 * base.USD)     # receipt: resolved + exact amount
+    assert client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]["openBillAnomalies"] == 0
+
+
+def test_item_wire_types_for_requests_fields(svc):
+    """Step-2e Low: requests / rejectedRequests are JSON-encoded strings; absent until set."""
+    w, client = svc
+    approve(w, client)
+    item = client.post("/v1/read/item", headers=hdr(ROLE_API), json={"key": "item:a1:000"}).json()["result"]
+    assert "rejectedRequests" not in item and "resolvedVersion" not in item      # missing-field case
+    assert type(item["requests"]) is str and json.loads(item["requests"]) == []
+    long_role = ROLE_DISPATCH["long-video"]
+    ex = lane(client)
+    i = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    cmd(client, "mark_sending", hdr(long_role), {"attempt_key": i["attempt"], "command_id": i["sendCommandId"],
+        "payload_b64": base64.b64encode(base.P(0)).decode(), "execution_id": ex})
+    cmd(client, "record_send_result", hdr(long_role), {"attempt_key": i["attempt"], "request_id": "req-1",
+        "execution_id": ex})
+    item = client.post("/v1/read/item", headers=hdr(ROLE_API), json={"key": "item:a1:000"}).json()["result"]
+    assert type(item["requests"]) is str and json.loads(item["requests"]) == ["req-1"]     # populated
+    assert type(item["rejectedRequests"]) is str and json.loads(item["rejectedRequests"]) == []
+    c = _contract()
+    for field, wire in c["wireTypes"]["item"].items():
+        if field in item:
+            assert type(item[field]).__name__ == wire, field
+
+
+def test_evidence_faults_reject_the_whole_batch(svc):
+    """Step-2e Low: any fault rejects every row of the batch (recorded 0) and latches both stops."""
+    w, client = svc
+    row = w.obs_row(str(20 * base.USD), json.dumps({}))
+    assert cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": w.epoch, "rows": [row]}).json()["result"]["recorded"] == 1
+    conflicting = {**row, "balanceNano": str(19 * base.USD)}                      # same key, other content
+    fresh = w.obs_row(str(20 * base.USD), json.dumps({}))
+    r = cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": w.epoch, "rows": [conflicting, fresh]}).json()["result"]
+    assert r["recorded"] == 0 and r["faults"]                                       # the fresh row is NOT in
+    assert w.ledger._get("ev:obs:" + fresh["key"]) is None
+    assert w.acct()["dispatchStopped"] is True and w.acct()["admissionStopped"] is True

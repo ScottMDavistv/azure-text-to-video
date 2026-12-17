@@ -34,12 +34,44 @@ def _call(call, name, body, progress=None):
     raise SettlementHalt(f"{name}: retries exhausted")
 
 
-def settlement_tick(call):
-    """Release every eligible credited provisional hold.
+def expiry_tick(call):
+    """Step-2e review: expire every abandoned send, discovered from durable rows alone
+    (pending_expiry_work), so a worker that disappeared mid-send never blocks its lane.
 
-    Returns {request_id: {"repliedReleasedNano", "replyLost", "complete", "remaining"}}.
-    ``complete`` is True only when the last reply reported no remaining holds; a request that hit
-    the chunk cap is reported incomplete and is picked up again by the next tick."""
+    Returns {attempt_key: "expired" | "settled" | "lane_still_held"}: "expired" is this tick's
+    committed 200; "settled" means a refusal (attempt_not_sending) - the attempt left sending, by
+    this or another command - which is NOT a receipt: the next discovery pass shows whether it is
+    still pending; "lane_still_held" means a sender re-took a live lease; the next tick re-checks."""
+    report = {}
+    for attempt_key in _call(call, "pending_expiry_work", {}):
+        for _ in range(MAX_CONFLICT_RETRIES):
+            status, payload = call("expire_sending", {"attempt_key": attempt_key})
+            if status == 200:
+                report[attempt_key] = "expired"
+                break
+            if status == 409 or (status == 503 and payload.get("code") in ("outcome_unknown", "storage_unavailable")):
+                continue          # safe to retry: expire_sending only moves sending -> unknown
+            if status == 422 and payload.get("code") == "attempt_not_sending":
+                report[attempt_key] = "settled"
+                break
+            if status == 422 and payload.get("code") == "lane_still_held":
+                report[attempt_key] = "lane_still_held"
+                break
+            raise SettlementHalt(f"expire_sending: {status} {payload.get('code')}")
+        else:
+            raise SettlementHalt("expire_sending: retries exhausted")
+    return report
+
+
+def settlement_tick(call):
+    """One settlement pass: expire abandoned sends first (which settles their items), then
+    release every eligible credited provisional hold.
+
+    Returns {"expired": expiry_tick report, "releases": {request_id: {"repliedReleasedNano",
+    "replyLost", "complete", "remaining"}}}. ``complete`` is True only when the last reply
+    reported no remaining holds; a request that hit the chunk cap is reported incomplete and is
+    picked up again by the next tick."""
+    expired = expiry_tick(call)
     report = {}
     for request_id in _call(call, "pending_release_work", {}):
         progress = {"repliedReleasedNano": 0, "replyLost": False, "complete": False, "remaining": None}
@@ -51,4 +83,4 @@ def settlement_tick(call):
             if progress["remaining"] == 0:
                 progress["complete"] = True
                 break
-    return report
+    return {"expired": expired, "releases": report}

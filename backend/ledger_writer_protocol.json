@@ -131,6 +131,15 @@
     "Ledger.Api"
    ]
   },
+  "pending_expiry_work": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
   "pending_release_work": {
    "executionId": false,
    "optional": {},
@@ -556,6 +565,7 @@
    "payloadDigest",
    "ttlSeconds"
   ],
+  "pending_expiry_work": "list[attempt_key]",
   "publish_evidence": [
    "faults",
    "recorded"
@@ -567,5 +577,43 @@
   "sweep": [
    "releasedNano"
   ]
+ },
+ "wireTypes": {
+  "account": {
+   "admissionStopped": "bool",
+   "baselineSet": "bool",
+   "capacityNano": "str",
+   "collectorEpoch": "int",
+   "cutover": "dict",
+   "dispatchStopped": "bool",
+   "exposureNano": "str",
+   "openBillAnomalies": "int",
+   "openConflicts": "int",
+   "postedNano": "str",
+   "ready": "bool",
+   "reserveNano": "str",
+   "stopVersion": "int",
+   "unmatchedNano": "str"
+  },
+  "anomaly": {
+   "amountNano": "str",
+   "resolved": "bool"
+  },
+  "cutover": {
+   "inventoryDigest": "str",
+   "legacyExposureNano": "str"
+  },
+  "item": {
+   "appliedDebitNano": "str",
+   "conflict": "bool",
+   "conflictVersion": "int",
+   "holdNano": "str",
+   "maxChargeNano": "str",
+   "rejectedRequests": "str",
+   "requests": "str",
+   "resolvedVersion": "int",
+   "sent": "bool"
+  },
+  "notes": "requests and rejectedRequests are JSON-encoded string arrays; nano amounts are decimal strings; a field the row does not have yet is absent; cutover is null until recorded"
  }
 }
