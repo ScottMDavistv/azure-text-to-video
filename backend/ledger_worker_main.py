@@ -21,23 +21,64 @@ Recovery under a new execution (advisory view, never a send):
                        fresh run); followed and confirmed if it does.
 
 The run stops starting new shots when the lane lease is within LEASE_STOP_MARGIN_SECONDS of its
-end, when the ledger reports the dispatch Stop, or when the Fal key cannot be read. It never
-retries a send. The report printed at the end holds outcomes and codes only - no key, no nonce, no
+end, when the ledger reports the dispatch Stop (at create_intent or at mark_sending), or when the
+Fal key cannot be read or is not a key the send path would accept. It never retries a send.
+
+Step 3h2 (review):
+- The key is checked with the send path's own rule (ledger_worker.valid_fal_key) right after it is
+  read and BEFORE create_intent: a malformed key stops the whole run with no attempt created, so
+  it can never burn shots. The send path keeps the same check as a backstop.
+- The lease is checked again immediately before run_shot, after recovery, payload and vault work;
+  the payload and vault reads are bounded by what is left of the lease budget.
+- release_lane is retried (same execution) on retry/unavailable/unknown outcomes within a small
+  budget. lane_inflight is reported as deferred to settlement, never as released; an unconfirmed
+  release is reported separately. The report printed at the end holds outcomes and codes only - no key, no nonce, no
 payload, no execution id.
 """
 import hashlib
 import json
 import os
 import sys
+import threading
 import time
 
-from ledger_client import COMMITTED, REFUSED
-from ledger_worker import NOT_SENT, SEND_UNKNOWN, SENT, fal_post_transport, run_shot
+from ledger_client import COMMITTED, REFUSED, RETRY, UNAVAILABLE, UNKNOWN
+from ledger_worker import NOT_SENT, SEND_UNKNOWN, SENT, fal_post_transport, run_shot, valid_fal_key
 
 LANES = ("one-clip", "long-video")
 LANE_LEASE_SECONDS = 600
 LEASE_STOP_MARGIN_SECONDS = 150          # no new shot unless this much of the lease remains
-STOPPING_CODES = frozenset({"stopped"})
+STOPPING_CODES = frozenset({"stopped"})           # create_intent refused
+STOPPING_DECLINES = frozenset({"dispatch_stopped"})  # mark_sending declined (Stop raced the intent)
+PREFLIGHT_MAX_SECONDS = 30               # one payload or vault read, at most (and never past the lease budget)
+RELEASE_TRIES = 4
+RELEASE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
+
+
+class PreflightTimeout(Exception):
+    pass
+
+
+def _bounded(fn, seconds):
+    """Run one preflight read on a daemon thread and wait at most ``seconds``. A late result is
+    dropped (never used). Exceptions from ``fn`` propagate."""
+    if seconds <= 0:
+        raise PreflightTimeout()
+    box = {}
+
+    def run():
+        try:
+            box["value"] = fn()
+        except BaseException as exc:          # noqa: BLE001 - handed to the caller
+            box["error"] = exc
+    t = threading.Thread(target=run, daemon=True, name="ledger-preflight")
+    t.start()
+    t.join(min(seconds, PREFLIGHT_MAX_SECONDS))
+    if t.is_alive():
+        raise PreflightTimeout()
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
 
 
 class PayloadUnavailable(Exception):
@@ -111,8 +152,8 @@ def _prepare_shot(client, item_key, execution_id):
         o = client.command("abort_stale_unsent", {"attempt_key": attempt}, execution_id=execution_id)
         again = client.read("recovery", {"item_key": item_key, "execution_id": execution_id})
         if again.kind == COMMITTED and again.result["action"] == "none" and \
-                again.result["attemptState"] in (None, "aborted_unsent"):
-            return None                                            # confirmed by read-back, not by `o`
+                again.result["activeAttempt"] == attempt and again.result["attemptState"] == "aborted_unsent":
+            return None                       # step-3h2 Low: the SAME attempt, read back as aborted_unsent
         return "stale_abort_unconfirmed:" + o.kind
     if action == "abandon_attempt" and attempt:
         o = client.command("abandon_attempt", {"attempt_key": attempt}, execution_id=execution_id)
@@ -122,10 +163,34 @@ def _prepare_shot(client, item_key, execution_id):
     return "recovery_" + action                                    # settlement / wait / reacquire_lane
 
 
-def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic):
+def _release(client, lane, execution_id, sleep):
+    """Step-3h2 Medium: one lane release, retried for the SAME execution on transient or ambiguous
+    outcomes. Returns released | deferred_to_settlement | unconfirmed:<kind or code>."""
+    last = "unknown"
+    for attempt in range(RELEASE_TRIES):
+        if attempt:
+            sleep(RELEASE_BACKOFF_SECONDS[min(attempt - 1, len(RELEASE_BACKOFF_SECONDS) - 1)])
+        rel = client.command("release_lane", {"lane": lane}, execution_id=execution_id)
+        if rel.kind == COMMITTED or (rel.kind == REFUSED and rel.code == "lane_not_held"):
+            return "released"                 # lane_not_held: no longer this execution's (protocol)
+        if rel.kind == REFUSED and rel.code == "lane_inflight":
+            return "deferred_to_settlement"   # a send is in flight; settlement expires it, the lease lapses
+        if rel.kind == REFUSED:
+            return "unconfirmed:" + (rel.code or "refused")
+        last = rel.code or rel.kind           # retry / unavailable / unknown: the same release again
+        if rel.kind not in (RETRY, UNAVAILABLE, UNKNOWN):
+            break
+    return "unconfirmed:" + last
+
+
+def _lease_left(clock, started):
+    return LANE_LEASE_SECONDS - LEASE_STOP_MARGIN_SECONDS - (clock() - started)
+
+
+def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, sleep=time.sleep):
     if lane not in LANES:
         raise ValueError("lane")
-    started = clock()
+    started = clock()                         # before acquire: the lease cannot have started earlier
     report = {"lane": lane, "shots": [], "stopped_because": None}
     acquired = client.command("acquire_lane_lock", {"lane": lane})
     if acquired.kind != COMMITTED:
@@ -139,7 +204,7 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic):
             report["stopped_because"] = "work_source_unavailable"
             pending = []
         for item_key in pending:
-            if clock() - started > LANE_LEASE_SECONDS - LEASE_STOP_MARGIN_SECONDS:
+            if _lease_left(clock, started) <= 0:
                 report["stopped_because"] = "lease_low"
                 break
             skip = _prepare_shot(client, item_key, execution_id)
@@ -147,14 +212,31 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic):
                 report["shots"].append({"item": item_key, "outcome": "skipped", "detail": skip})
                 continue
             try:
-                payload = _exact_payload(source, item_key)
+                payload = _bounded(lambda: _exact_payload(source, item_key), _lease_left(clock, started))
+            except PreflightTimeout:
+                report["stopped_because"] = "lease_low"
+                break
             except PayloadUnavailable as exc:
                 report["shots"].append({"item": item_key, "outcome": "skipped", "detail": str(exc)})
                 continue
+            except Exception:
+                report["shots"].append({"item": item_key, "outcome": "skipped", "detail": "payload"})
+                continue
             try:
-                key = read_fal_key()                               # before the 20 s window opens
+                key = _bounded(read_fal_key, _lease_left(clock, started))   # before the 20 s window opens
+            except PreflightTimeout:
+                report["stopped_because"] = "lease_low"
+                break
             except Exception:
                 report["stopped_because"] = "fal_key_unavailable"
+                break
+            if not valid_fal_key(key):            # step-3h2 Medium: before create_intent, never a burn
+                key = None
+                report["stopped_because"] = "fal_key_invalid"
+                break
+            if _lease_left(clock, started) <= 0:  # step-3h2 Medium: rechecked right before the shot
+                key = None
+                report["stopped_because"] = "lease_low"
                 break
             try:
                 r = run_shot(client, item_key=item_key, execution_id=execution_id, payload=payload,
@@ -163,12 +245,13 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic):
                 key = None
             report["shots"].append({"item": item_key, "outcome": r.outcome, "recorded": r.recorded,
                                     "bound": r.bound, "detail": r.detail})
-            if r.outcome == "no_intent" and r.detail in STOPPING_CODES:
+            if (r.outcome == "no_intent" and r.detail in STOPPING_CODES) or \
+                    (r.outcome == "declined" and r.detail in STOPPING_DECLINES):
                 report["stopped_because"] = "dispatch_stopped"
                 break
     finally:
-        rel = client.command("release_lane", {"lane": lane}, execution_id=execution_id)
-        report["lane_released"] = rel.kind == COMMITTED or (rel.kind == REFUSED and rel.code == "lane_not_held")
+        report["lane_release"] = _release(client, lane, execution_id, sleep)
+        report["lane_released"] = report["lane_release"] == "released"
     return report
 
 
@@ -211,7 +294,7 @@ def _production_source(env, lane):
     from ledger_identity import managed_identity_credential
     account = env["LEDGER_PAYLOAD_STORAGE_ACCOUNT"]
     table = TableServiceClient(endpoint=f"https://{account}.table.core.windows.net",
-                               credential=managed_identity_credential(env["AZURE_CLIENT_ID"]),
+                               credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
                                connection_timeout=2, read_timeout=3, retry_total=0
                                ).get_table_client(env["LEDGER_PAYLOAD_TABLE"])
     return TablePayloadSource(table, lane)

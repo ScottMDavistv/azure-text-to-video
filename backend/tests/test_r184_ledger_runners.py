@@ -13,8 +13,9 @@ from azure.core.credentials import AccessToken
 import test_r184_capacity_ledger as base
 from test_r184_ledger_client import FAL_KEY, Clock, FakeFal, asgi_transport, make_client
 from test_r184_ledger_writer_service import (  # noqa: F401  (svc is a fixture)
-    AUDIENCE, approve, hdr, svc,
+    AUDIENCE, WRITER_ID_A, approve, hdr, inventory, svc,
 )
+from ledger_inventory import validate_inventory
 from fal_capacity_ledger import ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE
 import ledger_client as lc
 import ledger_identity
@@ -43,10 +44,14 @@ def _source(n):
     return DictSource({f"item:a1:{i:03d}": base.P(i) for i in range(n)})
 
 
-def _env(w, digest="0" * 64, **over):
+DIGEST = validate_inventory(inventory())
+
+
+def _env(w, digest=None, **over):
     env = {"LEDGER_WRITER_URL": "https://writer.internal", "LEDGER_WRITER_AUDIENCE": AUDIENCE,
            "LEDGER_ACCOUNT_FP": w.ledger.account, "LEDGER_ENVIRONMENT": w.ledger.env,
-           "LEDGER_INVENTORY_DIGEST": digest, "AZURE_CLIENT_ID": MI, "LEDGER_LANE": "long-video"}
+           "LEDGER_INVENTORY_DIGEST": digest or DIGEST, "LEDGER_INVENTORY_JSON": json.dumps(inventory()),
+           "AZURE_CLIENT_ID": MI, "LEDGER_LANE": "long-video"}
     env.update(over)
     return {k: v for k, v in env.items() if v is not None}
 
@@ -119,27 +124,107 @@ def test_a_token_failure_is_a_preflight_outcome_and_nothing_is_sent(svc):
     assert o.kind == lc.UNAVAILABLE and o.code == "token_unavailable" and sent == []
 
 
+def _health(client, body):
+    """A transport whose /healthz returns ``body``; everything else goes to the real writer."""
+    real = asgi_transport(client)
+
+    def send(method, url, headers, payload, timeout):
+        if url.endswith("/healthz"):
+            return 200, body
+        return real(method, url, headers, payload, timeout)
+    return send
+
+
 def test_connect_requires_the_expected_protocol_and_inventory(svc):
     w, client = svc
-    digest = client.get("/healthz").json()["inventory"]
-    good = ledger_identity.connect(_env(w, digest), credential=RoleCredential(ROLE_SETTLE),
-                                   transport=asgi_transport(client))
+    assert client.get("/healthz").json()["inventory"] == DIGEST
+    good = ledger_identity.connect(_env(w), credential=RoleCredential(ROLE_SETTLE), transport=asgi_transport(client))
     assert good.read("account").kind == lc.COMMITTED
+    for body in (b'{"ok":true,"protocol":1,"inventory":"%s"}' % ("f" * 64).encode(),      # another inventory
+                 b'{"ok":true,"protocol":true,"inventory":"%s"}' % DIGEST.encode(),       # step-3h2: protocol true
+                 b'{"ok":true,"protocol":1.0,"inventory":"%s"}' % DIGEST.encode(),        # not the integer 1
+                 b'{"ok":true,"protocol":2,"protocol":1,"inventory":"%s"}' % DIGEST.encode(),  # duplicate field
+                 b'{"ok":true,"protocol":1,"inventory":"%s","x":1}' % DIGEST.encode(),    # extra field
+                 b'{"ok":1,"protocol":1,"inventory":"%s"}' % DIGEST.encode(),             # ok not true
+                 b'[]', b'not json'):
+        with pytest.raises(LedgerConfigError):
+            ledger_identity.connect(_env(w), credential=RoleCredential(ROLE_SETTLE), transport=_health(client, body))
+
+
+@pytest.mark.parametrize("over", [
+    {"LEDGER_INVENTORY_JSON": None}, {"LEDGER_INVENTORY_JSON": "[]"}, {"LEDGER_INVENTORY_JSON": "not json"},
+    {"LEDGER_INVENTORY_DIGEST": "f" * 64},                                     # the document is not that digest
+    {"LEDGER_WRITER_AUDIENCE": "api://" + str(__import__("uuid").UUID(int=99))},   # not this entry's audience
+    {"LEDGER_ACCOUNT_FP": "acct-unknown"},                                    # no entry for this account
+    {"AZURE_CLIENT_ID": WRITER_ID_A},                                         # the writer's own identity
+])
+def test_settings_require_this_writers_own_inventory_entry(svc, over):
+    w, _ = svc
     with pytest.raises(LedgerConfigError):
-        ledger_identity.connect(_env(w, "f" * 64), credential=RoleCredential(ROLE_SETTLE),
-                                transport=asgi_transport(client))
+        LedgerSettings(_env(w, **over))
+
+
+def test_settings_refuse_an_inventory_with_duplicate_keys(svc):
+    w, _ = svc
+    raw = json.dumps(inventory())
+    dup = raw.replace('"synthetic": false', '"synthetic": false, "synthetic": false', 1)
+    with pytest.raises(LedgerConfigError):
+        LedgerSettings(_env(w, LEDGER_INVENTORY_JSON=dup))
+
+
+MI_ENV = {"IDENTITY_ENDPOINT": "http://localhost:42356/msi/token", "IDENTITY_HEADER": "hdr"}
+
+
+def _clean_identity_env(monkeypatch, **extra):
+    for name in ledger_identity.WORKLOAD_IDENTITY_ENV + ("IDENTITY_ENDPOINT", "IDENTITY_HEADER",
+                                                       "AZURE_TENANT_ID", "AZURE_CLIENT_ID"):
+        monkeypatch.delenv(name, raising=False)
+    for k, v in {**MI_ENV, **extra}.items():
+        if v is not None:
+            monkeypatch.setenv(k, v)
 
 
 def test_the_production_credential_is_the_programs_own_managed_identity(monkeypatch):
+    """The real SDK, constructed (no token request): the platform endpoint backend, this program's
+    client ID, no retries, workload identity excluded."""
+    _clean_identity_env(monkeypatch)
+    cred = ledger_identity.managed_identity_credential(MI)
+    assert type(cred._credential).__name__ == "AppServiceCredential"
     import azure.identity
     seen = {}
 
     class Fake:
         def __init__(self, **kw):
             seen.update(kw)
+            self._credential = type("AppServiceCredential", (), {})()
     monkeypatch.setattr(azure.identity, "ManagedIdentityCredential", Fake)
     ledger_identity.managed_identity_credential(MI)
-    assert seen["client_id"] == MI and seen["retry_total"] == 0
+    assert seen["client_id"] == MI and seen["retry_total"] == 0 and seen["_exclude_workload_identity_credential"] is True
+
+
+@pytest.mark.parametrize("extra", [
+    {"AZURE_FEDERATED_TOKEN_FILE": "/var/run/token", "AZURE_TENANT_ID": "t"},   # workload identity
+    {"AZURE_CLIENT_SECRET": "s"}, {"IDENTITY_SERVER_THUMBPRINT": "x"}, {"MSI_ENDPOINT": "http://x"},
+    {"IDENTITY_ENDPOINT": None}, {"IDENTITY_HEADER": None},
+    {"IDENTITY_ENDPOINT": "http://169.254.169.254/metadata/identity"},            # not the loopback endpoint
+    {"IDENTITY_ENDPOINT": "https://localhost:42356/msi/token"},
+])
+def test_only_the_platform_managed_identity_backend_is_accepted(monkeypatch, extra):
+    _clean_identity_env(monkeypatch, **extra)
+    with pytest.raises(LedgerConfigError):
+        ledger_identity.managed_identity_credential(MI)
+
+
+def test_the_sdks_chosen_backend_is_checked(monkeypatch):
+    _clean_identity_env(monkeypatch)
+    import azure.identity
+
+    class Workload:
+        def __init__(self, **kw):
+            self._credential = type("WorkloadIdentityCredential", (), {})()
+    monkeypatch.setattr(azure.identity, "ManagedIdentityCredential", Workload)
+    with pytest.raises(LedgerConfigError):
+        ledger_identity.managed_identity_credential(MI)
 
 
 # ============================================================================ lane worker
@@ -285,7 +370,12 @@ def test_worker_main_refuses_bad_settings_and_an_unexpected_writer(svc):
 
     def connect(env):
         return ledger_identity.connect(env, credential=RoleCredential(LONG), transport=asgi_transport(client))
-    assert ledger_worker_main.main(env=_env(w, "f" * 64), connect=connect, out=out) == 4
+    assert ledger_worker_main.main(env=_env(w, "f" * 64), connect=connect, out=out) == 3   # inventory document
+    bad = b'{"ok":true,"protocol":true,"inventory":"%s"}' % DIGEST.encode()
+
+    def bad_connect(env):
+        return ledger_identity.connect(env, credential=RoleCredential(LONG), transport=_health(client, bad))
+    assert ledger_worker_main.main(env=_env(w), connect=bad_connect, out=out) == 4
     assert FAL_KEY not in out.getvalue()
 
 
@@ -349,33 +439,184 @@ def test_settlement_job_halts_with_exit_2(svc):
     assert ledger_jobs_main.settlement_main(env=_env(w, digest), connect=connect, out=out) == 2
 
 
-def test_collector_job_requires_an_evidence_source():
+class MemState(ledger_jobs_main.CollectorState):
+    """The collector's state row, in memory, with the same ETag rule as TableCollectorState. A
+    shared ``store`` dict survives a "restart" (new objects over the same store)."""
+
+    def __init__(self, store=None):
+        self.store = {} if store is None else store
+
+    def load(self):
+        if "row" not in self.store:
+            return None, None
+        return dict(self.store["row"]), self.store["etag"]
+
+    def save(self, state, etag):
+        if self.store.get("etag") != etag:
+            raise ledger_jobs_main.StateConflict("etag")
+        self.store["row"], self.store["etag"] = dict(state), (etag or 0) + 1
+        return self.store["etag"]
+
+
+class Rows(ledger_jobs_main.EvidenceSource):
+    def __init__(self, rows):
+        self._rows, self.calls = rows, []
+
+    def rows(self, epoch, next_generation):
+        self.calls.append((epoch, next_generation))
+        return self._rows
+
+
+class ObsSource(ledger_jobs_main.EvidenceSource):
+    """One balance observation per tick, built for the epoch and generation it is given."""
+
+    def __init__(self, w, balance_usd=20):
+        self.w, self.balance, self.calls = w, balance_usd, []
+
+    def rows(self, epoch, next_generation):
+        self.calls.append((epoch, next_generation))
+        return [{"kind": "obs", "key": f"e{epoch:010d}-g{next_generation:012d}", "gen": next_generation,
+                 "ok": True, "accountFp": base.ACCOUNT, "env": base.ENV, "currency": "USD",
+                 "balanceNano": str(int(self.balance * base.USD)), "receivedAt": self.w.clock().isoformat(),
+                 "prices": "{}"}]
+
+
+def _collector(client, transport=None):
+    def connect(env):
+        return ledger_identity.connect(env, credential=RoleCredential(ROLE_COLLECT),
+                                       transport=transport or asgi_transport(client))
+    return connect
+
+
+def _tick(w, client, source, state, transport=None):
+    out = io.StringIO()
+    rc = ledger_jobs_main.collector_main(env=_env(w), connect=_collector(client, transport), source=source,
+                                         state=state, out=out)
+    return rc, json.loads(out.getvalue())
+
+
+def _ledger_epoch(w):
+    return int(w.ledger.account_row()["collectorEpoch"])
+
+
+def test_collector_job_requires_an_evidence_source_and_its_state():
     out = io.StringIO()
     assert ledger_jobs_main.collector_main(env={}, out=out) == 5
     assert "evidence source not configured" in out.getvalue()
+    out = io.StringIO()
+    assert ledger_jobs_main.collector_main(env={}, source=Rows([]), out=out) == 5
+    assert "collector state not configured" in out.getvalue()
 
 
 def test_collector_job_publishes_and_halts_on_a_fault(svc):
     w, client = svc
-    digest = client.get("/healthz").json()["inventory"]
-
-    def connect(env):
-        return ledger_identity.connect(env, credential=RoleCredential(ROLE_COLLECT), transport=asgi_transport(client))
-
-    class Rows(ledger_jobs_main.EvidenceSource):
-        def __init__(self, rows):
-            self._rows = rows
-
-        def rows(self):
-            return self._rows
     rows = [base._bill_row(f"req-J{i}", f"req-J{i}:1", 1000) for i in range(25)]
-    out = io.StringIO()
-    assert ledger_jobs_main.collector_main(env=_env(w, digest), connect=connect, source=Rows(rows), out=out) == 0
-    assert json.loads(out.getvalue()) == {"job": "collector", "rows": 25, "recorded": 25}
+    state = MemState()
+    rc, report = _tick(w, client, Rows(rows), state)
+    assert rc == 0 and report == {"job": "collector", "rows": 25, "recorded": 25, "epoch_rolled": "first_run"}
     bad = [{**rows[0], "cost_estimate_nano_usd": 2000}]
-    out = io.StringIO()
-    assert ledger_jobs_main.collector_main(env=_env(w, digest), connect=connect, source=Rows(bad), out=out) == 2
-    assert json.loads(out.getvalue())["faults"]
+    rc, report = _tick(w, client, Rows(bad), state)
+    assert rc == 2 and report["faults"] and report["next_tick"] == "rolls_epoch"
+    assert state.store["row"]["inFlight"] is True
+
+
+def test_the_collector_keeps_its_epoch_across_ticks_and_the_baseline_history_builds(svc):
+    """Step-3h2 Medium: one sample a minute under ONE writer-issued epoch accumulates the same-epoch
+    balance history the baseline corroboration needs (a reading and an equal one >= 5 min earlier)."""
+    w, client = svc
+    state, source = MemState(), ObsSource(w)
+    rc, report = _tick(w, client, source, state)
+    assert rc == 0 and report["epoch_rolled"] == "first_run"
+    epoch = state.store["row"]["epoch"]
+    assert _ledger_epoch(w) == epoch
+    for _ in range(6):
+        w.clock.step(minutes=1)
+        rc, report = _tick(w, client, source, state)
+        assert rc == 0 and report["epoch_rolled"] is None and report["recorded"] == 1
+    assert _ledger_epoch(w) == epoch                                     # never reset by a normal tick
+    assert source.calls == [(epoch, g) for g in range(1, 8)]             # the source is given the epoch
+    assert state.store["row"] == {"epoch": epoch, "nextGen": 8, "inFlight": False}
+    cur, _ = w.ledger._state(w.ledger.account_row())
+    assert int(cur["lastObsGeneration"]) == 7 and cur.get("obsGap") is not True
+    assert w.ledger._quiet_pair(cur) == str(20 * base.USD)               # corroborated under one epoch
+
+
+def test_a_restarted_collector_continues_the_same_epoch(svc):
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    epoch = _ledger_epoch(w)
+    w.clock.step(minutes=1)
+    rc, report = _tick(w, client, ObsSource(w), MemState(store))       # new process, same state row
+    assert rc == 0 and report["epoch_rolled"] is None and _ledger_epoch(w) == epoch
+    assert store["row"]["nextGen"] == 3
+
+
+def test_an_unconfirmed_publish_rolls_the_epoch_on_the_next_tick_never_reuses_the_generation(svc):
+    """A publish whose outcome is unknown may already be recorded; reusing its generation with a new
+    reading would be conflicting evidence (a fault that latches both stops). The next tick rolls."""
+    w, client = svc
+    state = MemState()
+    assert _tick(w, client, ObsSource(w), state)[0] == 0
+    epoch = _ledger_epoch(w)
+    real = asgi_transport(client)
+
+    def lost(method, url, headers, body, timeout):                     # committed, reply lost
+        status, raw = real(method, url, headers, body, timeout)
+        return (504, b"gateway") if url.endswith("/publish_evidence") else (status, raw)
+    w.clock.step(minutes=1)
+    rc, report = _tick(w, client, ObsSource(w, balance_usd=19), state, transport=lost)
+    assert rc == 2 and report["code"] == "unconfirmed" and state.store["row"]["inFlight"] is True
+    w.clock.step(minutes=1)
+    rc, report = _tick(w, client, ObsSource(w, balance_usd=18), state)
+    assert rc == 0 and report["epoch_rolled"] == "unconfirmed_publish"
+    assert _ledger_epoch(w) == epoch + 1 and state.store["row"] == {"epoch": epoch + 1, "nextGen": 2, "inFlight": False}
+    acct = w.ledger.account_row()
+    assert acct.get("admissionStopped") is not True and acct.get("dispatchStopped") is not True
+
+
+def test_a_takeover_by_a_newer_epoch_is_refused_then_rolled(svc):
+    w, client = svc
+    state = MemState()
+    assert _tick(w, client, ObsSource(w), state)[0] == 0
+    other = make_client(w, client, ROLE_COLLECT)
+    newer = other.command("collector_start").result["epoch"]             # another collector took over
+    w.clock.step(minutes=1)
+    rc, report = _tick(w, client, ObsSource(w), state)
+    assert rc == 2 and report["code"] == "epoch_stale" and report["next_tick"] == "rolls_epoch_stale"
+    rc, report = _tick(w, client, ObsSource(w), state)
+    assert rc == 0 and state.store["row"]["epoch"] == newer + 1
+
+
+@pytest.mark.parametrize("shape", ["skip", "old_epoch", "restart_at_one", "bad_key"])
+def test_source_rows_must_be_this_epochs_next_generations(svc, shape):
+    w, client = svc
+    state = MemState()
+    assert _tick(w, client, ObsSource(w), state)[0] == 0
+    epoch, before = _ledger_epoch(w), dict(state.store["row"])
+    row = ObsSource(w).rows(epoch, 2)[0]
+    row = {"skip": {**row, "gen": 3, "key": f"e{epoch:010d}-g{3:012d}"},
+           "old_epoch": {**row, "key": f"e{epoch - 1:010d}-g{2:012d}"},
+           "restart_at_one": {**row, "gen": 1, "key": f"e{epoch:010d}-g{1:012d}"},
+           "bad_key": {**row, "key": "x"}}[shape]
+    rows_before = len(w.ledger._evidence("obs"))
+    rc, report = _tick(w, client, Rows([row]), state)
+    assert rc == 2 and report["halted"] == "source rows are not this epoch's next generations"
+    assert state.store["row"] == before and len(w.ledger._evidence("obs")) == rows_before    # nothing published
+
+
+def test_a_state_conflict_publishes_nothing(svc):
+    w, client = svc
+    state = MemState()
+    assert _tick(w, client, ObsSource(w), state)[0] == 0
+
+    class Racing(MemState):
+        def save(self, st, etag):
+            raise ledger_jobs_main.StateConflict("etag")
+    rows_before = len(w.ledger._evidence("obs"))
+    rc, report = _tick(w, client, ObsSource(w), Racing(state.store))
+    assert rc == 2 and report["halted"] == "collector state changed by another writer"
+    assert len(w.ledger._evidence("obs")) == rows_before
 
 
 def test_an_unconfirmed_stale_abort_is_skipped_never_sent(svc):
@@ -419,3 +660,157 @@ def test_a_key_read_failure_stops_the_whole_run(svc):
     report = run_lane(make_client(w, client, LONG), "long-video", _source(2), read_fal_key=flaky,
                       post=fal, clock=Clock())
     assert report["stopped_because"] == "fal_key_unavailable" and fal.calls == [] and len(calls) == 1
+
+
+# ============================================================================ step 3h2 (review)
+def _attempts(w):
+    rows = w.table.rows._all() if hasattr(w.table.rows, "_all") else w.table.rows   # Azurite view or memory
+    return [k for (pk, k) in list(rows) if k.startswith("attempt:")]
+
+
+@pytest.mark.parametrize("bad_key", ["a:b", "", "key with space", "k" * 513, None])
+def test_a_malformed_key_stops_the_run_before_any_attempt_and_burns_nothing(svc, bad_key):
+    """Step-3h2 Medium: the vault reader accepts 'id:secret' as short as 3 characters; the send path
+    needs 8. The runner applies the send path's rule BEFORE create_intent, so nothing is burned."""
+    w, client = svc
+    approve(w, client, n=2)
+    fal = FakeFal()
+    report = run_lane(make_client(w, client, LONG), "long-video", _source(2), read_fal_key=lambda: bad_key,
+                      post=fal, clock=Clock())
+    assert report["stopped_because"] == "fal_key_invalid" and report["shots"] == [] and fal.calls == []
+    assert _attempts(w) == [] and report["lane_released"] is True
+    item = make_client(w, client, LONG).read("item", {"key": "item:a1:000"}).result
+    assert item["state"] == "admitted" and item["sent"] is False
+
+
+def test_the_lease_is_rechecked_after_the_key_read_right_before_the_shot(svc):
+    """Step-3h2 Medium: preparation that uses up the margin (here: a key read that leaves 149 s)
+    never reaches create_intent."""
+    w, client = svc
+    approve(w, client)
+    clock, fal = Clock(), FakeFal()
+
+    def slow_key():
+        clock.t += (ledger_worker_main.LANE_LEASE_SECONDS - ledger_worker_main.LEASE_STOP_MARGIN_SECONDS) + 1
+        return FAL_KEY
+    report = run_lane(make_client(w, client, LONG), "long-video", _source(1), read_fal_key=slow_key,
+                      post=fal, clock=clock)
+    assert report["stopped_because"] == "lease_low" and report["shots"] == [] and fal.calls == []
+    assert _attempts(w) == []
+
+
+def test_preflight_reads_are_bounded_by_the_lease_budget(svc, monkeypatch):
+    w, client = svc
+    approve(w, client)
+    left = 0.3                                            # seconds of budget left before the margin
+    clock = Clock(1000.0)
+    start = clock.t
+    clock_fn = lambda: clock.t                            # noqa: E731
+    fal = FakeFal()
+
+    def hung_key():
+        _time.sleep(3)
+        return FAL_KEY
+    clock.t = start
+    monkeypatch.setattr(ledger_worker_main, "LANE_LEASE_SECONDS",
+                        ledger_worker_main.LEASE_STOP_MARGIN_SECONDS + left)
+    t0 = _time.monotonic()
+    report = run_lane(make_client(w, client, LONG), "long-video", _source(1), read_fal_key=hung_key,
+                      post=fal, clock=clock_fn)
+    assert _time.monotonic() - t0 < 2.5                   # did not wait for the hung read
+    assert report["stopped_because"] == "lease_low" and fal.calls == [] and _attempts(w) == []
+
+
+def _release_hook(client, codes):
+    """Transport: release_lane answers from ``codes`` (status, body) in turn, then reaches the writer."""
+    real = asgi_transport(client)
+    seen = []
+
+    def send(method, url, headers, body, timeout):
+        if url.endswith("/release_lane") and codes:
+            seen.append(1)
+            return codes.pop(0)
+        return real(method, url, headers, body, timeout)
+    return send, seen
+
+
+def test_a_transient_release_conflict_is_retried_for_the_same_execution(svc):
+    w, client = svc
+    approve(w, client)
+    worker = make_client(w, client, LONG)
+    conflict = (409, b'{"code":"concurrent_update","retry":true}')
+    worker.transport, seen = _release_hook(client, [conflict, conflict])
+    slept = []
+    report = run_lane(worker, "long-video", _source(1), read_fal_key=lambda: FAL_KEY, post=FakeFal(),
+                      clock=Clock(), sleep=slept.append)
+    assert report["lane_release"] == "released" and report["lane_released"] is True and len(slept) == 2
+    again = make_client(w, client, LONG).command("acquire_lane_lock", {"lane": "long-video"})
+    assert again.kind == lc.COMMITTED                     # not lane_busy
+
+
+def test_an_unconfirmed_release_is_reported_separately(svc):
+    w, client = svc
+    worker = make_client(w, client, LONG)
+    gateway = (504, b"<html>gateway</html>")
+    worker.transport, seen = _release_hook(client, [gateway] * 10)
+    report = run_lane(worker, "long-video", _source(0), read_fal_key=lambda: FAL_KEY, post=FakeFal(),
+                      clock=Clock(), sleep=lambda s: None)
+    assert report["lane_release"].startswith("unconfirmed:") and report["lane_released"] is False
+    assert len(seen) == ledger_worker_main.RELEASE_TRIES
+
+
+def test_lane_inflight_at_release_is_deferred_to_settlement_not_released(svc):
+    w, client = svc
+    worker = make_client(w, client, LONG)
+    worker.transport, seen = _release_hook(client, [(422, b'{"code":"lane_inflight"}')])
+    report = run_lane(worker, "long-video", _source(0), read_fal_key=lambda: FAL_KEY, post=FakeFal(),
+                      clock=Clock(), sleep=lambda s: None)
+    assert report["lane_release"] == "deferred_to_settlement" and report["lane_released"] is False
+    assert len(seen) == 1                                 # not retried
+
+
+def test_a_stale_abort_read_back_must_name_the_same_attempt_as_aborted(svc):
+    """Step-3h2 Low: a read-back with no attempt (or another attempt) is not a confirmation."""
+    w, client = svc
+    approve(w, client)
+    crashed = make_client(w, client, LONG)
+    ex1 = crashed.command("acquire_lane_lock", {"lane": "long-video"}).result["executionId"]
+    crashed.command("create_intent", {"item_key": "item:a1:000"}, execution_id=ex1)
+    w.clock.step(minutes=11)
+    w.observe(20)
+    real, aborted = asgi_transport(client), []
+
+    def send(method, url, headers, body, timeout):
+        status, raw = real(method, url, headers, body, timeout)
+        if url.endswith("/abort_stale_unsent"):
+            aborted.append(1)
+        elif url.endswith("/read/recovery") and aborted:
+            doc = json.loads(raw)
+            doc["result"].update(activeAttempt=None, attemptState=None)        # names no attempt
+            raw = json.dumps(doc).encode()
+        return status, raw
+    worker = make_client(w, client, LONG)
+    worker.transport = send
+    fal = FakeFal()
+    report = run_lane(worker, "long-video", _source(1), read_fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    assert report["shots"][0]["detail"].startswith("stale_abort_unconfirmed:") and fal.calls == []
+
+
+def test_a_stop_reported_at_mark_sending_ends_the_run_without_another_key(svc):
+    """Step-3h2 Low: Stop lands between create_intent and mark_sending: mark_sending declines with
+    dispatch_stopped; the run stops there - no second key read, no second intent."""
+    w, client = svc
+    approve(w, client, n=2)
+    real = asgi_transport(client)
+
+    def send(method, url, headers, body, timeout):
+        if url.endswith("/mark_sending"):
+            w.ledger.stop(w.api)
+        return real(method, url, headers, body, timeout)
+    worker = make_client(w, client, LONG)
+    worker.transport = send
+    keys, fal = [], FakeFal()
+    report = run_lane(worker, "long-video", _source(2), read_fal_key=lambda: keys.append(1) or FAL_KEY,
+                      post=fal, clock=Clock())
+    assert report["stopped_because"] == "dispatch_stopped" and len(keys) == 1 and fal.calls == []
+    assert [s["detail"] for s in report["shots"]] == ["dispatch_stopped"] and len(_attempts(w)) == 1

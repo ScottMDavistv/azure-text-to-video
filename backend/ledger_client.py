@@ -371,14 +371,19 @@ class LedgerClient:
         return self._classify(status, parsed, lambda r: _read_shape(kind, r, expected), mutation=False)
 
     def check_health(self):
-        """Refuse to run against another protocol or another inventory."""
+        """Refuse to run against another protocol or another inventory. Step-3h2 Medium: strict,
+        duplicate-free JSON with exactly ok/protocol/inventory, ok true, protocol the integer 1."""
         try:
             status, raw = self.transport("GET", self.base + "/healthz", {}, None, REQUEST_TIMEOUT_SECONDS)
-            h = json.loads(raw)
         except Exception:
             return False
-        return (status == 200 and type(h) is dict and h.get("ok") is True and h.get("protocol") == PROTOCOL_VERSION
-                and (self.inventory_digest is None or h.get("inventory") == self.inventory_digest))
+        if status != 200 or type(raw) is not bytes or len(raw) > 4096:
+            return False
+        h = _strict_loads(raw)
+        return (type(h) is dict and set(h) == {"ok", "protocol", "inventory"} and h["ok"] is True
+                and type(h["protocol"]) is int and h["protocol"] == PROTOCOL_VERSION
+                and type(h["inventory"]) is str
+                and (self.inventory_digest is None or h["inventory"] == self.inventory_digest))
 
     def settlement_call(self):
         """Adapter for ledger_settlement: only a validated 200 reaches it as 200 (step-2f Low)."""

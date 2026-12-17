@@ -440,6 +440,12 @@ def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clo
 FAL_KEY_PATTERN = re.compile(r"^[\x21-\x7e]{8,512}$")      # printable, no whitespace, no CR/LF
 
 
+def valid_fal_key(key):
+    """The one key rule. The runner checks it before create_intent (step 3h2); send_once keeps it
+    as the backstop before any connection."""
+    return type(key) is str and FAL_KEY_PATTERN.fullmatch(key) is not None
+
+
 def _strict_json(raw):
     """JSON with duplicate keys refused anywhere (a duplicate request_id is ambiguous)."""
     def pairs(items):
@@ -460,7 +466,7 @@ def send_once(authorization, *, fal_key, post, clock=time.monotonic):
     try:
         authorization.take(clock())
         key = fal_key()
-        if type(key) is not str or not FAL_KEY_PATTERN.fullmatch(key):
+        if not valid_fal_key(key):
             raise SendRefused("fal_key_invalid")              # checked before any connection
         authorization.check(clock())                           # re-check AFTER the key lookup
     except SendRefused as exc:

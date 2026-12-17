@@ -265,3 +265,20 @@ def test_real_sdk_transport_failure_is_ambiguous_not_a_conflict(world, unreachab
     finally:
         t.real = t.real_backup
     assert w.ledger._get(i["attempt"])["state"] == "created"
+
+
+def test_collector_state_on_a_real_table_is_create_only_and_etag_guarded(table):
+    """Step 3h2: the collector's own state row (epoch kept across ticks) on the real SDK."""
+    from ledger_jobs_main import StateConflict, TableCollectorState
+    a = TableCollectorState(table, "acct", "prod")
+    assert a.load() == (None, None)
+    e1 = a.save({"epoch": 4, "nextGen": 1, "inFlight": False}, None)
+    with pytest.raises(StateConflict):
+        TableCollectorState(table, "acct", "prod").save({"epoch": 9, "nextGen": 1, "inFlight": False}, None)
+    state, etag = a.load()
+    assert state == {"epoch": 4, "nextGen": 1, "inFlight": False} and etag == e1
+    e2 = a.save({"epoch": 4, "nextGen": 2, "inFlight": True}, etag)
+    with pytest.raises(StateConflict):
+        a.save({"epoch": 4, "nextGen": 3, "inFlight": False}, e1)            # a stale ETag
+    assert a.load() == ({"epoch": 4, "nextGen": 2, "inFlight": True}, e2)
+    assert TableCollectorState(table, "acct", "other").load() == (None, None)
