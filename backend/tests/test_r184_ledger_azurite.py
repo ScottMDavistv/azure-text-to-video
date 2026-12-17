@@ -268,17 +268,20 @@ def test_real_sdk_transport_failure_is_ambiguous_not_a_conflict(world, unreachab
 
 
 def test_collector_state_on_a_real_table_is_create_only_and_etag_guarded(table):
-    """Step 3h2: the collector's own state row (epoch kept across ticks) on the real SDK."""
+    """Steps 3h2-3h3: the collector's own state row (epoch kept across ticks, one owner's claim) on
+    the real SDK."""
     from ledger_jobs_main import StateConflict, TableCollectorState
     a = TableCollectorState(table, "acct", "prod")
     assert a.load() == (None, None)
-    e1 = a.save({"epoch": 4, "nextGen": 1, "inFlight": False}, None)
+    s1 = {"epoch": 4, "nextGen": 1, "inFlight": False, "owner": "run-a", "claimUntil": 1765990000.5}
+    e1 = a.save(s1, None)
     with pytest.raises(StateConflict):
-        TableCollectorState(table, "acct", "prod").save({"epoch": 9, "nextGen": 1, "inFlight": False}, None)
+        TableCollectorState(table, "acct", "prod").save({**s1, "owner": "run-b"}, None)   # claim race lost
     state, etag = a.load()
-    assert state == {"epoch": 4, "nextGen": 1, "inFlight": False} and etag == e1
-    e2 = a.save({"epoch": 4, "nextGen": 2, "inFlight": True}, etag)
+    assert state == s1 and etag == e1
+    s2 = {**s1, "nextGen": 2, "inFlight": True}
+    e2 = a.save(s2, etag)
     with pytest.raises(StateConflict):
-        a.save({"epoch": 4, "nextGen": 3, "inFlight": False}, e1)            # a stale ETag
-    assert a.load() == ({"epoch": 4, "nextGen": 2, "inFlight": True}, e2)
+        a.save({**s1, "owner": "run-b"}, e1)                                              # a replaced owner
+    assert a.load() == (s2, e2)
     assert TableCollectorState(table, "acct", "other").load() == (None, None)

@@ -403,7 +403,8 @@ def test_table_payload_source_reads_only_its_lane():
                                                          "payloadB64": base64.b64encode(b"x").decode(),
                                                          "digest": hashlib.sha256(b"x").hexdigest()}}
 
-        def query_entities(self, flt, parameters, select):
+        def query_entities(self, flt, parameters, select, results_per_page):
+            assert results_per_page == ledger_worker_main.PAGE_SIZE
             return [r for (pk, _), r in self.rows.items() if pk == parameters["lane"]]
 
         def get_entity(self, partition_key, row_key):
@@ -495,6 +496,10 @@ def _tick(w, client, source, state, transport=None):
     return rc, json.loads(out.getvalue())
 
 
+def _core(state):
+    return {k: state.store["row"][k] for k in ("epoch", "nextGen", "inFlight")}
+
+
 def _ledger_epoch(w):
     return int(w.ledger.account_row()["collectorEpoch"])
 
@@ -516,7 +521,7 @@ def test_collector_job_publishes_and_halts_on_a_fault(svc):
     assert rc == 0 and report == {"job": "collector", "rows": 25, "recorded": 25, "epoch_rolled": "first_run"}
     bad = [{**rows[0], "cost_estimate_nano_usd": 2000}]
     rc, report = _tick(w, client, Rows(bad), state)
-    assert rc == 2 and report["faults"] and report["next_tick"] == "rolls_epoch"
+    assert rc == 2 and report["faults"] and report["next_owner"] == "rolls_epoch"
     assert state.store["row"]["inFlight"] is True
 
 
@@ -535,7 +540,8 @@ def test_the_collector_keeps_its_epoch_across_ticks_and_the_baseline_history_bui
         assert rc == 0 and report["epoch_rolled"] is None and report["recorded"] == 1
     assert _ledger_epoch(w) == epoch                                     # never reset by a normal tick
     assert source.calls == [(epoch, g) for g in range(1, 8)]             # the source is given the epoch
-    assert state.store["row"] == {"epoch": epoch, "nextGen": 8, "inFlight": False}
+    assert _core(state) == {"epoch": epoch, "nextGen": 8, "inFlight": False}
+    assert state.store["row"]["owner"] == ""                             # every tick released its claim
     cur, _ = w.ledger._state(w.ledger.account_row())
     assert int(cur["lastObsGeneration"]) == 7 and cur.get("obsGap") is not True
     assert w.ledger._quiet_pair(cur) == str(20 * base.USD)               # corroborated under one epoch
@@ -569,8 +575,8 @@ def test_an_unconfirmed_publish_rolls_the_epoch_on_the_next_tick_never_reuses_th
     assert rc == 2 and report["code"] == "unconfirmed" and state.store["row"]["inFlight"] is True
     w.clock.step(minutes=1)
     rc, report = _tick(w, client, ObsSource(w, balance_usd=18), state)
-    assert rc == 0 and report["epoch_rolled"] == "unconfirmed_publish"
-    assert _ledger_epoch(w) == epoch + 1 and state.store["row"] == {"epoch": epoch + 1, "nextGen": 2, "inFlight": False}
+    assert rc == 0 and report["epoch_rolled"] == "abandoned_publish"
+    assert _ledger_epoch(w) == epoch + 1 and _core(state) == {"epoch": epoch + 1, "nextGen": 2, "inFlight": False}
     acct = w.ledger.account_row()
     assert acct.get("admissionStopped") is not True and acct.get("dispatchStopped") is not True
 
@@ -583,7 +589,7 @@ def test_a_takeover_by_a_newer_epoch_is_refused_then_rolled(svc):
     newer = other.command("collector_start").result["epoch"]             # another collector took over
     w.clock.step(minutes=1)
     rc, report = _tick(w, client, ObsSource(w), state)
-    assert rc == 2 and report["code"] == "epoch_stale" and report["next_tick"] == "rolls_epoch_stale"
+    assert rc == 2 and report["code"] == "epoch_stale" and report["next_owner"] == "rolls_epoch"
     rc, report = _tick(w, client, ObsSource(w), state)
     assert rc == 0 and state.store["row"]["epoch"] == newer + 1
 
@@ -615,8 +621,9 @@ def test_a_state_conflict_publishes_nothing(svc):
             raise ledger_jobs_main.StateConflict("etag")
     rows_before = len(w.ledger._evidence("obs"))
     rc, report = _tick(w, client, ObsSource(w), Racing(state.store))
-    assert rc == 2 and report["halted"] == "collector state changed by another writer"
-    assert len(w.ledger._evidence("obs")) == rows_before
+    epoch = _ledger_epoch(w)
+    assert rc == 0 and report == {"job": "collector", "skipped": "lost the claim race"}
+    assert len(w.ledger._evidence("obs")) == rows_before and _ledger_epoch(w) == epoch
 
 
 def test_an_unconfirmed_stale_abort_is_skipped_never_sent(svc):
@@ -814,3 +821,240 @@ def test_a_stop_reported_at_mark_sending_ends_the_run_without_another_key(svc):
                       post=fal, clock=Clock())
     assert report["stopped_because"] == "dispatch_stopped" and len(keys) == 1 and fal.calls == []
     assert [s["detail"] for s in report["shots"]] == ["dispatch_stopped"] and len(_attempts(w)) == 1
+
+
+# ============================================================================ step 3h3 (review)
+class Nested(ledger_jobs_main.EvidenceSource):
+    """Runs ``during`` (another tick) while this tick holds the claim, then returns ``inner`` rows."""
+
+    def __init__(self, inner, during):
+        self.inner, self.during, self.results = inner, during, []
+
+    def rows(self, epoch, next_generation):
+        self.results.append(self.during())
+        return self.inner.rows(epoch, next_generation)
+
+
+def test_a_tick_that_finds_a_live_claim_neither_rolls_nor_publishes(svc):
+    """ChatGPT overlap case 1: the losing tick used to advance the writer's epoch before losing the
+    state race. The claim is now taken before any writer call; a second tick sees it and does nothing."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    epoch, obs = _ledger_epoch(w), len(w.ledger._evidence("obs"))
+    w.clock.step(minutes=1)
+    second = ObsSource(w)
+    outer = Nested(ObsSource(w), lambda: (_tick(w, client, second, MemState(store)), _ledger_epoch(w)))
+    rc, report = _tick(w, client, outer, MemState(store))
+    (inner_rc, inner_report), epoch_during = outer.results[0]
+    assert inner_rc == 0 and inner_report == {"job": "collector", "skipped": "another run holds the claim"}
+    assert second.calls == [] and epoch_during == epoch                 # never rotated, never asked for rows
+    assert rc == 0 and report["recorded"] == 1 and _ledger_epoch(w) == epoch
+    assert len(w.ledger._evidence("obs")) == obs + 1 and _core(MemState(store)) == {"epoch": epoch, "nextGen": 3, "inFlight": False}
+
+
+def test_a_live_publish_in_flight_is_not_treated_as_abandoned(svc):
+    """ChatGPT overlap case 2: a tick saw a live publish's in-flight flag and rotated the epoch; the
+    live publish then got epoch_stale. In flight under a live claim is someone else's work."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    epoch = _ledger_epoch(w)
+    real, during = asgi_transport(client), []
+
+    def send(method, url, headers, body, timeout):
+        if url.endswith("/publish_evidence") and not during:
+            assert store["row"]["inFlight"] is True                     # the live publish is in flight
+            during.append(_tick(w, client, ObsSource(w), MemState(store)))
+        return real(method, url, headers, body, timeout)
+    w.clock.step(minutes=1)
+    rc, report = _tick(w, client, ObsSource(w), MemState(store), transport=send)
+    assert during[0] == (0, {"job": "collector", "skipped": "another run holds the claim"})
+    assert rc == 0 and report["recorded"] == 1 and report["epoch_rolled"] is None and _ledger_epoch(w) == epoch
+
+
+def test_two_ticks_racing_for_the_claim_only_one_calls_the_writer(svc):
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    epoch = _ledger_epoch(w)
+
+    class Racer(MemState):
+        """Loads the free claim, then another tick takes it before this one's write lands."""
+        def load(self):
+            snapshot = super().load()
+            self.store["etag"] += 1
+            self.store["row"] = {**self.store["row"], "owner": "other", "claimUntil": _time.time() + 240}
+            return snapshot
+    rows_before = len(w.ledger._evidence("obs"))
+    rc, report = _tick(w, client, ObsSource(w), Racer(store))
+    assert rc == 0 and report == {"job": "collector", "skipped": "lost the claim race"}
+    assert _ledger_epoch(w) == epoch and len(w.ledger._evidence("obs")) == rows_before
+    assert store["row"]["owner"] == "other"                              # the winner's claim untouched
+
+
+def test_an_expired_claim_with_work_in_flight_is_abandoned_and_the_epoch_rolls(svc):
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    epoch = _ledger_epoch(w)
+    store["row"] = {**store["row"], "inFlight": True, "owner": "crashed", "claimUntil": _time.time() - 1}
+    store["etag"] += 1
+    rc, report = _tick(w, client, ObsSource(w), MemState(store))
+    assert rc == 0 and report["epoch_rolled"] == "abandoned_publish" and _ledger_epoch(w) == epoch + 1
+    assert _core(MemState(store)) == {"epoch": epoch + 1, "nextGen": 2, "inFlight": False}
+
+
+def test_a_replaced_run_never_resumes_writer_work(svc):
+    """Run A stalls in its source read past its claim; run B takes over and publishes; A wakes and
+    must neither roll the epoch nor publish."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    epoch = _ledger_epoch(w)
+    now = [_time.time()]
+    clock = lambda: now[0]                                               # noqa: E731
+
+    def b_takes_over():
+        now[0] += ledger_jobs_main.CLAIM_SECONDS + 1                     # A's claim lapses while it stalls
+        out = io.StringIO()
+        rc = ledger_jobs_main.collector_main(env=_env(w), connect=_collector(client), source=ObsSource(w),
+                                             state=MemState(store), out=out, clock=clock)
+        return rc, json.loads(out.getvalue())
+    w.clock.step(minutes=1)
+    a = Nested(ObsSource(w), b_takes_over)
+    out = io.StringIO()
+    rc = ledger_jobs_main.collector_main(env=_env(w), connect=_collector(client), source=a,
+                                         state=MemState(store), out=out, clock=clock)
+    report = json.loads(out.getvalue())
+    (b_rc, b_report), = a.results
+    assert b_rc == 0 and b_report["recorded"] == 1
+    assert rc == 2 and report["halted"].startswith("claim lost") and _ledger_epoch(w) == epoch
+    assert _core(MemState(store)) == {"epoch": epoch, "nextGen": 3, "inFlight": False}   # B's progress only
+    obs = [r for r in w.ledger._evidence("obs") if r["key"].startswith(f"e{epoch:010d}-")]
+    assert sorted(int(r["key"].split("-g")[1]) for r in obs) == [1, 2]
+
+
+def test_a_hung_source_is_bounded_by_the_claim(svc, monkeypatch):
+    w, client = svc
+    store = {}
+    monkeypatch.setattr(ledger_jobs_main, "CLAIM_SECONDS", ledger_jobs_main.CLAIM_MARGIN_SECONDS + 0.3)
+
+    class Hung(ledger_jobs_main.EvidenceSource):
+        def rows(self, epoch, next_generation):
+            _time.sleep(3)
+            return []
+    t0 = _time.monotonic()
+    rc, report = _tick(w, client, Hung(), MemState(store))
+    assert _time.monotonic() - t0 < 2.5 and rc == 2 and report["halted"] == "evidence source timed out"
+    assert store["row"]["owner"] == ""                                   # the claim was released
+
+
+def test_a_stalled_pending_scan_is_bounded_and_the_lane_is_released(svc, monkeypatch):
+    """Step-3h3 Low: enumeration shares the lease budget; nothing is attempted; release still runs."""
+    w, client = svc
+    approve(w, client)
+    monkeypatch.setattr(ledger_worker_main, "LANE_LEASE_SECONDS", ledger_worker_main.LEASE_STOP_MARGIN_SECONDS + 0.3)
+
+    class Stalled(DictSource):
+        def pending(self, lane):
+            _time.sleep(3)
+            return super().pending(lane)
+    fal = FakeFal()
+    t0 = _time.monotonic()
+    report = run_lane(make_client(w, client, LONG), "long-video", Stalled({"item:a1:000": base.P(0)}),
+                      read_fal_key=lambda: FAL_KEY, post=fal, clock=_time.monotonic)
+    assert _time.monotonic() - t0 < 2.5 and report["stopped_because"] == "work_source_timeout"
+    assert report["shots"] == [] and fal.calls == [] and _attempts(w) == [] and report["lane_released"] is True
+
+
+def test_the_table_scan_stops_at_the_cap(monkeypatch):
+    from ledger_worker_main import TablePayloadSource
+    monkeypatch.setattr(ledger_worker_main, "MAX_PENDING_ITEMS", 3)
+    seen = []
+
+    class Table:
+        def query_entities(self, flt, parameters, select, results_per_page):
+            for i in range(10_000):
+                seen.append(i)
+                yield {"RowKey": f"item:a1:{i:03d}"}
+    assert TablePayloadSource(Table(), "long-video").pending("long-video") == [f"item:a1:{i:03d}" for i in range(3)]
+    assert len(seen) == 3
+
+
+def _counting(client, calls):
+    real = asgi_transport(client)
+
+    def send(method, url, headers, body, timeout):
+        calls.append(url.rsplit("/", 1)[-1])
+        return real(method, url, headers, body, timeout)
+    return send
+
+
+def test_a_run_replaced_before_its_roll_never_starts_an_epoch(svc):
+    """Abandoned work found -> this run will roll; another run takes the claim first. The ownership
+    write before collector_start fails, so this run never changes the epoch."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    store["row"] = {**store["row"], "inFlight": True, "owner": "crashed", "claimUntil": _time.time() - 1}
+    store["etag"] += 1
+    epoch = _ledger_epoch(w)
+
+    class Replaced(MemState):
+        def save(self, state, etag):
+            new = super().save(state, etag)
+            if state.get("owner") == "run-a":                      # right after A takes the claim
+                self.store["row"] = {**self.store["row"], "owner": "run-b", "claimUntil": _time.time() + 240}
+                self.store["etag"] += 1
+            return new
+    calls, out = [], io.StringIO()
+    rc = ledger_jobs_main.collector_main(
+        env=_env(w), out=out, source=ObsSource(w), state=Replaced(store), owner="run-a",
+        connect=lambda env: ledger_identity.connect(env, credential=RoleCredential(ROLE_COLLECT),
+                                                    transport=_counting(client, calls)))
+    assert rc == 2 and json.loads(out.getvalue())["halted"] == "claim lost: replaced by another run"
+    assert "collector_start" not in calls and "publish_evidence" not in calls and _ledger_epoch(w) == epoch
+    assert store["row"]["owner"] == "run-b"                          # B's claim is untouched
+
+
+def test_a_replaced_run_with_different_readings_makes_no_writer_call(svc):
+    """As the replaced-run test, but A's stale reading differs from B's: had A resumed, its
+    observation would conflict and latch both stops."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    now = [_time.time()]
+    clock = lambda: now[0]                                           # noqa: E731
+
+    def b_takes_over():
+        now[0] += ledger_jobs_main.CLAIM_SECONDS + 1
+        return ledger_jobs_main.collector_main(env=_env(w), connect=_collector(client), source=ObsSource(w),
+                                               state=MemState(store), out=io.StringIO(), clock=clock)
+    calls, out = [], io.StringIO()
+    rc = ledger_jobs_main.collector_main(
+        env=_env(w), out=out, source=Nested(ObsSource(w, balance_usd=19), b_takes_over), state=MemState(store),
+        clock=clock, connect=lambda env: ledger_identity.connect(env, credential=RoleCredential(ROLE_COLLECT),
+                                                                 transport=_counting(client, calls)))
+    assert rc == 2 and calls.count("publish_evidence") == 0 and calls.count("collector_start") == 0
+    acct = w.ledger.account_row()
+    assert acct.get("admissionStopped") is not True and acct.get("dispatchStopped") is not True
+
+
+def test_a_run_whose_claim_lapsed_stops_even_if_nobody_took_over(svc):
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    now = [_time.time()]
+
+    class Slow(ledger_jobs_main.EvidenceSource):
+        def rows(self, epoch, next_generation):
+            now[0] += ledger_jobs_main.CLAIM_SECONDS + 1
+            return ObsSource(w).rows(epoch, next_generation)
+    calls, out = [], io.StringIO()
+    rc = ledger_jobs_main.collector_main(
+        env=_env(w), out=out, source=Slow(), state=MemState(store), clock=lambda: now[0],
+        connect=lambda env: ledger_identity.connect(env, credential=RoleCredential(ROLE_COLLECT),
+                                                    transport=_counting(client, calls)))
+    assert rc == 2 and json.loads(out.getvalue())["halted"] == "claim lost: claim lapsed"
+    assert "publish_evidence" not in calls

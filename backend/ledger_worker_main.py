@@ -50,6 +50,8 @@ LANE_LEASE_SECONDS = 600
 LEASE_STOP_MARGIN_SECONDS = 150          # no new shot unless this much of the lease remains
 STOPPING_CODES = frozenset({"stopped"})           # create_intent refused
 STOPPING_DECLINES = frozenset({"dispatch_stopped"})  # mark_sending declined (Stop raced the intent)
+MAX_PENDING_ITEMS = 200                  # one run looks at no more than this many shots (bounded scan)
+PAGE_SIZE = 100
 PREFLIGHT_MAX_SECONDS = 30               # one payload or vault read, at most (and never past the lease budget)
 RELEASE_TRIES = 4
 RELEASE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
@@ -113,8 +115,14 @@ class TablePayloadSource(PayloadSource):
         if lane != self.lane:
             raise ValueError("lane")
         rows = self.table.query_entities("PartitionKey eq @lane", parameters={"lane": lane},
-                                         select=["RowKey"])
-        return sorted(r["RowKey"] for r in rows if str(r["RowKey"]).startswith("item:"))
+                                         select=["RowKey"], results_per_page=PAGE_SIZE)
+        keys = []                             # Azure Tables returns RowKey order; stop at the cap
+        for r in rows:
+            if str(r["RowKey"]).startswith("item:"):
+                keys.append(r["RowKey"])
+                if len(keys) >= MAX_PENDING_ITEMS:
+                    break
+        return sorted(keys)
 
     def payload(self, item_key):
         import base64
@@ -198,8 +206,11 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, 
         return report
     execution_id = acquired.result["executionId"]
     try:
-        try:
-            pending = list(source.pending(lane))
+        try:                                  # step-3h3 Low: the scan shares the lease budget
+            pending = _bounded(lambda: list(source.pending(lane))[:MAX_PENDING_ITEMS], _lease_left(clock, started))
+        except PreflightTimeout:
+            report["stopped_because"] = "work_source_timeout"
+            pending = []
         except Exception:
             report["stopped_because"] = "work_source_unavailable"
             pending = []
