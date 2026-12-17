@@ -1,0 +1,285 @@
+"""R184 step 3: the one client for the ledger writer, enforcing protocol v1.
+
+LEDGER_WRITER_PROTOCOL.md and ledger_writer_protocol.json are the contract. This module turns
+every HTTP exchange into exactly one Outcome, and nothing else in the workers, the collector or the
+settlement job looks at raw HTTP:
+
+  committed    a 200 whose body is exactly {"result": <value>} AND whose value has the command's exact
+               shape and wire types. Only this is a receipt.
+  refused      a 4xx in the contract with exactly {"code": <str>}: nothing committed by this request.
+  retry        409 concurrent_update, or 503 storage_unavailable: nothing committed; send again.
+  unavailable  503 identity_unavailable: nothing decided; try later.
+  unknown      everything else on a mutation: a transport error or timeout, a 500, 503
+               outcome_unknown, a gateway 502/504, an HTML page, a 200 with any other body or a
+               result of the wrong shape (step-2f Low). Resolved only by the command's read-back.
+
+Arguments are checked against the contract before anything is sent; a request that does not fit
+is never sent. No retries, no redirects and no proxy environment in the transport: the caller
+decides every retry from the Outcome.
+"""
+import json
+import os
+import re
+from urllib.parse import urlparse
+
+PROTOCOL_VERSION = 1
+_CONTRACT_PATH = os.path.join(os.path.dirname(__file__), "ledger_writer_protocol.json")
+CONTRACT = json.load(open(_CONTRACT_PATH))
+COMMANDS = CONTRACT["commands"]
+LIMITS = CONTRACT["limits"]
+LANES = ("one-clip", "long-video")
+REFUSAL_STATUSES = {400, 401, 403, 404, 413, 421, 422}
+REQUEST_TIMEOUT_SECONDS = 10.0
+
+COMMITTED, REFUSED, RETRY, UNAVAILABLE, UNKNOWN = "committed", "refused", "retry", "unavailable", "unknown"
+
+
+class Outcome:
+    __slots__ = ("kind", "code", "result", "status")
+
+    def __init__(self, kind, *, code=None, result=None, status=None):
+        self.kind, self.code, self.result, self.status = kind, code, result, status
+
+    def __repr__(self):                       # never prints a result (it may hold a nonce)
+        return f"Outcome({self.kind}, code={self.code!r}, status={self.status})"
+
+    @property
+    def committed(self):
+        return self.kind == COMMITTED
+
+
+class ContractError(ValueError):
+    """The request does not fit protocol v1; it was not sent."""
+
+
+# ----------------------------------------------------------------------------- argument checks
+def _str(v):
+    return type(v) is str and 1 <= len(v) <= LIMITS["maxStr"]
+
+
+def _nano(v):
+    return type(v) is int and 0 <= v <= LIMITS["maxNano"]
+
+
+ARG_TYPES = {
+    "str": _str, "nano": _nano, "bool": lambda v: type(v) is bool, "lane": lambda v: v in LANES,
+    "shots": lambda v: (type(v) is list and 1 <= len(v) <= LIMITS["maxShots"] and all(
+        type(s) is dict and set(s) == {"logicalShotId", "digest", "shape"} and all(_str(x) for x in s.values())
+        for s in v)),
+    "fresh_render": lambda v: type(v) is list and len(v) <= LIMITS["maxShots"] and all(_str(x) for x in v),
+    "amounts": lambda v: (type(v) is dict and len(v) <= LIMITS["maxAmounts"]
+                          and all(_str(k) and _nano(x) for k, x in v.items())),
+    "evidence_rows": lambda v: (type(v) is list and 1 <= len(v) <= LIMITS["maxEvidenceRows"]
+                                and all(type(r) is dict for r in v)),
+    "payload_b64": lambda v: type(v) is str and 1 <= len(v) <= 200_000,
+}
+
+
+def check_args(name, args, execution_id):
+    spec = COMMANDS.get(name)
+    if spec is None:
+        raise ContractError("unknown command")
+    if type(args) is not dict or set(spec["required"]) - set(args) or \
+            set(args) - set(spec["required"]) - set(spec["optional"]):
+        raise ContractError("arguments")
+    for k, v in args.items():
+        if not ARG_TYPES[{**spec["required"], **spec["optional"]}[k]](v):
+            raise ContractError("arguments")
+    if spec["executionId"] != (execution_id is not None):
+        raise ContractError("execution_id")
+    if execution_id is not None and not (type(execution_id) is str and 1 <= len(execution_id) <= 64):
+        raise ContractError("execution_id")
+
+
+# ----------------------------------------------------------------------------- result shapes
+def _int(v):
+    return type(v) is int
+
+
+def _keys(d, required, optional=()):
+    return type(d) is dict and set(required) <= set(d) <= set(required) | set(optional)
+
+
+def _null(r):
+    return r is None
+
+
+def _list_of_str(r):
+    return type(r) is list and all(type(x) is str and x for x in r)
+
+
+ATTEMPT_STATES = {"created", "sending", "submitted", "unknown", "burned", "aborted_unsent"}
+
+
+def _authorization(a):
+    return (_keys(a, ["attempt", "executionId", "nonce", "ttlSeconds", "endpoint", "payloadDigest"])
+            and all(_str(a[k]) for k in ("attempt", "executionId", "nonce", "endpoint"))
+            and type(a["ttlSeconds"]) is int and a["ttlSeconds"] == LIMITS["authTtlSeconds"]
+            and type(a["payloadDigest"]) is str and re.fullmatch(r"[0-9a-f]{64}", a["payloadDigest"]) is not None)
+
+
+def _mark_sending(r):
+    if not type(r) is dict or r.get("state") not in ATTEMPT_STATES:
+        return False
+    if "authorization" in r:
+        return (_keys(r, ["state", "authorizationIssued", "authorization"]) and r["state"] == "sending"
+                and r["authorizationIssued"] is True and _authorization(r["authorization"]))
+    if r["state"] == "aborted_unsent":
+        return _keys(r, ["state", "reason"]) and _str(r["reason"])
+    return _keys(r, ["state", "authorizationIssued"]) and r["authorizationIssued"] is True   # state-only replay
+
+
+RESULT_SHAPES = {
+    "stop": _null, "pause_admission": _null, "cancel": _null, "resume": _null, "record_cutover": _null,
+    "quiet_period_start": _null, "resolve_bill_anomaly": _null, "resolve_conflict": _null,
+    "release_lane": _null, "burn_authorization": _null, "record_send_result": _null, "record_unknown": _null,
+    "abort_stale_unsent": _null, "expire_sending": _null,
+    "approve": lambda r: _keys(r, ["approvalId", "maxChargeNano"]) and _str(r["approvalId"]) and _nano(r["maxChargeNano"]),
+    "reconcile_job": lambda r: ((_keys(r, ["postedNano", "exposureNano"]) and _int(r["postedNano"]) and _int(r["exposureNano"]))
+                                or r == {"state": "reconciled"}),
+    "acquire_lane_lock": lambda r: _keys(r, ["executionId", "epoch"]) and _str(r["executionId"]) and _int(r["epoch"]),
+    "create_intent": lambda r: (_keys(r, ["attempt", "sendCommandId", "tag"]) and _str(r["attempt"])
+                                and _str(r["sendCommandId"]) and type(r["tag"]) is str
+                                and re.fullmatch(r"vr-op=[0-9a-f]{24}", r["tag"]) is not None),
+    "mark_sending": _mark_sending,
+    "abandon_attempt": lambda r: _keys(r, ["state"]) and r["state"] in ATTEMPT_STATES,
+    "release_credited_holds": lambda r: (_keys(r, ["released", "remaining"]) and _int(r["released"])
+                                         and _int(r["remaining"]) and r["released"] >= 0 and r["remaining"] >= 0),
+    "pending_release_work": _list_of_str,
+    "pending_expiry_work": _list_of_str,
+    "sweep": lambda r: _keys(r, ["releasedNano"]) and _int(r["releasedNano"]),
+    "collector_start": lambda r: _keys(r, ["epoch"]) and _int(r["epoch"]),
+    "publish_evidence": lambda r: (_keys(r, ["recorded", "faults"]) and _int(r["recorded"]) and r["recorded"] >= 0
+                                   and _list_of_str(r["faults"]) and (not r["faults"] or r["recorded"] == 0)),
+}
+
+_WIRE = {"str": str, "bool": bool, "int": int, "dict": dict}
+
+
+def _read_shape(kind, r):
+    fields = CONTRACT["reads"][kind]["fields"]
+    if type(r) is not dict or not set(r) <= set(fields):
+        return False
+    if kind in ("account", "recovery") and set(r) != set(fields):
+        return False
+    for field, wire in CONTRACT["wireTypes"].get(kind, {}).items():
+        if field in r and not (r[field] is None and field == "cutover") and type(r[field]) is not _WIRE[wire]:
+            return False
+    if kind == "recovery" and r["action"] not in CONTRACT["recoveryActions"]:
+        return False
+    return True
+
+
+# ----------------------------------------------------------------------------- transport
+def requests_transport(session=None):
+    """The production transport: requests, no retries, no redirects, no proxy environment."""
+    import requests
+    from requests.adapters import HTTPAdapter
+    s = session or requests.Session()
+    s.trust_env = False
+    adapter = HTTPAdapter(max_retries=0)
+    s.mount("http://", adapter)
+    s.mount("https://", adapter)
+
+    def send(method, url, headers, body, timeout):
+        r = s.request(method, url, headers=headers, data=body, timeout=timeout, allow_redirects=False)
+        try:
+            return r.status_code, r.content[:LIMITS["maxBodyBytes"] * 4]
+        finally:
+            r.close()
+    return send
+
+
+class LedgerClient:
+    """One writer, one account, one environment, one caller identity.
+
+    ``token`` is a callable returning a fresh app-only access token for the writer's resource
+    (api://<writer app id>). It never sees a Fal key. ``owner`` headers, when needed, are supplied
+    per call by the Studio path that holds the Admin's delegated token."""
+
+    def __init__(self, base_url, *, account, environment, token, transport=None, inventory_digest=None):
+        u = urlparse(base_url)
+        if u.scheme not in ("http", "https") or not u.hostname or u.path not in ("", "/") or u.query:
+            raise ValueError("base_url must be the writer's origin")
+        self.base = base_url.rstrip("/")
+        self.account, self.environment, self.token = account, environment, token
+        self.transport = transport or requests_transport()
+        self.inventory_digest = inventory_digest
+
+    # .......................................................................... raw exchange
+    def _exchange(self, path, payload, extra=None):
+        body = json.dumps(payload, separators=(",", ":")).encode()
+        headers = {"Authorization": "Bearer " + self.token(), "Content-Type": "application/json",
+                   "X-Ledger-Account": self.account, "X-Ledger-Environment": self.environment,
+                   **(extra or {})}
+        try:
+            status, raw = self.transport("POST", self.base + path, headers, body, REQUEST_TIMEOUT_SECONDS)
+        except Exception:
+            return None, None
+        try:
+            parsed = json.loads(raw)
+        except (ValueError, TypeError, RecursionError):
+            parsed = None
+        return status, parsed
+
+    @staticmethod
+    def _classify(status, parsed, valid_result, mutation):
+        if status == 200:
+            if type(parsed) is dict and set(parsed) == {"result"} and valid_result(parsed["result"]):
+                return Outcome(COMMITTED, result=parsed["result"], status=200)
+            return Outcome(UNKNOWN if mutation else RETRY, code="malformed_success", status=200)
+        code = parsed.get("code") if type(parsed) is dict else None
+        exact = type(code) is str and set(parsed) == {"code"}
+        if status == 409 and parsed == {"code": "concurrent_update", "retry": True}:
+            return Outcome(RETRY, code=code, status=409)
+        if exact and status in REFUSAL_STATUSES:
+            return Outcome(REFUSED, code=code, status=status)
+        if exact and status == 503 and code == "storage_unavailable":
+            return Outcome(RETRY, code=code, status=503)
+        if exact and status == 503 and code == "identity_unavailable":
+            return Outcome(UNAVAILABLE, code=code, status=503)
+        return Outcome(UNKNOWN if mutation else RETRY, code=code if exact else None, status=status)
+
+    # .......................................................................... public
+    def command(self, name, args=None, *, execution_id=None, owner_headers=None):
+        args = dict(args or {})
+        check_args(name, args, execution_id)
+        if COMMANDS[name]["owner"] != (owner_headers is not None):
+            raise ContractError("owner headers")
+        if owner_headers is not None and set(owner_headers) != {"X-Ledger-Owner-Token", "X-Ledger-Confirm"}:
+            raise ContractError("owner headers")
+        payload = {**args, **({"execution_id": execution_id} if execution_id is not None else {})}
+        status, parsed = self._exchange("/v1/commands/" + name, payload, owner_headers)
+        return self._classify(status, parsed, RESULT_SHAPES[name], mutation=True)
+
+    def read(self, kind, body=None):
+        if kind not in CONTRACT["reads"]:
+            raise ContractError("unknown read")
+        status, parsed = self._exchange("/v1/read/" + kind, dict(body or {}))
+        return self._classify(status, parsed, lambda r: _read_shape(kind, r), mutation=False)
+
+    def check_health(self):
+        """Refuse to run against another protocol or another inventory."""
+        try:
+            status, raw = self.transport("GET", self.base + "/healthz", {}, None, REQUEST_TIMEOUT_SECONDS)
+            h = json.loads(raw)
+        except Exception:
+            return False
+        return (status == 200 and type(h) is dict and h.get("ok") is True and h.get("protocol") == PROTOCOL_VERSION
+                and (self.inventory_digest is None or h.get("inventory") == self.inventory_digest))
+
+    def settlement_call(self):
+        """Adapter for ledger_settlement: only a validated 200 reaches it as 200 (step-2f Low)."""
+        def call(name, body):
+            o = self.command(name, body)
+            if o.kind == COMMITTED:
+                return 200, {"result": o.result}
+            if o.kind == RETRY:
+                return (409, {"code": "concurrent_update", "retry": True}) if o.status == 409 \
+                    else (503, {"code": "storage_unavailable"})
+            if o.kind == REFUSED:
+                return o.status, {"code": o.code}
+            if o.kind == UNAVAILABLE:
+                return 503, {"code": "identity_unavailable"}
+            return 503, {"code": "outcome_unknown"}
+        return call
