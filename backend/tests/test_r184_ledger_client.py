@@ -1038,3 +1038,109 @@ def test_a_silent_peer_is_cut_at_the_total_response_budget(svc, tls_pair, monkey
     t0 = _time.monotonic()
     worker, ex, r = _tls_world_shot(w, client, tls_pair, b"", keep_open=True)   # reads, never answers
     assert r.outcome == SEND_UNKNOWN and _time.monotonic() - t0 < 2.0
+
+
+# ============================================================================ step-3e review fixes (step 3f)
+_BODY = b'{"request_id":"req-strict-0001"}'
+
+
+@pytest.mark.parametrize("reply", [
+    b"HTTP/1.1 +200 OK\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,               # signed status
+    b"HTTP/1.1 0200 OK\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,
+    b"HTTP/1.1 2000 OK\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,
+    b"HTTP/2 200 OK\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,
+    b"HTTP/1.1  200 OK\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,
+    b"HTTP/1.1 200 OK\r\nContent-Length : 99\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,   # space before colon
+    b"HTTP/1.1 200 OK\r\nContent-Length : %d\r\n\r\n" % len(_BODY) + _BODY,                    # ...even alone
+    b"HTTP/1.1 200 OK\r\nX-A: 1\r\n Content-Length: 99\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,  # folded
+    b"HTTP/1.1 200 OK\r\nContent-Length: 99\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,      # bare LF
+    b"HTTP/1.1 200 OK\r\nContent-Length: 99\rContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,      # bare CR
+    b"HTTP/1.1 200 OK\r\n Content-Length: %d\r\n\r\n" % len(_BODY) + _BODY,                        # leading space
+    b"HTTP/1.1 200 OK\r\nContent-Length: %d\x00\r\n\r\n" % len(_BODY) + _BODY,                     # control byte
+    b"HTTP/1.1 200 OK\r\n: x\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,                  # empty name
+    b"HTTP/1.1 200 OK\r\nContent-Length: %d, %d\r\n\r\n" % (len(_BODY), len(_BODY)) + _BODY,       # a list
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n"
+    + b"%x\r\n" % len(_BODY) + _BODY + b"\r\n0\r\n\r\n",                                          # duplicate TE
+    b"HTTP/1.1 200 OK\r\ncontent-length: %d\r\nCONTENT-LENGTH: %d\r\n\r\n" % (len(_BODY), len(_BODY)) + _BODY,
+])
+def test_malformed_status_or_headers_are_never_a_receipt(svc, tls_pair, reply):
+    """Step-3e Medium: through the real writer, each malformed status line or header block is
+    unknown: the attempt is recorded unknown, nothing is bound, the shot is never re-sent."""
+    w, client = svc
+    worker, ex, r = _tls_world_shot(w, client, tls_pair, reply)
+    assert r.outcome == SEND_UNKNOWN and r.recorded == "committed", reply[:60]
+    att = [a for a in w.ledger._rows("attempt:")][-1]
+    assert att["state"] == "unknown" and not att.get("requestId")
+    assert json.loads(w.ledger._get("item:a1:000")["requests"]) == []
+    assert worker.command("create_intent", {"item_key": "item:a1:000"}, execution_id=ex).kind == lc.REFUSED
+
+
+@pytest.mark.parametrize("reply", [
+    b"HTTP/1.1 200\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY,                     # no reason phrase
+    b"HTTP/1.0 200 OK\r\ncontent-LENGTH:   %d  \r\nX-Empty:\r\n\r\n" % len(_BODY) + _BODY,      # case, OWS, empty value
+    b"HTTP/1.1 202 Accepted\r\nTransfer-Encoding: Chunked\r\n\r\n" + b"%x\r\n" % len(_BODY) + _BODY + b"\r\n0\r\n\r\n",
+])
+def test_well_formed_variants_still_send(svc, tls_pair, reply):
+    w, client = svc
+    worker, ex, r = _tls_world_shot(w, client, tls_pair, reply)
+    assert r.outcome == SENT and r.request_id == "req-strict-0001" and r.bound == "bound"
+
+
+def test_a_final_read_that_returns_after_the_response_deadline_is_unknown(svc, tls_pair, monkeypatch):
+    """Step-3e Medium: the complete answer arrives in a read that RETURNS after the deadline
+    (250 ms against 180 ms). The deadline is checked again after every read: unknown."""
+    monkeypatch.setattr(ledger_worker, "RESPONSE_TOTAL_SECONDS", 0.18)
+    server_ctx, client_ctx = tls_pair
+
+    class SlowFinalRead(_ssl.SSLSocket):
+        def recv(self, n=1024, flags=0):
+            data = super().recv(n, flags)
+            if data.startswith(b"HTTP/"):
+                _time.sleep(0.25)                        # the read that completes the answer returns late
+            return data
+    client_ctx.sslsocket_class = SlowFinalRead
+    try:
+        w, client = svc
+        worker, ex, r = _tls_world_shot(w, client, tls_pair,
+                                        b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(_BODY) + _BODY)
+    finally:
+        client_ctx.sslsocket_class = _ssl.SSLSocket
+    assert r.outcome == SEND_UNKNOWN and r.detail == "transport"
+    assert json.loads(w.ledger._get("item:a1:000")["requests"]) == []
+
+
+def test_parse_head_is_the_only_header_reader():
+    src = open(ledger_worker.__file__).read()
+    assert "HTTPResponse" not in src and "getresponse" not in src and "_BufferedSocket" not in src
+
+
+def test_stuck_dns_lookups_cannot_pile_up(monkeypatch):
+    """Step-3e Low: abandoned lookups keep their slot until the native call returns; with every slot
+    held, the next send fails immediately as not_sent, before connect, with zero HTTP bytes."""
+    release = _threading.Event()
+    started = []
+
+    def stuck(*a, **k):
+        started.append(1)
+        release.wait(10)
+        raise OSError("released")
+    monkeypatch.setattr(_socket, "getaddrinfo", stuck)
+    monkeypatch.setattr(ledger_worker, "_DNS_SLOTS", _threading.BoundedSemaphore(2))
+    rx = Receiver("ok")
+    try:
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=False)
+        for _ in range(2):                                      # two lookups get stuck and are abandoned
+            assert send_once(_auth(b'{"p":1}', 2.1), fal_key=lambda: FAL_KEY, post=post) == \
+                (NOT_SENT, "not_started:dns timed out")
+        t0 = _time.monotonic()
+        out = send_once(_auth(b'{"p":1}', 10), fal_key=lambda: FAL_KEY, post=post)
+        assert out == (NOT_SENT, "not_started:dns saturated") and _time.monotonic() - t0 < 0.5
+        assert len(started) == 2                                # no third thread was started
+        release.set()
+        _time.sleep(0.2)                                        # the stuck lookups return: slots free again
+        monkeypatch.setattr(_socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(OSError("nx")))
+        assert send_once(_auth(b'{"p":1}', 10), fal_key=lambda: FAL_KEY, post=post) == (NOT_SENT, "not_started:dns")
+    finally:
+        release.set()
+        rx.close()
+    assert rx.got == b""

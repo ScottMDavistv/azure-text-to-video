@@ -105,6 +105,8 @@ class Authorization:
 
 # ----------------------------------------------------------------------------- production transport
 WRITE_CHUNK_BYTES = 16384
+MAX_DNS_LOOKUPS = 4
+_DNS_SLOTS = threading.BoundedSemaphore(MAX_DNS_LOOKUPS)
 
 
 class _DeadlineConnection(http.client.HTTPSConnection):
@@ -144,14 +146,21 @@ class _DeadlineConnection(http.client.HTTPSConnection):
 
     def _resolve(self):
         """Name resolution bounded by the deadline (step-3d Low): the lookup runs on a daemon thread
-        and is abandoned when the time left runs out. No HTTP byte exists yet: NotStarted."""
-        box = {}
+        and is abandoned when the time left runs out. No HTTP byte exists yet: NotStarted.
+        At most MAX_DNS_LOOKUPS lookups exist at once, abandoned ones included (step-3e Low): a slot
+        is freed only when its native lookup returns; when none is free the send fails before
+        connect (NotStarted, so not_sent) instead of starting another thread."""
+        box, slots = {}, _DNS_SLOTS
+        if not slots.acquire(blocking=False):                 # step-3e Low: no unbounded pile-up
+            raise NotStarted("dns saturated")
 
         def lookup():
             try:
                 box["infos"] = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
             except OSError as exc:
                 box["error"] = exc
+            finally:
+                slots.release()                                 # only when the native lookup returns
         t = threading.Thread(target=lookup, daemon=True)
         t.start()
         t.join(max(0.0, self._remaining()))
@@ -253,42 +262,83 @@ class _Expired(Exception):
     pass
 
 
-class _BufferedSocket:
-    """Lets http.client parse a response that was already read in full under the deadline."""
-
-    def __init__(self, raw):
-        self.raw = raw
-
-    def makefile(self, mode, *a, **k):
-        import io
-        return io.BytesIO(self.raw)
+class IncompleteResponse(Exception):
+    """The answer is malformed, ambiguous, incomplete or too large: the send is unknown."""
 
 
-def _framed_complete(raw):
-    """True once a Content-Length response is complete (so a server that keeps the connection open
-    after it does not hold us to the deadline). Chunked or unframed answers are read to EOF."""
+_STATUS_LINE = re.compile(rb"HTTP/1\.[01] ([1-5][0-9]{2})(?: [\x20-\x7e\t]*)?")
+_HEADER_LINE = re.compile(rb"([!#$%&'*+.^_`|~0-9A-Za-z-]+):[ \t]*([\x21-\x7e](?:[\x20-\x7e\t]*[\x21-\x7e])?)?[ \t]*")
+
+
+class ResponseHead:
+    __slots__ = ("status", "framing", "length", "body_start")
+
+    def __init__(self, status, framing, length, body_start):
+        self.status, self.framing, self.length, self.body_start = status, framing, length, body_start
+
+
+def parse_head(raw):
+    """THE one parser of the answer's status line and header block (step-3e Medium). Both the
+    early-stop decision and receipt acceptance use its result; nothing else reads the headers.
+    Returns None while the header block is incomplete; raises IncompleteResponse on anything
+    malformed. Rules:
+    - lines end in CRLF only (a bare CR or LF anywhere in the head is refused);
+    - status line exactly ``HTTP/1.0|1.1 SP DDD [SP reason]``; DDD is three digits 100-599;
+    - each header is ``token ":" OWS value OWS`` with visible ASCII only: no space before the colon,
+      no continuation (folded) lines, no empty names, no control bytes;
+    - framing: exactly one Content-Length of 1-9 digits and no Transfer-Encoding, or exactly one
+      Transfer-Encoding equal to ``chunked`` (any case) and no Content-Length. Anything else -
+      duplicates, both, a list, other codings, no framing - is refused."""
     end = raw.find(b"\r\n\r\n")
     if end < 0:
-        return False
-    lengths, chunked = [], False
-    for line in raw[:end].split(b"\r\n")[1:]:
-        name, _, value = line.partition(b":")
-        if name.strip().lower() == b"content-length":
-            lengths.append(value.strip())
-        if name.strip().lower() == b"transfer-encoding":
-            chunked = True
-    if chunked or len(lengths) != 1 or not lengths[0].isdigit():
-        return False
-    have, declared = len(raw) - (end + 4), int(lengths[0])
-    if have > declared:
+        if len(raw) > 65536:
+            raise IncompleteResponse("header block too large")
+        return None
+    head = raw[:end]
+    if b"\n" in head.replace(b"\r\n", b"") or b"\r" in head.replace(b"\r\n", b""):
+        raise IncompleteResponse("bare CR or LF in the head")
+    lines = head.split(b"\r\n")
+    m = _STATUS_LINE.fullmatch(lines[0])
+    if m is None:
+        raise IncompleteResponse("status line")
+    lengths, encodings = [], []
+    for line in lines[1:]:
+        h = _HEADER_LINE.fullmatch(line)
+        if h is None:
+            raise IncompleteResponse("header line")
+        name, value = h.group(1).lower(), (h.group(2) or b"")
+        if name == b"content-length":
+            lengths.append(value)
+        elif name == b"transfer-encoding":
+            encodings.append(value)
+    if lengths and encodings:
+        raise IncompleteResponse("both Content-Length and Transfer-Encoding")
+    if encodings:
+        if len(encodings) != 1 or encodings[0].lower() != b"chunked":
+            raise IncompleteResponse("transfer encoding")
+        return ResponseHead(int(m.group(1)), "chunked", None, end + 4)
+    if len(lengths) != 1 or not re.fullmatch(rb"[0-9]{1,9}", lengths[0]):
+        raise IncompleteResponse("content length")
+    return ResponseHead(int(m.group(1)), "length", int(lengths[0]), end + 4)
+
+
+def _complete(raw):
+    """Early stop: (head, True) once a Content-Length answer is exactly complete. Chunked answers
+    are read to EOF (the request asked for Connection: close). Uses parse_head only."""
+    head = parse_head(raw)
+    if head is None or head.framing != "length":
+        return head, False
+    have = len(raw) - head.body_start
+    if have > head.length:
         raise IncompleteResponse("bytes after Content-Length")
-    return have == declared
+    return head, have == head.length
 
 
 def _read_raw_response(sock, deadline, clock):
     """Read the whole answer - status line, headers, body and the wait for close - under ONE
-    absolute response deadline and a byte cap. Each recv gets only the time left. Expiry, the cap,
-    or any socket error raises (the send is then unknown)."""
+    absolute response deadline and a byte cap. Each recv gets only the time left, and the deadline
+    is checked again IMMEDIATELY AFTER every recv returns, data or EOF (step-3e Medium): an answer
+    that completes after the deadline is unknown. Returns (head, raw)."""
     sock.setblocking(True)
     buf = bytearray()
     while True:
@@ -297,17 +347,19 @@ def _read_raw_response(sock, deadline, clock):
             raise TimeoutError("response deadline")
         sock.settimeout(left)
         chunk = sock.recv(65536)
+        if clock() > deadline:
+            raise TimeoutError("response completed after the deadline")
         if not chunk:
-            return bytes(buf)
+            head = parse_head(bytes(buf))
+            if head is None:
+                raise IncompleteResponse("closed before the header block ended")
+            return head, bytes(buf)
         buf += chunk
         if len(buf) > MAX_RAW_RESPONSE_BYTES:
             raise IncompleteResponse("response too large")
-        if _framed_complete(buf):
-            return bytes(buf)
-
-
-class IncompleteResponse(Exception):
-    pass
+        head, done = _complete(bytes(buf))
+        if done:
+            return head, bytes(buf)
 
 
 def _strict_chunks(raw):
@@ -334,33 +386,17 @@ def _strict_chunks(raw):
         i += size + 2
 
 
-def _read_complete(resp):
-    """The whole response body, bounded and provably complete, with unambiguous framing:
-    - exactly one Content-Length (digits only) and no Transfer-Encoding: read exactly that length;
-    - or Transfer-Encoding exactly 'chunked' and no Content-Length: the raw stream is read to EOF
-      (the request asked for Connection: close) and decoded strictly by _strict_chunks.
-    Anything else raises."""
-    lengths = resp.msg.get_all("Content-Length") or []
-    encodings = resp.msg.get_all("Transfer-Encoding") or []
-    if lengths and encodings:
-        raise IncompleteResponse("both Content-Length and Transfer-Encoding")
-    if encodings:
-        if [e.strip().lower() for e in encodings] != ["chunked"]:
-            raise IncompleteResponse("transfer encoding")
-        resp.chunked, resp.length = False, None                 # take the raw stream; decode it here
-        raw = resp.read(4 * MAX_FAL_RESPONSE_BYTES + 1)
-        if len(raw) > 4 * MAX_FAL_RESPONSE_BYTES:
-            raise IncompleteResponse("too large")
-        return _strict_chunks(raw)
-    if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0].strip()):
-        raise IncompleteResponse("content length")
-    declared = int(lengths[0].strip())
-    if declared > MAX_FAL_RESPONSE_BYTES:
+def _body(head, raw):
+    """The body under the head's (already validated) framing, bounded and provably complete."""
+    rest = raw[head.body_start:]
+    if head.framing == "chunked":
+        return _strict_chunks(rest)
+    if head.length > MAX_FAL_RESPONSE_BYTES:
         raise IncompleteResponse("too large")
-    data = resp.read(declared)
-    if len(data) != declared or resp.length not in (None, 0):
-        raise IncompleteResponse("closed before Content-Length")
-    return data
+    if len(rest) != head.length:
+        raise IncompleteResponse("closed before Content-Length" if len(rest) < head.length
+                                 else "bytes after Content-Length")
+    return rest
 
 
 def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clock=time.monotonic):
@@ -385,12 +421,10 @@ def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clo
             conn.putheader("Connection", "close")
             conn.endheaders(message_body=body)                 # headers + body, deadline per piece
             # the request is fully written: ONE total budget for the whole answer (step-3d Medium)
-            raw = _read_raw_response(conn.sock, clock() + RESPONSE_TOTAL_SECONDS, clock)
-            resp = http.client.HTTPResponse(_BufferedSocket(raw), method="POST")
-            resp.begin()
-            if resp.status not in SUCCESS_STATUSES:
-                return resp.status, b"", path                  # no body is decoded for any other status
-            return resp.status, _read_complete(resp), path
+            head, raw = _read_raw_response(conn.sock, clock() + RESPONSE_TOTAL_SECONDS, clock)
+            if head.status not in SUCCESS_STATUSES:
+                return head.status, b"", path                  # no body is decoded for any other status
+            return head.status, _body(head, raw), path
         finally:
             conn.close()
     post.last_connection = None
