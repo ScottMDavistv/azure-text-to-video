@@ -1378,4 +1378,9 @@ def _capacity_view(ledger):
         "admissionStopped": cur.get("admissionStopped") is True,
         "dispatchStopped": cur.get("dispatchStopped") is True,
         "stopVersion": int(cur.get("stopVersion", 0)), "collectorEpoch": int(cur.get("collectorEpoch", 0)),
+        # step-2d review: narrow receipt fields for owner commands' read-back
+        "cutover": ({"inventoryDigest": cutover.get("inventory"), "legacyExposureNano": cutover.get("legacyExposureNano")}
+                    if (cutover := ledger._get("cutover")) is not None else None),
+        "openBillAnomalies": len([r for r in ledger._rows("billanomaly:") if r.get("resolved") is not True]),
+        "openConflicts": len(ledger._open_conflicts()),
     }

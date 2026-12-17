@@ -1,0 +1,571 @@
+{
+ "commands": {
+  "abandon_attempt": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "abort_stale_unsent": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "acquire_lane_lock": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "lane": "lane"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "approve": {
+   "executionId": false,
+   "optional": {
+    "fresh_render": "fresh_render"
+   },
+   "owner": true,
+   "required": {
+    "approval_id": "str",
+    "cutoff": "str",
+    "lane": "lane",
+    "project": "str",
+    "shots": "shots"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "burn_authorization": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "cancel": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "collector_start": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "create_intent": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "item_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "expire_sending": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "mark_sending": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str",
+    "command_id": "str",
+    "payload_b64": "payload_b64"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "pause_admission": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "pending_release_work": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "publish_evidence": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "epoch": "nano",
+    "rows": "evidence_rows"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "quiet_period_start": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "reconcile_job": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "amounts": "amounts",
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_cutover": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "inventory_complete": "bool",
+    "inventory_digest": "str",
+    "legacy_exposure_nano": "nano"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_send_result": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str",
+    "request_id": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "record_unknown": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "release_credited_holds": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "request_id": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "release_lane": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "lane": "lane"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "resolve_bill_anomaly": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "amount_nano": "nano",
+    "row_key": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "resolve_conflict": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "item_key": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "resume": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "stop": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "sweep": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "item_key": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  }
+ },
+ "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
+ "evidenceSchema": {
+  "bill": {
+   "accountFp": "str",
+   "cost_estimate_nano_usd": "object",
+   "endpoint_id": "str",
+   "env": "str",
+   "request_id": "str"
+  },
+  "obs": {
+   "accountFp": "str",
+   "balanceNano": "str",
+   "currency": "str",
+   "env": "str",
+   "gen": "int",
+   "ok": "bool",
+   "prices": "str",
+   "receivedAt": "str"
+  },
+  "quiet": {
+   "accountFp": "str",
+   "complete": "bool",
+   "env": "str",
+   "requestCount": "int",
+   "windowEnd": "str",
+   "windowStart": "str"
+  },
+  "tag": {
+   "accountFp": "str",
+   "endpoint_id": "str",
+   "env": "str",
+   "readComplete": "bool",
+   "request_id": "str",
+   "timestamp": "str",
+   "token": "str"
+  }
+ },
+ "limits": {
+  "authTtlSeconds": 20,
+  "controlSlots": 4,
+  "generalSlots": 16,
+  "keyLockWaitSeconds": 3,
+  "laneLeaseSeconds": 600,
+  "latchAttemptsTotal": 5,
+  "maxAmounts": 1000,
+  "maxBodyBytes": 262144,
+  "maxEvidenceRows": 20,
+  "maxEvidenceStr": 4096,
+  "maxNano": 9223372036854775807,
+  "maxShots": 40,
+  "maxStr": 200,
+  "ownerTokenMaxAgeSeconds": 300,
+  "stopSlots": 2
+ },
+ "ownerConfirm": {
+  "approve": {
+   "command": "approve",
+   "objects": "['approval:' + approval_id] + [s['logicalShotId'] for s in shots]",
+   "values": [
+    "cutoff",
+    "freshRender",
+    "lane",
+    "maxChargeNano",
+    "project",
+    "shots"
+   ]
+  },
+  "quiet_period_start": {
+   "command": "quietPeriodStart",
+   "objects": "['account']",
+   "values": [
+    "balanceNano"
+   ]
+  },
+  "reconcile_job": {
+   "command": "reconcileJob",
+   "objects": "['approval:' + approval_id]",
+   "values": [
+    "amounts"
+   ]
+  },
+  "record_cutover": {
+   "command": "recordCutover",
+   "objects": "['cutover']",
+   "values": [
+    "complete",
+    "inventory",
+    "legacyExposureNano"
+   ]
+  },
+  "resolve_bill_anomaly": {
+   "command": "resolveBillAnomaly",
+   "objects": "['billanomaly:' + row_key]",
+   "values": [
+    "amountNano",
+    "requestId",
+    "row"
+   ]
+  },
+  "resolve_conflict": {
+   "command": "resolveConflict",
+   "objects": "[item_key]",
+   "values": [
+    "anomalies",
+    "conflictVersion",
+    "rejectedRequests",
+    "requests"
+   ]
+  },
+  "resume": {
+   "command": "resume",
+   "objects": "['account']",
+   "values": [
+    "stopVersion"
+   ]
+  }
+ },
+ "protocol": 1,
+ "reads": {
+  "account": {
+   "fields": [
+    "admissionStopped",
+    "baselineSet",
+    "capacityNano",
+    "collectorEpoch",
+    "cutover",
+    "dispatchStopped",
+    "exposureNano",
+    "openBillAnomalies",
+    "openConflicts",
+    "postedNano",
+    "ready",
+    "reserveNano",
+    "stopVersion",
+    "unmatchedNano"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
+  "anomaly": {
+   "fields": [
+    "RowKey",
+    "amountNano",
+    "resolved"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
+  "approval": {
+   "fields": [
+    "RowKey",
+    "cutoff",
+    "lane",
+    "maxChargeNano",
+    "project",
+    "state"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip",
+    "Ledger.Settle"
+   ]
+  },
+  "attempt": {
+   "fields": [
+    "RowKey",
+    "createdAt",
+    "item",
+    "lane",
+    "reason",
+    "requestId",
+    "sendingAt",
+    "state"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip",
+    "Ledger.Settle"
+   ]
+  },
+  "item": {
+   "fields": [
+    "RowKey",
+    "appliedDebitNano",
+    "approval",
+    "conflict",
+    "conflictVersion",
+    "endpoint",
+    "holdNano",
+    "lane",
+    "logicalShotId",
+    "maxChargeNano",
+    "rejectedRequests",
+    "requests",
+    "resolvedVersion",
+    "sent",
+    "shape",
+    "state"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip",
+    "Ledger.Settle"
+   ]
+  },
+  "recovery": {
+   "fields": [
+    "action",
+    "activeAttempt",
+    "advisory",
+    "attemptState",
+    "attempts",
+    "holdsLane",
+    "item",
+    "itemState",
+    "ownExecution",
+    "sent"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip",
+    "Ledger.Settle"
+   ]
+  }
+ },
+ "recoveryActions": [
+  "abandon_attempt",
+  "abort_stale_unsent",
+  "none",
+  "reacquire_lane",
+  "settlement",
+  "wait"
+ ],
+ "results": {
+  "abandon_attempt": [
+   "state"
+  ],
+  "acquire_lane_lock": [
+   "epoch",
+   "executionId"
+  ],
+  "approve": [
+   "approvalId",
+   "maxChargeNano"
+  ],
+  "collector_start": [
+   "epoch"
+  ],
+  "create_intent": [
+   "attempt",
+   "sendCommandId",
+   "tag"
+  ],
+  "mark_sending.authorization": [
+   "attempt",
+   "endpoint",
+   "executionId",
+   "nonce",
+   "payloadDigest",
+   "ttlSeconds"
+  ],
+  "publish_evidence": [
+   "faults",
+   "recorded"
+  ],
+  "release_credited_holds": [
+   "released",
+   "remaining"
+  ],
+  "sweep": [
+   "releasedNano"
+  ]
+ }
+}

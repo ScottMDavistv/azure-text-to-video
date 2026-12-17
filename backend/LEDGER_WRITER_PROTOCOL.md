@@ -2,6 +2,16 @@
 
 Protocol version: 1
 
+The machine-readable half of this contract is `ledger_writer_protocol.json`. It covers:
+- per-command roles, owner flag, argument types and execution-ID requirement;
+- result keys;
+- read roles and fields;
+- limits;
+- the collector evidence schema;
+- the exact owner-confirmation inputs per owner command.
+
+Tests fail if the code and that file disagree.
+
 This document is the one client contract for the R184 ledger writer (`ledger_writer_service.py`). It **supersedes design v6 §6.2–6.4** wherever the two differ. In particular, command IDs exist only where listed here, and refusal statuses are the ones below. `GET /healthz` returns `{"ok": true, "protocol": 1, "inventory": "<sha256>"}`, and a client must refuse to run against any other protocol version.
 
 ## 1. Transport, identity and addressing
@@ -37,13 +47,15 @@ This document is the one client contract for the R184 ledger writer (`ledger_wri
 | 503 | `{"code":"outcome_unknown"}` | The write may or may not have committed | **Unknown outcome**: follow the command's read-back rule. |
 | 503 | `{"code":"storage_unavailable"}` | A read failed before any write was attempted | Retry the same request. |
 | 503 | `{"code":"identity_unavailable"}` | Signing keys unavailable; nothing decided | Retry later. |
+| anything else | e.g. a gateway 502/504, an HTML error page, an unrecognised body | Not from the writer's contract | **Unknown outcome** for a mutation. Never treated as permission to retry; follow the read-back rule. For a read, retry. |
 
 **Unknown outcome.** Any of these makes a mutation's outcome unknown:
 - a transport timeout;
 - a dropped connection;
 - a malformed or truncated 200;
 - a 500;
-- 503 `outcome_unknown`.
+- 503 `outcome_unknown`;
+- any status or body not in this table, including a gateway 502 or 504.
 
 An unknown outcome is resolved **only** by the command's read-back rule below. A later refusal such as 422 `attempt_not_sending` shows that the state has changed. It does not show which request changed it.
 
@@ -78,13 +90,13 @@ Types:
 
 ### `stop`
 - roles: Api. owner: no. args: `{}`.
-- result: `null`. Latches admission and dispatch, and bumps `stopVersion`. ETag conflicts are retried inside the writer (5 attempts) before 409.
+- result: `null`. Latches admission and dispatch, and bumps `stopVersion`. The writer makes up to **5 attempts in total** on ETag conflicts before returning 409.
 - unknown outcome: retry `stop`, then confirm with `read account`.
 - Runs in its own reserved worker slots (2), separate from pause, cancel and ordinary requests.
 
 ### `pause_admission`
 - roles: Api. owner: no. args: `{}`.
-- result: `null`. Latches admission only. Conflicts are retried inside the writer.
+- result: `null`. Latches admission only. Up to 5 attempts in total on conflicts.
 - unknown outcome: retry, then confirm with `read account` (`admissionStopped`).
 
 ### `cancel`
@@ -95,12 +107,12 @@ Types:
 ### `resume`
 - roles: Api. owner: **yes** (values `{stopVersion}`). args: `{}`.
 - refusals: `conflict_unresolved`, `bill_anomaly_unresolved`.
-- unknown outcome: do not retry; the owner token is spent. Read `account` and ask the Admin for a fresh confirmation if Resume is still needed.
+- unknown outcome: do not retry; the owner token is spent. Read `account`: committed if and only if `dispatchStopped` and `admissionStopped` are false with the `stopVersion` the Admin confirmed. Otherwise get a fresh confirmation.
 
 ### `record_cutover`
 - roles: Api. owner: **yes**. args: `{legacy_exposure_nano: nano, inventory_digest: str, inventory_complete: bool}`.
 - refusals: `cutover_recorded`, `legacy_exposure_unknown`.
-- unknown outcome: read `account`; re-confirm only if the cutover is absent.
+- unknown outcome: read `account`. Committed if and only if `cutover.inventoryDigest` equals the digest sent. If `cutover` is null, get a fresh confirmation.
 
 ### `quiet_period_start`
 - roles: Api. owner: **yes**. args: `{}`.
@@ -110,12 +122,12 @@ Types:
 ### `resolve_bill_anomaly`
 - roles: Api. owner: **yes**. args: `{row_key: str, amount_nano: nano}`.
 - refusals: `anomaly_resolved`, `invalid_amount`.
-- unknown outcome: read `account`; re-confirm only if the anomaly is still open.
+- unknown outcome: read `anomaly` `{key: row_key}`. Committed if and only if `resolved: true` and `amountNano` equals the amount sent.
 
 ### `resolve_conflict`
 - roles: Api. owner: **yes**. args: `{item_key: str}`.
 - refusals: `conflict_not_closable`.
-- unknown outcome: read `item`.
+- unknown outcome: read `item`. Committed if and only if `resolvedVersion` equals the `conflictVersion` the Admin confirmed.
 
 ### `approve`
 - roles: Api. owner: **yes** (values: lane, project, cutoff, maxChargeNano, shots, freshRender).
@@ -166,7 +178,8 @@ Types:
 ### `record_send_result`
 - roles: Dispatch (the creating execution). owner: no. args: `{attempt_key: str, request_id: str, execution_id}`.
 - refusals: `attempt_not_sending`.
-- unknown outcome: `read attempt` (own execution). Done only if `state: submitted` **and** `requestId` equals the provider request ID.
+- unknown outcome: `read attempt` (own execution). **Report recorded** if and only if `state: submitted` and `requestId` equals the provider request ID. Recorded is not the same as bound.
+- request bound: `read item`. **Bound** if and only if the ID is in `requests` and not in `rejectedRequests`. An ID already bound to another item is recorded but rejected, and in the same transaction the item gets `conflict: true` and a new `conflictVersion`, which latches both stops. The worker reports this. It never resends, and the owner resolves the conflict.
 
 ### `record_unknown`
 - roles: Dispatch (the creating execution). owner: no. args: `{attempt_key: str, execution_id}`.
@@ -174,7 +187,7 @@ Types:
 - unknown outcome: `read attempt`. Done only if `state: unknown`.
 
 ### `abort_stale_unsent`
-- roles: Dispatch (a **newer** execution holding the lane). owner: no. args: `{attempt_key: str, execution_id}`.
+- roles: Dispatch (a **newer** execution holding the lane). owner: no. args: `{attempt_key: str, execution_id}`. Only for `created` (unsent) attempts. A `sending` attempt whose lease ended blocks the lane (`lane_inflight`) until Settle's `expire_sending`.
 - refusals: `attempt_not_created`, `own_attempt`, `original_lease_current`.
 - unknown outcome: `read recovery`. Done only if `attemptState` is `aborted_unsent` (`action: none`).
 
@@ -216,7 +229,11 @@ Reads are role-scoped before any lookup. A row the caller may not see answers ex
 
 ### read `account`
 - roles: Api, Settle. body: `{}`.
-- result: `{capacityNano, baselineSet, ready, postedNano, exposureNano, unmatchedNano, reserveNano, admissionStopped, dispatchStopped, stopVersion, collectorEpoch}`.
+- result: `{capacityNano, baselineSet, ready, postedNano, exposureNano, unmatchedNano, reserveNano, admissionStopped, dispatchStopped, stopVersion, collectorEpoch, cutover: {inventoryDigest, legacyExposureNano} | null, openBillAnomalies, openConflicts}`.
+
+### read `anomaly`
+- roles: Api, Settle. body: `{key: row_key}`.
+- result: `{RowKey, resolved, amountNano}`.
 
 ### read `approval`
 - roles: Api, Settle, and the approval lane's Dispatch role. body: `{key: str}`.
@@ -224,7 +241,7 @@ Reads are role-scoped before any lookup. A row the caller may not see answers ex
 
 ### read `item`
 - roles: Api, Settle, and the item lane's Dispatch role. body: `{key: str}`.
-- result: `{RowKey, approval, lane, logicalShotId, shape, endpoint, state, sent, maxChargeNano, holdNano, appliedDebitNano, requests, conflict, conflictVersion}`.
+- result: `{RowKey, approval, lane, logicalShotId, shape, endpoint, state, sent, maxChargeNano, holdNano, appliedDebitNano, requests, rejectedRequests, conflict, conflictVersion, resolvedVersion}`. A field the row does not have yet is absent.
 
 ### read `attempt`
 - roles: Api and Settle send `{key}`. Dispatch sends `{key, execution_id}`, and only for its own oid, execution and lane.
@@ -240,21 +257,29 @@ Reads are role-scoped before any lookup. A row the caller may not see answers ex
 |---|---|---|
 | none, or aborted_unsent | any | `none` |
 | created or sending | the creating execution, still holding its lane at the same epoch | `abandon_attempt` |
-| created or sending | the creating execution, lease ended | `reacquire_lane` (then read again as the new execution) |
+| created | the creating execution, lease ended | `reacquire_lane` (then read again as the new execution) |
+| sending | the creating execution, lease ended | `settlement` (the lane is `lane_inflight` until Settle's `expire_sending` moves the attempt to `unknown`; the hold stays; never a resend) |
 | created | a newer execution holding the lane | `abort_stale_unsent` |
 | created | anyone else | `wait` |
 | sending (another execution), submitted, unknown, burned | — | `settlement` (never a resend) |
 
-## 6. Stop latency objective
+## 6. Deployment gate (step 4)
+
+A matching inventory digest proves only that the writers hold the same document. Before any writer serves traffic, the deployment check must verify each endpoint's `/healthz` and configuration against the expected digest and against its intended entry:
+- account and environment;
+- audience;
+- managed identity, with actual credential isolation: no other identity has data rights on that table;
+- table.
+
+The check must refuse a real billing account in a rehearsal environment.
+
+## 7. Stop latency objective
 
 This is an objective, measured offline, not a guarantee.
 - **Slots:** Stop runs in 2 reserved slots that pause, cancel and ordinary requests cannot occupy.
 - **Signing keys:** a cached key is served without a lock. A cold or expired key set waits at most 3 s for the refresh lock, and the fetch has a 5 s deadline; past either, the writer fails closed with 503.
 - **Storage:** each call is bounded at 2 s connect / 3 s read, with no SDK retries. Stop makes one read and one transaction.
-- **Conflicts:** an ETag conflict is retried inside the writer up to 5 times, and is a 409 after that.
-- **Measured offline:** Stop committed in under 3 s with:
-  - every other pool full;
-  - a cold key cache (1 s fetch);
-  - two competing commits ahead of it.
+- **Conflicts:** the writer makes up to 5 attempts in total on ETag conflicts, then returns 409.
+- **Measured offline:** Stop committed in under 3 s with every other pool full and two competing commits ahead of it. Stop also committed in about 1 s when its own token needed a 1 s key refresh that Stop paid itself; barriers proved the control and general pools were full first.
 - **Live measurement:** the step 5 rehearsal measures the live figure.
 - **Not a bound:** socket timeouts do not bound the whole credential, storage and contention path end to end. The client rule in §3 decides: no 200 means Stop is unconfirmed, so retry and confirm.

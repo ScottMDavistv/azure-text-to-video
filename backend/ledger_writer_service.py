@@ -625,7 +625,8 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             if "execution_id" in body and not (type(body["execution_id"]) is str
                                                and 1 <= len(body["execution_id"]) <= 64):
                 raise BadRequest("read")
-            key = body["key"] if body["key"].startswith(kind + ":") else f"{kind}:{body['key']}"
+            prefix = {"anomaly": "billanomaly"}.get(kind, kind) + ":"
+            key = body["key"] if body["key"].startswith(prefix) else prefix + body["key"]
             row = ledger._get(key)
             if row is None or (dispatch and not _visible(kind, row, caller, body.get("execution_id"))):
                 raise LedgerRefused("not_found")          # hidden answers exactly like missing
@@ -670,8 +671,11 @@ def _recovery(ledger, caller, body, dispatch):
     # and _lane_held rules). It is advisory; the command's own reply is the only receipt.
     if att["state"] in (CREATED, SENDING) and own and holds_lane and same_epoch:
         out["action"] = "abandon_attempt"            # created -> aborted_unsent; sending -> burned
-    elif att["state"] in (CREATED, SENDING) and own:
-        out["action"] = "reacquire_lane"             # own lease ended: a new execution recovers
+    elif att["state"] == CREATED and own:
+        out["action"] = "reacquire_lane"             # own lease ended, provably unsent: a new
+                                                     # execution recovers with abort_stale_unsent
+    # step-2d review: a SENDING attempt whose lease ended blocks the lane (lane_inflight) until
+    # Settle's expire_sending moves it to unknown; its hold stays. Never reacquire, never resend.
     elif att["state"] == CREATED:
         stale = int(att.get("laneEpoch", 0)) < int(lane.get("epoch", 0))
         out["action"] = "abort_stale_unsent" if (holds_lane and stale) else "wait"
@@ -706,6 +710,7 @@ def _visible(kind, row, caller, execution_id):
 
 
 READ_ROLES = {
+    "anomaly": (ROLE_API, ROLE_SETTLE),
     "recovery": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
     "account": (ROLE_API, ROLE_SETTLE),
     "approval": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
@@ -715,6 +720,8 @@ READ_ROLES = {
 SAFE_FIELDS = {
     "approval": {"RowKey", "lane", "project", "cutoff", "state", "maxChargeNano"},
     "item": {"RowKey", "approval", "lane", "logicalShotId", "shape", "endpoint", "state", "sent",
-             "maxChargeNano", "holdNano", "appliedDebitNano", "requests", "conflict", "conflictVersion"},
+             "maxChargeNano", "holdNano", "appliedDebitNano", "requests", "rejectedRequests", "conflict",
+             "conflictVersion", "resolvedVersion"},
+    "anomaly": {"RowKey", "resolved", "amountNano"},
     "attempt": {"RowKey", "item", "lane", "state", "createdAt", "sendingAt", "requestId", "reason"},
 }

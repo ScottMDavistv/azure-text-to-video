@@ -987,8 +987,238 @@ def test_protocol_document_covers_every_command_and_read():
     from ledger_writer_service import COMMANDS, PROTOCOL_VERSION, READ_ROLES
     path = os.path.join(os.path.dirname(__file__), "..", "LEDGER_WRITER_PROTOCOL.md")
     text = open(path).read()
+    assert "ledger_writer_protocol.json" in text
     assert f"Protocol version: {PROTOCOL_VERSION}" in text
     for name in COMMANDS:
         assert f"### `{name}`" in text, name
     for kind in READ_ROLES:
         assert f"### read `{kind}`" in text, kind
+
+
+# ============================================================================ step-2d review fixes (step 2e)
+def _contract():
+    import os
+    return json.load(open(os.path.join(os.path.dirname(__file__), "..", "ledger_writer_protocol.json")))
+
+
+def test_recovery_sends_an_expired_sending_attempt_to_settlement_never_to_a_resend(svc):
+    """Step-2d Medium: an expired original execution in SENDING blocks the lane until Settle's
+    expire_sending; it is told 'settlement', the hold stays, and no resend is ever offered."""
+    w, client = svc
+    approve(w, client)
+    long_role = ROLE_DISPATCH["long-video"]
+    ex = lane(client)
+    intent = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    body = {"attempt_key": intent["attempt"], "command_id": intent["sendCommandId"],
+            "payload_b64": base64.b64encode(base.P(0)).decode(), "execution_id": ex}
+    assert cmd(client, "mark_sending", hdr(long_role), body).status_code == 200
+    hold = w.ledger._get("item:a1:000")["holdNano"]
+    exposure = w.acct()["exposureNano"]
+    w.clock.step(minutes=11)                                           # the sender's lease ends
+    view = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    assert view["attemptState"] == "sending" and view["ownExecution"] is True and view["holdsLane"] is False
+    assert view["action"] == "settlement"
+    r = cmd(client, "acquire_lane_lock", hdr(long_role), {"lane": "long-video"})
+    assert r.status_code == 422 and r.json()["code"] == "lane_inflight"   # why reacquire was wrong
+    assert cmd(client, "expire_sending", hdr(ROLE_SETTLE), {"attempt_key": intent["attempt"]}).status_code == 200
+    att = client.post("/v1/read/attempt", headers=hdr(ROLE_SETTLE), json={"key": intent["attempt"]}).json()["result"]
+    assert att["state"] == "unknown"
+    assert w.ledger._get("item:a1:000")["holdNano"] == hold and w.acct()["exposureNano"] == exposure
+    after = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    assert after["action"] == "settlement"
+    ex2 = lane(client)                                                 # lane usable again
+    r = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex2})
+    assert r.status_code == 422                                        # the shot is never re-sent
+
+
+def test_record_send_result_read_back_separates_recorded_from_bound(svc):
+    """Step-2d Medium: 'report recorded' (attempt submitted with the ID) is not 'request bound'
+    (item.requests holds it, not rejected). A request already bound elsewhere is recorded but
+    rejected and flags a conflict in the same transaction; the read-back shows the difference."""
+    w, client = svc
+    approve(w, client, n=2)
+    long_role = ROLE_DISPATCH["long-video"]
+    ex = lane(client)
+
+    def send(item_key, n, request_id):
+        i = cmd(client, "create_intent", hdr(long_role), {"item_key": item_key, "execution_id": ex}).json()["result"]
+        b = {"attempt_key": i["attempt"], "command_id": i["sendCommandId"],
+             "payload_b64": base64.b64encode(base.P(n)).decode(), "execution_id": ex}
+        assert cmd(client, "mark_sending", hdr(long_role), b).status_code == 200, n
+        r = cmd(client, "record_send_result", hdr(long_role),
+                {"attempt_key": i["attempt"], "request_id": request_id, "execution_id": ex})
+        assert r.status_code == 200
+        att = client.post("/v1/read/attempt", headers=hdr(long_role),
+                          json={"key": i["attempt"], "execution_id": ex}).json()["result"]
+        item = client.post("/v1/read/item", headers=hdr(long_role), json={"key": item_key}).json()["result"]
+        return att, item
+    att, item = send("item:a1:000", 0, "req-1")
+    assert att["state"] == "submitted" and att["requestId"] == "req-1"             # recorded
+    assert "req-1" in json.loads(item["requests"]) and item["conflict"] is False      # bound cleanly
+    att, item = send("item:a1:001", 1, "req-1")                                      # same ID, other item
+    assert att["state"] == "submitted" and att["requestId"] == "req-1"             # recorded...
+    assert "req-1" in json.loads(item["rejectedRequests"]) and item["conflict"] is True   # ...not bound
+
+
+def test_owner_command_read_backs_expose_receipt_fields(svc):
+    """Step-2d Medium: each owner command's protocol read-back names a field that exists."""
+    w, client = svc
+    acct = client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]
+    assert acct["cutover"] is not None and acct["cutover"]["inventoryDigest"] == "inv-digest"
+    assert acct["openBillAnomalies"] == 0 and acct["openConflicts"] == 0 and acct["baselineSet"] is True
+    approve(w, client)
+    item = client.post("/v1/read/item", headers=hdr(ROLE_API), json={"key": "item:a1:000"}).json()["result"]
+    assert "resolvedVersion" not in item or item["resolvedVersion"] is None or isinstance(item["resolvedVersion"], int)
+    r = client.post("/v1/read/anomaly", headers=hdr(ROLE_API), json={"key": "none"})
+    assert r.status_code == 422 and r.json() == {"code": "not_found"}
+    assert client.post("/v1/read/anomaly", headers=hdr(ROLE_DISPATCH["long-video"]), json={"key": "x"}).status_code == 403
+
+
+def test_contract_fixture_matches_the_code():
+    """Step-2d Low: an executable contract. Commands, argument types, roles, limits, read fields,
+    the collector evidence schema and the owner-confirmation inputs must match the fixture."""
+    import ast
+    import inspect
+    import fal_capacity_ledger as L
+    import ledger_writer_service as svc
+    c = _contract()
+    names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane", svc._shots: "shots",
+             svc._fresh: "fresh_render", svc._amounts: "amounts", svc._rows: "evidence_rows",
+             svc._payload: "payload_b64"}
+    assert c["protocol"] == svc.PROTOCOL_VERSION
+    assert set(c["commands"]) == set(svc.COMMANDS)
+    for n, (roles, owner, req, opt, ex) in svc.COMMANDS.items():
+        assert c["commands"][n] == {"roles": sorted(roles), "owner": owner, "required": {k: names[v] for k, v in req.items()},
+                                    "optional": {k: names[v] for k, v in opt.items()}, "executionId": ex}, n
+    lim = c["limits"]
+    assert (lim["maxBodyBytes"], lim["maxStr"], lim["maxNano"], lim["maxAmounts"]) == \
+        (svc.MAX_BODY, svc.MAX_STR, svc.MAX_NANO, svc.MAX_AMOUNTS)
+    assert (lim["maxShots"], lim["maxEvidenceRows"], lim["maxEvidenceStr"], lim["authTtlSeconds"]) == \
+        (L.MAX_SHOTS, L.MAX_EVIDENCE_ROWS, L.MAX_EVIDENCE_STR, L.AUTH_TTL_SECONDS)
+    assert (lim["stopSlots"], lim["controlSlots"], lim["generalSlots"], lim["latchAttemptsTotal"],
+            lim["keyLockWaitSeconds"]) == (svc.STOP_SLOTS, svc.CONTROL_SLOTS, svc.GENERAL_SLOTS,
+                                           svc.LATCH_CONFLICT_RETRIES, svc.KEY_LOCK_WAIT_SECONDS)
+    assert lim["laneLeaseSeconds"] == L.LANE_LEASE.total_seconds()
+    assert lim["ownerTokenMaxAgeSeconds"] == L.OWNER_TOKEN_MAX_AGE.total_seconds()
+    assert set(c["reads"]) == set(svc.READ_ROLES)
+    for k, spec in c["reads"].items():
+        assert spec["roles"] == sorted(svc.READ_ROLES[k]), k
+        if k in svc.SAFE_FIELDS:
+            assert spec["fields"] == sorted(svc.SAFE_FIELDS[k]), k
+    assert c["evidenceSchema"] == {k: {f: t.__name__ for f, t in v.items()} for k, v in L.EVIDENCE_SCHEMA.items()}
+    # owner confirmation inputs, read from the ledger source
+    tree = ast.parse(inspect.getsource(L))
+    found = {}
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef):
+            continue
+        assigned = {t.targets[0].id: t.value for t in ast.walk(fn) if isinstance(t, ast.Assign)
+                    and len(t.targets) == 1 and isinstance(t.targets[0], ast.Name)}
+        for call in ast.walk(fn):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "_owner" \
+                    and len(call.args) == 5:
+                values = call.args[4]
+                if isinstance(values, ast.Name):
+                    values = assigned[values.id]
+                found[fn.name] = {"command": call.args[2].value, "objects": ast.unparse(call.args[3]),
+                                  "values": sorted(ast.literal_eval(k) for k in values.keys)}
+    assert found == c["ownerConfirm"]
+    assert set(found) == {n for n, spec in svc.COMMANDS.items() if spec[1]}
+
+
+def test_results_and_reads_match_the_contract(svc):
+    w, client = svc
+    c = _contract()
+    long_role = ROLE_DISPATCH["long-video"]
+    assert sorted(approve(w, client).json()["result"]) == c["results"]["approve"]
+    r = cmd(client, "acquire_lane_lock", hdr(long_role), {"lane": "long-video"}).json()["result"]
+    assert sorted(r) == c["results"]["acquire_lane_lock"]
+    ex = r["executionId"]
+    i = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    assert sorted(i) == c["results"]["create_intent"]
+    m = cmd(client, "mark_sending", hdr(long_role), {"attempt_key": i["attempt"], "command_id": i["sendCommandId"],
+            "payload_b64": base64.b64encode(base.P(0)).decode(), "execution_id": ex}).json()["result"]
+    assert sorted(m["authorization"]) == c["results"]["mark_sending.authorization"]
+    assert type(m["authorization"]["ttlSeconds"]) is int and type(m["authorization"]["nonce"]) is str
+    assert sorted(client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]) == \
+        c["reads"]["account"]["fields"]
+    rec = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    assert sorted(rec) == c["reads"]["recovery"]["fields"] and rec["action"] in c["recoveryActions"]
+    for kind, key in (("item", "item:a1:000"), ("approval", "a1")):
+        got = client.post(f"/v1/read/{kind}", headers=hdr(ROLE_API), json={"key": key}).json()["result"]
+        assert set(got) <= set(c["reads"][kind]["fields"]), kind
+    assert sorted(cmd(client, "collector_start", hdr(ROLE_COLLECT)).json()["result"]) == c["results"]["collector_start"]
+    assert sorted(cmd(client, "release_credited_holds", hdr(ROLE_SETTLE), {"request_id": "none"}).json()["result"]) \
+        == c["results"]["release_credited_holds"]
+
+
+def test_stop_pays_the_cold_key_cost_itself_with_every_other_pool_proven_full(svc, monkeypatch):
+    """Step-2d Low: barriers prove the control and general pools are full before Stop, and Stop's
+    own token needs a key refresh (1 s) that it pays itself."""
+    import threading
+    import time as _time
+    import anyio
+    from jwt.algorithms import RSAAlgorithm
+    import ledger_writer_service as service
+    w, client = svc
+    gate = threading.Event()
+    entered = {"control": 0, "general": 0}
+    lock = threading.Lock()
+
+    def stall(kind):
+        with lock:
+            entered[kind] += 1
+        gate.wait(10)
+    for name in ("cancel", "pause_admission"):
+        orig = getattr(w.ledger, name)
+        monkeypatch.setattr(w.ledger, name, lambda *a, _o=orig, **k: (stall("control"), _o(*a, **k))[1])
+    monkeypatch.setattr(service, "_capacity_view", lambda ledger: (stall("general"), {})[1])
+    jwks_docs = []
+    for kid in ("k1", "k2"):
+        j = json.loads(RSAAlgorithm.to_jwk(KEY.public_key()))
+        j.update(kid=kid, use="sig", alg="RS256")
+        jwks_docs.append(j)
+    fetches = []
+    now = [1000.0]
+
+    def loader(url):
+        fetches.append(_time.monotonic())
+        if len(fetches) == 1:
+            return {"keys": jwks_docs[:1]}       # k1 only: everyone else signs with k1
+        _time.sleep(1)                           # Stop's k2 needs this slow refresh
+        return {"keys": jwks_docs}
+    cache = service.writer_key_cache(loader=loader, clock=lambda: now[0])
+    jwks = service.CachedJwks(f"https://login.microsoftonline.com/{TENANT}/discovery/v2.0/keys", cache=cache)
+    cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+             role_oids={ROLE_API: [API_OID]})
+    app = create_app(w.ledger, cfg, jwks)
+    api = {**hdr(ROLE_API), **ledger_hdr(w)}
+
+    async def main():
+        async with _async_client(app) as ac:
+            async with anyio.create_task_group() as tg:
+                async def held(path, body):
+                    await ac.post(path, headers=api, json=body)
+                for _ in range(service.CONTROL_SLOTS + 2):
+                    tg.start_soon(held, "/v1/commands/cancel", {"approval_id": "none"})
+                for _ in range(service.GENERAL_SLOTS + 2):
+                    tg.start_soon(held, "/v1/read/account", {})
+                with anyio.fail_after(5):
+                    while entered["control"] < service.CONTROL_SLOTS or entered["general"] < service.GENERAL_SLOTS:
+                        await anyio.sleep(0.02)
+                await anyio.sleep(0.2)
+                assert entered == {"control": service.CONTROL_SLOTS, "general": service.GENERAL_SLOTS}  # full
+                now[0] += 31                     # past the refresh throttle; k1 still cached
+                stop_hdr = {"Authorization": "Bearer " + token([ROLE_API], kid="k2"), **ledger_hdr(w)}
+                t0 = _time.monotonic()
+                with anyio.fail_after(4):
+                    r = await ac.post("/v1/commands/stop", headers=stop_hdr, json={})
+                elapsed = _time.monotonic() - t0
+                gate.set()
+            return r, elapsed
+    try:
+        r, elapsed = anyio.run(main)
+    finally:
+        gate.set()
+    assert r.status_code == 200 and w.acct()["dispatchStopped"] is True
+    assert len(fetches) == 2 and 1.0 <= elapsed < 4                     # Stop paid the refresh itself
