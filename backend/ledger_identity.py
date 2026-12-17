@@ -13,7 +13,7 @@ a ready, health-checked LedgerClient and nothing else:
 - A token failure is the client's preflight outcome (unavailable / token_unavailable): nothing is
   sent to the writer.
 - ``connect`` refuses to return a client unless /healthz is strict JSON (no duplicate keys, exactly
-  ok/protocol/inventory) with ``ok`` true, ``protocol`` the integer 1 and the exact inventory
+  ok/protocol/inventory) with ``ok`` true, ``protocol`` the integer PROTOCOL_VERSION (2) and the exact inventory
   digest; a program then does no ledger work at all.
 
 Step 3h2 (review Medium):
@@ -151,7 +151,7 @@ class TokenSource:
 
 def connect(env=None, *, credential=None, transport=None):
     """A ready LedgerClient for this program, or LedgerConfigError. Never returns a client whose
-    writer did not report protocol 1 and the expected inventory digest."""
+    writer did not report the client's PROTOCOL_VERSION and the expected inventory digest."""
     settings = LedgerSettings(env)
     tokens = TokenSource(credential or managed_identity_credential(settings.client_id, env), settings.audience)
     client = LedgerClient(settings.writer_url, account=settings.account, environment=settings.environment,

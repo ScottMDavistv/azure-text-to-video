@@ -503,25 +503,31 @@ class Ledger:
             lastObsReceivedAt="", obsGap=False, prices="{}", balanceHistory="[]",
             admissionStopped=False, dispatchStopped=False)], retry_total=0)
 
+    def collector_claim(self, caller):
+        """Step 3h5 (protocol v2): the writer-issued collector claim. This commit IS the takeover:
+        it issues the next number from the account's durable counter and makes it the ONLY claim
+        that may roll the epoch or publish. Every earlier claim - including one whose request is
+        still in transit - is refused from here on."""
+        self._role(caller, ROLE_COLLECT)
+        acct = self._begin()
+        claim = int(acct.get("collectorClaim", "0")) + 1
+        # a decimal string: the counter can exceed Int32, all an Azure Tables int column holds
+        self._finish(acct, [self._audit("collectorClaim", caller, claim=claim)], collectorClaim=str(claim))
+        return {"claim": claim}
+
     def _claim_fence(self, acct, claim):
-        """Step-3h4 (protocol v2): collector ownership is enforced IN the writer's transaction. Every
-        collector command carries its run's claim number (strictly increasing per state row); the
-        account keeps the highest seen. A lower number is a run that was replaced: refused, so a
-        delayed request already in transit can never roll the epoch or publish after the new owner.
-        Returns the account change that records a newer claim (or {})."""
+        """Roll and publish require the ACTIVE writer-issued claim, exactly (step 3h5)."""
         if type(claim) is not int or claim <= 0:
             raise LedgerRefused("invalid_request")
-        stored = int(acct.get("collectorClaim", "0"))
-        if claim < stored:
+        if claim != int(acct.get("collectorClaim", "0")):
             raise LedgerRefused("claim_superseded")
-        # a decimal string: claim numbers exceed Int32, which is all an Azure Tables int column holds
-        return {"collectorClaim": str(claim)} if claim > stored else {}
+        return {}
 
     def collector_start(self, caller, *, claim):
         """§2.5 / step-1g M2: a collector (Collect role) starts a new epoch. The ledger itself holds
         the epoch; the old balance, prices and history become ineligible; providerLow is kept as a
-        floor. A collector of an older epoch can no longer publish. Step 3h4: only the current
-        claim (or a newer one) may roll the epoch."""
+        floor. A collector of an older epoch can no longer publish. Step 3h5: only the active
+        writer-issued claim may roll the epoch, checked in this transaction."""
         self._role(caller, ROLE_COLLECT)
         acct = self._begin()
         fence = self._claim_fence(acct, claim)
@@ -541,7 +547,7 @@ class Ledger:
         ``rows``: [{"kind": "obs"|"bill"|"tag"|"quiet", "key": str, ...fields}]."""
         self._role(caller, ROLE_COLLECT)
         acct = self._begin()
-        fence = self._claim_fence(acct, claim)       # step 3h4: before the epoch check
+        fence = self._claim_fence(acct, claim)       # step 3h5: the active claim, before the epoch check
         if int(epoch) != int(acct.get("collectorEpoch", 0)) or int(epoch) <= 0:
             raise LedgerRefused("epoch_stale")
         if not 1 <= len(rows) <= MAX_EVIDENCE_ROWS:
@@ -594,8 +600,6 @@ class Ledger:
                          admissionStopped=True, dispatchStopped=True, safetyEvent=True, obsGap=True, **fence)
             return {"recorded": 0, "faults": sorted(faults)}
         if not staged:
-            if fence:                                # an exact replay still records the newer claim
-                self._finish(acct, [self._audit("collectorClaim", caller, claim=int(claim))], **fence)
             return {"recorded": 0, "faults": []}
         working = dict(acct)
         working.update(self._fold(acct, staged))

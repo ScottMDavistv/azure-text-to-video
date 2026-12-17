@@ -268,13 +268,12 @@ def test_real_sdk_transport_failure_is_ambiguous_not_a_conflict(world, unreachab
 
 
 def test_collector_state_on_a_real_table_is_create_only_and_etag_guarded(table):
-    """Steps 3h2-3h3: the collector's own state row (epoch kept across ticks, one owner's claim) on
-    the real SDK."""
+    """Steps 3h2-3h5: the collector's own state row (epoch kept across ticks, one owner's claim) on
+    the real SDK. Claim NUMBERS are the writer's (collector_claim), not stored here."""
     from ledger_jobs_main import StateConflict, TableCollectorState
     a = TableCollectorState(table, "acct", "prod")
     assert a.load() == (None, None)
-    s1 = {"epoch": 4, "nextGen": 1, "inFlight": False, "owner": "run-a", "claimUntil": 1765990000.5,
-          "claimSeq": 1797544074400}                     # above Int32: stored as a string, read back exactly
+    s1 = {"epoch": 4, "nextGen": 1, "inFlight": False, "owner": "run-a", "claimUntil": 1765990000.5}
     e1 = a.save(s1, None)
     with pytest.raises(StateConflict):
         TableCollectorState(table, "acct", "prod").save({**s1, "owner": "run-b"}, None)   # claim race lost

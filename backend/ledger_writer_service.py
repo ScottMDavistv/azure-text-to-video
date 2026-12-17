@@ -70,7 +70,7 @@ MAX_TOKEN = 8192
 MAX_STR = 200
 MAX_NANO = 2 ** 63 - 1
 MAX_AMOUNTS = 1000
-PROTOCOL_VERSION = 2                     # LEDGER_WRITER_PROTOCOL.md (v2: collector claim fence)
+PROTOCOL_VERSION = 2                     # LEDGER_WRITER_PROTOCOL.md (v2: writer-issued collector claims)
 STOP_COMMANDS = frozenset({"stop"})
 CONTROL_COMMANDS = frozenset({"pause_admission", "cancel"})
 STOP_SLOTS, CONTROL_SLOTS, GENERAL_SLOTS = 2, 4, 16
@@ -344,6 +344,7 @@ COMMANDS = {
     "pending_expiry_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "sweep": ((ROLE_SETTLE,), False, {"item_key": S}, {}, False),
     # collector
+    "collector_claim": ((ROLE_COLLECT,), False, {}, {}, False),
     "collector_start": ((ROLE_COLLECT,), False, {"claim": N}, {}, False),
     "publish_evidence": ((ROLE_COLLECT,), False, {"epoch": N, "rows": _rows, "claim": N}, {}, False),
 }

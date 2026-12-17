@@ -1,8 +1,9 @@
 """R184 step 3: the collector's publish path (protocol §4 collector_start / publish_evidence).
 
-Protocol v2 (step 3h4): both commands carry the run's claim number; the writer refuses a claim
-lower than the highest it has seen (claim_superseded), inside the same transaction. Before every
-retry of a batch the caller re-proves ownership (``before_retry``), so a replaced run stops.
+Protocol v2 (step 3h5): a run first takes a writer-issued claim (collector_claim, the takeover
+commit); collector_start and publish_evidence must carry exactly that ACTIVE claim, checked inside
+the same transaction (claim_superseded otherwise). Before every retry of a batch the caller
+re-proves ownership (``before_retry``), so a replaced run stops even before the writer refuses it.
 
 - Batches of at most MAX_EVIDENCE_ROWS (20) rows AND at most MAX_BATCH_BYTES of serialized request
   body (below the writer's 256 KiB limit), split in order; a single row that cannot fit halts
@@ -27,6 +28,14 @@ class CollectorHalt(RuntimeError):
     def __init__(self, reason, *, batch_index, faults=None, code=None):
         super().__init__(reason)
         self.batch_index, self.faults, self.code = batch_index, list(faults or []), code
+
+
+def take_claim(client):
+    o = client.command("collector_claim")
+    if o.kind != COMMITTED:
+        # not replayable: a lost reply may have issued a claim; it is superseded by the next one
+        raise CollectorHalt("collector_claim not confirmed", batch_index=-1, code=o.code or o.kind)
+    return o.result["claim"]
 
 
 def start(client, claim):

@@ -7,11 +7,15 @@ Settlement (Ledger.Settle identity):
     the next tick resumes from durable ledger rows. The report is progress, never a receipt.
 
 Collector (Ledger.Collect identity), steps 3h2-3h4 (review Medium): ONE owner at a time, and the
-epoch is KEPT across ticks. Step 3h4: the claim is taken before ANY writer contact (a skipped tick
-sends nothing, not even /healthz); the claim number is enforced BY THE WRITER (protocol v2
-claim_superseded) so a replaced run's request already in transit cannot roll or publish; every
-publish retry re-proves ownership; the claim release is reported (released / not_owned /
-unconfirmed, and an unconfirmed release fails the run).
+epoch is KEPT across ticks. Two locks, in order:
+    1. the state-row claim (ETag, owner, expiry): one run at a time, taken before ANY writer contact
+       (a skipped tick sends nothing, not even /healthz);
+    2. the WRITER-issued claim (protocol v2 collector_claim, step 3h5): the takeover commit. Roll and
+       publish must carry exactly the active claim, so a replaced run's request already in transit
+       is refused (claim_superseded) the moment the new owner has claimed - before it has read or
+       published anything. No clock and no local counter: a recreated state row changes nothing.
+    Every publish retry re-proves ownership; the release always runs (finally) and is reported
+    (released / not_owned / unconfirmed; an unconfirmed release fails the run).
     The collector's own state row (CollectorState; ETag-guarded) holds the writer-issued epoch, the
     next observation generation, an in-flight flag, and a CLAIM: the owning run's id and the time
     its claim ends.
@@ -46,7 +50,7 @@ import uuid
 
 from azure.core import MatchConditions
 
-from ledger_collector import CollectorHalt, batches, publish, start
+from ledger_collector import CollectorHalt, batches, publish, start, take_claim
 from ledger_settlement import SettlementHalt, settlement_tick
 
 
@@ -100,7 +104,7 @@ class ClaimLost(Exception):
 class CollectorState:
     """The collector's own durable state. load() -> (state | None, etag); save(state, etag) -> new
     etag, raising StateConflict if another writer changed it.
-    state = {epoch, nextGen, inFlight, owner, claimUntil (unix seconds), claimSeq}."""
+    state = {epoch, nextGen, inFlight, owner, claimUntil (unix seconds)}."""
 
     def load(self):
         raise NotImplementedError
@@ -123,16 +127,14 @@ class TableCollectorState(CollectorState):
         except ResourceNotFoundError:
             return None, None
         state = {"epoch": int(e["epoch"]), "nextGen": int(e["nextGen"]), "inFlight": e["inFlight"] is True,
-                 "owner": str(e.get("owner", "")), "claimUntil": float(e.get("claimUntil", 0.0)),
-                 "claimSeq": int(e.get("claimSeq", "0"))}
+                 "owner": str(e.get("owner", "")), "claimUntil": float(e.get("claimUntil", 0.0))}
         return state, e.metadata["etag"]
 
     def save(self, state, etag):
         from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
         entity = {"PartitionKey": "collector", "RowKey": self.row, "epoch": int(state["epoch"]),
                   "nextGen": int(state["nextGen"]), "inFlight": bool(state["inFlight"]),
-                  "owner": str(state.get("owner", "")), "claimUntil": float(state.get("claimUntil", 0.0)),
-                  "claimSeq": str(int(state.get("claimSeq", 0)))}     # a string: Azure Tables Int32
+                  "owner": str(state.get("owner", "")), "claimUntil": float(state.get("claimUntil", 0.0))}
         try:
             if etag is None:
                 return self.table.create_entity(entity)["etag"]
@@ -142,32 +144,26 @@ class TableCollectorState(CollectorState):
             raise StateConflict("collector state changed") from exc
 
 
-KEEP = ("epoch", "nextGen", "inFlight", "claimSeq")
+KEEP = ("epoch", "nextGen", "inFlight")
 RELEASE_TRIES = 3
 
 
 class _Claim:
-    """This run's ownership of the collector.
-
-    - The claim number (claimSeq) is strictly greater than every earlier claim on this state row
-      (previous + 1, or the clock in milliseconds if larger, so it stays ahead of the writer even if
-      the row is ever recreated). The writer enforces it: protocol v2 refuses a lower claim inside
-      the roll and publish transactions (claim_superseded), so a request already in transit from a
-      replaced run cannot change the epoch or publish.
-    - Every state write is ETag-conditional on our last write, so a replaced run (claim lapsed and
-      taken) also fails at its next write, which always comes before its next writer call."""
+    """This run's ownership of the collector state row (one run at a time). Every state write is
+    ETag-conditional on our last write, so a replaced run (claim lapsed and taken) fails at its next
+    write, which always comes before its next writer call. The WRITER's own fence is the
+    writer-issued claim (``writer_claim``, from collector_claim)."""
 
     def __init__(self, store, owner, clock):
         self.store, self.owner, self.clock = store, owner, clock
-        self.etag, self.state = None, None
+        self.etag, self.state, self.writer_claim = None, None, None
 
     def take(self, current, etag):
         now = self.clock()
         if current is not None and current.get("owner") and current.get("claimUntil", 0) > now:
             return "another run holds the claim"
-        base = {"epoch": 0, "nextGen": 1, "inFlight": False, "claimSeq": 0} if current is None else \
-            {k: current.get(k, 0) for k in KEEP}
-        base["claimSeq"] = max(int(base["claimSeq"]) + 1, int(now * 1000))
+        base = {"epoch": 0, "nextGen": 1, "inFlight": False} if current is None else \
+            {k: current[k] for k in KEEP}
         new = {**base, "owner": self.owner, "claimUntil": now + CLAIM_SECONDS}
         try:
             self.etag = self.store.save(new, etag)
@@ -175,10 +171,6 @@ class _Claim:
             return "lost the claim race"
         self.state = new
         return None
-
-    @property
-    def seq(self):
-        return self.state["claimSeq"]
 
     def left(self):
         return self.state["claimUntil"] - self.clock()
@@ -202,8 +194,8 @@ class _Claim:
             raise ClaimLost("claim too short for a writer call")
 
     def release(self):
-        """Step-3h4 Low: released | not_owned | unconfirmed. Retried only while the row is still
-        ours at our ETag; never overwrites another run's claim."""
+        """released | not_owned | unconfirmed. Another write only while a read-back proves the row
+        is still ours (step-3h5 Low); never overwrites another run's claim."""
         if self.etag is None:
             return "not_held"
         for _ in range(RELEASE_TRIES):
@@ -217,10 +209,10 @@ class _Claim:
                 try:
                     cur, etag = self.store.load()
                 except Exception:
-                    continue
+                    return "unconfirmed"               # cannot prove ownership: no further write
                 if cur is None or cur.get("owner") != self.owner:
                     return "not_owned" if (cur or {}).get("owner") else "released"
-                self.etag = etag                       # still ours: retry at the row's current ETag
+                self.etag = etag                       # proven still ours: retry at the row's ETag
         return "unconfirmed"
 
 
@@ -260,8 +252,13 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
         return _halt(out, {"halted": "collector state unavailable"})
     if busy:
         return _halt(out, {"skipped": busy}, code=0)          # no writer call at all, not even /healthz
-    code, report = _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded)
-    released = claim.release()
+    code, report = 2, {"halted": "unexpected error"}
+    try:                                               # step-3h5 Low: cleanup can never be skipped
+        code, report = _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded)
+    except Exception:
+        code, report = 2, {"halted": "unexpected error"}
+    finally:
+        released = claim.release()
     report["claim_release"] = released
     if released == "unconfirmed" and code == 0:
         code = 2                                       # the next tick would skip on a claim we could not release
@@ -276,10 +273,12 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
     if refused:
         return refused[0], {"refused": refused[1]}
     try:
+        claim.before_writer_call()                             # still ours, with time for a writer call
+        claim.writer_claim = take_claim(client)                # the takeover commit at the writer
         if claim.state["epoch"] <= 0 or claim.state["inFlight"]:
             rolled = "first_run" if claim.state["epoch"] <= 0 else "abandoned_publish"
             claim.before_writer_call(inFlight=True)             # if we die here, the next owner rolls again
-            epoch = start(client, claim.seq)
+            epoch = start(client, claim.writer_claim)
             claim.write(epoch=epoch, nextGen=1, inFlight=False)
         epoch, next_gen = claim.state["epoch"], claim.state["nextGen"]
         try:
@@ -293,7 +292,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         for index, batch in enumerate(batches(rows, epoch=epoch)):
             claim.before_writer_call(inFlight=True)
             try:
-                recorded += publish(client, epoch, batch, claim=claim.seq,
+                recorded += publish(client, epoch, batch, claim=claim.writer_claim,
                                     before_retry=lambda: claim.before_writer_call(inFlight=True))
             except CollectorHalt as exc:
                 return 2, {"halted": str(exc), "batch": index, "code": exc.code, "faults": exc.faults,
@@ -302,7 +301,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
                         inFlight=False)
     except ClaimLost as exc:
         return 2, {"halted": "claim lost: " + str(exc), "epoch_rolled": rolled}
-    except CollectorHalt as exc:                              # collector_start not confirmed or refused
+    except CollectorHalt as exc:                              # collector_claim / collector_start not confirmed or refused
         return 2, {"halted": str(exc), "code": exc.code, "epoch_rolled": rolled}
     except Exception:
         return 2, {"halted": "collector state unavailable", "epoch_rolled": rolled}

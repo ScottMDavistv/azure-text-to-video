@@ -140,12 +140,13 @@ def test_connect_requires_the_expected_protocol_and_inventory(svc):
     assert client.get("/healthz").json()["inventory"] == DIGEST
     good = ledger_identity.connect(_env(w), credential=RoleCredential(ROLE_SETTLE), transport=asgi_transport(client))
     assert good.read("account").kind == lc.COMMITTED
-    for body in (b'{"ok":true,"protocol":1,"inventory":"%s"}' % ("f" * 64).encode(),      # another inventory
+    for body in (b'{"ok":true,"protocol":2,"inventory":"%s"}' % ("f" * 64).encode(),      # another inventory
                  b'{"ok":true,"protocol":true,"inventory":"%s"}' % DIGEST.encode(),       # step-3h2: protocol true
-                 b'{"ok":true,"protocol":1.0,"inventory":"%s"}' % DIGEST.encode(),        # not the integer 1
-                 b'{"ok":true,"protocol":2,"protocol":1,"inventory":"%s"}' % DIGEST.encode(),  # duplicate field
-                 b'{"ok":true,"protocol":1,"inventory":"%s","x":1}' % DIGEST.encode(),    # extra field
-                 b'{"ok":1,"protocol":1,"inventory":"%s"}' % DIGEST.encode(),             # ok not true
+                 b'{"ok":true,"protocol":2.0,"inventory":"%s"}' % DIGEST.encode(),        # not the integer 2
+                 b'{"ok":true,"protocol":1,"inventory":"%s"}' % DIGEST.encode(),          # protocol v1
+                 b'{"ok":true,"protocol":1,"protocol":2,"inventory":"%s"}' % DIGEST.encode(),  # duplicate field
+                 b'{"ok":true,"protocol":2,"inventory":"%s","x":1}' % DIGEST.encode(),    # extra field
+                 b'{"ok":1,"protocol":2,"inventory":"%s"}' % DIGEST.encode(),             # ok not true
                  b'[]', b'not json'):
         with pytest.raises(LedgerConfigError):
             ledger_identity.connect(_env(w), credential=RoleCredential(ROLE_SETTLE), transport=_health(client, body))
@@ -582,20 +583,19 @@ def test_an_unconfirmed_publish_rolls_the_epoch_on_the_next_tick_never_reuses_th
     assert acct.get("admissionStopped") is not True and acct.get("dispatchStopped") is not True
 
 
-def test_a_collector_outside_the_claim_with_a_higher_claim_supersedes_this_one(svc):
-    """Protocol v2: a second collector that does not share this state row (a misconfiguration) and
-    presents a higher claim fences this one out at the writer: claim_superseded, never a silent
-    epoch fight."""
+def test_a_writer_claim_taken_by_anyone_else_mid_tick_fences_this_run(svc):
+    """Protocol v2 (step 3h5): any collector_claim commit after ours - another run, or a second
+    collector that does not share this state row (a misconfiguration) - makes our claim inactive;
+    our publish is refused (claim_superseded), never a silent epoch fight."""
     w, client = svc
     state = MemState()
     assert _tick(w, client, ObsSource(w), state)[0] == 0
-    other = make_client(w, client, ROLE_COLLECT)
-    assert other.command("collector_start", {"claim": 2 ** 50}).kind == lc.COMMITTED
     epoch = _ledger_epoch(w)
+    other = make_client(w, client, ROLE_COLLECT)
+    outer = Nested(ObsSource(w), lambda: other.command("collector_claim").kind)
     w.clock.step(minutes=1)
-    rc, report = _tick(w, client, ObsSource(w), state)
-    assert rc == 2 and report["code"] == "claim_superseded" and _ledger_epoch(w) == epoch
-    rc, report = _tick(w, client, ObsSource(w), state)                  # it stays fenced out
+    rc, report = _tick(w, client, outer, state)
+    assert outer.results == [lc.COMMITTED]
     assert rc == 2 and report["code"] == "claim_superseded" and _ledger_epoch(w) == epoch
 
 
@@ -1222,3 +1222,113 @@ def test_a_release_never_overwrites_a_newer_owner(svc):
             return super().save(state, etag)
     rc, report = _tick(w, client, ObsSource(w), TakenBeforeRelease(store))
     assert report["claim_release"] == "not_owned" and store["row"]["owner"] == "run-b"
+
+
+# ============================================================================ step 3h5 (review)
+class EmptySource(ledger_jobs_main.EvidenceSource):
+    def rows(self, epoch, next_generation):
+        return []
+
+
+class FailingSource(ledger_jobs_main.EvidenceSource):
+    def rows(self, epoch, next_generation):
+        raise RuntimeError("billing API down")
+
+
+@pytest.mark.parametrize("b_rolls", [True, False])
+@pytest.mark.parametrize("b_source", ["empty", "failing", "publishes"])
+def test_a_delayed_start_landing_right_after_the_new_owners_claim_is_refused(svc, b_rolls, b_source):
+    """ChatGPT's 3h4 gap: A's collector_start is in transit; B takes the state row and commits its
+    writer claim; A's request lands IMMEDIATELY after that commit - before B has rolled, read its
+    source or published anything (B's source may be empty or fail). The writer refuses A."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    w.clock.step(minutes=1)
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0          # history: two readings
+    _abandoned(store)                                                        # so A will roll
+    epoch0, hist0 = _ledger_epoch(w), w.ledger.account_row()["balanceHistory"]
+    now = [_time.time()]
+    clock = lambda: now[0]                                                   # noqa: E731
+    real, held, seen = asgi_transport(client), [], {}
+    source = {"empty": EmptySource(), "failing": FailingSource(), "publishes": ObsSource(w)}[b_source]
+
+    def b_transport(method, url, headers, body, timeout):
+        r = real(method, url, headers, body, timeout)
+        if url.endswith("/collector_claim") and "a" not in seen:
+            seen["a"] = real(*held[0])                                       # A's request lands NOW
+            seen["epoch_after_a"] = _ledger_epoch(w)
+        return r
+
+    def a_transport(method, url, headers, body, timeout):
+        if url.endswith("/collector_start") and not held:
+            held.append((method, url, headers, body, timeout))
+            now[0] += ledger_jobs_main.CLAIM_SECONDS + 1                      # A's claim lapses in transit
+            if not b_rolls:
+                store["row"] = {**store["row"], "inFlight": False}
+                store["etag"] += 1
+            seen["b"] = _run(w, client, source, store, clock, transport=b_transport, owner="run-b")
+            return seen["a"]
+        return real(method, url, headers, body, timeout)
+    rc, report = _run(w, client, ObsSource(w), store, clock, transport=a_transport, owner="run-a")
+    status, raw = seen["a"]
+    assert status == 422 and json.loads(raw)["code"] == "claim_superseded"
+    assert seen["epoch_after_a"] == epoch0                                    # A changed nothing
+    assert rc == 2 and report["code"] == "claim_superseded"
+    b_rc, b_report = seen["b"]
+    assert b_rc == (2 if b_source == "failing" else 0)
+    assert _ledger_epoch(w) == epoch0 + (1 if b_rolls else 0)                 # only B's own roll, if any
+    if not b_rolls and b_source != "publishes":
+        assert w.ledger.account_row()["balanceHistory"] == hist0 != "[]"     # history untouched
+
+
+@pytest.mark.parametrize("clock_offset", [0, -3600])
+def test_a_recreated_state_row_with_an_equal_or_regressed_clock_is_still_fenced(svc, clock_offset):
+    """Claims come from the writer's durable counter, not the state row or the clock: a recreated
+    row (restore) neither fences out a valid new collector nor lets an old one back in."""
+    w, client = svc
+    store_a = {}
+    assert _tick(w, client, ObsSource(w), MemState(store_a))[0] == 0
+    _abandoned(store_a)
+    t = _time.time()
+    real, held, seen = asgi_transport(client), [], {}
+
+    def a_transport(method, url, headers, body, timeout):
+        if url.endswith("/collector_start") and not held:
+            held.append(1)
+            store_b = {}                                                      # the row was recreated
+            seen["b"] = _run(w, client, ObsSource(w), store_b, lambda: t + clock_offset, owner="run-b")
+            seen["b_epoch"], seen["b_hist"] = _ledger_epoch(w), w.ledger.account_row()["balanceHistory"]
+        return real(method, url, headers, body, timeout)
+    rc, report = _run(w, client, ObsSource(w), store_a, lambda: t, transport=a_transport, owner="run-a")
+    assert seen["b"][0] == 0 and seen["b"][1]["recorded"] == 1                 # B is not fenced out
+    assert rc == 2 and report["code"] == "claim_superseded"                    # A is
+    assert _ledger_epoch(w) == seen["b_epoch"] and w.ledger.account_row()["balanceHistory"] == seen["b_hist"]
+
+
+def test_cleanup_runs_even_when_connect_raises_unexpectedly(svc):
+    w, client = svc
+    store = {}
+
+    def boom(env):
+        raise OSError("socket")
+    out = io.StringIO()
+    rc = ledger_jobs_main.collector_main(env=_env(w), connect=boom, source=ObsSource(w), state=MemState(store), out=out)
+    report = json.loads(out.getvalue())
+    assert rc == 2 and report["claim_release"] == "released" and store["row"]["owner"] == ""
+
+
+def test_a_release_whose_read_back_fails_is_unconfirmed_with_no_further_write(svc):
+    w, client = svc
+    store = {}
+
+    class Blind(FlakyRelease):
+        loads_after_tick = 0
+
+        def load(self):
+            if self.release_tries:
+                raise TimeoutError("storage")                                 # cannot read back
+            return super().load()
+    state = Blind(store, lands=False)
+    rc, report = _tick(w, client, ObsSource(w), state)
+    assert rc == 2 and report["claim_release"] == "unconfirmed" and state.release_tries == 1

@@ -1,4 +1,4 @@
-"""R184 step 3: the one client for the ledger writer, enforcing protocol v1.
+"""R184 step 3: the one client for the ledger writer, enforcing protocol v2 (PROTOCOL_VERSION).
 
 LEDGER_WRITER_PROTOCOL.md and ledger_writer_protocol.json are the contract. This module turns
 every HTTP exchange into exactly one Outcome, and nothing else in the workers, the collector or the
@@ -80,7 +80,7 @@ def _total(validator):
 
 
 class ContractError(ValueError):
-    """The request does not fit protocol v1; it was not sent."""
+    """The request does not fit the protocol contract; it was not sent."""
 
 
 # ----------------------------------------------------------------------------- argument checks
@@ -179,6 +179,7 @@ RESULT_SHAPES = {
     "pending_release_work": _list_of_str,
     "pending_expiry_work": _list_of_str,
     "sweep": lambda r: _keys(r, ["releasedNano"]) and _int(r["releasedNano"]),
+    "collector_claim": lambda r: _keys(r, ["claim"]) and _int(r["claim"]) and r["claim"] > 0,
     "collector_start": lambda r: _keys(r, ["epoch"]) and _int(r["epoch"]),
     "publish_evidence": lambda r: (_keys(r, ["recorded", "faults"]) and _int(r["recorded"]) and r["recorded"] >= 0
                                    and _list_of_str(r["faults"]) and (not r["faults"] or r["recorded"] == 0)),
@@ -372,7 +373,7 @@ class LedgerClient:
 
     def check_health(self):
         """Refuse to run against another protocol or another inventory. Step-3h2 Medium: strict,
-        duplicate-free JSON with exactly ok/protocol/inventory, ok true, protocol the integer 1."""
+        duplicate-free JSON with exactly ok/protocol/inventory, ok true, protocol the integer PROTOCOL_VERSION."""
         try:
             status, raw = self.transport("GET", self.base + "/healthz", {}, None, REQUEST_TIMEOUT_SECONDS)
         except Exception:

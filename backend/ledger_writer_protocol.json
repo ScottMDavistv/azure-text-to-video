@@ -76,6 +76,15 @@
     "Ledger.Api"
    ]
   },
+  "collector_claim": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
   "collector_start": {
    "executionId": false,
    "optional": {},
@@ -667,6 +676,9 @@
   "approve": [
    "approvalId",
    "maxChargeNano"
+  ],
+  "collector_claim": [
+   "claim"
   ],
   "collector_start": [
    "epoch"

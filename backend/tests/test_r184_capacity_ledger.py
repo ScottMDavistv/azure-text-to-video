@@ -88,8 +88,10 @@ class World:
 
     @property
     def claim(self):
-        """The test collector always presents the current claim (protocol v2 fence)."""
-        return max(1, int(self.ledger.account_row().get("collectorClaim", 0)))
+        """The test collector presents the active writer-issued claim, taking one if none is active
+        (protocol v2, step 3h5)."""
+        active = int(self.ledger.account_row().get("collectorClaim", "0"))
+        return active or self.ledger.collector_claim(self.collector)["claim"]
 
     def new_epoch(self):
         self.epoch = self.ledger.collector_start(self.collector, claim=self.claim)["epoch"]
@@ -1596,32 +1598,24 @@ def test_sweep_finds_requests_bound_by_send_result_and_skips_disputed_and_manual
     assert int(w.acct()["unmatchedNano"]) == 2 * USD        # the disputed row stays held
 
 
-def test_collector_claim_fence_is_enforced_in_the_roll_and_publish_transactions():      # step 3h4, protocol v2
+def test_only_the_active_writer_issued_claim_may_roll_or_publish():                     # step 3h5, protocol v2
     w = World()
-    base_claim = w.claim
-    w.ledger.collector_start(w.collector, claim=base_claim + 5)
+    old = w.claim
+    new = w.ledger.collector_claim(w.collector)["claim"]                                 # the takeover commit
+    assert new == old + 1 and w.acct()["collectorClaim"] == str(new)                     # a decimal string
     epoch = int(w.acct()["collectorEpoch"])
-    row = {**w.obs_row(str(20 * USD), "{}", epoch=epoch), "gen": 1, "key": f"e{epoch:010d}-g{1:012d}"}
-    with pytest.raises(LedgerRefused, match="claim_superseded"):
-        w.ledger.collector_start(w.collector, claim=base_claim + 4)                     # a replaced run's roll
-    with pytest.raises(LedgerRefused, match="claim_superseded"):
-        w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=base_claim + 4)
-    assert int(w.acct()["collectorEpoch"]) == epoch                                     # nothing changed
-    assert w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=base_claim + 5)["recorded"] == 1
-    # an exact replay under a newer claim records nothing but the claim
-    assert w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=base_claim + 6)["recorded"] == 0
-    assert w.acct()["collectorClaim"] == str(base_claim + 6)          # a decimal string (Tables Int32 limit)
-    with pytest.raises(LedgerRefused, match="claim_superseded"):
-        w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=base_claim + 5)
+    row = w.obs_row(str(20 * USD), "{}")                                                 # the next generation
+    for stale in (old, new + 1):                                                         # older, or never issued
+        with pytest.raises(LedgerRefused, match="claim_superseded"):
+            w.ledger.collector_start(w.collector, claim=stale)
+        with pytest.raises(LedgerRefused, match="claim_superseded"):
+            w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=stale)
+    assert int(w.acct()["collectorEpoch"]) == epoch                                      # nothing changed
+    assert w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=new)["recorded"] == 1
+    assert w.ledger.collector_start(w.collector, claim=new)["epoch"] == epoch + 1
+    assert w.acct()["collectorClaim"] == str(new)                                        # roll/publish never move it
     for bad in (0, -1, "7", True, None):
         with pytest.raises(LedgerRefused, match="invalid_request"):
             w.ledger.collector_start(w.collector, claim=bad)
-
-
-def test_a_faulted_batch_still_records_a_newer_claim():
-    w = World()
-    epoch = w.epoch
-    w.publish(_bill_row("req-F", "req-F:1", 1000))
-    newer = w.claim + 1
-    r = w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[_bill_row("req-F", "req-F:1", 2000)], claim=newer)
-    assert r["faults"] and int(w.acct()["collectorClaim"]) == newer
+    with pytest.raises(LedgerRefused, match="role"):
+        w.ledger.collector_claim(w.api)
