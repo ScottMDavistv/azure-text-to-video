@@ -902,3 +902,139 @@ def test_a_real_deficit_reads_through_the_client(svc):
         assert acct(capacityNano=bad) == lc.RETRY, bad
     assert acct(exposureNano="-1") == lc.RETRY                         # never a negative amount
     assert acct(postedNano="-1") == lc.RETRY
+
+
+# ============================================================================ step-3d review fixes (step 3e)
+class TrickleTlsReceiver(TlsReceiver):
+    """Reads the request, then sends ``reply`` one byte at a time with ``gap`` seconds between
+    bytes; ``keep_open`` holds the connection open after the reply."""
+
+    def __init__(self, server_ctx, reply, gap=0.0, keep_open=False):
+        self.gap, self.keep_open = gap, keep_open
+        super().__init__(server_ctx, reply=reply)
+
+    def run(self):
+        try:
+            raw, _ = self.srv.accept()
+            conn = self.ctx.wrap_socket(raw, server_side=True)
+            conn.settimeout(10)
+            while b"\r\n\r\n" not in self.got:
+                self.got += conn.recv(4096)
+            head, body = self.got.split(b"\r\n\r\n", 1)
+            n = int([ln for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")][0].split(b":")[1])
+            while len(body) < n:
+                more = conn.recv(4096)
+                self.got += more
+                body += more
+            for i in range(len(self.reply)):
+                conn.sendall(self.reply[i:i + 1] if self.gap else self.reply[i:])
+                if not self.gap:
+                    break
+                _time.sleep(self.gap)
+            if self.keep_open:
+                _time.sleep(3)
+            conn.close()
+        except Exception:
+            pass
+
+
+def _tls_world_shot(w, client, tls_pair, reply, **receiver):
+    server_ctx, client_ctx = tls_pair
+    worker, ex = _ready(w, client)
+    rx = (TrickleTlsReceiver(server_ctx, reply, **receiver) if receiver else TlsReceiver(server_ctx, reply=reply))
+    try:
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=True, context=client_ctx)
+        r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
+                     fal_key=lambda: FAL_KEY, post=post)
+    finally:
+        rx.close()
+    return worker, ex, r
+
+
+@pytest.mark.parametrize("status", [204, 205, 203, 206, 304])
+def test_a_status_outside_the_success_set_is_never_a_receipt(svc, tls_pair, status):
+    """Step-3d Medium: ChatGPT's case end to end through the real writer: a 204 (or 205, 203, 206,
+    304) carrying a chunked body with a request_id is unknown, the attempt is recorded unknown,
+    nothing is bound, and the shot is never re-sent."""
+    w, client = svc
+    body = b'{"request_id":"req-bodyless-001"}'
+    reply = (b"HTTP/1.1 %d X\r\nTransfer-Encoding: chunked\r\n\r\n" % status + b"%x\r\n" % len(body) + body
+             + b"\r\n0\r\n\r\n")
+    worker, ex, r = _tls_world_shot(w, client, tls_pair, reply)
+    assert r.outcome == SEND_UNKNOWN and r.detail == f"status_{status}" and r.recorded == "committed"
+    att = [a for a in w.ledger._rows("attempt:")][-1]
+    assert att["state"] == "unknown" and not att.get("requestId")
+    assert json.loads(w.ledger._get("item:a1:000")["requests"]) == []          # never bound
+    assert worker.command("create_intent", {"item_key": "item:a1:000"}, execution_id=ex).kind == lc.REFUSED
+
+
+@pytest.mark.parametrize("status", [200, 201, 202])
+def test_the_success_statuses_still_send(svc, tls_pair, status):
+    w, client = svc
+    body = b'{"request_id":"req-okstatus-01"}'
+    worker, ex, r = _tls_world_shot(w, client, tls_pair,
+                                    b"HTTP/1.1 %d OK\r\nContent-Length: %d\r\n\r\n" % (status, len(body)) + body)
+    assert r.outcome == SENT and r.recorded == "committed" and r.bound == "bound"
+
+
+def test_a_trickled_reply_is_cut_at_the_total_response_budget(svc, tls_pair, monkeypatch):
+    """Step-3d Medium: one total budget for the whole answer. A reply trickled one byte per 50 ms
+    against a 180 ms budget is unknown, and the worker stops reading at the budget."""
+    monkeypatch.setattr(ledger_worker, "RESPONSE_TOTAL_SECONDS", 0.18)
+    w, client = svc
+    body = b'{"request_id":"req-trickle-001"}'
+    reply = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+    t0 = _time.monotonic()
+    worker, ex, r = _tls_world_shot(w, client, tls_pair, reply, gap=0.05)
+    assert r.outcome == SEND_UNKNOWN and r.detail == "transport"
+    assert _time.monotonic() - t0 < 2.0                                       # not the 4+ s the trickle needs
+    assert [a for a in w.ledger._rows("attempt:")][-1]["state"] == "unknown"
+
+
+def test_a_complete_reply_on_a_connection_left_open_is_read_without_waiting(svc, tls_pair):
+    w, client = svc
+    body = b'{"request_id":"req-keepopen-01"}'
+    t0 = _time.monotonic()
+    worker, ex, r = _tls_world_shot(w, client, tls_pair,
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body, keep_open=True)
+    assert r.outcome == SENT and _time.monotonic() - t0 < 2.5
+
+
+def test_bytes_after_the_declared_length_are_unknown(tls_pair):
+    server_ctx, client_ctx = tls_pair
+    body = b'{"request_id":"req-extra-0001"}'
+    rx = TlsReceiver(server_ctx, reply=b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body + b"XYZ")
+    try:
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=True, context=client_ctx)
+        out = send_once(_auth(b'{"p":1}', 10), fal_key=lambda: FAL_KEY, post=post)
+    finally:
+        rx.close()
+    assert out == (SEND_UNKNOWN, "transport")
+
+
+def test_a_stuck_dns_lookup_is_bounded_and_not_sent(monkeypatch):
+    """Step-3d Low: resolution is bounded by the deadline: a lookup still running at the deadline
+    is not_sent, reported promptly, with zero HTTP bytes."""
+    def stuck(*a, **k):
+        _time.sleep(6)
+        raise OSError("never")
+    monkeypatch.setattr(_socket, "getaddrinfo", stuck)
+    rx = Receiver("ok")
+    try:
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=False)
+        t0 = _time.monotonic()
+        out = send_once(_auth(b'{"p":1}', 2.3), fal_key=lambda: FAL_KEY, post=post)
+        elapsed = _time.monotonic() - t0
+    finally:
+        rx.close()
+    assert out == (NOT_SENT, "not_started:dns timed out") and elapsed < 2.6 and rx.got == b""
+
+
+def test_a_silent_peer_is_cut_at_the_total_response_budget(svc, tls_pair, monkeypatch):
+    """A peer that sends nothing at all after the request: a single recv must also be bounded by
+    the time left in the response budget (not a fresh per-read timeout)."""
+    monkeypatch.setattr(ledger_worker, "RESPONSE_TOTAL_SECONDS", 0.18)
+    w, client = svc
+    t0 = _time.monotonic()
+    worker, ex, r = _tls_world_shot(w, client, tls_pair, b"", keep_open=True)   # reads, never answers
+    assert r.outcome == SEND_UNKNOWN and _time.monotonic() - t0 < 2.0

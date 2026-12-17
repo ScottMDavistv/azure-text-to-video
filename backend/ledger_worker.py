@@ -42,8 +42,11 @@ from ledger_client import COMMITTED, REFUSED, RETRY, UNAVAILABLE, UNKNOWN, decod
 QUEUE_HOST = "queue.fal.run"
 QUEUE_ORIGIN = "https://" + QUEUE_HOST + "/"
 MIN_SEND_SECONDS = 2.0                 # at least this much of the TTL must remain to start the POST
-RESPONSE_TIMEOUT_SECONDS = 15.0        # reading the answer, after the last request byte
+RESPONSE_TOTAL_SECONDS = 15.0          # ONE total budget for the whole answer, from the last request byte
+SUCCESS_STATUSES = frozenset({200, 201, 202})   # submission accepted; 204/205/others are never a receipt
+
 MAX_FAL_RESPONSE_BYTES = 1024 * 1024
+MAX_RAW_RESPONSE_BYTES = 4 * MAX_FAL_RESPONSE_BYTES + 65536    # status line, headers, chunk framing
 ENDPOINT_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+$")
 REQUEST_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 TAG_PATTERN = re.compile(r"^vr-op=[0-9a-f]{24}$")
@@ -139,12 +142,28 @@ class _DeadlineConnection(http.client.HTTPSConnection):
         if not r and not w:
             raise _Expired(what)
 
+    def _resolve(self):
+        """Name resolution bounded by the deadline (step-3d Low): the lookup runs on a daemon thread
+        and is abandoned when the time left runs out. No HTTP byte exists yet: NotStarted."""
+        box = {}
+
+        def lookup():
+            try:
+                box["infos"] = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+            except OSError as exc:
+                box["error"] = exc
+        t = threading.Thread(target=lookup, daemon=True)
+        t.start()
+        t.join(max(0.0, self._remaining()))
+        if t.is_alive():
+            raise NotStarted("dns timed out")
+        if "error" in box:
+            raise NotStarted("dns") from box["error"]
+        return box["infos"]
+
     def connect(self):
         self._before_any_write("before DNS")
-        try:
-            infos = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
-        except OSError as exc:
-            raise NotStarted("dns") from exc
+        infos = self._resolve()
         self._before_any_write("after DNS")
         sock = None
         for family, kind, proto, _, address in infos:
@@ -234,6 +253,59 @@ class _Expired(Exception):
     pass
 
 
+class _BufferedSocket:
+    """Lets http.client parse a response that was already read in full under the deadline."""
+
+    def __init__(self, raw):
+        self.raw = raw
+
+    def makefile(self, mode, *a, **k):
+        import io
+        return io.BytesIO(self.raw)
+
+
+def _framed_complete(raw):
+    """True once a Content-Length response is complete (so a server that keeps the connection open
+    after it does not hold us to the deadline). Chunked or unframed answers are read to EOF."""
+    end = raw.find(b"\r\n\r\n")
+    if end < 0:
+        return False
+    lengths, chunked = [], False
+    for line in raw[:end].split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            lengths.append(value.strip())
+        if name.strip().lower() == b"transfer-encoding":
+            chunked = True
+    if chunked or len(lengths) != 1 or not lengths[0].isdigit():
+        return False
+    have, declared = len(raw) - (end + 4), int(lengths[0])
+    if have > declared:
+        raise IncompleteResponse("bytes after Content-Length")
+    return have == declared
+
+
+def _read_raw_response(sock, deadline, clock):
+    """Read the whole answer - status line, headers, body and the wait for close - under ONE
+    absolute response deadline and a byte cap. Each recv gets only the time left. Expiry, the cap,
+    or any socket error raises (the send is then unknown)."""
+    sock.setblocking(True)
+    buf = bytearray()
+    while True:
+        left = deadline - clock()
+        if left <= 0:
+            raise TimeoutError("response deadline")
+        sock.settimeout(left)
+        chunk = sock.recv(65536)
+        if not chunk:
+            return bytes(buf)
+        buf += chunk
+        if len(buf) > MAX_RAW_RESPONSE_BYTES:
+            raise IncompleteResponse("response too large")
+        if _framed_complete(buf):
+            return bytes(buf)
+
+
 class IncompleteResponse(Exception):
     pass
 
@@ -312,9 +384,12 @@ def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clo
             conn.putheader("Content-Length", str(len(body)))
             conn.putheader("Connection", "close")
             conn.endheaders(message_body=body)                 # headers + body, deadline per piece
-            conn.sock.setblocking(True)
-            conn.sock.settimeout(RESPONSE_TIMEOUT_SECONDS)     # the request is fully written now
-            resp = conn.getresponse()
+            # the request is fully written: ONE total budget for the whole answer (step-3d Medium)
+            raw = _read_raw_response(conn.sock, clock() + RESPONSE_TOTAL_SECONDS, clock)
+            resp = http.client.HTTPResponse(_BufferedSocket(raw), method="POST")
+            resp.begin()
+            if resp.status not in SUCCESS_STATUSES:
+                return resp.status, b"", path                  # no body is decoded for any other status
             return resp.status, _read_complete(resp), path
         finally:
             conn.close()
@@ -368,7 +443,7 @@ def send_once(authorization, *, fal_key, post, clock=time.monotonic):
         headers.clear()
     if sent_path != "/" + authorization.endpoint:
         return SEND_UNKNOWN, "path_rewritten"
-    if not 200 <= status < 300 or len(body) > MAX_FAL_RESPONSE_BYTES:
+    if status not in SUCCESS_STATUSES or len(body) > MAX_FAL_RESPONSE_BYTES:
         return SEND_UNKNOWN, f"status_{status}"
     result = _strict_json(body)
     if result is None:
