@@ -3,11 +3,11 @@
 Protocol version: 2
 
 **Changes from v1** (v1 was tagged `r184-protocol-v1`, caa44b0, and never deployed):
-- Steps 3h4 and 3h5 (2026-12-17): a new command, `collector_claim`, issues the collector's claim from a durable writer counter. `collector_start` and `publish_evidence` require a `claim` argument, which must be the **active** writer-issued claim. Both can be refused with `claim_superseded`. This is how collector ownership is enforced inside the writer's own transactions (see §4).
+- Steps 3h4–3h6 (2026-12-17): new commands `collector_claim_status` and `collector_claim {expected}` issue the collector's claim from a durable writer counter, as a compare-and-increment. `collector_start` and `publish_evidence` require a `claim` argument, which must be the **active** writer-issued claim. Both can be refused with `claim_superseded`. This is how collector ownership is enforced inside the writer's own transactions (see §4).
 - Every other command, read and result is unchanged.
 - The `/v1/...` route prefix is the URL path, not the protocol version, and it is unchanged.
 
-v2 was first defined in step 3h4, where the collector made up the claim numbers, and was revised in step 3h5 to writer-issued claims before it was frozen or deployed.
+v2 was first defined in step 3h4, where the collector made up the claim numbers. Step 3h5 revised it to writer-issued claims, and step 3h6 made issuing a claim conditional (compare-and-increment). None of these versions was frozen or deployed.
 
 The machine-readable half of this contract is `ledger_writer_protocol.json`. It covers:
 - per-command roles, owner flag, argument types and execution-ID requirement;
@@ -229,19 +229,35 @@ Types:
 - refusals: `not_sweepable`.
 - unknown outcome: `read item`. Done only if `state: released`.
 
-### `collector_claim`
+### `collector_claim_status`
 - roles: Collect. owner: no. args: `{}`.
-- result: `{claim}`, a positive integer.
-- The writer issues the next number from the account's durable counter (`collectorClaim`, stored as a decimal string) and makes it the **only active claim**. **This commit is the collector takeover.** From then on, every earlier claim is refused by `collector_start` and `publish_evidence`, including a request from a replaced run that is still in transit.
-- A run takes a claim on the collector's own state row (ETag-guarded, one owner at a time) first, then calls `collector_claim` once, before any roll or publish.
-- unknown outcome: **not replayable**. The lost reply may have issued a claim. That run halts, and the next run asks again. An issued claim that is never used is simply superseded.
+- result: `{claim}`, the active claim, or 0 if none was ever issued. Read-only.
+- unknown outcome: safe to call again.
+
+### `collector_claim`
+- roles: Collect. owner: no. args: `{expected: nano}`.
+- result: `{claim}`, equal to `expected + 1`.
+- **Compare-and-increment.** The writer issues `expected + 1` from the account's durable counter (`collectorClaim`, stored as a decimal string) **only if** the active claim still equals `expected`. Otherwise it refuses with `claim_changed` and changes nothing. A committed claim is the **only active claim**, and **this commit is the collector takeover**: from then on, every other claim is refused by `collector_start` and `publish_evidence`.
+- **Required client sequence** (the runner, `ledger_collector.take_claim`):
+  1. Take the claim on the collector's own state row (ETag-guarded, one owner at a time).
+  2. `collector_claim_status`.
+  3. Prove ownership of the state row again with an ETag write; this is the final check.
+  4. `collector_claim {expected: <the status just read>}`.
+- A request still in transit from a replaced run carries an older `expected`, so it is refused once any newer claim has been issued.
+- If such a request lands first, it wins only a claim its run cannot use: that run has lost the state row, and its next ownership write fails before it can roll or publish. The current owner gets a definitive `claim_changed`, repeats steps 2–4 (at most 3 times), and its claim supersedes the stale one.
+- refusals: `claim_changed`, `invalid_request` (`expected` not a non-negative integer).
+- unknown outcome: **not replayable, and never retried blindly**. The runner halts. The next run reads the status again and claims again. A claim that was issued but never used is simply superseded.
 
 ### `collector_start`
 - roles: Collect. owner: no. args: `{claim: nano}`.
 - `claim` must equal the active claim, exactly, checked in the same transaction that would roll the epoch. Anything else is refused with `claim_superseded`: an older claim, or a number the writer never issued. A claim that is not a positive integer is `invalid_request`.
 - result: `{epoch}`.
 - refusals: `claim_superseded`, `invalid_request`.
-- unknown outcome: **not replayable**. The lost reply may have started a new epoch. Call `collector_start` again, with the same active claim, and use the epoch it returns. A stale epoch is refused (`epoch_stale`), so no evidence is skipped or applied twice.
+- unknown outcome: **not replayable**. The lost reply may have started a new epoch. The runner's rule, which every v2 client must follow:
+  - The run halts with its state row still marked in flight. It records that a roll was in progress before sending `collector_start`.
+  - The next run treats that as abandoned work. It takes a **fresh** claim (`collector_claim_status`, an ownership write, then `collector_claim`) and rolls again with that claim.
+  - The client never retries `collector_start` with the old claim.
+  - A stale epoch is refused (`epoch_stale`), so no evidence is skipped or applied twice.
 
 ### `publish_evidence`
 - roles: Collect. owner: no. args: `{epoch: nano, rows: [object ×1..MAX_EVIDENCE_ROWS], claim: nano}`. Each row is validated by the ledger against `EVIDENCE_SCHEMA`.

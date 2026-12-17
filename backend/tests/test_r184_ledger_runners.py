@@ -592,7 +592,8 @@ def test_a_writer_claim_taken_by_anyone_else_mid_tick_fences_this_run(svc):
     assert _tick(w, client, ObsSource(w), state)[0] == 0
     epoch = _ledger_epoch(w)
     other = make_client(w, client, ROLE_COLLECT)
-    outer = Nested(ObsSource(w), lambda: other.command("collector_claim").kind)
+    outer = Nested(ObsSource(w), lambda: other.command(
+        "collector_claim", {"expected": other.command("collector_claim_status").result["claim"]}).kind)
     w.clock.step(minutes=1)
     rc, report = _tick(w, client, outer, state)
     assert outer.results == [lc.COMMITTED]
@@ -1332,3 +1333,163 @@ def test_a_release_whose_read_back_fails_is_unconfirmed_with_no_further_write(sv
     state = Blind(store, lands=False)
     rc, report = _tick(w, client, ObsSource(w), state)
     assert rc == 2 and report["claim_release"] == "unconfirmed" and state.release_tries == 1
+
+
+# ============================================================================ step 3h6 (review)
+def test_a_delayed_claim_request_landing_just_before_the_owners_publish_is_refused(svc):
+    """ChatGPT's 3h5 case: A's collector_claim is in transit; B takes over and gets its writer
+    claim; A's request lands just before B's publish. It must be refused (claim_changed) and B's
+    publish must succeed - no revocation, no epoch roll on the next tick."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    epoch, hist = _ledger_epoch(w), None
+    now = [_time.time()]
+    clock = lambda: now[0]                                                   # noqa: E731
+    real, held, seen = asgi_transport(client), [], {}
+
+    def b_transport(method, url, headers, body, timeout):
+        if url.endswith("/publish_evidence") and "a" not in seen:
+            seen["a"] = real(*held[0])                                       # A lands just before B's publish
+        return real(method, url, headers, body, timeout)
+
+    def a_transport(method, url, headers, body, timeout):
+        if url.endswith("/collector_claim") and not held:
+            held.append((method, url, headers, body, timeout))
+            now[0] += ledger_jobs_main.CLAIM_SECONDS + 1                      # A's state-row claim lapses
+            seen["b"] = _run(w, client, ObsSource(w), store, clock, transport=b_transport, owner="run-b")
+            return seen["a"]
+        return real(method, url, headers, body, timeout)
+    w.clock.step(minutes=1)
+    rc, report = _run(w, client, ObsSource(w), store, clock, transport=a_transport, owner="run-a")
+    status, raw = seen["a"]
+    assert status == 422 and json.loads(raw)["code"] == "claim_changed"
+    b_rc, b_report = seen["b"]
+    assert b_rc == 0 and b_report["recorded"] == 1 and _ledger_epoch(w) == epoch
+    assert rc == 2 and _core(MemState(store))["inFlight"] is False            # nothing left for a roll
+    w.clock.step(minutes=1)
+    rc, report = _tick(w, client, ObsSource(w), MemState(store))
+    assert rc == 0 and report["epoch_rolled"] is None and _ledger_epoch(w) == epoch
+
+
+def test_a_stale_claim_winning_the_race_cannot_act_and_the_owner_supersedes_it(svc):
+    """A's delayed collector_claim lands BETWEEN B's status read and B's claim: A wins that claim,
+    B gets claim_changed, re-proves ownership, re-reads and claims again. A (row lost) never rolls
+    or publishes; B publishes."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    epoch = _ledger_epoch(w)
+    now = [_time.time()]
+    clock = lambda: now[0]                                                   # noqa: E731
+    real, held, seen, a_calls = asgi_transport(client), [], {}, []
+
+    def b_transport(method, url, headers, body, timeout):
+        if url.endswith("/collector_claim") and "a" not in seen:
+            seen["a"] = real(*held[0])                                       # A's lands first
+        return real(method, url, headers, body, timeout)
+
+    def a_transport(method, url, headers, body, timeout):
+        a_calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("/collector_claim") and not held:
+            held.append((method, url, headers, body, timeout))
+            now[0] += ledger_jobs_main.CLAIM_SECONDS + 1
+            seen["b"] = _run(w, client, ObsSource(w), store, clock, transport=b_transport, owner="run-b")
+            return seen["a"]
+        return real(method, url, headers, body, timeout)
+    w.clock.step(minutes=1)
+    rc, report = _run(w, client, ObsSource(w), store, clock, transport=a_transport, owner="run-a")
+    assert seen["a"][0] == 200                                               # A won a claim it cannot use
+    assert seen["b"][0] == 0 and seen["b"][1]["recorded"] == 1 and _ledger_epoch(w) == epoch
+    assert rc == 2 and report["claim_release"] == "not_owned"               # A halts; B's row untouched
+    assert "collector_start" not in a_calls and "publish_evidence" not in a_calls
+
+
+def test_an_unknown_collector_claim_halts_and_is_not_retried(svc):
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    real, calls = asgi_transport(client), []
+
+    def lost(method, url, headers, body, timeout):
+        calls.append(url.rsplit("/", 1)[-1])
+        status, raw = real(method, url, headers, body, timeout)
+        return (504, b"gateway") if url.endswith("/collector_claim") else (status, raw)
+    rc, report = _tick(w, client, ObsSource(w), MemState(store), transport=lost)
+    assert rc == 2 and report["halted"] == "collector_claim not confirmed"
+    assert calls.count("collector_claim") == 1 and "publish_evidence" not in calls
+    w.clock.step(minutes=1)
+    rc, report = _tick(w, client, ObsSource(w), MemState(store))                 # next run reads and claims again
+    assert rc == 0 and report["recorded"] == 1
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_a_lost_acquire_acknowledgement_is_read_back_by_run_id(svc, landed):
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+
+    class LostAck(MemState):
+        def save(self, state, etag):
+            if state.get("owner") == "run-x" and state.get("claimUntil", 0) > 0 and not getattr(self, "done", False):
+                self.done = True
+                if landed:
+                    super().save(state, etag)
+                raise TimeoutError("ack lost")
+            return super().save(state, etag)
+    connected = []
+    out = io.StringIO()
+    rc = ledger_jobs_main.collector_main(env=_env(w), source=ObsSource(w), state=LostAck(store), out=out,
+                                         owner="run-x", connect=lambda env: connected.append(1))
+    report = json.loads(out.getvalue())
+    assert rc == 2 and report["halted"] == "state-row acquire acknowledgement lost" and connected == []
+    assert report["claim_release"] == ("released" if landed else "not_held")
+    assert store["row"]["owner"] == ""                                       # no four-minute stray claim
+
+
+def test_an_unverifiable_acquire_is_unconfirmed_with_no_writer_call(svc):
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+
+    class Dark(MemState):
+        def save(self, state, etag):
+            self.dark = True
+            raise TimeoutError("ack lost")
+
+        def load(self):
+            if getattr(self, "dark", False):
+                raise TimeoutError("storage")
+            return super().load()
+    connected, out = [], io.StringIO()
+    rc = ledger_jobs_main.collector_main(env=_env(w), source=ObsSource(w), state=Dark(store), out=out,
+                                         connect=lambda env: connected.append(1))
+    report = json.loads(out.getvalue())
+    assert rc == 2 and report["claim_release"] == "unconfirmed" and connected == []
+
+
+def test_the_ownership_proof_comes_after_the_status_read_and_before_the_claim(svc):
+    """B takes the state row and its writer claim while A's status read is in flight, and that
+    read returns B's claim. A must prove ownership AFTER the read (and fail) - never send a CAS on
+    a value it read after losing the row, which would revoke B."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    now = [_time.time()]
+    clock = lambda: now[0]                                                   # noqa: E731
+    real, calls, b = asgi_transport(client), [], {}
+
+    def a_transport(method, url, headers, body, timeout):
+        calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("/collector_claim_status") and not b:
+            now[0] += ledger_jobs_main.CLAIM_SECONDS + 1                      # A's row claim lapses
+            store["row"] = {**store["row"], "owner": "run-b", "claimUntil": now[0] + 240}
+            store["etag"] += 1                                               # B owns the row...
+            other = make_client(w, client, ROLE_COLLECT)
+            cur = other.command("collector_claim_status").result["claim"]
+            b["claim"] = other.command("collector_claim", {"expected": cur}).result["claim"]   # ...and the writer claim
+        return real(method, url, headers, body, timeout)
+    rc, report = _run(w, client, ObsSource(w), store, clock, transport=a_transport, owner="run-a")
+    assert rc == 2 and report["halted"].startswith("claim lost")
+    assert "collector_claim" not in calls                                    # no CAS at all from A
+    assert w.ledger.account_row()["collectorClaim"] == str(b["claim"])       # B's claim still active

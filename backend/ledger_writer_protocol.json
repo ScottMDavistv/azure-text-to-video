@@ -80,6 +80,17 @@
    "executionId": false,
    "optional": {},
    "owner": false,
+   "required": {
+    "expected": "nano"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "collector_claim_status": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
    "required": {},
    "roles": [
     "Ledger.Collect"
@@ -621,6 +632,7 @@
    "baseline_already_set",
    "batch_too_large",
    "bill_anomaly_unresolved",
+   "claim_changed",
    "claim_superseded",
    "command_not_issued",
    "command_owner_mismatch",
@@ -678,6 +690,9 @@
    "maxChargeNano"
   ],
   "collector_claim": [
+   "claim"
+  ],
+  "collector_claim_status": [
    "claim"
   ],
   "collector_start": [

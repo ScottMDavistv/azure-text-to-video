@@ -503,14 +503,25 @@ class Ledger:
             lastObsReceivedAt="", obsGap=False, prices="{}", balanceHistory="[]",
             admissionStopped=False, dispatchStopped=False)], retry_total=0)
 
-    def collector_claim(self, caller):
-        """Step 3h5 (protocol v2): the writer-issued collector claim. This commit IS the takeover:
-        it issues the next number from the account's durable counter and makes it the ONLY claim
-        that may roll the epoch or publish. Every earlier claim - including one whose request is
-        still in transit - is refused from here on."""
+    def collector_claim_status(self, caller):
+        """Step 3h6: the active collector claim (0 if none was ever issued). Read-only."""
         self._role(caller, ROLE_COLLECT)
+        return {"claim": int(self._begin().get("collectorClaim", "0"))}
+
+    def collector_claim(self, caller, *, expected):
+        """Steps 3h5-3h6 (protocol v2): the writer-issued collector claim, as a compare-and-increment.
+        It issues expected + 1 ONLY if the active claim still equals ``expected`` (the value the
+        caller read before its final state-row ownership check); otherwise claim_changed and
+        nothing changes. This commit IS the takeover: from here only the new claim may roll or
+        publish. A replaced run's request still in transit carries an older ``expected`` and is
+        refused once a newer claim has been issued."""
+        self._role(caller, ROLE_COLLECT)
+        if type(expected) is not int or expected < 0:
+            raise LedgerRefused("invalid_request")
         acct = self._begin()
-        claim = int(acct.get("collectorClaim", "0")) + 1
+        if int(acct.get("collectorClaim", "0")) != expected:
+            raise LedgerRefused("claim_changed")
+        claim = expected + 1
         # a decimal string: the counter can exceed Int32, all an Azure Tables int column holds
         self._finish(acct, [self._audit("collectorClaim", caller, claim=claim)], collectorClaim=str(claim))
         return {"claim": claim}

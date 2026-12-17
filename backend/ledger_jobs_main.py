@@ -101,6 +101,10 @@ class ClaimLost(Exception):
     pass
 
 
+class AcquireUnknown(Exception):
+    """The state-row acquire raised; str() says what the read-back showed."""
+
+
 class CollectorState:
     """The collector's own durable state. load() -> (state | None, etag); save(state, etag) -> new
     etag, raising StateConflict if another writer changed it.
@@ -169,6 +173,19 @@ class _Claim:
             self.etag = self.store.save(new, etag)
         except StateConflict:
             return "lost the claim race"
+        except Exception:
+            # step-3h6 Low: the acquire's outcome is unknown. Read back by this run's unique id; if the
+            # write landed, this run owns the row (at the read-back ETag) and must release it; it
+            # makes no writer call either way.
+            try:
+                cur, read_etag = self.store.load()
+            except Exception:
+                raise AcquireUnknown("unconfirmed") from None
+            if cur is not None and cur.get("owner") == self.owner:
+                self.etag, self.state = read_etag, {**{k: cur[k] for k in KEEP}, "owner": self.owner,
+                                                    "claimUntil": cur["claimUntil"]}
+                raise AcquireUnknown("landed") from None
+            raise AcquireUnknown("not_landed") from None
         self.state = new
         return None
 
@@ -248,6 +265,12 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
     try:                                               # step-3h4 Low: claim FIRST, before any writer contact
         current, etag = state.load()
         busy = claim.take(current, etag)
+    except AcquireUnknown as exc:                      # step-3h6 Low: no writer call in any case
+        if str(exc) == "landed":
+            return _halt(out, {"halted": "state-row acquire acknowledgement lost",
+                               "claim_release": claim.release()})
+        return _halt(out, {"halted": "state-row acquire acknowledgement lost",
+                           "claim_release": "unconfirmed" if str(exc) == "unconfirmed" else "not_held"})
     except Exception:
         return _halt(out, {"halted": "collector state unavailable"})
     if busy:
@@ -273,8 +296,7 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
     if refused:
         return refused[0], {"refused": refused[1]}
     try:
-        claim.before_writer_call()                             # still ours, with time for a writer call
-        claim.writer_claim = take_claim(client)                # the takeover commit at the writer
+        claim.writer_claim = take_claim(client, claim.before_writer_call)   # the takeover commit (CAS)
         if claim.state["epoch"] <= 0 or claim.state["inFlight"]:
             rolled = "first_run" if claim.state["epoch"] <= 0 else "abandoned_publish"
             claim.before_writer_call(inFlight=True)             # if we die here, the next owner rolls again

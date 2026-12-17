@@ -344,7 +344,8 @@ COMMANDS = {
     "pending_expiry_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "sweep": ((ROLE_SETTLE,), False, {"item_key": S}, {}, False),
     # collector
-    "collector_claim": ((ROLE_COLLECT,), False, {}, {}, False),
+    "collector_claim_status": ((ROLE_COLLECT,), False, {}, {}, False),
+    "collector_claim": ((ROLE_COLLECT,), False, {"expected": N}, {}, False),
     "collector_start": ((ROLE_COLLECT,), False, {"claim": N}, {}, False),
     "publish_evidence": ((ROLE_COLLECT,), False, {"epoch": N, "rows": _rows, "claim": N}, {}, False),
 }

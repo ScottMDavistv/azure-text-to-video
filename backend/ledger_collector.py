@@ -1,8 +1,9 @@
 """R184 step 3: the collector's publish path (protocol §4 collector_start / publish_evidence).
 
-Protocol v2 (step 3h5): a run first takes a writer-issued claim (collector_claim, the takeover
-commit); collector_start and publish_evidence must carry exactly that ACTIVE claim, checked inside
-the same transaction (claim_superseded otherwise). Before every retry of a batch the caller
+Protocol v2 (steps 3h5-3h6): a run first takes a writer-issued claim by compare-and-increment
+(collector_claim_status, then its final state-row ownership proof, then collector_claim {expected};
+the takeover commit); collector_start and publish_evidence must carry exactly that ACTIVE claim,
+checked inside the same transaction (claim_superseded otherwise). Before every retry of a batch the caller
 re-proves ownership (``before_retry``), so a replaced run stops even before the writer refuses it.
 
 - Batches of at most MAX_EVIDENCE_ROWS (20) rows AND at most MAX_BATCH_BYTES of serialized request
@@ -30,12 +31,30 @@ class CollectorHalt(RuntimeError):
         self.batch_index, self.faults, self.code = batch_index, list(faults or []), code
 
 
-def take_claim(client):
-    o = client.command("collector_claim")
-    if o.kind != COMMITTED:
-        # not replayable: a lost reply may have issued a claim; it is superseded by the next one
+CLAIM_TRIES = 3
+
+
+def take_claim(client, prove_ownership):
+    """Step 3h6: compare-and-increment. Read the active claim, THEN prove state-row ownership (the
+    final check), THEN collector_claim {expected}. A definitive claim_changed means another
+    request got there first - possibly a replaced run's, which can do nothing more (it lost the
+    state row) - so re-read and retry, a bounded number of times. Any unknown outcome halts: it
+    is never retried blind and never refreshes the expectation without a new read and a new
+    ownership proof."""
+    for _ in range(CLAIM_TRIES):
+        current = client.command("collector_claim_status")
+        if current.kind != COMMITTED:
+            raise CollectorHalt("collector_claim_status not confirmed", batch_index=-1,
+                                code=current.code or current.kind)
+        prove_ownership()                                   # raises if this run no longer owns the row
+        o = client.command("collector_claim", {"expected": current.result["claim"]})
+        if o.kind == COMMITTED:
+            return o.result["claim"]
+        if o.kind == REFUSED and o.code == "claim_changed":
+            continue
+        # not replayable: a lost reply may have issued a claim; the next run reads and claims again
         raise CollectorHalt("collector_claim not confirmed", batch_index=-1, code=o.code or o.kind)
-    return o.result["claim"]
+    raise CollectorHalt("collector claim contended", batch_index=-1, code="claim_changed")
 
 
 def start(client, claim):

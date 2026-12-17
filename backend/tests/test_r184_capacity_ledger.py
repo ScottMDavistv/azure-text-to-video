@@ -91,7 +91,7 @@ class World:
         """The test collector presents the active writer-issued claim, taking one if none is active
         (protocol v2, step 3h5)."""
         active = int(self.ledger.account_row().get("collectorClaim", "0"))
-        return active or self.ledger.collector_claim(self.collector)["claim"]
+        return active or self.ledger.collector_claim(self.collector, expected=0)["claim"]
 
     def new_epoch(self):
         self.epoch = self.ledger.collector_start(self.collector, claim=self.claim)["epoch"]
@@ -1601,7 +1601,7 @@ def test_sweep_finds_requests_bound_by_send_result_and_skips_disputed_and_manual
 def test_only_the_active_writer_issued_claim_may_roll_or_publish():                     # step 3h5, protocol v2
     w = World()
     old = w.claim
-    new = w.ledger.collector_claim(w.collector)["claim"]                                 # the takeover commit
+    new = w.ledger.collector_claim(w.collector, expected=old)["claim"]                   # the takeover commit
     assert new == old + 1 and w.acct()["collectorClaim"] == str(new)                     # a decimal string
     epoch = int(w.acct()["collectorEpoch"])
     row = w.obs_row(str(20 * USD), "{}")                                                 # the next generation
@@ -1618,4 +1618,23 @@ def test_only_the_active_writer_issued_claim_may_roll_or_publish():             
         with pytest.raises(LedgerRefused, match="invalid_request"):
             w.ledger.collector_start(w.collector, claim=bad)
     with pytest.raises(LedgerRefused, match="role"):
-        w.ledger.collector_claim(w.api)
+        w.ledger.collector_claim(w.api, expected=new)
+
+
+def test_collector_claim_is_a_compare_and_increment():                                   # step 3h6
+    w = World()
+    cur = w.ledger.collector_claim_status(w.collector)["claim"]
+    assert cur == int(w.acct().get("collectorClaim", "0"))
+    for stale in (cur - 1, cur + 1):                                                     # not the active claim
+        if stale < 0:
+            continue
+        with pytest.raises(LedgerRefused, match="claim_changed"):
+            w.ledger.collector_claim(w.collector, expected=stale)
+    assert w.acct().get("collectorClaim", "0") == str(cur) or cur == 0                  # nothing changed
+    assert w.ledger.collector_claim(w.collector, expected=cur)["claim"] == cur + 1
+    with pytest.raises(LedgerRefused, match="claim_changed"):                           # the same CAS twice
+        w.ledger.collector_claim(w.collector, expected=cur)
+    for bad in (-1, "3", True, None):
+        with pytest.raises(LedgerRefused, match="invalid_request"):
+            w.ledger.collector_claim(w.collector, expected=bad)
+    assert w.ledger.collector_claim_status(w.collector) == {"claim": cur + 1}

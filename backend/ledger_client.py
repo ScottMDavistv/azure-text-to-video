@@ -180,6 +180,7 @@ RESULT_SHAPES = {
     "pending_expiry_work": _list_of_str,
     "sweep": lambda r: _keys(r, ["releasedNano"]) and _int(r["releasedNano"]),
     "collector_claim": lambda r: _keys(r, ["claim"]) and _int(r["claim"]) and r["claim"] > 0,
+    "collector_claim_status": lambda r: _keys(r, ["claim"]) and _int(r["claim"]),
     "collector_start": lambda r: _keys(r, ["epoch"]) and _int(r["epoch"]),
     "publish_evidence": lambda r: (_keys(r, ["recorded", "faults"]) and _int(r["recorded"]) and r["recorded"] >= 0
                                    and _list_of_str(r["faults"]) and (not r["faults"] or r["recorded"] == 0)),
