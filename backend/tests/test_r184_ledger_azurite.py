@@ -22,22 +22,20 @@ import test_r184_capacity_ledger as base                     # noqa: E402
 from fal_capacity_ledger import LedgerAmbiguous, LedgerConflict  # noqa: E402
 
 
-def _unreachable_conn():
+@pytest.fixture
+def unreachable_conn():
     """The configured connection string with its TableEndpoint replaced by a loopback port that is
-    provably closed (bound, never listened on), whatever port Azurite itself uses."""
+    provably closed (bound, never listened on) for the duration of the test, whatever port Azurite
+    itself uses. The reserving socket is closed when the test ends."""
     import re
     import socket
-    holder = socket.socket()
-    holder.bind(("127.0.0.1", 0))                      # reserved, never listening: connect is refused
-    port = holder.getsockname()[1]
-    _unreachable_conn.holders.append(holder)
-    conn = os.environ["LEDGER_AZURITE_CONN"]
-    endpoint = f"TableEndpoint=http://127.0.0.1:{port}/devstoreaccount1;"
-    out, n = re.subn(r"TableEndpoint=[^;]*;?", endpoint, conn)
-    return out if n else conn.rstrip(";") + ";" + endpoint
-
-
-_unreachable_conn.holders = []
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", 0))
+        port = holder.getsockname()[1]
+        conn = os.environ["LEDGER_AZURITE_CONN"]
+        endpoint = f"TableEndpoint=http://127.0.0.1:{port}/devstoreaccount1;"
+        out, n = re.subn(r"TableEndpoint=[^;]*;?", endpoint, conn)
+        yield out if n else conn.rstrip(";") + ";" + endpoint
 
 
 @pytest.fixture
@@ -247,7 +245,7 @@ def test_a_failed_inner_batch_through_the_http_service_returns_no_nonce(world, m
     assert r.json()["result"] == {"state": "aborted_unsent", "reason": "shot_already_sent"}
 
 
-def test_real_sdk_transport_failure_is_ambiguous_not_a_conflict(world):
+def test_real_sdk_transport_failure_is_ambiguous_not_a_conflict(world, unreachable_conn):
     """A batch whose response never arrives (connection refused here) is LedgerAmbiguous: the
     service maps it to 503 outcome_unknown, and the worker never sends on it."""
     from azure.data.tables import TableClient
@@ -255,7 +253,7 @@ def test_real_sdk_transport_failure_is_ambiguous_not_a_conflict(world):
     w.approve("a1", w.shots(1))
     worker = w.worker()
     i = base.intent(w, worker, "item:a1:000")
-    dead = TableClient.from_connection_string(_unreachable_conn(), table_name=t.real.table_name)
+    dead = TableClient.from_connection_string(unreachable_conn, table_name=t.real.table_name)
 
     def submit_to_nowhere(ops):
         t.real_backup = t.real

@@ -9,7 +9,7 @@ import pytest
 
 import test_r184_capacity_ledger as base
 from test_r184_ledger_writer_service import approve, hdr, svc  # noqa: F401  (svc is a fixture)
-from fal_capacity_ledger import ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE
+from fal_capacity_ledger import ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE
 import ledger_client as lc
 from ledger_client import ContractError, LedgerClient
 import ledger_collector
@@ -470,21 +470,30 @@ def test_production_transport_classifies_a_stalled_or_late_connect_as_not_sent(m
     real_socket = _socket.socket
 
     class Stalled(real_socket):
-        def connect(self, address):
-            _time.sleep(min(self.gettimeout() or 3, 3))
-            raise _socket.timeout("connect stalled")
+        def connect_ex(self, address):
+            return 115                                          # EINPROGRESS ...
+
+    class NeverWritable:                                        # ... and the SYN is never answered
+        @staticmethod
+        def select(r, w, x, timeout):
+            _time.sleep(timeout)
+            return [], [], []
     monkeypatch.setattr(_socket, "socket", Stalled)
-    post = ledger_worker.fal_post_transport(host="127.0.0.1", port=9, tls=False)
+    monkeypatch.setattr(ledger_worker, "select", NeverWritable)
+    rx0 = Receiver("ok")
+    post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx0.port, tls=False)
+    t0 = _time.monotonic()
     out = send_once(_auth(payload, 2.3), fal_key=lambda: FAL_KEY, post=post)
-    assert out[0] == NOT_SENT and out[1].startswith("not_started")
+    rx0.close()
+    monkeypatch.undo()
+    assert out[0] == NOT_SENT and out[1].startswith("not_started") and _time.monotonic() - t0 < 2.8
 
     rx = Receiver("ok")                                         # connects, but only after the deadline
 
     class Late(real_socket):
-        def connect(self, address):
-            _time.sleep((self.gettimeout() or 0) + 0.1)
-            self.settimeout(5)
-            return super().connect(address)
+        def connect_ex(self, address):
+            _time.sleep(2.3)                                    # the connect call returns after the deadline
+            return super().connect_ex(address)
     monkeypatch.setattr(_socket, "socket", Late)
     try:
         post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=False)
@@ -791,3 +800,105 @@ def test_a_string_request_list_never_reads_as_bound():
         def read(self, kind, body):
             return lc.Outcome(lc.COMMITTED, result={"requests": '"req-dup-0001-x"'})
     assert ledger_worker._binding(FakeClient(), "item:a1:000", "req-dup-0001") == "unconfirmed"
+
+
+# ============================================================================ step-3c review fixes (step 3d)
+def test_a_final_tls_write_that_crosses_the_deadline_is_unknown_never_sent(tls_pair):
+    """Step-3c High: pause at the UNDERLYING TLS write of the final piece until 70 ms past the
+    deadline. That write completes the request - the receiver gets the exact body - and the worker
+    reports unknown, never sent (the check runs again after every write, including the last)."""
+    server_ctx, client_ctx = tls_pair
+    state = {"calls": 0, "real_writes": [], "deadline": None}
+
+    class PauseBeforeFinal(_ssl.SSLSocket):
+        def send(self, data, flags=0):
+            state["calls"] += 1
+            if state["calls"] >= 2 and len(data) < 4096 and not state.get("paused"):   # the small final piece
+                state["paused"] = True
+                _time.sleep(max(0.0, state["deadline"] - _time.monotonic()) + 0.07)
+            state["real_writes"].append(_time.monotonic())     # the actual TLS write boundary
+            return super().send(data, flags)
+    client_ctx.sslsocket_class = PauseBeforeFinal
+    payload = b'{"p":"' + b"y" * 16_500 + b'"}'               # one full piece, then a small final piece
+    rx = TlsReceiver(server_ctx, reply=_http(b'{"request_id":"req-late-0001"}'))
+    try:
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=True, context=client_ctx)
+        a = _auth(payload, 2.2)
+        state["deadline"] = a.deadline
+        out = send_once(a, fal_key=lambda: FAL_KEY, post=post)
+        rx.t.join(5)
+    finally:
+        client_ctx.sslsocket_class = _ssl.SSLSocket
+        rx.close()
+    assert state["paused"] and state["real_writes"][-1] > a.deadline          # the injected late final write
+    assert out == (SEND_UNKNOWN, "transport")                                   # ...is never "sent"
+    assert rx.got.split(b"\r\n\r\n", 1)[1] == payload                    # though the whole body arrived
+
+
+@pytest.mark.parametrize("reply", [
+    b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nContent-Length: 30\r\n\r\n" + b'{"request_id":"req-cl-00001"}',
+    b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nContent-Length: 29\r\n\r\n" + b'{"request_id":"req-cl-00002"}',
+    b"HTTP/1.1 200 OK\r\nContent-Length: 29\r\nTransfer-Encoding: chunked\r\n\r\n1d\r\n"
+    + b'{"request_id":"req-te-00003"}' + b"\r\n0\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1d\r\n" + b'{"request_id":"req-ch-00004"}' + b"\r\n0\r\n",
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1d;x=1\r\n" + b'{"request_id":"req-ch-00005"}' + b"\r\n0\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1d\r\n" + b'{"request_id":"req-ch-00006"}'
+    + b"\r\n0\r\nX-Trailer: 1\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n1d\r\n" + b'{"request_id":"req-ch-00007"}' + b"\r\n0\r\n\r\n",
+    b"HTTP/1.1 200 OK\r\nContent-Length: +29\r\n\r\n" + b'{"request_id":"req-cl-00008"}',
+])
+def test_ambiguous_or_incomplete_provider_framing_is_unknown(tls_pair, reply):
+    """Step-3c Medium: conflicting or duplicate Content-Length, Content-Length with
+    Transfer-Encoding, a chunked body without its final CRLF, chunk extensions, trailers, other
+    codings, a signed length: all unknown."""
+    server_ctx, client_ctx = tls_pair
+    rx = TlsReceiver(server_ctx, reply=reply)
+    try:
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=True, context=client_ctx)
+        out = send_once(_auth(b'{"p":1}', 10), fal_key=lambda: FAL_KEY, post=post)
+    finally:
+        rx.close()
+    assert out == (SEND_UNKNOWN, "transport"), reply[:70]
+
+
+@pytest.mark.parametrize("body", [b'{"request_id":"req-nan-0001","x":NaN}',
+                                  b'{"request_id":"req-inf-0002","x":Infinity}',
+                                  b'{"request_id":"req-inf-0003","x":-Infinity}'])
+def test_non_standard_json_constants_are_unknown(tls_pair, body):
+    server_ctx, client_ctx = tls_pair
+    rx = TlsReceiver(server_ctx, reply=_http(body))
+    try:
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=True, context=client_ctx)
+        out = send_once(_auth(b'{"p":1}', 10), fal_key=lambda: FAL_KEY, post=post)
+    finally:
+        rx.close()
+    assert out == (SEND_UNKNOWN, "body")
+
+
+def test_a_real_deficit_reads_through_the_client(svc):
+    """Step-3c Medium: the real writer reports a negative capacity in a deficit; the client accepts
+    it (a canonical signed decimal), so Stop can be confirmed exactly when it matters. Money
+    amounts stay non-negative."""
+    w, client = svc
+    approve(w, client)                                   # $1.50 of exposure held
+    w.observe(0.5)                                       # the provider balance falls below it
+    api = make_client(w, client, ROLE_API)
+    o = api.read("account")
+    assert o.kind == lc.COMMITTED, o
+    assert o.result["capacityNano"].startswith("-") and int(o.result["capacityNano"]) < 0
+    assert api.command("stop").kind == lc.COMMITTED
+    assert api.read("account").result["dispatchStopped"] is True       # Stop confirmed in deficit
+
+    def acct(**over):
+        body = {f: 0 for f in lc.CONTRACT["reads"]["account"]["fields"]}
+        body.update({k: "0" for k in body if k.endswith("Nano")})
+        body.update(baselineSet=True, ready=True, admissionStopped=False, dispatchStopped=False, cutover=None)
+        body.update(over)
+        c = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                         transport=lambda *a: (200, json.dumps({"result": body}).encode()))
+        return c.read("account").kind
+    assert acct(capacityNano="-1000000000") == lc.COMMITTED
+    for bad in ("-0", "--1", "-01", "+5", "1e9", " -5"):
+        assert acct(capacityNano=bad) == lc.RETRY, bad
+    assert acct(exposureNano="-1") == lc.RETRY                         # never a negative amount
+    assert acct(postedNano="-1") == lc.RETRY

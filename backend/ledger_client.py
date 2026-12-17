@@ -207,7 +207,10 @@ def _read_shape(kind, r, expected_key=None):
             return False
     # step-3b Medium: nested wire values, so a read-back can be used as evidence
     for field, value in r.items():
-        if field.endswith("Nano") and not _decimal(value):
+        if field in SIGNED_NANO_FIELDS:
+            if not _signed_decimal(value):                      # capacity can be a real deficit
+                return False
+        elif field.endswith("Nano") and not _decimal(value):    # money amounts are never negative
             return False
     for field in ("requests", "rejectedRequests"):
         if field in r and decoded_ids(r[field]) is None:
@@ -228,6 +231,14 @@ def _read_shape(kind, r, expected_key=None):
 
 def _decimal(v):
     return type(v) is str and re.fullmatch(r"0|[1-9][0-9]{0,19}", v) is not None
+
+
+SIGNED_NANO_FIELDS = frozenset({"capacityNano"})              # balance - exposure - reserve
+
+
+def _signed_decimal(v):
+    """Canonical signed decimal: 0, or an optional '-' then a non-zero leading digit."""
+    return type(v) is str and re.fullmatch(r"0|-?[1-9][0-9]{0,19}", v) is not None
 
 
 def decoded_ids(v):

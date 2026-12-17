@@ -25,10 +25,12 @@ Rules (LEDGER_WRITER_PROTOCOL.md §3-§4, design v6 P8):
 - The Fal key comes from ``fal_key()`` at send time and goes only into the Authorization header
   of that one POST; it is never logged, stored or returned.
 """
+import errno
 import hashlib
 import http.client
 import json
 import re
+import select
 import socket
 import ssl
 import threading
@@ -118,7 +120,8 @@ class _DeadlineConnection(http.client.HTTPSConnection):
         super().__init__(host, port, context=context)
         self.deadline, self.clock, self.tls = deadline, clock, tls
         self.bytes_may_have_left = False
-        self.write_times = []                                  # test evidence: when each piece started
+        self.sock_ = None
+        self.write_times = []                                  # test evidence: each underlying write call
 
     def _remaining(self):
         return self.deadline - self.clock()
@@ -126,6 +129,15 @@ class _DeadlineConnection(http.client.HTTPSConnection):
     def _before_any_write(self, what):
         if self._remaining() <= 0:
             raise NotStarted("deadline " + what)
+
+    def _wait(self, readable, what):
+        """Wait for the socket, never past the absolute deadline."""
+        left = self._remaining()
+        if left <= 0:
+            raise _Expired(what)
+        r, w, _ = select.select([self.sock_] if readable else [], [] if readable else [self.sock_], [], left)
+        if not r and not w:
+            raise _Expired(what)
 
     def connect(self):
         self._before_any_write("before DNS")
@@ -138,66 +150,144 @@ class _DeadlineConnection(http.client.HTTPSConnection):
         for family, kind, proto, _, address in infos:
             self._before_any_write("before connect")
             candidate = socket.socket(family, kind, proto)
+            candidate.setblocking(False)                       # every wait is bounded by the deadline
+            self.sock_ = candidate
             try:
-                candidate.settimeout(self._remaining())
-                candidate.connect(address)
+                err = candidate.connect_ex(address)
+                if err not in (0, errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY):
+                    raise OSError(err, "connect")
+                if err != 0:
+                    self._wait(False, "connect")
+                    err = candidate.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    if err:
+                        raise OSError(err, "connect")
                 sock = candidate
                 break
-            except (OSError, ValueError):
+            except (OSError, ValueError, _Expired):
                 candidate.close()
         if sock is None:
             raise NotStarted("connect")
         try:
             if self.tls:
                 self._before_any_write("before TLS")
-                sock.settimeout(self._remaining())
-                sock = self._context.wrap_socket(sock, server_hostname=QUEUE_HOST)
+                sock = self._context.wrap_socket(sock, server_hostname=QUEUE_HOST, do_handshake_on_connect=False)
+                self.sock_ = sock
+                while True:                                    # non-blocking handshake, deadline-bounded
+                    try:
+                        sock.do_handshake()
+                        break
+                    except ssl.SSLWantReadError:
+                        self._wait(True, "tls")
+                    except ssl.SSLWantWriteError:
+                        self._wait(False, "tls")
             self._before_any_write("after TLS")
-        except (OSError, ValueError, NotStarted) as exc:
+        except (OSError, ValueError, NotStarted, _Expired) as exc:
             sock.close()
             raise exc if isinstance(exc, NotStarted) else NotStarted("tls")
         self.sock = sock
 
     def send(self, data):
+        """Write the request in pieces on the NON-BLOCKING socket. The deadline is checked
+        immediately before each underlying write call AND immediately after it returns, including
+        after the final piece: a write that may have reached the wire and ends past the deadline is
+        DeadlinePassed (unknown), even when it completed the request (step-3c High). Every wait for
+        writability (or TLS readability) is bounded by the time left."""
         if self.sock is None:
             self.connect()
         if hasattr(data, "read"):
             raise TypeError("streamed bodies are not used")
         view = memoryview(bytes(data))
         while len(view):
-            left = self._remaining()
-            if left <= 0:
+            if self._remaining() <= 0:
                 if self.bytes_may_have_left:
                     raise DeadlinePassed("deadline during the request")
                 raise NotStarted("deadline before the first request byte")
-            self.sock.settimeout(left)
             self.bytes_may_have_left = True
-            self.write_times.append(self.clock())
             try:
-                n = self.sock.send(view[:WRITE_CHUNK_BYTES])
-            except socket.timeout as exc:
-                raise DeadlinePassed("write stalled past the deadline") from exc
+                n = self._write(view[:WRITE_CHUNK_BYTES])
+            except ssl.SSLWantWriteError:
+                self._wait_or_unknown(False)
+                continue
+            except ssl.SSLWantReadError:
+                self._wait_or_unknown(True)
+                continue
+            except BlockingIOError:
+                self._wait_or_unknown(False)
+                continue
+            if self._remaining() <= 0:                          # the write ended past the deadline
+                raise DeadlinePassed("a write crossed the deadline")
             view = view[n:]
+
+    def _write(self, piece):
+        """The underlying write. Tests time-stamp here (the real write boundary)."""
+        self.write_times.append(self.clock())
+        return self.sock.send(piece)
+
+    def _wait_or_unknown(self, readable):
+        try:
+            self._wait(readable, "write")
+        except _Expired as exc:
+            raise DeadlinePassed("write stalled past the deadline") from exc
+
+
+class _Expired(Exception):
+    pass
 
 
 class IncompleteResponse(Exception):
     pass
 
 
+def _strict_chunks(raw):
+    """Decode a chunked body strictly: hex sizes (no extensions), CRLF after every chunk, the final
+    zero-size chunk, and exactly one terminating CRLF with no trailers and nothing after it."""
+    out, i = bytearray(), 0
+    while True:
+        j = raw.find(b"\r\n", i)
+        if j < 0:
+            raise IncompleteResponse("chunk size line")
+        size_line = raw[i:j]
+        if not size_line or not re.fullmatch(rb"[0-9A-Fa-f]{1,8}", size_line):
+            raise IncompleteResponse("chunk size")
+        size, i = int(size_line, 16), j + 2
+        if size == 0:
+            if raw[i:] != b"\r\n":
+                raise IncompleteResponse("chunked terminator")
+            return bytes(out)
+        if len(raw) < i + size + 2 or raw[i + size:i + size + 2] != b"\r\n":
+            raise IncompleteResponse("chunk data")
+        out += raw[i:i + size]
+        if len(out) > MAX_FAL_RESPONSE_BYTES:
+            raise IncompleteResponse("too large")
+        i += size + 2
+
+
 def _read_complete(resp):
-    """The whole response body, bounded, and provably complete: a Content-Length body must be read
-    to its declared length; a chunked body must reach its terminator. Anything else raises."""
-    if resp.getheader("Content-Length") is None and not resp.chunked:
-        raise IncompleteResponse("no framing")
-    if resp.length is not None and resp.length > MAX_FAL_RESPONSE_BYTES:
+    """The whole response body, bounded and provably complete, with unambiguous framing:
+    - exactly one Content-Length (digits only) and no Transfer-Encoding: read exactly that length;
+    - or Transfer-Encoding exactly 'chunked' and no Content-Length: the raw stream is read to EOF
+      (the request asked for Connection: close) and decoded strictly by _strict_chunks.
+    Anything else raises."""
+    lengths = resp.msg.get_all("Content-Length") or []
+    encodings = resp.msg.get_all("Transfer-Encoding") or []
+    if lengths and encodings:
+        raise IncompleteResponse("both Content-Length and Transfer-Encoding")
+    if encodings:
+        if [e.strip().lower() for e in encodings] != ["chunked"]:
+            raise IncompleteResponse("transfer encoding")
+        resp.chunked, resp.length = False, None                 # take the raw stream; decode it here
+        raw = resp.read(4 * MAX_FAL_RESPONSE_BYTES + 1)
+        if len(raw) > 4 * MAX_FAL_RESPONSE_BYTES:
+            raise IncompleteResponse("too large")
+        return _strict_chunks(raw)
+    if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,9}", lengths[0].strip()):
+        raise IncompleteResponse("content length")
+    declared = int(lengths[0].strip())
+    if declared > MAX_FAL_RESPONSE_BYTES:
         raise IncompleteResponse("too large")
-    data = resp.read(MAX_FAL_RESPONSE_BYTES + 1)
-    if len(data) > MAX_FAL_RESPONSE_BYTES:
-        raise IncompleteResponse("too large")
-    if resp.length not in (None, 0):
+    data = resp.read(declared)
+    if len(data) != declared or resp.length not in (None, 0):
         raise IncompleteResponse("closed before Content-Length")
-    if resp.read() != b"":                                     # chunked: raises IncompleteRead if cut
-        raise IncompleteResponse("trailing body")
     return data
 
 
@@ -220,7 +310,9 @@ def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clo
             for k, v in headers.items():
                 conn.putheader(k, v)
             conn.putheader("Content-Length", str(len(body)))
+            conn.putheader("Connection", "close")
             conn.endheaders(message_body=body)                 # headers + body, deadline per piece
+            conn.sock.setblocking(True)
             conn.sock.settimeout(RESPONSE_TIMEOUT_SECONDS)     # the request is fully written now
             resp = conn.getresponse()
             return resp.status, _read_complete(resp), path
@@ -243,8 +335,10 @@ def _strict_json(raw):
                 raise ValueError("duplicate key")
             out[k] = v
         return out
+    def constant(name):
+        raise ValueError("non-standard JSON constant " + name)   # NaN, Infinity, -Infinity
     try:
-        return json.loads(raw, object_pairs_hook=pairs)
+        return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
     except (ValueError, TypeError, RecursionError):
         return None
 def send_once(authorization, *, fal_key, post, clock=time.monotonic):
