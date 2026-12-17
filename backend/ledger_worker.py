@@ -35,7 +35,7 @@ import threading
 import time
 from base64 import b64encode
 
-from ledger_client import COMMITTED, REFUSED, RETRY, UNAVAILABLE, UNKNOWN
+from ledger_client import COMMITTED, REFUSED, RETRY, UNAVAILABLE, UNKNOWN, decoded_ids
 
 QUEUE_HOST = "queue.fal.run"
 QUEUE_ORIGIN = "https://" + QUEUE_HOST + "/"
@@ -99,53 +99,113 @@ class Authorization:
 
 
 # ----------------------------------------------------------------------------- production transport
+WRITE_CHUNK_BYTES = 16384
+
+
 class _DeadlineConnection(http.client.HTTPSConnection):
-    """HTTPS to one host. Before EVERY socket write, the socket timeout is re-armed to the time left
-    until the absolute deadline; a write after it raises. It records whether any request byte may
-    have been handed to the socket."""
+    """HTTPS to one host under ONE absolute monotonic deadline.
+
+    connect: the deadline is checked before DNS, after DNS, before every address attempt, before
+    the TLS handshake and after it. Nothing of the HTTP request has been written yet, so any
+    failure or expiry here is NotStarted.
+    send: the request (headers and body) is written by this class in pieces of at most
+    WRITE_CHUNK_BYTES with ``sock.send`` - never ``sendall`` - and the deadline is checked, and the
+    socket timeout re-armed to the time left, before EVERY piece, including every partial-write
+    continuation (step-3b High: TLS short writes). After the first HTTP byte may have left, an
+    expiry is DeadlinePassed (unknown); before it, NotStarted."""
 
     def __init__(self, host, port, deadline, clock, context, tls=True):
         super().__init__(host, port, context=context)
         self.deadline, self.clock, self.tls = deadline, clock, tls
         self.bytes_may_have_left = False
+        self.write_times = []                                  # test evidence: when each piece started
 
     def _remaining(self):
         return self.deadline - self.clock()
 
+    def _before_any_write(self, what):
+        if self._remaining() <= 0:
+            raise NotStarted("deadline " + what)
+
     def connect(self):
-        left = self._remaining()
-        if left <= 0:
-            raise NotStarted("deadline before connect")
+        self._before_any_write("before DNS")
         try:
-            self.sock = socket.create_connection((self.host, self.port), timeout=left)
+            infos = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise NotStarted("dns") from exc
+        self._before_any_write("after DNS")
+        sock = None
+        for family, kind, proto, _, address in infos:
+            self._before_any_write("before connect")
+            candidate = socket.socket(family, kind, proto)
+            try:
+                candidate.settimeout(self._remaining())
+                candidate.connect(address)
+                sock = candidate
+                break
+            except (OSError, ValueError):
+                candidate.close()
+        if sock is None:
+            raise NotStarted("connect")
+        try:
             if self.tls:
-                self.sock.settimeout(max(0.001, self._remaining()))
-                self.sock = self._context.wrap_socket(self.sock, server_hostname=self.host)
-        except OSError as exc:                                  # incl. TLS errors and timeouts
-            raise NotStarted("connect") from exc
+                self._before_any_write("before TLS")
+                sock.settimeout(self._remaining())
+                sock = self._context.wrap_socket(sock, server_hostname=QUEUE_HOST)
+            self._before_any_write("after TLS")
+        except (OSError, ValueError, NotStarted) as exc:
+            sock.close()
+            raise exc if isinstance(exc, NotStarted) else NotStarted("tls")
+        self.sock = sock
 
     def send(self, data):
         if self.sock is None:
             self.connect()
-        left = self._remaining()
-        if left <= 0:
-            if self.bytes_may_have_left:
-                raise DeadlinePassed("deadline during the request")
-            raise NotStarted("deadline before the first request byte")
-        self.sock.settimeout(left)
-        self.bytes_may_have_left = True
-        try:
-            if hasattr(data, "read"):
-                raise TypeError("streamed bodies are not used")
-            self.sock.sendall(data)
-        except socket.timeout as exc:
-            raise DeadlinePassed("write stalled past the deadline") from exc
+        if hasattr(data, "read"):
+            raise TypeError("streamed bodies are not used")
+        view = memoryview(bytes(data))
+        while len(view):
+            left = self._remaining()
+            if left <= 0:
+                if self.bytes_may_have_left:
+                    raise DeadlinePassed("deadline during the request")
+                raise NotStarted("deadline before the first request byte")
+            self.sock.settimeout(left)
+            self.bytes_may_have_left = True
+            self.write_times.append(self.clock())
+            try:
+                n = self.sock.send(view[:WRITE_CHUNK_BYTES])
+            except socket.timeout as exc:
+                raise DeadlinePassed("write stalled past the deadline") from exc
+            view = view[n:]
+
+
+class IncompleteResponse(Exception):
+    pass
+
+
+def _read_complete(resp):
+    """The whole response body, bounded, and provably complete: a Content-Length body must be read
+    to its declared length; a chunked body must reach its terminator. Anything else raises."""
+    if resp.getheader("Content-Length") is None and not resp.chunked:
+        raise IncompleteResponse("no framing")
+    if resp.length is not None and resp.length > MAX_FAL_RESPONSE_BYTES:
+        raise IncompleteResponse("too large")
+    data = resp.read(MAX_FAL_RESPONSE_BYTES + 1)
+    if len(data) > MAX_FAL_RESPONSE_BYTES:
+        raise IncompleteResponse("too large")
+    if resp.length not in (None, 0):
+        raise IncompleteResponse("closed before Content-Length")
+    if resp.read() != b"":                                     # chunked: raises IncompleteRead if cut
+        raise IncompleteResponse("trailing body")
+    return data
 
 
 def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clock=time.monotonic):
     """The production transport for the one POST, with an absolute deadline through the last body
     byte (see _DeadlineConnection). Returns (status, body_bytes, sent_path). Raises NotStarted when
-    no request byte was written, anything else when one may have been."""
+    no request byte was written, anything else when one may have been (including an incomplete
+    response)."""
     ctx = context or ssl.create_default_context()
 
     def post(url, headers, body, deadline):
@@ -153,28 +213,47 @@ def fal_post_transport(*, host=QUEUE_HOST, port=443, tls=True, context=None, clo
             raise NotStarted("url")
         path = url[len(f"https://{QUEUE_HOST}"):]
         conn = _DeadlineConnection(host, port, deadline, clock, ctx, tls=tls)
+        post.last_connection = conn
         try:
             conn.putrequest("POST", path, skip_host=True, skip_accept_encoding=True)
             conn.putheader("Host", QUEUE_HOST)
             for k, v in headers.items():
                 conn.putheader(k, v)
             conn.putheader("Content-Length", str(len(body)))
-            conn.endheaders(message_body=body)                 # headers + body, deadline per write
+            conn.endheaders(message_body=body)                 # headers + body, deadline per piece
             conn.sock.settimeout(RESPONSE_TIMEOUT_SECONDS)     # the request is fully written now
             resp = conn.getresponse()
-            data = resp.read(MAX_FAL_RESPONSE_BYTES + 1)
-            return resp.status, data, path
+            return resp.status, _read_complete(resp), path
         finally:
             conn.close()
+    post.last_connection = None
     return post
 
 
 # ----------------------------------------------------------------------------- the one POST
+FAL_KEY_PATTERN = re.compile(r"^[\x21-\x7e]{8,512}$")      # printable, no whitespace, no CR/LF
+
+
+def _strict_json(raw):
+    """JSON with duplicate keys refused anywhere (a duplicate request_id is ambiguous)."""
+    def pairs(items):
+        out = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("duplicate key")
+            out[k] = v
+        return out
+    try:
+        return json.loads(raw, object_pairs_hook=pairs)
+    except (ValueError, TypeError, RecursionError):
+        return None
 def send_once(authorization, *, fal_key, post, clock=time.monotonic):
     """Make the single POST. Returns (SENT, request_id) | (NOT_SENT, reason) | (SEND_UNKNOWN, reason)."""
     try:
         authorization.take(clock())
         key = fal_key()
+        if type(key) is not str or not FAL_KEY_PATTERN.fullmatch(key):
+            raise SendRefused("fal_key_invalid")              # checked before any connection
         authorization.check(clock())                           # re-check AFTER the key lookup
     except SendRefused as exc:
         return NOT_SENT, str(exc)
@@ -197,9 +276,8 @@ def send_once(authorization, *, fal_key, post, clock=time.monotonic):
         return SEND_UNKNOWN, "path_rewritten"
     if not 200 <= status < 300 or len(body) > MAX_FAL_RESPONSE_BYTES:
         return SEND_UNKNOWN, f"status_{status}"
-    try:
-        result = json.loads(body)
-    except ValueError:
+    result = _strict_json(body)
+    if result is None:
         return SEND_UNKNOWN, "body"
     rid = result.get("request_id") if type(result) is dict else None
     if type(rid) is not str or not REQUEST_ID_PATTERN.fullmatch(rid):
@@ -242,10 +320,9 @@ def _binding(client, item_key, request_id):
     r = client.read("item", {"key": item_key})
     if r.kind != COMMITTED:
         return "unconfirmed"
-    try:
-        requests_ = json.loads(r.result.get("requests", "[]"))
-        rejected = json.loads(r.result.get("rejectedRequests", "[]"))
-    except (TypeError, ValueError):
+    requests_ = decoded_ids(r.result["requests"])
+    rejected = decoded_ids(r.result.get("rejectedRequests", "[]"))
+    if requests_ is None or rejected is None:                  # never substring-match a string
         return "unconfirmed"
     if request_id in rejected:
         return "rejected"

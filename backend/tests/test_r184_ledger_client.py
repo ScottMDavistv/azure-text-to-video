@@ -467,26 +467,30 @@ def test_production_transport_enforces_the_deadline_through_the_last_body_byte()
 
 def test_production_transport_classifies_a_stalled_or_late_connect_as_not_sent(monkeypatch):
     payload = b'{"p":1}'
-    real = _socket.create_connection
+    real_socket = _socket.socket
 
-    def stalled(address, timeout=None, **kw):
-        _time.sleep(min(timeout, 3))
-        raise _socket.timeout("connect stalled")
-    monkeypatch.setattr(_socket, "create_connection", stalled)
+    class Stalled(real_socket):
+        def connect(self, address):
+            _time.sleep(min(self.gettimeout() or 3, 3))
+            raise _socket.timeout("connect stalled")
+    monkeypatch.setattr(_socket, "socket", Stalled)
     post = ledger_worker.fal_post_transport(host="127.0.0.1", port=9, tls=False)
     out = send_once(_auth(payload, 2.3), fal_key=lambda: FAL_KEY, post=post)
     assert out[0] == NOT_SENT and out[1].startswith("not_started")
 
     rx = Receiver("ok")                                         # connects, but only after the deadline
 
-    def late(address, timeout=None, **kw):
-        _time.sleep(timeout + 0.1)
-        return real(address, timeout=5)
-    monkeypatch.setattr(_socket, "create_connection", late)
+    class Late(real_socket):
+        def connect(self, address):
+            _time.sleep((self.gettimeout() or 0) + 0.1)
+            self.settimeout(5)
+            return super().connect(address)
+    monkeypatch.setattr(_socket, "socket", Late)
     try:
         post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=False)
         out = send_once(_auth(payload, 2.2), fal_key=lambda: FAL_KEY, post=post)
     finally:
+        monkeypatch.setattr(_socket, "socket", real_socket)
         rx.close()
     assert out[0] == NOT_SENT and rx.got == b""                 # not one request byte was written
 
@@ -552,15 +556,18 @@ def test_reads_require_documented_fields_and_validators_never_raise():
     def reply(body):
         return LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
                             transport=lambda *a: (200, json.dumps({"result": body}).encode()))
-    assert reply({}).read("attempt", {"key": "k", "execution_id": "e"}).kind == lc.RETRY      # empty attempt
+    assert reply({}).read("attempt", {"key": "attempt:a", "execution_id": "e"}).kind == lc.RETRY   # empty attempt
     good = {"RowKey": "attempt:a", "item": "item:a", "lane": "long-video", "state": "sending",
             "createdAt": "t"}
-    assert reply(good).read("attempt", {"key": "k"}).kind == lc.COMMITTED
+    assert reply(good).read("attempt", {"key": "attempt:a"}).kind == lc.COMMITTED
+    assert reply(good).read("attempt", {"key": "attempt:other"}).kind == lc.RETRY      # not the row requested
     for missing in ("createdAt", "item", "lane"):                                    # incomplete named row
         partial = {k: v for k, v in good.items() if k != missing}
-        assert reply(partial).read("attempt", {"key": "k"}).kind == lc.RETRY, missing
-    assert reply({**good, "state": {"x": 1}}).read("attempt", {"key": "k"}).kind == lc.RETRY  # unhashable enum
+        assert reply(partial).read("attempt", {"key": "attempt:a"}).kind == lc.RETRY, missing
+    assert reply({**good, "state": {"x": 1}}).read("attempt", {"key": "attempt:a"}).kind == lc.RETRY  # unhashable
     rec = {f: None for f in lc.CONTRACT["reads"]["recovery"]["fields"]}
+    rec.update(item="item:i", attempts=0, action="none")
+    assert reply(rec).read("recovery", {"item_key": "i"}).kind == lc.COMMITTED
     assert reply({**rec, "action": ["none"]}).read("recovery", {"item_key": "i"}).kind == lc.RETRY
     c = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
                      transport=lambda *a: (200, b'{"result":{"state":["x"],"authorizationIssued":true}}'))
@@ -606,3 +613,181 @@ def test_collector_splits_by_bytes_in_order_and_halts_on_an_unfittable_row():
     with pytest.raises(ledger_collector.CollectorHalt) as e:
         ledger_collector.publish(c, 1, [{"k": 0}, {"k": 1, "pad": "x" * 300_000}])
     assert e.value.code == "row_too_large" and sent == []                     # nothing sent at all
+
+
+# ============================================================================ step-3b review fixes (step 3c)
+import datetime as _dt      # noqa: E402
+import ssl as _ssl          # noqa: E402
+
+
+@pytest.fixture(scope="module")
+def tls_pair(tmp_path_factory):
+    """A throwaway CA-signed certificate for queue.fal.run, for a loopback TLS receiver."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+    d = tmp_path_factory.mktemp("tls")
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "queue.fal.run")])
+    now = _dt.datetime.now(_dt.timezone.utc)
+    cert = (x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - _dt.timedelta(minutes=1))
+            .not_valid_after(now + _dt.timedelta(hours=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("queue.fal.run")]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    (d / "cert.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (d / "key.pem").write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                                  serialization.NoEncryption()))
+    server = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(d / "cert.pem", d / "key.pem")
+    client = _ssl.create_default_context(cafile=str(d / "cert.pem"))
+    return server, client
+
+
+class TlsReceiver:
+    """A loopback TLS receiver for queue.fal.run. ``reply`` is the raw HTTP response it sends
+    after reading the full request (None: read slowly and never answer)."""
+
+    def __init__(self, server_ctx, reply=None, read_delay=0.0):
+        self.ctx, self.reply, self.read_delay, self.got = server_ctx, reply, read_delay, b""
+        self.srv = _socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.port = self.srv.getsockname()[1]
+        self.t = _threading.Thread(target=self.run, daemon=True)
+        self.t.start()
+
+    def run(self):
+        try:
+            raw, _ = self.srv.accept()
+            conn = self.ctx.wrap_socket(raw, server_side=True)
+            conn.settimeout(10)
+            while True:
+                if self.read_delay:
+                    _time.sleep(self.read_delay)
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                self.got += chunk
+                if self.reply is not None and b"\r\n\r\n" in self.got:
+                    head, body = self.got.split(b"\r\n\r\n", 1)
+                    n = int([ln for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")][0]
+                            .split(b":")[1])
+                    if len(body) >= n:
+                        conn.sendall(self.reply)
+                        break
+            conn.close()
+        except Exception:
+            pass
+
+    def close(self):
+        self.srv.close()
+
+
+def _http(body, extra=b"", length=None):
+    n = len(body) if length is None else length
+    return b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n" + extra + \
+        (b"Content-Length: %d\r\n" % n if length is not False else b"") + b"\r\n" + body
+
+
+def _chunked(body, end):
+    return (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + b"%x\r\n" % len(body) + body + b"\r\n"
+            + (b"0\r\n\r\n" if end else b""))
+
+
+def test_tls_short_writes_never_start_after_the_deadline(tls_pair, monkeypatch):
+    """Step-3b High: TLS short writes. Every piece of the request is started before the absolute
+    deadline; the send that crosses it is unknown, never 'sent'."""
+    server_ctx, client_ctx = tls_pair
+
+    class ShortWrites(_ssl.SSLSocket):
+        def send(self, data, flags=0):
+            _time.sleep(0.02)
+            return super().send(bytes(data[:512]), flags)
+    client_ctx.sslsocket_class = ShortWrites
+    rx = TlsReceiver(server_ctx, reply=_http(b'{"request_id":"req-tls-0001"}'))
+    try:
+        payload = b'{"p":"' + b"x" * 200_000 + b'"}'
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=True, context=client_ctx)
+        a = _auth(payload, 2.5)
+        out = send_once(a, fal_key=lambda: FAL_KEY, post=post)
+        conn = post.last_connection
+    finally:
+        client_ctx.sslsocket_class = _ssl.SSLSocket
+        rx.close()
+    assert out == (SEND_UNKNOWN, "transport")
+    assert conn.write_times and max(conn.write_times) < a.deadline           # no piece started late
+    assert len(conn.write_times) > 10                                          # it really was short writes
+
+
+def test_tls_full_request_and_strict_response(tls_pair):
+    server_ctx, client_ctx = tls_pair
+    payload = b'{"prompt":"x"}'
+    for reply, expected in (
+            (_http(b'{"request_id":"req-tls-0002"}'), (SENT, "req-tls-0002")),
+            (_http(b'{"request_id":"req-tls-0003"}', length=100), (SEND_UNKNOWN, "transport")),   # cut short
+            (_http(b'{"request_id":"req-a1111111","request_id":"req-b2222222"}'), (SEND_UNKNOWN, "body")),
+            (_http(b'{"request_id":"req-tls-0004"}', length=False), (SEND_UNKNOWN, "transport")),  # no framing
+            (_chunked(b'{"request_id":"req-tls-0005"}', end=True), (SENT, "req-tls-0005")),
+            (_chunked(b'{"request_id":"req-tls-0006"}', end=False), (SEND_UNKNOWN, "transport"))):                                    # chunked, cut before the end
+        rx = TlsReceiver(server_ctx, reply=reply)
+        try:
+            post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=True, context=client_ctx)
+            out = send_once(_auth(payload, 10), fal_key=lambda: FAL_KEY, post=post)
+            rx.t.join(5)
+        finally:
+            rx.close()
+        assert out == expected, reply[:60]
+        assert rx.got.split(b"\r\n\r\n", 1)[1] == payload
+
+
+@pytest.mark.parametrize("key", ["", "short", "key with space x", "key\r\nX-Evil: 1", None, 12345678])
+def test_an_invalid_fal_key_is_refused_before_any_connection(key):
+    calls = []
+    out = send_once(_auth(b'{"p":1}', 10), fal_key=lambda: key, post=lambda *a: calls.append(a))
+    assert out == (NOT_SENT, "fal_key_invalid") and calls == []
+
+
+def test_409_needs_a_real_boolean_and_read_backs_need_real_nested_values():
+    """Step-3b Medium: retry: 1 is not a safe retry; a JSON string where an ID array belongs, a
+    non-decimal nano, or a wrong cutover shape is not evidence."""
+    c = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                     transport=lambda *a: (409, b'{"code":"concurrent_update","retry":1}'))
+    assert c.command("stop").kind == lc.UNKNOWN
+    item = {"RowKey": "item:a1:000", "approval": "a1", "lane": "long-video", "logicalShotId": "s", "shape": "x",
+            "endpoint": "e/p", "state": "admitted", "sent": True, "maxChargeNano": "100", "holdNano": "100",
+            "appliedDebitNano": "0", "requests": '["req-1"]', "conflict": False}
+
+    def read(body, key="item:a1:000"):
+        cl = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                          transport=lambda *a: (200, json.dumps({"result": body}).encode()))
+        return cl.read("item", {"key": key}).kind
+    assert read(item) == lc.COMMITTED
+    assert read({**item, "requests": '"req-1-and-more"'}) == lc.RETRY        # a JSON string, not an array
+    assert read({**item, "requests": '["req-1", 7]'}) == lc.RETRY
+    assert read({**item, "rejectedRequests": "req-1"}) == lc.RETRY            # not JSON at all
+    assert read({**item, "holdNano": "1e9"}) == lc.RETRY
+    assert read({**item, "holdNano": "-5"}) == lc.RETRY
+    assert read({**item, "conflictVersion": True}) == lc.RETRY
+    assert read(item, key="item:a1:001") == lc.RETRY                          # another row
+    acct = {f: 0 for f in lc.CONTRACT["reads"]["account"]["fields"]}
+    acct.update({k: "0" for k in acct if k.endswith("Nano")})
+    acct.update(baselineSet=True, ready=True, admissionStopped=False, dispatchStopped=False,
+                cutover={"inventoryDigest": "d", "legacyExposureNano": "0"})
+    good = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                        transport=lambda *a: (200, json.dumps({"result": acct}).encode()))
+    assert good.read("account").kind == lc.COMMITTED
+    acct["cutover"] = {"inventoryDigest": "d", "legacyExposureNano": 0}
+    bad = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                       transport=lambda *a: (200, json.dumps({"result": acct}).encode()))
+    assert bad.read("account").kind == lc.RETRY
+
+
+def test_a_string_request_list_never_reads_as_bound():
+    """The old substring match: '"req-dup-0001-x"' contains 'req-dup-0001'. Now unconfirmed."""
+    class FakeClient:
+        def read(self, kind, body):
+            return lc.Outcome(lc.COMMITTED, result={"requests": '"req-dup-0001-x"'})
+    assert ledger_worker._binding(FakeClient(), "item:a1:000", "req-dup-0001") == "unconfirmed"

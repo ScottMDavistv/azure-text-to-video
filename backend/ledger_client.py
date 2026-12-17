@@ -187,7 +187,7 @@ RESULT_SHAPES = {
 _WIRE = {"str": str, "bool": bool, "int": int, "dict": dict}
 
 
-def _read_shape(kind, r):
+def _read_shape(kind, r, expected_key=None):
     fields = CONTRACT["reads"][kind]["fields"]
     if type(r) is not dict or not set(r) <= set(fields):
         return False
@@ -205,7 +205,52 @@ def _read_shape(kind, r):
     for key in ("RowKey", "state", "lane", "item"):
         if key in r and type(r[key]) is not str:
             return False
+    # step-3b Medium: nested wire values, so a read-back can be used as evidence
+    for field, value in r.items():
+        if field.endswith("Nano") and not _decimal(value):
+            return False
+    for field in ("requests", "rejectedRequests"):
+        if field in r and decoded_ids(r[field]) is None:
+            return False
+    for field in ("conflictVersion", "resolvedVersion", "attempts", "stopVersion", "collectorEpoch",
+                  "openBillAnomalies", "openConflicts"):
+        if field in r and not (type(r[field]) is int and r[field] >= 0):
+            return False
+    if kind == "account" and r["cutover"] is not None:
+        c = r["cutover"]
+        if not (type(c) is dict and set(c) == {"inventoryDigest", "legacyExposureNano"}
+                and type(c["inventoryDigest"]) is str and _decimal(c["legacyExposureNano"])):
+            return False
+    if expected_key is not None and r.get("RowKey", r.get("item")) != expected_key:
+        return False                                           # the row returned is the one requested
     return True
+
+
+def _decimal(v):
+    return type(v) is str and re.fullmatch(r"0|[1-9][0-9]{0,19}", v) is not None
+
+
+def decoded_ids(v):
+    """A JSON-encoded array of request-ID strings, decoded strictly; None if it is anything else."""
+    if type(v) is not str:
+        return None
+    ids = _strict_loads(v)
+    if type(ids) is not list or not all(type(x) is str and x for x in ids):
+        return None
+    return ids
+
+
+READ_PREFIX = {"approval": "approval:", "item": "item:", "attempt": "attempt:", "anomaly": "billanomaly:"}
+
+
+def _expected_key(kind, body):
+    key = body.get("item_key") if kind == "recovery" else body.get("key")
+    if type(key) is not str:
+        return None
+    prefix = "item:" if kind == "recovery" else READ_PREFIX.get(kind)
+    if prefix is None:
+        return None
+    return key if key.startswith(prefix) else prefix + key
 
 
 # ----------------------------------------------------------------------------- transport
@@ -283,7 +328,8 @@ class LedgerClient:
             return Outcome(UNKNOWN if mutation else RETRY, code="malformed_success", status=200)
         code = parsed.get("code") if type(parsed) is dict else None
         exact = type(code) is str and set(parsed) == {"code"}
-        if status == 409 and parsed == {"code": "concurrent_update", "retry": True}:
+        if (status == 409 and type(parsed) is dict and set(parsed) == {"code", "retry"}
+                and parsed["code"] == "concurrent_update" and parsed["retry"] is True):    # a real Boolean
             return Outcome(RETRY, code=code, status=409)
         if exact and status in REFUSALS and code in REFUSALS[status]:
             return Outcome(REFUSED, code=code, status=status)
@@ -308,8 +354,10 @@ class LedgerClient:
     def read(self, kind, body=None):
         if kind not in CONTRACT["reads"]:
             raise ContractError("unknown read")
-        status, parsed = self._exchange("/v1/read/" + kind, dict(body or {}))
-        return self._classify(status, parsed, lambda r: _read_shape(kind, r), mutation=False)
+        body = dict(body or {})
+        expected = _expected_key(kind, body)
+        status, parsed = self._exchange("/v1/read/" + kind, body)
+        return self._classify(status, parsed, lambda r: _read_shape(kind, r, expected), mutation=False)
 
     def check_health(self):
         """Refuse to run against another protocol or another inventory."""

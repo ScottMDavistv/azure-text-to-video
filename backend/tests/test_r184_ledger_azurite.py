@@ -22,6 +22,24 @@ import test_r184_capacity_ledger as base                     # noqa: E402
 from fal_capacity_ledger import LedgerAmbiguous, LedgerConflict  # noqa: E402
 
 
+def _unreachable_conn():
+    """The configured connection string with its TableEndpoint replaced by a loopback port that is
+    provably closed (bound, never listened on), whatever port Azurite itself uses."""
+    import re
+    import socket
+    holder = socket.socket()
+    holder.bind(("127.0.0.1", 0))                      # reserved, never listening: connect is refused
+    port = holder.getsockname()[1]
+    _unreachable_conn.holders.append(holder)
+    conn = os.environ["LEDGER_AZURITE_CONN"]
+    endpoint = f"TableEndpoint=http://127.0.0.1:{port}/devstoreaccount1;"
+    out, n = re.subn(r"TableEndpoint=[^;]*;?", endpoint, conn)
+    return out if n else conn.rstrip(";") + ";" + endpoint
+
+
+_unreachable_conn.holders = []
+
+
 @pytest.fixture
 def table():
     from azure.data.tables import TableServiceClient
@@ -237,8 +255,7 @@ def test_real_sdk_transport_failure_is_ambiguous_not_a_conflict(world):
     w.approve("a1", w.shots(1))
     worker = w.worker()
     i = base.intent(w, worker, "item:a1:000")
-    dead = TableClient.from_connection_string(
-        os.environ["LEDGER_AZURITE_CONN"].replace(":10002", ":1"), table_name=t.real.table_name)
+    dead = TableClient.from_connection_string(_unreachable_conn(), table_name=t.real.table_name)
 
     def submit_to_nowhere(ops):
         t.real_backup = t.real
