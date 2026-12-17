@@ -296,19 +296,19 @@ def test_collector_publishes_in_batches_of_twenty_in_order(svc):
         calls.append(path)
         return status, raw
     col = make_client(w, client, ROLE_COLLECT, corrupt=corrupt)
-    epoch = ledger_collector.start(col)
+    epoch = ledger_collector.start(col, w.claim)
     rows = _rows(w, 45)
-    assert ledger_collector.publish(col, epoch, rows) == 45
+    assert ledger_collector.publish(col, epoch, rows, claim=w.claim) == 45
     assert calls.count("/v1/commands/publish_evidence") == 3
-    assert ledger_collector.publish(col, epoch, rows) == 0                  # exact replay: nothing new
+    assert ledger_collector.publish(col, epoch, rows, claim=w.claim) == 0                  # exact replay: nothing new
 
 
 def test_collector_halts_at_a_faulted_batch_and_never_advances(svc):
     w, client = svc
     col = make_client(w, client, ROLE_COLLECT)
-    epoch = ledger_collector.start(col)
+    epoch = ledger_collector.start(col, w.claim)
     first = _rows(w, 20)
-    assert ledger_collector.publish(col, epoch, first) == 20
+    assert ledger_collector.publish(col, epoch, first, claim=w.claim) == 20
     conflicting = [{**first[0], "cost_estimate_nano_usd": 2000}] + _rows(w, 19, start=100)
     later = _rows(w, 20, start=200)
     sent = []
@@ -318,7 +318,7 @@ def test_collector_halts_at_a_faulted_batch_and_never_advances(svc):
         return status, raw
     col2 = make_client(w, client, ROLE_COLLECT, corrupt=corrupt)
     with pytest.raises(ledger_collector.CollectorHalt) as e:
-        ledger_collector.publish(col2, epoch, conflicting + later)
+        ledger_collector.publish(col2, epoch, conflicting + later, claim=w.claim)
     assert e.value.batch_index == 0 and e.value.faults
     assert len(sent) == 1                                                   # the later batch never sent
     assert w.ledger._get("ev:bill:req-C200:1") is None and w.ledger._get("ev:bill:req-C100:1") is None
@@ -334,8 +334,8 @@ def test_collector_resends_the_same_batch_after_an_unknown_outcome(svc):
             return 502, b"bad gateway"                                      # committed, reply lost
         return status, raw
     col = make_client(w, client, ROLE_COLLECT, corrupt=corrupt)
-    epoch = ledger_collector.start(col)
-    assert ledger_collector.publish(col, epoch, _rows(w, 5)) == 0           # replay recorded nothing new
+    epoch = ledger_collector.start(col, w.claim)
+    assert ledger_collector.publish(col, epoch, _rows(w, 5), claim=w.claim) == 0           # replay recorded nothing new
     assert all(w.ledger._get(f"ev:bill:req-C{i}:1") is not None for i in range(5))
 
 
@@ -346,8 +346,8 @@ def test_settlement_through_the_client_treats_a_malformed_200_as_unknown(svc):
     w, client = svc
     w.ledger.owner_oids = frozenset(set(w.ledger.owner_oids) | {base.OWNER})
     att = base._unknown_shot(w)
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[base._bill_row("req-M", "req-M:1", int(0.3 * base.USD))])
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[base._tag_row(w, att, "req-M")])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[base._bill_row("req-M", "req-M:1", int(0.3 * base.USD))])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[base._tag_row(w, att, "req-M")])
     bad = {"n": 0}
 
     def corrupt(path, status, raw):
@@ -620,7 +620,7 @@ def test_collector_splits_by_bytes_in_order_and_halts_on_an_unfittable_row():
     c = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
                      transport=lambda *a: sent.append(a) or (200, b'{"result":{"recorded":1,"faults":[]}}'))
     with pytest.raises(ledger_collector.CollectorHalt) as e:
-        ledger_collector.publish(c, 1, [{"k": 0}, {"k": 1, "pad": "x" * 300_000}])
+        ledger_collector.publish(c, 1, [{"k": 0}, {"k": 1, "pad": "x" * 300_000}], claim=1)
     assert e.value.code == "row_too_large" and sent == []                     # nothing sent at all
 
 

@@ -80,7 +80,9 @@
    "executionId": false,
    "optional": {},
    "owner": false,
-   "required": {},
+   "required": {
+    "claim": "nano"
+   },
    "roles": [
     "Ledger.Collect"
    ]
@@ -154,6 +156,7 @@
    "optional": {},
    "owner": false,
    "required": {
+    "claim": "nano",
     "epoch": "nano",
     "rows": "evidence_rows"
    },
@@ -413,7 +416,7 @@
    ]
   }
  },
- "protocol": 1,
+ "protocol": 2,
  "readRequired": {
   "anomaly": [
    "RowKey",
@@ -609,6 +612,7 @@
    "baseline_already_set",
    "batch_too_large",
    "bill_anomaly_unresolved",
+   "claim_superseded",
    "command_not_issued",
    "command_owner_mismatch",
    "command_payload_mismatch",

@@ -22,7 +22,7 @@ import os
 import re
 from urllib.parse import urlparse
 
-PROTOCOL_VERSION = 1
+PROTOCOL_VERSION = 2
 _CONTRACT_PATH = os.path.join(os.path.dirname(__file__), "ledger_writer_protocol.json")
 CONTRACT = json.load(open(_CONTRACT_PATH))
 COMMANDS = CONTRACT["commands"]

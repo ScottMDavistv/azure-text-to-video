@@ -503,19 +503,35 @@ class Ledger:
             lastObsReceivedAt="", obsGap=False, prices="{}", balanceHistory="[]",
             admissionStopped=False, dispatchStopped=False)], retry_total=0)
 
-    def collector_start(self, caller):
+    def _claim_fence(self, acct, claim):
+        """Step-3h4 (protocol v2): collector ownership is enforced IN the writer's transaction. Every
+        collector command carries its run's claim number (strictly increasing per state row); the
+        account keeps the highest seen. A lower number is a run that was replaced: refused, so a
+        delayed request already in transit can never roll the epoch or publish after the new owner.
+        Returns the account change that records a newer claim (or {})."""
+        if type(claim) is not int or claim <= 0:
+            raise LedgerRefused("invalid_request")
+        stored = int(acct.get("collectorClaim", "0"))
+        if claim < stored:
+            raise LedgerRefused("claim_superseded")
+        # a decimal string: claim numbers exceed Int32, which is all an Azure Tables int column holds
+        return {"collectorClaim": str(claim)} if claim > stored else {}
+
+    def collector_start(self, caller, *, claim):
         """§2.5 / step-1g M2: a collector (Collect role) starts a new epoch. The ledger itself holds
         the epoch; the old balance, prices and history become ineligible; providerLow is kept as a
-        floor. A collector of an older epoch can no longer publish."""
+        floor. A collector of an older epoch can no longer publish. Step 3h4: only the current
+        claim (or a newer one) may roll the epoch."""
         self._role(caller, ROLE_COLLECT)
         acct = self._begin()
+        fence = self._claim_fence(acct, claim)
         epoch = int(acct.get("collectorEpoch", 0)) + 1
-        self._finish(acct, [self._audit("collectorStart", caller, epoch=epoch)],
+        self._finish(acct, [self._audit("collectorStart", caller, epoch=epoch, claim=int(claim))],
                      collectorEpoch=epoch, lastObsGeneration=0, lastObsEpoch=0, obsGap=False,
-                     lastObsReceivedAt="", prices="{}", balanceHistory="[]")
+                     lastObsReceivedAt="", prices="{}", balanceHistory="[]", **fence)
         return {"epoch": epoch}
 
-    def publish_evidence(self, caller, *, epoch, rows):
+    def publish_evidence(self, caller, *, epoch, rows, claim):
         """Step-1g High and M2: the ONLY way evidence enters the ledger. In one account transaction
         the writer records the rows (create-only ``ev:<kind>:<key>``) and applies their effects:
         observations are folded; billing rows post by delta; tagged request IDs are adopted;
@@ -525,6 +541,7 @@ class Ledger:
         ``rows``: [{"kind": "obs"|"bill"|"tag"|"quiet", "key": str, ...fields}]."""
         self._role(caller, ROLE_COLLECT)
         acct = self._begin()
+        fence = self._claim_fence(acct, claim)       # step 3h4: before the epoch check
         if int(epoch) != int(acct.get("collectorEpoch", 0)) or int(epoch) <= 0:
             raise LedgerRefused("epoch_stale")
         if not 1 <= len(rows) <= MAX_EVIDENCE_ROWS:
@@ -574,9 +591,11 @@ class Ledger:
         if faults:
             # Step-1h High 3: conflicting evidence is a fault that blocks admission and dispatch.
             self._finish(acct, [self._audit("evidenceConflict", caller, rows=sorted(faults))],
-                         admissionStopped=True, dispatchStopped=True, safetyEvent=True, obsGap=True)
+                         admissionStopped=True, dispatchStopped=True, safetyEvent=True, obsGap=True, **fence)
             return {"recorded": 0, "faults": sorted(faults)}
         if not staged:
+            if fence:                                # an exact replay still records the newer claim
+                self._finish(acct, [self._audit("collectorClaim", caller, claim=int(claim))], **fence)
             return {"recorded": 0, "faults": []}
         working = dict(acct)
         working.update(self._fold(acct, staged))
@@ -626,6 +645,7 @@ class Ledger:
                            if k not in ("PartitionKey", "RowKey") and acct.get(k) != v}
         if event:  # a new safety event advances the stop version even if already stopped
             account_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
+        account_changes.update(fence)
         self._finish(acct, ops, **account_changes)
         return {"recorded": len(staged), "faults": []}
 

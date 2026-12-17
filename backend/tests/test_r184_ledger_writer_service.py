@@ -297,11 +297,11 @@ def test_settlement_sweep_and_collector_over_http(svc):
     assert r.status_code == 200 and r.json()["result"] == []
     epoch = w.epoch
     row = w.obs_row(str(20 * base.USD), json.dumps({}))
-    r = cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": epoch, "rows": [row]})
+    r = cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": epoch, "rows": [row], "claim": w.claim})
     assert r.status_code == 200 and r.json()["result"]["recorded"] == 1
-    r = cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": epoch - 1, "rows": [row]})
+    r = cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": epoch - 1, "rows": [row], "claim": w.claim})
     assert r.status_code == 422 and r.json()["code"] == "epoch_stale"
-    assert cmd(client, "publish_evidence", hdr(ROLE_API), {"epoch": epoch, "rows": [row]}).status_code == 403
+    assert cmd(client, "publish_evidence", hdr(ROLE_API), {"epoch": epoch, "rows": [row], "claim": w.claim}).status_code == 403
 
 
 def test_every_ledger_command_is_routed_or_deliberately_internal():
@@ -328,9 +328,9 @@ def test_settlement_tick_releases_credited_holds_through_the_service(svc):
     w.ledger.owner_oids = frozenset({OWNER_OID, base.OWNER})        # the direct-call helper approves as base.OWNER
     att = base._unknown_shot(w)
     for k in range(0, 100, 20):
-        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[
             base._bill_row("req-M", f"req-M:{j:03d}", int(0.01 * base.USD)) for j in range(k, k + 20)])
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[base._tag_row(w, att, "req-M")])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[base._tag_row(w, att, "req-M")])
     report = settlement_tick(_settle_call(client))
     assert report == {"expired": {}, "releases": {"req-M": {"repliedReleasedNano": 1 * base.USD, "replyLost": False,
                                                             "complete": True, "remaining": 0}}}
@@ -343,9 +343,9 @@ def test_settlement_tick_retries_conflicts_and_unknown_outcomes(svc):
     w, client = svc
     w.ledger.owner_oids = frozenset({OWNER_OID, base.OWNER})        # the direct-call helper approves as base.OWNER
     att = base._unknown_shot(w)
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch,
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim,
                               rows=[base._bill_row("req-R", "req-R:1", int(0.5 * base.USD))])
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[base._tag_row(w, att, "req-R")])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[base._tag_row(w, att, "req-R")])
     w.table.lose_ack_after = lambda ops: True                         # the first release's reply is lost
     result = settlement_tick(_settle_call(client))
     assert int(w.acct()["unmatchedNano"]) == 0
@@ -879,7 +879,7 @@ def test_every_writer_reports_the_inventory_digest(svc, monkeypatch):
     w, client = svc
     w2, client2 = _second_writer(monkeypatch)
     a, b = client.get("/healthz").json(), client2.get("/healthz").json()
-    assert a["inventory"] == b["inventory"] and len(a["inventory"]) == 64 and a["protocol"] == 1
+    assert a["inventory"] == b["inventory"] and len(a["inventory"]) == 64 and a["protocol"] == 2
     other = inventory()
     other[1] = {**other[1], "table": "LvLedgerC522"}                    # a drifted copy
     cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
@@ -1154,7 +1154,7 @@ def test_results_and_reads_match_the_contract(svc):
     for kind, key in (("item", "item:a1:000"), ("approval", "a1")):
         got = client.post(f"/v1/read/{kind}", headers=hdr(ROLE_API), json={"key": key}).json()["result"]
         assert set(got) <= set(c["reads"][kind]["fields"]), kind
-    assert sorted(cmd(client, "collector_start", hdr(ROLE_COLLECT)).json()["result"]) == c["results"]["collector_start"]
+    assert sorted(cmd(client, "collector_start", hdr(ROLE_COLLECT), {"claim": w.claim}).json()["result"]) == c["results"]["collector_start"]
     assert sorted(cmd(client, "release_credited_holds", hdr(ROLE_SETTLE), {"request_id": "none"}).json()["result"]) \
         == c["results"]["release_credited_holds"]
 
@@ -1311,7 +1311,7 @@ def _cutover_committed(acct, requested):
 def test_owner_receipts_positive_bill_anomaly(svc):
     """Step-2d partial: a positive owner receipt, end to end over HTTP."""
     w, client = svc
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[base._bill_row("req-Y", "req-Y:r1", "2000000000")])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[base._bill_row("req-Y", "req-Y:r1", "2000000000")])
     acct = client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]
     assert acct["openBillAnomalies"] == 1
     values = {"row": "req-Y:r1", "requestId": "req-Y", "amountNano": str(2 * base.USD)}
@@ -1349,10 +1349,10 @@ def test_evidence_faults_reject_the_whole_batch(svc):
     """Step-2e Low: any fault rejects every row of the batch (recorded 0) and latches both stops."""
     w, client = svc
     row = w.obs_row(str(20 * base.USD), json.dumps({}))
-    assert cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": w.epoch, "rows": [row]}).json()["result"]["recorded"] == 1
+    assert cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": w.epoch, "rows": [row], "claim": w.claim}).json()["result"]["recorded"] == 1
     conflicting = {**row, "balanceNano": str(19 * base.USD)}                      # same key, other content
     fresh = w.obs_row(str(20 * base.USD), json.dumps({}))
-    r = cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": w.epoch, "rows": [conflicting, fresh]}).json()["result"]
+    r = cmd(client, "publish_evidence", hdr(ROLE_COLLECT), {"epoch": w.epoch, "rows": [conflicting, fresh], "claim": w.claim}).json()["result"]
     assert r["recorded"] == 0 and r["faults"]                                       # the fresh row is NOT in
     assert w.ledger._get("ev:obs:" + fresh["key"]) is None
     assert w.acct()["dispatchStopped"] is True and w.acct()["admissionStopped"] is True

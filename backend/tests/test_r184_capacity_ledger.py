@@ -79,14 +79,20 @@ class World:
     def publish(self, *rows, epoch=None):
         """Publish evidence; return what it did to the account (posted delta, latch)."""
         before = self.ledger.account_row()
-        self.ledger.publish_evidence(self.collector, epoch=self.epoch if epoch is None else epoch, rows=list(rows))
+        self.ledger.publish_evidence(self.collector, epoch=self.epoch if epoch is None else epoch, rows=list(rows),
+                                     claim=self.claim)
         after = self.ledger.account_row()
         self.last = {"postedDeltaNano": int(after["postedNano"]) - int(before["postedNano"]),
                      "latched": int(after.get("stopVersion", 0)) > int(before.get("stopVersion", 0))}
         return self.last
 
+    @property
+    def claim(self):
+        """The test collector always presents the current claim (protocol v2 fence)."""
+        return max(1, int(self.ledger.account_row().get("collectorClaim", 0)))
+
     def new_epoch(self):
-        self.epoch = self.ledger.collector_start(self.collector)["epoch"]
+        self.epoch = self.ledger.collector_start(self.collector, claim=self.claim)["epoch"]
         self.gen = 0
 
     def obs_row(self, balance_nano, prices, gen=None, epoch=None):
@@ -524,7 +530,7 @@ def test_cross_lane_and_wrong_role_denied():                           # proof 1
     with pytest.raises(LedgerRefused):
         intent(w, one_clip, "item:a1:000")
     with pytest.raises(LedgerRefused, match="role_denied"):
-        w.ledger.publish_evidence(Caller("x", ROLE_DISPATCH["long-video"]), epoch=w.epoch, rows=[])
+        w.ledger.publish_evidence(Caller("x", ROLE_DISPATCH["long-video"]), epoch=w.epoch, claim=w.claim, rows=[])
     with pytest.raises(LedgerRefused, match="role_denied"):
         w.ledger.sweep(w.api, item_key="item:a1:000")
 
@@ -1287,7 +1293,7 @@ def test_conflicting_copies_in_one_batch_latch_a_fault():                  # ste
     w = World(balance_usd=20)
     a = w.obs_row(str(20 * USD), "{}")
     b = dict(a, balanceNano=str(5 * USD))                            # same canonical key, $5
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[a, b])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[a, b])
     acct = w.acct()
     assert acct["dispatchStopped"] is True and acct["obsGap"] is True
     with pytest.raises(LedgerRefused):
@@ -1297,7 +1303,7 @@ def test_conflicting_copies_in_one_batch_latch_a_fault():                  # ste
 def test_exact_copies_in_one_batch_coalesce():
     w = World(balance_usd=20)
     a = w.obs_row(str(20 * USD), "{}")
-    assert w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[a, dict(a)])["recorded"] == 1
+    assert w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[a, dict(a)])["recorded"] == 1
     assert w.acct()["dispatchStopped"] is False
 
 
@@ -1307,15 +1313,15 @@ def test_incomplete_or_extra_field_copies_are_refused():                   # ste
     incomplete = {"kind": "bill", "key": "req-1:r1", "request_id": "req-1", "accountFp": ACCOUNT, "env": ENV,
                   "endpoint_id": ENDPOINT}                            # amount omitted
     with pytest.raises(LedgerRefused, match="evidence_invalid"):
-        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[incomplete])
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[incomplete])
     extra = dict(incomplete, cost_estimate_nano_usd=int(0.5 * USD), note="x")
     with pytest.raises(LedgerRefused, match="evidence_invalid"):
-        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[extra])
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[extra])
     wrong_type = dict(incomplete, cost_estimate_nano_usd=int(0.5 * USD), accountFp=7)
     with pytest.raises(LedgerRefused, match="evidence_invalid"):
-        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[wrong_type])
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[wrong_type])
     typed_copy = dict(incomplete, cost_estimate_nano_usd=str(int(0.5 * USD)))   # same value, other type
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[typed_copy])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[typed_copy])
     assert w.acct()["dispatchStopped"] is True                       # a conflicting copy, not a replay
 
 
@@ -1433,7 +1439,7 @@ def test_billing_outcome_is_the_same_in_every_arrival_order():              # st
                 "D": _bill_row("req-X", "req-X:disputed", 2 * USD, endpoint="some/other-model"),
                 "M": _bill_row("req-X", "req-X:malformed", "2000000000")}
         for batch in plan:
-            w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[rows[k] for k in batch])
+            w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[rows[k] for k in batch])
         release(w, "req-X")
         outcomes.add(json.dumps(_outcome(w)))
     assert len(outcomes) == 1, outcomes
@@ -1446,9 +1452,9 @@ def test_billing_outcome_is_the_same_in_every_arrival_order():              # st
 def test_a_valid_bill_never_releases_a_different_disputed_bill():         # step-1k H3
     w = World(balance_usd=20)
     att = _unknown_shot(w)
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch,
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim,
                               rows=[_bill_row("req-X", "req-X:d", 2 * USD, endpoint="some/other-model")])
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch,
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim,
                               rows=[_tag_row(w, att, "req-X"), _bill_row("req-X", "req-X:v", 2 * USD)])
     assert int(w.acct()["unmatchedNano"]) == 2 * USD and int(w.acct()["postedNano"]) == 2 * USD
     w.reconcile("a1")
@@ -1462,7 +1468,7 @@ def test_a_valid_bill_never_releases_a_different_disputed_bill():         # step
 def test_malformed_bill_after_binding_also_needs_owner_resolution():        # step-1k H2
     w = World(balance_usd=20)
     worker, (att,) = submitted(w)
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[_bill_row("req-a1-0", "req-a1-0:m", "bad")])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[_bill_row("req-a1-0", "req-a1-0:m", "bad")])
     assert w.ledger._rows("billanomaly:")
     w.reconcile("a1")
     resolve(w, "item:a1:000")
@@ -1474,7 +1480,7 @@ def test_oversized_invalid_evidence_has_a_bounded_identity_and_spares_valid_rows
     w = World(balance_usd=20)
     huge = {"nested": ["x" * 100_000]}
     long_endpoint = "e" * 5000
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[
         _bill_row("req-H", "req-H:1", huge),
         _bill_row("req-L", "req-L:1", int(1.0 * USD), endpoint=long_endpoint),
         _bill_row("req-V", "req-V:1", int(1.0 * USD))])
@@ -1494,12 +1500,12 @@ def test_oversized_invalid_evidence_has_a_bounded_identity_and_spares_valid_rows
 def test_manual_hold_is_never_released_by_another_requests_bill():        # step-1l High
     w = World(balance_usd=30)
     worker, (att0,) = submitted(w)                       # req-a1-0 bound to item a1
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch,
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim,
                               rows=[_bill_row("req-a1-0", "anomaly:bad", int(1.0 * USD))])   # colliding key
     w.approve("a2", w.shots(1, "z"))
     i, _ = send(w, worker, "item:a2:000")
     w.ledger.record_unknown(worker, attempt_key=i["attempt"])
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[_bill_row("req-Q", "bad", "malformed")])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[_bill_row("req-Q", "bad", "malformed")])
     values = {"row": "bad", "requestId": "req-Q", "amountNano": str(2 * USD)}
     w.ledger.resolve_bill_anomaly(w.api, w.token("resolveBillAnomaly", ["billanomaly:bad"], values),
                                   row_key="bad", amount_nano=2 * USD)
@@ -1515,10 +1521,10 @@ def test_one_tag_with_many_bills_binds_then_releases_in_bounded_chunks():  # ste
     w = World(balance_usd=200)
     att = _unknown_shot(w)
     for k in range(0, 100, 20):
-        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[
             _bill_row("req-M", f"req-M:{j:03d}", int(0.01 * USD)) for j in range(k, k + 20)])
     assert int(w.acct()["unmatchedNano"]) == 1 * USD
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[_tag_row(w, att, "req-M")])   # one-row batch binds
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[_tag_row(w, att, "req-M")])   # one-row batch binds
     assert json.loads(w.row("item:a1:000")["requests"]) == ["req-M"]
     w.table.lose_ack_after = lambda ops: True             # lost reply on the first chunk
     with pytest.raises(Exception):
@@ -1562,9 +1568,9 @@ def test_release_work_is_rediscovered_after_a_restart():                   # ste
     w = World(balance_usd=200)
     att = _unknown_shot(w)
     for k in range(0, 100, 20):
-        w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[
+        w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[
             _bill_row("req-M", f"req-M:{j:03d}", int(0.01 * USD)) for j in range(k, k + 20)])
-    w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[_tag_row(w, att, "req-M")])
+    w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=[_tag_row(w, att, "req-M")])
     _restart(w)                                              # dies right after binding
     assert w.ledger.pending_release_work(w.settle) == ["req-M"]
     w.ledger.release_credited_holds(w.settle, request_id="req-M")   # first chunk commits
@@ -1588,3 +1594,34 @@ def test_sweep_finds_requests_bound_by_send_result_and_skips_disputed_and_manual
     _sweep(w)
     assert w.ledger.pending_release_work(w.settle) == []
     assert int(w.acct()["unmatchedNano"]) == 2 * USD        # the disputed row stays held
+
+
+def test_collector_claim_fence_is_enforced_in_the_roll_and_publish_transactions():      # step 3h4, protocol v2
+    w = World()
+    base_claim = w.claim
+    w.ledger.collector_start(w.collector, claim=base_claim + 5)
+    epoch = int(w.acct()["collectorEpoch"])
+    row = {**w.obs_row(str(20 * USD), "{}", epoch=epoch), "gen": 1, "key": f"e{epoch:010d}-g{1:012d}"}
+    with pytest.raises(LedgerRefused, match="claim_superseded"):
+        w.ledger.collector_start(w.collector, claim=base_claim + 4)                     # a replaced run's roll
+    with pytest.raises(LedgerRefused, match="claim_superseded"):
+        w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=base_claim + 4)
+    assert int(w.acct()["collectorEpoch"]) == epoch                                     # nothing changed
+    assert w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=base_claim + 5)["recorded"] == 1
+    # an exact replay under a newer claim records nothing but the claim
+    assert w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=base_claim + 6)["recorded"] == 0
+    assert w.acct()["collectorClaim"] == str(base_claim + 6)          # a decimal string (Tables Int32 limit)
+    with pytest.raises(LedgerRefused, match="claim_superseded"):
+        w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[row], claim=base_claim + 5)
+    for bad in (0, -1, "7", True, None):
+        with pytest.raises(LedgerRefused, match="invalid_request"):
+            w.ledger.collector_start(w.collector, claim=bad)
+
+
+def test_a_faulted_batch_still_records_a_newer_claim():
+    w = World()
+    epoch = w.epoch
+    w.publish(_bill_row("req-F", "req-F:1", 1000))
+    newer = w.claim + 1
+    r = w.ledger.publish_evidence(w.collector, epoch=epoch, rows=[_bill_row("req-F", "req-F:1", 2000)], claim=newer)
+    assert r["faults"] and int(w.acct()["collectorClaim"]) == newer

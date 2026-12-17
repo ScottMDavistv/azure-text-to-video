@@ -1,4 +1,8 @@
-"""R184 step 3: the collector's publish path (protocol v1 §4 collector_start / publish_evidence).
+"""R184 step 3: the collector's publish path (protocol §4 collector_start / publish_evidence).
+
+Protocol v2 (step 3h4): both commands carry the run's claim number; the writer refuses a claim
+lower than the highest it has seen (claim_superseded), inside the same transaction. Before every
+retry of a batch the caller re-proves ownership (``before_retry``), so a replaced run stops.
 
 - Batches of at most MAX_EVIDENCE_ROWS (20) rows AND at most MAX_BATCH_BYTES of serialized request
   body (below the writer's 256 KiB limit), split in order; a single row that cannot fit halts
@@ -25,8 +29,8 @@ class CollectorHalt(RuntimeError):
         self.batch_index, self.faults, self.code = batch_index, list(faults or []), code
 
 
-def start(client):
-    o = client.command("collector_start")
+def start(client, claim):
+    o = client.command("collector_start", {"claim": claim})
     if o.kind != COMMITTED:
         # not replayable: a lost reply may have started epoch N+1; the next start issues a newer one
         raise CollectorHalt("collector_start not confirmed", batch_index=-1, code=o.code or o.kind)
@@ -57,11 +61,13 @@ def batches(rows, size=None, epoch=0, max_bytes=None):
     return out
 
 
-def publish(client, epoch, rows, *, size=None, max_bytes=None):
+def publish(client, epoch, rows, *, claim, before_retry=None, size=None, max_bytes=None):
     recorded = 0
     for index, batch in enumerate(batches(list(rows), size, epoch, max_bytes)):   # all split before sending
-        for _ in range(MAX_TRIES_PER_BATCH):
-            o = client.command("publish_evidence", {"epoch": epoch, "rows": batch})
+        for attempt in range(MAX_TRIES_PER_BATCH):
+            if attempt and before_retry is not None:
+                before_retry()                                 # raises if this run no longer owns the claim
+            o = client.command("publish_evidence", {"epoch": epoch, "rows": batch, "claim": claim})
             if o.kind == COMMITTED:
                 if o.result["faults"]:
                     raise CollectorHalt("evidence fault: batch rejected", batch_index=index,

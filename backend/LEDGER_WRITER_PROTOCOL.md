@@ -1,6 +1,11 @@
 # Ledger writer protocol
 
-Protocol version: 1
+Protocol version: 2
+
+**Changes from v1 (step 3h4, 2026-12-17):** `collector_start` and `publish_evidence` require a
+`claim` argument, and both can be refused with `claim_superseded`. This is collector ownership
+enforced inside the writer's own transaction (see §4). Every other command, read and result is
+unchanged. v1 was tagged `r184-protocol-v1` (caa44b0); it was never deployed.
 
 The machine-readable half of this contract is `ledger_writer_protocol.json`. It covers:
 - per-command roles, owner flag, argument types and execution-ID requirement;
@@ -12,7 +17,7 @@ The machine-readable half of this contract is `ledger_writer_protocol.json`. It 
 
 Tests fail if the code and that file disagree.
 
-This document is the one client contract for the R184 ledger writer (`ledger_writer_service.py`). It **supersedes design v6 §6.2–6.4** wherever the two differ. In particular, command IDs exist only where listed here, and refusal statuses are the ones below. `GET /healthz` returns `{"ok": true, "protocol": 1, "inventory": "<sha256>"}`, and a client must refuse to run against any other protocol version.
+This document is the one client contract for the R184 ledger writer (`ledger_writer_service.py`). It **supersedes design v6 §6.2–6.4** wherever the two differ. In particular, command IDs exist only where listed here, and refusal statuses are the ones below. `GET /healthz` returns `{"ok": true, "protocol": 2, "inventory": "<sha256>"}`, and a client must refuse to run against any other protocol version.
 
 ## 1. Transport, identity and addressing
 
@@ -223,15 +228,18 @@ Types:
 - unknown outcome: `read item`. Done only if `state: released`.
 
 ### `collector_start`
-- roles: Collect. owner: no. args: `{}`.
+- roles: Collect. owner: no. args: `{claim: nano}`.
+- `claim` is the calling run's claim number. Each run takes a claim on the collector's own state row (ETag-guarded, one owner at a time), and its number is strictly greater than every earlier claim. The ledger keeps the highest claim it has seen (`collectorClaim`). A request with a lower claim is refused with `claim_superseded`, **in the same transaction** that would roll the epoch. A replaced run's request that is still in transit can therefore never roll the epoch after the new owner has started work. A higher claim is recorded.
 - result: `{epoch}`.
+- refusals: `claim_superseded`.
 - unknown outcome: **not replayable**. The lost reply may have started a new epoch. Call `collector_start` again and use the epoch it returns. A stale epoch is refused (`epoch_stale`), so no evidence is skipped or applied twice.
 
 ### `publish_evidence`
-- roles: Collect. owner: no. args: `{epoch: nano, rows: [object ×1..MAX_EVIDENCE_ROWS]}`. Each row is validated by the ledger against `EVIDENCE_SCHEMA`.
+- roles: Collect. owner: no. args: `{epoch: nano, rows: [object ×1..MAX_EVIDENCE_ROWS], claim: nano}`. Each row is validated by the ledger against `EVIDENCE_SCHEMA`.
+- The claim is checked **first**, before the epoch, with the same rule as `collector_start`. Any publish with a higher claim records it in the same transaction, including an exact replay that records no rows and a faulted batch.
 - result: `{recorded, faults}`. If `faults` is non-empty, **the whole batch was rejected**: `recorded` is 0 and no row in the batch was published, not only the listed ones. In the same transaction, admission and dispatch latch (a safety event). The collector must not advance its generation or cursor past that batch. It reports the fault, and the batch stays unpublished until the owner resolves it.
-- refusals: `epoch_stale`, `evidence_batch_size`, `evidence_invalid`.
-- unknown outcome: retry the same batch (evidence keys are create-only, and an exact replay is skipped). Never skip a generation.
+- refusals: `claim_superseded`, `epoch_stale`, `evidence_batch_size`, `evidence_invalid`.
+- unknown outcome: retry the same batch (evidence keys are create-only, and an exact replay is skipped). Before each retry, prove again that the run still owns its claim. Never skip a generation.
 
 ## 5. Reads
 

@@ -273,7 +273,8 @@ def test_collector_state_on_a_real_table_is_create_only_and_etag_guarded(table):
     from ledger_jobs_main import StateConflict, TableCollectorState
     a = TableCollectorState(table, "acct", "prod")
     assert a.load() == (None, None)
-    s1 = {"epoch": 4, "nextGen": 1, "inFlight": False, "owner": "run-a", "claimUntil": 1765990000.5}
+    s1 = {"epoch": 4, "nextGen": 1, "inFlight": False, "owner": "run-a", "claimUntil": 1765990000.5,
+          "claimSeq": 1797544074400}                     # above Int32: stored as a string, read back exactly
     e1 = a.save(s1, None)
     with pytest.raises(StateConflict):
         TableCollectorState(table, "acct", "prod").save({**s1, "owner": "run-b"}, None)   # claim race lost
