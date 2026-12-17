@@ -77,7 +77,7 @@ class Injecting:
     real semantics: ``before_batch``/``before_submit`` runs once between the ledger's reads and its
     batch (nested ledger commands commit for real); ``lose_ack_after`` lets Azurite COMMIT the batch
     and then raises the SDK's ServiceResponseError, as a lost acknowledgement; ``drop_before``
-    raises without sending. ``restore`` is a restart: a new handle over the same persisted table."""
+    raises without sending. ``restore`` is a restart: a new SDK client over the same persisted table."""
 
     def __init__(self, real):
         self.real = real
@@ -111,7 +111,11 @@ class Injecting:
         return None
 
     def restore(self, _snapshot):
-        return Injecting(self.real)
+        """A restart: a NEW SDK client and connection over the same persisted table."""
+        from azure.data.tables import TableClient
+        fresh = TableClient.from_connection_string(os.environ["LEDGER_AZURITE_CONN"],
+                                                   table_name=self.real.table_name)
+        return Injecting(fresh)
 
 
 @pytest.fixture

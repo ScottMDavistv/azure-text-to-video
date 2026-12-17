@@ -42,11 +42,11 @@ class FakeFal:
     def __init__(self, response=(200, b'{"request_id":"req-fal-0001","status_url":"x"}'), raise_exc=None):
         self.calls, self.response, self.raise_exc = [], response, raise_exc
 
-    def __call__(self, url, headers, body, timeout):
-        self.calls.append({"url": url, "headers": dict(headers), "body": body, "timeout": timeout})
+    def __call__(self, url, headers, body, deadline):
+        self.calls.append({"url": url, "headers": dict(headers), "body": body, "deadline": deadline})
         if self.raise_exc is not None:
             raise self.raise_exc
-        return self.response
+        return (*self.response, url[len("https://queue.fal.run"):])
 
 
 class Clock:
@@ -148,7 +148,7 @@ def test_one_shot_sends_the_exact_bytes_once_to_the_authorized_endpoint(svc):
     fal, payload = FakeFal(), base.P(0)
     r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=payload,
                  fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
-    assert r.outcome == SENT and r.request_id == "req-fal-0001" and r.report == "committed"
+    assert r.outcome == SENT and r.request_id == "req-fal-0001" and r.recorded == "committed" and r.bound == "bound"
     assert len(fal.calls) == 1
     call = fal.calls[0]
     assert call["url"] == "https://queue.fal.run/" + base.ENDPOINT
@@ -195,7 +195,7 @@ def test_anything_but_a_clean_request_id_is_unknown_never_resent(svc, fal):
     worker, ex = _ready(w, client)
     r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
                  fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
-    assert r.outcome == SEND_UNKNOWN and r.report == "committed" and len(fal.calls) == 1
+    assert r.outcome == SEND_UNKNOWN and r.recorded == "committed" and len(fal.calls) == 1
     att = [a for a in w.ledger._rows("attempt:")][-1]
     assert att["state"] == "unknown"
     r2 = worker.command("create_intent", {"item_key": "item:a1:000"}, execution_id=ex)
@@ -224,9 +224,9 @@ def test_an_authorization_is_single_use_and_bound_to_its_bytes():
     other = ledger_worker.Authorization(auth, started_at=1000.0, tag=tag, payload=payload + b" ")
     assert send_once(other, fal_key=lambda: FAL_KEY, post=fal, clock=Clock(1001.0)) == \
         (NOT_SENT, "payload is not the authorized bytes")
-    evil = ledger_worker.Authorization({**auth, "endpoint": "wan/../../admin"}, started_at=1000.0, tag=tag,
-                                       payload=payload)
-    assert send_once(evil, fal_key=lambda: FAL_KEY, post=fal, clock=Clock(1001.0))[0] == NOT_SENT
+    for bad in ("wan/../../admin", "wan/./v2.6/text-to-video", "wan//x", "wan/x/", "./wan/x", "wan/..."):
+        evil = ledger_worker.Authorization({**auth, "endpoint": bad}, started_at=1000.0, tag=tag, payload=payload)
+        assert send_once(evil, fal_key=lambda: FAL_KEY, post=fal, clock=Clock(1001.0)) == (NOT_SENT, "endpoint"), bad
     assert len(fal.calls) == 1
 
 
@@ -239,7 +239,7 @@ def test_an_unknown_mark_sending_is_never_retried_and_never_sent(svc):
     r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
                  fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
     w.table.lose_ack_after = None
-    assert r.outcome == "not_authorized" and r.detail == "abandon_attempt" and fal.calls == []
+    assert r.outcome == "abandoned" and r.detail == "burned" and fal.calls == []
     assert [row for row in w.ledger._rows("cmd:")]                     # mark_sending had committed
     assert [a for a in w.ledger._rows("attempt:")][-1]["state"] == "burned"
 
@@ -260,7 +260,7 @@ def test_a_malformed_mark_sending_200_is_never_sent(svc):
     fal = FakeFal()
     r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
                  fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
-    assert r.outcome == "not_authorized" and fal.calls == []
+    assert r.outcome == "abandoned" and fal.calls == []
     assert [a for a in w.ledger._rows("attempt:")][-1]["state"] == "burned"   # abandoned while sending
 
 
@@ -277,7 +277,7 @@ def test_a_lost_report_reply_is_confirmed_by_read_back(svc):
     worker = make_client(w, client, LONG, corrupt=corrupt)
     r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
                  fal_key=lambda: FAL_KEY, post=FakeFal(), clock=Clock())
-    assert r.outcome == SENT and r.report == "confirmed"
+    assert r.outcome == SENT and r.recorded == "confirmed" and r.bound == "bound"
 
 
 # ============================================================================ collector
@@ -360,3 +360,249 @@ def test_settlement_through_the_client_treats_a_malformed_200_as_unknown(svc):
     rel = report["releases"]["req-M"]
     assert rel["replyLost"] is True and rel["complete"] is True             # the malformed reply was not a receipt
     assert int(w.acct()["unmatchedNano"]) == 0
+
+
+# ============================================================================ step-3a review fixes (step 3b)
+import socket as _socket          # noqa: E402
+import threading as _threading    # noqa: E402
+import time as _time              # noqa: E402
+
+
+def test_a_slow_key_lookup_cannot_carry_the_post_past_the_deadline(svc):
+    """Step-3a High: the deadline is re-checked AFTER the Fal key lookup (here it takes 21 s of a
+    20 s authorization): no POST, the authorization is burned."""
+    w, client = svc
+    worker, ex = _ready(w, client)
+    clock, fal = Clock(), FakeFal()
+
+    def slow_key():
+        clock.t += 21
+        return FAL_KEY
+    r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
+                 fal_key=slow_key, post=fal, clock=clock)
+    assert r.outcome == NOT_SENT and r.detail == "authorization expired" and fal.calls == []
+    assert [a for a in w.ledger._rows("attempt:")][-1]["state"] == "burned"
+
+
+class Receiver:
+    """A local TCP receiver standing in for the Fal queue (plain HTTP on 127.0.0.1)."""
+
+    def __init__(self, mode):
+        self.mode, self.got = mode, b""
+        self.srv = _socket.socket()
+        self.srv.setsockopt(_socket.SOL_SOCKET, _socket.SO_RCVBUF, 4096)
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(1)
+        self.port = self.srv.getsockname()[1]
+        self.stop = _threading.Event()
+        self.t = _threading.Thread(target=self.run, daemon=True)
+        self.t.start()
+
+    def run(self):
+        conn, _ = self.srv.accept()
+        conn.setsockopt(_socket.SOL_SOCKET, _socket.SO_RCVBUF, 4096)
+        if self.mode == "stall":
+            self.stop.wait(10)                                  # never reads: the client's writes stall
+            conn.close()
+            return
+        data = b""
+        while b"\r\n\r\n" not in data:
+            data += conn.recv(65536)
+        head, body = data.split(b"\r\n\r\n", 1)
+        length = int([ln for ln in head.split(b"\r\n") if ln.lower().startswith(b"content-length")][0].split(b":")[1])
+        while len(body) < length:
+            body += conn.recv(65536)
+        self.got = head + b"\r\n\r\n" + body
+        resp = b'{"request_id":"req-local-0001"}'
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
+                     % (len(resp), resp))
+        conn.close()
+
+    def close(self):
+        self.stop.set()
+        self.srv.close()
+
+
+def _auth(payload, seconds_left, endpoint="wan/v2.6/text-to-video"):
+    auth = {"attempt": "attempt:a", "executionId": "e", "nonce": "n", "ttlSeconds": 20, "endpoint": endpoint,
+            "payloadDigest": hashlib.sha256(payload).hexdigest()}
+    return ledger_worker.Authorization(auth, started_at=_time.monotonic() - (20 - seconds_left),
+                                       tag="vr-op=" + "b" * 24, payload=payload)
+
+
+def test_production_transport_sends_the_exact_request_to_a_local_receiver():
+    rx = Receiver("ok")
+    try:
+        payload = b'{"prompt":"a lighthouse at dusk"}'
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=False)
+        out = send_once(_auth(payload, 10), fal_key=lambda: FAL_KEY, post=post)
+        rx.t.join(5)
+    finally:
+        rx.close()
+    assert out == (SENT, "req-local-0001")
+    head, body = rx.got.split(b"\r\n\r\n", 1)
+    lines = head.split(b"\r\n")
+    assert lines[0] == b"POST /wan/v2.6/text-to-video HTTP/1.1"                 # the exact path
+    hdrs = {ln.split(b":", 1)[0].lower(): ln.split(b":", 1)[1].strip() for ln in lines[1:]}
+    assert hdrs[b"host"] == b"queue.fal.run" and hdrs[b"x-fal-no-retry"] == b"1"
+    assert hdrs[b"x-fal-tags"] == b"vr-op=" + b"b" * 24 and body == payload        # the exact bytes
+
+
+def test_production_transport_enforces_the_deadline_through_the_last_body_byte():
+    """A receiver that never reads: the body write stalls, and the transport stops at the absolute
+    deadline (not after a fresh per-call timeout). Bytes may have left: unknown, never re-sent."""
+    rx = Receiver("stall")
+    try:
+        payload = b'{"p":"' + b"x" * (32 * 1024 * 1024) + b'"}'
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=False)
+        a = _auth(payload, 2.6)
+        t0 = _time.monotonic()
+        out = send_once(a, fal_key=lambda: FAL_KEY, post=post)
+        elapsed = _time.monotonic() - t0
+    finally:
+        rx.close()
+    assert out == (SEND_UNKNOWN, "transport")
+    assert elapsed < 2.6 + 0.5 and _time.monotonic() >= a.deadline - 0.05
+
+
+def test_production_transport_classifies_a_stalled_or_late_connect_as_not_sent(monkeypatch):
+    payload = b'{"p":1}'
+    real = _socket.create_connection
+
+    def stalled(address, timeout=None, **kw):
+        _time.sleep(min(timeout, 3))
+        raise _socket.timeout("connect stalled")
+    monkeypatch.setattr(_socket, "create_connection", stalled)
+    post = ledger_worker.fal_post_transport(host="127.0.0.1", port=9, tls=False)
+    out = send_once(_auth(payload, 2.3), fal_key=lambda: FAL_KEY, post=post)
+    assert out[0] == NOT_SENT and out[1].startswith("not_started")
+
+    rx = Receiver("ok")                                         # connects, but only after the deadline
+
+    def late(address, timeout=None, **kw):
+        _time.sleep(timeout + 0.1)
+        return real(address, timeout=5)
+    monkeypatch.setattr(_socket, "create_connection", late)
+    try:
+        post = ledger_worker.fal_post_transport(host="127.0.0.1", port=rx.port, tls=False)
+        out = send_once(_auth(payload, 2.2), fal_key=lambda: FAL_KEY, post=post)
+    finally:
+        rx.close()
+    assert out[0] == NOT_SENT and rx.got == b""                 # not one request byte was written
+
+
+def test_a_lost_create_intent_reply_is_recovered_and_never_sent(svc):
+    """Step-3a Medium: the intent committed but its reply was lost: the worker follows recovery
+    (abandon the unsent attempt), reports it, and a later run sends exactly once."""
+    w, client = svc
+    worker, ex = _ready(w, client)
+    w.table.lose_ack_after = lambda ops: any(op[1]["RowKey"].startswith("attempt:") and op[0] == "create"
+                                             for op in ops)
+    fal = FakeFal()
+    r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
+                 fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    w.table.lose_ack_after = None
+    assert r.outcome == "abandoned" and r.detail == "aborted_unsent" and fal.calls == []
+    r2 = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
+                  fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    assert r2.outcome == SENT and len(fal.calls) == 1
+
+
+def test_an_open_attempt_from_an_earlier_run_goes_to_recovery(svc):
+    w, client = svc
+    worker, ex = _ready(w, client)
+    worker.command("create_intent", {"item_key": "item:a1:000"}, execution_id=ex)   # a crashed run's intent
+    fal = FakeFal()
+    r = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
+                 fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    assert r.outcome == "abandoned" and fal.calls == []
+
+
+def test_a_binding_conflict_is_reported_and_never_resent(svc):
+    """Step-3a Medium: provider accepted, ledger recorded, item NOT bound (the id is already bound
+    to another item): reported as rejected; no second send."""
+    w, client = svc
+    approve(w, client, n=2)
+    worker = make_client(w, client, LONG)
+    ex = worker.command("acquire_lane_lock", {"lane": "long-video"}).result["executionId"]
+    fal = FakeFal(response=(200, b'{"request_id":"req-dup-0001"}'))
+    first = run_shot(worker, item_key="item:a1:000", execution_id=ex, payload=base.P(0),
+                     fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    second = run_shot(worker, item_key="item:a1:001", execution_id=ex, payload=base.P(1),
+                      fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    assert first.bound == "bound"
+    assert second.outcome == SENT and second.recorded == "committed" and second.bound == "rejected"
+    assert len(fal.calls) == 2                                       # one per shot, never a re-send
+
+
+# ---------------------------------------------------------------------------- client strictness
+@pytest.mark.parametrize("raw,kind", [
+    (b'{"result":null,"result":null}', lc.UNKNOWN),                   # duplicate keys
+    (b'{"result":' + b'"' + b"x" * (1024 * 1024 + 10) + b'"}', lc.UNKNOWN),   # oversize
+    (b'{"code":"made_up_code"}', lc.UNKNOWN),                          # 422 with an unknown code
+])
+def test_strict_parsing_and_refusal_codes(raw, kind):
+    status = 422 if b"made_up" in raw else 200
+    c = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                     transport=lambda *a: (status, raw))
+    assert c.command("stop").kind == kind
+
+
+def test_reads_require_documented_fields_and_validators_never_raise():
+    def reply(body):
+        return LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                            transport=lambda *a: (200, json.dumps({"result": body}).encode()))
+    assert reply({}).read("attempt", {"key": "k", "execution_id": "e"}).kind == lc.RETRY      # empty attempt
+    good = {"RowKey": "attempt:a", "item": "item:a", "lane": "long-video", "state": "sending",
+            "createdAt": "t"}
+    assert reply(good).read("attempt", {"key": "k"}).kind == lc.COMMITTED
+    for missing in ("createdAt", "item", "lane"):                                    # incomplete named row
+        partial = {k: v for k, v in good.items() if k != missing}
+        assert reply(partial).read("attempt", {"key": "k"}).kind == lc.RETRY, missing
+    assert reply({**good, "state": {"x": 1}}).read("attempt", {"key": "k"}).kind == lc.RETRY  # unhashable enum
+    rec = {f: None for f in lc.CONTRACT["reads"]["recovery"]["fields"]}
+    assert reply({**rec, "action": ["none"]}).read("recovery", {"item_key": "i"}).kind == lc.RETRY
+    c = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                     transport=lambda *a: (200, b'{"result":{"state":["x"],"authorizationIssued":true}}'))
+    assert c.command("mark_sending", {"attempt_key": "a", "command_id": "c", "payload_b64": "e30="},
+                     execution_id="e").kind == lc.UNKNOWN
+
+
+def test_token_failure_is_an_explicit_preflight_outcome():
+    sent = []
+
+    def broken():
+        raise RuntimeError("IMDS unavailable")
+    c = LedgerClient("http://writer", account="a", environment="prod", token=broken,
+                     transport=lambda *a: sent.append(a) or (200, b'{"result":null}'))
+    o = c.command("stop")
+    assert o.kind == lc.UNAVAILABLE and o.code == "token_unavailable" and sent == []
+
+
+def test_refusal_codes_in_the_contract_match_the_ledger_source():
+    import ast
+    import inspect
+    import fal_capacity_ledger as L
+    codes = {"not_found"}
+    for n in ast.walk(ast.parse(inspect.getsource(L))):
+        if isinstance(n, ast.Call):
+            if getattr(n.func, "id", None) == "LedgerRefused" and n.args and isinstance(n.args[0], ast.Constant):
+                codes.add(n.args[0].value)
+            if isinstance(n.func, ast.Attribute) and n.func.attr == "_must" and len(n.args) == 2:
+                codes.add(n.args[1].value)
+    assert set(lc.CONTRACT["refusals"]["422"]) == codes
+
+
+# ---------------------------------------------------------------------------- collector bytes
+def test_collector_splits_by_bytes_in_order_and_halts_on_an_unfittable_row():
+    rows = [{"k": i, "pad": "x" * 60_000} for i in range(10)]
+    split = ledger_collector.batches(rows, epoch=1)
+    assert [r["k"] for b in split for r in b] == list(range(10))               # order kept
+    assert all(ledger_collector._wire_bytes(1, b) <= ledger_collector.MAX_BATCH_BYTES for b in split)
+    assert len(split) > 1 and all(len(b) <= 20 for b in split)
+    sent = []
+    c = LedgerClient("http://writer", account="a", environment="prod", token=lambda: "t",
+                     transport=lambda *a: sent.append(a) or (200, b'{"result":{"recorded":1,"faults":[]}}'))
+    with pytest.raises(ledger_collector.CollectorHalt) as e:
+        ledger_collector.publish(c, 1, [{"k": 0}, {"k": 1, "pad": "x" * 300_000}])
+    assert e.value.code == "row_too_large" and sent == []                     # nothing sent at all

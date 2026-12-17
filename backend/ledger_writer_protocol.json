@@ -414,6 +414,42 @@
   }
  },
  "protocol": 1,
+ "readRequired": {
+  "anomaly": [
+   "RowKey",
+   "resolved"
+  ],
+  "approval": [
+   "RowKey",
+   "cutoff",
+   "lane",
+   "maxChargeNano",
+   "project",
+   "state"
+  ],
+  "attempt": [
+   "RowKey",
+   "createdAt",
+   "item",
+   "lane",
+   "state"
+  ],
+  "item": [
+   "RowKey",
+   "approval",
+   "appliedDebitNano",
+   "conflict",
+   "endpoint",
+   "holdNano",
+   "lane",
+   "logicalShotId",
+   "maxChargeNano",
+   "requests",
+   "sent",
+   "shape",
+   "state"
+  ]
+ },
  "reads": {
   "account": {
    "fields": [
@@ -537,6 +573,85 @@
   "settlement",
   "wait"
  ],
+ "refusals": {
+  "400": [
+   "bad_request"
+  ],
+  "401": [
+   "unauthenticated"
+  ],
+  "403": [
+   "forbidden"
+  ],
+  "404": [
+   "unknown_command",
+   "unknown_read"
+  ],
+  "413": [
+   "too_large"
+  ],
+  "421": [
+   "wrong_ledger"
+  ],
+  "422": [
+   "account_missing",
+   "admission_stopped",
+   "anomaly_missing",
+   "anomaly_resolved",
+   "approval_exists",
+   "approval_missing",
+   "attempt_missing",
+   "attempt_not_created",
+   "attempt_not_sending",
+   "attempt_open",
+   "attempt_owner_mismatch",
+   "balance_not_corroborated",
+   "baseline_already_set",
+   "batch_too_large",
+   "bill_anomaly_unresolved",
+   "command_not_issued",
+   "command_owner_mismatch",
+   "command_payload_mismatch",
+   "confirm_mismatch",
+   "conflict_not_closable",
+   "conflict_unresolved",
+   "cutoff_passed",
+   "cutover_missing",
+   "cutover_recorded",
+   "epoch_stale",
+   "evidence_batch_size",
+   "evidence_invalid",
+   "insufficient_capacity",
+   "invalid_amount",
+   "invalid_request",
+   "item_missing",
+   "item_not_admitted",
+   "job_still_running",
+   "lane_busy",
+   "lane_inflight",
+   "lane_missing",
+   "lane_not_held",
+   "lane_still_held",
+   "legacy_exposure_unknown",
+   "not_found",
+   "not_quiet",
+   "not_ready",
+   "not_sweepable",
+   "original_lease_current",
+   "own_attempt",
+   "owner_required",
+   "owner_token_stale",
+   "owner_token_used",
+   "payload_bytes_required",
+   "price_invalid",
+   "price_unavailable",
+   "role_denied",
+   "shape_not_allowed",
+   "shot_already_sent",
+   "stopped",
+   "work_open"
+  ]
+ },
  "results": {
   "abandon_attempt": [
    "state"

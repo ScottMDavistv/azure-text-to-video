@@ -28,7 +28,9 @@ CONTRACT = json.load(open(_CONTRACT_PATH))
 COMMANDS = CONTRACT["commands"]
 LIMITS = CONTRACT["limits"]
 LANES = ("one-clip", "long-video")
-REFUSAL_STATUSES = {400, 401, 403, 404, 413, 421, 422}
+REFUSALS = {int(k): frozenset(v) for k, v in CONTRACT["refusals"].items()}
+MAX_RESPONSE_BYTES = 1024 * 1024
+TOO_LARGE = object()
 REQUEST_TIMEOUT_SECONDS = 10.0
 
 COMMITTED, REFUSED, RETRY, UNAVAILABLE, UNKNOWN = "committed", "refused", "retry", "unavailable", "unknown"
@@ -46,6 +48,35 @@ class Outcome:
     @property
     def committed(self):
         return self.kind == COMMITTED
+
+
+class _Duplicate(ValueError):
+    pass
+
+
+def _strict_loads(raw):
+    """JSON with duplicate keys refused anywhere; None for anything unparseable."""
+    def pairs(items):
+        out = {}
+        for k, v in items:
+            if k in out:
+                raise _Duplicate(k)
+            out[k] = v
+        return out
+    try:
+        return json.loads(raw, object_pairs_hook=pairs)
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def _total(validator):
+    """Validators are total over any decoded JSON: a wrong type is False, never an exception."""
+    def check(value):
+        try:
+            return validator(value) is True
+        except Exception:
+            return False
+    return check
 
 
 class ContractError(ValueError):
@@ -160,13 +191,20 @@ def _read_shape(kind, r):
     fields = CONTRACT["reads"][kind]["fields"]
     if type(r) is not dict or not set(r) <= set(fields):
         return False
+    if not set(CONTRACT.get("readRequired", {}).get(kind, ())) <= set(r):
+        return False
     if kind in ("account", "recovery") and set(r) != set(fields):
         return False
     for field, wire in CONTRACT["wireTypes"].get(kind, {}).items():
         if field in r and not (r[field] is None and field == "cutover") and type(r[field]) is not _WIRE[wire]:
             return False
-    if kind == "recovery" and r["action"] not in CONTRACT["recoveryActions"]:
+    if kind == "recovery" and (type(r["action"]) is not str or r["action"] not in CONTRACT["recoveryActions"]):
         return False
+    if kind == "attempt" and (type(r["state"]) is not str or r["state"] not in ATTEMPT_STATES):
+        return False
+    for key in ("RowKey", "state", "lane", "item"):
+        if key in r and type(r[key]) is not str:
+            return False
     return True
 
 
@@ -182,9 +220,15 @@ def requests_transport(session=None):
     s.mount("https://", adapter)
 
     def send(method, url, headers, body, timeout):
-        r = s.request(method, url, headers=headers, data=body, timeout=timeout, allow_redirects=False)
+        r = s.request(method, url, headers=headers, data=body, timeout=timeout, allow_redirects=False,
+                      stream=True)
         try:
-            return r.status_code, r.content[:LIMITS["maxBodyBytes"] * 4]
+            out = bytearray()
+            for chunk in r.iter_content(16384):          # the cap is enforced while reading
+                out.extend(chunk)
+                if len(out) > MAX_RESPONSE_BYTES:
+                    return r.status_code, TOO_LARGE
+            return r.status_code, bytes(out)
         finally:
             r.close()
     return send
@@ -209,21 +253,30 @@ class LedgerClient:
     # .......................................................................... raw exchange
     def _exchange(self, path, payload, extra=None):
         body = json.dumps(payload, separators=(",", ":")).encode()
-        headers = {"Authorization": "Bearer " + self.token(), "Content-Type": "application/json",
+        if len(body) > LIMITS["maxBodyBytes"]:
+            raise ContractError("request body over the writer's limit")
+        try:
+            bearer = self.token()
+            if type(bearer) is not str or not bearer:
+                raise ValueError("token")
+        except Exception:
+            return "no_token", None                       # preflight: nothing was sent
+        headers = {"Authorization": "Bearer " + bearer, "Content-Type": "application/json",
                    "X-Ledger-Account": self.account, "X-Ledger-Environment": self.environment,
                    **(extra or {})}
         try:
             status, raw = self.transport("POST", self.base + path, headers, body, REQUEST_TIMEOUT_SECONDS)
         except Exception:
             return None, None
-        try:
-            parsed = json.loads(raw)
-        except (ValueError, TypeError, RecursionError):
-            parsed = None
-        return status, parsed
+        if raw is TOO_LARGE or not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_RESPONSE_BYTES:
+            return status, None
+        return status, _strict_loads(raw)
 
     @staticmethod
     def _classify(status, parsed, valid_result, mutation):
+        if status == "no_token":
+            return Outcome(UNAVAILABLE, code="token_unavailable")     # preflight: nothing sent
+        valid_result = _total(valid_result)
         if status == 200:
             if type(parsed) is dict and set(parsed) == {"result"} and valid_result(parsed["result"]):
                 return Outcome(COMMITTED, result=parsed["result"], status=200)
@@ -232,7 +285,7 @@ class LedgerClient:
         exact = type(code) is str and set(parsed) == {"code"}
         if status == 409 and parsed == {"code": "concurrent_update", "retry": True}:
             return Outcome(RETRY, code=code, status=409)
-        if exact and status in REFUSAL_STATUSES:
+        if exact and status in REFUSALS and code in REFUSALS[status]:
             return Outcome(REFUSED, code=code, status=status)
         if exact and status == 503 and code == "storage_unavailable":
             return Outcome(RETRY, code=code, status=503)

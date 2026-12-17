@@ -1,6 +1,8 @@
 """R184 step 3: the collector's publish path (protocol v1 §4 collector_start / publish_evidence).
 
-- Batches of at most MAX_EVIDENCE_ROWS (20), published strictly in order.
+- Batches of at most MAX_EVIDENCE_ROWS (20) rows AND at most MAX_BATCH_BYTES of serialized request
+  body (below the writer's 256 KiB limit), split in order; a single row that cannot fit halts
+  before anything is sent. Batches are published strictly in order.
 - A batch with any fault was rejected WHOLE (recorded 0) and latched both stops: the collector halts
   at that batch and never advances its generation or cursor past it.
 - An unknown outcome (timeout, 5xx, gateway error, malformed 200) is resolved by sending the SAME
@@ -9,9 +11,12 @@
 Returns how many rows the ledger acknowledged as newly recorded; this is progress, the ledger rows
 are the record.
 """
+import json
+
 from ledger_client import COMMITTED, LIMITS, REFUSED
 
 MAX_TRIES_PER_BATCH = 5
+MAX_BATCH_BYTES = LIMITS["maxBodyBytes"] - 4096          # headroom for the envelope and epoch digits
 
 
 class CollectorHalt(RuntimeError):
@@ -28,16 +33,33 @@ def start(client):
     return o.result["epoch"]
 
 
-def batches(rows, size=None):
+def _wire_bytes(epoch, rows):
+    return len(json.dumps({"epoch": epoch, "rows": rows}, separators=(",", ":")).encode())
+
+
+def batches(rows, size=None, epoch=0, max_bytes=None):
+    """Split in order by row count and by serialized bytes. A row that alone does not fit raises
+    CollectorHalt before any batch is sent."""
     size = size or LIMITS["maxEvidenceRows"]
+    max_bytes = max_bytes or MAX_BATCH_BYTES
     if not 1 <= size <= LIMITS["maxEvidenceRows"]:
         raise ValueError("batch size")
-    return [rows[i:i + size] for i in range(0, len(rows), size)]
+    out, cur = [], []
+    for index, row in enumerate(rows):
+        if _wire_bytes(epoch, [row]) > max_bytes:
+            raise CollectorHalt("evidence row too large for one request", batch_index=len(out), code="row_too_large")
+        if cur and (len(cur) == size or _wire_bytes(epoch, cur + [row]) > max_bytes):
+            out.append(cur)
+            cur = []
+        cur.append(row)
+    if cur:
+        out.append(cur)
+    return out
 
 
-def publish(client, epoch, rows, *, size=None):
+def publish(client, epoch, rows, *, size=None, max_bytes=None):
     recorded = 0
-    for index, batch in enumerate(batches(list(rows), size)):
+    for index, batch in enumerate(batches(list(rows), size, epoch, max_bytes)):   # all split before sending
         for _ in range(MAX_TRIES_PER_BATCH):
             o = client.command("publish_evidence", {"epoch": epoch, "rows": batch})
             if o.kind == COMMITTED:
