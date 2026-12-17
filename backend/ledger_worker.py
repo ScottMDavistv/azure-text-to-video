@@ -105,6 +105,7 @@ class Authorization:
 
 # ----------------------------------------------------------------------------- production transport
 WRITE_CHUNK_BYTES = 16384
+MAX_HEADER_BYTES = 65536                 # status line + header block, measured to the CRLFCRLF
 MAX_DNS_LOOKUPS = 4
 _DNS_SLOTS = threading.BoundedSemaphore(MAX_DNS_LOOKUPS)
 
@@ -161,8 +162,12 @@ class _DeadlineConnection(http.client.HTTPSConnection):
                 box["error"] = exc
             finally:
                 slots.release()                                 # only when the native lookup returns
-        t = threading.Thread(target=lookup, daemon=True)
-        t.start()
+        try:
+            t = threading.Thread(target=lookup, daemon=True)
+            t.start()
+        except Exception as exc:                                # no lookup is running: free its slot
+            slots.release()
+            raise NotStarted("dns thread") from exc
         t.join(max(0.0, self._remaining()))
         if t.is_alive():
             raise NotStarted("dns timed out")
@@ -289,10 +294,10 @@ def parse_head(raw):
     - framing: exactly one Content-Length of 1-9 digits and no Transfer-Encoding, or exactly one
       Transfer-Encoding equal to ``chunked`` (any case) and no Content-Length. Anything else -
       duplicates, both, a list, other codings, no framing - is refused."""
-    end = raw.find(b"\r\n\r\n")
+    end = raw.find(b"\r\n\r\n", 0, MAX_HEADER_BYTES + 4)
     if end < 0:
-        if len(raw) > 65536:
-            raise IncompleteResponse("header block too large")
+        if len(raw) > MAX_HEADER_BYTES:                     # no delimiter within the limit, even if one
+            raise IncompleteResponse("header block too large")   # arrives later in the same read
         return None
     head = raw[:end]
     if b"\n" in head.replace(b"\r\n", b"") or b"\r" in head.replace(b"\r\n", b""):

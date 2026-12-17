@@ -1144,3 +1144,29 @@ def test_stuck_dns_lookups_cannot_pile_up(monkeypatch):
         release.set()
         rx.close()
     assert rx.got == b""
+
+
+# ============================================================================ step-3f APPROVE WITH CHANGES (Lows)
+def test_the_header_limit_holds_when_the_delimiter_arrives_in_the_same_read():
+    from ledger_worker import IncompleteResponse, parse_head
+    big = b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 66_000 + b"\r\nContent-Length: 2\r\n\r\n{}"
+    with pytest.raises(IncompleteResponse):
+        parse_head(big)                                     # one read: over the limit, delimiter included
+    edge = b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 60_000 + b"\r\nContent-Length: 2\r\n\r\n{}"
+    assert parse_head(edge).status == 200                   # under the limit still parses
+
+
+def test_a_failed_resolver_thread_start_frees_its_slot(monkeypatch):
+    monkeypatch.setattr(ledger_worker, "_DNS_SLOTS", _threading.BoundedSemaphore(4))
+    real_start = _threading.Thread.start
+
+    def failing_start(self):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(_threading.Thread, "start", failing_start)
+    post = ledger_worker.fal_post_transport(host="127.0.0.1", port=9, tls=False)
+    for _ in range(4):
+        assert send_once(_auth(b'{"p":1}', 10), fal_key=lambda: FAL_KEY, post=post) == \
+            (NOT_SENT, "not_started:dns thread")
+    monkeypatch.setattr(_threading.Thread, "start", real_start)
+    monkeypatch.setattr(_socket, "getaddrinfo", lambda *a, **k: (_ for _ in ()).throw(OSError("nx")))
+    assert send_once(_auth(b'{"p":1}', 10), fal_key=lambda: FAL_KEY, post=post) == (NOT_SENT, "not_started:dns")
