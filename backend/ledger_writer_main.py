@@ -1,12 +1,15 @@
 """R184 step 2: ASGI entrypoint for ca-textvideo-ledger-writer (internal ingress only).
 
-All configuration is required and pinned; a missing value stops startup (fail closed):
-  LEDGER_TENANT_ID, LEDGER_AUDIENCE (api://<app id>), LEDGER_ROLE_OIDS (JSON {role: [oid]}),
-  LEDGER_OWNER_OIDS (JSON [oid]), LEDGER_STUDIO_CLIENT_ID, LEDGER_ACCOUNT_FP, LEDGER_ENVIRONMENT,
-  LEDGER_STORAGE_ACCOUNT, LEDGER_TABLE (LvLedgerF522 or LvLedgerS522), LEDGER_SHAPES (JSON specs),
-  LEDGER_ACCOUNT_AUDIENCES (JSON [{account, environment, audience}], one writer audience per
-  account, one-to-one; step-2b H1), LEDGER_TAG_SECRET (from a Key Vault secret reference), AZURE_CLIENT_ID (the writer's own
-  managed identity, the only Table Data Contributor on the ledger table).
+All configuration is required and pinned; a missing or inconsistent value stops startup:
+  LEDGER_TENANT_ID, LEDGER_AUDIENCE (api://<app id>; tokens are validated against the bare app
+  id GUID, as Entra v2 issues them), LEDGER_ROLE_OIDS (JSON {role: [oid]}), LEDGER_OWNER_OIDS
+  (JSON [oid]), LEDGER_STUDIO_CLIENT_ID, LEDGER_ACCOUNT_FP, LEDGER_ENVIRONMENT,
+  LEDGER_INVENTORY (JSON: the ONE deployment inventory every writer is generated from; see
+  ledger_writer_service.validate_inventory), LEDGER_SHAPES (JSON specs), LEDGER_TAG_SECRET (from
+  a Key Vault secret reference), AZURE_CLIENT_ID (this writer's own managed identity; must equal
+  its inventory entry's identity).
+Step-2c Medium: the storage account and table come from this writer's inventory entry, and the
+credential is that managed identity explicitly (no default credential chain).
 Run: uvicorn ledger_writer_main:app --host 0.0.0.0 --port 8080
 """
 
@@ -15,23 +18,26 @@ import json
 import os
 
 from azure.data.tables import TableServiceClient
+from azure.identity import ManagedIdentityCredential
 
 from fal_capacity_ledger import Ledger
 from ledger_writer_service import CachedJwks, WriterConfig, create_app
-from storage import get_credential
 
 
 def build_app():
     cfg = WriterConfig.from_env()
+    entry = cfg.entry
+    if os.environ["AZURE_CLIENT_ID"] != entry["identity"]:
+        raise RuntimeError("AZURE_CLIENT_ID is not this writer's inventory identity")
     table = TableServiceClient(
-        endpoint=f"https://{os.environ['LEDGER_STORAGE_ACCOUNT']}.table.core.windows.net",
-        credential=get_credential(),
+        endpoint=f"https://{entry['storageAccount']}.table.core.windows.net",
+        credential=ManagedIdentityCredential(client_id=entry["identity"]),
         # Stop budget (step-2b M1): each storage call is bounded; no hidden SDK retries
         # (ledger writes already pass retry_total=0; a failed read is 503, retried by the client)
         connection_timeout=2,
         read_timeout=3,
         retry_total=0,
-    ).get_table_client(os.environ["LEDGER_TABLE"])
+    ).get_table_client(entry["table"])
     secret = os.environ["LEDGER_TAG_SECRET"].encode()
     if len(secret) < 32:
         raise RuntimeError("LEDGER_TAG_SECRET must be at least 32 bytes")

@@ -39,7 +39,7 @@ class NowClock(base.Clock):
         self.t = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=62)
 
 
-def token(roles=None, *, oid=API_OID, scp=None, azp=None, aud=AUDIENCE, tid=TENANT, key=KEY, exp=600,
+def token(roles=None, *, oid=API_OID, scp=None, azp=None, aud=APP_ID, tid=TENANT, key=KEY, exp=600,
           uti=None, iat=None, iss_tid=None, kid="k1"):
     now = int(time.time()) if iat is None else iat
     claims = {"iss": f"https://login.microsoftonline.com/{iss_tid or tid}/v2.0", "aud": aud, "tid": tid, "oid": oid,
@@ -56,16 +56,21 @@ AUDIENCE_B = "api://" + APP_ID_B
 ACCOUNT_B = "acct-fp-2"
 
 
-def audiences():
-    """The pinned one-to-one account -> writer audience map (step-2b H1)."""
-    return [{"account": base.ACCOUNT, "environment": base.ENV, "audience": AUDIENCE},
-            {"account": ACCOUNT_B, "environment": base.ENV, "audience": AUDIENCE_B}]
+WRITER_ID_A, WRITER_ID_B = str(uuid.UUID(int=30)), str(uuid.UUID(int=31))
+
+
+def inventory():
+    """The one deployment inventory (step-2b H1 / step-2c): one writer per account."""
+    return [{"account": base.ACCOUNT, "environment": base.ENV, "audience": AUDIENCE, "identity": WRITER_ID_A,
+             "storageAccount": "stledger", "table": "LvLedgerS522", "synthetic": False},
+            {"account": ACCOUNT_B, "environment": base.ENV, "audience": AUDIENCE_B, "identity": WRITER_ID_B,
+             "storageAccount": "stledger", "table": "LvLedgerB522", "synthetic": False}]
 
 
 def WC(**kw):
     kw.setdefault("account", base.ACCOUNT)
     kw.setdefault("environment", base.ENV)
-    kw.setdefault("account_audiences", audiences())
+    kw.setdefault("inventory", inventory())
     return WriterConfig(**kw)
 
 
@@ -376,12 +381,19 @@ def test_entrypoint_fails_closed_without_configuration(monkeypatch):
 
 
 def test_config_rejects_unpinned_shapes_of_identity():
-    shared = [{"account": base.ACCOUNT, "environment": base.ENV, "audience": AUDIENCE},
-              {"account": ACCOUNT_B, "environment": base.ENV, "audience": AUDIENCE}]
+    inv = inventory()
+    shared = [inv[0], {**inv[1], "audience": AUDIENCE}]
     for bad in (dict(tenant="not-a-uuid"), dict(audience="https://x"), dict(role_oids={"Ledger.Root": [API_OID]}),
-                dict(account_audiences=shared),                       # two accounts, one audience
+                dict(inventory=shared),                               # two accounts, one audience
                 dict(audience=AUDIENCE_B),                            # another account's audience
-                dict(account_audiences=audiences()[1:]),              # own account not pinned
+                dict(inventory=inventory()[1:]),                      # own account not pinned
+                dict(inventory=[inv[0], {**inv[1], "identity": WRITER_ID_A}]),          # shared identity
+                dict(inventory=[inv[0], {**inv[1], "table": "LvLedgerS522"}]),          # shared table
+                # one real billing account in two environments: one balance, two ledgers
+                dict(inventory=[inv[0], {**inv[1], "account": base.ACCOUNT, "environment": "rehearsal"}]),
+                dict(inventory=[inv[0], {**inv[1], "synthetic": True}]),                # synthetic flag, real fp
+                dict(inventory=[inv[0], {**inv[1], "account": "synthetic-x"}]),         # synthetic fp, no flag
+                dict(inventory=[{**inv[0], "extra": 1}]), dict(inventory=[]),
                 dict(account=""), dict(environment="")):
         kw = dict(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
                   role_oids={ROLE_API: [API_OID]})
@@ -434,8 +446,8 @@ def test_one_owner_approval_cannot_be_replayed_on_another_account(svc, monkeypat
           "X-Ledger-Confirm": confirm_hash("approve", ACCOUNT_B, base.ENV, objects, values)}
     assert client2.post("/v1/commands/approve", headers=h2, json=body).status_code == 401
     # 3. tokens for B's audience but a confirmation for A: the hash binds the account
-    hb = {**ledger_hdr(w2), "Authorization": "Bearer " + token([ROLE_API], aud=AUDIENCE_B),
-          "X-Ledger-Owner-Token": token(None, oid=OWNER_OID, scp="Ledger.Owner", aud=AUDIENCE_B),
+    hb = {**ledger_hdr(w2), "Authorization": "Bearer " + token([ROLE_API], aud=APP_ID_B),
+          "X-Ledger-Owner-Token": token(None, oid=OWNER_OID, scp="Ledger.Owner", aud=APP_ID_B),
           "X-Ledger-Confirm": h["X-Ledger-Confirm"]}
     r = client2.post("/v1/commands/approve", headers=hb, json=body)
     assert r.status_code == 422 and r.json()["code"] == "confirm_mismatch"
@@ -606,11 +618,11 @@ def _writer_env(monkeypatch, **override):
     env = {"LEDGER_TENANT_ID": TENANT, "LEDGER_AUDIENCE": AUDIENCE,
            "LEDGER_ROLE_OIDS": json.dumps({ROLE_API: [API_OID]}), "LEDGER_OWNER_OIDS": json.dumps([OWNER_OID]),
            "LEDGER_STUDIO_CLIENT_ID": STUDIO, "LEDGER_ACCOUNT_FP": base.ACCOUNT, "LEDGER_ENVIRONMENT": base.ENV,
-           "LEDGER_ACCOUNT_AUDIENCES": json.dumps(audiences()), "LEDGER_STORAGE_ACCOUNT": "stledger",
-           "LEDGER_TABLE": "LvLedgerS522", "LEDGER_SHAPES": json.dumps(base.SPEC), "LEDGER_TAG_SECRET": "s" * 32}
+           "LEDGER_INVENTORY": json.dumps(inventory()), "AZURE_CLIENT_ID": WRITER_ID_A,
+           "LEDGER_SHAPES": json.dumps(base.SPEC), "LEDGER_TAG_SECRET": "s" * 32}
     env.update(override)
     for k in list(__import__("os").environ):
-        if k.startswith("LEDGER_"):
+        if k.startswith("LEDGER_") or k == "AZURE_CLIENT_ID":
             monkeypatch.delenv(k)
     for k, v in env.items():
         if v is not None:
@@ -625,9 +637,12 @@ def test_entrypoint_builds_the_real_table_client_and_serves_a_command(monkeypatc
     service_client = MagicMock()
     service_client.return_value.get_table_client.return_value = w.table
     monkeypatch.setattr(ledger_writer_main, "TableServiceClient", service_client)
-    monkeypatch.setattr(ledger_writer_main, "get_credential", lambda: "credential")
+    credential = MagicMock(return_value="mi-credential")
+    monkeypatch.setattr(ledger_writer_main, "ManagedIdentityCredential", credential)
     app = ledger_writer_main.build_app()
     service_client.return_value.get_table_client.assert_called_once_with("LvLedgerS522")
+    credential.assert_called_once_with(client_id=WRITER_ID_A)         # explicit identity, no chain
+    assert service_client.call_args.kwargs["credential"] == "mi-credential"
     kwargs = service_client.call_args.kwargs
     assert kwargs["endpoint"] == "https://stledger.table.core.windows.net"
     assert kwargs["connection_timeout"] == 2 and kwargs["read_timeout"] == 3 and kwargs["retry_total"] == 0
@@ -639,15 +654,27 @@ def test_entrypoint_builds_the_real_table_client_and_serves_a_command(monkeypatc
     assert r.status_code == 200 and w.acct()["dispatchStopped"] is True
 
 
-@pytest.mark.parametrize("missing", ["LEDGER_TABLE", "LEDGER_ACCOUNT_AUDIENCES", "LEDGER_ACCOUNT_FP"])
+@pytest.mark.parametrize("missing", ["LEDGER_INVENTORY", "AZURE_CLIENT_ID", "LEDGER_ACCOUNT_FP", "LEDGER_AUDIENCE"])
 def test_entrypoint_fails_closed_without_each_setting(monkeypatch, missing):
     import ledger_writer_main
     _writer_env(monkeypatch, **{missing: None})
     service_client = MagicMock()
     monkeypatch.setattr(ledger_writer_main, "TableServiceClient", service_client)
-    monkeypatch.setattr(ledger_writer_main, "get_credential", lambda: "credential")
+    monkeypatch.setattr(ledger_writer_main, "ManagedIdentityCredential", MagicMock())
     with pytest.raises(KeyError):
         ledger_writer_main.build_app()
+    service_client.assert_not_called()
+
+
+def test_entrypoint_refuses_an_identity_that_is_not_its_inventory_entry(monkeypatch):
+    import ledger_writer_main
+    _writer_env(monkeypatch, AZURE_CLIENT_ID=WRITER_ID_B)              # account B's identity
+    service_client = MagicMock()
+    monkeypatch.setattr(ledger_writer_main, "TableServiceClient", service_client)
+    monkeypatch.setattr(ledger_writer_main, "ManagedIdentityCredential", MagicMock())
+    with pytest.raises(RuntimeError):
+        ledger_writer_main.build_app()
+    service_client.assert_not_called()
 
 
 def test_stop_is_not_delayed_by_a_stalled_refresh_in_the_real_key_cache(svc):
@@ -825,3 +852,143 @@ def test_boundary_rejects_conflicting_content_lengths_and_receive_errors(svc):
             raise AssertionError("must not reach the app")
         anyio.run(Boundary(app), {"type": "http", "method": "POST", "path": "/", "headers": headers}, receive, send)
         assert sent[0]["status"] == 400 and b"secret-xyz" not in sent[1]["body"]
+
+
+# ============================================================================ step-2c review fixes (step 2d)
+def test_entra_v2_tokens_carry_the_app_id_guid_as_audience(svc):
+    """Step-2c High: v2 access tokens have aud = the API's application (client) ID GUID. App and
+    owner tokens in that documented form are accepted; the api:// resource URI as aud is not."""
+    w, client = svc
+    w.ledger.stop(w.api)
+    v = int(w.acct()["stopVersion"])
+    h = owner_hdr(w, "resume", ["account"], {"stopVersion": v})
+    for t in (h["Authorization"][7:], h["X-Ledger-Owner-Token"]):
+        assert jwt.decode(t, options={"verify_signature": False})["aud"] == APP_ID
+    assert cmd(client, "resume", h).status_code == 200
+    assert cmd(client, "stop", {"Authorization": "Bearer " + token([ROLE_API], aud=AUDIENCE)}).status_code == 401
+    w.ledger.stop(w.api)
+    h = owner_hdr(w, "resume", ["account"], {"stopVersion": int(w.acct()["stopVersion"])})
+    h["X-Ledger-Owner-Token"] = token(None, oid=OWNER_OID, scp="Ledger.Owner", aud=AUDIENCE)
+    assert cmd(client, "resume", h).status_code == 401
+
+
+def test_every_writer_reports_the_inventory_digest(svc, monkeypatch):
+    w, client = svc
+    w2, client2 = _second_writer(monkeypatch)
+    a, b = client.get("/healthz").json(), client2.get("/healthz").json()
+    assert a["inventory"] == b["inventory"] and len(a["inventory"]) == 64 and a["protocol"] == 1
+    other = inventory()
+    other[1] = {**other[1], "table": "LvLedgerC522"}                    # a drifted copy
+    cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+             role_oids={ROLE_API: [API_OID]}, inventory=other)
+    assert cfg.inventory_digest != a["inventory"]
+
+
+def test_stop_has_its_own_slots_under_control_saturation_conflicts_and_cold_keys(svc, monkeypatch):
+    """Step-2c Medium: Stop is not queued behind pause/cancel or ordinary work, is retried in the
+    writer on ETag conflicts, and commits with a cold signing-key cache."""
+    import threading
+    import time as _time
+    import anyio
+    from jwt.algorithms import RSAAlgorithm
+    import ledger_writer_service as service
+    w, client = svc
+    gate = threading.Event()
+    for name in ("cancel", "pause_admission"):
+        orig = getattr(w.ledger, name)
+        monkeypatch.setattr(w.ledger, name, lambda *a, _o=orig, **k: (gate.wait(10), _o(*a, **k))[1])
+    monkeypatch.setattr(service, "_capacity_view", lambda ledger: (gate.wait(10), {})[1])
+    jwk = json.loads(RSAAlgorithm.to_jwk(KEY.public_key()))
+    jwk.update(kid="k1", use="sig", alg="RS256")
+
+    def slow_loader(url):                       # cold cache: the first fetch takes 1 s
+        _time.sleep(1)
+        return {"keys": [jwk]}
+    cache = service.writer_key_cache(loader=slow_loader)
+    jwks = service.CachedJwks(f"https://login.microsoftonline.com/{TENANT}/discovery/v2.0/keys", cache=cache)
+    cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+             role_oids={ROLE_API: [API_OID]})
+    app = create_app(w.ledger, cfg, jwks)
+    conflicts = [2]
+
+    def conflict_twice(ops):                    # two competing commits land first
+        if conflicts[0] > 0:
+            conflicts[0] -= 1
+            w.table.before_batch = None
+            w.ledger._finish(w.ledger._begin(), [w.ledger._audit("competing", w.api)])
+            w.table.before_batch = conflict_twice
+    api = {**hdr(ROLE_API), **ledger_hdr(w)}
+
+    async def main():
+        async with _async_client(app) as ac:
+            async with anyio.create_task_group() as tg:
+                async def held(path, body):
+                    await ac.post(path, headers=api, json=body)
+                for _ in range(service.CONTROL_SLOTS + 2):
+                    tg.start_soon(held, "/v1/commands/cancel", {"approval_id": "none"})
+                    tg.start_soon(held, "/v1/commands/pause_admission", {})
+                for _ in range(service.GENERAL_SLOTS + 2):
+                    tg.start_soon(held, "/v1/read/account", {})
+                await anyio.sleep(1.5)          # cold key fetch done; every other pool is full
+                w.table.before_batch = conflict_twice
+                t0 = _time.monotonic()
+                with anyio.fail_after(3):
+                    r = await ac.post("/v1/commands/stop", headers=api, json={})
+                elapsed = _time.monotonic() - t0
+                w.table.before_batch = None
+                gate.set()
+            return r, elapsed
+    try:
+        r, elapsed = anyio.run(main)
+    finally:
+        gate.set()
+    assert r.status_code == 200 and w.acct()["dispatchStopped"] is True
+    assert conflicts[0] == 0 and elapsed < 3
+
+
+def test_stop_conflicts_beyond_the_retry_budget_are_409_and_unconfirmed(svc):
+    w, client = svc
+
+    def always(ops):
+        w.table.before_batch = None
+        w.ledger._finish(w.ledger._begin(), [w.ledger._audit("competing", w.api)])
+        w.table.before_batch = always
+    w.table.before_batch = always
+    r = cmd(client, "stop", hdr(ROLE_API))
+    w.table.before_batch = None
+    assert r.status_code == 409 and w.acct()["dispatchStopped"] is False   # unconfirmed: client re-reads
+
+
+def test_recovery_advice_matches_what_the_writer_accepts(svc):
+    """Step-2c Medium: an expired original execution is told to re-acquire the lane, never
+    offered a command the writer would refuse; following each advised action succeeds."""
+    w, client = svc
+    approve(w, client)
+    long_role = ROLE_DISPATCH["long-video"]
+    ex1 = lane(client)
+    att = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex1}).json()["result"]
+    w.clock.step(minutes=11)                                           # ex1's lease ends
+    stale = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex1}).json()["result"]
+    assert stale["ownExecution"] is True and stale["holdsLane"] is False
+    assert stale["action"] == "reacquire_lane" and stale["advisory"] is True
+    r = cmd(client, "abandon_attempt", hdr(long_role), {"attempt_key": att["attempt"], "execution_id": ex1})
+    assert r.status_code == 422                                        # what the advice avoided
+    ex2 = lane(client)
+    view = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex2}).json()["result"]
+    assert view["action"] == "abort_stale_unsent" and view["holdsLane"] is True
+    r = cmd(client, "abort_stale_unsent", hdr(long_role), {"attempt_key": att["attempt"], "execution_id": ex2})
+    assert r.status_code == 200
+    assert _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex2}).json()["result"]["action"] == "none"
+
+
+def test_protocol_document_covers_every_command_and_read():
+    """Step-2c Low: one versioned contract. Every routed command and read kind is specified."""
+    import os
+    from ledger_writer_service import COMMANDS, PROTOCOL_VERSION, READ_ROLES
+    path = os.path.join(os.path.dirname(__file__), "..", "LEDGER_WRITER_PROTOCOL.md")
+    text = open(path).read()
+    assert f"Protocol version: {PROTOCOL_VERSION}" in text
+    for name in COMMANDS:
+        assert f"### `{name}`" in text, name
+    for kind in READ_ROLES:
+        assert f"### read `{kind}`" in text, kind

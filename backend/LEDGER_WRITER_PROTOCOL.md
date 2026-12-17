@@ -1,0 +1,260 @@
+# Ledger writer protocol
+
+Protocol version: 1
+
+This document is the one client contract for the R184 ledger writer (`ledger_writer_service.py`). It **supersedes design v6 §6.2–6.4** wherever the two differ. In particular, command IDs exist only where listed here, and refusal statuses are the ones below. `GET /healthz` returns `{"ok": true, "protocol": 1, "inventory": "<sha256>"}`, and a client must refuse to run against any other protocol version.
+
+## 1. Transport, identity and addressing
+
+- Internal ingress only. Every route except `/healthz` is `POST` with a JSON object body of at most 256 KiB. Duplicate keys are refused anywhere, and there are no extra fields: each field must match its schema exactly.
+- **Required headers on every `/v1` call:**
+  - `Authorization: Bearer <Entra v2 app-only token>`:
+    - requested for the resource `api://<writer app id>`, which puts the bare app id GUID in `aud`;
+    - `iss` is `https://login.microsoftonline.com/<tenant>/v2.0`;
+    - exactly one `Ledger.*` role, no `scp`;
+    - the caller's `oid` must be pinned for that role.
+  - `X-Ledger-Account: <account fingerprint>` and `X-Ledger-Environment: <environment>`. These must equal this writer's inventory entry.
+- **Additional headers on owner commands:**
+  - `X-Ledger-Owner-Token`: the Admin's delegated v2 token for the same audience. Scope `Ledger.Owner`, `azp` the pinned Studio client, a `uti` claim, issued less than 5 minutes ago, single use.
+  - `X-Ledger-Confirm`: `sha256(canonical {a: account, c: command, e: environment, o: sorted object ids, v: values})` as lowercase hex (`fal_capacity_ledger.confirm_hash`).
+- One writer exists per inventory entry: one account, one environment, one audience, one managed identity, one table. A real billing account appears once in the inventory; rehearsal entries are `synthetic-` accounts. All writers report the same inventory digest on `/healthz`.
+- Every response carries `Cache-Control: no-store`. No response echoes a token, payload, prompt or exception text.
+
+## 2. Responses
+
+| Status | Body | Meaning | Client action |
+|---|---|---|---|
+| 200 | `{"result": ...}` | Committed (a command) or read | Use the result. For a mutation, this is the only receipt. |
+| 400 | `{"code":"bad_request"}` | Malformed request; nothing read or written | Fix the client. |
+| 401 | `{"code":"unauthenticated"}` | Token missing, invalid, expired, or for another audience | Get a new token. |
+| 403 | `{"code":"forbidden"}` | Wrong role, unpinned caller, or wrong owner client or scope | Configuration error. |
+| 404 | `{"code":"unknown_command"/"unknown_read"}` | Unknown route | Configuration error. |
+| 409 | `{"code":"concurrent_update","retry":true}` | ETag conflict; nothing committed | Retry the same request. |
+| 413 | `{"code":"too_large"}` | Body over the limit | Fix the client. |
+| 421 | `{"code":"wrong_ledger"}` | Request addressed to another account or environment | Configuration error. |
+| 422 | `{"code":"<refusal>"}` | The ledger refused; nothing committed **by this request** | See the per-command table. Never read it as "my earlier request committed". |
+| 500 | `{"code":"internal"}` | Unexpected | **Unknown outcome** for a mutation. |
+| 503 | `{"code":"outcome_unknown"}` | The write may or may not have committed | **Unknown outcome**: follow the command's read-back rule. |
+| 503 | `{"code":"storage_unavailable"}` | A read failed before any write was attempted | Retry the same request. |
+| 503 | `{"code":"identity_unavailable"}` | Signing keys unavailable; nothing decided | Retry later. |
+
+**Unknown outcome.** Any of these makes a mutation's outcome unknown:
+- a transport timeout;
+- a dropped connection;
+- a malformed or truncated 200;
+- a 500;
+- 503 `outcome_unknown`.
+
+An unknown outcome is resolved **only** by the command's read-back rule below. A later refusal such as 422 `attempt_not_sending` shows that the state has changed. It does not show which request changed it.
+
+## 3. Worker rules (step 3)
+
+- **Never auto-retry `mark_sending` after an unknown outcome.** Go straight to `read recovery`. If an authorization arrives late, discard it and never send. A state-only replay of `mark_sending` exists only once the original command row (`cmd:<command_id>`) has committed; resending the same `command_id` then returns state, never a second nonce.
+- **The send deadline runs from the first `mark_sending` request.** A worker takes `AUTH_TTL_SECONDS` (20 s) from the moment it sends the first `mark_sending` request, not from when the reply arrives. It is never restarted by an HTTP retry, and an authorization used after it is never sent.
+- **Exactly one POST per authorization.** The worker sends the exact authorized bytes to the authorized endpoint, with `X-Fal-No-Retry: 1` and the issued `X-Fal-Tags`, once, and then reports with `record_send_result`, `record_unknown` or `burn_authorization`.
+- **Recovery advice is advisory.** The recovery view tells the worker what the writer *should* accept now. The command's own 200 is the only receipt.
+- **Stop.** Only a 200 means Stop committed. Anything else means Stop is **unconfirmed**. The client retries `stop` (safe at any time) and confirms with `read account` (`dispatchStopped: true` and a `stopVersion` higher than before). An authorization that committed before Stop follows the existing rule: the send may happen once inside its TTL, and nothing is authorized after Stop commits.
+
+## 4. Commands
+
+Each entry gives:
+- **roles**: which callers may use the command;
+- **owner**: whether the owner headers are required;
+- **args**: the exact field set;
+- **result**: what a 200 returns;
+- **refusals**: the 422 codes the command can return, beyond the common ones. Every command can also refuse with:
+  - `role_denied` for the wrong role;
+  - `*_missing` for an unknown object;
+  - `lane_not_held` for an expired or other lease;
+  - `attempt_owner_mismatch` when the caller is not the creating execution, or the lease epoch differs;
+  - and, for owner commands, `owner_required`, `owner_token_stale`, `confirm_mismatch` or `owner_token_used`;
+- **unknown outcome**: what to do when the result never arrives.
+
+Types:
+- `str`: 1–200 characters.
+- `nano`: an integer from 0 to 2^63−1.
+- `lane`: `one-clip` or `long-video`.
+- `execution_id`: the ID returned by `acquire_lane_lock`, 1–64 characters.
+
+### `stop`
+- roles: Api. owner: no. args: `{}`.
+- result: `null`. Latches admission and dispatch, and bumps `stopVersion`. ETag conflicts are retried inside the writer (5 attempts) before 409.
+- unknown outcome: retry `stop`, then confirm with `read account`.
+- Runs in its own reserved worker slots (2), separate from pause, cancel and ordinary requests.
+
+### `pause_admission`
+- roles: Api. owner: no. args: `{}`.
+- result: `null`. Latches admission only. Conflicts are retried inside the writer.
+- unknown outcome: retry, then confirm with `read account` (`admissionStopped`).
+
+### `cancel`
+- roles: Api. owner: no. args: `{approval_id: str}`.
+- result: `null`.
+- unknown outcome: retry (cancel is safety-increasing), then confirm with `read approval`.
+
+### `resume`
+- roles: Api. owner: **yes** (values `{stopVersion}`). args: `{}`.
+- refusals: `conflict_unresolved`, `bill_anomaly_unresolved`.
+- unknown outcome: do not retry; the owner token is spent. Read `account` and ask the Admin for a fresh confirmation if Resume is still needed.
+
+### `record_cutover`
+- roles: Api. owner: **yes**. args: `{legacy_exposure_nano: nano, inventory_digest: str, inventory_complete: bool}`.
+- refusals: `cutover_recorded`, `legacy_exposure_unknown`.
+- unknown outcome: read `account`; re-confirm only if the cutover is absent.
+
+### `quiet_period_start`
+- roles: Api. owner: **yes**. args: `{}`.
+- refusals: `baseline_already_set`, `cutover_missing`, `work_open`, `balance_not_corroborated`, `not_quiet`.
+- unknown outcome: read `account` (`baselineSet`).
+
+### `resolve_bill_anomaly`
+- roles: Api. owner: **yes**. args: `{row_key: str, amount_nano: nano}`.
+- refusals: `anomaly_resolved`, `invalid_amount`.
+- unknown outcome: read `account`; re-confirm only if the anomaly is still open.
+
+### `resolve_conflict`
+- roles: Api. owner: **yes**. args: `{item_key: str}`.
+- refusals: `conflict_not_closable`.
+- unknown outcome: read `item`.
+
+### `approve`
+- roles: Api. owner: **yes** (values: lane, project, cutoff, maxChargeNano, shots, freshRender).
+- args: `{approval_id: str, lane: lane, project: str, cutoff: str, shots: [ {logicalShotId: str, digest: str, shape: str} ×1..40 ], fresh_render?: [str]}`.
+- result: `{approvalId, maxChargeNano}`.
+- refusals: `invalid_request`, `shape_not_allowed`, `price_unavailable`, `price_invalid`, `not_ready`, `admission_stopped`, `approval_exists`, `insufficient_capacity`.
+- unknown outcome: read `approval`. If it exists, the approval committed; a retry would return `approval_exists`.
+
+### `reconcile_job`
+- roles: Api. owner: **yes**. args: `{approval_id: str, amounts: {str: nano} (at most 1000 entries)}`.
+- result: `{postedNano, exposureNano}`, or `{state: "reconciled"}` if the job was already reconciled.
+- refusals: `job_still_running`.
+- unknown outcome: read `approval` (`state: reconciled`).
+
+### `acquire_lane_lock`
+- roles: the lane's Dispatch role. owner: no. args: `{lane: lane}`.
+- result: `{executionId, epoch}`.
+- refusals: `lane_busy`, `lane_inflight`.
+- unknown outcome: **not replayable**. If the first call committed, a retry gets `lane_busy` until that lease ends (10 minutes). Do not assume a new execution ID was issued. Wait and retry.
+
+### `release_lane`
+- roles: Dispatch. owner: no. args: `{lane: lane, execution_id}`.
+- refusals: `lane_inflight`.
+- unknown outcome: retry. `lane_not_held` after an unknown outcome means the lease is no longer this execution's, whether released or expired. Treat the lane as released by this worker.
+
+### `create_intent`
+- roles: Dispatch. owner: no. args: `{item_key: str, execution_id}`.
+- result: `{attempt, sendCommandId, tag}`.
+- refusals: `stopped`, `item_not_admitted`, `cutoff_passed`, `attempt_open`, `shot_already_sent`, `insufficient_capacity`, `price_unavailable`.
+- unknown outcome: **not replayable**. Call `read recovery` for the item and follow `action`. The new attempt's `sendCommandId` and `tag` are not recoverable; that attempt is abandoned and a fresh intent is created.
+
+### `mark_sending`
+- roles: Dispatch. owner: no. args: `{attempt_key: str, command_id: str (the issued sendCommandId), payload_b64: base64 of the exact request bytes, execution_id}`.
+- result: the attempt state. Only the committing call returns `authorization: {attempt, executionId, nonce, ttlSeconds, endpoint, payloadDigest}`. A send that the ledger's own rules decline is a committed 200 with `state: aborted_unsent`, a `reason` and no authorization. The reasons are `dispatch_stopped`, `approval_inactive`, `cutoff_passed`, `lane_inflight`, `shot_already_sent`, `payload_mismatch`, a billing-spec reason, `not_ready`, `price_stale`, `price_changed` and `insufficient_capacity`.
+- refusals (422): `attempt_not_created`, `command_not_issued`, `command_owner_mismatch`, `command_payload_mismatch`, `payload_bytes_required`.
+- unknown outcome: **do not retry.** Go to `read recovery` and follow `action` (`abandon_attempt`: created → aborted_unsent, sending → burned). Any authorization that arrives late is discarded unsent.
+
+### `abandon_attempt`
+- roles: Dispatch (the creating execution, holding its lane at the same epoch). owner: no. args: `{attempt_key: str, execution_id}`.
+- result: `{state}`: `aborted_unsent`, `burned`, or the current state if the attempt is already settled.
+- unknown outcome: retry (idempotent; returns the settled state).
+
+### `burn_authorization`
+- roles: Dispatch (the creating execution). owner: no. args: `{attempt_key: str, execution_id}`.
+- refusals: `attempt_not_sending`.
+- unknown outcome: `read attempt` (own execution). `state: burned` means done. A refusal on retry is not a receipt.
+
+### `record_send_result`
+- roles: Dispatch (the creating execution). owner: no. args: `{attempt_key: str, request_id: str, execution_id}`.
+- refusals: `attempt_not_sending`.
+- unknown outcome: `read attempt` (own execution). Done only if `state: submitted` **and** `requestId` equals the provider request ID.
+
+### `record_unknown`
+- roles: Dispatch (the creating execution). owner: no. args: `{attempt_key: str, execution_id}`.
+- refusals: `attempt_not_sending`.
+- unknown outcome: `read attempt`. Done only if `state: unknown`.
+
+### `abort_stale_unsent`
+- roles: Dispatch (a **newer** execution holding the lane). owner: no. args: `{attempt_key: str, execution_id}`.
+- refusals: `attempt_not_created`, `own_attempt`, `original_lease_current`.
+- unknown outcome: `read recovery`. Done only if `attemptState` is `aborted_unsent` (`action: none`).
+
+### `expire_sending`
+- roles: Settle. owner: no. args: `{attempt_key: str}`.
+- refusals: `attempt_not_sending`, `lane_still_held`.
+- unknown outcome: `read attempt` (Settle). Done only if `state: unknown`.
+
+### `release_credited_holds`
+- roles: Settle. owner: no. args: `{request_id: str}`.
+- result: `{released, remaining}`.
+- unknown outcome: retry (idempotent; exact-key releases). The settlement tick's report (`repliedReleasedNano`, `replyLost`, `complete`, `remaining`) is progress, not a receipt.
+
+### `pending_release_work`
+- roles: Settle. owner: no. args: `{}`.
+- result: `[request_id]`.
+- unknown outcome: retry (read-only effect).
+
+### `sweep`
+- roles: Settle. owner: no. args: `{item_key: str}`.
+- result: `{releasedNano}`.
+- refusals: `not_sweepable`.
+- unknown outcome: `read item`. Done only if `state: released`.
+
+### `collector_start`
+- roles: Collect. owner: no. args: `{}`.
+- result: `{epoch}`.
+- unknown outcome: **not replayable**. The lost reply may have started a new epoch. Call `collector_start` again and use the epoch it returns. A stale epoch is refused (`epoch_stale`), so no evidence is skipped or applied twice.
+
+### `publish_evidence`
+- roles: Collect. owner: no. args: `{epoch: nano, rows: [object ×1..MAX_EVIDENCE_ROWS]}`. Each row is validated by the ledger against `EVIDENCE_SCHEMA`.
+- result: `{recorded, faults}`. A row listed in `faults` was **not** published.
+- refusals: `epoch_stale`, `evidence_batch_size`, `evidence_invalid`.
+- unknown outcome: retry the same batch (evidence keys are create-only, and an exact replay is skipped). Never skip a generation.
+
+## 5. Reads
+
+Reads are role-scoped before any lookup. A row the caller may not see answers exactly like a missing row (422 `not_found`).
+
+### read `account`
+- roles: Api, Settle. body: `{}`.
+- result: `{capacityNano, baselineSet, ready, postedNano, exposureNano, unmatchedNano, reserveNano, admissionStopped, dispatchStopped, stopVersion, collectorEpoch}`.
+
+### read `approval`
+- roles: Api, Settle, and the approval lane's Dispatch role. body: `{key: str}`.
+- result: `{RowKey, lane, project, cutoff, state, maxChargeNano}`.
+
+### read `item`
+- roles: Api, Settle, and the item lane's Dispatch role. body: `{key: str}`.
+- result: `{RowKey, approval, lane, logicalShotId, shape, endpoint, state, sent, maxChargeNano, holdNano, appliedDebitNano, requests, conflict, conflictVersion}`.
+
+### read `attempt`
+- roles: Api and Settle send `{key}`. Dispatch sends `{key, execution_id}`, and only for its own oid, execution and lane.
+- result: `{RowKey, item, lane, state, createdAt, sendingAt, requestId, reason}`. Never a nonce, command ID or tag.
+
+### read `recovery`
+- roles: Api and Settle send `{item_key}`. The item lane's Dispatch role sends `{item_key, execution_id}`.
+- result: `{item, itemState, sent, attempts, activeAttempt, attemptState, ownExecution, holdsLane, action, advisory: true}`. Never a nonce, command ID, tag or execution ID.
+
+`action` is advisory:
+
+| Active attempt | Caller | action |
+|---|---|---|
+| none, or aborted_unsent | any | `none` |
+| created or sending | the creating execution, still holding its lane at the same epoch | `abandon_attempt` |
+| created or sending | the creating execution, lease ended | `reacquire_lane` (then read again as the new execution) |
+| created | a newer execution holding the lane | `abort_stale_unsent` |
+| created | anyone else | `wait` |
+| sending (another execution), submitted, unknown, burned | — | `settlement` (never a resend) |
+
+## 6. Stop latency objective
+
+This is an objective, measured offline, not a guarantee.
+- **Slots:** Stop runs in 2 reserved slots that pause, cancel and ordinary requests cannot occupy.
+- **Signing keys:** a cached key is served without a lock. A cold or expired key set waits at most 3 s for the refresh lock, and the fetch has a 5 s deadline; past either, the writer fails closed with 503.
+- **Storage:** each call is bounded at 2 s connect / 3 s read, with no SDK retries. Stop makes one read and one transaction.
+- **Conflicts:** an ETag conflict is retried inside the writer up to 5 times, and is a 409 after that.
+- **Measured offline:** Stop committed in under 3 s with:
+  - every other pool full;
+  - a cold key cache (1 s fetch);
+  - two competing commits ahead of it.
+- **Live measurement:** the step 5 rehearsal measures the live figure.
+- **Not a bound:** socket timeouts do not bound the whole credential, storage and contention path end to end. The client rule in §3 decides: no 200 means Stop is unconfirmed, so retry and confirm.

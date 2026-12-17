@@ -41,6 +41,7 @@ Step-2a review fixes (step 2b):
 
 import base64
 from datetime import datetime, timezone
+import hashlib
 import hmac
 import json
 import os
@@ -58,7 +59,7 @@ from fastapi.responses import JSONResponse
 import threading
 
 from fal_capacity_ledger import (
-    ABORTED, CREATED, SENDING, LANES, MAX_EVIDENCE_ROWS, MAX_SHOTS, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, Caller, Ledger,
+    ABORTED, CREATED, SENDING, LANES, MAX_EVIDENCE_ROWS, _utc, MAX_SHOTS, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, Caller, Ledger,
     LedgerAmbiguous, LedgerConflict, LedgerRefused, OwnerToken, _capacity_view,
 )
 
@@ -67,8 +68,12 @@ MAX_TOKEN = 8192
 MAX_STR = 200
 MAX_NANO = 2 ** 63 - 1
 MAX_AMOUNTS = 1000
-CONTROL_COMMANDS = frozenset({"stop", "pause_admission", "cancel"})
-CONTROL_SLOTS, GENERAL_SLOTS = 4, 16
+PROTOCOL_VERSION = 1                     # LEDGER_WRITER_PROTOCOL.md
+STOP_COMMANDS = frozenset({"stop"})
+CONTROL_COMMANDS = frozenset({"pause_admission", "cancel"})
+STOP_SLOTS, CONTROL_SLOTS, GENERAL_SLOTS = 2, 4, 16
+LATCH_CONFLICT_RETRIES = 5               # stop / pause latch: retried in the writer on an ETag conflict
+SYNTHETIC_PREFIX = "synthetic-"
 OWNER_SCOPE = "Ledger.Owner"
 ALL_ROLES = (ROLE_API, ROLE_SETTLE, ROLE_COLLECT) + tuple(ROLE_DISPATCH.values())
 DISPATCH_ROLES = tuple(ROLE_DISPATCH.values())
@@ -153,25 +158,74 @@ class CachedJwks:
 
 
 # ----------------------------------------------------------------------------- configuration
+def _guid(v):
+    return isinstance(v, str) and str(UUID(v)) == v
+
+
+def _api_uri(v):
+    return isinstance(v, str) and v.startswith("api://") and _guid(v[6:])
+
+
+INVENTORY_KEYS = {"account", "environment", "audience", "identity", "storageAccount", "table", "synthetic"}
+
+
+def validate_inventory(inventory):
+    """Step-2c Medium: ONE deployment inventory, the single source every writer is generated from.
+
+    Each entry binds a provider billing account fingerprint, an environment, the writer's token
+    audience (api://<app id>), its managed identity, and its storage account and table. Rules:
+    - every audience, identity and (storage account, table) appears once;
+    - a real billing account appears in exactly one entry, in one environment: one real balance
+      is never split across ledgers;
+    - rehearsal entries are synthetic: ``synthetic: true`` and an account that starts with
+      ``synthetic-``; a real fingerprint never carries that prefix.
+    Returns the canonical sha256 digest, which every writer reports on /healthz so a deployment
+    check can prove all writers run the same inventory."""
+    if not isinstance(inventory, list) or not inventory:
+        raise ValueError("inventory must be a non-empty list")
+    seen = {"audience": set(), "identity": set(), "table": set(), "pair": set(), "real": set()}
+    for e in inventory:
+        if not isinstance(e, dict) or set(e) != INVENTORY_KEYS:
+            raise ValueError("inventory entry fields")
+        if not (all(isinstance(e[k], str) and e[k] for k in INVENTORY_KEYS - {"synthetic"})
+                and type(e["synthetic"]) is bool and _api_uri(e["audience"]) and _guid(e["identity"])):
+            raise ValueError("inventory entry values")
+        if e["synthetic"] != e["account"].startswith(SYNTHETIC_PREFIX):
+            raise ValueError("synthetic entries, and only they, use a synthetic- account")
+        for key, value in (("audience", e["audience"]), ("identity", e["identity"]),
+                           ("table", (e["storageAccount"], e["table"])), ("pair", (e["account"], e["environment"]))):
+            if value in seen[key]:
+                raise ValueError(f"inventory: duplicate {key}")
+            seen[key].add(value)
+        if not e["synthetic"]:
+            if e["account"] in seen["real"]:
+                raise ValueError("a real billing account is mapped to more than one ledger")
+            seen["real"].add(e["account"])
+    canon = json.dumps(sorted(inventory, key=lambda e: (e["account"], e["environment"])),
+                       sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+
 class WriterConfig:
     """Pinned identity configuration. Every value is required; nothing defaults open.
 
-    Step-2b H1, an R184 identity invariant: every Fal account and environment has its own
-    writer, and every writer has its own token audience (its own app registration). The config
-    carries the complete account -> audience map; it must be one-to-one, and this writer's
-    audience must be the one mapped to its own account and environment. A token minted for
-    another account's writer therefore fails the audience check here (401)."""
+    Step-2b H1 / step-2c: every Fal account and environment has its own writer with its own token
+    audience, identity and table, all taken from one validated deployment inventory. This writer
+    is the inventory entry for its (account, environment), and its audience must be that entry's.
+
+    Step-2c High: Entra v2 access tokens carry the API's application (client) ID GUID as ``aud``.
+    ``audience`` is the resource URI clients request tokens for (api://<app id>); the JWT
+    audience validated is ``token_audience``, the bare GUID."""
 
     def __init__(self, *, tenant, audience, role_oids, owner_oids, studio_client_id,
-                 account, environment, account_audiences):
-        if str(UUID(tenant)) != tenant:
+                 account, environment, inventory):
+        if not _guid(tenant):
             raise ValueError("tenant must be a canonical UUID")
-        if not (isinstance(audience, str) and audience.startswith("api://")
-                and str(UUID(audience[6:])) == audience[6:]):
+        if not _api_uri(audience):
             raise ValueError("audience must be api://<application id>")
         if set(role_oids) - set(ALL_ROLES):
             raise ValueError("unknown role in role_oids")
-        self.tenant, self.audience = tenant, audience
+        self.tenant, self.audience, self.token_audience = tenant, audience, audience[6:]
         self.issuer = f"https://login.microsoftonline.com/{tenant}/v2.0"
         self.jwks_url = f"https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys"
         self.role_oids = {r: frozenset(str(UUID(o)) for o in oids) for r, oids in role_oids.items()}
@@ -179,20 +233,11 @@ class WriterConfig:
         self.studio_client_id = str(UUID(studio_client_id))
         if not (isinstance(account, str) and account and isinstance(environment, str) and environment):
             raise ValueError("account and environment are required")
-        pairs, auds = set(), set()
-        for entry in account_audiences:
-            if set(entry) != {"account", "environment", "audience"}:
-                raise ValueError("account_audiences entries need account, environment, audience")
-            pair, aud = (entry["account"], entry["environment"]), entry["audience"]
-            if pair in pairs or aud in auds:
-                raise ValueError("each account/environment needs its own writer audience")
-            pairs.add(pair)
-            auds.add(aud)
-        mine = [e["audience"] for e in account_audiences
-                if (e["account"], e["environment"]) == (account, environment)]
-        if mine != [audience]:
+        self.inventory_digest = validate_inventory(inventory)
+        mine = [e for e in inventory if (e["account"], e["environment"]) == (account, environment)]
+        if len(mine) != 1 or mine[0]["audience"] != audience:
             raise ValueError("this writer's audience is not the one pinned to its account")
-        self.account, self.environment = account, environment
+        self.account, self.environment, self.entry = account, environment, dict(mine[0])
 
     @classmethod
     def from_env(cls):
@@ -201,7 +246,7 @@ class WriterConfig:
                    owner_oids=json.loads(os.environ["LEDGER_OWNER_OIDS"]),
                    studio_client_id=os.environ["LEDGER_STUDIO_CLIENT_ID"],
                    account=os.environ["LEDGER_ACCOUNT_FP"], environment=os.environ["LEDGER_ENVIRONMENT"],
-                   account_audiences=json.loads(os.environ["LEDGER_ACCOUNT_AUDIENCES"]))
+                   inventory=json.loads(os.environ["LEDGER_INVENTORY"]))
 
 
 # ----------------------------------------------------------------------------- tokens
@@ -213,7 +258,7 @@ def _decode(token, cfg, jwks_client):
         if header.get("alg") != "RS256" or not isinstance(header.get("kid"), str):
             raise jwt.InvalidTokenError("header")
         key = jwks_client.get_signing_key_from_jwt(token).key
-        claims = jwt.decode(token, key, algorithms=["RS256"], issuer=cfg.issuer, audience=cfg.audience,
+        claims = jwt.decode(token, key, algorithms=["RS256"], issuer=cfg.issuer, audience=cfg.token_audience,
                             options={"require": ["exp", "iat", "iss", "aud", "tid", "oid"]}, leeway=30)
     except (jwt.PyJWTError, ValueError, TypeError, AttributeError) as exc:
         raise IdentityError("token") from exc
@@ -473,7 +518,8 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
         import asyncio
         per_loop = limiters.setdefault(asyncio.get_running_loop(), {})
         if kind not in per_loop:
-            per_loop[kind] = anyio.CapacityLimiter(CONTROL_SLOTS if kind == "control" else GENERAL_SLOTS)
+            per_loop[kind] = anyio.CapacityLimiter(
+                {"stop": STOP_SLOTS, "control": CONTROL_SLOTS}.get(kind, GENERAL_SLOTS))
         return per_loop[kind]
 
     def reply(status, body):
@@ -525,7 +571,7 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
 
     @app.get("/healthz")
     def healthz():
-        return reply(200, {"ok": True})
+        return reply(200, {"ok": True, "protocol": PROTOCOL_VERSION, "inventory": cfg.inventory_digest})
 
     @app.post("/v1/commands/{name}")
     async def command(name: str, request: Request):
@@ -546,10 +592,13 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
                 token = owner_token(request.headers.get("x-ledger-owner-token"),
                                     request.headers.get("x-ledger-confirm"), cfg, jwks_client)
                 result = call(caller, token, **args)
+            elif name in ("stop", "pause_admission"):
+                result = _latch(call, caller)
             else:
                 result = call(caller, **args)
             return reply(200, {"result": result})
-        return await off_loop("control" if name in CONTROL_COMMANDS else "general", run)
+        kind = "stop" if name in STOP_COMMANDS else "control" if name in CONTROL_COMMANDS else "general"
+        return await off_loop(kind, run)
 
     @app.post("/v1/read/{kind}")
     async def read(kind: str, request: Request):
@@ -602,7 +651,8 @@ def _recovery(ledger, caller, body, dispatch):
         raise LedgerRefused("not_found")
     out = {"item": key, "itemState": item["state"], "sent": item.get("sent") is True,
            "attempts": int(item.get("attempts", 0)), "activeAttempt": item.get("activeAttempt") or None,
-           "attemptState": None, "ownExecution": False, "action": "none"}
+           "attemptState": None, "ownExecution": False, "holdsLane": False, "action": "none",
+           "advisory": True}
     if not out["activeAttempt"]:
         return out
     att = ledger._get(out["activeAttempt"])
@@ -611,11 +661,17 @@ def _recovery(ledger, caller, body, dispatch):
     lane = ledger._get("lane:" + item["lane"]) or {}
     own = (dispatch and att.get("callerOid") == caller.oid
            and hmac.compare_digest(str(att.get("executionId", "")).encode(), str(execution_id).encode()))
-    holds_lane = (dispatch and lane.get("holderOid") == caller.oid
-                  and hmac.compare_digest(str(lane.get("executionId", "")).encode(), str(execution_id).encode()))
-    out["attemptState"], out["ownExecution"] = att["state"], bool(own)
-    if att["state"] in (CREATED, SENDING) and own:
-        out["action"] = "abandon_attempt"            # created -> aborted; sending -> burned, never re-sent
+    holds_lane = bool(dispatch and lane.get("holderOid") == caller.oid
+                      and hmac.compare_digest(str(lane.get("executionId", "")).encode(), str(execution_id).encode())
+                      and bool(lane.get("expiresAt")) and _utc(lane["expiresAt"]) > ledger.clock())
+    same_epoch = int(att.get("laneEpoch", -1)) == int(lane.get("epoch", -2))
+    out["attemptState"], out["ownExecution"], out["holdsLane"] = att["state"], bool(own), holds_lane
+    # Step-2c Medium: advice matches what the writer will accept now (the ledger's _own_attempt
+    # and _lane_held rules). It is advisory; the command's own reply is the only receipt.
+    if att["state"] in (CREATED, SENDING) and own and holds_lane and same_epoch:
+        out["action"] = "abandon_attempt"            # created -> aborted_unsent; sending -> burned
+    elif att["state"] in (CREATED, SENDING) and own:
+        out["action"] = "reacquire_lane"             # own lease ended: a new execution recovers
     elif att["state"] == CREATED:
         stale = int(att.get("laneEpoch", 0)) < int(lane.get("epoch", 0))
         out["action"] = "abort_stale_unsent" if (holds_lane and stale) else "wait"
@@ -626,6 +682,17 @@ def _recovery(ledger, caller, body, dispatch):
     else:
         out["action"] = "settlement"                 # submitted / unknown / burned: never resend
     return out
+
+
+def _latch(call, caller):
+    """Stop and pause only ever set a latch, so an ETag conflict (another command committed
+    first) is retried here rather than handed back to the client as 409."""
+    for attempt in range(LATCH_CONFLICT_RETRIES):
+        try:
+            return call(caller)
+        except LedgerConflict:
+            if attempt == LATCH_CONFLICT_RETRIES - 1:
+                raise
 
 
 def _visible(kind, row, caller, execution_id):
