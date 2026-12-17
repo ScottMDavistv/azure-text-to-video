@@ -51,6 +51,24 @@ def token(roles=None, *, oid=API_OID, scp=None, azp=None, aud=AUDIENCE, tid=TENA
     return jwt.encode(claims, key, algorithm="RS256", headers={"kid": kid})
 
 
+APP_ID_B = str(uuid.UUID(int=4))
+AUDIENCE_B = "api://" + APP_ID_B
+ACCOUNT_B = "acct-fp-2"
+
+
+def audiences():
+    """The pinned one-to-one account -> writer audience map (step-2b H1)."""
+    return [{"account": base.ACCOUNT, "environment": base.ENV, "audience": AUDIENCE},
+            {"account": ACCOUNT_B, "environment": base.ENV, "audience": AUDIENCE_B}]
+
+
+def WC(**kw):
+    kw.setdefault("account", base.ACCOUNT)
+    kw.setdefault("environment", base.ENV)
+    kw.setdefault("account_audiences", audiences())
+    return WriterConfig(**kw)
+
+
 @pytest.fixture
 def svc(monkeypatch):
     monkeypatch.setattr(base, "Clock", NowClock)
@@ -60,7 +78,7 @@ def svc(monkeypatch):
     w.ledger.owner_oids = frozenset({OWNER_OID})
     jwks = MagicMock()
     jwks.get_signing_key_from_jwt.return_value = MagicMock(key=KEY.public_key())
-    cfg = WriterConfig(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+    cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
                        role_oids={ROLE_API: [API_OID], ROLE_SETTLE: [SETTLE_OID], ROLE_COLLECT: [COLLECT_OID],
                                   ROLE_DISPATCH["long-video"]: [LONG_OID],
                                   ROLE_DISPATCH["one-clip"]: [ONECLIP_OID]})
@@ -340,7 +358,7 @@ def test_signing_key_outage_is_503_not_401(svc, monkeypatch):
         def get(self, url, kid):
             raise KeyDependencyError("down")
     jwks = CachedJwks("https://login.microsoftonline.com/x/discovery/v2.0/keys", cache=Down())
-    cfg = WriterConfig(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+    cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
                        role_oids={ROLE_API: [API_OID]})
     down = TestClient(create_app(w.ledger, cfg, jwks), headers=ledger_hdr(w))
     r = cmd(down, "stop", hdr(ROLE_API))
@@ -358,49 +376,80 @@ def test_entrypoint_fails_closed_without_configuration(monkeypatch):
 
 
 def test_config_rejects_unpinned_shapes_of_identity():
-    for bad in (dict(tenant="not-a-uuid"), dict(audience="https://x"), dict(role_oids={"Ledger.Root": [API_OID]})):
+    shared = [{"account": base.ACCOUNT, "environment": base.ENV, "audience": AUDIENCE},
+              {"account": ACCOUNT_B, "environment": base.ENV, "audience": AUDIENCE}]
+    for bad in (dict(tenant="not-a-uuid"), dict(audience="https://x"), dict(role_oids={"Ledger.Root": [API_OID]}),
+                dict(account_audiences=shared),                       # two accounts, one audience
+                dict(audience=AUDIENCE_B),                            # another account's audience
+                dict(account_audiences=audiences()[1:]),              # own account not pinned
+                dict(account=""), dict(environment="")):
         kw = dict(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
                   role_oids={ROLE_API: [API_OID]})
         kw.update(bad)
         with pytest.raises(ValueError):
-            WriterConfig(**kw)
+            WC(**kw)
 
 
 # ============================================================================ step-2a review fixes (step 2b)
-def _second_writer(w, account="acct-fp-2"):
-    """Another writer over its own table for a different Fal account, same identity pins."""
-    w2 = base.World(balance_usd=20)
-    w2.clock.t = datetime.now(timezone.utc).replace(microsecond=0)
-    w2.observe(20)
-    w2.ledger.account = account
+def _second_writer(monkeypatch, *, audience=AUDIENCE_B):
+    """Account B's own writer: its own ledger partition (a separate table, built for account B
+    from the start), its own audience, the same tenant, Studio client and identity pins."""
+    with monkeypatch.context() as m:
+        m.setattr(base, "ACCOUNT", ACCOUNT_B)
+        w2 = base.World(balance_usd=20)
+        w2.clock.t = datetime.now(timezone.utc).replace(microsecond=0)
+        w2.observe(20)
+    assert w2.ledger.account == ACCOUNT_B and w2.table is not None
     w2.ledger.owner_oids = frozenset({OWNER_OID})
     jwks = MagicMock()
     jwks.get_signing_key_from_jwt.return_value = MagicMock(key=KEY.public_key())
-    cfg = WriterConfig(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
-                       role_oids={ROLE_API: [API_OID], ROLE_DISPATCH["long-video"]: [LONG_OID]})
+    cfg = WC(tenant=TENANT, audience=audience, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+             role_oids={ROLE_API: [API_OID], ROLE_DISPATCH["long-video"]: [LONG_OID]},
+             account=ACCOUNT_B)
     return w2, TestClient(create_app(w2.ledger, cfg, jwks))
 
 
-def test_one_owner_approval_cannot_be_replayed_on_another_account(svc):
-    """Step-2a High: the identical signed request is refused by a writer for another account."""
+def test_one_owner_approval_cannot_be_replayed_on_another_account(svc, monkeypatch):
+    """Step-2a High / step-2b H1: neither the signed request nor its tokens work on account B."""
     w, client = svc
-    w2, client2 = _second_writer(w)
+    w2, client2 = _second_writer(monkeypatch)
     shots = w.shots(1)
     total = base.shot_bound_nano(15, "0.10", int(1.5 * base.USD))
     cutoff = (w.clock() + timedelta(days=1)).isoformat()
     values = {"lane": "long-video", "project": "p1", "cutoff": cutoff, "maxChargeNano": str(total),
               "shots": [[s["logicalShotId"], s["digest"], s["shape"], 15, base.SPEC_DIGEST] for s in shots],
               "freshRender": []}
-    h = {**owner_hdr(w, "approve", ["approval:a1", shots[0]["logicalShotId"]], values), **ledger_hdr(w)}
+    objects = ["approval:a1", shots[0]["logicalShotId"]]
+    h = {**owner_hdr(w, "approve", objects, values), **ledger_hdr(w)}
+    uti = jwt.decode(h["X-Ledger-Owner-Token"], options={"verify_signature": False})["uti"]
     body = {"approval_id": "a1", "lane": "long-video", "project": "p1", "cutoff": cutoff, "shots": shots}
+    utis = lambda: sorted(r["RowKey"] for r in w2.table.rows.values() if str(r.get("RowKey", "")).startswith("uti:"))
+    setup_utis = utis()                                      # the World's own setup owner tokens
     assert client.post("/v1/commands/approve", headers=h, json=body).status_code == 200
-    # 1. the unchanged request (still naming account 1) is refused before any ledger access
-    r = client2.post("/v1/commands/approve", headers=h, json=body)
-    assert r.status_code == 421 and r.json() == {"code": "wrong_ledger"}
-    # 2. even re-addressed to account 2, the Admin's confirmation was for account 1
-    r = client2.post("/v1/commands/approve", headers={**h, **ledger_hdr(w2)}, json=body)
+    assert w.ledger._get("uti:" + uti) is not None
+    # 1. the unchanged request: the tokens are for account A's audience -> 401 at B
+    assert client2.post("/v1/commands/approve", headers=h, json=body).status_code == 401
+    # 2. re-addressed to B with a RECOMPUTED confirmation, reusing both signed tokens -> still 401
+    h2 = {**h, **ledger_hdr(w2),
+          "X-Ledger-Confirm": confirm_hash("approve", ACCOUNT_B, base.ENV, objects, values)}
+    assert client2.post("/v1/commands/approve", headers=h2, json=body).status_code == 401
+    # 3. tokens for B's audience but a confirmation for A: the hash binds the account
+    hb = {**ledger_hdr(w2), "Authorization": "Bearer " + token([ROLE_API], aud=AUDIENCE_B),
+          "X-Ledger-Owner-Token": token(None, oid=OWNER_OID, scp="Ledger.Owner", aud=AUDIENCE_B),
+          "X-Ledger-Confirm": h["X-Ledger-Confirm"]}
+    r = client2.post("/v1/commands/approve", headers=hb, json=body)
     assert r.status_code == 422 and r.json()["code"] == "confirm_mismatch"
-    assert w2.ledger._get("approval:a1") is None and w2.ledger._get("uti:" + "x") is None
+    # nothing was written on B: no approval, no consumed owner token
+    assert w2.ledger._get("approval:a1") is None and w2.ledger._get("uti:" + uti) is None
+    assert utis() == setup_utis
+
+
+def test_writer_refuses_a_ledger_for_another_account(svc):
+    w, client = svc
+    cfg = WC(tenant=TENANT, audience=AUDIENCE_B, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+             role_oids={ROLE_API: [API_OID]}, account=ACCOUNT_B)
+    with pytest.raises(ValueError):
+        create_app(w.ledger, cfg, MagicMock())                  # config for B, ledger for A
 
 
 @pytest.mark.parametrize("extra", [
@@ -510,7 +559,7 @@ def test_stop_commits_while_ordinary_requests_are_stalled(svc, monkeypatch, stal
                 gate.wait(10)
             return MagicMock(key=KEY.public_key())
         jwks.get_signing_key_from_jwt.side_effect = keys
-        cfg = WriterConfig(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+        cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
                            role_oids={ROLE_API: [API_OID]})
         app = create_app(w.ledger, cfg, jwks)
         slow_headers = {"Authorization": "Bearer " + token([ROLE_API], kid="slow"), **ledger_hdr(w)}
@@ -550,3 +599,229 @@ def test_settlement_tick_halts_on_identity_failure():
     import ledger_settlement
     with pytest.raises(ledger_settlement.SettlementHalt):
         ledger_settlement.settlement_tick(lambda n, b: (503, {"code": "identity_unavailable"}))
+
+
+# ============================================================================ step-2b review fixes (step 2c)
+def _writer_env(monkeypatch, **override):
+    env = {"LEDGER_TENANT_ID": TENANT, "LEDGER_AUDIENCE": AUDIENCE,
+           "LEDGER_ROLE_OIDS": json.dumps({ROLE_API: [API_OID]}), "LEDGER_OWNER_OIDS": json.dumps([OWNER_OID]),
+           "LEDGER_STUDIO_CLIENT_ID": STUDIO, "LEDGER_ACCOUNT_FP": base.ACCOUNT, "LEDGER_ENVIRONMENT": base.ENV,
+           "LEDGER_ACCOUNT_AUDIENCES": json.dumps(audiences()), "LEDGER_STORAGE_ACCOUNT": "stledger",
+           "LEDGER_TABLE": "LvLedgerS522", "LEDGER_SHAPES": json.dumps(base.SPEC), "LEDGER_TAG_SECRET": "s" * 32}
+    env.update(override)
+    for k in list(__import__("os").environ):
+        if k.startswith("LEDGER_"):
+            monkeypatch.delenv(k)
+    for k, v in env.items():
+        if v is not None:
+            monkeypatch.setenv(k, v)
+
+
+def test_entrypoint_builds_the_real_table_client_and_serves_a_command(monkeypatch):
+    """Step-2b H2: the real build_app wires the configured table into the ledger."""
+    import ledger_writer_main
+    _writer_env(monkeypatch)
+    w = base.World(balance_usd=20)
+    service_client = MagicMock()
+    service_client.return_value.get_table_client.return_value = w.table
+    monkeypatch.setattr(ledger_writer_main, "TableServiceClient", service_client)
+    monkeypatch.setattr(ledger_writer_main, "get_credential", lambda: "credential")
+    app = ledger_writer_main.build_app()
+    service_client.return_value.get_table_client.assert_called_once_with("LvLedgerS522")
+    kwargs = service_client.call_args.kwargs
+    assert kwargs["endpoint"] == "https://stledger.table.core.windows.net"
+    assert kwargs["connection_timeout"] == 2 and kwargs["read_timeout"] == 3 and kwargs["retry_total"] == 0
+    # a command runs against that table through the real app (keys from a stub cache)
+    import ledger_writer_service as service
+    monkeypatch.setattr(service.CachedJwks, "get_signing_key_from_jwt",
+                        lambda self, t: MagicMock(key=KEY.public_key()))
+    r = TestClient(app, headers=ledger_hdr(w)).post("/v1/commands/stop", headers=hdr(ROLE_API), json={})
+    assert r.status_code == 200 and w.acct()["dispatchStopped"] is True
+
+
+@pytest.mark.parametrize("missing", ["LEDGER_TABLE", "LEDGER_ACCOUNT_AUDIENCES", "LEDGER_ACCOUNT_FP"])
+def test_entrypoint_fails_closed_without_each_setting(monkeypatch, missing):
+    import ledger_writer_main
+    _writer_env(monkeypatch, **{missing: None})
+    service_client = MagicMock()
+    monkeypatch.setattr(ledger_writer_main, "TableServiceClient", service_client)
+    monkeypatch.setattr(ledger_writer_main, "get_credential", lambda: "credential")
+    with pytest.raises(KeyError):
+        ledger_writer_main.build_app()
+
+
+def test_stop_is_not_delayed_by_a_stalled_refresh_in_the_real_key_cache(svc):
+    """Step-2b M1, with the production cache class: a refresh stalled on another key id
+    neither delays Stop (cached key, no lock) nor lets a request through unchecked."""
+    import threading
+    import anyio
+    from jwt.algorithms import RSAAlgorithm
+    from ledger_writer_service import CachedJwks, writer_key_cache
+    w, client = svc
+    jwk = json.loads(RSAAlgorithm.to_jwk(KEY.public_key()))
+    jwk.update(kid="k1", use="sig", alg="RS256")
+    gate, calls = threading.Event(), []
+    now = [1000.0]
+
+    def loader(url):
+        calls.append(url)
+        if len(calls) > 1:                      # every refresh after the first stalls
+            gate.wait(10)
+        return {"keys": [jwk]}
+    cache = writer_key_cache(loader=loader, clock=lambda: now[0])
+    url = f"https://login.microsoftonline.com/{TENANT}/discovery/v2.0/keys"
+    jwks = CachedJwks(url, cache=cache)
+    cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
+             role_oids={ROLE_API: [API_OID]})
+    app = create_app(w.ledger, cfg, jwks)
+    cache.get(url, "k1")                        # primed
+    now[0] += 31                                # past the refresh throttle, keys still valid
+    unknown = {"Authorization": "Bearer " + token([ROLE_API], kid="rotated"), **ledger_hdr(w)}
+
+    async def main():
+        async with _async_client(app) as ac:
+            async with anyio.create_task_group() as tg:
+                results = []
+
+                async def stalled():
+                    results.append(await ac.post("/v1/commands/pause_admission", headers=unknown, json={}))
+                tg.start_soon(stalled)          # holds the real refresh lock
+                await anyio.sleep(0.3)
+                assert cache.lock._lock.locked()
+                with anyio.fail_after(2):
+                    stop = await ac.post("/v1/commands/stop", headers={**hdr(ROLE_API), **ledger_hdr(w)}, json={})
+                gate.set()
+            return stop, results
+    try:
+        stop, results = anyio.run(main)
+    finally:
+        gate.set()
+    assert stop.status_code == 200 and w.acct()["dispatchStopped"] is True
+    assert results[0].status_code == 401            # the rotated, unknown key id is never accepted
+
+
+def test_a_caller_needing_a_refresh_waits_a_bounded_time_and_fails_closed(monkeypatch):
+    import threading
+    import time as _time
+    import ledger_writer_service as service
+    from project_signing_keys import KeyDependencyError
+    monkeypatch.setattr(service, "KEY_LOCK_WAIT_SECONDS", 0.3)
+    cache = service.writer_key_cache(loader=lambda url: {"keys": []})
+    cache.lock._lock.acquire()                     # a refresh that never finishes
+    try:
+        t0 = _time.monotonic()
+        with pytest.raises(KeyDependencyError):
+            cache.get("https://login.microsoftonline.com/x/discovery/v2.0/keys", "k1")
+        assert _time.monotonic() - t0 < 2
+    finally:
+        cache.lock._lock.release()
+
+
+def _recovery(client, role, body):
+    return client.post("/v1/read/recovery", headers=hdr(role), json=body)
+
+
+def test_recovery_view_after_a_lost_create_intent_reply(svc):
+    """Step-2b M2: a worker whose create_intent reply was lost learns the attempt and the one
+    command it may use; nothing sensitive is returned."""
+    w, client = svc
+    approve(w, client)
+    long_role = ROLE_DISPATCH["long-video"]
+    ex = lane(client)
+    before = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    assert before["activeAttempt"] is None and before["action"] == "none"
+    w.table.lose_ack_after = lambda ops: True      # create_intent commits, its reply is lost
+    r = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex})
+    assert r.status_code == 503 and r.json() == {"code": "outcome_unknown"}
+    w.table.lose_ack_after = None
+    view = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    assert view["activeAttempt"] and view["attemptState"] == "created" and view["ownExecution"] is True
+    assert view["action"] == "abandon_attempt"
+    text = json.dumps(view)
+    att = w.ledger._get(view["activeAttempt"])
+    for secret in (att["sendCommandId"], att["tagToken"], ex):
+        assert secret not in text
+    r = cmd(client, "abandon_attempt", hdr(long_role), {"attempt_key": view["activeAttempt"], "execution_id": ex})
+    assert r.status_code == 200 and r.json()["result"]["state"] == "aborted_unsent"
+    after = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    assert after["action"] == "none"
+    r = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex})
+    assert r.status_code == 200, r.text                # a fresh attempt may follow
+
+
+def test_recovery_view_for_a_replacement_execution(svc):
+    w, client = svc
+    approve(w, client)
+    long_role = ROLE_DISPATCH["long-video"]
+    ex1 = lane(client)
+    att = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex1}).json()["result"]
+    w.clock.step(minutes=11)                           # the first execution's lease ends
+    ex2 = lane(client)
+    view = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex2}).json()["result"]
+    assert view["ownExecution"] is False and view["action"] == "abort_stale_unsent"
+    assert view["activeAttempt"] == att["attempt"]
+    r = cmd(client, "abort_stale_unsent", hdr(long_role), {"attempt_key": att["attempt"], "execution_id": ex2})
+    assert r.status_code == 200, r.text
+    # the other lane and the collector see nothing
+    r = _recovery(client, ROLE_DISPATCH["one-clip"], {"item_key": "item:a1:000", "execution_id": ex2})
+    assert r.status_code == 422 and r.json() == {"code": "not_found"}
+    assert _recovery(client, ROLE_COLLECT, {"item_key": "item:a1:000"}).status_code == 403
+    assert _recovery(client, long_role, {"item_key": "item:a1:000"}).status_code == 400   # execution required
+
+
+def test_recovery_view_never_offers_a_resend_after_sending(svc):
+    w, client = svc
+    approve(w, client)
+    long_role = ROLE_DISPATCH["long-video"]
+    ex = lane(client)
+    intent = cmd(client, "create_intent", hdr(long_role), {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    body = {"attempt_key": intent["attempt"], "command_id": intent["sendCommandId"],
+            "payload_b64": base64.b64encode(base.P(0)).decode(), "execution_id": ex}
+    assert cmd(client, "mark_sending", hdr(long_role), body).status_code == 200
+    own = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": ex}).json()["result"]
+    assert own["attemptState"] == "sending" and own["action"] == "abandon_attempt"   # burns, never resends
+    other = _recovery(client, long_role, {"item_key": "item:a1:000", "execution_id": "other"}).json()["result"]
+    assert other["action"] == "settlement"
+    assert "nonce" not in json.dumps(own) and "authorization" not in json.dumps(own)
+
+
+@pytest.mark.parametrize("value", [b"9" * 5000, b"9" * 40, b"99999999999", b"12abc", b"-1"])
+def test_boundary_rejects_malformed_content_length_without_crashing(svc, value):
+    """Step-2b L1: header values are bounded before conversion; errors stay fixed and no-store."""
+    from ledger_writer_service import Boundary
+    w, client = svc
+    sent = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"{}", "more_body": False}
+
+    async def send(msg):
+        sent.append(msg)
+
+    async def app(scope, rcv, snd):
+        raise AssertionError("must not reach the app")
+    scope = {"type": "http", "method": "POST", "path": "/v1/commands/stop", "headers": [(b"content-length", value)]}
+    import anyio
+    anyio.run(Boundary(app), scope, receive, send)
+    start = sent[0]
+    assert start["status"] in (400, 413) and (b"cache-control", b"no-store") in start["headers"]
+
+
+def test_boundary_rejects_conflicting_content_lengths_and_receive_errors(svc):
+    from ledger_writer_service import Boundary
+    import anyio
+    for headers, rcv_error in (([(b"content-length", b"2"), (b"content-length", b"3")], False), ([], True)):
+        sent = []
+
+        async def receive():
+            if rcv_error:
+                raise RuntimeError("socket gone secret-xyz")
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+
+        async def send(msg):
+            sent.append(msg)
+
+        async def app(scope, rcv, snd):
+            raise AssertionError("must not reach the app")
+        anyio.run(Boundary(app), {"type": "http", "method": "POST", "path": "/", "headers": headers}, receive, send)
+        assert sent[0]["status"] == 400 and b"secret-xyz" not in sent[1]["body"]

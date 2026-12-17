@@ -55,8 +55,10 @@ import jwt
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+import threading
+
 from fal_capacity_ledger import (
-    LANES, MAX_EVIDENCE_ROWS, MAX_SHOTS, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, Caller, Ledger,
+    ABORTED, CREATED, SENDING, LANES, MAX_EVIDENCE_ROWS, MAX_SHOTS, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, Caller, Ledger,
     LedgerAmbiguous, LedgerConflict, LedgerRefused, OwnerToken, _capacity_view,
 )
 
@@ -93,14 +95,53 @@ class WrongLedger(Exception):
     """HTTP 421: the request names another account or environment; nothing is read or written."""
 
 
+KEY_LOCK_WAIT_SECONDS = 3
+
+
+class _TimedLock:
+    """A lock whose ``with`` gives up after a bound and fails closed (KeyDependencyError)."""
+
+    def __init__(self, wait):
+        self._lock, self.wait = threading.Lock(), wait
+
+    def __enter__(self):
+        from project_signing_keys import KeyDependencyError
+        if not self._lock.acquire(timeout=self.wait):
+            raise KeyDependencyError("Signing key refresh busy")
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+        return False
+
+
+def writer_key_cache(loader=None, clock=None):
+    """Step-2b M1: the repo's SigningKeyCache, with two changes for the writer:
+    - an unexpired cached key is served WITHOUT taking the refresh lock, so a stalled refresh
+      for another key id never delays Stop;
+    - a caller that does need a refresh waits for the lock at most KEY_LOCK_WAIT_SECONDS, then
+      fails closed (503 identity_unavailable). Unknown or expired keys are never accepted."""
+    import time
+    from project_signing_keys import SigningKeyCache, fetch_keys
+
+    class WriterKeyCache(SigningKeyCache):
+        def get(self, url, kid):
+            keys, expires, current, failed = self.keys, self.expires, self.url, self.failed
+            if current == url and not failed and self.clock() < expires and kid in keys:
+                return keys[kid]
+            return SigningKeyCache.get(self, url, kid)
+
+    cache = WriterKeyCache(loader=loader or fetch_keys, clock=clock or time.monotonic)
+    cache.lock = _TimedLock(KEY_LOCK_WAIT_SECONDS)
+    return cache
+
+
 class CachedJwks:
     """Adapter from the repo's hardened SigningKeyCache (project_signing_keys) to the
     get_signing_key_from_jwt interface. A key-fetch failure is 503, never 401 or a pass."""
 
     def __init__(self, url, cache=None):
-        # the writer's own cache instance: a refresh is bounded (5 s deadline, at most every 30 s)
-        from project_signing_keys import SigningKeyCache
-        self.url, self.cache = url, cache or SigningKeyCache()
+        self.url, self.cache = url, cache or writer_key_cache()
 
     def get_signing_key_from_jwt(self, token):
         from project_signing_keys import KeyDependencyError
@@ -113,9 +154,16 @@ class CachedJwks:
 
 # ----------------------------------------------------------------------------- configuration
 class WriterConfig:
-    """Pinned identity configuration. Every value is required; nothing defaults open."""
+    """Pinned identity configuration. Every value is required; nothing defaults open.
 
-    def __init__(self, *, tenant, audience, role_oids, owner_oids, studio_client_id):
+    Step-2b H1, an R184 identity invariant: every Fal account and environment has its own
+    writer, and every writer has its own token audience (its own app registration). The config
+    carries the complete account -> audience map; it must be one-to-one, and this writer's
+    audience must be the one mapped to its own account and environment. A token minted for
+    another account's writer therefore fails the audience check here (401)."""
+
+    def __init__(self, *, tenant, audience, role_oids, owner_oids, studio_client_id,
+                 account, environment, account_audiences):
         if str(UUID(tenant)) != tenant:
             raise ValueError("tenant must be a canonical UUID")
         if not (isinstance(audience, str) and audience.startswith("api://")
@@ -129,13 +177,31 @@ class WriterConfig:
         self.role_oids = {r: frozenset(str(UUID(o)) for o in oids) for r, oids in role_oids.items()}
         self.owner_oids = frozenset(str(UUID(o)) for o in owner_oids)
         self.studio_client_id = str(UUID(studio_client_id))
+        if not (isinstance(account, str) and account and isinstance(environment, str) and environment):
+            raise ValueError("account and environment are required")
+        pairs, auds = set(), set()
+        for entry in account_audiences:
+            if set(entry) != {"account", "environment", "audience"}:
+                raise ValueError("account_audiences entries need account, environment, audience")
+            pair, aud = (entry["account"], entry["environment"]), entry["audience"]
+            if pair in pairs or aud in auds:
+                raise ValueError("each account/environment needs its own writer audience")
+            pairs.add(pair)
+            auds.add(aud)
+        mine = [e["audience"] for e in account_audiences
+                if (e["account"], e["environment"]) == (account, environment)]
+        if mine != [audience]:
+            raise ValueError("this writer's audience is not the one pinned to its account")
+        self.account, self.environment = account, environment
 
     @classmethod
     def from_env(cls):
         return cls(tenant=os.environ["LEDGER_TENANT_ID"], audience=os.environ["LEDGER_AUDIENCE"],
                    role_oids=json.loads(os.environ["LEDGER_ROLE_OIDS"]),
                    owner_oids=json.loads(os.environ["LEDGER_OWNER_OIDS"]),
-                   studio_client_id=os.environ["LEDGER_STUDIO_CLIENT_ID"])
+                   studio_client_id=os.environ["LEDGER_STUDIO_CLIENT_ID"],
+                   account=os.environ["LEDGER_ACCOUNT_FP"], environment=os.environ["LEDGER_ENVIRONMENT"],
+                   account_audiences=json.loads(os.environ["LEDGER_ACCOUNT_AUDIENCES"]))
 
 
 # ----------------------------------------------------------------------------- tokens
@@ -321,6 +387,11 @@ def _fixed(status, code):
             {"type": "http.response.body", "body": body})
 
 
+class _Refuse(Exception):
+    def __init__(self, status, code):
+        self.status, self.code = status, code
+
+
 class Boundary:
     """Outermost ASGI layer: streaming body limit, no-store on every response, and a fixed,
     non-echoing body for any error the routes did not map."""
@@ -345,25 +416,15 @@ class Boundary:
             for msg in _fixed(status, code):
                 await send(msg)
 
-        for k, v in scope.get("headers", []):
-            if k.lower() == b"content-length":
-                if not v.isdigit():
-                    return await refuse(400, "bad_request")
-                if int(v) > self.max_body:
-                    return await refuse(413, "too_large")
-        chunks, size = [], 0
-        while True:
-            msg = await receive()
-            if msg["type"] == "http.disconnect":
-                return
-            chunk = msg.get("body", b"")
-            size += len(chunk)
-            if size > self.max_body:
-                return await refuse(413, "too_large")
-            chunks.append(chunk)
-            if not msg.get("more_body"):
-                break
-        body, delivered = b"".join(chunks), False
+        try:
+            body = await self._read(scope, receive)
+        except _Refuse as r:
+            return await refuse(r.status, r.code)
+        except Exception:                        # step-2b L1: request acquisition is inside too
+            return await refuse(400, "bad_request")
+        if body is None:
+            return
+        delivered = False
 
         async def replay():
             nonlocal delivered
@@ -378,9 +439,33 @@ class Boundary:
             if not started:
                 await refuse(500, "internal")
 
+    async def _read(self, scope, receive):
+        lengths = {v for k, v in scope.get("headers", []) if k.lower() == b"content-length"}
+        if len(lengths) > 1:
+            raise _Refuse(400, "bad_request")            # conflicting Content-Length values
+        for v in lengths:
+            if not (1 <= len(v) <= 10 and v.isdigit()):  # bounded before any int conversion
+                raise _Refuse(413 if v.isdigit() else 400, "too_large" if v.isdigit() else "bad_request")
+            if int(v) > self.max_body:
+                raise _Refuse(413, "too_large")
+        chunks, size = [], 0
+        while True:
+            msg = await receive()
+            if msg["type"] == "http.disconnect":
+                return None
+            chunk = msg.get("body", b"")
+            size += len(chunk)
+            if size > self.max_body:
+                raise _Refuse(413, "too_large")
+            chunks.append(chunk)
+            if not msg.get("more_body"):
+                return b"".join(chunks)
+
 
 # ----------------------------------------------------------------------------- app
 def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
+    if (ledger.account, ledger.env) != (cfg.account, cfg.environment):
+        raise ValueError("the ledger and the identity config name different accounts")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     limiters = weakref.WeakKeyDictionary()   # per event loop: {"control"|"general": CapacityLimiter}
 
@@ -479,6 +564,8 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             this_ledger(request)
             body = _parse(raw)
             dispatch = caller.role in DISPATCH_ROLES
+            if kind == "recovery":
+                return reply(200, {"result": _recovery(ledger, caller, body, dispatch)})
             if kind == "account":
                 if body:
                     raise BadRequest("read")
@@ -499,6 +586,48 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
     return Boundary(app)
 
 
+def _recovery(ledger, caller, body, dispatch):
+    """Step-2b M2: the worker recovery view for one item. It names the item's active attempt and
+    the one recovery command the caller may use; it never returns a nonce, command ID, tag token
+    or another execution's ID. A dispatch caller must name its execution and its lane's item."""
+    allowed = {"item_key", "execution_id"} if dispatch else {"item_key"}
+    if set(body) != allowed or not _str(body["item_key"]):
+        raise BadRequest("read")
+    execution_id = body.get("execution_id")
+    if dispatch and not (type(execution_id) is str and 1 <= len(execution_id) <= 64):
+        raise BadRequest("read")
+    key = body["item_key"] if body["item_key"].startswith("item:") else "item:" + body["item_key"]
+    item = ledger._get(key)
+    if item is None or (dispatch and ROLE_DISPATCH.get(item.get("lane")) != caller.role):
+        raise LedgerRefused("not_found")
+    out = {"item": key, "itemState": item["state"], "sent": item.get("sent") is True,
+           "attempts": int(item.get("attempts", 0)), "activeAttempt": item.get("activeAttempt") or None,
+           "attemptState": None, "ownExecution": False, "action": "none"}
+    if not out["activeAttempt"]:
+        return out
+    att = ledger._get(out["activeAttempt"])
+    if att is None:
+        raise LedgerRefused("not_found")
+    lane = ledger._get("lane:" + item["lane"]) or {}
+    own = (dispatch and att.get("callerOid") == caller.oid
+           and hmac.compare_digest(str(att.get("executionId", "")).encode(), str(execution_id).encode()))
+    holds_lane = (dispatch and lane.get("holderOid") == caller.oid
+                  and hmac.compare_digest(str(lane.get("executionId", "")).encode(), str(execution_id).encode()))
+    out["attemptState"], out["ownExecution"] = att["state"], bool(own)
+    if att["state"] in (CREATED, SENDING) and own:
+        out["action"] = "abandon_attempt"            # created -> aborted; sending -> burned, never re-sent
+    elif att["state"] == CREATED:
+        stale = int(att.get("laneEpoch", 0)) < int(lane.get("epoch", 0))
+        out["action"] = "abort_stale_unsent" if (holds_lane and stale) else "wait"
+    elif att["state"] == SENDING:
+        out["action"] = "settlement"                 # expire_sending (Settle) once the lease ends
+    elif att["state"] == ABORTED:
+        out["action"] = "none"                       # a new create_intent may follow
+    else:
+        out["action"] = "settlement"                 # submitted / unknown / burned: never resend
+    return out
+
+
 def _visible(kind, row, caller, execution_id):
     """A dispatch caller sees only its own lane; an attempt only under its own execution."""
     if ROLE_DISPATCH.get(row.get("lane")) != caller.role:
@@ -510,6 +639,7 @@ def _visible(kind, row, caller, execution_id):
 
 
 READ_ROLES = {
+    "recovery": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
     "account": (ROLE_API, ROLE_SETTLE),
     "approval": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
     "item": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
