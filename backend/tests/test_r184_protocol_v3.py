@@ -64,6 +64,10 @@ class V3World(base.World):
         return f"op-{self.ops}"
 
     def owner(self, method, command, objects, values, **args):
+        if method == "record_activation":
+            d = values["dashboard"]
+            args = {"dashboard_endpoints": d["endpoints"], "dashboard_ips": d["ipAllowlist"],
+                    "dashboard_evidence_sha256": d["evidenceSha256"], **args}
         return getattr(self.ledger, method)(self.api, self.token(command, objects, values), operation_id=self.op(),
                                             **args)
 
@@ -142,15 +146,23 @@ class V3World(base.World):
         return self.balance
 
     def effective(self, **over):
-        eff = {"permissions": RENDER_PERMS, "endpoints": [ENDPOINT], "ipAllowlist": EGRESS,
+        """Rev 5: what Fal's key list reports (collector attestation)."""
+        eff = {"mode": "custom", "permissions": RENDER_PERMS,
                "expiresAt": (self.clock() + timedelta(days=29)).isoformat()}
         eff.update(over)
         return eff
 
+    dashboard_over = {}
+
+    def dashboard(self):
+        """Rev 5: what the owner reads in Fal's dashboard (inside the confirmed activation)."""
+        return {"endpoints": [ENDPOINT], "ipAllowlist": EGRESS, "evidenceSha256": H("screenshot"),
+                **self.dashboard_over}
+
     def activation_values(self, ch, replaces=None):
         snap = self.ledger.challenge_snapshot(self.acct(), ch["challengeId"])
         return {**{k: snap[k] for k in ("renderDigest", "policyDigest", "obsGen", "balanceNano", "evidenceDigest")},
-                "replaces": replaces}
+                "dashboard": self.dashboard(), "replaces": replaces}
 
     def activate(self, key=H("r"), **kw):
         ch = self.challenge("activate")
@@ -316,11 +328,20 @@ def test_activation_needs_the_key_in_this_teams_list_and_the_exact_policy():
     for kw, want in (({"found": False}, "activation_invalid"),
                      ({"team": "other-team"}, "activation_invalid"),
                      ({"policy_key": H("x")}, "activation_invalid"),
-                     ({"effective": "bad-endpoints"}, "activation_invalid"),
+                     ({"effective": "preset"}, "activation_invalid"),
+                     ({"effective": "wider-permissions"}, "activation_invalid"),
+                     ({"dashboard": {"endpoints": ["fal-ai/other"]}}, "activation_invalid"),
+                     ({"dashboard": {"ipAllowlist": []}}, "activation_invalid"),
+                     ({"dashboard": {"evidenceSha256": "not-a-hash"}}, "activation_invalid"),
                      ({"effective": "31-days"}, "activation_invalid")):
         w = V3World(activate=False)
-        if kw.get("effective") == "bad-endpoints":
-            kw["effective"] = w.effective(endpoints=["fal-ai/other"])
+        kw = dict(kw)
+        if "dashboard" in kw:
+            w.dashboard_over = kw.pop("dashboard")
+        if kw.get("effective") == "preset":
+            kw["effective"] = w.effective(mode="preset")
+        elif kw.get("effective") == "wider-permissions":
+            kw["effective"] = w.effective(permissions=RENDER_PERMS + ["models:requests:submit:*"])
         elif kw.get("effective") == "31-days":
             kw["effective"] = w.effective(expiresAt=(w.clock() + timedelta(days=31)).isoformat())
         with pytest.raises(LedgerRefused) as e:

@@ -365,7 +365,7 @@ Owner. Opens a 15-minute challenge (`activate`, `reverify` or `replace`) for the
 
 ### `attest_key_policy`
 
-Collector identity. Reports what Fal's key list says about that key. `effective` is omitted while Fal does not report model restrictions and IP allowlist: activation then stays refused (HOLD).
+Collector identity. Reports what Fal's key list says about that key. Rev 5: `effective` carries only what Fal reports (mode, permissions, expiry); model limits and IP allowlist come from the owner in `record_activation`.
 
 - Roles: Ledger.Collect. Owner: no.
 - Arguments: `challenge_id`: str, `found`: bool, `key_list_digest`: sha256, `nonce`: str, `obs_gen`: int, `effective`?: object, `key_id_fp`?: sha256, `team_fp`?: str.
@@ -413,10 +413,10 @@ Settle. Read-only discovery: sent attempts that have matching terminal evidence,
 
 ### `record_activation`
 
-Owner. Activates the render key from both attestations and fresh reconciliation evidence (§10.3).
+Owner. Activates the render key from both attestations, fresh reconciliation evidence, and the owner-confirmed dashboard model limits, IP allowlist and screenshot sha256 (rev 5 split check).
 
 - Roles: Ledger.Api. Owner: yes.
-- Arguments: `challenge_id`: str, `operation_id`: str, `replaces`?: str.
+- Arguments: `challenge_id`: str, `dashboard_endpoints`: fresh_render, `dashboard_evidence_sha256`: sha256, `dashboard_ips`: fresh_render, `operation_id`: str, `replaces`?: str.
 - Result: `{"activationId": "str"}`.
 
 ### `record_archive`
@@ -464,7 +464,7 @@ Owner. Ends the current activation; long-video sends stop at once.
 The current activation, or null.
 
 - Roles: Ledger.Api, Ledger.DispatchLong, Ledger.Settle.
-- Fields: `{"activationId": "str", "baselineId": "iso", "deployment": "object", "effective": "object", "expiresAt": "iso", "keyIdFp": "sha256", "state": "enum:active|revoked", "vaultVersion": "str"}`.
+- Fields: `{"activationId": "str", "baselineId": "iso", "dashboard": "object", "deployment": "object", "effective": "object", "expiresAt": "iso", "keyIdFp": "sha256", "state": "enum:active|revoked", "vaultVersion": "str"}`.
 - Nullable: yes.
 
 ### read `approve_preview`

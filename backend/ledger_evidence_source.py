@@ -615,14 +615,11 @@ def production_source(env):
 
 
 # ============================================================================ v3 §10.3: key-policy attestation
-# Fal's documented key object (GET /v1/keys, 12-18): key_id, alias, created_at, mode, expires_at,
-# description, scope (deprecated), preset, permissions. Model (endpoint) restrictions and the IP
-# allowlist are NOT documented. Their field names stay None until Fal confirms them (ticket #95576
-# follow-up) and the step-4 deployment check proves them with the read keys. While either is None the
-# attestation carries effective=None and the writer refuses activation (policy_shape): HOLD, never a
-# value taken from anywhere else.
-KEY_ENDPOINTS_FIELD = None
-KEY_IP_ALLOWLIST_FIELD = None
+# Fal's documented key object (GET /v1/keys): key_id, alias, created_at, mode, expires_at,
+# description, scope (deprecated), preset, permissions. Fal confirmed (ticket #95576, 12-18) that no
+# Platform API returns a key's model limits or IP allowlist; the dashboard is the only source. Rev 5
+# split check (owner decision): the collector attests mode, permissions and expiry from Fal; the owner
+# attests the dashboard's model limits and IP allowlist inside the confirmed activation.
 KEYS_PAGE_LIMIT = 50
 
 
@@ -651,11 +648,9 @@ def key_policy_attestation(reader, *, account, key_id_fp):
             found = k
     listing.sort(key=lambda e: e["keyIdFp"])
     digest = hashlib.sha256(json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    effective = None
-    if (found is not None and found.get("mode") == "custom" and KEY_ENDPOINTS_FIELD and KEY_IP_ALLOWLIST_FIELD
-            and found.get(KEY_ENDPOINTS_FIELD) is not None and found.get(KEY_IP_ALLOWLIST_FIELD) is not None
-            and type(found.get("expires_at")) is str):
-        effective = {"permissions": sorted(found["permissions"]), "endpoints": sorted(found[KEY_ENDPOINTS_FIELD]),
-                     "ipAllowlist": sorted(found[KEY_IP_ALLOWLIST_FIELD]), "expiresAt": found["expires_at"]}
+    effective = None                       # rev 5: only what Fal reports; models and IPs come from the owner
+    if found is not None and type(found.get("expires_at")) is str and type(found.get("permissions")) is list:
+        effective = {"mode": found["mode"], "permissions": sorted(found["permissions"]),
+                     "expiresAt": found["expires_at"]}
     return {"found": found is not None, "key_list_digest": digest, "team_fp": team_fp,
             "key_id_fp": key_id_fp if found is not None else None, "effective": effective}

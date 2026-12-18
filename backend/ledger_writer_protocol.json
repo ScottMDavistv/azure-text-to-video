@@ -325,6 +325,9 @@
    "owner": true,
    "required": {
     "challenge_id": "str",
+    "dashboard_endpoints": "fresh_render",
+    "dashboard_evidence_sha256": "sha256",
+    "dashboard_ips": "fresh_render",
     "operation_id": "str"
    },
    "roles": [
@@ -718,6 +721,7 @@
   "recordActivation": {
    "values": [
     "balanceNano",
+    "dashboard",
     "evidenceDigest",
     "obsGen",
     "policyDigest",
@@ -772,6 +776,7 @@
   "activation": [
    "activationId",
    "baselineId",
+   "dashboard",
    "deployment",
    "effective",
    "expiresAt",
@@ -873,6 +878,7 @@
   "activation": {
    "activationId": "str",
    "baselineId": "iso",
+   "dashboard": "object",
    "deployment": "object",
    "effective": "object",
    "expiresAt": "iso",
@@ -962,6 +968,7 @@
    "fields": [
     "activationId",
     "baselineId",
+    "dashboard",
     "deployment",
     "effective",
     "expiresAt",

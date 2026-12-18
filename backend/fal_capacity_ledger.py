@@ -191,8 +191,8 @@ OWNER_CONFIRM = {
     "freezeForBaseline": {"values": ["cutoverDigest", "scopeKey"]},
     "cancelFreeze": {"values": ["freezeId"]},
     "activationChallenge": {"values": ["activationId", "baselineId", "purpose", "stopVersion"]},
-    "recordActivation": {"values": ["balanceNano", "evidenceDigest", "obsGen", "policyDigest", "renderDigest",
-                                    "replaces"]},
+    "recordActivation": {"values": ["balanceNano", "dashboard", "evidenceDigest", "obsGen", "policyDigest",
+                                    "renderDigest", "replaces"]},
     "revokeActivation": {"values": ["activationId", "stopVersion"]},
 }
 
@@ -1938,14 +1938,25 @@ class Ledger:
             raise LedgerRefused("activation_invalid")
         return r, json.loads(r["payload"]), p, json.loads(p["payload"])
 
-    def _policy_ok(self, rp, pp, scope):
+    FAL_POLICY_FIELDS = {"mode", "permissions", "expiresAt"}
+    DASHBOARD_FIELDS = {"endpoints", "ipAllowlist", "evidenceSha256"}
+
+    def _policy_ok(self, rp, pp, scope, dashboard):
+        """Rev 5 split check (owner decision 12-18 after Fal ticket #95576: no API reports a key's
+        model limits or IP allowlist). From Fal, via the collector's attestation: the key is in this
+        team, Custom mode, exactly the approved permissions, expiry in range. From the owner, inside
+        the confirmed activation: the dashboard's model limits and IP allowlist, bound to the
+        screenshot's sha256; both must equal the approved render policy exactly."""
         if pp["found"] is not True or pp["teamFp"] != self.account or pp["keyIdFp"] != rp["keyIdFp"]:
             return "key_not_in_team"
         eff, ar = pp["effective"], scope["approvedRender"]
-        if not isinstance(eff, dict) or set(eff) != {"permissions", "endpoints", "ipAllowlist", "expiresAt"}:
+        if not isinstance(eff, dict) or set(eff) != self.FAL_POLICY_FIELDS or eff["mode"] != "custom":
             return "policy_shape"
-        if eff["permissions"] != ar["permissions"] or eff["endpoints"] != ar["endpoints"] \
-                or eff["ipAllowlist"] != ar["egressIps"]:
+        if not (isinstance(dashboard, dict) and set(dashboard) == self.DASHBOARD_FIELDS
+                and type(dashboard["evidenceSha256"]) is str and SHA256_RE.fullmatch(dashboard["evidenceSha256"])):
+            return "dashboard_shape"
+        if eff["permissions"] != ar["permissions"] or dashboard["endpoints"] != ar["endpoints"] \
+                or dashboard["ipAllowlist"] != ar["egressIps"]:
             return "policy_mismatch"
         exp = _utc(eff["expiresAt"])
         if exp - ACTIVATION_MARGIN <= self.clock() or exp > self.clock() + timedelta(days=ar["maxLifetimeDays"]):
@@ -1960,15 +1971,19 @@ class Ledger:
                 "evidenceDigest": request_digest("evidence", {"render": r["digest"], "policy": p["digest"],
                                                               "obsGen": pp["obsGen"]})}
 
-    def record_activation(self, caller, token, *, operation_id, challenge_id, replaces=None):
+    def record_activation(self, caller, token, *, operation_id, challenge_id, dashboard_endpoints=None,
+                          dashboard_ips=None, dashboard_evidence_sha256=None, replaces=None):
         acct = self._begin()
-        args = dict(challenge_id=challenge_id, replaces=replaces)
+        dashboard = {"endpoints": dashboard_endpoints, "ipAllowlist": dashboard_ips,
+                     "evidenceSha256": dashboard_evidence_sha256}
+        args = dict(challenge_id=challenge_id, dashboard=dashboard, replaces=replaces)
         if (r := self._op_replay(operation_id, "record_activation", args)) is not None:
             return r["result"]
         snap = self.challenge_snapshot(acct, challenge_id) if self._get(f"att:{challenge_id}:policy") else {}
         uti = self._owner(caller, token, "recordActivation", ["challenge:" + str(challenge_id)],
                           {**{k: snap.get(k) for k in ("renderDigest", "policyDigest", "obsGen", "balanceNano",
-                                                        "evidenceDigest")}, "replaces": replaces})
+                                                        "evidenceDigest")}, "dashboard": dashboard,
+                           "replaces": replaces})
         ch = self._open_challenge(acct, challenge_id)
         _, rp, _, pp = self._attestations(challenge_id)
         current = self._activation(acct)
@@ -1989,7 +2004,7 @@ class Ledger:
         if ch["baselineId"] != acct.get("baselineAt"):
             raise LedgerRefused("challenge_stale")
         scope = self._scope()
-        bad = self._policy_ok(rp, pp, scope)
+        bad = self._policy_ok(rp, pp, scope, dashboard)
         if bad is not None:
             raise LedgerRefused("activation_invalid")
         self._recon_evidence(acct, pp["obsGen"], first=first)
@@ -1997,6 +2012,7 @@ class Ledger:
         result = {"activationId": aid}
         ops = uti + [self._new(aid, state="active", keyIdFp=rp["keyIdFp"], vaultVersion=rp["vaultVersion"],
                                deployment=_canon_json(rp["deployment"]), effective=_canon_json(pp["effective"]),
+                               dashboard=_canon_json(dashboard),
                                expiresAt=pp["effective"]["expiresAt"], baselineId=acct.get("baselineAt"),
                                replaces=replaces or ""),
                      self._upd(ch, state="used"),
@@ -2071,7 +2087,8 @@ class Ledger:
             return None
         return {"activationId": act["RowKey"], "state": act["state"], "keyIdFp": act["keyIdFp"],
                 "vaultVersion": act["vaultVersion"], "deployment": json.loads(act["deployment"]),
-                "effective": json.loads(act["effective"]), "expiresAt": act["expiresAt"],
+                "effective": json.loads(act["effective"]),
+                "dashboard": json.loads(act.get("dashboard") or "null"), "expiresAt": act["expiresAt"],
                 "baselineId": act["baselineId"]}
 
     def read_freeze(self, caller):

@@ -375,7 +375,7 @@ def collector_attest_main(client, reader, *, account, challenge_id, obs_gen):
     o = client.command("attest_key_policy", args)
     if o.kind != COMMITTED:
         return "refused:" + str(o.code or o.kind)
-    return "attested" if got["effective"] is not None else "attested_hold_policy_unreadable"
+    return "attested" if got["effective"] is not None else "attested_key_not_found"
 
 
 COLLECTOR_SETTINGS = ("LEDGER_COLLECTOR_STORAGE_ACCOUNT", "LEDGER_COLLECTOR_STATE_TABLE", "LEDGER_ACCOUNT_FP",

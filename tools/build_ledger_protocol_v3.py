@@ -36,7 +36,7 @@ V3_FIELDS = {
     "op": ["committedAt", "requestDigest", "result"],
     "challenge": ["expiresAt", "keyIdFp", "nonce", "policyDigest", "purpose", "renderDigest", "snapshot", "state"],
     "fence": ["approvalId", "outstanding", "since"],
-    "activation": ["activationId", "baselineId", "deployment", "effective", "expiresAt", "keyIdFp", "state",
+    "activation": ["activationId", "baselineId", "dashboard", "deployment", "effective", "expiresAt", "keyIdFp", "state",
                    "vaultVersion"],
     "freeze": ["baselineAt", "epoch", "freezeAt", "freezeId", "scopeKey", "teamCreatedAt"],
 }
@@ -50,7 +50,7 @@ out["readRequired"] = dict(base["readRequired"], **{
     "op": ["committedAt", "requestDigest", "result"],
     "challenge": ["expiresAt", "purpose", "state"],
     "fence": ["approvalId", "outstanding", "since"],
-    "activation": ["activationId", "baselineId", "deployment", "effective", "expiresAt", "keyIdFp", "state",
+    "activation": ["activationId", "baselineId", "dashboard", "deployment", "effective", "expiresAt", "keyIdFp", "state",
                    "vaultVersion"],
     "freeze": ["baselineAt", "epoch", "freezeAt", "freezeId", "scopeKey", "teamCreatedAt"],
 })
@@ -114,7 +114,7 @@ out["readTypes"] = {
                   "purpose": "enum:activate|reverify|replace", "renderDigest": "sha256", "snapshot": "object",
                   "state": "enum:open|used|superseded|expired"},
     "fence": {"approvalId": "str", "outstanding": "list[str]", "since": "iso"},
-    "activation": {"activationId": "str", "baselineId": "iso", "deployment": "object", "effective": "object",
+    "activation": {"activationId": "str", "baselineId": "iso", "dashboard": "object", "deployment": "object", "effective": "object",
                    "expiresAt": "iso", "keyIdFp": "sha256", "state": "enum:active|revoked", "vaultVersion": "str"},
     "freeze": {"epoch": "int?", "freezeAt": "iso?", "freezeId": "str?", "scopeKey": "str?",
                "teamCreatedAt": "iso?", "baselineAt": "iso?"},

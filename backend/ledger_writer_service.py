@@ -344,7 +344,9 @@ COMMANDS = {
     "freeze_for_baseline": ((ROLE_API,), True, dict(OP), {}, False),
     "cancel_freeze": ((ROLE_API,), True, {**OP, "freeze_id": S}, {}, False),
     "activation_challenge": ((ROLE_API,), True, {**OP, "purpose": S}, {}, False),
-    "record_activation": ((ROLE_API,), True, {**OP, "challenge_id": S}, {"replaces": S}, False),
+    "record_activation": ((ROLE_API,), True, {**OP, "challenge_id": S, "dashboard_endpoints": _fresh,
+                                              "dashboard_ips": _fresh, "dashboard_evidence_sha256": _sha},
+                          {"replaces": S}, False),
     "revoke_activation": ((ROLE_API,), True, {**OP, "activation_id": S}, {}, False),
     # dispatch (lane workers)
     "acquire_lane_lock": (DISPATCH_ROLES, False, {"lane": _lane}, {}, False),

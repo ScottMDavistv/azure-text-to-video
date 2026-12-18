@@ -318,7 +318,7 @@ def _key(kid, mode="custom", perms=("models:queue:submit",), **extra):
             "expires_at": "2027-01-10T00:00:00Z", "permissions": list(perms), **extra}
 
 
-def test_collector_attestation_holds_while_fal_does_not_report_models_and_ips():
+def test_collector_attests_only_what_fals_key_list_reports():
     import ledger_jobs_main as ljm
     from ledger_evidence_source import FalReader
     from test_r184_protocol_v3 import ACCOUNT
@@ -334,10 +334,11 @@ def test_collector_attestation_holds_while_fal_does_not_report_models_and_ips():
     w.observe(w.current_balance())
     out = ljm.collector_attest_main(Direct(w, w.collector), reader, account=ACCOUNT,
                                     challenge_id=ch["challengeId"], obs_gen=w.gen)
-    assert out == "attested_hold_policy_unreadable"
-    assert les.KEY_ENDPOINTS_FIELD is None and les.KEY_IP_ALLOWLIST_FIELD is None
+    assert out == "attested"
     pol = json.loads(w.ledger._get(f"att:{ch['challengeId']}:policy")["payload"])
-    assert pol["found"] is True and pol["effective"] is None
+    assert pol["found"] is True
+    assert pol["effective"] == {"mode": "custom", "permissions": ["models:queue:submit"],
+                                "expiresAt": "2027-01-10T00:00:00Z"}      # no model or IP fields from Fal
     assert pol["teamFp"] == les.account_fingerprint(username)               # another team's key list: refused later
     assert plat.calls == ["/v1/account/billing", "/v1/keys"]
 
@@ -349,9 +350,10 @@ def test_collector_attestation_needs_the_render_attestation_first():
                                      obs_gen=1) == "render_not_attested"
 
 
-def test_a_hold_attestation_can_never_activate():
+def test_activation_needs_the_owners_dashboard_attestation():
     w, ch = _challenge_world()
-    w.attest(ch, effective={"x": 1})          # what an unreadable policy amounts to: not the four fields
+    w.attest(ch)
+    w.dashboard_over = {"endpoints": None}                 # the owner did not supply the dashboard values
     with pytest.raises(LedgerRefused) as e:
         w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]],
                 w.activation_values(ch), challenge_id=ch["challengeId"])
@@ -434,3 +436,16 @@ def test_r184_assembly_holds_when_an_archived_shot_was_replaced(tmp_path):
     with pytest.raises(la.AdopterHeld) as e:
         la.assemble_complete(reads, box, q, "p1", timeout_s=300)
     assert str(e.value) == "archive_replaced_or_missing"
+
+
+def test_the_owners_confirmation_covers_the_dashboard_values():
+    w, ch = _challenge_world()
+    w.attest(ch)
+    signed = w.activation_values(ch)                              # Scott confirms these dashboard values
+    sent = dict(signed["dashboard"], ipAllowlist=["198.51.100.1"])   # something else arrives
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger.record_activation(w.api, w.token("recordActivation", ["challenge:" + ch["challengeId"]], signed),
+                                   operation_id="op-x", challenge_id=ch["challengeId"],
+                                   dashboard_endpoints=sent["endpoints"], dashboard_ips=sent["ipAllowlist"],
+                                   dashboard_evidence_sha256=sent["evidenceSha256"])
+    assert str(e.value) == "confirm_mismatch"
