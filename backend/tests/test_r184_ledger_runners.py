@@ -290,8 +290,8 @@ def test_a_shot_left_in_sending_by_a_crashed_run_is_never_resent(svc):
     assert settlement_tick(make_client(w, client, ROLE_SETTLE).settlement_call())["expired"] == {i["attempt"]: "expired"}
     report = run_lane(make_client(w, client, LONG), "long-video", _source(1),
                       read_fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
-    assert [s["outcome"] for s in report["shots"]] == ["skipped"] and fal.calls == []
-    assert report["shots"][0]["detail"] == "not_admitted"                    # sent=True since mark_sending
+    assert report["shots"] == [] and fal.calls == []        # step 3j: sent=True, so not in the work list
+    assert w.ledger._get("item:a1:000")["sent"] is True
 
 
 def test_a_payload_that_does_not_match_its_digest_never_reaches_the_ledger(svc):
@@ -395,7 +395,7 @@ def test_worker_main_end_to_end(svc):
     assert rc == 0 and report["counts"] == {"sent": 1, "not_sent": 0, "unknown": 0} and len(fal.calls) == 1
 
 
-def test_table_payload_source_reads_only_its_lane():
+def test_table_payload_source_reads_only_its_lane_by_key():
     import base64
     from ledger_worker_main import TablePayloadSource
 
@@ -405,19 +405,18 @@ def test_table_payload_source_reads_only_its_lane():
                                                          "payloadB64": base64.b64encode(b"x").decode(),
                                                          "digest": hashlib.sha256(b"x").hexdigest()}}
 
-        def query_entities(self, flt, parameters, select, results_per_page):
-            assert results_per_page == ledger_worker_main.PAGE_SIZE
-            return [r for (pk, _), r in self.rows.items() if pk == parameters["lane"]]
+        def query_entities(self, *a, **k):
+            raise AssertionError("step 3j: the payload table is never scanned")
 
         def get_entity(self, partition_key, row_key):
             return self.rows[(partition_key, row_key)]
     src = TablePayloadSource(Table(), "long-video")
-    assert src.pending("long-video") == ["item:a1:000"]
+    assert not hasattr(src, "pending")
     assert src.payload("item:a1:000") == (b"x", hashlib.sha256(b"x").hexdigest())
-    with pytest.raises(ValueError):
-        src.pending("one-clip")
     with pytest.raises(ledger_worker_main.PayloadUnavailable):
         src.payload("item:a1:999")
+    with pytest.raises(ValueError):
+        TablePayloadSource(Table(), "elsewhere")
 
 
 # ============================================================================ jobs
@@ -959,35 +958,47 @@ def test_a_hung_source_is_bounded_by_the_claim(svc, monkeypatch):
 
 
 def test_a_stalled_pending_scan_is_bounded_and_the_lane_is_released(svc, monkeypatch):
-    """Step-3h3 Low: enumeration shares the lease budget; nothing is attempted; release still runs."""
+    """Step-3h3 Low: enumeration shares the lease budget; nothing is attempted; release still runs.
+    Step 3j: the work list is the ledger's pending_items read, so that is what stalls here."""
     w, client = svc
     approve(w, client)
     monkeypatch.setattr(ledger_worker_main, "LANE_LEASE_SECONDS", ledger_worker_main.LEASE_STOP_MARGIN_SECONDS + 0.3)
+    worker = make_client(w, client, LONG)
+    real_read = worker.read
 
-    class Stalled(DictSource):
-        def pending(self, lane):
+    def stalled_read(kind, body=None):
+        if kind == "pending_items":
             _time.sleep(3)
-            return super().pending(lane)
+        return real_read(kind, body)
+    worker.read = stalled_read
     fal = FakeFal()
     t0 = _time.monotonic()
-    report = run_lane(make_client(w, client, LONG), "long-video", Stalled({"item:a1:000": base.P(0)}),
+    report = run_lane(worker, "long-video", DictSource({"item:a1:000": base.P(0)}),
                       read_fal_key=lambda: FAL_KEY, post=fal, clock=_time.monotonic)
     assert _time.monotonic() - t0 < 2.5 and report["stopped_because"] == "work_source_timeout"
     assert report["shots"] == [] and fal.calls == [] and _attempts(w) == [] and report["lane_released"] is True
 
 
-def test_the_table_scan_stops_at_the_cap(monkeypatch):
-    from ledger_worker_main import TablePayloadSource
-    monkeypatch.setattr(ledger_worker_main, "MAX_PENDING_ITEMS", 3)
-    seen = []
+def test_the_ledger_work_list_stops_at_the_cap(monkeypatch):
+    """Step 3j: the worker pages pending_items and never collects more than MAX_PENDING_ITEMS."""
+    from ledger_worker_main import ledger_pending
+    pages = []
 
-    class Table:
-        def query_entities(self, flt, parameters, select, results_per_page):
-            for i in range(10_000):
-                seen.append(i)
-                yield {"RowKey": f"item:a1:{i:03d}"}
-    assert TablePayloadSource(Table(), "long-video").pending("long-video") == [f"item:a1:{i:03d}" for i in range(3)]
-    assert len(seen) == 3
+    class Page:
+        kind, code = lc.COMMITTED, None
+
+        def __init__(self, items, nxt):
+            self.result = {"items": items, "next": nxt}
+
+    class Client:
+        def read(self, kind, body):
+            assert kind == "pending_items" and body["lane"] == "long-video"
+            start = int(body["after"].rsplit(":", 1)[1]) + 1 if "after" in body else 0
+            pages.append(start)
+            items = [f"item:a1:{i:03d}" for i in range(start, start + 2)]
+            return Page(items, items[-1])
+    assert ledger_pending(Client(), "long-video", cap=5) == [f"item:a1:{i:03d}" for i in range(5)]
+    assert pages == [0, 2, 4]
 
 
 def _counting(client, calls):

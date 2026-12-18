@@ -1,6 +1,11 @@
 # Ledger writer protocol
 
-Protocol version: 2
+Protocol version: 3
+
+**Changes from v2** (v2 was frozen at 1b3ae49 as the offline client contract and never deployed; v3 is not frozen yet, and freeze-and-drain will add to it before it is):
+- Step 3j (2026-12-18): new read `pending_items {lane, after?}` for the lane's own Dispatch role. It returns the lane's admitted, unsent items whose approval is active, in key order, one page at a time (`limits.pendingPage`). The lane worker's work list comes from this read; the payload table is looked up by item key only, so stale payload rows can no longer hide a pending shot.
+- `approve` is now refused with `cutoff_passed` when its `cutoff` is not in the future, so an approval can never commit after its cutoff (payload cleanup relies on this).
+- `GET /healthz` reports `"protocol": 3`.
 
 **Changes from v1** (v1 was tagged `r184-protocol-v1`, caa44b0, and never deployed):
 - Steps 3h4–3h6 (2026-12-17): new commands `collector_claim_status` and `collector_claim {expected}` issue the collector's claim from a durable writer counter, as a compare-and-increment. `collector_start` and `publish_evidence` require a `claim` argument, which must be the **active** writer-issued claim. Both can be refused with `claim_superseded`. This is how collector ownership is enforced inside the writer's own transactions (see §4).
@@ -19,7 +24,7 @@ The machine-readable half of this contract is `ledger_writer_protocol.json`. It 
 
 Tests fail if the code and that file disagree.
 
-This document is the one client contract for the R184 ledger writer (`ledger_writer_service.py`). It **supersedes design v6 §6.2–6.4** wherever the two differ. In particular, command IDs exist only where listed here, and refusal statuses are the ones below. `GET /healthz` returns `{"ok": true, "protocol": 2, "inventory": "<sha256>"}`, and a client must refuse to run against any other protocol version.
+This document is the one client contract for the R184 ledger writer (`ledger_writer_service.py`). It **supersedes design v6 §6.2–6.4** wherever the two differ. In particular, command IDs exist only where listed here, and refusal statuses are the ones below. `GET /healthz` returns `{"ok": true, "protocol": 3, "inventory": "<sha256>"}`, and a client must refuse to run against any other protocol version.
 
 ## 1. Transport, identity and addressing
 
@@ -71,6 +76,7 @@ An unknown outcome is resolved **only** by the command's read-back rule below. A
 - **Never auto-retry `mark_sending` after an unknown outcome.** Go straight to `read recovery`. If an authorization arrives late, discard it and never send. A state-only replay of `mark_sending` exists only once the original command row (`cmd:<command_id>`) has committed; resending the same `command_id` then returns state, never a second nonce.
 - **The send deadline runs from the first `mark_sending` request.** A worker takes `AUTH_TTL_SECONDS` (20 s) from the moment it sends the first `mark_sending` request, not from when the reply arrives. It is never restarted by an HTTP retry, and an authorization used after it is never sent.
 - **Exactly one POST per authorization.** The worker sends the exact authorized bytes to the authorized endpoint, with `X-Fal-No-Retry: 1` and the issued `X-Fal-Tags`, once, and then reports with `record_send_result`, `record_unknown` or `burn_authorization`.
+- **The work list comes from the ledger (v3).** The worker pages `read pending_items` up to its per-run cap and reads each shot's bytes from the payload table **by key only**. It never scans the payload table.
 - **Recovery advice is advisory.** The recovery view tells the worker what the writer *should* accept now. The command's own 200 is the only receipt.
 - **Stop.** Only a 200 means Stop committed. Anything else means Stop is **unconfirmed**. The client retries `stop` (safe at any time) and confirms with `read account` (`dispatchStopped: true` and a `stopVersion` higher than before). An authorization that committed before Stop follows the existing rule: the send may happen once inside its TTL, and nothing is authorized after Stop commits.
 
@@ -144,7 +150,8 @@ Types:
 - roles: Api. owner: **yes** (values: lane, project, cutoff, maxChargeNano, shots, freshRender).
 - args: `{approval_id: str, lane: lane, project: str, cutoff: str, shots: [ {logicalShotId: str, digest: str, shape: str} ×1..40 ], fresh_render?: [str]}`.
 - result: `{approvalId, maxChargeNano}`.
-- refusals: `invalid_request`, `shape_not_allowed`, `price_unavailable`, `price_invalid`, `not_ready`, `admission_stopped`, `approval_exists`, `insufficient_capacity`.
+- refusals: `invalid_request`, `cutoff_passed` (v3: the cutoff is not in the future), `shape_not_allowed`, `price_unavailable`, `price_invalid`, `not_ready`, `admission_stopped`, `approval_exists`, `insufficient_capacity`.
+- Before `approve`, the Studio API writes every shot's exact request bytes to the payload table, create-only (`ledger_payload_rows.stage_and_approve`); each shot's `digest` is the sha256 of those bytes.
 - unknown outcome: read `approval`. If it exists, the approval committed; a retry would return `approval_exists`.
 
 ### `reconcile_job`
@@ -315,6 +322,12 @@ Reads are role-scoped before any lookup. A row the caller may not see answers ex
 | created | a newer execution holding the lane | `abort_stale_unsent` |
 | created | anyone else | `wait` |
 | sending (another execution), submitted, unknown, burned | — | `settlement` (never a resend) |
+
+### read `pending_items`
+- roles: the lane's own Dispatch role only. Any other lane is refused (403) before any lookup.
+- body: `{lane}` for the first page, then `{lane, after}` with the previous page's `next`.
+- result: `{items: [item key], next: item key | null}`. Items are the lane's `admitted`, unsent items whose approval is `active`, in strictly increasing key order, all after `after`, at most `limits.pendingPage`. `next` is the last item when more remain, else null.
+- The client refuses a page that breaks any of these rules; the worker then stops its work list for that run (never guesses).
 
 ## 6. Deployment gate (step 4)
 

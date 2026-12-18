@@ -285,3 +285,41 @@ def test_collector_state_on_a_real_table_is_create_only_and_etag_guarded(table):
         a.save({**s1, "owner": "run-b"}, e1)                                              # a replaced owner
     assert a.load() == (s2, e2)
     assert TableCollectorState(table, "acct", "other").load() == (None, None)
+
+
+# ============================================================================ step 3j: payload rows on a real table
+def test_payload_rows_on_a_real_table_are_create_only_and_cleanup_is_etag_conditional(table):
+    """Step 3j: the Studio writer's create-only/replay/conflict rules and settlement's ETag-conditional
+    delete, against the real azure-data-tables SDK (Azurite), not the in-memory fake."""
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+    import ledger_client as lc
+    import ledger_payload_rows as pr
+    from ledger_worker_main import TablePayloadSource
+
+    rows = pr.PayloadRows(table)
+    cutoff = "2030-01-01T00:00:00+00:00"
+    data, digest = pr.canonical_payload({"prompt": "scene 0", "duration": "15", "resolution": "720p"})
+    assert rows.put("long-video", "item:a1:000", data, approval_id="a1", cutoff=cutoff) == pr.CREATED
+    assert rows.put("long-video", "item:a1:000", data, approval_id="a1", cutoff=cutoff) == pr.REPLAY
+    with pytest.raises(pr.PayloadConflict):
+        rows.put("long-video", "item:a1:000", data + b" ", approval_id="a1", cutoff=cutoff)
+    assert TablePayloadSource(table, "long-video").payload("item:a1:000") == (data, digest)
+    assert hashlib.sha256(data).hexdigest() == digest
+
+    class NeverCreated:                     # the ledger says: no item, no approval
+        def __init__(self, rewrite=False):
+            self.rewrite = rewrite
+
+        def read(self, kind, body=None):
+            if self.rewrite and kind == "approval":     # the row changes after cleanup read it
+                e = table.get_entity("long-video", "item:a1:000")
+                table.update_entity(e)
+            return lc.Outcome(lc.REFUSED, code="not_found", status=422)
+    later = datetime(2030, 1, 2, tzinfo=timezone.utc)
+    raced = pr.cleanup_payload_rows(table, NeverCreated(rewrite=True), "long-video", clock=lambda: later)
+    assert raced["raced"] == 1 and table.get_entity("long-video", "item:a1:000")
+    assert pr.cleanup_payload_rows(table, NeverCreated(), "long-video",
+                                   clock=lambda: later - timedelta(days=1))["kept"] == 1
+    done = pr.cleanup_payload_rows(table, NeverCreated(), "long-video", clock=lambda: later)
+    assert done["deleted"] == 1 and list(table.query_entities("PartitionKey eq 'long-video'")) == []

@@ -50,8 +50,7 @@ LANE_LEASE_SECONDS = 600
 LEASE_STOP_MARGIN_SECONDS = 150          # no new shot unless this much of the lease remains
 STOPPING_CODES = frozenset({"stopped"})           # create_intent refused
 STOPPING_DECLINES = frozenset({"dispatch_stopped"})  # mark_sending declined (Stop raced the intent)
-MAX_PENDING_ITEMS = 200                  # one run looks at no more than this many shots (bounded scan)
-PAGE_SIZE = 100
+MAX_PENDING_ITEMS = 200                  # one run looks at no more than this many shots (ledger pages)
 PREFLIGHT_MAX_SECONDS = 30               # one payload or vault read, at most (and never past the lease budget)
 RELEASE_TRIES = 4
 RELEASE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
@@ -88,15 +87,13 @@ class PayloadUnavailable(Exception):
 
 
 class PayloadSource:
-    """Where a lane's admitted shots and their exact request bytes come from.
+    """Where an admitted shot's exact request bytes come from, looked up by item key only.
 
-    Contract (written by the Studio approval path, read-only here):
-      pending(lane) -> ordered item keys ("item:<approvalId>:<NNN>") for that lane
+    Step 3j: the work list is no longer read from here. It comes from the ledger's
+    ``pending_items`` read (admitted, unsent, approval active), so stale payload rows can never
+    hide a pending shot. Contract (written by the Studio approval path, read-only here):
       payload(item_key) -> (bytes, digest) with digest == sha256(bytes), the approved shot digest
     """
-
-    def pending(self, lane):
-        raise NotImplementedError
 
     def payload(self, item_key):
         raise NotImplementedError
@@ -104,25 +101,13 @@ class PayloadSource:
 
 class TablePayloadSource(PayloadSource):
     """Azure Table 'LvShotPayloads': PartitionKey = lane, RowKey = item key, payloadB64, digest.
-    Read-only; the table client is the worker's own managed identity with read rights only."""
+    Read-only, point reads by key only; the table client is the worker's own managed identity
+    with read rights only."""
 
     def __init__(self, table, lane):
         if lane not in LANES:
             raise ValueError("lane")
         self.table, self.lane = table, lane
-
-    def pending(self, lane):
-        if lane != self.lane:
-            raise ValueError("lane")
-        rows = self.table.query_entities("PartitionKey eq @lane", parameters={"lane": lane},
-                                         select=["RowKey"], results_per_page=PAGE_SIZE)
-        keys = []                             # Azure Tables returns RowKey order; stop at the cap
-        for r in rows:
-            if str(r["RowKey"]).startswith("item:"):
-                keys.append(r["RowKey"])
-                if len(keys) >= MAX_PENDING_ITEMS:
-                    break
-        return sorted(keys)
 
     def payload(self, item_key):
         import base64
@@ -132,6 +117,27 @@ class TablePayloadSource(PayloadSource):
             return data, row["digest"]
         except Exception as exc:
             raise PayloadUnavailable("payload") from exc
+
+
+class WorkListUnavailable(Exception):
+    pass
+
+
+def ledger_pending(client, lane, cap=None):
+    """Step 3j: the lane's work list from the ledger, page by page, at most ``cap`` keys
+    (MAX_PENDING_ITEMS). Anything but a committed, well-formed page stops the list (never guessed)."""
+    cap = MAX_PENDING_ITEMS if cap is None else cap
+    keys, after = [], None
+    while len(keys) < cap:
+        body = {"lane": lane} if after is None else {"lane": lane, "after": after}
+        page = client.read("pending_items", body)
+        if page.kind != COMMITTED:
+            raise WorkListUnavailable(page.code or page.kind)
+        keys.extend(page.result["items"])
+        after = page.result["next"]
+        if after is None:
+            break
+    return keys[:cap]
 
 
 def _exact_payload(source, item_key):
@@ -207,7 +213,7 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, 
     execution_id = acquired.result["executionId"]
     try:
         try:                                  # step-3h3 Low: the scan shares the lease budget
-            pending = _bounded(lambda: list(source.pending(lane))[:MAX_PENDING_ITEMS], _lease_left(clock, started))
+            pending = _bounded(lambda: ledger_pending(client, lane), _lease_left(clock, started))
         except PreflightTimeout:
             report["stopped_because"] = "work_source_timeout"
             pending = []

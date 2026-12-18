@@ -371,6 +371,7 @@
   "maxShots": 40,
   "maxStr": 200,
   "ownerTokenMaxAgeSeconds": 300,
+  "pendingPage": 100,
   "stopSlots": 2
  },
  "ownerConfirm": {
@@ -436,7 +437,7 @@
    ]
   }
  },
- "protocol": 2,
+ "protocol": 3,
  "readRequired": {
   "anomaly": [
    "RowKey",
@@ -471,6 +472,10 @@
    "sent",
    "shape",
    "state"
+  ],
+  "pending_items": [
+   "items",
+   "next"
   ]
  },
  "reads": {
@@ -565,6 +570,16 @@
     "Ledger.DispatchLong",
     "Ledger.DispatchOneClip",
     "Ledger.Settle"
+   ]
+  },
+  "pending_items": {
+   "fields": [
+    "items",
+    "next"
+   ],
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
    ]
   },
   "recovery": {

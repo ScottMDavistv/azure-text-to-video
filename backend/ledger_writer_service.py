@@ -70,7 +70,7 @@ MAX_TOKEN = 8192
 MAX_STR = 200
 MAX_NANO = 2 ** 63 - 1
 MAX_AMOUNTS = 1000
-PROTOCOL_VERSION = 2                     # LEDGER_WRITER_PROTOCOL.md (v2: writer-issued collector claims)
+PROTOCOL_VERSION = 3                     # LEDGER_WRITER_PROTOCOL.md (v3: step 3j pending_items; freeze-and-drain to follow)
 STOP_COMMANDS = frozenset({"stop"})
 CONTROL_COMMANDS = frozenset({"pause_admission", "cancel"})
 STOP_SLOTS, CONTROL_SLOTS, GENERAL_SLOTS = 2, 4, 16
@@ -579,6 +579,8 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             dispatch = caller.role in DISPATCH_ROLES
             if kind == "recovery":
                 return reply(200, {"result": _recovery(ledger, caller, body, dispatch)})
+            if kind == "pending_items":
+                return reply(200, {"result": _pending_items(ledger, caller, body)})
             if kind == "account":
                 if body:
                     raise BadRequest("read")
@@ -652,6 +654,19 @@ def _recovery(ledger, caller, body, dispatch):
     return out
 
 
+def _pending_items(ledger, caller, body):
+    """Step 3j: the lane's admitted, unsent work list. Only the lane's own Dispatch role; the lane
+    is checked against the caller's role before any lookup (no cross-lane oracle)."""
+    if not ({"lane"} <= set(body) <= {"lane", "after"}) or not _str(body["lane"]):
+        raise BadRequest("read")
+    if body["lane"] not in LANES or ROLE_DISPATCH.get(body["lane"]) != caller.role:
+        raise PermissionDenied("role")
+    after = body.get("after")
+    if "after" in body and not (_str(after) and after.startswith("item:") and len(after) <= 128):
+        raise BadRequest("read")
+    return ledger.pending_items(caller, lane=body["lane"], after=after)
+
+
 def _latch(call, caller):
     """Stop and pause only ever set a latch, so an ETag conflict (another command committed
     first) is retried here rather than handed back to the client as 409."""
@@ -674,6 +689,7 @@ def _visible(kind, row, caller, execution_id):
 
 
 READ_ROLES = {
+    "pending_items": DISPATCH_ROLES,
     "anomaly": (ROLE_API, ROLE_SETTLE),
     "recovery": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
     "account": (ROLE_API, ROLE_SETTLE),

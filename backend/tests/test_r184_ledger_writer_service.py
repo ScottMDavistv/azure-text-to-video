@@ -137,32 +137,32 @@ def test_health_and_no_store(svc):
     assert r.status_code == 200 and r.headers["cache-control"] == "no-store"
 
 
-@pytest.mark.parametrize("bad", [
-    {}, {"Authorization": "Bearer garbage"}, {"Authorization": "Basic x"},
-    {"Authorization": "Bearer " + token([ROLE_API], oid="not-a-uuid")},
-    {"Authorization": "Bearer " + token([ROLE_API], aud="api://" + str(uuid.UUID(int=99)))},
-    {"Authorization": "Bearer " + token([ROLE_API], tid=str(uuid.UUID(int=98)))},
-    {"Authorization": "Bearer " + token([ROLE_API], tid=str(uuid.UUID(int=98)), iss_tid=TENANT)},
-    {"Authorization": "Bearer " + token([ROLE_API], exp=-120)},
-    {"Authorization": "Bearer " + token([ROLE_API], key=OTHER_KEY)},
-])
-def test_unauthenticated_calls_are_401_and_change_nothing(svc, bad):
+@pytest.mark.parametrize("make", [      # step 3j: minted when the test runs, so only the intended
+    lambda: {}, lambda: {"Authorization": "Bearer garbage"}, lambda: {"Authorization": "Basic x"},   # defect fails it
+    lambda: {"Authorization": "Bearer " + token([ROLE_API], oid="not-a-uuid")},
+    lambda: {"Authorization": "Bearer " + token([ROLE_API], aud="api://" + str(uuid.UUID(int=99)))},
+    lambda: {"Authorization": "Bearer " + token([ROLE_API], tid=str(uuid.UUID(int=98)))},
+    lambda: {"Authorization": "Bearer " + token([ROLE_API], tid=str(uuid.UUID(int=98)), iss_tid=TENANT)},
+    lambda: {"Authorization": "Bearer " + token([ROLE_API], exp=-120)},
+    lambda: {"Authorization": "Bearer " + token([ROLE_API], key=OTHER_KEY)},
+], ids=["none", "garbage", "basic", "bad_oid", "bad_aud", "bad_tid", "bad_iss", "expired", "bad_key"])
+def test_unauthenticated_calls_are_401_and_change_nothing(svc, make):
     w, client = svc
-    r = cmd(client, "stop", bad)
+    r = cmd(client, "stop", make())
     assert r.status_code == 401
     assert w.acct()["dispatchStopped"] is False
 
 
-@pytest.mark.parametrize("headers", [
-    {"Authorization": "Bearer " + token([ROLE_API], scp="Ledger.Owner")},          # delegated on app header
-    {"Authorization": "Bearer " + token([ROLE_API, ROLE_SETTLE])},                 # two roles
-    {"Authorization": "Bearer " + token([ROLE_API], oid=str(uuid.UUID(int=77)))},  # unpinned caller
-    {"Authorization": "Bearer " + token([ROLE_SETTLE], oid=SETTLE_OID)},           # wrong role for stop
-    {"Authorization": "Bearer " + token(["Some.Other"], oid=API_OID)},
-])
-def test_forbidden_callers_are_403(svc, headers):
+@pytest.mark.parametrize("make", [      # step 3j: minted when the test runs, not at collection (600 s
+    lambda: token([ROLE_API], scp="Ledger.Owner"),           # lifetime; the Azurite run is longer)
+    lambda: token([ROLE_API, ROLE_SETTLE]),                  # two roles
+    lambda: token([ROLE_API], oid=str(uuid.UUID(int=77))),   # unpinned caller
+    lambda: token([ROLE_SETTLE], oid=SETTLE_OID),            # wrong role for stop
+    lambda: token(["Some.Other"], oid=API_OID),
+], ids=["delegated", "two_roles", "unpinned", "wrong_role", "other_role"])
+def test_forbidden_callers_are_403(svc, make):
     w, client = svc
-    r = cmd(client, "stop", headers)
+    r = cmd(client, "stop", {"Authorization": "Bearer " + make()})
     assert r.status_code == 403 and w.acct()["dispatchStopped"] is False
 
 
@@ -310,8 +310,11 @@ def test_every_ledger_command_is_routed_or_deliberately_internal():
     from ledger_writer_service import COMMANDS
     public = {n for n, f in inspect.getmembers(Ledger, inspect.isfunction)
               if not n.startswith("_") and "caller" in inspect.signature(f).parameters}
+    from ledger_writer_service import READ_ROLES
     internal = {"apply_observations"}   # backstop folding; commands fold on demand
-    assert public - internal == set(COMMANDS), public ^ set(COMMANDS)
+    routed_reads = {"pending_items"}     # step 3j: a ledger method served as a read
+    assert routed_reads <= set(READ_ROLES)
+    assert public - internal - routed_reads == set(COMMANDS), public ^ set(COMMANDS)
 
 
 # ============================================================================ settlement tick, keys, entrypoint
@@ -879,7 +882,7 @@ def test_every_writer_reports_the_inventory_digest(svc, monkeypatch):
     w, client = svc
     w2, client2 = _second_writer(monkeypatch)
     a, b = client.get("/healthz").json(), client2.get("/healthz").json()
-    assert a["inventory"] == b["inventory"] and len(a["inventory"]) == 64 and a["protocol"] == 2
+    assert a["inventory"] == b["inventory"] and len(a["inventory"]) == 64 and a["protocol"] == 3
     other = inventory()
     other[1] = {**other[1], "table": "LvLedgerC522"}                    # a drifted copy
     cfg = WC(tenant=TENANT, audience=AUDIENCE, studio_client_id=STUDIO, owner_oids=[OWNER_OID],
@@ -1102,6 +1105,7 @@ def test_contract_fixture_matches_the_code():
             lim["keyLockWaitSeconds"]) == (svc.STOP_SLOTS, svc.CONTROL_SLOTS, svc.GENERAL_SLOTS,
                                            svc.LATCH_CONFLICT_RETRIES, svc.KEY_LOCK_WAIT_SECONDS)
     assert lim["laneLeaseSeconds"] == L.LANE_LEASE.total_seconds()
+    assert lim["pendingPage"] == L.PENDING_PAGE
     assert lim["ownerTokenMaxAgeSeconds"] == L.OWNER_TOKEN_MAX_AGE.total_seconds()
     assert set(c["reads"]) == set(svc.READ_ROLES)
     for k, spec in c["reads"].items():

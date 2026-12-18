@@ -13,7 +13,7 @@ a ready, health-checked LedgerClient and nothing else:
 - A token failure is the client's preflight outcome (unavailable / token_unavailable): nothing is
   sent to the writer.
 - ``connect`` refuses to return a client unless /healthz is strict JSON (no duplicate keys, exactly
-  ok/protocol/inventory) with ``ok`` true, ``protocol`` the integer PROTOCOL_VERSION (2) and the exact inventory
+  ok/protocol/inventory) with ``ok`` true, ``protocol`` the integer PROTOCOL_VERSION (3) and the exact inventory
   digest; a program then does no ledger work at all.
 
 Step 3h2 (review Medium):

@@ -56,6 +56,7 @@ QUIET_WINDOW = timedelta(minutes=60)
 QUIET_READ_GAP = timedelta(minutes=5)
 HISTORY = 30
 MAX_SHOTS = 40
+PENDING_PAGE = 100                      # step 3j: pending_items page size (dispatch work list)
 MAX_UNIT_PRICE = Decimal("10")            # USD per billing unit: above this a price is implausible
 MAX_ESTIMATE_NANO = 100 * NANO_PER_USD    # per shot
 MAX_BALANCE_NANO = 1_000_000 * NANO_PER_USD
@@ -852,6 +853,12 @@ class Ledger:
         acct = self._begin()
         if lane not in LANES or not 1 <= len(shots) <= MAX_SHOTS:
             raise LedgerRefused("invalid_request")
+        try:
+            cutoff_at = _utc(cutoff)
+        except Exception:
+            raise LedgerRefused("invalid_request") from None
+        if cutoff_at <= self.clock():                   # step 3j: an approval can never commit after
+            raise LedgerRefused("cutoff_passed")        # its cutoff, so payload cleanup is safe then
         if any(s["shape"] not in self.shapes or "units" in s or self._spec(s["shape"]) is None for s in shots):
             raise LedgerRefused("shape_not_allowed")
         cur, folded = self._state(acct)
@@ -1357,6 +1364,26 @@ class Ledger:
                     and _utc(lane["expiresAt"]) > now):
                 out.append(att["RowKey"])
         return sorted(out)
+
+    def pending_items(self, caller, *, lane, after=None, limit=PENDING_PAGE):
+        """Step 3j: the lane worker's work list, from durable ledger rows alone. Read-only.
+
+        Items of ``lane`` that are admitted, never sent, and whose approval is still active, in
+        RowKey order, strictly after ``after``, at most ``limit``. ``next`` is the last key returned
+        when more remain, else None. Only the lane's own Dispatch role may ask. The payload table is
+        then looked up by key only, so stale payload rows can never hide work (step-3h3 gate)."""
+        if lane not in LANES or ROLE_DISPATCH.get(lane) != caller.role:
+            raise LedgerRefused("role_denied")
+        if not (type(limit) is int and 1 <= limit <= PENDING_PAGE):
+            raise LedgerRefused("invalid_request")
+        if after is not None and not (type(after) is str and after.startswith("item:")):
+            raise LedgerRefused("invalid_request")
+        active = {a["RowKey"][len("approval:"):] for a in self._rows("approval:") if a.get("state") == "active"}
+        keys = sorted(r["RowKey"] for r in self._rows("item:")
+                      if r.get("lane") == lane and r.get("state") == ADMITTED and r.get("sent") is not True
+                      and r.get("approval") in active and (after is None or r["RowKey"] > after))
+        page = keys[:limit]
+        return {"items": page, "next": page[-1] if len(keys) > limit else None}
 
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)

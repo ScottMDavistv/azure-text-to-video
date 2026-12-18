@@ -1,4 +1,4 @@
-"""R184 step 3: the one client for the ledger writer, enforcing protocol v2 (PROTOCOL_VERSION).
+"""R184 step 3: the one client for the ledger writer, enforcing protocol v3 (PROTOCOL_VERSION).
 
 LEDGER_WRITER_PROTOCOL.md and ledger_writer_protocol.json are the contract. This module turns
 every HTTP exchange into exactly one Outcome, and nothing else in the workers, the collector or the
@@ -22,7 +22,7 @@ import os
 import re
 from urllib.parse import urlparse
 
-PROTOCOL_VERSION = 2
+PROTOCOL_VERSION = 3
 _CONTRACT_PATH = os.path.join(os.path.dirname(__file__), "ledger_writer_protocol.json")
 CONTRACT = json.load(open(_CONTRACT_PATH))
 COMMANDS = CONTRACT["commands"]
@@ -242,6 +242,26 @@ def _read_shape(kind, r, expected_key=None):
     return True
 
 
+def pending_page_ok(r, after=None):
+    """Step 3j: a pending_items page is only usable if it is exactly {items, next}; items are distinct
+    item keys in strictly increasing order, all after the cursor asked for, at most one page; and
+    next is None or the last item (so a cursor can never skip or repeat work)."""
+    if type(r) is not dict or set(r) != {"items", "next"}:
+        return False
+    items, nxt = r["items"], r["next"]
+    if type(items) is not list or len(items) > CONTRACT["limits"]["pendingPage"]:
+        return False
+    if not all(type(k) is str and k.startswith("item:") and 5 < len(k) <= 128 for k in items):
+        return False
+    if any(a >= b for a, b in zip(items, items[1:])):
+        return False
+    if after is not None and items and items[0] <= after:
+        return False
+    if nxt is not None and not (items and nxt == items[-1]):
+        return False
+    return True
+
+
 def _decimal(v):
     return type(v) is str and re.fullmatch(r"0|[1-9][0-9]{0,19}", v) is not None
 
@@ -386,6 +406,8 @@ class LedgerClient:
         body = dict(body or {})
         expected = _expected_key(kind, body)
         status, parsed = self._exchange("/v1/read/" + kind, body)
+        if kind == "pending_items":
+            return self._classify(status, parsed, lambda r: pending_page_ok(r, body.get("after")), mutation=False)
         return self._classify(status, parsed, lambda r: _read_shape(kind, r, expected), mutation=False)
 
     def check_health(self):
