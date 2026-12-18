@@ -40,6 +40,7 @@ from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from urllib.parse import urlencode
 
 from fal_capacity_ledger import spec_digest
+from ledger_inventory import SYNTHETIC_PREFIX
 from ledger_worker import valid_fal_key
 
 API = "https://api.fal.ai/v1/"
@@ -56,7 +57,7 @@ TAG_KEY = "vr-op"
 BUDGET_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 15
 MAX_DIGITS = 30                       # a number with more significant digits is not accepted
-MAX_USD = Decimal(10) ** 9            # bounded inputs (step 3i2 Low)
+MAX_USD = Decimal(10) ** 9            # a balance or estimate above this is not usable
 ESTIMATE_PROMPT = "capacity estimate"
 INVALID_PRICE = {"unit": None, "unavailable": True}
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -76,18 +77,26 @@ def _iso(dt):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-def _utc(text):
-    """A Fal timestamp -> aware UTC datetime, or None."""
+def _ts(text):
+    """A Fal timestamp -> (aware UTC datetime, canonical UTC text) or None (step 3i3 Medium). The
+    canonical text keeps all 9 subsecond digits and always ends in Z, so equivalent spellings
+    (Z, +00:00, other offsets) are one identity and every emitted timestamp is UTC for the ledger."""
     if type(text) is not str or not TIMESTAMP.fullmatch(text):
         return None
-    t = text.replace("Z", "+00:00")
-    if "." in t:
-        head, tail = t.split(".", 1)
-        t = head + "." + tail[:-6][:6].ljust(6, "0") + tail[-6:]
+    m = re.fullmatch(r"(.{19})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})", text)
+    head, frac, zone = m.group(1), m.group(2) or "", m.group(3)
     try:
-        return datetime.fromisoformat(t).astimezone(timezone.utc)
+        whole = datetime.fromisoformat(head + ("+00:00" if zone == "Z" else zone)).astimezone(timezone.utc)
     except ValueError:
         return None
+    nanos = int(frac.ljust(9, "0")) if frac else 0
+    exact = whole + timedelta(microseconds=nanos // 1000)
+    return exact, whole.strftime("%Y-%m-%dT%H:%M:%S") + ".%09dZ" % nanos
+
+
+def _utc(text):
+    got = _ts(text)
+    return got[0] if got else None
 
 
 def _strict_json(raw):
@@ -104,30 +113,45 @@ def _strict_json(raw):
     return json.loads(raw, object_pairs_hook=pairs, parse_float=Decimal, parse_constant=constant)
 
 
+MIN_EXPONENT, MAX_EXPONENT = -30, 18     # step 3i3 Low: bounded exponents, bounded canonical text
+MAX_MAGNITUDE = Decimal(10) ** 18        # nano-USD amounts and USD values alike stay below this
+
+
 def _number(v):
-    """A bounded JSON number (int or Decimal, never bool) as an exact Decimal, or None."""
+    """A bounded JSON number (int or Decimal, never bool) as an exact Decimal, or None: at most
+    MAX_DIGITS significant digits, exponent in [MIN_EXPONENT, MAX_EXPONENT], |value| <= 10^18 -
+    every check exact (copy_abs and comparisons never round)."""
     if type(v) is bool or not isinstance(v, (int, Decimal)):
         return None
-    d = Decimal(v)
-    if not d.is_finite() or len(d.as_tuple().digits) > MAX_DIGITS or abs(d) > MAX_USD * 10 ** 9:
+    if type(v) is int:
+        if abs(v) > 10 ** 18:
+            return None
+        v = Decimal(v)
+    if not v.is_finite():
         return None
-    return d
+    sign, digits, exp = v.as_tuple()
+    if len(digits) > MAX_DIGITS or not MIN_EXPONENT <= exp <= MAX_EXPONENT:
+        return None
+    if v.copy_abs() > MAX_MAGNITUDE:
+        return None
+    return v
 
 
 def _nano(usd, rounding):
     """USD -> integer nano-USD, exact: scaleb is exact under a context wide enough for any bounded
-    input, then ONE rounding to an integer (step 3i2 Low)."""
+    input (<= 30 digits, exponent >= -30), then ONE rounding to an integer."""
     with localcontext() as ctx:
-        ctx.prec = MAX_DIGITS + 20
+        ctx.prec = MAX_DIGITS + 60
+        ctx.Emin, ctx.Emax = -999, 999
         return int(usd.scaleb(9).to_integral_value(rounding=rounding))
 
 
 def _canon(d):
-    """Exact canonical text of a bounded Decimal (no context rounding)."""
-    sign, digits, exp = d.as_tuple()
+    """Exact canonical text of a bounded Decimal: at most ~50 characters, no context rounding."""
     with localcontext() as ctx:
-        ctx.prec = MAX_DIGITS + 20
-        return format(d.normalize(), "f") if digits else "0"
+        ctx.prec = MAX_DIGITS + 60
+        n = d.normalize()
+    return format(n, "f") if n else "0"
 
 
 class FalReader:
@@ -145,7 +169,9 @@ class FalReader:
         if self.clock() >= self.deadline:
             raise ReadFailed("tick budget exhausted")
         try:
-            keys = self.read_keys()
+            import inspect
+            takes = "before_io" in inspect.signature(self.read_keys).parameters
+            keys = self.read_keys(before_io=self._vault_check) if takes else self.read_keys()
         except Exception:
             raise ReadFailed("key unavailable") from None
         if self.clock() >= self.deadline:                 # a slow vault read does not extend the tick
@@ -180,7 +206,16 @@ class FalReader:
             raise ReadFailed("page unreadable") from None
         if type(doc) is not dict:
             raise ReadFailed("page shape")
+        if self.clock() > self.deadline:                      # step 3i3: parsing counts too
+            raise ReadFailed("finished after the tick deadline")
         return doc
+
+    def past_deadline(self):
+        return self.deadline is None or self.clock() > self.deadline
+
+    def _vault_check(self):
+        if self.clock() >= self.deadline:
+            raise ReadFailed("tick budget exhausted")
 
     def get(self, path, params, key="billing"):
         return self._request("GET", API + path + ("?" + urlencode(params) if params else ""), key=key)
@@ -214,10 +249,11 @@ def _event(e, start, end):
     """A validated billing event's identity, or ReadFailed. Its amount is checked separately."""
     if type(e) is not dict:
         raise ReadFailed("event shape")
-    rid, endpoint, ts = e.get("request_id"), e.get("endpoint_id"), _utc(e.get("timestamp"))
+    rid, endpoint, got = e.get("request_id"), e.get("endpoint_id"), _ts(e.get("timestamp"))
     if type(rid) is not str or not REQUEST_ID.fullmatch(rid) or type(endpoint) is not str or not endpoint \
-            or len(endpoint) > 200 or ts is None:
+            or len(endpoint) > 200 or got is None:
         raise ReadFailed("event identity")
+    ts, canonical = got
     if not start <= ts < end:
         raise ReadFailed("event outside the requested window")
     for f in ("quantity", "unit_price", "percent_discount"):
@@ -225,7 +261,7 @@ def _event(e, start, end):
             raise ReadFailed("event fields")
     if e.get("unit") is not None and type(e.get("unit")) is not str:
         raise ReadFailed("event fields")
-    return rid, endpoint, e["timestamp"]
+    return rid, endpoint, canonical                       # one UTC spelling for identity and output
 
 
 class FalEvidenceSource:
@@ -259,6 +295,9 @@ class FalEvidenceSource:
             out += self._bills(now - window, now)
             out += self._tags(now - window, now)
             out.append(self._quiet(now))
+            if self.reader.past_deadline():                  # step 3i3: final acceptance check
+                self.diagnostics["late"] = True
+                return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
             return out
         finally:
             self.reader.end()
@@ -382,17 +421,37 @@ class FalEvidenceSource:
         return [r for k, r in found.items() if k not in conflicts]
 
     # ------------------------------------------------------------------ quiet (D4)
+    def _requests_key_bound(self):
+        """Step 3i3 High: the requests key must read THIS account (its own username, D1 rule)."""
+        try:
+            doc = self.reader.get("account/billing", [], key="requests")
+        except ReadFailed:
+            return False
+        username = doc.get("username")
+        return type(username) is str and bool(username) and account_fingerprint(username) == self.account
+
     def _quiet(self, now):
+        """Step 3i3 High (ChatGPT ruling): for a REAL account the collector never certifies quiet -
+        its row is always complete=false. Fal's request list covers only named endpoints and gives
+        no finality bound for pending or unbilled work, so an empty read is not proof. The one-time
+        baseline needs the owner's verified freeze-and-drain step instead. The D4 reads still run
+        as corroboration and are reported in diagnostics. Only a synthetic (rehearsal) account can
+        be certified, and only from complete, bound reads."""
         start = now - QUIET_WINDOW
+        found, complete = 0, False
         try:
             billed = {rid for _, (rid, _, _) in self._events("billed", start, now)}
+            if not self._requests_key_bound():
+                self.diagnostics["requests_key"] = "unverified"
+                raise ReadFailed("requests key not bound to this account")
             started = self._requests(now - UNFINISHED_LOOKBACK, now, start)
-            complete, count = True, len(billed | started)
+            found = len(billed | started)
+            complete = self.account.startswith(SYNTHETIC_PREFIX)
+            self.diagnostics["quiet_corroboration"] = {"requests": found, "certified": complete}
         except (ReadFailed, KeyError, TypeError):
-            complete, count = False, 0
             self.diagnostics.setdefault("unread", []).append("quiet")
         return {"kind": "quiet", "key": f"q-{_iso(start)}-{_iso(now)}", "accountFp": self.account, "env": self.env,
-                "complete": complete, "requestCount": count, "windowStart": _iso(start), "windowEnd": _iso(now)}
+                "complete": complete, "requestCount": found, "windowStart": _iso(start), "windowEnd": _iso(now)}
 
     def _requests(self, lookback_start, now, window_start):
         """Request IDs that count against quiet: any request on an approved endpoint that is still
@@ -456,6 +515,7 @@ def requests_send(session=None):
 def production_source(env):
     """The deployed collector's source: its own identity's pinned read keys (D2, D4)."""
     from studio_vault_credentials import read_collector_keys
-    reader = FalReader(requests_send(), lambda: tuple(read_collector_keys(env=env)))
+    reader = FalReader(requests_send(),
+                       lambda before_io=None: tuple(read_collector_keys(env=env, before_io=before_io)))
     return FalEvidenceSource(reader, account=env["LEDGER_ACCOUNT_FP"], environment=env["LEDGER_ENVIRONMENT"],
                              shapes=json.loads(env["LEDGER_SHAPES"]))

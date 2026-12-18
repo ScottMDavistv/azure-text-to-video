@@ -78,7 +78,7 @@ def _managed_client(url, client_id):
             yield client
 
 
-def _read_checked(lane, env, client_factory, clock):
+def _read_checked(lane, env, client_factory, clock, before_io=None):
     from azure.core.exceptions import HttpResponseError
 
     checkpoint('vault_config')
@@ -88,6 +88,8 @@ def _read_checked(lane, env, client_factory, clock):
     checkpoint('vault_connect')
     with client_factory(url, client_id) as client:
         for name, version in refs:
+            if before_io is not None:
+                before_io()                    # R184 step 3i3: the caller's deadline, before each read
             checkpoint('vault_read')
             try:
                 secret = client.get_secret(name, version, logging_enable=False)
@@ -118,9 +120,9 @@ def _read_checked(lane, env, client_factory, clock):
     return tuple(keys), min(expirations)
 
 
-def _read(lane, *, env, client_factory, clock):
+def _read(lane, *, env, client_factory, clock, before_io=None):
     try:
-        return _read_checked(lane, os.environ if env is None else env, client_factory, clock)
+        return _read_checked(lane, os.environ if env is None else env, client_factory, clock, before_io)
     except Exception:
         # Raise outside the handler so raw provider/SDK exceptions aren't retained
         # as exception context. Do not return partial settlement credentials.
@@ -141,10 +143,10 @@ def read_settlement_keys(*, env=None, client_factory=_managed_client, clock=_utc
     return _read("settlement", env=env, client_factory=client_factory, clock=clock)[0]
 
 
-def read_collector_keys(*, env=None, client_factory=_managed_client, clock=_utc_now):
+def read_collector_keys(*, env=None, client_factory=_managed_client, clock=_utc_now, before_io=None):
     """R184 steps 3i/3i2 (D2, D4): (billing-read, requests-read), pinned versions, the collector's
     own identity; neither is returned if either fails."""
-    return _read("collector", env=env, client_factory=client_factory, clock=clock)[0]
+    return _read("collector", env=env, client_factory=client_factory, clock=clock, before_io=before_io)[0]
 
 
 def credential_expiration(role, *, env=None, client_factory=_managed_client, clock=_utc_now):

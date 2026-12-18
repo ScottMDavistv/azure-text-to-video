@@ -315,6 +315,8 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
         try:
             rows = _bounded(lambda: list(_source_rows(source, epoch, next_gen, deadline)), budget, cap=None)
+            if time.monotonic() > deadline:              # step 3i3: a result after the cutoff is discarded
+                raise PreflightTimeout()
         except PreflightTimeout:
             return 2, {"halted": "evidence source timed out", "epoch_rolled": rolled}
         except Exception:
@@ -360,11 +362,15 @@ def validate_collector_settings(env):
     if not re.fullmatch(r"[a-z0-9]{3,24}", env["LEDGER_COLLECTOR_STORAGE_ACCOUNT"]) or \
             not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{2,62}", env["LEDGER_COLLECTOR_STATE_TABLE"]):
         raise ValueError("collector storage settings")
+    from fal_capacity_ledger import spec_digest
+    from ledger_identity import require_managed_identity_backend
     shapes = json.loads(env["LEDGER_SHAPES"])
     if type(shapes) is not dict or not shapes or not all(
-            type(s) is dict and type(s.get("endpoint")) is str and type(s.get("units")) is int
-            and type(s.get("billing")) is dict for s in shapes.values()):
-        raise ValueError("collector shapes")
+            type(k) is str and k and spec_digest(s) is not None for k, s in shapes.items()):
+        raise ValueError("collector shapes")           # step 3i3: the ledger's own full shape validator
+    if len({s["endpoint"] for s in shapes.values()}) > 50:
+        raise ValueError("collector shapes")           # Fal's request-list limit: 50 endpoints per read
+    require_managed_identity_backend(env)              # platform identity settings, before any client
     LedgerSettings(env)                                # writer address, audience, inventory, identity
     _config(env, "collector")                          # its own vault identity and pinned versions
     if env["AZURE_CLIENT_ID"] != env.get("STUDIO_FAL_COLLECTOR_CLIENT_ID"):
@@ -378,17 +384,17 @@ def _production_collector(env):
     nothing read: no state, writer, vault or Fal access (step 3i2)."""
     try:
         validate_collector_settings(env)
-    except Exception:
+        from azure.data.tables import TableServiceClient
+        from ledger_evidence_source import production_source
+        from ledger_identity import managed_identity_credential
+        table = TableServiceClient(
+            endpoint=f"https://{env['LEDGER_COLLECTOR_STORAGE_ACCOUNT']}.table.core.windows.net",
+            credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
+            connection_timeout=2, read_timeout=3, retry_total=0).get_table_client(env["LEDGER_COLLECTOR_STATE_TABLE"])
+        return {"source": production_source(env),
+                "state": TableCollectorState(table, env["LEDGER_ACCOUNT_FP"], env["LEDGER_ENVIRONMENT"])}
+    except Exception:                                  # step 3i3: client construction is inside the guard too
         return {"source": None, "state": None}
-    from azure.data.tables import TableServiceClient
-    from ledger_evidence_source import production_source
-    from ledger_identity import managed_identity_credential
-    table = TableServiceClient(
-        endpoint=f"https://{env['LEDGER_COLLECTOR_STORAGE_ACCOUNT']}.table.core.windows.net",
-        credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
-        connection_timeout=2, read_timeout=3, retry_total=0).get_table_client(env["LEDGER_COLLECTOR_STATE_TABLE"])
-    return {"source": production_source(env),
-            "state": TableCollectorState(table, env["LEDGER_ACCOUNT_FP"], env["LEDGER_ENVIRONMENT"])}
 
 
 def main(argv=None):

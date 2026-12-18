@@ -37,7 +37,13 @@ class FakePlatform:
         path, q = u.path, dict(parse_qsl(u.query))
         self.calls.append((method, path, q, headers.get("Authorization"), body))
         expected = RKEY if path == "/v1/models/requests/by-endpoint" else KEY
-        assert url.startswith("https://api.fal.ai/v1/") and headers["Authorization"] == "Key " + expected
+        used = headers["Authorization"]
+        assert url.startswith("https://api.fal.ai/v1/")
+        assert used == "Key " + expected or (path == "/v1/account/billing" and used == "Key " + RKEY)
+        if path == "/v1/account/billing" and used == "Key " + RKEY:           # the requests key's own account
+            if self.fault.get("requests_billing") == "403":
+                return 403, b'{"error":{"type":"authorization_error","message":"x"}}'
+            return 200, json.dumps({"username": getattr(self, "requests_username", self.username)}).encode()
         fault = self.fault.get(path)
         if fault == "500":
             return 500, b'{"error":{"type":"server_error","message":"x"}}'
@@ -149,9 +155,9 @@ def test_a_tick_produces_exactly_typed_rows_of_all_four_kinds():
     assert by_kind(rows, "tag") == [{"kind": "tag", "key": "a" * 24 + ":r1", "token": "a" * 24, "request_id": "r1",
                                      "accountFp": account_fingerprint(USERNAME), "env": base.ENV,
                                      "endpoint_id": base.ENDPOINT, "readComplete": True,
-                                     "timestamp": ev("r1", 5)["timestamp"]}]
+                                     "timestamp": ev("r1", 5)["timestamp"][:-1].ljust(29, "0") + "Z"}]
     quiet = rows[-1]
-    assert quiet["complete"] is True and quiet["requestCount"] == 2
+    assert quiet["complete"] is False and quiet["requestCount"] == 2    # a real account is never certified
     assert quiet["windowEnd"] == les._iso(T0) and quiet["windowStart"] == les._iso(T0 - timedelta(minutes=61))
 
 
@@ -445,13 +451,31 @@ def _quiet_row(w, fake):
     return by_kind(src.rows(w.epoch, 10_000), "quiet")[0]
 
 
-def test_a_truly_quiet_account_can_set_the_baseline(monkeypatch):
+def test_a_real_account_is_never_certified_quiet_by_the_collector(monkeypatch):
+    """ChatGPT's 3i2 High ruling: even a fully empty, correctly bound read is corroboration only for
+    a real account. The baseline needs the owner's freeze-and-drain step."""
+    from fal_capacity_ledger import LedgerRefused
     w = _quiet_world(monkeypatch)
     row = _quiet_row(w, FakePlatform())
-    assert row["complete"] is True and row["requestCount"] == 0
+    assert row["complete"] is False and row["requestCount"] == 0
     w.publish(row)
-    w.quiet_start()
-    assert w.ledger.account_row()["baselineSet"] is True
+    with pytest.raises(LedgerRefused, match="not_quiet"):
+        w.quiet_start()
+
+
+def test_only_a_synthetic_rehearsal_account_can_be_certified_quiet(monkeypatch):
+    acct = "synthetic-rehearsal-1"
+    monkeypatch.setattr(les, "account_fingerprint", lambda u: acct if u == USERNAME else "fal-x")
+    src = FalEvidenceSource(FalReader(FakePlatform(), lambda: KEYS), account=acct, environment=base.ENV,
+                            shapes=base.SPEC, clock=lambda: T0)
+    quiet = by_kind(src.rows(1, 2), "quiet")[0]
+    assert quiet["complete"] is True and quiet["requestCount"] == 0
+    fake = FakePlatform(requests=[{"request_id": "rq", "endpoint_id": base.ENDPOINT,
+                                   "started_at": les._iso(T0 - timedelta(minutes=5)),
+                                   "sent_at": les._iso(T0 - timedelta(minutes=5)), "ended_at": None}])
+    src = FalEvidenceSource(FalReader(fake, lambda: KEYS), account=acct, environment=base.ENV,
+                            shapes=base.SPEC, clock=lambda: T0)
+    assert by_kind(src.rows(1, 2), "quiet")[0]["requestCount"] == 1
 
 
 @pytest.mark.parametrize("case", ["null_event", "event_without_timestamp", "event_outside_window",
@@ -540,7 +564,7 @@ def test_a_failed_price_removes_the_ledgers_earlier_price(svc, monkeypatch):
     fake.fault["/v1/models/pricing/estimate"] = "500"
     w.clock.step(minutes=1)
     rc, report = _tick(w, client, src, state)
-    assert rc == 0 and report["source"] == {"unpriced": [base.SHAPE]}
+    assert rc == 0 and report["source"]["unpriced"] == [base.SHAPE]
     assert base.SHAPE not in json.loads(w.ledger.account_row()["prices"])
     cur, _ = w.ledger._state(w.ledger.account_row())
     assert w.ledger._price(cur, base.SHAPE, timedelta(minutes=2)) is None   # not eligible at the send check
@@ -626,3 +650,196 @@ def test_every_collector_setting_is_checked_before_any_io(svc, monkeypatch):
         out = __import__("io").StringIO()
         assert ledger_jobs_main.collector_main(env=broken, out=out, **cfg) == 5
     assert touched == []                                                # no state, vault or Fal access
+
+
+# ============================================================================ step 3i3 (review)
+@pytest.mark.parametrize("how", ["other_account", "cannot_verify"])
+def test_a_requests_key_not_bound_to_this_account_reads_nothing_and_certifies_nothing(how, monkeypatch):
+    """ChatGPT's 3i2 High: a different-account requests key returned an empty list and the baseline
+    was set. Now the requests key's own account is checked first; unverified means no list read."""
+    acct = "synthetic-rehearsal-1"                                    # even where certification is allowed
+    monkeypatch.setattr(les, "account_fingerprint", lambda u: acct if u == USERNAME else "fal-" + u)
+    fake = FakePlatform()
+    if how == "other_account":
+        fake.requests_username = "someone-else"
+    else:
+        fake.fault["requests_billing"] = "403"
+    src = FalEvidenceSource(FalReader(fake, lambda: KEYS), account=acct, environment=base.ENV,
+                            shapes=base.SPEC, clock=lambda: T0)
+    quiet = by_kind(src.rows(1, 2), "quiet")[0]
+    assert quiet["complete"] is False and src.diagnostics["requests_key"] == "unverified"
+    assert not any(p == "/v1/models/requests/by-endpoint" for _, p, *_ in fake.calls)
+
+
+def test_equivalent_timestamp_spellings_are_one_bill_and_distinct_subseconds_are_two():
+    a = {**ev("r1", 5), "timestamp": "2026-12-17T17:55:00.123456789Z"}
+    b = {**a, "timestamp": "2026-12-17T17:55:00.123456789+00:00"}
+    c = {**a, "timestamp": "2026-12-17T10:55:00.123456789-07:00"}
+    d = {**a, "timestamp": "2026-12-17T17:55:00.123456788Z"}                   # 1 ns earlier: a revision
+    rows = by_kind(source(FakePlatform(billed=[a, b, c, d])).rows(1, 2), "bill")
+    assert len(rows) == 2
+
+
+def test_a_tag_with_a_non_utc_offset_is_published_in_utc_and_accepted_by_the_writer(svc, monkeypatch):
+    _fp_is_the_world_account(monkeypatch)
+    w, client = svc
+    now = w.clock()
+    local = (now - timedelta(minutes=5)).astimezone(timezone(timedelta(hours=-7)))
+    stamp = local.strftime("%Y-%m-%dT%H:%M:%S.123456789-07:00")
+    tagged = [{**ev("rz", 5), "timestamp": stamp, "tags": {"vr-op": "e" * 24}, "_force": True}]
+    fake = FakePlatform(balance="20", tagged=tagged)
+    src = FalEvidenceSource(FalReader(fake, lambda: KEYS), account=base.ACCOUNT, environment=base.ENV,
+                            shapes=base.SPEC, clock=w.clock)
+    tag = by_kind(src.rows(1, 2), "tag")[0]
+    assert tag["timestamp"].endswith("Z") and ".123456789" in tag["timestamp"]
+    rc, report = _tick(w, client, src, MemState())
+    assert rc == 0 and report["recorded"] >= 2                         # the tag row was accepted
+
+
+def test_a_parse_that_finishes_after_the_deadline_is_not_evidence(monkeypatch):
+    mono = [0.0]
+    fake = FakePlatform(billed=[ev("r1", 5)])
+    real_parse = les._strict_json
+    calls = {"n": 0}
+
+    def slow_parse(raw):
+        calls["n"] += 1
+        doc = real_parse(raw)
+        if b"billing_events" in raw and calls["n"] >= 5:
+            mono[0] += 120                                              # the final parse runs past the cutoff
+        return doc
+    monkeypatch.setattr(les, "_strict_json", slow_parse)
+    src = FalEvidenceSource(FalReader(fake, lambda: KEYS, clock=lambda: mono[0], budget_seconds=60),
+                            account=account_fingerprint(USERNAME), environment=base.ENV, shapes=base.SPEC,
+                            clock=lambda: T0)
+    rows = src.rows(1, 2)
+    assert len(rows) == 1 and rows[0]["ok"] is False
+
+
+def test_a_vault_read_past_the_deadline_never_starts_its_secret_reads():
+    mono = [0.0]
+    fake, secrets = FakePlatform(), []
+
+    def keys(before_io=None):
+        mono[0] += 100                                                  # the vault connection was slow
+        before_io()                                                     # before the first secret read
+        secrets.append(1)
+        return KEYS
+    src = FalEvidenceSource(FalReader(fake, keys, clock=lambda: mono[0], budget_seconds=60),
+                            account=account_fingerprint(USERNAME), environment=base.ENV, shapes=base.SPEC,
+                            clock=lambda: T0)
+    rows = src.rows(1, 2)
+    assert rows[0]["ok"] is False and secrets == [] and fake.calls == []
+
+
+def test_the_vault_helper_checks_the_deadline_before_each_secret():
+    import contextlib
+    from datetime import datetime as _dt
+    import studio_vault_credentials as v
+    reads, checks = [], []
+
+    class Client:
+        def get_secret(self, name, version, logging_enable=False):
+            reads.append(name)
+            raise RuntimeError("stop")
+
+    @contextlib.contextmanager
+    def factory(url, cid):
+        yield Client()
+
+    def before_io():
+        checks.append(1)
+        if len(checks) == 1:
+            raise TimeoutError("deadline")
+    with pytest.raises(v.VaultCredentialUnavailable):
+        v.read_collector_keys(env=_vault_env(), client_factory=factory, before_io=before_io)
+    assert reads == [] and checks == [1]
+
+
+def test_the_runner_discards_a_result_returned_after_its_cutoff(svc, monkeypatch):
+    import time as _t
+    import ledger_jobs_main
+    w, client = svc
+    real = _t.monotonic
+    state = {"after": False}
+
+    class Late(ledger_jobs_main.EvidenceSource):
+        def rows(self, epoch, next_generation, deadline=None):
+            state["after"] = True                                       # returns instantly, but "late"
+            return []
+    monkeypatch.setattr(ledger_jobs_main.time, "monotonic", lambda: real() + (10_000 if state["after"] else 0))
+    rc, report = _tick(w, client, Late(), MemState())
+    assert rc == 2 and report["halted"] == "evidence source timed out"
+
+
+@pytest.mark.parametrize("breakage", ["empty_endpoint", "negative_units", "empty_billing", "no_identity_endpoint",
+                                      "too_many_endpoints"])
+def test_main_refuses_unusable_configuration_before_any_io(svc, monkeypatch, breakage):
+    import ledger_jobs_main
+    import azure.data.tables
+    import studio_vault_credentials
+    w, client = svc
+    env = _full_collector_env(w)
+    spec = dict(base.SPEC[base.SHAPE])
+    shapes = {base.SHAPE: spec}
+    if breakage == "empty_endpoint":
+        spec["endpoint"] = ""
+    elif breakage == "negative_units":
+        spec["units"] = -15
+    elif breakage == "empty_billing":
+        spec["billing"] = {}
+    elif breakage == "too_many_endpoints":
+        shapes = {f"s{i}": {**spec, "endpoint": f"fal-ai/model-{i}"} for i in range(51)}
+    env["LEDGER_SHAPES"] = json.dumps(shapes)
+    if breakage == "no_identity_endpoint":
+        env.pop("IDENTITY_ENDPOINT")
+    for k in list(__import__("os").environ):
+        if k.startswith(("LEDGER_", "STUDIO_FAL_", "IDENTITY_", "AZURE_")):
+            monkeypatch.delenv(k)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    touched = []
+    monkeypatch.setattr(azure.data.tables, "TableServiceClient", lambda *a, **k: touched.append("table"))
+    monkeypatch.setattr(studio_vault_credentials, "_managed_client", lambda *a, **k: touched.append("vault"))
+    assert ledger_jobs_main.main(["collector"]) == 5
+    assert touched == []
+
+
+@pytest.mark.parametrize("total,expected", [("1E-30", 1), ("0.000000000000000000000000000001", 1)])
+def test_a_tiny_estimate_rounds_up_to_one_nano(total, expected):
+    obs = source(FakePlatform(total=total)).rows(1, 2)[0]
+    assert json.loads(obs["prices"])[base.SHAPE]["estimateNano"] == expected
+
+
+@pytest.mark.parametrize("value", ["1E-31", "1E+19", "1e5000", "-1e5000", "1" + "0" * 19, "9.99E+18", "1000000000000000000.5"])
+def test_numbers_outside_the_exponent_and_magnitude_bounds_are_refused(value):
+    obs = source(FakePlatform(total=value)).rows(1, 2)[0]
+    assert json.loads(obs["prices"]) == {base.SHAPE: les.INVALID_PRICE}
+    rows = by_kind(source(FakePlatform(billed=[ev("r1", 5, cost=value)])).rows(1, 2), "bill")
+    assert rows[0]["cost_estimate_nano_usd"] == "untrusted:unreadable"
+    assert all(len(json.dumps(r)) < 600 for r in rows)                   # bounded canonical text
+
+
+def test_the_reader_refuses_a_response_whose_parse_ends_after_the_deadline(monkeypatch):
+    mono = [0.0]
+    real_parse = les._strict_json
+
+    def slow_parse(raw):
+        doc = real_parse(raw)
+        mono[0] += 120
+        return doc
+    monkeypatch.setattr(les, "_strict_json", slow_parse)
+    reader = FalReader(FakePlatform(), lambda: KEYS, clock=lambda: mono[0], budget_seconds=60)
+    reader.begin()
+    with pytest.raises(ReadFailed, match="after the tick deadline"):
+        reader.get("account/billing", [("expand", "credits")])
+
+
+def test_validation_itself_refuses_missing_platform_identity_settings(svc):
+    import ledger_jobs_main
+    w, client = svc
+    for name in ("IDENTITY_ENDPOINT", "IDENTITY_HEADER"):
+        env = _full_collector_env(w)
+        env.pop(name)
+        with pytest.raises(ValueError):
+            ledger_jobs_main.validate_collector_settings(env)
