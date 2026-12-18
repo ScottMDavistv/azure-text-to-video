@@ -666,6 +666,7 @@ class Ledger:
         if not 1 <= len(rows) <= MAX_EVIDENCE_ROWS:
             raise LedgerRefused("evidence_batch_size")
         staged, keys, faults, incoming = [], set(), [], {}
+        ambiguous = {}                                   # tag token -> request ID with conflicting rows
         for r in rows:
             if not isinstance(r, dict):
                 raise LedgerRefused("evidence_invalid")
@@ -699,6 +700,8 @@ class Ledger:
                 # step-1i H2: a repeated key within this batch: coalesce exact copies, fault conflicts
                 if incoming[(kind, key)] != canon:
                     faults.append(f"ev:{kind}:{key}")
+                    if kind == "tag":
+                        ambiguous[r["token"]] = r["request_id"]
                 continue
             incoming[(kind, key)] = canon
             keys.add((kind, key))
@@ -716,11 +719,17 @@ class Ledger:
             if existing is not None:
                 if existing.get("canon") != canon:
                     faults.append(row["RowKey"])   # conflicting content for recorded evidence
+                    if kind == "tag":
+                        ambiguous[r["token"]] = r["request_id"]
                 continue                           # an exact replay (any epoch for bill/tag/quiet)
             staged.append(row)
         if faults:
             # Step-1h High 3: conflicting evidence is a fault that blocks admission and dispatch.
-            self._finish(acct, [self._audit("evidenceConflict", caller, rows=sorted(faults))],
+            # Re-review 3 H1: a conflicting tag row also leaves a durable ambiguity marker on its
+            # attempt tag, in this same transaction; fence release refuses while one exists.
+            marks = [self._new("tagamb:" + tok, requestId=rid, at=_iso(self.clock()))
+                     for tok, rid in sorted(ambiguous.items()) if self._get("tagamb:" + tok) is None]
+            self._finish(acct, marks + [self._audit("evidenceConflict", caller, rows=sorted(faults))],
                          admissionStopped=True, dispatchStopped=True, safetyEvent=True, obsGap=True, **fence)
             return {"recorded": 0, "faults": sorted(faults)}
         if not staged:
@@ -2496,6 +2505,9 @@ class Ledger:
                 continue
             if item.get("conflict") is True:
                 return False
+            if any(self._get("tagamb:" + a["tagToken"]) is not None
+                   for a in attempts if a["item"] == item["RowKey"] and a.get("tagToken")):
+                return False                              # re-review 3 H1: a recorded tag ambiguity holds
             linked = set(json.loads(item.get("requests") or "[]"))
             linked |= {b["RowKey"][len("reqbind:"):] for b in binds if b.get("item") == item["RowKey"]}
             for a in attempts:

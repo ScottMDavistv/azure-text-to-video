@@ -601,3 +601,46 @@ def test_h1_follow_on_2_conflicting_rows_straddling_the_send_hold_in_either_orde
     with pytest.raises(LedgerRefused) as e:
         w.ledger.release_fence(w.settle)
     assert str(e.value) == "fence_not_releasable"
+
+
+def test_h1_re_review_3_two_polls_a_rejected_ambiguous_update_still_holds_the_fence():
+    """Poll 1 stores B's older tag row (before the send floor). Poll 2 sees both versions and
+    publishes B incomplete; the writer rejects the conflicting row (Stop latched) but records the
+    ambiguity durably, so the fence never releases on A's proof alone."""
+    from test_r184_ledger_evidence_source import FakePlatform, source, ev
+    from test_r184_protocol_v3 import ACCOUNT
+    import test_r184_ledger_evidence_source as tes
+    w = V3World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    i, _ = w.send(worker, "item:a1:000")
+    w.result(worker, i["attempt"], a)
+    w.clock.step(minutes=10)
+    w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=a, status="COMPLETED",
+                                      evidence_key=w.terminal(a))
+    token = w.row(i["attempt"])["tagToken"]
+
+    def poll(events):
+        t0, tes.T0 = tes.T0, w.clock()
+        try:
+            src = source(FakePlatform(tagged=[ev(b, m, tags={"vr-op": token}) for m in events]), account=ACCOUNT)
+            src.reader.begin()
+            try:
+                return src._tags(w.clock() - timedelta(hours=2), w.clock())
+            finally:
+                src.reader.end()
+        finally:
+            tes.T0 = t0
+    first = poll([60])                                           # only the older row, before the send
+    assert [r["readComplete"] for r in first] == [True]
+    w.publish(*first)
+    second = poll([60, 3])                                       # both versions: ambiguous
+    assert [r["readComplete"] for r in second] == [False]
+    out = w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim, rows=second)
+    assert out["recorded"] == 0 and out["faults"]                # rejected, Stop latched
+    assert w.row("tagamb:" + token)["requestId"] == b            # ... and the ambiguity is durable
+    w.ledger.cancel(w.api, approval_id="a1")
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger.release_fence(w.settle)
+    assert str(e.value) == "fence_not_releasable"
