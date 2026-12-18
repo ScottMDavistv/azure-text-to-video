@@ -1,0 +1,99 @@
+"""Build backend/ledger_writer_protocol.json for R184 protocol v3 (unified contract rev 4).
+
+Run once per contract change from backend/:  python ../tools/build_ledger_protocol_v3.py
+The output is committed. Tests (test_contract_fixture_matches_the_code and friends) then fail if the
+code drifts from it, and the wire validator (ledger_wire_schema.py) enforces its typed shapes.
+"""
+import ast
+import inspect
+import json
+import os
+import sys
+
+sys.path.insert(0, os.getcwd())
+import fal_capacity_ledger as L          # noqa: E402
+import ledger_writer_service as svc      # noqa: E402
+
+base = json.load(open("ledger_writer_protocol.json"))
+names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane", svc._shots: "shots",
+         svc._fresh: "fresh_render", svc._amounts: "amounts", svc._rows: "evidence_rows",
+         svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
+out = dict(base)
+out["protocol"] = 3
+out["contractRevision"] = "v3-rev4-2026-12-18"
+out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
+                       "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
+                   for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
+out["reads"] = {k: {"roles": sorted(svc.READ_ROLES[k]),
+                    "fields": sorted(svc.SAFE_FIELDS.get(k, base["reads"].get(k, {}).get("fields", [])))}
+                for k in sorted(svc.READ_ROLES)}
+out["reads"]["attempt"]["fields"] = sorted(set(out["reads"]["attempt"]["fields"]) | {"bindStatus", "providerTerminal"})
+V3_FIELDS = {
+    "approve_preview": ["confirm", "objects", "values"],
+    "bind": ["acceptedAt", "approvalId", "attemptId", "bindId", "endpoint", "item", "payloadDigest", "requestId",
+             "responseUrl", "statusUrl"],
+    "archive": ["bindId", "blobEtag", "blobKey", "committedAt", "item", "sha256", "sizeBytes"],
+    "op": ["committedAt", "requestDigest", "result"],
+    "challenge": ["expiresAt", "keyIdFp", "nonce", "policyDigest", "purpose", "renderDigest", "snapshot", "state"],
+    "fence": ["approvalId", "outstanding", "since"],
+    "activation": ["activationId", "baselineId", "deployment", "effective", "expiresAt", "keyIdFp", "state",
+                   "vaultVersion"],
+    "freeze": ["epoch", "freezeAt", "freezeId", "scopeKey"],
+}
+for k, f in V3_FIELDS.items():
+    out["reads"][k]["fields"] = f
+out["readRequired"] = dict(base["readRequired"], **{
+    "approve_preview": ["confirm", "objects", "values"],
+    "bind": ["acceptedAt", "approvalId", "attemptId", "bindId", "endpoint", "item", "payloadDigest", "requestId",
+             "responseUrl", "statusUrl"],
+    "archive": ["bindId", "blobEtag", "blobKey", "committedAt", "item", "sha256", "sizeBytes"],
+    "op": ["committedAt", "requestDigest", "result"],
+    "challenge": ["expiresAt", "purpose", "state"],
+    "fence": ["approvalId", "outstanding", "since"],
+    "activation": ["activationId", "baselineId", "deployment", "effective", "expiresAt", "keyIdFp", "state",
+                   "vaultVersion"],
+    "freeze": ["epoch", "freezeAt", "freezeId", "scopeKey"],
+})
+out["readRequired"]["attempt"] = sorted(set(out["readRequired"]["attempt"]) | {"bindStatus", "providerTerminal"})
+out["nullableReads"] = ["activation", "fence", "freeze"]           # a 200 with result null means "none"
+out["results"] = dict(base["results"], **{
+    "record_pilot_scope": ["scopeKey"], "freeze_for_baseline": ["freezeId"],
+    "activation_challenge": ["challengeId", "expiresAt", "nonce"], "record_activation": ["activationId"],
+    "record_archive": ["archived"], "finalize_item": ["state"], "release_fence": ["released"],
+})
+out["nullResults"] = sorted(["stop", "pause_admission", "cancel", "resume", "record_cutover", "quiet_period_start",
+                             "resolve_bill_anomaly", "resolve_conflict", "release_lane", "burn_authorization",
+                             "record_send_result", "record_unknown", "abort_stale_unsent", "expire_sending",
+                             "cancel_freeze", "revoke_activation", "attest_render", "attest_key_policy",
+                             "record_provider_terminal"])
+out["evidenceSchema"] = {k: {f: t.__name__ for f, t in v.items()} for k, v in L.EVIDENCE_SCHEMA.items()}
+out["ownerConfirm"] = {c: {"values": spec["values"]} for c, spec in sorted(L.OWNER_CONFIRM.items())}
+codes = {"not_found"}
+for n in ast.walk(ast.parse(inspect.getsource(L))):
+    if isinstance(n, ast.Call):
+        if getattr(n.func, "id", None) == "LedgerRefused" and n.args and isinstance(n.args[0], ast.Constant):
+            codes.add(n.args[0].value)
+        if isinstance(n.func, ast.Attribute) and n.func.attr == "_must" and len(n.args) == 2:
+            codes.add(n.args[1].value)
+out["refusals"] = dict(base["refusals"], **{"422": sorted(codes)})
+out["markSendingAbortReasons"] = sorted(["approval_inactive", "cutoff_passed", "dispatch_stopped", "fence_not_owned",
+                                         "insufficient_capacity", "lane_inflight", "not_ready", "payload_mismatch",
+                                         "price_changed", "price_stale", "shot_already_sent", "spec_changed",
+                                         "payload_malformed", "payload_unknown_field", "payload_field_type",
+                                         "billing_mismatch"])
+out["bindStatus"] = ["adoptable", "bound_no_locator", "none", "rejected"]
+out["locators"] = {"status": "https://queue.fal.run/<owner>/<app>/requests/<requestId>/status",
+                   "response": "https://queue.fal.run/<owner>/<app>/requests/<requestId>",
+                   "requestId": L.UUID_RE.pattern, "segment": L.SEGMENT_RE.pattern}
+out["archivePath"] = "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4"
+out["fenceRelease"] = ("settlement only (release_fence): the fencing approval is complete|cancelled|reconciled AND "
+                       "no attempt in created|sending AND every sent attempt has providerTerminal; no override")
+out["gates"] = {"G1": "stops", "G2": "freeze_active", "G3": "baseline + current unrevoked unexpired activation",
+                "G4": "see fenceRelease: approve(long-video) refused lane_fenced while lvFence is held",
+                "G5": "predecessor final and archived", "G6": "price, capacity, cutoff, single send",
+                "G7": "fence ownership in create_intent (lane_fenced) and mark_sending (aborted_unsent: fence_not_owned)"}
+out["limits"] = dict(base["limits"], challengeSeconds=900, activationExpiryMarginSeconds=3600,
+                     activationMaxLifetimeDays=30, evidenceFreshSeconds=120)
+with open("ledger_writer_protocol.json", "w") as f:
+    f.write(json.dumps(out, indent=1, sort_keys=True) + "\n")
+print("commands", len(out["commands"]), "reads", len(out["reads"]), "refusals", len(out["refusals"]["422"]))

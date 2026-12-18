@@ -1,4 +1,11 @@
 {
+ "archivePath": "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4",
+ "bindStatus": [
+  "adoptable",
+  "bound_no_locator",
+  "none",
+  "rejected"
+ ],
  "commands": {
   "abandon_attempt": {
    "executionId": true,
@@ -36,10 +43,25 @@
     "Ledger.DispatchOneClip"
    ]
   },
+  "activation_challenge": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "operation_id": "str",
+    "purpose": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
   "approve": {
    "executionId": false,
    "optional": {
-    "fresh_render": "fresh_render"
+    "endpoint": "str",
+    "fresh_render": "fresh_render",
+    "operation_id": "str",
+    "quote_digest": "sha256"
    },
    "owner": true,
    "required": {
@@ -51,6 +73,40 @@
    },
    "roles": [
     "Ledger.Api"
+   ]
+  },
+  "attest_key_policy": {
+   "executionId": false,
+   "optional": {
+    "effective": "object",
+    "key_id_fp": "sha256",
+    "team_fp": "str"
+   },
+   "owner": false,
+   "required": {
+    "challenge_id": "str",
+    "found": "bool",
+    "key_list_digest": "sha256",
+    "nonce": "str",
+    "obs_gen": "int"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "attest_render": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "challenge_id": "str",
+    "deployment": "object",
+    "key_id_fp": "sha256",
+    "nonce": "str",
+    "vault_version": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong"
    ]
   },
   "burn_authorization": {
@@ -71,6 +127,18 @@
    "owner": false,
    "required": {
     "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "cancel_freeze": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "freeze_id": "str",
+    "operation_id": "str"
    },
    "roles": [
     "Ledger.Api"
@@ -130,9 +198,35 @@
     "Ledger.Settle"
    ]
   },
+  "finalize_item": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "item_key": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "freeze_for_baseline": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
   "mark_sending": {
    "executionId": true,
-   "optional": {},
+   "optional": {
+    "deployment": "object",
+    "key_id_fp": "sha256",
+    "vault_version": "str"
+   },
    "owner": false,
    "required": {
     "attempt_key": "str",
@@ -186,7 +280,10 @@
   },
   "quiet_period_start": {
    "executionId": false,
-   "optional": {},
+   "optional": {
+    "freeze_id": "str",
+    "operation_id": "str"
+   },
    "owner": true,
    "required": {},
    "roles": [
@@ -195,7 +292,9 @@
   },
   "reconcile_job": {
    "executionId": false,
-   "optional": {},
+   "optional": {
+    "operation_id": "str"
+   },
    "owner": true,
    "required": {
     "amounts": "amounts",
@@ -205,9 +304,40 @@
     "Ledger.Api"
    ]
   },
-  "record_cutover": {
+  "record_activation": {
+   "executionId": false,
+   "optional": {
+    "replaces": "str"
+   },
+   "owner": true,
+   "required": {
+    "challenge_id": "str",
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_archive": {
    "executionId": false,
    "optional": {},
+   "owner": false,
+   "required": {
+    "bind_id": "sha256",
+    "blob_etag": "str",
+    "blob_key": "str",
+    "sha256": "sha256",
+    "size_bytes": "int"
+   },
+   "roles": [
+    "Ledger.AdoptLong"
+   ]
+  },
+  "record_cutover": {
+   "executionId": false,
+   "optional": {
+    "operation_id": "str"
+   },
    "owner": true,
    "required": {
     "inventory_complete": "bool",
@@ -218,9 +348,38 @@
     "Ledger.Api"
    ]
   },
+  "record_pilot_scope": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "operation_id": "str",
+    "scope": "object"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_provider_terminal": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str",
+    "evidence_key": "str",
+    "request_id": "str",
+    "status": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
   "record_send_result": {
    "executionId": true,
-   "optional": {},
+   "optional": {
+    "response_url": "str",
+    "status_url": "str"
+   },
    "owner": false,
    "required": {
     "attempt_key": "str",
@@ -254,6 +413,15 @@
     "Ledger.Settle"
    ]
   },
+  "release_fence": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
   "release_lane": {
    "executionId": true,
    "optional": {},
@@ -268,7 +436,9 @@
   },
   "resolve_bill_anomaly": {
    "executionId": false,
-   "optional": {},
+   "optional": {
+    "operation_id": "str"
+   },
    "owner": true,
    "required": {
     "amount_nano": "nano",
@@ -280,7 +450,9 @@
   },
   "resolve_conflict": {
    "executionId": false,
-   "optional": {},
+   "optional": {
+    "operation_id": "str"
+   },
    "owner": true,
    "required": {
     "item_key": "str"
@@ -291,9 +463,24 @@
   },
   "resume": {
    "executionId": false,
-   "optional": {},
+   "optional": {
+    "challenge_id": "str",
+    "operation_id": "str"
+   },
    "owner": true,
    "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "revoke_activation": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "activation_id": "str",
+    "operation_id": "str"
+   },
    "roles": [
     "Ledger.Api"
    ]
@@ -320,6 +507,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
+ "contractRevision": "v3-rev4-2026-12-18",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",
@@ -327,6 +515,19 @@
    "endpoint_id": "str",
    "env": "str",
    "request_id": "str"
+  },
+  "corr": {
+   "accountFp": "str",
+   "count": "int",
+   "env": "str",
+   "epoch": "int",
+   "freezeId": "str",
+   "gen": "int",
+   "readStatus": "str",
+   "scanType": "str",
+   "scopeKey": "str",
+   "windowEnd": "str",
+   "windowStart": "str"
   },
   "obs": {
    "accountFp": "str",
@@ -346,6 +547,28 @@
    "windowEnd": "str",
    "windowStart": "str"
   },
+  "recon": {
+   "accountFp": "str",
+   "billedCount": "int",
+   "env": "str",
+   "epoch": "int",
+   "gen": "int",
+   "readStatus": "str",
+   "requestCount": "int",
+   "unmatchedBilled": "int",
+   "unmatchedRequests": "int",
+   "windowEnd": "str",
+   "windowStart": "str"
+  },
+  "reqterm": {
+   "accountFp": "str",
+   "ended_at": "str",
+   "endpoint_id": "str",
+   "env": "str",
+   "readComplete": "bool",
+   "request_id": "str",
+   "status_code": "int"
+  },
   "tag": {
    "accountFp": "str",
    "endpoint_id": "str",
@@ -356,9 +579,23 @@
    "token": "str"
   }
  },
+ "fenceRelease": "settlement only (release_fence): the fencing approval is complete|cancelled|reconciled AND no attempt in created|sending AND every sent attempt has providerTerminal; no override",
+ "gates": {
+  "G1": "stops",
+  "G2": "freeze_active",
+  "G3": "baseline + current unrevoked unexpired activation",
+  "G4": "see fenceRelease: approve(long-video) refused lane_fenced while lvFence is held",
+  "G5": "predecessor final and archived",
+  "G6": "price, capacity, cutoff, single send",
+  "G7": "fence ownership in create_intent (lane_fenced) and mark_sending (aborted_unsent: fence_not_owned)"
+ },
  "limits": {
+  "activationExpiryMarginSeconds": 3600,
+  "activationMaxLifetimeDays": 30,
   "authTtlSeconds": 20,
+  "challengeSeconds": 900,
   "controlSlots": 4,
+  "evidenceFreshSeconds": 120,
   "generalSlots": 16,
   "keyLockWaitSeconds": 3,
   "laneLeaseSeconds": 600,
@@ -374,54 +611,129 @@
   "pendingPage": 100,
   "stopSlots": 2
  },
+ "locators": {
+  "requestId": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+  "response": "https://queue.fal.run/<owner>/<app>/requests/<requestId>",
+  "segment": "[a-z0-9][a-z0-9._-]{0,63}",
+  "status": "https://queue.fal.run/<owner>/<app>/requests/<requestId>/status"
+ },
+ "markSendingAbortReasons": [
+  "approval_inactive",
+  "billing_mismatch",
+  "cutoff_passed",
+  "dispatch_stopped",
+  "fence_not_owned",
+  "insufficient_capacity",
+  "lane_inflight",
+  "not_ready",
+  "payload_field_type",
+  "payload_malformed",
+  "payload_mismatch",
+  "payload_unknown_field",
+  "price_changed",
+  "price_stale",
+  "shot_already_sent",
+  "spec_changed"
+ ],
+ "nullResults": [
+  "abort_stale_unsent",
+  "attest_key_policy",
+  "attest_render",
+  "burn_authorization",
+  "cancel",
+  "cancel_freeze",
+  "expire_sending",
+  "pause_admission",
+  "quiet_period_start",
+  "record_cutover",
+  "record_provider_terminal",
+  "record_send_result",
+  "record_unknown",
+  "release_lane",
+  "resolve_bill_anomaly",
+  "resolve_conflict",
+  "resume",
+  "revoke_activation",
+  "stop"
+ ],
+ "nullableReads": [
+  "activation",
+  "fence",
+  "freeze"
+ ],
  "ownerConfirm": {
+  "activationChallenge": {
+   "values": [
+    "activationId",
+    "baselineId",
+    "purpose",
+    "stopVersion"
+   ]
+  },
   "approve": {
-   "command": "approve",
-   "objects": "['approval:' + approval_id] + [s['logicalShotId'] for s in shots]",
    "values": [
     "cutoff",
+    "endpoint",
     "freshRender",
     "lane",
     "maxChargeNano",
     "project",
+    "quoteDigest",
     "shots"
    ]
   },
-  "quiet_period_start": {
-   "command": "quietPeriodStart",
-   "objects": "['account']",
+  "cancelFreeze": {
    "values": [
-    "balanceNano"
+    "freezeId"
    ]
   },
-  "reconcile_job": {
-   "command": "reconcileJob",
-   "objects": "['approval:' + approval_id]",
+  "freezeForBaseline": {
+   "values": [
+    "cutoverDigest",
+    "scopeKey"
+   ]
+  },
+  "quietPeriodStart": {
+   "values": [
+    "balanceNano",
+    "freezeId"
+   ]
+  },
+  "reconcileJob": {
    "values": [
     "amounts"
    ]
   },
-  "record_cutover": {
-   "command": "recordCutover",
-   "objects": "['cutover']",
+  "recordActivation": {
+   "values": [
+    "balanceNano",
+    "evidenceDigest",
+    "obsGen",
+    "policyDigest",
+    "renderDigest",
+    "replaces"
+   ]
+  },
+  "recordCutover": {
    "values": [
     "complete",
     "inventory",
     "legacyExposureNano"
    ]
   },
-  "resolve_bill_anomaly": {
-   "command": "resolveBillAnomaly",
-   "objects": "['billanomaly:' + row_key]",
+  "recordPilotScope": {
+   "values": [
+    "scope"
+   ]
+  },
+  "resolveBillAnomaly": {
    "values": [
     "amountNano",
     "requestId",
     "row"
    ]
   },
-  "resolve_conflict": {
-   "command": "resolveConflict",
-   "objects": "[item_key]",
+  "resolveConflict": {
    "values": [
     "anomalies",
     "conflictVersion",
@@ -430,15 +742,32 @@
    ]
   },
   "resume": {
-   "command": "resume",
-   "objects": "['account']",
    "values": [
+    "activationId",
+    "challengeId",
+    "evidenceDigest",
+    "stopVersion"
+   ]
+  },
+  "revokeActivation": {
+   "values": [
+    "activationId",
     "stopVersion"
    ]
   }
  },
  "protocol": 3,
  "readRequired": {
+  "activation": [
+   "activationId",
+   "baselineId",
+   "deployment",
+   "effective",
+   "expiresAt",
+   "keyIdFp",
+   "state",
+   "vaultVersion"
+  ],
   "anomaly": [
    "RowKey",
    "resolved"
@@ -451,12 +780,56 @@
    "project",
    "state"
   ],
+  "approve_preview": [
+   "confirm",
+   "objects",
+   "values"
+  ],
+  "archive": [
+   "bindId",
+   "blobEtag",
+   "blobKey",
+   "committedAt",
+   "item",
+   "sha256",
+   "sizeBytes"
+  ],
   "attempt": [
    "RowKey",
+   "bindStatus",
    "createdAt",
    "item",
    "lane",
+   "providerTerminal",
    "state"
+  ],
+  "bind": [
+   "acceptedAt",
+   "approvalId",
+   "attemptId",
+   "bindId",
+   "endpoint",
+   "item",
+   "payloadDigest",
+   "requestId",
+   "responseUrl",
+   "statusUrl"
+  ],
+  "challenge": [
+   "expiresAt",
+   "purpose",
+   "state"
+  ],
+  "fence": [
+   "approvalId",
+   "outstanding",
+   "since"
+  ],
+  "freeze": [
+   "epoch",
+   "freezeAt",
+   "freezeId",
+   "scopeKey"
   ],
   "item": [
    "RowKey",
@@ -472,6 +845,11 @@
    "sent",
    "shape",
    "state"
+  ],
+  "op": [
+   "committedAt",
+   "requestDigest",
+   "result"
   ],
   "pending_items": [
    "items",
@@ -501,6 +879,23 @@
     "Ledger.Settle"
    ]
   },
+  "activation": {
+   "fields": [
+    "activationId",
+    "baselineId",
+    "deployment",
+    "effective",
+    "expiresAt",
+    "keyIdFp",
+    "state",
+    "vaultVersion"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.Settle"
+   ]
+  },
   "anomaly": {
    "fields": [
     "RowKey",
@@ -516,24 +911,55 @@
    "fields": [
     "RowKey",
     "cutoff",
+    "endpoint",
     "lane",
     "maxChargeNano",
     "project",
+    "quoteDigest",
     "state"
    ],
    "roles": [
+    "Ledger.AdoptLong",
     "Ledger.Api",
     "Ledger.DispatchLong",
     "Ledger.DispatchOneClip",
     "Ledger.Settle"
    ]
   },
+  "approve_preview": {
+   "fields": [
+    "confirm",
+    "objects",
+    "values"
+   ],
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "archive": {
+   "fields": [
+    "bindId",
+    "blobEtag",
+    "blobKey",
+    "committedAt",
+    "item",
+    "sha256",
+    "sizeBytes"
+   ],
+   "roles": [
+    "Ledger.AdoptLong",
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
   "attempt": {
    "fields": [
     "RowKey",
+    "bindStatus",
     "createdAt",
     "item",
     "lane",
+    "providerTerminal",
     "reason",
     "requestId",
     "sendingAt",
@@ -544,6 +970,66 @@
     "Ledger.DispatchLong",
     "Ledger.DispatchOneClip",
     "Ledger.Settle"
+   ]
+  },
+  "bind": {
+   "fields": [
+    "acceptedAt",
+    "approvalId",
+    "attemptId",
+    "bindId",
+    "endpoint",
+    "item",
+    "payloadDigest",
+    "requestId",
+    "responseUrl",
+    "statusUrl"
+   ],
+   "roles": [
+    "Ledger.AdoptLong",
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
+  "challenge": {
+   "fields": [
+    "expiresAt",
+    "keyIdFp",
+    "nonce",
+    "policyDigest",
+    "purpose",
+    "renderDigest",
+    "snapshot",
+    "state"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Collect",
+    "Ledger.DispatchLong"
+   ]
+  },
+  "fence": {
+   "fields": [
+    "approvalId",
+    "outstanding",
+    "since"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.Settle"
+   ]
+  },
+  "freeze": {
+   "fields": [
+    "epoch",
+    "freezeAt",
+    "freezeId",
+    "scopeKey"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Collect"
    ]
   },
   "item": {
@@ -570,6 +1056,16 @@
     "Ledger.DispatchLong",
     "Ledger.DispatchOneClip",
     "Ledger.Settle"
+   ]
+  },
+  "op": {
+   "fields": [
+    "committedAt",
+    "requestDigest",
+    "result"
+   ],
+   "roles": [
+    "Ledger.Api"
    ]
   },
   "pending_items": {
@@ -633,20 +1129,33 @@
   ],
   "422": [
    "account_missing",
+   "activation_exists",
+   "activation_expired",
+   "activation_invalid",
+   "activation_mismatch",
+   "activation_missing",
+   "activation_revoked",
    "admission_stopped",
    "anomaly_missing",
    "anomaly_resolved",
    "approval_exists",
    "approval_missing",
+   "archive_exists",
+   "archive_path_invalid",
    "attempt_missing",
    "attempt_not_created",
    "attempt_not_sending",
    "attempt_open",
    "attempt_owner_mismatch",
+   "attestation_exists",
    "balance_not_corroborated",
    "baseline_already_set",
    "batch_too_large",
    "bill_anomaly_unresolved",
+   "billing_missing",
+   "bind_missing",
+   "bind_not_adoptable",
+   "challenge_stale",
    "claim_changed",
    "claim_superseded",
    "command_not_issued",
@@ -655,12 +1164,23 @@
    "confirm_mismatch",
    "conflict_not_closable",
    "conflict_unresolved",
+   "corroboration_missing",
    "cutoff_passed",
+   "cutover_changed",
    "cutover_missing",
    "cutover_recorded",
    "epoch_stale",
    "evidence_batch_size",
+   "evidence_conflict",
+   "evidence_incomplete",
    "evidence_invalid",
+   "evidence_missing",
+   "fence_not_releasable",
+   "freeze_active",
+   "freeze_broken",
+   "freeze_missing",
+   "freeze_stale",
+   "funding_mismatch",
    "insufficient_capacity",
    "invalid_amount",
    "invalid_request",
@@ -668,24 +1188,36 @@
    "item_not_admitted",
    "job_still_running",
    "lane_busy",
+   "lane_fenced",
    "lane_inflight",
    "lane_missing",
    "lane_not_held",
    "lane_still_held",
    "legacy_exposure_unknown",
+   "not_finalizable",
    "not_found",
+   "not_idle",
    "not_quiet",
    "not_ready",
+   "not_stopped",
    "not_sweepable",
+   "observation_incomplete",
+   "operation_conflict",
    "original_lease_current",
    "own_attempt",
    "owner_required",
    "owner_token_stale",
    "owner_token_used",
    "payload_bytes_required",
+   "predecessor_failed",
+   "predecessor_open",
    "price_invalid",
    "price_unavailable",
    "role_denied",
+   "scope_changed",
+   "scope_exists",
+   "scope_missing",
+   "scope_record_invalid",
    "shape_not_allowed",
    "shot_already_sent",
    "stopped",
@@ -699,6 +1231,11 @@
   "acquire_lane_lock": [
    "epoch",
    "executionId"
+  ],
+  "activation_challenge": [
+   "challengeId",
+   "expiresAt",
+   "nonce"
   ],
   "approve": [
    "approvalId",
@@ -718,6 +1255,12 @@
    "sendCommandId",
    "tag"
   ],
+  "finalize_item": [
+   "state"
+  ],
+  "freeze_for_baseline": [
+   "freezeId"
+  ],
   "mark_sending.authorization": [
    "attempt",
    "endpoint",
@@ -731,9 +1274,21 @@
    "faults",
    "recorded"
   ],
+  "record_activation": [
+   "activationId"
+  ],
+  "record_archive": [
+   "archived"
+  ],
+  "record_pilot_scope": [
+   "scopeKey"
+  ],
   "release_credited_holds": [
    "released",
    "remaining"
+  ],
+  "release_fence": [
+   "released"
   ],
   "sweep": [
    "releasedNano"

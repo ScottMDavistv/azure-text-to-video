@@ -61,7 +61,7 @@ import threading
 from ledger_inventory import INVENTORY_KEYS, SYNTHETIC_PREFIX, validate_inventory  # noqa: F401  (moved, unchanged)
 
 from fal_capacity_ledger import (
-    ABORTED, CREATED, SENDING, LANES, MAX_EVIDENCE_ROWS, _utc, MAX_SHOTS, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, Caller, Ledger,
+    ABORTED, CREATED, SENDING, LANES, MAX_EVIDENCE_ROWS, _utc, MAX_SHOTS, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE, ROLE_ADOPT_LONG, SHA256_RE, Caller, Ledger,
     LedgerAmbiguous, LedgerConflict, LedgerRefused, OwnerToken, _capacity_view,
 )
 
@@ -70,13 +70,13 @@ MAX_TOKEN = 8192
 MAX_STR = 200
 MAX_NANO = 2 ** 63 - 1
 MAX_AMOUNTS = 1000
-PROTOCOL_VERSION = 3                     # LEDGER_WRITER_PROTOCOL.md (v3: step 3j pending_items; freeze-and-drain to follow)
+PROTOCOL_VERSION = 3                     # R184 unified protocol v3 contract (rev 4)
 STOP_COMMANDS = frozenset({"stop"})
 CONTROL_COMMANDS = frozenset({"pause_admission", "cancel"})
 STOP_SLOTS, CONTROL_SLOTS, GENERAL_SLOTS = 2, 4, 16
 LATCH_CONFLICT_RETRIES = 5               # stop / pause latch: retried in the writer on an ETag conflict
 OWNER_SCOPE = "Ledger.Owner"
-ALL_ROLES = (ROLE_API, ROLE_SETTLE, ROLE_COLLECT) + tuple(ROLE_DISPATCH.values())
+ALL_ROLES = (ROLE_API, ROLE_SETTLE, ROLE_COLLECT, ROLE_ADOPT_LONG) + tuple(ROLE_DISPATCH.values())
 DISPATCH_ROLES = tuple(ROLE_DISPATCH.values())
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -307,47 +307,81 @@ def _lane(v):
     return v in LANES
 
 
+def _sha(v):
+    return type(v) is str and SHA256_RE.fullmatch(v) is not None
+
+
+def _obj(v):
+    return type(v) is dict
+
+
+def _int(v):
+    return type(v) is int and 0 <= v <= MAX_NANO
+
+
 def _payload(v):
     return type(v) is str and 1 <= len(v) <= 200_000
 
 
 S, N, B = _str, _nano, _bool
 # name -> (roles, owner, required args, optional args, needs execution id); every value a validator
+OP = {"operation_id": S}
 COMMANDS = {
-    # API (owner commands need the Admin token and confirm hash)
+    # API (owner commands need the Admin token and confirm hash; v3: an operation_id receipt)
     "stop": ((ROLE_API,), False, {}, {}, False),
     "pause_admission": ((ROLE_API,), False, {}, {}, False),
     "cancel": ((ROLE_API,), False, {"approval_id": S}, {}, False),
-    "resume": ((ROLE_API,), True, {}, {}, False),
+    "resume": ((ROLE_API,), True, {}, {**OP, "challenge_id": S}, False),
     "record_cutover": ((ROLE_API,), True,
-                       {"legacy_exposure_nano": N, "inventory_digest": S, "inventory_complete": B}, {}, False),
-    "quiet_period_start": ((ROLE_API,), True, {}, {}, False),
-    "resolve_bill_anomaly": ((ROLE_API,), True, {"row_key": S, "amount_nano": N}, {}, False),
-    "resolve_conflict": ((ROLE_API,), True, {"item_key": S}, {}, False),
+                       {"legacy_exposure_nano": N, "inventory_digest": S, "inventory_complete": B}, OP, False),
+    "quiet_period_start": ((ROLE_API,), True, {}, {**OP, "freeze_id": S}, False),
+    "resolve_bill_anomaly": ((ROLE_API,), True, {"row_key": S, "amount_nano": N}, OP, False),
+    "resolve_conflict": ((ROLE_API,), True, {"item_key": S}, OP, False),
     "approve": ((ROLE_API,), True, {"approval_id": S, "lane": _lane, "project": S, "cutoff": S, "shots": _shots},
-                {"fresh_render": _fresh}, False),
-    "reconcile_job": ((ROLE_API,), True, {"approval_id": S, "amounts": _amounts}, {}, False),
+                {"fresh_render": _fresh, "quote_digest": _sha, "endpoint": S, **OP}, False),
+    "reconcile_job": ((ROLE_API,), True, {"approval_id": S, "amounts": _amounts}, OP, False),
+    "record_pilot_scope": ((ROLE_API,), True, {**OP, "scope": _obj}, {}, False),
+    "freeze_for_baseline": ((ROLE_API,), True, dict(OP), {}, False),
+    "cancel_freeze": ((ROLE_API,), True, {**OP, "freeze_id": S}, {}, False),
+    "activation_challenge": ((ROLE_API,), True, {**OP, "purpose": S}, {}, False),
+    "record_activation": ((ROLE_API,), True, {**OP, "challenge_id": S}, {"replaces": S}, False),
+    "revoke_activation": ((ROLE_API,), True, {**OP, "activation_id": S}, {}, False),
     # dispatch (lane workers)
     "acquire_lane_lock": (DISPATCH_ROLES, False, {"lane": _lane}, {}, False),
     "release_lane": (DISPATCH_ROLES, False, {"lane": _lane}, {}, True),
     "create_intent": (DISPATCH_ROLES, False, {"item_key": S}, {}, True),
-    "mark_sending": (DISPATCH_ROLES, False, {"attempt_key": S, "command_id": S, "payload_b64": _payload}, {}, True),
+    "mark_sending": (DISPATCH_ROLES, False, {"attempt_key": S, "command_id": S, "payload_b64": _payload},
+                     {"key_id_fp": _sha, "vault_version": S, "deployment": _obj}, True),
     "abandon_attempt": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
     "burn_authorization": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
-    "record_send_result": (DISPATCH_ROLES, False, {"attempt_key": S, "request_id": S}, {}, True),
+    "record_send_result": (DISPATCH_ROLES, False, {"attempt_key": S, "request_id": S},
+                           {"status_url": S, "response_url": S}, True),
     "record_unknown": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
     "abort_stale_unsent": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
+    "attest_render": ((ROLE_DISPATCH["long-video"],), False,
+                      {"challenge_id": S, "nonce": S, "key_id_fp": _sha, "vault_version": S, "deployment": _obj},
+                      {}, False),
     # settlement
     "expire_sending": ((ROLE_SETTLE,), False, {"attempt_key": S}, {}, False),
     "release_credited_holds": ((ROLE_SETTLE,), False, {"request_id": S}, {}, False),
     "pending_release_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "pending_expiry_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "sweep": ((ROLE_SETTLE,), False, {"item_key": S}, {}, False),
+    "record_provider_terminal": ((ROLE_SETTLE,), False,
+                                 {"attempt_key": S, "request_id": S, "status": S, "evidence_key": S}, {}, False),
+    "finalize_item": ((ROLE_SETTLE,), False, {"item_key": S}, {}, False),
+    "release_fence": ((ROLE_SETTLE,), False, {}, {}, False),
     # collector
     "collector_claim_status": ((ROLE_COLLECT,), False, {}, {}, False),
     "collector_claim": ((ROLE_COLLECT,), False, {"expected": N}, {}, False),
     "collector_start": ((ROLE_COLLECT,), False, {"claim": N}, {}, False),
     "publish_evidence": ((ROLE_COLLECT,), False, {"epoch": N, "rows": _rows, "claim": N}, {}, False),
+    "attest_key_policy": ((ROLE_COLLECT,), False,
+                          {"challenge_id": S, "nonce": S, "found": B, "key_list_digest": _sha, "obs_gen": _int},
+                          {"team_fp": S, "key_id_fp": _sha, "effective": _obj}, False),
+    # adopter (long video): its only write
+    "record_archive": ((ROLE_ADOPT_LONG,), False,
+                       {"bind_id": _sha, "blob_key": S, "blob_etag": S, "size_bytes": _int, "sha256": _sha}, {}, False),
 }
 
 
@@ -366,6 +400,8 @@ def _args(name, body):
     out = {k: v for k, v in body.items() if k != "execution_id"}
     if name == "mark_sending":
         out["payload"] = _b64(out.pop("payload_b64"))
+    if name == "record_archive":
+        out["sha256_hex"] = out.pop("sha256")
     return out, body.get("execution_id")
 
 
@@ -550,6 +586,8 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
                 raise PermissionDenied("role")
             this_ledger(request)
             args, execution_id = _args(name, _parse(raw))
+            if owner and ledger.pilot and "operation_id" not in args:
+                raise BadRequest("arguments")            # v3 §7: every owner command has a receipt
             caller.execution_id = execution_id
             call = getattr(ledger, name)
             if owner:
@@ -585,6 +623,8 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
                 if body:
                     raise BadRequest("read")
                 return reply(200, {"result": _capacity_view(ledger)})
+            if kind in V3_READS:
+                return reply(200, {"result": V3_READS[kind](ledger, caller, body)})
             allowed = {"key", "execution_id"} if (kind == "attempt" and dispatch) else {"key"}
             if set(body) != allowed or not _str(body["key"]):
                 raise BadRequest("read")
@@ -596,7 +636,13 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             row = ledger._get(key)
             if row is None or (dispatch and not _visible(kind, row, caller, body.get("execution_id"))):
                 raise LedgerRefused("not_found")          # hidden answers exactly like missing
-            return reply(200, {"result": {k: v for k, v in row.items() if k in SAFE_FIELDS[kind]}})
+            if caller.role == ROLE_ADOPT_LONG and row.get("lane") != "long-video":
+                raise LedgerRefused("not_found")
+            out = {k: v for k, v in row.items() if k in SAFE_FIELDS[kind]}
+            if kind == "attempt":
+                out["bindStatus"] = ledger.bind_status(row)
+                out["providerTerminal"] = row.get("providerTerminal") or None
+            return reply(200, {"result": out})
         return await off_loop("general", run)
 
     return Boundary(app)
@@ -688,17 +734,70 @@ def _visible(kind, row, caller, execution_id):
     return True
 
 
+def _exact(body, keys):
+    if type(body) is not dict or set(body) != set(keys):
+        raise BadRequest("read")
+    return body
+
+
+def _approve_preview(ledger, caller, body):
+    allowed = {"approval_id", "lane", "project", "cutoff", "shots", "fresh_render", "quote_digest", "endpoint"}
+    required = {"approval_id", "lane", "project", "cutoff", "shots"}
+    if type(body) is not dict or not required <= set(body) <= allowed:
+        raise BadRequest("read")
+    checks = {"approval_id": S, "lane": _lane, "project": S, "cutoff": S, "shots": _shots, "fresh_render": _fresh,
+              "quote_digest": _sha, "endpoint": S}
+    if not all(checks[k](v) for k, v in body.items()):
+        raise BadRequest("read")
+    return ledger.approve_preview(caller, **body)
+
+
+def _keyed(fn, field):
+    def read(ledger, caller, body):
+        b = _exact(body, {field})
+        if not _str(b[field]):
+            raise BadRequest("read")
+        return fn(ledger)(caller, **{field: b[field]})
+    return read
+
+
+def _empty(fn):
+    def read(ledger, caller, body):
+        _exact(body, set())
+        return fn(ledger)(caller)
+    return read
+
+
+V3_READS = {
+    "approve_preview": _approve_preview,
+    "bind": _keyed(lambda l: l.read_bind, "item_key"),
+    "archive": _keyed(lambda l: l.read_archive, "item_key"),
+    "op": _keyed(lambda l: l.read_op, "operation_id"),
+    "challenge": _keyed(lambda l: l.read_challenge, "challenge_id"),
+    "fence": _empty(lambda l: l.read_fence),
+    "activation": _empty(lambda l: l.read_activation),
+    "freeze": _empty(lambda l: l.read_freeze),
+}
+
 READ_ROLES = {
+    "approve_preview": (ROLE_API,),
+    "bind": (ROLE_ADOPT_LONG, ROLE_SETTLE, ROLE_API),
+    "archive": (ROLE_ADOPT_LONG, ROLE_SETTLE, ROLE_API),
+    "op": (ROLE_API,),
+    "challenge": (ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_API),
+    "fence": (ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"]),
+    "activation": (ROLE_API, ROLE_DISPATCH["long-video"], ROLE_SETTLE),
+    "freeze": (ROLE_COLLECT, ROLE_API),
     "pending_items": DISPATCH_ROLES,
     "anomaly": (ROLE_API, ROLE_SETTLE),
     "recovery": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
     "account": (ROLE_API, ROLE_SETTLE),
-    "approval": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
+    "approval": (ROLE_API, ROLE_SETTLE, ROLE_ADOPT_LONG) + DISPATCH_ROLES,
     "item": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
     "attempt": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
 }
 SAFE_FIELDS = {
-    "approval": {"RowKey", "lane", "project", "cutoff", "state", "maxChargeNano"},
+    "approval": {"RowKey", "lane", "project", "cutoff", "state", "maxChargeNano", "quoteDigest", "endpoint"},
     "item": {"RowKey", "approval", "lane", "logicalShotId", "shape", "endpoint", "state", "sent",
              "maxChargeNano", "holdNano", "appliedDebitNano", "requests", "rejectedRequests", "conflict",
              "conflictVersion", "resolvedVersion"},

@@ -311,9 +311,11 @@ def test_every_ledger_command_is_routed_or_deliberately_internal():
     public = {n for n, f in inspect.getmembers(Ledger, inspect.isfunction)
               if not n.startswith("_") and "caller" in inspect.signature(f).parameters}
     from ledger_writer_service import READ_ROLES
-    internal = {"apply_observations"}   # backstop folding; commands fold on demand
-    routed_reads = {"pending_items"}     # step 3j: a ledger method served as a read
-    assert routed_reads <= set(READ_ROLES)
+    internal = {"apply_observations",   # backstop folding; commands fold on demand
+                "bind_status", "challenge_snapshot"}   # v3 helpers used by reads
+    routed_reads = {"pending_items", "approve_preview", "read_bind", "read_archive", "read_op", "read_challenge",
+                    "read_fence", "read_activation", "read_freeze"}     # ledger methods served as reads
+    assert {r[len("read_"):] if r.startswith("read_") else r for r in routed_reads} <= set(READ_ROLES)
     assert public - internal - routed_reads == set(COMMANDS), public ^ set(COMMANDS)
 
 
@@ -1090,7 +1092,7 @@ def test_contract_fixture_matches_the_code():
     c = _contract()
     names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane", svc._shots: "shots",
              svc._fresh: "fresh_render", svc._amounts: "amounts", svc._rows: "evidence_rows",
-             svc._payload: "payload_b64"}
+             svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
     assert c["protocol"] == svc.PROTOCOL_VERSION
     assert set(c["commands"]) == set(svc.COMMANDS)
     for n, (roles, owner, req, opt, ex) in svc.COMMANDS.items():
@@ -1111,26 +1113,21 @@ def test_contract_fixture_matches_the_code():
     for k, spec in c["reads"].items():
         assert spec["roles"] == sorted(svc.READ_ROLES[k]), k
         if k in svc.SAFE_FIELDS:
-            assert spec["fields"] == sorted(svc.SAFE_FIELDS[k]), k
+            extra = {"bindStatus", "providerTerminal"} if k == "attempt" else set()   # v3 computed fields
+            assert spec["fields"] == sorted(set(svc.SAFE_FIELDS[k]) | extra), k
     assert c["evidenceSchema"] == {k: {f: t.__name__ for f, t in v.items()} for k, v in L.EVIDENCE_SCHEMA.items()}
-    # owner confirmation inputs, read from the ledger source
-    tree = ast.parse(inspect.getsource(L))
-    found = {}
-    for fn in ast.walk(tree):
-        if not isinstance(fn, ast.FunctionDef):
-            continue
-        assigned = {t.targets[0].id: t.value for t in ast.walk(fn) if isinstance(t, ast.Assign)
-                    and len(t.targets) == 1 and isinstance(t.targets[0], ast.Name)}
-        for call in ast.walk(fn):
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "_owner" \
-                    and len(call.args) == 5:
-                values = call.args[4]
-                if isinstance(values, ast.Name):
-                    values = assigned[values.id]
-                found[fn.name] = {"command": call.args[2].value, "objects": ast.unparse(call.args[3]),
-                                  "values": sorted(ast.literal_eval(k) for k in values.keys)}
-    assert found == c["ownerConfirm"]
-    assert set(found) == {n for n, spec in svc.COMMANDS.items() if spec[1]}
+    # owner confirmation inputs: the ledger's runtime-enforced registry (B4) equals the contract
+    assert c["ownerConfirm"] == {k: {"values": v["values"]} for k, v in L.OWNER_CONFIRM.items()}
+    import ast
+    import inspect
+    owner_calls = set()
+    for call in ast.walk(ast.parse(inspect.getsource(L))):
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "_owner" \
+                and len(call.args) == 5 and isinstance(call.args[2], ast.Constant):
+            owner_calls.add(call.args[2].value)
+    assert owner_calls == set(L.OWNER_CONFIRM)
+    owner_cmds = {n for n, spec in svc.COMMANDS.items() if spec[1]}
+    assert len(owner_cmds) == len(L.OWNER_CONFIRM)
 
 
 def test_results_and_reads_match_the_contract(svc):

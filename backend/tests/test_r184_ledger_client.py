@@ -567,7 +567,7 @@ def test_reads_require_documented_fields_and_validators_never_raise():
                             transport=lambda *a: (200, json.dumps({"result": body}).encode()))
     assert reply({}).read("attempt", {"key": "attempt:a", "execution_id": "e"}).kind == lc.RETRY   # empty attempt
     good = {"RowKey": "attempt:a", "item": "item:a", "lane": "long-video", "state": "sending",
-            "createdAt": "t"}
+            "createdAt": "t", "bindStatus": "none", "providerTerminal": None}
     assert reply(good).read("attempt", {"key": "attempt:a"}).kind == lc.COMMITTED
     assert reply(good).read("attempt", {"key": "attempt:other"}).kind == lc.RETRY      # not the row requested
     for missing in ("createdAt", "item", "lane"):                                    # incomplete named row

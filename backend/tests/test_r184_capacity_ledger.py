@@ -51,11 +51,13 @@ class Clock:
 
 
 class World:
-    def __init__(self, balance_usd=20, legacy_usd=0):
+    """v2-era world: pilot_rules=False keeps the v2 semantics these tests pin. The v3 pilot rules
+    (on by default, and always in the writer) have their own suite, test_r184_protocol_v3."""
+    def __init__(self, balance_usd=20, legacy_usd=0, pilot=False):
         self.clock = Clock()
         self.table = MemTable()
         self.ledger = Ledger(self.table, account=ACCOUNT, environment=ENV, clock=self.clock,
-                             shapes=SPEC, owner_oids=[OWNER], tag_secret=b"k")
+                             shapes=SPEC, owner_oids=[OWNER], tag_secret=b"k", pilot_rules=pilot)
         self.ledger.init_account()
         self.gen, self.epoch, self.uti = 0, 0, 0
         self.api = Caller("api-oid", ROLE_API)
@@ -242,7 +244,8 @@ def test_single_baseline_for_the_pilot():                           # v5 review 
 def _bare_world():
     w = World.__new__(World)
     w.clock, w.table = Clock(), MemTable()
-    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, clock=w.clock, shapes=SPEC, owner_oids=[OWNER])
+    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, clock=w.clock, shapes=SPEC, owner_oids=[OWNER],
+                      pilot_rules=False)
     w.ledger.init_account()
     w.gen, w.epoch, w.uti, w.last = 0, 0, 0, None
     w.api, w.settle = Caller("api", ROLE_API), Caller("settle", ROLE_SETTLE)
@@ -1558,7 +1561,7 @@ def _restart(w):
     """A fresh ledger instance over only the persisted rows: nothing survives in memory."""
     w.table = w.table.restore(w.table.snapshot())
     w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, clock=w.clock, shapes=SPEC,
-                      owner_oids=[OWNER], tag_secret=b"k")
+                      owner_oids=[OWNER], tag_secret=b"k", pilot_rules=w.ledger.pilot)
 
 
 def _sweep(w):
