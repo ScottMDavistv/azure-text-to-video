@@ -1,55 +1,66 @@
-"""R184 step 3i: the collector's evidence source - Fal Platform API reads -> EVIDENCE_SCHEMA rows.
+"""R184 steps 3i-3i2: the collector's evidence source - Fal Platform API reads -> EVIDENCE_SCHEMA rows.
 
 Read-only. It never submits a render, never spends, and never logs, prints or returns a key.
-Design: claude/release-5.x-R184-step3i-collector-evidence-design-2026-12-17.md (Scott's decisions
-D1 account fingerprint from the Fal username, D2 a dedicated collector identity reading only the
-pinned ``fal-billing-read`` secret, D3 publish billing events from every endpoint).
+Design: claude/release-5.x-R184-step3i-collector-evidence-design-2026-12-17.md. Scott's decisions:
+D1 the account fingerprint comes from the Fal username; D2 a dedicated collector identity with
+pinned read keys only; D3 billing events from every endpoint are published; D4 (3i2) the quiet
+claim needs BOTH a fully validated, empty billed feed AND an empty request list (Requests-READ key).
 
-One tick (``rows(epoch, next_generation)``):
-  1. GET /v1/account/billing?expand=credits          -> username (D1 fingerprint) and balance
-  2. GET /v1/models/pricing?endpoint_id=...           -> unit and unit price per approved shape
-     POST /v1/models/pricing/estimate (unit_price)    -> the shot's estimate (rounded UP to nano)
-  3. GET /v1/models/billing-events?source=billed      -> bill rows (2 h window; 30 days every 60 gens)
-  4. GET /v1/models/billing-events?source=tagged-billed -> tag rows (same windows)
-  5. the billed read of the last 61 minutes           -> one quiet row (baseline corroboration)
+One tick (``rows(epoch, next_generation, deadline=...)``):
+  1. GET  account/billing?expand=credits               -> username (D1) and balance
+  2. GET  models/pricing?endpoint_id=...               -> unit and unit price per approved shape
+     POST models/pricing/estimate?expand=account_pricing  (items: the approved shot's inputs)
+                                                       -> exact, complete account-price estimate
+  3. GET  models/billing-events?source=billed          -> bill rows (2 h; 30 d every 60 generations)
+  4. GET  models/billing-events?source=tagged-billed   -> tag rows (same windows)
+  5. quiet: the billed read of the last 61 min AND GET models/requests/by-endpoint for every
+     approved endpoint over the last 24 h (Requests-READ key): quiet only if no request started,
+     ended or was billed in the window and none is still unfinished.
 
-Rules:
-- Exact canonical URLs; the next page only with the cursor the previous page returned; a missing
-  or repeated cursor, an inconsistent terminal page, a page over 1 MiB, duplicate JSON keys, a
-  non-200, a redirect or a late page fails THAT read. A failed read is never evidence: the obs row
-  is published with ok=false (generations stay contiguous, freshness is not renewed); a failed
-  billed or tagged read publishes nothing for its window; a failed quiet read is complete=false.
-- One deadline for the whole tick (``budget_seconds``): no request starts after it and every
-  request is bounded by what is left.
-- D1: the fingerprint is recomputed from the username every tick. If it is not the pinned account,
-  the tick publishes only an obs row with ok=false and the observed fingerprint - no bill, tag or
-  quiet rows: a key for another account never produces usable evidence.
-- Amounts come from JSON numbers parsed as Decimal (never float). The balance rounds DOWN to nano
-  and the estimate rounds UP (both toward less capacity). A billing amount that is not an exact
-  integer is passed through as a string, which the ledger quarantines as untrusted.
+Rules (step 3i2 review):
+- Every event is validated - identity, types, timestamp inside the requested window - BEFORE any
+  row of that window is emitted. One invalid event fails the whole window read: nothing from it is
+  published, and a quiet read becomes complete=false. A bill with an invalid AMOUNT but a valid
+  identity is kept, with the amount passed as an untrusted string (the ledger quarantines it).
+- Exact duplicates collapse. Two tag events with the same key and different content are a
+  conflict: no tag row for that key, and the conflict is surfaced in ``diagnostics``.
+- A shape whose pricing or estimate is unavailable or invalid gets an explicit INVALID price entry,
+  so the ledger removes any earlier price (it never keeps an old one eligible).
+- One absolute monotonic deadline, passed in by the runner: the key read, every request and every
+  result acceptance check it; nothing starts after it.
+- Amounts: bounded inputs; scaling to nano is exact (no intermediate rounding); the balance rounds
+  DOWN and the estimate rounds UP.
 """
 import hashlib
 import json
+import re
 import time
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from urllib.parse import urlencode
 
-from fal_capacity_ledger import EVIDENCE_SCHEMA, spec_digest
+from fal_capacity_ledger import spec_digest
 from ledger_worker import valid_fal_key
 
 API = "https://api.fal.ai/v1/"
-NANO = Decimal(10) ** 9
 MAX_PAGE_BYTES = 1024 * 1024
 MAX_PAGES = 100
 PAGE_LIMIT = 1000
+REQUESTS_PAGE_LIMIT = 100
 RECENT_WINDOW = timedelta(hours=2)
 SWEEP_WINDOW = timedelta(days=30)
 SWEEP_EVERY_GENERATIONS = 60
 QUIET_WINDOW = timedelta(minutes=61)
+UNFINISHED_LOOKBACK = timedelta(hours=24)
 TAG_KEY = "vr-op"
 BUDGET_SECONDS = 60
 REQUEST_TIMEOUT_SECONDS = 15
+MAX_DIGITS = 30                       # a number with more significant digits is not accepted
+MAX_USD = Decimal(10) ** 9            # bounded inputs (step 3i2 Low)
+ESTIMATE_PROMPT = "capacity estimate"
+INVALID_PRICE = {"unit": None, "unavailable": True}
+REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})")
 
 
 class ReadFailed(Exception):
@@ -63,6 +74,20 @@ def account_fingerprint(username):
 
 def _iso(dt):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _utc(text):
+    """A Fal timestamp -> aware UTC datetime, or None."""
+    if type(text) is not str or not TIMESTAMP.fullmatch(text):
+        return None
+    t = text.replace("Z", "+00:00")
+    if "." in t:
+        head, tail = t.split(".", 1)
+        t = head + "." + tail[:-6][:6].ljust(6, "0") + tail[-6:]
+    try:
+        return datetime.fromisoformat(t).astimezone(timezone.utc)
+    except ValueError:
+        return None
 
 
 def _strict_json(raw):
@@ -80,46 +105,63 @@ def _strict_json(raw):
 
 
 def _number(v):
-    """A JSON number (int or Decimal, never bool) or None."""
+    """A bounded JSON number (int or Decimal, never bool) as an exact Decimal, or None."""
     if type(v) is bool or not isinstance(v, (int, Decimal)):
         return None
     d = Decimal(v)
-    return d if d.is_finite() else None
+    if not d.is_finite() or len(d.as_tuple().digits) > MAX_DIGITS or abs(d) > MAX_USD * 10 ** 9:
+        return None
+    return d
 
 
-def _canon_number(v):
-    """Stable text for a JSON number (or the JSON value itself) inside a row identity."""
-    d = _number(v)
-    return format(d.normalize(), "f") if d is not None else json.dumps(v, sort_keys=True, default=str)
+def _nano(usd, rounding):
+    """USD -> integer nano-USD, exact: scaleb is exact under a context wide enough for any bounded
+    input, then ONE rounding to an integer (step 3i2 Low)."""
+    with localcontext() as ctx:
+        ctx.prec = MAX_DIGITS + 20
+        return int(usd.scaleb(9).to_integral_value(rounding=rounding))
+
+
+def _canon(d):
+    """Exact canonical text of a bounded Decimal (no context rounding)."""
+    sign, digits, exp = d.as_tuple()
+    with localcontext() as ctx:
+        ctx.prec = MAX_DIGITS + 20
+        return format(d.normalize(), "f") if digits else "0"
 
 
 class FalReader:
-    """GET/POST with one tick deadline. ``send(method, url, headers, body, timeout)`` returns
-    (status, bytes) and must not follow redirects; ``read_key()`` returns the key (never stored
-    beyond one tick, never logged)."""
+    """GET/POST under one absolute monotonic deadline. ``send(method, url, headers, body, timeout)``
+    returns (status, bytes) and never follows redirects; ``read_keys()`` returns (billing-read,
+    requests-read). Keys live only for one tick and only in the Authorization header."""
 
-    def __init__(self, send, read_key, *, clock=time.monotonic, budget_seconds=BUDGET_SECONDS):
-        self.send, self.read_key, self.clock, self.budget = send, read_key, clock, budget_seconds
-        self.deadline, self._key = None, None
+    def __init__(self, send, read_keys, *, clock=time.monotonic, budget_seconds=BUDGET_SECONDS):
+        self.send, self.read_keys, self.clock, self.budget = send, read_keys, clock, budget_seconds
+        self.deadline, self._keys = None, None
 
-    def begin(self):
-        self.deadline = self.clock() + self.budget
+    def begin(self, deadline=None):
+        own = self.clock() + self.budget
+        self.deadline = own if deadline is None else min(own, deadline)
+        if self.clock() >= self.deadline:
+            raise ReadFailed("tick budget exhausted")
         try:
-            key = self.read_key()
+            keys = self.read_keys()
         except Exception:
             raise ReadFailed("key unavailable") from None
-        if not valid_fal_key(key):
+        if self.clock() >= self.deadline:                 # a slow vault read does not extend the tick
+            raise ReadFailed("tick budget exhausted")
+        if type(keys) is not tuple or len(keys) != 2 or not all(valid_fal_key(k) for k in keys):
             raise ReadFailed("key unavailable")
-        self._key = key
+        self._keys = {"billing": keys[0], "requests": keys[1]}
 
     def end(self):
-        self._key = None
+        self._keys = None
 
-    def _request(self, method, url, body=None):
+    def _request(self, method, url, body=None, key="billing"):
         left = self.deadline - self.clock()
         if left <= 1:
             raise ReadFailed("tick budget exhausted")
-        headers = {"Authorization": "Key " + self._key, "Accept": "application/json"}
+        headers = {"Authorization": "Key " + self._keys[key], "Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         try:
@@ -140,19 +182,20 @@ class FalReader:
             raise ReadFailed("page shape")
         return doc
 
-    def get(self, path, params):
-        return self._request("GET", API + path + ("?" + urlencode(params) if params else ""))
+    def get(self, path, params, key="billing"):
+        return self._request("GET", API + path + ("?" + urlencode(params) if params else ""), key=key)
 
-    def post(self, path, body):
-        return self._request("POST", API + path, json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
+    def post(self, path, params, body):
+        return self._request("POST", API + path + ("?" + urlencode(params) if params else ""),
+                             json.dumps(body, sort_keys=True, separators=(",", ":")).encode())
 
-    def pages(self, path, params, items_key):
+    def pages(self, path, params, items_key, key="billing"):
         """Every page until has_more=false, by the exact cursor chain. Returns the items."""
         base = API + path + "?" + urlencode(params)
         items, cursor, seen = [], None, set()
         for _ in range(MAX_PAGES):
             url = base if cursor is None else base + "&" + urlencode([("cursor", cursor)])
-            page = self._request("GET", url)
+            page = self._request("GET", url, key=key)
             if set(page) != {items_key, "next_cursor", "has_more"} or type(page[items_key]) is not list:
                 raise ReadFailed("page shape")
             items.extend(page[items_key])
@@ -167,19 +210,38 @@ class FalReader:
         raise ReadFailed("too many pages")
 
 
+def _event(e, start, end):
+    """A validated billing event's identity, or ReadFailed. Its amount is checked separately."""
+    if type(e) is not dict:
+        raise ReadFailed("event shape")
+    rid, endpoint, ts = e.get("request_id"), e.get("endpoint_id"), _utc(e.get("timestamp"))
+    if type(rid) is not str or not REQUEST_ID.fullmatch(rid) or type(endpoint) is not str or not endpoint \
+            or len(endpoint) > 200 or ts is None:
+        raise ReadFailed("event identity")
+    if not start <= ts < end:
+        raise ReadFailed("event outside the requested window")
+    for f in ("quantity", "unit_price", "percent_discount"):
+        if e.get(f) is not None and _number(e.get(f)) is None:
+            raise ReadFailed("event fields")
+    if e.get("unit") is not None and type(e.get("unit")) is not str:
+        raise ReadFailed("event fields")
+    return rid, endpoint, e["timestamp"]
+
+
 class FalEvidenceSource:
-    """``shapes``: the writer's LEDGER_SHAPES ({shape: {endpoint, units, unit, ...}})."""
+    """``shapes``: the writer's LEDGER_SHAPES ({shape: {endpoint, units, unit, billing, ...}})."""
 
     def __init__(self, reader, *, account, environment, shapes, clock=lambda: datetime.now(timezone.utc)):
         self.reader, self.account, self.env, self.clock = reader, account, environment, clock
         self.shapes = shapes
+        self.diagnostics = {}
 
     # ------------------------------------------------------------------ one tick
-    def rows(self, epoch, next_generation):
+    def rows(self, epoch, next_generation, deadline=None):
         now = self.clock()
-        out = []
+        self.diagnostics = {}
         try:
-            self.reader.begin()
+            self.reader.begin(deadline)
         except ReadFailed:
             return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
         try:
@@ -191,8 +253,8 @@ class FalEvidenceSource:
             if fp != self.account:                                   # D1: another account's key
                 return [self._obs(epoch, next_generation, now, ok=False, fp=fp)]
             prices = self._prices()
-            out.append(self._obs(epoch, next_generation, now, ok=currency == "USD" and balance_nano is not None,
-                                 fp=fp, balance_nano=balance_nano, currency=currency, prices=prices))
+            out = [self._obs(epoch, next_generation, now, ok=currency == "USD" and balance_nano is not None,
+                             fp=fp, balance_nano=balance_nano, currency=currency, prices=prices)]
             window = SWEEP_WINDOW if next_generation % SWEEP_EVERY_GENERATIONS == 1 else RECENT_WINDOW
             out += self._bills(now - window, now)
             out += self._tags(now - window, now)
@@ -201,7 +263,7 @@ class FalEvidenceSource:
         finally:
             self.reader.end()
 
-    # ------------------------------------------------------------------ reads
+    # ------------------------------------------------------------------ balance and prices
     def _balance(self, doc):
         username, credits = doc.get("username"), doc.get("credits")
         if type(username) is not str or not username or type(credits) is not dict:
@@ -209,101 +271,151 @@ class FalEvidenceSource:
         amount, currency = _number(credits.get("current_balance")), credits.get("currency")
         if type(currency) is not str:
             raise ReadFailed("billing shape")
-        if amount is None or amount < 0:
+        if amount is None or amount < 0 or amount > MAX_USD:
             return account_fingerprint(username), None, currency
-        nano = int((amount * NANO).to_integral_value(rounding=ROUND_FLOOR))     # DOWN: less capacity
-        return account_fingerprint(username), nano, currency
+        return account_fingerprint(username), _nano(amount, ROUND_FLOOR), currency      # DOWN
 
     def _prices(self):
-        """{shape: {unit, unitPrice, specDigest, estimateNano}}. A shape whose reads fail is left
-        out (the ledger then treats it as unpriced, never cheaper)."""
+        """{shape: price} for EVERY approved shape: a valid price, or INVALID_PRICE so that the
+        ledger removes any earlier price for that shape (step 3i2 Medium)."""
         out = {}
         for shape, spec in sorted(self.shapes.items()):
             try:
-                doc = self.reader.get("models/pricing", [("endpoint_id", spec["endpoint"])])
-                if set(doc) != {"prices", "next_cursor", "has_more"} or doc["has_more"] is not False:
-                    continue
-                rows = [p for p in doc["prices"] if type(p) is dict and p.get("endpoint_id") == spec["endpoint"]]
-                if len(rows) != 1 or rows[0].get("currency") != "USD":
-                    continue
-                unit, price = rows[0].get("unit"), _number(rows[0].get("unit_price"))
-                est = self.reader.post("models/pricing/estimate", {
-                    "estimate_type": "unit_price",
-                    "endpoints": {spec["endpoint"]: {"unit_quantity": int(spec["units"])}}})
-                total = _number(est.get("total_cost"))
-                if (type(unit) is not str or price is None or price < 0 or total is None or total < 0
-                        or est.get("currency") != "USD" or est.get("estimate_type") != "unit_price"):
-                    continue
-                estimate = int((total * NANO).to_integral_value(rounding=ROUND_CEILING))   # UP
-                out[shape] = {"unit": unit, "unitPrice": format(price.normalize(), "f"),
-                              "specDigest": spec_digest(spec), "estimateNano": estimate}
+                out[shape] = self._price(spec)
             except (ReadFailed, KeyError, TypeError, ValueError, ArithmeticError):
-                continue
+                out[shape] = dict(INVALID_PRICE)
+                self.diagnostics.setdefault("unpriced", []).append(shape)
         return out
 
+    def _price(self, spec):
+        endpoint = spec["endpoint"]
+        doc = self.reader.get("models/pricing", [("endpoint_id", endpoint)])
+        if set(doc) != {"prices", "next_cursor", "has_more"} or doc["has_more"] is not False \
+                or doc["next_cursor"] is not None or type(doc["prices"]) is not list:
+            raise ReadFailed("pricing envelope")
+        rows = [p for p in doc["prices"] if type(p) is dict and p.get("endpoint_id") == endpoint]
+        if len(rows) != 1 or rows[0].get("currency") != "USD" or type(rows[0].get("unit")) is not str:
+            raise ReadFailed("pricing row")
+        price = _number(rows[0].get("unit_price"))
+        if price is None or price < 0:
+            raise ReadFailed("pricing row")
+        shot_input = {**spec["billing"], "prompt": ESTIMATE_PROMPT}
+        est = self.reader.post("models/pricing/estimate", [("expand", "account_pricing")],
+                               {"items": [{"endpoint_id": endpoint, "input": shot_input}]})
+        items = est.get("items")
+        total = _number(est.get("cost_total"))
+        if (est.get("currency") != "USD" or est.get("status") != "complete" or est.get("confidence") != "exact"
+                or est.get("pricing") != "account" or type(items) is not list or len(items) != 1
+                or type(items[0]) is not dict or items[0].get("endpoint_id") != endpoint
+                or items[0].get("status") != "complete" or items[0].get("error") is not None
+                or total is None or total < 0 or total > MAX_USD
+                or _number(items[0].get("cost_total")) != total):
+            raise ReadFailed("estimate not complete, exact and at account pricing")
+        return {"unit": rows[0]["unit"], "unitPrice": _canon(price), "specDigest": spec_digest(spec),
+                "estimateNano": _nano(total, ROUND_CEILING)}                           # UP
+
+    # ------------------------------------------------------------------ billing events
     def _events(self, source, start, end):
         params = [("source", source), ("start", _iso(start)), ("end", _iso(end)), ("limit", str(PAGE_LIMIT))]
-        return self.reader.pages("models/billing-events", params, "billing_events")
+        events = self.reader.pages("models/billing-events", params, "billing_events")
+        return [(e, _event(e, start, end)) for e in events]          # all validated before any use
 
     def _bills(self, start, end):
         try:
             events = self._events("billed", start, end)
         except ReadFailed:
-            return []                                                # never "complete" from a partial read
+            self.diagnostics.setdefault("unread", []).append("billed")
+            return []                                                # nothing from a failed window
         rows, seen = [], set()
-        for e in events:
-            if type(e) is not dict or type(e.get("request_id")) is not str or type(e.get("endpoint_id")) is not str:
-                continue
-            ident = json.dumps([e.get("request_id"), e.get("endpoint_id"), e.get("timestamp")]
-                               + [_canon_number(e.get(f)) for f in
-                                  ("quantity", "unit", "unit_price", "percent_discount", "cost_estimate_nano_usd")],
+        for e, (rid, endpoint, ts) in events:
+            ident = json.dumps([rid, endpoint, ts] + [self._canon_field(e.get(f)) for f in
+                               ("quantity", "unit", "unit_price", "percent_discount", "cost_estimate_nano_usd")],
                                separators=(",", ":"))
             key = "bill-" + hashlib.sha256(ident.encode()).hexdigest()[:40]
             if key in seen:
-                continue
+                continue                                              # an exact copy
             seen.add(key)
-            rows.append({"kind": "bill", "key": key, "request_id": e["request_id"], "accountFp": self.account,
-                         "env": self.env, "endpoint_id": e["endpoint_id"],
-                         "cost_estimate_nano_usd": self._amount(e.get("cost_estimate_nano_usd"))})
+            rows.append({"kind": "bill", "key": key, "request_id": rid, "accountFp": self.account, "env": self.env,
+                         "endpoint_id": endpoint, "cost_estimate_nano_usd": self._amount(e.get("cost_estimate_nano_usd"))})
         return rows
 
     @staticmethod
-    def _amount(v):
+    def _canon_field(v):
         d = _number(v)
-        if d is not None and d == d.to_integral_value() and d >= 0:
+        if d is not None:
+            return _canon(d)
+        return json.dumps(v, sort_keys=True, default=lambda x: "unrepresentable")
+
+    @staticmethod
+    def _amount(v):
+        """An exact non-negative integer passes as an int; anything else as an UNTRUSTED string."""
+        d = _number(v)
+        if d is not None and d >= 0 and d == d.to_integral_value():
             return int(d)
-        return format(d.normalize(), "f") if d is not None else "unreadable"   # untrusted at the ledger
+        return "untrusted:" + (_canon(d) if d is not None else "unreadable")
 
     def _tags(self, start, end):
         try:
             events = self._events("tagged-billed", start, end)
         except ReadFailed:
+            self.diagnostics.setdefault("unread", []).append("tagged-billed")
             return []
-        rows, seen = [], set()
-        for e in events:
-            tags = e.get("tags") if type(e) is dict else None
-            token = tags.get(TAG_KEY) if type(tags) is dict else None
-            if type(token) is not str or not token or type(e.get("request_id")) is not str \
-                    or type(e.get("endpoint_id")) is not str or type(e.get("timestamp")) is not str:
+        found, conflicts = {}, set()
+        for e, (rid, endpoint, ts) in events:
+            tags = e.get("tags")
+            if tags is None:
                 continue
-            key = f"{token}:{e['request_id']}"
-            if key in seen:
+            if type(tags) is not dict or not all(type(k) is str and type(v) is str for k, v in tags.items()):
+                self.diagnostics.setdefault("unread", []).append("tagged-billed")
+                return []                                            # a malformed tags object fails the window
+            token = tags.get(TAG_KEY)
+            if not token:
                 continue
-            seen.add(key)
-            rows.append({"kind": "tag", "key": key, "token": token, "request_id": e["request_id"],
-                         "accountFp": self.account, "env": self.env, "endpoint_id": e["endpoint_id"],
-                         "readComplete": True, "timestamp": e["timestamp"]})
-        return rows
+            key = f"{token}:{rid}"
+            row = {"kind": "tag", "key": key, "token": token, "request_id": rid, "accountFp": self.account,
+                   "env": self.env, "endpoint_id": endpoint, "readComplete": True, "timestamp": ts}
+            if key in found and found[key] != row:
+                conflicts.add(key)                                   # never choose by arrival order
+            found.setdefault(key, row)
+        if conflicts:
+            self.diagnostics["tag_conflicts"] = sorted(conflicts)
+        return [r for k, r in found.items() if k not in conflicts]
 
+    # ------------------------------------------------------------------ quiet (D4)
     def _quiet(self, now):
         start = now - QUIET_WINDOW
         try:
-            events = self._events("billed", start, now)
-            complete, count = True, len({e.get("request_id") for e in events if type(e) is dict})
-        except ReadFailed:
+            billed = {rid for _, (rid, _, _) in self._events("billed", start, now)}
+            started = self._requests(now - UNFINISHED_LOOKBACK, now, start)
+            complete, count = True, len(billed | started)
+        except (ReadFailed, KeyError, TypeError):
             complete, count = False, 0
+            self.diagnostics.setdefault("unread", []).append("quiet")
         return {"kind": "quiet", "key": f"q-{_iso(start)}-{_iso(now)}", "accountFp": self.account, "env": self.env,
                 "complete": complete, "requestCount": count, "windowStart": _iso(start), "windowEnd": _iso(now)}
+
+    def _requests(self, lookback_start, now, window_start):
+        """Request IDs that count against quiet: any request on an approved endpoint that is still
+        unfinished (no ended_at), or that started, was sent or ended inside the quiet window."""
+        endpoints = sorted({s["endpoint"] for s in self.shapes.values()})
+        params = [("start", _iso(lookback_start)), ("end", _iso(now)), ("limit", str(REQUESTS_PAGE_LIMIT))] + \
+                 [("endpoint_id", ep) for ep in endpoints]
+        items = self.reader.pages("models/requests/by-endpoint", params, "items", key="requests")
+        out = set()
+        for r in items:
+            if type(r) is not dict:
+                raise ReadFailed("request shape")
+            rid, ep = r.get("request_id"), r.get("endpoint_id")
+            started, sent, ended = _utc(r.get("started_at")), _utc(r.get("sent_at")), r.get("ended_at")
+            if type(rid) is not str or not REQUEST_ID.fullmatch(rid) or ep not in endpoints \
+                    or started is None or sent is None:
+                raise ReadFailed("request identity")
+            if ended is not None and _utc(ended) is None:
+                raise ReadFailed("request identity")
+            ended_at = _utc(ended) if ended is not None else None
+            if ended_at is None or max(started, sent, ended_at) >= window_start:
+                out.add(rid)
+        return out
 
     # ------------------------------------------------------------------ obs
     def _obs(self, epoch, gen, now, *, ok, fp, balance_nano=None, currency="USD", prices=None):
@@ -311,9 +423,6 @@ class FalEvidenceSource:
                 "accountFp": fp, "env": self.env, "currency": currency if type(currency) is str else "",
                 "balanceNano": str(balance_nano) if ok and balance_nano is not None else "0",
                 "receivedAt": _iso(now), "prices": json.dumps(prices or {}, sort_keys=True)}
-
-
-assert set(EVIDENCE_SCHEMA) == {"obs", "bill", "tag", "quiet"}             # the four kinds built here
 
 
 def requests_send(session=None):
@@ -338,15 +447,15 @@ def requests_send(session=None):
             finally:
                 r.close()
         try:
-            return _bounded(run, timeout)
+            return _bounded(run, timeout, cap=None)
         except PreflightTimeout:
             raise TimeoutError("fal read deadline") from None
     return call
 
 
 def production_source(env):
-    """The deployed collector's source: its own identity's pinned billing-read key (D2)."""
-    from studio_vault_credentials import read_collector_key
-    reader = FalReader(requests_send(), lambda: read_collector_key(env=env))
+    """The deployed collector's source: its own identity's pinned read keys (D2, D4)."""
+    from studio_vault_credentials import read_collector_keys
+    reader = FalReader(requests_send(), lambda: tuple(read_collector_keys(env=env)))
     return FalEvidenceSource(reader, account=env["LEDGER_ACCOUNT_FP"], environment=env["LEDGER_ENVIRONMENT"],
                              shapes=json.loads(env["LEDGER_SHAPES"]))

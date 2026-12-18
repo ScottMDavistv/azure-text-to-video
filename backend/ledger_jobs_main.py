@@ -233,6 +233,14 @@ class _Claim:
         return "unconfirmed"
 
 
+def _source_rows(source, epoch, next_gen, deadline):
+    """Pass the runner's absolute monotonic deadline to a source that takes one (step 3i2)."""
+    import inspect
+    if "deadline" in inspect.signature(source.rows).parameters:
+        return source.rows(epoch, next_gen, deadline=deadline)
+    return source.rows(epoch, next_gen)
+
+
 def _check_generations(rows, epoch, next_gen):
     """Observation rows of this pass: this epoch, contiguous from next_gen. Returns the count."""
     gen = next_gen
@@ -303,8 +311,10 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             epoch = start(client, claim.writer_claim)
             claim.write(epoch=epoch, nextGen=1, inFlight=False)
         epoch, next_gen = claim.state["epoch"], claim.state["nextGen"]
+        budget = claim.left() - CLAIM_MARGIN_SECONDS
+        deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
         try:
-            rows = _bounded(lambda: list(source.rows(epoch, next_gen)), claim.left() - CLAIM_MARGIN_SECONDS)
+            rows = _bounded(lambda: list(_source_rows(source, epoch, next_gen, deadline)), budget, cap=None)
         except PreflightTimeout:
             return 2, {"halted": "evidence source timed out", "epoch_rolled": rolled}
         except Exception:
@@ -327,24 +337,58 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
         return 2, {"halted": str(exc), "code": exc.code, "epoch_rolled": rolled}
     except Exception:
         return 2, {"halted": "collector state unavailable", "epoch_rolled": rolled}
-    return 0, {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled}
+    report = {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled}
+    diagnostics = getattr(source, "diagnostics", None)
+    if diagnostics:
+        report["source"] = dict(diagnostics)                  # step 3i2: surfaced, e.g. tag conflicts
+    return 0, report
+
+
+COLLECTOR_SETTINGS = ("LEDGER_COLLECTOR_STORAGE_ACCOUNT", "LEDGER_COLLECTOR_STATE_TABLE", "LEDGER_ACCOUNT_FP",
+                      "LEDGER_ENVIRONMENT", "LEDGER_SHAPES", "AZURE_CLIENT_ID")
+
+
+def validate_collector_settings(env):
+    """Step-3i2 Medium: every setting the deployed collector needs, checked with NO I/O, before
+    any state, writer, vault or Fal access. Raises ValueError naming nothing secret."""
+    import re
+    from ledger_identity import LedgerSettings
+    from studio_vault_credentials import _config
+    for name in COLLECTOR_SETTINGS:
+        if not env.get(name):
+            raise ValueError("collector setting missing")
+    if not re.fullmatch(r"[a-z0-9]{3,24}", env["LEDGER_COLLECTOR_STORAGE_ACCOUNT"]) or \
+            not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{2,62}", env["LEDGER_COLLECTOR_STATE_TABLE"]):
+        raise ValueError("collector storage settings")
+    shapes = json.loads(env["LEDGER_SHAPES"])
+    if type(shapes) is not dict or not shapes or not all(
+            type(s) is dict and type(s.get("endpoint")) is str and type(s.get("units")) is int
+            and type(s.get("billing")) is dict for s in shapes.values()):
+        raise ValueError("collector shapes")
+    LedgerSettings(env)                                # writer address, audience, inventory, identity
+    _config(env, "collector")                          # its own vault identity and pinned versions
+    if env["AZURE_CLIENT_ID"] != env.get("STUDIO_FAL_COLLECTOR_CLIENT_ID"):
+        raise ValueError("collector identity")
+    return shapes
 
 
 def _production_collector(env):
-    """Step 3i: the deployed collector's evidence source (its own identity's billing-read key) and
-    its own state table. Missing configuration leaves source/state None -> exit 5, nothing read."""
+    """Step 3i: the deployed collector's evidence source (its own identity's pinned read keys) and
+    its own state table. Any missing or invalid setting leaves source/state None -> exit 5, with
+    nothing read: no state, writer, vault or Fal access (step 3i2)."""
     try:
-        from azure.data.tables import TableServiceClient
-        from ledger_evidence_source import production_source
-        from ledger_identity import managed_identity_credential
-        table = TableServiceClient(
-            endpoint=f"https://{env['LEDGER_COLLECTOR_STORAGE_ACCOUNT']}.table.core.windows.net",
-            credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
-            connection_timeout=2, read_timeout=3, retry_total=0).get_table_client(env["LEDGER_COLLECTOR_STATE_TABLE"])
-        return {"source": production_source(env),
-                "state": TableCollectorState(table, env["LEDGER_ACCOUNT_FP"], env["LEDGER_ENVIRONMENT"])}
+        validate_collector_settings(env)
     except Exception:
         return {"source": None, "state": None}
+    from azure.data.tables import TableServiceClient
+    from ledger_evidence_source import production_source
+    from ledger_identity import managed_identity_credential
+    table = TableServiceClient(
+        endpoint=f"https://{env['LEDGER_COLLECTOR_STORAGE_ACCOUNT']}.table.core.windows.net",
+        credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
+        connection_timeout=2, read_timeout=3, retry_total=0).get_table_client(env["LEDGER_COLLECTOR_STATE_TABLE"])
+    return {"source": production_source(env),
+            "state": TableCollectorState(table, env["LEDGER_ACCOUNT_FP"], env["LEDGER_ENVIRONMENT"])}
 
 
 def main(argv=None):

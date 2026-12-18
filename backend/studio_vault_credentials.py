@@ -21,8 +21,9 @@ _SETTLEMENT = (
     ("fal-billing-read", "STUDIO_FAL_BILLING_SECRET_VERSION"),
     ("fal-requests-read", "STUDIO_FAL_REQUESTS_SECRET_VERSION"),
 )
-_COLLECTOR = (                  # R184 step 3i (D2): the collector's own identity, billing-read only
+_COLLECTOR = (                  # R184 steps 3i/3i2 (D2, D4): the collector's own identity, read keys only
     ("fal-billing-read", "STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION"),
+    ("fal-requests-read", "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION"),
 )
 _KEY_ENV = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY")
 
@@ -140,9 +141,10 @@ def read_settlement_keys(*, env=None, client_factory=_managed_client, clock=_utc
     return _read("settlement", env=env, client_factory=client_factory, clock=clock)[0]
 
 
-def read_collector_key(*, env=None, client_factory=_managed_client, clock=_utc_now):
-    """R184 step 3i (D2): the collector's billing-read key, pinned version, its own identity."""
-    return _read("collector", env=env, client_factory=client_factory, clock=clock)[0][0]
+def read_collector_keys(*, env=None, client_factory=_managed_client, clock=_utc_now):
+    """R184 steps 3i/3i2 (D2, D4): (billing-read, requests-read), pinned versions, the collector's
+    own identity; neither is returned if either fails."""
+    return _read("collector", env=env, client_factory=client_factory, clock=clock)[0]
 
 
 def credential_expiration(role, *, env=None, client_factory=_managed_client, clock=_utc_now):

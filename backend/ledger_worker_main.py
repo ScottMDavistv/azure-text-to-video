@@ -61,9 +61,9 @@ class PreflightTimeout(Exception):
     pass
 
 
-def _bounded(fn, seconds):
-    """Run one preflight read on a daemon thread and wait at most ``seconds``. A late result is
-    dropped (never used). Exceptions from ``fn`` propagate."""
+def _bounded(fn, seconds, cap=PREFLIGHT_MAX_SECONDS):
+    """Run one preflight read on a daemon thread and wait at most ``seconds`` (and at most ``cap``;
+    None = no cap). A late result is dropped (never used). Exceptions from ``fn`` propagate."""
     if seconds <= 0:
         raise PreflightTimeout()
     box = {}
@@ -75,7 +75,7 @@ def _bounded(fn, seconds):
             box["error"] = exc
     t = threading.Thread(target=run, daemon=True, name="ledger-preflight")
     t.start()
-    t.join(min(seconds, PREFLIGHT_MAX_SECONDS))
+    t.join(seconds if cap is None else min(seconds, cap))
     if t.is_alive():
         raise PreflightTimeout()
     if "error" in box:
