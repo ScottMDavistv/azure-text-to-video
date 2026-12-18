@@ -20,6 +20,7 @@ from fal_capacity_ledger import ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE
 import ledger_client as lc
 import ledger_identity
 from ledger_identity import LedgerConfigError, LedgerSettings, TokenSource
+import ledger_collector
 import ledger_jobs_main
 import ledger_worker_main
 from ledger_worker_main import PayloadSource, run_lane
@@ -1496,7 +1497,7 @@ def test_the_ownership_proof_comes_after_the_status_read_and_before_the_claim(sv
 
 
 # ============================================================================ step 3h7 (review)
-@pytest.mark.parametrize("forged", ["old_claim", "skips_one", "same_as_expected"])
+@pytest.mark.parametrize("forged", ["older_claim", "current_claim", "skips_one"])
 def test_a_200_claim_receipt_that_is_not_expected_plus_one_is_unknown_and_nothing_rolls(svc, forged):
     """ChatGPT's 3h6 case: a well-formed 200 carrying the old claim (the request never forwarded)
     must not authorize a roll or publish; the durable counter never moved."""
@@ -1511,7 +1512,8 @@ def test_a_200_claim_receipt_that_is_not_expected_plus_one_is_unknown_and_nothin
         calls.append(url.rsplit("/", 1)[-1])
         if url.endswith("/collector_claim"):
             exp = json.loads(body)["expected"]
-            claim = {"old_claim": exp, "skips_one": exp + 2, "same_as_expected": max(exp, 1)}[forged]
+            claim = {"older_claim": exp - 1, "current_claim": exp, "skips_one": exp + 2}[forged]
+            assert claim > 0                                                 # each a positive, well-formed claim
             return 200, json.dumps({"result": {"claim": claim}}).encode()     # never forwarded
         return real(method, url, headers, body, timeout)
     rc, report = _tick(w, client, ObsSource(w), MemState(store), transport=forge)
@@ -1541,20 +1543,51 @@ def test_a_409_on_the_claim_is_definitive_and_retried_through_the_full_sequence(
     w, client = svc
     store = {}
     assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
-    real, calls, writes = asgi_transport(client), [], []
+    real, events = asgi_transport(client), []
 
     class Counting(MemState):
         def save(self, state, etag):
-            writes.append(state.get("owner"))
+            events.append("ownership_write")
             return super().save(state, etag)
 
     def conflict_once(method, url, headers, body, timeout):
-        calls.append(url.rsplit("/", 1)[-1])
-        if url.endswith("/collector_claim") and calls.count("collector_claim") == 1:
+        name = url.rsplit("/", 1)[-1]
+        events.append(name)
+        if name == "collector_claim" and events.count("collector_claim") == 1:
             return 409, b'{"code":"concurrent_update","retry":true}'
         return real(method, url, headers, body, timeout)
     w.clock.step(minutes=1)
     rc, report = _tick(w, client, ObsSource(w), Counting(store), transport=conflict_once)
     assert rc == 0 and report["recorded"] == 1
-    i = calls.index("collector_claim")
-    assert calls[i + 1] == "collector_claim_status" and calls.count("collector_claim") == 2
+    calls = [e for e in events if e in ("collector_claim_status", "ownership_write", "collector_claim")]
+    first = calls.index("collector_claim_status")
+    assert calls[first:first + 6] == ["collector_claim_status", "ownership_write", "collector_claim",
+                                      "collector_claim_status", "ownership_write", "collector_claim"]
+
+
+def test_persistent_409s_stop_after_exactly_three_attempts_without_publishing(svc):
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    real, events = asgi_transport(client), []
+
+    class Counting(MemState):
+        def save(self, state, etag):
+            events.append("ownership_write")
+            return super().save(state, etag)
+
+    def always_409(method, url, headers, body, timeout):
+        name = url.rsplit("/", 1)[-1]
+        events.append(name)
+        if name == "collector_claim":
+            return 409, b'{"code":"concurrent_update","retry":true}'
+        return real(method, url, headers, body, timeout)
+    counter = w.ledger.account_row()["collectorClaim"]
+    rc, report = _tick(w, client, ObsSource(w), Counting(store), transport=always_409)
+    assert rc == 2 and report["halted"] == "collector claim contended"
+    calls = [e for e in events if e in ("collector_claim_status", "ownership_write", "collector_claim")]
+    first = calls.index("collector_claim_status")
+    assert calls[first:] [:9] == ["collector_claim_status", "ownership_write", "collector_claim"] * 3
+    assert events.count("collector_claim") == ledger_collector.CLAIM_TRIES == 3
+    assert "publish_evidence" not in events and "collector_start" not in events
+    assert w.ledger.account_row()["collectorClaim"] == counter
