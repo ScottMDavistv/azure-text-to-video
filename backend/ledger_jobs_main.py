@@ -330,12 +330,29 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
     return 0, {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled}
 
 
+def _production_collector(env):
+    """Step 3i: the deployed collector's evidence source (its own identity's billing-read key) and
+    its own state table. Missing configuration leaves source/state None -> exit 5, nothing read."""
+    try:
+        from azure.data.tables import TableServiceClient
+        from ledger_evidence_source import production_source
+        from ledger_identity import managed_identity_credential
+        table = TableServiceClient(
+            endpoint=f"https://{env['LEDGER_COLLECTOR_STORAGE_ACCOUNT']}.table.core.windows.net",
+            credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
+            connection_timeout=2, read_timeout=3, retry_total=0).get_table_client(env["LEDGER_COLLECTOR_STATE_TABLE"])
+        return {"source": production_source(env),
+                "state": TableCollectorState(table, env["LEDGER_ACCOUNT_FP"], env["LEDGER_ENVIRONMENT"])}
+    except Exception:
+        return {"source": None, "state": None}
+
+
 def main(argv=None):
     job = (argv or sys.argv[1:] or [""])[0]
     if job == "settlement":
         return settlement_main()
     if job == "collector":
-        return collector_main()
+        return collector_main(**_production_collector(os.environ))
     sys.stderr.write("usage: ledger_jobs_main.py settlement|collector\n")
     return 64
 

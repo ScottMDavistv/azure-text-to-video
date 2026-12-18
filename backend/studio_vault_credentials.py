@@ -21,6 +21,9 @@ _SETTLEMENT = (
     ("fal-billing-read", "STUDIO_FAL_BILLING_SECRET_VERSION"),
     ("fal-requests-read", "STUDIO_FAL_REQUESTS_SECRET_VERSION"),
 )
+_COLLECTOR = (                  # R184 step 3i (D2): the collector's own identity, billing-read only
+    ("fal-billing-read", "STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION"),
+)
 _KEY_ENV = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY")
 
 
@@ -43,7 +46,13 @@ def _config(env, lane):
     settle = env.get("STUDIO_FAL_SETTLEMENT_CLIENT_ID")
     if not _guid(render) or not _guid(settle) or render == settle:
         raise ValueError("Distinct dedicated managed identities are required")
-    client_id, secret_names = (render, _RENDER) if lane == "render" else (settle, _SETTLEMENT)
+    if lane == "collector":
+        collector = env.get("STUDIO_FAL_COLLECTOR_CLIENT_ID")
+        if not _guid(collector) or collector in (render, settle):
+            raise ValueError("Distinct dedicated managed identities are required")
+        client_id, secret_names = collector, _COLLECTOR
+    else:
+        client_id, secret_names = (render, _RENDER) if lane == "render" else (settle, _SETTLEMENT)
     if env.get("AZURE_CLIENT_ID") != client_id:
         raise ValueError("This worker must run as its dedicated identity")
     refs = tuple((secret_name, env.get(var, "")) for secret_name, var in secret_names)
@@ -129,6 +138,11 @@ def read_render_key(*, env=None, client_factory=_managed_client, clock=_utc_now)
 def read_settlement_keys(*, env=None, client_factory=_managed_client, clock=_utc_now):
     """Return (billing, requests), with neither value returned if either fails."""
     return _read("settlement", env=env, client_factory=client_factory, clock=clock)[0]
+
+
+def read_collector_key(*, env=None, client_factory=_managed_client, clock=_utc_now):
+    """R184 step 3i (D2): the collector's billing-read key, pinned version, its own identity."""
+    return _read("collector", env=env, client_factory=client_factory, clock=clock)[0][0]
 
 
 def credential_expiration(role, *, env=None, client_factory=_managed_client, clock=_utc_now):
