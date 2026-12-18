@@ -270,3 +270,89 @@ def test_collector_marks_a_failed_request_read_unread_never_zero():
     rows = src.rows(1, 5)
     assert by_kind(rows, "reqterm") == []
     assert {r["readStatus"] for r in by_kind(rows, "corr") + by_kind(rows, "recon")} == {"unread"}
+
+
+# ================================================================== attestation modes (§10.3)
+def _challenge_world():
+    w = V3World(activate=False)
+    return w, w.challenge("activate")
+
+
+def test_lane_worker_attests_the_key_it_loaded_without_sending():
+    import ledger_worker_main as lwm
+    w, ch = _challenge_world()
+    env = {"STUDIO_FAL_RENDER_SECRET_VERSION": "v7", "LEDGER_DEPLOYMENT_IMAGE_DIGEST": "sha256:" + "a" * 64,
+           "LEDGER_DEPLOYMENT_REVISION": "rev-3", "AZURE_CLIENT_ID": "lane-client"}
+    client = Direct(w, w.lane)
+    assert lwm.attest_render_main(client, "long-video", ch["challengeId"], lambda: "kid-9:s3cret", env) == "attested"
+    payload = json.loads(w.ledger._get(f"att:{ch['challengeId']}:render")["payload"])
+    assert payload == {"keyIdFp": hashlib.sha256(b"kid-9").hexdigest(), "vaultVersion": "v7",
+                       "deployment": {"imageDigest": "sha256:" + "a" * 64, "revision": "rev-3", "clientId": "lane-client"}}
+    assert "s3cret" not in json.dumps(payload) and client.commands == ["attest_render"]
+    assert lwm.attest_render_main(client, "one-clip", ch["challengeId"], lambda: "k:s", env) == "lane_not_attestable"
+    assert lwm.attest_render_main(client, "long-video", "nope", lambda: "k:s", env) == "challenge_unavailable"
+    assert lwm.attest_render_main(Direct(w, w.lane), "long-video", ch["challengeId"], lambda: "k:s",
+                                  {}) == "binding_incomplete"
+
+
+class KeysPlatform:
+    """The two reads the key-policy attestation makes, with the documented key-list shape only."""
+
+    def __init__(self, keys, username):
+        self.keys, self.username, self.calls = keys, username, []
+
+    def __call__(self, method, url, headers, body, timeout):
+        from urllib.parse import urlsplit
+        path = urlsplit(url).path
+        self.calls.append(path)
+        assert method == "GET"
+        if path == "/v1/account/billing":
+            return 200, json.dumps({"username": self.username}).encode()
+        if path == "/v1/keys":
+            return 200, json.dumps({"keys": self.keys, "next_cursor": None, "has_more": False}).encode()
+        return 404, b"{}"
+
+
+def _key(kid, mode="custom", perms=("models:queue:submit",), **extra):
+    return {"key_id": kid, "alias": kid, "created_at": "2026-12-18T00:00:00Z", "mode": mode,
+            "expires_at": "2027-01-10T00:00:00Z", "permissions": list(perms), **extra}
+
+
+def test_collector_attestation_holds_while_fal_does_not_report_models_and_ips():
+    import ledger_jobs_main as ljm
+    from ledger_evidence_source import FalReader
+    from test_r184_protocol_v3 import ACCOUNT
+    w, ch = _challenge_world()
+    w.ledger.attest_render(w.lane, challenge_id=ch["challengeId"], nonce=ch["nonce"],
+                           key_id_fp=hashlib.sha256(b"kid-9").hexdigest(), vault_version="v1",
+                           deployment={"imageDigest": "i", "revision": "r", "clientId": "c"})
+    import ledger_evidence_source as les
+    username = "starving-man-design"
+    plat = KeysPlatform([_key("kid-9"), _key("kid-r1", "preset", ("billing:read",))], username)
+    reader = FalReader(plat, lambda: ("kid-123:secret-abcdefgh", "kid-456:secret-requests1"), clock=lambda: 0.0,
+                       budget_seconds=60)
+    w.observe(w.current_balance())
+    out = ljm.collector_attest_main(Direct(w, w.collector), reader, account=ACCOUNT,
+                                    challenge_id=ch["challengeId"], obs_gen=w.gen)
+    assert out == "attested_hold_policy_unreadable"
+    assert les.KEY_ENDPOINTS_FIELD is None and les.KEY_IP_ALLOWLIST_FIELD is None
+    pol = json.loads(w.ledger._get(f"att:{ch['challengeId']}:policy")["payload"])
+    assert pol["found"] is True and pol["effective"] is None
+    assert pol["teamFp"] == les.account_fingerprint(username)               # another team's key list: refused later
+    assert plat.calls == ["/v1/account/billing", "/v1/keys"]
+
+
+def test_collector_attestation_needs_the_render_attestation_first():
+    import ledger_jobs_main as ljm
+    w, ch = _challenge_world()
+    assert ljm.collector_attest_main(Direct(w, w.collector), None, account="a", challenge_id=ch["challengeId"],
+                                     obs_gen=1) == "render_not_attested"
+
+
+def test_a_hold_attestation_can_never_activate():
+    w, ch = _challenge_world()
+    w.attest(ch, effective={"x": 1})          # what an unreadable policy amounts to: not the four fields
+    with pytest.raises(LedgerRefused) as e:
+        w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]],
+                w.activation_values(ch), challenge_id=ch["challengeId"])
+    assert str(e.value).startswith("activation_")

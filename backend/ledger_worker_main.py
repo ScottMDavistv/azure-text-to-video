@@ -220,6 +220,28 @@ def lane_binding(key, env):
             "deployment": {"imageDigest": image, "revision": revision, "clientId": client_id}}
 
 
+def attest_render_main(client, lane, challenge_id, read_fal_key, env):
+    """v3 §10.3 render attestation: the long-video lane identity reports the key ID fingerprint, the
+    Vault version and the deployment it actually loaded, against one open writer challenge. It reads
+    the key into memory only to take its ID; it never contacts Fal and never sends."""
+    from ledger_client import COMMITTED
+    if lane != "long-video":
+        return "lane_not_attestable"
+    ch = client.read("challenge", {"challenge_id": challenge_id})
+    if ch.kind != COMMITTED or ch.result.get("state") != "open" or not ch.result.get("nonce"):
+        return "challenge_unavailable"
+    try:
+        key = read_fal_key()
+    except Exception:
+        return "key_unavailable"
+    binding = lane_binding(key, env)
+    del key
+    if binding is None:
+        return "binding_incomplete"
+    o = client.command("attest_render", {"challenge_id": challenge_id, "nonce": ch.result["nonce"], **binding})
+    return "attested" if o.kind == COMMITTED else "refused:" + str(o.code or o.kind)
+
+
 def _lease_left(clock, started):
     return LANE_LEASE_SECONDS - LEASE_STOP_MARGIN_SECONDS - (clock() - started)
 
@@ -322,11 +344,15 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
     except LedgerConfigError as exc:
         out.write(json.dumps({"lane": lane, "refused": str(exc)}) + "\n")
         return 4 if "writer" in str(exc) else 3
-    if source is None:
-        source = _production_source(env, lane)
     if read_fal_key is None:
         from studio_vault_credentials import read_render_key
         read_fal_key = lambda: read_render_key(env=env)            # noqa: E731
+    if env.get("LEDGER_ATTEST_CHALLENGE"):                      # v3 §10.3: attest only, never send
+        result = attest_render_main(client, lane, env["LEDGER_ATTEST_CHALLENGE"], read_fal_key, env)
+        out.write(json.dumps({"lane": lane, "attest": result}, sort_keys=True) + "\n")
+        return 0 if result == "attested" else 2
+    if source is None:
+        source = _production_source(env, lane)
     report = run_lane(client, lane, source, read_fal_key=read_fal_key, post=post or fal_post_transport(),
                       binding_env=env)
     report["counts"] = summary_counts(report)

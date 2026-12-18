@@ -351,6 +351,33 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
     return 0, report
 
 
+def collector_attest_main(client, reader, *, account, challenge_id, obs_gen):
+    """v3 §10.3 key-policy attestation by the collector identity: the render key's effective policy as
+    Fal's key list reports it (billing key), for one open challenge the render lane already attested.
+    Returns a fixed status word. Never sends, never touches the render key."""
+    from ledger_client import COMMITTED
+    from ledger_evidence_source import ReadFailed, key_policy_attestation
+    ch = client.read("challenge", {"challenge_id": challenge_id})
+    if ch.kind != COMMITTED or ch.result.get("state") != "open" or not ch.result.get("nonce"):
+        return "challenge_unavailable"
+    if not ch.result.get("keyIdFp"):
+        return "render_not_attested"
+    try:
+        reader.begin()
+        try:
+            got = key_policy_attestation(reader, account=account, key_id_fp=ch.result["keyIdFp"])
+        finally:
+            reader.end()
+    except ReadFailed:
+        return "key_list_unread"
+    args = {"challenge_id": challenge_id, "nonce": ch.result["nonce"], "obs_gen": int(obs_gen),
+            **{k: v for k, v in got.items() if v is not None}}
+    o = client.command("attest_key_policy", args)
+    if o.kind != COMMITTED:
+        return "refused:" + str(o.code or o.kind)
+    return "attested" if got["effective"] is not None else "attested_hold_policy_unreadable"
+
+
 COLLECTOR_SETTINGS = ("LEDGER_COLLECTOR_STORAGE_ACCOUNT", "LEDGER_COLLECTOR_STATE_TABLE", "LEDGER_ACCOUNT_FP",
                       "LEDGER_ENVIRONMENT", "LEDGER_SHAPES", "AZURE_CLIENT_ID")
 
@@ -402,13 +429,42 @@ def _production_collector(env):
         return {"source": None, "state": None}
 
 
+def collector_attest_entry(env, args, *, connect=None, prod=None, out=sys.stdout):
+    if len(args) != 1 or not args[0]:
+        out.write(json.dumps({"job": "collector-attest", "refused": "challenge id required"}) + "\n")
+        return 64
+    prod = prod or _production_collector(env)
+    if prod["source"] is None or prod["state"] is None:
+        out.write(json.dumps({"job": "collector-attest", "refused": "collector settings"}) + "\n")
+        return 5
+    client, refused = _connect(env, connect)
+    if refused:
+        out.write(json.dumps({"job": "collector-attest", "refused": refused[1]}) + "\n")
+        return refused[0]
+    try:
+        current, _ = prod["state"].load()
+        obs_gen = int(current["nextGen"]) - 1
+    except Exception:
+        out.write(json.dumps({"job": "collector-attest", "halted": "collector state unavailable"}) + "\n")
+        return 2
+    if obs_gen < 1:
+        out.write(json.dumps({"job": "collector-attest", "halted": "no observation yet"}) + "\n")
+        return 2
+    result = collector_attest_main(client, prod["source"].reader, account=prod["source"].account,
+                                   challenge_id=args[0], obs_gen=obs_gen)
+    out.write(json.dumps({"job": "collector-attest", "attest": result}) + "\n")
+    return 0 if result.startswith("attested") else 2
+
+
 def main(argv=None):
     job = (argv or sys.argv[1:] or [""])[0]
     if job == "settlement":
         return settlement_main()
     if job == "collector":
         return collector_main(**_production_collector(os.environ))
-    sys.stderr.write("usage: ledger_jobs_main.py settlement|collector\n")
+    if job == "collector-attest":                    # v3 §10.3: owner-started, one challenge
+        return collector_attest_entry(os.environ, (argv or sys.argv[1:])[1:])
+    sys.stderr.write("usage: ledger_jobs_main.py settlement|collector|collector-attest <challenge>\n")
     return 64
 
 

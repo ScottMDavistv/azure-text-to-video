@@ -612,3 +612,50 @@ def production_source(env):
                        lambda before_io=None: tuple(read_collector_keys(env=env, before_io=before_io)))
     return FalEvidenceSource(reader, account=env["LEDGER_ACCOUNT_FP"], environment=env["LEDGER_ENVIRONMENT"],
                              shapes=json.loads(env["LEDGER_SHAPES"]))
+
+
+# ============================================================================ v3 §10.3: key-policy attestation
+# Fal's documented key object (GET /v1/keys, 12-18): key_id, alias, created_at, mode, expires_at,
+# description, scope (deprecated), preset, permissions. Model (endpoint) restrictions and the IP
+# allowlist are NOT documented. Their field names stay None until Fal confirms them (ticket #95576
+# follow-up) and the step-4 deployment check proves them with the read keys. While either is None the
+# attestation carries effective=None and the writer refuses activation (policy_shape): HOLD, never a
+# value taken from anywhere else.
+KEY_ENDPOINTS_FIELD = None
+KEY_IP_ALLOWLIST_FIELD = None
+KEYS_PAGE_LIMIT = 50
+
+
+def key_policy_attestation(reader, *, account, key_id_fp):
+    """Read the team's key list with the billing key and report what Fal says about the render key.
+    Returns the attest_key_policy arguments (without challenge, nonce and obs_gen). Raises ReadFailed."""
+    import hashlib
+    doc = reader.get("account/billing", [])
+    username = doc.get("username") if isinstance(doc, dict) else None
+    if type(username) is not str or not username:
+        raise ReadFailed("account identity")
+    team_fp = account_fingerprint(username)
+    keys = reader.pages("keys", [("limit", str(KEYS_PAGE_LIMIT))], "keys")
+    listing, found = [], None
+    for k in keys:
+        if type(k) is not dict or type(k.get("key_id")) is not str or not k["key_id"] \
+                or k.get("mode") not in ("legacy", "preset", "custom"):
+            raise ReadFailed("key shape")
+        fp = hashlib.sha256(k["key_id"].encode()).hexdigest()
+        perms = k.get("permissions")
+        if perms is not None and not (type(perms) is list and all(type(p) is str for p in perms)):
+            raise ReadFailed("key shape")
+        listing.append({"keyIdFp": fp, "mode": k["mode"], "permissions": sorted(perms or []),
+                        "expiresAt": k.get("expires_at")})
+        if fp == key_id_fp:
+            found = k
+    listing.sort(key=lambda e: e["keyIdFp"])
+    digest = hashlib.sha256(json.dumps(listing, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    effective = None
+    if (found is not None and found.get("mode") == "custom" and KEY_ENDPOINTS_FIELD and KEY_IP_ALLOWLIST_FIELD
+            and found.get(KEY_ENDPOINTS_FIELD) is not None and found.get(KEY_IP_ALLOWLIST_FIELD) is not None
+            and type(found.get("expires_at")) is str):
+        effective = {"permissions": sorted(found["permissions"]), "endpoints": sorted(found[KEY_ENDPOINTS_FIELD]),
+                     "ipAllowlist": sorted(found[KEY_IP_ALLOWLIST_FIELD]), "expiresAt": found["expires_at"]}
+    return {"found": found is not None, "key_list_digest": digest, "team_fp": team_fp,
+            "key_id_fp": key_id_fp if found is not None else None, "effective": effective}
