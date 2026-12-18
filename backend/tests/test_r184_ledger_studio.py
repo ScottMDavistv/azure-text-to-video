@@ -1,0 +1,157 @@
+"""R184 v3 Studio approve / cancel / preview (ledger_studio). In-memory ledger, in-memory payload rows."""
+from dataclasses import dataclass
+from datetime import timedelta
+
+import pytest
+
+import ledger_studio as st
+from fal_capacity_ledger import LedgerRefused, OwnerToken
+from ledger_client import COMMITTED, REFUSED, Outcome
+from ledger_payload_rows import PayloadRows
+from ledger_writer_service import SAFE_FIELDS, V3_READS
+from test_r184_capacity_ledger import OWNER
+from test_r184_protocol_v3 import ENDPOINT, H, V3World
+
+
+@dataclass(frozen=True)
+class Shot:
+    prompt: str
+    duration_s: int
+
+
+@dataclass(frozen=True)
+class Quote:
+    quote_id: str
+    project_id: str
+    quote_digest: str
+    shared_brief: str
+    shots: tuple
+    expires_at: object
+    model_endpoint: str = ENDPOINT
+
+
+class Rows:
+    def __init__(self):
+        self.rows = {}
+
+    def create_entity(self, e):
+        from azure.core.exceptions import ResourceExistsError
+        k = (e["PartitionKey"], e["RowKey"])
+        if k in self.rows:
+            raise ResourceExistsError("exists")
+        self.rows[k] = dict(e)
+
+    def get_entity(self, partition_key, row_key):
+        return self.rows[(partition_key, row_key)]
+
+
+class Api:
+    """Ledger.Api over the in-memory ledger; owner headers become the token the writer would verify."""
+
+    def __init__(self, w, lose=()):
+        self.w, self.lose, self.calls, self.uti = w, set(lose), [], 0
+
+    def read(self, kind, body=None):
+        try:
+            if kind == "approval":
+                row = self.w.ledger._get(body["key"])
+                if row is None:
+                    return Outcome(REFUSED, code="not_found")
+                return Outcome(COMMITTED, result={k: row.get(k) for k in SAFE_FIELDS["approval"]})
+            return Outcome(COMMITTED, result=V3_READS[kind](self.w.ledger, self.w.api, body or {}))
+        except LedgerRefused as e:
+            return Outcome(REFUSED, code=str(e))
+
+    def command(self, name, args, owner_headers=None):
+        self.calls.append(name)
+        fn = getattr(self.w.ledger, name)
+        try:
+            if owner_headers is not None:
+                self.uti += 1
+                tok = OwnerToken(f"uti-s{self.uti}", OWNER, self.w.clock(), owner_headers["X-Ledger-Confirm"])
+                res = fn(self.w.api, tok, **args)
+            else:
+                res = fn(self.w.api, **args)
+        except LedgerRefused as e:
+            return Outcome(REFUSED, code=str(e))
+        return Outcome("unknown") if name in self.lose else Outcome(COMMITTED, result=res)
+
+
+@pytest.fixture
+def w():
+    return V3World()
+
+
+def quote(w, qid="9f1c2d3e-0000-4000-8000-000000000001", n=2, prompt="a red kite"):
+    return Quote(qid, "p1", H("quote"), "", tuple(Shot(f"{prompt} {i}", 15) for i in range(n)),
+                 w.clock() + timedelta(hours=2))
+
+
+def test_preview_then_approve_binds_quote_payloads_endpoint_and_stages_rows(w):
+    q, api, table = quote(w), Api(w), Rows()
+    pv = st.preview(api, q, w.clock())
+    assert set(pv) == {"objects", "values", "confirm", "cutoff"} and api.calls == []      # a read, nothing committed
+    out = st.approve(PayloadRows(table, clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                     owner_token="tok")
+    assert out == {"state": "approved", "approval_id": q.quote_id}
+    appr = w.ledger._get("approval:" + q.quote_id)
+    assert appr["quoteDigest"] == q.quote_digest and appr["endpoint"] == ENDPOINT
+    assert sorted(k for (_, k) in table.rows) == [f"item:{q.quote_id}:000", f"item:{q.quote_id}:001"]
+    assert w.ledger._get(f"item:{q.quote_id}:001")["logicalShotId"] == f"{q.quote_id}:002"
+
+
+def test_any_change_after_preview_is_a_confirm_mismatch_never_a_silent_reprice(w):
+    q, api = quote(w), Api(w)
+    pv = st.preview(api, q, w.clock())
+    changed = quote(w, prompt="a blue kite")
+    with pytest.raises(st.StudioHeld) as e:
+        st.approve(PayloadRows(Rows(), clock=w.clock), api, changed, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                   owner_token="tok")
+    assert str(e.value) == "confirm_mismatch"
+    assert w.ledger._get("approval:" + q.quote_id) is None
+
+
+def test_an_unknown_approve_is_read_back_by_its_stable_operation_id(w):
+    q = quote(w)
+    api = Api(w, lose={"approve"})
+    pv = st.preview(api, q, w.clock())
+    out = st.approve(PayloadRows(Rows(), clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                     owner_token="tok")
+    assert out["state"] == "approved"                                  # committed, found through ``op``
+    assert st.operation_id(q.quote_id, pv["confirm"]) == "approve:" + q.quote_id + ":" + pv["confirm"][:16]
+
+
+def test_cancel_goes_to_the_ledger_first_and_tombstones_a_missing_approval(w):
+    q, api = quote(w), Api(w)
+    assert st.cancel(api, q.quote_id) == {"state": "cancelled", "approval_id": q.quote_id}
+    with pytest.raises(st.StudioHeld) as e:                           # a late approve after the tombstone
+        p2 = st.preview(api, q, w.clock())
+        st.approve(PayloadRows(Rows(), clock=w.clock), api, q, cutoff=p2["cutoff"], confirm=p2["confirm"],
+                   owner_token="tok")
+    assert str(e.value) == "approval_exists"
+
+
+def test_cancel_of_an_active_approval_reads_back_cancelled(w):
+    q, api = quote(w), Api(w)
+    pv = st.preview(api, q, w.clock())
+    st.approve(PayloadRows(Rows(), clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
+               owner_token="tok")
+    assert st.cancel(api, q.quote_id)["state"] == "cancelled"
+    assert w.ledger._get("approval:" + q.quote_id)["state"] == "cancelled"
+
+
+def test_an_expired_quote_never_reaches_the_ledger(w):
+    q = quote(w)
+    api = Api(w)
+    late = Quote(q.quote_id, q.project_id, q.quote_digest, "", q.shots, w.clock() + timedelta(minutes=5))
+    with pytest.raises(st.StudioHeld) as e:
+        st.preview(api, late, w.clock())
+    assert str(e.value) == "quote_expired" and api.calls == []
+
+
+def test_r184_mode_is_off_by_default(monkeypatch):
+    import long_video_routes
+    monkeypatch.delenv("R184_LONG_VIDEO_MODE", raising=False)
+    assert long_video_routes._r184_mode() is False
+    monkeypatch.setenv("R184_LONG_VIDEO_MODE", "1")
+    assert long_video_routes._r184_mode() is True

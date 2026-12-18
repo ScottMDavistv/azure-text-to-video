@@ -438,6 +438,8 @@ async def create_quote(project_id: UUID, request: Request):
 
 @router.post("/{project_id}/long-video/quotes/{quote_id}/approve")
 async def approve_quote(project_id: UUID, quote_id: UUID, request: Request):
+    if _r184_mode():                              # R184: the ledger is the only admission
+        return await _r184_approve(str(project_id), str(quote_id), request)
     permit = dev_quote_request_permit(request)
     gate = dict(permit=permit, action="approve", project=str(project_id), quote=str(quote_id)) if permit else {}
     _reservation_gate(write=True, scope_action="approve", **gate)
@@ -490,6 +492,8 @@ def _cancel(project_id, authorization, quote_id, *, write):
 
 @router.post("/{project_id}/long-video/quotes/{quote_id}/cancel")
 async def cancel_quote(project_id: UUID, quote_id: UUID, request: Request):
+    if _r184_mode():                              # R184: ledger first; no legacy reservation exists
+        return await _r184_cancel(str(project_id), str(quote_id), request)
     _reservation_gate(write=True, scope_action="cancel")
     result = await run_in_threadpool(_cancel, str(project_id), _authorization(request), str(quote_id), write=True)
     return JSONResponse(result, headers=_NO_STORE)
@@ -500,3 +504,100 @@ async def get_quote_cancellation(project_id: UUID, quote_id: UUID, request: Requ
     _reservation_gate(write=False)
     result = await run_in_threadpool(_cancel, str(project_id), _authorization(request), str(quote_id), write=False)
     return JSONResponse(result, headers=_NO_STORE)
+
+
+# ============================================================================ R184 mode (protocol v3)
+# With R184_LONG_VIDEO_MODE=1 the approve and cancel routes go to the R184 ledger (ledger_studio):
+# no 5.2.2 reservation is made or released; the owner confirms the ledger's preview with a delegated
+# Ledger.Owner token (header X-Ledger-Owner-Token) and the preview's confirm hash. Off by default.
+def _r184_mode():
+    return os.environ.get("R184_LONG_VIDEO_MODE") == "1"
+
+
+def _r184_deps():
+    """(ledger client as Ledger.Api, payload rows writer). Built per request from the deployment."""
+    from azure.data.tables import TableServiceClient
+    from ledger_identity import connect, managed_identity_credential
+    from ledger_payload_rows import PayloadRows
+    env = os.environ
+    table = TableServiceClient(endpoint=f"https://{env['LEDGER_PAYLOAD_STORAGE_ACCOUNT']}.table.core.windows.net",
+                               credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
+                               connection_timeout=2, read_timeout=3, retry_total=0
+                               ).get_table_client(env["LEDGER_PAYLOAD_TABLE"])
+    return connect(env), PayloadRows(table)
+
+
+def _r184_quote(project_id, authorization, quote_id, digest=None):
+    """The stored, digest-checked quote (5.2.2 reader), for its owner only."""
+    from long_video_reservations import _check_storage_binding, _frozen_snapshot, _read_quote
+    from long_video_plan import check_acknowledgment
+    with _ledger_tables() as (owners, ledger):
+        owner_id = _owner(project_id, authorization, table=owners)
+        row = _read_quote(ledger, project_id, owner_id, quote_id)
+        _check_storage_binding(row)
+        quote = _frozen_snapshot(row, quote_id=quote_id, project=project_id, owner=owner_id, limits=_limits())
+    if digest is not None:
+        try:
+            check_acknowledgment(quote, project_id=project_id, owner_id=owner_id, quote_digest=digest,
+                                 now=datetime.now(timezone.utc))
+        except PlanRejected as error:
+            raise _problem(422, str(error)) from None
+    return quote
+
+
+def _r184_call(fn):
+    from ledger_studio import StudioHeld
+    try:
+        return fn()
+    except StudioHeld as error:
+        code = str(error)
+        raise _problem({"confirm_mismatch": 409, "approval_exists": 409, "lane_fenced": 409,
+                        "quote_expired": 422}.get(code, 422 if code != "ledger_unavailable" else 503), code) from None
+    except AdmissionRejected as error:
+        raise _admission_error(error) from None
+    except AzureError:
+        raise _problem(503, "ledger_unavailable") from None
+
+
+@router.post("/{project_id}/long-video/quotes/{quote_id}/ledger-preview")
+async def r184_preview(project_id: UUID, quote_id: UUID, request: Request):
+    if not _r184_mode():
+        raise _problem(404, "not_found")
+    import ledger_studio
+    authorization = _authorization(request)
+
+    def run():
+        quote = _r184_quote(str(project_id), authorization, str(quote_id))
+        client, _ = _r184_deps()
+        return ledger_studio.preview(client, quote, datetime.now(timezone.utc))
+    result = await run_in_threadpool(_r184_call, run)
+    return JSONResponse(result, headers=_NO_STORE)
+
+
+async def _r184_approve(project_id, quote_id, request):
+    import ledger_studio
+    authorization = _authorization(request)
+    token = request.headers.get("x-ledger-owner-token")
+    body = await _read_plan(request, max_bytes=2048)
+    if (not token or type(body) is not dict or set(body) != {"quote_digest", "confirm", "cutoff"}
+            or not valid_digest(body["quote_digest"]) or not valid_digest(body["confirm"])
+            or type(body["cutoff"]) is not str):
+        raise _problem(422, "ledger_confirmation_invalid")
+
+    def run():
+        quote = _r184_quote(project_id, authorization, quote_id, body["quote_digest"])
+        client, rows = _r184_deps()
+        return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
+                                     owner_token=token)
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
+
+
+async def _r184_cancel(project_id, quote_id, request):
+    import ledger_studio
+    authorization = _authorization(request)
+
+    def run():
+        _r184_quote(project_id, authorization, quote_id)          # owner check on the stored quote
+        client, _ = _r184_deps()
+        return ledger_studio.cancel(client, quote_id)
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)

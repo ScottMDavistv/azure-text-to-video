@@ -1,0 +1,115 @@
+"""R184 protocol v3 §§1, 9 (3k rev 2 §1, adopter decision 12-18): Studio's long-video approve, cancel
+and preview in R184 mode. No 5.2.2 reservation is made or released (legacy holds are removed in R184
+mode); the ledger's approval is the only admission.
+
+IDs: approval_id = quote_id; logicalShotId = "<quote_id>:<position:03d>"; item key
+item:<quote_id>:<position-1:03d>. Payload bytes: canonical_payload(one_clip_body(compose_prompt(quote, p),
+duration)) from the stored, digest-checked 5.2.2 quote. The confirm hash binds the quote digest, every
+payload digest, the endpoint, the cutoff and the maximum charge; any change gives a new preview.
+"""
+from datetime import timedelta
+
+from ledger_client import COMMITTED, REFUSED, UNKNOWN
+from ledger_payload_rows import CUTOFF_MARGIN, canonical_payload, stage_and_approve
+
+LANE = "long-video"
+APPROVAL_WINDOW = timedelta(hours=6)       # cutoff = issue time of the approval + this window
+
+
+class StudioHeld(Exception):
+    """A fixed code for the route to return."""
+
+
+def shape_for(duration_s):
+    """The ledger shape name for a pilot shot; the writer's LEDGER_SHAPES must define it."""
+    return f"wan26-720p-{int(duration_s)}s"
+
+
+def ledger_shots(quote):
+    from fal_provider import one_clip_body
+    from long_video_providers import ProviderHeld, compose_prompt
+    shots = []
+    for position, shot in enumerate(quote.shots, 1):
+        try:
+            body = one_clip_body(compose_prompt(quote, position), shot.duration_s)
+        except (ProviderHeld, ValueError):
+            raise StudioHeld("shot_prompt_exceeds_profile") from None
+        shots.append({"logicalShotId": f"{quote.quote_id}:{position:03d}", "shape": shape_for(shot.duration_s),
+                      "body": body})
+    return shots
+
+
+def _wire(quote, shots, cutoff):
+    return {"approval_id": quote.quote_id, "lane": LANE, "project": quote.project_id, "cutoff": cutoff,
+            "shots": [{"logicalShotId": s["logicalShotId"], "digest": canonical_payload(s["body"])[1],
+                       "shape": s["shape"]} for s in shots],
+            "quote_digest": quote.quote_digest, "endpoint": quote.model_endpoint}
+
+
+def cutoff_for(quote, now):
+    cutoff = min(quote.expires_at, now + APPROVAL_WINDOW)
+    if cutoff - CUTOFF_MARGIN <= now:
+        raise StudioHeld("quote_expired")
+    return cutoff.isoformat()
+
+
+def preview(client, quote, now):
+    """What Scott confirms. Returns {objects, values, confirm, cutoff}: the frontend sends ``confirm``
+    and ``cutoff`` back unchanged with its Ledger.Owner token."""
+    cutoff = cutoff_for(quote, now)
+    got = client.read("approve_preview", _wire(quote, ledger_shots(quote), cutoff))
+    if got.kind == REFUSED:
+        raise StudioHeld(got.code or "refused")
+    if got.kind != COMMITTED:
+        raise StudioHeld("ledger_unavailable")
+    return {**got.result, "cutoff": cutoff}
+
+
+def operation_id(quote_id, confirm):
+    """Stable across retries of the same confirmation (3k rev 2 §1 step 4)."""
+    return "approve:" + quote_id + ":" + confirm[:16]
+
+
+def approve(rows, client, quote, *, cutoff, confirm, owner_token):
+    """Stage every payload row, then the owner approve. Unknown -> read back ``op`` by the same
+    operation ID; never a refusal and never retried with a new token. Returns a status word."""
+    shots = ledger_shots(quote)
+    wire = _wire(quote, shots, cutoff)
+    op = operation_id(quote.quote_id, confirm)
+    outcome, _ = stage_and_approve(
+        rows, client, approval_id=wire["approval_id"], lane=LANE, project=wire["project"], cutoff=cutoff,
+        shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
+        owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
+        quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op)
+    if outcome.kind == COMMITTED:
+        return {"state": "approved", "approval_id": quote.quote_id}
+    if outcome.kind == REFUSED:
+        raise StudioHeld(outcome.code or "refused")
+    return read_back(client, quote.quote_id, confirm)
+
+
+def read_back(client, quote_id, confirm):
+    got = client.read("op", {"operation_id": operation_id(quote_id, confirm)})
+    if got.kind == COMMITTED:
+        return {"state": "approved", "approval_id": quote_id}
+    if got.kind == REFUSED and got.code == "not_found":
+        return {"state": "approval_pending_confirmation", "approval_id": quote_id}
+    return {"state": "approval_pending_confirmation", "approval_id": quote_id}
+
+
+def cancel(client, quote_id, *, attempts=5):
+    """Ledger first (3k rev 2 §1): retried until ``read approval`` shows cancelled. A missing approval
+    is tombstoned, so a late approve is refused. Returns a status word; never touches a reservation."""
+    for _ in range(attempts):
+        o = client.command("cancel", {"approval_id": quote_id})
+        if o.kind == REFUSED and o.code not in (None, "conflict"):
+            raise StudioHeld(o.code)
+        got = client.read("approval", {"key": "approval:" + quote_id})
+        if got.kind == COMMITTED and got.result.get("state") == "cancelled":
+            return {"state": "cancelled", "approval_id": quote_id}
+        if got.kind == COMMITTED and got.result.get("state") in ("complete", "reconciled"):
+            return {"state": got.result["state"], "approval_id": quote_id}
+    return {"state": "cancel_pending_confirmation", "approval_id": quote_id}
+
+
+__all__ = ["StudioHeld", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]

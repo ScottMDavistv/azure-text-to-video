@@ -64,3 +64,23 @@ def entry_for(inventory, account, environment):
     """The inventory entry for (account, environment), or None. Call validate_inventory first."""
     found = [e for e in inventory if e["account"] == account and e["environment"] == environment]
     return found[0] if len(found) == 1 else None
+
+
+def verify_before_real_dispatch(inventory, healthz):
+    """R184 v3 §20 B5, the deployment check before any real dispatch: one fence per real Fal billing
+    account. ``healthz`` maps each deployed writer's audience to its /healthz body. Passes only if:
+    - the inventory is valid (each real account in exactly one entry, see validate_inventory);
+    - every inventory writer answered, and no writer outside the inventory did;
+    - every writer reports this exact inventory digest and the v3 protocol.
+    Returns the digest; raises ValueError naming the first failure (no secrets)."""
+    digest = validate_inventory(inventory)
+    expected = {e["audience"] for e in inventory}
+    if not isinstance(healthz, dict) or set(healthz) != expected:
+        raise ValueError("B5: the deployed writers are not exactly the inventory's writers")
+    for audience in sorted(expected):
+        body = healthz[audience]
+        if not isinstance(body, dict) or body.get("ok") is not True or body.get("inventory") != digest:
+            raise ValueError("B5: a writer reports another inventory")
+        if not str(body.get("protocol", "")).startswith("3"):
+            raise ValueError("B5: a writer is not on protocol v3")
+    return digest

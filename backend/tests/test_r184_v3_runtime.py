@@ -356,3 +356,35 @@ def test_a_hold_attestation_can_never_activate():
         w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]],
                 w.activation_values(ch), challenge_id=ch["challengeId"])
     assert str(e.value).startswith("activation_")
+
+
+# ================================================================== B5 deployment check
+def _inv():
+    import uuid as u
+    def e(account, env, n, synthetic=False):
+        return {"account": account, "environment": env, "audience": f"api://{u.UUID(int=n)}",
+                "identity": str(u.UUID(int=100 + n)), "storageAccount": "st", "table": f"t{n}", "synthetic": synthetic}
+    return [e("acct-real", "prod", 1), e("synthetic-a", "rehearsal", 2, True)]
+
+
+def test_b5_passes_only_when_every_writer_runs_this_inventory_on_v3():
+    from ledger_inventory import validate_inventory, verify_before_real_dispatch
+    inv = _inv()
+    d = validate_inventory(inv)
+    ok = {e["audience"]: {"ok": True, "protocol": 3, "inventory": d} for e in inv}
+    assert verify_before_real_dispatch(inv, ok) == d
+    for bad in ({**ok, "api://extra": ok[inv[0]["audience"]]},                   # a writer outside the inventory
+                {k: v for k, v in list(ok.items())[:1]},                           # a writer missing
+                {**ok, inv[1]["audience"]: {"ok": True, "protocol": 3, "inventory": "0" * 64}},
+                {**ok, inv[1]["audience"]: {"ok": True, "protocol": 2, "inventory": d}}):
+        with pytest.raises(ValueError):
+            verify_before_real_dispatch(inv, bad)
+
+
+def test_b5_refuses_one_real_account_in_two_ledgers():
+    from ledger_inventory import verify_before_real_dispatch
+    inv = _inv()
+    twin = dict(inv[0], environment="staging", audience="api://" + str(uuid.UUID(int=9)),
+                identity=str(uuid.UUID(int=109)), table="t9")
+    with pytest.raises(ValueError):
+        verify_before_real_dispatch(inv + [twin], {})
