@@ -19,7 +19,7 @@ are the record.
 """
 import json
 
-from ledger_client import COMMITTED, LIMITS, REFUSED
+from ledger_client import COMMITTED, LIMITS, REFUSED, RETRY
 
 MAX_TRIES_PER_BATCH = 5
 MAX_BATCH_BYTES = LIMITS["maxBodyBytes"] - 4096          # headroom for the envelope and epoch digits
@@ -38,7 +38,9 @@ def take_claim(client, prove_ownership):
     """Step 3h6: compare-and-increment. Read the active claim, THEN prove state-row ownership (the
     final check), THEN collector_claim {expected}. A definitive claim_changed means another
     request got there first - possibly a replaced run's, which can do nothing more (it lost the
-    state row) - so re-read and retry, a bounded number of times. Any unknown outcome halts: it
+    state row) - so re-read and retry, a bounded number of times; so does a 409 concurrent_update
+    (the writer's own retries ran out; nothing committed). Any unknown outcome - including a 200
+    whose claim is not expected + 1 (receipt_mismatch, step 3h7) - halts: it
     is never retried blind and never refreshes the expectation without a new read and a new
     ownership proof."""
     for _ in range(CLAIM_TRIES):
@@ -52,6 +54,8 @@ def take_claim(client, prove_ownership):
             return o.result["claim"]
         if o.kind == REFUSED and o.code == "claim_changed":
             continue
+        if o.kind == RETRY and o.status == 409:
+            continue        # step-3h7 Low: 409 concurrent_update committed nothing; definitive, so retry
         # not replayable: a lost reply may have issued a claim; the next run reads and claims again
         raise CollectorHalt("collector_claim not confirmed", batch_index=-1, code=o.code or o.kind)
     raise CollectorHalt("collector claim contended", batch_index=-1, code="claim_changed")

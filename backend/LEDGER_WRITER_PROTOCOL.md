@@ -231,7 +231,7 @@ Types:
 
 ### `collector_claim_status`
 - roles: Collect. owner: no. args: `{}`.
-- result: `{claim}`, the active claim, or 0 if none was ever issued. Read-only.
+- result: `{claim}`, the active claim, or 0 if none was ever issued: a non-negative integer within the wire range (`maxNano`). Read-only.
 - unknown outcome: safe to call again.
 
 ### `collector_claim`
@@ -245,6 +245,8 @@ Types:
   4. `collector_claim {expected: <the status just read>}`.
 - A request still in transit from a replaced run carries an older `expected`, so it is refused once any newer claim has been issued.
 - If such a request lands first, it wins only a claim its run cannot use: that run has lost the state row, and its next ownership write fails before it can roll or publish. The current owner gets a definitive `claim_changed`, repeats steps 2–4 (at most 3 times), and its claim supersedes the stale one.
+- **Receipt rule (step 3h7):** a 200 is a receipt only if its `claim` equals the request's `expected + 1` exactly. Any other well-formed 200 is an **unknown** outcome (`receipt_mismatch`): the client halts, does not refresh its expectation, and does not roll or publish.
+- `409 concurrent_update` (the writer's own conflict retries ran out) committed nothing, so it is definitive. The client may repeat steps 2–4, within the same bound of 3 tries.
 - refusals: `claim_changed`, `invalid_request` (`expected` not a non-negative integer).
 - unknown outcome: **not replayable, and never retried blindly**. The runner halts. The next run reads the status again and claims again. A claim that was issued but never used is simply superseded.
 

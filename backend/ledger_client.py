@@ -127,6 +127,11 @@ def _int(v):
     return type(v) is int
 
 
+def _wire_int(v):
+    """A non-negative integer within the wire range (step 3h7)."""
+    return type(v) is int and 0 <= v <= LIMITS["maxNano"]
+
+
 def _keys(d, required, optional=()):
     return type(d) is dict and set(required) <= set(d) <= set(required) | set(optional)
 
@@ -160,6 +165,12 @@ def _mark_sending(r):
     return _keys(r, ["state", "authorizationIssued"]) and r["authorizationIssued"] is True   # state-only replay
 
 
+# Step 3h7: receipts that must match the request, not only the result shape. A mismatch is an
+# unknown outcome (the caller halts; it never refreshes its expectation from it).
+RECEIPT_BINDINGS = {
+    "collector_claim": lambda args, r: r["claim"] == args["expected"] + 1,
+}
+
 RESULT_SHAPES = {
     "stop": _null, "pause_admission": _null, "cancel": _null, "resume": _null, "record_cutover": _null,
     "quiet_period_start": _null, "resolve_bill_anomaly": _null, "resolve_conflict": _null,
@@ -179,8 +190,8 @@ RESULT_SHAPES = {
     "pending_release_work": _list_of_str,
     "pending_expiry_work": _list_of_str,
     "sweep": lambda r: _keys(r, ["releasedNano"]) and _int(r["releasedNano"]),
-    "collector_claim": lambda r: _keys(r, ["claim"]) and _int(r["claim"]) and r["claim"] > 0,
-    "collector_claim_status": lambda r: _keys(r, ["claim"]) and _int(r["claim"]),
+    "collector_claim": lambda r: _keys(r, ["claim"]) and _wire_int(r["claim"]) and r["claim"] > 0,
+    "collector_claim_status": lambda r: _keys(r, ["claim"]) and _wire_int(r["claim"]),
     "collector_start": lambda r: _keys(r, ["epoch"]) and _int(r["epoch"]),
     "publish_evidence": lambda r: (_keys(r, ["recorded", "faults"]) and _int(r["recorded"]) and r["recorded"] >= 0
                                    and _list_of_str(r["faults"]) and (not r["faults"] or r["recorded"] == 0)),
@@ -362,7 +373,12 @@ class LedgerClient:
             raise ContractError("owner headers")
         payload = {**args, **({"execution_id": execution_id} if execution_id is not None else {})}
         status, parsed = self._exchange("/v1/commands/" + name, payload, owner_headers)
-        return self._classify(status, parsed, RESULT_SHAPES[name], mutation=True)
+        o = self._classify(status, parsed, RESULT_SHAPES[name], mutation=True)
+        bind = RECEIPT_BINDINGS.get(name)
+        if o.kind == COMMITTED and bind is not None and not bind(args, o.result):
+            # step-3h7 Medium: a well-formed 200 that does not prove what was asked is not a receipt
+            return Outcome(UNKNOWN, code="receipt_mismatch", status=200)
+        return o
 
     def read(self, kind, body=None):
         if kind not in CONTRACT["reads"]:

@@ -1493,3 +1493,68 @@ def test_the_ownership_proof_comes_after_the_status_read_and_before_the_claim(sv
     assert rc == 2 and report["halted"].startswith("claim lost")
     assert "collector_claim" not in calls                                    # no CAS at all from A
     assert w.ledger.account_row()["collectorClaim"] == str(b["claim"])       # B's claim still active
+
+
+# ============================================================================ step 3h7 (review)
+@pytest.mark.parametrize("forged", ["old_claim", "skips_one", "same_as_expected"])
+def test_a_200_claim_receipt_that_is_not_expected_plus_one_is_unknown_and_nothing_rolls(svc, forged):
+    """ChatGPT's 3h6 case: a well-formed 200 carrying the old claim (the request never forwarded)
+    must not authorize a roll or publish; the durable counter never moved."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    _abandoned(store)                                                         # this run would roll
+    epoch, counter = _ledger_epoch(w), w.ledger.account_row()["collectorClaim"]
+    real, calls = asgi_transport(client), []
+
+    def forge(method, url, headers, body, timeout):
+        calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("/collector_claim"):
+            exp = json.loads(body)["expected"]
+            claim = {"old_claim": exp, "skips_one": exp + 2, "same_as_expected": max(exp, 1)}[forged]
+            return 200, json.dumps({"result": {"claim": claim}}).encode()     # never forwarded
+        return real(method, url, headers, body, timeout)
+    rc, report = _tick(w, client, ObsSource(w), MemState(store), transport=forge)
+    assert rc == 2 and report["halted"] == "collector_claim not confirmed" and report["code"] == "receipt_mismatch"
+    assert calls.count("collector_claim") == 1                                # no refresh, no retry
+    assert "collector_start" not in calls and "publish_evidence" not in calls
+    assert _ledger_epoch(w) == epoch and w.ledger.account_row()["collectorClaim"] == counter
+
+
+@pytest.mark.parametrize("bad", [-1, 2 ** 63, 1.0, True, "3", None])
+def test_a_claim_status_outside_the_wire_range_is_not_a_receipt(svc, bad):
+    w, client = svc
+    real = asgi_transport(client)
+
+    def odd(method, url, headers, body, timeout):
+        if url.endswith("/collector_claim_status"):
+            return 200, json.dumps({"result": {"claim": bad}}).encode()
+        return real(method, url, headers, body, timeout)
+    calls = []
+    rc, report = _tick(w, client, ObsSource(w), MemState({}), transport=odd)
+    assert rc == 2 and report["halted"] == "collector_claim_status not confirmed"
+
+
+def test_a_409_on_the_claim_is_definitive_and_retried_through_the_full_sequence(svc):
+    """ChatGPT's 3h6 Low: a competing claim between the writer's read and its transaction gives
+    409 concurrent_update (nothing committed). The run re-reads, re-proves ownership and claims."""
+    w, client = svc
+    store = {}
+    assert _tick(w, client, ObsSource(w), MemState(store))[0] == 0
+    real, calls, writes = asgi_transport(client), [], []
+
+    class Counting(MemState):
+        def save(self, state, etag):
+            writes.append(state.get("owner"))
+            return super().save(state, etag)
+
+    def conflict_once(method, url, headers, body, timeout):
+        calls.append(url.rsplit("/", 1)[-1])
+        if url.endswith("/collector_claim") and calls.count("collector_claim") == 1:
+            return 409, b'{"code":"concurrent_update","retry":true}'
+        return real(method, url, headers, body, timeout)
+    w.clock.step(minutes=1)
+    rc, report = _tick(w, client, ObsSource(w), Counting(store), transport=conflict_once)
+    assert rc == 0 and report["recorded"] == 1
+    i = calls.index("collector_claim")
+    assert calls[i + 1] == "collector_claim_status" and calls.count("collector_claim") == 2
