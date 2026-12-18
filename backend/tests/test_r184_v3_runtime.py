@@ -564,3 +564,40 @@ def test_h4_follow_on_a_fourth_key_seen_mid_freeze_breaks_it_for_good():
     with pytest.raises(LedgerRefused) as e:
         w.baseline()
     assert str(e.value) == "freeze_broken"
+
+
+@pytest.mark.parametrize("older_first", [True, False])
+def test_h1_follow_on_2_conflicting_rows_straddling_the_send_hold_in_either_order(older_first):
+    """Re-review 2: one disagreeing row before the send floor, one after; the collector keeps the
+    first it saw (marked incomplete). Either order must hold the fence."""
+    from test_r184_ledger_evidence_source import FakePlatform, source, ev
+    from test_r184_protocol_v3 import ACCOUNT
+    import test_r184_ledger_evidence_source as tes
+    w = V3World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    i, _ = w.send(worker, "item:a1:000")
+    w.result(worker, i["attempt"], a)
+    w.clock.step(minutes=10)
+    w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=a, status="COMPLETED",
+                                      evidence_key=w.terminal(a))
+    token = w.row(i["attempt"])["tagToken"]
+    t0, tes.T0 = tes.T0, w.clock()
+    try:
+        old, new = ev(b, 60, tags={"vr-op": token}), ev(b, 3, tags={"vr-op": token})   # 60 min ago: before the send
+        plat = FakePlatform(tagged=[old, new] if older_first else [new, old])
+        src = source(plat, account=ACCOUNT)
+        src.reader.begin()
+        try:
+            rows = src._tags(w.clock() - timedelta(hours=2), w.clock())
+        finally:
+            src.reader.end()
+    finally:
+        tes.T0 = t0
+    assert [r["readComplete"] for r in rows] == [False]
+    w.publish(*rows)
+    w.ledger.cancel(w.api, approval_id="a1")
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger.release_fence(w.settle)
+    assert str(e.value) == "fence_not_releasable"

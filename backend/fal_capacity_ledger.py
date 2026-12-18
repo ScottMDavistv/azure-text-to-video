@@ -2521,9 +2521,12 @@ class Ledger:
         """Every request ID any tag row (complete or not, any endpoint) ties to this attempt's token on
         or after its send: for holding the fence only, never for proving or joining an ID."""
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
+        # re-review 2 H1: an incomplete (ambiguous) row blocks whatever timestamp it carries; the
+        # timestamp of a disagreeing row is itself ambiguous and must not decide
         return {r["request_id"] for r in rows
                 if r.get("token") == att.get("tagToken") and r.get("accountFp") == self.account
-                and r.get("env") == self.env and _utc(r["timestamp"]) >= floor}
+                and r.get("env") == self.env
+                and (r.get("readComplete") is not True or _utc(r["timestamp"]) >= floor)}
 
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
