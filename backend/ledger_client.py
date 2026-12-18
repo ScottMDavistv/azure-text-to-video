@@ -103,6 +103,9 @@ ARG_TYPES = {
     "evidence_rows": lambda v: (type(v) is list and 1 <= len(v) <= LIMITS["maxEvidenceRows"]
                                 and all(type(r) is dict for r in v)),
     "payload_b64": lambda v: type(v) is str and 1 <= len(v) <= 200_000,
+    "sha256": lambda v: type(v) is str and re.fullmatch(r"[0-9a-f]{64}", v) is not None,
+    "object": lambda v: type(v) is dict,
+    "int": lambda v: type(v) is int and 0 <= v <= LIMITS["maxNano"],
 }
 
 
@@ -161,7 +164,9 @@ def _mark_sending(r):
         return (_keys(r, ["state", "authorizationIssued", "authorization"]) and r["state"] == "sending"
                 and r["authorizationIssued"] is True and _authorization(r["authorization"]))
     if r["state"] == "aborted_unsent":
-        return _keys(r, ["state", "reason"]) and _str(r["reason"])
+        return _keys(r, ["state", "reason"]) and _str(r["reason"]) and (
+            r["reason"] in CONTRACT["markSendingAbortReasons"] or r["reason"] == "abandoned"
+            or r["reason"] == "stale")
     return _keys(r, ["state", "authorizationIssued"]) and r["authorizationIssued"] is True   # state-only replay
 
 
@@ -197,6 +202,12 @@ RESULT_SHAPES = {
                                    and _list_of_str(r["faults"]) and (not r["faults"] or r["recorded"] == 0)),
 }
 
+import ledger_wire_schema as wire_schema   # noqa: E402  (B4: typed v3 shapes from the contract)
+
+for _name in set(CONTRACT["resultTypes"]) | set(CONTRACT["nullResults"]):
+    if _name not in RESULT_SHAPES:
+        RESULT_SHAPES[_name] = (lambda n: (lambda r: wire_schema.result_ok(n, r)))(_name)
+
 _WIRE = {"str": str, "bool": bool, "int": int, "dict": dict}
 
 
@@ -213,7 +224,8 @@ def _read_shape(kind, r, expected_key=None):
             return False
     if kind == "recovery" and (type(r["action"]) is not str or r["action"] not in CONTRACT["recoveryActions"]):
         return False
-    if kind == "attempt" and (type(r["state"]) is not str or r["state"] not in ATTEMPT_STATES):
+    if kind == "attempt" and (type(r["state"]) is not str or r["state"] not in ATTEMPT_STATES
+                              or not wire_schema.attempt_v3_ok(r)):
         return False
     for key in ("RowKey", "state", "lane", "item"):
         if key in r and type(r[key]) is not str:
@@ -408,6 +420,8 @@ class LedgerClient:
         status, parsed = self._exchange("/v1/read/" + kind, body)
         if kind == "pending_items":
             return self._classify(status, parsed, lambda r: pending_page_ok(r, body.get("after")), mutation=False)
+        if kind in CONTRACT["readTypes"]:
+            return self._classify(status, parsed, lambda r: wire_schema.read_ok(kind, r), mutation=False)
         return self._classify(status, parsed, lambda r: _read_shape(kind, r, expected), mutation=False)
 
     def check_health(self):

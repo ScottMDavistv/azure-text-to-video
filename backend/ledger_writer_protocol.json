@@ -1,5 +1,9 @@
 {
  "archivePath": "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4",
+ "attemptV3Types": {
+  "bindStatus": "enum:adoptable|bound_no_locator|none|rejected",
+  "providerTerminal": "str?"
+ },
  "bindStatus": [
   "adoptable",
   "bound_no_locator",
@@ -856,6 +860,70 @@
    "next"
   ]
  },
+ "readTypes": {
+  "activation": {
+   "activationId": "str",
+   "baselineId": "iso",
+   "deployment": "object",
+   "effective": "object",
+   "expiresAt": "iso",
+   "keyIdFp": "sha256",
+   "state": "enum:active|revoked",
+   "vaultVersion": "str"
+  },
+  "approve_preview": {
+   "confirm": "sha256",
+   "objects": "list[str]",
+   "values": "object"
+  },
+  "archive": {
+   "bindId": "sha256",
+   "blobEtag": "str",
+   "blobKey": "str",
+   "committedAt": "iso",
+   "item": "str",
+   "sha256": "sha256",
+   "sizeBytes": "int"
+  },
+  "bind": {
+   "acceptedAt": "iso",
+   "approvalId": "str",
+   "attemptId": "str",
+   "bindId": "sha256",
+   "endpoint": "str",
+   "item": "str",
+   "payloadDigest": "sha256",
+   "requestId": "str",
+   "responseUrl": "str?",
+   "statusUrl": "str?"
+  },
+  "challenge": {
+   "expiresAt": "iso",
+   "keyIdFp": "sha256",
+   "nonce": "str",
+   "policyDigest": "sha256",
+   "purpose": "enum:activate|reverify|replace",
+   "renderDigest": "sha256",
+   "snapshot": "object",
+   "state": "enum:open|used|superseded|expired"
+  },
+  "fence": {
+   "approvalId": "str",
+   "outstanding": "list[str]",
+   "since": "iso"
+  },
+  "freeze": {
+   "epoch": "int",
+   "freezeAt": "iso",
+   "freezeId": "str",
+   "scopeKey": "str"
+  },
+  "op": {
+   "committedAt": "iso",
+   "requestDigest": "sha256",
+   "result": "any"
+  }
+ },
  "reads": {
   "account": {
    "fields": [
@@ -1223,6 +1291,31 @@
    "stopped",
    "work_open"
   ]
+ },
+ "resultTypes": {
+  "activation_challenge": {
+   "challengeId": "str",
+   "expiresAt": "iso",
+   "nonce": "str"
+  },
+  "finalize_item": {
+   "state": "enum:final|unresolved"
+  },
+  "freeze_for_baseline": {
+   "freezeId": "str"
+  },
+  "record_activation": {
+   "activationId": "str"
+  },
+  "record_archive": {
+   "archived": "true"
+  },
+  "record_pilot_scope": {
+   "scopeKey": "str"
+  },
+  "release_fence": {
+   "released": "bool"
+  }
  },
  "results": {
   "abandon_attempt": [

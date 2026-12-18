@@ -197,11 +197,34 @@ def _release(client, lane, execution_id, sleep):
     return "unconfirmed:" + last
 
 
+def key_id_fp(key):
+    """v3 §4.2: the Fal key ID is the part before ':' (Fal's ``<keyId>:<secret>`` format); only its
+    sha256 ever leaves memory. None if the key has no ID part."""
+    import hashlib
+    if type(key) is not str or ":" not in key:
+        return None
+    kid = key.split(":", 1)[0]
+    return hashlib.sha256(kid.encode()).hexdigest() if kid else None
+
+
+def lane_binding(key, env):
+    """v3 §10.3: what mark_sending re-binds, taken from the same key object the send will use and
+    from the deployment's own pinned settings. None (refused by the ledger) if anything is missing."""
+    fp = key_id_fp(key)
+    version = env.get("STUDIO_FAL_RENDER_SECRET_VERSION")
+    image, revision, client_id = (env.get("LEDGER_DEPLOYMENT_IMAGE_DIGEST"), env.get("LEDGER_DEPLOYMENT_REVISION"),
+                                  env.get("AZURE_CLIENT_ID"))
+    if not (fp and version and image and revision and client_id):
+        return None
+    return {"key_id_fp": fp, "vault_version": version,
+            "deployment": {"imageDigest": image, "revision": revision, "clientId": client_id}}
+
+
 def _lease_left(clock, started):
     return LANE_LEASE_SECONDS - LEASE_STOP_MARGIN_SECONDS - (clock() - started)
 
 
-def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, sleep=time.sleep):
+def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, sleep=time.sleep, binding_env=None):
     if lane not in LANES:
         raise ValueError("lane")
     started = clock()                         # before acquire: the lease cannot have started earlier
@@ -255,9 +278,10 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, 
                 key = None
                 report["stopped_because"] = "lease_low"
                 break
+            binding = lane_binding(key, binding_env) if binding_env is not None else None
             try:
                 r = run_shot(client, item_key=item_key, execution_id=execution_id, payload=payload,
-                             fal_key=lambda: key, post=post, clock=clock)
+                             fal_key=lambda: key, post=post, clock=clock, binding=binding)
             finally:
                 key = None
             report["shots"].append({"item": item_key, "outcome": r.outcome, "recorded": r.recorded,
@@ -286,6 +310,9 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
     from ledger_identity import LedgerConfigError
     env = os.environ if env is None else env
     lane = env.get("LEDGER_LANE", "")
+    if lane == "one-clip":    # B6: one-clip dispatch is disabled in the v3 pilot; refused before any I/O
+        out.write(json.dumps({"lane": lane, "refused": "one_clip_disabled"}) + "\n")
+        return 3
     try:
         if lane not in LANES:
             raise LedgerConfigError("LEDGER_LANE must be one-clip or long-video")
@@ -300,7 +327,8 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
     if read_fal_key is None:
         from studio_vault_credentials import read_render_key
         read_fal_key = lambda: read_render_key(env=env)            # noqa: E731
-    report = run_lane(client, lane, source, read_fal_key=read_fal_key, post=post or fal_post_transport())
+    report = run_lane(client, lane, source, read_fal_key=read_fal_key, post=post or fal_post_transport(),
+                      binding_env=env)
     report["counts"] = summary_counts(report)
     out.write(json.dumps(report, sort_keys=True) + "\n")
     return 0

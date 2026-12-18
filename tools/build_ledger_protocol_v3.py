@@ -94,6 +94,29 @@ out["gates"] = {"G1": "stops", "G2": "freeze_active", "G3": "baseline + current 
                 "G7": "fence ownership in create_intent (lane_fenced) and mark_sending (aborted_unsent: fence_not_owned)"}
 out["limits"] = dict(base["limits"], challengeSeconds=900, activationExpiryMarginSeconds=3600,
                      activationMaxLifetimeDays=30, evidenceFreshSeconds=120)
+# B4: exact typed shapes for the v3 results and reads (validated by ledger_wire_schema / the client)
+out["resultTypes"] = {
+    "record_pilot_scope": {"scopeKey": "str"}, "freeze_for_baseline": {"freezeId": "str"},
+    "activation_challenge": {"challengeId": "str", "nonce": "str", "expiresAt": "iso"},
+    "record_activation": {"activationId": "str"}, "record_archive": {"archived": "true"},
+    "finalize_item": {"state": "enum:final|unresolved"}, "release_fence": {"released": "bool"},
+}
+out["readTypes"] = {
+    "approve_preview": {"confirm": "sha256", "objects": "list[str]", "values": "object"},
+    "bind": {"acceptedAt": "iso", "approvalId": "str", "attemptId": "str", "bindId": "sha256", "endpoint": "str",
+             "item": "str", "payloadDigest": "sha256", "requestId": "str", "responseUrl": "str?", "statusUrl": "str?"},
+    "archive": {"bindId": "sha256", "blobEtag": "str", "blobKey": "str", "committedAt": "iso", "item": "str",
+                "sha256": "sha256", "sizeBytes": "int"},
+    "op": {"committedAt": "iso", "requestDigest": "sha256", "result": "any"},
+    "challenge": {"expiresAt": "iso", "keyIdFp": "sha256", "nonce": "str", "policyDigest": "sha256",
+                  "purpose": "enum:activate|reverify|replace", "renderDigest": "sha256", "snapshot": "object",
+                  "state": "enum:open|used|superseded|expired"},
+    "fence": {"approvalId": "str", "outstanding": "list[str]", "since": "iso"},
+    "activation": {"activationId": "str", "baselineId": "iso", "deployment": "object", "effective": "object",
+                   "expiresAt": "iso", "keyIdFp": "sha256", "state": "enum:active|revoked", "vaultVersion": "str"},
+    "freeze": {"epoch": "int", "freezeAt": "iso", "freezeId": "str", "scopeKey": "str"},
+}
+out["attemptV3Types"] = {"bindStatus": "enum:adoptable|bound_no_locator|none|rejected", "providerTerminal": "str?"}
 with open("ledger_writer_protocol.json", "w") as f:
     f.write(json.dumps(out, indent=1, sort_keys=True) + "\n")
 print("commands", len(out["commands"]), "reads", len(out["reads"]), "refusals", len(out["refusals"]["422"]))

@@ -461,8 +461,10 @@ def _strict_json(raw):
         return json.loads(raw, object_pairs_hook=pairs, parse_constant=constant)
     except (ValueError, TypeError, RecursionError):
         return None
-def send_once(authorization, *, fal_key, post, clock=time.monotonic):
-    """Make the single POST. Returns (SENT, request_id) | (NOT_SENT, reason) | (SEND_UNKNOWN, reason)."""
+def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=None):
+    """Make the single POST. Returns (SENT, request_id) | (NOT_SENT, reason) | (SEND_UNKNOWN, reason).
+    v3 §8: when ``locators`` (a dict) is given, Fal's returned status_url and response_url are copied
+    into it as received. The writer, not the worker, decides whether they are canonical."""
     try:
         authorization.take(clock())
         key = fal_key()
@@ -496,6 +498,11 @@ def send_once(authorization, *, fal_key, post, clock=time.monotonic):
     rid = result.get("request_id") if type(result) is dict else None
     if type(rid) is not str or not REQUEST_ID_PATTERN.fullmatch(rid):
         return SEND_UNKNOWN, "request_id"
+    if locators is not None:
+        for field in ("status_url", "response_url"):
+            value = result.get(field)
+            if type(value) is str and 0 < len(value) <= 200:    # longer: omitted, so never adoptable
+                locators[field] = value
     return SENT, rid
 
 
@@ -561,7 +568,7 @@ def _recover(client, item_key, execution_id):
     return ShotResult("recovery_pending", detail=action)
 
 
-def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=time.monotonic):
+def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=time.monotonic, binding=None):
     """One logical shot end to end. Never sends twice; every path ends in a ledger report, an
     explicit recovery result, or a refusal that committed nothing."""
     intent = client.command("create_intent", {"item_key": item_key}, execution_id=execution_id)
@@ -572,9 +579,10 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
     attempt, command_id, tag = intent.result["attempt"], intent.result["sendCommandId"], intent.result["tag"]
 
     started_at = clock()                            # the absolute deadline is fixed from here
-    mark = client.command("mark_sending", {"attempt_key": attempt, "command_id": command_id,
-                                            "payload_b64": b64encode(payload).decode()},
-                          execution_id=execution_id)
+    mark_args = {"attempt_key": attempt, "command_id": command_id, "payload_b64": b64encode(payload).decode()}
+    if binding is not None:                         # v3 §10.3: the credential this send will use
+        mark_args.update(binding)
+    mark = client.command("mark_sending", mark_args, execution_id=execution_id)
     if mark.kind != COMMITTED:
         return _recover(client, item_key, execution_id)
     if "authorization" not in mark.result:
@@ -586,9 +594,10 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
         return ShotResult("declined", detail="authorization_mismatch")
     authorization = Authorization(auth, started_at=started_at, tag=tag, payload=payload)
 
-    outcome, value = send_once(authorization, fal_key=fal_key, post=post, clock=clock)
+    locators = {}
+    outcome, value = send_once(authorization, fal_key=fal_key, post=post, clock=clock, locators=locators)
     if outcome == SENT:
-        rec = _report(client, "record_send_result", {"attempt_key": attempt, "request_id": value},
+        rec = _report(client, "record_send_result", {"attempt_key": attempt, "request_id": value, **locators},
                       execution_id, attempt,
                       lambda a: a.get("state") == "submitted" and a.get("requestId") == value)
         return ShotResult(SENT, request_id=value, recorded=rec, bound=_binding(client, item_key, value))
