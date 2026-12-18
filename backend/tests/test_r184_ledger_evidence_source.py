@@ -843,3 +843,43 @@ def test_validation_itself_refuses_missing_platform_identity_settings(svc):
         env.pop(name)
         with pytest.raises(ValueError):
             ledger_jobs_main.validate_collector_settings(env)
+
+
+# ============================================================================ step 3i4 (review)
+def test_a_delayed_http_worker_never_opens_the_request_after_the_cutoff():
+    """ChatGPT's 3i3 Medium: the worker thread started late (tick time 61, deadline 60) and still
+    called the session. Now the worker re-checks the absolute cutoff first: zero session calls."""
+    s = FakeSession()
+    send = les.requests_send(s)                                         # the caller had time left (timeout 5);
+    with pytest.raises(TimeoutError):                                   # the worker thread only runs at t=61
+        send("GET", les.API + "account/billing", {}, None, 5, deadline=60.0, clock=lambda: 61.0)
+    assert s.kw is None                                                 # the session was never called
+
+
+def test_the_worker_timeout_is_what_is_left_of_the_tick_when_it_opens():
+    s = FakeSession()
+    send = les.requests_send(s)
+    send("GET", les.API + "x", {}, None, 15, deadline=100.0, clock=lambda: 97.5)
+    assert s.kw["timeout"] == 2.5
+
+
+def test_the_reader_hands_its_absolute_deadline_to_the_transport():
+    seen = {}
+
+    def send(method, url, headers, body, timeout, deadline=None, clock=None):
+        seen.update(deadline=deadline, clock=clock)
+        return 200, b'{"username":"u","credits":{"current_balance":1,"currency":"USD"}}'
+    mono = lambda: 10.0                                                 # noqa: E731
+    reader = FalReader(send, lambda: KEYS, clock=mono, budget_seconds=60)
+    reader.begin(deadline=50.0)
+    reader.get("account/billing", [("expand", "credits")])
+    assert seen == {"deadline": 50.0, "clock": mono}
+
+
+@pytest.mark.parametrize("stamp", ["2026-12-17T17:00:00+00:60", "2026-12-17T17:00:00+24:00",
+                                   "9999-12-31T23:30:00-01:00", "0001-01-01T00:30:00+01:00"])
+def test_malformed_or_overflowing_timestamps_fail_their_window(stamp):
+    assert les._ts(stamp) is None
+    bad = {**ev("r9", 7), "timestamp": stamp, "_force": True}
+    rows = source(FakePlatform(billed=[ev("r1", 5), bad])).rows(1, 2)
+    assert by_kind(rows, "bill") == []

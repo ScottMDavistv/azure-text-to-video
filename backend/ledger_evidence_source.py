@@ -61,7 +61,7 @@ MAX_USD = Decimal(10) ** 9            # a balance or estimate above this is not 
 ESTIMATE_PROMPT = "capacity estimate"
 INVALID_PRICE = {"unit": None, "unavailable": True}
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
-TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})")
+TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 
 
 class ReadFailed(Exception):
@@ -85,12 +85,12 @@ def _ts(text):
         return None
     m = re.fullmatch(r"(.{19})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})", text)
     head, frac, zone = m.group(1), m.group(2) or "", m.group(3)
-    try:
+    try:                                      # step 3i4 Low: an overflow at a date boundary is invalid too
         whole = datetime.fromisoformat(head + ("+00:00" if zone == "Z" else zone)).astimezone(timezone.utc)
-    except ValueError:
+        nanos = int(frac.ljust(9, "0")) if frac else 0
+        exact = whole + timedelta(microseconds=nanos // 1000)
+    except (ValueError, OverflowError):
         return None
-    nanos = int(frac.ljust(9, "0")) if frac else 0
-    exact = whole + timedelta(microseconds=nanos // 1000)
     return exact, whole.strftime("%Y-%m-%dT%H:%M:%S") + ".%09dZ" % nanos
 
 
@@ -162,6 +162,11 @@ class FalReader:
     def __init__(self, send, read_keys, *, clock=time.monotonic, budget_seconds=BUDGET_SECONDS):
         self.send, self.read_keys, self.clock, self.budget = send, read_keys, clock, budget_seconds
         self.deadline, self._keys = None, None
+        import inspect
+        try:
+            self._send_takes_deadline = "deadline" in inspect.signature(send).parameters
+        except (TypeError, ValueError):
+            self._send_takes_deadline = False
 
     def begin(self, deadline=None):
         own = self.clock() + self.budget
@@ -191,7 +196,11 @@ class FalReader:
         if body is not None:
             headers["Content-Type"] = "application/json"
         try:
-            status, raw = self.send(method, url, headers, body, min(REQUEST_TIMEOUT_SECONDS, left))
+            if self._send_takes_deadline:            # step 3i4: the absolute cutoff reaches the worker
+                status, raw = self.send(method, url, headers, body, min(REQUEST_TIMEOUT_SECONDS, left),
+                                        deadline=self.deadline, clock=self.clock)
+            else:
+                status, raw = self.send(method, url, headers, body, min(REQUEST_TIMEOUT_SECONDS, left))
         except Exception:
             raise ReadFailed("transport") from None
         if self.clock() > self.deadline:
@@ -492,9 +501,18 @@ def requests_send(session=None):
     s = session or requests.Session()
     s.trust_env = False
 
-    def call(method, url, headers, body, timeout):
+    def call(method, url, headers, body, timeout, deadline=None, clock=time.monotonic):
         def run():
-            r = s.request(method, url, headers=headers, data=body, timeout=timeout, allow_redirects=False,
+            # step 3i4 Medium: the worker re-checks the ABSOLUTE cutoff immediately before opening the
+            # request and derives its timeout from what is left then; a delayed worker never starts.
+            if deadline is not None:
+                left = deadline - clock()
+                if left <= 0:
+                    raise TimeoutError("fal read deadline")
+                req_timeout = min(timeout, left)
+            else:
+                req_timeout = timeout
+            r = s.request(method, url, headers=headers, data=body, timeout=req_timeout, allow_redirects=False,
                           stream=True)
             try:
                 buf = bytearray()
@@ -502,6 +520,8 @@ def requests_send(session=None):
                     buf.extend(chunk)
                     if len(buf) > MAX_PAGE_BYTES:
                         return r.status_code, bytes(buf)                  # refused by the size check
+                    if deadline is not None and clock() > deadline:
+                        raise TimeoutError("fal read deadline")
                 return r.status_code, bytes(buf)
             finally:
                 r.close()
