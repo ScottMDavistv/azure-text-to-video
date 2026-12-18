@@ -28,6 +28,7 @@ IN_SCOPE = {
     f"/projects/{P}/long-video/quotes",
     f"/projects/{P}/long-video/quotes/{Q}/approve",
     f"/projects/{P}/long-video/quotes/{Q}/cancel",
+    f"/projects/{P}/long-video/quotes/{Q}/ledger-preview",     # R184 mode: commits nothing
 }
 # Release 5.2.1 (ChatGPT Medium 1): the owner's cancel is the durable live
 # stop and is admitted in every intake state, outside Dev quote mode.

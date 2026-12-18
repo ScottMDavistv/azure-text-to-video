@@ -165,3 +165,11 @@ def test_pilot_shapes_allow_exactly_the_body_studio_sends():
         spec = shapes[st.shape_for(d)]
         assert spec_digest(spec) is not None
         assert set(spec["allowed"]) == set(one_clip_body("p", d)) and spec["billing"]["duration"] == str(d)
+
+
+def test_studio_prompts_are_exactly_the_5_2_2_compose_rule(w):
+    from long_video_providers import compose_prompt
+    for brief in ("", "shared brief"):
+        q = Quote("9f1c2d3e-0000-4000-8000-000000000002", "p1", H("q2"), brief,
+                  (Shot("one", 15), Shot("two", 15)), w.clock() + timedelta(hours=2))
+        assert [s["body"]["prompt"] for s in st.ledger_shots(q)] == [compose_prompt(q, p) for p in (1, 2)]

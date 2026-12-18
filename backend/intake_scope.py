@@ -24,7 +24,7 @@ or unconfirmed submit leaves an unconfirmed hold, not a proved charge). Its hold
 is kept for settlement; only untouched shots are released.
 
 Scopes:
-- long-video-quotes (API): the four long-video quote POST routes.
+- long-video-quotes (API): the long-video quote POST routes (four, plus the R184 ledger preview).
 - long-video-render (worker job, Release 5.2.1): lets the long-video worker admit
   a new paid or synthetic shot while intake is paused. It has no HTTP routes, so
   the API middleware never admits a request through it.
@@ -47,6 +47,7 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/long-video/quote",
         rf"/projects/{_SCOPE_ID}/long-video/quotes",
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/approve",
+        rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/ledger-preview",   # R184 mode: commits nothing
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/cancel",
     )),
     # No HTTP route: only the worker's admission check consults this scope.

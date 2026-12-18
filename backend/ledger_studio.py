@@ -43,12 +43,14 @@ def pilot_shapes(endpoint="wan/v2.6/text-to-video"):
 
 def ledger_shots(quote):
     from fal_provider import one_clip_body
-    from long_video_providers import ProviderHeld, compose_prompt
     shots = []
     for position, shot in enumerate(quote.shots, 1):
+        # the 5.2.2 rule (long_video_providers.compose_prompt), kept here so the API image carries
+        # no provider adapters; a test pins the two as identical
+        text = shot.prompt if not quote.shared_brief else quote.shared_brief + "\n\n" + shot.prompt
         try:
-            body = one_clip_body(compose_prompt(quote, position), shot.duration_s)
-        except (ProviderHeld, ValueError):
+            body = one_clip_body(text, shot.duration_s)
+        except ValueError:
             raise StudioHeld("shot_prompt_exceeds_profile") from None
         shots.append({"logicalShotId": f"{quote.quote_id}:{position:03d}", "shape": shape_for(shot.duration_s),
                       "body": body})

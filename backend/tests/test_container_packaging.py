@@ -53,7 +53,8 @@ def payload(dockerfile):
             continue
         assert dest in {".", "./"} and sources
         for source in sources:
-            assert source in {"requirements.txt", "worker-requirements.lock", "*.py"} or (
+            # R184 v3: the ledger client reads its contract file at import (one named data file)
+            assert source in {"requirements.txt", "worker-requirements.lock", "*.py", "ledger_writer_protocol.json"} or (
                 source.endswith(".py") and source[:-3].isidentifier())
             matches = sorted(BACKEND.glob(source))
             assert matches, f"{dockerfile.name}: empty COPY source {source}"
