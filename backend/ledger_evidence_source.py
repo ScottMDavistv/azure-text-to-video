@@ -431,7 +431,10 @@ class FalEvidenceSource:
             found.setdefault(key, row)
         if conflicts:
             self.diagnostics["tag_conflicts"] = sorted(conflicts)
-        return [r for k, r in found.items() if k not in conflicts]
+        # v3 build re-review H1: an ambiguous tag is never chosen AND never dropped. It is published
+        # with readComplete=false, so the writer links the ID to the attempt (the fence holds until
+        # that ID is proven) but never uses it as a tag-to-ID join.
+        return [dict(r, readComplete=False) if k in conflicts else r for k, r in found.items()]
 
     # ------------------------------------------------------------------ quiet (D4)
     def _requests_key_bound(self):

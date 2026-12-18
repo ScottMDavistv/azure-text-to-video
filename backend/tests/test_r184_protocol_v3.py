@@ -828,7 +828,7 @@ def test_h4_the_baseline_verifies_the_three_read_keys_against_fals_list(case):
         w.corroborate(keys=kw)
     with pytest.raises(LedgerRefused) as e:
         w.baseline()
-    assert code(e) in ("keys_unverified", "keys_mismatch")
+    assert code(e) in ("keys_unverified", "keys_mismatch", "freeze_broken")   # an extra key also breaks the freeze
     assert w.acct().get("baselineSet") is not True
 
 

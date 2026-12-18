@@ -513,3 +513,54 @@ def test_h6_a_replaced_final_with_copied_metadata_never_gets_the_receipt(tmp_pat
     with pytest.raises(la.AdopterHeld) as e:
         la.assemble_complete(reads, box, q, "p1", timeout_s=300)
     assert str(e.value) == "final_conflict"
+
+
+# ================================================================== re-review follow-ons (8819656)
+def test_h1_follow_on_conflicting_tag_rows_from_the_collector_hold_the_fence():
+    """Collector to writer: Fal's tagged feed returns two disagreeing rows for request B under the
+    attempt's tag. The collector must not drop them; the writer must not release on A alone."""
+    from test_r184_ledger_evidence_source import FakePlatform, source, ev
+    from test_r184_protocol_v3 import ACCOUNT
+    w = V3World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    i, _ = w.send(worker, "item:a1:000")
+    w.result(worker, i["attempt"], a)
+    w.clock.step(minutes=10)
+    w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=a, status="COMPLETED",
+                                      evidence_key=w.terminal(a))
+    token = w.row(i["attempt"])["tagToken"]
+    import test_r184_ledger_evidence_source as tes
+    t0 = tes.T0
+    tes.T0 = w.clock()                                            # the platform's "now" = the world's now
+    try:
+        plat = FakePlatform(tagged=[ev(b, 4, tags={"vr-op": token}), ev(b, 3, tags={"vr-op": token})])
+        src = source(plat, account=ACCOUNT)
+        src.reader.begin()                                        # the collector's tagged-feed read itself
+        try:
+            rows = src._tags(w.clock() - timedelta(hours=2), w.clock())
+        finally:
+            src.reader.end()
+    finally:
+        tes.T0 = t0
+    assert [r["readComplete"] for r in rows] == [False] and rows[0]["request_id"] == b
+    w.publish(*rows)
+    w.ledger.cancel(w.api, approval_id="a1")
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger.release_fence(w.settle)
+    assert str(e.value) == "fence_not_releasable"
+
+
+def test_h4_follow_on_a_fourth_key_seen_mid_freeze_breaks_it_for_good():
+    from test_r184_protocol_v3 import H, _pre_baseline
+    w = _pre_baseline()
+    listing = [{"keyIdFp": k["keyIdFp"], "mode": "custom", "permissions": k["effectivePermissions"]}
+               for k in w.scope_doc()["readKeys"]]
+    w.publish(w.keys_row(listing=listing + [{"keyIdFp": H("rogue"), "mode": "preset",
+                                              "permissions": ["models:requests:submit:*"]}], gen=w.gen - 1))
+    assert w.row("freeze:" + w.freeze_id)["broken"] == "keys_extra"
+    w.corroborate()                                               # a clean list at the last generation
+    with pytest.raises(LedgerRefused) as e:
+        w.baseline()
+    assert str(e.value) == "freeze_broken"

@@ -531,7 +531,10 @@ def test_conflicting_tags_are_surfaced_never_chosen_by_arrival_order():
     a, b = ev("r1", 5, tags=t), {**ev("r1", 9, tags=t), "endpoint_id": "fal-ai/other"}
     src = source(FakePlatform(tagged=[a, dict(a), b, ev("r2", 5, tags={"vr-op": "d" * 24})]))
     rows = src.rows(1, 2)
-    assert [r["key"] for r in by_kind(rows, "tag")] == ["d" * 24 + ":r2"]      # the conflicting key is withheld
+    # v3 build re-review H1: the conflicting key is never chosen and never dropped: it is published
+    # incomplete (readComplete=false), so it holds the fence but can never join an ID
+    assert [(r["key"], r["readComplete"]) for r in by_kind(rows, "tag")] == [("c" * 24 + ":r1", False),
+                                                                             ("d" * 24 + ":r2", True)]
     assert src.diagnostics["tag_conflicts"] == ["c" * 24 + ":r1"]
     assert len(by_kind(source(FakePlatform(tagged=[a, dict(a)])).rows(1, 2), "tag")) == 1   # exact copies collapse
 

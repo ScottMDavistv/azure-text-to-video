@@ -1738,6 +1738,20 @@ class Ledger:
             return []
         f = dict(fr)
         freeze_at = _utc(f["freezeAt"])
+        # v3 build re-review H4: a verified key list for this freeze showing any key outside the
+        # scope's three read keys (or with other permissions) breaks the freeze for good; a later
+        # clean list cannot rescue it.
+        scope = self._scope()
+        want = {k["keyIdFp"]: k["effectivePermissions"] for k in (scope or {}).get("readKeys", [])}
+        for r in staged:
+            if r["kind"] == "keys" and r.get("freezeId") == fid and r.get("readStatus") == "read":
+                try:
+                    have = {k["keyIdFp"]: k["permissions"] for k in json.loads(r["keys"])}
+                except (ValueError, TypeError, KeyError):
+                    have = None
+                if have is None or any(want.get(fp) != perms for fp, perms in have.items()):
+                    f["broken"] = "keys_extra"
+                    return [self._upd(fr, broken="keys_extra")]
         for r in sorted((r for r in staged if r["kind"] == "obs"), key=lambda r: r["gen"]):
             gen = int(r["gen"])
             received = _utc(r["receivedAt"]) if r.get("receivedAt") else None
@@ -2486,7 +2500,7 @@ class Ledger:
             linked |= {b["RowKey"][len("reqbind:"):] for b in binds if b.get("item") == item["RowKey"]}
             for a in attempts:
                 if a["item"] == item["RowKey"] and a["state"] in SENT_STATES and a.get("sendingAt"):
-                    linked |= set(self._tagged_ids(a, item, tags))
+                    linked |= self._tag_linked(a, tags)
             have = proven.get(item["RowKey"], set())
             if len(have) > 1 or not linked <= have:
                 return False
@@ -2502,6 +2516,14 @@ class Ledger:
                               and (a["state"] in (CREATED, SENDING)
                                    or (a["state"] in SENT_STATES and not a.get("providerTerminal")))})
         return {"approvalId": fence["approvalId"], "since": fence["since"], "outstanding": outstanding}
+
+    def _tag_linked(self, att, rows):
+        """Every request ID any tag row (complete or not, any endpoint) ties to this attempt's token on
+        or after its send: for holding the fence only, never for proving or joining an ID."""
+        floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
+        return {r["request_id"] for r in rows
+                if r.get("token") == att.get("tagToken") and r.get("accountFp") == self.account
+                and r.get("env") == self.env and _utc(r["timestamp"]) >= floor}
 
     def _tagged_ids(self, att, item, rows=None):
         floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
