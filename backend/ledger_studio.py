@@ -25,6 +25,22 @@ def shape_for(duration_s):
     return f"wan26-720p-{int(duration_s)}s"
 
 
+def pilot_shapes(endpoint="wan/v2.6/text-to-video"):
+    """LEDGER_SHAPES for the pilot, generated from the exact body Studio sends (one_clip_body), so the
+    writer's payload check and the sender can never disagree (e2e finding 12-18: a hand-written
+    ``allowed`` list refused the real body with payload_unknown_field). Deploy this output verbatim."""
+    from duration_policy import STUDIO_DURATIONS
+    from fal_provider import one_clip_body
+    shapes = {}
+    for d in STUDIO_DURATIONS:
+        body = one_clip_body("x", d)
+        allowed = {k: ("boolean" if type(v) is bool else "string") for k, v in body.items()}
+        billing = {k: body[k] for k in ("duration", "resolution", "aspect_ratio")}
+        shapes[shape_for(d)] = {"endpoint": endpoint, "units": d, "unit": "second", "billing": billing,
+                                "allowed": allowed}
+    return shapes
+
+
 def ledger_shots(quote):
     from fal_provider import one_clip_body
     from long_video_providers import ProviderHeld, compose_prompt

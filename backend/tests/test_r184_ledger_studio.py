@@ -155,3 +155,13 @@ def test_r184_mode_is_off_by_default(monkeypatch):
     assert long_video_routes._r184_mode() is False
     monkeypatch.setenv("R184_LONG_VIDEO_MODE", "1")
     assert long_video_routes._r184_mode() is True
+
+
+def test_pilot_shapes_allow_exactly_the_body_studio_sends():
+    from fal_capacity_ledger import spec_digest
+    from fal_provider import one_clip_body
+    shapes = st.pilot_shapes()
+    for d in (5, 10, 15):
+        spec = shapes[st.shape_for(d)]
+        assert spec_digest(spec) is not None
+        assert set(spec["allowed"]) == set(one_clip_body("p", d)) and spec["billing"]["duration"] == str(d)

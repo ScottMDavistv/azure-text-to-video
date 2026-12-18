@@ -388,3 +388,49 @@ def test_b5_refuses_one_real_account_in_two_ledgers():
                 identity=str(uuid.UUID(int=109)), table="t9")
     with pytest.raises(ValueError):
         verify_before_real_dispatch(inv + [twin], {})
+
+
+# ================================================================== R184 assembly (real ffmpeg, offline)
+def _assembly_setup(tmp_path):
+    from datetime import datetime, timezone
+    from uuid import UUID
+    from long_video_plan import QuoteLimits, make_quote
+    from long_video_providers import synthetic_media
+    q = make_quote({"shots": [{"prompt": "offline fixture", "duration_s": 5}] * 2},
+                   project_id=str(UUID(int=1)), owner_id=str(UUID(int=2)),
+                   limits=QuoteLimits(120, 12, 1, 1200), now=datetime.now(timezone.utc))
+    box = MemContainer("https://acct.blob.core.windows.net/media", tmp_path / "blobs")
+    receipts = {}
+    for pos in (1, 2):
+        data = synthetic_media(pos, 5, str(tmp_path))
+        bind_id = hashlib.sha256(f"b{pos}".encode()).hexdigest()
+        key = archive_path("p1", q.quote_id, pos, bind_id)
+        etag, size, digest = la.archive_write_once(box, key, data, bind_id)
+        receipts[f"item:{q.quote_id}:{pos - 1:03d}"] = {"bindId": bind_id, "blobKey": key, "blobEtag": etag,
+                                                         "sizeBytes": size, "sha256": digest}
+
+    class Reads:
+        def read(self, kind, body):
+            if kind == "approval":
+                return Outcome(COMMITTED, result={"state": "complete", "quoteDigest": q.quote_digest})
+            r = receipts.get(body["item_key"])
+            return Outcome(COMMITTED, result=r) if r else Outcome(REFUSED, code="not_found")
+    return q, box, Reads(), receipts
+
+
+def test_r184_assembly_uses_only_archive_receipts_and_stores_final_once(tmp_path):
+    q, box, reads, _ = _assembly_setup(tmp_path)
+    out = la.assemble_complete(reads, box, q, "p1", timeout_s=300)
+    key = f"long-videos/p1/{q.quote_id}/final.mp4"
+    assert out["blobKey"] == key and box.sha(key) == out["sha256"]
+    again = la.assemble_complete(reads, box, q, "p1", timeout_s=300)          # idempotent: same bytes
+    assert again["sha256"] == out["sha256"]
+
+
+def test_r184_assembly_holds_when_an_archived_shot_was_replaced(tmp_path):
+    q, box, reads, receipts = _assembly_setup(tmp_path)
+    rec = receipts[f"item:{q.quote_id}:001"]
+    box._put(rec["blobKey"], b"swapped", "video/mp4", {})                      # a new ETag
+    with pytest.raises(la.AdopterHeld) as e:
+        la.assemble_complete(reads, box, q, "p1", timeout_s=300)
+    assert str(e.value) == "archive_replaced_or_missing"
