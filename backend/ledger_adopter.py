@@ -1,0 +1,226 @@
+"""R184 protocol v3 §12 (owner decision 12-18 ~13:15 MT): the long-video adopter.
+
+The R184 lane worker is the only sender. The adopter never submits. For each shot it:
+  1. reads the writer's bind receipt (``read bind``, role Ledger.AdoptLong) and checks it belongs
+     to this approval, this item and this endpoint, with canonical locators;
+  2. polls Fal's status at the bind's status URL and fetches the result at its response URL, with
+     its own read-only key (``fal-adopter-read``), following no redirects;
+  3. downloads and validates the clip (5.2.2 ``validate_one_clip``);
+  4. archives it write-once at the one path the contract allows and verifies the STORED bytes under
+     the returned ETag before asking for a receipt (B2), including after a create conflict;
+  5. records the archive receipt (``record_archive``), its only ledger write.
+
+Its journal is the ledger's bind and archive receipts: there is no 5.2.2 reservation or journal
+row, so a crash at any point is resumed from the receipts alone. Nothing here can create, authorize
+or resend a request.
+"""
+
+from dataclasses import dataclass
+from hashlib import sha256
+
+from fal_capacity_ledger import archive_path, canonical_locators
+from ledger_client import COMMITTED, REFUSED
+
+WAITING, RUNNING, ARCHIVED, HELD = "waiting_for_send", "running", "archived", "held"
+_CHUNK = 2 * 1024 * 1024
+
+
+class AdopterHeld(Exception):
+    """A fixed reason; the shot holds (never a resend)."""
+
+
+@dataclass(frozen=True)
+class Shot:
+    approval_id: str
+    project: str
+    position: int          # 1-based
+    duration_s: int
+
+    @property
+    def item_key(self):
+        return f"item:{self.approval_id}:{self.position - 1:03d}"
+
+
+def _need(ok, reason):
+    if not ok:
+        raise AdopterHeld(reason)
+
+
+def check_bind(bind, shot, approval):
+    """The bind must be this approval's item, at its endpoint, with the writer's canonical locators."""
+    _need(bind["approvalId"] == shot.approval_id and bind["item"] == shot.item_key, "bind_mismatch")
+    _need(approval.get("endpoint") and bind["endpoint"] == approval["endpoint"], "bind_mismatch")
+    _need(bind["statusUrl"] is not None and bind["responseUrl"] is not None, "result_locator_missing")
+    canon = canonical_locators(bind["endpoint"], bind["requestId"])
+    _need(canon is not None and (bind["statusUrl"], bind["responseUrl"]) == canon, "bind_mismatch")
+
+
+def archive_write_once(container, key, data, bind_id):
+    """Write-once, then verify the stored bytes under the returned ETag (B2). An existing blob
+    (a crash after the write, before the receipt) is accepted only if its stored bytes hash to the
+    freshly fetched clip; it is never overwritten. Returns (etag, size, sha256)."""
+    from azure.core import MatchConditions
+    from azure.core.exceptions import ResourceExistsError
+    from azure.storage.blob import ContentSettings
+    _need(type(data) is bytes and data, "shot_media_missing")
+    digest, size = sha256(data).hexdigest(), len(data)
+    blob = container.get_blob_client(key)
+    try:
+        blob.upload_blob(data, overwrite=False, length=size, max_concurrency=1,
+                         content_settings=ContentSettings(content_type="video/mp4"),
+                         metadata={"sha256": digest, "bindid": bind_id})
+    except ResourceExistsError:
+        pass                                       # verified below from the stored bytes themselves
+    props = blob.get_blob_properties()
+    etag = props.get("etag")
+    meta = props.get("metadata") or {}
+    _need(type(etag) is str and etag and props.get("size") == size and meta.get("sha256") == digest
+          and meta.get("bindid") == bind_id, "archive_conflict")
+    stored, offset = sha256(), 0
+    while offset < size:                           # every stored byte, pinned to the ETag just read
+        take = min(_CHUNK, size - offset)
+        part = blob.download_blob(offset=offset, length=take, etag=etag, max_concurrency=1,
+                                  match_condition=MatchConditions.IfNotModified).readall()
+        _need(type(part) is bytes and len(part) == take, "archive_readback_truncated")
+        stored.update(part)
+        offset += take
+    _need(stored.hexdigest() == digest, "archive_conflict")
+    return etag, size, digest
+
+
+def adopt_shot(client, fal, container, shot, *, validate):
+    """Advance one shot by one step. Returns (state, detail). Never sends."""
+    have = client.read("archive", {"item_key": shot.item_key})
+    if have.kind == COMMITTED:
+        return ARCHIVED, "receipt"
+    if not (have.kind == REFUSED and have.code == "not_found"):
+        return HELD, "archive_read_" + have.kind
+    b = client.read("bind", {"item_key": shot.item_key})
+    if b.kind == REFUSED and b.code == "not_found":
+        return WAITING, "no_bind"
+    if b.kind != COMMITTED:
+        return HELD, "bind_read_" + b.kind
+    a = client.read("approval", {"key": "approval:" + shot.approval_id})
+    if a.kind != COMMITTED:
+        return HELD, "approval_read_" + a.kind
+    bind = b.result
+    try:
+        check_bind(bind, shot, a.result)
+        state = fal.status(bind["statusUrl"], bind["requestId"])
+        if state == "running":
+            return RUNNING, "provider_running"
+        _need(state == "completed", "provider_failed")
+        data = fal.media(bind["responseUrl"], bind["requestId"])
+        validate(data, duration_s=shot.duration_s)
+        key = archive_path(shot.project, shot.approval_id, shot.position, bind["bindId"])
+        etag, size, digest = archive_write_once(container, key, data, bind["bindId"])
+        del data
+    except AdopterHeld as exc:
+        return HELD, str(exc)
+    except Exception:
+        return HELD, "adopter_unverified"
+    args = {"bind_id": bind["bindId"], "blob_key": key, "blob_etag": etag, "size_bytes": size, "sha256": digest}
+    o = client.command("record_archive", args)
+    if o.kind == COMMITTED:
+        return ARCHIVED, "recorded"
+    again = client.read("archive", {"item_key": shot.item_key})          # a lost acknowledgement
+    if again.kind == COMMITTED and all(again.result[k] == v for k, v in
+                                        (("bindId", bind["bindId"]), ("blobKey", key), ("blobEtag", etag),
+                                         ("sizeBytes", size), ("sha256", digest))):
+        return ARCHIVED, "confirmed"
+    return HELD, "archive_receipt_" + (o.code or o.kind)
+
+
+class FalReadPort:
+    """Status, result and media through the adopter's read-only key. No submit method exists."""
+
+    def __init__(self, *, api_key, session=None):
+        from fal_provider import FalQueueClient, ONE_CLIP_MODEL
+        self.client = FalQueueClient(model_id=ONE_CLIP_MODEL, api_key=api_key, session=session, timeout=30,
+                                     one_clip=True)
+        self.session = session
+
+    def status(self, status_url, request_id):
+        body = self.client.status(status_url)
+        _need(body.get("request_id") in (None, request_id), "provider_status_identity_mismatch")
+        state = body.get("status")
+        if state in ("IN_QUEUE", "IN_PROGRESS"):
+            return "running"
+        if state == "COMPLETED":
+            return "failed" if any(body.get(k) for k in ("error", "error_type", "cancelled")) else "completed"
+        raise AdopterHeld("provider_status_unrecognized")
+
+    def media(self, response_url, request_id):
+        from video_download import download_mp4
+        result = self.client.result(response_url)
+        video = result.get("video")
+        _need(type(video) is dict and video.get("content_type") == "video/mp4"
+              and result.get("request_id") in (None, request_id), "provider_media_missing")
+        return download_mp4(video.get("url"), session=self.session, max_bytes=25 * 1024 * 1024, strict_length=True)
+
+
+# ----------------------------------------------------------------------------- assembly (§9.2)
+def stage_archived(client, container, quote, project, workdir):
+    """Download every archived shot of a COMPLETE approval with If-Match on its receipt's ETag and
+    verify size and sha256 before use. A missing or replaced blob, or any mismatch, holds."""
+    from pathlib import Path
+    from azure.core import MatchConditions
+    from long_video_assembly import StagedShot
+    a = client.read("approval", {"key": "approval:" + quote.quote_id})
+    _need(a.kind == COMMITTED and a.result["state"] == "complete", "approval_not_complete")
+    _need(a.result.get("quoteDigest") == quote.quote_digest, "quote_mismatch")
+    staged = []
+    for position in range(1, len(quote.shots) + 1):
+        item = f"item:{quote.quote_id}:{position - 1:03d}"
+        r = client.read("archive", {"item_key": item})
+        _need(r.kind == COMMITTED, "archive_receipt_missing")
+        rec = r.result
+        _need(rec["blobKey"] == archive_path(project, quote.quote_id, position, rec["bindId"]), "archive_path_invalid")
+        blob = container.get_blob_client(rec["blobKey"])
+        path = Path(workdir) / f"in-{position:03d}.mp4"
+        digest, offset, size = sha256(), 0, rec["sizeBytes"]
+        try:
+            with path.open("xb") as out:
+                while offset < size:                      # pinned to the receipt's ETag: a replaced blob fails
+                    take = min(_CHUNK, size - offset)
+                    part = blob.download_blob(offset=offset, length=take, etag=rec["blobEtag"],
+                                              match_condition=MatchConditions.IfNotModified,
+                                              max_concurrency=1).readall()
+                    _need(type(part) is bytes and len(part) == take, "archive_digest_mismatch")
+                    digest.update(part)
+                    out.write(part)
+                    offset += take
+        except AdopterHeld:
+            raise
+        except Exception:
+            raise AdopterHeld("archive_replaced_or_missing") from None
+        _need(path.stat().st_size == rec["sizeBytes"] and digest.hexdigest() == rec["sha256"], "archive_digest_mismatch")
+        staged.append(StagedShot(quote.quote_id, quote.quote_digest, position, path, rec["sizeBytes"], rec["sha256"]))
+    return tuple(staged)
+
+
+def assemble_complete(client, container, quote, project, *, max_input_bytes=400 * 1024 * 1024,
+                      max_output_bytes=400 * 1024 * 1024, timeout_s=900):
+    """Assemble a complete approval from its archive receipts and store final.mp4 write-once.
+    Returns {"blobKey", "sizeBytes", "sha256"}: the assembly receipt."""
+    import tempfile
+    from azure.core.exceptions import ResourceExistsError
+    from azure.storage.blob import ContentSettings
+    from long_video_assembly import assemble
+    key = f"long-videos/{project}/{quote.quote_id}/final.mp4"
+    with tempfile.TemporaryDirectory(prefix="r184-assembly-") as work:
+        staged = stage_archived(client, container, quote, project, work)
+        with assemble(quote, staged, max_input_bytes=max_input_bytes, max_output_bytes=max_output_bytes,
+                      timeout_s=timeout_s) as out:
+            data = out.path.read_bytes()
+            _need(sha256(data).hexdigest() == out.sha256, "assembly_output_unverified")
+            blob = container.get_blob_client(key)
+            try:
+                blob.upload_blob(data, overwrite=False, length=len(data), max_concurrency=1,
+                                 content_settings=ContentSettings(content_type="video/mp4"),
+                                 metadata={"sha256": out.sha256})
+            except ResourceExistsError:
+                props = blob.get_blob_properties()
+                _need((props.get("metadata") or {}).get("sha256") == out.sha256 and props.get("size") == len(data),
+                      "final_conflict")
+            return {"blobKey": key, "sizeBytes": out.size_bytes, "sha256": out.sha256}

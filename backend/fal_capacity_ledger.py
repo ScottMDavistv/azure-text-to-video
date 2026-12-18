@@ -90,9 +90,10 @@ EVIDENCE_SCHEMA = {
     "corr": {"scopeKey": str, "freezeId": str, "epoch": int, "gen": int, "scanType": str, "readStatus": str,
              "count": int, "windowStart": str, "windowEnd": str, "accountFp": str, "env": str},
     # v3 §§10.2-10.5 / B3: post-baseline reconciliation, one row per fully read generation
+    # The collector lists the request IDs it read (request list and billed events, both JSON arrays);
+    # the WRITER decides which are unmatched (not bound to a ledger item), never the collector.
     "recon": {"epoch": int, "gen": int, "windowStart": str, "windowEnd": str, "readStatus": str,
-              "requestCount": int, "billedCount": int, "unmatchedRequests": int, "unmatchedBilled": int,
-              "accountFp": str, "env": str},
+              "requestIds": str, "billedIds": str, "accountFp": str, "env": str},
 }
 # Step-1h M4 / step-1i H1: worst case per published row is one evidence create, one item update,
 # one request-binding create and one provisional-hold row create or update (4 ops), plus the account update
@@ -682,6 +683,8 @@ class Ledger:
             if kind == "corr" and (r["scanType"] not in ("exposure", "observation") or r["epoch"] != int(epoch)
                                    or key != f"c-{r['freezeId']}-{r['scanType']}-g{r['gen']}"):
                 raise LedgerRefused("evidence_invalid")
+            if kind == "reqterm" and (not UUID_RE.fullmatch(r["request_id"]) or key != "t-" + r["request_id"]):
+                raise LedgerRefused("evidence_invalid")            # one canonical row per request
             if kind == "recon" and (r["epoch"] != int(epoch) or key != f"r-{r['epoch']}-g{r['gen']}"):
                 raise LedgerRefused("evidence_invalid")
             if kind in ("corr", "recon") and r["readStatus"] not in ("read", "unread", "key_unverified"):
@@ -1821,15 +1824,23 @@ class Ledger:
         received = _utc(obs["receivedAt"])
         if not (timedelta(0) <= now - received <= timedelta(minutes=2)):
             raise LedgerRefused("evidence_incomplete")
+        try:
+            req_ids, bill_ids = json.loads(rec["requestIds"]), json.loads(rec["billedIds"])
+        except (ValueError, TypeError, KeyError):
+            raise LedgerRefused("evidence_incomplete") from None
+        if not (isinstance(req_ids, list) and isinstance(bill_ids, list)
+                and all(type(x) is str and UUID_RE.fullmatch(x) for x in req_ids + bill_ids)):
+            raise LedgerRefused("evidence_incomplete")
+        unmatched = [x for x in set(req_ids) | set(bill_ids)
+                     if (self._get("reqbind:" + x) or {}).get("item") is None]
         if (rec.get("readStatus") != "read" or rec.get("accountFp") != self.account or rec.get("env") != self.env
                 or rec.get("windowStart") != acct.get("baselineAt") or _utc(rec["windowEnd"]) > received
-                or now - _utc(rec["windowEnd"]) > timedelta(minutes=2)
-                or int(rec["unmatchedRequests"]) != 0 or int(rec["unmatchedBilled"]) != 0):
+                or now - _utc(rec["windowEnd"]) > timedelta(minutes=2) or unmatched):
             raise LedgerRefused("evidence_incomplete")
         if _n(acct.get("unmatchedNano", "0")) != 0 or self._open_conflicts() \
                 or [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]:
             raise LedgerRefused("evidence_incomplete")
-        if first and (int(rec["requestCount"]) != 0 or int(rec["billedCount"]) != 0
+        if first and (req_ids or bill_ids
                       or obs.get("balanceNano") != acct.get("baselineNano") or self._rows("item:")):
             raise LedgerRefused("evidence_incomplete")      # §10.2: nothing since the baseline
         return obs
@@ -2066,11 +2077,18 @@ class Ledger:
     def read_freeze(self, caller):
         self._role(caller, ROLE_COLLECT, ROLE_API)
         acct = self._begin()
-        if not acct.get("freezeId"):
+        # The collector's window context: an active freeze (corroboration scans from team creation
+        # and from the freeze) or, after the baseline, the reconciliation window start.
+        scope = self._scope()
+        fr = self._get("freeze:" + acct["freezeId"]) if acct.get("freezeId") else None
+        if fr is None and acct.get("baselineSet") is not True:
             return None
-        fr = self._must("freeze:" + acct["freezeId"], "not_found")
-        return {"freezeId": acct["freezeId"], "freezeAt": fr["freezeAt"], "epoch": int(fr["epoch"]),
-                "scopeKey": fr["scopeKey"]}
+        return {"freezeId": acct["freezeId"] if fr is not None else None,
+                "freezeAt": fr["freezeAt"] if fr is not None else None,
+                "epoch": int(fr["epoch"]) if fr is not None else None,
+                "scopeKey": fr["scopeKey"] if fr is not None else None,
+                "teamCreatedAt": scope["teamCreatedAt"] if scope is not None else None,
+                "baselineAt": acct.get("baselineAt") if acct.get("baselineSet") is True else None}
 
     # ------------------------------------------------------------------ v3: shared gates and receipts
     def _pilot_long(self, lane):
@@ -2288,6 +2306,36 @@ class Ledger:
         self._finish(acct, [self._upd(att, providerTerminal=value),
                             self._audit("recordProviderTerminal", caller, attempt=attempt_key, request=request_id)])
         return None
+
+    def pending_terminal_work(self, caller):
+        """v3 settlement discovery, read-only: every sent attempt without provider-terminal evidence
+        for which the collector has published a matching request-list row (bound ID, or the one ID
+        its tag joins to), and every item ready to finalize. Restart-safe: durable rows only."""
+        self._role(caller, ROLE_SETTLE)
+        terminal, finalize = [], []
+        for att in self._rows("attempt:"):
+            if att["state"] not in (SUBMITTED, UNKNOWN, BURNED) or att.get("providerTerminal"):
+                continue
+            item = self._get(att["item"])
+            if item is None:
+                continue
+            if att.get("requestId"):
+                rid = att["requestId"]
+            else:
+                ids = self._tagged_ids(att, item) if att.get("sendingAt") else []
+                if len(ids) != 1:
+                    continue                                        # absent or ambiguous: the fence holds
+                rid = ids[0]
+            ev = self._get("ev:reqterm:t-" + rid)
+            if ev is not None and ev.get("ended_at") and type(ev.get("status_code")) is int:
+                terminal.append({"attemptKey": att["RowKey"], "requestId": rid, "evidenceKey": "t-" + rid,
+                                 "status": "COMPLETED" if 200 <= ev["status_code"] < 300 else "FAILED"})
+        for item in self._rows("item:"):
+            att = self._get(item.get("activeAttempt") or "")
+            if (item["state"] == ADMITTED and item.get("sent") is True and att is not None
+                    and att["state"] == SUBMITTED and att.get("providerTerminal")):
+                finalize.append(item["RowKey"])
+        return {"terminal": terminal, "finalize": sorted(finalize)}
 
     def finalize_item(self, caller, *, item_key):
         """Settle: a sent item whose one bound request is provider-terminal becomes final (success,

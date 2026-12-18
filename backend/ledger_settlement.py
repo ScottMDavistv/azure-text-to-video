@@ -63,7 +63,7 @@ def expiry_tick(call):
     return report
 
 
-def settlement_tick(call):
+def settlement_tick(call, *, v3=False):
     """One settlement pass: expire abandoned sends first (which settles their items), then
     release every eligible credited provisional hold.
 
@@ -83,4 +83,28 @@ def settlement_tick(call):
             if progress["remaining"] == 0:
                 progress["complete"] = True
                 break
-    return {"expired": expired, "releases": report}
+    out = {"expired": expired, "releases": report}
+    if v3:                                   # pilot (protocol v3) ledgers only
+        out["v3"] = v3_tick(call)
+    return out
+
+
+def v3_tick(call):
+    """Protocol v3 (long video): record provider-terminal evidence the collector has published,
+    finalize ready items, then try to release the long-video fence. A refusal is never a receipt:
+    each step is rediscovered from durable rows by the next tick."""
+    out = {"terminal": {}, "finalized": {}, "fence": None}
+    work = _call(call, "pending_terminal_work", {})
+    for w in work["terminal"]:
+        status, payload = call("record_provider_terminal", {"attempt_key": w["attemptKey"],
+                                                            "request_id": w["requestId"],
+                                                            "status": w["status"], "evidence_key": w["evidenceKey"]})
+        out["terminal"][w["attemptKey"]] = "recorded" if status == 200 else payload.get("code")
+    if out["terminal"]:
+        work = _call(call, "pending_terminal_work", {})       # finality is rediscovered after recording
+    for item_key in work["finalize"]:
+        status, payload = call("finalize_item", {"item_key": item_key})
+        out["finalized"][item_key] = payload["result"]["state"] if status == 200 else payload.get("code")
+    status, payload = call("release_fence", {})
+    out["fence"] = payload["result"] if status == 200 else payload.get("code")
+    return out

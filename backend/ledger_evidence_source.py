@@ -61,6 +61,7 @@ MAX_USD = Decimal(10) ** 9            # a balance or estimate above this is not 
 ESTIMATE_PROMPT = "capacity estimate"
 INVALID_PRICE = {"unit": None, "unavailable": True}
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 
 
@@ -280,6 +281,7 @@ class FalEvidenceSource:
         self.reader, self.account, self.env, self.clock = reader, account, environment, clock
         self.shapes = shapes
         self.diagnostics = {}
+        self.context = None          # protocol v3: the writer's ``freeze`` read, set by the runner per tick
 
     # ------------------------------------------------------------------ one tick
     def rows(self, epoch, next_generation, deadline=None):
@@ -304,6 +306,8 @@ class FalEvidenceSource:
             out += self._bills(now - window, now)
             out += self._tags(now - window, now)
             out.append(self._quiet(now))
+            if self.context is not None:
+                out += self._v3_rows(epoch, next_generation, now)
             if self.reader.past_deadline():                  # step 3i3: final acceptance check
                 self.diagnostics["late"] = True
                 return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
@@ -484,6 +488,75 @@ class FalEvidenceSource:
             if ended_at is None or max(started, sent, ended_at) >= window_start:
                 out.add(rid)
         return out
+
+    # ------------------------------------------------------------------ protocol v3 (B1, B3, §10.1)
+    def _request_items(self, start, now):
+        """Every request on an approved endpoint in [start, now], fully read (a short or failed page
+        raises ReadFailed), each with a valid identity. The requests key must be bound to this account."""
+        if not self._requests_key_bound():
+            raise ReadFailed("requests key not bound to this account")
+        endpoints = sorted({s["endpoint"] for s in self.shapes.values()})
+        params = [("start", _iso(start)), ("end", _iso(now)), ("limit", str(REQUESTS_PAGE_LIMIT))] + \
+                 [("endpoint_id", ep) for ep in endpoints]
+        items = self.reader.pages("models/requests/by-endpoint", params, "items", key="requests")
+        out = []
+        for r in items:
+            if type(r) is not dict or type(r.get("request_id")) is not str or not UUID.fullmatch(r["request_id"]) \
+                    or r.get("endpoint_id") not in endpoints:
+                raise ReadFailed("request identity")
+            ended = r.get("ended_at")
+            if ended is not None and _utc(ended) is None:
+                raise ReadFailed("request identity")
+            out.append(r)
+        return out
+
+    def _billed_ids(self, start, now):
+        ids = []
+        for _, (rid, _, _) in self._events("billed", start, now):
+            if type(rid) is not str or not UUID.fullmatch(rid):
+                raise ReadFailed("billed identity")
+            ids.append(rid)
+        return ids
+
+    def _v3_rows(self, epoch, gen, now):
+        """reqterm rows (terminal request records, B1), freeze corroboration (corr) and post-baseline
+        reconciliation (recon, B3). The collector reports what it read; the writer decides. A failed
+        read publishes a corr/recon row marked unread (never a count of 0) and no reqterm rows."""
+        ctx, rows = self.context, []
+        base = dict(accountFp=self.account, env=self.env)
+        try:
+            for r in self._request_items(now - RECENT_WINDOW, now):
+                if r.get("ended_at") is not None and type(r.get("status_code")) is int:
+                    rows.append(dict(kind="reqterm", key="t-" + r["request_id"], request_id=r["request_id"],
+                                     endpoint_id=r["endpoint_id"], ended_at=r["ended_at"],
+                                     status_code=r["status_code"], readComplete=True, **base))
+        except (ReadFailed, KeyError, TypeError):
+            self.diagnostics.setdefault("unread", []).append("reqterm")
+            rows = []
+        if ctx.get("freezeId"):
+            for scan, start in (("exposure", ctx["teamCreatedAt"]), ("observation", ctx["freezeAt"])):
+                status, count = "read", 0
+                try:
+                    begin = _utc(start)
+                    ids = {r["request_id"] for r in self._request_items(begin, now)} | set(self._billed_ids(begin, now))
+                    count = len(ids)
+                except (ReadFailed, KeyError, TypeError):
+                    status = "unread"
+                rows.append(dict(kind="corr", key=f"c-{ctx['freezeId']}-{scan}-g{gen}", scopeKey=ctx["scopeKey"],
+                                 freezeId=ctx["freezeId"], epoch=int(epoch), gen=int(gen), scanType=scan,
+                                 readStatus=status, count=count, windowStart=start, windowEnd=_iso(now), **base))
+        if ctx.get("baselineAt"):
+            status, req_ids, bill_ids = "read", [], []
+            try:
+                begin = _utc(ctx["baselineAt"])
+                req_ids = sorted({r["request_id"] for r in self._request_items(begin, now)})
+                bill_ids = sorted(set(self._billed_ids(begin, now)))
+            except (ReadFailed, KeyError, TypeError):
+                status, req_ids, bill_ids = "unread", [], []
+            rows.append(dict(kind="recon", key=f"r-{int(epoch)}-g{int(gen)}", epoch=int(epoch), gen=int(gen),
+                             windowStart=ctx["baselineAt"], windowEnd=_iso(now), readStatus=status,
+                             requestIds=json.dumps(req_ids), billedIds=json.dumps(bill_ids), **base))
+        return rows
 
     # ------------------------------------------------------------------ obs
     def _obs(self, epoch, gen, now, *, ok, fp, balance_nano=None, currency="USD", prices=None):

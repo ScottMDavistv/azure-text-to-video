@@ -71,7 +71,7 @@ def settlement_main(*, env=None, connect=None, out=sys.stdout):
         out.write(json.dumps({"job": "settlement", "refused": refused[1]}) + "\n")
         return refused[0]
     try:
-        report = settlement_tick(client.settlement_call())
+        report = settlement_tick(client.settlement_call(), v3=env.get("LEDGER_PROTOCOL", "3") == "3")   # the writer defaults to v3 rules
     except SettlementHalt as exc:
         out.write(json.dumps({"job": "settlement", "halted": str(exc)}) + "\n")
         return 2
@@ -311,6 +311,11 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             epoch = start(client, claim.writer_claim)
             claim.write(epoch=epoch, nextGen=1, inFlight=False)
         epoch, next_gen = claim.state["epoch"], claim.state["nextGen"]
+        if hasattr(source, "context") and env.get("LEDGER_PROTOCOL", "3") == "3":
+            # v3: the freeze / baseline windows for corr and recon rows; unknown -> none published
+            from ledger_client import COMMITTED
+            got = client.read("freeze")
+            source.context = got.result if got.kind == COMMITTED else None
         budget = claim.left() - CLAIM_MARGIN_SECONDS
         deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
         try:

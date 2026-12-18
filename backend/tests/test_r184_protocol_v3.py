@@ -109,14 +109,12 @@ class V3World(base.World):
         values = {"balanceNano": fr.get("balanceNano") or None, "freezeId": fid}
         return self.owner("quiet_period_start", "quietPeriodStart", ["account"], values, freeze_id=fid)
 
-    def recon(self, requests=0, billed=0, unmatched_requests=0, unmatched_billed=0, status="read", gen=None,
-              end=None, start=None):
+    def recon(self, request_ids=(), billed_ids=(), status="read", gen=None, end=None, start=None):
         gen = self.gen if gen is None else gen
         return self.publish({"kind": "recon", "key": f"r-{self.epoch}-g{gen}", "epoch": self.epoch, "gen": gen,
                              "windowStart": start or self.acct()["baselineAt"],
                              "windowEnd": (end or self.clock()).isoformat(), "readStatus": status,
-                             "requestCount": requests, "billedCount": billed,
-                             "unmatchedRequests": unmatched_requests, "unmatchedBilled": unmatched_billed,
+                             "requestIds": json.dumps(sorted(request_ids)), "billedIds": json.dumps(sorted(billed_ids)),
                              "accountFp": ACCOUNT, "env": ENV})
 
     def challenge(self, purpose):
@@ -369,7 +367,7 @@ def test_a_stop_invalidates_a_reverify_challenge_and_resume_needs_one(w):
 def test_resume_refuses_unmatched_spend_since_the_baseline(w):
     w.stop()
     ch = w.challenge("reverify")
-    w.recon_for_current = lambda: w.recon(unmatched_requests=1)
+    w.recon_for_current = lambda: w.recon(request_ids=[str(uuid.uuid4())])      # an unbound request
     w.attest(ch)
     acct = w.acct()
     values = {"stopVersion": int(acct["stopVersion"]), "activationId": w.ledger._activation(acct)["RowKey"],
@@ -396,7 +394,8 @@ def test_revoke_then_replace_only_when_idle_after_a_completed_shot(w):
         w.send(w.worker(), "item:a1:000")
     assert code(e) in ("stopped", "item_not_admitted", "activation_revoked")
     ch = w.challenge("replace")
-    w.recon_for_current = lambda: w.recon(requests=1, billed=1)
+    bound = [w.row(k)["requestId"] for (pk, k) in list(w.table.rows) if k.startswith("bind:item:")]
+    w.recon_for_current = lambda: w.recon(request_ids=bound, billed_ids=bound)   # all bound: matched
     w.attest(ch, key=H("n"))
     res = w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]],
                   w.activation_values(ch, replaces=act["RowKey"]), challenge_id=ch["challengeId"],
@@ -609,18 +608,23 @@ def test_terminal_evidence_must_match_account_endpoint_and_bound_id(w):
     w.result(worker, i["attempt"], rid)
     for kw in ({"endpoint": "fal-ai/other"}, {"account": "acct-other"}, {"ended": ""}):
         other = str(uuid.uuid4()) if kw else rid
-        ev = w.terminal(rid, **kw) if "account" not in kw else None
-        if ev is None:
-            w.publish({"kind": "reqterm", "key": f"t-x-{rid}", "request_id": rid, "accountFp": "acct-other",
-                       "env": ENV, "endpoint_id": ENDPOINT, "ended_at": "t", "status_code": 200,
-                       "readComplete": True})
-            ev = f"t-x-{rid}"
+        ev = w.terminal(rid, **kw)
         with pytest.raises(LedgerRefused) as e:
             w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=rid,
                                               status="COMPLETED", evidence_key=ev)
         assert code(e) == "evidence_missing", kw
         w.table.rows.pop((f"fal:{ACCOUNT}", "ev:reqterm:" + ev), None)
         del other
+
+
+def test_terminal_evidence_has_one_canonical_key_per_request(w):
+    rid = str(uuid.uuid4())
+    for key, req in ((f"t-x-{rid}", rid), ("t-not-a-uuid", "not-a-uuid")):
+        with pytest.raises(LedgerRefused) as e:
+            w.publish({"kind": "reqterm", "key": key, "request_id": req, "accountFp": ACCOUNT, "env": ENV,
+                       "endpoint_id": ENDPOINT, "ended_at": "2026-12-18T20:00:00+00:00", "status_code": 200,
+                       "readComplete": True})
+        assert code(e) == "evidence_invalid"
 
 
 def test_terminal_status_words_come_from_the_numeric_code(w):

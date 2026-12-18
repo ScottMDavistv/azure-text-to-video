@@ -370,6 +370,7 @@ COMMANDS = {
     "record_provider_terminal": ((ROLE_SETTLE,), False,
                                  {"attempt_key": S, "request_id": S, "status": S, "evidence_key": S}, {}, False),
     "finalize_item": ((ROLE_SETTLE,), False, {"item_key": S}, {}, False),
+    "pending_terminal_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "release_fence": ((ROLE_SETTLE,), False, {}, {}, False),
     # collector
     "collector_claim_status": ((ROLE_COLLECT,), False, {}, {}, False),

@@ -38,7 +38,7 @@ V3_FIELDS = {
     "fence": ["approvalId", "outstanding", "since"],
     "activation": ["activationId", "baselineId", "deployment", "effective", "expiresAt", "keyIdFp", "state",
                    "vaultVersion"],
-    "freeze": ["epoch", "freezeAt", "freezeId", "scopeKey"],
+    "freeze": ["baselineAt", "epoch", "freezeAt", "freezeId", "scopeKey", "teamCreatedAt"],
 }
 for k, f in V3_FIELDS.items():
     out["reads"][k]["fields"] = f
@@ -52,7 +52,7 @@ out["readRequired"] = dict(base["readRequired"], **{
     "fence": ["approvalId", "outstanding", "since"],
     "activation": ["activationId", "baselineId", "deployment", "effective", "expiresAt", "keyIdFp", "state",
                    "vaultVersion"],
-    "freeze": ["epoch", "freezeAt", "freezeId", "scopeKey"],
+    "freeze": ["baselineAt", "epoch", "freezeAt", "freezeId", "scopeKey", "teamCreatedAt"],
 })
 out["readRequired"]["attempt"] = sorted(set(out["readRequired"]["attempt"]) | {"bindStatus", "providerTerminal"})
 out["nullableReads"] = ["activation", "fence", "freeze"]           # a 200 with result null means "none"
@@ -60,6 +60,7 @@ out["results"] = dict(base["results"], **{
     "record_pilot_scope": ["scopeKey"], "freeze_for_baseline": ["freezeId"],
     "activation_challenge": ["challengeId", "expiresAt", "nonce"], "record_activation": ["activationId"],
     "record_archive": ["archived"], "finalize_item": ["state"], "release_fence": ["released"],
+    "pending_terminal_work": ["finalize", "terminal"],
 })
 out["nullResults"] = sorted(["stop", "pause_admission", "cancel", "resume", "record_cutover", "quiet_period_start",
                              "resolve_bill_anomaly", "resolve_conflict", "release_lane", "burn_authorization",
@@ -100,6 +101,7 @@ out["resultTypes"] = {
     "activation_challenge": {"challengeId": "str", "nonce": "str", "expiresAt": "iso"},
     "record_activation": {"activationId": "str"}, "record_archive": {"archived": "true"},
     "finalize_item": {"state": "enum:final|unresolved"}, "release_fence": {"released": "bool"},
+    "pending_terminal_work": {"terminal": "any", "finalize": "list[str]"},
 }
 out["readTypes"] = {
     "approve_preview": {"confirm": "sha256", "objects": "list[str]", "values": "object"},
@@ -114,7 +116,8 @@ out["readTypes"] = {
     "fence": {"approvalId": "str", "outstanding": "list[str]", "since": "iso"},
     "activation": {"activationId": "str", "baselineId": "iso", "deployment": "object", "effective": "object",
                    "expiresAt": "iso", "keyIdFp": "sha256", "state": "enum:active|revoked", "vaultVersion": "str"},
-    "freeze": {"epoch": "int", "freezeAt": "iso", "freezeId": "str", "scopeKey": "str"},
+    "freeze": {"epoch": "int?", "freezeAt": "iso?", "freezeId": "str?", "scopeKey": "str?",
+               "teamCreatedAt": "iso?", "baselineAt": "iso?"},
 }
 out["attemptV3Types"] = {"bindStatus": "enum:adoptable|bound_no_locator|none|rejected", "providerTerminal": "str?"}
 with open("ledger_writer_protocol.json", "w") as f:

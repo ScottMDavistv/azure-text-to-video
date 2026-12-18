@@ -269,6 +269,15 @@
     "Ledger.Settle"
    ]
   },
+  "pending_terminal_work": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
   "publish_evidence": {
    "executionId": false,
    "optional": {},
@@ -553,14 +562,12 @@
   },
   "recon": {
    "accountFp": "str",
-   "billedCount": "int",
+   "billedIds": "str",
    "env": "str",
    "epoch": "int",
    "gen": "int",
    "readStatus": "str",
-   "requestCount": "int",
-   "unmatchedBilled": "int",
-   "unmatchedRequests": "int",
+   "requestIds": "str",
    "windowEnd": "str",
    "windowStart": "str"
   },
@@ -830,10 +837,12 @@
    "since"
   ],
   "freeze": [
+   "baselineAt",
    "epoch",
    "freezeAt",
    "freezeId",
-   "scopeKey"
+   "scopeKey",
+   "teamCreatedAt"
   ],
   "item": [
    "RowKey",
@@ -913,10 +922,12 @@
    "since": "iso"
   },
   "freeze": {
-   "epoch": "int",
-   "freezeAt": "iso",
-   "freezeId": "str",
-   "scopeKey": "str"
+   "baselineAt": "iso?",
+   "epoch": "int?",
+   "freezeAt": "iso?",
+   "freezeId": "str?",
+   "scopeKey": "str?",
+   "teamCreatedAt": "iso?"
   },
   "op": {
    "committedAt": "iso",
@@ -1090,10 +1101,12 @@
   },
   "freeze": {
    "fields": [
+    "baselineAt",
     "epoch",
     "freezeAt",
     "freezeId",
-    "scopeKey"
+    "scopeKey",
+    "teamCreatedAt"
    ],
    "roles": [
     "Ledger.Api",
@@ -1304,6 +1317,10 @@
   "freeze_for_baseline": {
    "freezeId": "str"
   },
+  "pending_terminal_work": {
+   "finalize": "list[str]",
+   "terminal": "any"
+  },
   "record_activation": {
    "activationId": "str"
   },
@@ -1363,6 +1380,10 @@
    "ttlSeconds"
   ],
   "pending_expiry_work": "list[attempt_key]",
+  "pending_terminal_work": [
+   "finalize",
+   "terminal"
+  ],
   "publish_evidence": [
    "faults",
    "recorded"

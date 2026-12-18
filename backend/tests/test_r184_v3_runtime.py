@@ -1,0 +1,272 @@
+"""R184 protocol v3 runtime: the adopter (§12, owner decision 12-18), the settlement v3 tick and the
+collector's v3 rows. Offline: in-memory ledger, in-memory blobs, fake Fal reads. No Azure, no Fal."""
+import hashlib
+import json
+import uuid
+from datetime import timedelta
+
+import pytest
+
+import ledger_adopter as la
+import ledger_settlement
+from fal_capacity_ledger import LedgerRefused, archive_path, canonical_locators
+from hosted_lv_fakes import MemContainer
+from ledger_client import COMMITTED, REFUSED, Outcome
+from ledger_writer_service import SAFE_FIELDS, V3_READS
+from test_r184_protocol_v3 import ENDPOINT, V3World
+
+CLIP = b"\x00\x00\x00\x18ftypmp42" + b"m" * 5000
+
+
+class Direct:
+    """The adopter's ledger client, over the in-memory ledger (wire shapes are covered elsewhere)."""
+
+    def __init__(self, w, caller):
+        self.w, self.caller, self.commands = w, caller, []
+
+    def read(self, kind, body=None):
+        try:
+            if kind == "approval":
+                row = self.w.ledger._get(body["key"])
+                if row is None:
+                    return Outcome(REFUSED, code="not_found")
+                return Outcome(COMMITTED, result={k: row.get(k) for k in SAFE_FIELDS["approval"]})
+            return Outcome(COMMITTED, result=V3_READS[kind](self.w.ledger, self.caller, body or {}))
+        except LedgerRefused as e:
+            return Outcome(REFUSED, code=str(e))
+
+    def command(self, name, args):
+        self.commands.append(name)
+        a = dict(args)
+        if name == "record_archive":
+            a["sha256_hex"] = a.pop("sha256")
+        try:
+            return Outcome(COMMITTED, result=getattr(self.w.ledger, name)(self.caller, **a))
+        except LedgerRefused as e:
+            return Outcome(REFUSED, code=str(e))
+
+
+class FakeFal:
+    """Status and media reads only. Records every URL; there is no submit method to call."""
+
+    def __init__(self, state="completed", media=CLIP):
+        self.state, self.data, self.urls = state, media, []
+
+    def status(self, url, rid):
+        self.urls.append(("status", url))
+        return self.state
+
+    def media(self, url, rid):
+        self.urls.append(("result", url))
+        return self.data
+
+
+def ok_clip(data, *, duration_s):
+    assert duration_s == 5
+    if not data.startswith(b"\x00\x00\x00\x18ftyp"):
+        raise ValueError("not mp4")
+
+
+@pytest.fixture
+def w():
+    return V3World()
+
+
+@pytest.fixture
+def box(tmp_path):
+    return MemContainer("https://acct.blob.core.windows.net/media", tmp_path / "blobs")
+
+
+def _sent(w, item="item:a1:000", rid=None):
+    worker = w.worker()
+    rid = rid or str(uuid.uuid4())
+    i, res = w.send(worker, item)
+    assert res["state"] == "sending"
+    w.result(worker, i["attempt"], rid)
+    return rid
+
+
+def _shot(pos=1):
+    return la.Shot("a1", "p1", pos, 5)
+
+
+# ================================================================== adopter
+def test_adopter_waits_for_a_bind_and_never_sends(w, box):
+    w.approve("a1", w.shots(1))
+    fal, client = FakeFal(), Direct(w, w.adopter)
+    assert la.adopt_shot(client, fal, box, _shot(), validate=ok_clip) == (la.WAITING, "no_bind")
+    assert fal.urls == [] and client.commands == [] and not hasattr(fal, "submit")
+    assert not hasattr(la.FalReadPort, "submit")
+
+
+def test_adopter_archives_once_with_verified_stored_bytes(w, box):
+    w.approve("a1", w.shots(1))
+    rid = _sent(w)
+    fal, client = FakeFal(), Direct(w, w.adopter)
+    state, why = la.adopt_shot(client, fal, box, _shot(), validate=ok_clip)
+    assert (state, why) == (la.ARCHIVED, "recorded")
+    s, r = canonical_locators(ENDPOINT, rid)
+    assert fal.urls == [("status", s), ("result", r)]                     # the bind's URLs, byte-exact
+    bind = w.ledger.read_bind(w.adopter, item_key="item:a1:000")
+    key = archive_path("p1", "a1", 1, bind["bindId"])
+    assert box.sha(key) == hashlib.sha256(CLIP).hexdigest()
+    assert box.objects[key]["metadata"] == {"sha256": hashlib.sha256(CLIP).hexdigest(), "bindid": bind["bindId"]}
+    assert sum(n for (name, _, n) in box.reads if name == key) == len(CLIP)        # B2: every stored byte
+    rec = w.ledger.read_archive(w.adopter, item_key="item:a1:000")
+    assert rec["blobEtag"] == box.objects[key]["etag"] and rec["sizeBytes"] == len(CLIP)
+    # a second pass is a no-op: the receipt is the journal
+    fal2 = FakeFal()
+    assert la.adopt_shot(client, fal2, box, _shot(), validate=ok_clip) == (la.ARCHIVED, "receipt")
+    assert fal2.urls == [] and box.uploads == 1
+
+
+def test_adopter_running_and_failed_requests_never_archive(w, box):
+    w.approve("a1", w.shots(1))
+    _sent(w)
+    client = Direct(w, w.adopter)
+    assert la.adopt_shot(client, FakeFal("running"), box, _shot(), validate=ok_clip) == (la.RUNNING, "provider_running")
+    assert la.adopt_shot(client, FakeFal("failed"), box, _shot(), validate=ok_clip) == (la.HELD, "provider_failed")
+    assert box.objects == {} and "record_archive" not in client.commands
+
+
+def test_adopter_holds_on_bad_media(w, box):
+    w.approve("a1", w.shots(1))
+    _sent(w)
+    client = Direct(w, w.adopter)
+    assert la.adopt_shot(client, FakeFal(media=b"<html>"), box, _shot(), validate=ok_clip)[0] == la.HELD
+    assert box.objects == {}
+
+
+def test_crash_after_write_before_receipt_resumes_from_the_stored_bytes(w, box):
+    w.approve("a1", w.shots(1))
+    _sent(w)
+    bind = w.ledger.read_bind(w.adopter, item_key="item:a1:000")
+    key = archive_path("p1", "a1", 1, bind["bindId"])
+    la.archive_write_once(box, key, CLIP, bind["bindId"])                  # the crashed run's write
+    client = Direct(w, w.adopter)
+    assert la.adopt_shot(client, FakeFal(), box, _shot(), validate=ok_clip) == (la.ARCHIVED, "recorded")
+    assert box.uploads == 1                                                # never overwritten
+
+
+def test_a_different_blob_at_the_path_is_a_conflict_not_a_receipt(w, box):
+    w.approve("a1", w.shots(1))
+    _sent(w)
+    bind = w.ledger.read_bind(w.adopter, item_key="item:a1:000")
+    key = archive_path("p1", "a1", 1, bind["bindId"])
+    la.archive_write_once(box, key, CLIP + b"x", bind["bindId"])           # other bytes already there
+    client = Direct(w, w.adopter)
+    assert la.adopt_shot(client, FakeFal(), box, _shot(), validate=ok_clip) == (la.HELD, "archive_conflict")
+    with pytest.raises(LedgerRefused):
+        w.ledger.read_archive(w.adopter, item_key="item:a1:000")
+
+
+def test_stored_bytes_that_differ_from_their_metadata_are_caught_by_the_re_hash(w, box):
+    w.approve("a1", w.shots(1))
+    _sent(w)
+    bind = w.ledger.read_bind(w.adopter, item_key="item:a1:000")
+    key = archive_path("p1", "a1", 1, bind["bindId"])
+    la.archive_write_once(box, key, CLIP, bind["bindId"])
+    box.objects[key]["path"].write_bytes(CLIP[:-1] + b"z")                 # same size and metadata, other bytes
+    client = Direct(w, w.adopter)
+    assert la.adopt_shot(client, FakeFal(), box, _shot(), validate=ok_clip) == (la.HELD, "archive_conflict")
+
+
+def test_bind_for_another_endpoint_or_with_moved_locators_holds(w, box):
+    w.approve("a1", w.shots(1))
+    _sent(w)
+    bind = w.ledger.read_bind(w.adopter, item_key="item:a1:000")
+    with pytest.raises(la.AdopterHeld):
+        la.check_bind(dict(bind, endpoint="fal-ai/other"), _shot(), {"endpoint": ENDPOINT})
+    with pytest.raises(la.AdopterHeld):
+        la.check_bind(dict(bind, statusUrl=bind["statusUrl"] + "?x=1"), _shot(), {"endpoint": ENDPOINT})
+    with pytest.raises(la.AdopterHeld):
+        la.check_bind(bind, la.Shot("a1", "p1", 2, 5), {"endpoint": ENDPOINT})
+    la.check_bind(bind, _shot(), {"endpoint": ENDPOINT})
+
+
+def test_lost_receipt_acknowledgement_is_confirmed_by_read_back(w, box):
+    w.approve("a1", w.shots(1))
+    _sent(w)
+
+    class LostAck(Direct):
+        def command(self, name, args):
+            super().command(name, args)
+            return Outcome("unknown")
+    assert la.adopt_shot(LostAck(w, w.adopter), FakeFal(), box, _shot(), validate=ok_clip) == (la.ARCHIVED, "confirmed")
+
+
+# ================================================================== settlement v3 tick
+def _settle(w):
+    def call(name, body):
+        try:
+            return 200, {"result": getattr(w.ledger, name)(w.settle, **body)}
+        except LedgerRefused as e:
+            return 422, {"code": str(e)}
+    return call
+
+
+def test_settlement_v3_tick_records_terminal_finalizes_and_releases_the_fence(w):
+    w.approve("a1", w.shots(1))
+    rid = _sent(w)
+    call = _settle(w)
+    first = ledger_settlement.v3_tick(call)
+    assert first["terminal"] == {} and first["finalized"] == {}
+    assert first["fence"] in ("fence_not_releasable", {"released": False})          # the open shot holds it
+    w.terminal(rid)
+    w.bill(rid, 1.5)
+    import test_r184_capacity_ledger as base
+    base.release(w, rid)
+    out = ledger_settlement.v3_tick(call)
+    att = next(iter(out["terminal"]))
+    assert out["terminal"] == {att: "recorded"} and out["finalized"] == {"item:a1:000": "final"}
+    assert ledger_settlement.v3_tick(call)["terminal"] == {}                # durable: nothing left to do
+
+
+def test_settlement_v3_tick_never_records_an_ambiguous_tag_join(w):
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    i, _ = w.send(worker, "item:a1:000")                                   # sent, acknowledgement lost
+    work = w.ledger.pending_terminal_work(w.settle)
+    assert work == {"terminal": [], "finalize": []}
+
+
+# ================================================================== collector v3 rows
+def test_collector_publishes_reqterm_corr_and_recon_rows():
+    from test_r184_ledger_evidence_source import FakePlatform, T0, by_kind, schema_ok, source
+    import ledger_evidence_source as les
+    rid, open_rid = str(uuid.uuid4()), str(uuid.uuid4())
+    reqs = [{"request_id": rid, "endpoint_id": ENDPOINT, "started_at": les._iso(T0 - timedelta(minutes=9)),
+             "sent_at": les._iso(T0 - timedelta(minutes=9)), "ended_at": les._iso(T0 - timedelta(minutes=5)),
+             "status_code": 200},
+            {"request_id": open_rid, "endpoint_id": ENDPOINT, "started_at": les._iso(T0 - timedelta(minutes=2)),
+             "sent_at": les._iso(T0 - timedelta(minutes=2)), "ended_at": None}]
+    src = source(FakePlatform(requests=reqs))
+    src.context = {"freezeId": "f1", "freezeAt": les._iso(T0 - timedelta(minutes=30)), "epoch": 1,
+                   "scopeKey": "scope", "teamCreatedAt": les._iso(T0 - timedelta(days=1)), "baselineAt": None}
+    rows = src.rows(1, 5)
+    assert all(schema_ok(r) for r in rows)
+    term = by_kind(rows, "reqterm")
+    assert [(r["key"], r["status_code"]) for r in term] == [("t-" + rid, 200)]     # only ended requests
+    corr = {r["scanType"]: r for r in by_kind(rows, "corr")}
+    assert corr["exposure"]["count"] == 2 and corr["observation"]["count"] == 2
+    assert corr["exposure"]["key"] == "c-f1-exposure-g5" and corr["exposure"]["windowEnd"] == les._iso(T0)
+    assert by_kind(rows, "recon") == []
+    src.context = {"freezeId": None, "freezeAt": None, "epoch": None, "scopeKey": None,
+                   "teamCreatedAt": les._iso(T0 - timedelta(days=1)), "baselineAt": les._iso(T0 - timedelta(hours=1))}
+    rec = by_kind(src.rows(1, 6), "recon")
+    assert len(rec) == 1 and json.loads(rec[0]["requestIds"]) == sorted([rid, open_rid])
+    assert rec[0]["readStatus"] == "read" and rec[0]["key"] == "r-1-g6"
+
+
+def test_collector_marks_a_failed_request_read_unread_never_zero():
+    from test_r184_ledger_evidence_source import FakePlatform, T0, by_kind, source
+    import ledger_evidence_source as les
+    fake = FakePlatform()
+    fake.fault["requests"] = "500"
+    src = source(fake)
+    src.context = {"freezeId": "f1", "freezeAt": les._iso(T0 - timedelta(minutes=30)), "epoch": 1,
+                   "scopeKey": "scope", "teamCreatedAt": les._iso(T0 - timedelta(days=1)),
+                   "baselineAt": les._iso(T0 - timedelta(hours=1))}
+    rows = src.rows(1, 5)
+    assert by_kind(rows, "reqterm") == []
+    assert {r["readStatus"] for r in by_kind(rows, "corr") + by_kind(rows, "recon")} == {"unread"}
