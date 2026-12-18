@@ -511,11 +511,15 @@ class FalEvidenceSource:
         return out
 
     def _billed_ids(self, start, now):
+        """v3 build H2: the union of BOTH billing feeds (default billed and tagged-billed), every page
+        of each, in the window. Any failed or malformed page of either feed raises ReadFailed, so the
+        corr/recon row is published as unread, never as read with a partial count."""
         ids = []
-        for _, (rid, _, _) in self._events("billed", start, now):
-            if type(rid) is not str or not UUID.fullmatch(rid):
-                raise ReadFailed("billed identity")
-            ids.append(rid)
+        for source in ("billed", "tagged-billed"):
+            for _, (rid, _, _) in self._events(source, start, now):
+                if type(rid) is not str or not UUID.fullmatch(rid):
+                    raise ReadFailed("billed identity")
+                ids.append(rid)
         return ids
 
     def _v3_rows(self, epoch, gen, now):
@@ -534,6 +538,7 @@ class FalEvidenceSource:
             self.diagnostics.setdefault("unread", []).append("reqterm")
             rows = []
         if ctx.get("freezeId"):
+            rows.append(self._keys_row(ctx, epoch, gen, now))      # v3 build H4: the verified key inventory
             for scan, start in (("exposure", ctx["teamCreatedAt"]), ("observation", ctx["freezeAt"])):
                 status, count = "read", 0
                 try:
@@ -557,6 +562,32 @@ class FalEvidenceSource:
                              windowStart=ctx["baselineAt"], windowEnd=_iso(now), readStatus=status,
                              requestIds=json.dumps(req_ids), billedIds=json.dumps(bill_ids), **base))
         return rows
+
+    def _keys_row(self, ctx, epoch, gen, now):
+        """v3 build H4: the team's key list as Fal reports it (``GET /v1/keys``, billing key), for the
+        writer to compare with the scope's three read keys at baseline. Fingerprints only."""
+        import hashlib
+        status, listing, team = "read", [], ""
+        try:
+            doc = self.reader.get("account/billing", [("expand", "credits")])
+            username = doc.get("username") if isinstance(doc, dict) else None
+            if type(username) is not str or not username:
+                raise ReadFailed("account identity")
+            team = account_fingerprint(username)
+            for k in self.reader.pages("keys", [("limit", "50")], "keys"):
+                perms = k.get("permissions") if isinstance(k, dict) else None
+                if not (isinstance(k, dict) and type(k.get("key_id")) is str and k["key_id"]
+                        and k.get("mode") in ("legacy", "preset", "custom")
+                        and (perms is None or (type(perms) is list and all(type(p) is str for p in perms)))):
+                    raise ReadFailed("key shape")
+                listing.append({"keyIdFp": hashlib.sha256(k["key_id"].encode()).hexdigest(), "mode": k["mode"],
+                                "permissions": sorted(perms) if perms is not None else None})
+        except (ReadFailed, KeyError, TypeError):
+            status, listing, team = "unread", [], ""
+        listing.sort(key=lambda e: e["keyIdFp"])
+        return dict(kind="keys", key=f"k-{ctx['freezeId']}-g{int(gen)}", freezeId=ctx["freezeId"], epoch=int(epoch),
+                    gen=int(gen), teamFp=team, keys=json.dumps(listing, sort_keys=True), readStatus=status,
+                    accountFp=self.account, env=self.env)
 
     # ------------------------------------------------------------------ obs
     def _obs(self, epoch, gen, now, *, ok, fp, balance_nano=None, currency="USD", prices=None):

@@ -332,6 +332,7 @@ def test_collector_attests_only_what_fals_key_list_reports():
     reader = FalReader(plat, lambda: ("kid-123:secret-abcdefgh", "kid-456:secret-requests1"), clock=lambda: 0.0,
                        budget_seconds=60)
     w.observe(w.current_balance())
+    w.recon()                                               # the same generation's reconciliation row
     out = ljm.collector_attest_main(Direct(w, w.collector), reader, account=ACCOUNT,
                                     challenge_id=ch["challengeId"], obs_gen=w.gen)
     assert out == "attested"
@@ -449,3 +450,66 @@ def test_the_owners_confirmation_covers_the_dashboard_values():
                                    dashboard_endpoints=sent["endpoints"], dashboard_ips=sent["ipAllowlist"],
                                    dashboard_evidence_sha256=sent["evidenceSha256"])
     assert str(e.value) == "confirm_mismatch"
+
+
+def test_h2_a_tagged_only_billed_event_is_counted_and_refuses_the_baseline_or_activation():
+    from test_r184_ledger_evidence_source import FakePlatform, T0, by_kind, ev, source
+    import ledger_evidence_source as les
+    rid = str(uuid.uuid4())
+    plat = FakePlatform(tagged=[ev(rid, 3, tags={"vr-op": "tok"})])
+    src = source(plat)
+    src.context = {"freezeId": "f1", "freezeAt": les._iso(T0 - timedelta(minutes=30)), "epoch": 1,
+                   "scopeKey": "scope", "teamCreatedAt": les._iso(T0 - timedelta(days=1)),
+                   "baselineAt": les._iso(T0 - timedelta(hours=1))}
+    rows = src.rows(1, 5)
+    assert {r["scanType"]: r["count"] for r in by_kind(rows, "corr")} == {"exposure": 1, "observation": 1}
+    assert json.loads(by_kind(rows, "recon")[0]["billedIds"]) == [rid]
+
+
+def test_h2_a_failed_tagged_feed_makes_the_rows_unread():
+    from test_r184_ledger_evidence_source import FakePlatform, T0, by_kind, source
+    import ledger_evidence_source as les
+
+    class Half(FakePlatform):
+        def __call__(self, method, url, headers, body, timeout):
+            if "billing-events" in url and "tagged-billed" in url:
+                return 500, b"{}"
+            return super().__call__(method, url, headers, body, timeout)
+    src = source(Half())
+    src.context = {"freezeId": "f1", "freezeAt": les._iso(T0 - timedelta(minutes=30)), "epoch": 1,
+                   "scopeKey": "scope", "teamCreatedAt": les._iso(T0 - timedelta(days=1)),
+                   "baselineAt": les._iso(T0 - timedelta(hours=1))}
+    rows = src.rows(1, 5)
+    assert {r["readStatus"] for r in by_kind(rows, "corr") + by_kind(rows, "recon")} == {"unread"}
+
+
+def test_h4_the_collector_publishes_fals_key_list_during_a_freeze():
+    from test_r184_ledger_evidence_source import FakePlatform, T0, USERNAME, by_kind, schema_ok, source
+    import ledger_evidence_source as les
+
+    class WithKeys(FakePlatform):
+        def __call__(self, method, url, headers, body, timeout):
+            if url.split("?")[0].endswith("/v1/keys"):
+                return 200, json.dumps({"keys": [{"key_id": "kid-a", "alias": "a", "created_at": "x", "mode": "preset",
+                                                  "expires_at": None, "permissions": ["billing:usage:read"]}],
+                                        "next_cursor": None, "has_more": False}).encode()
+            return super().__call__(method, url, headers, body, timeout)
+    src = source(WithKeys())
+    src.context = {"freezeId": "f1", "freezeAt": les._iso(T0 - timedelta(minutes=30)), "epoch": 1,
+                   "scopeKey": "scope", "teamCreatedAt": les._iso(T0 - timedelta(days=1)), "baselineAt": None}
+    [k] = by_kind(src.rows(1, 5), "keys")
+    assert schema_ok(k) and k["readStatus"] == "read" and k["teamFp"] == les.account_fingerprint(USERNAME)
+    assert json.loads(k["keys"]) == [{"keyIdFp": hashlib.sha256(b"kid-a").hexdigest(), "mode": "preset",
+                                      "permissions": ["billing:usage:read"]}]
+
+
+def test_h6_a_replaced_final_with_copied_metadata_never_gets_the_receipt(tmp_path):
+    q, box, reads, _ = _assembly_setup(tmp_path)
+    out = la.assemble_complete(reads, box, q, "p1", timeout_s=300)
+    key = out["blobKey"]
+    assert out["blobEtag"] == box.objects[key]["etag"]
+    data = box.objects[key]["path"].read_bytes()
+    box._put(key, data[:-1] + bytes([data[-1] ^ 1]), "video/mp4", {"sha256": out["sha256"]})   # same size + metadata
+    with pytest.raises(la.AdopterHeld) as e:
+        la.assemble_complete(reads, box, q, "p1", timeout_s=300)
+    assert str(e.value) == "final_conflict"

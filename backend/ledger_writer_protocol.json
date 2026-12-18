@@ -545,6 +545,16 @@
    "windowEnd": "str",
    "windowStart": "str"
   },
+  "keys": {
+   "accountFp": "str",
+   "env": "str",
+   "epoch": "int",
+   "freezeId": "str",
+   "gen": "int",
+   "keys": "str",
+   "readStatus": "str",
+   "teamFp": "str"
+  },
   "obs": {
    "accountFp": "str",
    "balanceNano": "str",
@@ -1259,6 +1269,7 @@
    "cutover_recorded",
    "epoch_stale",
    "evidence_batch_size",
+   "evidence_changed",
    "evidence_conflict",
    "evidence_incomplete",
    "evidence_invalid",
@@ -1275,7 +1286,10 @@
    "item_missing",
    "item_not_admitted",
    "job_still_running",
+   "keys_mismatch",
+   "keys_unverified",
    "lane_busy",
+   "lane_disabled",
    "lane_fenced",
    "lane_inflight",
    "lane_missing",

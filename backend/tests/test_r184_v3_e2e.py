@@ -224,3 +224,13 @@ def test_a_worker_whose_loaded_key_differs_from_the_activation_never_sends(e2e):
     finally:
         FAL_KEY = real
     assert fal.posts == [] and report["shots"][0]["detail"] == "aborted_unsent"   # the send binding
+
+
+def test_h5_one_clip_is_refused_at_the_writers_http_boundary(e2e):
+    w, client, box = e2e
+    api = client(ROLE_API)
+    body = {"approval_id": "oc1", "lane": "one-clip", "project": "p1",
+            "cutoff": (w.clock() + __import__("datetime").timedelta(hours=1)).isoformat(),
+            "shots": [{"logicalShotId": "s0", "digest": "0" * 64, "shape": base.SHAPE}]}
+    got = api.read("approve_preview", body)
+    assert got.kind == "refused" and got.code == "lane_disabled"

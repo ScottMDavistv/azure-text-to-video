@@ -69,7 +69,7 @@ ROLE_DISPATCH = {"one-clip": "Ledger.DispatchOneClip", "long-video": "Ledger.Dis
 ROLE_SETTLE = "Ledger.Settle"
 ROLE_COLLECT = "Ledger.Collect"
 ROLE_ADOPT_LONG = "Ledger.AdoptLong"          # v3: the long-video adopter (reads + record_archive only)
-EVIDENCE_KINDS = ("obs", "bill", "tag", "quiet", "reqterm", "corr", "recon")
+EVIDENCE_KINDS = ("obs", "bill", "tag", "quiet", "reqterm", "corr", "recon", "keys")
 # Step-1i M3: the exact field set of each evidence kind (besides "kind" and "key"); ``object``
 # means any JSON value (billing amounts are validated later and quarantined as anomalies).
 EVIDENCE_SCHEMA = {
@@ -94,6 +94,9 @@ EVIDENCE_SCHEMA = {
     # the WRITER decides which are unmatched (not bound to a ledger item), never the collector.
     "recon": {"epoch": int, "gen": int, "windowStart": str, "windowEnd": str, "readStatus": str,
               "requestIds": str, "billedIds": str, "accountFp": str, "env": str},
+    # v3 build H4: the team's key list as Fal reports it, during a freeze (fingerprints only)
+    "keys": {"freezeId": str, "epoch": int, "gen": int, "teamFp": str, "keys": str, "readStatus": str,
+             "accountFp": str, "env": str},
 }
 # Step-1h M4 / step-1i H1: worst case per published row is one evidence create, one item update,
 # one request-binding create and one provisional-hold row create or update (4 ops), plus the account update
@@ -687,7 +690,9 @@ class Ledger:
                 raise LedgerRefused("evidence_invalid")            # one canonical row per request
             if kind == "recon" and (r["epoch"] != int(epoch) or key != f"r-{r['epoch']}-g{r['gen']}"):
                 raise LedgerRefused("evidence_invalid")
-            if kind in ("corr", "recon") and r["readStatus"] not in ("read", "unread", "key_unverified"):
+            if kind == "keys" and (r["epoch"] != int(epoch) or key != f"k-{r['freezeId']}-g{r['gen']}"):
+                raise LedgerRefused("evidence_invalid")
+            if kind in ("corr", "recon", "keys") and r["readStatus"] not in ("read", "unread", "key_unverified"):
                 raise LedgerRefused("evidence_invalid")
             canon = self._canon(kind, r)
             if (kind, key) in incoming:
@@ -999,6 +1004,8 @@ class Ledger:
             raise LedgerRefused("cutoff_passed")        # its cutoff, so payload cleanup is safe then
         if any(s["shape"] not in self.shapes or "units" in s or self._spec(s["shape"]) is None for s in shots):
             raise LedgerRefused("shape_not_allowed")
+        if self.pilot and lane == "one-clip":
+            raise LedgerRefused("lane_disabled")         # B6 / v3 build H5: enforced by the writer
         pilot = self._pilot_long(lane)
         if pilot:
             # v3 §5.2: the immutable quote and the one endpoint every shot of it is sent to
@@ -1169,6 +1176,8 @@ class Ledger:
         acct = self._begin()
         item = self._must(item_key, "item_missing")
         lane = self._lane_held(caller, item["lane"])
+        if self.pilot and item["lane"] == "one-clip":
+            raise LedgerRefused("lane_disabled")
         approval = self._must("approval:" + item["approval"], "approval_missing")
         cur, folded = self._state(acct)
         if cur.get("admissionStopped") is True or cur.get("dispatchStopped") is True:
@@ -1249,6 +1258,8 @@ class Ledger:
         item = self._must(att["item"], "item_missing")
         approval = self._must("approval:" + item["approval"], "approval_missing")
         pilot = self._pilot_long(item["lane"])
+        if self.pilot and item["lane"] == "one-clip":
+            raise LedgerRefused("lane_disabled")         # an attempt created before the pilot: no nonce
         if pilot:
             # §10.3: every send re-binds the credential it will use to the current activation (422,
             # nothing issued; the worker abandons the attempt and never POSTs)
@@ -1798,6 +1809,7 @@ class Ledger:
                     or row.get("env") != self.env or _utc(row["windowStart"]) > start
                     or _utc(row["windowEnd"]) != last):
                 raise LedgerRefused("corroboration_missing")
+        self._keys_verified(scope, freeze_id, gen, epoch)
         b = int(fr["balanceNano"])
         legacy = _n(cutover["legacyExposureNano"])
         result = None
@@ -1808,6 +1820,24 @@ class Ledger:
                      baselineNano=str(b), postedNano="0", providerLowNano=str(b), exposureNano=str(legacy),
                      legacyHoldNano=str(legacy), baselineSet=True, baselineAt=_iso(now), freezeId="")
         return result
+
+    def _keys_verified(self, scope, freeze_id, gen, epoch):
+        """v3 build H4: at baseline, Fal's own key list for this team (published by the collector at
+        the freeze's last generation) must hold exactly the scope's three read keys, each with exactly
+        the read-only permissions the scope records. A fourth key of any kind refuses the baseline."""
+        row = self._get(f"ev:keys:k-{freeze_id}-g{gen}")
+        if (row is None or row.get("readStatus") != "read" or int(row.get("epoch", -1)) != epoch
+                or row.get("teamFp") != self.account or row.get("accountFp") != self.account
+                or row.get("env") != self.env):
+            raise LedgerRefused("keys_unverified")
+        try:
+            listing = json.loads(row["keys"])
+            have = {k["keyIdFp"]: k["permissions"] for k in listing}
+        except (ValueError, TypeError, KeyError):
+            raise LedgerRefused("keys_unverified") from None
+        want = {k["keyIdFp"]: k["effectivePermissions"] for k in scope["readKeys"]}
+        if len(listing) != len(have) or have != want:
+            raise LedgerRefused("keys_mismatch")
 
     # ------------------------------------------------------------------ v3: activation (§§10.2-10.5)
     def _recon_evidence(self, acct, obs_gen, *, first):
@@ -1883,7 +1913,8 @@ class Ledger:
                   "expiresAt": _iso(self.clock() + timedelta(minutes=15))}
         ops = uti + [self._new("challenge:" + cid, purpose=purpose, nonce=nonce, state="open",
                                baselineId=acct.get("baselineAt") or "", activationId=(act or {}).get("RowKey", ""),
-                               stopVersion=int(acct.get("stopVersion", 0)), expiresAt=result["expiresAt"]),
+                               stopVersion=int(acct.get("stopVersion", 0)), expiresAt=result["expiresAt"],
+                               epoch=int(acct.get("collectorEpoch", 0))),
                      self._audit("activationChallenge", caller, challenge=cid, purpose=purpose, uti=token.uti)]
         prior = self._get("challenge:" + (acct.get("challengeId") or "")) if acct.get("challengeId") else None
         if prior is not None and prior.get("state") == "open":
@@ -1898,6 +1929,8 @@ class Ledger:
             raise LedgerRefused("challenge_stale")
         if ch["purpose"] == "reverify" and int(ch["stopVersion"]) != int(acct.get("stopVersion", 0)):
             raise LedgerRefused("challenge_stale")      # a Stop invalidates a re-verification
+        if int(ch.get("epoch", -1)) != int(acct.get("collectorEpoch", 0)):
+            raise LedgerRefused("challenge_stale")      # v3 build H3: an epoch roll voids the challenge
         return ch
 
     def _attest(self, caller, role, challenge_id, nonce, which, payload):
@@ -1928,9 +1961,28 @@ class Ledger:
                           key_id_fp=None, effective=None):
         if type(found) is not bool or not (type(key_list_digest) is str and SHA256_RE.fullmatch(key_list_digest)):
             raise LedgerRefused("invalid_request")
+        epoch, obs_d, rec_d = self._evidence_identity(self.account_row(), obs_gen)
         return self._attest(caller, ROLE_COLLECT, challenge_id, nonce, "policy",
                             {"found": found, "teamFp": team_fp, "keyIdFp": key_id_fp, "effective": effective,
-                             "keyListDigest": key_list_digest, "obsGen": obs_gen})
+                             "keyListDigest": key_list_digest, "obsGen": obs_gen, "epoch": epoch,
+                             "obsDigest": obs_d, "reconDigest": rec_d})
+
+    def _evidence_identity(self, acct, obs_gen):
+        """v3 build H3: (collector epoch, content digest of that generation's observation row,
+        content digest of its reconciliation row). Bound into the policy attestation, hence into the
+        evidence digest the owner confirms; rechecked at activation and Resume."""
+        epoch = int(acct.get("collectorEpoch", 0))
+        if type(obs_gen) is not int or obs_gen <= 0:
+            raise LedgerRefused("evidence_incomplete")
+        obs = self._get(f"ev:obs:e{epoch:010d}-g{obs_gen:012d}")
+        rec = self._get(f"ev:recon:r-{epoch}-g{obs_gen}")
+        if obs is None or rec is None:
+            raise LedgerRefused("evidence_incomplete")
+        return epoch, self._canon("obs", obs), self._canon("recon", rec)
+
+    def _same_evidence(self, acct, pp):
+        if self._evidence_identity(acct, pp["obsGen"]) != (pp.get("epoch"), pp.get("obsDigest"), pp.get("reconDigest")):
+            raise LedgerRefused("evidence_changed")
 
     def _attestations(self, challenge_id):
         r, p = self._get(f"att:{challenge_id}:render"), self._get(f"att:{challenge_id}:policy")
@@ -1969,7 +2021,9 @@ class Ledger:
         return {"renderDigest": r["digest"], "policyDigest": p["digest"], "obsGen": pp["obsGen"],
                 "balanceNano": (obs or {}).get("balanceNano"),
                 "evidenceDigest": request_digest("evidence", {"render": r["digest"], "policy": p["digest"],
-                                                              "obsGen": pp["obsGen"]})}
+                                                              "obsGen": pp["obsGen"], "epoch": pp.get("epoch"),
+                                                              "obsDigest": pp.get("obsDigest"),
+                                                              "reconDigest": pp.get("reconDigest")})}
 
     def record_activation(self, caller, token, *, operation_id, challenge_id, dashboard_endpoints=None,
                           dashboard_ips=None, dashboard_evidence_sha256=None, replaces=None):
@@ -2007,6 +2061,7 @@ class Ledger:
         bad = self._policy_ok(rp, pp, scope, dashboard)
         if bad is not None:
             raise LedgerRefused("activation_invalid")
+        self._same_evidence(acct, pp)
         self._recon_evidence(acct, pp["obsGen"], first=first)
         aid = "activation:" + uuid.uuid4().hex
         result = {"activationId": aid}
@@ -2056,6 +2111,7 @@ class Ledger:
                 or _canon_json(rp["deployment"]) != act["deployment"] or pp["found"] is not True
                 or pp["keyIdFp"] != act["keyIdFp"] or _canon_json(pp["effective"]) != act["effective"]):
             raise LedgerRefused("activation_mismatch")
+        self._same_evidence(acct, pp)
         self._recon_evidence(acct, pp["obsGen"], first=False)
         if self._capacity(self._state(acct)[0]) < self.reserve:
             raise LedgerRefused("insufficient_capacity")
@@ -2304,6 +2360,10 @@ class Ledger:
                 or ev.get("readComplete") is not True or not ev.get("ended_at")
                 or type(ev.get("status_code")) is not int):
             raise LedgerRefused("evidence_missing")
+        ended = _utc(ev["ended_at"]) if isinstance(ev.get("ended_at"), str) else None
+        if ended is None or not att.get("sendingAt") or ended < _utc(att["sendingAt"]) - FUTURE_SKEW \
+                or ended > self.clock() + FUTURE_SKEW:
+            raise LedgerRefused("evidence_missing")      # v3 build H1: it must end after this send
         ok = 200 <= ev["status_code"] < 300
         if status != ("COMPLETED" if ok else "FAILED"):
             raise LedgerRefused("evidence_conflict")
@@ -2395,15 +2455,42 @@ class Ledger:
         approval = self._must("approval:" + fence["approvalId"], "approval_missing")
         if approval.get("state") not in APPROVAL_CLOSED:
             raise LedgerRefused("fence_not_releasable")
-        for att in self._rows("attempt:"):
-            if att.get("approval") != fence["approvalId"]:
-                continue
+        attempts = [a for a in self._rows("attempt:") if a.get("approval") == fence["approvalId"]]
+        for att in attempts:
             if att["state"] in (CREATED, SENDING):
                 raise LedgerRefused("fence_not_releasable")
             if att["state"] in SENT_STATES and not att.get("providerTerminal"):
                 raise LedgerRefused("fence_not_releasable")
+        if not self._drained(fence["approvalId"], attempts):
+            raise LedgerRefused("fence_not_releasable")
         self._finish(acct, [self._audit("releaseFence", caller, approval=fence["approvalId"])], lvFence="")
         return {"released": True}
+
+    def _drained(self, approval_id, attempts):
+        """v3 build H1: rechecked inside the release transaction. Every request ID the ledger links
+        to this approval's items - recorded on the item, bound in ``reqbind``, or joined to a sent
+        attempt's tag by tagged billing - must be the one ID a provider-terminal record proves for
+        that item. Any conflict, ambiguity or unproven ID holds the fence."""
+        tags = self._evidence("tag")
+        proven = {}
+        for a in attempts:
+            if a.get("providerTerminal"):
+                proven.setdefault(a["item"], set()).add(json.loads(a["providerTerminal"])["requestId"])
+        binds = self._rows("reqbind:")
+        for item in self._rows("item:"):
+            if item.get("approval") != approval_id:
+                continue
+            if item.get("conflict") is True:
+                return False
+            linked = set(json.loads(item.get("requests") or "[]"))
+            linked |= {b["RowKey"][len("reqbind:"):] for b in binds if b.get("item") == item["RowKey"]}
+            for a in attempts:
+                if a["item"] == item["RowKey"] and a["state"] in SENT_STATES and a.get("sendingAt"):
+                    linked |= set(self._tagged_ids(a, item, tags))
+            have = proven.get(item["RowKey"], set())
+            if len(have) > 1 or not linked <= have:
+                return False
+        return True
 
     def read_fence(self, caller):
         self._role(caller, ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"])

@@ -88,6 +88,24 @@ def archive_write_once(container, key, data, bind_id):
     return etag, size, digest
 
 
+def _verify_stored(blob, size, digest, reason):
+    """Hash every stored byte under the ETag read first; metadata and length alone prove nothing."""
+    from azure.core import MatchConditions
+    props = blob.get_blob_properties()
+    etag = props.get("etag")
+    _need(type(etag) is str and etag and props.get("size") == size, reason)
+    stored, offset = sha256(), 0
+    while offset < size:
+        take = min(_CHUNK, size - offset)
+        part = blob.download_blob(offset=offset, length=take, etag=etag, max_concurrency=1,
+                                  match_condition=MatchConditions.IfNotModified).readall()
+        _need(type(part) is bytes and len(part) == take, reason)
+        stored.update(part)
+        offset += take
+    _need(stored.hexdigest() == digest, reason)
+    return etag
+
+
 def adopt_shot(client, fal, container, shot, *, validate):
     """Advance one shot by one step. Returns (state, detail). Never sends."""
     have = client.read("archive", {"item_key": shot.item_key})
@@ -220,7 +238,7 @@ def assemble_complete(client, container, quote, project, *, max_input_bytes=400 
                                  content_settings=ContentSettings(content_type="video/mp4"),
                                  metadata={"sha256": out.sha256})
             except ResourceExistsError:
-                props = blob.get_blob_properties()
-                _need((props.get("metadata") or {}).get("sha256") == out.sha256 and props.get("size") == len(data),
-                      "final_conflict")
-            return {"blobKey": key, "sizeBytes": out.size_bytes, "sha256": out.sha256}
+                pass                                   # verified below from the stored bytes, never trusted
+            etag = _verify_stored(blob, len(data), out.sha256, "final_conflict")
+            # v3 build H6: the receipt names the exact verified version; serve only under this ETag
+            return {"blobKey": key, "blobEtag": etag, "sizeBytes": out.size_bytes, "sha256": out.sha256}

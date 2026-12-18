@@ -104,8 +104,20 @@ class V3World(base.World):
                 "windowStart": start.isoformat(), "windowEnd": (end or self.clock()).isoformat(),
                 "accountFp": ACCOUNT, "env": ENV}
 
-    def corroborate(self, **kw):
-        return self.publish(self.corr("exposure", **kw), self.corr("observation", **kw))
+    def keys_row(self, listing=None, status="read", team=ACCOUNT, gen=None, freeze_id=None):
+        """What the collector publishes from Fal's key list during the freeze (v3 build H4)."""
+        gen = self.gen if gen is None else gen
+        fid = freeze_id or self.freeze_id
+        if listing is None:
+            listing = [{"keyIdFp": k["keyIdFp"], "mode": "custom", "permissions": k["effectivePermissions"]}
+                       for k in self.scope_doc()["readKeys"]]
+        return {"kind": "keys", "key": f"k-{fid}-g{gen}", "freezeId": fid, "epoch": self.epoch, "gen": gen,
+                "teamFp": team, "keys": json.dumps(sorted(listing, key=lambda e: e["keyIdFp"])), "readStatus": status,
+                "accountFp": ACCOUNT, "env": ENV}
+
+    def corroborate(self, keys=None, **kw):
+        return self.publish(self.corr("exposure", **kw), self.corr("observation", **kw),
+                            self.keys_row(**(keys or {}), gen=kw.get("gen")))
 
     def baseline(self, freeze_id=None):
         fid = freeze_id or self.freeze_id
@@ -210,7 +222,8 @@ class V3World(base.World):
                                        status_url=s if status is None else status,
                                        response_url=r if response is None else response)
 
-    def terminal(self, rid, code=200, endpoint=ENDPOINT, ended="2026-12-18T20:00:00+00:00", account=ACCOUNT):
+    def terminal(self, rid, code=200, endpoint=ENDPOINT, ended=None, account=ACCOUNT):
+        ended = self.clock().isoformat() if ended is None else ended         # after the send, not before
         self.publish({"kind": "reqterm", "key": f"t-{rid}", "request_id": rid, "accountFp": account, "env": ENV,
                       "endpoint_id": endpoint, "ended_at": ended, "status_code": code, "readComplete": True})
         return f"t-{rid}"
@@ -699,3 +712,128 @@ def test_ambiguous_tag_joins_keep_the_fence(w):
         w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=r1, status="COMPLETED",
                                           evidence_key=ev)
     assert code(e) == "evidence_conflict"
+
+
+# ================================================================== v3 build review Highs (836bdb8)
+def test_h1_a_second_tagged_request_holds_the_fence_after_the_first_is_terminal(w):
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    i, _ = w.send(worker, "item:a1:000")
+    w.result(worker, i["attempt"], a)
+    w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=a, status="COMPLETED",
+                                      evidence_key=w.terminal(a))
+    w.tag(i["attempt"], b)                                       # a second request carrying the same tag
+    w.ledger.cancel(w.api, approval_id="a1")
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger.release_fence(w.settle)
+    assert code(e) == "fence_not_releasable"
+    assert w.ledger.read_fence(w.api) is not None
+
+
+def test_h1_terminal_evidence_from_before_the_send_is_refused(w):
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    rid = str(uuid.uuid4())
+    i, _ = w.send(worker, "item:a1:000")
+    w.result(worker, i["attempt"], rid)
+    old = w.terminal(rid, ended=(w.clock() - timedelta(hours=1)).isoformat())
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=rid, status="COMPLETED",
+                                          evidence_key=old)
+    assert code(e) == "evidence_missing"
+
+
+def test_h3_an_epoch_roll_after_the_attestation_voids_the_activation():
+    w = V3World(activate=False)
+    ch = w.challenge("activate")
+    w.attest(ch)
+    values = w.activation_values(ch)                             # what the owner confirmed (epoch 1)
+    w.new_epoch()                                                # the collector rolls ...
+    w.gen = 0
+    for _ in range(int(values["obsGen"])):                       # ... and republishes the same generation number
+        w.observe(w.current_balance())
+    w.recon()
+    with pytest.raises(LedgerRefused) as e:
+        w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]], values,
+                challenge_id=ch["challengeId"])
+    assert code(e) in ("challenge_stale", "evidence_changed", "confirm_mismatch")
+    assert w.ledger.read_activation(w.api) is None
+
+
+def test_h5_one_clip_is_refused_by_the_writer_in_pilot_mode(w):
+    with pytest.raises(LedgerRefused) as e:
+        w.approve("oc1", w.shots(1), lane="one-clip")
+    assert code(e) == "lane_disabled"
+
+
+def test_h5_a_one_clip_attempt_created_before_the_pilot_gets_no_send_authorization():
+    w = V3World()
+    w.ledger.pilot = False                                       # created under v2 rules ...
+    shots = w.shots(1)
+    total = sum(shot_bound_nano(15, "0.10", int(1.5 * USD)) for s in shots)
+    values = {"lane": "one-clip", "project": "p1", "cutoff": w.cutoff(), "maxChargeNano": str(total),
+              "shots": [[s["logicalShotId"], s["digest"], s["shape"], 15, SPEC_DIGEST] for s in shots],
+              "freshRender": []}                                # the v2 confirmation inputs
+    w.ledger.approve(w.api, w.token("approve", ["approval:oc1"] + [s["logicalShotId"] for s in shots], values),
+                     approval_id="oc1", lane="one-clip", project="p1", cutoff=w.cutoff(), shots=shots)
+    worker = w.worker("one-clip", oid="oneclip-oid")
+    i = w.ledger.create_intent(worker, item_key="item:oc1:000")
+    w.ledger.pilot = True                                        # ... then the pilot rules are on
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger.mark_sending(worker, attempt_key=i["attempt"], command_id=i["sendCommandId"], payload=P(0))
+    assert code(e) == "lane_disabled"
+
+
+
+
+def _pre_baseline():
+    w = V3World.__new__(V3World)
+    w.clock, w.table = Clock(), MemTable()
+    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, clock=w.clock, shapes=SPEC, owner_oids=[OWNER])
+    w.ledger.init_account()
+    w.gen, w.epoch, w.uti, w.ops, w.balance, w.last = 0, 0, 0, 0, 20, None
+    w.api, w.settle = Caller("api-oid", ROLE_API), Caller("settle-oid", ROLE_SETTLE)
+    w.collector = Caller("collector-oid", ROLE_COLLECT)
+    w.team_created = w.clock() - timedelta(hours=1)
+    w.new_epoch()
+    w.cutover(0)
+    w.scope()
+    w.freeze_id = w.freeze()
+    w.poll(20)
+    return w
+
+
+@pytest.mark.parametrize("case", ["fourth_submit_key", "missing_key", "wider_permissions", "other_team", "unread",
+                                  "no_row"])
+def test_h4_the_baseline_verifies_the_three_read_keys_against_fals_list(case):
+    w = _pre_baseline()
+    listing = [{"keyIdFp": k["keyIdFp"], "mode": "custom", "permissions": k["effectivePermissions"]}
+               for k in w.scope_doc()["readKeys"]]
+    kw = {}
+    if case == "fourth_submit_key":
+        kw["listing"] = listing + [{"keyIdFp": H("rogue"), "mode": "preset",
+                                    "permissions": ["models:requests:submit:*"]}]
+    elif case == "missing_key":
+        kw["listing"] = listing[:2]
+    elif case == "wider_permissions":
+        kw["listing"] = [dict(listing[0], permissions=["billing:usage:read", "keys:write"])] + listing[1:]
+    elif case == "other_team":
+        kw["team"] = "other-team"
+    elif case == "unread":
+        kw["status"] = "unread"
+    if case == "no_row":
+        w.publish(w.corr("exposure"), w.corr("observation"))
+    else:
+        w.corroborate(keys=kw)
+    with pytest.raises(LedgerRefused) as e:
+        w.baseline()
+    assert code(e) in ("keys_unverified", "keys_mismatch")
+    assert w.acct().get("baselineSet") is not True
+
+
+def test_h4_the_exact_three_read_keys_pass():
+    w = _pre_baseline()
+    w.corroborate()
+    w.baseline()
+    assert w.acct()["baselineSet"] is True
