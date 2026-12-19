@@ -80,7 +80,7 @@ if ($mode -ne 'AbacRepositoryPermissions') { throw "HOLD: registry is not in ABA
 $plan = [ordered]@{}
 foreach ($name in $New.Keys) {
     $pid_ = Az-Json @('identity', 'show', '-g', $RgIds, '-n', $name, '--query', 'principalId')
-    $have = Grants $pid_
+    $have = @(Grants $pid_)
     $want = One-Repo $New[$name]
     if ($have.Count -gt 1 -or ($have.Count -eq 1 -and $have[0].condition -ne $want)) { throw "HOLD: $name already has a different '$Role' grant. Nothing changed." }
     $state = if ($have.Count -eq 1) { 'exists' } else { 'create' }
@@ -88,7 +88,7 @@ foreach ($name in $New.Keys) {
     $plan[$name] = [ordered]@{ principalId = $pid_; repo = $New[$name]; condition = $want; state = $state }
 }
 $apiPid = Az-Json @('identity', 'show', '-g', $RgIds, '-n', $ApiIdentity, '--query', 'principalId')
-$apiHave = Grants $apiPid
+$apiHave = @(Grants $apiPid)
 if ($apiHave.Count -ne 1) { throw "HOLD: expected exactly one '$Role' grant for $ApiIdentity, found $($apiHave.Count). Nothing changed." }
 $old = [string]$apiHave[0].condition
 if (-not $old.StartsWith($Prefix) -or -not $old.EndsWith('))')) { throw "HOLD: the API condition is not in the expected form. Nothing changed." }
@@ -126,12 +126,12 @@ if ($apiState -eq 'update') {
 $rb = [ordered]@{ kind = 'r184-p6a-registry-pull'; utc = (Get-Date).ToUniversalTime().ToString('o'); registry = $RegId; role = $Role }
 $rb.identities = [ordered]@{}
 foreach ($name in $plan.Keys) {
-    $g = Grants $plan[$name].principalId
+    $g = @(Grants $plan[$name].principalId)
     $ok = ($g.Count -eq 1 -and $g[0].condition -eq $plan[$name].condition)
     $rb.identities[$name] = [ordered]@{ principalId = $plan[$name].principalId; repo = $plan[$name].repo; assignment = $(if ($g.Count) { $g[0].name }); ok = $ok }
     Write-Host ("readback {0,-28} ok={1}" -f $name, $ok)
 }
-$ag = Grants $apiPid
+$ag = @(Grants $apiPid)
 $apiOk = ($ag.Count -eq 1 -and $ag[0].condition -eq $newCond)
 $rb.api = [ordered]@{ identity = $ApiIdentity; assignment = $apiHave[0].name; added = $ApiRepo; ok = $apiOk
                       oldCondition = $old; newCondition = $newCond }
