@@ -62,8 +62,14 @@ function Az-Json([string[]]$A, [switch]$AllowFail) {
     return ($t | ConvertFrom-Json)
 }
 function Az-Body([string[]]$A, $Body) {
+    # The JSON goes in a temp file. If the argument list ends with a flag that takes the JSON itself
+    # (e.g. --role-definition), the file is its value; otherwise it is passed as --body.
     $f = [System.IO.Path]::GetTempFileName()
-    try { $Body | ConvertTo-Json -Depth 10 | Set-Content -Path $f -Encoding utf8NoBOM; return Az-Json ($A + @('--body', "@$f")) }
+    try {
+        $Body | ConvertTo-Json -Depth 10 | Set-Content -Path $f -Encoding utf8NoBOM
+        if ($A[-1] -eq '--role-definition') { return Az-Json ($A + @("@$f")) }
+        return Az-Json ($A + @('--body', "@$f"))
+    }
     finally { Remove-Item $f -ErrorAction SilentlyContinue }
 }
 
