@@ -2558,7 +2558,8 @@ class Ledger:
         return not sends or _utc(t["tagWindowStart"]) <= min(sends) - timedelta(minutes=1)
 
     def read_fence(self, caller):
-        self._role(caller, ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"])
+        # the adopter reads it to find the one active long-video approval (no other use)
+        self._role(caller, ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"], ROLE_ADOPT_LONG)
         fence = self._fence(self._begin())
         if fence is None:
             return None

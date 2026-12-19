@@ -503,7 +503,7 @@ An activation challenge's state; attesters also get the nonce.
 
 The long-video fence, or null.
 
-- Roles: Ledger.Api, Ledger.DispatchLong, Ledger.Settle.
+- Roles: Ledger.AdoptLong, Ledger.Api, Ledger.DispatchLong, Ledger.Settle.
 - Fields: `{"approvalId": "str", "outstanding": "list[str]", "since": "iso"}`.
 - Nullable: yes.
 

@@ -42,6 +42,8 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian
 # Copy only top-level Python modules.
 # Do not copy local virtual environments, tests, or secrets.
 COPY *.py ./
+# R184: the ledger client reads its contract file at import
+COPY ledger_writer_protocol.json ./
 
 COPY v43_private_probe/ /app/v43_private_probe/
 

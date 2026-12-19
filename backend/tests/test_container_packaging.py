@@ -79,11 +79,12 @@ def imports(path):
                 yield value.split(".")[0]
 
 
-@pytest.mark.parametrize("recipe", ["Dockerfile", "Dockerfile.worker"])
+@pytest.mark.parametrize("recipe", ["Dockerfile", "Dockerfile.worker", "Dockerfile.writer"])
 def test_runtime_imports_are_in_copy_payload(recipe):
     packaged = payload(BACKEND / recipe)
-    entrypoint = "main.py" if recipe == "Dockerfile" else "worker_runtime.py"
-    deps = "requirements.txt" if recipe == "Dockerfile" else "worker-requirements.lock"
+    entrypoint = {"Dockerfile": "main.py", "Dockerfile.worker": "worker_runtime.py",
+                  "Dockerfile.writer": "ledger_writer_main.py"}[recipe]
+    deps = "worker-requirements.lock" if recipe == "Dockerfile.worker" else "requirements.txt"
     assert {deps, entrypoint} <= packaged.keys()
     local_modules = {path.stem for path in BACKEND.glob("*.py")}
     missing = {(path.name, mod) for path in packaged.values() if path.suffix == ".py"
@@ -155,8 +156,9 @@ def test_worker_build_input_checker_accepts_committed_pins_and_refuses_drift(tmp
     # Preserve the base/dependency pins and the verified local wheel archive path.
     assert "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d" in pinned
     assert pinned.count("/20261127T000000Z ") == 2 and "ffmpeg=7:5.1.9-0+deb12u1" in pinned
+    # R184 v3 (12-19): re-pinned after adding the one COPY of ledger_writer_protocol.json
     assert hashlib.sha256(pinned.encode()).hexdigest() == \
-        "d08d9d60c735797fd46505f3be62800b13f7c5d6e9aeb8e8d60509b2f4be2419"
+        "103e202138e744e6eb05c289c62a4095e2e4eb2ee9c7acc89f79e9712fd94301"
     assert checker["problems"](BACKEND / "Dockerfile.worker", lock) == []
     bad_file = tmp_path / "Dockerfile.worker"
     digest = "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d"
@@ -649,3 +651,16 @@ def test_smoke_script_reaches_the_container_on_stdin_not_a_bind_mount():
     assert "docker run --rm -i --network none --user 10001:10001 --read-only --tmpfs /tmp" in script
     smoke = (BACKEND.parent / "scripts" / "worker_local_smoke.py").read_text()
     assert "__file__" not in smoke and "sys.stdin" not in smoke   # safe to run as `python -`
+
+
+
+def test_r184_images_carry_the_ledger_contract_and_the_writer_runs_only_the_writer():
+    assert "ledger_writer_protocol.json" in payload(BACKEND / "Dockerfile.worker")
+    writer = BACKEND / "Dockerfile.writer"
+    packaged = payload(writer)
+    assert "ledger_writer_protocol.json" in packaged
+    assert not ({"worker_runtime.py", "ledger_worker_main.py", "ledger_adopter.py", "studio_vault_credentials.py"}
+                & packaged.keys())                                   # no worker, no Fal key path
+    assert [json.loads(c) for c in instructions(writer, "CMD")] == [
+        ["uvicorn", "ledger_writer_main:app", "--host", "0.0.0.0", "--port", "8080"]]
+    assert instructions(writer, "USER") == ["10001:10001"] and not instructions(writer, "ENTRYPOINT")

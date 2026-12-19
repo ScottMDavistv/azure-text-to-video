@@ -239,3 +239,87 @@ def test_h5_one_clip_is_refused_at_the_writers_http_boundary(e2e):
             "shots": [{"logicalShotId": "s0", "digest": "0" * 64, "shape": base.SHAPE}]}
     got = api.read("approve_preview", body)
     assert got.kind == "refused" and got.code == "lane_disabled"
+
+
+# ================================================================== 8 shots -> final.mp4 (adopter job, real ffmpeg)
+def test_eight_shots_through_the_adopter_job_to_a_verified_final(e2e, tmp_path):
+    """The backlog item from the v3 review: one 8-shot run from approval to final.mp4. Real writer
+    service and ledger client; the lane worker sends; the collector's evidence and settlement close
+    each shot; the ADOPTER JOB (ledger_adopter_main.tick) archives each shot and, once the approval
+    is complete, assembles the final with real ffmpeg. 8 x 5 s synthetic clips. Exactly 8 POSTs."""
+    import io
+    from datetime import timezone as tz
+    from uuid import UUID
+    import ledger_adopter_main as lam
+    from fal_capacity_ledger import spec_digest
+    from long_video_plan import QuoteLimits, make_quote
+    from long_video_providers import synthetic_media
+    w, client, _ = e2e
+    shapes = st.pilot_shapes()
+    w.ledger.shapes = shapes
+
+    def observe(balance_usd, **_):                               # the collector prices every pilot shape
+        prices = {name: {"unit": "second", "unitPrice": "0.10", "specDigest": spec_digest(spec),
+                         "estimateNano": int(0.1 * spec["units"] * base.USD)} for name, spec in shapes.items()}
+        return w.publish(w.obs_row(str(int(balance_usd * base.USD)), json.dumps(prices)))
+    w.observe = observe
+    w.observe(w.current_balance())
+    w.recon()
+
+    quote = make_quote({"shots": [{"prompt": f"offline fixture shot {i}", "duration_s": 5} for i in range(N)]},
+                       project_id=str(UUID(int=1)), owner_id=str(UUID(int=2)),
+                       limits=QuoteLimits(120, 12, 1, 1200), now=w.clock(), quote_id=str(UUID(int=99)))
+    table = Rows()
+    api = Api(w)
+    pv = st.preview(api, quote, w.clock())
+    assert st.approve(PayloadRows(table, clock=w.clock), api, quote, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                      owner_token="t")["state"] == "approved"
+
+    clips = [synthetic_media(p, 5, str(tmp_path)) for p in range(1, N + 1)]
+
+    class Fal(FalQueue):
+        def media(self, url, rid):
+            super().media(url, rid)
+            return clips[[p["rid"] for p in self.posts].index(rid)]
+    fal = Fal()
+    box = MemContainer("https://acct.blob.core.windows.net/media", tmp_path / "blobs")
+    adopter = client(ROLE_ADOPT_LONG, ADOPT_OID)
+    deps = {"fal": fal, "container": box, "load": lambda qid: quote, "validate": __import__("one_clip_media").validate_one_clip}
+    settle = _settle_call(client)
+
+    def adopter_run():
+        code, report = lam.tick(adopter, deps["fal"], deps["container"], deps["load"], validate=deps["validate"])
+        return code, report
+
+    final = None
+    for pos in range(1, N + 1):
+        lane_report = _lane(w, client, table, fal)
+        assert len(fal.posts) == pos, lane_report
+        rid = fal.posts[-1]["rid"]
+        code, rep = adopter_run()
+        assert code == 0 and rep["shots"][-1]["state"] == la.RUNNING           # Fal still working
+        fal.states[rid] = "COMPLETED"
+        w.terminal(rid)
+        w.bill(rid, 0.5)                                         # 5 s at $0.10/s: within the shot's hold
+        settlement_tick(settle, v3=True)
+        code, rep = adopter_run()
+        assert code == 0, rep
+        assert [s["state"] for s in rep["shots"]] == [la.ARCHIVED] * pos + ([] if pos == N else [la.WAITING])
+        final = rep.get("final", final)
+    assert final is not None and final["blobKey"] == f"long-videos/{quote.project_id}/{quote.quote_id}/final.mp4"
+    assert box.sha(final["blobKey"]) == final["sha256"] and final["blobEtag"] == box.objects[final["blobKey"]]["etag"]
+    for _ in range(3):
+        _lane(w, client, table, fal)
+    assert len(fal.posts) == N                                                   # never a 9th send
+    # an owner-started assembly later returns the same verified final
+    code, again = lam.assemble_only(adopter, box, deps["load"], quote.quote_id)
+    assert code == 0 and again["final"]["sha256"] == final["sha256"]
+
+
+def test_adopter_job_is_idle_without_a_fence_and_refuses_missing_settings(e2e):
+    import io
+    import ledger_adopter_main as lam
+    w, client, box = e2e
+    assert lam.tick(client(ROLE_ADOPT_LONG, ADOPT_OID), None, box, None, validate=None) == (0, {"idle": True})
+    out = io.StringIO()
+    assert lam.main([], env={}, out=out) == 3 and "missing setting" in out.getvalue()

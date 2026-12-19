@@ -788,7 +788,7 @@ READ_ROLES = {
     "archive": (ROLE_ADOPT_LONG, ROLE_SETTLE, ROLE_API),
     "op": (ROLE_API,),
     "challenge": (ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_API),
-    "fence": (ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"]),
+    "fence": (ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"], ROLE_ADOPT_LONG),
     "activation": (ROLE_API, ROLE_DISPATCH["long-video"], ROLE_SETTLE),
     "freeze": (ROLE_COLLECT, ROLE_API),
     "pending_items": DISPATCH_ROLES,

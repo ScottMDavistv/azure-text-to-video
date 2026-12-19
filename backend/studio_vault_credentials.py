@@ -25,6 +25,9 @@ _COLLECTOR = (                  # R184 steps 3i/3i2 (D2, D4): the collector's ow
     ("fal-billing-read", "STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION"),
     ("fal-requests-read", "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION"),
 )
+_ADOPTER = (                    # R184 v3 adopter: status/result reads only (models:requests:read)
+    ("fal-adopter-read", "STUDIO_FAL_ADOPTER_SECRET_VERSION"),
+)
 _KEY_ENV = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY")
 
 
@@ -52,6 +55,12 @@ def _config(env, lane):
         if not _guid(collector) or collector in (render, settle):
             raise ValueError("Distinct dedicated managed identities are required")
         client_id, secret_names = collector, _COLLECTOR
+    elif lane == "adopter":
+        adopter = env.get("STUDIO_FAL_ADOPTER_CLIENT_ID")
+        others = (render, settle, env.get("STUDIO_FAL_COLLECTOR_CLIENT_ID"))
+        if not _guid(adopter) or adopter in others:
+            raise ValueError("Distinct dedicated managed identities are required")
+        client_id, secret_names = adopter, _ADOPTER
     else:
         client_id, secret_names = (render, _RENDER) if lane == "render" else (settle, _SETTLEMENT)
     if env.get("AZURE_CLIENT_ID") != client_id:
@@ -154,3 +163,8 @@ def credential_expiration(role, *, env=None, client_factory=_managed_client, clo
     if role not in ("render", "settlement"):
         raise VaultCredentialUnavailable("Worker credential unavailable")
     return _read(role, env=env, client_factory=client_factory, clock=clock)[1]
+
+
+def read_adopter_key(*, env=None, client_factory=_managed_client, clock=_utc_now):
+    """R184 v3: the adopter's own read-only key (models:requests:read), pinned version, own identity."""
+    return _read("adopter", env=env, client_factory=client_factory, clock=clock)[0][0]

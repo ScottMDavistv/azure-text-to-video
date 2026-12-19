@@ -65,10 +65,13 @@ def _wire(quote, shots, cutoff):
 
 
 def cutoff_for(quote, now):
-    cutoff = min(quote.expires_at, now + APPROVAL_WINDOW)
-    if cutoff - CUTOFF_MARGIN <= now:
+    """The quote must still be valid when it is previewed and approved (5.2.2 quotes live 10 min);
+    the ledger's send cutoff is its own window from now, not the quote's expiry (12-19 e2e finding:
+    deriving it from the 10-minute quote expiry minus the 10-minute cleanup margin refused every
+    real quote)."""
+    if quote.expires_at <= now:
         raise StudioHeld("quote_expired")
-    return cutoff.isoformat()
+    return (now + APPROVAL_WINDOW).isoformat()
 
 
 def preview(client, quote, now):

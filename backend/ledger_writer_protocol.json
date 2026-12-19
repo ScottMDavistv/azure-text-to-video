@@ -1120,6 +1120,7 @@
     "since"
    ],
    "roles": [
+    "Ledger.AdoptLong",
     "Ledger.Api",
     "Ledger.DispatchLong",
     "Ledger.Settle"

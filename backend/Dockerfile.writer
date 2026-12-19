@@ -1,0 +1,35 @@
+# R184 ledger writer image: the ONLY writer of the capacity ledger (ca-vr-prod-ledger-writer).
+# Internal ingress only. No Fal key, no Key Vault access, no worker code paths are started.
+# Same pinned base and dependency recipe as the API image (it needs FastAPI, PyJWT, Azure Tables).
+# Build with --platform linux/amd64.
+FROM python:3.12-slim@sha256:4a68d3169325c47e1bafbb86425220f03fbdff6f079a419e8d39407183288217
+
+WORKDIR /app
+
+COPY requirements.txt .
+
+# Optional local wheel archive when the builder cannot reach PyPI.
+# Its SHA-256 is a build input (and cache key); archive contents are not saved in a layer.
+ARG V501_WHEELHOUSE_SHA256=""
+RUN --mount=type=bind,source=.,target=/mnt/v501-build \
+    set -eu; \
+    if [ -f /mnt/v501-build/v501_wheelhouse.tar ]; then \
+        test -n "$V501_WHEELHOUSE_SHA256"; \
+        printf '%s  /mnt/v501-build/v501_wheelhouse.tar\n' "$V501_WHEELHOUSE_SHA256" | sha256sum --check --strict --status; \
+        mkdir -p /tmp/v501-wheels; \
+        tar --no-same-owner --no-same-permissions -xf /mnt/v501-build/v501_wheelhouse.tar -C /tmp/v501-wheels; \
+        export PIP_NO_INDEX=1 PIP_FIND_LINKS=/tmp/v501-wheels; \
+    else \
+        test -z "$V501_WHEELHOUSE_SHA256"; \
+    fi; \
+    pip install --no-cache-dir -r requirements.txt; \
+    rm -rf /tmp/v501-wheels
+
+# Exactly the writer's modules (its full local import closure) and the contract file.
+COPY ledger_writer_main.py ledger_writer_service.py fal_capacity_ledger.py ledger_inventory.py project_signing_keys.py .
+COPY ledger_writer_protocol.json .
+
+USER 10001:10001
+ENV LEDGER_WRITER_AUTOSTART=1
+EXPOSE 8080
+CMD ["uvicorn", "ledger_writer_main:app", "--host", "0.0.0.0", "--port", "8080"]

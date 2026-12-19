@@ -143,7 +143,7 @@ def test_cancel_of_an_active_approval_reads_back_cancelled(w):
 def test_an_expired_quote_never_reaches_the_ledger(w):
     q = quote(w)
     api = Api(w)
-    late = Quote(q.quote_id, q.project_id, q.quote_digest, "", q.shots, w.clock() + timedelta(minutes=5))
+    late = Quote(q.quote_id, q.project_id, q.quote_digest, "", q.shots, w.clock() - timedelta(seconds=1))
     with pytest.raises(st.StudioHeld) as e:
         st.preview(api, late, w.clock())
     assert str(e.value) == "quote_expired" and api.calls == []
@@ -173,3 +173,12 @@ def test_studio_prompts_are_exactly_the_5_2_2_compose_rule(w):
         q = Quote("9f1c2d3e-0000-4000-8000-000000000002", "p1", H("q2"), brief,
                   (Shot("one", 15), Shot("two", 15)), w.clock() + timedelta(hours=2))
         assert [s["body"]["prompt"] for s in st.ledger_shots(q)] == [compose_prompt(q, p) for p in (1, 2)]
+
+
+
+def test_a_real_ten_minute_quote_is_approvable_and_the_cutoff_is_the_approval_window(w):
+    """12-19 e2e finding: 5.2.2 quotes live 10 minutes; the ledger cutoff is now + 6 h, not the expiry."""
+    q = Quote("9f1c2d3e-0000-4000-8000-000000000003", "p1", H("q3"), "", (Shot("a", 15),),
+              w.clock() + timedelta(minutes=9))
+    pv = st.preview(Api(w), q, w.clock())
+    assert pv["cutoff"] == (w.clock() + st.APPROVAL_WINDOW).isoformat()
