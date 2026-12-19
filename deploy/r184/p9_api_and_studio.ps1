@@ -381,7 +381,20 @@ for ($i = 1; $i -le 3 -and -not $pline; $i++) {
 Say "probe $exName status=$status"
 if ($pline) { Say "    $($pline.Trim())" }
 $receipt.probe = [ordered]@{ execution = $exName; status = $status; line = $(if ($pline) { $pline.Trim() }) }
-if ($status -ne 'Succeeded') { Stop-Here "the new API revision failed the probe (0% traffic; live API unchanged). Optional cleanup: az containerapp revision deactivate -g $Rt -n $ApiApp --revision $ApiNew" }
+# ChatGPT P9 re-review High 2: traffic moves only on Succeeded AND the parsed probe evidence of THIS execution.
+$evidence = $false
+if ($pline) {
+    try {
+        $pj2 = ($pline.Trim() -replace '^.*?R184P9PROBE\s+', '') | ConvertFrom-Json
+        $evidence = ($pj2.pass -eq $true -and
+            @($pj2.health)[0] -eq 200 -and
+            @($pj2.preview_unsigned)[0] -eq 401 -and @($pj2.preview_unsigned)[1] -ceq 'identity_required' -and
+            @($pj2.job_create_unsigned)[0] -eq 503 -and @($pj2.job_create_unsigned)[1] -ceq 'studio_intake_paused')
+    } catch { $evidence = $false }
+}
+$receipt.probe.evidence = $evidence
+Say "probe evidence parsed and exact: $evidence"
+if ($status -ne 'Succeeded' -or -not $evidence) { Stop-Here "the new API revision did not pass the probe with exact evidence (0% traffic; live API unchanged). Optional cleanup: az containerapp revision deactivate -g $Rt -n $ApiApp --revision $ApiNew" }
 
 # E. traffic
 Az-Json @('containerapp', 'ingress', 'traffic', 'set', '-g', $Rt, '-n', $ApiApp, '--revision-weight', "$ApiNew=100", "$ApiLive=0") | Out-Null
