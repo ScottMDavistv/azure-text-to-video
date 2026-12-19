@@ -99,10 +99,11 @@ try:
             out["requestItemsLastHour"] = len(src._request_items(now - timedelta(hours=1), now))
         except les.ReadFailed as e:
             out["requestItemsLastHour"] = "unread: " + str(e)
-        try:
-            out["billedIdsLastHour"] = len(src._billed_ids(now - timedelta(hours=1), now))
-        except les.ReadFailed as e:
-            out["billedIdsLastHour"] = "unread: " + str(e)
+        for source in ("billed", "tagged-billed"):            # each billing feed on its own
+            try:
+                out["billingEvents-" + source] = len(src._events(source, now - timedelta(hours=1), now))
+            except les.ReadFailed as e:
+                out["billingEvents-" + source] = "unread: " + str(e)
         keys = []
         for k in r.pages("keys", [("limit", "50")], "keys"):
             keys.append({"alias": k.get("alias"), "mode": k.get("mode"), "preset": k.get("preset"),
