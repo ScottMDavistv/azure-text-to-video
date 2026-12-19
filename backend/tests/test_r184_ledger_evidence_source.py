@@ -297,13 +297,13 @@ def test_the_collector_publishes_this_source_through_the_real_writer(svc, monkey
     src = FalEvidenceSource(reader, account=base.ACCOUNT, environment=base.ENV, shapes=base.SPEC, clock=w.clock)
     state = MemState()
     rc, report = _tick(w, client, src, state)
-    assert rc == 0 and report["recorded"] == 4                          # obs, bill, tag, quiet
+    assert rc == 0 and report["recorded"] == 5                          # obs, bill, tag, quiet, tick
     acct = w.ledger.account_row()
     assert json.loads(acct["prices"])[base.SHAPE]["estimateNano"] == str(1_500_000_000)
     assert json.loads(acct["balanceHistory"])[-1][1] == str(20 * base.USD)
     w.clock.step(minutes=1)
     rc, report = _tick(w, client, src, state)                           # the same events again
-    assert rc == 0 and report["recorded"] == 2                          # only the new obs and quiet rows
+    assert rc == 0 and report["recorded"] == 3                          # only the new obs, quiet and tick rows
 
 
 def test_another_accounts_key_never_reaches_the_ledger_as_usable_evidence(svc, monkeypatch):

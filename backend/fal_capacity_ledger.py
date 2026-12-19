@@ -69,7 +69,7 @@ ROLE_DISPATCH = {"one-clip": "Ledger.DispatchOneClip", "long-video": "Ledger.Dis
 ROLE_SETTLE = "Ledger.Settle"
 ROLE_COLLECT = "Ledger.Collect"
 ROLE_ADOPT_LONG = "Ledger.AdoptLong"          # v3: the long-video adopter (reads + record_archive only)
-EVIDENCE_KINDS = ("obs", "bill", "tag", "quiet", "reqterm", "corr", "recon", "keys")
+EVIDENCE_KINDS = ("obs", "bill", "tag", "quiet", "reqterm", "corr", "recon", "keys", "tick")
 # Step-1i M3: the exact field set of each evidence kind (besides "kind" and "key"); ``object``
 # means any JSON value (billing amounts are validated later and quarantined as anomalies).
 EVIDENCE_SCHEMA = {
@@ -97,6 +97,9 @@ EVIDENCE_SCHEMA = {
     # v3 build H4: the team's key list as Fal reports it, during a freeze (fingerprints only)
     "keys": {"freezeId": str, "epoch": int, "gen": int, "teamFp": str, "keys": str, "readStatus": str,
              "accountFp": str, "env": str},
+    # re-review 4 (general H1 close): the last row of a collector tick. It can commit only if every
+    # earlier batch of that tick committed (the collector halts on any refused or faulted batch).
+    "tick": {"epoch": int, "gen": int, "tagsRead": bool, "tagWindowStart": str, "accountFp": str, "env": str},
 }
 # Step-1h M4 / step-1i H1: worst case per published row is one evidence create, one item update,
 # one request-binding create and one provisional-hold row create or update (4 ops), plus the account update
@@ -693,6 +696,8 @@ class Ledger:
                 raise LedgerRefused("evidence_invalid")
             if kind == "keys" and (r["epoch"] != int(epoch) or key != f"k-{r['freezeId']}-g{r['gen']}"):
                 raise LedgerRefused("evidence_invalid")
+            if kind == "tick" and (r["epoch"] != int(epoch) or key != f"d-{r['epoch']}-g{r['gen']}"):
+                raise LedgerRefused("evidence_invalid")
             if kind in ("corr", "recon", "keys") and r["readStatus"] not in ("read", "unread", "key_unverified"):
                 raise LedgerRefused("evidence_invalid")
             canon = self._canon(kind, r)
@@ -708,6 +713,8 @@ class Ledger:
             incoming[(kind, key)] = canon
             keys.add((kind, key))
             row = {**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch), "canon": canon}
+            if kind == "tick":
+                row["committedAt"] = _iso(self.clock())     # when the writer had every row of that tick
             if kind == "bill":
                 # step-1j/1k M3: a storage-safe representation. An oversized field is replaced by a
                 # short digest and makes the row's amount untrusted, so one bad row never refuses
@@ -1134,7 +1141,8 @@ class Ledger:
             return
         if row.get("state") != "active":
             return                                       # idempotent; a closed approval stays closed
-        self._finish(acct, [self._upd(row, state="cancelled"), self._audit("cancel", caller, approval=approval_id)])
+        self._finish(acct, [self._upd(row, state="cancelled", closedAt=_iso(self.clock())),
+                            self._audit("cancel", caller, approval=approval_id)])
 
     # ------------------------------------------------------------------ lanes (§4)
     def acquire_lane_lock(self, caller, *, lane):
@@ -2326,7 +2334,7 @@ class Ledger:
             archived = it["RowKey"] == archived_now or self._get("archive:" + it["RowKey"]) is not None
             if not (final and archived):
                 return []
-        return [self._upd(approval, state="complete")]
+        return [self._upd(approval, state="complete", closedAt=_iso(self.clock()))]
 
     def record_archive(self, caller, *, bind_id, blob_key, blob_etag, size_bytes, sha256_hex):
         """AdoptLong's only write. No money, dispatch or approval rights."""
@@ -2406,7 +2414,7 @@ class Ledger:
             if att["providerTerminal"] == value:
                 return None
             raise LedgerRefused("evidence_conflict")
-        self._finish(acct, [self._upd(att, providerTerminal=value),
+        self._finish(acct, [self._upd(att, providerTerminal=value, providerTerminalAt=_iso(self.clock())),
                             self._audit("recordProviderTerminal", caller, attempt=attempt_key, request=request_id)])
         return None
 
@@ -2489,6 +2497,8 @@ class Ledger:
                 raise LedgerRefused("fence_not_releasable")
         if not self._drained(fence["approvalId"], attempts):
             raise LedgerRefused("fence_not_releasable")
+        if not self._clean_tick_after(approval, attempts):
+            raise LedgerRefused("fence_not_releasable")
         self._finish(acct, [self._audit("releaseFence", caller, approval=fence["approvalId"])], lvFence="")
         return {"released": True}
 
@@ -2520,6 +2530,24 @@ class Ledger:
             if len(have) > 1 or not linked <= have:
                 return False
         return True
+
+    def _clean_tick_after(self, approval, attempts):
+        """Re-review 4, the general close for H1: whatever the collector saw must have reached the
+        writer before the fence opens. Release needs one collector tick that committed in full (its
+        last row, ``tick``, landed) AFTER the approval closed and after every provider-terminal record,
+        whose tagged-billing read succeeded and covered every send of this approval. A refused or
+        faulted batch halts the collector before its tick row, so a lost blocker can never open it."""
+        if not approval.get("closedAt"):
+            return False
+        after = max(_utc(m) for m in [approval["closedAt"]] + [a.get("providerTerminalAt") for a in attempts] if m)
+        sends = [_utc(a["sendingAt"]) for a in attempts if a.get("sendingAt")]
+        floor = min(sends) - timedelta(minutes=1) if sends else None
+        for t in self._evidence("tick"):
+            if (t.get("tagsRead") is True and t.get("accountFp") == self.account and t.get("env") == self.env
+                    and t.get("committedAt") and _utc(t["committedAt"]) > after
+                    and (floor is None or _utc(t["tagWindowStart"]) <= floor)):
+                return True
+        return False
 
     def read_fence(self, caller):
         self._role(caller, ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"])
@@ -2567,7 +2595,7 @@ class Ledger:
         attempts = [a for a in self._rows("attempt:") if a["approval"] == approval_id]
         if [a for a in attempts if a["state"] in (CREATED, SENDING)]:
             raise LedgerRefused("job_still_running")
-        ops = uti + [self._upd(approval, state="reconciled")]
+        ops = uti + [self._upd(approval, state="reconciled", closedAt=_iso(self.clock()))]
         working = dict(acct)
         for item in items:
             if item["state"] in CLOSED + (RELEASED,):

@@ -672,3 +672,24 @@ def test_h1_re_review_4_an_unrelated_conflict_in_the_batch_keeps_the_incomplete_
     with pytest.raises(LedgerRefused) as e:
         w.ledger.release_fence(w.settle)
     assert str(e.value) == "fence_not_releasable"
+
+
+def test_re_review_4_the_collector_ends_each_v3_tick_with_its_tick_row():
+    from test_r184_ledger_evidence_source import FakePlatform, T0, schema_ok, source
+    import ledger_evidence_source as les
+    ctx = {"freezeId": None, "freezeAt": None, "epoch": None, "scopeKey": None,
+           "teamCreatedAt": les._iso(T0 - timedelta(days=1)), "baselineAt": les._iso(T0 - timedelta(hours=1))}
+    src = source(FakePlatform())
+    src.context = ctx
+    rows = src.rows(1, 7)
+    assert rows[-1]["kind"] == "tick" and schema_ok(rows[-1]) and rows[-1]["key"] == "d-1-g7"
+    assert rows[-1]["tagsRead"] is True
+
+    class NoTags(FakePlatform):
+        def __call__(self, method, url, headers, body, timeout):
+            if "billing-events" in url and "tagged-billed" in url:
+                return 500, b"{}"
+            return super().__call__(method, url, headers, body, timeout)
+    src = source(NoTags())
+    src.context = ctx
+    assert src.rows(1, 7)[-1]["tagsRead"] is False

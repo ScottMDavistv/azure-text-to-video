@@ -156,7 +156,10 @@ def test_eight_shots_end_to_end_with_faults_and_never_a_ninth_post(e2e):
             assert why == "confirmed"
             adopter.command = real
 
-    # every shot final and archived; the approval complete; the fence released by settlement
+    # every shot final and archived; the approval complete; after one full collector tick, the fence
+    # is released by settlement
+    settlement_tick(settle, v3=True)
+    w.collector_tick()
     settlement_tick(settle, v3=True)
     assert w.ledger._get("approval:" + q.quote_id)["state"] == "complete"
     assert w.ledger.read_fence(w.api) is None
@@ -209,6 +212,8 @@ def test_cancel_mid_run_stops_sending_and_the_fence_holds_until_drained(e2e):
     assert w.ledger.read_fence(w.api) is not None                # shot 1 sent, not yet terminal
     rid = fal.posts[-1]["rid"]
     _collector_sees_end(w, rid)
+    settlement_tick(_settle_call(client), v3=True)
+    w.collector_tick()
     settlement_tick(_settle_call(client), v3=True)
     assert w.ledger.read_fence(w.api) is None                    # drained: provider-terminal, then released
 

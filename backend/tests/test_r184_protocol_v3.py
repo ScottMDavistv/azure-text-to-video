@@ -104,6 +104,16 @@ class V3World(base.World):
                 "windowStart": start.isoformat(), "windowEnd": (end or self.clock()).isoformat(),
                 "accountFp": ACCOUNT, "env": ENV}
 
+    def collector_tick(self, tags_read=True, window_start=None):
+        """The last row of a fully committed collector tick (re-review 4). A tick needs an
+        observation generation; this publishes the next one with it."""
+        self.clock.step(seconds=1)
+        self.observe(self.current_balance())
+        start = window_start or (self.clock() - timedelta(days=30))
+        return self.publish({"kind": "tick", "key": f"d-{self.epoch}-g{self.gen}", "epoch": self.epoch, "gen": self.gen,
+                             "tagsRead": tags_read, "tagWindowStart": start.isoformat(), "accountFp": ACCOUNT,
+                             "env": ENV})
+
     def keys_row(self, listing=None, status="read", team=ACCOUNT, gen=None, freeze_id=None):
         """What the collector publishes from Fal's key list during the freeze (v3 build H4)."""
         gen = self.gen if gen is None else gen
@@ -418,6 +428,7 @@ def test_revoke_then_replace_only_when_idle_after_a_completed_shot(w):
     w.complete_shot(worker, "item:a1:000")
     assert w.row("approval:a1")["state"] == "complete"
     w.ledger.release_lane(worker, lane="long-video")
+    w.collector_tick()
     assert w.ledger.release_fence(w.settle) == {"released": True}
     w.stop()
     act = w.ledger._activation(w.acct())
@@ -519,6 +530,7 @@ def test_a_cancelled_approval_keeps_the_fence_until_its_sends_are_drained(w, sta
         ev = w.terminal(rid)
         w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=rid, status="COMPLETED",
                                           evidence_key=ev)
+    w.collector_tick()
     assert w.ledger.release_fence(w.settle) == {"released": True}
     w.ledger.release_lane(worker, lane="long-video") if not w.row("lane:long-video").get("inflight") else None
     assert w.approve("b1", w.shots(1, prefix="b"))["approvalId"] == "b1"
@@ -565,6 +577,7 @@ def test_shot_two_waits_for_shot_one_final_and_archived(w):
     w.archive("item:a1:000")
     w.complete_shot(worker, "item:a1:001")
     assert w.row("approval:a1")["state"] == "complete"
+    w.collector_tick()
     assert w.ledger.release_fence(w.settle) == {"released": True}
 
 
@@ -837,3 +850,21 @@ def test_h4_the_exact_three_read_keys_pass():
     w.corroborate()
     w.baseline()
     assert w.acct()["baselineSet"] is True
+
+
+
+def test_re_review_4_the_fence_waits_for_a_fully_committed_collector_tick(w):
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    w.complete_shot(worker, "item:a1:000")
+    w.ledger.release_lane(worker, lane="long-video")
+    with pytest.raises(LedgerRefused):                           # no tick since the approval closed
+        w.ledger.release_fence(w.settle)
+    w.collector_tick(tags_read=False)                            # the tagged feed was not read
+    with pytest.raises(LedgerRefused):
+        w.ledger.release_fence(w.settle)
+    w.collector_tick(window_start=w.clock())                     # the tag window misses the send
+    with pytest.raises(LedgerRefused):
+        w.ledger.release_fence(w.settle)
+    w.collector_tick()
+    assert w.ledger.release_fence(w.settle) == {"released": True}

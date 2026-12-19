@@ -308,6 +308,11 @@ class FalEvidenceSource:
             out.append(self._quiet(now))
             if self.context is not None:
                 out += self._v3_rows(epoch, next_generation, now)
+                # the tick's last row: commits only if every earlier batch of this tick committed
+                out.append({"kind": "tick", "key": f"d-{int(epoch)}-g{int(next_generation)}", "epoch": int(epoch),
+                            "gen": int(next_generation),
+                            "tagsRead": "tagged-billed" not in self.diagnostics.get("unread", []),
+                            "tagWindowStart": _iso(now - window), "accountFp": self.account, "env": self.env})
             if self.reader.past_deadline():                  # step 3i3: final acceptance check
                 self.diagnostics["late"] = True
                 return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]

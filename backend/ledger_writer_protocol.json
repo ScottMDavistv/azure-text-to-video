@@ -601,6 +601,14 @@
    "request_id": "str",
    "timestamp": "str",
    "token": "str"
+  },
+  "tick": {
+   "accountFp": "str",
+   "env": "str",
+   "epoch": "int",
+   "gen": "int",
+   "tagWindowStart": "str",
+   "tagsRead": "bool"
   }
  },
  "fenceRelease": "settlement only (release_fence): the fencing approval is complete|cancelled|reconciled AND no attempt in created|sending AND every sent attempt has providerTerminal; no override",
