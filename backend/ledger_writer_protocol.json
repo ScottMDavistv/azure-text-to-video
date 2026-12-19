@@ -607,6 +607,7 @@
    "env": "str",
    "epoch": "int",
    "gen": "int",
+   "tagWindowEnd": "str",
    "tagWindowStart": "str",
    "tagsRead": "bool"
   }

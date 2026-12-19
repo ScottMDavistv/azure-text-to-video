@@ -99,7 +99,8 @@ EVIDENCE_SCHEMA = {
              "accountFp": str, "env": str},
     # re-review 4 (general H1 close): the last row of a collector tick. It can commit only if every
     # earlier batch of that tick committed (the collector halts on any refused or faulted batch).
-    "tick": {"epoch": int, "gen": int, "tagsRead": bool, "tagWindowStart": str, "accountFp": str, "env": str},
+    "tick": {"epoch": int, "gen": int, "tagsRead": bool, "tagWindowStart": str, "tagWindowEnd": str,
+             "accountFp": str, "env": str},
 }
 # Step-1h M4 / step-1i H1: worst case per published row is one evidence create, one item update,
 # one request-binding create and one provisional-hold row create or update (4 ops), plus the account update
@@ -715,6 +716,7 @@ class Ledger:
             row = {**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch), "canon": canon}
             if kind == "tick":
                 row["committedAt"] = _iso(self.clock())     # when the writer had every row of that tick
+                row["claim"] = str(int(claim))              # the collector run (writer-issued claim) it ended
             if kind == "bill":
                 # step-1j/1k M3: a storage-safe representation. An oversized field is replaced by a
                 # short digest and makes the row's amount untrusted, so one bad row never refuses
@@ -2532,22 +2534,28 @@ class Ledger:
         return True
 
     def _clean_tick_after(self, approval, attempts):
-        """Re-review 4, the general close for H1: whatever the collector saw must have reached the
-        writer before the fence opens. Release needs one collector tick that committed in full (its
-        last row, ``tick``, landed) AFTER the approval closed and after every provider-terminal record,
-        whose tagged-billing read succeeded and covered every send of this approval. A refused or
-        faulted batch halts the collector before its tick row, so a lost blocker can never open it."""
+        """Re-review 4/5, the general close for H1: whatever the collector saw must have reached the
+        writer before the fence opens. Release needs the tick row of the LATEST collector run: the
+        active writer-issued claim, the current epoch and the latest observation generation (each
+        run takes a new claim before anything else, so a newer run that has not finished, failed or
+        was rejected holds the fence). That tick must have read the tagged feed successfully, over a
+        window that starts before the approval's first send and ENDS (the actual read time) after
+        the approval closed and after every provider-terminal record; it must also have committed
+        after both. A refused or faulted batch halts the collector before its tick row."""
         if not approval.get("closedAt"):
             return False
+        acct = self.account_row()
+        epoch, gen = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
+        t = self._get(f"ev:tick:d-{epoch}-g{gen}")
+        if (t is None or t.get("claim") != str(acct.get("collectorClaim", "0")) or t.get("tagsRead") is not True
+                or t.get("accountFp") != self.account or t.get("env") != self.env or not t.get("committedAt")):
+            return False
         after = max(_utc(m) for m in [approval["closedAt"]] + [a.get("providerTerminalAt") for a in attempts] if m)
+        end, committed = _utc(t["tagWindowEnd"]), _utc(t["committedAt"])
+        if not (end > after and committed > after and end <= committed + FUTURE_SKEW):
+            return False
         sends = [_utc(a["sendingAt"]) for a in attempts if a.get("sendingAt")]
-        floor = min(sends) - timedelta(minutes=1) if sends else None
-        for t in self._evidence("tick"):
-            if (t.get("tagsRead") is True and t.get("accountFp") == self.account and t.get("env") == self.env
-                    and t.get("committedAt") and _utc(t["committedAt"]) > after
-                    and (floor is None or _utc(t["tagWindowStart"]) <= floor)):
-                return True
-        return False
+        return not sends or _utc(t["tagWindowStart"]) <= min(sends) - timedelta(minutes=1)
 
     def read_fence(self, caller):
         self._role(caller, ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"])

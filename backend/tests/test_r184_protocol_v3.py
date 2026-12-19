@@ -104,15 +104,17 @@ class V3World(base.World):
                 "windowStart": start.isoformat(), "windowEnd": (end or self.clock()).isoformat(),
                 "accountFp": ACCOUNT, "env": ENV}
 
-    def collector_tick(self, tags_read=True, window_start=None):
-        """The last row of a fully committed collector tick (re-review 4). A tick needs an
-        observation generation; this publishes the next one with it."""
+    def collector_tick(self, tags_read=True, window_start=None, window_end=None, publish=True):
+        """One collector run (re-review 4/5): a new writer-issued claim, the next observation
+        generation, and the tick row as its last row."""
         self.clock.step(seconds=1)
+        self.ledger.collector_claim(self.collector, expected=self.claim)        # a new run: a new claim
         self.observe(self.current_balance())
         start = window_start or (self.clock() - timedelta(days=30))
-        return self.publish({"kind": "tick", "key": f"d-{self.epoch}-g{self.gen}", "epoch": self.epoch, "gen": self.gen,
-                             "tagsRead": tags_read, "tagWindowStart": start.isoformat(), "accountFp": ACCOUNT,
-                             "env": ENV})
+        row = {"kind": "tick", "key": f"d-{self.epoch}-g{self.gen}", "epoch": self.epoch, "gen": self.gen,
+               "tagsRead": tags_read, "tagWindowStart": start.isoformat(),
+               "tagWindowEnd": (window_end or self.clock()).isoformat(), "accountFp": ACCOUNT, "env": ENV}
+        return self.publish(row) if publish else row
 
     def keys_row(self, listing=None, status="read", team=ACCOUNT, gen=None, freeze_id=None):
         """What the collector publishes from Fal's key list during the freeze (v3 build H4)."""
@@ -868,3 +870,33 @@ def test_re_review_4_the_fence_waits_for_a_fully_committed_collector_tick(w):
         w.ledger.release_fence(w.settle)
     w.collector_tick()
     assert w.ledger.release_fence(w.settle) == {"released": True}
+
+
+
+def test_re_review_5_a_buffered_tick_read_before_the_close_cannot_open_the_fence(w):
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    early = w.clock()                                            # the scan happened here ...
+    w.complete_shot(worker, "item:a1:000")                       # ... then the close and terminal proof
+    w.ledger.release_lane(worker, lane="long-video")
+    w.collector_tick(window_end=early)                           # buffered: committed now, read before
+    with pytest.raises(LedgerRefused):
+        w.ledger.release_fence(w.settle)
+    w.collector_tick()
+    assert w.ledger.release_fence(w.settle) == {"released": True}
+
+
+@pytest.mark.parametrize("newer", ["unread", "started_not_finished"])
+def test_re_review_5_a_newer_failed_or_unfinished_tick_holds_the_fence(w, newer):
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    w.complete_shot(worker, "item:a1:000")
+    w.ledger.release_lane(worker, lane="long-video")
+    w.collector_tick()                                           # an eligible tick ...
+    if newer == "unread":
+        w.collector_tick(tags_read=False)                        # ... then a newer one that could not read tags
+    else:
+        w.ledger.collector_claim(w.collector, expected=w.claim)                  # a newer run started
+        w.observe(w.current_balance())                           # its first batch landed; later ones never did
+    with pytest.raises(LedgerRefused):
+        w.ledger.release_fence(w.settle)
