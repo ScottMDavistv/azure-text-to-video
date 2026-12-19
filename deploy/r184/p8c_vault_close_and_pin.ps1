@@ -56,16 +56,17 @@ $cutoff = (Get-Date).ToUniversalTime().AddHours(-3)
 try {
     # ---- 1. versions (metadata only)
     foreach ($name in $Pins.Keys) {
-        $v = Az-Json @('keyvault', 'secret', 'list-versions', '--vault-name', $Vault, '-n', $name, '--query',
-            '[].{id:id,enabled:attributes.enabled,created:attributes.created,expires:attributes.expires}') -AllowFail
-        if (Failed $v) { throw "could not list versions of $name (is the P4a window open?): $(([string]$v.error).Trim().Split("`n")[0])" }
-        $recent = @(@($v) | Where-Object { $_ -and $_.enabled -eq $true -and ([datetime]$_.created).ToUniversalTime() -gt $cutoff })
-        Say "$name : $(@($v).Count) versions; enabled and created in the last 3 h: $($recent.Count)"
-        if ($recent.Count -ne 1) { throw "expected exactly one new enabled version of $name, found $($recent.Count)" }
-        $ver = ($recent[0].id -split '/')[-1]
+        # Management plane (works while the vault is private; never returns a value): the CURRENT version.
+        $v = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$VaultId/secrets/${name}?api-version=2023-07-01", '--query',
+            '{uri:properties.secretUriWithVersion,enabled:properties.attributes.enabled,created:properties.attributes.created,expires:properties.attributes.exp}') -AllowFail
+        if (Failed $v) { throw "could not read $name metadata: $(([string]$v.error).Trim().Split("`n")[0])" }
+        $created = [DateTimeOffset]::FromUnixTimeSeconds([long]$v.created).UtcDateTime
+        $expires = if ($v.expires) { [DateTimeOffset]::FromUnixTimeSeconds([long]$v.expires).UtcDateTime.ToString('o') } else { $null }
+        $ver = ([string]$v.uri -split '/')[-1]
+        Say "$name : current version $ver enabled=$($v.enabled) created $($created.ToString('o')) expires $expires"
+        if ($v.enabled -ne $true -or $created -le $cutoff) { throw "the current version of $name is not a new enabled version (created in the last 3 h)" }
         if ($ver -notmatch '^[0-9a-f]{32}$' -or $ver -eq $Pins[$name].old) { throw "unexpected version for $name" }
-        $found[$name] = [ordered]@{ version = $ver; created = $recent[0].created; expires = $recent[0].expires }
-        Say "$name : new version $ver (created $($recent[0].created), expires $($recent[0].expires))"
+        $found[$name] = [ordered]@{ version = $ver; created = $created.ToString('o'); expires = $expires }
     }
 } catch {
     $errorText = $_.Exception.Message
