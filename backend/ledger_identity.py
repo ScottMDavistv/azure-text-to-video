@@ -39,7 +39,10 @@ from ledger_inventory import entry_for, validate_inventory
 
 PASTED_KEY_ENV = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY")
 WORKLOAD_IDENTITY_ENV = ("AZURE_FEDERATED_TOKEN_FILE", "AZURE_CLIENT_SECRET", "AZURE_CLIENT_CERTIFICATE_PATH",
-                         "AZURE_USERNAME", "AZURE_PASSWORD", "IDENTITY_SERVER_THUMBPRINT", "MSI_ENDPOINT", "IMDS_ENDPOINT")
+                         "AZURE_USERNAME", "AZURE_PASSWORD", "IDENTITY_SERVER_THUMBPRINT", "IMDS_ENDPOINT")
+# 12-19 P7 finding: Azure Container Apps itself also sets the legacy alias MSI_ENDPOINT (+ MSI_SECRET),
+# pointing at the SAME loopback endpoint as IDENTITY_ENDPOINT. Accepted only in exactly that form.
+LEGACY_MSI_ENV = ("MSI_ENDPOINT", "MSI_SECRET")
 LOOPBACK_HOSTS = ("localhost", "127.0.0.1")
 MAX_INVENTORY_BYTES = 64 * 1024
 TOKEN_REFRESH_MARGIN_SECONDS = 300
@@ -109,6 +112,11 @@ def require_managed_identity_backend(env=None):
     endpoint = urlparse(env.get("IDENTITY_ENDPOINT", ""))
     if not env.get("IDENTITY_HEADER") or endpoint.scheme != "http" or endpoint.hostname not in LOOPBACK_HOSTS:
         raise LedgerConfigError("the managed identity endpoint is not available")
+    # The platform's legacy alias: allowed only as the identical loopback endpoint (never alone,
+    # never elsewhere). Anything else is a credential setting other than the managed identity.
+    if any(name in env for name in LEGACY_MSI_ENV):
+        if env.get("MSI_ENDPOINT") != env["IDENTITY_ENDPOINT"] or not env.get("MSI_SECRET"):
+            raise LedgerConfigError("credential settings other than the managed identity are not allowed")
 
 
 def managed_identity_credential(client_id, env=None):

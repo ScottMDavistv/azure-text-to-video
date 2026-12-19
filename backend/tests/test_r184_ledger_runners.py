@@ -178,8 +178,8 @@ MI_ENV = {"IDENTITY_ENDPOINT": "http://localhost:42356/msi/token", "IDENTITY_HEA
 
 
 def _clean_identity_env(monkeypatch, **extra):
-    for name in ledger_identity.WORKLOAD_IDENTITY_ENV + ("IDENTITY_ENDPOINT", "IDENTITY_HEADER",
-                                                       "AZURE_TENANT_ID", "AZURE_CLIENT_ID"):
+    for name in ledger_identity.WORKLOAD_IDENTITY_ENV + ledger_identity.LEGACY_MSI_ENV + (
+            "IDENTITY_ENDPOINT", "IDENTITY_HEADER", "AZURE_TENANT_ID", "AZURE_CLIENT_ID"):
         monkeypatch.delenv(name, raising=False)
     for k, v in {**MI_ENV, **extra}.items():
         if v is not None:
@@ -207,6 +207,12 @@ def test_the_production_credential_is_the_programs_own_managed_identity(monkeypa
 @pytest.mark.parametrize("extra", [
     {"AZURE_FEDERATED_TOKEN_FILE": "/var/run/token", "AZURE_TENANT_ID": "t"},   # workload identity
     {"AZURE_CLIENT_SECRET": "s"}, {"IDENTITY_SERVER_THUMBPRINT": "x"}, {"MSI_ENDPOINT": "http://x"},
+    {"MSI_ENDPOINT": "http://x", "MSI_SECRET": "s"},                              # alias elsewhere
+    {"MSI_ENDPOINT": "http://localhost:42356/msi/token"},                          # alias without its secret
+    {"MSI_SECRET": "s"},                                                           # secret without the alias
+    {"MSI_ENDPOINT": "http://localhost:42357/msi/token", "MSI_SECRET": "s"},      # a different local port
+    {"MSI_ENDPOINT": "http://127.0.0.1:42356/msi/token", "MSI_SECRET": "s"},      # not the identical endpoint
+    {"IMDS_ENDPOINT": "http://169.254.169.254"},
     {"IDENTITY_ENDPOINT": None}, {"IDENTITY_HEADER": None},
     {"IDENTITY_ENDPOINT": "http://169.254.169.254/metadata/identity"},            # not the loopback endpoint
     {"IDENTITY_ENDPOINT": "https://localhost:42356/msi/token"},
@@ -1603,3 +1609,17 @@ def test_persistent_409s_stop_after_exactly_three_attempts_without_publishing(sv
     assert events.count("collector_claim") == ledger_collector.CLAIM_TRIES == 3
     assert "publish_evidence" not in events and "collector_start" not in events
     assert w.ledger.account_row()["collectorClaim"] == counter
+
+
+
+def test_the_container_apps_platform_settings_are_accepted(monkeypatch):
+    """12-19 P7 finding, the exact set seen in a Production job container (names from the P7d probe):
+    AZURE_CLIENT_ID, IDENTITY_ENDPOINT, IDENTITY_HEADER, MSI_ENDPOINT, MSI_SECRET, with
+    MSI_ENDPOINT == IDENTITY_ENDPOINT == http://localhost:12356. The real SDK still picks the
+    platform endpoint backend."""
+    ep = "http://localhost:12356"
+    _clean_identity_env(monkeypatch, IDENTITY_ENDPOINT=ep, MSI_ENDPOINT=ep, MSI_SECRET="platform-secret",
+                        AZURE_CLIENT_ID=MI)
+    ledger_identity.require_managed_identity_backend(dict(__import__("os").environ))
+    cred = ledger_identity.managed_identity_credential(MI)
+    assert type(cred._credential).__name__ == "AppServiceCredential"
