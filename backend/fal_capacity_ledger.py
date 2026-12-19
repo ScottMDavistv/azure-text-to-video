@@ -696,6 +696,8 @@ class Ledger:
             if kind in ("corr", "recon", "keys") and r["readStatus"] not in ("read", "unread", "key_unverified"):
                 raise LedgerRefused("evidence_invalid")
             canon = self._canon(kind, r)
+            if kind == "tag" and r["readComplete"] is not True:
+                ambiguous.setdefault(r["token"], r["request_id"])   # re-review 4: kept even if the batch is refused
             if (kind, key) in incoming:
                 # step-1i H2: a repeated key within this batch: coalesce exact copies, fault conflicts
                 if incoming[(kind, key)] != canon:
@@ -725,8 +727,9 @@ class Ledger:
             staged.append(row)
         if faults:
             # Step-1h High 3: conflicting evidence is a fault that blocks admission and dispatch.
-            # Re-review 3 H1: a conflicting tag row also leaves a durable ambiguity marker on its
-            # attempt tag, in this same transaction; fence release refuses while one exists.
+            # Re-review 3/4 H1: every conflicting tag row, and every valid incomplete tag row in this
+            # refused batch, leaves a durable fence blocker on its attempt tag, written with Stop in
+            # this same transaction. Blockers are never binding or terminal evidence.
             marks = [self._new("tagamb:" + tok, requestId=rid, at=_iso(self.clock()))
                      for tok, rid in sorted(ambiguous.items()) if self._get("tagamb:" + tok) is None]
             self._finish(acct, marks + [self._audit("evidenceConflict", caller, rows=sorted(faults))],

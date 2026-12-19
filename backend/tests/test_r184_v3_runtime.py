@@ -644,3 +644,31 @@ def test_h1_re_review_3_two_polls_a_rejected_ambiguous_update_still_holds_the_fe
     with pytest.raises(LedgerRefused) as e:
         w.ledger.release_fence(w.settle)
     assert str(e.value) == "fence_not_releasable"
+
+
+def test_h1_re_review_4_an_unrelated_conflict_in_the_batch_keeps_the_incomplete_tag_as_a_blocker():
+    w = V3World()
+    w.approve("a1", w.shots(1))
+    worker = w.worker()
+    a, b = str(uuid.uuid4()), str(uuid.uuid4())
+    i, _ = w.send(worker, "item:a1:000")
+    w.result(worker, i["attempt"], a)
+    w.clock.step(minutes=10)
+    w.ledger.record_provider_terminal(w.settle, attempt_key=i["attempt"], request_id=a, status="COMPLETED",
+                                      evidence_key=w.terminal(a))
+    token = w.row(i["attempt"])["tagToken"]
+    from test_r184_protocol_v3 import ACCOUNT, ENV
+    stored = {"kind": "bill", "key": "other:r1", "request_id": "other", "accountFp": ACCOUNT, "env": ENV,
+              "endpoint_id": "fal-ai/other", "cost_estimate_nano_usd": 1}
+    w.publish(stored)
+    incomplete = {"kind": "tag", "key": f"{token}:{b}", "token": token, "request_id": b,
+                  "accountFp": stored["accountFp"], "env": stored["env"], "endpoint_id": "wan/v2.6/text-to-video",
+                  "readComplete": False, "timestamp": w.clock().isoformat()}
+    out = w.ledger.publish_evidence(w.collector, epoch=w.epoch, claim=w.claim,
+                                    rows=[incomplete, dict(stored, cost_estimate_nano_usd=2)])   # unrelated collision
+    assert out["recorded"] == 0 and out["faults"] == ["ev:bill:other:r1"]
+    assert w.row("tagamb:" + token)["requestId"] == b
+    w.ledger.cancel(w.api, approval_id="a1")
+    with pytest.raises(LedgerRefused) as e:
+        w.ledger.release_fence(w.settle)
+    assert str(e.value) == "fence_not_releasable"
