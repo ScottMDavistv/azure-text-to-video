@@ -886,7 +886,7 @@ def test_re_review_5_a_buffered_tick_read_before_the_close_cannot_open_the_fence
     assert w.ledger.release_fence(w.settle) == {"released": True}
 
 
-@pytest.mark.parametrize("newer", ["unread", "started_not_finished"])
+@pytest.mark.parametrize("newer", ["unread", "started_not_finished", "claimed_nothing_landed"])
 def test_re_review_5_a_newer_failed_or_unfinished_tick_holds_the_fence(w, newer):
     w.approve("a1", w.shots(1))
     worker = w.worker()
@@ -895,8 +895,10 @@ def test_re_review_5_a_newer_failed_or_unfinished_tick_holds_the_fence(w, newer)
     w.collector_tick()                                           # an eligible tick ...
     if newer == "unread":
         w.collector_tick(tags_read=False)                        # ... then a newer one that could not read tags
-    else:
+    elif newer == "started_not_finished":
         w.ledger.collector_claim(w.collector, expected=w.claim)                  # a newer run started
         w.observe(w.current_balance())                           # its first batch landed; later ones never did
+    else:
+        w.ledger.collector_claim(w.collector, expected=w.claim)  # a newer run took its claim; no batch landed
     with pytest.raises(LedgerRefused):
         w.ledger.release_fence(w.settle)
