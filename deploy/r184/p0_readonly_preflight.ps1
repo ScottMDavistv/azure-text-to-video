@@ -30,10 +30,20 @@ $WriterApp  = 'vr-ledger-writer'
 
 function Read-Az([string[]]$AzArgs) {
     # One read. Returns parsed JSON, or an object recording the error text (never a secret value).
-    $out = & az @AzArgs --output json 2>&1
-    if ($LASTEXITCODE -ne 0) { return [pscustomobject]@{ error = (($out | Out-String).Trim()) } }
-    if (-not $out) { return $null }
-    return ($out | Out-String | ConvertFrom-Json)
+    # stdout (the JSON) and stderr (warnings, errors) are kept apart; warnings never break parsing.
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try {
+        $out = & az @AzArgs --output json --only-show-errors 2>$errFile
+        $code = $LASTEXITCODE
+        $err = (Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue)
+    } finally {
+        Remove-Item -Path $errFile -ErrorAction SilentlyContinue
+    }
+    if ($code -ne 0) { return [pscustomobject]@{ error = ("exit $code; " + ($err | Out-String).Trim()) } }
+    $text = ($out | Out-String).Trim()
+    if (-not $text) { return $null }
+    try { return ($text | ConvertFrom-Json) }
+    catch { return [pscustomobject]@{ error = 'unparseable output: ' + $text.Substring(0, [Math]::Min(200, $text.Length)) } }
 }
 
 $r = [ordered]@{}
