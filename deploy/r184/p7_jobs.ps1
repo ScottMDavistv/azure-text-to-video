@@ -6,9 +6,11 @@ Everything printed is also written to r184-p7-log-<utc>.txt in this folder (Clau
 
 PHASE 1 - CHECKS (read-only, always runs):
   - subscription, signed-in owner, the P5b and P6c receipts (SHA-256), the writer app Healthy;
-  - reads the LIVE 5.2.2 settings it reuses: the quote table (API V52_LONG_VIDEO_LEDGER_TABLE), the
-    storage account (API AZURE_STORAGE_ACCOUNT), the four quote-policy limits (API V50_LONG_VIDEO_MAX_*),
-    the archive container (5.2.2 assembly job V50_LONG_VIDEO_CONTAINER) and the 5.2.2 settlement identity;
+  - reads the LIVE 5.2.2 settings it reuses (from the three 5.2.2 jobs; the closed API carries none):
+    the quote table (V52_LONG_VIDEO_LEDGER_TABLE, must be LvLedgerS522 for the rehearsal), the storage
+    account, the archive container (V50_LONG_VIDEO_CONTAINER) and the 5.2.2 settlement identity;
+  - quote-policy limits are Scott's 12-19 choice (no live resource carries them; P9's API must match):
+    120 s total, 12 shots, concurrency 1, 1200 cents;
   - finds the existing no-delete Blob writer custom role and checks its actions (read + write, no delete);
   - checks the four jobs do not exist yet; builds the four job definitions and saves them as files.
   Then it PAUSES. Send Claude the word "ready"; after Claude has read the log, type APPLY to continue
@@ -63,7 +65,9 @@ $Ids = [ordered]@{
     adopter   = @{ name = 'id-vr-prod-lv-adopter';       clientId = '1dcba9f4-416b-4229-be7b-f3831791233f' }
 }
 $Versions = @{ billing = '16ab6167a64645f28a0c0d98bb09bcd7'; requests = '3fde559579374871859666a57933a84a'; adopter = 'b3519687e28e410bb34a822332d74350' }
-$Policy  = @('V50_LONG_VIDEO_MAX_TOTAL_SECONDS', 'V50_LONG_VIDEO_MAX_SHOTS', 'V50_LONG_VIDEO_MAX_CONCURRENCY', 'V50_LONG_VIDEO_MAX_CENTS')
+$Policy  = [ordered]@{ V50_LONG_VIDEO_MAX_TOTAL_SECONDS = '120'; V50_LONG_VIDEO_MAX_SHOTS = '12'
+                       V50_LONG_VIDEO_MAX_CONCURRENCY = '1'; V50_LONG_VIDEO_MAX_CENTS = '1200' }      # Scott 12-19
+$QuoteTableExpected = 'LvLedgerS522'                                                                # rehearsal (Scott 12-19)
 
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p7-log-$Stamp.txt"
@@ -124,17 +128,20 @@ $WriterUrl = "https://$($writer.fqdn)"
 
 # live 5.2.2 values
 $apiEnv = @(Az-Json @('containerapp', 'show', '-g', $Rt, '-n', $Api, '--query', 'properties.template.containers[0].env'))
-$quoteTable = EnvOf $apiEnv 'V52_LONG_VIDEO_LEDGER_TABLE'
 $storage = EnvOf $apiEnv 'AZURE_STORAGE_ACCOUNT'
-$policyVals = [ordered]@{}; foreach ($p in $Policy) { $policyVals[$p] = EnvOf $apiEnv $p }
-$asmEnv = @(Az-Json @('containerapp', 'job', 'show', '-g', $Rt, '-n', $Asm, '--query', 'properties.template.containers[0].env'))
-$container = EnvOf $asmEnv 'V50_LONG_VIDEO_CONTAINER'
-$asmStorage = EnvOf $asmEnv 'AZURE_STORAGE_ACCOUNT'
+$seen = [ordered]@{}
+foreach ($jn in @('job-v501-prod-render', $Settle522, $Asm)) {
+    $je = @(Az-Json @('containerapp', 'job', 'show', '-g', $Rt, '-n', $jn, '--query', 'properties.template.containers[0].env'))
+    $seen[$jn] = [ordered]@{ table = (EnvOf $je 'V52_LONG_VIDEO_LEDGER_TABLE'); container = (EnvOf $je 'V50_LONG_VIDEO_CONTAINER'); storage = (EnvOf $je 'AZURE_STORAGE_ACCOUNT') }
+    Say "live $jn : quote table=$($seen[$jn].table) container=$($seen[$jn].container) storage=$($seen[$jn].storage)"
+}
+$quoteTable = $seen[$Asm].table; $container = $seen[$Asm].container
+$policyVals = $Policy
 $settleId = Az-Json @('containerapp', 'job', 'show', '-g', $Rt, '-n', $Settle522, '--query', 'identity.userAssignedIdentities.*.clientId | [0]')
-Say "live API: quote table=$quoteTable storage=$storage policy=$(($policyVals.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
-Say "live 5.2.2 assembly: container=$container storage=$asmStorage; 5.2.2 settlement identity clientId=$settleId"
-if (-not $quoteTable -or -not $storage -or -not $container -or $asmStorage -ne $storage) { Stop-Here 'a live 5.2.2 value is missing or the two storage accounts differ' }
-if (@($policyVals.Values | Where-Object { -not $_ }).Count -gt 0) { Stop-Here 'a quote-policy limit is missing on the live API' }
+Say "live API storage=$storage; 5.2.2 settlement identity clientId=$settleId"
+Say "quote policy (Scott 12-19): $(($policyVals.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }) -join ' ')"
+if ($quoteTable -ne $QuoteTableExpected -or -not $storage -or -not $container) { Stop-Here "the 5.2.2 quote table is not $QuoteTableExpected, or a value is missing" }
+foreach ($v in $seen.Values) { if ($v.table -ne $quoteTable -or $v.container -ne $container -or $v.storage -ne $storage) { Stop-Here 'the three 5.2.2 jobs and the API disagree on table, container or storage' } }
 if ($settleId -notmatch '^[0-9a-f-]{36}$' -or $settleId -in @($Ids.Values | ForEach-Object { $_.clientId })) { Stop-Here 'unexpected 5.2.2 settlement identity' }
 
 $stId = Az-Json @('storage', 'account', 'show', '-g', $RgData, '-n', $storage, '--query', 'id')
@@ -201,7 +208,7 @@ $jobs = [ordered]@{
                 @{ name = 'LV_ARCHIVE_STORAGE_ACCOUNT'; value = $storage }, @{ name = 'LV_ARCHIVE_CONTAINER'; value = $container },
                 @{ name = 'STUDIO_FAL_ADOPTER_SECRET_VERSION'; value = $Versions.adopter }) }
 }
-foreach ($p in $Policy) { $jobs['adopter'].env += @{ name = $p; value = [string]$policyVals[$p] } }
+foreach ($p in $Policy.Keys) { $jobs['adopter'].env += @{ name = $p; value = [string]$Policy[$p] } }
 
 $defs = [ordered]@{}
 foreach ($k in $jobs.Keys) {
