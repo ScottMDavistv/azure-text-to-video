@@ -220,3 +220,42 @@ def test_the_writer_refuses_a_quote_expiry_later_than_the_send_cutoff_or_missing
                                     shots=shots, fresh_render=(), quote_digest=QUOTE, endpoint=ENDPOINT,
                                     quote_expires_at=bad)
         assert str(e.value) == "invalid_request"
+
+
+@pytest.mark.parametrize("slow_key", ["approval:", "account"])
+def test_a_slow_read_inside_the_writer_cannot_admit_an_expired_quote(w, monkeypatch, slow_key):
+    """12-19 image-prep re-review H1: the quote has 1 s left when the writer starts; a writer-side
+    read then takes 2 s. The writer rechecks right before its one batch: nothing is created."""
+    q = Quote("9f1c2d3e-0000-4000-8000-000000000005", "p1", H("q5"), "", (Shot("a", 15),),
+              w.clock() + timedelta(seconds=1))
+    api = Api(w)
+    pv = st.preview(api, q, w.clock())
+    real_get, slowed = w.ledger._get, []
+
+    def slow_get(key, *a, **k):
+        if key.startswith(slow_key) and not slowed and api.calls:
+            slowed.append(key)
+            w.clock.step(seconds=2)
+        return real_get(key, *a, **k)
+    monkeypatch.setattr(w.ledger, "_get", slow_get)
+    with pytest.raises(st.StudioHeld) as e:
+        st.approve(PayloadRows(Rows(), clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                   owner_token="tok")
+    monkeypatch.setattr(w.ledger, "_get", real_get)
+    assert slowed and str(e.value) == "quote_expired"
+    assert w.ledger._get("approval:" + q.quote_id) is None and w.ledger._get(f"item:{q.quote_id}:000") is None
+    assert api.read("fence").result is None
+
+
+def test_an_exact_committed_replay_still_returns_its_receipt_after_expiry(w):
+    q = Quote("9f1c2d3e-0000-4000-8000-000000000006", "p1", H("q6"), "", (Shot("a", 15),),
+              w.clock() + timedelta(seconds=5))
+    api = Api(w, lose={"approve"})                                    # committed, outcome lost
+    pv = st.preview(api, q, w.clock())
+    assert st.approve(PayloadRows(Rows(), clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                      owner_token="tok")["state"] == "approved"
+    w.clock.step(seconds=30)
+    api2 = Api(w)
+    out = st.approve(PayloadRows(Rows(), clock=w.clock), api2, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                     owner_token="tok")
+    assert out["state"] == "approved"

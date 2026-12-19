@@ -1136,6 +1136,13 @@ class Ledger:
         changes = dict(folded, exposureNano=str(_n(cur["exposureNano"]) + total))
         if pilot:
             changes["lvFence"] = json.dumps({"approvalId": approval_id, "since": _iso(self.clock())})
+        # 12-19 image-prep re-review H1: the reads above can be slow. Recheck both deadlines after the
+        # last read, immediately before the one batch is submitted (exact replay already returned).
+        now = self.clock()
+        if _utc(cutoff) <= now:
+            raise LedgerRefused("cutoff_passed")
+        if pilot and _utc(quote_expires_at) <= now:
+            raise LedgerRefused("quote_expired")
         self._finish(acct, ops, **changes)
         return result
 
