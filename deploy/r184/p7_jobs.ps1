@@ -152,8 +152,9 @@ foreach ($s in @($tableScope, $blobScope)) {
     if (Failed $x) { Stop-Here "not found: $s" }
 }
 Say "quote table and archive container exist"
+# Filter in PowerShell: a JMESPath filter with parentheses breaks az.cmd's argument parsing on Windows.
 $blobRoles = @(Az-Json @('role', 'definition', 'list', '--custom-role-only', 'true', '--scope', $stId, '--query',
-    "[?contains(roleName,'Blob')].{name:roleName,id:id,data:permissions[0].dataActions,notData:permissions[0].notDataActions}"))
+    '[].{name:roleName,id:id,data:permissions[0].dataActions}') | Where-Object { $_ -and $_.name -like '*Blob*' })
 $blobRole = $null
 foreach ($br in $blobRoles) {
     $data = @($br.data)
