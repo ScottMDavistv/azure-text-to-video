@@ -119,7 +119,7 @@ foreach ($name in $plan.Keys) {
 if ($apiState -eq 'update') {
     if ($apiHave[0].roleDefinitionId -ne $RoleDefId) { throw "HOLD: the API grant's role definition differs. Nothing more changed." }
     Put-Assignment $apiHave[0].name $apiPid $newCond | Out-Null                    # same assignment, condition replaced
-    Write-Host "updated $ApiIdentity: + $ApiRepo"
+    Write-Host "updated ${ApiIdentity}: + ${ApiRepo}"
 }
 
 # ---- read-back and receipt -------------------------------------------------------------------------
