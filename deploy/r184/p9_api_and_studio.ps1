@@ -23,8 +23,10 @@ PHASE 2 - APPLY (stops at the first failure; registry bypass ALWAYS restored):
   B. import into Production by digest (bypass only for the import, then None, read back);
   C. API: new revision 'r184-300bdc7' at 0% traffic with the settings below; wait for Healthy;
   D. one check-only probe (collector job, command override, no secrets) calls the NEW revision only:
-     GET /health must be 200, and POST .../ledger-preview with no sign-in must NOT be 404 or 503
-     (proves ledger mode is on and the quote scope is admitted; nothing is written);
+     no redirects followed; GET /health = 200; unsigned POST .../ledger-preview = 401 identity_required
+     (ledger mode on, quote scope admitted); unsigned POST .../jobs = 503 studio_intake_paused (all other
+     writes still closed). Nothing is written. The staged revision's settings (pinned writer URL and
+     audience, inventory digest, intake, identity, no forbidden settings) are read back before the probe;
   E. traffic 100% to the new revision (old revision kept for rollback at 0%);
   F. Studio -> new image + STUDIO_ENABLE_R184_LEDGER=true; wait for Healthy; served page hash checked.
 Writes r184-p9-log-<utc>.txt and r184-p9-receipt-<utc>.json (+ .sha256). Rollback commands are logged.
@@ -57,6 +59,10 @@ $StudioUrl = 'https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.
 $LaneJob = 'job-r184-lane-long'; $ProbeJob = 'job-r184-collector'
 $InventoryDigest = '837e2baf72387cbe7a0305de0d0fa07175fdf5042efd6988b9e2e26c2ef274f5'
 $Storage = 'stvrprod41fbffdc'
+# ChatGPT P9 High 1: the owner token's destination is pinned, not only copied (approved P6c writer).
+$WriterApp = 'ca-vr-prod-ledger-writer'
+$WriterUrl = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
+$WriterAudience = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'
 $CopyFromLane = @('LEDGER_WRITER_URL', 'LEDGER_WRITER_AUDIENCE', 'LEDGER_ACCOUNT_FP', 'LEDGER_ENVIRONMENT',
                   'LEDGER_INVENTORY_JSON', 'LEDGER_INVENTORY_DIGEST', 'LEDGER_PROTOCOL')
 $ApiAdd = [ordered]@{
@@ -136,21 +142,34 @@ function Wait-Revision($app, $rev) {
 
 $probe = @'
 import json, sys, urllib.request, urllib.error
+# ChatGPT P9 High 2: no redirects, exact statuses AND exact machine-readable codes.
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+opener = urllib.request.build_opener(NoRedirect)
 base = sys.argv[1].rstrip("/")
-out = {}
+P, Q = "00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"
 def call(method, path):
     req = urllib.request.Request(base + path, method=method, data=(b"" if method == "POST" else None),
                                  headers={"Content-Length": "0"} if method == "POST" else {})
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return r.status
+        with opener.open(req, timeout=20) as r:
+            status, raw = r.status, r.read(4096)
     except urllib.error.HTTPError as e:
-        return e.code
+        status, raw = e.code, e.read(4096)
     except Exception as e:
-        return type(e).__name__
-out["health"] = call("GET", "/health")
-out["preview_unsigned"] = call("POST", "/projects/00000000-0000-4000-8000-000000000001/long-video/quotes/00000000-0000-4000-8000-000000000002/ledger-preview")
-out["pass"] = out["health"] == 200 and out["preview_unsigned"] not in (404, 503) and isinstance(out["preview_unsigned"], int)
+        return [type(e).__name__, None]
+    try:
+        doc = json.loads(raw)
+    except Exception:
+        doc = None
+    code = doc.get("detail", {}).get("code") if isinstance(doc, dict) and isinstance(doc.get("detail"), dict) else None
+    return [status, code]
+out = {"health": call("GET", "/health"),
+       "preview_unsigned": call("POST", f"/projects/{P}/long-video/quotes/{Q}/ledger-preview"),
+       "job_create_unsigned": call("POST", f"/projects/{P}/jobs")}
+out["pass"] = (out["health"][0] == 200 and out["preview_unsigned"] == [401, "identity_required"]
+               and out["job_create_unsigned"] == [503, "studio_intake_paused"])
 print("R184P9PROBE " + json.dumps(out, sort_keys=True))
 sys.exit(0 if out["pass"] else 1)
 '@
@@ -205,6 +224,11 @@ $laneEnv = EnvMap $lane
 $ledger = [ordered]@{}
 foreach ($n in $CopyFromLane) { $v = EnvVal $laneEnv $n; if (-not $v) { Stop-Here "$LaneJob has no $n" }; $ledger[$n] = $v }
 if ($ledger.LEDGER_INVENTORY_DIGEST -ne $InventoryDigest) { Stop-Here 'inventory digest differs from the rehearsal inventory' }
+if ($ledger.LEDGER_WRITER_URL -cne $WriterUrl) { Stop-Here "lane writer URL '$($ledger.LEDGER_WRITER_URL)' is not the pinned writer $WriterUrl" }
+if ($ledger.LEDGER_WRITER_AUDIENCE -cne $WriterAudience) { Stop-Here 'lane writer audience is not the pinned audience' }
+$wfq = Az-Json @('containerapp', 'show', '-g', $Rt, '-n', $WriterApp, '--query', '{fqdn:properties.configuration.ingress.fqdn,external:properties.configuration.ingress.external}')
+if ("https://$($wfq.fqdn)" -cne $WriterUrl -or $wfq.external -ne $false) { Stop-Here "writer app ingress is $($wfq.fqdn) external=$($wfq.external), not the pinned internal writer" }
+Say "writer pinned: $WriterUrl (matches $WriterApp internal ingress)"
 $invHash = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes($ledger.LEDGER_INVENTORY_JSON))).Replace('-', '').ToLower()
 Say "ledger: writer $($ledger.LEDGER_WRITER_URL), audience $($ledger.LEDGER_WRITER_AUDIENCE), account $($ledger.LEDGER_ACCOUNT_FP), env $($ledger.LEDGER_ENVIRONMENT), protocol $($ledger.LEDGER_PROTOCOL)"
 Say "ledger: inventory digest $($ledger.LEDGER_INVENTORY_DIGEST) (JSON text sha256 $invHash, for the receipt)"
@@ -321,7 +345,16 @@ $t2 = @($api2.properties.configuration.ingress.traffic | Where-Object { $_.weigh
 Say "API traffic now: $(($t2 | ForEach-Object { "$($_.revisionName)=$($_.weight)" }) -join ', ')"
 if ($t2.Count -ne 1 -or $t2[0].revisionName -ne $ApiLive) { Stop-Here "API traffic moved unexpectedly. ROLLBACK: az containerapp ingress traffic set -g $Rt -n $ApiApp --revision-weight $ApiLive=100" }
 if (-not $st -or $st.health -ne 'Healthy') { Stop-Here "$ApiNew is not Healthy (it has 0% traffic; live API unchanged)" }
-$receipt.apiRevision = [ordered]@{ name = $ApiNew; image = $ApiImage; state = $st; settingsAdded = $ApiAdd; ledgerFromLane = @($ledger.Keys) }
+# ChatGPT P9 High 1: read the STAGED revision back before any traffic moves.
+$rv = Az-Json @('containerapp', 'revision', 'show', '-g', $Rt, '-n', $ApiApp, '--revision', $ApiNew, '--query', 'properties.template.containers[0]')
+$rvEnv = EnvMap $rv.env
+$want = [ordered]@{ LEDGER_WRITER_URL = $WriterUrl; LEDGER_WRITER_AUDIENCE = $WriterAudience; LEDGER_INVENTORY_DIGEST = $InventoryDigest
+                    R184_LONG_VIDEO_MODE = '1'; STUDIO_INTAKE_PAUSED = 'true'; STUDIO_INTAKE_SCOPES = 'long-video-quotes'; AZURE_CLIENT_ID = $ApiClientId }
+$diff = @($want.Keys | Where-Object { (EnvVal $rvEnv $_) -cne $want[$_] })
+$forb = @($ApiForbidden | Where-Object { $rvEnv.Contains($_) })
+Say "staged revision readback: image ok=$($rv.image -eq $ApiImage); differing=$($diff -join ',') forbidden=$($forb -join ',')"
+if ($rv.image -ne $ApiImage -or $diff.Count -ne 0 -or $forb.Count -ne 0) { Stop-Here "staged revision settings differ (0% traffic; live API unchanged)" }
+$receipt.apiRevision = [ordered]@{ name = $ApiNew; image = $ApiImage; state = $st; settingsAdded = $ApiAdd; ledgerFromLane = @($ledger.Keys); pinnedWriter = $WriterUrl }
 
 # D. probe the new revision only
 $fqdn = (Az-Json @('containerapp', 'revision', 'show', '-g', $Rt, '-n', $ApiApp, '--revision', $ApiNew, '--query', 'properties.fqdn'))
