@@ -117,6 +117,51 @@ export function readQuoteReservation(value, projectId, quote) {
   }
 }
 
+// ============================================================================ R184 (protocol v3) ledger
+const LEDGER_CUTOFF = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?\+00:00$/
+const NANO = /^[1-9]\d{0,20}$/
+
+// The gateway's summary of the ledger preview. ``confirm`` and ``cutoff`` go back unchanged with the
+// owner token; the rest is what the owner reads before confirming.
+export function readLedgerPreview(value, projectId, quote) {
+  const shapes = value?.shapes
+  if (!projectIdValid(projectId) || !projectIdValid(quote?.id) || value?.project_id !== projectId ||
+      value.quote_id !== quote.id || value.quote_digest !== quote.digest ||
+      typeof value.confirm !== 'string' || !QUOTE_DIGEST.test(value.confirm) ||
+      typeof value.cutoff !== 'string' || !LEDGER_CUTOFF.test(value.cutoff) ||
+      typeof value.max_charge_nano !== 'string' || !NANO.test(value.max_charge_nano) ||
+      value.shot_count !== quote.shots.length || value.shot_seconds !== quote.duration_s ||
+      typeof value.endpoint !== 'string' || typeof shapes !== 'object' || shapes === null || Array.isArray(shapes) ||
+      !Object.values(shapes).every(wholeCount)) {
+    throw new Error('The ledger preview did not match this quote. Nothing was approved.')
+  }
+  return {
+    confirm: value.confirm, cutoff: value.cutoff, endpoint: value.endpoint,
+    // Display only: nano-USD as a whole-cent ceiling (rounded up).
+    maxChargeCents: Number((BigInt(value.max_charge_nano) + 9999999n) / 10000000n),
+    shotCount: value.shot_count, shotSeconds: value.shot_seconds,
+  }
+}
+
+export function readLedgerApproval(value, projectId, quote) {
+  if (value?.project_id !== projectId || value.approval_id !== quote?.id ||
+      !['approved', 'approval_pending_confirmation'].includes(value.state) || Object.keys(value).length !== 3) {
+    throw new Error('The ledger approval was not confirmed. Check the quote before taking another action.')
+  }
+  return value.state
+}
+
+// The ledger cancel answer, mapped onto the stop wording. A finished plan has nothing to stop.
+export function readLedgerCancellation(value, projectId, quoteId) {
+  const map = { cancelled: 'cancellation_requested', cancel_pending_confirmation: 'ledger_stop_pending',
+                complete: 'ledger_finished', reconciled: 'ledger_finished' }
+  if (value?.project_id !== projectId || value.approval_id !== quoteId || !Object.hasOwn(map, value.state) ||
+      Object.keys(value).length !== 3) {
+    throw new Error('The stop was not confirmed. Check the plan before taking another action.')
+  }
+  return { state: map[value.state], released_cents: null }
+}
+
 const CANCEL_STATES = new Set(['cancellation_requested', 'cancelled'])
 const wholeCount = n => Number.isSafeInteger(n) && n >= 0
 
@@ -142,6 +187,12 @@ export function readQuoteCancellation(value, projectId, quoteId, { status = fals
 // cancellation before its last checks, so a shot that already passed that read
 // may still be submitted; any charge comes from settlement, not from Studio.
 export function stopNotice(result) {
+  if (result.state === 'ledger_finished') {
+    return 'This plan had already finished in the ledger, so there was nothing left to stop.'
+  }
+  if (result.state === 'ledger_stop_pending') {
+    return 'The stop was sent but the ledger has not confirmed it yet. Pressing Stop rendering again is safe.'
+  }
   if (result.state === 'not_cancelled') {
     return 'No stop is recorded for this plan as of this check. If you pressed Stop earlier and it was not confirmed, it may still take effect; pressing Stop rendering again is safe.'
   }

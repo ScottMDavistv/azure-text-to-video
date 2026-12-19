@@ -1,5 +1,6 @@
 import { readStudioBilling } from './studioSpending.mjs'
-import { makePreviewPlan, readBoundQuote, readDraftPreview, readQuoteCancellation, readQuoteReservation } from './longVideoDraft.mjs'
+import { makePreviewPlan, readBoundQuote, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
+  readQuoteCancellation, readQuoteReservation } from './longVideoDraft.mjs'
 
 // Entra-backed video API client. No token persistence or service credentials.
 // Caller must acquire a fresh delegated token for each request.
@@ -179,7 +180,12 @@ export function duplicateOverrideOffered(pageOrigin, durableStudioOrigin, studio
 // Release 5.2.2: the most a long-video download may be (the gateway enforces the same).
 export const LONG_VIDEO_MAX_BYTES = 512 * 1024 * 1024
 
-export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false }) {
+// R184 (protocol v3): the one extra header Studio may send, only on the ledger approve.
+const OWNER_TOKEN = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/
+
+export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false,
+  r184Ledger = false, ownerTokenProvider } = {}) {
+  if (r184Ledger && typeof ownerTokenProvider !== 'function') throw new Error('Owner token provider required')
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 120000) {
     throw new Error('Request deadline must be between 1 and 120000 milliseconds')
   }
@@ -197,7 +203,10 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     origin = url.origin
   }
-  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, videoLimit = 0, onDispatch, interactive = true } = {}) {
+  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken } = {}) {
+    if (ownerToken !== undefined && (typeof ownerToken !== 'string' || ownerToken.length > 8192 || !OWNER_TOKEN.test(ownerToken))) {
+      throw new VideoApiError(401, 'Owner sign-in for the ledger is required.')
+    }
     const token = await tokenProvider(interactive)
     if (typeof token !== 'string' || !token.trim()) {
       throw new VideoApiError(401, 'Microsoft API permission is required.')
@@ -210,6 +219,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       headers: {
         Authorization: 'Bearer ' + token,
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(ownerToken === undefined ? {} : { 'X-Ledger-Owner-Token': ownerToken }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
@@ -433,7 +443,36 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       })
       return readBoundQuote(data, id, body)
     },
+    // R184: the ledger's preview of exactly what an approval would hold, for the owner to read.
+    async longVideoLedgerPreview(projectId, quote, signal) {
+      if (!r184Ledger) throw new Error('The capacity ledger is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const quoteId = validateProjectId(quote.id)
+      const data = await request('/projects/' + id + '/long-video/quotes/' + quoteId + '/ledger-preview', {
+        method: 'POST', signal, interactive: false,
+      })
+      return readLedgerPreview(data, id, quote)
+    },
+    // R184: approve exactly the previewed hold. The owner token is asked for here (popup if
+    // needed) and sent once, on this request only. Returns the ledger state.
+    async longVideoLedgerApprove(projectId, quote, preview, signal) {
+      if (!r184Ledger) throw new Error('The capacity ledger is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const quoteId = validateProjectId(quote.id)
+      if (typeof quote.digest !== 'string' || !/^[0-9a-f]{64}$/.test(quote.digest) || quote.expires <= Date.now() ||
+          !/^[0-9a-f]{64}$/.test(preview?.confirm ?? '') || typeof preview.cutoff !== 'string') {
+        throw new Error('Request a fresh quote and preview before approving.')
+      }
+      const ownerToken = await ownerTokenProvider(true)
+      if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+      const data = await request('/projects/' + id + '/long-video/quotes/' + quoteId + '/approve', {
+        method: 'POST', body: { quote_digest: quote.digest, confirm: preview.confirm, cutoff: preview.cutoff },
+        signal, interactive: false, ownerToken,
+      })
+      return readLedgerApproval(data, id, quote)
+    },
     async longVideoApprove(projectId, quote, signal) {
+      if (r184Ledger) throw new Error('Approve through the ledger preview.')
       const id = validateProjectId(projectId)
       const quoteId = validateProjectId(quote.id)
       if (typeof quote.digest !== 'string' || !/^[0-9a-f]{64}$/.test(quote.digest) || quote.expires <= Date.now()) {
@@ -451,7 +490,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const data = await request('/projects/' + id + '/long-video/quotes/' + quote + '/cancel', {
         method: 'POST', signal, interactive: false,
       })
-      return readQuoteCancellation(data, id, quote)
+      return r184Ledger ? readLedgerCancellation(data, id, quote) : readQuoteCancellation(data, id, quote)
     },
     // Release 5.2.2: the owner's private download of a published long video.
     // Read-only; the API checks ownership and the verified publication receipt.

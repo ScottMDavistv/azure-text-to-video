@@ -152,5 +152,25 @@ export function createEntraAuth(options: EntraAuthOptions) {
     }
   }
 
-  return { isAuthConfigured, initializeAuth, getSignedInAccount, signIn, signOut, acquireApiToken }
+  // R184: a token for another resource (the ledger writer's Ledger.Owner scope). Same rules: the
+  // signed-in account only, silent first, popup only on interaction-required, never a redirect.
+  async function acquireScopedToken(scopes: string[], interactive = true): Promise<AuthenticationResult> {
+    if (!Array.isArray(scopes) || scopes.length !== 1 || typeof scopes[0] !== 'string' || !scopes[0]) {
+      throw new Error('One scope is required')
+    }
+    const auth = await initializeAuth()
+    const account = await getSignedInAccount()
+    if (!account) throw new Error('Sign in with Microsoft before requesting API permission')
+    try {
+      return await auth.acquireTokenSilent({ account, scopes })
+    } catch (error) {
+      if (options.isInteractionRequired(error)) {
+        if (!interactive) throw error
+        return await auth.acquireTokenPopup({ account, scopes })
+      }
+      throw error
+    }
+  }
+
+  return { isAuthConfigured, initializeAuth, getSignedInAccount, signIn, signOut, acquireApiToken, acquireScopedToken }
 }

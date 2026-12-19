@@ -1,5 +1,5 @@
 import type { StudioBilling } from './studioSpending.mjs'
-import type { BoundQuote, DraftPlan, DraftPreview, QuoteCancellation } from './longVideoDraft.mjs'
+import type { BoundQuote, DraftPlan, DraftPreview, LedgerPreview, QuoteCancellation } from './longVideoDraft.mjs'
 
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; constructor(status: number, message: string) }
 export const PAID_ONE_CLIP_PROFILE: "wan26-single-5s-720p-v1"
@@ -42,12 +42,16 @@ export function createVideoApi(options: {
   fetcher?: typeof fetch
   requestTimeoutMs?: number
   studioOneClip?: boolean
+  r184Ledger?: boolean
+  ownerTokenProvider?: (interactive?: boolean) => Promise<string>
 }): {
   myProjects(signal?: AbortSignal, interactive?: boolean): Promise<StudioProject[]>
   studioBilling(projectId: string, environment: string, signal?: AbortSignal): Promise<StudioBilling>
   longVideoPreview(projectId: string, plan: DraftPlan, signal?: AbortSignal): Promise<DraftPreview>
   longVideoMint(projectId: string, plan: DraftPlan, signal?: AbortSignal): Promise<BoundQuote>
   longVideoApprove(projectId: string, quote: BoundQuote, signal?: AbortSignal): Promise<void>
+  longVideoLedgerPreview(projectId: string, quote: BoundQuote, signal?: AbortSignal): Promise<LedgerPreview>
+  longVideoLedgerApprove(projectId: string, quote: BoundQuote, preview: LedgerPreview, signal?: AbortSignal): Promise<'approved' | 'approval_pending_confirmation'>
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoStopStatus(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoExport(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Blob>

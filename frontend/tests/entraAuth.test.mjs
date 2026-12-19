@@ -301,3 +301,20 @@ test('the Production owner Studio entry redirects to exactly its own origin', ()
   assert.equal(config.auth.postLogoutRedirectUri, origin)
   assert.deepEqual(config.cache, { cacheLocation: 'memoryStorage', storeAuthStateInCookie: false })
 })
+
+// R184: the Ledger.Owner token uses the same account, silent first, popup only on consent.
+test('a scoped ledger-owner token is silent first and never redirects', async () => {
+  const LEDGER = ['api://b84822b9-6591-453f-ab57-3732c37f0af0/Ledger.Owner']
+  const client = mockMsal({ accounts: [ACCOUNT] })
+  const { auth } = setup({ clients: [client] })
+  assert.equal((await auth.acquireScopedToken(LEDGER)).accessToken, 'silent-token')
+  assert.deepEqual(client.calls.find(([n]) => n === 'acquireTokenSilent')[1], { account: ACCOUNT, scopes: LEDGER })
+  const consent = mockMsal({ accounts: [ACCOUNT], acquireTokenSilent: async () => { throw new InteractionRequired('consent_required') } })
+  const second = setup({ clients: [consent] }).auth
+  await assert.rejects(second.acquireScopedToken(LEDGER, false), InteractionRequired)
+  assert.equal((await second.acquireScopedToken(LEDGER)).accessToken, 'consented-token')
+  assert.deepEqual(consent.calls.find(([n]) => n === 'acquireTokenPopup')[1], { account: ACCOUNT, scopes: LEDGER })
+  assert.ok(!names(consent).some((n) => /Redirect/.test(n)))
+  await assert.rejects(second.acquireScopedToken([]), /One scope/)
+  await assert.rejects(second.acquireScopedToken([...LEDGER, ...SCOPES]), /One scope/)
+})

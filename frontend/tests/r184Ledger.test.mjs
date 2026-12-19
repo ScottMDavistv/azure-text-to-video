@@ -1,0 +1,84 @@
+// R184 (protocol v3): Studio's ledger preview, owner-token approve and ledger cancel.
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { createVideoApi } from '../src/secureJourney.mjs'
+import { readLedgerPreview, readLedgerApproval, readLedgerCancellation, stopNotice } from '../src/longVideoDraft.mjs'
+
+const PROJECT = '2f5544c3-264e-42d4-8efc-89dd73a22f16'
+const QUOTE_ID = '11111111-2222-4333-8444-555555555555'
+const QD = 'a'.repeat(64)
+const CONFIRM = 'c'.repeat(64)
+const CUTOFF = '2026-12-20T04:00:00.123456+00:00'
+const OWNER = 'eyJhbGciOiJSUzI1NiJ9.eyJzY3AiOiJMZWRnZXIuT3duZXIifQ.c2lnbmF0dXJlLWJ5dGVz'
+const quote = () => ({ id: QUOTE_ID, digest: QD, expires: Date.now() + 600000, model_id: 'wan26-720p',
+  duration_s: 30, estimated_cents: 150, shots: [{ position: 1, duration_s: 15 }, { position: 2, duration_s: 15 }] })
+const SUMMARY = { quote_id: QUOTE_ID, project_id: PROJECT, confirm: CONFIRM, cutoff: CUTOFF, quote_digest: QD,
+  endpoint: 'wan/v2.6/text-to-video', quote_expires_at: '2026-12-19T22:10:00+00:00', max_charge_nano: '1500000001',
+  shot_count: 2, shot_seconds: 30, shapes: { 'wan26-720p-15s': 2 } }
+const json = (status, doc) => new Response(JSON.stringify(doc), { status, headers: { 'content-type': 'application/json' } })
+
+function api(answers, { r184Ledger = true, owner = async () => OWNER } = {}) {
+  const calls = []
+  const client = createVideoApi({ tokenProvider: async () => 'api-token', r184Ledger, ownerTokenProvider: owner,
+    fetcher: async (url, init) => { calls.push([url, init]); return answers.shift() } })
+  return { client, calls }
+}
+
+test('the preview summary is read strictly and the charge ceiling rounds up to whole cents', () => {
+  const p = readLedgerPreview(SUMMARY, PROJECT, quote())
+  assert.deepEqual(p, { confirm: CONFIRM, cutoff: CUTOFF, endpoint: 'wan/v2.6/text-to-video', maxChargeCents: 151, shotCount: 2, shotSeconds: 30 })
+  for (const bad of [{ ...SUMMARY, quote_digest: 'b'.repeat(64) }, { ...SUMMARY, project_id: QUOTE_ID },
+    { ...SUMMARY, cutoff: '2026-12-20T04:00:00Z' }, { ...SUMMARY, max_charge_nano: '0' }, { ...SUMMARY, shot_count: 3 },
+    { ...SUMMARY, shot_seconds: 31 }, { ...SUMMARY, confirm: 'x' }, { ...SUMMARY, shapes: [] }, null]) {
+    assert.throws(() => readLedgerPreview(bad, PROJECT, quote()), /did not match/)
+  }
+})
+
+test('preview is bodyless with no owner token; approve sends the token once with the confirmed body', async () => {
+  const { client, calls } = api([json(200, SUMMARY), json(200, { state: 'approved', approval_id: QUOTE_ID, project_id: PROJECT })])
+  const hold = await client.longVideoLedgerPreview(PROJECT, quote())
+  assert.match(calls[0][0], /\/long-video\/quotes\/11111111-2222-4333-8444-555555555555\/ledger-preview$/)
+  assert.equal(calls[0][1].method, 'POST')
+  assert.equal(calls[0][1].body, undefined)
+  assert.equal(calls[0][1].headers['X-Ledger-Owner-Token'], undefined)
+  assert.equal(await client.longVideoLedgerApprove(PROJECT, quote(), hold), 'approved')
+  assert.match(calls[1][0], /\/approve$/)
+  assert.deepEqual(JSON.parse(calls[1][1].body), { quote_digest: QD, confirm: CONFIRM, cutoff: CUTOFF })
+  assert.equal(calls[1][1].headers['X-Ledger-Owner-Token'], OWNER)
+  assert.equal(calls[1][1].headers.Authorization, 'Bearer api-token')
+})
+
+test('a malformed owner token, expired quote or legacy approve sends nothing', async () => {
+  const hold = readLedgerPreview(SUMMARY, PROJECT, quote())
+  let r = api([], { owner: async () => 'not a token' })
+  await assert.rejects(r.client.longVideoLedgerApprove(PROJECT, quote(), hold), /Owner sign-in/)
+  assert.equal(r.calls.length, 0)
+  r = api([])
+  await assert.rejects(r.client.longVideoLedgerApprove(PROJECT, { ...quote(), expires: Date.now() - 1 }, hold), /fresh quote/)
+  await assert.rejects(r.client.longVideoApprove(PROJECT, quote()), /ledger preview/)
+  assert.equal(r.calls.length, 0)
+  const off = api([], { r184Ledger: false })
+  await assert.rejects(off.client.longVideoLedgerPreview(PROJECT, quote()), /not enabled/)
+  assert.throws(() => createVideoApi({ tokenProvider: async () => 't', r184Ledger: true }), /Owner token provider/)
+})
+
+test('a pending approval is reported as pending, and an unbound answer is refused', () => {
+  assert.equal(readLedgerApproval({ state: 'approval_pending_confirmation', approval_id: QUOTE_ID, project_id: PROJECT }, PROJECT, quote()),
+    'approval_pending_confirmation')
+  for (const bad of [{ state: 'approved', approval_id: PROJECT, project_id: PROJECT },
+    { state: 'reserved', approval_id: QUOTE_ID, project_id: PROJECT },
+    { state: 'approved', approval_id: QUOTE_ID, project_id: PROJECT, extra: 1 }]) {
+    assert.throws(() => readLedgerApproval(bad, PROJECT, quote()), /not confirmed/)
+  }
+})
+
+test('ledger cancel answers map onto honest stop wording', async () => {
+  const { client } = api([json(200, { state: 'complete', approval_id: QUOTE_ID, project_id: PROJECT })])
+  const done = await client.longVideoCancel(PROJECT, QUOTE_ID)
+  assert.match(stopNotice(done), /already finished/)
+  assert.match(stopNotice(readLedgerCancellation({ state: 'cancel_pending_confirmation', approval_id: QUOTE_ID, project_id: PROJECT }, PROJECT, QUOTE_ID)),
+    /not confirmed it yet/)
+  assert.match(stopNotice(readLedgerCancellation({ state: 'cancelled', approval_id: QUOTE_ID, project_id: PROJECT }, PROJECT, QUOTE_ID)),
+    /No new shots will be claimed/)
+  assert.throws(() => readLedgerCancellation({ state: 'cancelled', approval_id: PROJECT, project_id: PROJECT }, PROJECT, QUOTE_ID), /not confirmed/)
+})

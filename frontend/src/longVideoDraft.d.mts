@@ -13,7 +13,11 @@ export type BoundQuote = DraftPreview & { id: string; digest: string; model_id: 
 export function makePreviewPlan(sharedBrief: string, shots: readonly DraftShot[], model?: FalQuoteModel): DraftPlan
 export function readBoundQuote(value: unknown, projectId: string, plan: DraftPlan, now?: number): BoundQuote
 export function readQuoteReservation(value: unknown, projectId: string, quote: BoundQuote): void
-export type QuoteCancellation = { state: 'not_cancelled' | 'cancellation_requested' | 'cancelled'; released_cents: number | null }
+export type QuoteCancellation = { state: 'not_cancelled' | 'cancellation_requested' | 'cancelled' | 'ledger_finished' | 'ledger_stop_pending'; released_cents: number | null }
+export type LedgerPreview = { confirm: string; cutoff: string; endpoint: string; maxChargeCents: number; shotCount: number; shotSeconds: number }
+export function readLedgerPreview(value: unknown, projectId: string, quote: BoundQuote): LedgerPreview
+export function readLedgerApproval(value: unknown, projectId: string, quote: BoundQuote): 'approved' | 'approval_pending_confirmation'
+export function readLedgerCancellation(value: unknown, projectId: string, quoteId: string): QuoteCancellation
 export function readQuoteCancellation(value: unknown, projectId: string, quoteId: string, options?: { status?: boolean }): QuoteCancellation
 export function pasteShotLines(value: string, availableSlots: number): DraftShot[]
 export function moveDraftShot<T extends DraftShot>(shots: T[], from: number, to: number): T[]
