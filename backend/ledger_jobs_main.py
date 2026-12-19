@@ -64,8 +64,27 @@ def _connect(env, connect):
         return None, (4 if "writer" in str(exc) else 3, str(exc))
 
 
-def settlement_main(*, env=None, connect=None, out=sys.stdout):
+PAYLOAD_LANE = "long-video"
+
+
+def _payload_table(env):
+    """The shot-payload table, read + delete for the settle identity (12-19: cleanup wired into the job)."""
+    from azure.data.tables import TableServiceClient
+    from ledger_identity import managed_identity_credential
+    return TableServiceClient(endpoint=f"https://{env['LEDGER_PAYLOAD_STORAGE_ACCOUNT']}.table.core.windows.net",
+                              credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env)
+                              ).get_table_client(env["LEDGER_PAYLOAD_TABLE"])
+
+
+def settlement_main(*, env=None, connect=None, out=sys.stdout, payload_table=None):
+    """One settlement tick, then (when the payload table is configured) one payload-row cleanup pass
+    for the long-video lane. Exit codes: 0 ok; 2 settlement halted (no cleanup); 3/4 refused before
+    any call; 5 the tick succeeded but cleanup failed (fixed label, never response content)."""
     env = os.environ if env is None else env
+    cleanup_wanted = bool(env.get("LEDGER_PAYLOAD_TABLE"))
+    if cleanup_wanted and not env.get("LEDGER_PAYLOAD_STORAGE_ACCOUNT"):
+        out.write(json.dumps({"job": "settlement", "refused": "missing setting LEDGER_PAYLOAD_STORAGE_ACCOUNT"}) + "\n")
+        return 3
     client, refused = _connect(env, connect)
     if refused:
         out.write(json.dumps({"job": "settlement", "refused": refused[1]}) + "\n")
@@ -75,8 +94,17 @@ def settlement_main(*, env=None, connect=None, out=sys.stdout):
     except SettlementHalt as exc:
         out.write(json.dumps({"job": "settlement", "halted": str(exc)}) + "\n")
         return 2
+    code = 0
+    if cleanup_wanted:
+        from ledger_payload_rows import cleanup_payload_rows
+        try:
+            table = payload_table if payload_table is not None else _payload_table(env)
+            report["payloadCleanup"] = cleanup_payload_rows(table, client, PAYLOAD_LANE)
+        except Exception as exc:
+            report["payloadCleanup"] = {"failed": type(exc).__name__}
+            code = 5
     out.write(json.dumps({"job": "settlement", "report": report}, sort_keys=True) + "\n")
-    return 0
+    return code
 
 
 class EvidenceSource:

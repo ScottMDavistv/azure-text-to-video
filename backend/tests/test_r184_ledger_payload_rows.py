@@ -387,3 +387,43 @@ def test_cleanup_keeps_a_row_whose_approval_exists_or_cannot_be_read():
     down = lc.Outcome(lc.UNAVAILABLE)
     assert pr.cleanup_payload_rows(t, client(down), "long-video", clock=lambda: later)["unknown"] == 1
     assert len(t.rows) == 1
+
+
+# ============================================================================ 12-19: cleanup wired into the settlement job
+def test_the_settlement_job_cleans_up_a_sent_shots_payload_row(svc):
+    import io
+    import ledger_jobs_main
+    w, client = svc
+    t = FakeTable()
+    assert stage(w, client, t, approval_id="j1").kind == lc.COMMITTED
+    fal = FakeFal()
+    run_lane(make_client(w, client, LONG), "long-video", TablePayloadSource(t, "long-video"),
+             read_fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    assert len(fal.calls) == 1 and len(t.rows) == 1
+    out = io.StringIO()
+    env = {"LEDGER_PAYLOAD_TABLE": "LvShotPayloads", "LEDGER_PAYLOAD_STORAGE_ACCOUNT": "acct", "LEDGER_PROTOCOL": "3"}
+    code = ledger_jobs_main.settlement_main(env=env, connect=lambda e: make_client(w, client, ROLE_SETTLE),
+                                            out=out, payload_table=t)
+    rep = json.loads(out.getvalue())["report"]
+    assert code == 0 and rep["payloadCleanup"]["deleted"] == 1 and t.rows == {}
+
+
+def test_settlement_without_a_payload_table_does_no_cleanup_and_a_cleanup_failure_is_exit_5(svc):
+    import io
+    import ledger_jobs_main
+    w, client = svc
+    out = io.StringIO()
+    connect = lambda e: make_client(w, client, ROLE_SETTLE)        # noqa: E731
+    assert ledger_jobs_main.settlement_main(env={}, connect=connect, out=out) == 0
+    assert "payloadCleanup" not in json.loads(out.getvalue())["report"]
+
+    class Broken:
+        def query_entities(self, *a, **k):
+            raise RuntimeError("storage said no: response-body-must-not-leak")
+    out = io.StringIO()
+    env = {"LEDGER_PAYLOAD_TABLE": "LvShotPayloads", "LEDGER_PAYLOAD_STORAGE_ACCOUNT": "acct"}
+    assert ledger_jobs_main.settlement_main(env=env, connect=connect, out=out, payload_table=Broken()) == 5
+    assert json.loads(out.getvalue())["report"]["payloadCleanup"] == {"failed": "RuntimeError"}
+    assert "leak" not in out.getvalue()
+    out = io.StringIO()
+    assert ledger_jobs_main.settlement_main(env={"LEDGER_PAYLOAD_TABLE": "x"}, connect=connect, out=out) == 3
