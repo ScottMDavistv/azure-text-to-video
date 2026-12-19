@@ -182,3 +182,41 @@ def test_a_real_ten_minute_quote_is_approvable_and_the_cutoff_is_the_approval_wi
               w.clock() + timedelta(minutes=9))
     pv = st.preview(Api(w), q, w.clock())
     assert pv["cutoff"] == (w.clock() + st.APPROVAL_WINDOW).isoformat()
+
+
+def test_a_quote_that_expires_during_staging_creates_no_approval_fence_or_holds(w):
+    """12-19 image-prep review H1: the quote passes Studio's check with 1 s left, staging takes 2 s,
+    and the writer itself refuses the approval at the stored quote expiry. Nothing is created."""
+    q = Quote("9f1c2d3e-0000-4000-8000-000000000004", "p1", H("q4"), "", (Shot("a", 15), Shot("b", 15)),
+              w.clock() + timedelta(seconds=1))
+    api = Api(w)
+    pv = st.preview(api, q, w.clock())
+    assert pv["values"]["quoteExpiresAt"] == q.expires_at.isoformat()          # bound into the confirmation
+    holds_before = {k: dict(v) for k, v in w.ledger.rows.items()} if hasattr(w.ledger, "rows") else None
+    fence_before = api.read("fence").result
+
+    class SlowRows(PayloadRows):
+        def put(self, *a, **k):
+            w.clock.step(seconds=1)                                         # 2 shots: 2 s of staging
+            return super().put(*a, **k)
+    with pytest.raises(st.StudioHeld) as e:
+        st.approve(SlowRows(Rows(), clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                   owner_token="tok")
+    assert str(e.value) == "quote_expired"
+    assert w.ledger._get("approval:" + q.quote_id) is None
+    assert all(w.ledger._get(f"item:{q.quote_id}:{i:03d}") is None for i in range(2))     # no items, no holds
+    assert api.read("fence").result == fence_before is None
+    if holds_before is not None:
+        assert {k: dict(v) for k, v in w.ledger.rows.items()} == holds_before
+
+
+def test_the_writer_refuses_a_quote_expiry_later_than_the_send_cutoff_or_missing(w):
+    from test_r184_protocol_v3 import QUOTE
+    shots = w.shots(1)
+    from fal_capacity_ledger import _utc
+    for bad in (None, "not-a-time", (_utc(w.cutoff()) + timedelta(seconds=1)).isoformat()):
+        with pytest.raises(LedgerRefused) as e:
+            w.ledger._approve_terms(w.acct(), approval_id="a9", lane="long-video", project="p1", cutoff=w.cutoff(),
+                                    shots=shots, fresh_render=(), quote_digest=QUOTE, endpoint=ENDPOINT,
+                                    quote_expires_at=bad)
+        assert str(e.value) == "invalid_request"

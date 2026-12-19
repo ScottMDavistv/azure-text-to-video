@@ -119,7 +119,8 @@ class PayloadRows:
 
 
 def stage_and_approve(rows, client, *, approval_id, lane, project, cutoff, shots, owner_headers,
-                      fresh_render=None, quote_digest=None, endpoint=None, operation_id=None):
+                      fresh_render=None, quote_digest=None, endpoint=None, operation_id=None,
+                      quote_expires_at=None):
     """``shots``: [{logicalShotId, shape, body}] in approval order; ``body`` is the Fal request.
 
     Writes every payload row (create-only) and only then sends the owner ``approve`` command with
@@ -141,7 +142,8 @@ def stage_and_approve(rows, client, *, approval_id, lane, project, cutoff, shots
                       for _, _, d, s in built]}
     if fresh_render is not None:
         args["fresh_render"] = list(fresh_render)
-    for name, value in (("quote_digest", quote_digest), ("endpoint", endpoint), ("operation_id", operation_id)):
+    for name, value in (("quote_digest", quote_digest), ("endpoint", endpoint), ("operation_id", operation_id),
+                        ("quote_expires_at", quote_expires_at)):
         if value is not None:                           # v3 (long video): bound into the confirm hash
             args[name] = value
     outcome = client.command("approve", args, owner_headers=owner_headers)

@@ -204,16 +204,22 @@ class V3World(base.World):
                   "evidenceDigest": snap["evidenceDigest"]}
         return self.owner("resume", "resume", ["account"], values, challenge_id=ch["challengeId"])
 
+    def quote_expiry(self):
+        return (self.clock() + timedelta(minutes=10)).isoformat()      # a real 5.2.2 quote's lifetime
+
     def approve(self, approval_id, shots, lane="long-video", fresh=(), operation_id=None, quote=QUOTE,
-                endpoint=ENDPOINT):
+                endpoint=ENDPOINT, quote_expires_at=None):
+        quote_expires_at = quote_expires_at or self.quote_expiry()
         total = sum(shot_bound_nano(15, "0.10", int(1.5 * USD)) for s in shots)
         values = {"lane": lane, "project": "p1", "cutoff": self.cutoff(), "maxChargeNano": str(total),
                   "shots": [[s["logicalShotId"], s["digest"], s["shape"], 15, SPEC_DIGEST] for s in shots],
-                  "freshRender": sorted(fresh), "quoteDigest": quote, "endpoint": endpoint}
+                  "freshRender": sorted(fresh), "quoteDigest": quote, "endpoint": endpoint,
+                  "quoteExpiresAt": quote_expires_at}
         tok = self.token("approve", ["approval:" + approval_id] + [s["logicalShotId"] for s in shots], values)
         return self.ledger.approve(self.api, tok, approval_id=approval_id, lane=lane, project="p1",
                                    cutoff=self.cutoff(), shots=shots, fresh_render=fresh, quote_digest=quote,
-                                   endpoint=endpoint, operation_id=operation_id or self.op())
+                                   endpoint=endpoint, operation_id=operation_id or self.op(),
+                                   quote_expires_at=quote_expires_at)
 
     def worker(self, lane="long-video", oid="lane-oid"):
         c = Caller(oid, ROLE_DISPATCH[lane])
@@ -472,7 +478,7 @@ def test_owner_receipts_replay_and_conflict(w):
     assert code(e) == "operation_conflict"
     assert w.ledger.read_op(w.api, operation_id="approve:a1")["requestDigest"] == request_digest(
         "approve", dict(approval_id="a1", lane="long-video", project="p1", cutoff=w.cutoff(), shots=shots,
-                        fresh_render=[], quote_digest=QUOTE, endpoint=ENDPOINT))
+                        fresh_render=[], quote_digest=QUOTE, endpoint=ENDPOINT, quote_expires_at=w.quote_expiry()))
 
 
 # ================================================================== fence (§9.1) and G7

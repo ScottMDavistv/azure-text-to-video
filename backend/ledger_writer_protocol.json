@@ -65,7 +65,8 @@
     "endpoint": "str",
     "fresh_render": "fresh_render",
     "operation_id": "str",
-    "quote_digest": "sha256"
+    "quote_digest": "sha256",
+    "quote_expires_at": "str"
    },
    "owner": true,
    "required": {
@@ -712,6 +713,7 @@
     "maxChargeNano",
     "project",
     "quoteDigest",
+    "quoteExpiresAt",
     "shots"
    ]
   },
@@ -1325,6 +1327,7 @@
    "predecessor_open",
    "price_invalid",
    "price_unavailable",
+   "quote_expired",
    "role_denied",
    "scope_changed",
    "scope_exists",

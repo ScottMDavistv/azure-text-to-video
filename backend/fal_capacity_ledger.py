@@ -185,7 +185,7 @@ def request_digest(command, args):
 # ``v2Values`` is the pre-v3 set, used only by a ledger built without the pilot rules.
 OWNER_CONFIRM = {
     "approve": {"values": sorted(["cutoff", "endpoint", "freshRender", "lane", "maxChargeNano", "project",
-                                  "quoteDigest", "shots"]),
+                                  "quoteDigest", "quoteExpiresAt", "shots"]),
                 "v2Values": sorted(["cutoff", "freshRender", "lane", "maxChargeNano", "project", "shots"])},
     "quietPeriodStart": {"values": ["balanceNano", "freezeId"], "v2Values": ["balanceNano"]},
     "reconcileJob": {"values": ["amounts"]},
@@ -1012,7 +1012,7 @@ class Ledger:
 
     # ------------------------------------------------------------------ approve = admit (§3.1)
     def _approve_terms(self, cur, *, approval_id, lane, project, cutoff, shots, fresh_render, quote_digest,
-                       endpoint):
+                       endpoint, quote_expires_at=None):
         """The exact confirmation inputs of an approval (shared by ``approve`` and the read-only
         ``approve_preview``, so what Studio shows is what the owner confirms)."""
         if lane not in LANES or not 1 <= len(shots) <= MAX_SHOTS:
@@ -1034,6 +1034,17 @@ class Ledger:
                     and type(endpoint) is str and endpoint_parts(endpoint) is not None
                     and all(self.shapes[s["shape"]]["endpoint"] == endpoint for s in shots)):
                 raise LedgerRefused("invalid_request")
+            # 12-19 image-prep review H1: the stored quote's own expiry, separate from the send
+            # cutoff. Bound into the owner confirmation; no new approval at or after it, so slow
+            # staging can never turn an expired quote into an active approval.
+            try:
+                quote_expiry = _utc(quote_expires_at)
+            except Exception:
+                raise LedgerRefused("invalid_request") from None
+            if quote_expiry > cutoff_at:
+                raise LedgerRefused("invalid_request")
+            if quote_expiry <= self.clock():
+                raise LedgerRefused("quote_expired")
         elif quote_digest is not None or endpoint is not None:
             raise LedgerRefused("invalid_request")
         bounds = []
@@ -1049,37 +1060,40 @@ class Ledger:
                   "shots": [[s["logicalShotId"], s["digest"], s["shape"], self.shapes[s["shape"]]["units"],
                              self._spec(s["shape"])] for s in shots], "freshRender": sorted(fresh_render)}
         if pilot:
-            values.update(quoteDigest=quote_digest, endpoint=endpoint)
+            values.update(quoteDigest=quote_digest, endpoint=endpoint, quoteExpiresAt=quote_expires_at)
         objects = ["approval:" + approval_id] + [s["logicalShotId"] for s in shots]
         return bounds, total, values, objects
 
     def approve_preview(self, caller, *, approval_id, lane, project, cutoff, shots, fresh_render=(),
-                        quote_digest=None, endpoint=None):
+                        quote_digest=None, endpoint=None, quote_expires_at=None):
         """v3 read (Api): exactly what ``approve`` will ask the owner to confirm. Never commits."""
         self._role(caller, ROLE_API)
         cur, _ = self._state(self._begin())
         _, _, values, objects = self._approve_terms(
             cur, approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
-            fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint)
+            fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
+            quote_expires_at=quote_expires_at)
         return {"objects": sorted(objects), "values": values,
                 "confirm": confirm_hash("approve", self.account, self.env, objects, values)}
 
     def approve(self, caller, token, *, approval_id, lane, project, cutoff, shots, fresh_render=(),
-                quote_digest=None, endpoint=None, operation_id=None):
+                quote_digest=None, endpoint=None, operation_id=None, quote_expires_at=None):
         """``shots``: [{logicalShotId, digest, shape, units}]. Owner command. Creates the approval,
         one item per shot and its hold, if capacity covers the total maximum. v3 (long video, pilot
         rules): binds the quote digest and endpoint, needs a current activation, and takes the
         account-level long-video fence (G3, G4)."""
         acct = self._begin()
         args = dict(approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
-                    fresh_render=sorted(fresh_render), quote_digest=quote_digest, endpoint=endpoint)
+                    fresh_render=sorted(fresh_render), quote_digest=quote_digest, endpoint=endpoint,
+                    quote_expires_at=quote_expires_at)
         replay = self._op_replay(operation_id, "approve", args)
         if replay is not None:
             return replay["result"]
         cur, folded = self._state(acct)
         bounds, total, values, objects = self._approve_terms(
             cur, approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
-            fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint)
+            fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
+            quote_expires_at=quote_expires_at)
         uti = self._owner(caller, token, "approve", objects, values)
         if not self._ready(cur):
             raise LedgerRefused("not_ready")

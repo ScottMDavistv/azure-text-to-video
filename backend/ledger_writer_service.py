@@ -338,7 +338,7 @@ COMMANDS = {
     "resolve_bill_anomaly": ((ROLE_API,), True, {"row_key": S, "amount_nano": N}, OP, False),
     "resolve_conflict": ((ROLE_API,), True, {"item_key": S}, OP, False),
     "approve": ((ROLE_API,), True, {"approval_id": S, "lane": _lane, "project": S, "cutoff": S, "shots": _shots},
-                {"fresh_render": _fresh, "quote_digest": _sha, "endpoint": S, **OP}, False),
+                {"fresh_render": _fresh, "quote_digest": _sha, "endpoint": S, "quote_expires_at": S, **OP}, False),
     "reconcile_job": ((ROLE_API,), True, {"approval_id": S, "amounts": _amounts}, OP, False),
     "record_pilot_scope": ((ROLE_API,), True, {**OP, "scope": _obj}, {}, False),
     "freeze_for_baseline": ((ROLE_API,), True, dict(OP), {}, False),
@@ -744,12 +744,13 @@ def _exact(body, keys):
 
 
 def _approve_preview(ledger, caller, body):
-    allowed = {"approval_id", "lane", "project", "cutoff", "shots", "fresh_render", "quote_digest", "endpoint"}
+    allowed = {"approval_id", "lane", "project", "cutoff", "shots", "fresh_render", "quote_digest", "endpoint",
+               "quote_expires_at"}
     required = {"approval_id", "lane", "project", "cutoff", "shots"}
     if type(body) is not dict or not required <= set(body) <= allowed:
         raise BadRequest("read")
     checks = {"approval_id": S, "lane": _lane, "project": S, "cutoff": S, "shots": _shots, "fresh_render": _fresh,
-              "quote_digest": _sha, "endpoint": S}
+              "quote_digest": _sha, "endpoint": S, "quote_expires_at": S}
     if not all(checks[k](v) for k, v in body.items()):
         raise BadRequest("read")
     return ledger.approve_preview(caller, **body)

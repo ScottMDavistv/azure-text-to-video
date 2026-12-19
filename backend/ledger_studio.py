@@ -61,7 +61,8 @@ def _wire(quote, shots, cutoff):
     return {"approval_id": quote.quote_id, "lane": LANE, "project": quote.project_id, "cutoff": cutoff,
             "shots": [{"logicalShotId": s["logicalShotId"], "digest": canonical_payload(s["body"])[1],
                        "shape": s["shape"]} for s in shots],
-            "quote_digest": quote.quote_digest, "endpoint": quote.model_endpoint}
+            "quote_digest": quote.quote_digest, "endpoint": quote.model_endpoint,
+            "quote_expires_at": quote.expires_at.isoformat()}
 
 
 def cutoff_for(quote, now):
@@ -101,7 +102,8 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token):
         rows, client, approval_id=wire["approval_id"], lane=LANE, project=wire["project"], cutoff=cutoff,
         shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
         owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
-        quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op)
+        quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
+        quote_expires_at=wire["quote_expires_at"])
     if outcome.kind == COMMITTED:
         return {"state": "approved", "approval_id": quote.quote_id}
     if outcome.kind == REFUSED:
