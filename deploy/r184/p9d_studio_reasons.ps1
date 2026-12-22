@@ -1,6 +1,6 @@
 <#
 R184 P9d - Studio image swap only: gateway passes fixed long-video refusal codes; Studio shows plain ledger
-reasons (e.g. "price_unavailable"). Source 86dfb63 (gateway + Studio). API unchanged.
+reasons (e.g. "price_unavailable"). Source fda3d51 (gateway + Studio). API unchanged.
 One APPLY pause. Phase 1 read-only: context hash, staging tag free, registry private, Studio on the P9 image in
 owner-synthetic with R184 flags, API traffic. Phase 2: build -> page check -> push staging -> import by digest
 (bypass window, restored) -> Studio image swap (same settings) -> Healthy -> settings unchanged -> served page
@@ -15,10 +15,10 @@ $StgId = "/subscriptions/$SubId/resourceGroups/rg-textvideo-dev/providers/Micros
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
 $ApiApp = 'ca-textvideo-api-v44-pilot'; $ApiRev = 'ca-textvideo-api-v44-pilot--r184-300bdc7-src'
 $StudioApp = 'ca-textvideo-studio-v44-pilot'
-$StudioRepo = 'v43/bc54864a6f2a/studio'; $StudioTag = 'r184-86dfb63'
+$StudioRepo = 'v43/bc54864a6f2a/studio'; $StudioTag = 'r184-fda3d51'
 $OldStudioImage = "$ProdReg/$StudioRepo@sha256:b56756f13c3c51ac4697047025dc2f7ca3555b85dd00d3f49fc5dc8d602fa83a"
-$TarName = 'r184-studio-86dfb63.tar'; $TarSha = 'ba949417bc7aa9feda0832454294e7608bbff46196a8d9a46d178e1e3e47a066'
-$PageSha = '113fb84f329602e66629b7241cd784554cea4df4820c0299edadcf982b96fcd4'
+$TarName = 'r184-studio-fda3d51.tar'; $TarSha = 'd2c599ddf78f05c31d195459e36822410848a8200799007205cd1e089a1bde45'
+$PageSha = 'c9bba8df35cb77849a20218d1115c420ff1ffb17414358bf16089166703c0872'
 $StudioUrl = 'https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io'
 $Project = '2f5544c3-264e-42d4-8efc-89dd73a22f16'
 $ArmApi = '2024-03-01'
@@ -114,14 +114,14 @@ $t = @($api | Where-Object { $_.weight -gt 0 })
 Say "API traffic: $(($t | ForEach-Object { "$($_.revisionName)=$($_.weight)" }) -join ', ')"
 if ($t.Count -ne 1 -or $t[0].revisionName -ne $ApiRev) { Stop-Here "API traffic is not 100% on $ApiRev" }
 $receipt.studioBefore = [ordered]@{ image = $studio.image; revision = $studio.latest }
-Say 'PLAN: build the 86dfb63 Studio, import it, swap the Studio image (settings unchanged).'
+Say 'PLAN: build the fda3d51 Studio, import it, swap the Studio image (settings unchanged).'
 Say 'PHASE 1 PASS. Nothing changed. Send Claude "ready"; after Claude confirms, type APPLY.'
 $answer = Read-Host 'Type APPLY to continue'
 Add-Content -LiteralPath $Log -Value "operator answered: $answer" -Encoding utf8
 if ($answer -cne 'APPLY') { Say 'RESULT: STOPPED BY OPERATOR - nothing was changed.'; exit 0 }
 Say '== PHASE 2 =='
 # A. Studio build + push
-$ctx = Join-Path $PSScriptRoot 'build-r184-studio-86dfb63'
+$ctx = Join-Path $PSScriptRoot 'build-r184-studio-fda3d51'
 if (Test-Path -LiteralPath $ctx) { Stop-Here "$ctx already exists; move it away first" }
 New-Item -ItemType Directory -Path $ctx | Out-Null
 tar -xf $tar -C $ctx
@@ -135,7 +135,7 @@ foreach ($line in Get-Content -LiteralPath (Join-Path $ctx 'MANIFEST.sha256')) {
 }
 Say "manifest files=$n mismatches=$bad"
 if ($bad -ne 0) { Stop-Here 'context contents differ' }
-$local = 'r184-studio:local-86dfb63'
+$local = 'r184-studio:local-fda3d51'
 docker build --platform linux/amd64 --pull --provenance=false --sbom=false -f (Join-Path $ctx 'Dockerfile') -t $local $ctx
 if ($LASTEXITCODE -ne 0) { Stop-Here 'docker build failed' }
 $imgId = (docker image inspect $local --format '{{.Id}}')
