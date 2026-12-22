@@ -164,7 +164,9 @@ class World:
         return self.ledger.reconcile_job(self.api, tok, approval_id=approval_id, amounts=amounts)
 
     def cutoff(self):
-        return datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc).isoformat()
+        # 12-22: was a fixed 2026-12-21 12:00 UTC, which real-time (NowClock) tests have now passed
+        fixed = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+        return max(fixed, self.clock().replace(microsecond=0) + timedelta(days=2)).isoformat()
 
     def worker(self, lane="long-video", oid="worker-oid"):
         c = Caller(oid, ROLE_DISPATCH[lane])
