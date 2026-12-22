@@ -67,7 +67,8 @@ class V3World(base.World):
         if method == "record_activation":
             d = values["dashboard"]
             args = {"dashboard_endpoints": d["endpoints"], "dashboard_ips": d["ipAllowlist"],
-                    "dashboard_evidence_sha256": d["evidenceSha256"], **args}
+                    "dashboard_evidence_sha256": d["evidenceSha256"], "dashboard_team_fp": d["teamFp"],
+                    "dashboard_key_id_fp": d["keyIdFp"], **args}
         return getattr(self.ledger, method)(self.api, self.token(command, objects, values), operation_id=self.op(),
                                             **args)
 
@@ -154,6 +155,7 @@ class V3World(base.World):
 
     def attest(self, ch, *, key=H("r"), vault="v1", deployment=None, found=True, team=ACCOUNT, effective=None,
                obs_gen=None, policy_key=None):
+        self.render_key = key
         self.ledger.attest_render(self.lane, challenge_id=ch["challengeId"], nonce=ch["nonce"], key_id_fp=key,
                                   vault_version=vault, deployment=deployment or DEPLOY)
         self.observe(self.current_balance())
@@ -181,7 +183,7 @@ class V3World(base.World):
     def dashboard(self):
         """Rev 5: what the owner reads in Fal's dashboard (inside the confirmed activation)."""
         return {"endpoints": [ENDPOINT], "ipAllowlist": EGRESS, "evidenceSha256": H("screenshot"),
-                **self.dashboard_over}
+                "teamFp": ACCOUNT, "keyIdFp": getattr(self, "render_key", H("r")), **self.dashboard_over}
 
     def activation_values(self, ch, replaces=None):
         snap = self.ledger.challenge_snapshot(self.acct(), ch["challengeId"])

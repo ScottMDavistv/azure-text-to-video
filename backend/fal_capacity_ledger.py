@@ -353,6 +353,14 @@ def valid_price(p, spec):
         return None
 
 
+def _dashboard(args):
+    """The owner's dashboard evidence for an activation (rev 5 split check; ChatGPT P11 H1 adds the
+    team and render-key identities read from the same dashboard page)."""
+    return {"endpoints": args.get("dashboard_endpoints"), "ipAllowlist": args.get("dashboard_ips"),
+            "evidenceSha256": args.get("dashboard_evidence_sha256"), "teamFp": args.get("dashboard_team_fp"),
+            "keyIdFp": args.get("dashboard_key_id_fp")}
+
+
 def confirm_hash(command, account, environment, object_ids, values):
     """P7: what the Admin saw. Studio and the writer both compute it. Step-2a High: the hash
     binds the exact Fal account fingerprint as well as the environment, so one owner token and
@@ -629,8 +637,7 @@ class Ledger:
                 "activationId": (act or {}).get("RowKey", ""), "stopVersion": int(acct.get("stopVersion", 0))}
         if command == "record_activation":
             cid = args["challenge_id"]
-            dashboard = {"endpoints": args.get("dashboard_endpoints"), "ipAllowlist": args.get("dashboard_ips"),
-                         "evidenceSha256": args.get("dashboard_evidence_sha256")}
+            dashboard = _dashboard(args)
             snap = self.challenge_snapshot(acct, cid) if self._get(f"att:{cid}:policy") else {}
             return "recordActivation", ["challenge:" + str(cid)], {
                 **{k: snap.get(k) for k in ("renderDigest", "policyDigest", "obsGen", "balanceNano",
@@ -659,8 +666,16 @@ class Ledger:
             key, objects, values = self._owner_terms(acct, command, args)
         except (KeyError, TypeError):
             raise LedgerRefused("invalid_request")
-        return {"command": command, "objects": sorted(objects), "values": values,
-                "confirm": confirm_hash(key, self.account, self.env, objects, values)}
+        out = {"command": command, "objects": sorted(objects), "values": values,
+               "confirm": confirm_hash(key, self.account, self.env, objects, values)}
+        if command == "record_activation":
+            # ChatGPT P11 H1: show the owner WHICH team and key the jobs attested, to compare with the
+            # dashboard identities they enter (the writer also refuses a mismatch). Display only.
+            r = self._get(f"att:{args['challenge_id']}:render")
+            p = self._get(f"att:{args['challenge_id']}:policy")
+            rp, pp = (json.loads(r["payload"]) if r else {}), (json.loads(p["payload"]) if p else {})
+            out["attested"] = {"teamFp": pp.get("teamFp"), "keyIdFp": rp.get("keyIdFp")}
+        return out
 
     def ensure_account(self):
         """12-22: create the account row once (create-only). An existing row is never touched.
@@ -2113,7 +2128,7 @@ class Ledger:
         return r, json.loads(r["payload"]), p, json.loads(p["payload"])
 
     FAL_POLICY_FIELDS = {"mode", "permissions", "expiresAt"}
-    DASHBOARD_FIELDS = {"endpoints", "ipAllowlist", "evidenceSha256"}
+    DASHBOARD_FIELDS = {"endpoints", "ipAllowlist", "evidenceSha256", "teamFp", "keyIdFp"}
 
     def _policy_ok(self, rp, pp, scope, dashboard):
         """Rev 5 split check (owner decision 12-18 after Fal ticket #95576: no API reports a key's
@@ -2129,6 +2144,10 @@ class Ledger:
         if not (isinstance(dashboard, dict) and set(dashboard) == self.DASHBOARD_FIELDS
                 and type(dashboard["evidenceSha256"]) is str and SHA256_RE.fullmatch(dashboard["evidenceSha256"])):
             return "dashboard_shape"
+        # ChatGPT P11 H1: the dashboard evidence must name exactly the attested team and render key
+        if dashboard["teamFp"] != pp["teamFp"] or dashboard["teamFp"] != self.account \
+                or dashboard["keyIdFp"] != rp["keyIdFp"] or dashboard["keyIdFp"] != pp["keyIdFp"]:
+            return "dashboard_identity"
         if eff["permissions"] != ar["permissions"] or dashboard["endpoints"] != ar["endpoints"] \
                 or dashboard["ipAllowlist"] != ar["egressIps"]:
             return "policy_mismatch"
@@ -2148,16 +2167,19 @@ class Ledger:
                                                               "reconDigest": pp.get("reconDigest")})}
 
     def record_activation(self, caller, token, *, operation_id, challenge_id, dashboard_endpoints=None,
-                          dashboard_ips=None, dashboard_evidence_sha256=None, replaces=None):
+                          dashboard_ips=None, dashboard_evidence_sha256=None, dashboard_team_fp=None,
+                          dashboard_key_id_fp=None, replaces=None):
         acct = self._begin()
-        dashboard = {"endpoints": dashboard_endpoints, "ipAllowlist": dashboard_ips,
-                     "evidenceSha256": dashboard_evidence_sha256}
+        dashboard = _dashboard(dict(dashboard_endpoints=dashboard_endpoints, dashboard_ips=dashboard_ips,
+                                    dashboard_evidence_sha256=dashboard_evidence_sha256,
+                                    dashboard_team_fp=dashboard_team_fp, dashboard_key_id_fp=dashboard_key_id_fp))
         args = dict(challenge_id=challenge_id, dashboard=dashboard, replaces=replaces)
         if (r := self._op_replay(operation_id, "record_activation", args)) is not None:
             return r["result"]
         uti = self._owner(caller, token, *self._owner_terms(acct, "record_activation", dict(
             challenge_id=challenge_id, dashboard_endpoints=dashboard_endpoints, dashboard_ips=dashboard_ips,
-            dashboard_evidence_sha256=dashboard_evidence_sha256, replaces=replaces)))
+            dashboard_evidence_sha256=dashboard_evidence_sha256, dashboard_team_fp=dashboard_team_fp,
+            dashboard_key_id_fp=dashboard_key_id_fp, replaces=replaces)))
         ch = self._open_challenge(acct, challenge_id)
         _, rp, _, pp = self._attestations(challenge_id)
         current = self._activation(acct)

@@ -109,7 +109,8 @@ out["readTypes"] = {
     "approve_preview": {"confirm": "sha256", "objects": "list[str]", "values": "object"},
     "owner_preview": {"command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|"
                                  "quiet_period_start|activation_challenge|record_activation|resume",
-                      "confirm": "sha256", "objects": "list[str]", "values": "object"},
+                      "confirm": "sha256", "objects": "list[str]", "values": "object",
+                      "attested": "object"},                       # optional, record_activation only (P11 H1)
     "bind": {"acceptedAt": "iso", "approvalId": "str", "attemptId": "str", "bindId": "sha256", "endpoint": "str",
              "item": "str", "payloadDigest": "sha256", "requestId": "str", "responseUrl": "str?", "statusUrl": "str?"},
     "archive": {"bindId": "sha256", "blobEtag": "str", "blobKey": "str", "committedAt": "iso", "item": "str",

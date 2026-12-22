@@ -14,12 +14,22 @@ Each owner setup command (contract v3 §5.3) is run in two calls, like approve:
 Only fixed result fields leave: an activation challenge's nonce never does.
 """
 
+import json
 import re
+from hashlib import sha256
 
-from fal_capacity_ledger import request_digest
 from ledger_client import COMMITTED, REFUSED
 from ledger_studio import StudioHeld
 
+
+def request_digest(command, args):
+    """The writer's §7 request digest (fal_capacity_ledger.request_digest), kept here so the API image does
+    not carry the ledger engine; test_r184_owner_preview checks the two agree."""
+    return sha256(json.dumps({"command": command, "args": args}, sort_keys=True, separators=(",", ":"),
+                             default=str).encode()).hexdigest()
+
+
+TEAM = re.compile(r"[A-Za-z0-9._:-]{1,64}")   # the writer requires it to equal its own account fingerprint
 SHA = re.compile(r"[0-9a-f]{64}")
 ID = re.compile(r"[0-9a-f]{32}")                  # writer-issued freeze, challenge and activation IDs (uuid4 hex)
 
@@ -53,8 +63,11 @@ COMMANDS = {
                           {"challenge_id": lambda v: type(v) is str and bool(ID.fullmatch(v)),
                            "dashboard_endpoints": _strs, "dashboard_ips": _strs,
                            "dashboard_evidence_sha256": lambda v: type(v) is str and bool(SHA.fullmatch(v)),
+                           "dashboard_team_fp": lambda v: type(v) is str and bool(TEAM.fullmatch(v)),
+                           "dashboard_key_id_fp": lambda v: type(v) is str and bool(SHA.fullmatch(v)),
                            "replaces": lambda v: type(v) is str and bool(re.fullmatch(r"activation:[0-9a-f]{32}", v))},
-                          {"challenge_id", "dashboard_endpoints", "dashboard_ips", "dashboard_evidence_sha256"}),
+                          {"challenge_id", "dashboard_endpoints", "dashboard_ips", "dashboard_evidence_sha256",
+                           "dashboard_team_fp", "dashboard_key_id_fp"}),
     "resume": ("resume", {"challenge_id": lambda v: type(v) is str and bool(ID.fullmatch(v))}, {"challenge_id"}),
 }
 # Only these result fields reach Studio (an activation challenge's nonce is for the attesters only).
@@ -84,9 +97,15 @@ def preview(client, name, args):
     if got.kind != COMMITTED:
         _held(got)
     r = got.result
-    if (not isinstance(r, dict) or set(r) != {"command", "objects", "values", "confirm"} or r["command"] != command
+    keys = {"command", "objects", "values", "confirm"} | ({"attested"} if command == "record_activation" else set())
+    if (not isinstance(r, dict) or set(r) != keys or r["command"] != command
             or type(r["confirm"]) is not str or not SHA.fullmatch(r["confirm"])):
         raise StudioHeld("ledger_unavailable")
+    if command == "record_activation":
+        a = r["attested"]   # ChatGPT P11 H1: which team and key the jobs attested, for the owner to compare
+        if not (isinstance(a, dict) and set(a) == {"teamFp", "keyIdFp"}
+                and all(v is None or (type(v) is str and len(v) <= 64) for v in a.values())):
+            raise StudioHeld("ledger_unavailable")
     return r
 
 
@@ -100,7 +119,8 @@ def _ledger_args(command, args):
     if command == "record_activation":
         return {"challenge_id": args["challenge_id"], "replaces": args.get("replaces"),
                 "dashboard": {"endpoints": args["dashboard_endpoints"], "ipAllowlist": args["dashboard_ips"],
-                              "evidenceSha256": args["dashboard_evidence_sha256"]}}
+                              "evidenceSha256": args["dashboard_evidence_sha256"],
+                              "teamFp": args["dashboard_team_fp"], "keyIdFp": args["dashboard_key_id_fp"]}}
     if command == "resume":
         return {"challenge_id": args.get("challenge_id")}
     return dict(args)

@@ -131,3 +131,22 @@ def test_the_adapter_accepts_the_owner_token_on_lv_setup_only():
         u.mutate("POST", ROOT + "/stop", "opaque", b"", OWNER_TOKEN.encode())
     with pytest.raises(Exception):
         u.mutate("POST", ROOT + "/freeze-for-baseline/preview", "opaque", b'{"args":{}}', OWNER_TOKEN.encode())
+
+
+def test_the_activation_preview_carries_only_the_attested_team_and_key():
+    """ChatGPT P11 H1: the owner sees which team and key the jobs attested next to what they entered."""
+    good = {"command": "record_activation", "objects": ["challenge:" + "a" * 32],
+            "values": {"dashboard": {"teamFp": "fal-" + "1" * 24, "keyIdFp": "2" * 64}}, "confirm": CONFIRM,
+            "attested": {"teamFp": "fal-" + "1" * 24, "keyIdFp": "2" * 64}}
+    conn = _Conn(200, good)
+    g, _ = _real(conn, ON)
+    assert send_to_gateway(g, "POST", ROOT + "/record-activation/preview", {"args": {}}) == (200, good)
+    for bad in ({k: v for k, v in good.items() if k != "attested"},
+                {**good, "attested": {"teamFp": "t", "keyIdFp": "k", "nonce": "n"}},
+                {**good, "attested": {"teamFp": 1, "keyIdFp": "k"}}):
+        conn = _Conn(200, bad)
+        g, _ = _real(conn, ON)
+        assert send_to_gateway(g, "POST", ROOT + "/record-activation/preview", {"args": {}})[0] == 502
+    conn = _Conn(200, {**PREVIEW, "attested": {"teamFp": "t", "keyIdFp": "k"}})    # only on the activation
+    g, _ = _real(conn, ON)
+    assert send_to_gateway(g, "POST", ROOT + "/freeze-for-baseline/preview", {"args": {}})[0] == 502

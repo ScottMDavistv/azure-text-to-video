@@ -196,13 +196,22 @@ function setupStep(step) {
 
 export function readSetupPreview(value, step) {
   const command = step.replace(/-/g, '_')
-  if (!value || typeof value !== 'object' || Object.keys(value).sort().join() !== 'command,confirm,objects,values' ||
+  const activation = command === 'record_activation'
+  const attested = value?.attested
+  if (activation && !(attested && typeof attested === 'object' && Object.keys(attested).sort().join() === 'keyIdFp,teamFp' &&
+      Object.values(attested).every(v => v === null || typeof v === 'string'))) {
+    throw new Error('The ledger preview did not match this step. Nothing was recorded.')
+  }
+  const keys = activation ? 'attested,command,confirm,objects,values' : 'command,confirm,objects,values'
+  if (!value || typeof value !== 'object' || Object.keys(value).sort().join() !== keys ||
       value.command !== command || typeof value.confirm !== 'string' || !HEX64.test(value.confirm) ||
       !Array.isArray(value.objects) || !value.objects.every(o => typeof o === 'string') ||
       !value.values || typeof value.values !== 'object' || Array.isArray(value.values)) {
     throw new Error('The ledger preview did not match this step. Nothing was recorded.')
   }
-  return { command, objects: value.objects, values: value.values, confirm: value.confirm }
+  const out = { command, objects: value.objects, values: value.values, confirm: value.confirm }
+  if (activation) out.attested = { teamFp: attested.teamFp, keyIdFp: attested.keyIdFp }
+  return out
 }
 
 export function readSetupResult(value, step) {

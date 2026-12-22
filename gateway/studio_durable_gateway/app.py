@@ -515,12 +515,21 @@ def _setup_receipt(spec, doc):
     command = spec.job.replace("-", "_") if spec.job else None
     if spec.name == "lv-setup-preview":
         v, objects = doc.get("values"), doc.get("objects")
-        if (set(doc) != {"command", "objects", "values", "confirm"} or doc["command"] != command
+        keys = {"command", "objects", "values", "confirm"} | ({"attested"} if command == "record_activation" else set())
+        a = doc.get("attested")
+        if command == "record_activation" and not (
+                isinstance(a, dict) and set(a) == {"teamFp", "keyIdFp"}
+                and all(x is None or (type(x) is str and len(x) <= 64) for x in a.values())):
+            raise ValueError("unexpected setup preview")
+        if (set(doc) != keys or doc["command"] != command
                 or not _digest_ok(doc["confirm"]) or type(objects) is not list or not 1 <= len(objects) <= 8
                 or not all(type(o) is str and 0 < len(o) <= 128 for o in objects) or not isinstance(v, dict)
                 or len(json.dumps(v)) > 8192):
             raise ValueError("unexpected setup preview")
-        return {"command": command, "objects": objects, "values": v, "confirm": doc["confirm"]}
+        out = {"command": command, "objects": objects, "values": v, "confirm": doc["confirm"]}
+        if command == "record_activation":
+            out["attested"] = {"teamFp": a["teamFp"], "keyIdFp": a["keyIdFp"]}
+        return out
     if spec.name == "lv-setup":
         r = doc.get("result")
         if (set(doc) != {"state", "command", "result"} or doc["state"] not in ("committed", "pending_confirmation")

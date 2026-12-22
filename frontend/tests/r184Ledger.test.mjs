@@ -1,7 +1,7 @@
 // R184 (protocol v3): Studio's ledger preview, owner-token approve and ledger cancel.
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createVideoApi } from '../src/secureJourney.mjs'
+import { createVideoApi, readSetupPreview } from '../src/secureJourney.mjs'
 import { readLedgerPreview, readLedgerApproval, readLedgerCancellation, stopNotice } from '../src/longVideoDraft.mjs'
 
 const PROJECT = '2f5544c3-264e-42d4-8efc-89dd73a22f16'
@@ -159,4 +159,14 @@ test('setup status and stop', async () => {
   assert.equal(calls[0][1].method ?? 'GET', 'GET')
   assert.equal(await client.ledgerSetupStop(PROJECT), 'stopped')
   assert.equal(calls[1][1].body, undefined)
+})
+
+test('P11 H1: the activation preview must carry the attested team and key, and only the activation', () => {
+  const base = { command: 'record_activation', objects: ['challenge:' + 'a'.repeat(32)],
+    values: { dashboard: { teamFp: 't', keyIdFp: 'k' } }, confirm: 'c'.repeat(64) }
+  const good = { ...base, attested: { teamFp: 't', keyIdFp: 'k' } }
+  assert.deepEqual(readSetupPreview(good, 'record-activation').attested, { teamFp: 't', keyIdFp: 'k' })
+  assert.throws(() => readSetupPreview(base, 'record-activation'), /did not match/)
+  assert.throws(() => readSetupPreview({ ...good, attested: { teamFp: 't', keyIdFp: 'k', nonce: 'n' } }, 'record-activation'), /did not match/)
+  assert.throws(() => readSetupPreview({ ...good, command: 'resume' }, 'resume'), /did not match/)
 })

@@ -16,7 +16,8 @@ _PATH = os.path.join(os.path.dirname(__file__), "ledger_writer_protocol.json")
 CONTRACT = json.load(open(_PATH))
 _SHA = re.compile(r"[0-9a-f]{64}")
 MAX_NANO = CONTRACT["limits"]["maxNano"]
-OPTIONAL_READ_FIELDS = {"challenge": {"keyIdFp", "nonce", "policyDigest", "renderDigest", "snapshot"}}
+OPTIONAL_READ_FIELDS = {"challenge": {"keyIdFp", "nonce", "policyDigest", "renderDigest", "snapshot"},
+                        "owner_preview": {"attested"}}   # record_activation only (ChatGPT P11 H1)
 
 
 def type_ok(tok, v):

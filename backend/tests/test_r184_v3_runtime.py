@@ -448,7 +448,8 @@ def test_the_owners_confirmation_covers_the_dashboard_values():
         w.ledger.record_activation(w.api, w.token("recordActivation", ["challenge:" + ch["challengeId"]], signed),
                                    operation_id="op-x", challenge_id=ch["challengeId"],
                                    dashboard_endpoints=sent["endpoints"], dashboard_ips=sent["ipAllowlist"],
-                                   dashboard_evidence_sha256=sent["evidenceSha256"])
+                                   dashboard_evidence_sha256=sent["evidenceSha256"],
+                                   dashboard_team_fp=sent["teamFp"], dashboard_key_id_fp=sent["keyIdFp"])
     assert str(e.value) == "confirm_mismatch"
 
 

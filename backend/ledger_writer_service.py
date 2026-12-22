@@ -345,7 +345,8 @@ COMMANDS = {
     "cancel_freeze": ((ROLE_API,), True, {**OP, "freeze_id": S}, {}, False),
     "activation_challenge": ((ROLE_API,), True, {**OP, "purpose": S}, {}, False),
     "record_activation": ((ROLE_API,), True, {**OP, "challenge_id": S, "dashboard_endpoints": _fresh,
-                                              "dashboard_ips": _fresh, "dashboard_evidence_sha256": _sha},
+                                              "dashboard_ips": _fresh, "dashboard_evidence_sha256": _sha,
+                                              "dashboard_team_fp": S, "dashboard_key_id_fp": _sha},
                           {"replaces": S}, False),
     "revoke_activation": ((ROLE_API,), True, {**OP, "activation_id": S}, {}, False),
     # dispatch (lane workers)

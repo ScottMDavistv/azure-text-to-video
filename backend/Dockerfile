@@ -27,7 +27,7 @@ COPY studio_billing_snapshot.py studio_billing_routes.py .
 COPY one_clip_intake_routes.py .
 COPY long_video_plan.py long_video_reservations.py long_video_routes.py long_video_storage_names.py .
 # R184 v3: Studio R184 mode (ledger preview/approve/cancel). Ledger client side only; no writer, no worker.
-COPY ledger_studio.py ledger_identity.py ledger_payload_rows.py ledger_client.py ledger_wire_schema.py ledger_inventory.py ledger_writer_protocol.json .
+COPY ledger_studio.py ledger_identity.py ledger_payload_rows.py ledger_client.py ledger_wire_schema.py ledger_inventory.py ledger_setup.py ledger_writer_protocol.json .
 COPY long_video_cancel.py long_video_cancel_proof.py long_video_settlement.py long_video_billing.py long_video_attempt_proof.py .
 # Release 5.0.1: owner-only private export route and its verified-receipt dependencies.
 # The API image has no FFmpeg, provider adapters or worker entry point.

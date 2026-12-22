@@ -329,6 +329,8 @@
     "dashboard_endpoints": "fresh_render",
     "dashboard_evidence_sha256": "sha256",
     "dashboard_ips": "fresh_render",
+    "dashboard_key_id_fp": "sha256",
+    "dashboard_team_fp": "str",
     "operation_id": "str"
    },
    "roles": [
@@ -968,6 +970,7 @@
    "result": "any"
   },
   "owner_preview": {
+   "attested": "object",
    "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume",
    "confirm": "sha256",
    "objects": "list[str]",

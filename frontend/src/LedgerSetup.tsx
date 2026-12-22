@@ -74,6 +74,21 @@ function list(text: string) {
   return [...new Set(text.split(/[\s,]+/).map(s => s.trim()).filter(Boolean))].sort()
 }
 
+async function sha256Text(text: string) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+// ChatGPT P11 H1: the owner reads the team name and the render key's ID (never the secret) off the
+// same dashboard page as the screenshot; only their fingerprints leave the browser, in the ledger's form.
+export async function teamFingerprint(username: string) {
+  return 'fal-' + (await sha256Text(username.trim())).slice(0, 24)
+}
+
+export async function keyFingerprint(keyId: string) {
+  return sha256Text(keyId.trim())
+}
+
 async function sha256Hex(file: File) {
   const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
@@ -94,6 +109,8 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   const [endpoints, setEndpoints] = useState('wan/v2.6/text-to-video')
   const [ips, setIps] = useState('')
   const [shot, setShot] = useState('')
+  const [team, setTeam] = useState('')
+  const [keyId, setKeyId] = useState('')
   const task = useRef<AbortController | null>(null)
 
   const refresh = useCallback(async () => {
@@ -107,7 +124,7 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   useEffect(() => { void refresh() }, [refresh])
   useEffect(() => () => task.current?.abort(), [])
 
-  function args(): Record<string, unknown> | null {
+  async function args(): Promise<Record<string, unknown> | null> {
     switch (step) {
       case 'record-cutover':
         if (!inventory.trim()) { setNotice('Enter the inventory digest.'); return null }
@@ -131,12 +148,14 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
       case 'activation-challenge':
         return { purpose }
       case 'record-activation':
-        if (!/^[0-9a-f]{32}$/.test(challengeId) || !/^[0-9a-f]{64}$/.test(shot) || !list(ips).length) {
-          setNotice('Enter the check ID, the dashboard IP allowlist and the dashboard screenshot.')
+        if (!/^[0-9a-f]{32}$/.test(challengeId) || !/^[0-9a-f]{64}$/.test(shot) || !list(ips).length ||
+            !team.trim() || !keyId.trim()) {
+          setNotice('Enter the check ID, the team and key ID, the dashboard IP allowlist and the dashboard screenshot.')
           return null
         }
         return { challenge_id: challengeId, dashboard_endpoints: list(endpoints), dashboard_ips: list(ips),
-          dashboard_evidence_sha256: shot }
+          dashboard_evidence_sha256: shot, dashboard_team_fp: await teamFingerprint(team),
+          dashboard_key_id_fp: await keyFingerprint(keyId) }
       case 'resume':
         if (!/^[0-9a-f]{32}$/.test(challengeId)) { setNotice('Enter the re-verify check ID.'); return null }
         return { challenge_id: challengeId }
@@ -144,7 +163,7 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   }
 
   async function preview() {
-    const a = args()
+    const a = await args()
     if (!a || busy) return
     const t = new AbortController()
     task.current = t
@@ -251,6 +270,10 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
         <input id="ledger-endpoints" value={endpoints} onChange={e => setEndpoints(e.target.value)} />
         <label htmlFor="ledger-ips">IP allowlist shown in Fal’s dashboard (comma separated)</label>
         <input id="ledger-ips" value={ips} onChange={e => setIps(e.target.value)} />
+        <label htmlFor="ledger-team">Team name shown on that dashboard page</label>
+        <input id="ledger-team" value={team} onChange={e => setTeam(e.target.value)} autoComplete="off" />
+        <label htmlFor="ledger-key">Render key ID shown on that page (the ID, never the secret)</label>
+        <input id="ledger-key" value={keyId} onChange={e => setKeyId(e.target.value)} autoComplete="off" />
         <label htmlFor="ledger-shot">Dashboard screenshot (only its fingerprint is sent)</label>
         <input id="ledger-shot" type="file" accept="image/*" onChange={async e => {
           const f = e.target.files?.[0]
@@ -264,6 +287,15 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
       {pending && pending.step === step && <div className="ledger-preview" aria-label="Step preview">
         <h3>What you will confirm</h3>
         <pre>{JSON.stringify(pending.preview.values, null, 2)}</pre>
+        {pending.preview.attested && (() => {
+          const d = (pending.preview.values as { dashboard?: { teamFp?: string; keyIdFp?: string } }).dashboard
+          const same = d?.teamFp === pending.preview.attested.teamFp && d?.keyIdFp === pending.preview.attested.keyIdFp
+          return <p role="note" className={same ? 'muted' : 'warning'}>
+            {same ? 'The team and key you entered match the ones the jobs attested.'
+              : 'The team or key you entered does not match the attested ones. The ledger will refuse this; check the dashboard page.'}
+            {' '}Attested team {pending.preview.attested.teamFp ?? 'none'}, key {(pending.preview.attested.keyIdFp ?? 'none').slice(0, 16)}…
+          </p>
+        })()}
         <p className="muted">Confirmation {pending.preview.confirm.slice(0, 16)}…</p>
         <button type="button" className="primary" disabled={busy} onClick={() => void confirm()}>Confirm with owner sign-in</button>
       </div>}

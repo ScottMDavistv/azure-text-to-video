@@ -416,7 +416,8 @@ Settle. Read-only discovery: sent attempts that have matching terminal evidence,
 Owner. Activates the render key from both attestations, fresh reconciliation evidence, and the owner-confirmed dashboard model limits, IP allowlist and screenshot sha256 (rev 5 split check).
 
 - Roles: Ledger.Api. Owner: yes.
-- Arguments: `challenge_id`: str, `dashboard_endpoints`: fresh_render, `dashboard_evidence_sha256`: sha256, `dashboard_ips`: fresh_render, `operation_id`: str, `replaces`?: str.
+- Arguments: `challenge_id`: str, `dashboard_endpoints`: fresh_render, `dashboard_evidence_sha256`: sha256, `dashboard_ips`: fresh_render, `dashboard_key_id_fp`: sha256, `dashboard_team_fp`: str, `operation_id`: str, `replaces`?: str.
+- 12-22 (ChatGPT P11 H1): the dashboard evidence also names the team (`teamFp`) and render key (`keyIdFp`) read from Fal's dashboard; activation is refused unless both equal the attested team and key.
 - Result: `{"activationId": "str"}`.
 
 ### `record_archive`
@@ -482,6 +483,8 @@ Api. For one owner setup command and its own arguments (without operation_id): e
 - Roles: Ledger.Api.
 - Fields: `{"command": "str", "confirm": "sha256", "objects": "list[str]", "values": "object"}`.
 - Nullable: no.
+
+- 12-22 (ChatGPT P11 H1): for `record_activation` the answer also has `attested` = `{teamFp, keyIdFp}`, the team and render key the two attestations name, for the owner to compare with what they entered. Display only; not in the confirmation.
 
 ### read `archive`
 
