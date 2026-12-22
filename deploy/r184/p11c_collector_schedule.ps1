@@ -8,7 +8,7 @@ ledger. No render, no spend, no render key, no other job schedule.
 
 PHASE 1 (read-only): subscription; job-r184-collector is Manual, on worker ca8ed7b5..., on the real ledger account
   and inventory digest, no render-key version; no collector execution is running.
-PAUSE: say "ready" to Claude; after Claude confirms, type APPLY.
+NO PAUSE (Scott 12-22): a phase-1 PASS continues straight to phase 2; any difference stops before anything changes.
 PHASE 2:
   A. TRIAL: three ordinary collector runs (the job's own command, nothing overridden), started at least 60 s apart.
      For each: status, start/end time, and the collector's own report line. The trial passes only if every run
@@ -23,8 +23,10 @@ PHASE 2:
 Receipt r184-p11c-receipt-<utc>.json (+ .sha256). Rollback (back to Manual):
   az rest --method patch --url https://management.azure.com<job id>?api-version=2024-03-01 --body @r184-p11c-rollback-manual-<utc>.json
 
-Run:  pwsh -ExecutionPolicy Bypass -File .\p11c_collector_schedule.ps1
+Run:  pwsh -ExecutionPolicy Bypass -File .\p11c_collector_schedule.ps1            (no pause: phase 2 follows a phase-1 PASS)
+      pwsh -ExecutionPolicy Bypass -File .\p11c_collector_schedule.ps1 -CheckOnly  (phase 1 only)
 #>
+param([switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
@@ -103,10 +105,10 @@ $running = @(Az-Json @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-
 if ($running.Count -ne 0) { Stop-Here "a collector execution is running: $($running -join ',')" }
 $receipt.before = [ordered]@{ trigger = $cfg.triggerType; timeout = $cfg.replicaTimeout; retry = $cfg.replicaRetryLimit }
 Say "PLAN: 3 trial runs (each <= $MaxRunSeconds s, readings recorded), then schedule '$Cron', then watch 5 minutes."
-Say 'PHASE 1 PASS. Nothing changed. Send Claude "ready"; after Claude confirms, type APPLY.'
-$answer = Read-Host 'Type APPLY to continue'
-Add-Content -LiteralPath $Log -Value "operator answered: $answer" -Encoding utf8
-if ($answer -cne 'APPLY') { Say 'RESULT: STOPPED BY OPERATOR - nothing was changed.'; exit 0 }
+# Scott 12-22: lighter flow for this low-risk step - no ready/APPLY pause. Phase 1 passing IS the go-ahead;
+# any phase-1 difference has already stopped the script above. -CheckOnly runs phase 1 alone.
+if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
+Say 'PHASE 1 PASS. Continuing straight to the trial (no pause, per Scott 12-22).'
 
 # A. trial (ChatGPT P11 kit H3: re-read what was approved first)
 if (((JobSnap) -cne $snap0)) { Stop-Here 'the collector job changed after phase 1; nothing changed by this script' }
