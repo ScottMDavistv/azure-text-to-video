@@ -518,7 +518,7 @@ $evidence = $false
 if ($pp) {
     try {
         $evidence = ($pp.pass -eq $true -and @($pp.health)[0] -eq 200 -and
-            (@('setup_preview', 'setup_status', 'setup_stop', 'quote_preview') | Where-Object { @($pp.$_)[0] -ne 401 -or @($pp.$_)[1] -cne 'identity_required' }).Count -eq 0 -and
+            @(@('setup_preview', 'setup_status', 'setup_stop', 'quote_preview') | Where-Object { @($pp.$_)[0] -ne 401 -or @($pp.$_)[1] -cne 'identity_required' }).Count -eq 0 -and
             @($pp.job_create)[0] -eq 503 -and @($pp.job_create)[1] -ceq 'studio_intake_paused' -and
             @($pp.writer)[0] -eq 200 -and @($pp.writer)[1] -eq $true -and @($pp.writer)[2] -eq $true -and @($pp.writer)[3] -eq $true)
     } catch { $evidence = $false }
