@@ -1,5 +1,5 @@
 <#
-R184 P11h - COLLECTOR ONLY: rebuild the worker image from b4cd4f6 and move job-r184-collector to it.
+R184 P11h - COLLECTOR ONLY: rebuild the worker image from 1483020 (b4cd4f6 + review Highs) and move job-r184-collector to it.
 Why: on 12-22 Fal answered 429 "Rate limit exceeded" to the every-minute collector. The P11d2 probe showed the limit is per
 account (both read keys share it), a burst of about 10 calls, and one call every 10 s was never refused. A freeze tick made
 about 19 calls; now it makes 6 (one read per feed per tick, prices on the requests key with one estimate, no prices during the
@@ -23,10 +23,10 @@ $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $Stg = 'acrtextvideo1794671698'; $StgReg = "$Stg.azurecr.io"
 $StgId = "/subscriptions/$SubId/resourceGroups/rg-textvideo-dev/providers/Microsoft.ContainerRegistry/registries/$Stg"
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
-$Commit = 'b4cd4f66734f445094b7e55c1de51d4937d6ff3f'; $Tag = 'r184-b4cd4f6'; $Repo = 'v43/1e5950bf27ef/worker'
+$Commit = '14830205b428d5af7949ae58b5c74509190ec33a'; $Tag = 'r184-1483020'; $Repo = 'v43/1e5950bf27ef/worker'
 $WheelSha = '85907a07f5af16dd47d358b2752999180ab855f88df56bf13221e90252dec1d4'
-$TarName = 'r184-p11h-context-b4cd4f6.tar'; $TarSha = '258579f303a1c0e0325d6bd1f628faefb8a5e79e524f426079f3d2302914f903'
-$SmokeName = 'p11h_image_smoke_b4cd4f6.py'; $SmokeSha = '0e2291fcbd47eaf2851531e5a7e99aed81c4a56c5c534315a31ce96b3d78986b'
+$TarName = 'r184-p11h-context-1483020.tar'; $TarSha = '076a42872179d3368bf83ca4e43d1772381c372c8ca4e7878196e9c143f0a01d'
+$SmokeName = 'p11h_image_smoke_1483020.py'; $SmokeSha = '0e2291fcbd47eaf2851531e5a7e99aed81c4a56c5c534315a31ce96b3d78986b'
 $Job = 'job-r184-collector'
 $WorkerNowImage = "$ProdReg/v43/1e5950bf27ef/worker@sha256:ca8ed7b55e76583a07a94c0105d5ca7398296d5b4670f78186bc480d58d9b39c"
 $NewAccount = 'fal-e4485d481c5bbf538b79d0fa'
@@ -147,7 +147,7 @@ Say 'PHASE 1 PASS. Continuing (no pause, Scott 12-22).'
 $Phase2 = $true
 
 # build
-$ctx = Join-Path $PSScriptRoot 'build-p11h-b4cd4f6'
+$ctx = Join-Path $PSScriptRoot 'build-p11h-1483020'
 if (Test-Path -LiteralPath $ctx) { Stop-Here "$ctx already exists; move it away first" }
 New-Item -ItemType Directory -Path $ctx | Out-Null
 tar -xf (Join-Path $PSScriptRoot $TarName) -C $ctx
@@ -163,7 +163,7 @@ $src = (Get-Content -LiteralPath (Join-Path $ctx 'SOURCE_COMMIT') -Raw).Trim()
 $wh = (Get-FileHash -LiteralPath (Join-Path $ctx 'v501_wheelhouse.tar') -Algorithm SHA256).Hash.ToLower()
 Say "manifest files=$n mismatches=$bad source=$src wheelhouse=$wh"
 if ($bad -ne 0 -or $n -eq 0 -or $src -ne $Commit -or $wh -ne $WheelSha) { Stop-Here 'context contents differ' }
-$local = 'r184-worker:local-b4cd4f6'
+$local = 'r184-worker:local-1483020'
 docker build --platform linux/amd64 --pull --provenance=false --sbom=false --build-arg "V501_WHEELHOUSE_SHA256=$WheelSha" `
     -f (Join-Path $ctx 'Dockerfile.worker') -t $local $ctx
 if ($LASTEXITCODE -ne 0) { Stop-Here 'docker build failed (nothing pushed)' }
