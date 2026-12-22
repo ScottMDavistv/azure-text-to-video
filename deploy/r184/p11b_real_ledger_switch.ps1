@@ -74,7 +74,7 @@ $NewDigest = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
 $NewInventory = '[{"account":"fal-e4485d481c5bbf538b79d0fa","audience":"api://b84822b9-6591-453f-ab57-3732c37f0af0","environment":"prod","identity":"8b81bbc9-0802-46e1-a419-7745137a75c2","storageAccount":"stvrprod41fbffdc","synthetic":false,"table":"LvCapF184"}]'
 $CopyFromLane = @('LEDGER_WRITER_URL', 'LEDGER_WRITER_AUDIENCE', 'LEDGER_ACCOUNT_FP', 'LEDGER_ENVIRONMENT',
                   'LEDGER_INVENTORY_JSON', 'LEDGER_INVENTORY_DIGEST', 'LEDGER_PROTOCOL')
-$ApiSet = [ordered]@{ R184_LEDGER_SETUP = '1'; STUDIO_INTAKE_SCOPES = 'long-video-quotes,ledger-setup' }
+$SetupSettings = [ordered]@{ R184_LEDGER_SETUP = '1'; STUDIO_INTAKE_SCOPES = 'long-video-quotes,ledger-setup' }
 $ApiForbidden = @('FAL_KEY', 'FAL_API_KEY', 'FAL_BILLING_KEY', 'FAL_REQUESTS_KEY', 'STUDIO_FAL_RENDER_SECRET_VERSION',
                   'V50_LONG_VIDEO_PROVIDER', 'ENABLE_V501_DEV_QUOTE_ONLY', 'ENABLE_V51_LONG_VIDEO_FIXTURE_MODEL', 'API_ACCESS_TOKEN')
 $ArmApi = '2024-03-01'
@@ -483,11 +483,11 @@ $ledger = [ordered]@{}
 foreach ($n in $CopyFromLane) { $v = EnvVal $laneEnv $n; if (-not $v) { Stop-Here "$LaneJob has no $n" }; $ledger[$n] = $v }
 if ($ledger.LEDGER_ACCOUNT_FP -cne $NewAccount -or $ledger.LEDGER_INVENTORY_DIGEST -ne $NewDigest -or $ledger.LEDGER_WRITER_URL -cne $WriterUrl -or $ledger.LEDGER_WRITER_AUDIENCE -cne $WriterAudience) {
     Stop-Here 'lane ledger values are not the real, pinned values' }
-$apiSet = [ordered]@{}; foreach ($k in $ledger.Keys) { $apiSet[$k] = $ledger[$k] }; foreach ($k in $ApiSet.Keys) { $apiSet[$k] = $ApiSet[$k] }
+$ApiNewSettings = [ordered]@{}; foreach ($k in $ledger.Keys) { $ApiNewSettings[$k] = $ledger[$k] }; foreach ($k in $SetupSettings.Keys) { $ApiNewSettings[$k] = $SetupSettings[$k] }
 Same-As-Approved 'api'
 $tpl = Copy-Deep $api.properties.template
 $tpl.containers[0].image = $ApiImage
-$tpl.containers[0].env = Env-With $apiEnv0 $apiSet @()
+$tpl.containers[0].env = Env-With $apiEnv0 $ApiNewSettings @()
 if ($tpl.PSObject.Properties['revisionSuffix']) { $tpl.revisionSuffix = $ApiSuffix } else { $tpl | Add-Member -NotePropertyName revisionSuffix -NotePropertyValue $ApiSuffix }
 $null = Rest 'patch' (AppPath $ApiApp) @{ properties = @{ template = $tpl } }
 Say "API: requested $ApiNew (traffic kept 100% on $ApiLive)"
