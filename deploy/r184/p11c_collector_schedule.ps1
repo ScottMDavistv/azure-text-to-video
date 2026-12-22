@@ -6,7 +6,7 @@ Run it AFTER P11b and after Scott has recorded the cutover and the pilot scope i
 and BEFORE the freeze. Read-only toward Fal (the collector's two read-only keys); it records readings in the real
 ledger. No render, no spend, no render key, no other job schedule.
 
-PHASE 1 (read-only): subscription; job-r184-collector is Manual, on worker ca8ed7b5..., on the real ledger account
+PHASE 1 (read-only): subscription; job-r184-collector is Manual, on the P11h worker (from its PASS receipt), on the real ledger account
   and inventory digest, no render-key version; no collector execution is running.
 NO PAUSE (Scott 12-22): a phase-1 PASS continues straight to phase 2; any difference stops before anything changes.
 PHASE 2:
@@ -32,7 +32,19 @@ Set-StrictMode -Version Latest
 
 $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $Job = 'job-r184-collector'
-$WorkerImage = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/worker@sha256:ca8ed7b55e76583a07a94c0105d5ca7398296d5b4670f78186bc480d58d9b39c'
+# 12-22 P11h: the collector must be on the rate-limit worker. Its image is taken from the newest P11h receipt whose result
+# is PASS and whose .sha256 matches; without one the script stops before anything changes.
+$WorkerImage = $null
+$p11h = @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11h-receipt-*.json' | Sort-Object Name -Descending)
+foreach ($rf in $p11h) {
+    $sf = "$($rf.FullName).sha256"
+    if (-not (Test-Path -LiteralPath $sf)) { continue }
+    $want = ((Get-Content -LiteralPath $sf -Raw).Trim() -split '\s+')[0]
+    if ((Get-FileHash -LiteralPath $rf.FullName -Algorithm SHA256).Hash.ToLower() -ne $want) { continue }
+    $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json
+    if ($rj.result -eq 'PASS' -and $rj.newImage -match '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$') {
+        $WorkerImage = [string]$rj.newImage; break }
+}
 $NewAccount = 'fal-e4485d481c5bbf538b79d0fa'
 $NewDigest = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
 $Cron = '* * * * *'; $MaxRunSeconds = 45; $MaxGapSeconds = 120
@@ -97,6 +109,7 @@ $snap0 = (@($j.properties.template, $j.properties.configuration) | ConvertTo-Jso
 $c = @($j.properties.template.containers)
 $je = EnvMap $c[0].env
 $cfg = $j.properties.configuration
+if (-not $WorkerImage) { Stop-Here 'no PASS P11h receipt in this folder (run p11h_collector_rate_limit.ps1 first)' }
 Say "$Job trigger=$($cfg.triggerType) timeout=$($cfg.replicaTimeout) retry=$($cfg.replicaRetryLimit) image ok=$($c[0].image -eq $WorkerImage) account=$(EnvVal $je 'LEDGER_ACCOUNT_FP') digest=$(EnvVal $je 'LEDGER_INVENTORY_DIGEST')"
 if ($cfg.triggerType -ne 'Manual' -or $c.Count -ne 1 -or $c[0].image -ne $WorkerImage) { Stop-Here 'collector job is not Manual on the expected worker image' }
 if ((EnvVal $je 'LEDGER_ACCOUNT_FP') -cne $NewAccount -or (EnvVal $je 'LEDGER_INVENTORY_DIGEST') -ne $NewDigest) { Stop-Here 'collector is not on the real ledger (run P11b first)' }
