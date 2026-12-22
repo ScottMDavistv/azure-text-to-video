@@ -601,3 +601,94 @@ async def _r184_cancel(project_id, quote_id, request):
         client, _ = _r184_deps()
         return ledger_studio.cancel(client, quote_id)
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
+
+
+# ============================================================================ R184 P11: ledger setup (12-22)
+# The owner's ledger setup steps for the Studio "Ledger setup" page (ledger_setup). Off unless
+# R184_LONG_VIDEO_MODE=1 and R184_LEDGER_SETUP=1. Every command still needs the owner's Ledger.Owner
+# token and the preview's confirm hash at the writer; this API only checks project ownership.
+def _setup_enabled():
+    return _r184_mode() and os.environ.get("R184_LEDGER_SETUP") == "1"
+
+
+def _setup_gate():
+    """Defence in depth behind the intake middleware: the setup commands need the ledger-setup scope
+    (or fully open intake); never under the hard stop."""
+    from intake_scope import SETUP_SCOPE, intake_scope_allows
+    if not intake_scope_allows(SETUP_SCOPE, "setup"):
+        raise _problem(503, "studio_intake_paused")
+
+
+def _setup_owner(project_id, authorization):
+    with _ledger_tables() as (owners, _ledger):
+        _owner(project_id, authorization, table=owners)
+
+
+def _setup_client():
+    from ledger_identity import connect
+    return connect(os.environ)
+
+
+@router.get("/{project_id}/ledger/setup")
+async def ledger_setup_status(project_id: UUID, request: Request):
+    if not _setup_enabled():
+        raise _problem(404, "not_found")
+    import ledger_setup
+    authorization = _authorization(request)
+
+    def run():
+        _setup_owner(str(project_id), authorization)
+        return ledger_setup.status(_setup_client())
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
+
+
+@router.post("/{project_id}/ledger/setup/stop")
+async def ledger_setup_stop(project_id: UUID, request: Request):
+    if not _setup_enabled():
+        raise _problem(404, "not_found")
+    import ledger_setup
+    authorization = _authorization(request)
+
+    def run():
+        _setup_owner(str(project_id), authorization)
+        return ledger_setup.stop(_setup_client())
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
+
+
+@router.post("/{project_id}/ledger/setup/{step}/preview")
+async def ledger_setup_preview(project_id: UUID, step: str, request: Request):
+    if not _setup_enabled():
+        raise _problem(404, "not_found")
+    import ledger_setup
+    if step not in ledger_setup.COMMANDS:
+        raise _problem(404, "not_found")
+    _setup_gate()
+    authorization = _authorization(request)
+    body = await _read_plan(request, max_bytes=16384)
+    if type(body) is not dict or set(body) != {"args"}:
+        raise _problem(422, "invalid_request")
+
+    def run():
+        _setup_owner(str(project_id), authorization)
+        return ledger_setup.preview(_setup_client(), step, body["args"])
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
+
+
+@router.post("/{project_id}/ledger/setup/{step}")
+async def ledger_setup_command(project_id: UUID, step: str, request: Request):
+    if not _setup_enabled():
+        raise _problem(404, "not_found")
+    import ledger_setup
+    if step not in ledger_setup.COMMANDS:
+        raise _problem(404, "not_found")
+    _setup_gate()
+    authorization = _authorization(request)
+    token = request.headers.get("x-ledger-owner-token")
+    body = await _read_plan(request, max_bytes=16384)
+    if not token or type(body) is not dict or set(body) != {"args", "confirm"} or not valid_digest(body["confirm"]):
+        raise _problem(422, "ledger_confirmation_invalid")
+
+    def run():
+        _setup_owner(str(project_id), authorization)
+        return ledger_setup.run(_setup_client(), step, body["args"], confirm=body["confirm"], owner_token=token)
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)

@@ -8,6 +8,9 @@ All configuration is required and pinned; a missing or inconsistent value stops 
   ledger_writer_service.validate_inventory), LEDGER_SHAPES (JSON specs), LEDGER_TAG_SECRET (from
   a Key Vault secret reference), AZURE_CLIENT_ID (this writer's own managed identity; must equal
   its inventory entry's identity).
+  12-22: LEDGER_INIT_ACCOUNT (optional): when set it must equal LEDGER_ACCOUNT_FP exactly, and
+  startup creates this ledger's account row if it does not exist (create-only; an existing row is
+  never touched). Any other value stops startup. Set it for one revision, then remove it.
 Step-2c Medium: the storage account and table come from this writer's inventory entry, and the
 credential is that managed identity explicitly (no default credential chain).
 Run: uvicorn ledger_writer_main:app --host 0.0.0.0 --port 8080
@@ -44,6 +47,12 @@ def build_app():
     ledger = Ledger(table, account=cfg.account, environment=cfg.environment,
                     clock=lambda: datetime.now(timezone.utc), shapes=json.loads(os.environ["LEDGER_SHAPES"]),
                     owner_oids=list(cfg.owner_oids), tag_secret=secret)
+    init = os.environ.get("LEDGER_INIT_ACCOUNT")
+    if init is not None:
+        if init != cfg.account:
+            raise RuntimeError("LEDGER_INIT_ACCOUNT does not name this writer's account")
+        print(json.dumps({"ledger": "init-account", "account": cfg.account, "result": ledger.ensure_account()}),
+              flush=True)
     return create_app(ledger, cfg, CachedJwks(cfg.jwks_url))
 
 

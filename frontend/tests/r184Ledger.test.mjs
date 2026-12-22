@@ -107,3 +107,56 @@ test('ChatGPT P9d H1: an approve refusal never reads as "not approved", even aft
   assert.match(approveRefusal(422, 'price_unavailable', known).notice, /\(price unavailable\)/)
   assert.doesNotMatch(approveRefusal(422, 'unknown_code', known).notice, /unknown code/)
 })
+
+// R184 P11 (12-22): the ledger setup page's calls.
+function setupApi(answers, opts = {}) {
+  const calls = []
+  const client = createVideoApi({ tokenProvider: async () => 'api-token', r184Ledger: true, r184Setup: true,
+    ownerTokenProvider: async () => OWNER, ...opts,
+    fetcher: async (url, init) => { calls.push([url, init]); return answers.shift() } })
+  return { client, calls }
+}
+const SPREVIEW = { command: 'freeze_for_baseline', objects: ['account'], values: { scopeKey: 'scope' }, confirm: CONFIRM }
+
+test('setup preview sends no owner token; the step sends it once with the preview confirm', async () => {
+  const { client, calls } = setupApi([json(200, SPREVIEW),
+    json(200, { state: 'committed', command: 'freeze_for_baseline', result: { freezeId: 'f'.repeat(32) } })])
+  const p = await client.ledgerSetupPreview(PROJECT, 'freeze-for-baseline', {})
+  assert.match(calls[0][0], /\/ledger\/setup\/freeze-for-baseline\/preview$/)
+  assert.deepEqual(JSON.parse(calls[0][1].body), { args: {} })
+  assert.equal(calls[0][1].headers['X-Ledger-Owner-Token'], undefined)
+  const r = await client.ledgerSetupRun(PROJECT, 'freeze-for-baseline', {}, p)
+  assert.deepEqual(r, { state: 'committed', result: { freezeId: 'f'.repeat(32) } })
+  assert.match(calls[1][0], /\/ledger\/setup\/freeze-for-baseline$/)
+  assert.deepEqual(JSON.parse(calls[1][1].body), { args: {}, confirm: CONFIRM })
+  assert.equal(calls[1][1].headers['X-Ledger-Owner-Token'], OWNER)
+})
+
+test('setup answers are checked strictly and unknown steps never leave the browser', async () => {
+  for (const bad of [{ ...SPREVIEW, command: 'resume' }, { ...SPREVIEW, extra: 1 }, { ...SPREVIEW, confirm: 'x' }]) {
+    const { client } = setupApi([json(200, bad)])
+    await assert.rejects(client.ledgerSetupPreview(PROJECT, 'freeze-for-baseline', {}), /did not match/)
+  }
+  for (const bad of [{ state: 'committed', command: 'freeze_for_baseline', result: { nonce: 'x' } },
+    { state: 'done', command: 'freeze_for_baseline', result: null },
+    { state: 'committed', command: 'resume', result: null }]) {
+    const { client } = setupApi([json(200, bad)])
+    await assert.rejects(client.ledgerSetupRun(PROJECT, 'freeze-for-baseline', {}, SPREVIEW), /not confirmed/)
+  }
+  const { client, calls } = setupApi([])
+  await assert.rejects(client.ledgerSetupPreview(PROJECT, 'approve', {}), /Unknown ledger setup step/)
+  await assert.rejects(client.ledgerSetupRun(PROJECT, 'freeze-for-baseline', {}, { confirm: 'x' }), /Preview the step/)
+  assert.equal(calls.length, 0)
+  assert.throws(() => createVideoApi({ tokenProvider: async () => 't', r184Setup: true }), /needs the capacity ledger/)
+  const off = setupApi([], { r184Setup: false })
+  await assert.rejects(off.client.ledgerSetupStatus(PROJECT), /not enabled/)
+})
+
+test('setup status and stop', async () => {
+  const st = { account: null, cutover: null, freeze: null, activation: null }
+  const { client, calls } = setupApi([json(200, st), json(200, { state: 'stopped' })])
+  assert.deepEqual(await client.ledgerSetupStatus(PROJECT), st)
+  assert.equal(calls[0][1].method ?? 'GET', 'GET')
+  assert.equal(await client.ledgerSetupStop(PROJECT), 'stopped')
+  assert.equal(calls[1][1].body, undefined)
+})

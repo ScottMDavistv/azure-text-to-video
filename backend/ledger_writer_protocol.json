@@ -890,6 +890,12 @@
    "requestDigest",
    "result"
   ],
+  "owner_preview": [
+   "command",
+   "confirm",
+   "objects",
+   "values"
+  ],
   "pending_items": [
    "items",
    "next"
@@ -960,6 +966,12 @@
    "committedAt": "iso",
    "requestDigest": "sha256",
    "result": "any"
+  },
+  "owner_preview": {
+   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume",
+   "confirm": "sha256",
+   "objects": "list[str]",
+   "values": "object"
   }
  },
  "reads": {
@@ -1173,6 +1185,17 @@
     "committedAt",
     "requestDigest",
     "result"
+   ],
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "owner_preview": {
+   "fields": [
+    "command",
+    "confirm",
+    "objects",
+    "values"
    ],
    "roles": [
     "Ledger.Api"

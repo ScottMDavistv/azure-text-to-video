@@ -1,0 +1,273 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { LedgerSetupStatus, LedgerSetupStep, SetupPreview, SetupResult } from './secureJourney.mjs'
+import { VideoApiError } from './secureJourney.mjs'
+
+// R184 P11 (12-22): the owner's capacity-ledger setup. Each step is previewed (nothing is written),
+// then confirmed once with a fresh Microsoft owner sign-in; the writer checks that the confirmation
+// matches what was shown. Nothing here renders, spends or sends to Fal.
+
+type Api = {
+  status: (signal: AbortSignal) => Promise<LedgerSetupStatus>
+  preview: (step: LedgerSetupStep, args: Record<string, unknown>, signal: AbortSignal) => Promise<SetupPreview>
+  run: (step: LedgerSetupStep, args: Record<string, unknown>, preview: SetupPreview, signal: AbortSignal) => Promise<SetupResult>
+  stop: (signal: AbortSignal) => Promise<'stopped' | 'stop_pending_confirmation'>
+}
+
+const TITLES: Record<LedgerSetupStep, string> = {
+  'record-cutover': '1. Record the cutover',
+  'record-pilot-scope': '2. Record the pilot scope',
+  'freeze-for-baseline': '3. Freeze for the baseline',
+  'cancel-freeze': 'Cancel the freeze',
+  'quiet-period-start': '4. Set the baseline (after at least 60 minutes)',
+  'activation-challenge': '5. Start an activation check',
+  'record-activation': '6. Record the activation',
+  resume: '7. Resume (after a re-verify check)',
+}
+
+const HELP: Record<LedgerSetupStep, string> = {
+  'record-cutover': 'Records the key inventory and any older Fal work still to be paid for. For the fresh pilot team the older work is $0.',
+  'record-pilot-scope': 'The pilot team, its three read keys, the funded amount and the approved render key policy. Paste the scope document Claude prepared.',
+  'freeze-for-baseline': 'Stops admission and dispatch and starts the observation window. The balance must stay the same for at least 60 minutes.',
+  'cancel-freeze': 'Ends the current freeze without setting a baseline.',
+  'quiet-period-start': 'Sets the baseline from the frozen balance. Intake stays stopped until Resume.',
+  'activation-challenge': 'Opens a 15-minute check for the render key. The lane and collector jobs then attest it.',
+  'record-activation': 'Records the render key after both attestations, with what Fal’s dashboard shows for its model and IP limits.',
+  resume: 'Re-opens admission after a re-verify check of the active render key.',
+}
+
+const REASONS: Record<string, string> = {
+  account_missing: 'The ledger has not been created yet.',
+  cutover_recorded: 'The cutover is already recorded.',
+  cutover_missing: 'Record the cutover first.',
+  legacy_exposure_unknown: 'The inventory must be marked complete.',
+  scope_exists: 'The pilot scope is already recorded (it cannot be changed).',
+  scope_record_invalid: 'The scope document was refused: check the keys, permissions and render policy.',
+  scope_missing: 'Record the pilot scope first.',
+  freeze_active: 'A freeze is already active.',
+  freeze_missing: 'There is no active freeze.',
+  freeze_stale: 'That freeze is no longer the current one.',
+  freeze_broken: 'The freeze was broken (a missed reading or a balance change). Cancel it and freeze again.',
+  observation_incomplete: 'The observation window is not complete yet (at least 60 minutes of steady readings, the last within 2 minutes).',
+  corroboration_missing: 'The collector has not published its empty-scan evidence for this freeze yet.',
+  funding_mismatch: 'The frozen balance does not equal the funded amount in the scope.',
+  work_open: 'There is open work in the ledger.',
+  baseline_already_set: 'The baseline is already set.',
+  not_ready: 'The baseline must be set first.',
+  activation_exists: 'An activation already exists.',
+  activation_missing: 'There is no active activation.',
+  activation_invalid: 'The activation checks failed (key, policy, dashboard limits or expiry).',
+  challenge_stale: 'The check has expired or was replaced. Start a new one.',
+  evidence_incomplete: 'The collector evidence for this check is incomplete.',
+  confirm_mismatch: 'The ledger changed since the preview. Preview again.',
+  owner_token_stale: 'Your sign-in for this step expired. Confirm again.',
+  owner_token_used: 'That sign-in was already used. Confirm again.',
+  operation_conflict: 'This step was already sent with different details.',
+  invalid_request: 'The details for this step were not accepted.',
+}
+
+function problem(cause: unknown, fallback: string) {
+  if (cause instanceof VideoApiError && cause.code) return REASONS[cause.code] ?? `${fallback} (${cause.code.replace(/_/g, ' ')})`
+  return fallback
+}
+
+function list(text: string) {
+  return [...new Set(text.split(/[\s,]+/).map(s => s.trim()).filter(Boolean))].sort()
+}
+
+async function sha256Hex(file: File) {
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+export default function LedgerSetup({ projectName, api, onClose }: { projectName: string; api: Api; onClose: () => void }) {
+  const [status, setStatus] = useState<LedgerSetupStatus | null>(null)
+  const [notice, setNotice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [step, setStep] = useState<LedgerSetupStep>('record-cutover')
+  const [pending, setPending] = useState<{ step: LedgerSetupStep; args: Record<string, unknown>; preview: SetupPreview } | null>(null)
+  // step inputs
+  const [inventory, setInventory] = useState('')
+  const [complete, setComplete] = useState(false)
+  const [scopeText, setScopeText] = useState('')
+  const [purpose, setPurpose] = useState<'activate' | 'reverify' | 'replace'>('activate')
+  const [challengeId, setChallengeId] = useState('')
+  const [endpoints, setEndpoints] = useState('wan/v2.6/text-to-video')
+  const [ips, setIps] = useState('')
+  const [shot, setShot] = useState('')
+  const task = useRef<AbortController | null>(null)
+
+  const refresh = useCallback(async () => {
+    const t = new AbortController()
+    try {
+      setStatus(await api.status(t.signal))
+    } catch (cause) {
+      setNotice(problem(cause, 'The ledger status could not be read.'))
+    }
+  }, [api])
+  useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => () => task.current?.abort(), [])
+
+  function args(): Record<string, unknown> | null {
+    switch (step) {
+      case 'record-cutover':
+        if (!inventory.trim()) { setNotice('Enter the inventory digest.'); return null }
+        if (!complete) { setNotice('The cutover needs a complete key inventory.'); return null }
+        return { legacy_exposure_nano: 0, inventory_digest: inventory.trim(), inventory_complete: complete }
+      case 'record-pilot-scope':
+        try {
+          const scope = JSON.parse(scopeText)
+          if (!scope || typeof scope !== 'object' || Array.isArray(scope)) throw new Error('not an object')
+          return { scope }
+        } catch {
+          setNotice('The scope document is not valid JSON.')
+          return null
+        }
+      case 'freeze-for-baseline':
+        return {}
+      case 'cancel-freeze':
+      case 'quiet-period-start':
+        if (!status?.freeze?.freezeId) { setNotice('There is no active freeze.'); return null }
+        return { freeze_id: status.freeze.freezeId }
+      case 'activation-challenge':
+        return { purpose }
+      case 'record-activation':
+        if (!/^[0-9a-f]{32}$/.test(challengeId) || !/^[0-9a-f]{64}$/.test(shot) || !list(ips).length) {
+          setNotice('Enter the check ID, the dashboard IP allowlist and the dashboard screenshot.')
+          return null
+        }
+        return { challenge_id: challengeId, dashboard_endpoints: list(endpoints), dashboard_ips: list(ips),
+          dashboard_evidence_sha256: shot }
+      case 'resume':
+        if (!/^[0-9a-f]{32}$/.test(challengeId)) { setNotice('Enter the re-verify check ID.'); return null }
+        return { challenge_id: challengeId }
+    }
+  }
+
+  async function preview() {
+    const a = args()
+    if (!a || busy) return
+    const t = new AbortController()
+    task.current = t
+    setBusy(true)
+    setNotice('')
+    setPending(null)
+    try {
+      const p = await api.preview(step, a, t.signal)
+      if (!t.signal.aborted) setPending({ step, args: a, preview: p })
+    } catch (cause) {
+      if (!t.signal.aborted) setNotice(problem(cause, 'The preview was not confirmed. Nothing was recorded.'))
+    } finally {
+      if (task.current === t) { task.current = null; setBusy(false) }
+    }
+  }
+
+  async function confirm() {
+    if (!pending || busy) return
+    const t = new AbortController()
+    task.current = t
+    setBusy(true)
+    setNotice('')
+    try {
+      const r = await api.run(pending.step, pending.args, pending.preview, t.signal)
+      if (t.signal.aborted) return
+      if (r.state === 'committed') {
+        if (r.result?.challengeId) setChallengeId(r.result.challengeId)
+        setNotice(`Recorded: ${TITLES[pending.step].replace(/^\d\. /, '')}.` +
+          (r.result ? ' ' + Object.entries(r.result).map(([k, v]) => `${k} ${v}`).join(', ') : ''))
+      } else {
+        setNotice('The step was sent but the ledger has not confirmed it yet. Do not send it again; refresh the status first.')
+      }
+      setPending(null)
+      await refresh()
+    } catch (cause) {
+      if (!t.signal.aborted) {
+        setNotice(problem(cause, 'The step was not confirmed. Refresh the status before doing anything else.'))
+        setPending(null)
+      }
+    } finally {
+      if (task.current === t) { task.current = null; setBusy(false) }
+    }
+  }
+
+  async function stop() {
+    if (busy) return
+    const t = new AbortController()
+    setBusy(true)
+    try {
+      const s = await api.stop(t.signal)
+      setNotice(s === 'stopped' ? 'The ledger is stopped (admission and dispatch).' : 'The stop was sent; refresh to confirm it.')
+      await refresh()
+    } catch (cause) {
+      setNotice(problem(cause, 'The stop was not confirmed. Try again.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const a = status?.account
+  return (
+    <section className="panel full" aria-labelledby="ledger-setup-heading">
+      <div className="panel-heading">
+        <h2 id="ledger-setup-heading">Ledger setup</h2>
+        <button type="button" className="secondary" disabled={busy} onClick={onClose}>Back to Studio</button>
+      </div>
+      <p className="muted">Project: {projectName}. Owner only. Each step is previewed first and needs your Microsoft sign-in to confirm. Nothing here renders or spends.</p>
+      <div className="ledger-status" aria-label="Ledger status">
+        {!status ? <p role="status">Reading the ledger status…</p> : !a ? <p>The ledger account has not been created yet.</p> : <>
+          <p>Baseline {a.baselineSet ? 'set' : 'not set'} · admission {a.admissionStopped ? 'stopped' : 'open'} · dispatch {a.dispatchStopped ? 'stopped' : 'open'} · collector epoch {a.collectorEpoch}</p>
+          <p>Cutover {status.cutover ? 'recorded' : 'not recorded'} · freeze {status.freeze?.freezeId ? `active since ${status.freeze.freezeAt}` : 'none'} · activation {status.activation ? `${status.activation.state}, expires ${status.activation.expiresAt}` : 'none'}</p>
+        </>}
+        <button type="button" className="secondary" disabled={busy} onClick={() => void refresh()}>Refresh status</button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => void stop()}>Stop the ledger</button>
+      </div>
+      <label htmlFor="ledger-step" className="eyebrow">Step</label>
+      <select id="ledger-step" value={step} disabled={busy} onChange={e => { setStep(e.target.value as LedgerSetupStep); setPending(null); setNotice('') }}>
+        {(Object.keys(TITLES) as LedgerSetupStep[]).map(s => <option key={s} value={s}>{TITLES[s]}</option>)}
+      </select>
+      <p className="muted">{HELP[step]}</p>
+      {step === 'record-cutover' && <>
+        <label htmlFor="ledger-inventory">Inventory digest</label>
+        <input id="ledger-inventory" value={inventory} onChange={e => setInventory(e.target.value)} />
+        <label><input type="checkbox" checked={complete} onChange={e => setComplete(e.target.checked)} /> The key inventory is complete</label>
+      </>}
+      {step === 'record-pilot-scope' && <>
+        <label htmlFor="ledger-scope">Scope document (JSON)</label>
+        <textarea id="ledger-scope" rows={10} value={scopeText} onChange={e => setScopeText(e.target.value)} />
+      </>}
+      {step === 'activation-challenge' && <>
+        <label htmlFor="ledger-purpose">Purpose</label>
+        <select id="ledger-purpose" value={purpose} onChange={e => setPurpose(e.target.value as typeof purpose)}>
+          <option value="activate">activate (first time)</option>
+          <option value="reverify">reverify (before Resume)</option>
+          <option value="replace">replace (only when idle)</option>
+        </select>
+      </>}
+      {(step === 'record-activation' || step === 'resume') && <>
+        <label htmlFor="ledger-challenge">Check ID</label>
+        <input id="ledger-challenge" value={challengeId} onChange={e => setChallengeId(e.target.value.trim())} />
+      </>}
+      {step === 'record-activation' && <>
+        <label htmlFor="ledger-endpoints">Allowed models shown in Fal’s dashboard</label>
+        <input id="ledger-endpoints" value={endpoints} onChange={e => setEndpoints(e.target.value)} />
+        <label htmlFor="ledger-ips">IP allowlist shown in Fal’s dashboard (comma separated)</label>
+        <input id="ledger-ips" value={ips} onChange={e => setIps(e.target.value)} />
+        <label htmlFor="ledger-shot">Dashboard screenshot (only its fingerprint is sent)</label>
+        <input id="ledger-shot" type="file" accept="image/*" onChange={async e => {
+          const f = e.target.files?.[0]
+          setShot(f ? await sha256Hex(f) : '')
+        }} />
+        {shot && <p className="muted">Screenshot fingerprint {shot.slice(0, 16)}…</p>}
+      </>}
+      <div>
+        <button type="button" className="primary" disabled={busy} onClick={() => void preview()}>Preview this step</button>
+      </div>
+      {pending && pending.step === step && <div className="ledger-preview" aria-label="Step preview">
+        <h3>What you will confirm</h3>
+        <pre>{JSON.stringify(pending.preview.values, null, 2)}</pre>
+        <p className="muted">Confirmation {pending.preview.confirm.slice(0, 16)}…</p>
+        <button type="button" className="primary" disabled={busy} onClick={() => void confirm()}>Confirm with owner sign-in</button>
+      </div>}
+      {notice && <p role="status">{notice}</p>}
+    </section>
+  )
+}

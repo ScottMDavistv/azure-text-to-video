@@ -30,6 +30,7 @@ out["reads"] = {k: {"roles": sorted(svc.READ_ROLES[k]),
 out["reads"]["attempt"]["fields"] = sorted(set(out["reads"]["attempt"]["fields"]) | {"bindStatus", "providerTerminal"})
 V3_FIELDS = {
     "approve_preview": ["confirm", "objects", "values"],
+    "owner_preview": ["command", "confirm", "objects", "values"],                      # 12-22
     "bind": ["acceptedAt", "approvalId", "attemptId", "bindId", "endpoint", "item", "payloadDigest", "requestId",
              "responseUrl", "statusUrl"],
     "archive": ["bindId", "blobEtag", "blobKey", "committedAt", "item", "sha256", "sizeBytes"],
@@ -44,6 +45,7 @@ for k, f in V3_FIELDS.items():
     out["reads"][k]["fields"] = f
 out["readRequired"] = dict(base["readRequired"], **{
     "approve_preview": ["confirm", "objects", "values"],
+    "owner_preview": ["command", "confirm", "objects", "values"],
     "bind": ["acceptedAt", "approvalId", "attemptId", "bindId", "endpoint", "item", "payloadDigest", "requestId",
              "responseUrl", "statusUrl"],
     "archive": ["bindId", "blobEtag", "blobKey", "committedAt", "item", "sha256", "sizeBytes"],
@@ -105,6 +107,9 @@ out["resultTypes"] = {
 }
 out["readTypes"] = {
     "approve_preview": {"confirm": "sha256", "objects": "list[str]", "values": "object"},
+    "owner_preview": {"command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|"
+                                 "quiet_period_start|activation_challenge|record_activation|resume",
+                      "confirm": "sha256", "objects": "list[str]", "values": "object"},
     "bind": {"acceptedAt": "iso", "approvalId": "str", "attemptId": "str", "bindId": "sha256", "endpoint": "str",
              "item": "str", "payloadDigest": "sha256", "requestId": "str", "responseUrl": "str?", "statusUrl": "str?"},
     "archive": {"bindId": "sha256", "blobEtag": "str", "blobKey": "str", "committedAt": "iso", "item": "str",

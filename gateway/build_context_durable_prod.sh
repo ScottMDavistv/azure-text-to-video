@@ -7,13 +7,14 @@
 #   (the gateway still relays them only with STUDIO_ENABLE_LONG_VIDEO_QUOTES / _EXPORT=true on the app).
 #   Without it the flags are exactly the 5.1 build's.
 #   R184: "r184" is the pilot build plus VITE_ENABLE_R184_LEDGER=true (ledger preview and owner sign-in approve;
-#   the gateway relays them only with STUDIO_ENABLE_R184_LEDGER=true on the app).
+#   the gateway relays them only with STUDIO_ENABLE_R184_LEDGER=true on the app) and, since 12-22,
+#   VITE_ENABLE_R184_SETUP=true (the owner's Ledger setup page; relayed only with STUDIO_ENABLE_R184_SETUP=true).
 set -euo pipefail
 out=${1:?output directory required}
 case "${2:-}" in
-  "") quotes=false; export_video=false; ledger=false ;;
-  pilot) quotes=true; export_video=true; ledger=false ;;
-  r184) quotes=true; export_video=true; ledger=true ;;
+  "") quotes=false; export_video=false; ledger=false; setup=false ;;
+  pilot) quotes=true; export_video=true; ledger=false; setup=false ;;
+  r184) quotes=true; export_video=true; ledger=true; setup=true ;;
   *) echo "refusing: second argument must be empty, 'pilot' or 'r184'" >&2; exit 2 ;;
 esac
 [ ! -e "$out" ] || { echo "refusing: $out exists" >&2; exit 2; }
@@ -33,6 +34,7 @@ VITE_ENABLE_LONG_VIDEO_DRAFT=true \
 VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES=$quotes \
 VITE_ENABLE_LONG_VIDEO_EXPORT=$export_video \
 VITE_ENABLE_R184_LEDGER=$ledger \
+VITE_ENABLE_R184_SETUP=$setup \
 VITE_ENABLE_LONG_VIDEO_FIXTURE_MODEL=false \
 VITE_ENABLE_STUDIO_BILLING_READS=false \
 VITE_STUDIO_BILLING_ENV= \

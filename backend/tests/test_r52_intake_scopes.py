@@ -32,7 +32,12 @@ IN_SCOPE = {
 }
 # Release 5.2.1 (ChatGPT Medium 1): the owner's cancel is the durable live
 # stop and is admitted in every intake state, outside Dev quote mode.
-STOP = {f"/projects/{P}/long-video/quotes/{Q}/cancel"}
+STOP = {f"/projects/{P}/long-video/quotes/{Q}/cancel",
+        f"/projects/{P}/ledger/setup/stop"}                    # R184 P11: the ledger's global Stop
+# R184 P11 (12-22): the owner's ledger setup steps, admitted only by the ledger-setup scope.
+SETUP_SCOPE_NAME = "ledger-setup"
+SETUP_STEP = "record-cutover"                                 # one of the eight fixed step names
+IN_SETUP = {f"/projects/{P}/ledger/setup/{SETUP_STEP}", f"/projects/{P}/ledger/setup/{SETUP_STEP}/preview"}
 # Every write route of the real app (OpenAPI at v5.1.0) plus the env-gated Dev
 # enrollment writes, with concrete IDs.
 ALL_WRITES = {
@@ -52,6 +57,8 @@ ALL_WRITES = {
     ("POST", "/dev/v501/enrollment/approve"),
     ("POST", "/dev/v501/enrollment/claim"),
     *{("POST", path) for path in IN_SCOPE},
+    *{("POST", path) for path in IN_SETUP},
+    ("POST", f"/projects/{P}/ledger/setup/stop"),
 }
 CLEAR = ("STUDIO_INTAKE_PAUSED", "STUDIO_INTAKE_SCOPES", "ENABLE_V501_DEV_QUOTE_ONLY",
          "ALLOW_UNAUTHENTICATED_DEV", "API_ACCESS_TOKEN")
@@ -87,7 +94,7 @@ def test_route_inventory_matches_the_real_app():
     paths = main.app.openapi()["paths"]
     real = {(m.upper(), p) for p, ops in paths.items() for m in ops if m in ("post", "put", "patch", "delete")}
     concrete = {(m, re.sub(r"\{[a-z_]+\}", "{}", p)) for m, p in real}
-    ours = {(m, re.sub(rf"{P}|{Q}|{J}", "{}", p)) for m, p in ALL_WRITES if not p.startswith("/dev/")}
+    ours = {(m, re.sub(rf"{P}|{Q}|{J}|{SETUP_STEP}", "{}", p)) for m, p in ALL_WRITES if not p.startswith("/dev/")}
     assert ours == concrete, "a write route was added or removed: update this matrix"
 
 
@@ -95,7 +102,7 @@ def test_route_inventory_matches_the_real_app():
 def test_paused_with_scope_admits_only_the_scope_routes(monkeypatch, web, method, path):
     monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
-    assert _admitted(web[0], method, path) is (method == "POST" and path in IN_SCOPE)
+    assert _admitted(web[0], method, path) is (method == "POST" and (path in IN_SCOPE or path in STOP))
 
 
 @pytest.mark.parametrize("method,path", sorted(ALL_WRITES))
@@ -208,7 +215,9 @@ def test_intake_scope_module_needs_no_web_framework():
 
 
 def test_scope_helpers():
-    assert set(INTAKE_SCOPE_ROUTES) == {SCOPE, "long-video-render"}
+    assert set(INTAKE_SCOPE_ROUTES) == {SCOPE, "long-video-render", SETUP_SCOPE_NAME}
+    for path in IN_SETUP:
+        assert intake_scope_for("POST", path) == SETUP_SCOPE_NAME
     assert INTAKE_SCOPE_ROUTES["long-video-render"] == ()  # worker-only: no HTTP route
     for path in IN_SCOPE:
         assert intake_scope_for("POST", path) == SCOPE
@@ -427,7 +436,7 @@ def test_other_pause_values_are_paused_and_admit_only_the_scope(monkeypatch, web
     monkeypatch.setenv("STUDIO_INTAKE_PAUSED", pause)
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SCOPE)
     for method, path in sorted(ALL_WRITES):
-        assert _admitted(web[0], method, path) is (path in IN_SCOPE), (pause, path)
+        assert _admitted(web[0], method, path) is (path in IN_SCOPE or path in STOP), (pause, path)
     _flags(monkeypatch)
     long_video_routes._reservation_gate(write=True, scope_action="mint")
     monkeypatch.setenv("STUDIO_INTAKE_SCOPES", "")
@@ -1053,3 +1062,10 @@ def test_cancel_status_shapes_match_the_relay_checks():
     released = long_video_cancel._status(SimpleNamespace(phase="released", cents=300, seconds=30, bits=0b111))
     assert (released["state"], released["released_cents"], released["released_seconds"],
             released["released_shots"]) == ("cancelled", 300, 30, 3)
+
+
+@pytest.mark.parametrize("method,path", sorted(ALL_WRITES))
+def test_paused_with_the_setup_scope_admits_only_the_setup_routes(monkeypatch, web, method, path):
+    monkeypatch.setenv("STUDIO_INTAKE_PAUSED", "true")
+    monkeypatch.setenv("STUDIO_INTAKE_SCOPES", SETUP_SCOPE_NAME)
+    assert _admitted(web[0], method, path) is (method == "POST" and (path in IN_SETUP or path in STOP))

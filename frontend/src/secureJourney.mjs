@@ -183,9 +183,44 @@ export const LONG_VIDEO_MAX_BYTES = 512 * 1024 * 1024
 // R184 (protocol v3): the one extra header Studio may send, only on the ledger approve.
 const OWNER_TOKEN = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/
 
+// R184 P11 (12-22): the owner's ledger setup steps (URL names) and the only result fields Studio keeps.
+export const LEDGER_SETUP_STEPS = Object.freeze(['record-cutover', 'record-pilot-scope', 'freeze-for-baseline',
+  'cancel-freeze', 'quiet-period-start', 'activation-challenge', 'record-activation', 'resume'])
+const SETUP_RESULT_FIELDS = ['scopeKey', 'freezeId', 'challengeId', 'expiresAt', 'activationId']
+const HEX64 = /^[0-9a-f]{64}$/
+
+function setupStep(step) {
+  if (!LEDGER_SETUP_STEPS.includes(step)) throw new Error('Unknown ledger setup step.')
+  return step
+}
+
+export function readSetupPreview(value, step) {
+  const command = step.replace(/-/g, '_')
+  if (!value || typeof value !== 'object' || Object.keys(value).sort().join() !== 'command,confirm,objects,values' ||
+      value.command !== command || typeof value.confirm !== 'string' || !HEX64.test(value.confirm) ||
+      !Array.isArray(value.objects) || !value.objects.every(o => typeof o === 'string') ||
+      !value.values || typeof value.values !== 'object' || Array.isArray(value.values)) {
+    throw new Error('The ledger preview did not match this step. Nothing was recorded.')
+  }
+  return { command, objects: value.objects, values: value.values, confirm: value.confirm }
+}
+
+export function readSetupResult(value, step) {
+  const command = step.replace(/-/g, '_')
+  const r = value?.result
+  if (!value || Object.keys(value).sort().join() !== 'command,result,state' || value.command !== command ||
+      !['committed', 'pending_confirmation'].includes(value.state) ||
+      !(r === null || (typeof r === 'object' && !Array.isArray(r) &&
+        Object.keys(r).every(k => SETUP_RESULT_FIELDS.includes(k) && typeof r[k] === 'string')))) {
+    throw new Error('The ledger step was not confirmed. Check the ledger status before doing anything else.')
+  }
+  return { state: value.state, result: r }
+}
+
 export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false,
-  r184Ledger = false, ownerTokenProvider } = {}) {
+  r184Ledger = false, ownerTokenProvider, r184Setup = false } = {}) {
   if (r184Ledger && typeof ownerTokenProvider !== 'function') throw new Error('Owner token provider required')
+  if (r184Setup && !r184Ledger) throw new Error('Ledger setup needs the capacity ledger')
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 120000) {
     throw new Error('Request deadline must be between 1 and 120000 milliseconds')
   }
@@ -498,6 +533,45 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         method: 'POST', signal, interactive: false,
       })
       return r184Ledger ? readLedgerCancellation(data, id, quote) : readQuoteCancellation(data, id, quote)
+    },
+    // R184 P11: the owner's ledger setup page. Status and previews never write; each step is sent
+    // once with a fresh owner sign-in and the preview's confirm hash, which the writer checks.
+    async ledgerSetupStatus(projectId, signal) {
+      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const data = await request('/projects/' + id + '/ledger/setup', { signal, interactive: false })
+      if (!data || typeof data !== 'object' || Object.keys(data).sort().join() !== 'account,activation,cutover,freeze') {
+        throw new Error('The ledger status could not be read.')
+      }
+      return data
+    },
+    async ledgerSetupPreview(projectId, step, args, signal) {
+      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const data = await request('/projects/' + id + '/ledger/setup/' + setupStep(step) + '/preview', {
+        method: 'POST', body: { args }, signal, interactive: false,
+      })
+      return readSetupPreview(data, step)
+    },
+    async ledgerSetupRun(projectId, step, args, preview, signal) {
+      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      if (!preview || typeof preview.confirm !== 'string' || !HEX64.test(preview.confirm)) {
+        throw new Error('Preview the step before confirming it.')
+      }
+      const ownerToken = await ownerTokenProvider(true)
+      if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+      const data = await request('/projects/' + id + '/ledger/setup/' + setupStep(step), {
+        method: 'POST', body: { args, confirm: preview.confirm }, signal, interactive: false, ownerToken,
+      })
+      return readSetupResult(data, step)
+    },
+    async ledgerSetupStop(projectId, signal) {
+      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const data = await request('/projects/' + id + '/ledger/setup/stop', { method: 'POST', signal, interactive: false })
+      if (!data || !['stopped', 'stop_pending_confirmation'].includes(data.state)) throw new Error('The stop was not confirmed.')
+      return data.state
     },
     // Release 5.2.2: the owner's private download of a published long video.
     // Read-only; the API checks ownership and the verified publication receipt.

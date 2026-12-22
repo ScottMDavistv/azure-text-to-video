@@ -597,6 +597,84 @@ class Ledger:
     def _ready(self, cur):
         return self._balance_fresh(cur) and cur.get("baselineSet") is True
 
+    # ------------------------------------------------------------------ owner setup terms (12-22)
+    OWNER_PREVIEW_COMMANDS = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
+                              "quiet_period_start", "activation_challenge", "record_activation", "resume")
+
+    def _owner_terms(self, acct, command, args):
+        """The ONE place each owner setup command's confirmation inputs are built: (confirm key,
+        object IDs, values). The command and ``owner_preview`` both call it, so what Studio shows
+        the owner is exactly what the command checks (as approve / approve_preview)."""
+        if command == "record_cutover":
+            return "recordCutover", ["cutover"], {
+                "legacyExposureNano": str(args["legacy_exposure_nano"]), "inventory": args["inventory_digest"],
+                "complete": args["inventory_complete"]}
+        if command == "record_pilot_scope":
+            return "recordPilotScope", ["scope"], {"scope": args["scope"]}
+        if command == "freeze_for_baseline":
+            cutover = self._get("cutover")
+            return "freezeForBaseline", ["account"], {
+                "scopeKey": "scope",
+                "cutoverDigest": request_digest("cutover", dict(cutover or {})) if cutover is not None else ""}
+        if command == "cancel_freeze":
+            return "cancelFreeze", ["freeze:" + str(args["freeze_id"])], {"freezeId": args["freeze_id"]}
+        if command == "quiet_period_start" and self.pilot:
+            fr = self._get("freeze:" + str(args.get("freeze_id")))
+            return "quietPeriodStart", ["account"], {"balanceNano": (fr or {}).get("balanceNano") or None,
+                                                     "freezeId": args.get("freeze_id")}
+        if command == "activation_challenge":
+            act = self._activation(acct)
+            return "activationChallenge", ["account"], {
+                "purpose": args["purpose"], "baselineId": acct.get("baselineAt") or "",
+                "activationId": (act or {}).get("RowKey", ""), "stopVersion": int(acct.get("stopVersion", 0))}
+        if command == "record_activation":
+            cid = args["challenge_id"]
+            dashboard = {"endpoints": args.get("dashboard_endpoints"), "ipAllowlist": args.get("dashboard_ips"),
+                         "evidenceSha256": args.get("dashboard_evidence_sha256")}
+            snap = self.challenge_snapshot(acct, cid) if self._get(f"att:{cid}:policy") else {}
+            return "recordActivation", ["challenge:" + str(cid)], {
+                **{k: snap.get(k) for k in ("renderDigest", "policyDigest", "obsGen", "balanceNano",
+                                            "evidenceDigest")},
+                "dashboard": dashboard, "replaces": args.get("replaces")}
+        if command == "resume":
+            values = {"stopVersion": int(acct.get("stopVersion", 0))}
+            if self.pilot:
+                cid = args.get("challenge_id")
+                act = self._activation(acct)
+                snap = self.challenge_snapshot(acct, cid) if (
+                    type(cid) is str and self._get(f"att:{cid}:policy")) else {}
+                values.update(activationId=(act or {}).get("RowKey", ""), challengeId=cid,
+                              evidenceDigest=snap.get("evidenceDigest"))
+            return "resume", ["account"], values
+        raise LedgerRefused("invalid_request")
+
+    def owner_preview(self, caller, *, command, args):
+        """12-22 read (Api): exactly what an owner setup command will ask the owner to confirm, built
+        by the same ``_owner_terms`` the command uses. Never commits."""
+        self._role(caller, ROLE_API)
+        if command not in self.OWNER_PREVIEW_COMMANDS or not isinstance(args, dict):
+            raise LedgerRefused("invalid_request")
+        acct = self._begin()
+        try:
+            key, objects, values = self._owner_terms(acct, command, args)
+        except (KeyError, TypeError):
+            raise LedgerRefused("invalid_request")
+        return {"command": command, "objects": sorted(objects), "values": values,
+                "confirm": confirm_hash(key, self.account, self.env, objects, values)}
+
+    def ensure_account(self):
+        """12-22: create the account row once (create-only). An existing row is never touched.
+        Returns "created" or "exists"; a lost create is decided by reading back."""
+        if self._get("account") is not None:
+            return "exists"
+        try:
+            self.init_account()
+        except Exception:                                 # a conflict or a lost reply: the read decides
+            if self._get("account") is None:
+                raise
+            return "exists"
+        return "created"
+
     def init_account(self):
         self.t.submit_transaction([self._new(
             "account", seq=0, baselineNano="0", postedNano="0", exposureNano="0", providerLowNano="0",
@@ -856,9 +934,8 @@ class Ledger:
                     inventory_complete=inventory_complete)
         if (r := self._op_replay(operation_id, "record_cutover", args)) is not None:
             return r["result"]
-        values = {"legacyExposureNano": str(legacy_exposure_nano), "inventory": inventory_digest,
-                  "complete": inventory_complete}
-        uti = self._owner(caller, token, "recordCutover", ["cutover"], values)
+        key, objects, values = self._owner_terms(acct, "record_cutover", args)
+        uti = self._owner(caller, token, key, objects, values)
         if inventory_complete is not True:
             raise LedgerRefused("legacy_exposure_unknown")  # unknown legacy exposure blocks the baseline
         if self._get("cutover") is not None:
@@ -951,14 +1028,7 @@ class Ledger:
         args = dict(challenge_id=challenge_id)
         if (r := self._op_replay(operation_id, "resume", args)) is not None:
             return r["result"]
-        resume_values = {"stopVersion": int(acct.get("stopVersion", 0))}
-        if self.pilot:
-            act = self._activation(acct)
-            snap = self.challenge_snapshot(acct, challenge_id) if (
-                type(challenge_id) is str and self._get(f"att:{challenge_id}:policy")) else {}
-            resume_values.update(activationId=(act or {}).get("RowKey", ""), challengeId=challenge_id,
-                                 evidenceDigest=snap.get("evidenceDigest"))
-        uti = self._owner(caller, token, "resume", ["account"], resume_values)
+        uti = self._owner(caller, token, *self._owner_terms(acct, "resume", args))
         if self._open_conflicts():
             raise LedgerRefused("conflict_unresolved")
         if [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]:
@@ -1672,7 +1742,7 @@ class Ledger:
         args = dict(scope=scope)
         if (r := self._op_replay(operation_id, "record_pilot_scope", args)) is not None:
             return r["result"]
-        uti = self._owner(caller, token, "recordPilotScope", ["scope"], {"scope": scope})
+        uti = self._owner(caller, token, *self._owner_terms(acct, "record_pilot_scope", args))
         if self._get("scope") is not None:
             raise LedgerRefused("scope_exists")
         if not self._scope_valid(scope):
@@ -1732,9 +1802,7 @@ class Ledger:
         if (r := self._op_replay(operation_id, "freeze_for_baseline", args)) is not None:
             return r["result"]
         cutover = self._get("cutover")
-        values = {"scopeKey": "scope", "cutoverDigest": request_digest("cutover", dict(cutover or {}))
-                  if cutover is not None else ""}
-        uti = self._owner(caller, token, "freezeForBaseline", ["account"], values)
+        uti = self._owner(caller, token, *self._owner_terms(acct, "freeze_for_baseline", args))
         if acct.get("freezeId"):
             raise LedgerRefused("freeze_active")
         if self._get("scope") is None:
@@ -1759,7 +1827,7 @@ class Ledger:
         args = dict(freeze_id=freeze_id)
         if (r := self._op_replay(operation_id, "cancel_freeze", args)) is not None:
             return r["result"]
-        uti = self._owner(caller, token, "cancelFreeze", ["freeze:" + str(freeze_id)], {"freezeId": freeze_id})
+        uti = self._owner(caller, token, *self._owner_terms(acct, "cancel_freeze", args))
         if not acct.get("freezeId"):
             raise LedgerRefused("freeze_missing")
         if freeze_id != acct["freezeId"]:
@@ -1830,8 +1898,7 @@ class Ledger:
         if (r := self._op_replay(operation_id, "quiet_period_start", args)) is not None:
             return r["result"]
         fr = self._get("freeze:" + str(freeze_id))
-        uti = self._owner(caller, token, "quietPeriodStart", ["account"],
-                          {"balanceNano": (fr or {}).get("balanceNano") or None, "freezeId": freeze_id})
+        uti = self._owner(caller, token, *self._owner_terms(acct, "quiet_period_start", args))
         if acct.get("baselineSet") is True:
             raise LedgerRefused("baseline_already_set")
         if not acct.get("freezeId"):
@@ -1951,9 +2018,7 @@ class Ledger:
         if (r := self._op_replay(operation_id, "activation_challenge", args)) is not None:
             return r["result"]
         act = self._activation(acct)
-        values = {"purpose": purpose, "baselineId": acct.get("baselineAt") or "",
-                  "activationId": (act or {}).get("RowKey", ""), "stopVersion": int(acct.get("stopVersion", 0))}
-        uti = self._owner(caller, token, "activationChallenge", ["account"], values)
+        uti = self._owner(caller, token, *self._owner_terms(acct, "activation_challenge", args))
         if purpose not in ("activate", "reverify", "replace"):
             raise LedgerRefused("invalid_request")
         if acct.get("baselineSet") is not True or acct.get("freezeId"):
@@ -2090,11 +2155,9 @@ class Ledger:
         args = dict(challenge_id=challenge_id, dashboard=dashboard, replaces=replaces)
         if (r := self._op_replay(operation_id, "record_activation", args)) is not None:
             return r["result"]
-        snap = self.challenge_snapshot(acct, challenge_id) if self._get(f"att:{challenge_id}:policy") else {}
-        uti = self._owner(caller, token, "recordActivation", ["challenge:" + str(challenge_id)],
-                          {**{k: snap.get(k) for k in ("renderDigest", "policyDigest", "obsGen", "balanceNano",
-                                                        "evidenceDigest")}, "dashboard": dashboard,
-                           "replaces": replaces})
+        uti = self._owner(caller, token, *self._owner_terms(acct, "record_activation", dict(
+            challenge_id=challenge_id, dashboard_endpoints=dashboard_endpoints, dashboard_ips=dashboard_ips,
+            dashboard_evidence_sha256=dashboard_evidence_sha256, replaces=replaces)))
         ch = self._open_challenge(acct, challenge_id)
         _, rp, _, pp = self._attestations(challenge_id)
         current = self._activation(acct)

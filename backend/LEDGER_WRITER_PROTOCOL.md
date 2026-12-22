@@ -475,6 +475,14 @@ Api. Exactly what `approve` will ask the owner to confirm: objects, values and t
 - Fields: `{"confirm": "sha256", "objects": "list[str]", "values": "object"}`.
 - Nullable: no.
 
+### read `owner_preview`
+
+Api. For one owner setup command and its own arguments (without operation_id): exactly what the command will ask the owner to confirm, built by the same code the command uses. Commits nothing. Body `{"command", "args"}`; `command` is one of record_cutover, record_pilot_scope, freeze_for_baseline, cancel_freeze, quiet_period_start, activation_challenge, record_activation, resume (12-22).
+
+- Roles: Ledger.Api.
+- Fields: `{"command": "str", "confirm": "sha256", "objects": "list[str]", "values": "object"}`.
+- Nullable: no.
+
 ### read `archive`
 
 The archive receipt for an item.

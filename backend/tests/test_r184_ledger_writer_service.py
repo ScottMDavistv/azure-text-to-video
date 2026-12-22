@@ -313,7 +313,8 @@ def test_every_ledger_command_is_routed_or_deliberately_internal():
     from ledger_writer_service import READ_ROLES
     internal = {"apply_observations",   # backstop folding; commands fold on demand
                 "bind_status", "challenge_snapshot"}   # v3 helpers used by reads
-    routed_reads = {"pending_items", "approve_preview", "read_bind", "read_archive", "read_op", "read_challenge",
+    internal |= {"ensure_account", "init_account"}       # 12-22: create-once at writer startup, not routed
+    routed_reads = {"pending_items", "approve_preview", "owner_preview", "read_bind", "read_archive", "read_op", "read_challenge",
                     "read_fence", "read_activation", "read_freeze"}     # ledger methods served as reads
     assert {r[len("read_"):] if r.startswith("read_") else r for r in routed_reads} <= set(READ_ROLES)
     assert public - internal - routed_reads == set(COMMANDS), public ^ set(COMMANDS)
@@ -1125,6 +1126,13 @@ def test_contract_fixture_matches_the_code():
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "_owner" \
                 and len(call.args) == 5 and isinstance(call.args[2], ast.Constant):
             owner_calls.add(call.args[2].value)
+    # 12-22: setup commands build their confirmation in _owner_terms (shared with owner_preview)
+    terms = next(f for f in ast.walk(ast.parse(inspect.getsource(L))) if isinstance(f, ast.FunctionDef)
+                 and f.name == "_owner_terms")
+    for ret in ast.walk(terms):
+        if isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple) \
+                and isinstance(ret.value.elts[0], ast.Constant):
+            owner_calls.add(ret.value.elts[0].value)
     assert owner_calls == set(L.OWNER_CONFIRM)
     owner_cmds = {n for n, spec in svc.COMMANDS.items() if spec[1]}
     assert len(owner_cmds) == len(L.OWNER_CONFIRM)

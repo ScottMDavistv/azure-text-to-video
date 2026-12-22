@@ -25,6 +25,9 @@ is kept for settlement; only untouched shots are released.
 
 Scopes:
 - long-video-quotes (API): the long-video quote POST routes (four, plus the R184 ledger preview).
+- ledger-setup (API, R184 P11 12-22): the owner's ledger setup step previews and commands
+  (record cutover, pilot scope, freeze, baseline, activation, Resume). Each command still needs the
+  owner's Ledger.Owner token and the preview's confirm hash at the writer.
 - long-video-render (worker job, Release 5.2.1): lets the long-video worker admit
   a new paid or synthetic shot while intake is paused. It has no HTTP routes, so
   the API middleware never admits a request through it.
@@ -41,6 +44,9 @@ INTAKE_HARD_STOP = "all"
 DEV_QUOTE_FLAG = "ENABLE_V501_DEV_QUOTE_ONLY"
 QUOTE_SCOPE = "long-video-quotes"
 RENDER_SCOPE = "long-video-render"
+SETUP_SCOPE = "ledger-setup"
+_SETUP_STEP = (r"(?:record-cutover|record-pilot-scope|freeze-for-baseline|cancel-freeze|quiet-period-start|"
+               r"activation-challenge|record-activation|resume)")
 _SCOPE_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 INTAKE_SCOPE_ROUTES = {
     QUOTE_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (
@@ -52,12 +58,17 @@ INTAKE_SCOPE_ROUTES = {
     )),
     # No HTTP route: only the worker's admission check consults this scope.
     RENDER_SCOPE: (),
+    SETUP_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (
+        rf"/projects/{_SCOPE_ID}/ledger/setup/{_SETUP_STEP}/preview",            # commits nothing
+        rf"/projects/{_SCOPE_ID}/ledger/setup/{_SETUP_STEP}",
+    )),
 }
 # Route-level actions each scope may open (pre-review L2): a route gate must
 # name its action, so a future write reusing the gate stays closed by default.
 INTAKE_SCOPE_ACTIONS = {
     QUOTE_SCOPE: frozenset({"mint", "approve", "cancel"}),
     RENDER_SCOPE: frozenset({"admit"}),
+    SETUP_SCOPE: frozenset({"setup"}),
 }
 _SCOPE_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}", re.ASCII)
 # Release 5.2.1 (ChatGPT Medium 1): the owner's long-video cancel is the
@@ -68,6 +79,8 @@ _SCOPE_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}", re.ASCII)
 # quote mode keeps its own permit and is not changed.
 INTAKE_STOP_ROUTES = (
     re.compile(rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/cancel", re.ASCII),
+    # R184 P11: the ledger's global Stop only latches admission and dispatch.
+    re.compile(rf"/projects/{_SCOPE_ID}/ledger/setup/stop", re.ASCII),
 )
 
 

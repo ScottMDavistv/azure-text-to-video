@@ -756,6 +756,27 @@ def _approve_preview(ledger, caller, body):
     return ledger.approve_preview(caller, **body)
 
 
+OWNER_PREVIEW = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
+                 "quiet_period_start", "activation_challenge", "record_activation", "resume")
+
+
+def _owner_preview(ledger, caller, body):
+    """12-22: {command, args}; args are exactly that owner command's own arguments without
+    operation_id, validated by the same table as the command itself."""
+    b = _exact(body, {"command", "args"})
+    name, args = b["command"], b["args"]
+    if name not in OWNER_PREVIEW or type(args) is not dict:
+        raise BadRequest("read")
+    _roles, _owner, required, optional, _exe = COMMANDS[name]
+    required = {k: v for k, v in required.items() if k != "operation_id"}
+    optional = {k: v for k, v in optional.items() if k != "operation_id"}
+    if not (set(required) <= set(args) <= set(required) | set(optional)):
+        raise BadRequest("read")
+    if not all({**required, **optional}[k](v) for k, v in args.items()):
+        raise BadRequest("read")
+    return ledger.owner_preview(caller, command=name, args=args)
+
+
 def _keyed(fn, field):
     def read(ledger, caller, body):
         b = _exact(body, {field})
@@ -774,6 +795,7 @@ def _empty(fn):
 
 V3_READS = {
     "approve_preview": _approve_preview,
+    "owner_preview": _owner_preview,
     "bind": _keyed(lambda l: l.read_bind, "item_key"),
     "archive": _keyed(lambda l: l.read_archive, "item_key"),
     "op": _keyed(lambda l: l.read_op, "operation_id"),
@@ -785,6 +807,7 @@ V3_READS = {
 
 READ_ROLES = {
     "approve_preview": (ROLE_API,),
+    "owner_preview": (ROLE_API,),
     "bind": (ROLE_ADOPT_LONG, ROLE_SETTLE, ROLE_API),
     "archive": (ROLE_ADOPT_LONG, ROLE_SETTLE, ROLE_API),
     "op": (ROLE_API,),

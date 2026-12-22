@@ -21,6 +21,7 @@ PURPOSE = {
 }
 READ_PURPOSE = {
     "approve_preview": "Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing.",
+    "owner_preview": "Api. For one owner setup command and its own arguments (without operation_id): exactly what the command will ask the owner to confirm, built by the same code the command uses. Commits nothing.",
     "bind": "The writer's bind receipt for an item: request ID and Fal's canonical status/response URLs.",
     "archive": "The archive receipt for an item.",
     "op": "An owner command's receipt by operation ID (read-back after an unknown outcome).",
