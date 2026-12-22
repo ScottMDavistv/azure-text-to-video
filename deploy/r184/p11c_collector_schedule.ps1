@@ -99,7 +99,7 @@ Say "$Job trigger=$($cfg.triggerType) timeout=$($cfg.replicaTimeout) retry=$($cf
 if ($cfg.triggerType -ne 'Manual' -or $c.Count -ne 1 -or $c[0].image -ne $WorkerImage) { Stop-Here 'collector job is not Manual on the expected worker image' }
 if ((EnvVal $je 'LEDGER_ACCOUNT_FP') -cne $NewAccount -or (EnvVal $je 'LEDGER_INVENTORY_DIGEST') -ne $NewDigest) { Stop-Here 'collector is not on the real ledger (run P11b first)' }
 if ($je.Contains('STUDIO_FAL_RENDER_SECRET_VERSION')) { Stop-Here 'collector has a render-key version' }
-$running = @(Az-Json @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $Job, '--query', "[?properties.status=='Running'].name"))
+$running = @(Az-Json @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $Job, '--query', "[?properties.status=='Running'].name") | Where-Object { $_ })
 if ($running.Count -ne 0) { Stop-Here "a collector execution is running: $($running -join ',')" }
 $receipt.before = [ordered]@{ trigger = $cfg.triggerType; timeout = $cfg.replicaTimeout; retry = $cfg.replicaRetryLimit }
 Say "PLAN: 3 trial runs (each <= $MaxRunSeconds s, readings recorded), then schedule '$Cron', then watch 5 minutes."

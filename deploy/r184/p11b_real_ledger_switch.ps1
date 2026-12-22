@@ -155,6 +155,7 @@ function Wait-Revision($app, $rev) {
         if ($st.health -eq 'Healthy' -and $st.provisioning -eq 'Provisioned') { return $st }
         if ($st.provisioning -eq 'Failed') { return $st }
     }
+    if (Failed $st) { return $null }                   # strict mode: never read .health off an error object
     return $st
 }
 function AppPath($app) { return "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/containerApps/$app" }
@@ -305,7 +306,7 @@ Say "writer $($writer.properties.latestRevisionName): synthetic inventory, image
 $wid = Az-Json @('identity', 'show', '-g', $Rt, '-n', $WriterIdentity, '--query', '{principalId:principalId,clientId:clientId}')
 if ((EnvVal $we 'AZURE_CLIENT_ID') -ne $wid.clientId) { Stop-Here 'writer AZURE_CLIENT_ID is not its identity' }
 $fScope = "/subscriptions/$SubId/resourceGroups/$StorageRg/providers/Microsoft.Storage/storageAccounts/$Storage/tableServices/default/tables/LvCapF184"
-$fGrant = @(Az-Json @('role', 'assignment', 'list', '--scope', $fScope, '--assignee', $wid.principalId, '--query', "[?roleDefinitionName=='Storage Table Data Contributor'].id"))
+$fGrant = @(Az-Json @('role', 'assignment', 'list', '--scope', $fScope, '--assignee', $wid.principalId, '--query', "[?roleDefinitionName=='Storage Table Data Contributor'].id") | Where-Object { $_ })
 Say "writer grant on LvCapF184: $($fGrant.Count) (Storage Table Data Contributor)"
 if ($fGrant.Count -lt 1) { Stop-Here 'the writer identity has no Storage Table Data Contributor on LvCapF184' }
 $ft = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$fScope`?api-version=2023-05-01", '--query', 'name') -AllowFail
@@ -421,7 +422,7 @@ if (-not $init -or $init.account -cne $NewAccount -or $init.result -notin @('cre
 
 # B. writer without LEDGER_INIT_ACCOUNT (H3 r2: compare against the intended F state first)
 $cur = Rest 'get' (AppPath $WriterApp) $null
-$fDiff = Env-Diff $tplA.containers[0].env $cur.properties.template.containers[0].env
+$fDiff = @(Env-Diff $tplA.containers[0].env $cur.properties.template.containers[0].env)
 $fOk = ($cur.properties.template.containers[0].image -eq $WriterImage -and $fDiff.Count -eq 0 -and $cur.properties.latestRevisionName -eq $revA `
         -and (Snap $cur.properties.configuration) -ceq $writerCfgSnap)
 Say "writer before F2: matches the intended F revision and approved configuration = $fOk (env diff: $($fDiff -join ','))"
@@ -434,7 +435,7 @@ $revB = "$WriterApp--r184-eec3557-f2"
 $stB = Wait-Revision $WriterApp $revB
 $wNow = Rest 'get' (AppPath $WriterApp) $null
 $wNe = EnvMap $wNow.properties.template.containers[0].env
-$wDiff = Env-Diff $writerEnv0 $wNow.properties.template.containers[0].env
+$wDiff = @(Env-Diff $writerEnv0 $wNow.properties.template.containers[0].env)
 Say "writer $revB health=$($stB.health); image ok=$($wNow.properties.template.containers[0].image -eq $WriterImage); settings changed=$($wDiff -join ',')"
 if (-not $stB -or $stB.health -ne 'Healthy' -or $wNow.properties.template.containers[0].image -ne $WriterImage -or $wNe.Contains('LEDGER_INIT_ACCOUNT') `
     -or (@($wDiff | Where-Object { $_ -notin @('LEDGER_ACCOUNT_FP', 'LEDGER_INVENTORY') }).Count -ne 0) `
@@ -455,7 +456,7 @@ foreach ($k in $Jobs.Keys) {
     $tpl.containers[0].env = Env-With $before $jobSet @()
     $null = Rest 'patch' (JobPath $Jobs[$k]) @{ properties = @{ template = $tpl } }
     $after = Rest 'get' (JobPath $Jobs[$k]) $null
-    $d = Env-Diff $before $after.properties.template.containers[0].env
+    $d = @(Env-Diff $before $after.properties.template.containers[0].env)
     $ok = ($after.properties.configuration.triggerType -eq 'Manual' -and $after.properties.template.containers[0].image -eq $WorkerImage `
            -and @($d | Where-Object { $_ -notin $jobSet.Keys }).Count -eq 0)
     Say ("job {0,-20} updated; changed={1}; ok={2}" -f $Jobs[$k], ($d -join ','), $ok)
@@ -498,7 +499,7 @@ if ($t2.Count -ne 1 -or $t2[0].revisionName -ne $ApiLive) { Stop-Here "API traff
 if (-not $st -or $st.health -ne 'Healthy') { Stop-Here "$ApiNew is not Healthy (0% traffic; live API unchanged)" }
 $rv = Az-Json @('containerapp', 'revision', 'show', '-g', $Rt, '-n', $ApiApp, '--revision', $ApiNew, '--query', 'properties.template.containers[0]')
 $rvEnv = EnvMap $rv.env
-$aDiff = Env-Diff $apiEnv0 $rv.env
+$aDiff = @(Env-Diff $apiEnv0 $rv.env)
 $unexpected = @($aDiff | Where-Object { $_ -notin @('LEDGER_ACCOUNT_FP', 'LEDGER_INVENTORY_JSON', 'LEDGER_INVENTORY_DIGEST', 'R184_LEDGER_SETUP', 'STUDIO_INTAKE_SCOPES') })
 $forb = @($ApiForbidden | Where-Object { $rvEnv.Contains($_) })
 $wantA = [ordered]@{ LEDGER_WRITER_URL = $WriterUrl; LEDGER_WRITER_AUDIENCE = $WriterAudience; LEDGER_INVENTORY_DIGEST = $NewDigest; LEDGER_ACCOUNT_FP = $NewAccount
@@ -551,7 +552,7 @@ Az-Json @('containerapp', 'update', '-g', $Rt, '-n', $StudioApp, '--image', $Stu
 Say "ROLLBACK Studio: $studioRb"
 $s2 = Rest 'get' (AppPath $StudioApp) $null
 $ss = Wait-Revision $StudioApp $s2.properties.latestRevisionName
-$sDiff = Env-Diff $studioEnv0 $s2.properties.template.containers[0].env
+$sDiff = @(Env-Diff $studioEnv0 $s2.properties.template.containers[0].env)
 Say "Studio $($s2.properties.latestRevisionName) health=$($ss.health); image ok=$($s2.properties.template.containers[0].image -eq $StudioImage); changed=$($sDiff -join ',')"
 $page = $null; $hz = $null
 for ($i = 1; $i -le 6 -and $page -ne $PageSha; $i++) {
