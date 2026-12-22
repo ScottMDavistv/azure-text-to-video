@@ -36,7 +36,8 @@ class FakePlatform:
         u = urlsplit(url)
         path, q = u.path, dict(parse_qsl(u.query))
         self.calls.append((method, path, q, headers.get("Authorization"), body))
-        expected = RKEY if path == "/v1/models/requests/by-endpoint" else KEY
+        # 12-22: Fal requires models:requests:read for models/pricing, so prices use the requests key
+        expected = RKEY if path in ("/v1/models/requests/by-endpoint", "/v1/models/pricing") else KEY
         used = headers["Authorization"]
         assert url.startswith("https://api.fal.ai/v1/")
         assert used == "Key " + expected or (path == "/v1/account/billing" and used == "Key " + RKEY)
@@ -59,13 +60,16 @@ class FakePlatform:
                          % (json.dumps(q["endpoint_id"]), self.unit_price, json.dumps(self.unit))).encode()
         if path == "/v1/models/pricing/estimate":
             req = json.loads(body)
-            assert method == "POST" and q == {"expand": "account_pricing"} and len(req["items"]) == 1
-            item = req["items"][0]
+            assert method == "POST" and q == {"expand": "account_pricing"} and req["items"]
+            n = len(req["items"])
             doc = {"currency": "USD", "status": "complete", "confidence": "exact", "pricing": "account",
-                   "cost_total": "__T__", "items": [{"index": 0, "endpoint_id": item["endpoint_id"],
-                                                    "status": "complete", "error": None, "cost_total": "__T__"}]}
+                   "cost_total": "__S__", "items": [{"index": i, "endpoint_id": item["endpoint_id"],
+                                                    "status": "complete", "error": None, "cost_total": "__T__"}
+                                                   for i, item in enumerate(req["items"])]}
             doc.update(self.estimate)
-            return 200, json.dumps(doc).replace('"__T__"', self.total).encode()
+            raw = json.dumps(doc).replace('"__T__"', self.total)
+            total = self.total if n == 1 or self.total in ("null",) else str(Decimal(self.total) * n)
+            return 200, raw.replace('"__S__"', total).encode()
         if path == "/v1/models/requests/by-endpoint":
             if self.fault.get("requests") == "500":
                 return 500, b"{}"
@@ -886,3 +890,122 @@ def test_malformed_or_overflowing_timestamps_fail_their_window(stamp):
     bad = {**ev("r9", 7), "timestamp": stamp, "_force": True}
     rows = source(FakePlatform(billed=[ev("r1", 5), bad])).rows(1, 2)
     assert by_kind(rows, "bill") == []
+
+
+# ================================================================== 12-22: Fal Platform API rate limit
+# Live 12-22: Fal answered 429 "Rate limit exceeded" after about 10 Platform API calls a minute, which
+# broke the every-minute collector (about 19 calls a freeze tick). One read per feed per tick now.
+FREEZE_CTX = {"freezeId": "f1", "freezeAt": les._iso(T0 - timedelta(minutes=30)), "epoch": 1, "scopeKey": "scope",
+              "teamCreatedAt": les._iso(T0 - timedelta(days=4)), "baselineAt": None}
+
+
+def _paths(fake):
+    return [(m, p, (h or "")[-6:], q.get("source", "")) for m, p, q, h, b in fake.calls]
+
+
+def test_a_freeze_tick_makes_six_fal_calls_and_reads_no_prices():
+    rid = "00000000-0000-4000-8000-000000000001"
+    fake = FakePlatform(billed=[ev(rid, 5)], tagged=[ev(rid, 5, tags={"vr-op": "a" * 24})],
+                        requests=[{"request_id": rid, "endpoint_id": base.ENDPOINT, "started_at": les._iso(T0),
+                                   "sent_at": les._iso(T0), "ended_at": None}])
+    fake.keys = []
+    src = source(fake)
+    src.context = dict(FREEZE_CTX)
+    rows = src.rows(1, 5)
+    calls = _paths(fake)
+    assert len(calls) == 6 and len(calls) == len(set(calls))             # no identical read twice
+    assert not [c for c in calls if "pricing" in c[1]]                    # nothing can be sent in a freeze
+    assert src.diagnostics["falCalls"] == len(calls)
+    obs = by_kind(rows, "obs")[0]
+    assert json.loads(obs["prices"])[base.SHAPE] == les.INVALID_PRICE
+    assert [c[1] for c in calls].count("/v1/models/billing-events") == 2   # billed + tagged, once each
+    assert [c[1] for c in calls].count("/v1/models/requests/by-endpoint") == 1
+    corr = {r["scanType"]: r for r in by_kind(rows, "corr")}
+    assert corr["exposure"]["count"] == 1 and corr["observation"]["count"] == 1
+
+
+def test_the_shared_billing_read_is_cut_to_each_window_by_timestamp():
+    fake = FakePlatform(billed=[ev("r1", 5), ev("r2", 90)])
+    rows = source(fake).rows(1, 2)                                         # gen 2: the 2-hour window
+    assert [c[1] for c in fake.calls].count("/v1/models/billing-events") == 2
+    assert sorted(b["request_id"] for b in by_kind(rows, "bill")) == ["r1", "r2"]
+    assert by_kind(rows, "quiet")[0]["requestCount"] == 1                 # r2 is outside the 61-min window
+
+
+def test_observation_does_not_count_a_request_that_ended_before_the_freeze():
+    old, live = "00000000-0000-4000-8000-00000000000a", "00000000-0000-4000-8000-00000000000b"
+    t = lambda m: les._iso(T0 - timedelta(minutes=m))
+    fake = FakePlatform(requests=[
+        {"request_id": old, "endpoint_id": base.ENDPOINT, "started_at": t(600), "sent_at": t(600),
+         "ended_at": t(590), "status_code": 200},
+        {"request_id": live, "endpoint_id": base.ENDPOINT, "started_at": t(40), "sent_at": t(40),
+         "ended_at": t(20), "status_code": 200}])
+    src = source(fake)
+    src.context = dict(FREEZE_CTX)
+    corr = {r["scanType"]: r for r in by_kind(src.rows(1, 5), "corr")}
+    assert corr["exposure"]["count"] == 2                                  # since the team was created
+    assert corr["observation"]["count"] == 1                               # ended 20 min ago, after freezeAt
+    assert [c[1] for c in fake.calls].count("/v1/models/requests/by-endpoint") == 1
+
+
+def test_reconciliation_reads_its_own_exact_window():
+    fake = FakePlatform()
+    src = source(fake)
+    src.context = {**FREEZE_CTX, "freezeId": None, "freezeAt": None, "baselineAt": les._iso(T0 - timedelta(hours=1))}
+    by_kind(src.rows(1, 6), "recon")
+    starts = sorted(c[2]["start"] for c in fake.calls if c[1] == "/v1/models/requests/by-endpoint")
+    assert les._iso(T0 - timedelta(hours=1)) in starts and len(starts) == 2
+
+
+def test_a_failed_read_is_not_repeated_in_the_same_tick():
+    fake = FakePlatform()
+    fake.fault["requests_billing"] = "403"
+    src = source(fake)
+    src.context = dict(FREEZE_CTX)
+    rows = src.rows(1, 5)
+    req_acct = [c for c in _paths(fake) if c[1] == "/v1/account/billing" and c[2] == RKEY[-6:]]
+    assert len(req_acct) == 1
+    assert {r["readStatus"] for r in by_kind(rows, "corr")} == {"unread"}
+
+
+def test_prices_use_the_requests_key_and_one_estimate_for_every_shape_of_an_endpoint():
+    shapes = {"s5": {**base.SPEC[base.SHAPE], "units": 5, "billing": {"duration": "5", "resolution": "720p"}},
+              "s15": base.SPEC[base.SHAPE]}
+    fake = FakePlatform(total="0.5")
+    reader = FalReader(fake, lambda: KEYS, clock=lambda: 0.0, budget_seconds=60)
+    src = FalEvidenceSource(reader, account=account_fingerprint(USERNAME), environment=base.ENV, shapes=shapes,
+                            clock=lambda: T0)
+    prices = json.loads(by_kind(src.rows(1, 2), "obs")[0]["prices"])
+    assert [c[1] for c in fake.calls].count("/v1/models/pricing") == 1
+    est = [json.loads(c[4]) for c in fake.calls if c[1] == "/v1/models/pricing/estimate"]
+    assert len(est) == 1 and [i["input"]["duration"] for i in est[0]["items"]] == ["15", "5"]
+    assert prices["s5"]["estimateNano"] == prices["s15"]["estimateNano"] == 500_000_000
+    assert prices["s5"]["specDigest"] == spec_digest(shapes["s5"])
+
+
+def test_an_estimate_whose_items_do_not_add_up_prices_nothing():
+    fake = FakePlatform(estimate={"cost_total": 9})
+    obs = by_kind(source(fake).rows(1, 2), "obs")[0]
+    assert json.loads(obs["prices"])[base.SHAPE] == les.INVALID_PRICE
+
+
+def test_a_429_is_retried_once_after_a_wait_and_a_second_429_fails_the_read():
+    mono = [0.0]
+    fake = FakePlatform()
+    seen = {"n": 0}
+    real = fake.__call__
+
+    def limited(method, url, headers, body, timeout):
+        if "/account/billing" in url and "expand=credits" in url and seen["n"] < fake.limit:
+            seen["n"] += 1
+            return 429, b'{"error":{"type":"rate_limited","message":"Rate limit exceeded"}}'
+        return real(method, url, headers, body, timeout)
+    waits = []
+    for limit, ok in ((1, True), (2, False)):
+        fake.limit, seen["n"], waits[:] = limit, 0, []
+        reader = FalReader(limited, lambda: KEYS, clock=lambda: mono[0], budget_seconds=60,
+                           sleep=lambda s: (waits.append(s), mono.__setitem__(0, mono[0] + s)))
+        src = FalEvidenceSource(reader, account=account_fingerprint(USERNAME), environment=base.ENV,
+                                shapes=base.SPEC, clock=lambda: T0)
+        obs = by_kind(src.rows(1, 2), "obs")[0]
+        assert waits == [les.RATE_LIMIT_WAIT] and obs["ok"] is ok

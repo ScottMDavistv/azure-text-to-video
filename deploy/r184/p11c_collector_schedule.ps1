@@ -120,7 +120,7 @@ for ($n = 1; $n -le 3; $n++) {
     if (((JobSnap) -cne $snap0)) { Stop-Here "the collector job changed before trial run $n; not starting it" }
     $ex = Az-Json @('containerapp', 'job', 'start', '-g', $Rt, '-n', $Job)
     $name = [string]$ex.name; $info = $null
-    for ($i = 1; $i -le 30; $i++) { Start-Sleep -Seconds 5; $info = Exec-Info $name; if (-not (Failed $info) -and $info.status -in @('Succeeded', 'Failed', 'Stopped', 'Degraded')) { break } }
+    for ($i = 1; $i -le 30; $i++) { Start-Sleep -Seconds 5; $info = Exec-Info $name; if (-not (Failed $info) -and $info.status -in @('Succeeded', 'Failed', 'Stopped', 'Degraded') -and $info.end) { break } }   # 12-22: wait for endTime too (it lags the status)
     $rep = Report $name $c[0].name
     $secs = Seconds $info
     $ok = ($info.status -eq 'Succeeded' -and (Good $rep.doc) -and $null -ne $secs -and $secs -le $MaxRunSeconds)

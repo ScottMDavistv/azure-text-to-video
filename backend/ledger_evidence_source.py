@@ -31,6 +31,7 @@ Rules (step 3i2 review):
 - Amounts: bounded inputs; scaling to nano is exact (no intermediate rounding); the balance rounds
   DOWN and the estimate rounds UP.
 """
+import copy
 import hashlib
 import json
 import re
@@ -52,6 +53,8 @@ RECENT_WINDOW = timedelta(hours=2)
 SWEEP_WINDOW = timedelta(days=30)
 SWEEP_EVERY_GENERATIONS = 60
 QUIET_WINDOW = timedelta(minutes=61)
+FEED_MAX_RANGE = timedelta(days=89)
+RATE_LIMIT_WAIT = 6                          # seconds before the single retry of a Fal 429          # Fal caps a billing-events / requests date range at 90 days
 UNFINISHED_LOOKBACK = timedelta(hours=24)
 TAG_KEY = "vr-op"
 BUDGET_SECONDS = 60
@@ -160,9 +163,13 @@ class FalReader:
     returns (status, bytes) and never follows redirects; ``read_keys()`` returns (billing-read,
     requests-read). Keys live only for one tick and only in the Authorization header."""
 
-    def __init__(self, send, read_keys, *, clock=time.monotonic, budget_seconds=BUDGET_SECONDS):
+    def __init__(self, send, read_keys, *, clock=time.monotonic, budget_seconds=BUDGET_SECONDS, sleep=time.sleep):
         self.send, self.read_keys, self.clock, self.budget = send, read_keys, clock, budget_seconds
+        self.sleep = sleep
         self.deadline, self._keys = None, None
+        # 12-22 (live: Fal answers 429 "Rate limit exceeded" after about 10 calls a minute): within one tick
+        # an identical GET (same URL, same key) is answered from this tick's memo instead of a second call.
+        self._memo, self.calls = {}, 0
         import inspect
         try:
             self._send_takes_deadline = "deadline" in inspect.signature(send).parameters
@@ -185,14 +192,44 @@ class FalReader:
         if type(keys) is not tuple or len(keys) != 2 or not all(valid_fal_key(k) for k in keys):
             raise ReadFailed("key unavailable")
         self._keys = {"billing": keys[0], "requests": keys[1]}
+        self._memo, self.calls, self.diagnostics_429 = {}, 0, 0
 
     def end(self):
         self._keys = None
+        self._memo = {}
 
     def _request(self, method, url, body=None, key="billing"):
+        memo_key = (url, key) if method == "GET" else None
+        if memo_key is not None and memo_key in self._memo:
+            ok, value = self._memo[memo_key]
+            if not ok:
+                raise ReadFailed(value)                              # a failed read is not re-spent this tick
+            return copy.deepcopy(value)                              # an independent copy, same answer
+        try:
+            try:
+                doc = self._request_once(method, url, body, key)
+            except ReadFailed as exc:
+                # 12-22 probe: Fal's limit is per account (both keys), a burst of about 10, and one call
+                # every 10 s was never refused. A 429 is retried ONCE after RATE_LIMIT_WAIT if the tick has
+                # time; every read is read-only, so a retry cannot change anything at Fal.
+                if str(exc) != "http 429" or self.deadline - self.clock() <= RATE_LIMIT_WAIT + 2:
+                    raise
+                self.diagnostics_429 = getattr(self, "diagnostics_429", 0) + 1
+                self.sleep(RATE_LIMIT_WAIT)
+                doc = self._request_once(method, url, body, key)
+        except ReadFailed as exc:
+            if memo_key is not None:
+                self._memo[memo_key] = (False, str(exc))
+            raise
+        if memo_key is not None:
+            self._memo[memo_key] = (True, copy.deepcopy(doc))
+        return doc
+
+    def _request_once(self, method, url, body=None, key="billing"):
         left = self.deadline - self.clock()
         if left <= 1:
             raise ReadFailed("tick budget exhausted")
+        self.calls += 1
         headers = {"Authorization": "Key " + self._keys[key], "Accept": "application/json"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -287,6 +324,7 @@ class FalEvidenceSource:
     def rows(self, epoch, next_generation, deadline=None):
         now = self.clock()
         self.diagnostics = {}
+        self._plan_tick(now, next_generation)
         try:
             self.reader.begin(deadline)
         except ReadFailed:
@@ -314,12 +352,51 @@ class FalEvidenceSource:
                             "tagsRead": "tagged-billed" not in self.diagnostics.get("unread", []),
                             "tagWindowStart": _iso(now - window), "tagWindowEnd": _iso(now),
                             "accountFp": self.account, "env": self.env})
+            self.diagnostics["falCalls"] = getattr(self.reader, "calls", None)
+            self.diagnostics["fal429Retries"] = getattr(self.reader, "diagnostics_429", 0)
             if self.reader.past_deadline():                  # step 3i3: final acceptance check
                 self.diagnostics["late"] = True
                 return [self._obs(epoch, next_generation, now, ok=False, fp=self.account)]
             return out
         finally:
             self.reader.end()
+
+    # ------------------------------------------------------------------ 12-22: one read per feed per tick
+    def _plan_tick(self, now, generation):
+        """Fal rate-limits its Platform API (live 12-22: 429 after about 10 calls a minute). Every window this
+        tick needs from a feed is served by ONE read of that feed from the earliest start any of them needs:
+        billing events are then cut to each window by their own timestamp (exactly what Fal's start/end
+        does); request lists are shared only where a wider list can only add IDs (exposure, observation,
+        reqterm, quiet - each still applies its own rules), never for post-baseline reconciliation."""
+        self._tick_now, self._feeds = now, {}
+        ctx = self.context or {}
+        window = SWEEP_WINDOW if generation % SWEEP_EVERY_GENERATIONS == 1 else RECENT_WINDOW
+        bill = [now - window, now - QUIET_WINDOW]
+        req = [now - RECENT_WINDOW, now - UNFINISHED_LOOKBACK]
+        for k, field in (("freezeId", "teamCreatedAt"), ("freezeId", "freezeAt"), ("baselineAt", "baselineAt")):
+            if ctx.get(k) and _utc(ctx.get(field)) is not None:
+                bill.append(_utc(ctx[field]))
+                if field != "baselineAt":
+                    req.append(_utc(ctx[field]))
+        floor = now - FEED_MAX_RANGE
+        self._bill_start = max(min(bill), floor)
+        self._req_start = max(min(req), floor)
+
+    def _feed(self, name, fetch):
+        """One read per feed per tick; a failure is remembered so it is not retried (and not re-spent)."""
+        if name not in self._feeds:
+            try:
+                self._feeds[name] = (True, fetch())
+            except ReadFailed as exc:
+                self._feeds[name] = (False, exc)
+        ok, value = self._feeds[name]
+        if not ok:
+            raise value
+        return value
+
+    def _shared(self, start, end, first):
+        return getattr(self, "_tick_now", None) is not None and end == self._tick_now and first is not None \
+            and first <= start
 
     # ------------------------------------------------------------------ balance and prices
     def _balance(self, doc):
@@ -335,19 +412,35 @@ class FalEvidenceSource:
 
     def _prices(self):
         """{shape: price} for EVERY approved shape: a valid price, or INVALID_PRICE so that the
-        ledger removes any earlier price for that shape (step 3i2 Medium)."""
+        ledger removes any earlier price for that shape (step 3i2 Medium).
+        12-22 (Fal rate limit): one price read per endpoint (requests key: Fal requires
+        models:requests:read for models/pricing) and ONE estimate call for all of that endpoint's shapes.
+        While a baseline freeze is open nothing can be sent, so prices are not read (all INVALID_PRICE)."""
         out = {}
+        ctx = self.context or {}
+        if ctx.get("freezeId") and not ctx.get("baselineAt"):
+            self.diagnostics["pricing"] = "not read during the baseline freeze"
+            return {shape: dict(INVALID_PRICE) for shape in sorted(self.shapes)}
+        groups = {}
         for shape, spec in sorted(self.shapes.items()):
+            groups.setdefault(spec.get("endpoint") if isinstance(spec, dict) else None, []).append((shape, spec))
+        for endpoint, members in sorted(groups.items(), key=lambda kv: str(kv[0])):
             try:
-                out[shape] = self._price(spec)
-            except (ReadFailed, KeyError, TypeError, ValueError, ArithmeticError):
-                out[shape] = dict(INVALID_PRICE)
-                self.diagnostics.setdefault("unpriced", []).append(shape)
+                unit, price = self._unit_price(endpoint)
+                totals = self._estimates(endpoint, [spec for _, spec in members])
+                for (shape, spec), total in zip(members, totals):
+                    out[shape] = {"unit": unit, "unitPrice": _canon(price), "specDigest": spec_digest(spec),
+                                  "estimateNano": _nano(total, ROUND_CEILING)}                 # UP
+            except (ReadFailed, KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
+                for shape, _ in members:
+                    out[shape] = dict(INVALID_PRICE)
+                    self.diagnostics.setdefault("unpriced", []).append(shape)
         return out
 
-    def _price(self, spec):
-        endpoint = spec["endpoint"]
-        doc = self.reader.get("models/pricing", [("endpoint_id", endpoint)])
+    def _unit_price(self, endpoint):
+        if type(endpoint) is not str or not endpoint:
+            raise ReadFailed("pricing endpoint")
+        doc = self.reader.get("models/pricing", [("endpoint_id", endpoint)], key="requests")
         if set(doc) != {"prices", "next_cursor", "has_more"} or doc["has_more"] is not False \
                 or doc["next_cursor"] is not None or type(doc["prices"]) is not list:
             raise ReadFailed("pricing envelope")
@@ -357,23 +450,40 @@ class FalEvidenceSource:
         price = _number(rows[0].get("unit_price"))
         if price is None or price < 0:
             raise ReadFailed("pricing row")
-        shot_input = {**spec["billing"], "prompt": ESTIMATE_PROMPT}
-        est = self.reader.post("models/pricing/estimate", [("expand", "account_pricing")],
-                               {"items": [{"endpoint_id": endpoint, "input": shot_input}]})
+        return rows[0]["unit"], price
+
+    def _estimates(self, endpoint, specs):
+        """One estimate call for every shape of the endpoint; each item must be complete and exact at
+        account pricing, in the order sent, and the call's total must be their exact sum."""
+        sent = [{"endpoint_id": endpoint, "input": {**spec["billing"], "prompt": ESTIMATE_PROMPT}} for spec in specs]
+        est = self.reader.post("models/pricing/estimate", [("expand", "account_pricing")], {"items": sent})
         items = est.get("items")
         total = _number(est.get("cost_total"))
         if (est.get("currency") != "USD" or est.get("status") != "complete" or est.get("confidence") != "exact"
-                or est.get("pricing") != "account" or type(items) is not list or len(items) != 1
-                or type(items[0]) is not dict or items[0].get("endpoint_id") != endpoint
-                or items[0].get("status") != "complete" or items[0].get("error") is not None
-                or total is None or total < 0 or total > MAX_USD
-                or _number(items[0].get("cost_total")) != total):
+                or est.get("pricing") != "account" or type(items) is not list or len(items) != len(sent)
+                or total is None or total < 0 or total > MAX_USD):
             raise ReadFailed("estimate not complete, exact and at account pricing")
-        return {"unit": rows[0]["unit"], "unitPrice": _canon(price), "specDigest": spec_digest(spec),
-                "estimateNano": _nano(total, ROUND_CEILING)}                           # UP
+        totals = []
+        for i, item in enumerate(items):
+            t = _number(item.get("cost_total")) if type(item) is dict else None
+            if (type(item) is not dict or item.get("endpoint_id") != endpoint or item.get("status") != "complete"
+                    or item.get("error") is not None or ("index" in item and item.get("index") != i)
+                    or t is None or t < 0 or t > MAX_USD):
+                raise ReadFailed("estimate item")
+            totals.append(t)
+        if sum(totals) != total:
+            raise ReadFailed("estimate total")
+        return totals
 
     # ------------------------------------------------------------------ billing events
     def _events(self, source, start, end):
+        first = getattr(self, "_bill_start", None)
+        if self._shared(start, end, first):
+            def fetch():
+                params = [("source", source), ("start", _iso(first)), ("end", _iso(end)), ("limit", str(PAGE_LIMIT))]
+                events = self.reader.pages("models/billing-events", params, "billing_events")
+                return [(e, _event(e, first, end), _ts(e.get("timestamp"))[0]) for e in events]
+            return [(e, ident) for e, ident, ts in self._feed("events:" + source, fetch) if start <= ts < end]
         params = [("source", source), ("start", _iso(start)), ("end", _iso(end)), ("limit", str(PAGE_LIMIT))]
         events = self.reader.pages("models/billing-events", params, "billing_events")
         return [(e, _event(e, start, end)) for e in events]          # all validated before any use
@@ -475,13 +585,42 @@ class FalEvidenceSource:
         return {"kind": "quiet", "key": f"q-{_iso(start)}-{_iso(now)}", "accountFp": self.account, "env": self.env,
                 "complete": complete, "requestCount": found, "windowStart": _iso(start), "windowEnd": _iso(now)}
 
+    def _request_list(self, start, now, exact=False):
+        """The approved endpoints' request list. Shared per tick from the earliest start any check needs
+        (a wider list only adds IDs; each caller keeps its own rules); ``exact`` reads exactly [start, now)."""
+        endpoints = sorted({s["endpoint"] for s in self.shapes.values()})
+        first = getattr(self, "_req_start", None)
+        _req_want = start
+        if not exact and self._shared(start, now, first):
+            start, name = first, "requests"
+        else:
+            name = None
+
+        def fetch():
+            params = [("start", _iso(start)), ("end", _iso(now)), ("limit", str(REQUESTS_PAGE_LIMIT))] + \
+                     [("endpoint_id", ep) for ep in endpoints]
+            return self.reader.pages("models/requests/by-endpoint", params, "items", key="requests")
+        if not name:
+            return fetch()
+        # Fal does not document which timestamp its start/end filter uses. From the wider shared list keep
+        # every item that ANY such filter could have returned for [want, now): unfinished, or started, sent
+        # or ended at or after ``want``. A superset of the narrow read: it can only add IDs (which blocks),
+        # never drop one. An item without readable timestamps is kept so the caller's checks still reject it.
+        kept = []
+        for item in copy.deepcopy(self._feed(name, fetch)):
+            if not isinstance(item, dict) or item.get("ended_at") is None:
+                kept.append(item)
+                continue
+            stamps = [_ts(item.get(f)) for f in ("started_at", "sent_at", "ended_at")]
+            if any(t is None for t in stamps) or any(t[0] >= _req_want for t in stamps):
+                kept.append(item)
+        return kept
+
     def _requests(self, lookback_start, now, window_start):
         """Request IDs that count against quiet: any request on an approved endpoint that is still
         unfinished (no ended_at), or that started, was sent or ended inside the quiet window."""
         endpoints = sorted({s["endpoint"] for s in self.shapes.values()})
-        params = [("start", _iso(lookback_start)), ("end", _iso(now)), ("limit", str(REQUESTS_PAGE_LIMIT))] + \
-                 [("endpoint_id", ep) for ep in endpoints]
-        items = self.reader.pages("models/requests/by-endpoint", params, "items", key="requests")
+        items = self._request_list(lookback_start, now)
         out = set()
         for r in items:
             if type(r) is not dict:
@@ -499,15 +638,14 @@ class FalEvidenceSource:
         return out
 
     # ------------------------------------------------------------------ protocol v3 (B1, B3, §10.1)
-    def _request_items(self, start, now):
+    def _request_items(self, start, now, exact=False):
         """Every request on an approved endpoint in [start, now], fully read (a short or failed page
-        raises ReadFailed), each with a valid identity. The requests key must be bound to this account."""
+        raises ReadFailed), each with a valid identity. The requests key must be bound to this account.
+        12-22: shared per tick (a wider list can only add IDs) unless ``exact`` (reconciliation)."""
         if not self._requests_key_bound():
             raise ReadFailed("requests key not bound to this account")
         endpoints = sorted({s["endpoint"] for s in self.shapes.values()})
-        params = [("start", _iso(start)), ("end", _iso(now)), ("limit", str(REQUESTS_PAGE_LIMIT))] + \
-                 [("endpoint_id", ep) for ep in endpoints]
-        items = self.reader.pages("models/requests/by-endpoint", params, "items", key="requests")
+        items = self._request_list(start, now, exact=exact)
         out = []
         for r in items:
             if type(r) is not dict or type(r.get("request_id")) is not str or not UUID.fullmatch(r["request_id"]) \
@@ -563,7 +701,7 @@ class FalEvidenceSource:
             status, req_ids, bill_ids = "read", [], []
             try:
                 begin = _utc(ctx["baselineAt"])
-                req_ids = sorted({r["request_id"] for r in self._request_items(begin, now)})
+                req_ids = sorted({r["request_id"] for r in self._request_items(begin, now, exact=True)})
                 bill_ids = sorted(set(self._billed_ids(begin, now)))
             except (ReadFailed, KeyError, TypeError):
                 status, req_ids, bill_ids = "unread", [], []
