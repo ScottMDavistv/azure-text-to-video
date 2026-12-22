@@ -290,7 +290,8 @@ $receipt.p11aReceiptSha256 = $got
 
 # writer
 $writer = Rest 'get' (AppPath $WriterApp) $null
-$writerSnap = Snap $writer.properties.template
+$writerSnap = Snap @($writer.properties.template, $writer.properties.configuration)     # incl. Single mode + internal ingress (H3 r2)
+$writerCfgSnap = Snap $writer.properties.configuration
 $writerEnv0 = Copy-Deep $writer.properties.template.containers[0].env     # immutable before-state (H1)
 $wc = @($writer.properties.template.containers)
 if ($writer.properties.configuration.activeRevisionsMode -ne 'Single' -or $wc.Count -ne 1) { Stop-Here 'writer is not a single-container, Single-mode app' }
@@ -349,7 +350,7 @@ foreach ($p in @(@('STUDIO_INTAKE_PAUSED', 'true'), @('STUDIO_INTAKE_SCOPES', 'l
 if ($le.Contains('R184_LEDGER_SETUP')) { Stop-Here 'API live revision already has R184_LEDGER_SETUP' }
 foreach ($n in $ApiForbidden) { if ($le.Contains($n)) { Stop-Here "API live revision has $n" } }
 $receipt.apiBefore = [ordered]@{ liveRevision = $ApiLive; image = $lr.image }
-$apiSnap = Snap @($api.properties.template, $api.properties.configuration.ingress.traffic)
+$apiSnap = Snap @($api.properties.template, $api.properties.configuration)          # incl. Multiple mode + traffic (H3 r2)
 $apiEnv0 = Copy-Deep $lr.env
 
 # Studio
@@ -361,17 +362,19 @@ if ($sc[0].image -ne $StudioOldImage) { Stop-Here 'Studio is not on the P9e imag
 if ((EnvVal $se 'STUDIO_DURABLE_MODE') -cne 'owner-synthetic' -or (EnvVal $se 'STUDIO_ENABLE_R184_LEDGER') -ne 'true') { Stop-Here 'Studio mode/flags are not the P9c state' }
 if ($se.Contains('STUDIO_ENABLE_R184_SETUP')) { Stop-Here 'Studio already has STUDIO_ENABLE_R184_SETUP' }
 $receipt.studioBefore = [ordered]@{ image = $sc[0].image; revision = $studio.properties.latestRevisionName }
-$studioSnap = Snap $studio.properties.template
+$studioSnap = Snap @($studio.properties.template, $studio.properties.configuration)
 $studioEnv0 = Copy-Deep $sc[0].env
 function Same-As-Approved($what) {
     # ChatGPT P11 kit H3: what the operator approved is re-read and compared right before each mutation
     if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'subscription not readable at mutation time' }
     switch ($what) {
-        'writer' { $now = Snap (Rest 'get' (AppPath $WriterApp) $null).properties.template; $ok = ($now -ceq $writerSnap) }
+        'writer' { $ww = Rest 'get' (AppPath $WriterApp) $null; $ok = ((Snap @($ww.properties.template, $ww.properties.configuration)) -ceq $writerSnap) }
         'jobs'   { $ok = $true; foreach ($k in $Jobs.Keys) { $jj = Rest 'get' (JobPath $Jobs[$k]) $null
                      if ((Snap @($jj.properties.template, $jj.properties.configuration)) -cne $jobSnap[$k]) { $ok = $false } } }
-        'api'    { $aa = Rest 'get' (AppPath $ApiApp) $null; $ok = ((Snap @($aa.properties.template, $aa.properties.configuration.ingress.traffic)) -ceq $apiSnap) }
-        'studio' { $ok = ((Snap (Rest 'get' (AppPath $StudioApp) $null).properties.template) -ceq $studioSnap) }
+        'api'    { $aa = Rest 'get' (AppPath $ApiApp) $null; $ok = ((Snap @($aa.properties.template, $aa.properties.configuration)) -ceq $apiSnap) }
+        'studio' { $st0 = Rest 'get' (AppPath $StudioApp) $null; $ok = ((Snap @($st0.properties.template, $st0.properties.configuration)) -ceq $studioSnap) }
+        default  { if ($what -like 'job:*') { $k = $what.Substring(4); $jj = Rest 'get' (JobPath $Jobs[$k]) $null
+                     $ok = ((Snap @($jj.properties.template, $jj.properties.configuration)) -ceq $jobSnap[$k]) } else { $ok = $false } }
     }
     Say "re-read before mutation: $what unchanged since phase 1 = $ok"
     if (-not $ok) { Stop-Here "$what changed after phase 1; nothing more is changed. Send Claude the log." }
@@ -416,8 +419,13 @@ Say "writer init line: $(if ($initLine) { $initLine.Trim() } else { '(not found)
 $receipt.writerInit = [ordered]@{ revision = $revA; line = $(if ($initLine) { $initLine.Trim() }) }
 if (-not $init -or $init.account -cne $NewAccount -or $init.result -notin @('created', 'exists')) { Stop-Here 'the writer did not report the real account row as created or existing' }
 
-# B. writer without LEDGER_INIT_ACCOUNT
+# B. writer without LEDGER_INIT_ACCOUNT (H3 r2: compare against the intended F state first)
 $cur = Rest 'get' (AppPath $WriterApp) $null
+$fDiff = Env-Diff $tplA.containers[0].env $cur.properties.template.containers[0].env
+$fOk = ($cur.properties.template.containers[0].image -eq $WriterImage -and $fDiff.Count -eq 0 -and $cur.properties.latestRevisionName -eq $revA `
+        -and (Snap $cur.properties.configuration) -ceq $writerCfgSnap)
+Say "writer before F2: matches the intended F revision and approved configuration = $fOk (env diff: $($fDiff -join ','))"
+if (-not $fOk) { Stop-Here 'the writer is not exactly the intended F revision; not changing it further' }
 $tplB = $cur.properties.template
 $tplB.containers[0].env = Env-With $tplB.containers[0].env ([ordered]@{}) @('LEDGER_INIT_ACCOUNT')
 $tplB.revisionSuffix = 'r184-eec3557-f2'
@@ -440,6 +448,7 @@ Same-As-Approved 'jobs'
 $receipt.rollback += 'jobs: set LEDGER_ACCOUNT_FP / LEDGER_INVENTORY_JSON / LEDGER_INVENTORY_DIGEST back to the synthetic values'
 $null = Save-Receipt "IN_PROGRESS"
 foreach ($k in $Jobs.Keys) {
+    Same-As-Approved "job:$k"                          # H3 r2: each job re-read right before its own change
     $j = $jobInfo[$k]
     $tpl = Copy-Deep $j.properties.template
     $before = $jobEnv0[$k]
@@ -518,25 +527,27 @@ Say "probe evidence parsed and exact: $evidence"
 if ($pr.status -ne 'Succeeded' -or -not $evidence) { Stop-Here "the new API revision did not pass the probe (0% traffic; live API unchanged). Cleanup: az containerapp revision deactivate -g $Rt -n $ApiApp --revision $ApiNew" }
 $tp = @((Rest 'get' (AppPath $ApiApp) $null).properties.configuration.ingress.traffic)
 $pinOk = (@($tp | Where-Object { $_.PSObject.Properties['latestRevision'] -and $_.latestRevision }).Count -eq 0 -and
-          @($tp | Where-Object { $_.weight -gt 0 }).Count -eq 1 -and @($tp | Where-Object { $_.weight -gt 0 })[0].revisionName -eq $ApiLive)
+          @($tp | Where-Object { $_.weight -gt 0 }).Count -eq 1 -and @($tp | Where-Object { $_.weight -gt 0 })[0].revisionName -eq $ApiLive -and
+          @($tp | Where-Object { $_.weight -gt 0 })[0].weight -eq 100)
+$apiRb = "az containerapp ingress traffic set -g $Rt -n $ApiApp --subscription $SubId --revision-weight $ApiLive=100 $ApiNew=0"
+$receipt.rollback += $apiRb
 Say "before promotion: traffic still explicitly pinned 100% to $ApiLive = $pinOk"
 if (-not $pinOk) { Stop-Here "API traffic is no longer pinned to $ApiLive; not promoting. Check: az containerapp ingress traffic show -g $Rt -n $ApiApp --subscription $SubId" }
 $null = Save-Receipt "IN_PROGRESS"
 Az-Json @('containerapp', 'ingress', 'traffic', 'set', '-g', $Rt, '-n', $ApiApp, '--revision-weight', "$ApiNew=100", "$ApiLive=0") | Out-Null
 $api3 = Rest 'get' (AppPath $ApiApp) $null
 $t3 = @($api3.properties.configuration.ingress.traffic | Where-Object { $_.weight -gt 0 })
-$apiRb = "az containerapp ingress traffic set -g $Rt -n $ApiApp --subscription $SubId --revision-weight $ApiLive=100 $ApiNew=0"
-$receipt.rollback += $apiRb
 Say "API traffic now: $(($t3 | ForEach-Object { "$($_.revisionName)=$($_.weight)" }) -join ', '). ROLLBACK API: $apiRb"
 if ($t3.Count -ne 1 -or $t3[0].revisionName -ne $ApiNew -or $t3[0].weight -ne 100) { Stop-Here 'API traffic read-back differs' }
 $receipt.api = [ordered]@{ revision = $ApiNew; image = $ApiImage; state = $st; settingsChanged = $aDiff }
 $null = Save-Receipt "IN_PROGRESS"
 Same-As-Approved 'studio'
+$studioRb = "az containerapp update -g $Rt -n $StudioApp --subscription $SubId --image $StudioOldImage --remove-env-vars STUDIO_ENABLE_R184_SETUP"
+$receipt.rollback += $studioRb
+$null = Save-Receipt "IN_PROGRESS"
 
 # E. Studio
 Az-Json @('containerapp', 'update', '-g', $Rt, '-n', $StudioApp, '--image', $StudioImage, '--set-env-vars', 'STUDIO_ENABLE_R184_SETUP=true', '--query', 'id') | Out-Null
-$studioRb = "az containerapp update -g $Rt -n $StudioApp --subscription $SubId --image $StudioOldImage --remove-env-vars STUDIO_ENABLE_R184_SETUP"
-$receipt.rollback += $studioRb
 Say "ROLLBACK Studio: $studioRb"
 $s2 = Rest 'get' (AppPath $StudioApp) $null
 $ss = Wait-Revision $StudioApp $s2.properties.latestRevisionName

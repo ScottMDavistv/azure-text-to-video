@@ -65,6 +65,7 @@ function EnvMap($list) { $m = [ordered]@{}; foreach ($e in @($list | Where-Objec
 function EnvVal($map, $n) { if ($map.Contains($n) -and $map[$n].PSObject.Properties['value']) { return [string]$map[$n].value }; return $null }
 $JobPath = "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/jobs/$Job"
 function JobGet { return (Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$JobPath`?api-version=$ArmApi")) }
+function JobSnap { $p = (JobGet).properties; return (@($p.template, $p.configuration) | ConvertTo-Json -Depth 40 -Compress) }
 function Exec-Info($name) {
     return (Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $Job, '--job-execution-name', $name, '--query',
         '{status:properties.status,start:properties.startTime,end:properties.endTime}') -AllowFail)
@@ -90,7 +91,7 @@ try {
 Say "== P11c PHASE 1 (read-only). Log: $Log =="
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
 $j = JobGet
-$snap0 = ($j.properties | ConvertTo-Json -Depth 40 -Compress)
+$snap0 = (@($j.properties.template, $j.properties.configuration) | ConvertTo-Json -Depth 40 -Compress)
 $c = @($j.properties.template.containers)
 $je = EnvMap $c[0].env
 $cfg = $j.properties.configuration
@@ -108,11 +109,13 @@ Add-Content -LiteralPath $Log -Value "operator answered: $answer" -Encoding utf8
 if ($answer -cne 'APPLY') { Say 'RESULT: STOPPED BY OPERATOR - nothing was changed.'; exit 0 }
 
 # A. trial (ChatGPT P11 kit H3: re-read what was approved first)
-if ((((JobGet).properties) | ConvertTo-Json -Depth 40 -Compress) -cne $snap0) { Stop-Here 'the collector job changed after phase 1; nothing changed by this script' }
+if (((JobSnap) -cne $snap0)) { Stop-Here 'the collector job changed after phase 1; nothing changed by this script' }
 Say '== PHASE 2A trial =='
 $trial = @(); $trialOk = $true
 for ($n = 1; $n -le 3; $n++) {
     $t0 = Get-Date
+    # H3 r2: re-read the approved job right before EACH start (still Manual, same template and configuration)
+    if (((JobSnap) -cne $snap0)) { Stop-Here "the collector job changed before trial run $n; not starting it" }
     $ex = Az-Json @('containerapp', 'job', 'start', '-g', $Rt, '-n', $Job)
     $name = [string]$ex.name; $info = $null
     for ($i = 1; $i -le 30; $i++) { Start-Sleep -Seconds 5; $info = Exec-Info $name; if (-not (Failed $info) -and $info.status -in @('Succeeded', 'Failed', 'Stopped', 'Degraded')) { break } }
