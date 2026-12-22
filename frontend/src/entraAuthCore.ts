@@ -162,7 +162,10 @@ export function createEntraAuth(options: EntraAuthOptions) {
     const account = await getSignedInAccount()
     if (!account) throw new Error('Sign in with Microsoft before requesting API permission')
     try {
-      return await auth.acquireTokenSilent({ account, scopes })
+      // 12-22: the ledger accepts an owner token only if it was ISSUED in the last 5 minutes and never used
+      // before (owner_token_stale / owner_token_used). A cached token can be an hour old, so always ask
+      // Entra for a new one (refresh token; no prompt unless Entra needs interaction).
+      return await auth.acquireTokenSilent({ account, scopes, forceRefresh: true })
     } catch (error) {
       if (options.isInteractionRequired(error)) {
         if (!interactive) throw error

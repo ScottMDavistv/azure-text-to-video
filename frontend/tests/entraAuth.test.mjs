@@ -308,7 +308,8 @@ test('a scoped ledger-owner token is silent first and never redirects', async ()
   const client = mockMsal({ accounts: [ACCOUNT] })
   const { auth } = setup({ clients: [client] })
   assert.equal((await auth.acquireScopedToken(LEDGER)).accessToken, 'silent-token')
-  assert.deepEqual(client.calls.find(([n]) => n === 'acquireTokenSilent')[1], { account: ACCOUNT, scopes: LEDGER })
+  // 12-22: the ledger needs a token issued in the last 5 minutes and never used: never a cached one
+  assert.deepEqual(client.calls.find(([n]) => n === 'acquireTokenSilent')[1], { account: ACCOUNT, scopes: LEDGER, forceRefresh: true })
   const consent = mockMsal({ accounts: [ACCOUNT], acquireTokenSilent: async () => { throw new InteractionRequired('consent_required') } })
   const second = setup({ clients: [consent] }).auth
   await assert.rejects(second.acquireScopedToken(LEDGER, false), InteractionRequired)
