@@ -67,6 +67,9 @@ const REASONS: Record<string, string> = {
 
 function problem(cause: unknown, fallback: string) {
   if (cause instanceof VideoApiError && cause.code) return REASONS[cause.code] ?? `${fallback} (${cause.code.replace(/_/g, ' ')})`
+  // 12-22 (Scott): never a bare message - say what answered and how, so a failure can be traced
+  if (cause instanceof VideoApiError) return `${fallback} (HTTP ${cause.status || 'no answer'}: ${String(cause.message).slice(0, 160)})`
+  if (cause instanceof Error) return `${fallback} (${cause.message.slice(0, 160)})`
   return fallback
 }
 
