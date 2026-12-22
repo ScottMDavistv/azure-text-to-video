@@ -313,6 +313,28 @@ def test_a_fourth_key_or_a_write_permission_is_refused_in_the_scope():
     assert code(e) == "scope_exists"
 
 
+# 12-22 (Scott): Fal's BILLING preset, exactly as the collector read it in Production (P11s).
+BILLING_PRESET = sorted(["account:settings:read", "account:users:read", "auth:keys:read", "billing:balance:read",
+                         "billing:contracts:read", "billing:invoices:read", "billing:settings:read",
+                         "billing:spending:read", "billing:usage:read", "models:list"])
+
+
+def test_the_billing_preset_with_models_list_is_a_valid_read_key_and_passes_the_baseline_key_check():
+    w = V3World(activate=False)
+    keys = [dict(w.scope_doc()["readKeys"][0], effectivePermissions=BILLING_PRESET)] + w.scope_doc()["readKeys"][1:]
+    ledger = Ledger(MemTable(), account=ACCOUNT, environment=ENV, clock=w.clock, shapes=SPEC)
+    assert ledger._scope_valid(w.scope_doc(readKeys=keys)) is True
+
+
+@pytest.mark.parametrize("perm", ["models:submit", "models:list:write", "xmodels:list", "models:listx", "models:list "])
+def test_only_exactly_models_list_is_accepted_beside_read_permissions(perm):
+    w = V3World(activate=False)
+    keys = [dict(w.scope_doc()["readKeys"][0], effectivePermissions=sorted(["billing:usage:read", perm]))] \
+        + w.scope_doc()["readKeys"][1:]
+    ledger = Ledger(MemTable(), account=ACCOUNT, environment=ENV, clock=w.clock, shapes=SPEC)
+    assert ledger._scope_valid(w.scope_doc(readKeys=keys)) is False
+
+
 def test_freeze_accumulator_breaks_on_a_balance_change_and_the_baseline_is_refused():
     w = V3World.__new__(V3World)
     w.clock, w.table = Clock(), MemTable()

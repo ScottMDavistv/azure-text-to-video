@@ -1745,7 +1745,9 @@ class Ledger:
         return {"items": page, "next": page[-1] if len(keys) > limit else None}
 
     # ------------------------------------------------------------------ v3: scope, freeze, baseline (§§10.1, 13)
-    READ_ONLY_PERMISSION = re.compile(r"[a-z0-9_.-]+(:[a-z0-9_.-]+)*:read")
+    # 12-22 (Scott): Fal's BILLING preset also carries "models:list" (lists models; no write, no submit).
+    # It is read-only, so it is the one non-":read" permission accepted; everything else must end in ":read".
+    READ_ONLY_PERMISSION = re.compile(r"[a-z0-9_.-]+(:[a-z0-9_.-]+)*:read|models:list")
 
     def _scope(self):
         row = self._get("scope")
