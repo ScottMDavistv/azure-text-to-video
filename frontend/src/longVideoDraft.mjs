@@ -201,3 +201,15 @@ export function stopNotice(result) {
     ? `Plan stopped. No new shots will be claimed. Released unused budget: ${(result.released_cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })}.` + tail
     : 'Stop recorded. No new shots will be claimed.' + tail + ' No unused budget release has been verified.'
 }
+
+// ChatGPT P9d H1: what Studio shows when an approve request fails. A refusal of this request never proves
+// the quote has no approval (an earlier approve may have committed with its reply lost), so the state is
+// always "unknown" and the owner is sent to check the existing quote; a known code only names the reason.
+export function approveRefusal(status, code, knownCodes) {
+  const named = (status === 409 || status === 422) && typeof code === 'string' && knownCodes.has(code)
+  return {
+    approval: 'unknown',
+    notice: (named ? `The ledger refused this approval request (${code.replace(/_/g, ' ')}). ` : 'Approval was not confirmed. ') +
+      'That does not show whether this quote already has an approval: check the existing quote before taking another action.',
+  }
+}

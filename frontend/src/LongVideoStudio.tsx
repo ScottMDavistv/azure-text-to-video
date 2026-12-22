@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
-  stopNotice, type LedgerPreview, type QuoteCancellation } from './longVideoDraft.mjs'
+  stopNotice, approveRefusal, type LedgerPreview, type QuoteCancellation } from './longVideoDraft.mjs'
 import { VideoApiError } from './secureJourney.mjs'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
@@ -40,7 +40,7 @@ const LEDGER_REASONS: Record<string, string> = {
   cutoff_passed: 'The approval window for this quote has passed. Request a fresh quote.',
   quote_expired: 'This quote has expired. Request a fresh quote.',
   confirm_mismatch: 'What you approved no longer matches the ledger’s preview. Review the hold again.',
-  approval_exists: 'This quote has already been approved. Check its status before doing anything else.',
+  approval_exists: 'An approval record already exists for this quote (it may be approved or stopped). Check its status before doing anything else.',
   insufficient_capacity: 'The Fal balance cannot cover this plan’s maximum charge. Nothing was approved.',
   admission_stopped: 'The ledger is not accepting new approvals right now. Nothing was approved.',
   freeze_active: 'The ledger is frozen for a balance check. Nothing was approved; try again later.',
@@ -284,15 +284,12 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       }
     } catch (cause) {
       if (!task.signal.aborted && inFlight.current === task) {
-        // A definite ledger refusal (409/422 with a known code) is a no-write; anything else is uncertain.
-        const known = cause instanceof VideoApiError && (cause.status === 409 || cause.status === 422) &&
-          cause.code !== 'approval_exists' ? LEDGER_REASONS[cause.code ?? ''] : undefined
-        setApproval(known ? 'idle' : 'unknown')
-        if (!known && cause instanceof VideoApiError && cause.code === 'approval_exists') {
-          setNotice(LEDGER_REASONS.approval_exists)
-          return
-        }
-        setNotice(known || 'Approval was not confirmed. Check the existing quote before taking another action.')
+        // ChatGPT P9d H1: a refusal of THIS request never proves the quote has no approval (an earlier
+        // approve may have committed with its reply lost), so approval stays "check the existing quote".
+        const refusal = approveRefusal(cause instanceof VideoApiError ? cause.status : undefined,
+          cause instanceof VideoApiError ? cause.code : undefined, new Set(Object.keys(LEDGER_REASONS)))
+        setApproval(refusal.approval)
+        setNotice(refusal.notice)
       }
     } finally {
       if (inFlight.current === task) inFlight.current = null

@@ -92,3 +92,18 @@ test('a refusal carries only a fixed lower-case reason code from the gateway', a
     await assert.rejects(r.client.longVideoLedgerPreview(PROJECT, quote()), (e) => e.status === 422 && e.code === undefined)
   }
 })
+
+test('ChatGPT P9d H1: an approve refusal never reads as "not approved", even after a lost committed reply', async () => {
+  const { approveRefusal } = await import('../src/longVideoDraft.mjs')
+  const known = new Set(['price_unavailable', 'quote_expired', 'confirm_mismatch'])
+  // first approve committed but its reply was lost; the retry with a second preview is refused
+  for (const [status, code] of [[422, 'price_unavailable'], [422, 'quote_expired'], [409, 'confirm_mismatch'],
+                                [422, 'unknown_code'], [502, undefined], [undefined, undefined]]) {
+    const r = approveRefusal(status, code, known)
+    assert.equal(r.approval, 'unknown')
+    assert.match(r.notice, /check the existing quote/)
+    assert.doesNotMatch(r.notice, /Nothing was approved|request a fresh quote/i)
+  }
+  assert.match(approveRefusal(422, 'price_unavailable', known).notice, /\(price unavailable\)/)
+  assert.doesNotMatch(approveRefusal(422, 'unknown_code', known).notice, /unknown code/)
+})

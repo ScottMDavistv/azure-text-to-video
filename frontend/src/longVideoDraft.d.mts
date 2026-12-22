@@ -23,3 +23,4 @@ export function pasteShotLines(value: string, availableSlots: number): DraftShot
 export function moveDraftShot<T extends DraftShot>(shots: T[], from: number, to: number): T[]
 export function readDraftPreview(value: unknown, projectId: string, plan: DraftPlan, now?: number): DraftPreview
 export function stopNotice(result: QuoteCancellation): string
+export function approveRefusal(status: number | undefined, code: string | undefined, knownCodes: Set<string>): { approval: 'unknown'; notice: string }
