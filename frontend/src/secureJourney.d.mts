@@ -1,7 +1,7 @@
 import type { StudioBilling } from './studioSpending.mjs'
 import type { BoundQuote, DraftPlan, DraftPreview, LedgerPreview, QuoteCancellation } from './longVideoDraft.mjs'
 
-export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; constructor(status: number, message: string) }
+export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; code?: string; constructor(status: number, message: string) }
 export const PAID_ONE_CLIP_PROFILE: "wan26-single-5s-720p-v1"
 export const PAID_CLIP_DURATIONS: readonly [5, 10, 15]
 export const LONG_VIDEO_MAX_BYTES: number

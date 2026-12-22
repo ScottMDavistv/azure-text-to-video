@@ -140,3 +140,32 @@ def test_the_adapter_refuses_a_token_on_any_other_route_or_a_malformed_one():
         u.mutate("POST", CANCEL, "opaque", b"", OWNER_TOKEN.encode())
     with pytest.raises(Exception):
         u.mutate("POST", APPROVE, "opaque", json.dumps(APPROVE_BODY).encode(), b"bad token")
+
+
+# 12-21: fixed refusal codes pass through on long-video routes only; anything else stays generic.
+@pytest.mark.parametrize("status,doc,expected", [
+    (422, {"detail": {"code": "price_unavailable"}}, {"detail": app.REFUSED, "code": "price_unavailable"}),
+    (409, {"detail": {"code": "lane_fenced"}}, {"detail": app.REFUSED, "code": "lane_fenced"}),
+    (422, {"detail": {"code": "some_new_code"}}, {"detail": app.REFUSED}),
+    (422, {"detail": {"code": "price_unavailable", "secret": "x"}}, {"detail": app.REFUSED, "code": "price_unavailable"}),
+    (422, {"detail": "price_unavailable"}, {"detail": app.REFUSED}),
+    (422, {"detail": {"code": ["price_unavailable"]}}, {"detail": app.REFUSED}),
+    (422, [], {"detail": app.REFUSED}),
+])
+def test_a_known_ledger_refusal_code_reaches_studio_and_nothing_else(status, doc, expected):
+    conn = _Conn(status, doc)
+    g, _ = _real(conn, ON)
+    assert send_to_gateway(g, "POST", PREVIEW) == (status, expected)
+    conn = _Conn(status, doc)
+    g, _ = _real(conn, QUOTES_ONLY)
+    assert send_to_gateway(g, "POST", f"/projects/{PROJECT}/long-video/quotes",
+                           {"shared_brief": "", "shots": [{"prompt": "a", "duration_s": 5}], "concurrency": 1,
+                            "model_id": "wan26-720p"}) == (status, expected)
+
+
+def test_refusals_on_other_routes_stay_generic():
+    from test_durable_owner_gateway import JOB
+    conn = _Conn(422, {"detail": {"code": "price_unavailable"}})
+    g, _ = _real(conn, ON)
+    status, doc = send_to_gateway(g, "POST", f"/projects/{PROJECT}/jobs/{JOB}/queue")
+    assert doc == {"detail": app.REFUSED}

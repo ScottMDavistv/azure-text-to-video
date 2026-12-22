@@ -239,9 +239,13 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       // Scott 2026-12-02: a definite "you sent this exact prompt moments ago"
       // answer. Only the fixed code, an earlier job ID and a seconds count are
       // read from the body; nothing else is echoed.
+      // 12-21: one parse of a POST refusal body; only fixed fields are read from it.
+      let refusal = null
+      if ((response.status === 409 || response.status === 422) && method === 'POST') {
+        try { refusal = await response.json() } catch { refusal = null }
+      }
       if (response.status === 409 && method === 'POST') {
-        let detail = null
-        try { detail = (await response.json())?.detail } catch { detail = null }
+        const detail = refusal?.detail ?? null
         if (detail?.code === 'duplicate_check_contention') {
           // R4-03: a definite no-write for this request; safe to try again.
           const contention = new VideoApiError(409, 'Another request for this prompt is in progress. This attempt created nothing; try again.')
@@ -270,8 +274,11 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         422: 'The prompt was rejected by the server.',
         503: 'The authenticated video feature or service is unavailable.',
       }
-      throw new VideoApiError(response.status, messages[response.status] ||
+      const failure = new VideoApiError(response.status, messages[response.status] ||
         'Video API request failed.')
+      // The gateway passes a long-video refusal's reason only as one fixed lower-case code.
+      if (typeof refusal?.code === 'string' && /^[a-z][a-z_]{2,40}$/.test(refusal.code)) failure.code = refusal.code
+      throw failure
     }
     if (video || videoLimit) {
       // ChatGPT ed6f317 Low: a refused video answer's body is cancelled, never left open.

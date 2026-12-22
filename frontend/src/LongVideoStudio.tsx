@@ -29,6 +29,31 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
+// 12-21: the ledger's own reason, in plain words. Unknown codes fall back to the general message.
+const LEDGER_REASONS: Record<string, string> = {
+  price_unavailable: 'The ledger has no current Fal price yet, so it cannot show the hold. Prices arrive from the collector’s regular price check. Nothing was approved.',
+  price_invalid: 'The ledger’s Fal price did not pass its checks, so it cannot show the hold. Nothing was approved.',
+  shape_not_allowed: 'One of these shot lengths is not enabled in the ledger. Nothing was approved.',
+  lane_disabled: 'Long-video rendering is not enabled in the ledger. Nothing was approved.',
+  lane_fenced: 'The ledger is holding all new work until Fal’s records catch up. Nothing was approved; try again later.',
+  lane_busy: 'The ledger is busy with another plan. Nothing was approved; try again later.',
+  cutoff_passed: 'The approval window for this quote has passed. Request a fresh quote.',
+  quote_expired: 'This quote has expired. Request a fresh quote.',
+  confirm_mismatch: 'What you approved no longer matches the ledger’s preview. Review the hold again.',
+  approval_exists: 'This quote has already been approved. Check its status before doing anything else.',
+  insufficient_capacity: 'The Fal balance cannot cover this plan’s maximum charge. Nothing was approved.',
+  admission_stopped: 'The ledger is not accepting new approvals right now. Nothing was approved.',
+  freeze_active: 'The ledger is frozen for a balance check. Nothing was approved; try again later.',
+  owner_required: 'Owner sign-in for the ledger was not accepted. Nothing was approved.',
+  owner_token_stale: 'Your owner sign-in has expired. Approve again to sign in.',
+  owner_token_used: 'That owner sign-in was already used. Approve again to sign in.',
+}
+
+function ledgerProblem(cause: unknown, fallback: string) {
+  const code = cause instanceof VideoApiError ? cause.code : undefined
+  return (code && LEDGER_REASONS[code]) || fallback
+}
+
 function downloadProblem(cause: unknown) {
   if (cause instanceof VideoApiError) {
     switch (cause.status) {
@@ -225,9 +250,9 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     try {
       const hold = await ledger.preview(quote, task.signal)
       if (!task.signal.aborted && inFlight.current === task) setLedgerHold({ quote: quote.id, preview: hold })
-    } catch {
+    } catch (cause) {
       if (!task.signal.aborted && inFlight.current === task) {
-        setNotice('The ledger preview was not confirmed. Nothing was approved; request a fresh quote.')
+        setNotice(ledgerProblem(cause, 'The ledger preview was not confirmed. Nothing was approved; request a fresh quote.'))
       }
     } finally {
       if (inFlight.current === task) {
@@ -257,10 +282,17 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           setNotice('The approval was recorded but the ledger has not confirmed it yet. Do not approve again; check the quote first.')
         }
       }
-    } catch {
+    } catch (cause) {
       if (!task.signal.aborted && inFlight.current === task) {
-        setApproval('unknown')
-        setNotice('Approval was not confirmed. Check the existing quote before taking another action.')
+        // A definite ledger refusal (409/422 with a known code) is a no-write; anything else is uncertain.
+        const known = cause instanceof VideoApiError && (cause.status === 409 || cause.status === 422) &&
+          cause.code !== 'approval_exists' ? LEDGER_REASONS[cause.code ?? ''] : undefined
+        setApproval(known ? 'idle' : 'unknown')
+        if (!known && cause instanceof VideoApiError && cause.code === 'approval_exists') {
+          setNotice(LEDGER_REASONS.approval_exists)
+          return
+        }
+        setNotice(known || 'Approval was not confirmed. Check the existing quote before taking another action.')
       }
     } finally {
       if (inFlight.current === task) inFlight.current = null

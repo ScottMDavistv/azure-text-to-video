@@ -98,6 +98,32 @@ OWNER_TOKEN_MAX = 8192
 CUTOFF_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00\Z")
 R184_APPROVE_STATES = frozenset({"approved", "approval_pending_confirmation"})
 R184_CANCEL_STATES = frozenset({"cancelled", "complete", "reconciled", "cancel_pending_confirmation"})
+# 12-21: the reason a long-video refusal (409/422) carries, passed to Studio only when it is one of these
+# fixed codes, so the owner sees "prices not ready" rather than a generic refusal. Nothing else is echoed.
+LV_REASON_ROUTES = frozenset({"lv-mint", "lv-approve", "lv-cancel", "lv-ledger-preview"})
+LV_REASON_CODES = frozenset({
+    # capacity ledger (writer) refusals reachable from preview, approve and cancel
+    "price_unavailable", "price_invalid", "shape_not_allowed", "lane_disabled", "lane_fenced", "lane_busy",
+    "cutoff_passed", "quote_expired", "invalid_request", "confirm_mismatch", "approval_exists", "approval_missing",
+    "admission_stopped", "insufficient_capacity", "owner_required", "owner_token_stale", "owner_token_used",
+    "freeze_active", "stopped", "shot_prompt_exceeds_profile", "ledger_confirmation_invalid",
+    # API quote and plan refusals
+    "quote_binding_invalid", "invalid_quote_id", "quote_not_current", "quote_policy_or_snapshot_changed",
+    "insufficient_budget", "insufficient_paid_seconds", "reservation_contention", "concurrency_limit",
+    "duration_limit", "effective_prompt_too_long", "model_unavailable", "plan_shape_invalid", "plan_text_invalid",
+    "shot_duration_unsupported", "shot_limit", "shot_shape_invalid", "spend_limit", "quote_pricing_invalid",
+})
+REFUSED = "The Studio API refused this action."
+
+
+def _lv_reason(response):
+    """The API's fixed refusal code, or None. Any read or shape problem simply means no code."""
+    try:
+        detail = _response_object(response).get("detail")
+    except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
+        return None
+    code = detail.get("code") if isinstance(detail, dict) else None
+    return code if type(code) is str and code in LV_REASON_CODES else None
 
 
 def _body_limit(name):
@@ -703,8 +729,12 @@ class DurableOwnerGateway(OwnerGateway):
             elif r.status == 409 and spec.name == "create":
                 result = _known_conflict(await asyncio.to_thread(_response_object, r))
                 code = 409
+            elif r.status in {409, 422} and spec.name in LV_REASON_ROUTES:
+                reason = await asyncio.to_thread(_lv_reason, r)
+                result = {"detail": REFUSED, "code": reason} if reason else {"detail": REFUSED}
+                code = r.status
             elif r.status in {400, 401, 403, 404, 405, 409, 413, 422}:
-                result, code = {"detail": "The Studio API refused this action."}, r.status
+                result, code = {"detail": REFUSED}, r.status
             elif r.status == spec.status:
                 answer = await asyncio.to_thread(_response_object, r)
                 result = (_long_video_receipt(spec, answer, long_video_document, ledger=self.r184_ledger)

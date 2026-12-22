@@ -82,3 +82,13 @@ test('ledger cancel answers map onto honest stop wording', async () => {
     /No new shots will be claimed/)
   assert.throws(() => readLedgerCancellation({ state: 'cancelled', approval_id: PROJECT, project_id: PROJECT }, PROJECT, QUOTE_ID), /not confirmed/)
 })
+
+test('a refusal carries only a fixed lower-case reason code from the gateway', async () => {
+  const refused = (doc) => new Response(JSON.stringify(doc), { status: 422, headers: { 'content-type': 'application/json' } })
+  let r = api([refused({ detail: 'The Studio API refused this action.', code: 'price_unavailable' })])
+  await assert.rejects(r.client.longVideoLedgerPreview(PROJECT, quote()), (e) => e.status === 422 && e.code === 'price_unavailable')
+  for (const bad of [{ detail: 'x', code: 'Price Unavailable' }, { detail: 'x', code: 7 }, { detail: 'x' }, { code: 'x'.repeat(60) }]) {
+    r = api([refused(bad)])
+    await assert.rejects(r.client.longVideoLedgerPreview(PROJECT, quote()), (e) => e.status === 422 && e.code === undefined)
+  }
+})
