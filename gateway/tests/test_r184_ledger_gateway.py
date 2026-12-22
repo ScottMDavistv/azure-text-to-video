@@ -145,6 +145,7 @@ def test_the_adapter_refuses_a_token_on_any_other_route_or_a_malformed_one():
 # 12-21: fixed refusal codes pass through on long-video routes only; anything else stays generic.
 @pytest.mark.parametrize("status,doc,expected", [
     (422, {"detail": {"code": "price_unavailable"}}, {"detail": app.REFUSED, "code": "price_unavailable"}),
+    (422, {"detail": {"code": "account_missing"}}, {"detail": app.REFUSED, "code": "account_missing"}),
     (409, {"detail": {"code": "lane_fenced"}}, {"detail": app.REFUSED, "code": "lane_fenced"}),
     (422, {"detail": {"code": "some_new_code"}}, {"detail": app.REFUSED}),
     (422, {"detail": {"code": "price_unavailable", "secret": "x"}}, {"detail": app.REFUSED, "code": "price_unavailable"}),
@@ -169,3 +170,27 @@ def test_refusals_on_other_routes_stay_generic():
     g, _ = _real(conn, ON)
     status, doc = send_to_gateway(g, "POST", f"/projects/{PROJECT}/jobs/{JOB}/queue")
     assert doc == {"detail": app.REFUSED}
+
+
+def test_the_preview_accepts_the_writers_sorted_objects_and_requires_the_exact_set():
+    # ChatGPT 12-21: shot IDs that sort before "approval:<quote>" (the writer returns sorted objects).
+    shots = [["0aa-shot", "d" * 64, "wan26-720p-5s", 5, {"allowed": {}}],
+             ["1bb-shot", "e" * 64, "wan26-720p-10s", 10, {"allowed": {}}]]
+    doc = {**PREVIEW_DOC, "values": {**PREVIEW_DOC["values"], "shots": shots},
+           "objects": sorted(["approval:" + JOB, "0aa-shot", "1bb-shot"])}
+    assert doc["objects"][0] != "approval:" + JOB
+    conn = _Conn(200, doc)
+    g, _ = _real(conn, ON)
+    status, out = send_to_gateway(g, "POST", PREVIEW)
+    assert status == 200 and out["shot_count"] == 2 and out["shot_seconds"] == 15
+    for objects in (["0aa-shot", "1bb-shot"], ["approval:" + JOB, "0aa-shot", "1bb-shot", "extra"],
+                    ["approval:" + JOB, "0aa-shot", "0aa-shot"], ["approval:" + PROJECT, "0aa-shot", "1bb-shot"],
+                    ["approval:" + JOB, "0aa-shot", 7]):
+        conn = _Conn(200, {**doc, "objects": objects})
+        g, _ = _real(conn, ON)
+        assert send_to_gateway(g, "POST", PREVIEW)[0] == 502
+    dup = {**doc, "values": {**doc["values"], "shots": [shots[0], shots[0]]},
+           "objects": ["approval:" + JOB, "0aa-shot", "0aa-shot"]}
+    conn = _Conn(200, dup)
+    g, _ = _real(conn, ON)
+    assert send_to_gateway(g, "POST", PREVIEW)[0] == 502

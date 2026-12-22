@@ -103,7 +103,7 @@ R184_CANCEL_STATES = frozenset({"cancelled", "complete", "reconciled", "cancel_p
 LV_REASON_ROUTES = frozenset({"lv-mint", "lv-approve", "lv-cancel", "lv-ledger-preview"})
 LV_REASON_CODES = frozenset({
     # capacity ledger (writer) refusals reachable from preview, approve and cancel
-    "price_unavailable", "price_invalid", "shape_not_allowed", "lane_disabled", "lane_fenced", "lane_busy",
+    "account_missing", "price_unavailable", "price_invalid", "shape_not_allowed", "lane_disabled", "lane_fenced", "lane_busy",
     "cutoff_passed", "quote_expired", "invalid_request", "confirm_mismatch", "approval_exists", "approval_missing",
     "admission_stopped", "insufficient_capacity", "owner_required", "owner_token_stale", "owner_token_used",
     "freeze_active", "stopped", "shot_prompt_exceeds_profile", "ledger_confirmation_invalid",
@@ -423,7 +423,13 @@ def _r184_receipt(spec, doc, sent):
                 or type(v.get("endpoint")) is not str or type(v.get("quoteExpiresAt")) is not str
                 or type(v.get("shots")) is not list or not 1 <= len(v["shots"]) <= 256
                 or not all(type(x) is list and len(x) == 5 and type(x[2]) is str and _whole(x[3]) for x in v["shots"])
-                or type(objects) is not list or not objects or objects[0] != "approval:" + spec.job):
+                or type(objects) is not list):
+            raise ValueError("unexpected ledger preview")
+        # ChatGPT 12-21: the writer sorts ``objects``, so the approval ID need not come first. Require the
+        # exact set instead: this quote's approval ID plus each shot's logical ID, each once, nothing else.
+        expected = ["approval:" + spec.job] + [x[0] for x in v["shots"]]
+        if (not all(type(o) is str for o in expected) or len(set(expected)) != len(expected)
+                or not all(type(o) is str for o in objects) or sorted(objects) != sorted(expected)):
             raise ValueError("unexpected ledger preview")
         shapes = {}
         for x in v["shots"]:

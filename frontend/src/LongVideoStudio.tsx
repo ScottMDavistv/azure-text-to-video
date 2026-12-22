@@ -31,6 +31,12 @@ function previewProblem(cause: unknown) {
 
 // 12-21: the ledger's own reason, in plain words. Unknown codes fall back to the general message.
 const LEDGER_REASONS: Record<string, string> = {
+  account_missing: 'The capacity ledger has not been set up yet, so it cannot show the hold. Nothing was approved.',
+  invalid_request: 'The ledger could not read this quote’s plan. Nothing was approved.',
+  shot_prompt_exceeds_profile: 'A shot prompt is longer than the ledger allows for this model. Shorten it and request a fresh quote. Nothing was approved.',
+  quote_binding_invalid: 'This quote no longer matches what was stored. Request a fresh quote. Nothing was approved.',
+  invalid_quote_id: 'This quote ID was not accepted. Request a fresh quote. Nothing was approved.',
+  quote_policy_or_snapshot_changed: 'The quote limits changed since this quote was made. Request a fresh quote. Nothing was approved.',
   price_unavailable: 'The ledger has no current Fal price yet, so it cannot show the hold. Prices arrive from the collector’s regular price check. Nothing was approved.',
   price_invalid: 'The ledger’s Fal price did not pass its checks, so it cannot show the hold. Nothing was approved.',
   shape_not_allowed: 'One of these shot lengths is not enabled in the ledger. Nothing was approved.',
