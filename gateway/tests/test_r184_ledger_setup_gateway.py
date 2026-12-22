@@ -61,13 +61,13 @@ def test_the_command_needs_the_owner_token_and_relays_it_with_the_confirm_body()
     ok = {"state": "committed", "command": "freeze_for_baseline", "result": {"freezeId": "f" * 32}}
     conn = _Conn(200, ok)
     g, log = _real(conn, ON)
-    body = {"args": {}, "confirm": CONFIRM}
+    body = {"args": {}, "confirm": CONFIRM, "attempt": "a1" * 16}
     assert send_to_gateway(g, "POST", ROOT + "/freeze-for-baseline", body, headers=headers(body)) == (200, ok)
     _, _, sent, hdrs = conn.calls[0]
     assert json.loads(sent) == body and hdrs["X-Ledger-Owner-Token"] == OWNER_TOKEN
     assert OWNER_TOKEN not in str(log)
     for b, tok in ((body, None), (body, "not-a-jwt"), ({"args": {}}, OWNER_TOKEN),
-                   ({"args": {}, "confirm": "short"}, OWNER_TOKEN), ({"args": [], "confirm": CONFIRM}, OWNER_TOKEN)):
+                   ({"args": {}, "confirm": "short", "attempt": "a1" * 16}, OWNER_TOKEN), ({"args": [], "confirm": CONFIRM, "attempt": "a1" * 16}, OWNER_TOKEN), ({"args": {}, "confirm": CONFIRM}, OWNER_TOKEN), ({"args": {}, "confirm": CONFIRM, "attempt": "Z" * 32}, OWNER_TOKEN)):
         conn = _Conn(200, ok)
         g, _ = _real(conn, ON)
         assert send_to_gateway(g, "POST", ROOT + "/freeze-for-baseline", b, headers=headers(b, tok))[0] == 422
@@ -84,7 +84,7 @@ def test_the_command_needs_the_owner_token_and_relays_it_with_the_confirm_body()
 def test_an_unexpected_command_answer_is_unconfirmed_and_a_nonce_never_reaches_studio(bad):
     conn = _Conn(200, bad)
     g, _ = _real(conn, ON)
-    body = {"args": {}, "confirm": CONFIRM}
+    body = {"args": {}, "confirm": CONFIRM, "attempt": "a1" * 16}
     status, doc = send_to_gateway(g, "POST", ROOT + "/freeze-for-baseline", body, headers=headers(body))
     assert status == 502 and "secret" not in json.dumps(doc)
 
@@ -104,7 +104,7 @@ def test_owner_token_on_preview_or_stop_is_refused_and_stop_is_bodyless():
 def test_setup_refusal_codes_pass_and_unknown_steps_do_not_route():
     conn = _Conn(422, {"detail": {"code": "observation_incomplete"}})
     g, _ = _real(conn, ON)
-    body = {"args": {"freeze_id": "f" * 32}, "confirm": CONFIRM}
+    body = {"args": {"freeze_id": "f" * 32}, "confirm": CONFIRM, "attempt": "a1" * 16}
     assert send_to_gateway(g, "POST", ROOT + "/quiet-period-start", body, headers=headers(body)) == \
         (422, {"detail": app.REFUSED, "code": "observation_incomplete"})
     conn = _Conn(200, {})

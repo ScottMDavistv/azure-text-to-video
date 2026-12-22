@@ -302,8 +302,9 @@ def _payload_ok(route, d, *, hosted=False, ledger=False):
     paid = hosted and _paid_plan(d)
     if route == "lv-setup-preview":                   # R184 P11: the step's own arguments (the API checks them)
         return keys == {"args"} and type(d["args"]) is dict
-    if route == "lv-setup":                           # plus the preview's confirm hash, unchanged
-        return keys == {"args", "confirm"} and type(d["args"]) is dict and _digest_ok(d["confirm"])
+    if route == "lv-setup":                           # plus the preview's confirm hash and the attempt ID (P11 kit H2)
+        return (keys == {"args", "confirm", "attempt"} and type(d["args"]) is dict and _digest_ok(d["confirm"])
+                and type(d["attempt"]) is str and re.fullmatch(r"[0-9a-f]{32}", d["attempt"]) is not None)
     if route == "lv-approve" and ledger:              # R184: the preview's confirm hash and cutoff, unchanged
         return (keys == {"quote_digest", "confirm", "cutoff"} and _digest_ok(d["quote_digest"])
                 and _digest_ok(d["confirm"]) and type(d["cutoff"]) is str and CUTOFF_RE.fullmatch(d["cutoff"]) is not None)

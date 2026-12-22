@@ -560,18 +560,21 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const data = await request('/projects/' + id + '/ledger/setup/' + setupStep(step) + '/preview', {
         method: 'POST', body: { args }, signal, interactive: false,
       })
-      return readSetupPreview(data, step)
+      // ChatGPT P11 kit H2: a fresh attempt ID with every preview; Confirm retries reuse it
+      const bytes = crypto.getRandomValues(new Uint8Array(16))
+      return { ...readSetupPreview(data, step), attempt: [...bytes].map(b => b.toString(16).padStart(2, '0')).join('') }
     },
     async ledgerSetupRun(projectId, step, args, preview, signal) {
       if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
       const id = validateProjectId(projectId)
-      if (!preview || typeof preview.confirm !== 'string' || !HEX64.test(preview.confirm)) {
+      if (!preview || typeof preview.confirm !== 'string' || !HEX64.test(preview.confirm) ||
+          typeof preview.attempt !== 'string' || !/^[0-9a-f]{32}$/.test(preview.attempt)) {
         throw new Error('Preview the step before confirming it.')
       }
       const ownerToken = await ownerTokenProvider(true)
       if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
       const data = await request('/projects/' + id + '/ledger/setup/' + setupStep(step), {
-        method: 'POST', body: { args, confirm: preview.confirm }, signal, interactive: false, ownerToken,
+        method: 'POST', body: { args, confirm: preview.confirm, attempt: preview.attempt }, signal, interactive: false, ownerToken,
       })
       return readSetupResult(data, step)
     },

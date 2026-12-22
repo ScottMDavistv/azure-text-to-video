@@ -5,6 +5,7 @@ Resume) with the confirmation taken ONLY from ``owner_preview``; every preview m
 independent oracle in the v3 world. Plus refusals, never-commits, and ensure_account."""
 
 import json
+import uuid
 import pytest
 from datetime import timedelta
 
@@ -242,7 +243,7 @@ class HttpSetupWorld(v3.V3World):
         name = method.replace("_", "-")
         p = ls.preview(self.client, name, wire)
         assert p["values"] == values and p["objects"] == sorted(objects)
-        got = ls.run(self.client, name, wire, confirm=p["confirm"], owner_token=self.owner_token())
+        got = ls.run(self.client, name, wire, confirm=p["confirm"], attempt=uuid.uuid4().hex, owner_token=self.owner_token())
         assert got["state"] == "committed" and got["command"] == method, got
         assert "nonce" not in (got["result"] or {})
         self.steps.append(method)
@@ -295,11 +296,12 @@ def test_a_lost_reply_is_decided_by_the_receipt_digest_and_a_wrong_digest_is_pen
         from ledger_client import Outcome, UNKNOWN
         return Outcome(UNKNOWN)
     monkeypatch.setattr(w.client, "command", lost)
-    got = ls.run(w.client, "record-cutover", args, confirm=p["confirm"], owner_token=w.owner_token())
+    attempt = uuid.uuid4().hex
+    got = ls.run(w.client, "record-cutover", args, confirm=p["confirm"], attempt=attempt, owner_token=w.owner_token())
     assert got == {"state": "committed", "command": "record_cutover", "result": None}
     # same operation ID but a different request digest: never a receipt
     other = {**args, "inventory_digest": "inv-other"}
-    assert ls.read_back(w.client, "record_cutover", other, p["confirm"])["state"] == "pending_confirmation"
+    assert ls.read_back(w.client, "record_cutover", other, attempt)["state"] == "pending_confirmation"
 
 
 @pytest.mark.parametrize("name,args", [
@@ -337,7 +339,7 @@ def test_run_refuses_a_malformed_confirmation_without_calling_the_writer():
             calls.append(a)
     for confirm, tok in (("x" * 64, "t"), ("0" * 64, ""), ("0" * 64, None)):
         with pytest.raises(StudioHeld):
-            ls.run(C(), "freeze-for-baseline", {}, confirm=confirm, owner_token=tok)
+            ls.run(C(), "freeze-for-baseline", {}, confirm=confirm, attempt="a" * 32, owner_token=tok)
     assert calls == []
 
 
@@ -383,3 +385,31 @@ def test_the_api_side_request_digest_is_the_ledgers():
                                                            "evidenceSha256": "0" * 64, "teamFp": "t",
                                                            "keyIdFp": "k"}})):
         assert ls.request_digest(cmd, args) == fcl.request_digest(cmd, args)
+
+
+def test_a_new_freeze_after_a_cancel_is_a_new_operation_with_the_same_confirmation(monkeypatch):
+    """ChatGPT P11 kit H2: cutover and scope unchanged, so the second freeze has the SAME confirmation as the
+    cancelled one. With a new attempt ID it is a new operation and opens a new freeze; reusing the old
+    attempt replays the old (cancelled) receipt and opens nothing."""
+    monkeypatch.setattr(v3, "Clock", NowClock)
+    w = HttpSetupWorld()
+    w.new_epoch()
+    w.cutover(0)
+    w.scope()
+    p1 = ls.preview(w.client, "freeze-for-baseline", {})
+    a1 = uuid.uuid4().hex
+    f1 = ls.run(w.client, "freeze-for-baseline", {}, confirm=p1["confirm"], attempt=a1, owner_token=w.owner_token())
+    fid1 = f1["result"]["freezeId"]
+    pc = ls.preview(w.client, "cancel-freeze", {"freeze_id": fid1})
+    ls.run(w.client, "cancel-freeze", {"freeze_id": fid1}, confirm=pc["confirm"], attempt=uuid.uuid4().hex,
+           owner_token=w.owner_token())
+    assert ls.status(w.client)["freeze"] is None or ls.status(w.client)["freeze"]["freezeId"] != fid1 \
+        or ls.status(w.client)["freeze"].get("state") != "open"
+    p2 = ls.preview(w.client, "freeze-for-baseline", {})
+    assert p2["confirm"] == p1["confirm"]                  # same cutover and scope: same confirmation
+    replay = ls.run(w.client, "freeze-for-baseline", {}, confirm=p2["confirm"], attempt=a1, owner_token=w.owner_token())
+    assert replay["result"]["freezeId"] == fid1            # the old attempt only replays the old receipt
+    f2 = ls.run(w.client, "freeze-for-baseline", {}, confirm=p2["confirm"], attempt=uuid.uuid4().hex,
+                owner_token=w.owner_token())
+    assert f2["state"] == "committed" and f2["result"]["freezeId"] != fid1
+    assert ls.status(w.client)["freeze"]["freezeId"] == f2["result"]["freezeId"]

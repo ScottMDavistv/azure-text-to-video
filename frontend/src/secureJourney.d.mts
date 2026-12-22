@@ -83,7 +83,7 @@ export function createVideoApi(options: {
 export type LedgerSetupStep = 'record-cutover' | 'record-pilot-scope' | 'freeze-for-baseline' | 'cancel-freeze' |
   'quiet-period-start' | 'activation-challenge' | 'record-activation' | 'resume'
 export const LEDGER_SETUP_STEPS: readonly LedgerSetupStep[]
-export type SetupPreview = { command: string; objects: string[]; values: Record<string, unknown>; confirm: string; attested?: { teamFp: string | null; keyIdFp: string | null } }
+export type SetupPreview = { command: string; objects: string[]; values: Record<string, unknown>; confirm: string; attempt: string; attested?: { teamFp: string | null; keyIdFp: string | null } }
 export type SetupResult = { state: 'committed' | 'pending_confirmation'; result: Record<string, string> | null }
 export type LedgerSetupStatus = {
   account: null | { baselineSet: boolean; ready: boolean; admissionStopped: boolean; dispatchStopped: boolean;

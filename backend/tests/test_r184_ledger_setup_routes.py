@@ -19,6 +19,9 @@ ON = {"R184_LONG_VIDEO_MODE": "1", "R184_LEDGER_SETUP": "1", "STUDIO_INTAKE_PAUS
       "PROJECT_OIDC_JWKS_URL": "https://login.microsoftonline.com/t/keys"}
 
 
+ATTEMPT = "a1" * 16
+
+
 class FakeClient:
     def __init__(self):
         self.calls = []
@@ -73,18 +76,18 @@ def test_preview_then_command_with_the_owner_token_only_on_the_command(api):
     got = post(c, BASE + "/freeze-for-baseline/preview", {"args": {}})
     assert got.status_code == 200 and got.json()["confirm"] == CONFIRM
     assert fake.calls[-1] == ("read", "owner_preview", {"command": "freeze_for_baseline", "args": {}})
-    got = post(c, BASE + "/freeze-for-baseline", {"args": {}, "confirm": CONFIRM}, **{"X-Ledger-Owner-Token": "tok"})
+    got = post(c, BASE + "/freeze-for-baseline", {"args": {}, "confirm": CONFIRM, "attempt": ATTEMPT}, **{"X-Ledger-Owner-Token": "tok"})
     assert got.status_code == 200
     assert got.json() == {"state": "committed", "command": "freeze_for_baseline", "result": {"freezeId": "f" * 32}}
     _, name, args, headers = fake.calls[-1]
-    assert name == "freeze_for_baseline" and args["operation_id"] == "setup:freeze_for_baseline:" + CONFIRM[:16]
+    assert name == "freeze_for_baseline" and args["operation_id"] == "setup:freeze_for_baseline:" + ATTEMPT
     assert headers == {"X-Ledger-Owner-Token": "tok", "X-Ledger-Confirm": CONFIRM}
     assert owners and all(o == (P, "Bearer x") for o in owners)
 
 
 def test_a_challenge_result_never_carries_the_nonce(api):
     c, fake, _ = api
-    got = post(c, BASE + "/activation-challenge", {"args": {"purpose": "activate"}, "confirm": CONFIRM},
+    got = post(c, BASE + "/activation-challenge", {"args": {"purpose": "activate"}, "confirm": CONFIRM, "attempt": ATTEMPT},
                **{"X-Ledger-Owner-Token": "tok"})
     assert got.json()["result"] == {"challengeId": "a" * 32, "expiresAt": "2026"}
     assert "secret" not in got.text
@@ -92,13 +95,15 @@ def test_a_challenge_result_never_carries_the_nonce(api):
 
 def test_a_writer_refusal_is_a_named_422_and_nothing_else_happens(api):
     c, fake, _ = api
-    got = post(c, BASE + "/cancel-freeze", {"args": {"freeze_id": "f" * 32}, "confirm": CONFIRM},
+    got = post(c, BASE + "/cancel-freeze", {"args": {"freeze_id": "f" * 32}, "confirm": CONFIRM, "attempt": ATTEMPT},
                **{"X-Ledger-Owner-Token": "tok"})
     assert got.status_code == 422 and got.json()["detail"]["code"] == "freeze_stale"
 
 
 @pytest.mark.parametrize("path,body,headers", [
-    ("/freeze-for-baseline", {"args": {}, "confirm": CONFIRM}, {}),                         # no owner token
+    ("/freeze-for-baseline", {"args": {}, "confirm": CONFIRM, "attempt": "a1" * 16}, {}),   # no owner token
+    ("/freeze-for-baseline", {"args": {}, "confirm": CONFIRM}, {"X-Ledger-Owner-Token": "t"}),    # no attempt (P11 kit H2)
+    ("/freeze-for-baseline", {"args": {}, "confirm": CONFIRM, "attempt": "XYZ"}, {"X-Ledger-Owner-Token": "t"}),
     ("/freeze-for-baseline", {"args": {}, "confirm": "short"}, {"X-Ledger-Owner-Token": "t"}),
     ("/freeze-for-baseline", {"args": {}}, {"X-Ledger-Owner-Token": "t"}),
     ("/freeze-for-baseline/preview", {"args": {}, "confirm": CONFIRM}, {}),
@@ -132,3 +137,15 @@ def test_intake_admits_setup_only_with_its_scope_and_stop_always(monkeypatch, ap
     assert post(c, BASE + "/freeze-for-baseline/preview", {"args": {}}).status_code == 503
     assert post(c, BASE + "/stop", {}).status_code == 200                       # the stop, even under "all"
     assert [x for x in fake.calls if x[1] == "owner_preview"] == []
+
+
+def test_a_new_attempt_is_a_new_operation_even_with_the_same_confirmation(api):
+    """ChatGPT P11 kit H2: a fresh freeze after a cancelled one has the same confirmation (same cutover and
+    scope) but a new attempt ID, so it never replays the old operation's receipt."""
+    c, fake, _ = api
+    ops = []
+    for attempt in ("a1" * 16, "b2" * 16, "b2" * 16):
+        post(c, BASE + "/freeze-for-baseline", {"args": {}, "confirm": CONFIRM, "attempt": attempt},
+             **{"X-Ledger-Owner-Token": "tok"})
+        ops.append([x for x in fake.calls if x[0] == "command"][-1][2]["operation_id"])
+    assert ops[0] != ops[1] and ops[1] == ops[2]          # a retry of the same attempt is the same operation

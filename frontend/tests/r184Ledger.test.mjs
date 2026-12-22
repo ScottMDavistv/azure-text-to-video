@@ -128,7 +128,8 @@ test('setup preview sends no owner token; the step sends it once with the previe
   const r = await client.ledgerSetupRun(PROJECT, 'freeze-for-baseline', {}, p)
   assert.deepEqual(r, { state: 'committed', result: { freezeId: 'f'.repeat(32) } })
   assert.match(calls[1][0], /\/ledger\/setup\/freeze-for-baseline$/)
-  assert.deepEqual(JSON.parse(calls[1][1].body), { args: {}, confirm: CONFIRM })
+  assert.match(p.attempt, /^[0-9a-f]{32}$/)
+  assert.deepEqual(JSON.parse(calls[1][1].body), { args: {}, confirm: CONFIRM, attempt: p.attempt })
   assert.equal(calls[1][1].headers['X-Ledger-Owner-Token'], OWNER)
 })
 
@@ -141,11 +142,12 @@ test('setup answers are checked strictly and unknown steps never leave the brows
     { state: 'done', command: 'freeze_for_baseline', result: null },
     { state: 'committed', command: 'resume', result: null }]) {
     const { client } = setupApi([json(200, bad)])
-    await assert.rejects(client.ledgerSetupRun(PROJECT, 'freeze-for-baseline', {}, SPREVIEW), /not confirmed/)
+    await assert.rejects(client.ledgerSetupRun(PROJECT, 'freeze-for-baseline', {}, { ...SPREVIEW, attempt: 'a'.repeat(32) }), /not confirmed/)
   }
   const { client, calls } = setupApi([])
   await assert.rejects(client.ledgerSetupPreview(PROJECT, 'approve', {}), /Unknown ledger setup step/)
   await assert.rejects(client.ledgerSetupRun(PROJECT, 'freeze-for-baseline', {}, { confirm: 'x' }), /Preview the step/)
+  await assert.rejects(client.ledgerSetupRun(PROJECT, 'freeze-for-baseline', {}, SPREVIEW), /Preview the step/)   // no attempt ID
   assert.equal(calls.length, 0)
   assert.throws(() => createVideoApi({ tokenProvider: async () => 't', r184Setup: true }), /needs the capacity ledger/)
   const off = setupApi([], { r184Setup: false })
@@ -169,4 +171,12 @@ test('P11 H1: the activation preview must carry the attested team and key, and o
   assert.throws(() => readSetupPreview(base, 'record-activation'), /did not match/)
   assert.throws(() => readSetupPreview({ ...good, attested: { teamFp: 't', keyIdFp: 'k', nonce: 'n' } }, 'record-activation'), /did not match/)
   assert.throws(() => readSetupPreview({ ...good, command: 'resume' }, 'resume'), /did not match/)
+})
+
+test('P11 kit H2: every preview gets a fresh attempt ID', async () => {
+  const { client } = setupApi([json(200, SPREVIEW), json(200, SPREVIEW)])
+  const a = await client.ledgerSetupPreview(PROJECT, 'freeze-for-baseline', {})
+  const b = await client.ledgerSetupPreview(PROJECT, 'freeze-for-baseline', {})
+  assert.equal(a.confirm, b.confirm)
+  assert.notEqual(a.attempt, b.attempt)
 })

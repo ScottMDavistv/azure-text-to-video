@@ -109,9 +109,14 @@ def preview(client, name, args):
     return r
 
 
-def operation_id(command, confirm):
-    """Stable for one confirmation, so a retry of the same confirmed step is the same operation."""
-    return "setup:" + command + ":" + confirm[:16]
+def operation_id(command, attempt):
+    """ChatGPT P11 kit H2: one operation per owner ATTEMPT, not per confirmation. Studio draws a fresh
+    32-hex attempt ID with every Preview and reuses it only to retry that same confirmed step, so a new
+    freeze after a cancelled one (same cutover and scope, so the same confirmation) is a new operation and
+    never replays the old receipt. A retry of an unknown outcome keeps its ID and reads back the same op."""
+    if type(attempt) is not str or not ID.fullmatch(attempt):
+        raise StudioHeld("ledger_confirmation_invalid")
+    return "setup:" + command + ":" + attempt
 
 
 def _ledger_args(command, args):
@@ -134,23 +139,23 @@ def _safe(result):
     return {k: v for k, v in result.items() if k in RESULT_FIELDS and type(v) is str and len(v) <= 64}
 
 
-def run(client, name, args, *, confirm, owner_token):
+def run(client, name, args, *, confirm, attempt, owner_token):
     command, args = checked(name, args)
     if type(confirm) is not str or not SHA.fullmatch(confirm) or not _str(owner_token, 8192):
         raise StudioHeld("ledger_confirmation_invalid")
-    op = operation_id(command, confirm)
+    op = operation_id(command, attempt)
     o = client.command(command, {**args, "operation_id": op},
                        owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm})
     if o.kind == COMMITTED:
         return {"state": "committed", "command": command, "result": _safe(o.result)}
     if o.kind == REFUSED:
         raise StudioHeld(o.code or "refused")
-    return read_back(client, command, args, confirm)
+    return read_back(client, command, args, attempt)
 
 
-def read_back(client, command, args, confirm):
+def read_back(client, command, args, attempt):
     """§7: a receipt only when the stored request digest equals this request's own digest."""
-    got = client.read("op", {"operation_id": operation_id(command, confirm)})
+    got = client.read("op", {"operation_id": operation_id(command, attempt)})
     if (got.kind == COMMITTED and isinstance(got.result, dict)
             and got.result.get("requestDigest") == request_digest(command, _ledger_args(command, args))):
         return {"state": "committed", "command": command, "result": _safe(got.result.get("result"))}

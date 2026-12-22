@@ -685,10 +685,13 @@ async def ledger_setup_command(project_id: UUID, step: str, request: Request):
     authorization = _authorization(request)
     token = request.headers.get("x-ledger-owner-token")
     body = await _read_plan(request, max_bytes=16384)
-    if not token or type(body) is not dict or set(body) != {"args", "confirm"} or not valid_digest(body["confirm"]):
+    if (not token or type(body) is not dict or set(body) != {"args", "confirm", "attempt"}
+            or not valid_digest(body["confirm"]) or type(body["attempt"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{32}", body["attempt"])):
         raise _problem(422, "ledger_confirmation_invalid")
 
     def run():
         _setup_owner(str(project_id), authorization)
-        return ledger_setup.run(_setup_client(), step, body["args"], confirm=body["confirm"], owner_token=token)
+        return ledger_setup.run(_setup_client(), step, body["args"], confirm=body["confirm"],
+                                attempt=body["attempt"], owner_token=token)
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
