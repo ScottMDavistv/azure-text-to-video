@@ -1,6 +1,6 @@
 <#
 R184 P11b - switch the R184 path from the SYNTHETIC rehearsal ledger to the REAL Fal ledger, create its account row
-(create-only), and turn on the owner's Ledger setup page. Source 3dd4abc (ChatGPT APPROVED 12-22). Needs the P11a
+(create-only), and turn on the owner's Ledger setup page. Source eec3557 (ChatGPT APPROVED 12-22). Needs the P11a
 receipt (images already in Production).
 
 WHAT THIS DOES NOT DO: no render, no Fal spend, no Fal key, no render-key grant, no job schedule, no StudioLiveJobs
@@ -12,7 +12,7 @@ Real ledger inventory (one entry; same writer audience, identity and storage):
   digest ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408 (was 837e2baf... synthetic)
 
 PHASE 1 - CHECKS (read-only; stops on any drift):
-  subscription; P11a receipt + .sha256 (PASS, commit 3dd4abc, three Production references);
+  subscription; P11a receipt + .sha256 (PASS, commit eec3557, three Production references);
   writer: Single mode, current image and the exact synthetic inventory/account, no LEDGER_INIT_ACCOUNT,
     internal ingress at the pinned FQDN; the writer identity has Storage Table Data Contributor on LvCapF184;
     the LvCapF184 table exists;
@@ -23,13 +23,13 @@ PHASE 1 - CHECKS (read-only; stops on any drift):
 Then it PAUSES: say "ready" to Claude; after Claude confirms, type APPLY (anything else stops).
 
 PHASE 2 - APPLY (stops at the first failure; rollback commands are logged as it goes):
-  A. writer revision r184-3dd4abc-f: new writer image, real inventory/account, LEDGER_INIT_ACCOUNT=<real account>;
+  A. writer revision r184-eec3557-f: new writer image, real inventory/account, LEDGER_INIT_ACCOUNT=<real account>;
      wait Healthy; read its log line {"ledger":"init-account","account":...,"result":"created"|"exists"};
-  B. writer revision r184-3dd4abc-f2: the same without LEDGER_INIT_ACCOUNT; wait Healthy;
+  B. writer revision r184-eec3557-f2: the same without LEDGER_INIT_ACCOUNT; wait Healthy;
   C. four jobs: LEDGER_ACCOUNT_FP / LEDGER_INVENTORY_JSON / LEDGER_INVENTORY_DIGEST set to the real values (image and
      every other setting unchanged, still Manual); one check-only execution per job (settings, its own token and
      role, writer protocol AND inventory digest via /healthz);
-  D. API revision r184-3dd4abc at 0%: new API image, LEDGER_* copied from the updated lane job,
+  D. API revision r184-eec3557 at 0%: new API image, LEDGER_* copied from the updated lane job,
      R184_LEDGER_SETUP=1, STUDIO_INTAKE_SCOPES=long-video-quotes,ledger-setup; staged settings read back; one
      check-only probe (collector job, command override, no secrets, no redirects) against the NEW revision:
        /health 200; unsigned setup preview, setup status and setup stop = 401 identity_required;
@@ -49,7 +49,7 @@ Set-StrictMode -Version Latest
 $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $StorageRg = 'rg-video-render-prod-foundation'; $Storage = 'stvrprod41fbffdc'
 $ProdReg = 'acrv437adb5497afca.azurecr.io'
-$Commit = '3dd4abcdba8dc0cc2253b547284d34ed57d775c0'
+$Commit = 'eec3557ef93a7336c34e9567ccb5201fbe59dc8f'
 $WriterApp = 'ca-vr-prod-ledger-writer'; $WriterIdentity = 'id-vr-prod-ledger-writer'
 $WriterUrl = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
 $WriterAudience = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'
@@ -57,12 +57,12 @@ $WriterOldImage = "$ProdReg/v43/1e5950bf27ef/ledger-writer@sha256:812452c800a9d3
 $WorkerImage = "$ProdReg/v43/1e5950bf27ef/worker@sha256:ca8ed7b55e76583a07a94c0105d5ca7398296d5b4670f78186bc480d58d9b39c"
 $ApiApp = 'ca-textvideo-api-v44-pilot'; $ApiLive = 'ca-textvideo-api-v44-pilot--r184-300bdc7-src'
 $ApiOldImage = "$ProdReg/v43/1e5950bf27ef/api@sha256:300bdc77378004de00fcc8c730c6b48aaee608c531aedab5129afd65a7fad2e9"
-$ApiSuffix = 'r184-3dd4abc'; $ApiNew = "$ApiApp--$ApiSuffix"
+$ApiSuffix = 'r184-eec3557'; $ApiNew = "$ApiApp--$ApiSuffix"
 $ApiClientId = 'd837c2fd-1c11-447a-9efa-fea08454f112'
 $StudioApp = 'ca-textvideo-studio-v44-pilot'
 $StudioOldImage = "$ProdReg/v43/bc54864a6f2a/studio@sha256:d4875340fd836c196f8d811db41ea7010aa0afb17c90a24760624e18f5483874"
 $StudioUrl = 'https://ca-textvideo-studio-v44-pilot.livelystone-efc4330f.eastus.azurecontainerapps.io'
-$PageSha = '36f80c1a593b35cb05d592208d777d6eb8f9faa4e3e038eac30c2ff851413256'
+$PageSha = '8003587d624edf4bfd0c40272cf591553ceb6465edb372266e837d3331f75f72'
 $Project = '2f5544c3-264e-42d4-8efc-89dd73a22f16'
 $Jobs = [ordered]@{ collector = 'job-r184-collector'; lane = 'job-r184-lane-long'; settle = 'job-r184-settlement'; adopter = 'job-r184-adopter' }
 $LaneJob = 'job-r184-lane-long'; $ProbeJob = 'job-r184-collector'
@@ -82,8 +82,15 @@ $ArmApi = '2024-03-01'
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11b-log-$Stamp.txt"
 function Say($m) { $line = "[{0:u}] {1}" -f (Get-Date).ToUniversalTime(), $m; Write-Host $line; Add-Content -LiteralPath $Log -Value $line -Encoding utf8 }
-function Stop-Here($m) { Say "STOP: $m"; Say "RESULT: STOPPED. Tell Claude 'done'."; exit 2 }
+$Phase2 = $false
+function Stop-Here($m) { Say "STOP: $m"; if ($Phase2) { try { $null = Save-Receipt "STOPPED: $m" } catch {} }; Say "RESULT: STOPPED. Tell Claude 'done'."; exit 2 }
+function Pin([string[]]$A) {
+    # ChatGPT P11 kit H3: every CLI call names the subscription (az rest calls carry it in the URL)
+    if ($A[0] -ne 'rest' -and $A -notcontains '--subscription') { return @($A + @('--subscription', $SubId)) }
+    return $A
+}
 function Az-Json([string[]]$A, [switch]$AllowFail) {
+    $A = Pin $A
     $errFile = [System.IO.Path]::GetTempFileName()
     try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
@@ -93,6 +100,7 @@ function Az-Json([string[]]$A, [switch]$AllowFail) {
     $t = ($out | Out-String).Trim(); if (-not $t) { return $null }; return ($t | ConvertFrom-Json)
 }
 function Az-Text([string[]]$A) {
+    $A = Pin $A
     $errFile = [System.IO.Path]::GetTempFileName()
     try { $out = & az @A --only-show-errors 2>$errFile; $code = $LASTEXITCODE
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
@@ -109,6 +117,17 @@ function Rest([string]$Method, [string]$Path, $Body) {
     try { $Body | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $bf -Encoding utf8NoBOM
           return (Az-Json ($a + @('--body', "@$bf"))) }
     finally { Remove-Item $bf -ErrorAction SilentlyContinue }
+}
+function Copy-Deep($o) { if ($null -eq $o) { return $null }; return ($o | ConvertTo-Json -Depth 40 | ConvertFrom-Json) }
+function Snap($o) { return ($o | ConvertTo-Json -Depth 40 -Compress) }
+function Save-Receipt($result) {
+    # ChatGPT P11 kit H1: a partial receipt (with rollback commands) is on disk before and after each mutation
+    $receipt.result = $result
+    $rp = Join-Path (Get-Location) "r184-p11b-receipt-$Stamp.json"
+    $receipt | ConvertTo-Json -Depth 14 | Set-Content -LiteralPath $rp -Encoding utf8NoBOM
+    $rs = (Get-FileHash -LiteralPath $rp -Algorithm SHA256).Hash.ToLower()
+    "$rs  $(Split-Path $rp -Leaf)" | Set-Content -LiteralPath "$rp.sha256" -Encoding ascii
+    return $rs
 }
 function EnvMap($list) { $m = [ordered]@{}; foreach ($e in @($list | Where-Object { $_ })) { $m[$e.name] = $e }; return $m }
 function EnvVal($map, $n) { if ($map.Contains($n) -and $map[$n].PSObject.Properties['value']) { return [string]$map[$n].value }; return $null }
@@ -255,13 +274,13 @@ $receipt = [ordered]@{ step = 'p11b-real-ledger-switch'; utc = $Stamp; commit = 
 try {
 # ================================================================== PHASE 1
 Say "== P11b PHASE 1 (read-only). Log: $Log =="
-if ((az account show --query id -o tsv) -ne $SubId) { Stop-Here 'wrong subscription' }
+if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
 if (-not (Test-Path -LiteralPath $P11aReceipt) -or -not (Test-Path -LiteralPath "$P11aReceipt.sha256")) { Stop-Here "missing $P11aReceipt or its .sha256" }
 $want = ((Get-Content -LiteralPath "$P11aReceipt.sha256" -Raw).Trim() -split '\s+')[0]
 $got = (Get-FileHash -LiteralPath $P11aReceipt -Algorithm SHA256).Hash.ToLower()
 if ($got -ne $want) { Stop-Here 'P11a receipt SHA-256 differs from its .sha256' }
 $ra = Get-Content -LiteralPath $P11aReceipt -Raw | ConvertFrom-Json
-if ($ra.step -ne 'p11a-images' -or $ra.result -ne 'PASS' -or $ra.commit -ne $Commit) { Stop-Here 'P11a receipt is not a PASS for 3dd4abc' }
+if ($ra.step -ne 'p11a-images' -or $ra.result -ne 'PASS' -or $ra.commit -ne $Commit) { Stop-Here 'P11a receipt is not a PASS for eec3557' }
 $WriterImage = [string]$ra.production.writer; $ApiImage = [string]$ra.production.api; $StudioImage = [string]$ra.production.studio
 foreach ($p in @(@($WriterImage, 'v43/1e5950bf27ef/ledger-writer'), @($ApiImage, 'v43/1e5950bf27ef/api'), @($StudioImage, 'v43/bc54864a6f2a/studio'))) {
     if ($p[0] -notmatch "^$([regex]::Escape("$ProdReg/$($p[1])"))@sha256:[0-9a-f]{64}$") { Stop-Here "P11a reference $($p[0]) is not a Production digest reference" }
@@ -271,6 +290,8 @@ $receipt.p11aReceiptSha256 = $got
 
 # writer
 $writer = Rest 'get' (AppPath $WriterApp) $null
+$writerSnap = Snap $writer.properties.template
+$writerEnv0 = Copy-Deep $writer.properties.template.containers[0].env     # immutable before-state (H1)
 $wc = @($writer.properties.template.containers)
 if ($writer.properties.configuration.activeRevisionsMode -ne 'Single' -or $wc.Count -ne 1) { Stop-Here 'writer is not a single-container, Single-mode app' }
 if ($wc[0].image -ne $WriterOldImage) { Stop-Here "writer image is $($wc[0].image), not the P6c image" }
@@ -305,6 +326,8 @@ foreach ($k in $Jobs.Keys) {
     if (-not $ok) { Stop-Here "$($Jobs[$k]) is not in the expected state" }
     $jobInfo[$k] = $j
 }
+$jobSnap = [ordered]@{}; $jobEnv0 = [ordered]@{}
+foreach ($k in $Jobs.Keys) { $jobSnap[$k] = Snap @($jobInfo[$k].properties.template, $jobInfo[$k].properties.configuration); $jobEnv0[$k] = Copy-Deep $jobInfo[$k].properties.template.containers[0].env }
 
 # API
 $api = Rest 'get' (AppPath $ApiApp) $null
@@ -326,6 +349,8 @@ foreach ($p in @(@('STUDIO_INTAKE_PAUSED', 'true'), @('STUDIO_INTAKE_SCOPES', 'l
 if ($le.Contains('R184_LEDGER_SETUP')) { Stop-Here 'API live revision already has R184_LEDGER_SETUP' }
 foreach ($n in $ApiForbidden) { if ($le.Contains($n)) { Stop-Here "API live revision has $n" } }
 $receipt.apiBefore = [ordered]@{ liveRevision = $ApiLive; image = $lr.image }
+$apiSnap = Snap @($api.properties.template, $api.properties.configuration.ingress.traffic)
+$apiEnv0 = Copy-Deep $lr.env
 
 # Studio
 $studio = Rest 'get' (AppPath $StudioApp) $null
@@ -336,6 +361,21 @@ if ($sc[0].image -ne $StudioOldImage) { Stop-Here 'Studio is not on the P9e imag
 if ((EnvVal $se 'STUDIO_DURABLE_MODE') -cne 'owner-synthetic' -or (EnvVal $se 'STUDIO_ENABLE_R184_LEDGER') -ne 'true') { Stop-Here 'Studio mode/flags are not the P9c state' }
 if ($se.Contains('STUDIO_ENABLE_R184_SETUP')) { Stop-Here 'Studio already has STUDIO_ENABLE_R184_SETUP' }
 $receipt.studioBefore = [ordered]@{ image = $sc[0].image; revision = $studio.properties.latestRevisionName }
+$studioSnap = Snap $studio.properties.template
+$studioEnv0 = Copy-Deep $sc[0].env
+function Same-As-Approved($what) {
+    # ChatGPT P11 kit H3: what the operator approved is re-read and compared right before each mutation
+    if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'subscription not readable at mutation time' }
+    switch ($what) {
+        'writer' { $now = Snap (Rest 'get' (AppPath $WriterApp) $null).properties.template; $ok = ($now -ceq $writerSnap) }
+        'jobs'   { $ok = $true; foreach ($k in $Jobs.Keys) { $jj = Rest 'get' (JobPath $Jobs[$k]) $null
+                     if ((Snap @($jj.properties.template, $jj.properties.configuration)) -cne $jobSnap[$k]) { $ok = $false } } }
+        'api'    { $aa = Rest 'get' (AppPath $ApiApp) $null; $ok = ((Snap @($aa.properties.template, $aa.properties.configuration.ingress.traffic)) -ceq $apiSnap) }
+        'studio' { $ok = ((Snap (Rest 'get' (AppPath $StudioApp) $null).properties.template) -ceq $studioSnap) }
+    }
+    Say "re-read before mutation: $what unchanged since phase 1 = $ok"
+    if (-not $ok) { Stop-Here "$what changed after phase 1; nothing more is changed. Send Claude the log." }
+}
 
 Say "PLAN: writer -> real ledger $NewAccount (LvCapF184, digest $NewDigest), create the account row; jobs -> real inventory;"
 Say "      API revision $ApiNew at 0% -> probe -> 100% (setup routes on); Studio -> new image + setup page."
@@ -346,16 +386,21 @@ if ($answer -cne 'APPLY') { Say 'RESULT: STOPPED BY OPERATOR - nothing was chang
 
 # ================================================================== PHASE 2
 Say '== PHASE 2 =='
+$Phase2 = $true
+foreach ($w in @('writer', 'jobs', 'api', 'studio')) { Same-As-Approved $w }
+$null = Save-Receipt "IN_PROGRESS"
 $wRollback = "writer: PATCH template back to image $WriterOldImage with LEDGER_ACCOUNT_FP=$OldAccount and the synthetic LEDGER_INVENTORY (see receipt writerBefore); jobs and API then need the synthetic values too"
 # A. writer with account init
-$tplA = $writer.properties.template
+Same-As-Approved 'writer'
+$tplA = Copy-Deep $writer.properties.template
 $tplA.containers[0].image = $WriterImage
-$tplA.containers[0].env = Env-With $wc[0].env ([ordered]@{ LEDGER_ACCOUNT_FP = $NewAccount; LEDGER_INVENTORY = $NewInventory; LEDGER_INIT_ACCOUNT = $NewAccount }) @()
-if ($tplA.PSObject.Properties['revisionSuffix']) { $tplA.revisionSuffix = 'r184-3dd4abc-f' } else { $tplA | Add-Member -NotePropertyName revisionSuffix -NotePropertyValue 'r184-3dd4abc-f' }
-$null = Rest 'patch' (AppPath $WriterApp) @{ properties = @{ template = $tplA } }
+$tplA.containers[0].env = Env-With $writerEnv0 ([ordered]@{ LEDGER_ACCOUNT_FP = $NewAccount; LEDGER_INVENTORY = $NewInventory; LEDGER_INIT_ACCOUNT = $NewAccount }) @()
+if ($tplA.PSObject.Properties['revisionSuffix']) { $tplA.revisionSuffix = 'r184-eec3557-f' } else { $tplA | Add-Member -NotePropertyName revisionSuffix -NotePropertyValue 'r184-eec3557-f' }
 $receipt.rollback += $wRollback
+$null = Save-Receipt "IN_PROGRESS"
+$null = Rest 'patch' (AppPath $WriterApp) @{ properties = @{ template = $tplA } }
 Say "ROLLBACK (writer): $wRollback"
-$revA = "$WriterApp--r184-3dd4abc-f"
+$revA = "$WriterApp--r184-eec3557-f"
 $stA = Wait-Revision $WriterApp $revA
 Say "writer $revA health=$($stA.health) running=$($stA.running) provisioning=$($stA.provisioning)"
 if (-not $stA -or $stA.health -ne 'Healthy') { Stop-Here "$revA is not Healthy (Single mode keeps the previous revision until the new one is ready)" }
@@ -375,25 +420,29 @@ if (-not $init -or $init.account -cne $NewAccount -or $init.result -notin @('cre
 $cur = Rest 'get' (AppPath $WriterApp) $null
 $tplB = $cur.properties.template
 $tplB.containers[0].env = Env-With $tplB.containers[0].env ([ordered]@{}) @('LEDGER_INIT_ACCOUNT')
-$tplB.revisionSuffix = 'r184-3dd4abc-f2'
+$tplB.revisionSuffix = 'r184-eec3557-f2'
 $null = Rest 'patch' (AppPath $WriterApp) @{ properties = @{ template = $tplB } }
-$revB = "$WriterApp--r184-3dd4abc-f2"
+$revB = "$WriterApp--r184-eec3557-f2"
 $stB = Wait-Revision $WriterApp $revB
 $wNow = Rest 'get' (AppPath $WriterApp) $null
 $wNe = EnvMap $wNow.properties.template.containers[0].env
-$wDiff = Env-Diff $wc[0].env $wNow.properties.template.containers[0].env
+$wDiff = Env-Diff $writerEnv0 $wNow.properties.template.containers[0].env
 Say "writer $revB health=$($stB.health); image ok=$($wNow.properties.template.containers[0].image -eq $WriterImage); settings changed=$($wDiff -join ',')"
 if (-not $stB -or $stB.health -ne 'Healthy' -or $wNow.properties.template.containers[0].image -ne $WriterImage -or $wNe.Contains('LEDGER_INIT_ACCOUNT') `
     -or (@($wDiff | Where-Object { $_ -notin @('LEDGER_ACCOUNT_FP', 'LEDGER_INVENTORY') }).Count -ne 0) `
     -or (EnvVal $wNe 'LEDGER_ACCOUNT_FP') -cne $NewAccount -or (EnvVal $wNe 'LEDGER_INVENTORY') -cne $NewInventory) { Stop-Here 'writer read-back differs' }
 $receipt.writer = [ordered]@{ image = $WriterImage; revision = $revB; state = $stB; settingsChanged = $wDiff }
+$null = Save-Receipt "IN_PROGRESS"
 
 # C. jobs
 $jobSet = [ordered]@{ LEDGER_ACCOUNT_FP = $NewAccount; LEDGER_INVENTORY_JSON = $NewInventory; LEDGER_INVENTORY_DIGEST = $NewDigest }
+Same-As-Approved 'jobs'
+$receipt.rollback += 'jobs: set LEDGER_ACCOUNT_FP / LEDGER_INVENTORY_JSON / LEDGER_INVENTORY_DIGEST back to the synthetic values'
+$null = Save-Receipt "IN_PROGRESS"
 foreach ($k in $Jobs.Keys) {
     $j = $jobInfo[$k]
-    $tpl = $j.properties.template
-    $before = $tpl.containers[0].env
+    $tpl = Copy-Deep $j.properties.template
+    $before = $jobEnv0[$k]
     $tpl.containers[0].env = Env-With $before $jobSet @()
     $null = Rest 'patch' (JobPath $Jobs[$k]) @{ properties = @{ template = $tpl } }
     $after = Rest 'get' (JobPath $Jobs[$k]) $null
@@ -404,7 +453,6 @@ foreach ($k in $Jobs.Keys) {
     if (-not $ok) { Stop-Here "$($Jobs[$k]) read-back differs" }
     $jobInfo[$k] = $after
 }
-$receipt.rollback += 'jobs: set LEDGER_ACCOUNT_FP / LEDGER_INVENTORY_JSON / LEDGER_INVENTORY_DIGEST back to the synthetic values'
 $checks = [ordered]@{}
 foreach ($k in $Jobs.Keys) {
     $c = $jobInfo[$k].properties.template.containers[0]
@@ -417,6 +465,7 @@ foreach ($k in $Jobs.Keys) {
     if (-not $ok) { Stop-Here "$($Jobs[$k]) check failed on the real ledger" }
 }
 $receipt.jobChecks = $checks
+$null = Save-Receipt "IN_PROGRESS"
 
 # D. API revision at 0%
 $laneEnv = EnvMap $jobInfo['lane'].properties.template.containers[0].env
@@ -425,9 +474,10 @@ foreach ($n in $CopyFromLane) { $v = EnvVal $laneEnv $n; if (-not $v) { Stop-Her
 if ($ledger.LEDGER_ACCOUNT_FP -cne $NewAccount -or $ledger.LEDGER_INVENTORY_DIGEST -ne $NewDigest -or $ledger.LEDGER_WRITER_URL -cne $WriterUrl -or $ledger.LEDGER_WRITER_AUDIENCE -cne $WriterAudience) {
     Stop-Here 'lane ledger values are not the real, pinned values' }
 $apiSet = [ordered]@{}; foreach ($k in $ledger.Keys) { $apiSet[$k] = $ledger[$k] }; foreach ($k in $ApiSet.Keys) { $apiSet[$k] = $ApiSet[$k] }
-$tpl = $api.properties.template
+Same-As-Approved 'api'
+$tpl = Copy-Deep $api.properties.template
 $tpl.containers[0].image = $ApiImage
-$tpl.containers[0].env = Env-With $lr.env $apiSet @()
+$tpl.containers[0].env = Env-With $apiEnv0 $apiSet @()
 if ($tpl.PSObject.Properties['revisionSuffix']) { $tpl.revisionSuffix = $ApiSuffix } else { $tpl | Add-Member -NotePropertyName revisionSuffix -NotePropertyValue $ApiSuffix }
 $null = Rest 'patch' (AppPath $ApiApp) @{ properties = @{ template = $tpl } }
 Say "API: requested $ApiNew (traffic kept 100% on $ApiLive)"
@@ -439,7 +489,7 @@ if ($t2.Count -ne 1 -or $t2[0].revisionName -ne $ApiLive) { Stop-Here "API traff
 if (-not $st -or $st.health -ne 'Healthy') { Stop-Here "$ApiNew is not Healthy (0% traffic; live API unchanged)" }
 $rv = Az-Json @('containerapp', 'revision', 'show', '-g', $Rt, '-n', $ApiApp, '--revision', $ApiNew, '--query', 'properties.template.containers[0]')
 $rvEnv = EnvMap $rv.env
-$aDiff = Env-Diff $lr.env $rv.env
+$aDiff = Env-Diff $apiEnv0 $rv.env
 $unexpected = @($aDiff | Where-Object { $_ -notin @('LEDGER_ACCOUNT_FP', 'LEDGER_INVENTORY_JSON', 'LEDGER_INVENTORY_DIGEST', 'R184_LEDGER_SETUP', 'STUDIO_INTAKE_SCOPES') })
 $forb = @($ApiForbidden | Where-Object { $rvEnv.Contains($_) })
 $wantA = [ordered]@{ LEDGER_WRITER_URL = $WriterUrl; LEDGER_WRITER_AUDIENCE = $WriterAudience; LEDGER_INVENTORY_DIGEST = $NewDigest; LEDGER_ACCOUNT_FP = $NewAccount
@@ -466,23 +516,31 @@ if ($pp) {
 $pr.evidence = $evidence; $receipt.probe = $pr
 Say "probe evidence parsed and exact: $evidence"
 if ($pr.status -ne 'Succeeded' -or -not $evidence) { Stop-Here "the new API revision did not pass the probe (0% traffic; live API unchanged). Cleanup: az containerapp revision deactivate -g $Rt -n $ApiApp --revision $ApiNew" }
+$tp = @((Rest 'get' (AppPath $ApiApp) $null).properties.configuration.ingress.traffic)
+$pinOk = (@($tp | Where-Object { $_.PSObject.Properties['latestRevision'] -and $_.latestRevision }).Count -eq 0 -and
+          @($tp | Where-Object { $_.weight -gt 0 }).Count -eq 1 -and @($tp | Where-Object { $_.weight -gt 0 })[0].revisionName -eq $ApiLive)
+Say "before promotion: traffic still explicitly pinned 100% to $ApiLive = $pinOk"
+if (-not $pinOk) { Stop-Here "API traffic is no longer pinned to $ApiLive; not promoting. Check: az containerapp ingress traffic show -g $Rt -n $ApiApp --subscription $SubId" }
+$null = Save-Receipt "IN_PROGRESS"
 Az-Json @('containerapp', 'ingress', 'traffic', 'set', '-g', $Rt, '-n', $ApiApp, '--revision-weight', "$ApiNew=100", "$ApiLive=0") | Out-Null
 $api3 = Rest 'get' (AppPath $ApiApp) $null
 $t3 = @($api3.properties.configuration.ingress.traffic | Where-Object { $_.weight -gt 0 })
-$apiRb = "az containerapp ingress traffic set -g $Rt -n $ApiApp --revision-weight $ApiLive=100 $ApiNew=0"
+$apiRb = "az containerapp ingress traffic set -g $Rt -n $ApiApp --subscription $SubId --revision-weight $ApiLive=100 $ApiNew=0"
 $receipt.rollback += $apiRb
 Say "API traffic now: $(($t3 | ForEach-Object { "$($_.revisionName)=$($_.weight)" }) -join ', '). ROLLBACK API: $apiRb"
 if ($t3.Count -ne 1 -or $t3[0].revisionName -ne $ApiNew -or $t3[0].weight -ne 100) { Stop-Here 'API traffic read-back differs' }
 $receipt.api = [ordered]@{ revision = $ApiNew; image = $ApiImage; state = $st; settingsChanged = $aDiff }
+$null = Save-Receipt "IN_PROGRESS"
+Same-As-Approved 'studio'
 
 # E. Studio
 Az-Json @('containerapp', 'update', '-g', $Rt, '-n', $StudioApp, '--image', $StudioImage, '--set-env-vars', 'STUDIO_ENABLE_R184_SETUP=true', '--query', 'id') | Out-Null
-$studioRb = "az containerapp update -g $Rt -n $StudioApp --image $StudioOldImage --remove-env-vars STUDIO_ENABLE_R184_SETUP"
+$studioRb = "az containerapp update -g $Rt -n $StudioApp --subscription $SubId --image $StudioOldImage --remove-env-vars STUDIO_ENABLE_R184_SETUP"
 $receipt.rollback += $studioRb
 Say "ROLLBACK Studio: $studioRb"
 $s2 = Rest 'get' (AppPath $StudioApp) $null
 $ss = Wait-Revision $StudioApp $s2.properties.latestRevisionName
-$sDiff = Env-Diff $sc[0].env $s2.properties.template.containers[0].env
+$sDiff = Env-Diff $studioEnv0 $s2.properties.template.containers[0].env
 Say "Studio $($s2.properties.latestRevisionName) health=$($ss.health); image ok=$($s2.properties.template.containers[0].image -eq $StudioImage); changed=$($sDiff -join ',')"
 $page = $null; $hz = $null
 for ($i = 1; $i -le 6 -and $page -ne $PageSha; $i++) {
@@ -498,11 +556,7 @@ Say "served page $page (expected $PageSha); /healthz $hz; unsigned setup status 
 $ok = ($ss -and $ss.health -eq 'Healthy' -and $s2.properties.template.containers[0].image -eq $StudioImage -and (@($sDiff) -join ',') -eq 'STUDIO_ENABLE_R184_SETUP' `
        -and $page -eq $PageSha -and $hz -eq 200 -and $unsigned -eq 401)
 $receipt.studio = [ordered]@{ image = $StudioImage; revision = $s2.properties.latestRevisionName; state = $ss; settingsChanged = $sDiff; servedPage = $page; healthz = $hz; unsignedSetup = $unsigned }
-$receipt.result = $(if ($ok) { 'PASS' } else { 'CHECK' })
-$rp = Join-Path (Get-Location) "r184-p11b-receipt-$Stamp.json"
-$receipt | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $rp -Encoding utf8NoBOM
-$rs = (Get-FileHash -LiteralPath $rp -Algorithm SHA256).Hash.ToLower()
-"$rs  $(Split-Path $rp -Leaf)" | Set-Content -LiteralPath "$rp.sha256" -Encoding ascii
-Say "receipt $(Split-Path $rp -Leaf) sha256=$rs"
+$rs = Save-Receipt $(if ($ok) { 'PASS' } else { 'CHECK' })
+Say "receipt r184-p11b-receipt-$Stamp.json sha256=$rs"
 Say "RESULT: $($receipt.result). Tell Claude 'done'."
-} catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: STOPPED at an error. Tell Claude 'done'."; exit 2 }
+} catch { Say "ERROR: $($_.Exception.Message)"; if ($Phase2) { try { $null = Save-Receipt "ERROR: $($_.Exception.Message)" } catch {} }; Say "RESULT: STOPPED at an error. Tell Claude 'done'."; exit 2 }

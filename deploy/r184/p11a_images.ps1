@@ -1,5 +1,5 @@
 <#
-R184 P11a - IMAGES ONLY: build the ledger writer, API and Studio from 3dd4abc (P11 setup path, ChatGPT APPROVED
+R184 P11a - IMAGES ONLY: build the ledger writer, API and Studio from eec3557 (P11 setup path, ChatGPT APPROVED
 12-22), smoke-check each with no network, push to STAGING, then import into the Production registry by digest.
 NO app, job, revision, setting, identity or permission changes. Nothing runs against the ledger, storage or Fal.
 The worker image is unchanged (jobs stay on ca8ed7b5...).
@@ -14,7 +14,7 @@ PHASE 2 (after APPLY; stops at the first failure):
      source commit and the pinned wheelhouse);
   B. docker build linux/amd64, single manifest (no provenance/SBOM): writer (Dockerfile.writer), api (Dockerfile),
      studio (Dockerfile);
-  C. smoke with --network none: writer and api run p11a_image_smoke_3dd4abc.py; studio checks its page hash;
+  C. smoke with --network none: writer and api run p11a_image_smoke_eec3557.py; studio checks its page hash;
   D. push to staging; the staging digest must equal the tested local image ID (single image manifest);
   E. import each into Production by digest (registry bypass AzureServices only for the imports, ALWAYS restored to
      None in a finally block, then read back as private);
@@ -29,13 +29,13 @@ $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $Stg = 'acrtextvideo1794671698'; $StgReg = "$Stg.azurecr.io"
 $StgId = "/subscriptions/$SubId/resourceGroups/rg-textvideo-dev/providers/Microsoft.ContainerRegistry/registries/$Stg"
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
-$Commit = '3dd4abcdba8dc0cc2253b547284d34ed57d775c0'
-$Tag = 'r184-3dd4abc'
+$Commit = 'eec3557ef93a7336c34e9567ccb5201fbe59dc8f'
+$Tag = 'r184-eec3557'
 $WheelSha = '85907a07f5af16dd47d358b2752999180ab855f88df56bf13221e90252dec1d4'
-$BackTar = 'r184-p11-context-3dd4abc.tar'; $BackSha = 'dc9e1c75f27ddac782405d575af87804642eb9c66d9a2dbde4aea674594c218f'
-$StudioTar = 'r184-studio-3dd4abc.tar'; $StudioSha = '960367e7a377fa6392b0174d330c3bcb3605dd3ad505185f29e9c9c17cb41414'
-$SmokeName = 'p11a_image_smoke_3dd4abc.py'; $SmokeSha = 'd9fe6c59b1bd0650c7c074aa3145d3a35d12769b9ae36419e27f038558bd74f0'
-$PageSha = '36f80c1a593b35cb05d592208d777d6eb8f9faa4e3e038eac30c2ff851413256'
+$BackTar = 'r184-p11-context-eec3557.tar'; $BackSha = '1d70486f8329fca4bcbf1b9bfc05792d430f314f01fb6792fefe5d45af9c3d43'
+$StudioTar = 'r184-studio-eec3557.tar'; $StudioSha = '767e3a23aa896a11ff586d99208e08f6bad51ce484d2807949bf20e77e324283'
+$SmokeName = 'p11a_image_smoke_eec3557.py'; $SmokeSha = 'd9fe6c59b1bd0650c7c074aa3145d3a35d12769b9ae36419e27f038558bd74f0'
+$PageSha = '8003587d624edf4bfd0c40272cf591553ceb6465edb372266e837d3331f75f72'
 $Images = [ordered]@{
     writer = @{ ctx = 'back'; file = 'Dockerfile.writer'; repo = 'v43/1e5950bf27ef/ledger-writer' }
     api    = @{ ctx = 'back'; file = 'Dockerfile';        repo = 'v43/1e5950bf27ef/api' }
@@ -94,7 +94,7 @@ foreach ($k in $Images.Keys) {
 $s0 = RegState
 Say "Production registry: public=$($s0.public) bypass=$($s0.bypass) admin=$($s0.admin) anonymous=$($s0.anonymous)"
 if (-not (IsPrivate $s0)) { Stop-Here 'Production registry is not private' }
-Say 'PLAN: build writer, API and Studio from 3dd4abc, smoke, push to staging, import into Production. No app changes.'
+Say 'PLAN: build writer, API and Studio from eec3557, smoke, push to staging, import into Production. No app changes.'
 Say 'PHASE 1 PASS. Nothing changed. Send Claude "ready"; after Claude confirms, type APPLY.'
 $answer = Read-Host 'Type APPLY to continue'
 Add-Content -LiteralPath $Log -Value "operator answered: $answer" -Encoding utf8
@@ -104,7 +104,7 @@ Say '== PHASE 2 =='
 # A. contexts
 $ctxs = @{}
 foreach ($c in @(@('back', $BackTar), @('studio', $StudioTar))) {
-    $dir = Join-Path $PSScriptRoot "build-p11a-$($c[0])-3dd4abc"
+    $dir = Join-Path $PSScriptRoot "build-p11a-$($c[0])-eec3557"
     if (Test-Path -LiteralPath $dir) { Stop-Here "$dir already exists; move it away first" }
     New-Item -ItemType Directory -Path $dir | Out-Null
     tar -xf (Join-Path $PSScriptRoot $c[1]) -C $dir
@@ -122,7 +122,7 @@ $smoke = Join-Path $PSScriptRoot $SmokeName
 $built = [ordered]@{}
 foreach ($k in $Images.Keys) {
     $ctx = $ctxs[$Images[$k].ctx]
-    $local = "r184-${k}:local-3dd4abc"
+    $local = "r184-${k}:local-eec3557"
     Say "== build $k ($($Images[$k].file)) =="
     if ($Images[$k].ctx -eq 'back') {
         docker build --platform linux/amd64 --pull --provenance=false --sbom=false `
@@ -137,7 +137,7 @@ foreach ($k in $Images.Keys) {
     if ($k -eq 'studio') {
         $inside = (docker run --rm --platform linux/amd64 --network none --entrypoint sha256sum $local /app/static/index.html) -split '\s+' | Select-Object -First 1
         Say "studio page inside image sha256 $inside (expected $PageSha)"
-        if ($inside -ne $PageSha) { Stop-Here 'the Studio page inside the image is not the 3dd4abc r184 build (nothing pushed)' }
+        if ($inside -ne $PageSha) { Stop-Here 'the Studio page inside the image is not the eec3557 r184 build (nothing pushed)' }
         $smokeOut = "page $inside"
     } else {
         $smokeOut = Get-Content -LiteralPath $smoke -Raw | docker run -i --rm --platform linux/amd64 --network none `

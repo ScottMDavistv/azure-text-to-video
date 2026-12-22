@@ -39,7 +39,9 @@ $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11c-log-$Stamp.txt"
 function Say($m) { $line = "[{0:u}] {1}" -f (Get-Date).ToUniversalTime(), $m; Write-Host $line; Add-Content -LiteralPath $Log -Value $line -Encoding utf8 }
 function Stop-Here($m) { Say "STOP: $m"; Say "RESULT: STOPPED. Tell Claude 'done'."; exit 2 }
+function Pin([string[]]$A) { if ($A[0] -ne 'rest' -and $A -notcontains '--subscription') { return @($A + @('--subscription', $SubId)) }; return $A }
 function Az-Json([string[]]$A, [switch]$AllowFail) {
+    $A = Pin $A
     $errFile = [System.IO.Path]::GetTempFileName()
     try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
@@ -49,6 +51,7 @@ function Az-Json([string[]]$A, [switch]$AllowFail) {
     $t = ($out | Out-String).Trim(); if (-not $t) { return $null }; return ($t | ConvertFrom-Json)
 }
 function Az-Text([string[]]$A) {
+    $A = Pin $A
     $errFile = [System.IO.Path]::GetTempFileName()
     try { $out = & az @A --only-show-errors 2>$errFile; $code = $LASTEXITCODE
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
@@ -85,8 +88,9 @@ function Seconds($info) { try { return [int]([datetime]::Parse($info.end).ToUniv
 $receipt = [ordered]@{ step = 'p11c-collector-schedule'; utc = $Stamp; cron = $Cron }
 try {
 Say "== P11c PHASE 1 (read-only). Log: $Log =="
-if ((az account show --query id -o tsv) -ne $SubId) { Stop-Here 'wrong subscription' }
+if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
 $j = JobGet
+$snap0 = ($j.properties | ConvertTo-Json -Depth 40 -Compress)
 $c = @($j.properties.template.containers)
 $je = EnvMap $c[0].env
 $cfg = $j.properties.configuration
@@ -103,7 +107,8 @@ $answer = Read-Host 'Type APPLY to continue'
 Add-Content -LiteralPath $Log -Value "operator answered: $answer" -Encoding utf8
 if ($answer -cne 'APPLY') { Say 'RESULT: STOPPED BY OPERATOR - nothing was changed.'; exit 0 }
 
-# A. trial
+# A. trial (ChatGPT P11 kit H3: re-read what was approved first)
+if ((((JobGet).properties) | ConvertTo-Json -Depth 40 -Compress) -cne $snap0) { Stop-Here 'the collector job changed after phase 1; nothing changed by this script' }
 Say '== PHASE 2A trial =='
 $trial = @(); $trialOk = $true
 for ($n = 1; $n -le 3; $n++) {
@@ -124,7 +129,10 @@ for ($n = 1; $n -le 3; $n++) {
 $receipt.trial = $trial
 if (-not $trialOk) { Stop-Here 'the trial did not pass; the collector stays Manual. Send Claude the log.' }
 
-# B. schedule
+# B. schedule (re-read: the job must still be Manual with the approved template)
+$jb = JobGet
+if ($jb.properties.configuration.triggerType -ne 'Manual' -or (($jb.properties.template | ConvertTo-Json -Depth 40 -Compress) -cne ($j.properties.template | ConvertTo-Json -Depth 40 -Compress))) {
+    Stop-Here 'the collector job changed during the trial; not scheduling' }
 $rb = @{ properties = @{ configuration = [ordered]@{ triggerType = 'Manual'; scheduleTriggerConfig = $null
                                                      manualTriggerConfig = [ordered]@{ parallelism = 1; replicaCompletionCount = 1 }
                                                      replicaTimeout = $cfg.replicaTimeout; replicaRetryLimit = $cfg.replicaRetryLimit } } }
