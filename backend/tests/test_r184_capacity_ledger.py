@@ -326,7 +326,7 @@ def test_owner_token_single_use_hash_age_and_identity():              # proofs 2
     with pytest.raises(LedgerRefused, match="confirm_mismatch"):
         w.ledger.approve(w.api, w.token("approve", ["approval:a1", "shot-0"], values), approval_id="a2", **kwargs)
     with pytest.raises(LedgerRefused, match="owner_token_stale"):
-        w.ledger.resume(w.api, w.token("resume", ["account"], {}, age=301))
+        w.ledger.resume(w.api, w.token("resume", ["account"], {}, age=601))
     with pytest.raises(LedgerRefused, match="owner_required"):
         w.ledger.resume(w.api, w.token("resume", ["account"], {}, oid="someone"))
     with pytest.raises(LedgerRefused, match="role_denied"):
@@ -1643,3 +1643,19 @@ def test_collector_claim_is_a_compare_and_increment():                          
         with pytest.raises(LedgerRefused, match="invalid_request"):
             w.ledger.collector_claim(w.collector, expected=bad)
     assert w.ledger.collector_claim_status(w.collector) == {"claim": cur + 1}
+
+
+def test_an_entra_token_backdated_by_five_minutes_is_fresh_and_still_single_use():
+    """12-22 live finding: Entra ID sets iat about 5 minutes before issue. A token just issued (iat 5 min 30 s
+    ago) is accepted once; reusing it is refused; one older than 10 minutes is stale."""
+    w = World()
+    tok = w.token("resume", ["account"], {}, age=330)
+    try:
+        w.ledger.resume(w.api, tok)
+    except LedgerRefused as e:
+        assert str(e) != "owner_token_stale"
+    with pytest.raises(LedgerRefused) as again:
+        w.ledger.resume(w.api, tok)
+    assert str(again.value) != "owner_token_stale"
+    with pytest.raises(LedgerRefused, match="owner_token_stale"):
+        w.ledger.resume(w.api, w.token("resume", ["account"], {}, age=601))

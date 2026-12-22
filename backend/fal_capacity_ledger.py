@@ -51,7 +51,10 @@ PRICE_FRESH_SEND = timedelta(minutes=2)
 QUIET_FINAL_READING = timedelta(minutes=2)
 AUTH_TTL_SECONDS = 20
 LANE_LEASE = timedelta(minutes=10)
-OWNER_TOKEN_MAX_AGE = timedelta(minutes=5)
+# 12-22: Entra ID back-dates an access token's iat by about 5 minutes (clock-skew allowance; the first live
+# owner confirmation was refused as stale for that reason). 10 minutes from iat = about 5 minutes from issue.
+# Replay stays impossible: every owner token is single use (uti) and bound to its confirmation hash.
+OWNER_TOKEN_MAX_AGE = timedelta(minutes=10)
 FUTURE_SKEW = timedelta(seconds=60)
 QUIET_WINDOW = timedelta(minutes=60)
 QUIET_READ_GAP = timedelta(minutes=5)

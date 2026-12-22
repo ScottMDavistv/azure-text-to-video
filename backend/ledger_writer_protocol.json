@@ -643,7 +643,7 @@
   "maxNano": 9223372036854775807,
   "maxShots": 40,
   "maxStr": 200,
-  "ownerTokenMaxAgeSeconds": 300,
+  "ownerTokenMaxAgeSeconds": 600,
   "pendingPage": 100,
   "stopSlots": 2
  },

@@ -38,7 +38,7 @@ This document is the one client contract for the R184 ledger writer (`ledger_wri
     - the caller's `oid` must be pinned for that role.
   - `X-Ledger-Account: <account fingerprint>` and `X-Ledger-Environment: <environment>`. These must equal this writer's inventory entry.
 - **Additional headers on owner commands:**
-  - `X-Ledger-Owner-Token`: the Admin's delegated v2 token for the same audience. Scope `Ledger.Owner`, `azp` the pinned Studio client, a `uti` claim, issued less than 5 minutes ago, single use.
+  - `X-Ledger-Owner-Token`: the Admin's delegated v2 token for the same audience. Scope `Ledger.Owner`, `azp` the pinned Studio client, a `uti` claim, `iat` less than 10 minutes ago (Entra back-dates `iat` by about 5 minutes, 12-22), single use.
   - `X-Ledger-Confirm`: `sha256(canonical {a: account, c: command, e: environment, o: sorted object ids, v: values})` as lowercase hex (`fal_capacity_ledger.confirm_hash`).
 - One writer exists per inventory entry: one account, one environment, one audience, one managed identity, one table. A real billing account appears once in the inventory; rehearsal entries are `synthetic-` accounts. All writers report the same inventory digest on `/healthz`.
 - Every response carries `Cache-Control: no-store`. No response echoes a token, payload, prompt or exception text.
