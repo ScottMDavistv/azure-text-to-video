@@ -421,6 +421,13 @@ class FalEvidenceSource:
         if ctx.get("freezeId") and not ctx.get("baselineAt"):
             self.diagnostics["pricing"] = "not read during the baseline freeze"
             return {shape: dict(INVALID_PRICE) for shape in sorted(self.shapes)}
+        try:                                         # P11h H2: the requests key must be this account's key
+            bound = self._requests_key_bound()
+        except (ReadFailed, KeyError, TypeError, ValueError):
+            bound = False
+        if not bound:
+            self.diagnostics.setdefault("unpriced", []).extend(sorted(self.shapes))
+            return {shape: dict(INVALID_PRICE) for shape in sorted(self.shapes)}
         groups = {}
         for shape, spec in sorted(self.shapes.items()):
             groups.setdefault(spec.get("endpoint") if isinstance(spec, dict) else None, []).append((shape, spec))
@@ -463,14 +470,18 @@ class FalEvidenceSource:
                 or est.get("pricing") != "account" or type(items) is not list or len(items) != len(sent)
                 or total is None or total < 0 or total > MAX_USD):
             raise ReadFailed("estimate not complete, exact and at account pricing")
-        totals = []
-        for i, item in enumerate(items):
+        # P11h H1: each answer is bound to the shape it prices by its REQUIRED index (the request order):
+        # every index 0..n-1 exactly once, so a reordered, missing or duplicated item prices nothing.
+        by_index = {}
+        for item in items:
             t = _number(item.get("cost_total")) if type(item) is dict else None
-            if (type(item) is not dict or item.get("endpoint_id") != endpoint or item.get("status") != "complete"
-                    or item.get("error") is not None or ("index" in item and item.get("index") != i)
-                    or t is None or t < 0 or t > MAX_USD):
+            idx = item.get("index") if type(item) is dict else None
+            if (type(item) is not dict or type(idx) is not int or not 0 <= idx < len(sent) or idx in by_index
+                    or item.get("endpoint_id") != endpoint or item.get("status") != "complete"
+                    or item.get("error") is not None or t is None or t < 0 or t > MAX_USD):
                 raise ReadFailed("estimate item")
-            totals.append(t)
+            by_index[idx] = t
+        totals = [by_index[i] for i in range(len(sent))]
         if sum(totals) != total:
             raise ReadFailed("estimate total")
         return totals

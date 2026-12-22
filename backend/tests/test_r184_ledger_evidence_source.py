@@ -1009,3 +1009,39 @@ def test_a_429_is_retried_once_after_a_wait_and_a_second_429_fails_the_read():
                                 shapes=base.SPEC, clock=lambda: T0)
         obs = by_kind(src.rows(1, 2), "obs")[0]
         assert waits == [les.RATE_LIMIT_WAIT] and obs["ok"] is ok
+
+
+def _two_shape_source(fake):
+    shapes = {"s5": {**base.SPEC[base.SHAPE], "units": 5, "billing": {"duration": "5", "resolution": "720p"}},
+              "s15": base.SPEC[base.SHAPE]}
+    reader = FalReader(fake, lambda: KEYS, clock=lambda: 0.0, budget_seconds=60)
+    return FalEvidenceSource(reader, account=account_fingerprint(USERNAME), environment=base.ENV, shapes=shapes,
+                             clock=lambda: T0)
+
+
+def test_p11h_h1_estimate_items_are_bound_by_their_required_index():
+    item = lambda i, t: {"index": i, "endpoint_id": base.ENDPOINT, "status": "complete", "error": None, "cost_total": t}
+    # sent order is s15 (index 0) then s5 (index 1); Fal answers in reverse order -> still mapped by index
+    fake = FakePlatform(estimate={"cost_total": 2, "items": [item(1, 0.5), item(0, 1.5)]})
+    prices = json.loads(by_kind(_two_shape_source(fake).rows(1, 2), "obs")[0]["prices"])
+    assert prices["s15"]["estimateNano"] == 1_500_000_000 and prices["s5"]["estimateNano"] == 500_000_000
+    bad = [[{k: v for k, v in item(0, 1.5).items() if k != "index"}, item(1, 0.5)],     # index missing
+           [item(0, 1.5), item(0, 0.5)],                                                  # index repeated
+           [item(0, 1.5), item(2, 0.5)],                                                  # index out of range
+           [item(0, 1.5), {**item(1, 0.5), "index": True}]]                               # not an int
+    for items in bad:
+        fake = FakePlatform(estimate={"cost_total": 2, "items": items})
+        prices = json.loads(by_kind(_two_shape_source(fake).rows(1, 2), "obs")[0]["prices"])
+        assert prices["s15"] == prices["s5"] == les.INVALID_PRICE
+
+
+def test_p11h_h2_prices_need_the_requests_key_bound_to_this_account():
+    for setup in ("403", "other"):
+        fake = FakePlatform()
+        if setup == "403":
+            fake.fault["requests_billing"] = "403"
+        else:
+            fake.requests_username = "someone-else"
+        obs = by_kind(source(fake).rows(1, 2), "obs")[0]
+        assert json.loads(obs["prices"])[base.SHAPE] == les.INVALID_PRICE
+        assert not [c for c in fake.calls if "pricing" in c[1]]
