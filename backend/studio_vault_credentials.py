@@ -29,6 +29,20 @@ _ADOPTER = (                    # R184 v3 adopter: status/result reads only (mod
     ("fal-adopter-read", "STUDIO_FAL_ADOPTER_SECRET_VERSION"),
 )
 _KEY_ENV = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY")
+# R184 P11d (12-22): the pilot team's render key lives in its own secret ("team-fal-render"), because "fal-render" in the
+# production vault holds the owner's personal key. The name is a setting; without it the historical "fal-render" is used.
+_RENDER_NAME_ENV = "STUDIO_FAL_RENDER_SECRET_NAME"
+_READ_SECRET_NAMES = {name for name, _ in _SETTLEMENT + _COLLECTOR + _ADOPTER}
+
+
+def _render_secrets(env):
+    name = env.get(_RENDER_NAME_ENV)
+    if name is None:
+        return _RENDER
+    if (type(name) is not str or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}[a-z0-9]", name) or "--" in name
+            or name in _READ_SECRET_NAMES):
+        raise ValueError("Approved render secret name is required")
+    return ((name, _RENDER[0][1]),)
 
 
 class VaultCredentialUnavailable(RuntimeError):
@@ -62,7 +76,7 @@ def _config(env, lane):
             raise ValueError("Distinct dedicated managed identities are required")
         client_id, secret_names = adopter, _ADOPTER
     else:
-        client_id, secret_names = (render, _RENDER) if lane == "render" else (settle, _SETTLEMENT)
+        client_id, secret_names = (render, _render_secrets(env)) if lane == "render" else (settle, _SETTLEMENT)
     if env.get("AZURE_CLIENT_ID") != client_id:
         raise ValueError("This worker must run as its dedicated identity")
     refs = tuple((secret_name, env.get(var, "")) for secret_name, var in secret_names)
