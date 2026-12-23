@@ -142,6 +142,8 @@ CLOSED = (FINAL, UNRESOLVED)
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+ATTEST_EVIDENCE_MAX_AGE = timedelta(minutes=10)   # R184.ATT-WINDOW: time to Preview and Confirm after attesting
+ATTEST_EVIDENCE_MAX_GENS = 15                       # at the 1-minute collector cadence, with slack
 ACTIVATION_MARGIN = timedelta(hours=1)
 APPROVAL_CLOSED = ("complete", "cancelled", "reconciled")
 
@@ -1985,18 +1987,41 @@ class Ledger:
 
     # ------------------------------------------------------------------ v3: activation (§§10.2-10.5)
     def _recon_evidence(self, acct, obs_gen, *, first):
-        """B3: the same committed generation's successful, fresh balance observation and a complete
-        reconciliation row; window from the baseline to no later than that observation."""
+        """B3 + R184.ATT-WINDOW (12-23): the attested generation's successful balance observation and complete
+        reconciliation row, at most ATTEST_EVIDENCE_MAX_AGE old, AND the latest committed generation's, fresh
+        (<= 2 min) and complete, with every generation in between a successful observation of this account
+        (for a first activation: the same balance as the attested one). The owner can then Preview and
+        Confirm in Studio while the collector keeps ticking, and anything that happened after the
+        attested reading is still checked at commit."""
+        last = int(acct.get("lastObsGeneration", 0))
+        if type(obs_gen) is not int or obs_gen <= 0 or obs_gen > last or last - obs_gen > ATTEST_EVIDENCE_MAX_GENS:
+            raise LedgerRefused("evidence_incomplete")
+        attested = self._recon_gen(acct, obs_gen, first=first, max_age=ATTEST_EVIDENCE_MAX_AGE)
+        if obs_gen == last:
+            latest = attested if self.clock() - _utc(attested["receivedAt"]) <= timedelta(minutes=2) else None
+        else:
+            latest = self._recon_gen(acct, last, first=first, max_age=timedelta(minutes=2))
+        if latest is None:
+            raise LedgerRefused("evidence_incomplete")
+        epoch = int(acct.get("collectorEpoch", 0))
+        for g in range(obs_gen + 1, last + 1):
+            o = self._get(f"ev:obs:e{epoch:010d}-g{g:012d}")
+            if o is None or o.get("ok") is not True or o.get("accountFp") != self.account:
+                raise LedgerRefused("evidence_incomplete")
+            if first and o.get("balanceNano") != attested.get("balanceNano"):
+                raise LedgerRefused("evidence_incomplete")
+        return latest
+
+    def _recon_gen(self, acct, obs_gen, *, first, max_age):
+        """One generation's evidence (the B3 rules), with its observation and window end at most max_age old."""
         epoch = int(acct.get("collectorEpoch", 0))
         now = self.clock()
-        if type(obs_gen) is not int or obs_gen != int(acct.get("lastObsGeneration", 0)) or obs_gen <= 0:
-            raise LedgerRefused("evidence_incomplete")
         obs = self._get(f"ev:obs:e{epoch:010d}-g{obs_gen:012d}")
         rec = self._get(f"ev:recon:r-{epoch}-g{obs_gen}")
         if obs is None or rec is None or obs.get("ok") is not True or obs.get("accountFp") != self.account:
             raise LedgerRefused("evidence_incomplete")
         received = _utc(obs["receivedAt"])
-        if not (timedelta(0) <= now - received <= timedelta(minutes=2)):
+        if not (timedelta(0) <= now - received <= max_age):
             raise LedgerRefused("evidence_incomplete")
         try:
             req_ids, bill_ids = json.loads(rec["requestIds"]), json.loads(rec["billedIds"])
@@ -2009,7 +2034,7 @@ class Ledger:
                      if (self._get("reqbind:" + x) or {}).get("item") is None]
         if (rec.get("readStatus") != "read" or rec.get("accountFp") != self.account or rec.get("env") != self.env
                 or rec.get("windowStart") != acct.get("baselineAt") or _utc(rec["windowEnd"]) > received
-                or now - _utc(rec["windowEnd"]) > timedelta(minutes=2) or unmatched):
+                or now - _utc(rec["windowEnd"]) > max_age or unmatched):
             raise LedgerRefused("evidence_incomplete")
         if _n(acct.get("unmatchedNano", "0")) != 0 or self._open_conflicts() \
                 or [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]:

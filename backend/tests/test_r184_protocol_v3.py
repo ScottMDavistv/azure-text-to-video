@@ -932,3 +932,103 @@ def test_re_review_5_a_newer_failed_or_unfinished_tick_holds_the_fence(w, newer)
         w.ledger.collector_claim(w.collector, expected=w.claim)  # a newer run took its claim; no batch landed
     with pytest.raises(LedgerRefused):
         w.ledger.release_fence(w.settle)
+
+
+# ---------------------------------------------------------------- R184.ATT-WINDOW (12-23): Preview/Confirm time
+def _attested_activation(w):
+    ch = w.challenge("activate")
+    w.attest(ch)
+    return ch, w.activation_values(ch)
+
+
+def _record(w, ch, values):
+    return w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]], values,
+                   challenge_id=ch["challengeId"])
+
+
+def _ticks(w, n, balance=None):
+    for _ in range(n):
+        w.clock.step(minutes=1)
+        w.observe(w.current_balance() if balance is None else balance)
+        w.recon()
+
+
+def test_activation_commits_after_later_collector_ticks_with_nothing_changed():
+    w = V3World(activate=False)
+    ch, values = _attested_activation(w)
+    _ticks(w, 4)                                       # the collector keeps running while the owner confirms
+    assert _record(w, ch, values)["activationId"].startswith("activation:")
+
+
+def test_activation_refused_when_the_balance_moved_after_the_attested_reading():
+    w = V3World(activate=False)
+    ch, values = _attested_activation(w)
+    _ticks(w, 1)
+    _ticks(w, 1, balance=19)
+    with pytest.raises(LedgerRefused) as e:
+        _record(w, ch, values)
+    assert code(e) == "evidence_incomplete"
+
+
+def test_activation_refused_when_the_attested_reading_is_over_ten_minutes_old():
+    w = V3World(activate=False)
+    ch, values = _attested_activation(w)
+    _ticks(w, 11)
+    with pytest.raises(LedgerRefused) as e:
+        _record(w, ch, values)
+    assert code(e) == "evidence_incomplete"
+
+
+def test_activation_refused_when_the_latest_reading_is_stale():
+    w = V3World(activate=False)
+    ch, values = _attested_activation(w)
+    _ticks(w, 2)
+    w.clock.step(minutes=3)                            # the collector stopped: no fresh latest reading
+    with pytest.raises(LedgerRefused) as e:
+        _record(w, ch, values)
+    assert code(e) == "evidence_incomplete"
+
+
+def test_activation_refused_when_a_later_generation_shows_a_request():
+    w = V3World(activate=False)
+    ch, values = _attested_activation(w)
+    w.clock.step(minutes=1)
+    w.observe(w.current_balance())
+    w.recon(request_ids=[str(uuid.uuid4())])           # an app-unknown request after the attested reading
+    with pytest.raises(LedgerRefused) as e:
+        _record(w, ch, values)
+    assert code(e) == "evidence_incomplete"
+
+
+def test_activation_refused_when_a_later_generation_failed():
+    w = V3World(activate=False)
+    ch, values = _attested_activation(w)
+    w.clock.step(minutes=1)
+    w.publish(dict(w.obs_row(str(int(w.current_balance() * USD)), "{}"), ok=False))   # a failed reading
+    w.recon()
+    _ticks(w, 1)
+    assert int(w.acct()["lastObsGeneration"]) == w.gen
+    with pytest.raises(LedgerRefused) as e:
+        _record(w, ch, values)
+    assert code(e) == "evidence_incomplete"
+
+
+def test_resume_accepts_later_ticks_but_still_checks_the_latest_reconciliation(w):
+    w.stop()
+    ch = w.challenge("reverify")
+    w.attest(ch)
+    acct = w.acct()
+    values = {"stopVersion": int(acct["stopVersion"]), "activationId": w.ledger._activation(acct)["RowKey"],
+              "challengeId": ch["challengeId"],
+              "evidenceDigest": w.ledger.challenge_snapshot(acct, ch["challengeId"])["evidenceDigest"]}
+    w.clock.step(minutes=1)
+    w.observe(w.current_balance())
+    w.recon(request_ids=[str(uuid.uuid4())])
+    with pytest.raises(LedgerRefused) as e:
+        w.owner("resume", "resume", ["account"], values, challenge_id=ch["challengeId"])
+    assert code(e) == "evidence_incomplete"
+    w.clock.step(minutes=1)
+    w.observe(w.current_balance())
+    w.recon()
+    w.owner("resume", "resume", ["account"], values, challenge_id=ch["challengeId"])
+    assert w.acct()["dispatchStopped"] is False
