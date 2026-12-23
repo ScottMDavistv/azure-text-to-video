@@ -20,8 +20,8 @@ BEFORE running (Scott, in the Fal dashboard, team dev-render) - create ONE new A
   - copy the key (shown once) and note its key ID (the part before ':'). Never paste the key into PowerShell or the chat.
 
 PHASE 1 (read-only): signed in as scott@smdlcc.com (object d707e5a8-...); vault private, RBAC mode, no IP rules, no Officer
-  role for Scott; secret team-fal-render must not exist yet; lane job job-r184-lane-long exactly as approved (Manual, P11j image
-  worker@sha256:ca8ed7b5..., command python ledger_worker_main.py, identity id-vr-prod-lane-long, ledger settings, no render-key
+  role for Scott; secret team-fal-render must not exist yet; lane job job-r184-lane-long exactly as approved (Manual, P11j image from its
+  PASS receipt, command python ledger_worker_main.py, identity id-vr-prod-lane-long, ledger settings, no render-key
   version), no lane execution in flight; the lane identity has NO role at the vault or any scope above or below it; no other job
   has a render-key version; at most one lock on the vault's resource group (recorded by ID).
 PHASE 2 (after you type OPEN; re-checks the vault, Officer and lane first):
