@@ -502,7 +502,7 @@ class FalEvidenceSource:
                     raise ReadFailed("estimate item")
                 by_index[idx] = t
             elif (item.get("status") == "unavailable" and type(err) is dict and err.get("type") == "not_supported"
-                    and item.get("cost_total") is None):
+                    and "cost_total" in item and item["cost_total"] is None):            # explicit null (P11i H1)
                 by_index[idx] = None
             else:
                 raise ReadFailed("estimate item")
@@ -512,8 +512,14 @@ class FalEvidenceSource:
             if (est.get("status") != "complete" or est.get("confidence") != "exact" or total is None
                     or sum(totals) != total):
                 raise ReadFailed("estimate total")
-        elif est.get("cost_total") is not None and est.get("status") == "complete":
-            raise ReadFailed("estimate envelope")
+        elif all(t is None for t in totals):
+            # P11i H1: the list-price fallback only for a consistent "no estimates for this endpoint" answer:
+            # every item not_supported, envelope partial/unavailable, confidence unavailable, explicit null total.
+            if (est.get("status") not in ("partial", "unavailable") or est.get("confidence") != "unavailable"
+                    or "cost_total" not in est or est["cost_total"] is not None):
+                raise ReadFailed("estimate envelope")
+        else:
+            raise ReadFailed("mixed estimate answer")       # P11i H1: never mix Fal estimates with list prices
         return totals
 
     # ------------------------------------------------------------------ billing events

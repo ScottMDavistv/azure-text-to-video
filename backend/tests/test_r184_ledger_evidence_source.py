@@ -1082,10 +1082,20 @@ def test_p11p_list_price_needs_the_spec_unit_and_only_not_supported_falls_back()
     assert json.loads(by_kind(source(fake).rows(1, 2), "obs")[0]["prices"])[base.SHAPE] == les.INVALID_PRICE
 
 
-def test_p11p_mixed_answer_prices_each_shape_its_own_way():
+def test_p11i_h1_mixed_contradictory_or_approximate_answers_price_nothing():
     complete = {"index": 1, "endpoint_id": base.ENDPOINT, "status": "complete", "error": None, "cost_total": 0.55}
-    fake = FakePlatform(unit="seconds", estimate={"status": "partial", "confidence": "unavailable", "cost_total": None,
-                                                  "items": [_ns_item(0), complete]})
-    prices = json.loads(by_kind(_two_shape_source(fake).rows(1, 2), "obs")[0]["prices"])
-    assert prices["s15"]["estimateNano"] == 1_500_000_000                    # index 0: list price x 15 s
-    assert prices["s5"]["estimateNano"] == 550_000_000                       # index 1: Fal's own estimate
+    ns = {"status": "partial", "confidence": "unavailable", "cost_total": None}
+    no_cost = {k: v for k, v in _ns_item(0).items() if k != "cost_total"}
+    cases = [{**ns, "items": [_ns_item(0), complete]},                                     # mixed answer
+             {**ns, "items": [no_cost, {**_ns_item(1)}]},                                   # cost_total omitted
+             {"status": "complete", "confidence": "exact", "cost_total": None, "items": [_ns_item(0), _ns_item(1)]},
+             {"status": "partial", "confidence": "approximate", "cost_total": None, "items": [_ns_item(0), _ns_item(1)]},
+             {"status": "partial", "confidence": "unavailable", "cost_total": 1.23, "items": [_ns_item(0), _ns_item(1)]},
+             {"status": "partial", "confidence": "unavailable", "items": [_ns_item(0), _ns_item(1)]}]
+    for est in cases:
+        prices = json.loads(by_kind(_two_shape_source(FakePlatform(unit="seconds", estimate=est)).rows(1, 2),
+                                    "obs")[0]["prices"])
+        assert prices["s15"] == prices["s5"] == les.INVALID_PRICE, est
+    ok = {**ns, "items": [_ns_item(0), _ns_item(1)]}                                       # the live shape still works
+    prices = json.loads(by_kind(_two_shape_source(FakePlatform(unit="seconds", estimate=ok)).rows(1, 2), "obs")[0]["prices"])
+    assert prices["s15"]["estimateNano"] == 1_500_000_000 and prices["s5"]["estimateNano"] == 500_000_000
