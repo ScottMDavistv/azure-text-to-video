@@ -18,6 +18,11 @@ What it does:
 Only fal-billing-read is touched. No other secret, no access change for any workload, no Fal call, no render, no spend.
 Note: the R184 collector still has read access to fal-billing-read until the collector move removes it (it is pinned to the
 team version 16ab6167 and does not read the current version).
+Scott's decisions (12-23 11:3x MT, after ChatGPT review of 0160320): (1) "No limit, as you asked" - the window stays open
+until DONE/STOP, always closed afterwards; (2) "Update my key now" - before the collector move, accepting the collector's
+existing (version-pinned) access to this secret until that move removes it. Both are recorded in the receipt.
+Rev 2: an unresolved try's hold is never replaced; earlier P11k5 receipts fail closed (unstamped, mismatched, unreadable,
+an unresolved hold or unchecked versions stop the run).
 Receipt r184-p11k5-receipt-<utc>.json (+ .sha256), log r184-p11k5-log-<utc>.txt.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11k5_personal_billing.ps1            (phase 1, then asks you to type OPEN)
       pwsh -ExecutionPolicy Bypass -File .\p11k5_personal_billing.ps1 -CheckOnly (phase 1 only)
@@ -136,7 +141,17 @@ function SetDisabled($name, $version) {
     Az-Json @('keyvault', 'secret', 'set-attributes', '--vault-name', $Vault, '--name', $name, '--version', $version, '--enabled', 'false', '--query', 'attributes.enabled') | Out-Null
 }
 
-$receipt = [ordered]@{ step = 'p11k5-personal-billing'; utc = $Stamp; secret = $Target; rollback = @(); tries = @(); pending = $null }
+# review H2: earlier P11k5 receipts fail CLOSED - unreadable/unstamped/mismatched, an unresolved hold or unchecked versions stop
+foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k5-receipt-*.json' | Sort-Object Name)) {
+    $sf = "$($rf.FullName).sha256"
+    if (-not (Test-Path -LiteralPath $sf)) { Write-Host "STOP: $($rf.Name) has no .sha256 (interrupted write?) - tell Claude"; exit 2 }
+    if ((Get-FileHash -LiteralPath $rf.FullName -Algorithm SHA256).Hash.ToLower() -ne ((Get-Content -LiteralPath $sf -Raw).Trim() -split '\s+')[0]) { Write-Host "STOP: $($rf.Name) does not match its .sha256 - tell Claude"; exit 2 }
+    try { $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json } catch { Write-Host "STOP: $($rf.Name) cannot be read - tell Claude"; exit 2 }
+    if (($rj.PSObject.Properties['pending'] -and $rj.pending) -or ($rj.PSObject.Properties['uncertainVersions'] -and @($rj.uncertainVersions).Count -gt 0)) {
+        Write-Host "STOP: $($rf.Name) has an unresolved try or unchecked versions - tell Claude"; exit 2 }
+}
+$receipt = [ordered]@{ step = 'p11k5-personal-billing'; utc = $Stamp; secret = $Target; rollback = @(); tries = @(); pending = $null; uncertainVersions = @()
+                       ownerDecisions = @('window without time limit (Scott 12-23)', 'update before the collector move, accepting its existing access (Scott 12-23)') }
 
 # ------------------------------------------------------------------ phase 1 (read-only)
 try {
@@ -195,12 +210,15 @@ try {
     $try = 0
     while (-not $checked) {
         $try++
-        $beforeList = Versions $Target
-        $beforeIds = @($beforeList | ForEach-Object { $_.version })
-        $stepStart = (Get-Date).ToUniversalTime().AddSeconds(-30)
-        $pending = @{ beforeIds = $beforeIds }
-        $receipt.pending = [ordered]@{ beforeIds = $beforeIds; since = (Get-Date).ToUniversalTime().ToString('o') }
-        $null = Save-Receipt "IN_PROGRESS (try $try pending)"
+        if (-not $pending) {
+            # review H2: a new hold is only taken once the previous try is reconciled; an unresolved hold is never replaced
+            $beforeList = Versions $Target
+            $beforeIds = @($beforeList | ForEach-Object { $_.version })
+            $stepStart = (Get-Date).ToUniversalTime().AddSeconds(-30)
+            $pending = @{ beforeIds = $beforeIds }
+            $receipt.pending = [ordered]@{ beforeIds = $beforeIds; since = (Get-Date).ToUniversalTime().ToString('o') }
+            $null = Save-Receipt "IN_PROGRESS (try $try pending)"
+        }
         Say "TRY $try - in the Azure portal: Key vaults > $Vault > Objects > Secrets > $Target > + New Version:"
         Say '  1. Secret value: paste YOUR personal billing-read Fal key (from Fal: use its own copy button; it looks like id:secret).'
         Say '  2. Tick "Set expiration date" and pick the key''s expiry date (it must be in the future). Enabled: Yes. Create.'
