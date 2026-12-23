@@ -10,6 +10,9 @@ WHICH personal secret a rejected team paste matches.)
 Then, one at a time:
   1. team-fal-billing-read   (TEAM) + New Version - the NEW team billing-read key (type TEAM-BILLING)
   2. team-fal-requests-read  (TEAM) + New Version - the team requests-read key   (type TEAM-REQUESTS)
+  3. fal-billing-read        (PERSONAL) + New Version - your NEW personal billing-read key (rev 2: Scott rotated it 12:09 MT)
+Rev 2 (review of a8b2846): the ROTATED gate now explicitly asks about the PERSONAL key that was pasted into the team secret
+(Scott rotated his personal billing key; rotating the team key is not enough).
 Same checks as P11k6: exactly one new version, enabled, current, future expiry, looks like a Fal key, NOT one of your personal
 keys; a failing version is switched off (complete re-read) and you try again; a personal key in a team secret stops the run.
 Owner decisions (Scott 12-23): no time limit; team key permissions confirmed by you in the Fal dashboard before typing the word.
@@ -29,7 +32,9 @@ $OwnerOid = 'd707e5a8-c225-40f3-a3c2-978ab90114b7'; $OwnerUpn = 'scott@smdlcc.co
 $SecretApi = '2023-07-01'
 $Targets = @(
     [ordered]@{ n = 1; name = 'team-fal-billing-read'; team = $true; what = 'the NEW TEAM billing-read key'; expect = '003a93aaeace40e8946bdccb23f07dd6'; expectEnabled = $false; word = 'TEAM-BILLING' },
-    [ordered]@{ n = 2; name = 'team-fal-requests-read'; team = $true; what = 'the TEAM requests-read key'; expect = '14e9f1f2fcbc428cbc7f38a586fcb192'; expectEnabled = $true; word = 'TEAM-REQUESTS' })
+    [ordered]@{ n = 2; name = 'team-fal-requests-read'; team = $true; what = 'the TEAM requests-read key'; expect = '14e9f1f2fcbc428cbc7f38a586fcb192'; expectEnabled = $true; word = 'TEAM-REQUESTS' },
+    # rev 2: Scott rotated his PERSONAL billing key too (12-23 12:09 MT), so fal-billing-read gets his NEW personal key, last
+    [ordered]@{ n = 3; name = 'fal-billing-read'; team = $false; what = 'YOUR NEW personal billing-read key (the one you just rotated to)'; expect = 'a1b40c952c5c44ba8f7c3373b3dfb157'; expectEnabled = $true; word = 'DONE' })
 $RejectedCopy = @{ name = 'team-fal-billing-read'; version = '003a93aaeace40e8946bdccb23f07dd6' }
 $PersonalNames = @('fal-render', 'fal-billing-read', 'fal-requests-read')
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
@@ -162,8 +167,10 @@ foreach ($rf in @(@(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k
 }
 if ($PrevExposed.Count) {
     # review H1 (rev 2): a personal key once placed in a team secret blocks every later run until Scott confirms rotation
-    Write-Host "An earlier run found one of YOUR personal keys in $(@($PrevExposed) -join ', ')."
-    $rot = Read-Host 'Type ROTATED only after that personal key was revoked/rotated in Fal (anything else stops)'
+    # review (a8b2846): the hold is about the PERSONAL key that was pasted into a team secret - not the team key's rotation
+    Write-Host "An earlier run found one of YOUR PERSONAL keys pasted into $(@($PrevExposed) -join ', ') (a team secret)."
+    Write-Host 'That personal key must be revoked in Fal (rotating the TEAM key does not count). You reported rotating your personal billing key.'
+    $rot = Read-Host 'Type ROTATED only if the PERSONAL key you pasted there has been revoked/rotated in Fal (anything else stops)'
     if ($rot -cne 'ROTATED') { $rot = $null; Write-Host 'STOP: rotation not confirmed'; exit 2 }
     $rot = $null
 }
@@ -247,7 +254,7 @@ try {
                 $null = Save-Receipt "IN_PROGRESS (key $($t.n) try $try pending)"
             }
             $exists = ($pending.beforeIds.Count -gt 0 -or $null -ne (SecretMeta $t.name))
-            Say "KEY $($t.n) of 2 (try $try) - $($t.name) - $($t.what). In the Azure portal: Key vaults > $Vault > Objects > Secrets:"
+            Say "KEY $($t.n) of 3 (try $try) - $($t.name) - $($t.what). In the Azure portal: Key vaults > $Vault > Objects > Secrets:"
             if ($exists) { Say "  1. click $($t.name) > + New Version" }
             else { Say "  1. click + Generate/Import > Upload options: Manual > Name: $($t.name)" }
             Say "  2. Secret value: paste $($t.what) (it looks like id:secret)."
@@ -388,4 +395,4 @@ $pass = ($closed -and $officerGone -and $lockOk -and $currentOk -and -not $error
 $rs = Save-Receipt $(if ($pass) { 'PASS' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
 if (-not $closed -or -not $officerGone -or -not $lockOk) { Say 'RESULT: CHECK - VAULT, OFFICER OR LOCK NOT BACK TO NORMAL. Tell Claude now; rollback commands are in the receipt.'; exit 1 }
-Say "RESULT: $($receipt.result) ($($checkedAll.Count) of 2 team keys updated and checked). Tell Claude 'done'."
+Say "RESULT: $($receipt.result) ($($checkedAll.Count) of 3 keys updated and checked). Tell Claude 'done'."
