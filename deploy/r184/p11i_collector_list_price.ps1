@@ -1,5 +1,5 @@
 <#
-R184 P11i - COLLECTOR ONLY: rebuild the worker from c73006a and move job-r184-collector to it (it stays on its every-minute schedule).
+R184 P11i - COLLECTOR ONLY: rebuild the worker from 44ce203 and move job-r184-collector to it (it stays on its every-minute schedule).
 Why: the read-only P11p check (12-22 01:59Z) showed Fal's price list works (0.1 USD per "seconds", requests key) but Fal's
 estimate answers every wan/v2.6 item "not_supported" ("The endpoint does not support request estimates yet"), so every shape
 was unpriced. Scott chose (12-22): only for that exact answer, price = Fal's list price x the shape's billed seconds, rounded up.
@@ -23,10 +23,10 @@ $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $Stg = 'acrtextvideo1794671698'; $StgReg = "$Stg.azurecr.io"
 $StgId = "/subscriptions/$SubId/resourceGroups/rg-textvideo-dev/providers/Microsoft.ContainerRegistry/registries/$Stg"
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
-$Commit = 'c73006af0582f91ffccdf3d8c2f6dc20b711bd50'; $Tag = 'r184-c73006a'; $Repo = 'v43/1e5950bf27ef/worker'
+$Commit = '44ce203be1b6b44166fc25df5499f7821dbf8ee4'; $Tag = 'r184-44ce203'; $Repo = 'v43/1e5950bf27ef/worker'
 $WheelSha = '85907a07f5af16dd47d358b2752999180ab855f88df56bf13221e90252dec1d4'
-$TarName = 'r184-p11i-context-c73006a.tar'; $TarSha = '4f79a903abadd2100be4c382a516839fe53feca5c11d78f56416dbc0e15dd154'
-$SmokeName = 'p11i_image_smoke_c73006a.py'; $SmokeSha = 'e40ef33aae1216558c2f50c8e41497831b5281217a2d95f2f8b4fade07eb4515'
+$TarName = 'r184-p11i-context-44ce203.tar'; $TarSha = 'c81f967ad755afa862d5151446ce30fe4216e82421777e8070a0c373700f3444'
+$SmokeName = 'p11i_image_smoke_44ce203.py'; $SmokeSha = 'e40ef33aae1216558c2f50c8e41497831b5281217a2d95f2f8b4fade07eb4515'
 $Job = 'job-r184-collector'
 $WorkerNowImage = "$ProdReg/v43/1e5950bf27ef/worker@sha256:b6ca4b6b15491350bc7e9353d5c5c33a9f9fa83723e6eaa402b953e5b39d27b5"
 $NewAccount = 'fal-e4485d481c5bbf538b79d0fa'
@@ -149,7 +149,7 @@ Say 'PHASE 1 PASS. Continuing (no pause, Scott 12-22).'
 $Phase2 = $true
 
 # build
-$ctx = Join-Path $PSScriptRoot 'build-p11i-c73006a'
+$ctx = Join-Path $PSScriptRoot 'build-p11i-44ce203'
 if (Test-Path -LiteralPath $ctx) { Stop-Here "$ctx already exists; move it away first" }
 New-Item -ItemType Directory -Path $ctx | Out-Null
 tar -xf (Join-Path $PSScriptRoot $TarName) -C $ctx
@@ -165,7 +165,7 @@ $src = (Get-Content -LiteralPath (Join-Path $ctx 'SOURCE_COMMIT') -Raw).Trim()
 $wh = (Get-FileHash -LiteralPath (Join-Path $ctx 'v501_wheelhouse.tar') -Algorithm SHA256).Hash.ToLower()
 Say "manifest files=$n mismatches=$bad source=$src wheelhouse=$wh"
 if ($bad -ne 0 -or $n -eq 0 -or $src -ne $Commit -or $wh -ne $WheelSha) { Stop-Here 'context contents differ' }
-$local = 'r184-worker:local-c73006a'
+$local = 'r184-worker:local-44ce203'
 docker build --platform linux/amd64 --pull --provenance=false --sbom=false --build-arg "V501_WHEELHOUSE_SHA256=$WheelSha" `
     -f (Join-Path $ctx 'Dockerfile.worker') -t $local $ctx
 if ($LASTEXITCODE -ne 0) { Stop-Here 'docker build failed (nothing pushed)' }
