@@ -14,7 +14,8 @@ PHASE 2 (each change preceded by a fresh re-check of lane, in-flight list, vault
   read back; THEN grant the lane "Key Vault Secrets User" on team-fal-render ONLY under a pre-chosen assignment name recorded in
   the receipt first; read back: the lane's only vault role is exactly that direct assignment. If anything fails and no grant
   exists, the pin is removed and the lane proven back to its phase-1 state; a grant that exists is left and reported (CHECK).
-Nothing is started: the lane is a Manual job and dispatch stays stopped until activation, re-verification and Resume in Studio.
+Nothing is started. The lane is a Manual job. No send is possible even if it were started: the ledger has no activation
+(record_activation not done), so mark_sending refuses; both ledger stops are latched until Resume in Studio.
 No Fal call, no ledger command, no render, no spend.
 Receipt r184-p11d8-receipt-<utc>.json (+ .sha256), log r184-p11d8-log-<utc>.txt.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11d8_render_grant.ps1   [-CheckOnly]
@@ -109,6 +110,7 @@ function VaultRelated($scope) {
 }
 function AzArray([string[]]$A) {
     # review H: the CLI output must be a genuine JSON array ("[]" is valid); null, blank or malformed output throws
+    if ($A[0] -notin @('rest', 'ad') -and $A -notcontains '--subscription') { $A = @($A + @('--subscription', $SubId)) }   # P11d8 review H: Production subscription pin
     $errFile = [System.IO.Path]::GetTempFileName()
     try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
@@ -229,7 +231,7 @@ if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS.'
 
 # ------------------------------------------------------------------ phase 2: pin, then grant (pin first: without the grant it gives no access)
-$pinned = $false; $granted = $null; $errorText = $null; $pinSet = $false; $grantMade = $false
+$pinned = $false; $granted = $null; $errorText = $null; $pinSet = $false; $grantMade = $false; $lj3 = $null
 $GrantName = [guid]::NewGuid().ToString()
 $GrantId = "$SecretScope/providers/Microsoft.Authorization/roleAssignments/$GrantName"
 $receipt.plannedGrant = [ordered]@{ id = $GrantId; principal = $LanePrincipal; role = 'Key Vault Secrets User'; scope = $SecretScope }
@@ -258,7 +260,8 @@ try {
     $onlySetting = ((LaneSnap $lj3 -WithoutSetting) -ceq (LaneSnap $lj2 -WithoutSetting))
     if (-not ($pinOk -and $onlySetting)) { throw 'the pin did not read back exactly (only the two settings, workload unchanged)' }
     Say "pinned $NameSetting=$Secret and $Setting=$v0 on the lane (no access yet)"
-    $null = Recheck 'the grant'
+    $ljg = Recheck 'the grant'
+    if ((LaneSnap $ljg) -cne (LaneSnap $lj3)) { throw 'the lane job changed since the verified pin' }       # review H: exact pinned snapshot
     if (@(RolesFor $LanePrincipal).Count) { throw 'the lane identity gained vault access before the grant' }
     $null = Save-Receipt 'IN_PROGRESS (grant)'
     $grantMade = $true
@@ -285,13 +288,23 @@ if ($errorText -and $pinSet) {
         $ga = AzArray @('role', 'assignment', 'list', '--scope', $SecretScope, '--query', "[?name=='$GrantName'].id")
         $recovery.grantExists = ($ga.Count -gt 0)
     } catch { $recovery.grantExists = "UNKNOWN: $($_.Exception.Message)" }
-    if ($recovery.grantExists -eq $false) {
-        # no grant: remove this run's pin and prove the lane is back to its phase-1 snapshot
+    $recovery.pending = [ordered]@{ grantId = $GrantId; grantAttempted = $grantMade; pinSettings = @($NameSetting, $Setting) }
+    $laneNow = $null; try { $laneNow = JobGet $Lane } catch { $laneNow = $null }
+    $isPhase1 = ($laneNow -and (LaneSnap $laneNow) -ceq $snapLane)
+    $isOurPin = ($laneNow -and $null -ne $lj3 -and (LaneSnap $laneNow) -ceq (LaneSnap $lj3))
+    if ($recovery.grantExists -eq $false -and $isPhase1) {
+        $recovery.pinRemoved = 'not needed (the lane is exactly its phase-1 state)'
+        Say 'recovery: no grant exists and the lane is unchanged from phase 1'
+    } elseif ($recovery.grantExists -eq $false -and $isOurPin) {
+        # no grant, and the lane is exactly this run's verified pinned state: remove only this run's two settings and prove phase 1
         try {
             Az-Json @('containerapp', 'job', 'update', '-g', $Rt, '-n', $Lane, '--remove-env-vars', $Setting, $NameSetting, '--query', 'id') | Out-Null
             $recovery.pinRemoved = ((LaneSnap (JobGet $Lane)) -ceq $snapLane)
         } catch { $recovery.pinRemoved = "FAILED: $($_.Exception.Message)" }
         Say "recovery: no grant was made; pin removed and lane back to phase 1 = $($recovery.pinRemoved)"
+    } elseif ($recovery.grantExists -eq $false) {
+        $recovery.pinRemoved = 'NOT TOUCHED: the lane is neither its phase-1 nor this run''s pinned state'
+        Say 'recovery: the lane drifted - nothing removed; tell Claude (pending operation in the receipt)'
     } else {
         Say "recovery: this run's grant $GrantName exists or is unknown ($($recovery.grantExists)) - left in place with the pin; tell Claude (exact rollback in the receipt)"
     }

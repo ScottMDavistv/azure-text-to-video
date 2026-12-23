@@ -7,8 +7,9 @@ secrets. Then ONE execution of job-r184-collector with a command override (its o
 changed on the job) asks Key Vault, with the collector's identity, for the VERSION LIST (metadata only - never a value) of:
   fal-billing-read, fal-requests-read, fal-render   -> must be refused (HTTP 403)
   team-fal-billing-read, team-fal-requests-read     -> must be allowed (sanity: the identity and network work)
-Only the HTTP outcome per secret is printed. Also a get-secret AUTHORIZATION probe on an all-zero version that cannot exist: refused = 403, permitted = 404 (never a value).
-PASS = every personal-secret probe 403, team metadata 200 and team value-path 404, and the job and roles unchanged afterwards.
+Only the HTTP outcome per secret is printed. Primary evidence = the collector's role assignments (direct, inherited, groups) are exactly its two team grants, before and after.
+Corroboration = the metadata probes. No value is ever requested on a personal secret.
+PASS = roles exact before and after, personal 403, team 200, report bound to this execution and identity, job unchanged.
 No ledger command, no writer or state call, no Fal call, no render, no spend.
 Receipt r184-p11k9-receipt-<utc>.json (+ .sha256), log r184-p11k9-log-<utc>.txt.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11k9_isolation_check.ps1
@@ -313,7 +314,8 @@ $receipt = [ordered]@{ step = 'p11k9-isolation-check'; utc = $Stamp; job = $Job;
 
 $prog = @'
 import json, os
-out = {"job": "isolation-check"}
+out = {"job": "isolation-check", "execution": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", ""),
+       "clientId": os.environ.get("AZURE_CLIENT_ID", "")}
 try:
     import studio_vault_credentials as v
     from azure.core.exceptions import HttpResponseError
@@ -330,15 +332,6 @@ try:
                 r["meta"] = int(exc.status_code) if exc.status_code else -1
             except Exception as exc:
                 r["meta"] = type(exc).__name__[:40]
-            # value-path AUTHORIZATION probe: get-secret on an all-zero version that does not exist. Key Vault checks
-            # permission first: refused -> 403; permitted -> 404 (no such version). No secret value can be returned.
-            try:
-                client.get_secret(name, "0" * 32)
-                r["value"] = "UNEXPECTED_200"
-            except HttpResponseError as exc:
-                r["value"] = int(exc.status_code) if exc.status_code else -1
-            except Exception as exc:
-                r["value"] = type(exc).__name__[:40]
             res[name] = r
     out["results"] = res
 except Exception as exc:
@@ -404,15 +397,19 @@ Say "execution $exName status=$status"
 $res = [ordered]@{}; $complete = ($status -eq 'Succeeded' -and $pd -and $pd.PSObject.Properties['results'] -and $pd.results -and -not $pd.PSObject.Properties['error'])
 $good = $complete
 if ($complete) {
+    # the report must come from THIS execution and THIS identity (logs are also fetched for this execution name only)
+    $bound = ($pd.PSObject.Properties['clientId'] -and [string]$pd.clientId -ceq $CollectorClient -and $pd.PSObject.Properties['execution'] `
+              -and ([string]$pd.execution -ceq $exName -or [string]$pd.execution -eq ''))
+    Say "report bound to execution $exName and the collector identity = $bound (execution name reported: $(if ([string]$pd.execution) { 'yes' } else { 'not set by the platform' }))"
+    if (-not $bound) { $good = $false }
     foreach ($n in @($Personal + $Team)) {
         $o = $(if ($pd.results.PSObject.Properties[$n]) { $pd.results.$n } else { $null })
         $meta = $(if ($o -and $o.PSObject.Properties['meta']) { $o.meta } else { 'missing' })
-        $val = $(if ($o -and $o.PSObject.Properties['value']) { $o.value } else { 'missing' })
-        $res[$n] = [ordered]@{ metadata = $meta; valuePath = $val }
-        $want = $(if ($n -in $Personal) { @(403, 403) } else { @(200, 404) })
-        $ok = (($meta -is [long] -or $meta -is [int]) -and [int]$meta -eq $want[0] -and ($val -is [long] -or $val -is [int]) -and [int]$val -eq $want[1])
+        $res[$n] = [ordered]@{ metadata = $meta }
+        $want = $(if ($n -in $Personal) { 403 } else { 200 })
+        $ok = (($meta -is [long] -or $meta -is [int]) -and [int]$meta -eq $want)
         if (-not $ok) { $good = $false }
-        Say "  $n -> metadata $meta, value-path $val (expected $(if ($n -in $Personal) { '403 / 403 refused' } else { '200 / 404 allowed' })) $(if ($ok) { 'ok' } else { 'NOT AS EXPECTED' })"
+        Say "  $n -> metadata $meta (expected $(if ($n -in $Personal) { '403 refused' } else { '200 allowed' })) $(if ($ok) { 'ok' } else { 'NOT AS EXPECTED' })"
     }
 }
 # re-verify the workload and role state after the check (the evidence must belong to the same unchanged configuration)
@@ -421,10 +418,13 @@ $after = ((-not (JobProblem $j2 $expect2)) -and ($j2.properties.template | Conve
           -and (RoleSig @(RolesFor $Principal)) -ceq (ExpectSig @($Pairs | ForEach-Object { $_.team }) $Principal))
 Say "collector job and role assignments unchanged after the check = $after"
 $isolated = ($good -and $after)
-$receipt.evidence = "role assignments (direct, inherited, groups) exactly the two team grants before and after; Key Vault refused the metadata list and the get-secret authorization check on each personal secret and permitted both on the team secrets"
+$receipt.evidence = [ordered]@{
+    primary = 'role assignments (direct, inherited and via groups) are exactly the two team grants, before and after the check'
+    corroboration = 'Key Vault refused the collector identity a metadata-only version list on each personal secret and permitted it on the team secrets'
+    notProven = 'no secret-value read was attempted on any personal secret (by design)' }
 $receipt.results = $res; $receipt.execution = $exName; $receipt.status = $status; $receipt.isolated = $isolated
 $rs = Save-Receipt $(if ($isolated) { 'PASS' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
-if ($isolated) { Say "RESULT: PASS - Key Vault refuses the collector on all three personal secrets (metadata and value path) and allows it on the two team secrets. Tell Claude 'done'." }
+if ($isolated) { Say "RESULT: PASS - the collector holds no grant on your personal secrets, and Key Vault refuses it there (metadata) while allowing the team secrets. Tell Claude 'done'." }
 else { Say "RESULT: CHECK - isolation not proven (see the lines above; nothing was changed). Tell Claude 'done'." }
 } catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: STOPPED (nothing changed). Tell Claude 'done'."; exit 2 }
