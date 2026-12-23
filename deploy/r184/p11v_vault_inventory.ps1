@@ -1,0 +1,94 @@
+<#
+R184 P11v - READ-ONLY inventory of the production Key Vault and who uses it. Changes nothing. Never reads a secret value.
+Why (12-23): the team read keys were added on Dec 19 as new versions of fal-billing-read / fal-requests-read, which also hold
+Scott's personal keys as older versions. Before separating them (P11k) we need the facts:
+  1. vault network/RBAC state;
+  2. every secret's CURRENT version id, created/updated, expiry, enabled (management plane; values are never returned);
+  3. every role assignment at the vault, each secret, and every scope above the vault (who can read what), with names;
+  4. every Container App and Container Apps job in the subscription that names a vault, a secret version or a secret name in
+     its settings: app/job name, setting NAME and VALUE (version ids and names only; the script refuses to print any setting
+     whose name looks like a key and never prints secretRef values).
+(Older versions are not listed: listing versions needs the data plane, which stays private. P11k lists them inside its window.)
+Writes r184-p11v-inventory-<utc>.json (+ .sha256) and a log. Run:  pwsh -ExecutionPolicy Bypass -File .\p11v_vault_inventory.ps1
+#>
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rg = 'rg-video-render-prod-foundation'; $Vault = 'kv-vr-prod-41fbffdc'
+$VaultId = "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.KeyVault/vaults/$Vault"
+$Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+$Log = Join-Path (Get-Location) "r184-p11v-log-$Stamp.txt"
+$InvPath = Join-Path (Get-Location) "r184-p11v-inventory-$Stamp.json"
+function Say($m) { $line = "[{0:u}] {1}" -f (Get-Date).ToUniversalTime(), $m; Write-Host $line; Add-Content -LiteralPath $Log -Value $line -Encoding utf8 }
+function Az-Json([string[]]$A) {
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
+          $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
+    finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { throw "az $($A[0..([Math]::Min(3,$A.Count-1))] -join ' ') failed: $err" }
+    $t = ($out | Out-String).Trim(); if (-not $t) { return $null }; return ($t | ConvertFrom-Json)
+}
+function Iso($unix) { if ($null -eq $unix) { return $null }; return [DateTimeOffset]::FromUnixTimeSeconds([long]$unix).UtcDateTime.ToString('o') }
+$SafeName = '^(STUDIO_FAL_[A-Z_]*(SECRET_VERSION|SECRET_NAME|VAULT_NAME|CLIENT_ID)|AZURE_CLIENT_ID|LEDGER_LANE|LEDGER_ACCOUNT_FP)$'
+$KeyLike = 'KEY|TOKEN|PASSWORD|CONNECTION'
+
+try {
+Say "== P11v vault inventory (read-only). Log: $Log =="
+if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { throw 'cannot read the Video Render subscription' }
+$inv = [ordered]@{ step = 'p11v-vault-inventory'; utc = $Stamp; readOnly = $true }
+
+$v = Az-Json @('keyvault', 'show', '-n', $Vault, '-g', $Rg, '--subscription', $SubId, '--query',
+    '{public:properties.publicNetworkAccess,default:properties.networkAcls.defaultAction,ips:properties.networkAcls.ipRules[].value,rbac:properties.enableRbacAuthorization,softDelete:properties.enableSoftDelete,purgeProtection:properties.enablePurgeProtection}')
+$inv.vault = $v
+Say "vault: public=$($v.public) default=$($v.default) ipRules=$(@($v.ips | Where-Object { $_ }).Count) rbac=$($v.rbac) softDelete=$($v.softDelete) purgeProtection=$($v.purgeProtection)"
+
+$secrets = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$VaultId/secrets?api-version=2023-07-01")
+$list = @()
+foreach ($s in @($secrets.value | Where-Object { $_ })) {
+    $attr = $s.properties.attributes
+    $ver = ([string]$s.properties.secretUriWithVersion -split '/')[-1]
+    $row = [ordered]@{ name = $s.name; currentVersion = $ver; enabled = $attr.enabled; created = (Iso $attr.created); updated = (Iso $attr.updated)
+                       expires = (Iso $(if ($attr.PSObject.Properties['exp']) { $attr.exp } else { $null })) }
+    $list += $row
+    Say "secret $($row.name): current $ver enabled=$($row.enabled) created $($row.created) updated $($row.updated) expires $($row.expires)"
+}
+$inv.secrets = $list
+
+$scopes = @("/subscriptions/$SubId", "/subscriptions/$SubId/resourceGroups/$Rg", $VaultId) + @($list | ForEach-Object { "$VaultId/secrets/$($_.name)" })
+$assign = @()
+foreach ($sc in $scopes) {
+    $r = @(Az-Json @('role', 'assignment', 'list', '--scope', $sc, '--subscription', $SubId, '--query',
+        "[?scope=='$sc'].{scope:scope,role:roleDefinitionName,principalId:principalId,principalType:principalType,principalName:principalName}") | Where-Object { $_ })
+    foreach ($x in $r) {
+        if ($x.role -match 'Key Vault|Owner|Contributor|User Access Administrator') {
+            $assign += $x
+            Say "role $($x.role) @ $(($x.scope -replace [regex]::Escape($VaultId), '<vault>')) -> $($x.principalType) $($x.principalName) ($($x.principalId))"
+        }
+    }
+}
+$inv.roleAssignments = $assign
+
+$users = @()
+foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
+    foreach ($res in @(Az-Json @('resource', 'list', '--subscription', $SubId, '--resource-type', $type, '--query', '[].id') | Where-Object { $_ })) {
+        $obj = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$res`?api-version=2024-03-01")
+        $hits = [ordered]@{}
+        foreach ($c in @($obj.properties.template.containers | Where-Object { $_ })) {
+            foreach ($e in @($c.env | Where-Object { $_ })) {
+                if ($e.name -match $SafeName -and $e.name -notmatch $KeyLike -and $e.PSObject.Properties['value']) { $hits["$($c.name)/$($e.name)"] = [string]$e.value }
+                elseif ($e.name -match 'SECRET|VAULT' -and $e.name -notmatch $KeyLike) { $hits["$($c.name)/$($e.name)"] = '(not printed)' }
+            }
+        }
+        if ($hits.Count) {
+            $users += [ordered]@{ resource = $res; kind = $type; settings = $hits }
+            Say "$type $(($res -split '/')[-1]) (rg $(($res -split '/')[4])):"
+            foreach ($k in $hits.Keys) { Say "    $k = $($hits[$k])" }
+        }
+    }
+}
+$inv.vaultUsers = $users
+$inv | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $InvPath -Encoding utf8NoBOM
+$h = (Get-FileHash -LiteralPath $InvPath -Algorithm SHA256).Hash.ToLower()
+"$h  $(Split-Path $InvPath -Leaf)" | Set-Content -LiteralPath "$InvPath.sha256" -Encoding ascii
+Say "inventory $(Split-Path $InvPath -Leaf) sha256=$h"
+Say "RESULT: DONE (nothing was changed). Tell Claude 'done'."
+} catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: STOPPED (nothing was changed). Tell Claude 'done'."; exit 2 }
