@@ -246,7 +246,7 @@ $tplA = Copy-Deep $after.properties.template; $tplB = Copy-Deep $jobObj.properti
 $tplA.containers[0].image = 'x'; $tplB.containers[0].image = 'x'
 foreach ($t in @($tplA, $tplB)) { foreach ($e in @($t.containers[0].env | Where-Object { $_.name -eq 'LEDGER_DEPLOYMENT_IMAGE_DIGEST' })) { $e.value = 'x' } }
 $digestOk = ((EnvVal (EnvMap $after.properties.template.containers[0].env) 'LEDGER_DEPLOYMENT_IMAGE_DIGEST') -ceq $laneDigest)
-$onlyImage = ((Snap $tplA) -ceq (Snap $tplB)) -and ((Snap $after.properties.configuration) -ceq (Snap $jobObj.properties.configuration))
+$onlyImage = ((Snap $tplA) -ceq (Snap $tplB)) -and ((Snap $after.properties.configuration) -ceq (Snap $jobObj.properties.configuration)) -and ((Snap $after.identity) -ceq (Snap $jobObj.identity))   # review: identity too
 Say "$Job provisioning=$($after.properties.provisioningState); image ok=$($after.properties.template.containers[0].image -eq $NewImage); only the image and digest setting changed=$onlyImage; digest ok=$digestOk; trigger=$($after.properties.configuration.triggerType)"
 if ($after.properties.provisioningState -ne 'Succeeded' -or $after.properties.template.containers[0].image -ne $NewImage -or -not $onlyImage `
     -or -not $digestOk -or $after.properties.configuration.triggerType -ne 'Manual') { Stop-Here "job read-back differs. Roll back: $rb" }
@@ -278,7 +278,12 @@ for ($i = 1; $i -le 4 -and -not $line; $i++) {
 Say "check $exName status=$status"
 if ($line) { Say "    $($line.Trim())" }
 $pc = $null; if ($line) { try { $pc = ($line.Trim() -replace '^.*?R184P11JCHECK\s+', '') | ConvertFrom-Json } catch { $pc = $null } }
-$ok = ($status -eq 'Succeeded' -and $pc -and $pc.PSObject.Properties['pass'] -and $pc.pass -eq $true)
+function Prop($o, $n) { if ($o -and $o.PSObject.Properties[$n]) { return $o.$n }; return $null }
+# review H: every expected value is required, not just printed
+$ok = ($status -eq 'Succeeded' -and $pc -and (Prop $pc 'pass') -is [bool] -and (Prop $pc 'pass') -eq $true `
+       -and (Prop $pc 'job') -ceq 'lane' -and (Prop $pc 'renderNameSetting') -ceq 'team-fal-render' `
+       -and (Prop $pc 'deploymentDigest') -ceq $laneDigest -and (@(Prop $pc 'roles') -join ',') -ceq 'Ledger.DispatchLong' `
+       -and (Prop $pc 'writer') -ceq 'protocol and inventory ok')
 $receipt.check = [ordered]@{ execution = $exName; status = $status; line = $(if ($line) { $line.Trim() }); ok = $ok }
 $rs = Save-Receipt $(if ($ok) { 'PASS' } else { 'CHECK' })
 Say "receipt r184-p11j-receipt-$Stamp.json sha256=$rs"

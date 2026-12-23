@@ -1,5 +1,8 @@
 <#
 R184 P11d - TEAM RENDER KEY into the vault (new secret team-fal-render; fal-render is Scott's personal key and is never touched), lane-only read grant, version pin. KEEPS THE PAUSE (it touches a key).
+Rev 6 (review of rev 5): the P11j receipt must be the exact step, commit 82bb700, matching digests and check evidence;
+group-derived role assignments (transitive Graph getMemberGroups) count as vault access, unreadable = stop; team-fal-render
+re-checked absent right after OPEN.
 Rev 5 (12-22 live: fal-render already holds Scott's personal key): new secret team-fal-render only (must not exist yet);
 lane must be on the P11j image (from its PASS receipt); sets STUDIO_FAL_RENDER_SECRET_NAME=team-fal-render with the version.
 Rev 4 (review of e641ce9): only a resource-group-scope lock may be removed/recreated; full lock signature re-compared
@@ -58,7 +61,16 @@ foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11j-r
     if (-not (Test-Path -LiteralPath $sf)) { continue }
     if ((Get-FileHash -LiteralPath $rf.FullName -Algorithm SHA256).Hash.ToLower() -ne ((Get-Content -LiteralPath $sf -Raw).Trim() -split '\s+')[0]) { continue }
     $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json
-    if ($rj.result -eq 'PASS' -and [string]$rj.newImage -match '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$') { $LaneImage = [string]$rj.newImage; break }
+    # review H: the exact P11j step, approved source, matching job/check digests and the check evidence - not just PASS
+    $img = [string]$rj.newImage; $dg = $(if ($img -match '@(sha256:[0-9a-f]{64})$') { $Matches[1] } else { '' })
+    $chk = $(if ($rj.PSObject.Properties['check']) { $rj.check } else { $null })
+    $line = $(if ($chk -and $chk.PSObject.Properties['line']) { [string]$chk.line } else { '' })
+    if ($rj.step -ceq 'p11j-lane-render-name' -and $rj.commit -ceq '82bb70058f49322ce90983fcca5a654af66825bc' -and $rj.result -ceq 'PASS' `
+        -and $img -match '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$' `
+        -and $rj.job.image -ceq $img -and $rj.job.deploymentDigest -ceq $dg -and $rj.job.trigger -ceq 'Manual' `
+        -and $chk.ok -eq $true -and $chk.status -ceq 'Succeeded' -and $line -match '"renderNameSetting": "team-fal-render"' `
+        -and $line -match ('"deploymentDigest": "' + [regex]::Escape($dg) + '"') -and $line -match '"roles": \["Ledger\.DispatchLong"\]') {
+        $LaneImage = $img; break }
 }
 $LaneDigest = $(if ($LaneImage) { ($LaneImage -split '@')[1] } else { '' })
 $LanePins = [ordered]@{
@@ -112,8 +124,19 @@ function VaultRelated($scope) {
     return ($s -eq '/' -or $v -eq $s -or $v.StartsWith("$s/") -or $s.StartsWith("$v/"))
 }
 function RolesFor($principal) {
+    # direct and ancestor-scope assignments of the principal, plus those of EVERY group it belongs to (transitively).
+    # Review H: fails closed - an unreadable membership or role list throws, and the caller treats that as access.
     $all = @(Az-Json @('role', 'assignment', 'list', '--assignee', $principal, '--all', '--include-inherited', '--query',
         '[].{id:id,name:name,scope:scope,role:roleDefinitionName}') | Where-Object { $_ })
+    $groups = Az-Json @('rest', '--method', 'post', '--url', "https://graph.microsoft.com/v1.0/servicePrincipals/$principal/getMemberGroups",
+                        '--headers', 'Content-Type=application/json', '--body', '{"securityEnabledOnly":false}')
+    if ($null -eq $groups -or -not $groups.PSObject.Properties['value']) { throw 'could not read the identity''s group memberships' }
+    foreach ($g in @($groups.value | Where-Object { $_ })) {
+        $all += @(Az-Json @('role', 'assignment', 'list', '--assignee', [string]$g, '--all', '--include-inherited', '--query',
+            '[].{id:id,name:name,scope:scope,role:roleDefinitionName}') | Where-Object { $_ } |
+            ForEach-Object { $_ | Add-Member -NotePropertyName viaGroup -NotePropertyValue ([string]$g) -PassThru })
+    }
+    $script:LaneGroups = @($groups.value | Where-Object { $_ })
     return @($all | Where-Object { VaultRelated $_.scope })
 }
 function OfficerCount { return @(Az-Json @('role', 'assignment', 'list', '--scope', $VaultId, '--assignee', $OwnerOid, '--role', 'Key Vault Secrets Officer', '--query', '[].id') | Where-Object { $_ }).Count }
@@ -172,7 +195,7 @@ Say "$Lane approved workload verified (Manual, P11j image $($LaneDigest.Substrin
 $fl = @(InFlight $Lane)
 if ($fl.Count) { Stop-Here "a lane execution is in flight ($($fl[0].name) $($fl[0].status))" }
 $r0 = @(RolesFor $LanePrincipal)
-Say "lane roles at, above or below the vault: $($r0.Count)"
+Say "lane roles at, above or below the vault (direct, inherited and via $(@($script:LaneGroups).Count) groups): $($r0.Count)"
 if ($r0.Count) { Stop-Here "the lane identity already has vault access ($(@($r0 | ForEach-Object { "$($_.role)@$($_.scope)" }) -join '; '))" }
 foreach ($jn in $OtherJobs) { if (EnvVal (JobGet $jn).properties.template.containers[0].env $Setting) { Stop-Here "$jn has a render-key version" } }
 Say 'other jobs: no render-key version'
@@ -199,6 +222,7 @@ try {
     # H2: re-check right before opening: vault, Officer, lane unchanged
     if (-not (IsClosed (VaultState))) { throw 'the vault changed since phase 1' }
     if ((OfficerCount) -ne 0) { throw 'an Officer assignment appeared since phase 1' }
+    if (SecretMeta) { throw "secret $Secret appeared since phase 1" }
     if ((LaneSnap (JobGet $Lane)) -cne $snapLane) { throw 'the lane job changed since phase 1' }
     $myIp = (Invoke-RestMethod -Uri 'https://api.ipify.org' -TimeoutSec 15).Trim()
     if ($myIp -notmatch '^\d{1,3}(\.\d{1,3}){3}$') { $myIp = $null; throw "could not read this PC's public IPv4" }
