@@ -2003,7 +2003,29 @@ class Ledger:
             o = self._recon_gen(acct, g, first=first, max_age=ATTEST_EVIDENCE_MAX_AGE)
             if first and o.get("balanceNano") != attested.get("balanceNano"):
                 raise LedgerRefused("evidence_incomplete")
-        # review H1: the latest generation always passes the full fresh (2-minute) check, attested or not
+        # rev 3 H1: the latest generation must be a COMPLETED run of the current collector claim (its tick row is
+        # the run's last row), the same gate as the fence release: a newer failed or unfinished run holds
+        epoch = int(acct.get("collectorEpoch", 0))
+        t = self._get(f"ev:tick:d-{epoch}-g{last}")
+        if (t is None or t.get("claim") != str(acct.get("collectorClaim", "0")) or t.get("tagsRead") is not True
+                or t.get("accountFp") != self.account or t.get("env") != self.env or not t.get("committedAt")):
+            raise LedgerRefused("evidence_incomplete")
+        # rev 3 H2: a request or bill EVER reported since the baseline stays a blocker until it is bound to an
+        # item; it is never erased by a later reading that no longer shows it (first activation: none at all)
+        seen = set()
+        for r in self._rows("ev:recon:"):
+            if r.get("windowStart") != acct.get("baselineAt") or r.get("accountFp") != self.account:
+                continue
+            try:
+                ids = json.loads(r["requestIds"]) + json.loads(r["billedIds"])
+            except (ValueError, TypeError, KeyError):
+                raise LedgerRefused("evidence_incomplete") from None
+            if not all(type(x) is str and UUID_RE.fullmatch(x) for x in ids):
+                raise LedgerRefused("evidence_incomplete")
+            seen.update(ids)
+        if (first and seen) or any((self._get("reqbind:" + x) or {}).get("item") is None for x in seen):
+            raise LedgerRefused("evidence_incomplete")
+        # rev 2 H1: the latest generation always passes the full fresh (2-minute) check, attested or not
         return self._recon_gen(acct, last, first=first, max_age=timedelta(minutes=2))
 
     def _recon_gen(self, acct, obs_gen, *, first, max_age):

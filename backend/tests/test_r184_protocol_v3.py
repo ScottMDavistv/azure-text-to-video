@@ -166,7 +166,15 @@ class V3World(base.World):
                                       key_id_fp=policy_key or key, effective=effective or self.effective())
 
     def recon_for_current(self):
-        return self.recon()
+        out = self.recon()
+        self.end_tick()
+        return out
+
+    def end_tick(self):
+        """R184.ATT-WINDOW rev 3: the collector run's last row, for the current generation."""
+        return self.publish({"kind": "tick", "key": f"d-{self.epoch}-g{self.gen}", "epoch": self.epoch, "gen": self.gen,
+                             "tagsRead": True, "tagWindowStart": (self.clock() - timedelta(days=30)).isoformat(),
+                             "tagWindowEnd": self.clock().isoformat(), "accountFp": ACCOUNT, "env": ENV})
 
     def current_balance(self):
         return self.balance
@@ -472,7 +480,7 @@ def test_revoke_then_replace_only_when_idle_after_a_completed_shot(w):
     assert code(e) in ("stopped", "item_not_admitted", "activation_revoked")
     ch = w.challenge("replace")
     bound = [w.row(k)["requestId"] for (pk, k) in list(w.table.rows) if k.startswith("bind:item:")]
-    w.recon_for_current = lambda: w.recon(request_ids=bound, billed_ids=bound)   # all bound: matched
+    w.recon_for_current = lambda: (w.recon(request_ids=bound, billed_ids=bound), w.end_tick())   # all bound
     w.attest(ch, key=H("n"))
     res = w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]],
                   w.activation_values(ch, replaces=act["RowKey"]), challenge_id=ch["challengeId"],
@@ -949,8 +957,10 @@ def _record(w, ch, values):
 def _ticks(w, n, balance=None):
     for _ in range(n):
         w.clock.step(minutes=1)
+        w.ledger.collector_claim(w.collector, expected=w.claim)
         w.observe(w.current_balance() if balance is None else balance)
         w.recon()
+        w.end_tick()
 
 
 def test_activation_commits_after_later_collector_ticks_with_nothing_changed():
@@ -1071,4 +1081,36 @@ def test_activation_refused_when_a_later_generation_has_no_reconciliation():
     _ticks(w, 1)
     with pytest.raises(LedgerRefused) as e:
         _record(w, ch, values)
+    assert code(e) == "evidence_incomplete"
+
+
+def test_activation_refused_while_the_latest_collector_run_is_unfinished():
+    w = V3World(activate=False)
+    ch, values = _attested_activation(w)
+    w.clock.step(minutes=1)
+    w.ledger.collector_claim(w.collector, expected=w.claim)
+    w.observe(w.current_balance())
+    w.recon()                                          # no tick row yet: the run has not finished
+    with pytest.raises(LedgerRefused) as e:
+        _record(w, ch, values)
+    assert code(e) == "evidence_incomplete"
+    w.end_tick()
+    assert _record(w, ch, values)["activationId"].startswith("activation:")
+
+
+def test_a_new_attestation_does_not_erase_an_earlier_unbound_request(w):
+    w.stop()
+    ch = w.challenge("reverify")
+    w.clock.step(minutes=1)
+    w.observe(w.current_balance())
+    w.recon(request_ids=[str(uuid.uuid4())])           # seen once, later gone from the feed
+    w.end_tick()
+    _ticks(w, 2)
+    w.attest(ch, effective=json.loads(w.ledger._activation(w.acct())["effective"]))   # a fresh, clean attestation
+    acct = w.acct()
+    values = {"stopVersion": int(acct["stopVersion"]), "activationId": w.ledger._activation(acct)["RowKey"],
+              "challengeId": ch["challengeId"],
+              "evidenceDigest": w.ledger.challenge_snapshot(acct, ch["challengeId"])["evidenceDigest"]}
+    with pytest.raises(LedgerRefused) as e:
+        w.owner("resume", "resume", ["account"], values, challenge_id=ch["challengeId"])
     assert code(e) == "evidence_incomplete"
