@@ -1,5 +1,7 @@
 <#
 R184 P11d - RENDER KEY into the vault, lane-only read grant, version pin. KEEPS THE PAUSE (it touches a key).
+Rev 3 (review of af41f5d): lock restoration owned before the delete and the whole lock set compared at the end; RBAC mode in
+every closed-state proof; writer URL, audience and environment pinned on the lane.
 Rev 2 (ChatGPT review of 221651c, 4 Highs): cleanup owned from before the first change and every step attempted on its own;
 exact pre-chosen Officer assignment ID and exact IP rule; Scott's approved object ID pinned; vault and Officer re-checked right
 before opening; the exact approved lane workload pinned (image, command, identity, ledger settings) with no other execution in
@@ -50,7 +52,9 @@ $LanePins = [ordered]@{
     AZURE_CLIENT_ID = $LaneClient; STUDIO_FAL_RENDER_CLIENT_ID = $LaneClient; STUDIO_FAL_VAULT_NAME = $Vault
     LEDGER_LANE = 'long-video'; LEDGER_ACCOUNT_FP = 'fal-e4485d481c5bbf538b79d0fa'
     LEDGER_INVENTORY_DIGEST = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
-    LEDGER_DEPLOYMENT_IMAGE_DIGEST = 'sha256:ca8ed7b55e76583a07a94c0105d5ca7398296d5b4670f78186bc480d58d9b39c' }
+    LEDGER_DEPLOYMENT_IMAGE_DIGEST = 'sha256:ca8ed7b55e76583a07a94c0105d5ca7398296d5b4670f78186bc480d58d9b39c'
+    LEDGER_WRITER_URL = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
+    LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod' }
 $OtherJobs = @('job-r184-collector', 'job-r184-settlement', 'job-r184-adopter')
 $Setting = 'STUDIO_FAL_RENDER_SECRET_VERSION'; $MaxDays = 31; $ArmApi = '2024-03-01'
 $Terminal = @('Succeeded', 'Failed', 'Stopped', 'Degraded')
@@ -72,7 +76,7 @@ function Az-Json([string[]]$A, [switch]$AllowFail) {
 function Failed($r) { return ($null -ne $r -and $r.PSObject.Properties.Name -contains 'failed') }
 function VaultState { return (Az-Json @('keyvault', 'show', '-n', $Vault, '-g', $Rg, '--query',
     '{public:properties.publicNetworkAccess,default:properties.networkAcls.defaultAction,bypass:properties.networkAcls.bypass,ips:properties.networkAcls.ipRules[].value,rbac:properties.enableRbacAuthorization}')) }
-function IsClosed($s) { return ($null -ne $s -and $s.public -eq 'Disabled' -and $s.default -eq 'Deny' -and $s.bypass -eq 'None' -and @($s.ips | Where-Object { $_ }).Count -eq 0) }
+function IsClosed($s) { return ($null -ne $s -and $s.public -eq 'Disabled' -and $s.default -eq 'Deny' -and $s.bypass -eq 'None' -and $s.rbac -eq $true -and @($s.ips | Where-Object { $_ }).Count -eq 0) }
 function SecretMeta {
     # Management plane: works while the vault is private and never returns a value.
     $v = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$SecretScope`?api-version=2023-07-01", '--query',
@@ -119,6 +123,8 @@ function LaneSnap($lj, [switch]$WithoutSetting) {
     if ($WithoutSetting) { $p.template.containers[0].env = @($p.template.containers[0].env | Where-Object { $_.name -ne $Setting }) }
     return ($p | ConvertTo-Json -Depth 40 -Compress)
 }
+function LockSet { return @(Az-Json @('lock', 'list', '-g', $Rg, '--query', '[].{id:id,name:name,level:level,notes:notes}') | Where-Object { $_ }) }
+function LockSig($set) { return (@($set | Sort-Object id | ForEach-Object { "$(Lower $_.id)|$($_.level)|$($_.notes)" }) -join ';') }
 function Save-Receipt($result) {
     $receipt.result = $result
     $receipt | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $Rp -Encoding utf8NoBOM
@@ -136,7 +142,7 @@ $me = Az-Json @('ad', 'signed-in-user', 'show', '--query', '{id:id,upn:userPrinc
 if ($me.id -ne $OwnerOid -or (Lower $me.upn) -ne $OwnerUpn) { Stop-Here "signed in as $($me.upn), not the approved owner" }
 $s0 = VaultState
 Say "vault: public=$($s0.public) default=$($s0.default) bypass=$($s0.bypass) ipRules=$(@($s0.ips | Where-Object { $_ }).Count) rbac=$($s0.rbac)"
-if (-not (IsClosed $s0) -or $s0.rbac -ne $true) { Stop-Here 'the vault is not private in RBAC mode with no IP rules' }
+if (-not (IsClosed $s0)) { Stop-Here 'the vault is not private in RBAC mode with no IP rules' }
 if ((OfficerCount) -ne 0) { Stop-Here 'Scott already has a Key Vault Secrets Officer assignment on the vault' }
 $m0 = SecretMeta
 $v0 = $(if ($m0) { ([string]$m0.uri -split '/')[-1] } else { $null })
@@ -155,7 +161,7 @@ Say "lane roles at, above or below the vault: $($r0.Count)"
 if ($r0.Count) { Stop-Here "the lane identity already has vault access ($(@($r0 | ForEach-Object { "$($_.role)@$($_.scope)" }) -join '; '))" }
 foreach ($jn in $OtherJobs) { if (EnvVal (JobGet $jn).properties.template.containers[0].env $Setting) { Stop-Here "$jn has a render-key version" } }
 Say 'other jobs: no render-key version'
-$locks0 = @(Az-Json @('lock', 'list', '-g', $Rg, '--query', '[].{id:id,name:name,level:level,notes:notes}') | Where-Object { $_ })
+$locks0 = @(LockSet)
 if ($locks0.Count -gt 1) { Stop-Here "unexpected locks on $Rg ($($locks0.Count))" }
 $receipt.before = [ordered]@{ vault = $s0; secretVersion = $v0; lanePrincipal = $LanePrincipal; laneRoles = $r0; locks = $locks0 }
 if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
@@ -171,7 +177,7 @@ if (-not $accepted) { Stop-Here 'not opened' }
 $openedAt = (Get-Date).ToUniversalTime()
 $AssignName = [guid]::NewGuid().ToString()
 $OfficerId = "$VaultId/providers/Microsoft.Authorization/roleAssignments/$AssignName"
-$myIp = $null; $grantAttempted = $false; $errorText = $null; $cleanup = [ordered]@{}; $lockLog = $null
+$myIp = $null; $grantAttempted = $false; $errorText = $null; $cleanup = [ordered]@{}; $script:lockRestoreNeeded = $false
 try {
     # H2: re-check right before opening: vault, Officer, lane unchanged
     if (-not (IsClosed (VaultState))) { throw 'the vault changed since phase 1' }
@@ -218,17 +224,27 @@ try {
                 if (-not (Failed $del)) { $cleanup.officer = 'removed' }
                 elseif ($locks0.Count -eq 1) {
                     $lk = $locks0[0]
-                    $now = @(Az-Json @('lock', 'list', '-g', $Rg, '--query', '[].{id:id,name:name,level:level,notes:notes}') | Where-Object { $_ })
+                    $now = @(LockSet)
                     if ($now.Count -ne 1 -or $now[0].id -ne $lk.id) { throw 'the resource-group lock is not the one recorded in phase 1' }
-                    Az-Json @('lock', 'delete', '--ids', $lk.id) | Out-Null
-                    try { Az-Json @('role', 'assignment', 'delete', '--ids', $OfficerId) | Out-Null; $cleanup.officer = 'removed (lock window)' }
+                    $restoreCmd = "az lock create -g $Rg -n $($lk.name) --lock-type $($lk.level)"
+                    if ($lk.notes) { $restoreCmd += ' --notes "' + [string]$lk.notes + '"' }
+                    $receipt.rollback += @($restoreCmd)
+                    $script:lockRestoreNeeded = $true                       # H1 rev 2: owned before the delete is attempted
+                    $null = Save-Receipt 'IN_PROGRESS (lock window)'
+                    try {
+                        Az-Json @('lock', 'delete', '--ids', $lk.id) -AllowFail | Out-Null
+                        Az-Json @('role', 'assignment', 'delete', '--ids', $OfficerId) | Out-Null
+                        $cleanup.officer = 'removed (lock window)'
+                    } catch { $cleanup.officer = "FAILED in lock window: $($_.Exception.Message)" }
                     finally {
-                        $a = @('lock', 'create', '-g', $Rg, '-n', $lk.name, '--lock-type', $lk.level)
-                        if ($lk.notes) { $a += @('--notes', $lk.notes) }
-                        Az-Json $a | Out-Null
-                        $back = @(Az-Json @('lock', 'list', '-g', $Rg, '--query', '[].{id:id,name:name,level:level,notes:notes}') | Where-Object { $_ })
-                        $lockLog = [ordered]@{ before = $lk; after = $back
-                                               restoredSame = ($back.Count -eq 1 -and $back[0].id -eq $lk.id -and $back[0].level -eq $lk.level -and $back[0].notes -eq $lk.notes) }
+                        try {
+                            if (@(LockSet | Where-Object { $_.id -eq $lk.id }).Count -eq 0) {
+                                $a = @('lock', 'create', '-g', $Rg, '-n', $lk.name, '--lock-type', $lk.level)
+                                if ($lk.notes) { $a += @('--notes', $lk.notes) }
+                                Az-Json $a | Out-Null
+                            }
+                            $cleanup.lock = 'restore attempted'
+                        } catch { $cleanup.lock = "RESTORE FAILED: $($_.Exception.Message)" }
                     }
                 } else { $cleanup.officer = "FAILED: $(([string]$del.error).Trim().Split("`n")[0])" }
             }
@@ -239,9 +255,10 @@ try {
 $s1 = VaultState
 $closed = IsClosed $s1
 $officerGone = (@(Az-Json @('role', 'assignment', 'list', '--scope', $VaultId, '--query', "[?name=='$AssignName'].id") | Where-Object { $_ }).Count -eq 0)
-$lockOk = ($null -eq $lockLog -or $lockLog.restoredSame)
+$locksNow = @(LockSet)
+$lockOk = ((LockSig $locksNow) -ceq (LockSig $locks0))                     # H1 rev 2: always, whole lock set
 Say "vault: public=$($s1.public) default=$($s1.default) bypass=$($s1.bypass) ipRules=$(@($s1.ips | Where-Object { $_ }).Count); this run's Officer gone=$officerGone; lock ok=$lockOk"
-$receipt.cleanup = $cleanup; $receipt.vault = $s1; $receipt.officerGone = $officerGone; $receipt.lockWindow = $lockLog
+$receipt.cleanup = $cleanup; $receipt.vault = $s1; $receipt.officerGone = $officerGone; $receipt.locks = [ordered]@{ before = $locks0; after = $locksNow; same = $lockOk; windowUsed = $script:lockRestoreNeeded }
 $null = Save-Receipt 'IN_PROGRESS (window closed)'
 
 # ------------------------------------------------------------------ grant + pin (only on a closed vault with this run's grant gone)
@@ -266,6 +283,8 @@ if ($closed -and $officerGone -and $lockOk -and -not $errorText) {
         if ((LaneSnap $lj2) -cne $snapLane) { throw 'the lane job changed since phase 1' }
         if (@(InFlight $Lane).Count) { throw 'a lane execution is in flight' }
         if (@(RolesFor $LanePrincipal).Count) { throw 'the lane identity gained vault access since phase 1' }
+        if (-not (IsClosed (VaultState))) { throw 'the vault is not private in RBAC mode right before the grant' }
+        if ((LockSig (LockSet)) -cne (LockSig $locks0)) { throw 'the lock set changed' }
         $receipt.rollback += @("az role assignment delete --assignee $LanePrincipal --role 'Key Vault Secrets User' --scope $SecretScope",
                                "az containerapp job update -g $Rt -n $Lane --remove-env-vars $Setting",
                                "disable version $ver of $Secret in the portal and revoke the key in Fal")
