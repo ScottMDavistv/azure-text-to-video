@@ -1013,7 +1013,7 @@ def test_activation_refused_when_a_later_generation_failed():
     assert code(e) == "evidence_incomplete"
 
 
-def test_resume_accepts_later_ticks_but_still_checks_the_latest_reconciliation(w):
+def test_resume_refuses_a_request_seen_in_any_later_generation_even_if_a_later_one_is_clean(w):
     w.stop()
     ch = w.challenge("reverify")
     w.attest(ch)
@@ -1029,6 +1029,46 @@ def test_resume_accepts_later_ticks_but_still_checks_the_latest_reconciliation(w
     assert code(e) == "evidence_incomplete"
     w.clock.step(minutes=1)
     w.observe(w.current_balance())
-    w.recon()
+    w.recon()                                           # a later clean reading does not erase the earlier signal
+    with pytest.raises(LedgerRefused) as e:
+        w.owner("resume", "resume", ["account"], values, challenge_id=ch["challengeId"])
+    assert code(e) == "evidence_incomplete"
+
+
+def test_resume_commits_after_later_clean_ticks(w):
+    w.stop()
+    ch = w.challenge("reverify")
+    w.attest(ch)
+    acct = w.acct()
+    values = {"stopVersion": int(acct["stopVersion"]), "activationId": w.ledger._activation(acct)["RowKey"],
+              "challengeId": ch["challengeId"],
+              "evidenceDigest": w.ledger.challenge_snapshot(acct, ch["challengeId"])["evidenceDigest"]}
+    _ticks(w, 3)
     w.owner("resume", "resume", ["account"], values, challenge_id=ch["challengeId"])
     assert w.acct()["dispatchStopped"] is False
+
+
+def test_activation_refused_when_the_attested_latest_reconciliation_is_stale():
+    w = V3World(activate=False)
+    ch = w.challenge("activate")
+    w.ledger.attest_render(w.lane, challenge_id=ch["challengeId"], nonce=ch["nonce"], key_id_fp=H("r"),
+                           vault_version="v1", deployment=DEPLOY)
+    w.observe(20)
+    w.recon(end=w.clock() - timedelta(minutes=5))      # fresh reading, reconciliation window ended 5 min ago
+    w.ledger.attest_key_policy(w.collector, challenge_id=ch["challengeId"], nonce=ch["nonce"], found=True,
+                               key_list_digest=H("l"), obs_gen=w.gen, team_fp=ACCOUNT, key_id_fp=H("r"),
+                               effective=w.effective())
+    with pytest.raises(LedgerRefused) as e:
+        _record(w, ch, w.activation_values(ch))
+    assert code(e) == "evidence_incomplete"
+
+
+def test_activation_refused_when_a_later_generation_has_no_reconciliation():
+    w = V3World(activate=False)
+    ch, values = _attested_activation(w)
+    w.clock.step(minutes=1)
+    w.observe(w.current_balance())                     # no reconciliation row for this generation
+    _ticks(w, 1)
+    with pytest.raises(LedgerRefused) as e:
+        _record(w, ch, values)
+    assert code(e) == "evidence_incomplete"
