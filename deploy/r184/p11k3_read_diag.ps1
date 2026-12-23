@@ -16,6 +16,8 @@ a credential is only used when every normal validation passes; fixed error label
 Rev 3 (review of 38e91b7): identity type UserAssigned only and no duplicate settings; provider reads only with the
 production helper's accepted pair; az errors and the raw diagnostic line are never printed, only typed allowlisted fields.
 Rev 4 (review of 46f8bc5): both labels required, pass checked against its own evidence, fixed outer error label.
+Rev 5 (run 1 12-23 16:59Z: the two new secrets carry the SAME key ID): also compares each new copy with the team version it
+should have been copied from (fal-billing-read@16ab6167, fal-requests-read@d5084425) and with the other one; booleans only.
 No pause (read-only). Run:  pwsh -ExecutionPolicy Bypass -File .\p11k3_read_diag.ps1
 #>
 $ErrorActionPreference = 'Stop'
@@ -49,7 +51,7 @@ function Meta($name) {
 }
 
 $prog = @'
-import json, os, re, sys, time
+import hashlib, json, os, re, sys, time
 from datetime import datetime, timezone
 out = {"job": "collector-read-diag"}
 try:
@@ -77,12 +79,40 @@ try:
                 r["formatOkIfTrimmed"] = bool(type(val) is str and re.fullmatch(r"[!-9;-~]+:[!-9;-~]+", val.strip()))
                 r["lengthOk"] = bool(type(val) is str and 1 <= len(val) <= 512)
                 r["keyId"] = val.partition(":")[0] if r["formatOk"] else None       # kept in memory only, removed below
+                r["digest"] = hashlib.sha256(val.encode()).digest() if type(val) is str else None    # in memory only
                 val = None
             except HttpResponseError as exc:
                 r["httpStatus"] = exc.status_code
             except Exception as exc:
                 r["error"] = type(exc).__name__
             rows.append(r)
+        # rev 5: compare each NEW copy with the TEAM version it should have been copied from (P11k2 steps A and B):
+        # fal-billing-read@16ab6167... and fal-requests-read@d5084425... (team keys; the collector reads them today).
+        # Only booleans leave this process; values, key IDs and digests are discarded.
+        src = {}
+        for label, name, version in (("billing", "fal-billing-read", "16ab6167a64645f28a0c0d98bb09bcd7"),
+                                     ("requests", "fal-requests-read", "d5084425260a4511abcbbef84f679d6f")):
+            try:
+                sv = client.get_secret(name, version, logging_enable=False).value
+                src[label] = (hashlib.sha256(sv.encode()).digest(), sv.partition(":")[0] if type(sv) is str else None, len(sv) if type(sv) is str else None)
+                sv = None
+            except Exception:
+                src[label] = None
+        cc = {}
+        rowby = {r["label"]: r for r in rows}
+        for copy in ("billing", "requests"):
+            for source in ("billing", "requests"):
+                if src.get(source) and rowby.get(copy) and rowby[copy].get("digest"):
+                    cc[copy + "CopyEquals" + source.capitalize() + "Source"] = rowby[copy]["digest"] == src[source][0]
+                    cc[copy + "CopyKeyIdIs" + source.capitalize() + "Source"] = rowby[copy].get("keyId") == src[source][1]
+        for source in ("billing", "requests"):
+            if src.get(source):
+                cc[source + "SourceLength" + str(src[source][2])] = True
+        cc["sourcesReadable"] = bool(src.get("billing") and src.get("requests"))
+        out["copyChecks"] = cc
+        src = None
+    for r in rows:
+        r.pop("digest", None)
     ids = [r.pop("keyId", None) for r in rows]
     out["keyIdsDiffer"] = bool(len(ids) == 2 and all(ids) and ids[0] != ids[1])
     ids = None
@@ -218,6 +248,12 @@ if ($pd -and $pd.PSObject.Properties['job'] -and $pd.job -ceq 'collector-read-di
         }
         $report += "$label : $($parts -join ' ')"
     }
+    if ($pd.PSObject.Properties['copyChecks'] -and $pd.copyChecks) {          # rev 5: booleans only, allowlisted names
+        foreach ($cp in $pd.copyChecks.PSObject.Properties) {
+            if ($cp.Name -match '^(billing|requests)(CopyEquals|CopyKeyIdIs)(Billing|Requests)Source$|^(billing|requests)SourceLength\d{1,3}$|^sourcesReadable$' -and $cp.Value -is [bool]) { $report += "$($cp.Name)=$($cp.Value)" }
+            else { $complete = $false }
+        }
+    } else { $complete = $false }
     foreach ($n in @('keyIdsDiffer')) { $bv = B $pd $n; if ($null -eq $bv) { $complete = $false } else { $report += "$n=$bv" } }
     if ($pd.PSObject.Properties['productionRead'] -and $pd.productionRead -in @('ok', 'failed')) { $report += "productionRead=$($pd.productionRead)" } else { $complete = $false }
     foreach ($n in @('billingAccountMatches', 'requestsAccountMatches')) { $bv = B $pd $n; if ($null -ne $bv) { $report += "$n=$bv" } }
