@@ -1045,3 +1045,47 @@ def test_p11h_h2_prices_need_the_requests_key_bound_to_this_account():
         obs = by_kind(source(fake).rows(1, 2), "obs")[0]
         assert json.loads(obs["prices"])[base.SHAPE] == les.INVALID_PRICE
         assert not [c for c in fake.calls if "pricing" in c[1]]
+
+
+# ================================================================== 12-22 P11p: list price when Fal has no estimate
+def _ns_item(i):
+    return {"index": i, "endpoint_id": base.ENDPOINT, "status": "unavailable", "cost_total": None,
+            "error": {"type": "not_supported", "message": "The endpoint does not support request estimates yet."}}
+
+
+def test_p11p_not_supported_estimate_uses_list_price_times_units_rounded_up():
+    # the live answer (P11p, 01:59Z): price list 0.1 "seconds"; every estimate item not_supported
+    fake = FakePlatform(unit="seconds", estimate={"status": "partial", "confidence": "unavailable", "cost_total": None,
+                                                  "items": [_ns_item(0)]})
+    src = source(fake)
+    obs = by_kind(src.rows(1, 2), "obs")[0]
+    price = json.loads(obs["prices"])[base.SHAPE]
+    assert price == {"unit": "second", "unitPrice": "0.1", "specDigest": spec_digest(base.SPEC[base.SHAPE]),
+                     "estimateNano": 1_500_000_000}                                   # 0.1 x 15 s
+    assert valid_price(price, base.SPEC[base.SHAPE]) == ("0.1", 1_500_000_000)
+    assert src.diagnostics["listPriced"] == [base.SHAPE]
+
+
+def test_p11p_list_price_needs_the_spec_unit_and_only_not_supported_falls_back():
+    ns = {"status": "partial", "confidence": "unavailable", "cost_total": None, "items": [_ns_item(0)]}
+    bad_item = {**_ns_item(0), "error": {"type": "validation_error", "message": "x"}}
+    cases = [FakePlatform(unit="requests", estimate=ns),                                # wrong unit
+             FakePlatform(estimate={**ns, "items": [bad_item]}),                         # another error type
+             FakePlatform(estimate={**ns, "items": [{**_ns_item(0), "cost_total": 1}]}),  # not_supported with a price
+             FakePlatform(estimate={**ns, "currency": "EUR"}),
+             FakePlatform(estimate={**ns, "pricing": "public"})]
+    for fake in cases:
+        obs = by_kind(source(fake).rows(1, 2), "obs")[0]
+        assert json.loads(obs["prices"])[base.SHAPE] == les.INVALID_PRICE
+    fake = FakePlatform(unit="seconds")
+    fake.fault["/v1/models/pricing/estimate"] = "500"                                  # no answer: no fallback
+    assert json.loads(by_kind(source(fake).rows(1, 2), "obs")[0]["prices"])[base.SHAPE] == les.INVALID_PRICE
+
+
+def test_p11p_mixed_answer_prices_each_shape_its_own_way():
+    complete = {"index": 1, "endpoint_id": base.ENDPOINT, "status": "complete", "error": None, "cost_total": 0.55}
+    fake = FakePlatform(unit="seconds", estimate={"status": "partial", "confidence": "unavailable", "cost_total": None,
+                                                  "items": [_ns_item(0), complete]})
+    prices = json.loads(by_kind(_two_shape_source(fake).rows(1, 2), "obs")[0]["prices"])
+    assert prices["s15"]["estimateNano"] == 1_500_000_000                    # index 0: list price x 15 s
+    assert prices["s5"]["estimateNano"] == 550_000_000                       # index 1: Fal's own estimate

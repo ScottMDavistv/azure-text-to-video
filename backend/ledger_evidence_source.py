@@ -81,6 +81,14 @@ def _iso(dt):
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def _unit(unit):
+    """Fal's price list says "seconds"; the shapes say "second". Only a plain English plural of the
+    same unit is folded; anything else is returned unchanged (and then fails the spec's unit check)."""
+    if type(unit) is str and unit.endswith("s") and unit[:-1] in ("second", "minute", "image", "video", "request"):
+        return unit[:-1]
+    return unit
+
+
 def _ts(text):
     """A Fal timestamp -> (aware UTC datetime, canonical UTC text) or None (step 3i3 Medium). The
     canonical text keeps all 9 subsecond digits and always ends in Z, so equivalent spellings
@@ -436,7 +444,17 @@ class FalEvidenceSource:
                 unit, price = self._unit_price(endpoint)
                 totals = self._estimates(endpoint, [spec for _, spec in members])
                 for (shape, spec), total in zip(members, totals):
-                    out[shape] = {"unit": unit, "unitPrice": _canon(price), "specDigest": spec_digest(spec),
+                    if total is None:
+                        # 12-22 (Scott, P11p): Fal answers "The endpoint does not support request estimates
+                        # yet" (error type not_supported) for wan/v2.6. Only then: Fal's own list price x the
+                        # shape's billed units, rounded UP. The unit must be the spec's billing unit.
+                        if _unit(unit) != spec["unit"] or type(spec.get("units")) is not int or spec["units"] <= 0:
+                            raise ReadFailed("list-price unit does not match the shape")
+                        total = price * spec["units"]
+                        if total < 0 or total > MAX_USD:
+                            raise ReadFailed("list-price total out of range")
+                        self.diagnostics.setdefault("listPriced", []).append(shape)
+                    out[shape] = {"unit": _unit(unit), "unitPrice": _canon(price), "specDigest": spec_digest(spec),
                                   "estimateNano": _nano(total, ROUND_CEILING)}                 # UP
             except (ReadFailed, KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
                 for shape, _ in members:
@@ -460,30 +478,42 @@ class FalEvidenceSource:
         return rows[0]["unit"], price
 
     def _estimates(self, endpoint, specs):
-        """One estimate call for every shape of the endpoint; each item must be complete and exact at
-        account pricing, in the order sent, and the call's total must be their exact sum."""
+        """One estimate call for every shape of the endpoint, answers bound by their REQUIRED index
+        (P11h H1: every index 0..n-1 exactly once). Per shape: the exact account-priced total, or None
+        when Fal says THIS item is not_supported (the caller then uses the list price). Any other
+        answer (an error, a partial or approximate price, a non-USD or non-account call) prices nothing.
+        When every item is complete, the call total must be their exact sum."""
         sent = [{"endpoint_id": endpoint, "input": {**spec["billing"], "prompt": ESTIMATE_PROMPT}} for spec in specs]
         est = self.reader.post("models/pricing/estimate", [("expand", "account_pricing")], {"items": sent})
         items = est.get("items")
-        total = _number(est.get("cost_total"))
-        if (est.get("currency") != "USD" or est.get("status") != "complete" or est.get("confidence") != "exact"
-                or est.get("pricing") != "account" or type(items) is not list or len(items) != len(sent)
-                or total is None or total < 0 or total > MAX_USD):
-            raise ReadFailed("estimate not complete, exact and at account pricing")
-        # P11h H1: each answer is bound to the shape it prices by its REQUIRED index (the request order):
-        # every index 0..n-1 exactly once, so a reordered, missing or duplicated item prices nothing.
+        if (est.get("currency") != "USD" or est.get("pricing") != "account" or type(items) is not list
+                or len(items) != len(sent) or est.get("status") not in ("complete", "partial", "unavailable")):
+            raise ReadFailed("estimate envelope")
         by_index = {}
         for item in items:
-            t = _number(item.get("cost_total")) if type(item) is dict else None
             idx = item.get("index") if type(item) is dict else None
-            if (type(item) is not dict or type(idx) is not int or not 0 <= idx < len(sent) or idx in by_index
-                    or item.get("endpoint_id") != endpoint or item.get("status") != "complete"
-                    or item.get("error") is not None or t is None or t < 0 or t > MAX_USD):
+            if (type(item) is not dict or type(idx) is not int or type(idx) is bool or not 0 <= idx < len(sent)
+                    or idx in by_index or item.get("endpoint_id") != endpoint):
                 raise ReadFailed("estimate item")
-            by_index[idx] = t
+            err = item.get("error")
+            if item.get("status") == "complete" and err is None:
+                t = _number(item.get("cost_total"))
+                if t is None or t < 0 or t > MAX_USD:
+                    raise ReadFailed("estimate item")
+                by_index[idx] = t
+            elif (item.get("status") == "unavailable" and type(err) is dict and err.get("type") == "not_supported"
+                    and item.get("cost_total") is None):
+                by_index[idx] = None
+            else:
+                raise ReadFailed("estimate item")
         totals = [by_index[i] for i in range(len(sent))]
-        if sum(totals) != total:
-            raise ReadFailed("estimate total")
+        if all(t is not None for t in totals):
+            total = _number(est.get("cost_total"))
+            if (est.get("status") != "complete" or est.get("confidence") != "exact" or total is None
+                    or sum(totals) != total):
+                raise ReadFailed("estimate total")
+        elif est.get("cost_total") is not None and est.get("status") == "complete":
+            raise ReadFailed("estimate envelope")
         return totals
 
     # ------------------------------------------------------------------ billing events
