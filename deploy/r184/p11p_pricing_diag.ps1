@@ -15,6 +15,16 @@ Set-StrictMode -Version Latest
 $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $Job = 'job-r184-collector'; $ArmApi = '2024-03-01'
 $NewAccount = 'fal-e4485d481c5bbf538b79d0fa'
+# H2 (review): the exact approved collector workload. Anything else stops before the one start POST.
+$WantImage = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/worker@sha256:b6ca4b6b15491350bc7e9353d5c5c33a9f9fa83723e6eaa402b953e5b39d27b5'
+$WantPins = [ordered]@{
+    LEDGER_ACCOUNT_FP = 'fal-e4485d481c5bbf538b79d0fa'
+    LEDGER_INVENTORY_DIGEST = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
+    AZURE_CLIENT_ID = '23e30569-63c4-43d0-8bd7-c5541cace6f1'
+    STUDIO_FAL_VAULT_NAME = 'kv-vr-prod-41fbffdc'
+    STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = '16ab6167a64645f28a0c0d98bb09bcd7'
+    STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = '3fde559579374871859666a57933a84a' }
+$WantIdentity = '/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourcegroups/rg-textvideo-r4-window/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-vr-prod-ledger-collector'
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11p-log-$Stamp.txt"
 function Say($m) { $line = "[{0:u}] {1}" -f (Get-Date).ToUniversalTime(), $m; Write-Host $line; Add-Content -LiteralPath $Log -Value $line -Encoding utf8 }
@@ -37,6 +47,25 @@ src = les.production_source(os.environ)
 r = src.reader
 r.begin()
 calls = []
+SECRETS = [k for k in r._keys.values() if k] + [p for k in r._keys.values() for p in str(k).split(":") if len(p) >= 8]
+ALLOWED = {"prices", "next_cursor", "has_more", "endpoint_id", "unit_price", "unit", "currency", "status", "confidence",
+           "pricing", "cost_total", "items", "index", "error", "type", "message", "quantity", "unit_quantity"}
+def scrub(text):
+    text = str(text)[:300]
+    for sec in SECRETS:
+        text = text.replace(sec, "[redacted]")
+    return text
+def keep(v, depth=0):
+    """H1 (review): only allowlisted fields, strings scrubbed of any key material and cut to 300 chars."""
+    if depth > 6:
+        return "(deep)"
+    if isinstance(v, dict):
+        return {k: keep(x, depth + 1) for k, x in v.items() if k in ALLOWED} | {"_otherFields": sorted(k for k in v if k not in ALLOWED)[:20]}
+    if isinstance(v, list):
+        return [keep(x, depth + 1) for x in v[:10]]
+    if isinstance(v, str):
+        return scrub(v)
+    return v
 def call(method, path, params, body, key):
     url = les.API + path + ("?" + urlencode(params) if params else "")
     hdr = {"Authorization": "Key " + r._keys[key], "Accept": "application/json"}
@@ -46,7 +75,12 @@ def call(method, path, params, body, key):
         raw_body = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
     try:
         st, raw = r.send(method, url, hdr, raw_body, 20)
-        calls.append({"call": method + " " + path, "key": key, "status": st, "body": (raw or b"")[:1500].decode("utf-8", "replace")})
+        try:
+            doc = json.loads(raw or b"null")
+            shown = keep(doc)
+        except ValueError:
+            shown = "(not JSON, %d bytes)" % len(raw or b"")
+        calls.append({"call": method + " " + path, "key": key, "status": st, "answer": shown})
     except Exception as exc:
         calls.append({"call": method + " " + path, "key": key, "error": type(exc).__name__})
     time.sleep(4)
@@ -62,7 +96,7 @@ try:
     out["collectorPricesNow"] = {k: v for k, v in src._prices().items()} if hasattr(src, "_prices") else None
     out["diagnostics"] = src.diagnostics
 except Exception as exc:
-    out["error"] = type(exc).__name__ + ": " + str(exc)[:200]
+    out["error"] = type(exc).__name__ + ": " + scrub(exc)[:200]
 finally:
     r.end()
 out["calls"] = calls
@@ -76,6 +110,16 @@ $c = $j.properties.template.containers[0]
 $acct = @($c.env | Where-Object { $_.name -eq 'LEDGER_ACCOUNT_FP' })[0].value
 Say "collector job on account $acct, trigger $($j.properties.configuration.triggerType)"
 if ($acct -cne $NewAccount) { throw 'collector is not on the real ledger account' }
+$cs = @($j.properties.template.containers)
+if ($cs.Count -ne 1 -or $c.image -cne $WantImage) { throw "collector image is not the P11h image ($($c.image))" }
+foreach ($n in $WantPins.Keys) {
+    $v = @($c.env | Where-Object { $_.name -eq $n })
+    if ($v.Count -ne 1 -or -not $v[0].PSObject.Properties['value'] -or [string]$v[0].value -cne $WantPins[$n]) { throw "collector setting $n is not the pinned value" }
+}
+foreach ($n in @('STUDIO_FAL_RENDER_SECRET_VERSION')) { if (@($c.env | Where-Object { $_.name -eq $n }).Count -ne 0) { throw "collector has $n" } }
+$ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
+if ($ids.Count -ne 1 -or $ids[0] -ne $WantIdentity) { throw "collector identity is not exactly id-vr-prod-ledger-collector ($($ids -join ','))" }
+Say "pinned workload verified: P11h image, account, inventory, identity 23e30569..., key versions 16ab6167.../3fde5595..."
 $envList = @($c.env | Where-Object { $_ } | ForEach-Object { $e = [ordered]@{ name = $_.name }
              foreach ($p in @('value', 'secretRef')) { if ($_.PSObject.Properties[$p]) { $e[$p] = $_.PSObject.Properties[$p].Value } }; $e })
 $body = @{ containers = @([ordered]@{ name = $c.name; image = $c.image; command = @('python', '-c', $prog)
