@@ -9,6 +9,8 @@ Scott's personal keys as older versions. Before separating them (P11k) we need t
      its settings: app/job name, setting NAME and VALUE (version ids and names only; the script refuses to print any setting
      whose name looks like a key and never prints secretRef values).
 (Older versions are not listed: listing versions needs the data plane, which stays private. P11k lists them inside its window.)
+Rev 4 (run 1 HOLD): ARM reads (secret list pages, app definitions) via Invoke-RestMethod with an Azure management token;
+'az rest' through az.cmd broke on the '&' in the secret list's nextLink.
 Rev 3 (review): role and resource lists via a strict JSON-array reader (blank/null/malformed -> HOLD); inherited ancestor
 assignments (root, management groups) kept and shown; fixed error labels for parse failures.
 Rev 2 (review): values withheld unless they match their metadata format; error bodies never printed; secret list pages
@@ -45,6 +47,19 @@ function AzArray([string[]]$A) {
     if ($arr -isnot [System.Array]) { throw 'list output is not an array' }
     return ,$arr
 }
+function ArmGet([string]$u) {
+    # rev 4: ARM pages are read with Invoke-RestMethod, not 'az rest'. On Windows az is az.cmd, and the '&' in an
+    # ARM nextLink ($skiptoken) breaks cmd argument parsing (run 1 stopped on the secret list's second page).
+    if (-not $u.StartsWith('https://management.azure.com/')) { throw 'unexpected ARM URL' }
+    if (-not $script:ArmTok) {
+        $tk = & az account get-access-token --subscription $SubId --resource 'https://management.azure.com/' --query accessToken -o tsv --only-show-errors 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $tk) { throw 'could not get a management token' }
+        $script:ArmTok = ([string]$tk).Trim()      # an Azure sign-in token for this run only; never printed or logged
+    }
+    try { return (Invoke-RestMethod -Method Get -Uri $u -Headers @{ Authorization = "Bearer $($script:ArmTok)" } -ErrorAction Stop) }
+    catch { $sc = 'none'; try { $sc = [string][int]$_.Exception.Response.StatusCode } catch { }
+            throw "management API read failed (HTTP $sc; error text not printed)" }
+}
 function Iso($unix) { if ($null -eq $unix) { return $null }; return [DateTimeOffset]::FromUnixTimeSeconds([long]$unix).UtcDateTime.ToString('o') }
 function SafeValue($name, $value) {
     # review H1: a whitelisted NAME is not enough; the VALUE must match its expected metadata format, else it is withheld
@@ -60,6 +75,7 @@ function SafeValue($name, $value) {
     if ($ok) { return $v }; return '(unexpected format - withheld)'
 }
 function Norm($scope) { return ([string]$scope).TrimEnd('/').ToLowerInvariant() }
+$script:ArmTok = $null
 $SafeName = '^(STUDIO_FAL_[A-Z_]*(SECRET_VERSION|SECRET_NAME|VAULT_NAME|CLIENT_ID)|AZURE_CLIENT_ID|LEDGER_LANE|LEDGER_ACCOUNT_FP)$'
 $KeyLike = 'KEY|TOKEN|PASSWORD|CONNECTION'
 
@@ -75,7 +91,7 @@ Say "vault: public=$($v.public) default=$($v.default) ipRules=$(@($v.ips | Where
 
 $all = @(); $url = "https://management.azure.com$VaultId/secrets?api-version=2023-07-01"; $pages = 0
 while ($url) {
-    $page = Az-Json @('rest', '--method', 'get', '--url', $url)
+    $page = ArmGet $url
     if ($null -eq $page -or -not $page.PSObject.Properties['value'] -or $page.value -isnot [System.Array]) { throw 'secret list page unreadable' }
     $all += @($page.value)
     $url = $(if ($page.PSObject.Properties['nextLink'] -and $page.nextLink) { [string]$page.nextLink } else { $null })
@@ -115,7 +131,7 @@ $users = @()
 foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
     foreach ($res in (AzArray @('resource', 'list', '--subscription', $SubId, '--resource-type', $type, '--query', '[].id'))) {
         if ($res -isnot [string] -or -not $res) { throw 'malformed resource id' }
-        $obj = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$res`?api-version=2024-03-01")
+        $obj = ArmGet "https://management.azure.com$res`?api-version=2024-03-01"
         $hits = [ordered]@{}
         foreach ($c in @($obj.properties.template.containers | Where-Object { $_ })) {
             foreach ($e in @($c.env | Where-Object { $_ })) {
