@@ -24,6 +24,9 @@ PHASE 2 (after you type OPEN): opens the window (your Officer role under a pre-c
 After closing: the four current versions (management plane) must be exactly the verified ones.
 The collector, its access and every other workload are NOT changed here (moving the collector is the next, separate step).
 No Fal call, no ledger command, no render, no spend.
+Rev 3 (review of 9d4a5bd): exact answer identity, no redirects; a step interrupted before its check leaves its new versions
+UNVERIFIED (recorded, not disabled) and later runs stop on them; a possibly exposed personal key blocks resuming until Scott
+types ROTATED.
 Rev 2 (review of 7f1a4d0): values read exactly via the Key Vault REST API (no CLI text conversion); one try per step - a
 wrong copy is disabled at once and the run stops (a personal key found in a team secret is flagged for rotation); owner and
 the four current versions re-checked before the window opens and before each step. Steps already done are kept: a later
@@ -137,9 +140,11 @@ function SecretCheck($name, $version) {
     # format-checked, then discarded. Only the digest (in memory, never printed or stored) and a boolean leave.
     if ($name -notmatch '^[a-z][a-z0-9-]{1,126}$' -or $version -notmatch '^[0-9a-f]{32}$') { throw 'bad secret reference' }
     try { $r = Invoke-RestMethod -Method Get -Uri "https://$Vault.vault.azure.net/secrets/$name/$version`?api-version=7.4" `
-                   -Headers @{ Authorization = "Bearer $(KvToken)" } -ErrorAction Stop }
+                   -Headers @{ Authorization = "Bearer $(KvToken)" } -MaximumRedirection 0 -ErrorAction Stop }      # no redirects
     catch { throw "could not read $name version $($version.Substring(0,8)) (error text not printed)" }
-    if ($null -eq $r -or -not $r.PSObject.Properties['value'] -or $r.value -isnot [string] -or ([string]$r.id -split '/')[-1] -cne $version) { $r = $null; throw "unexpected answer for $name $($version.Substring(0,8))" }
+    # review H2 (rev 3): the answer's full identity must be exactly this vault, secret and version
+    if ($null -eq $r -or -not $r.PSObject.Properties['value'] -or $r.value -isnot [string] -or -not $r.PSObject.Properties['id'] `
+        -or [string]$r.id -cne "https://$Vault.vault.azure.net/secrets/$name/$version") { $r = $null; throw "unexpected answer for $name $($version.Substring(0,8))" }
     $t = $r.value; $r = $null
     $fmt = ($t -cmatch '^[!-9;-~]+:[!-9;-~]+$' -and $t.Length -le 512 -and -not $t.StartsWith('https:'))
     $h = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($t))); $t = $null
@@ -152,7 +157,7 @@ function SetDisabled($name, $version) {
 
 $receipt = [ordered]@{ step = 'p11k4-fix-copies'; utc = $Stamp; rollback = @(); steps = @() }
 # a later run continues: versions verified by an earlier SHA-checked P11k4 receipt are kept; its wrong (disabled) copies are allowed
-$PrevVerified = @{}; $PrevWrong = @{}
+$PrevVerified = @{}; $PrevWrong = @{}; $PrevExposed = @(); $PrevUncertain = @()
 foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k4-receipt-*.json' | Sort-Object Name)) {
     $sf = "$($rf.FullName).sha256"
     if (-not (Test-Path -LiteralPath $sf)) { continue }
@@ -160,6 +165,8 @@ foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k4-
     try { $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json } catch { continue }
     if ($rj.step -cne 'p11k4-fix-copies') { continue }
     if ($rj.PSObject.Properties['verified'] -and $rj.verified) { foreach ($pp in $rj.verified.PSObject.Properties) { if ($pp.Value -match '^[0-9a-f]{32}$') { $PrevVerified[$pp.Name] = [string]$pp.Value } } }
+    if ($rj.PSObject.Properties['personalKeyExposedIn'] -and $rj.personalKeyExposedIn) { $PrevExposed += @($rj.personalKeyExposedIn) }
+    if ($rj.PSObject.Properties['uncertainVersions'] -and $rj.uncertainVersions) { $PrevUncertain += @($rj.uncertainVersions) }
     if ($rj.PSObject.Properties['steps']) { foreach ($sx in @($rj.steps)) { if ($sx -and $sx.PSObject.Properties['matchesSource'] -and $sx.matchesSource -eq $false -and $sx.newVersion -match '^[0-9a-f]{32}$') {
         if (-not $PrevWrong.ContainsKey($sx.target)) { $PrevWrong[$sx.target] = @() }; $PrevWrong[$sx.target] += [string]$sx.newVersion } } }
 }
@@ -176,6 +183,15 @@ $State = [ordered]@{}
 try {
 Say "== P11k4 PHASE 1 (read-only). Log: $Log =="
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
+# review H1/H3 (rev 3): no automatic resume past an unverified version or a possibly exposed personal key
+if ($PrevUncertain.Count) { Stop-Here "an earlier run left UNVERIFIED new version(s) ($(@($PrevUncertain | ForEach-Object { "$($_.target)@$(([string]$_.version).Substring(0,8))" }) -join ', ')) - tell Claude; they need an explicit check first" }
+if ($PrevExposed.Count) {
+    Say "An earlier run found one of YOUR personal keys in $(@($PrevExposed) -join ', ') (a secret the R184 collector can read)."
+    $rot = Read-Host 'Type ROTATED only after that personal key was revoked/rotated in Fal (anything else stops)'
+    $rotOk = ($rot -ceq 'ROTATED'); $rot = $null
+    Say "operator ROTATED accepted = $rotOk"
+    if (-not $rotOk) { Stop-Here 'the possibly exposed personal key has not been confirmed rotated' }
+}
 $me = Az-Json @('ad', 'signed-in-user', 'show', '--query', '{id:id,upn:userPrincipalName}')
 if ($me.id -ne $OwnerOid -or (Lower $me.upn) -ne $OwnerUpn) { Stop-Here "signed in as $($me.upn), not the approved owner" }
 $s0 = VaultState
@@ -209,7 +225,7 @@ $openedAt = (Get-Date).ToUniversalTime()
 $AssignName = [guid]::NewGuid().ToString()
 $OfficerId = "$VaultId/providers/Microsoft.Authorization/roleAssignments/$AssignName"
 $myIp = $null; $grantAttempted = $false; $errorText = $null; $cleanup = [ordered]@{}; $script:lockRestoreNeeded = $false
-$verified = [ordered]@{}; $script:KvTok = $null; $exposure = @()
+$verified = [ordered]@{}; $script:KvTok = $null; $exposure = @(); $pending = $null; $uncertain = @()
 try {
     if (-not (IsClosed (VaultState))) { throw 'the vault changed since phase 1' }
     if ((OfficerCount) -ne 0) { throw 'an Officer assignment appeared since phase 1' }
@@ -252,6 +268,7 @@ try {
         if ($latestBefore.version -cne $State[$st.target].version) { throw "step $($st.n): $($st.target) changed before the step" }
         $beforeIds = @($beforeList | ForEach-Object { $_.version })
         $stepStart = (Get-Date).ToUniversalTime().AddSeconds(-30)
+        $pending = @{ target = $st.target; beforeIds = $beforeIds }          # any new version is UNVERIFIED until this step decides
         Say "STEP $($st.n) of 4 - $($st.what):"
         Say "  a. Secrets > $($st.srcName) > version $($st.srcVer) > Show Secret Value > copy icon INSIDE the value box."
         Say "  b. Secrets > $($st.how), paste, $expTxt, Create."
@@ -262,9 +279,7 @@ try {
         $after = Versions $st.target
         $new = @($after | Where-Object { $_.version -notin $beforeIds })
         $latest = @($after | Sort-Object { $_.created } -Descending)[0]
-        if ($new.Count -ne 1) {
-            foreach ($nx in $new) { try { SetDisabled $st.target $nx.version; Say "  disabled unexpected new version $($nx.version)" } catch { Say "  COULD NOT disable $($nx.version)" } }
-            throw "step $($st.n): expected exactly 1 new version of $($st.target), found $($new.Count) (any new ones disabled)" }
+        if ($new.Count -ne 1) { throw "step $($st.n): expected exactly 1 new version of $($st.target), found $($new.Count)" }   # left UNVERIFIED (catch records them)
         $nv = $new[0]
         $metaOk = ($nv.enabled -and $nv.created -ge $stepStart -and $latest.version -ceq $nv.version -and (SameExpiry $nv.expires $src[0].expires))
         $chk = SecretCheck $st.target $nv.version
@@ -276,19 +291,33 @@ try {
         $null = Save-Receipt "IN_PROGRESS (step $($st.n))"
         if (-not ($metaOk -and $match -and $chk.looksLikeKey)) {
             # review H1 (rev 2): stop on a mismatch; the wrong version is disabled at once
-            try { SetDisabled $st.target $nv.version; Say "  the wrong version $($nv.version) is now DISABLED" } catch { Say "  COULD NOT disable the wrong version $($nv.version) - tell Claude" }
+            try { SetDisabled $st.target $nv.version; $pending = $null; Say "  the wrong version $($nv.version) is now DISABLED" }
+            catch { Say "  COULD NOT disable the wrong version $($nv.version) - it stays UNVERIFIED; tell Claude" }
             if ($personalInTeam) {
                 $exposure += $st.target
                 Say "  WARNING: that copy was one of YOUR personal keys, in a secret the R184 collector can read. Treat that personal key as exposed: rotate it in Fal (Claude will give the steps)."
             }
             throw "step $($st.n) did not match its source (stopped; run again to continue)"
         }
+        $pending = $null
         $verified[$st.target] = $nv.version; Say "  STEP $($st.n) OK."
         $srcCheck.digest = $null
     }
 } catch {
     $errorText = $_.Exception.Message
     Say "ERROR: $errorText"
+    # review H1 (rev 3): new versions whose step did not finish its check are UNVERIFIED - recorded, NOT disabled automatically;
+    # the next run stops until they are dealt with explicitly
+    if ($pending) {
+        try {
+            $nowList = Versions $pending.target
+            foreach ($nx in @($nowList | Where-Object { $_.version -notin $pending.beforeIds })) {
+                $uncertain += [ordered]@{ target = $pending.target; version = $nx.version; enabled = $nx.enabled }
+                Say "  UNVERIFIED new version $($pending.target)@$($nx.version) (enabled=$($nx.enabled)) - left as is; tell Claude"
+            }
+        } catch { $uncertain += [ordered]@{ target = $pending.target; version = 'unknown'; enabled = $null }; Say "  could not list $($pending.target) - its new versions are UNVERIFIED; tell Claude" }
+    }
+    $receipt.uncertainVersions = $uncertain
 } finally {
     if ($grantAttempted) {
         if ($myIp) {
