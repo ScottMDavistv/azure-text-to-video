@@ -49,18 +49,20 @@ r.begin()
 calls = []
 SECRETS = [k for k in r._keys.values() if k] + [p for k in r._keys.values() for p in str(k).split(":") if len(p) >= 8]
 ALLOWED = {"prices", "next_cursor", "has_more", "endpoint_id", "unit_price", "unit", "currency", "status", "confidence",
-           "pricing", "cost_total", "items", "index", "error", "type", "message", "quantity", "unit_quantity"}
+           "pricing", "cost_total", "items", "index", "error", "type", "message", "quantity", "unit_quantity",
+           "unitPrice", "specDigest", "estimateNano", "unavailable", "unpriced", "wan26-720p-5s", "wan26-720p-10s",
+           "wan26-720p-15s", "quiet_corroboration", "requests", "certified", "falCalls", "fal429Retries"}
 def scrub(text):
-    text = str(text)[:300]
-    for sec in SECRETS:
+    text = str(text)
+    for sec in sorted(SECRETS, key=len, reverse=True):          # redact BEFORE cutting (review H1)
         text = text.replace(sec, "[redacted]")
-    return text
+    return text[:300]
 def keep(v, depth=0):
     """H1 (review): only allowlisted fields, strings scrubbed of any key material and cut to 300 chars."""
     if depth > 6:
         return "(deep)"
     if isinstance(v, dict):
-        return {k: keep(x, depth + 1) for k, x in v.items() if k in ALLOWED} | {"_otherFields": sorted(k for k in v if k not in ALLOWED)[:20]}
+        return {k: keep(x, depth + 1) for k, x in v.items() if k in ALLOWED} | {"_otherFields": sorted(scrub(k)[:40] for k in v if k not in ALLOWED)[:20]}
     if isinstance(v, list):
         return [keep(x, depth + 1) for x in v[:10]]
     if isinstance(v, str):
@@ -93,14 +95,17 @@ try:
     call("POST", "models/pricing/estimate", [("expand", "account_pricing")], {"items": items}, "requests")
     call("POST", "models/pricing/estimate", [("expand", "account_pricing")], {"items": items}, "billing")
     call("POST", "models/pricing/estimate", [], {"items": items[:1]}, "requests")
-    out["collectorPricesNow"] = {k: v for k, v in src._prices().items()} if hasattr(src, "_prices") else None
-    out["diagnostics"] = src.diagnostics
+    out["collectorPricesNow"] = keep(src._prices())
+    out["diagnostics"] = keep(src.diagnostics)
 except Exception as exc:
     out["error"] = type(exc).__name__ + ": " + scrub(exc)[:200]
 finally:
     r.end()
 out["calls"] = calls
-print("R184P11PDIAG " + json.dumps(out, sort_keys=True, default=str))
+text = json.dumps(out, sort_keys=True, default=str)
+for sec in sorted(SECRETS, key=len, reverse=True):              # review H1: a last pass over the whole line
+    text = text.replace(sec, "[redacted]")
+print("R184P11PDIAG " + text)
 '@
 try {
 Say "== P11p pricing diagnostic (read-only). Log: $Log =="
