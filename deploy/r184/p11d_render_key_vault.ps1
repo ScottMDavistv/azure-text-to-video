@@ -66,7 +66,7 @@ $Rp = Join-Path (Get-Location) "r184-p11d-receipt-$Stamp.json"
 function Say($m) { $line = "[{0:u}] {1}" -f (Get-Date).ToUniversalTime(), $m; Write-Host $line; Add-Content -LiteralPath $Log -Value $line -Encoding utf8 }
 function Stop-Here($m) { Say "STOP: $m"; Say "RESULT: STOPPED (nothing was changed). Tell Claude 'done'."; exit 2 }
 function Az-Json([string[]]$A, [switch]$AllowFail) {
-    if ($A[0] -ne 'rest' -and $A -notcontains '--subscription') { $A = @($A + @('--subscription', $SubId)) }
+    if ($A[0] -notin @('rest', 'ad') -and $A -notcontains '--subscription') { $A = @($A + @('--subscription', $SubId)) }   # 'az ad' takes no --subscription
     $errFile = [System.IO.Path]::GetTempFileName()
     try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
