@@ -1,5 +1,5 @@
 <#
-R184 P11k4 - FIX THE FOUR COPIES FROM P11k2, ONE SECRET AT A TIME (vault window; KEEPS THE PAUSE, it touches keys).
+R184 P11k4 - FIX THE TWO TEAM COPIES FROM P11k2, ONE SECRET AT A TIME (vault window; KEEPS THE PAUSE, it touches keys).
 Why (12-23): P11k3 (read-only, 17:08Z) proved the new versions added in P11k2 are not Fal keys: the Fal keys are 72 characters,
 the copies are exactly 101/102 characters = the length of the secret's web address (https://kv-vr-prod-41fbffdc.vault.azure.net/
 secrets/<name>/<version>) - the portal's copy icon next to "Secret Identifier" was used instead of the one in the value box.
@@ -8,22 +8,23 @@ settlement currently reads an address. Scott chose (12-23): one secret at a time
 compares values on his PC (only same / different is printed).
 PHASE 1 (read-only): signed in as scott@smdlcc.com; vault private (RBAC, no IP rules), no Officer role for Scott; each of the
   four secrets' current version is the P11k2 copy, a wrong copy disabled by an earlier P11k4 run, or a fix verified by one;
-  the P11k2 copies are (team-fal-billing-read 5702478b, team-fal-requests-read 14e9f1f2,
-  fal-billing-read 334a14be, fal-requests-read 080de132); at most one resource-group lock (recorded).
+  the P11k2 copies are (team-fal-billing-read 5702478b, team-fal-requests-read 14e9f1f2); at most one resource-group lock (recorded).
 PHASE 2 (after you type OPEN): opens the window (your Officer role under a pre-chosen ID + this PC's IP /32) and ALWAYS closes it
   afterwards exactly as P11d/P11k2 (IP rule removed, vault private, Officer removed with the same lock handling, read back).
   Steps, in order; each must pass before the next is shown (one try each; a mismatch disables the wrong copy and stops):
     1. team-fal-billing-read  <- fal-billing-read  version 16ab6167... (team billing key)
     2. team-fal-requests-read <- fal-requests-read version d5084425... (team requests key)
-    3. fal-billing-read       <- fal-billing-read  version 182f48ca... (YOUR personal key)
-    4. fal-requests-read      <- fal-requests-read version ef76c73c... (YOUR personal key)
+    (Scott's personal copies are NOT touched here; see rev 4.)
   Check after each step (on this PC, inside the window): exactly one new version, enabled, created during the step, now the
   current version, with the source version's expiry (same day); then the new value and the source value are read with your
   own sign-in, compared by SHA-256 in memory and discarded - only "matches source = True/False" and "looks like a Fal key =
   True/False" are printed. No value, digest or length of a value is printed, logged or stored.
-After closing: the four current versions (management plane) must be exactly the verified ones.
+After closing: the two team secrets' current versions (management plane) must be exactly the verified ones.
 The collector, its access and every other workload are NOT changed here (moving the collector is the next, separate step).
 No Fal call, no ledger command, no render, no spend.
+Rev 4 (review of 10e8d19): this run fixes only the two TEAM copies (personal restore is a later separate step, after the
+collector's access to the personal secrets is proven removed); the pending hold is saved to the receipt before each step and
+cleared only after a verified copy or a re-read-confirmed disable; any receipt with a hold blocks later runs.
 Rev 3 (review of 9d4a5bd): exact answer identity, no redirects; a step interrupted before its check leaves its new versions
 UNVERIFIED (recorded, not disabled) and later runs stop on them; a possibly exposed personal key blocks resuming until Scott
 types ROTATED.
@@ -44,13 +45,13 @@ $Vault = 'kv-vr-prod-41fbffdc'
 $VaultId = "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.KeyVault/vaults/$Vault"
 $OwnerOid = 'd707e5a8-c225-40f3-a3c2-978ab90114b7'; $OwnerUpn = 'scott@smdlcc.com'
 $SecretApi = '2023-07-01'
-$Bad = [ordered]@{ 'team-fal-billing-read' = '5702478b341342a49266468e29244ca1'; 'team-fal-requests-read' = '14e9f1f2fcbc428cbc7f38a586fcb192'
-                   'fal-billing-read' = '334a14be9eee42a9807917747b49f36b'; 'fal-requests-read' = '080de132a35248a9b00b4e215477147f' }
+# review H3 (rev 4): THIS run fixes only the two TEAM copies. Scott's personal copies are restored later, in a separate step that
+# runs only after the collector has been moved to the team secrets and its access to the personal secrets is proven removed.
+$Bad = [ordered]@{ 'team-fal-billing-read' = '5702478b341342a49266468e29244ca1'; 'team-fal-requests-read' = '14e9f1f2fcbc428cbc7f38a586fcb192' }
+$PersonalSources = @(@{ name = 'fal-billing-read'; version = '182f48ca2f634eefa7663eea50e9bcd6' }, @{ name = 'fal-requests-read'; version = 'ef76c73c1153497f8e7b459e3b236c18' })
 $Steps = @(
     [ordered]@{ n = 1; target = 'team-fal-billing-read'; srcName = 'fal-billing-read'; srcVer = '16ab6167a64645f28a0c0d98bb09bcd7'; what = 'the TEAM billing key'; how = 'open team-fal-billing-read > + New Version' },
-    [ordered]@{ n = 2; target = 'team-fal-requests-read'; srcName = 'fal-requests-read'; srcVer = 'd5084425260a4511abcbbef84f679d6f'; what = 'the TEAM requests key'; how = 'open team-fal-requests-read > + New Version' },
-    [ordered]@{ n = 3; target = 'fal-billing-read'; srcName = 'fal-billing-read'; srcVer = '182f48ca2f634eefa7663eea50e9bcd6'; what = 'YOUR personal billing key'; how = 'open fal-billing-read > + New Version' },
-    [ordered]@{ n = 4; target = 'fal-requests-read'; srcName = 'fal-requests-read'; srcVer = 'ef76c73c1153497f8e7b459e3b236c18'; what = 'YOUR personal requests key'; how = 'open fal-requests-read > + New Version' })
+    [ordered]@{ n = 2; target = 'team-fal-requests-read'; srcName = 'fal-requests-read'; srcVer = 'd5084425260a4511abcbbef84f679d6f'; what = 'the TEAM requests key'; how = 'open team-fal-requests-read > + New Version' })
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11k4-log-$Stamp.txt"
 $Rp = Join-Path (Get-Location) "r184-p11k4-receipt-$Stamp.json"
@@ -155,7 +156,7 @@ function SetDisabled($name, $version) {
     Az-Json @('keyvault', 'secret', 'set-attributes', '--vault-name', $Vault, '--name', $name, '--version', $version, '--enabled', 'false', '--query', 'attributes.enabled') | Out-Null
 }
 
-$receipt = [ordered]@{ step = 'p11k4-fix-copies'; utc = $Stamp; rollback = @(); steps = @() }
+$receipt = [ordered]@{ step = 'p11k4-fix-copies'; utc = $Stamp; rollback = @(); steps = @(); pending = $null }
 # a later run continues: versions verified by an earlier SHA-checked P11k4 receipt are kept; its wrong (disabled) copies are allowed
 $PrevVerified = @{}; $PrevWrong = @{}; $PrevExposed = @(); $PrevUncertain = @()
 foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k4-receipt-*.json' | Sort-Object Name)) {
@@ -167,6 +168,7 @@ foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k4-
     if ($rj.PSObject.Properties['verified'] -and $rj.verified) { foreach ($pp in $rj.verified.PSObject.Properties) { if ($pp.Value -match '^[0-9a-f]{32}$') { $PrevVerified[$pp.Name] = [string]$pp.Value } } }
     if ($rj.PSObject.Properties['personalKeyExposedIn'] -and $rj.personalKeyExposedIn) { $PrevExposed += @($rj.personalKeyExposedIn) }
     if ($rj.PSObject.Properties['uncertainVersions'] -and $rj.uncertainVersions) { $PrevUncertain += @($rj.uncertainVersions) }
+    if ($rj.PSObject.Properties['pending'] -and $rj.pending) { $PrevUncertain += @([ordered]@{ target = [string]$rj.pending.target; version = 'step interrupted (hold in receipt)' }) }
     if ($rj.PSObject.Properties['steps']) { foreach ($sx in @($rj.steps)) { if ($sx -and $sx.PSObject.Properties['matchesSource'] -and $sx.matchesSource -eq $false -and $sx.newVersion -match '^[0-9a-f]{32}$') {
         if (-not $PrevWrong.ContainsKey($sx.target)) { $PrevWrong[$sx.target] = @() }; $PrevWrong[$sx.target] += [string]$sx.newVersion } } }
 }
@@ -184,7 +186,7 @@ try {
 Say "== P11k4 PHASE 1 (read-only). Log: $Log =="
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
 # review H1/H3 (rev 3): no automatic resume past an unverified version or a possibly exposed personal key
-if ($PrevUncertain.Count) { Stop-Here "an earlier run left UNVERIFIED new version(s) ($(@($PrevUncertain | ForEach-Object { "$($_.target)@$(([string]$_.version).Substring(0,8))" }) -join ', ')) - tell Claude; they need an explicit check first" }
+if ($PrevUncertain.Count) { Stop-Here "an earlier run left UNVERIFIED new version(s) or an interrupted step ($(@($PrevUncertain | ForEach-Object { "$($_.target): $([string]$_.version)" }) -join '; ')) - tell Claude; explicit check first" }
 if ($PrevExposed.Count) {
     Say "An earlier run found one of YOUR personal keys in $(@($PrevExposed) -join ', ') (a secret the R184 collector can read)."
     $rot = Read-Host 'Type ROTATED only after that personal key was revoked/rotated in Fal (anything else stops)'
@@ -250,11 +252,11 @@ try {
     for ($i = 1; $i -le 24 -and -not $ready; $i++) { try { $null = Versions 'fal-billing-read'; $ready = $true } catch { Start-Sleep -Seconds 20 } }
     if (-not $ready) { throw 'could not reach the vault within 8 minutes (closing the window)' }
     Say 'access ready.'
-    $personalDigests = @(); foreach ($pst in @($Steps | Where-Object { $_.target -notlike 'team-*' })) { $personalDigests += (SecretCheck $pst.srcName $pst.srcVer).digest }
+    $personalDigests = @(); foreach ($pst in $PersonalSources) { $personalDigests += (SecretCheck $pst.name $pst.version).digest }   # only to detect a personal key pasted into a team secret
     Say 'HOW TO COPY A VALUE (the mistake last time): open the version > click "Show Secret Value" > use the copy icon INSIDE the'
     Say '  "Secret value" box. NOT the copy icon next to "Secret Identifier" (that copies an https:// web address).'
     foreach ($st in $Steps) {
-        if ($State[$st.target].state -eq 'done') { $verified[$st.target] = $State[$st.target].version; Say "STEP $($st.n) of 4 already verified by an earlier run (version $($State[$st.target].version))."; continue }
+        if ($State[$st.target].state -eq 'done') { $verified[$st.target] = $State[$st.target].version; Say "STEP $($st.n) of 2 already verified by an earlier run (version $($State[$st.target].version))."; continue }
         # the source version must exist, be enabled, and give the expiry to copy
         $srcList = Versions $st.srcName
         $src = @($srcList | Where-Object { $_.version -ceq $st.srcVer })
@@ -269,7 +271,10 @@ try {
         $beforeIds = @($beforeList | ForEach-Object { $_.version })
         $stepStart = (Get-Date).ToUniversalTime().AddSeconds(-30)
         $pending = @{ target = $st.target; beforeIds = $beforeIds }          # any new version is UNVERIFIED until this step decides
-        Say "STEP $($st.n) of 4 - $($st.what):"
+        # review H1 (rev 4): the recovery hold is written to the receipt BEFORE the operator starts; a crash keeps it
+        $receipt.pending = [ordered]@{ target = $st.target; beforeIds = $beforeIds; since = (Get-Date).ToUniversalTime().ToString('o') }
+        $null = Save-Receipt "IN_PROGRESS (step $($st.n) pending)"
+        Say "STEP $($st.n) of 2 - $($st.what):"
         Say "  a. Secrets > $($st.srcName) > version $($st.srcVer) > Show Secret Value > copy icon INSIDE the value box."
         Say "  b. Secrets > $($st.how), paste, $expTxt, Create."
         $d = Read-Host "Type DONE when step $($st.n) is saved (anything else closes the window)"
@@ -291,15 +296,23 @@ try {
         $null = Save-Receipt "IN_PROGRESS (step $($st.n))"
         if (-not ($metaOk -and $match -and $chk.looksLikeKey)) {
             # review H1 (rev 2): stop on a mismatch; the wrong version is disabled at once
-            try { SetDisabled $st.target $nv.version; $pending = $null; Say "  the wrong version $($nv.version) is now DISABLED" }
-            catch { Say "  COULD NOT disable the wrong version $($nv.version) - it stays UNVERIFIED; tell Claude" }
+            try {
+                SetDisabled $st.target $nv.version
+                # review H1 (rev 4): containment is confirmed independently (re-read) before the hold is cleared
+                $conf = @(Versions $st.target | Where-Object { $_.version -ceq $nv.version })
+                $others = @(Versions $st.target | Where-Object { $_.version -notin $beforeIds -and $_.version -cne $nv.version })
+                if ($conf.Count -eq 1 -and $conf[0].enabled -eq $false -and $others.Count -eq 0) {
+                    $pending = $null; $receipt.pending = $null; $null = Save-Receipt "IN_PROGRESS (step $($st.n) wrong copy contained)"
+                    Say "  the wrong version $($nv.version) is DISABLED (confirmed by re-reading it)"
+                } else { Say "  the wrong version could not be CONFIRMED disabled - it stays UNVERIFIED; tell Claude" }
+            } catch { Say "  COULD NOT disable the wrong version $($nv.version) - it stays UNVERIFIED; tell Claude" }
             if ($personalInTeam) {
                 $exposure += $st.target
                 Say "  WARNING: that copy was one of YOUR personal keys, in a secret the R184 collector can read. Treat that personal key as exposed: rotate it in Fal (Claude will give the steps)."
             }
             throw "step $($st.n) did not match its source (stopped; run again to continue)"
         }
-        $pending = $null
+        $pending = $null; $receipt.pending = $null; $null = Save-Receipt "IN_PROGRESS (step $($st.n) verified)"
         $verified[$st.target] = $nv.version; Say "  STEP $($st.n) OK."
         $srcCheck.digest = $null
     }
@@ -376,7 +389,7 @@ $receipt.cleanup = $cleanup; $receipt.officerGone = $officerGone
 $null = Save-Receipt 'IN_PROGRESS (window closed)'
 
 $currentOk = $false
-if ($closed -and $officerGone -and $lockOk -and $verified.Count -eq 4) {
+if ($closed -and $officerGone -and $lockOk -and $verified.Count -eq 2) {
     try {
         $currentOk = $true
         foreach ($n in $verified.Keys) {
@@ -388,8 +401,8 @@ if ($closed -and $officerGone -and $lockOk -and $verified.Count -eq 4) {
     } catch { Say "ERROR reading the current versions: $($_.Exception.Message)"; $currentOk = $false }
 }
 $receipt.verified = $verified; $receipt.currentIsVerified = $currentOk; $receipt.error = $errorText; $receipt.personalKeyExposedIn = $exposure; $script:KvTok = $null
-$pass = ($closed -and $officerGone -and $lockOk -and $currentOk -and $verified.Count -eq 4 -and -not $errorText)
+$pass = ($closed -and $officerGone -and $lockOk -and $currentOk -and $verified.Count -eq 2 -and -not $errorText)
 $rs = Save-Receipt $(if ($pass) { 'PASS' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
 if (-not $closed -or -not $officerGone -or -not $lockOk) { Say 'RESULT: CHECK - VAULT, OFFICER OR LOCK NOT BACK TO NORMAL. Tell Claude now; rollback commands are in the receipt.'; exit 1 }
-Say "RESULT: $($receipt.result) ($($verified.Count) of 4 secrets fixed and verified). Tell Claude 'done'."
+Say "RESULT: $($receipt.result) ($($verified.Count) of 2 team secrets fixed and verified). Tell Claude 'done'."
