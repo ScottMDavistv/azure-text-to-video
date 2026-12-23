@@ -8,9 +8,11 @@ Before anything: the earlier P11k6 receipt records that exposure, so this run as
 (The switched-off copy 003a93aa cannot be compared now - Key Vault refuses to read a disabled version - so this run instead names
 WHICH personal secret a rejected team paste matches.)
 Then, one at a time:
-  1. team-fal-billing-read   (TEAM) + New Version - the NEW team billing-read key (type TEAM-BILLING)
-  2. team-fal-requests-read  (TEAM) + New Version - the team requests-read key   (type TEAM-REQUESTS)
-  3. fal-billing-read        (PERSONAL) + New Version - your NEW personal billing-read key (rev 2: Scott rotated it 12:09 MT)
+  1. fal-billing-read        (PERSONAL) + New Version - your NEW personal billing-read key (Scott rotated it 12:09 MT)
+  2. team-fal-billing-read   (TEAM) + New Version - the NEW team billing-read key (type TEAM-BILLING)
+  3. team-fal-requests-read  (TEAM) + New Version - the team requests-read key   (type TEAM-REQUESTS)
+Rev 3 (review of 1a55d11): the new personal key goes in first, so each team paste is compared with every personal secret's
+current value INCLUDING the newly rotated personal billing key; a match stops the run.
 Rev 2 (review of a8b2846): the ROTATED gate now explicitly asks about the PERSONAL key that was pasted into the team secret
 (Scott rotated his personal billing key; rotating the team key is not enough).
 Same checks as P11k6: exactly one new version, enabled, current, future expiry, looks like a Fal key, NOT one of your personal
@@ -31,10 +33,11 @@ $VaultId = "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.KeyVaul
 $OwnerOid = 'd707e5a8-c225-40f3-a3c2-978ab90114b7'; $OwnerUpn = 'scott@smdlcc.com'
 $SecretApi = '2023-07-01'
 $Targets = @(
-    [ordered]@{ n = 1; name = 'team-fal-billing-read'; team = $true; what = 'the NEW TEAM billing-read key'; expect = '003a93aaeace40e8946bdccb23f07dd6'; expectEnabled = $false; word = 'TEAM-BILLING' },
-    [ordered]@{ n = 2; name = 'team-fal-requests-read'; team = $true; what = 'the TEAM requests-read key'; expect = '14e9f1f2fcbc428cbc7f38a586fcb192'; expectEnabled = $true; word = 'TEAM-REQUESTS' },
-    # rev 2: Scott rotated his PERSONAL billing key too (12-23 12:09 MT), so fal-billing-read gets his NEW personal key, last
-    [ordered]@{ n = 3; name = 'fal-billing-read'; team = $false; what = 'YOUR NEW personal billing-read key (the one you just rotated to)'; expect = 'a1b40c952c5c44ba8f7c3373b3dfb157'; expectEnabled = $true; word = 'DONE' })
+    # rev 3 (review of 1a55d11): Scott's NEW personal billing key goes in FIRST, so both team pastes are then compared with the
+    # personal secrets' CURRENT values including that new key (proof of separation from the newly rotated credential)
+    [ordered]@{ n = 1; name = 'fal-billing-read'; team = $false; what = 'YOUR NEW personal billing-read key (the one you just rotated to)'; expect = 'a1b40c952c5c44ba8f7c3373b3dfb157'; expectEnabled = $true; word = 'DONE' },
+    [ordered]@{ n = 2; name = 'team-fal-billing-read'; team = $true; what = 'the NEW TEAM billing-read key'; expect = '003a93aaeace40e8946bdccb23f07dd6'; expectEnabled = $false; word = 'TEAM-BILLING' },
+    [ordered]@{ n = 3; name = 'team-fal-requests-read'; team = $true; what = 'the TEAM requests-read key'; expect = '14e9f1f2fcbc428cbc7f38a586fcb192'; expectEnabled = $true; word = 'TEAM-REQUESTS' })
 $RejectedCopy = @{ name = 'team-fal-billing-read'; version = '003a93aaeace40e8946bdccb23f07dd6' }
 $PersonalNames = @('fal-render', 'fal-billing-read', 'fal-requests-read')
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
