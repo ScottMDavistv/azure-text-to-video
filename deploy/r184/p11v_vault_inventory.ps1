@@ -9,6 +9,9 @@ Scott's personal keys as older versions. Before separating them (P11k) we need t
      its settings: app/job name, setting NAME and VALUE (version ids and names only; the script refuses to print any setting
      whose name looks like a key and never prints secretRef values).
 (Older versions are not listed: listing versions needs the data plane, which stays private. P11k lists them inside its window.)
+Rev 2 (review): values withheld unless they match their metadata format; error bodies never printed; secret list pages
+followed; every role assignment at the relevant scopes kept (custom roles too, scopes compared case-insensitively); any
+unreadable or incomplete read ends as HOLD.
 Writes r184-p11v-inventory-<utc>.json (+ .sha256) and a log. Run:  pwsh -ExecutionPolicy Bypass -File .\p11v_vault_inventory.ps1
 #>
 $ErrorActionPreference = 'Stop'
@@ -24,10 +27,24 @@ function Az-Json([string[]]$A) {
     try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
     finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
-    if ($code -ne 0) { throw "az $($A[0..([Math]::Min(3,$A.Count-1))] -join ' ') failed: $err" }
+    if ($code -ne 0) { throw "az $($A[0..([Math]::Min(2,$A.Count-1))] -join ' ') failed (exit $code; error text not printed)" }
     $t = ($out | Out-String).Trim(); if (-not $t) { return $null }; return ($t | ConvertFrom-Json)
 }
 function Iso($unix) { if ($null -eq $unix) { return $null }; return [DateTimeOffset]::FromUnixTimeSeconds([long]$unix).UtcDateTime.ToString('o') }
+function SafeValue($name, $value) {
+    # review H1: a whitelisted NAME is not enough; the VALUE must match its expected metadata format, else it is withheld
+    $v = [string]$value
+    $ok = switch -Regex ($name) {
+        'SECRET_VERSION$' { $v -match '^[0-9a-f]{32}$' }
+        'SECRET_NAME$'    { $v -match '^[a-z][a-z0-9-]{0,62}[a-z0-9]$' }
+        'VAULT_NAME$'     { $v -match '^[a-z][a-z0-9-]{1,22}[a-z0-9]$' }
+        'CLIENT_ID$'      { $v -match '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$' }
+        '^LEDGER_LANE$'   { $v -match '^[a-z-]{1,32}$' }
+        '^LEDGER_ACCOUNT_FP$' { $v -match '^fal-[0-9a-f]{24}$' }
+        default { $false } }
+    if ($ok) { return $v }; return '(unexpected format - withheld)'
+}
+function Norm($scope) { return ([string]$scope).TrimEnd('/').ToLowerInvariant() }
 $SafeName = '^(STUDIO_FAL_[A-Z_]*(SECRET_VERSION|SECRET_NAME|VAULT_NAME|CLIENT_ID)|AZURE_CLIENT_ID|LEDGER_LANE|LEDGER_ACCOUNT_FP)$'
 $KeyLike = 'KEY|TOKEN|PASSWORD|CONNECTION'
 
@@ -41,9 +58,16 @@ $v = Az-Json @('keyvault', 'show', '-n', $Vault, '-g', $Rg, '--subscription', $S
 $inv.vault = $v
 Say "vault: public=$($v.public) default=$($v.default) ipRules=$(@($v.ips | Where-Object { $_ }).Count) rbac=$($v.rbac) softDelete=$($v.softDelete) purgeProtection=$($v.purgeProtection)"
 
-$secrets = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$VaultId/secrets?api-version=2023-07-01")
+$all = @(); $url = "https://management.azure.com$VaultId/secrets?api-version=2023-07-01"; $pages = 0
+while ($url) {
+    $page = Az-Json @('rest', '--method', 'get', '--url', $url)
+    if ($null -eq $page -or -not $page.PSObject.Properties['value'] -or $page.value -isnot [System.Array]) { throw 'secret list page unreadable' }
+    $all += @($page.value)
+    $url = $(if ($page.PSObject.Properties['nextLink'] -and $page.nextLink) { [string]$page.nextLink } else { $null })
+    if (++$pages -gt 50) { throw 'secret list did not end' }
+}
 $list = @()
-foreach ($s in @($secrets.value | Where-Object { $_ })) {
+foreach ($s in $all) {
     $attr = $s.properties.attributes
     $ver = ([string]$s.properties.secretUriWithVersion -split '/')[-1]
     $row = [ordered]@{ name = $s.name; currentVersion = $ver; enabled = $attr.enabled; created = (Iso $attr.created); updated = (Iso $attr.updated)
@@ -55,14 +79,16 @@ $inv.secrets = $list
 
 $scopes = @("/subscriptions/$SubId", "/subscriptions/$SubId/resourceGroups/$Rg", $VaultId) + @($list | ForEach-Object { "$VaultId/secrets/$($_.name)" })
 $assign = @()
+$want = @($scopes | ForEach-Object { Norm $_ })
 foreach ($sc in $scopes) {
-    $r = @(Az-Json @('role', 'assignment', 'list', '--scope', $sc, '--subscription', $SubId, '--query',
-        "[?scope=='$sc'].{scope:scope,role:roleDefinitionName,principalId:principalId,principalType:principalType,principalName:principalName}") | Where-Object { $_ })
-    foreach ($x in $r) {
-        if ($x.role -match 'Key Vault|Owner|Contributor|User Access Administrator') {
-            $assign += $x
-            Say "role $($x.role) @ $(($x.scope -replace [regex]::Escape($VaultId), '<vault>')) -> $($x.principalType) $($x.principalName) ($($x.principalId))"
-        }
+    $r = Az-Json @('role', 'assignment', 'list', '--scope', $sc, '--subscription', $SubId, '--include-inherited', '--query',
+        '[].{scope:scope,role:roleDefinitionName,roleId:roleDefinitionId,principalId:principalId,principalType:principalType,principalName:principalName}')
+    if ($null -ne $r -and $r -isnot [System.Array]) { $r = @($r) }
+    foreach ($x in @($r | Where-Object { $_ })) {
+        if ($want -notcontains (Norm $x.scope)) { continue }                       # review H2: case-insensitive scope match
+        if (@($assign | Where-Object { $_.scope -eq $x.scope -and $_.roleId -eq $x.roleId -and $_.principalId -eq $x.principalId }).Count) { continue }
+        $assign += $x                                                               # every role, custom ones included
+        Say "role $($x.role) @ $(((Norm $x.scope) -replace [regex]::Escape((Norm $VaultId)), '<vault>')) -> $($x.principalType) $($x.principalName) ($($x.principalId))"
     }
 }
 $inv.roleAssignments = $assign
@@ -74,7 +100,7 @@ foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
         $hits = [ordered]@{}
         foreach ($c in @($obj.properties.template.containers | Where-Object { $_ })) {
             foreach ($e in @($c.env | Where-Object { $_ })) {
-                if ($e.name -match $SafeName -and $e.name -notmatch $KeyLike -and $e.PSObject.Properties['value']) { $hits["$($c.name)/$($e.name)"] = [string]$e.value }
+                if ($e.name -match $SafeName -and $e.name -notmatch $KeyLike -and $e.PSObject.Properties['value']) { $hits["$($c.name)/$($e.name)"] = (SafeValue $e.name $e.value) }
                 elseif ($e.name -match 'SECRET|VAULT' -and $e.name -notmatch $KeyLike) { $hits["$($c.name)/$($e.name)"] = '(not printed)' }
             }
         }
@@ -91,4 +117,4 @@ $h = (Get-FileHash -LiteralPath $InvPath -Algorithm SHA256).Hash.ToLower()
 "$h  $(Split-Path $InvPath -Leaf)" | Set-Content -LiteralPath "$InvPath.sha256" -Encoding ascii
 Say "inventory $(Split-Path $InvPath -Leaf) sha256=$h"
 Say "RESULT: DONE (nothing was changed). Tell Claude 'done'."
-} catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: STOPPED (nothing was changed). Tell Claude 'done'."; exit 2 }
+} catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: HOLD - the inventory is incomplete (nothing was changed). Tell Claude 'done'."; exit 2 }
