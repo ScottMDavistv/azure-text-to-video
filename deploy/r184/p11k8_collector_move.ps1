@@ -18,6 +18,9 @@ PHASE 2: set the 4 settings (names = team secrets, versions = 486156ca / 51c9a91
   grants by their phase-1 assignment IDs (same lock window as before if the lock refuses), and prove the collector's access is
   exactly its own two grants on the team secrets and the lock is unchanged -> PASS.
 No Fal write, no ledger command, no render, no spend; both ledger stops stay latched.
+Rev 2 (review of efa4e64): full workload pins (writer URL/audience/environment, UserAssigned-only identity, no duplicate settings);
+the job is re-verified right before removal and at the final read-back; PASS is a configuration result (Key Vault enforcement of a
+removed assignment can take ~10 min); a rollback to the old pins is a HOLD, not a healthy collector.
 Receipt r184-p11k8-receipt-<utc>.json (+ .sha256), log r184-p11k8-log-<utc>.txt.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11k8_collector_move.ps1   [-CheckOnly]
 #>
@@ -71,7 +74,10 @@ $Pins = [ordered]@{
     AZURE_CLIENT_ID = $CollectorClient; STUDIO_FAL_COLLECTOR_CLIENT_ID = $CollectorClient; STUDIO_FAL_VAULT_NAME = $Vault
     LEDGER_ACCOUNT_FP = 'fal-e4485d481c5bbf538b79d0fa'
     LEDGER_INVENTORY_DIGEST = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
-    STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = $Pairs[0].teamVersion; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = $Pairs[1].teamVersion }
+    STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = $Pairs[0].teamVersion; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = $Pairs[1].teamVersion
+    # review H1 (rev 2): the complete approved workload, as in P11k1 rev 2
+    LEDGER_WRITER_URL = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
+    LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod' }
 $ChangeSettings = @($Pairs | ForEach-Object { $_.versionSetting; $_.nameSetting })
 function Az-Json([string[]]$A, [switch]$AllowFail) {
     if ($A[0] -notin @('rest', 'ad') -and $A -notcontains '--subscription') { $A = @($A + @('--subscription', $SubId)) }   # 'az ad' takes no --subscription
@@ -142,6 +148,9 @@ function JobProblem($j, [hashtable]$Expect) {
     $liveCron = $(if ($cfg.PSObject.Properties['scheduleTriggerConfig'] -and $cfg.scheduleTriggerConfig) { [string]$cfg.scheduleTriggerConfig.cronExpression } else { '' })
     if ($cfg.triggerType -ne 'Schedule' -or $liveCron -cne $Cron) { return 'schedule' }
     if ($c.Count -ne 1 -or $c[0].image -cne $CollectorImage) { return 'container or image' }
+    if ([string]$j.identity.type -cne 'UserAssigned') { return 'identity type' }       # review H1 (rev 2)
+    $envNames = @($c[0].env | Where-Object { $_ } | ForEach-Object { [string]$_.name })
+    if (@($envNames | Sort-Object -Unique).Count -ne $envNames.Count) { return 'duplicate settings' }
     $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
     if ($ids.Count -ne 1 -or (Lower $ids[0]) -ne (Lower $CollectorIdentity) -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $CollectorClient) { return 'identity' }
     foreach ($n in $Pins.Keys) { if ($n -notin $ChangeSettings -and (EnvVal $c[0].env $n) -cne $Pins[$n]) { return "setting $n" } }
@@ -388,6 +397,9 @@ try {
         throw "collector watch failed on the team secrets (HOLD: personal grants kept; settings restored = $rolledBack)"
     }
     $moved = $true
+    # review H2 (rev 2): immediately before removal the job must still be exactly the verified new configuration
+    $jx = JobGet
+    if ((JobProblem $jx $expect2) -or (JobSnap $jx -WithoutChange) -cne (JobSnap $j1 -WithoutChange)) { throw 'the collector configuration drifted after the watch (stopped before removing grants)' }
     # the collector's access must still be exactly its own four direct grants, the personal ones with the phase-1 IDs
     $r2 = @(RolesFor $Principal)
     if ((RoleSig $r2) -cne $want0) { throw 'the collector''s vault access is not exactly the expected four direct grants' }
@@ -399,8 +411,10 @@ try {
     $receipt.oldGrantRemoval = $removal
     $r3 = @(RolesFor $Principal)
     $lockAfter = ((LockSig (LockSet)) -ceq (LockSig $locks0))
-    $oldRemoved = ((RoleSig $r3) -ceq (ExpectSig @($Pairs | ForEach-Object { $_.team }) $Principal) -and $lockAfter)
-    Say "collector vault access now: $(RoleSig $r3); exactly its own two grants on the team secrets = $oldRemoved; lock unchanged = $lockAfter"
+    $jz = JobGet
+    $jobAfter = (-not (JobProblem $jz $expect2) -and (JobSnap $jz -WithoutChange) -ceq (JobSnap $j1 -WithoutChange))
+    $oldRemoved = ((RoleSig $r3) -ceq (ExpectSig @($Pairs | ForEach-Object { $_.team }) $Principal) -and $lockAfter -and $jobAfter)
+    Say "collector role assignments now: $(RoleSig $r3); exactly its own two grants on the team secrets = $oldRemoved; lock unchanged = $lockAfter; job still the verified configuration = $jobAfter"
     $receipt.collectorRolesAfter = $r3
 } catch {
     $errorText = $_.Exception.Message
@@ -410,4 +424,7 @@ $receipt.error = $errorText; $receipt.moved = $moved; $receipt.oldGrantsRemoved 
 $pass = ($moved -and $oldRemoved -and -not $errorText)
 $rs = Save-Receipt $(if ($pass) { 'PASS' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
-Say "RESULT: $($receipt.result). Tell Claude 'done'."
+$receipt.note = 'PASS = configuration and role-assignment state proven; Key Vault can take up to about 10 minutes to stop honouring a removed assignment; effective isolation is confirmed separately.'
+if ($pass) { Say "RESULT: PASS (configuration). The collector reads the team secrets; its role assignments on your personal secrets are removed (Key Vault can take ~10 min to enforce). Tell Claude 'done'." }
+elseif ($rolledBack) { Say "RESULT: CHECK / HOLD - settings put back to the old pins, which use the ROTATED (dead) team billing key: the collector is NOT healthy. Tell Claude 'done'." }
+else { Say "RESULT: $($receipt.result). Tell Claude 'done'." }
