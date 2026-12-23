@@ -9,6 +9,8 @@ Scott's personal keys as older versions. Before separating them (P11k) we need t
      its settings: app/job name, setting NAME and VALUE (version ids and names only; the script refuses to print any setting
      whose name looks like a key and never prints secretRef values).
 (Older versions are not listed: listing versions needs the data plane, which stays private. P11k lists them inside its window.)
+Rev 5 (run 2 HOLD): a container with no env no longer stops the run; Key Vault secret references in each app's
+secret list are shown (vault/secret@version via identity); service principals show their display name.
 Rev 4 (run 1 HOLD): ARM reads (secret list pages, app definitions) via Invoke-RestMethod with an Azure management token;
 'az rest' through az.cmd broke on the '&' in the secret list's nextLink.
 Rev 3 (review): role and resource lists via a strict JSON-array reader (blank/null/malformed -> HOLD); inherited ancestor
@@ -121,8 +123,15 @@ foreach ($sc in $scopes) {
         $keep = ($n -eq '' -or $n -eq '/' -or $n.StartsWith('/providers/microsoft.management/') -or $vaultScope.StartsWith("$n/") -or $n -eq $vaultScope -or $n.StartsWith("$vaultScope/"))
         if (-not $keep) { continue }
         if (@($assign | Where-Object { (Norm $_.scope) -eq $n -and $_.roleId -eq $x.roleId -and $_.principalId -eq $x.principalId }).Count) { continue }
+        $dn = ''
+        if ($x.principalType -eq 'ServicePrincipal' -and ([string]$x.principalId) -match '^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$') {
+            # rev 5: show which identity this is; a failed lookup only leaves the name blank (az ad takes no --subscription)
+            $d = & az ad sp show --id $x.principalId --query displayName -o tsv --only-show-errors 2>$null
+            if ($LASTEXITCODE -eq 0 -and $d -and ([string]$d).Trim() -match '^[A-Za-z0-9._ -]{1,120}$') { $dn = " [$(([string]$d).Trim())]" } else { $dn = ' [name not found]' }
+        }
+        $x | Add-Member -NotePropertyName displayName -NotePropertyValue $dn.Trim(' []') -Force
         $assign += $x
-        Say "role $($x.role) @ $(($n -replace [regex]::Escape($vaultScope), '<vault>')) -> $($x.principalType) $($x.principalName) ($($x.principalId))"
+        Say "role $($x.role) @ $(($n -replace [regex]::Escape($vaultScope), '<vault>')) -> $($x.principalType) $($x.principalName)$dn ($($x.principalId))"
     }
 }
 $inv.roleAssignments = $assign
@@ -133,8 +142,24 @@ foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
         if ($res -isnot [string] -or -not $res) { throw 'malformed resource id' }
         $obj = ArmGet "https://management.azure.com$res`?api-version=2024-03-01"
         $hits = [ordered]@{}
-        foreach ($c in @($obj.properties.template.containers | Where-Object { $_ })) {
-            foreach ($e in @($c.env | Where-Object { $_ })) {
+        $props = $obj.properties
+        # rev 5: Key Vault references in the app's secret list (name, secret and version only; a URL holds no value)
+        $cfg = $(if ($props.PSObject.Properties['configuration']) { $props.configuration } else { $null })
+        if ($cfg -and $cfg.PSObject.Properties['secrets']) {
+            foreach ($sr in @($cfg.secrets | Where-Object { $_ })) {
+                if ($sr.PSObject.Properties['keyVaultUrl'] -and $sr.keyVaultUrl) {
+                    $m = [regex]::Match([string]$sr.keyVaultUrl, '^https://([a-z0-9-]+)\.vault\.azure\.net/secrets/([A-Za-z0-9-]+)(?:/([0-9a-f]{32}))?/?$')
+                    $ref = $(if ($m.Success) { "$($m.Groups[1].Value)/$($m.Groups[2].Value)@$(if ($m.Groups[3].Success) { $m.Groups[3].Value } else { 'latest' })" } else { '(unexpected format - withheld)' })
+                    $idn = $(if ($sr.PSObject.Properties['identity'] -and ([string]$sr.identity) -match '/userAssignedIdentities/([A-Za-z0-9_-]+)$') { $Matches[1] } elseif ($sr.PSObject.Properties['identity'] -and $sr.identity -eq 'system') { 'system' } else { '?' })
+                    $hits["secretref/$($sr.name)"] = "$ref via $idn"
+                }
+            }
+        }
+        $tpl = $(if ($props.PSObject.Properties['template']) { $props.template } else { $null })
+        $ctrs = $(if ($tpl -and $tpl.PSObject.Properties['containers']) { @($tpl.containers | Where-Object { $_ }) } else { @() })
+        foreach ($c in $ctrs) {
+            $envs = $(if ($c.PSObject.Properties['env']) { @($c.env | Where-Object { $_ }) } else { @() })   # rev 5: a container may have no env
+            foreach ($e in $envs) {
                 if ($e.name -match $SafeName -and $e.name -notmatch $KeyLike -and $e.PSObject.Properties['value']) { $hits["$($c.name)/$($e.name)"] = (SafeValue $e.name $e.value) }
                 elseif ($e.name -match 'SECRET|VAULT' -and $e.name -notmatch $KeyLike) { $hits["$($c.name)/$($e.name)"] = '(not printed)' }
             }
