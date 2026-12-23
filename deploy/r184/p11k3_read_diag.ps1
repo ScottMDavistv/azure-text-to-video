@@ -15,6 +15,7 @@ Rev 2 (review of 28c1fae): exact P11k1 image, identity and settings pinned; team
 a credential is only used when every normal validation passes; fixed error labels; DONE only with a parsed diagnostic.
 Rev 3 (review of 38e91b7): identity type UserAssigned only and no duplicate settings; provider reads only with the
 production helper's accepted pair; az errors and the raw diagnostic line are never printed, only typed allowlisted fields.
+Rev 4 (review of 46f8bc5): both labels required, pass checked against its own evidence, fixed outer error label.
 No pause (read-only). Run:  pwsh -ExecutionPolicy Bypass -File .\p11k3_read_diag.ps1
 #>
 $ErrorActionPreference = 'Stop'
@@ -223,9 +224,25 @@ if ($pd -and $pd.PSObject.Properties['job'] -and $pd.job -ceq 'collector-read-di
     foreach ($n in @('billingAccountRead', 'requestsAccountRead')) { if ($pd.PSObject.Properties[$n]) { if ($pd.$n -ceq 'failed') { $report += "$n=failed" } else { $complete = $false } } }
     if ($pd.PSObject.Properties['error']) { if ([string]$pd.error -match '^[A-Za-z_][A-Za-z0-9_]{0,60}$') { $report += "error=$($pd.error)" } else { $complete = $false } }
     $report += "pass=$(B $pd 'pass')"
+    # review H3 (rev 4): one billing and one requests row; the result must be consistent with its own evidence
+    $labels = @(@($pd.secrets) | ForEach-Object { if ($_.PSObject.Properties['label']) { [string]$_.label } })
+    if (($labels | Sort-Object) -join ',' -cne 'billing,requests') { $complete = $false }
+    $prOk = ($pd.PSObject.Properties['productionRead'] -and $pd.productionRead -ceq 'ok')
+    foreach ($n in @('billing', 'requests')) {
+        $hasMatch = ($null -ne (B $pd "${n}AccountMatches")); $hasFail = [bool]($pd.PSObject.Properties["${n}AccountRead"])
+        if ($prOk -and ($hasMatch -eq $hasFail)) { $complete = $false }                 # exactly one account outcome per key
+        if (-not $prOk -and ($hasMatch -or $hasFail)) { $complete = $false }            # no provider read without the production pair
+    }
+    $pass = ((B $pd 'pass') -ceq 'True')
+    $derived = ($prOk -and (B $pd 'billingAccountMatches') -ceq 'True' -and (B $pd 'requestsAccountMatches') -ceq 'True')
+    if ($pass -ne $derived) { $complete = $false }
 }
 foreach ($x in $report) { Say "    $x" }
 if (-not $line) { Say '    (no diagnostic line found in the log)' }
 if ($status -ne 'Succeeded' -or -not $complete) { Say "RESULT: CHECK - the diagnostic did not complete with a full report (nothing changed). Tell Claude 'done'."; exit 1 }
 Say "RESULT: DONE (read-only, nothing changed; diagnostic pass=$(B $pd 'pass')). Tell Claude 'done'."
-} catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: STOPPED (nothing changed). Tell Claude 'done'."; exit 2 }
+} catch {
+    # review H3 (rev 4): only this script's own fixed messages (plain 'throw' strings) are printed; anything else by class name
+    $ex = $_.Exception
+    $msg = $(if ($ex -is [System.Management.Automation.RuntimeException] -and $ex.GetType().Name -eq 'RuntimeException' -and $ex.Message -match '^[A-Za-z0-9 ,.()''/_-]{1,160}$') { $ex.Message } else { "unexpected error ($($ex.GetType().Name))" })
+    Say "ERROR: $msg"; Say "RESULT: STOPPED (nothing changed). Tell Claude 'done'."; exit 2 }
