@@ -420,11 +420,14 @@ try {
     $errorText = $_.Exception.Message
     Say "ERROR: $errorText"
 }
+# review H3 (rev 3): the qualification is part of the SHA-stamped receipt
+$receipt.passScope = 'configuration'
+$receipt.effectiveIsolation = 'pending'
+$receipt.note = 'PASS = configuration and role-assignment state proven; Key Vault can take up to about 10 minutes to stop honouring a removed assignment; effective isolation is NOT proven by this receipt and must be confirmed separately.'
 $receipt.error = $errorText; $receipt.moved = $moved; $receipt.oldGrantsRemoved = $oldRemoved; $receipt.settingsRolledBack = $rolledBack
 $pass = ($moved -and $oldRemoved -and -not $errorText)
 $rs = Save-Receipt $(if ($pass) { 'PASS' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
-$receipt.note = 'PASS = configuration and role-assignment state proven; Key Vault can take up to about 10 minutes to stop honouring a removed assignment; effective isolation is confirmed separately.'
 if ($pass) { Say "RESULT: PASS (configuration). The collector reads the team secrets; its role assignments on your personal secrets are removed (Key Vault can take ~10 min to enforce). Tell Claude 'done'." }
 elseif ($rolledBack) { Say "RESULT: CHECK / HOLD - settings put back to the old pins, which use the ROTATED (dead) team billing key: the collector is NOT healthy. Tell Claude 'done'." }
 else { Say "RESULT: $($receipt.result). Tell Claude 'done'." }
