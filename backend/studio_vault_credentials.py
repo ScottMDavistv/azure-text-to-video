@@ -33,16 +33,48 @@ _KEY_ENV = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY")
 # production vault holds the owner's personal key. The name is a setting; without it the historical "fal-render" is used.
 _RENDER_NAME_ENV = "STUDIO_FAL_RENDER_SECRET_NAME"
 _READ_SECRET_NAMES = {name for name, _ in _SETTLEMENT + _COLLECTOR + _ADOPTER}
+# R184 (12-23): the pilot team's READ keys also get their own secrets ("team-fal-billing-read", "team-fal-requests-read"),
+# because "fal-billing-read" / "fal-requests-read" hold the owner's personal keys as older versions. One name setting per
+# secret; unset keeps the historical name, so every other workload is unchanged.
+_NAME_ENV = {
+    "STUDIO_FAL_BILLING_SECRET_VERSION": "STUDIO_FAL_BILLING_SECRET_NAME",
+    "STUDIO_FAL_REQUESTS_SECRET_VERSION": "STUDIO_FAL_REQUESTS_SECRET_NAME",
+    "STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION": "STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME",
+    "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION": "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME",
+}
+_RENDER_DEFAULTS = {name for name, _ in _RENDER}
+
+
+def _valid_name(name):
+    return type(name) is str and re.fullmatch(r"[a-z][a-z0-9-]{0,62}[a-z0-9]", name) is not None and "--" not in name
 
 
 def _render_secrets(env):
     name = env.get(_RENDER_NAME_ENV)
     if name is None:
         return _RENDER
-    if (type(name) is not str or not re.fullmatch(r"[a-z][a-z0-9-]{0,62}[a-z0-9]", name) or "--" in name
-            or name in _READ_SECRET_NAMES):
+    configured_reads = {env.get(var) for var in _NAME_ENV.values() if env.get(var) is not None}
+    if not _valid_name(name) or name in _READ_SECRET_NAMES or name in configured_reads:
         raise ValueError("Approved render secret name is required")
     return ((name, _RENDER[0][1]),)
+
+
+def _read_secrets(env, pairs):
+    """The lane's read secrets with any name settings applied. Each name must be a valid vault secret name, distinct
+    within the lane, and never a render-key secret (the historical one or the configured one)."""
+    out = []
+    for default, version_var in pairs:
+        name = env.get(_NAME_ENV[version_var])
+        if name is None:
+            name = default
+        elif not _valid_name(name):
+            raise ValueError("Approved read secret name is required")
+        out.append((name, version_var))
+    names = [n for n, _ in out]
+    render_names = _RENDER_DEFAULTS | ({env[_RENDER_NAME_ENV]} if env.get(_RENDER_NAME_ENV) is not None else set())
+    if len(set(names)) != len(names) or set(names) & render_names:
+        raise ValueError("Approved read secret name is required")
+    return tuple(out)
 
 
 class VaultCredentialUnavailable(RuntimeError):
@@ -68,7 +100,7 @@ def _config(env, lane):
         collector = env.get("STUDIO_FAL_COLLECTOR_CLIENT_ID")
         if not _guid(collector) or collector in (render, settle):
             raise ValueError("Distinct dedicated managed identities are required")
-        client_id, secret_names = collector, _COLLECTOR
+        client_id, secret_names = collector, _read_secrets(env, _COLLECTOR)
     elif lane == "adopter":
         adopter = env.get("STUDIO_FAL_ADOPTER_CLIENT_ID")
         others = (render, settle, env.get("STUDIO_FAL_COLLECTOR_CLIENT_ID"))
@@ -76,7 +108,8 @@ def _config(env, lane):
             raise ValueError("Distinct dedicated managed identities are required")
         client_id, secret_names = adopter, _ADOPTER
     else:
-        client_id, secret_names = (render, _render_secrets(env)) if lane == "render" else (settle, _SETTLEMENT)
+        client_id, secret_names = ((render, _render_secrets(env)) if lane == "render"
+                                   else (settle, _read_secrets(env, _SETTLEMENT)))
     if env.get("AZURE_CLIENT_ID") != client_id:
         raise ValueError("This worker must run as its dedicated identity")
     refs = tuple((secret_name, env.get(var, "")) for secret_name, var in secret_names)

@@ -354,6 +354,18 @@ def test_the_collector_reads_only_its_own_pinned_read_secrets_as_its_own_identit
         "00000000-0000-0000-0000-000000000001"                                       # render lane unchanged
 
 
+def test_the_collector_reads_the_team_read_secrets_when_named():
+    import studio_vault_credentials as v
+    env = _vault_env(STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME="team-fal-billing-read",
+                     STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME="team-fal-requests-read")
+    assert v._config(env, "collector")[2] == (("team-fal-billing-read", "a" * 32), ("team-fal-requests-read", "c" * 32))
+    for bad in ({"STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME": "fal-render"},
+                {"STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME": "x", "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME": "x"},
+                {"STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME": "Team"}):
+        with pytest.raises(ValueError):
+            v._config(_vault_env(**bad), "collector")
+
+
 def test_a_repeated_cursor_stops_the_read_at_once():
     fake = FakePlatform(billed=[ev(f"r{i}", 5 + i) for i in range(5)], page_size=2)
     fake.fault["/v1/models/billing-events"] = "repeat_cursor"
