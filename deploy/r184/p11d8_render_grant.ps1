@@ -9,9 +9,11 @@ PHASE 1 (read-only): subscription; vault private (RBAC, no IP rules); team-fal-r
   receipt, command, identity id-vr-prod-lane-long, all ledger/writer settings, NO render-key version or name); no lane
   execution in flight; the lane identity has NO vault-related role (direct, inherited, via groups); no other R184 job has a
   render-key version.
-PHASE 2: re-check all of that; grant the lane "Key Vault Secrets User" on team-fal-render ONLY; set
-  STUDIO_FAL_RENDER_SECRET_NAME=team-fal-render and STUDIO_FAL_RENDER_SECRET_VERSION=<that version> on the lane; read back: the
-  lane's only vault role is that grant, only those two settings changed, the workload is unchanged.
+PHASE 2 (each change preceded by a fresh re-check of lane, in-flight list, vault and secret): FIRST pin
+  STUDIO_FAL_RENDER_SECRET_NAME=team-fal-render and STUDIO_FAL_RENDER_SECRET_VERSION=<that version> (gives no access on its own),
+  read back; THEN grant the lane "Key Vault Secrets User" on team-fal-render ONLY under a pre-chosen assignment name recorded in
+  the receipt first; read back: the lane's only vault role is exactly that direct assignment. If anything fails and no grant
+  exists, the pin is removed and the lane proven back to its phase-1 state; a grant that exists is left and reported (CHECK).
 Nothing is started: the lane is a Manual job and dispatch stays stopped until activation, re-verification and Resume in Studio.
 No Fal call, no ledger command, no render, no spend.
 Receipt r184-p11d8-receipt-<utc>.json (+ .sha256), log r184-p11d8-log-<utc>.txt.
@@ -120,8 +122,8 @@ function AzArray([string[]]$A) {
 }
 function RoleList($assignee) {
     $arr = AzArray @('role', 'assignment', 'list', '--assignee', $assignee, '--all', '--include-inherited', '--subscription', $SubId,
-                     '--query', '[].{id:id,name:name,scope:scope,role:roleDefinitionName}')
-    foreach ($x in $arr) { if ($null -eq $x -or -not $x.PSObject.Properties['scope'] -or -not $x.scope) { throw 'malformed role assignment' } }
+                     '--query', '[].{id:id,name:name,scope:scope,role:roleDefinitionName,principalId:principalId}')
+    foreach ($x in $arr) { if ($null -eq $x -or -not $x.PSObject.Properties['scope'] -or -not $x.scope -or -not $x.id -or -not $x.principalId) { throw 'malformed role assignment' } }
     return ,$arr
 }
 function RolesFor($principal) {
@@ -143,8 +145,12 @@ function RolesFor($principal) {
 }
 function OfficerCount { return @(Az-Json @('role', 'assignment', 'list', '--scope', $VaultId, '--assignee', $OwnerOid, '--role', 'Key Vault Secrets Officer', '--query', '[].id') | Where-Object { $_ }).Count }
 function InFlight($job) {
-    return @(Az-Json @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status}') |
-             Where-Object { $_ -and $_.status -notin $Terminal })
+    # review H (P11d8): an unreadable or malformed execution list throws - it is never treated as "no executions"
+    $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status}')
+    foreach ($x in $l) { if ($null -eq $x -or -not $x.PSObject.Properties['status'] -or -not $x.status -or -not $x.name) { throw 'malformed execution list' } }
+    $busy = [System.Collections.Generic.List[object]]::new()
+    foreach ($x in $l) { if ([string]$x.status -notin $Terminal) { $busy.Add($x) } }
+    return $busy.ToArray()
 }
 function LaneProblem($lj) {
     $c = @($lj.properties.template.containers)
@@ -222,36 +228,75 @@ $receipt.before = [ordered]@{ vault = $s0; secretVersion = $v0; secretExpires = 
 if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS.'
 
-# ------------------------------------------------------------------ phase 2: grant + pin
-$pinned = $false; $granted = $null; $errorText = $null
+# ------------------------------------------------------------------ phase 2: pin, then grant (pin first: without the grant it gives no access)
+$pinned = $false; $granted = $null; $errorText = $null; $pinSet = $false; $grantMade = $false
+$GrantName = [guid]::NewGuid().ToString()
+$GrantId = "$SecretScope/providers/Microsoft.Authorization/roleAssignments/$GrantName"
+$receipt.plannedGrant = [ordered]@{ id = $GrantId; principal = $LanePrincipal; role = 'Key Vault Secrets User'; scope = $SecretScope }
+function Recheck($what) {
+    # immediately before each change: exact lane, nothing in flight, no other vault access, vault closed, same secret version
+    $lj = JobGet $Lane
+    $p = LaneProblem $lj
+    if ($p) { throw "before ${what}: the lane job is not the approved workload ($p)" }
+    if (@(InFlight $Lane).Count) { throw "before ${what}: a lane execution is in flight" }
+    if (-not (IsClosed (VaultState))) { throw "before ${what}: the vault is not private in RBAC mode" }
+    $m = SecretMeta
+    if (-not $m -or ([string]$m.uri -split '/')[-1] -cne $v0 -or $m.enabled -ne $true) { throw "before ${what}: $Secret changed since phase 1" }
+    return $lj
+}
 try {
-    $lj2 = JobGet $Lane
-    if (LaneProblem $lj2) { throw "the lane job is no longer the approved workload ($(LaneProblem $lj2))" }
+    $lj2 = Recheck 'the pin'
     if ((LaneSnap $lj2) -cne $snapLane) { throw 'the lane job changed since phase 1' }
-    if (@(InFlight $Lane).Count) { throw 'a lane execution is in flight' }
     if (@(RolesFor $LanePrincipal).Count) { throw 'the lane identity gained vault access since phase 1' }
-    $m1 = SecretMeta
-    if (-not $m1 -or ([string]$m1.uri -split '/')[-1] -cne $v0 -or $m1.enabled -ne $true) { throw "$Secret changed since phase 1" }
-    $receipt.rollback += @("az role assignment delete --assignee $LanePrincipal --role 'Key Vault Secrets User' --scope $SecretScope",
-                           "az containerapp job update -g $Rt -n $Lane --remove-env-vars $Setting $NameSetting")
-    $null = Save-Receipt 'IN_PROGRESS (grant and pin)'
-    Az-Json @('role', 'assignment', 'create', '--assignee-object-id', $LanePrincipal, '--assignee-principal-type', 'ServicePrincipal',
-              '--role', 'Key Vault Secrets User', '--scope', $SecretScope, '--query', 'id') | Out-Null
-    Say "granted Key Vault Secrets User on secret $Secret (only) to the lane identity"
+    $receipt.rollback = @("az containerapp job update -g $Rt -n $Lane --remove-env-vars $Setting $NameSetting",
+                          "az role assignment delete --ids $GrantId   (only if it exists; needs the lock window on $Rg)")
+    $null = Save-Receipt 'IN_PROGRESS (pin)'
+    $pinSet = $true
     Az-Json @('containerapp', 'job', 'update', '-g', $Rt, '-n', $Lane, '--set-env-vars', "$NameSetting=$Secret", "$Setting=$v0", '--query', 'id') | Out-Null
     $lj3 = JobGet $Lane
-    $roles = @(RolesFor $LanePrincipal)
-    $rolesOk = ($roles.Count -eq 1 -and $roles[0].role -eq 'Key Vault Secrets User' -and (Lower ([string]$roles[0].scope).TrimEnd('/')) -eq (Lower $SecretScope))
     $pinOk = ((EnvVal $lj3.properties.template.containers[0].env $Setting) -ceq $v0 -and (EnvVal $lj3.properties.template.containers[0].env $NameSetting) -ceq $Secret -and -not (LaneProblem $lj3))
     $onlySetting = ((LaneSnap $lj3 -WithoutSetting) -ceq (LaneSnap $lj2 -WithoutSetting))
-    $granted = [ordered]@{ roles = $roles; rolesOk = $rolesOk; pinOk = $pinOk; onlySettingChanged = $onlySetting }
-    Say "lane vault roles: $($roles.Count) (exactly Secrets User on $Secret = $rolesOk); $NameSetting=$Secret, $Setting=$v0 and workload unchanged = $pinOk; only those two settings changed = $onlySetting"
-    $pinned = ($rolesOk -and $pinOk -and $onlySetting)
+    if (-not ($pinOk -and $onlySetting)) { throw 'the pin did not read back exactly (only the two settings, workload unchanged)' }
+    Say "pinned $NameSetting=$Secret and $Setting=$v0 on the lane (no access yet)"
+    $null = Recheck 'the grant'
+    if (@(RolesFor $LanePrincipal).Count) { throw 'the lane identity gained vault access before the grant' }
+    $null = Save-Receipt 'IN_PROGRESS (grant)'
+    $grantMade = $true
+    Az-Json @('role', 'assignment', 'create', '--name', $GrantName, '--assignee-object-id', $LanePrincipal, '--assignee-principal-type', 'ServicePrincipal',
+              '--role', 'Key Vault Secrets User', '--scope', $SecretScope, '--query', 'id') | Out-Null
+    Say "granted Key Vault Secrets User on secret $Secret (only) to the lane identity (assignment $GrantName)"
+    $roles = @(RolesFor $LanePrincipal)
+    $rolesOk = ($roles.Count -eq 1 -and $roles[0].role -ceq 'Key Vault Secrets User' -and (Lower ([string]$roles[0].scope).TrimEnd('/')) -eq (Lower $SecretScope) `
+                -and (Lower $roles[0].principalId) -eq (Lower $LanePrincipal) -and (Lower $roles[0].name) -eq (Lower $GrantName))
+    $lj4 = JobGet $Lane
+    $stillOk = ((LaneSnap $lj4) -ceq (LaneSnap $lj3) -and -not (LaneProblem $lj4) -and @(InFlight $Lane).Count -eq 0)
+    $granted = [ordered]@{ roles = $roles; rolesOk = $rolesOk; pinOk = $pinOk; onlySettingChanged = $onlySetting; laneUnchangedAfterGrant = $stillOk }
+    Say "lane vault roles: $($roles.Count) (exactly this run's direct Secrets User on $Secret = $rolesOk); lane unchanged and idle after the grant = $stillOk"
+    $pinned = ($rolesOk -and $pinOk -and $onlySetting -and $stillOk)
 } catch {
     $errorText = $_.Exception.Message
     Say "ERROR: $errorText"
 }
-$receipt.grant = $granted; $receipt.error = $errorText
+# recovery of a partial change (never touches anything this run did not create)
+$recovery = $null
+if ($errorText -and $pinSet) {
+    $recovery = [ordered]@{}
+    try {
+        $ga = AzArray @('role', 'assignment', 'list', '--scope', $SecretScope, '--query', "[?name=='$GrantName'].id")
+        $recovery.grantExists = ($ga.Count -gt 0)
+    } catch { $recovery.grantExists = "UNKNOWN: $($_.Exception.Message)" }
+    if ($recovery.grantExists -eq $false) {
+        # no grant: remove this run's pin and prove the lane is back to its phase-1 snapshot
+        try {
+            Az-Json @('containerapp', 'job', 'update', '-g', $Rt, '-n', $Lane, '--remove-env-vars', $Setting, $NameSetting, '--query', 'id') | Out-Null
+            $recovery.pinRemoved = ((LaneSnap (JobGet $Lane)) -ceq $snapLane)
+        } catch { $recovery.pinRemoved = "FAILED: $($_.Exception.Message)" }
+        Say "recovery: no grant was made; pin removed and lane back to phase 1 = $($recovery.pinRemoved)"
+    } else {
+        Say "recovery: this run's grant $GrantName exists or is unknown ($($recovery.grantExists)) - left in place with the pin; tell Claude (exact rollback in the receipt)"
+    }
+}
+$receipt.grant = $granted; $receipt.error = $errorText; $receipt.recovery = $recovery
 $rs = Save-Receipt $(if ($pinned -and -not $errorText) { 'PASS' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
 Say "RESULT: $($receipt.result)$(if ($pinned) { ' - the rendering job can read team-fal-render only; nothing was started' }). Tell Claude 'done'."
