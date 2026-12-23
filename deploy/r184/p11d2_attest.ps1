@@ -244,6 +244,9 @@ function Receipt-Of($pattern, $step) {
 function CollectorProblem($j) {
     $c = @($j.properties.template.containers)
     if ($j.properties.configuration.triggerType -ne 'Schedule' -or $c.Count -ne 1 -or $c[0].image -cne $CollectorImage) { return 'trigger, container or image' }
+    $cfg = $j.properties.configuration
+    $cron = $(if ($cfg.PSObject.Properties['scheduleTriggerConfig'] -and $cfg.scheduleTriggerConfig) { [string]$cfg.scheduleTriggerConfig.cronExpression } else { '' })
+    if ($cfg.triggerType -cne 'Schedule' -or $cron -cne '* * * * *') { return 'schedule' }
     if ([string]$j.identity.type -cne 'UserAssigned') { return 'identity type' }
     $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
     if ($ids.Count -ne 1 -or (Lower $ids[0]) -ne (Lower $CollectorIdentity) -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $CollectorClient) { return 'identity' }
@@ -307,9 +310,18 @@ function CollectorRolesOk($principal) {
     return (($have -join ';') -ceq ($want -join ';'))
 }
 function LaneRolesOk($principal) {
+    # the P11d8 validation: exactly one vault-related assignment, the P11d8 one, held DIRECTLY by the lane identity
     $r = @(RolesFor $principal)
-    return ($r.Count -eq 1 -and (Lower $r[0].name) -eq (Lower $GrantName) -and (Lower ([string]$r[0].scope).TrimEnd('/')) -eq (Lower $SecretScope) -and $r[0].role -ceq 'Key Vault Secrets User')
+    return ($r.Count -eq 1 -and (Lower $r[0].name) -eq (Lower $GrantName) -and (Lower ([string]$r[0].scope).TrimEnd('/')) -eq (Lower $SecretScope) `
+            -and $r[0].role -ceq 'Key Vault Secrets User' -and (Lower $r[0].principalId) -eq (Lower $principal))
 }
+function LaneIdentityOk($lj) {
+    # the P11d8 checks: UserAssigned only, exactly the lane identity, unambiguous settings
+    if ([string]$lj.identity.type -cne 'UserAssigned') { return $false }
+    $names = @($lj.properties.template.containers[0].env | Where-Object { $_ } | ForEach-Object { [string]$_.name })
+    return (@($names | Sort-Object -Unique).Count -eq $names.Count)
+}
+function CollectorSnap($j) { return (@($j.properties.template, $j.properties.configuration, $j.identity) | ConvertTo-Json -Depth 40 -Compress) }
 
 # ------------------------------------------------------------------ phase 1 (read-only)
 Say "== P11d2 attestations for check $ChallengeId (no render, no send). Log: $Log =="
@@ -329,6 +341,7 @@ Say "P11d8 PASS $($d8[1]) (team-fal-render $($RenderVersion.Substring(0,8)), gra
 $lj = JobGet $Lane
 $bad = LaneProblem $lj
 if ($bad) { Stop-Here "the lane job is not the approved workload ($bad)" }
+if (-not (LaneIdentityOk $lj)) { Stop-Here 'the lane identity type is not UserAssigned only, or its settings are ambiguous' }
 $lc = $lj.properties.template.containers[0]
 if ((EnvVal $lc.env $NameSetting) -cne $Secret -or (EnvVal $lc.env $Setting) -cne $RenderVersion) { Stop-Here 'the lane is not pinned to team-fal-render at the P11d8 version' }
 if (@($lc.env | Where-Object { $_ -and $_.name -eq $AttestSetting }).Count) { Stop-Here "the lane job itself has $AttestSetting set" }
@@ -342,7 +355,7 @@ if ($bad) { Stop-Here "the collector job is not the P11k8 configuration ($bad)" 
 $cc = $cj.properties.template.containers[0]
 $CollectorPrincipalId = CollectorPrincipal $cj
 if (-not (CollectorRolesOk $CollectorPrincipalId)) { Stop-Here 'the collector''s vault access is not exactly its two team grants' }
-$snapC = ($cj.properties.template | ConvertTo-Json -Depth 40 -Compress) + ($cj.identity | ConvertTo-Json -Depth 20 -Compress)
+$snapC = CollectorSnap $cj
 Say 'collector: P11k8 configuration (team read secrets, inventory), exactly its two team grants'
 } catch { Stop-Here "phase 1 could not complete: $($_.Exception.Message)" }
 Say 'PHASE 1 PASS.'
@@ -353,7 +366,7 @@ try {
     $envLane = EnvCopy $lc @{ $AttestSetting = $ChallengeId }
     if (@($envLane | Where-Object { $_.name -eq $AttestSetting -and $_.value -ceq $ChallengeId }).Count -ne 1) { throw 'the attest setting is not in the start request' }
     $lj2 = JobGet $Lane
-    if ((LaneSnap $lj2) -cne (LaneSnap $lj) -or (LaneProblem $lj2)) { throw 'the lane job changed since phase 1' }
+    if ((LaneSnap $lj2) -cne (LaneSnap $lj) -or (LaneProblem $lj2) -or -not (LaneIdentityOk $lj2)) { throw 'the lane job changed since phase 1' }
     if (@(InFlight $Lane).Count) { throw 'a lane execution is in flight' }
     if (-not (LaneRolesOk $LanePrincipal)) { throw 'the lane''s vault access changed' }
     $ex1 = Start-Run $Lane $lc @('python', '-c', $LaneProg) $envLane
@@ -366,7 +379,7 @@ try {
 
     # -------------------------------------------------------------- run 2: key-policy attestation (collector)
     $cj2 = JobGet $Collector
-    if ((CollectorProblem $cj2) -or ((($cj2.properties.template | ConvertTo-Json -Depth 40 -Compress) + ($cj2.identity | ConvertTo-Json -Depth 20 -Compress)) -cne $snapC)) { throw 'the collector job changed' }
+    if ((CollectorProblem $cj2) -or (CollectorSnap $cj2) -cne $snapC) { throw 'the collector job changed (template, schedule/configuration or identity)' }
     if (-not (CollectorRolesOk $CollectorPrincipalId)) { throw 'the collector''s vault access changed' }
     $ex2 = Start-Run $Collector $cc @('python', '-c', $CollectorProg, $ChallengeId) (EnvCopy $cc @{})
     Say "key-policy attestation: collector execution $ex2 started (attestation function only)"
@@ -378,8 +391,9 @@ try {
 } catch { $err = $_.Exception.Message; Say "ERROR: $err" }
 $after = $null
 try { $cj3 = JobGet $Collector
-      $after = ((LaneSnap (JobGet $Lane)) -ceq (LaneSnap $lj) -and (LaneRolesOk $LanePrincipal) -and -not (CollectorProblem $cj3) `
-                -and ((($cj3.properties.template | ConvertTo-Json -Depth 40 -Compress) + ($cj3.identity | ConvertTo-Json -Depth 20 -Compress)) -ceq $snapC) `
+      $lj3 = JobGet $Lane
+      $after = ((LaneSnap $lj3) -ceq (LaneSnap $lj) -and (LaneIdentityOk $lj3) -and (LaneRolesOk $LanePrincipal) -and -not (CollectorProblem $cj3) `
+                -and (CollectorSnap $cj3) -ceq $snapC `
                 -and (CollectorRolesOk $CollectorPrincipalId)) } catch { $after = $false }
 Say "lane and collector jobs and their vault access unchanged = $after"
 $receipt.render = $r1; $receipt.keyPolicy = $r2; $receipt.error = $err; $receipt.jobsUnchanged = $after

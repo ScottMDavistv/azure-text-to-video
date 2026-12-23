@@ -94,6 +94,9 @@ $JobPath = "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/job
 function CollectorProblem($j) {
     $c = @($j.properties.template.containers)
     if ($c.Count -ne 1 -or $c[0].image -cne $CollectorImage) { return 'container or image' }
+    $cfg = $j.properties.configuration
+    $cron = $(if ($cfg.PSObject.Properties['scheduleTriggerConfig'] -and $cfg.scheduleTriggerConfig) { [string]$cfg.scheduleTriggerConfig.cronExpression } else { '' })
+    if ($cfg.triggerType -cne 'Schedule' -or $cron -cne '* * * * *') { return 'schedule' }
     if ([string]$j.identity.type -cne 'UserAssigned') { return 'identity type' }
     $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
     if ($ids.Count -ne 1 -or $ids[0].ToLowerInvariant() -ne $CollectorIdentity.ToLowerInvariant() -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $CollectorClient) { return 'identity' }
@@ -225,7 +228,7 @@ $receipt.newImage = $NewImage
 
 # roll out (image only)
 $cur = Rest 'get' $AppPath $null
-$same = ((Snap @($cur.properties.template, $cur.properties.configuration)) -ceq $snap0)
+$same = ((Snap @($cur.properties.template, $cur.properties.configuration)) -ceq $snap0 -and (Snap $cur.identity) -ceq $snapWriterId)   # review H: identity too
 Say "re-read before mutation: writer unchanged since phase 1 = $same"
 if (-not $same) { Stop-Here 'the writer changed since phase 1; not updating it' }
 $rb = "writer: PATCH image back to $WriterNowImage (settings unchanged)"
