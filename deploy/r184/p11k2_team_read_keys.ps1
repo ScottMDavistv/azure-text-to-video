@@ -31,7 +31,9 @@ PHASE 2 (after you type OPEN): opens the window (your Officer role under a pre-c
      exactly the two new grants.
 Rev 2 (review of abc6b56, 4 Highs): the watch grades EVERY run in a fixed window (each must use the new settings per its own
 execution template and show both keys bound to this account: falCalls, quiet_corroboration, listPriced, nothing unread/unpriced/late);
-any bad or unfinished run = rollback + CHECK; assignment provenance (holder) in every access check; the copies carry the source
+any bad or unfinished run = rollback + CHECK;
+Rev 3 (review of d91c839): execution lists via the strict array reader, every run ID kept, PASS only after a complete
+post-window list read with every run graded; watch exceptions also take the settings rollback path; assignment provenance (holder) in every access check; the copies carry the source
 versions' expiry and the personal source is the ONE version created before Dec 19, listed in the window and named in the DONE
 prompt; array results counted correctly; old grants removed with the same lock window as the Officer cleanup, final proof required.
 Receipt r184-p11k2-receipt-<utc>.json (+ .sha256), log r184-p11k2-log-<utc>.txt.
@@ -260,17 +262,26 @@ function ExecUsesNew($name, [hashtable]$expect) {
     return $true
 }
 function Watch($since, [hashtable]$expect, $ctr) {
-    # review H1: grade EVERY execution that starts in the 150 s after $since; wait (up to 7 minutes) until each is finished.
-    # PASS only if >= 2 are good and none is bad or still unknown.
-    $until = $since.AddSeconds(150); $graded = @{}; $runs = @(); $good = 0; $bad = 0; $t0 = Get-Date; $pending = @()
+    # review H1 (rev 2/3): grade EVERY execution that starts in the 150 s after $since. Execution lists are read as genuine
+    # JSON arrays; every run ID ever seen in the window is kept. PASS needs a successful, complete list read taken AFTER the
+    # window closed (+30 s) in which every in-window run is finished and graded, >= 2 good and 0 bad. Timeout, an unreadable
+    # list or evidence, or any unfinished run = not ok. Exceptions are the caller's to route through the settings rollback.
+    $until = $since.AddSeconds(150); $graded = @{}; $seen = @{}; $runs = @(); $good = 0; $bad = 0; $t0 = Get-Date
+    $finalOk = $false; $listFailures = 0
     while (((Get-Date) - $t0).TotalSeconds -lt 420) {
         Start-Sleep -Seconds 5
-        $list = Az-Json @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $Job, '--query',
-            '[].{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}') -AllowFail
-        if (Failed $list) { continue }
-        $mine = @(@($list) | Where-Object { $_ -and $_.start -and [datetime]::Parse($_.start).ToUniversalTime() -gt $since `
-                                            -and [datetime]::Parse($_.start).ToUniversalTime() -le $until } | Sort-Object { [datetime]::Parse($_.start) })
-        foreach ($e in $mine) {
+        $readAt = (Get-Date).ToUniversalTime()
+        try { $list = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $Job, '--query',
+                  '[].{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}') }
+        catch { $listFailures++; continue }
+        $mine = @()
+        foreach ($x in $list) {
+            if ($null -eq $x -or -not $x.name -or -not $x.start) { throw 'malformed execution list' }
+            $st = [datetime]::Parse($x.start).ToUniversalTime()
+            if ($st -gt $since -and $st -le $until) { $mine += $x; $seen[$x.name] = $true }
+        }
+        foreach ($k in @($seen.Keys)) { if (@($mine | Where-Object { $_.name -eq $k }).Count -ne 1) { throw "run $k vanished from the execution list" } }
+        foreach ($e in @($mine | Sort-Object { [datetime]::Parse($_.start) })) {
             if ($graded.ContainsKey($e.name) -or $e.status -notin $Terminal -or -not $e.end) { continue }
             $graded[$e.name] = $true
             $usesNew = ExecUsesNew $e.name $expect
@@ -281,11 +292,13 @@ function Watch($since, [hashtable]$expect, $ctr) {
             if ($rep.line) { Say "    $($rep.line)" }
             $runs += [ordered]@{ execution = $e.name; status = $e.status; start = $e.start; usesNewSettings = $usesNew; report = $rep.line; good = $ok }
         }
-        $pending = @($mine | Where-Object { -not $graded.ContainsKey($_.name) } | ForEach-Object { $_.name })
         if ($bad -gt 0) { break }
-        if ((Get-Date).ToUniversalTime() -gt $until.AddSeconds(30) -and $pending.Count -eq 0) { break }
+        $ungraded = @($seen.Keys | Where-Object { -not $graded.ContainsKey($_) })
+        if ($readAt -gt $until.AddSeconds(30) -and $ungraded.Count -eq 0) { $finalOk = $true; break }      # complete, post-window read
     }
-    return @{ good = $good; bad = $bad; pending = $pending; runs = $runs; ok = ($good -ge 2 -and $bad -eq 0 -and $pending.Count -eq 0) }
+    $pending = @($seen.Keys | Where-Object { -not $graded.ContainsKey($_) })
+    return @{ good = $good; bad = $bad; pending = $pending; runs = $runs; seen = @($seen.Keys); listFailures = $listFailures; finalListComplete = $finalOk
+              ok = ($finalOk -and $good -ge 2 -and $bad -eq 0 -and $pending.Count -eq 0 -and $graded.Count -eq $seen.Count) }
 }
 function RemoveGrant($id) {
     # review H4: delete one exact assignment; if the resource-group lock blocks it, the same lock window as the Officer
@@ -520,28 +533,34 @@ if ($closed -and $officerGone -and $lockOk -and -not $errorText) {
         Say 'granted Key Vault Secrets User on team-fal-billing-read and team-fal-requests-read (only) to the collector identity'
         Say 'waiting 120 s for the role to reach Key Vault'
         Start-Sleep -Seconds 120
-        SetEnv $settingsNew
-        $pinAt = (Get-Date).ToUniversalTime()
-        $j2 = JobGet
         $expect2 = @{}; foreach ($p in $Pairs) { $expect2[$p.nameSetting] = $p.team; $expect2[$p.versionSetting] = $team[$p.team] }
-        $bad2 = JobProblem $j2 $expect2
-        $only = ((JobSnap $j2 -WithoutChange) -ceq (JobSnap $j1 -WithoutChange))
-        Say "collector settings: names and new versions set and workload unchanged = $(-not $bad2) $(if ($bad2) { "($bad2)" }); only those 4 settings changed = $only"
-        if ($bad2 -or -not $only) { throw 'the collector read-back differs after the settings change' }
-        $receipt.pin = [ordered]@{ at = $pinAt.ToString('o'); settings = $settingsNew }
-        $null = Save-Receipt 'IN_PROGRESS (watching the collector on the new secrets)'
-        # watch: every run that starts 20-170 s after the change (review H1)
-        $watch = Watch ($pinAt.AddSeconds(20)) $expect2 $Container
+        $receipt.pin = [ordered]@{ settings = $settingsNew }
+        $null = Save-Receipt 'IN_PROGRESS (settings change)'
+        # review (d91c839): from the settings change on, ANY failure (update, read-back, watch) takes the same verified rollback
+        $watch = @{ ok = $false; good = 0; bad = 0; pending = @() }
+        try {
+            SetEnv $settingsNew
+            $pinAt = (Get-Date).ToUniversalTime()
+            $receipt.pin.at = $pinAt.ToString('o')
+            $j2 = JobGet
+            $bad2 = JobProblem $j2 $expect2
+            $only = ((JobSnap $j2 -WithoutChange) -ceq (JobSnap $j1 -WithoutChange))
+            Say "collector settings: names and new versions set and workload unchanged = $(-not $bad2) $(if ($bad2) { "($bad2)" }); only those 4 settings changed = $only"
+            if ($bad2 -or -not $only) { throw 'the collector read-back differs after the settings change' }
+            $null = Save-Receipt 'IN_PROGRESS (watching the collector on the new secrets)'
+            $watch = Watch ($pinAt.AddSeconds(20)) $expect2 $Container       # every run that starts 20-170 s after the change
+        } catch { $watch = @{ ok = $false; error = $_.Exception.Message; good = $watch.good; bad = $watch.bad; pending = @($watch.pending) } }
         $receipt.watch = $watch
-        Say "watch: good=$($watch.good) bad=$($watch.bad) unfinished=$($watch.pending.Count) (need >= 2 good, 0 bad, 0 unfinished)"
+        Say "watch: good=$($watch.good) bad=$($watch.bad) unfinished=$(@($watch.pending).Count) complete final list=$(if ($watch.ContainsKey('finalListComplete')) { $watch.finalListComplete } else { $false })$(if ($watch.ContainsKey('error')) { " error=$($watch.error)" }) (need >= 2 good, 0 bad, 0 unfinished)"
         if (-not $watch.ok) {
             Say 'the collector did not read the new secrets cleanly: putting the 4 settings back (old grants kept)'
             try {
                 Az-Json (@('containerapp', 'job', 'update', '-g', $Rt, '-n', $Job, '--remove-env-vars') + @($Pairs | ForEach-Object { $_.nameSetting }) + @('--set-env-vars') + $settingsOld + @('--query', 'id')) | Out-Null
-                $rolledBack = (-not (JobProblem (JobGet) $expect0))
+                $jb = JobGet
+                $rolledBack = (-not (JobProblem $jb $expect0) -and (JobSnap $jb -WithoutChange) -ceq (JobSnap $j1 -WithoutChange))
             } catch { $rolledBack = $false }
-            Say "settings put back = $rolledBack"
-            throw 'collector watch failed on the new secrets (HOLD: old access kept)'
+            Say "settings put back exactly as in phase 1 = $rolledBack"
+            throw "collector watch failed on the new secrets (HOLD: old access kept; settings restored = $rolledBack)"
         }
         $moved = $true
         # review H2: revalidate - the collector's access must be exactly its own direct grants: the two phase-1 grants on the
