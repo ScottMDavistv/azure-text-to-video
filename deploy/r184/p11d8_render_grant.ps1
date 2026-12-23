@@ -277,6 +277,8 @@ try {
     $granted = [ordered]@{ roles = $roles; rolesOk = $rolesOk; pinOk = $pinOk; onlySettingChanged = $onlySetting; laneUnchangedAfterGrant = $stillOk }
     Say "lane vault roles: $($roles.Count) (exactly this run's direct Secrets User on $Secret = $rolesOk); lane unchanged and idle after the grant = $stillOk"
     $pinned = ($rolesOk -and $pinOk -and $onlySetting -and $stillOk)
+    # review H (rev 5): a negative final read-back after the grant attempt goes through the same recovery HOLD as an exception
+    if (-not $pinned) { throw 'the final read-back after the grant did not verify (roles, pin or lane)' }
 } catch {
     $errorText = $_.Exception.Message
     Say "ERROR: $errorText"
