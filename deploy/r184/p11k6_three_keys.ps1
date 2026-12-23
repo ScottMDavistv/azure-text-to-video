@@ -18,6 +18,10 @@ No access change for any workload: team-fal-render gets NO grant here (the rende
 team-fal-requests-read is not part of this run. No Fal call, no render, no spend.
 Version lists are always assigned to a variable before filtering (piping a function's array output treats the whole list as
 one item; that is why P11k4 could not confirm its disable).
+Rev 2 (review of 1890ec1): agreed starting state pinned per secret (fal-requests-read 080de132 enabled, team-fal-render must not
+exist, team-fal-billing-read 663019aa disabled) and re-checked before each key; team keys need a typed role word (TEAM-RENDER /
+TEAM-BILLING) as owner attestation, account binding proven by the read-only collector check before any workload uses them;
+a personal key found in a team secret stops the run (never PASS) and blocks later runs until ROTATED is typed.
 Receipt r184-p11k6-receipt-<utc>.json (+ .sha256), log r184-p11k6-log-<utc>.txt.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11k6_three_keys.ps1            (phase 1, then asks you to type OPEN)
       pwsh -ExecutionPolicy Bypass -File .\p11k6_three_keys.ps1 -CheckOnly (phase 1 only)
@@ -32,9 +36,10 @@ $VaultId = "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.KeyVaul
 $OwnerOid = 'd707e5a8-c225-40f3-a3c2-978ab90114b7'; $OwnerUpn = 'scott@smdlcc.com'
 $SecretApi = '2023-07-01'
 $Targets = @(
-    [ordered]@{ n = 1; name = 'fal-requests-read'; team = $false; what = 'YOUR personal requests-read key' },
-    [ordered]@{ n = 2; name = 'team-fal-render'; team = $true; what = 'the TEAM render key ("teams-fal-render" in Fal)' },
-    [ordered]@{ n = 3; name = 'team-fal-billing-read'; team = $true; what = 'the TEAM billing-read key' })
+    # review H3 (rev 2): the agreed starting state of each target; any drift stops the run
+    [ordered]@{ n = 1; name = 'fal-requests-read'; team = $false; what = 'YOUR personal requests-read key'; expect = '080de132a35248a9b00b4e215477147f'; expectEnabled = $true; word = 'DONE' },
+    [ordered]@{ n = 2; name = 'team-fal-render'; team = $true; what = 'the TEAM render key ("teams-fal-render" in Fal)'; expect = $null; expectEnabled = $null; word = 'TEAM-RENDER' },
+    [ordered]@{ n = 3; name = 'team-fal-billing-read'; team = $true; what = 'the TEAM billing-read key'; expect = '663019aaa10c4d5884a613020bad3637'; expectEnabled = $false; word = 'TEAM-BILLING' })
 $PersonalNames = @('fal-render', 'fal-billing-read', 'fal-requests-read')
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11k6-log-$Stamp.txt"
@@ -152,6 +157,7 @@ function PersonalDigests {
     return ,$d
 }
 
+$PrevExposed = @()
 # earlier P11k6 receipts fail CLOSED (as P11k5): unstamped, mismatched, unreadable, an unresolved hold or unchecked versions stop
 foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k6-receipt-*.json' | Sort-Object Name)) {
     $sf = "$($rf.FullName).sha256"
@@ -160,6 +166,14 @@ foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k6-
     try { $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json } catch { Write-Host "STOP: $($rf.Name) cannot be read - tell Claude"; exit 2 }
     if (($rj.PSObject.Properties['pending'] -and $rj.pending) -or ($rj.PSObject.Properties['uncertainVersions'] -and @($rj.uncertainVersions).Count -gt 0)) {
         Write-Host "STOP: $($rf.Name) has an unresolved try or unchecked versions - tell Claude"; exit 2 }
+    if ($rj.PSObject.Properties['personalKeyInTeamSecret'] -and @($rj.personalKeyInTeamSecret).Count -gt 0) { $PrevExposed += @($rj.personalKeyInTeamSecret) }
+}
+if ($PrevExposed.Count) {
+    # review H1 (rev 2): a personal key once placed in a team secret blocks every later run until Scott confirms rotation
+    Write-Host "An earlier run found one of YOUR personal keys in $(@($PrevExposed) -join ', ')."
+    $rot = Read-Host 'Type ROTATED only after that personal key was revoked/rotated in Fal (anything else stops)'
+    if ($rot -cne 'ROTATED') { $rot = $null; Write-Host 'STOP: rotation not confirmed'; exit 2 }
+    $rot = $null
 }
 $receipt = [ordered]@{ step = 'p11k6-three-keys'; utc = $Stamp; secrets = @($Targets | ForEach-Object { $_.name }); rollback = @(); tries = @()
                        pending = $null; uncertainVersions = @(); personalKeyInTeamSecret = @()
@@ -180,6 +194,8 @@ foreach ($t in $Targets) {
     $m0 = SecretMeta $t.name
     if ($m0) { Say "$($t.name): current version $($m0.version) created $($m0.created.ToString('o')) enabled=$($m0.enabled)"; $before[$t.name] = $m0.version }
     else { Say "$($t.name): does not exist yet (it will be created)"; $before[$t.name] = $null }
+    $cur = $(if ($m0) { $m0.version } else { $null }); $en = $(if ($m0) { $m0.enabled } else { $null })
+    if ($cur -cne $t.expect -or $en -ne $t.expectEnabled) { Stop-Here "$($t.name) is not in the agreed starting state (expected $(if ($t.expect) { "$($t.expect.Substring(0,8)) enabled=$($t.expectEnabled)" } else { 'not to exist' })) - tell Claude" }
 }
 $locks0 = LockSet
 if ($locks0.Count -gt 1) { Stop-Here "unexpected locks on $Rg ($($locks0.Count))" }
@@ -230,6 +246,8 @@ try {
             $try++
             if (-not $pending) {
                 # a new hold is only taken once the previous try is reconciled; an unresolved hold is never replaced
+                $mm = SecretMeta $t.name
+                if ($try -eq 1 -and ($(if ($mm) { $mm.version } else { $null }) -cne $t.expect)) { throw "$($t.name) changed before its step (state drift)" }
                 $vlB = VersionsOrNone $t.name; $beforeIds = @($vlB | ForEach-Object { $_.version })   # assign first: a function's array output must not be piped directly
                 $stepStart = (Get-Date).ToUniversalTime().AddSeconds(-30)
                 $pending = @{ target = $t.name; beforeIds = $beforeIds }
@@ -242,15 +260,18 @@ try {
             else { Say "  1. click + Generate/Import > Upload options: Manual > Name: $($t.name)" }
             Say "  2. Secret value: paste $($t.what) (it looks like id:secret)."
             Say '  3. Tick "Set expiration date" and pick the key''s expiry date (must be in the future). Enabled: Yes. Create.'
-            $d = Read-Host "Type DONE when $($t.name) is saved, or STOP to close the window (no time limit)"
-            $isDone = ($d -ceq 'DONE'); $isStop = ($d -ceq 'STOP'); $d = $null
+            # review H2 (rev 2): for a TEAM key you confirm its role and account by typing a role word (owner attestation); the
+            # account binding is then proven by the read-only collector check (P11k3) BEFORE any workload is pointed at it
+            $prompt = $(if ($t.team) { "Type $($t.word) to confirm you pasted $($t.what) from the TEAM Fal account (read-only for billing; the render key for render), or STOP" } else { "Type DONE when $($t.name) is saved, or STOP" })
+            $d = Read-Host "$prompt (no time limit)"
+            $isDone = ($d -ceq $t.word); $isStop = ($d -ceq 'STOP'); $d = $null
             Say "operator answer (key $($t.n), try $try): DONE=$isDone STOP=$isStop"
             if ($isStop) {
                 $vlS = VersionsOrNone $t.name; $leftovers = @($vlS | Where-Object { $_.version -notin $pending.beforeIds })
                 if ($leftovers.Count -eq 0) { $pending = $null; $receipt.pending = $null; $null = Save-Receipt 'IN_PROGRESS (stopped, nothing new)' }
                 throw 'operator stopped'
             }
-            if (-not $isDone) { Say '  please type DONE or STOP'; $try--; continue }
+            if (-not $isDone) { Say "  please type $($t.word) or STOP"; $try--; continue }
             $after = VersionsOrNone $t.name
             $new = @($after | Where-Object { $_.version -notin $pending.beforeIds })
             if ($new.Count -eq 0) { Say '  no new version found yet - save it in the portal, then type DONE again'; $try--; continue }
@@ -285,8 +306,11 @@ try {
                 }
                 if (-not $conf) { throw "$($t.name): the wrong version $($nv.version) could not be confirmed switched off (tell Claude)" }
                 $pending = $null; $receipt.pending = $null; $null = Save-Receipt "IN_PROGRESS (key $($t.n) try $try switched off)"
-                if ($personal) { Say "  WARNING: that was one of YOUR personal keys. It is switched off. Tell Claude after this run (that personal key may need rotating)." }
-                Say "  that version is NOT right and is now switched off (confirmed). Add another version and type DONE again."
+                if ($personal) {
+                    Say "  WARNING: that was one of YOUR personal keys, in a TEAM secret. It is switched off, but switching off is not revoking it."
+                    throw "a personal key was placed in $($t.name) (stopped; rotate that personal key in Fal, then tell Claude)"
+                }
+                Say "  that version is NOT right and is now switched off (confirmed). Add another version and confirm again."
             }
         }
     }
@@ -367,7 +391,7 @@ if ($closed -and $officerGone -and $lockOk) {
 } else { $currentOk = $false }
 $script:KvTok = $null
 $receipt.checked = $checkedAll; $receipt.currentIsChecked = $currentOk; $receipt.error = $errorText
-$pass = ($closed -and $officerGone -and $lockOk -and $currentOk -and -not $errorText)
+$pass = ($closed -and $officerGone -and $lockOk -and $currentOk -and -not $errorText -and @($receipt.personalKeyInTeamSecret).Count -eq 0)
 $rs = Save-Receipt $(if ($pass) { 'PASS' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
 if (-not $closed -or -not $officerGone -or -not $lockOk) { Say 'RESULT: CHECK - VAULT, OFFICER OR LOCK NOT BACK TO NORMAL. Tell Claude now; rollback commands are in the receipt.'; exit 1 }
