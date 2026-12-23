@@ -1,5 +1,7 @@
 <#
 R184 P11d - RENDER KEY into the vault, lane-only read grant, version pin. KEEPS THE PAUSE (it touches a key).
+Rev 4 (review of e641ce9): only a resource-group-scope lock may be removed/recreated; full lock signature re-compared
+immediately before the delete.
 Rev 3 (review of af41f5d): lock restoration owned before the delete and the whole lock set compared at the end; RBAC mode in
 every closed-state proof; writer URL, audience and environment pinned on the lane.
 Rev 2 (ChatGPT review of 221651c, 4 Highs): cleanup owned from before the first change and every step attempted on its own;
@@ -163,6 +165,8 @@ foreach ($jn in $OtherJobs) { if (EnvVal (JobGet $jn).properties.template.contai
 Say 'other jobs: no render-key version'
 $locks0 = @(LockSet)
 if ($locks0.Count -gt 1) { Stop-Here "unexpected locks on $Rg ($($locks0.Count))" }
+if ($locks0.Count -eq 1 -and (Lower $locks0[0].id) -ne (Lower "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.Authorization/locks/$($locks0[0].name)")) {
+    Stop-Here "the lock on $Rg is not a resource-group-level lock ($($locks0[0].id))" }      # rev 4: only an RG-scope lock may be removed and recreated
 $receipt.before = [ordered]@{ vault = $s0; secretVersion = $v0; lanePrincipal = $LanePrincipal; laneRoles = $r0; locks = $locks0 }
 if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 
@@ -224,8 +228,7 @@ try {
                 if (-not (Failed $del)) { $cleanup.officer = 'removed' }
                 elseif ($locks0.Count -eq 1) {
                     $lk = $locks0[0]
-                    $now = @(LockSet)
-                    if ($now.Count -ne 1 -or $now[0].id -ne $lk.id) { throw 'the resource-group lock is not the one recorded in phase 1' }
+                    if ((LockSig (LockSet)) -cne (LockSig $locks0)) { throw 'the resource-group lock is not exactly the one recorded in phase 1' }   # rev 4: full signature
                     $restoreCmd = "az lock create -g $Rg -n $($lk.name) --lock-type $($lk.level)"
                     if ($lk.notes) { $restoreCmd += ' --notes "' + [string]$lk.notes + '"' }
                     $receipt.rollback += @($restoreCmd)
