@@ -16,6 +16,7 @@ a credential is only used when every normal validation passes; fixed error label
 Rev 3 (review of 38e91b7): identity type UserAssigned only and no duplicate settings; provider reads only with the
 production helper's accepted pair; az errors and the raw diagnostic line are never printed, only typed allowlisted fields.
 Rev 4 (review of 46f8bc5): both labels required, pass checked against its own evidence, fixed outer error label.
+Rev 6 (review of 7507991): source provenance (exact id + enabled) required; the complete comparison set is required for DONE.
 Rev 5 (run 1 12-23 16:59Z: the two new secrets carry the SAME key ID): also compares each new copy with the team version it
 should have been copied from (fal-billing-read@16ab6167, fal-requests-read@d5084425) and with the other one; booleans only.
 No pause (read-only). Run:  pwsh -ExecutionPolicy Bypass -File .\p11k3_read_diag.ps1
@@ -93,9 +94,14 @@ try:
         for label, name, version in (("billing", "fal-billing-read", "16ab6167a64645f28a0c0d98bb09bcd7"),
                                      ("requests", "fal-requests-read", "d5084425260a4511abcbbef84f679d6f")):
             try:
-                sv = client.get_secret(name, version, logging_enable=False).value
-                src[label] = (hashlib.sha256(sv.encode()).digest(), sv.partition(":")[0] if type(sv) is str else None, len(sv) if type(sv) is str else None)
-                sv = None
+                so = client.get_secret(name, version, logging_enable=False)
+                sv = so.value
+                # review H1 (rev 6): provenance - the returned object must be exactly that approved team version
+                if so.id == f"{url}/secrets/{name}/{version}" and so.properties.enabled is True and type(sv) is str:
+                    src[label] = (hashlib.sha256(sv.encode()).digest(), sv.partition(":")[0], len(sv))
+                else:
+                    src[label] = None
+                so = sv = None
             except Exception:
                 src[label] = None
         cc = {}
@@ -253,6 +259,13 @@ if ($pd -and $pd.PSObject.Properties['job'] -and $pd.job -ceq 'collector-read-di
             if ($cp.Name -match '^(billing|requests)(CopyEquals|CopyKeyIdIs)(Billing|Requests)Source$|^(billing|requests)SourceLength\d{1,3}$|^sourcesReadable$' -and $cp.Value -is [bool]) { $report += "$($cp.Name)=$($cp.Value)" }
             else { $complete = $false }
         }
+        # review H2 (rev 6): the COMPLETE comparison set must be present - sources verified readable, both source lengths,
+        # and all 8 copy/source comparisons; otherwise the evidence is inconclusive (CHECK)
+        $names = @($pd.copyChecks.PSObject.Properties.Name)
+        if ((B $pd.copyChecks 'sourcesReadable') -cne 'True') { $complete = $false }
+        foreach ($cpy in @('billing', 'requests')) { foreach ($kind in @('CopyEquals', 'CopyKeyIdIs')) { foreach ($srcn in @('Billing', 'Requests')) {
+            if ($null -eq (B $pd.copyChecks "$cpy$kind${srcn}Source")) { $complete = $false } } } }
+        foreach ($srcn in @('billing', 'requests')) { if (@($names | Where-Object { $_ -match "^${srcn}SourceLength\d{1,3}$" }).Count -ne 1) { $complete = $false } }
     } else { $complete = $false }
     foreach ($n in @('keyIdsDiffer')) { $bv = B $pd $n; if ($null -eq $bv) { $complete = $false } else { $report += "$n=$bv" } }
     if ($pd.PSObject.Properties['productionRead'] -and $pd.productionRead -in @('ok', 'failed')) { $report += "productionRead=$($pd.productionRead)" } else { $complete = $false }
