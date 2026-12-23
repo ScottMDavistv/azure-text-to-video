@@ -231,7 +231,7 @@ if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS.'
 
 # ------------------------------------------------------------------ phase 2: pin, then grant (pin first: without the grant it gives no access)
-$pinned = $false; $granted = $null; $errorText = $null; $pinSet = $false; $grantMade = $false; $lj3 = $null
+$pinned = $false; $granted = $null; $errorText = $null; $pinSet = $false; $grantMade = $false; $lj3 = $null; $pinVerified = $false
 $GrantName = [guid]::NewGuid().ToString()
 $GrantId = "$SecretScope/providers/Microsoft.Authorization/roleAssignments/$GrantName"
 $receipt.plannedGrant = [ordered]@{ id = $GrantId; principal = $LanePrincipal; role = 'Key Vault Secrets User'; scope = $SecretScope }
@@ -259,6 +259,7 @@ try {
     $pinOk = ((EnvVal $lj3.properties.template.containers[0].env $Setting) -ceq $v0 -and (EnvVal $lj3.properties.template.containers[0].env $NameSetting) -ceq $Secret -and -not (LaneProblem $lj3))
     $onlySetting = ((LaneSnap $lj3 -WithoutSetting) -ceq (LaneSnap $lj2 -WithoutSetting))
     if (-not ($pinOk -and $onlySetting)) { throw 'the pin did not read back exactly (only the two settings, workload unchanged)' }
+    $pinVerified = $true
     Say "pinned $NameSetting=$Secret and $Setting=$v0 on the lane (no access yet)"
     $ljg = Recheck 'the grant'
     if ((LaneSnap $ljg) -cne (LaneSnap $lj3)) { throw 'the lane job changed since the verified pin' }       # review H: exact pinned snapshot
@@ -291,8 +292,12 @@ if ($errorText -and $pinSet) {
     $recovery.pending = [ordered]@{ grantId = $GrantId; grantAttempted = $grantMade; pinSettings = @($NameSetting, $Setting) }
     $laneNow = $null; try { $laneNow = JobGet $Lane } catch { $laneNow = $null }
     $isPhase1 = ($laneNow -and (LaneSnap $laneNow) -ceq $snapLane)
-    $isOurPin = ($laneNow -and $null -ne $lj3 -and (LaneSnap $laneNow) -ceq (LaneSnap $lj3))
-    if ($recovery.grantExists -eq $false -and $isPhase1) {
+    $isOurPin = ($pinVerified -and $laneNow -and $null -ne $lj3 -and (LaneSnap $laneNow) -ceq (LaneSnap $lj3))
+    if ($grantMade) {
+        # review H: a grant was attempted - its outcome is never inferred from a later empty list; nothing is touched
+        $recovery.hold = "grant $GrantName was attempted (listed now: $($recovery.grantExists)); pin left as is; reconcile explicitly"
+        Say "recovery: HOLD - a grant was attempted; nothing touched. Tell Claude (pending operation in the receipt)"
+    } elseif ($recovery.grantExists -eq $false -and $isPhase1) {
         $recovery.pinRemoved = 'not needed (the lane is exactly its phase-1 state)'
         Say 'recovery: no grant exists and the lane is unchanged from phase 1'
     } elseif ($recovery.grantExists -eq $false -and $isOurPin) {
@@ -302,14 +307,16 @@ if ($errorText -and $pinSet) {
             $recovery.pinRemoved = ((LaneSnap (JobGet $Lane)) -ceq $snapLane)
         } catch { $recovery.pinRemoved = "FAILED: $($_.Exception.Message)" }
         Say "recovery: no grant was made; pin removed and lane back to phase 1 = $($recovery.pinRemoved)"
+        if ($recovery.pinRemoved -ne $true) { $recovery.hold = 'pin removal not proven; reconcile explicitly' }
     } elseif ($recovery.grantExists -eq $false) {
-        $recovery.pinRemoved = 'NOT TOUCHED: the lane is neither its phase-1 nor this run''s pinned state'
-        Say 'recovery: the lane drifted - nothing removed; tell Claude (pending operation in the receipt)'
+        $recovery.hold = 'the pin was not verified or the lane is neither its phase-1 nor this run''s verified pinned state; nothing removed'
+        Say 'recovery: HOLD - pin unverified or lane drifted; nothing removed. Tell Claude (pending operation in the receipt)'
     } else {
+        $recovery.hold = "grant $GrantName listed or unknown ($($recovery.grantExists)); nothing touched"
         Say "recovery: this run's grant $GrantName exists or is unknown ($($recovery.grantExists)) - left in place with the pin; tell Claude (exact rollback in the receipt)"
     }
 }
 $receipt.grant = $granted; $receipt.error = $errorText; $receipt.recovery = $recovery
-$rs = Save-Receipt $(if ($pinned -and -not $errorText) { 'PASS' } else { 'CHECK' })
+$rs = Save-Receipt $(if ($pinned -and -not $errorText) { 'PASS' } elseif ($recovery -and $recovery.Contains('hold')) { 'HOLD' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
 Say "RESULT: $($receipt.result)$(if ($pinned) { ' - the rendering job can read team-fal-render only; nothing was started' }). Tell Claude 'done'."
