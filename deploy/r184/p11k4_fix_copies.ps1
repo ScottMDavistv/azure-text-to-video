@@ -7,7 +7,7 @@ Scott's personal copies (fal-billing-read / fal-requests-read current versions) 
 settlement currently reads an address. Scott chose (12-23): one secret at a time, each checked before the next, and the check
 compares values on his PC (only same / different is printed).
 PHASE 1 (read-only): signed in as scott@smdlcc.com; vault private (RBAC, no IP rules), no Officer role for Scott; each of the
-  four secrets' current version is the P11k2 copy, a wrong copy disabled by an earlier P11k4 run, or a fix verified by one;
+  two team secrets' current version is the P11k2 copy, a wrong copy disabled by an earlier P11k4 run, or a fix verified by one;
   the P11k2 copies are (team-fal-billing-read 5702478b, team-fal-requests-read 14e9f1f2); at most one resource-group lock (recorded).
 PHASE 2 (after you type OPEN): opens the window (your Officer role under a pre-chosen ID + this PC's IP /32) and ALWAYS closes it
   afterwards exactly as P11d/P11k2 (IP rule removed, vault private, Officer removed with the same lock handling, read back).
