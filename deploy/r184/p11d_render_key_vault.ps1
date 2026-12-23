@@ -1,5 +1,7 @@
 <#
-R184 P11d - RENDER KEY into the vault, lane-only read grant, version pin. KEEPS THE PAUSE (it touches a key).
+R184 P11d - TEAM RENDER KEY into the vault (new secret team-fal-render; fal-render is Scott's personal key and is never touched), lane-only read grant, version pin. KEEPS THE PAUSE (it touches a key).
+Rev 5 (12-22 live: fal-render already holds Scott's personal key): new secret team-fal-render only (must not exist yet);
+lane must be on the P11j image (from its PASS receipt); sets STUDIO_FAL_RENDER_SECRET_NAME=team-fal-render with the version.
 Rev 4 (review of e641ce9): only a resource-group-scope lock may be removed/recreated; full lock signature re-compared
 immediately before the delete.
 Rev 3 (review of af41f5d): lock restoration owned before the delete and the whole lock set compared at the end; RBAC mode in
@@ -18,18 +20,17 @@ BEFORE running (Scott, in the Fal dashboard, team dev-render) - create ONE new A
   - copy the key (shown once) and note its key ID (the part before ':'). Never paste the key into PowerShell or the chat.
 
 PHASE 1 (read-only): signed in as scott@smdlcc.com (object d707e5a8-...); vault private, RBAC mode, no IP rules, no Officer
-  role for Scott; secret fal-render's current version (or none); lane job job-r184-lane-long exactly as approved (Manual, image
+  role for Scott; secret team-fal-render must not exist yet; lane job job-r184-lane-long exactly as approved (Manual, P11j image
   worker@sha256:ca8ed7b5..., command python ledger_worker_main.py, identity id-vr-prod-lane-long, ledger settings, no render-key
   version), no lane execution in flight; the lane identity has NO role at the vault or any scope above or below it; no other job
   has a render-key version; at most one lock on the vault's resource group (recorded by ID).
 PHASE 2 (after you type OPEN; re-checks the vault, Officer and lane first):
   1. writes a partial receipt with the exact rollback commands; grants YOU "Key Vault Secrets Officer" on the vault under a
      pre-chosen assignment ID and opens the vault to THIS PC's public IP /32 only;
-  2. PAUSES: in the Azure portal (Key vaults > kv-vr-prod-41fbffdc > Objects > Secrets) create secret fal-render (or a new
-     version), paste the key as the value, set an EXPIRATION DATE 30 days or less from today; then type DONE here;
+  2. PAUSES: in the Azure portal (Key vaults > kv-vr-prod-41fbffdc > Objects > Secrets) create the NEW secret team-fal-render, paste the key as the value, set an EXPIRATION DATE 30 days or less from today; then type DONE here;
   3. ALWAYS, each step tried on its own: removes this run's IP rule, sets the vault private, removes this run's Officer
      assignment (lock window if needed, the SAME lock restored and read back), reads everything back;
-  4. only if the vault is closed and this run's grant is gone: reads fal-render's metadata (never its value): a NEW enabled
+  4. only if the vault is closed and this run's grant is gone: reads team-fal-render's metadata (never its value): a NEW enabled
      version created in this window, expiring in 31 days or less; re-checks the lane (unchanged, nothing in flight, no vault
      roles); grants the lane "Key Vault Secrets User" on THAT ONE SECRET; sets STUDIO_FAL_RENDER_SECRET_VERSION on the lane;
      verifies the only lane change is that one setting and the only lane vault role is that grant.
@@ -45,20 +46,30 @@ Set-StrictMode -Version Latest
 $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rg = 'rg-video-render-prod-foundation'; $Rt = 'rg-textvideo-r4-window'
 $Vault = 'kv-vr-prod-41fbffdc'
 $VaultId = "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.KeyVault/vaults/$Vault"
-$Secret = 'fal-render'; $SecretScope = "$VaultId/secrets/$Secret"
+$Secret = 'team-fal-render'; $SecretScope = "$VaultId/secrets/$Secret"     # rev 5: 'fal-render' holds Scott's personal key - never touched
 $OwnerOid = 'd707e5a8-c225-40f3-a3c2-978ab90114b7'; $OwnerUpn = 'scott@smdlcc.com'      # LEDGER_OWNER_OIDS (P6c)
 $Lane = 'job-r184-lane-long'; $LaneClient = 'ce476182-84be-499c-a3a5-2666fd02a3f6'
 $LaneIdentity = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-vr-prod-lane-long"
-$LaneImage = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/worker@sha256:ca8ed7b55e76583a07a94c0105d5ca7398296d5b4670f78186bc480d58d9b39c'
+# rev 5: the lane must be on the P11j worker (render secret name setting). Its image comes from the newest PASS P11j receipt
+# whose .sha256 matches; without one the script stops before anything changes.
+$LaneImage = $null
+foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11j-receipt-*.json' | Sort-Object Name -Descending)) {
+    $sf = "$($rf.FullName).sha256"
+    if (-not (Test-Path -LiteralPath $sf)) { continue }
+    if ((Get-FileHash -LiteralPath $rf.FullName -Algorithm SHA256).Hash.ToLower() -ne ((Get-Content -LiteralPath $sf -Raw).Trim() -split '\s+')[0]) { continue }
+    $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json
+    if ($rj.result -eq 'PASS' -and [string]$rj.newImage -match '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$') { $LaneImage = [string]$rj.newImage; break }
+}
+$LaneDigest = $(if ($LaneImage) { ($LaneImage -split '@')[1] } else { '' })
 $LanePins = [ordered]@{
     AZURE_CLIENT_ID = $LaneClient; STUDIO_FAL_RENDER_CLIENT_ID = $LaneClient; STUDIO_FAL_VAULT_NAME = $Vault
     LEDGER_LANE = 'long-video'; LEDGER_ACCOUNT_FP = 'fal-e4485d481c5bbf538b79d0fa'
     LEDGER_INVENTORY_DIGEST = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
-    LEDGER_DEPLOYMENT_IMAGE_DIGEST = 'sha256:ca8ed7b55e76583a07a94c0105d5ca7398296d5b4670f78186bc480d58d9b39c'
+    LEDGER_DEPLOYMENT_IMAGE_DIGEST = $LaneDigest
     LEDGER_WRITER_URL = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
     LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod' }
 $OtherJobs = @('job-r184-collector', 'job-r184-settlement', 'job-r184-adopter')
-$Setting = 'STUDIO_FAL_RENDER_SECRET_VERSION'; $MaxDays = 31; $ArmApi = '2024-03-01'
+$Setting = 'STUDIO_FAL_RENDER_SECRET_VERSION'; $NameSetting = 'STUDIO_FAL_RENDER_SECRET_NAME'; $MaxDays = 31; $ArmApi = '2024-03-01'
 $Terminal = @('Succeeded', 'Failed', 'Stopped', 'Degraded')
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11d-log-$Stamp.txt"
@@ -122,7 +133,7 @@ function LaneProblem($lj) {
 function LaneSnap($lj, [switch]$WithoutSetting) {
     $copy = [ordered]@{ template = $lj.properties.template; configuration = $lj.properties.configuration; identity = $lj.identity }
     $p = $copy | ConvertTo-Json -Depth 40 | ConvertFrom-Json
-    if ($WithoutSetting) { $p.template.containers[0].env = @($p.template.containers[0].env | Where-Object { $_.name -ne $Setting }) }
+    if ($WithoutSetting) { $p.template.containers[0].env = @($p.template.containers[0].env | Where-Object { $_.name -notin @($Setting, $NameSetting) }) }
     return ($p | ConvertTo-Json -Depth 40 -Compress)
 }
 function LockSet { return @(Az-Json @('lock', 'list', '-g', $Rg, '--query', '[].{id:id,name:name,level:level,notes:notes}') | Where-Object { $_ }) }
@@ -140,6 +151,7 @@ $receipt = [ordered]@{ step = 'p11d-render-key-vault'; utc = $Stamp; secret = $S
 # ------------------------------------------------------------------ phase 1 (read-only)
 Say "== P11d PHASE 1 (read-only). Log: $Log =="
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
+if (-not $LaneImage) { Stop-Here 'no PASS P11j receipt in this folder (run p11j_lane_render_name.ps1 first)' }
 $me = Az-Json @('ad', 'signed-in-user', 'show', '--query', '{id:id,upn:userPrincipalName}')
 if ($me.id -ne $OwnerOid -or (Lower $me.upn) -ne $OwnerUpn) { Stop-Here "signed in as $($me.upn), not the approved owner" }
 $s0 = VaultState
@@ -148,14 +160,15 @@ if (-not (IsClosed $s0)) { Stop-Here 'the vault is not private in RBAC mode with
 if ((OfficerCount) -ne 0) { Stop-Here 'Scott already has a Key Vault Secrets Officer assignment on the vault' }
 $m0 = SecretMeta
 $v0 = $(if ($m0) { ([string]$m0.uri -split '/')[-1] } else { $null })
-Say "secret ${Secret}: $(if ($m0) { "current version $v0 enabled=$($m0.enabled)" } else { 'does not exist yet' })"
+Say "secret ${Secret}: $(if ($m0) { "EXISTS (version $v0)" } else { 'does not exist yet' })"
+if ($m0) { Stop-Here "secret $Secret already exists; this script only creates it" }
 $lj = JobGet $Lane
 $bad = LaneProblem $lj
 if ($bad) { Stop-Here "the lane job is not the approved workload ($bad)" }
-if (EnvVal $lj.properties.template.containers[0].env $Setting) { Stop-Here 'the lane already has a render-key version' }
+if ((EnvVal $lj.properties.template.containers[0].env $Setting) -or @($lj.properties.template.containers[0].env | Where-Object { $_ -and $_.name -eq $NameSetting }).Count) { Stop-Here 'the lane already has a render-key version or name' }
 $LanePrincipal = [string]$lj.identity.userAssignedIdentities.(@($lj.identity.userAssignedIdentities.PSObject.Properties.Name)[0]).principalId
 $snapLane = LaneSnap $lj
-Say "$Lane approved workload verified (Manual, image ca8ed7b5..., command, identity principal $LanePrincipal, ledger settings)"
+Say "$Lane approved workload verified (Manual, P11j image $($LaneDigest.Substring(7,12))..., command, identity principal $LanePrincipal, ledger settings)"
 $fl = @(InFlight $Lane)
 if ($fl.Count) { Stop-Here "a lane execution is in flight ($($fl[0].name) $($fl[0].status))" }
 $r0 = @(RolesFor $LanePrincipal)
@@ -200,7 +213,7 @@ try {
     Az-Json @('keyvault', 'update', '-n', $Vault, '-g', $Rg, '--public-network-access', 'Enabled', '--default-action', 'Deny', '--bypass', 'None') | Out-Null
     Az-Json @('keyvault', 'network-rule', 'add', '-n', $Vault, '-g', $Rg, '--ip-address', "$myIp/32") | Out-Null
     Say "window OPEN for $myIp/32 (Officer assignment $AssignName for $OwnerUpn); role changes can take 1-5 minutes"
-    Say "NOW, in the Azure portal: Key vaults > $Vault > Objects > Secrets > $(if ($m0) { "$Secret > + New Version" } else { '+ Generate/Import, name ' + $Secret })"
+    Say "NOW, in the Azure portal: Key vaults > $Vault > Objects > Secrets > + Generate/Import, Name: $Secret (do NOT touch fal-render)"
     Say "  paste the render key as the Secret value; tick 'Set expiration date' and pick a date 30 days or less from today; Create."
     Say '  Never paste the key here in PowerShell.'
     $done = Read-Host 'Type DONE when the secret is saved (anything else closes the window without pinning)'
@@ -289,20 +302,20 @@ if ($closed -and $officerGone -and $lockOk -and -not $errorText) {
         if (-not (IsClosed (VaultState))) { throw 'the vault is not private in RBAC mode right before the grant' }
         if ((LockSig (LockSet)) -cne (LockSig $locks0)) { throw 'the lock set changed' }
         $receipt.rollback += @("az role assignment delete --assignee $LanePrincipal --role 'Key Vault Secrets User' --scope $SecretScope",
-                               "az containerapp job update -g $Rt -n $Lane --remove-env-vars $Setting",
+                               "az containerapp job update -g $Rt -n $Lane --remove-env-vars $Setting $NameSetting",
                                "disable version $ver of $Secret in the portal and revoke the key in Fal")
         $null = Save-Receipt 'IN_PROGRESS (grant and pin)'
         Az-Json @('role', 'assignment', 'create', '--assignee-object-id', $LanePrincipal, '--assignee-principal-type', 'ServicePrincipal',
                   '--role', 'Key Vault Secrets User', '--scope', $SecretScope, '--query', 'id') | Out-Null
         Say "granted Key Vault Secrets User on secret $Secret (only) to the lane identity"
-        Az-Json @('containerapp', 'job', 'update', '-g', $Rt, '-n', $Lane, '--set-env-vars', "$Setting=$ver", '--query', 'id') | Out-Null
+        Az-Json @('containerapp', 'job', 'update', '-g', $Rt, '-n', $Lane, '--set-env-vars', "$NameSetting=$Secret", "$Setting=$ver", '--query', 'id') | Out-Null
         $lj3 = JobGet $Lane
         $roles = @(RolesFor $LanePrincipal)
         $rolesOk = ($roles.Count -eq 1 -and $roles[0].role -eq 'Key Vault Secrets User' -and (Lower $roles[0].scope) -eq (Lower $SecretScope))
-        $pinOk = ((EnvVal $lj3.properties.template.containers[0].env $Setting) -ceq $ver -and -not (LaneProblem $lj3))
+        $pinOk = ((EnvVal $lj3.properties.template.containers[0].env $Setting) -ceq $ver -and (EnvVal $lj3.properties.template.containers[0].env $NameSetting) -ceq $Secret -and -not (LaneProblem $lj3))
         $onlySetting = ((LaneSnap $lj3 -WithoutSetting) -ceq (LaneSnap $lj2 -WithoutSetting))
         $granted = [ordered]@{ roles = $roles; rolesOk = $rolesOk; pinOk = $pinOk; onlySettingChanged = $onlySetting }
-        Say "lane vault roles: $($roles.Count) (exactly Secrets User on $Secret = $rolesOk); $Setting=$ver and workload unchanged = $pinOk; only that setting changed = $onlySetting"
+        Say "lane vault roles: $($roles.Count) (exactly Secrets User on $Secret = $rolesOk); $NameSetting=$Secret, $Setting=$ver and workload unchanged = $pinOk; only those two settings changed = $onlySetting"
         $pinned = ($rolesOk -and $pinOk -and $onlySetting)
     } catch {
         $errorText = $_.Exception.Message
