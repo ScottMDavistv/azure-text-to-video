@@ -21,6 +21,7 @@ team version 16ab6167 and does not read the current version).
 Scott's decisions (12-23 11:3x MT, after ChatGPT review of 0160320): (1) "No limit, as you asked" - the window stays open
 until DONE/STOP, always closed afterwards; (2) "Update my key now" - before the collector move, accepting the collector's
 existing (version-pinned) access to this secret until that move removes it. Both are recorded in the receipt.
+Rev 3: the hold is cleared only after a complete re-read (rejected version disabled, no other new version).
 Rev 2: an unresolved try's hold is never replaced; earlier P11k5 receipts fail closed (unstamped, mismatched, unreadable,
 an unresolved hold or unchecked versions stop the run).
 Receipt r184-p11k5-receipt-<utc>.json (+ .sha256), log r184-p11k5-log-<utc>.txt.
@@ -250,8 +251,11 @@ try {
             SetDisabled $Target $nv.version
             $conf = $false
             for ($i = 1; $i -le 12 -and -not $conf; $i++) {          # disable is confirmed by re-reading (Key Vault can lag a few seconds)
-                $cv = @(Versions $Target | Where-Object { $_.version -ceq $nv.version })
-                $conf = ($cv.Count -eq 1 -and $cv[0].enabled -eq $false); if (-not $conf) { Start-Sleep -Seconds 5 }
+                # review (rev 3): a COMPLETE re-read - the rejected version disabled AND no other new version since the hold
+                $all = Versions $Target
+                $cv = @($all | Where-Object { $_.version -ceq $nv.version })
+                $others = @($all | Where-Object { $_.version -notin $pending.beforeIds -and $_.version -cne $nv.version })
+                $conf = ($cv.Count -eq 1 -and $cv[0].enabled -eq $false -and $others.Count -eq 0); if (-not $conf) { Start-Sleep -Seconds 5 }
             }
             if (-not $conf) { throw "the wrong version $($nv.version) could not be confirmed switched off (tell Claude)" }
             $pending = $null; $receipt.pending = $null; $null = Save-Receipt "IN_PROGRESS (try $try switched off)"
