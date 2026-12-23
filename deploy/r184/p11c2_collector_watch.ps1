@@ -3,7 +3,7 @@ R184 P11c2 - READ-ONLY watch of the scheduled collector. Changes nothing in Azur
 Why: P11c (12-22 23:29Z) switched job-r184-collector to every minute; all 6 scheduled runs Succeeded, but the watch read each
 run's log minutes after it ended and got no log back, so it could not grade them (good=0, CHECK). The trial runs, read seconds
 after ending, all had their report line. This script reads each new run's log as soon as it ends.
-Checks: the job is on Schedule '* * * * *' and on the P11h worker (newest SHA-checked PASS P11h receipt). Then for up to 8 minutes,
+Checks: the job is on Schedule '* * * * *' and on the newest SHA-checked PASS P11i (else P11h) worker. Then for up to 8 minutes,
 each new execution: status, start/end, seconds, and the collector's own report line read right after it ends.
 PASS: >= 4 runs Succeeded with a report that has "recorded" and no halted/refused/skipped, each <= 45 s, largest gap between their
 starts <= 120 s. Also reports falCalls, fal429Retries and unpriced per run. Receipt r184-p11c2-receipt-<utc>.json (+ .sha256).
@@ -17,7 +17,9 @@ $Job = 'job-r184-collector'
 # 12-22 P11h: the collector must be on the rate-limit worker. Its image is taken from the newest P11h receipt whose result
 # is PASS and whose .sha256 matches; without one the script stops before anything changes.
 $WorkerImage = $null
-$p11h = @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11h-receipt-*.json' | Sort-Object Name -Descending)
+# 12-22 P11i: the newest PASS P11i receipt wins (collector list-price image); otherwise the newest PASS P11h receipt.
+$p11h = @(@(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11i-receipt-*.json' | Sort-Object Name -Descending) +
+          @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11h-receipt-*.json' | Sort-Object Name -Descending))
 foreach ($rf in $p11h) {
     $sf = "$($rf.FullName).sha256"
     if (-not (Test-Path -LiteralPath $sf)) { continue }
@@ -86,7 +88,7 @@ $receipt = [ordered]@{ step = 'p11c2-collector-watch'; utc = $Stamp; readOnly = 
 try {
 Say "== P11c2 read-only watch. Log: $Log =="
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
-if (-not $WorkerImage) { Stop-Here 'no PASS P11h receipt in this folder' }
+if (-not $WorkerImage) { Stop-Here 'no PASS P11i or P11h receipt in this folder' }
 $j = JobGet
 $cfg = $j.properties.configuration; $c = @($j.properties.template.containers); $je = EnvMap $c[0].env
 $liveCron = $(if ($cfg.PSObject.Properties['scheduleTriggerConfig'] -and $cfg.scheduleTriggerConfig) { [string]$cfg.scheduleTriggerConfig.cronExpression } else { '' })
