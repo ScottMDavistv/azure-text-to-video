@@ -13,6 +13,8 @@ watch rolled the settings back (old access kept). This finds out why, without ch
 No key value, key ID or username is printed. No ledger command, no writer or state-table call, no Fal write, no render, no spend.
 Rev 2 (review of 28c1fae): exact P11k1 image, identity and settings pinned; team versions must match the P11k2 receipt;
 a credential is only used when every normal validation passes; fixed error labels; DONE only with a parsed diagnostic.
+Rev 3 (review of 38e91b7): identity type UserAssigned only and no duplicate settings; provider reads only with the
+production helper's accepted pair; az errors and the raw diagnostic line are never printed, only typed allowlisted fields.
 No pause (read-only). Run:  pwsh -ExecutionPolicy Bypass -File .\p11k3_read_diag.ps1
 #>
 $ErrorActionPreference = 'Stop'
@@ -31,7 +33,7 @@ function Az-Json([string[]]$A, [switch]$AllowFail) {
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
     finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
     if ($code -ne 0) { if ($AllowFail) { return [pscustomobject]@{ failed = $true; error = "$err" } }
-                       throw "az $($A[0..([Math]::Min(3,$A.Count-1))] -join ' ') failed: $err" }
+                       throw "az $($A[0..([Math]::Min(3,$A.Count-1))] -join ' ') failed (error text not printed)" }
     $t = ($out | Out-String).Trim(); if (-not $t) { return $null }; return ($t | ConvertFrom-Json)
 }
 function Failed($r) { return ($null -ne $r -and $r.PSObject.Properties.Name -contains 'failed') }
@@ -72,18 +74,27 @@ try:
                 r["hasWhitespace"] = bool(type(val) is str and re.search(r"\s", val))
                 r["formatOk"] = bool(type(val) is str and re.fullmatch(r"[!-9;-~]+:[!-9;-~]+", val))
                 r["formatOkIfTrimmed"] = bool(type(val) is str and re.fullmatch(r"[!-9;-~]+:[!-9;-~]+", val.strip()))
-                r["valid"] = bool(r["idMatches"] and r["enabled"] and r["expiryOk"] and r["notBeforeOk"] and r["formatOk"])
-                if r["valid"]:                                   # review H2: only a credential the collector itself would accept
-                    keys[label] = val
+                r["lengthOk"] = bool(type(val) is str and 1 <= len(val) <= 512)
+                r["keyId"] = val.partition(":")[0] if r["formatOk"] else None       # kept in memory only, removed below
                 val = None
             except HttpResponseError as exc:
                 r["httpStatus"] = exc.status_code
             except Exception as exc:
                 r["error"] = type(exc).__name__
             rows.append(r)
+    ids = [r.pop("keyId", None) for r in rows]
+    out["keyIdsDiffer"] = bool(len(ids) == 2 and all(ids) and ids[0] != ids[1])
+    ids = None
     out["secrets"] = rows
+    # review H2 (rev 3): the provider reads use ONLY the production helper's result, i.e. exactly what the collector accepts
+    try:
+        pair = v.read_collector_keys(env=os.environ, client_factory=v._managed_client)
+        keys = {"billing": pair[0], "requests": pair[1]}
+        pair = None
+        out["productionRead"] = "ok"
+    except Exception:
+        out["productionRead"] = "failed"
     if len(keys) == 2:
-        out["keyIdsDiffer"] = keys["billing"].partition(":")[0] != keys["requests"].partition(":")[0]
         rd = les.FalReader(les.requests_send(), lambda: (keys["billing"], keys["requests"]))
         rd.begin(None)
         try:
@@ -97,7 +108,7 @@ try:
         finally:
             rd.end()
     keys = None
-    out["pass"] = bool(out.get("billingAccountMatches") and out.get("requestsAccountMatches") and out.get("keyIdsDiffer"))
+    out["pass"] = bool(out.get("productionRead") == "ok" and out.get("billingAccountMatches") and out.get("requestsAccountMatches"))
 except Exception as exc:
     out["pass"], out["error"] = False, type(exc).__name__         # review H3: exception class only, never its text
 print("R184P11K3DIAG " + json.dumps(out, sort_keys=True))
@@ -145,6 +156,9 @@ foreach ($n in $k2Team.Keys) { if ($new[$n] -cne $k2Team[$n]) { throw "$n curren
 $j = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$JobPath`?api-version=$ArmApi")
 $c = $j.properties.template.containers[0]
 $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
+if ([string]$j.identity.type -cne 'UserAssigned') { throw 'the collector identity type is not UserAssigned only' }      # review H1 rev 3
+$envNames = @($c.env | Where-Object { $_ } | ForEach-Object { [string]$_.name })
+if (@($envNames | Sort-Object -Unique).Count -ne $envNames.Count) { throw 'the collector has duplicate settings' }
 if ($ids.Count -ne 1 -or $ids[0].ToLowerInvariant() -ne $CollectorIdentity.ToLowerInvariant() -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $CollectorClient) { throw 'the collector identity is not the approved one' }
 if (@($j.properties.template.containers).Count -ne 1 -or $c.image -cne [string]$k1.newImage) { throw 'the collector is not on the P11k1 image' }
 $em = EnvMap $c.env
@@ -182,8 +196,36 @@ for ($i = 1; $i -le 6 -and -not $line; $i++) {
 }
 Say "execution $exName status=$status"
 $pd = $null; if ($line) { try { $pd = ($line.Trim() -replace '^.*?R184P11K3DIAG\s+', '') | ConvertFrom-Json } catch { $pd = $null } }
-if ($line) { Say "    $($line.Trim())" } else { Say '    (no diagnostic line found in the log)' }
-# review H3: DONE only for a finished execution with a parsed diagnostic line; anything else is CHECK
-if ($status -ne 'Succeeded' -or $null -eq $pd -or -not $pd.PSObject.Properties['job'] -or $pd.job -cne 'collector-read-diag') { Say "RESULT: CHECK - the diagnostic did not complete (nothing changed). Tell Claude 'done'."; exit 1 }
-Say "RESULT: DONE (read-only, nothing changed; diagnostic pass=$($pd.pass)). Tell Claude 'done'."
+# review H3 (rev 3): the raw line is never logged. Only allowlisted fields of the expected types are printed; DONE needs the
+# complete typed report.
+function B($o, $n) { if ($o -and $o.PSObject.Properties[$n] -and $o.$n -is [bool]) { return [string]$o.$n }; return $null }
+$report = @(); $complete = $false
+if ($pd -and $pd.PSObject.Properties['job'] -and $pd.job -ceq 'collector-read-diag' -and (B $pd 'pass') -and $pd.PSObject.Properties['secrets'] -and @($pd.secrets).Count -eq 2) {
+    $complete = $true
+    foreach ($r in @($pd.secrets)) {
+        $label = $(if ($r.PSObject.Properties['label'] -and $r.label -in @('billing', 'requests')) { $r.label } else { $complete = $false; '?' })
+        $parts = @()
+        if ($r.PSObject.Properties['httpStatus']) { if ($r.httpStatus -is [long] -or $r.httpStatus -is [int]) { $parts += "httpStatus=$($r.httpStatus)" } else { $complete = $false } }
+        elseif ($r.PSObject.Properties['error']) { if ([string]$r.error -match '^[A-Za-z_][A-Za-z0-9_]{0,60}$') { $parts += "error=$($r.error)" } else { $complete = $false } }
+        else {
+            foreach ($n in @('idMatches', 'enabled', 'expiryOk', 'notBeforeOk', 'lengthOk', 'hasWhitespace', 'formatOk', 'formatOkIfTrimmed')) {
+                $bv = B $r $n; if ($null -eq $bv) { $complete = $false } else { $parts += "$n=$bv" } }
+            if ($r.PSObject.Properties['length'] -and ($r.length -is [long] -or $r.length -is [int])) { $parts += "length=$($r.length)" } else { $complete = $false }
+            if ($r.PSObject.Properties['expires'] -and $null -eq $r.expires) { $parts += 'expires=none' }
+            elseif ($r.PSObject.Properties['expires'] -and $r.expires -is [datetime]) { $parts += "expires=$($r.expires.ToUniversalTime().ToString('yyyy-MM-dd'))" }   # ConvertFrom-Json makes ISO text a DateTime
+            else { $complete = $false }
+        }
+        $report += "$label : $($parts -join ' ')"
+    }
+    foreach ($n in @('keyIdsDiffer')) { $bv = B $pd $n; if ($null -eq $bv) { $complete = $false } else { $report += "$n=$bv" } }
+    if ($pd.PSObject.Properties['productionRead'] -and $pd.productionRead -in @('ok', 'failed')) { $report += "productionRead=$($pd.productionRead)" } else { $complete = $false }
+    foreach ($n in @('billingAccountMatches', 'requestsAccountMatches')) { $bv = B $pd $n; if ($null -ne $bv) { $report += "$n=$bv" } }
+    foreach ($n in @('billingAccountRead', 'requestsAccountRead')) { if ($pd.PSObject.Properties[$n]) { if ($pd.$n -ceq 'failed') { $report += "$n=failed" } else { $complete = $false } } }
+    if ($pd.PSObject.Properties['error']) { if ([string]$pd.error -match '^[A-Za-z_][A-Za-z0-9_]{0,60}$') { $report += "error=$($pd.error)" } else { $complete = $false } }
+    $report += "pass=$(B $pd 'pass')"
+}
+foreach ($x in $report) { Say "    $x" }
+if (-not $line) { Say '    (no diagnostic line found in the log)' }
+if ($status -ne 'Succeeded' -or -not $complete) { Say "RESULT: CHECK - the diagnostic did not complete with a full report (nothing changed). Tell Claude 'done'."; exit 1 }
+Say "RESULT: DONE (read-only, nothing changed; diagnostic pass=$(B $pd 'pass')). Tell Claude 'done'."
 } catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: STOPPED (nothing changed). Tell Claude 'done'."; exit 2 }
