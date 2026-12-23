@@ -22,6 +22,8 @@ Rev 2 (review of 1890ec1): agreed starting state pinned per secret (fal-requests
 exist, team-fal-billing-read 663019aa disabled) and re-checked before each key; team keys need a typed role word (TEAM-RENDER /
 TEAM-BILLING) as owner attestation, account binding proven by the read-only collector check before any workload uses them;
 a personal key found in a team secret stops the run (never PASS) and blocks later runs until ROTATED is typed.
+Owner decision 3 (Scott 12-23, after review of 29ffea5): the team keys' permissions are confirmed by Scott in the Fal dashboard
+before he types the role word (the script cannot read Fal key policy); recorded in receipt.ownerDecisions.
 Receipt r184-p11k6-receipt-<utc>.json (+ .sha256), log r184-p11k6-log-<utc>.txt.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11k6_three_keys.ps1            (phase 1, then asks you to type OPEN)
       pwsh -ExecutionPolicy Bypass -File .\p11k6_three_keys.ps1 -CheckOnly (phase 1 only)
@@ -177,7 +179,8 @@ if ($PrevExposed.Count) {
 }
 $receipt = [ordered]@{ step = 'p11k6-three-keys'; utc = $Stamp; secrets = @($Targets | ForEach-Object { $_.name }); rollback = @(); tries = @()
                        pending = $null; uncertainVersions = @(); personalKeyInTeamSecret = @()
-                       ownerDecisions = @('window without time limit (Scott 12-23)', 'personal key updated before the collector move (Scott 12-23)') }
+                       ownerDecisions = @('window without time limit (Scott 12-23)', 'personal key updated before the collector move (Scott 12-23)',
+                                         'team key permissions confirmed by Scott in the Fal dashboard before typing the role word (Scott 12-23, after ChatGPT review of 29ffea5)') }
 
 # ------------------------------------------------------------------ phase 1 (read-only)
 try {
@@ -262,7 +265,7 @@ try {
             Say '  3. Tick "Set expiration date" and pick the key''s expiry date (must be in the future). Enabled: Yes. Create.'
             # review H2 (rev 2): for a TEAM key you confirm its role and account by typing a role word (owner attestation); the
             # account binding is then proven by the read-only collector check (P11k3) BEFORE any workload is pointed at it
-            $prompt = $(if ($t.team) { "Type $($t.word) to confirm you pasted $($t.what) from the TEAM Fal account (read-only for billing; the render key for render), or STOP" } else { "Type DONE when $($t.name) is saved, or STOP" })
+            $prompt = $(if ($t.team) { "Type $($t.word) to confirm you pasted $($t.what) from the TEAM Fal account and checked its permissions in the Fal dashboard (billing key: read-only), or STOP" } else { "Type DONE when $($t.name) is saved, or STOP" })
             $d = Read-Host "$prompt (no time limit)"
             $isDone = ($d -ceq $t.word); $isStop = ($d -ceq 'STOP'); $d = $null
             Say "operator answer (key $($t.n), try $try): DONE=$isDone STOP=$isStop"
