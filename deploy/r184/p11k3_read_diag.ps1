@@ -11,6 +11,8 @@ watch rolled the settings back (old access kept). This finds out why, without ch
      value has whitespace, whether it matches the key format (and would after trimming), whether the two key IDs differ, and
      whether each key reads THIS Fal account (one GET account/billing per key, the same read the collector makes every minute).
 No key value, key ID or username is printed. No ledger command, no writer or state-table call, no Fal write, no render, no spend.
+Rev 2 (review of 28c1fae): exact P11k1 image, identity and settings pinned; team versions must match the P11k2 receipt;
+a credential is only used when every normal validation passes; fixed error labels; DONE only with a parsed diagnostic.
 No pause (read-only). Run:  pwsh -ExecutionPolicy Bypass -File .\p11k3_read_diag.ps1
 #>
 $ErrorActionPreference = 'Stop'
@@ -70,7 +72,8 @@ try:
                 r["hasWhitespace"] = bool(type(val) is str and re.search(r"\s", val))
                 r["formatOk"] = bool(type(val) is str and re.fullmatch(r"[!-9;-~]+:[!-9;-~]+", val))
                 r["formatOkIfTrimmed"] = bool(type(val) is str and re.fullmatch(r"[!-9;-~]+:[!-9;-~]+", val.strip()))
-                if r["formatOk"]:
+                r["valid"] = bool(r["idMatches"] and r["enabled"] and r["expiryOk"] and r["notBeforeOk"] and r["formatOk"])
+                if r["valid"]:                                   # review H2: only a credential the collector itself would accept
                     keys[label] = val
                 val = None
             except HttpResponseError as exc:
@@ -89,14 +92,14 @@ try:
                     doc = rd.get("account/billing", [], key=label)
                     u = doc.get("username") if isinstance(doc, dict) else None
                     out[label + "AccountMatches"] = bool(type(u) is str and u and les.account_fingerprint(u) == os.environ["LEDGER_ACCOUNT_FP"])
-                except les.ReadFailed as exc:
-                    out[label + "AccountRead"] = str(exc)[:60]
+                except les.ReadFailed:
+                    out[label + "AccountRead"] = "failed"
         finally:
             rd.end()
     keys = None
     out["pass"] = bool(out.get("billingAccountMatches") and out.get("requestsAccountMatches") and out.get("keyIdsDiffer"))
 except Exception as exc:
-    out["pass"], out["error"] = False, type(exc).__name__ + ": " + str(exc)[:160]
+    out["pass"], out["error"] = False, type(exc).__name__         # review H3: exception class only, never its text
 print("R184P11K3DIAG " + json.dumps(out, sort_keys=True))
 sys.exit(0)
 
@@ -105,6 +108,30 @@ sys.exit(0)
 try {
 Say "== P11k3 read-only collector read diagnostic. Log: $Log =="
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { throw 'cannot read the Video Render subscription' }
+# review H1: the exact approved workload and versions, from the SHA-checked P11k1 PASS and P11k2 receipts
+function Receipt($pattern, $step) {
+    foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter $pattern | Sort-Object Name -Descending)) {
+        $sf = "$($rf.FullName).sha256"
+        if (-not (Test-Path -LiteralPath $sf)) { continue }
+        if ((Get-FileHash -LiteralPath $rf.FullName -Algorithm SHA256).Hash.ToLower() -ne ((Get-Content -LiteralPath $sf -Raw).Trim() -split '\s+')[0]) { continue }
+        $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json
+        if ($rj.step -ceq $step) { return $rj }
+    }
+    return $null
+}
+$k1 = Receipt 'r184-p11k1-receipt-*.json' 'p11k1-collector-image'
+if (-not $k1 -or $k1.result -cne 'PASS' -or [string]$k1.newImage -notmatch '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$') { throw 'no SHA-checked PASS P11k1 receipt' }
+$k2 = Receipt 'r184-p11k2-receipt-*.json' 'p11k2-team-read-keys'
+if (-not $k2 -or -not $k2.PSObject.Properties['teamSecrets'] -or -not $k2.teamSecrets) { throw 'no SHA-checked P11k2 receipt with the team secret versions' }
+$k2Team = [ordered]@{ 'team-fal-billing-read' = [string]$k2.teamSecrets.'team-fal-billing-read'; 'team-fal-requests-read' = [string]$k2.teamSecrets.'team-fal-requests-read' }
+foreach ($v in $k2Team.Values) { if ($v -notmatch '^[0-9a-f]{32}$') { throw 'the P11k2 receipt has no valid team versions' } }
+$CollectorClient = '23e30569-63c4-43d0-8bd7-c5541cace6f1'
+$CollectorIdentity = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-vr-prod-ledger-collector"
+$Pins = [ordered]@{ AZURE_CLIENT_ID = $CollectorClient; STUDIO_FAL_COLLECTOR_CLIENT_ID = $CollectorClient; STUDIO_FAL_VAULT_NAME = $Vault
+    LEDGER_ACCOUNT_FP = 'fal-e4485d481c5bbf538b79d0fa'; LEDGER_INVENTORY_DIGEST = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
+    STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = '16ab6167a64645f28a0c0d98bb09bcd7'; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = 'd5084425260a4511abcbbef84f679d6f'
+    LEDGER_WRITER_URL = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
+    LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod' }
 $new = [ordered]@{}
 foreach ($n in @('fal-billing-read', 'fal-requests-read', 'team-fal-billing-read', 'team-fal-requests-read')) {
     $m = Meta $n
@@ -114,9 +141,16 @@ foreach ($n in @('fal-billing-read', 'fal-requests-read', 'team-fal-billing-read
     if ($n.StartsWith('team-')) { $new[$n] = $ver }
 }
 if ($new.Count -ne 2) { throw 'the two team secrets are not both readable' }
+foreach ($n in $k2Team.Keys) { if ($new[$n] -cne $k2Team[$n]) { throw "$n current version is not the one P11k2 recorded" } }
 $j = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$JobPath`?api-version=$ArmApi")
 $c = $j.properties.template.containers[0]
-$principal = [string]$j.identity.userAssignedIdentities.(@($j.identity.userAssignedIdentities.PSObject.Properties.Name)[0]).principalId
+$ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
+if ($ids.Count -ne 1 -or $ids[0].ToLowerInvariant() -ne $CollectorIdentity.ToLowerInvariant() -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $CollectorClient) { throw 'the collector identity is not the approved one' }
+if (@($j.properties.template.containers).Count -ne 1 -or $c.image -cne [string]$k1.newImage) { throw 'the collector is not on the P11k1 image' }
+$em = EnvMap $c.env
+foreach ($n in $Pins.Keys) { if ((EnvVal $em $n) -cne $Pins[$n]) { throw "collector setting $n is not the approved value" } }
+if ($em.Contains('STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME') -or $em.Contains('STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME') -or $em.Contains('STUDIO_FAL_RENDER_SECRET_VERSION') -or $em.Contains('STUDIO_FAL_RENDER_SECRET_NAME')) { throw 'the collector has unexpected name or render settings' }
+$principal = [string]$j.identity.userAssignedIdentities.($ids[0]).principalId
 Say "$Job image $($c.image.Split('@')[1].Substring(7,12))... trigger=$($j.properties.configuration.triggerType); billing version setting=$(EnvVal (EnvMap $c.env) 'STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION'); name settings present=$(@($c.env | Where-Object { $_ -and $_.name -like 'STUDIO_FAL_COLLECTOR_*_SECRET_NAME' }).Count)"
 $ra = Az-Json @('role', 'assignment', 'list', '--assignee', $principal, '--all', '--include-inherited', '--query', '[].{role:roleDefinitionName,scope:scope,created:createdOn}')
 foreach ($x in @($ra | Where-Object { $_ })) { Say "collector role $($x.role) @ $(([string]$x.scope) -replace '^.*/vaults/', 'vault ') (created $($x.created))" }
@@ -147,6 +181,9 @@ for ($i = 1; $i -le 6 -and -not $line; $i++) {
     if (-not $line) { Start-Sleep -Seconds 10 }
 }
 Say "execution $exName status=$status"
+$pd = $null; if ($line) { try { $pd = ($line.Trim() -replace '^.*?R184P11K3DIAG\s+', '') | ConvertFrom-Json } catch { $pd = $null } }
 if ($line) { Say "    $($line.Trim())" } else { Say '    (no diagnostic line found in the log)' }
-Say "RESULT: DONE (read-only, nothing changed). Tell Claude 'done'."
+# review H3: DONE only for a finished execution with a parsed diagnostic line; anything else is CHECK
+if ($status -ne 'Succeeded' -or $null -eq $pd -or -not $pd.PSObject.Properties['job'] -or $pd.job -cne 'collector-read-diag') { Say "RESULT: CHECK - the diagnostic did not complete (nothing changed). Tell Claude 'done'."; exit 1 }
+Say "RESULT: DONE (read-only, nothing changed; diagnostic pass=$($pd.pass)). Tell Claude 'done'."
 } catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: STOPPED (nothing changed). Tell Claude 'done'."; exit 2 }
