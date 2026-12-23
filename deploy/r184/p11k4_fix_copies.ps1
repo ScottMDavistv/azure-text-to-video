@@ -22,6 +22,8 @@ PHASE 2 (after you type OPEN): opens the window (your Officer role under a pre-c
 After closing: the two team secrets' current versions (management plane) must be exactly the verified ones.
 The collector, its access and every other workload are NOT changed here (moving the collector is the next, separate step).
 No Fal call, no ledger command, no render, no spend.
+Rev 5 (review of 54cc0f7/8e1cab1): an unreadable, unstamped or mismatched earlier P11k4 receipt stops the run (fail closed);
+a personal-key exposure is saved to the receipt before anything else happens in that step.
 Rev 4 (review of 10e8d19): this run fixes only the two TEAM copies (personal restore is a later separate step, after the
 collector's access to the personal secrets is proven removed); the pending hold is saved to the receipt before each step and
 cleared only after a verified copy or a re-read-confirmed disable; any receipt with a hold blocks later runs.
@@ -156,15 +158,16 @@ function SetDisabled($name, $version) {
     Az-Json @('keyvault', 'secret', 'set-attributes', '--vault-name', $Vault, '--name', $name, '--version', $version, '--enabled', 'false', '--query', 'attributes.enabled') | Out-Null
 }
 
-$receipt = [ordered]@{ step = 'p11k4-fix-copies'; utc = $Stamp; rollback = @(); steps = @(); pending = $null }
+$receipt = [ordered]@{ step = 'p11k4-fix-copies'; utc = $Stamp; rollback = @(); steps = @(); pending = $null; personalKeyExposedIn = @() }
 # a later run continues: versions verified by an earlier SHA-checked P11k4 receipt are kept; its wrong (disabled) copies are allowed
 $PrevVerified = @{}; $PrevWrong = @{}; $PrevExposed = @(); $PrevUncertain = @()
 foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11k4-receipt-*.json' | Sort-Object Name)) {
+    # review H1 (rev 5): recovery evidence fails CLOSED - an unreadable, unstamped or mismatched P11k4 receipt stops the run
     $sf = "$($rf.FullName).sha256"
-    if (-not (Test-Path -LiteralPath $sf)) { continue }
-    if ((Get-FileHash -LiteralPath $rf.FullName -Algorithm SHA256).Hash.ToLower() -ne ((Get-Content -LiteralPath $sf -Raw).Trim() -split '\s+')[0]) { continue }
-    try { $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json } catch { continue }
-    if ($rj.step -cne 'p11k4-fix-copies') { continue }
+    if (-not (Test-Path -LiteralPath $sf)) { Write-Host "STOP: $($rf.Name) has no .sha256 (interrupted write?) - tell Claude"; exit 2 }
+    if ((Get-FileHash -LiteralPath $rf.FullName -Algorithm SHA256).Hash.ToLower() -ne ((Get-Content -LiteralPath $sf -Raw).Trim() -split '\s+')[0]) { Write-Host "STOP: $($rf.Name) does not match its .sha256 - tell Claude"; exit 2 }
+    try { $rj = Get-Content -LiteralPath $rf.FullName -Raw | ConvertFrom-Json } catch { Write-Host "STOP: $($rf.Name) cannot be read - tell Claude"; exit 2 }
+    if ($rj.step -cne 'p11k4-fix-copies') { Write-Host "STOP: $($rf.Name) is not a P11k4 receipt - tell Claude"; exit 2 }
     if ($rj.PSObject.Properties['verified'] -and $rj.verified) { foreach ($pp in $rj.verified.PSObject.Properties) { if ($pp.Value -match '^[0-9a-f]{32}$') { $PrevVerified[$pp.Name] = [string]$pp.Value } } }
     if ($rj.PSObject.Properties['personalKeyExposedIn'] -and $rj.personalKeyExposedIn) { $PrevExposed += @($rj.personalKeyExposedIn) }
     if ($rj.PSObject.Properties['uncertainVersions'] -and $rj.uncertainVersions) { $PrevUncertain += @($rj.uncertainVersions) }
@@ -291,6 +294,11 @@ try {
         $match = ($chk.digest -ceq $srcCheck.digest)
         $personalInTeam = ($st.target -like 'team-*' -and $personalDigests -contains $chk.digest)
         $chk.digest = $null
+        if ($personalInTeam) {
+            # review H1 (rev 5): an exposure is written durably FIRST, before anything else happens in this step
+            $exposure += $st.target; $receipt.personalKeyExposedIn = $exposure
+            $null = Save-Receipt "IN_PROGRESS (step $($st.n) EXPOSURE recorded)"
+        }
         Say "  step $($st.n): new version $($nv.version) enabled/current/expiry ok = $metaOk; looks like a Fal key = $($chk.looksLikeKey); matches source = $match"
         $receipt.steps += [ordered]@{ step = $st.n; target = $st.target; newVersion = $nv.version; metaOk = $metaOk; looksLikeKey = $chk.looksLikeKey; matchesSource = $match; personalKeyInTeamSecret = $personalInTeam }
         $null = Save-Receipt "IN_PROGRESS (step $($st.n))"
@@ -307,7 +315,6 @@ try {
                 } else { Say "  the wrong version could not be CONFIRMED disabled - it stays UNVERIFIED; tell Claude" }
             } catch { Say "  COULD NOT disable the wrong version $($nv.version) - it stays UNVERIFIED; tell Claude" }
             if ($personalInTeam) {
-                $exposure += $st.target
                 Say "  WARNING: that copy was one of YOUR personal keys, in a secret the R184 collector can read. Treat that personal key as exposed: rotate it in Fal (Claude will give the steps)."
             }
             throw "step $($st.n) did not match its source (stopped; run again to continue)"
