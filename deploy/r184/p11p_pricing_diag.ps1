@@ -23,7 +23,7 @@ $WantPins = [ordered]@{
     AZURE_CLIENT_ID = '23e30569-63c4-43d0-8bd7-c5541cace6f1'
     STUDIO_FAL_VAULT_NAME = 'kv-vr-prod-41fbffdc'
     STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = '16ab6167a64645f28a0c0d98bb09bcd7'
-    STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = '3fde559579374871859666a57933a84a' }
+    STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = 'd5084425260a4511abcbbef84f679d6f' }   # repinned by P8c PASS 2026-12-19 22:19Z
 $WantIdentity = '/subscriptions/41fbffdc-1793-44f9-b70f-220ea8a9bc6c/resourcegroups/rg-textvideo-r4-window/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-vr-prod-ledger-collector'
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11p-log-$Stamp.txt"
@@ -124,7 +124,7 @@ foreach ($n in $WantPins.Keys) {
 foreach ($n in @('STUDIO_FAL_RENDER_SECRET_VERSION')) { if (@($c.env | Where-Object { $_.name -eq $n }).Count -ne 0) { throw "collector has $n" } }
 $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
 if ($ids.Count -ne 1 -or $ids[0] -ne $WantIdentity) { throw "collector identity is not exactly id-vr-prod-ledger-collector ($($ids -join ','))" }
-Say "pinned workload verified: P11h image, account, inventory, identity 23e30569..., key versions 16ab6167.../3fde5595..."
+Say "pinned workload verified: P11h image, account, inventory, identity 23e30569..., key versions 16ab6167.../d5084425..."
 $envList = @($c.env | Where-Object { $_ } | ForEach-Object { $e = [ordered]@{ name = $_.name }
              foreach ($p in @('value', 'secretRef')) { if ($_.PSObject.Properties[$p]) { $e[$p] = $_.PSObject.Properties[$p].Value } }; $e })
 $body = @{ containers = @([ordered]@{ name = $c.name; image = $c.image; command = @('python', '-c', $prog)
