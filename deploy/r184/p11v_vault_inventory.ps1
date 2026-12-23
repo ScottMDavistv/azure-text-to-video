@@ -9,6 +9,8 @@ Scott's personal keys as older versions. Before separating them (P11k) we need t
      its settings: app/job name, setting NAME and VALUE (version ids and names only; the script refuses to print any setting
      whose name looks like a key and never prints secretRef values).
 (Older versions are not listed: listing versions needs the data plane, which stays private. P11k lists them inside its window.)
+Rev 3 (review): role and resource lists via a strict JSON-array reader (blank/null/malformed -> HOLD); inherited ancestor
+assignments (root, management groups) kept and shown; fixed error labels for parse failures.
 Rev 2 (review): values withheld unless they match their metadata format; error bodies never printed; secret list pages
 followed; every role assignment at the relevant scopes kept (custom roles too, scopes compared case-insensitively); any
 unreadable or incomplete read ends as HOLD.
@@ -28,7 +30,20 @@ function Az-Json([string[]]$A) {
           $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
     finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
     if ($code -ne 0) { throw "az $($A[0..([Math]::Min(2,$A.Count-1))] -join ' ') failed (exit $code; error text not printed)" }
-    $t = ($out | Out-String).Trim(); if (-not $t) { return $null }; return ($t | ConvertFrom-Json)
+    $t = ($out | Out-String).Trim(); if (-not $t) { return $null }
+    try { return ($t | ConvertFrom-Json) } catch { throw 'output could not be parsed' }      # fixed label, no raw text
+}
+function AzArray([string[]]$A) {
+    # review H2 (as in P11d rev 7): only a genuine JSON array is accepted ("[]" valid); blank, null, malformed -> HOLD
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE }
+    finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { throw "az $($A[0..([Math]::Min(2,$A.Count-1))] -join ' ') failed (exit $code; error text not printed)" }
+    $t = ($out | Out-String).Trim()
+    if (-not $t.StartsWith('[')) { throw "az $($A[0..([Math]::Min(2,$A.Count-1))] -join ' ') did not return a JSON array" }
+    try { $arr = ConvertFrom-Json -InputObject $t -NoEnumerate } catch { throw 'list output could not be parsed' }
+    if ($arr -isnot [System.Array]) { throw 'list output is not an array' }
+    return ,$arr
 }
 function Iso($unix) { if ($null -eq $unix) { return $null }; return [DateTimeOffset]::FromUnixTimeSeconds([long]$unix).UtcDateTime.ToString('o') }
 function SafeValue($name, $value) {
@@ -79,23 +94,27 @@ $inv.secrets = $list
 
 $scopes = @("/subscriptions/$SubId", "/subscriptions/$SubId/resourceGroups/$Rg", $VaultId) + @($list | ForEach-Object { "$VaultId/secrets/$($_.name)" })
 $assign = @()
-$want = @($scopes | ForEach-Object { Norm $_ })
+$vaultScope = Norm $VaultId
 foreach ($sc in $scopes) {
-    $r = Az-Json @('role', 'assignment', 'list', '--scope', $sc, '--subscription', $SubId, '--include-inherited', '--query',
+    $r = AzArray @('role', 'assignment', 'list', '--scope', $sc, '--subscription', $SubId, '--include-inherited', '--query',
         '[].{scope:scope,role:roleDefinitionName,roleId:roleDefinitionId,principalId:principalId,principalType:principalType,principalName:principalName}')
-    if ($null -ne $r -and $r -isnot [System.Array]) { $r = @($r) }
-    foreach ($x in @($r | Where-Object { $_ })) {
-        if ($want -notcontains (Norm $x.scope)) { continue }                       # review H2: case-insensitive scope match
-        if (@($assign | Where-Object { $_.scope -eq $x.scope -and $_.roleId -eq $x.roleId -and $_.principalId -eq $x.principalId }).Count) { continue }
-        $assign += $x                                                               # every role, custom ones included
-        Say "role $($x.role) @ $(((Norm $x.scope) -replace [regex]::Escape((Norm $VaultId)), '<vault>')) -> $($x.principalType) $($x.principalName) ($($x.principalId))"
+    foreach ($x in $r) {
+        if ($null -eq $x -or -not $x.PSObject.Properties['scope'] -or -not $x.scope) { throw 'malformed role assignment' }
+        $n = Norm $x.scope
+        # keep the scopes asked for, everything inside the vault, and every inherited ancestor (root, management groups)
+        $keep = ($n -eq '' -or $n -eq '/' -or $n.StartsWith('/providers/microsoft.management/') -or $vaultScope.StartsWith("$n/") -or $n -eq $vaultScope -or $n.StartsWith("$vaultScope/"))
+        if (-not $keep) { continue }
+        if (@($assign | Where-Object { (Norm $_.scope) -eq $n -and $_.roleId -eq $x.roleId -and $_.principalId -eq $x.principalId }).Count) { continue }
+        $assign += $x
+        Say "role $($x.role) @ $(($n -replace [regex]::Escape($vaultScope), '<vault>')) -> $($x.principalType) $($x.principalName) ($($x.principalId))"
     }
 }
 $inv.roleAssignments = $assign
 
 $users = @()
 foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
-    foreach ($res in @(Az-Json @('resource', 'list', '--subscription', $SubId, '--resource-type', $type, '--query', '[].id') | Where-Object { $_ })) {
+    foreach ($res in (AzArray @('resource', 'list', '--subscription', $SubId, '--resource-type', $type, '--query', '[].id'))) {
+        if ($res -isnot [string] -or -not $res) { throw 'malformed resource id' }
         $obj = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$res`?api-version=2024-03-01")
         $hits = [ordered]@{}
         foreach ($c in @($obj.properties.template.containers | Where-Object { $_ })) {
