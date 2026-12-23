@@ -1,5 +1,7 @@
 <#
 R184 P11d - TEAM RENDER KEY into the vault (new secret team-fal-render; fal-render is Scott's personal key and is never touched), lane-only read grant, version pin. KEEPS THE PAUSE (it touches a key).
+Rev 7 (review of rev 6): the P11j check JSON is parsed and every field type-checked; role and group lists must be genuine
+arrays (null/blank/malformed stops).
 Rev 6 (review of rev 5): the P11j receipt must be the exact step, commit 82bb700, matching digests and check evidence;
 group-derived role assignments (transitive Graph getMemberGroups) count as vault access, unreadable = stop; team-fal-render
 re-checked absent right after OPEN.
@@ -65,11 +67,18 @@ foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter 'r184-p11j-r
     $img = [string]$rj.newImage; $dg = $(if ($img -match '@(sha256:[0-9a-f]{64})$') { $Matches[1] } else { '' })
     $chk = $(if ($rj.PSObject.Properties['check']) { $rj.check } else { $null })
     $line = $(if ($chk -and $chk.PSObject.Properties['line']) { [string]$chk.line } else { '' })
+    $pc = $null
+    if ($line -match 'R184P11JCHECK\s+(\{.*\})\s*$') { try { $pc = $Matches[1] | ConvertFrom-Json } catch { $pc = $null } }
+    $pcOk = ($null -ne $pc -and $pc.PSObject.Properties['pass'] -and $pc.pass -is [bool] -and $pc.pass -eq $true `
+             -and $pc.PSObject.Properties['job'] -and $pc.job -ceq 'lane' `
+             -and $pc.PSObject.Properties['renderNameSetting'] -and $pc.renderNameSetting -ceq 'team-fal-render' `
+             -and $pc.PSObject.Properties['deploymentDigest'] -and $pc.deploymentDigest -ceq $dg `
+             -and $pc.PSObject.Properties['roles'] -and $pc.roles -is [System.Array] -and $pc.roles.Count -eq 1 -and $pc.roles[0] -ceq 'Ledger.DispatchLong' `
+             -and $pc.PSObject.Properties['writer'] -and $pc.writer -ceq 'protocol and inventory ok')
     if ($rj.step -ceq 'p11j-lane-render-name' -and $rj.commit -ceq '82bb70058f49322ce90983fcca5a654af66825bc' -and $rj.result -ceq 'PASS' `
         -and $img -match '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$' `
         -and $rj.job.image -ceq $img -and $rj.job.deploymentDigest -ceq $dg -and $rj.job.trigger -ceq 'Manual' `
-        -and $chk.ok -eq $true -and $chk.status -ceq 'Succeeded' -and $line -match '"renderNameSetting": "team-fal-render"' `
-        -and $line -match ('"deploymentDigest": "' + [regex]::Escape($dg) + '"') -and $line -match '"roles": \["Ledger\.DispatchLong"\]') {
+        -and $chk.ok -eq $true -and $chk.status -ceq 'Succeeded' -and $pcOk) {                     # review H: the parsed P11j report
         $LaneImage = $img; break }
 }
 $LaneDigest = $(if ($LaneImage) { ($LaneImage -split '@')[1] } else { '' })
@@ -123,20 +132,40 @@ function VaultRelated($scope) {
     if (-not $s) { return $false }
     return ($s -eq '/' -or $v -eq $s -or $v.StartsWith("$s/") -or $s.StartsWith("$v/"))
 }
+function AzArray([string[]]$A) {
+    # review H: the CLI output must be a genuine JSON array ("[]" is valid); null, blank or malformed output throws
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
+          $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
+    finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { throw "az $($A[0..([Math]::Min(3,$A.Count-1))] -join ' ') failed: $err" }
+    $t = ($out | Out-String).Trim()
+    if (-not $t.StartsWith('[')) { throw "az $($A[0..([Math]::Min(3,$A.Count-1))] -join ' ') did not return a JSON array" }
+    $arr = ConvertFrom-Json -InputObject $t -NoEnumerate
+    if ($arr -isnot [System.Array]) { throw 'role list is not an array' }
+    return ,$arr
+}
+function RoleList($assignee) {
+    $arr = AzArray @('role', 'assignment', 'list', '--assignee', $assignee, '--all', '--include-inherited', '--subscription', $SubId,
+                     '--query', '[].{id:id,name:name,scope:scope,role:roleDefinitionName}')
+    foreach ($x in $arr) { if ($null -eq $x -or -not $x.PSObject.Properties['scope'] -or -not $x.scope) { throw 'malformed role assignment' } }
+    return ,$arr
+}
 function RolesFor($principal) {
     # direct and ancestor-scope assignments of the principal, plus those of EVERY group it belongs to (transitively).
-    # Review H: fails closed - an unreadable membership or role list throws, and the caller treats that as access.
-    $all = @(Az-Json @('role', 'assignment', 'list', '--assignee', $principal, '--all', '--include-inherited', '--query',
-        '[].{id:id,name:name,scope:scope,role:roleDefinitionName}') | Where-Object { $_ })
-    $groups = Az-Json @('rest', '--method', 'post', '--url', "https://graph.microsoft.com/v1.0/servicePrincipals/$principal/getMemberGroups",
-                        '--headers', 'Content-Type=application/json', '--body', '{"securityEnabledOnly":false}')
-    if ($null -eq $groups -or -not $groups.PSObject.Properties['value']) { throw 'could not read the identity''s group memberships' }
-    foreach ($g in @($groups.value | Where-Object { $_ })) {
-        $all += @(Az-Json @('role', 'assignment', 'list', '--assignee', [string]$g, '--all', '--include-inherited', '--query',
-            '[].{id:id,name:name,scope:scope,role:roleDefinitionName}') | Where-Object { $_ } |
-            ForEach-Object { $_ | Add-Member -NotePropertyName viaGroup -NotePropertyValue ([string]$g) -PassThru })
+    # Fails closed: unreadable, null or malformed membership or role lists throw; the caller treats that as a stop.
+    $all = [System.Collections.Generic.List[object]]::new()
+    foreach ($x in (RoleList $principal)) { $all.Add($x) }
+    $g = Az-Json @('rest', '--method', 'post', '--url', "https://graph.microsoft.com/v1.0/servicePrincipals/$principal/getMemberGroups",
+                   '--headers', 'Content-Type=application/json', '--body', '{"securityEnabledOnly":false}')
+    if ($null -eq $g -or -not $g.PSObject.Properties['value'] -or $g.value -isnot [System.Array]) {
+        throw 'could not read the identity''s group memberships as an array' }        # {"value":[]} is an empty array; null is not
+    $groups = @($g.value)
+    foreach ($id in $groups) {
+        if ($id -isnot [string] -or $id -notmatch '^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$') { throw 'malformed group membership' }
+        foreach ($x in (RoleList $id)) { $all.Add($x) }
     }
-    $script:LaneGroups = @($groups.value | Where-Object { $_ })
+    $script:LaneGroups = $groups
     return @($all | Where-Object { VaultRelated $_.scope })
 }
 function OfficerCount { return @(Az-Json @('role', 'assignment', 'list', '--scope', $VaultId, '--assignee', $OwnerOid, '--role', 'Key Vault Secrets Officer', '--query', '[].id') | Where-Object { $_ }).Count }
