@@ -1,0 +1,152 @@
+<#
+R184 P11k3 - READ-ONLY diagnostic of the collector's read of the two NEW team secrets (after P11k2 run 1 = CHECK, 12-23 10:31Z).
+P11k2's first collector run on team-fal-billing-read / team-fal-requests-read recorded a single row with no Fal calls, so the
+watch rolled the settings back (old access kept). This finds out why, without changing anything:
+  1. management-plane metadata (never values) of fal-billing-read, fal-requests-read, team-fal-billing-read and
+     team-fal-requests-read: current version, enabled, created, expiry;
+  2. the collector identity's role assignments that touch the vault;
+  3. ONE execution of job-r184-collector with a command override, its own identity and image, and the 4 name/version
+     settings pointed at the new secrets FOR THIS EXECUTION ONLY (the job itself is not changed). It reads each new secret with
+     the collector's own vault code and reports only: HTTP status, version/enabled/expiry checks, value length, whether the
+     value has whitespace, whether it matches the key format (and would after trimming), whether the two key IDs differ, and
+     whether each key reads THIS Fal account (one GET account/billing per key, the same read the collector makes every minute).
+No key value, key ID or username is printed. No ledger command, no writer or state-table call, no Fal write, no render, no spend.
+No pause (read-only). Run:  pwsh -ExecutionPolicy Bypass -File .\p11k3_read_diag.ps1
+#>
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'; $Rg = 'rg-video-render-prod-foundation'
+$Vault = 'kv-vr-prod-41fbffdc'; $VaultId = "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.KeyVault/vaults/$Vault"
+$Job = 'job-r184-collector'; $ArmApi = '2024-03-01'
+$JobPath = "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/jobs/$Job"
+$Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
+$Log = Join-Path (Get-Location) "r184-p11k3-log-$Stamp.txt"
+function Say($m) { $line = "[{0:u}] {1}" -f (Get-Date).ToUniversalTime(), $m; Write-Host $line; Add-Content -LiteralPath $Log -Value $line -Encoding utf8 }
+function Az-Json([string[]]$A, [switch]$AllowFail) {
+    if ($A[0] -ne 'rest' -and $A -notcontains '--subscription') { $A = @($A + @('--subscription', $SubId)) }
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
+          $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
+    finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { if ($AllowFail) { return [pscustomobject]@{ failed = $true; error = "$err" } }
+                       throw "az $($A[0..([Math]::Min(3,$A.Count-1))] -join ' ') failed: $err" }
+    $t = ($out | Out-String).Trim(); if (-not $t) { return $null }; return ($t | ConvertFrom-Json)
+}
+function Failed($r) { return ($null -ne $r -and $r.PSObject.Properties.Name -contains 'failed') }
+function EnvMap($list) { $m = [ordered]@{}; foreach ($e in @($list | Where-Object { $_ })) { $m[$e.name] = $e }; return $m }
+function EnvVal($map, $n) { if ($map.Contains($n) -and $map[$n].PSObject.Properties['value']) { return [string]$map[$n].value }; return $null }
+function Iso($u) { if ($null -eq $u) { return 'none' }; return [DateTimeOffset]::FromUnixTimeSeconds([long]$u).UtcDateTime.ToString('yyyy-MM-dd HH:mm') + 'Z' }
+function Meta($name) {
+    $m = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$VaultId/secrets/${name}?api-version=2023-07-01", '--query',
+        '{uri:properties.secretUriWithVersion,enabled:properties.attributes.enabled,created:properties.attributes.created,expires:properties.attributes.exp}') -AllowFail
+    if ((Failed $m) -or $null -eq $m) { return $null }
+    return $m
+}
+
+$prog = @'
+import json, os, re, sys, time
+from datetime import datetime, timezone
+out = {"job": "collector-read-diag"}
+try:
+    import studio_vault_credentials as v
+    import ledger_evidence_source as les
+    from azure.core.exceptions import HttpResponseError
+    url, client_id, refs = v._config(os.environ, "collector")
+    out["refs"] = [[n, ver[:8]] for n, ver in refs]
+    keys, rows = {}, []
+    with v._managed_client(url, client_id) as client:
+        for (name, version), label in zip(refs, ("billing", "requests")):
+            r = {"label": label, "secret": name, "version": version[:8]}
+            try:
+                s = client.get_secret(name, version, logging_enable=False)
+                p, now = s.properties, datetime.now(timezone.utc)
+                r["idMatches"] = s.id == f"{url}/secrets/{name}/{version}"
+                r["enabled"] = p.enabled is True
+                r["expires"] = p.expires_on.isoformat() if p.expires_on else None
+                r["expiryOk"] = bool(p.expires_on and p.expires_on.utcoffset() is not None and p.expires_on > now)
+                r["notBeforeOk"] = p.not_before is None or p.not_before <= now
+                val = s.value
+                r["length"] = len(val) if type(val) is str else None
+                r["hasWhitespace"] = bool(type(val) is str and re.search(r"\s", val))
+                r["formatOk"] = bool(type(val) is str and re.fullmatch(r"[!-9;-~]+:[!-9;-~]+", val))
+                r["formatOkIfTrimmed"] = bool(type(val) is str and re.fullmatch(r"[!-9;-~]+:[!-9;-~]+", val.strip()))
+                if r["formatOk"]:
+                    keys[label] = val
+                val = None
+            except HttpResponseError as exc:
+                r["httpStatus"] = exc.status_code
+            except Exception as exc:
+                r["error"] = type(exc).__name__
+            rows.append(r)
+    out["secrets"] = rows
+    if len(keys) == 2:
+        out["keyIdsDiffer"] = keys["billing"].partition(":")[0] != keys["requests"].partition(":")[0]
+        rd = les.FalReader(les.requests_send(), lambda: (keys["billing"], keys["requests"]))
+        rd.begin(None)
+        try:
+            for label in ("billing", "requests"):
+                try:
+                    doc = rd.get("account/billing", [], key=label)
+                    u = doc.get("username") if isinstance(doc, dict) else None
+                    out[label + "AccountMatches"] = bool(type(u) is str and u and les.account_fingerprint(u) == os.environ["LEDGER_ACCOUNT_FP"])
+                except les.ReadFailed as exc:
+                    out[label + "AccountRead"] = str(exc)[:60]
+        finally:
+            rd.end()
+    keys = None
+    out["pass"] = bool(out.get("billingAccountMatches") and out.get("requestsAccountMatches") and out.get("keyIdsDiffer"))
+except Exception as exc:
+    out["pass"], out["error"] = False, type(exc).__name__ + ": " + str(exc)[:160]
+print("R184P11K3DIAG " + json.dumps(out, sort_keys=True))
+sys.exit(0)
+
+'@
+
+try {
+Say "== P11k3 read-only collector read diagnostic. Log: $Log =="
+if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { throw 'cannot read the Video Render subscription' }
+$new = [ordered]@{}
+foreach ($n in @('fal-billing-read', 'fal-requests-read', 'team-fal-billing-read', 'team-fal-requests-read')) {
+    $m = Meta $n
+    if (-not $m) { Say "secret ${n}: NOT FOUND or unreadable"; continue }
+    $ver = ([string]$m.uri -split '/')[-1]
+    Say "secret ${n}: current $ver enabled=$($m.enabled) created $(Iso $m.created) expires $(Iso $m.expires)"
+    if ($n.StartsWith('team-')) { $new[$n] = $ver }
+}
+if ($new.Count -ne 2) { throw 'the two team secrets are not both readable' }
+$j = Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$JobPath`?api-version=$ArmApi")
+$c = $j.properties.template.containers[0]
+$principal = [string]$j.identity.userAssignedIdentities.(@($j.identity.userAssignedIdentities.PSObject.Properties.Name)[0]).principalId
+Say "$Job image $($c.image.Split('@')[1].Substring(7,12))... trigger=$($j.properties.configuration.triggerType); billing version setting=$(EnvVal (EnvMap $c.env) 'STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION'); name settings present=$(@($c.env | Where-Object { $_ -and $_.name -like 'STUDIO_FAL_COLLECTOR_*_SECRET_NAME' }).Count)"
+$ra = Az-Json @('role', 'assignment', 'list', '--assignee', $principal, '--all', '--include-inherited', '--query', '[].{role:roleDefinitionName,scope:scope,created:createdOn}')
+foreach ($x in @($ra | Where-Object { $_ })) { Say "collector role $($x.role) @ $(([string]$x.scope) -replace '^.*/vaults/', 'vault ') (created $($x.created))" }
+
+# one execution: the job's own env with the 4 settings pointed at the new secrets (this execution only)
+$override = [ordered]@{ STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME = 'team-fal-billing-read'; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME = 'team-fal-requests-read'
+                        STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = $new['team-fal-billing-read']; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = $new['team-fal-requests-read'] }
+$envList = @($c.env | Where-Object { $_ -and $_.name -notin $override.Keys } | ForEach-Object { $e = [ordered]@{ name = $_.name }
+             foreach ($p in @('value', 'secretRef')) { if ($_.PSObject.Properties[$p]) { $e[$p] = $_.PSObject.Properties[$p].Value } }; $e })
+foreach ($k in $override.Keys) { $envList += [ordered]@{ name = $k; value = $override[$k] } }
+$body = @{ containers = @([ordered]@{ name = $c.name; image = $c.image; command = @('python', '-c', $prog)
+                                      resources = [ordered]@{ cpu = 0.5; memory = '1Gi' }; env = $envList }) }
+$bf = [System.IO.Path]::GetTempFileName()
+try { $body | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $bf -Encoding utf8NoBOM
+      $ex = Az-Json @('rest', '--method', 'post', '--url', "https://management.azure.com$JobPath/start?api-version=$ArmApi", '--body', "@$bf") }
+finally { Remove-Item $bf -ErrorAction SilentlyContinue }
+$exName = [string]$ex.name; $status = $null
+Say "diagnostic execution $exName started"
+for ($i = 1; $i -le 30; $i++) {
+    Start-Sleep -Seconds 10
+    $sx = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $Job, '--job-execution-name', $exName, '--query', 'properties.status') -AllowFail
+    if (-not (Failed $sx)) { $status = [string]$sx; if ($status -in @('Succeeded', 'Failed', 'Stopped', 'Degraded')) { break } }
+}
+$line = $null
+for ($i = 1; $i -le 6 -and -not $line; $i++) {
+    $lt = (& az containerapp job logs show -g $Rt -n $Job --subscription $SubId --execution $exName --container $c.name --tail 40 --format text --only-show-errors 2>$null | Out-String)
+    $line = @($lt -split "`n" | Where-Object { $_ -match 'R184P11K3DIAG' }) | Select-Object -Last 1
+    if (-not $line) { Start-Sleep -Seconds 10 }
+}
+Say "execution $exName status=$status"
+if ($line) { Say "    $($line.Trim())" } else { Say '    (no diagnostic line found in the log)' }
+Say "RESULT: DONE (read-only, nothing changed). Tell Claude 'done'."
+} catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: STOPPED (nothing changed). Tell Claude 'done'."; exit 2 }
