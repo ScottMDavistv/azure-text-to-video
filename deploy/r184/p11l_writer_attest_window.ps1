@@ -29,6 +29,12 @@ $NewAccount = 'fal-e4485d481c5bbf538b79d0fa'
 $NewDigest = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
 $NewInventory = '[{"account":"fal-e4485d481c5bbf538b79d0fa","audience":"api://b84822b9-6591-453f-ab57-3732c37f0af0","environment":"prod","identity":"8b81bbc9-0802-46e1-a419-7745137a75c2","storageAccount":"stvrprod41fbffdc","synthetic":false,"table":"LvCapF184"}]'
 $CheckJob = 'job-r184-collector'
+# review H (P11l): the check-only run uses the exact approved collector workload (P11k8 / P11k9 state)
+$CollectorImage = "$ProdReg/v43/1e5950bf27ef/worker@sha256:179aa1440e9b22e8bcb184ee32464f1ec5f4065c772be09103ea87dfeb27b540"
+$CollectorClient = '23e30569-63c4-43d0-8bd7-c5541cace6f1'
+$CollectorIdentity = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-vr-prod-ledger-collector"
+$CollectorPins = [ordered]@{ AZURE_CLIENT_ID = $CollectorClient; LEDGER_ACCOUNT_FP = $NewAccount; LEDGER_INVENTORY_DIGEST = $NewDigest
+    LEDGER_WRITER_URL = $WriterUrl; LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod' }
 $ArmApi = '2024-03-01'
 $SingleTypes = @('application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json')
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
@@ -85,10 +91,21 @@ function RegState {
 function IsPrivate($s) { return ($s -and $s.public -eq 'Disabled' -and $s.bypass -eq 'None' -and $s.admin -eq $false -and $s.anonymous -eq $false) }
 $AppPath = "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/containerApps/$WriterApp"
 $JobPath = "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/jobs/$CheckJob"
+function CollectorProblem($j) {
+    $c = @($j.properties.template.containers)
+    if ($c.Count -ne 1 -or $c[0].image -cne $CollectorImage) { return 'container or image' }
+    if ([string]$j.identity.type -cne 'UserAssigned') { return 'identity type' }
+    $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
+    if ($ids.Count -ne 1 -or $ids[0].ToLowerInvariant() -ne $CollectorIdentity.ToLowerInvariant() -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $CollectorClient) { return 'identity' }
+    $m = EnvMap $c[0].env
+    if (@($c[0].env | Where-Object { $_ }).Count -ne $m.Count) { return 'duplicate settings' }
+    foreach ($n in $CollectorPins.Keys) { if ((EnvVal $m $n) -cne $CollectorPins[$n]) { return "setting $n" } }
+    return $null
+}
 
 $check = @'
 import base64, json, os, sys
-out = {"job": "collector"}
+out = {"job": "collector", "execution": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", ""), "clientId": os.environ.get("AZURE_CLIENT_ID", "")}
 try:
     from ledger_identity import LedgerSettings, connect, managed_identity_credential, require_managed_identity_backend
     require_managed_identity_backend(os.environ)
@@ -100,7 +117,7 @@ try:
     out["writer"] = "protocol and inventory ok"
     out["pass"] = True
 except Exception as exc:
-    out["pass"], out["error"] = False, type(exc).__name__ + ": " + str(exc)[:200]
+    out["pass"], out["error"] = False, type(exc).__name__[:40]
 print("R184P11LCHECK " + json.dumps(out, sort_keys=True))
 sys.exit(0 if out["pass"] else 1)
 '@
@@ -136,8 +153,11 @@ Say "writer $($writer.properties.latestRevisionName): image $($wc[0].image); rea
 if (-not $ok) { Stop-Here 'the writer is not in the expected P11g state' }
 $job = Rest 'get' $JobPath $null
 $jc = $job.properties.template.containers[0]
-if ($job.properties.configuration.triggerType -ne 'Manual' -and $job.properties.configuration.triggerType -ne 'Schedule') { Stop-Here 'unexpected collector trigger type' }
-if ((EnvVal (EnvMap $jc.env) 'LEDGER_INVENTORY_DIGEST') -ne $NewDigest) { Stop-Here 'collector job is not on the real inventory' }
+if ($job.properties.configuration.triggerType -ne 'Schedule') { Stop-Here 'unexpected collector trigger type' }
+$cbad = CollectorProblem $job
+if ($cbad) { Stop-Here "the collector job is not the approved workload ($cbad)" }
+$snapJob = Snap @($job.properties.template, $job.identity)
+$snapWriterId = Snap $writer.identity
 $receipt.writerBefore = [ordered]@{ image = $wc[0].image; revision = $writer.properties.latestRevisionName }
 if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS. Continuing (no pause, Scott 12-22).'
@@ -228,7 +248,8 @@ $after = Rest 'get' $AppPath $null
 $tplA = Copy-Deep $after.properties.template; $tplB = Copy-Deep $writer.properties.template
 $tplA.containers[0].image = 'x'; $tplB.containers[0].image = 'x'
 foreach ($t in @($tplA, $tplB)) { if ($t.PSObject.Properties['revisionSuffix']) { $t.revisionSuffix = 'x' } }
-$onlyImage = ((Snap $tplA) -ceq (Snap $tplB)) -and ((Snap $after.properties.configuration) -ceq (Snap $writer.properties.configuration))
+$onlyImage = ((Snap $tplA) -ceq (Snap $tplB)) -and ((Snap $after.properties.configuration) -ceq (Snap $writer.properties.configuration)) `
+             -and ((Snap $after.identity) -ceq $snapWriterId)          # review H: writer identity unchanged too
 $hs = $(if ($st) { $st.health } else { 'unknown' })
 Say "writer $NewRev health=$hs; image ok=$($after.properties.template.containers[0].image -eq $NewImage); only the image changed=$onlyImage; latest=$($after.properties.latestRevisionName)"
 if (-not $st -or $st.health -ne 'Healthy' -or $after.properties.template.containers[0].image -ne $NewImage -or -not $onlyImage -or $after.properties.latestRevisionName -ne $NewRev) {
@@ -236,7 +257,9 @@ if (-not $st -or $st.health -ne 'Healthy' -or $after.properties.template.contain
 $receipt.writer = [ordered]@{ revision = $NewRev; image = $NewImage; health = $st.health }
 $null = Save-Receipt 'IN_PROGRESS'
 
-# check-only run through the new writer
+# check-only run through the new writer (exact approved collector workload, re-read right before)
+$job2 = Rest 'get' $JobPath $null
+if ((CollectorProblem $job2) -or (Snap @($job2.properties.template, $job2.identity)) -cne $snapJob) { Stop-Here "the collector job changed; the new writer is live but unchecked. Roll back if unsure: $rb" }
 $envList = @($jc.env | Where-Object { $_ } | ForEach-Object { $e = [ordered]@{ name = $_.name }
              foreach ($p in @('value', 'secretRef')) { if ($_.PSObject.Properties[$p]) { $e[$p] = $_.PSObject.Properties[$p].Value } }; $e })
 $body = @{ containers = @([ordered]@{ name = $jc.name; image = $jc.image; command = @('python', '-c', $check)
@@ -260,7 +283,15 @@ for ($i = 1; $i -le 4 -and -not $line; $i++) {
 Say "check $exName status=$status"
 if ($line) { Say "    $($line.Trim())" }
 $pc = $null; if ($line) { try { $pc = ($line.Trim() -replace '^.*?R184P11LCHECK\s+', '') | ConvertFrom-Json } catch { $pc = $null } }
-$ok = ($status -eq 'Succeeded' -and $pc -and $pc.PSObject.Properties['pass'] -and $pc.pass -eq $true)
+# review H: a typed, execution-bound result with the expected identity, role, account, inventory and writer handshake
+$ok = ($status -eq 'Succeeded' -and $pc -and $pc.PSObject.Properties['pass'] -and $pc.pass -is [bool] -and $pc.pass -eq $true `
+       -and $pc.PSObject.Properties['job'] -and $pc.job -ceq 'collector' `
+       -and $pc.PSObject.Properties['execution'] -and ([string]$pc.execution -ceq $exName -or [string]$pc.execution -eq '') `
+       -and $pc.PSObject.Properties['clientId'] -and $pc.clientId -ceq $CollectorClient `
+       -and $pc.PSObject.Properties['account'] -and $pc.account -ceq $NewAccount `
+       -and $pc.PSObject.Properties['inventoryDigest'] -and $pc.inventoryDigest -ceq $NewDigest `
+       -and $pc.PSObject.Properties['roles'] -and $pc.roles -is [System.Array] -and $pc.roles.Count -eq 1 -and $pc.roles[0] -ceq 'Ledger.Collect' `
+       -and $pc.PSObject.Properties['writer'] -and $pc.writer -ceq 'protocol and inventory ok')
 $receipt.check = [ordered]@{ execution = $exName; status = $status; line = $(if ($line) { $line.Trim() }); ok = $ok }
 $rs = Save-Receipt $(if ($ok) { 'PASS' } else { 'CHECK' })
 Say "receipt r184-p11l-receipt-$Stamp.json sha256=$rs"

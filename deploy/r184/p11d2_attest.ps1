@@ -6,12 +6,12 @@ The same script serves the later "reverify" check (step 5 again before Resume).
 PHASE 1 (read-only): the check ID is 32 hex; SHA-checked PASS receipts from P11d8 (lane grant) and P11k9 (collector isolation);
   the lane job exactly the approved workload WITH the team-fal-render name + version P11d8 pinned, its only vault role the P11d8
   assignment, no LEDGER_ATTEST_CHALLENGE set, nothing in flight; the collector job exactly the P11k8/P11k9 configuration.
-RUN 1 - render attestation: ONE lane execution with its own image, command, identity and settings plus
-  LEDGER_ATTEST_CHALLENGE=<check ID>. In that mode the worker reads its pinned key into memory only to take the key ID's
-  fingerprint, sends attest_render to the ledger writer, and exits - it never acquires the lane, never calls Fal, never sends.
-  Must print attest=attested.
-RUN 2 - key-policy attestation: ONE collector execution with command "python ledger_jobs_main.py collector-attest <check ID>"
-  (its own image, identity and settings). It reads Fal's key list with the team billing read key and sends attest_key_policy.
+RUN 1 - render attestation: ONE lane execution (own image, identity, settings, plus LEDGER_ATTEST_CHALLENGE=<check ID>)
+  whose command is a python -c wrapper that calls ONLY ledger_worker_main.attest_render_main: it reads the pinned key into
+  memory only to take the key ID's fingerprint and sends attest_render - the lane/send path is not reachable from it, no
+  Fal call. It must SUCCEED and print a line bound to its execution, the check ID and the lane identity: attest=attested.
+RUN 2 - key-policy attestation: ONE collector execution whose python -c wrapper calls only
+  ledger_jobs_main.collector_attest_entry for the check ID (Fal key list via the team billing read key, attest_key_policy).
   Must print attest=attested (attested_key_not_found = the render key is not in the team's key list: STOP and tell Claude).
 Nothing on either job is changed (start-time overrides only). Run 2 is skipped if run 1 did not attest.
 Receipt r184-p11d2-receipt-<utc>.json (+ .sha256), log r184-p11d2-log-<utc>.txt.
@@ -187,6 +187,49 @@ $CollectorPins = [ordered]@{ AZURE_CLIENT_ID = $CollectorClient; STUDIO_FAL_COLL
     STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME = 'team-fal-requests-read'; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = '51c9a916a0894fb68400eab8512734d0'
     LEDGER_WRITER_URL = $LanePins['LEDGER_WRITER_URL']; LEDGER_WRITER_AUDIENCE = $LanePins['LEDGER_WRITER_AUDIENCE'] }
 $AttestSetting = 'LEDGER_ATTEST_CHALLENGE'
+$CollectorPins['LEDGER_INVENTORY_DIGEST'] = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'   # review H (rev 2)
+# review H (rev 2): both runs are python -c wrappers that call ONLY the attestation function (the lane's run_lane path
+# is never reachable) and print one typed, execution- and challenge-bound line with fixed words only (no raw errors)
+$LaneProg = @'
+import json, os, re
+out = {"job": "lane-attest", "execution": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", ""),
+       "challenge": os.environ.get("LEDGER_ATTEST_CHALLENGE", ""), "clientId": os.environ.get("AZURE_CLIENT_ID", "")}
+try:
+    cid = os.environ["LEDGER_ATTEST_CHALLENGE"]
+    if not re.fullmatch(r"[0-9a-f]{32}", cid):
+        raise ValueError("challenge")
+    import ledger_worker_main as m
+    from ledger_identity import connect
+    from studio_vault_credentials import read_render_key
+    client = connect(os.environ)
+    res = m.attest_render_main(client, os.environ.get("LEDGER_LANE", ""), cid,
+                               lambda: read_render_key(env=os.environ), os.environ)
+    out["attest"] = res if re.fullmatch(r"[a-z_:]{1,60}", str(res)) else "unexpected"
+except Exception as exc:
+    out["error"] = type(exc).__name__[:40]
+print("R184P11D2 " + json.dumps(out, sort_keys=True))
+'@
+$CollectorProg = @'
+import io, json, os, re, sys
+cid = sys.argv[1] if len(sys.argv) > 1 else ""
+out = {"job": "collector-attest", "execution": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", ""),
+       "challenge": cid, "clientId": os.environ.get("AZURE_CLIENT_ID", "")}
+try:
+    if not re.fullmatch(r"[0-9a-f]{32}", cid):
+        raise ValueError("challenge")
+    import ledger_jobs_main as j
+    buf = io.StringIO()
+    out["rc"] = int(j.collector_attest_entry(os.environ, [cid], out=buf))
+    line = json.loads(buf.getvalue().strip().splitlines()[-1])
+    for k in ("attest", "halted"):
+        if k in line:
+            out[k] = line[k] if re.fullmatch(r"[a-z_: ]{1,60}", str(line[k])) else "unexpected"
+    if "refused" in line:
+        out["refused"] = "yes"
+except Exception as exc:
+    out["error"] = type(exc).__name__[:40]
+print("R184P11D2 " + json.dumps(out, sort_keys=True))
+'@
 function Receipt-Of($pattern, $step) {
     # newest SHA-checked receipt of that exact step with result PASS; returns @(json, name, sha) or $null
     foreach ($rf in @(Get-ChildItem -LiteralPath (Get-Location) -Filter $pattern | Sort-Object Name -Descending)) {
@@ -239,8 +282,33 @@ function Wait-Line($job, $exName, $container, $pattern) {
         $line = @($lt -split "`n" | Where-Object { $_ -match $pattern }) | Select-Object -Last 1
         if (-not $line) { Start-Sleep -Seconds 10 }
     }
-    $obj = $null; if ($line -and $line -match '(\{.*\})\s*$') { try { $obj = $Matches[1] | ConvertFrom-Json } catch { $obj = $null } }
+    $obj = $null; if ($line -and $line -match 'R184P11D2\s+(\{.*\})\s*$') { try { $obj = $Matches[1] | ConvertFrom-Json } catch { $obj = $null } }
     return [ordered]@{ status = $status; report = $obj }
+}
+
+function Typed($w, $job, $exName, $client) {
+    # review H (rev 2): the run is evidence only if it SUCCEEDED and its own line names this execution, this
+    # challenge and the expected identity; returns the attest word, or a fixed reason
+    if ($w.status -cne 'Succeeded') { return "execution not succeeded ($($w.status))" }
+    $r = $w.report
+    if (-not $r) { return 'no report line' }
+    foreach ($k in @('job', 'execution', 'challenge', 'clientId')) { if (-not $r.PSObject.Properties[$k]) { return "report lacks $k" } }
+    if ($r.job -cne $job -or $r.challenge -cne $ChallengeId -or $r.clientId -cne $client) { return 'report is not for this job, check ID or identity' }
+    if ([string]$r.execution -and $r.execution -cne $exName) { return 'report is from another execution' }
+    if ($r.PSObject.Properties['error']) { return "failed ($($r.error))" }
+    if (-not $r.PSObject.Properties['attest']) { return 'no attestation result' }
+    return [string]$r.attest
+}
+function CollectorPrincipal($j) { return [string]$j.identity.userAssignedIdentities.(@($j.identity.userAssignedIdentities.PSObject.Properties.Name)[0]).principalId }
+function CollectorRolesOk($principal) {
+    $r = @(RolesFor $principal)
+    $want = @('team-fal-billing-read', 'team-fal-requests-read' | ForEach-Object { Lower "$VaultId/secrets/$_" }) | Sort-Object
+    $have = @($r | ForEach-Object { if ($_.role -ceq 'Key Vault Secrets User' -and (Lower $_.principalId) -eq (Lower $principal)) { Lower ([string]$_.scope).TrimEnd('/') } else { 'OTHER' } }) | Sort-Object
+    return (($have -join ';') -ceq ($want -join ';'))
+}
+function LaneRolesOk($principal) {
+    $r = @(RolesFor $principal)
+    return ($r.Count -eq 1 -and (Lower $r[0].name) -eq (Lower $GrantName) -and (Lower ([string]$r[0].scope).TrimEnd('/')) -eq (Lower $SecretScope) -and $r[0].role -ceq 'Key Vault Secrets User')
 }
 
 # ------------------------------------------------------------------ phase 1 (read-only)
@@ -265,16 +333,17 @@ $lc = $lj.properties.template.containers[0]
 if ((EnvVal $lc.env $NameSetting) -cne $Secret -or (EnvVal $lc.env $Setting) -cne $RenderVersion) { Stop-Here 'the lane is not pinned to team-fal-render at the P11d8 version' }
 if (@($lc.env | Where-Object { $_ -and $_.name -eq $AttestSetting }).Count) { Stop-Here "the lane job itself has $AttestSetting set" }
 $LanePrincipal = [string]$lj.identity.userAssignedIdentities.(@($lj.identity.userAssignedIdentities.PSObject.Properties.Name)[0]).principalId
-$roles = @(RolesFor $LanePrincipal)
-if ($roles.Count -ne 1 -or (Lower $roles[0].name) -ne (Lower $GrantName) -or (Lower ([string]$roles[0].scope).TrimEnd('/')) -ne (Lower $SecretScope) -or $roles[0].role -cne 'Key Vault Secrets User') {
-    Stop-Here 'the lane''s vault access is not exactly the P11d8 grant' }
+if (-not (LaneRolesOk $LanePrincipal)) { Stop-Here 'the lane''s vault access is not exactly the P11d8 grant' }
 if (@(InFlight $Lane).Count) { Stop-Here 'a lane execution is in flight' }
 Say "lane: approved workload, pinned to $Secret, only the P11d8 grant, idle"
 $cj = JobGet $Collector
 $bad = CollectorProblem $cj
 if ($bad) { Stop-Here "the collector job is not the P11k8 configuration ($bad)" }
 $cc = $cj.properties.template.containers[0]
-Say 'collector: P11k8 configuration (team read secrets)'
+$CollectorPrincipalId = CollectorPrincipal $cj
+if (-not (CollectorRolesOk $CollectorPrincipalId)) { Stop-Here 'the collector''s vault access is not exactly its two team grants' }
+$snapC = ($cj.properties.template | ConvertTo-Json -Depth 40 -Compress) + ($cj.identity | ConvertTo-Json -Depth 20 -Compress)
+Say 'collector: P11k8 configuration (team read secrets, inventory), exactly its two team grants'
 } catch { Stop-Here "phase 1 could not complete: $($_.Exception.Message)" }
 Say 'PHASE 1 PASS.'
 
@@ -283,34 +352,39 @@ $r1 = $null; $r2 = $null; $err = $null
 try {
     $envLane = EnvCopy $lc @{ $AttestSetting = $ChallengeId }
     if (@($envLane | Where-Object { $_.name -eq $AttestSetting -and $_.value -ceq $ChallengeId }).Count -ne 1) { throw 'the attest setting is not in the start request' }
-    if ((@($lc.command) -join ' ') -cne 'python ledger_worker_main.py') { throw 'unexpected lane command' }
     $lj2 = JobGet $Lane
-    if ((LaneSnap $lj2) -cne (LaneSnap $lj)) { throw 'the lane job changed since phase 1' }
+    if ((LaneSnap $lj2) -cne (LaneSnap $lj) -or (LaneProblem $lj2)) { throw 'the lane job changed since phase 1' }
     if (@(InFlight $Lane).Count) { throw 'a lane execution is in flight' }
-    $ex1 = Start-Run $Lane $lc @('python', 'ledger_worker_main.py') $envLane
-    Say "render attestation: lane execution $ex1 started (attest mode)"
-    $w1 = Wait-Line $Lane $ex1 $lc.name '"attest"'
-    $att1 = $(if ($w1.report -and $w1.report.PSObject.Properties['attest']) { [string]$w1.report.attest } else { 'no report' })
+    if (-not (LaneRolesOk $LanePrincipal)) { throw 'the lane''s vault access changed' }
+    $ex1 = Start-Run $Lane $lc @('python', '-c', $LaneProg) $envLane
+    Say "render attestation: lane execution $ex1 started (attestation function only)"
+    $w1 = Wait-Line $Lane $ex1 $lc.name 'R184P11D2'
+    $att1 = Typed $w1 'lane-attest' $ex1 $LaneClient
     $r1 = [ordered]@{ execution = $ex1; status = $w1.status; attest = $att1 }
     Say "render attestation: status=$($w1.status) attest=$att1"
     if ($att1 -cne 'attested') { throw "render attestation not recorded ($att1)" }
 
     # -------------------------------------------------------------- run 2: key-policy attestation (collector)
     $cj2 = JobGet $Collector
-    if (CollectorProblem $cj2) { throw 'the collector job changed' }
-    $ex2 = Start-Run $Collector $cc @('python', 'ledger_jobs_main.py', 'collector-attest', $ChallengeId) (EnvCopy $cc @{})
-    Say "key-policy attestation: collector execution $ex2 started"
-    $w2 = Wait-Line $Collector $ex2 $cc.name '"collector-attest"'
-    $att2 = $(if ($w2.report -and $w2.report.PSObject.Properties['attest']) { [string]$w2.report.attest } else { "no report ($(if ($w2.report) { ($w2.report | ConvertTo-Json -Compress) } else { '' }))" })
+    if ((CollectorProblem $cj2) -or ((($cj2.properties.template | ConvertTo-Json -Depth 40 -Compress) + ($cj2.identity | ConvertTo-Json -Depth 20 -Compress)) -cne $snapC)) { throw 'the collector job changed' }
+    if (-not (CollectorRolesOk $CollectorPrincipalId)) { throw 'the collector''s vault access changed' }
+    $ex2 = Start-Run $Collector $cc @('python', '-c', $CollectorProg, $ChallengeId) (EnvCopy $cc @{})
+    Say "key-policy attestation: collector execution $ex2 started (attestation function only)"
+    $w2 = Wait-Line $Collector $ex2 $cc.name 'R184P11D2'
+    $att2 = Typed $w2 'collector-attest' $ex2 $CollectorClient
     $r2 = [ordered]@{ execution = $ex2; status = $w2.status; attest = $att2 }
     Say "key-policy attestation: status=$($w2.status) attest=$att2"
     if ($att2 -cne 'attested') { throw "key-policy attestation not recorded ($att2)" }
 } catch { $err = $_.Exception.Message; Say "ERROR: $err" }
-$after = $null; try { $after = ((LaneSnap (JobGet $Lane)) -ceq (LaneSnap $lj) -and -not (CollectorProblem (JobGet $Collector))) } catch { $after = $false }
-Say "lane and collector jobs unchanged = $after"
+$after = $null
+try { $cj3 = JobGet $Collector
+      $after = ((LaneSnap (JobGet $Lane)) -ceq (LaneSnap $lj) -and (LaneRolesOk $LanePrincipal) -and -not (CollectorProblem $cj3) `
+                -and ((($cj3.properties.template | ConvertTo-Json -Depth 40 -Compress) + ($cj3.identity | ConvertTo-Json -Depth 20 -Compress)) -ceq $snapC) `
+                -and (CollectorRolesOk $CollectorPrincipalId)) } catch { $after = $false }
+Say "lane and collector jobs and their vault access unchanged = $after"
 $receipt.render = $r1; $receipt.keyPolicy = $r2; $receipt.error = $err; $receipt.jobsUnchanged = $after
 $ok = (-not $err -and $after -and $r1 -and $r2)
 $rs = Save-Receipt $(if ($ok) { 'PASS' } else { 'CHECK' })
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
 if ($ok) { Say "RESULT: PASS - both attestations recorded for check $ChallengeId. Nothing was sent. Continue in Studio (record the activation / Resume), then tell Claude 'done'." }
-else { Say "RESULT: CHECK - see above; nothing was sent. Tell Claude 'done'." }
+else { Say "RESULT: CHECK - not proven (see above); nothing was sent. In Studio the check's status shows which attestations the ledger holds; do not record the activation. Tell Claude 'done'." }
