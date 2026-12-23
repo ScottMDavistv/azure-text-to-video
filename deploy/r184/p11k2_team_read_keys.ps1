@@ -29,6 +29,11 @@ PHASE 2 (after you type OPEN): opens the window (your Officer role under a pre-c
      (falCalls > 0) on the new secrets. If not, it puts the 4 settings back automatically, keeps the old grants, result CHECK;
   5. only then removes the collector's two grants on fal-billing-read / fal-requests-read and verifies its vault access is
      exactly the two new grants.
+Rev 2 (review of abc6b56, 4 Highs): the watch grades EVERY run in a fixed window (each must use the new settings per its own
+execution template and show both keys bound to this account: falCalls, quiet_corroboration, listPriced, nothing unread/unpriced/late);
+any bad or unfinished run = rollback + CHECK; assignment provenance (holder) in every access check; the copies carry the source
+versions' expiry and the personal source is the ONE version created before Dec 19, listed in the window and named in the DONE
+prompt; array results counted correctly; old grants removed with the same lock window as the Officer cleanup, final proof required.
 Receipt r184-p11k2-receipt-<utc>.json (+ .sha256), log r184-p11k2-log-<utc>.txt.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11k2_team_read_keys.ps1            (phase 1, then asks you to type OPEN)
       pwsh -ExecutionPolicy Bypass -File .\p11k2_team_read_keys.ps1 -CheckOnly (phase 1 only)
@@ -50,6 +55,7 @@ $Pairs = @(
 $Job = 'job-r184-collector'; $CollectorClient = '23e30569-63c4-43d0-8bd7-c5541cace6f1'
 $CollectorIdentity = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-vr-prod-ledger-collector"
 $Cron = '* * * * *'; $ArmApi = '2024-03-01'; $SecretApi = '2023-07-01'
+$PersonalBefore = [datetime]::new(2026, 12, 19, 0, 0, 0, [DateTimeKind]::Utc)    # the team versions were added on Dec 19 (P4 15:29Z)
 $Terminal = @('Succeeded', 'Failed', 'Stopped', 'Degraded')
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11k2-log-$Stamp.txt"
@@ -124,7 +130,26 @@ function SecretMeta($name) {
     }
     if ($null -eq $v -or ([string]$v.uri -split '/')[-1] -notmatch '^[0-9a-f]{32}$') { throw "unexpected metadata for $name" }
     return [ordered]@{ version = ([string]$v.uri -split '/')[-1]; enabled = $v.enabled
-                       created = [DateTimeOffset]::FromUnixTimeSeconds([long]$v.created).UtcDateTime }
+                       created = [DateTimeOffset]::FromUnixTimeSeconds([long]$v.created).UtcDateTime
+                       expires = $(if ($null -ne $v.expires) { [DateTimeOffset]::FromUnixTimeSeconds([long]$v.expires).UtcDateTime } else { $null }) }
+}
+function Versions($name) {
+    # DATA plane, only inside the window (Officer role + this PC's IP): version metadata only, never a value
+    $l = AzArray @('keyvault', 'secret', 'list-versions', '--vault-name', $Vault, '--name', $name, '--query',
+                   '[].{id:id,created:attributes.created,expires:attributes.expires,enabled:attributes.enabled}')
+    $out = @()
+    foreach ($x in $l) {
+        $vid = ([string]$x.id -split '/')[-1]
+        if ($vid -notmatch '^[0-9a-f]{32}$' -or -not $x.created) { throw "unexpected version metadata for $name" }
+        $out += [ordered]@{ version = $vid; created = ([datetime]$x.created).ToUniversalTime(); enabled = ($x.enabled -eq $true)
+                            expires = $(if ($x.expires) { ([datetime]$x.expires).ToUniversalTime() } else { $null }) }
+    }
+    return ,$out
+}
+function SameExpiry($a, $b) {
+    # review H3: the copy carries the source version's expiry (portal date picker: same day is enough); none <-> none
+    if ($null -eq $a -or $null -eq $b) { return ($null -eq $a -and $null -eq $b) }
+    return ([math]::Abs(($a - $b).TotalHours) -le 24)
 }
 function EnvVal($envList, $n) { $e = @($envList | Where-Object { $_ -and $_.name -eq $n }); if ($e.Count -eq 1 -and $e[0].PSObject.Properties['value']) { return [string]$e[0].value }; return $null }
 function EnvHas($envList, $n) { return (@($envList | Where-Object { $_ -and $_.name -eq $n }).Count -gt 0) }
@@ -161,8 +186,8 @@ function VaultRelated($scope) {
 }
 function RoleList($assignee) {
     $arr = AzArray @('role', 'assignment', 'list', '--assignee', $assignee, '--all', '--include-inherited', '--query',
-                     '[].{id:id,name:name,scope:scope,role:roleDefinitionName}')
-    foreach ($x in $arr) { if ($null -eq $x -or -not $x.PSObject.Properties['scope'] -or -not $x.scope -or -not $x.id) { throw 'malformed role assignment' } }
+                     '[].{id:id,name:name,scope:scope,role:roleDefinitionName,principalId:principalId}')
+    foreach ($x in $arr) { if ($null -eq $x -or -not $x.PSObject.Properties['scope'] -or -not $x.scope -or -not $x.id -or -not $x.principalId) { throw 'malformed role assignment' } }
     return ,$arr
 }
 function RolesFor($sp) {
@@ -179,10 +204,16 @@ function RolesFor($sp) {
     $script:GroupCount = @($g.value).Count
     return @($all | Where-Object { VaultRelated $_.scope })
 }
-function RoleSig($roles) { return (@($roles | ForEach-Object { "$($_.role)@$(Lower ([string]$_.scope).TrimEnd('/'))" } | Sort-Object) -join ';') }
-function ExpectSig([string[]]$secrets) { return (@($secrets | ForEach-Object { "Key Vault Secrets User@$(Lower "$VaultId/secrets/$_")" } | Sort-Object) -join ';') }
-function OfficerCount { return @(AzArray @('role', 'assignment', 'list', '--scope', $VaultId, '--assignee', $OwnerOid, '--role', 'Key Vault Secrets Officer', '--query', '[].id')).Count }
-function LockSet { return @(AzArray @('lock', 'list', '-g', $Rg, '--query', '[].{id:id,name:name,level:level,notes:notes}')) }
+# review H2: the signature includes WHO holds each assignment (the collector itself, or a group), so a group-derived or
+# ancestor assignment can never pass for the collector's own direct grant
+function RoleSig($roles) { return (@($roles | ForEach-Object { "$($_.role)@$(Lower ([string]$_.scope).TrimEnd('/'))@$(Lower $_.principalId)" } | Sort-Object) -join ';') }
+function ExpectSig([string[]]$secrets, [string]$holder) { return (@($secrets | ForEach-Object { "Key Vault Secrets User@$(Lower "$VaultId/secrets/$_")@$(Lower $holder)" } | Sort-Object) -join ';') }
+function IdSig($roles) { return (@($roles | ForEach-Object { Lower $_.id } | Sort-Object) -join ';') }
+# review H4 (abc6b56): AzArray returns the array as ONE pipeline object (",$arr"); callers assign it and use its own Count,
+# never @(AzArray ...) (that would count an empty list as 1) and never pipe a function's array output directly.
+function OfficerCount { $l = AzArray @('role', 'assignment', 'list', '--scope', $VaultId, '--assignee', $OwnerOid, '--role', 'Key Vault Secrets Officer', '--query', '[].id'); return $l.Count }
+function LockSet { $l = AzArray @('lock', 'list', '-g', $Rg, '--query', '[].{id:id,name:name,level:level,notes:notes}'); return ,$l }
+function AssignCount($name) { $l = AzArray @('role', 'assignment', 'list', '--scope', $VaultId, '--query', "[?name=='$name'].id"); return $l.Count }
 function LockSig($set) { return (@($set | Sort-Object id | ForEach-Object { "$(Lower $_.id)|$($_.level)|$($_.notes)" }) -join ';') }
 function Save-Receipt($result) {
     $receipt.result = $result
@@ -202,34 +233,88 @@ function Report($name, $ctr) {
     return @{ line = $null; doc = $null }
 }
 function GoodRun($doc) {
+    # review H1: positive evidence that BOTH new credentials worked for THIS account. In ledger_evidence_source.rows():
+    #  - falCalls is only reported after the billing key's account/billing read returned this account's fingerprint
+    #    (another account's key returns early without diagnostics);
+    #  - quiet_corroboration is only reported after the requests key proved it reads this account (_requests_key_bound);
+    #  - listPriced comes from price reads made with the requests key.
+    # Anything unread, unpriced, late or unverified is not good.
     if (-not $doc) { return $false }
     $names = @($doc.PSObject.Properties.Name)
-    if ($names -notcontains 'recorded' -or ($names | Where-Object { $_ -in @('halted', 'refused', 'skipped') })) { return $false }
-    if ($names -notcontains 'source' -or -not $doc.source -or -not $doc.source.PSObject.Properties['falCalls']) { return $false }
-    return ([int]$doc.source.falCalls -gt 0)
+    if ($names -notcontains 'recorded' -or $names -notcontains 'rows' -or ($names | Where-Object { $_ -in @('halted', 'refused', 'skipped') })) { return $false }
+    if ($doc.recorded -isnot [long] -and $doc.recorded -isnot [int]) { return $false }
+    if ([long]$doc.recorded -lt 1 -or [long]$doc.rows -ne [long]$doc.recorded) { return $false }
+    if ($names -notcontains 'source' -or -not $doc.source) { return $false }
+    $src = $doc.source; $sn = @($src.PSObject.Properties.Name)
+    if ($sn -notcontains 'falCalls' -or [long]$src.falCalls -le 0) { return $false }
+    if ($sn -notcontains 'quiet_corroboration' -or -not $src.quiet_corroboration) { return $false }
+    if ($sn -notcontains 'listPriced' -or @($src.listPriced).Count -lt 1) { return $false }
+    if ($sn | Where-Object { $_ -in @('unread', 'unpriced', 'late', 'requests_key') }) { return $false }
+    return $true
 }
-function Watch($since, $ctr) {
-    # the collector's scheduled runs that START after $since; up to 5 minutes; needs 2 good runs (Fal calls made on the new secrets)
-    $done = @{}; $runs = @(); $good = 0; $t0 = Get-Date
-    while (((Get-Date) - $t0).TotalSeconds -lt 300 -and $good -lt 2) {
+function ExecUsesNew($name, [hashtable]$expect) {
+    # review H1: proof that the execution ran with the new name and version settings (its own template, not the job's)
+    $envs = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $Job, '--job-execution-name', $name, '--query', 'properties.template.containers[0].env') -AllowFail
+    if ((Failed $envs) -or $null -eq $envs) { return $false }
+    foreach ($k in $expect.Keys) { if ((EnvVal $envs $k) -cne $expect[$k]) { return $false } }
+    return $true
+}
+function Watch($since, [hashtable]$expect, $ctr) {
+    # review H1: grade EVERY execution that starts in the 150 s after $since; wait (up to 7 minutes) until each is finished.
+    # PASS only if >= 2 are good and none is bad or still unknown.
+    $until = $since.AddSeconds(150); $graded = @{}; $runs = @(); $good = 0; $bad = 0; $t0 = Get-Date; $pending = @()
+    while (((Get-Date) - $t0).TotalSeconds -lt 420) {
         Start-Sleep -Seconds 5
         $list = Az-Json @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $Job, '--query',
             '[].{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}') -AllowFail
         if (Failed $list) { continue }
-        $new = @(@($list) | Where-Object { $_ -and $_.start -and [datetime]::Parse($_.start).ToUniversalTime() -gt $since -and -not $done.ContainsKey($_.name) `
-                         -and $_.status -in $Terminal -and $_.end } | Sort-Object { [datetime]::Parse($_.start) })
-        foreach ($e in $new) {
-            $done[$e.name] = $true
+        $mine = @(@($list) | Where-Object { $_ -and $_.start -and [datetime]::Parse($_.start).ToUniversalTime() -gt $since `
+                                            -and [datetime]::Parse($_.start).ToUniversalTime() -le $until } | Sort-Object { [datetime]::Parse($_.start) })
+        foreach ($e in $mine) {
+            if ($graded.ContainsKey($e.name) -or $e.status -notin $Terminal -or -not $e.end) { continue }
+            $graded[$e.name] = $true
+            $usesNew = ExecUsesNew $e.name $expect
             $rep = $(if ($e.status -eq 'Succeeded') { Report $e.name $ctr } else { @{ line = $null; doc = $null } })
-            $ok = ($e.status -eq 'Succeeded' -and (GoodRun $rep.doc))
-            if ($ok) { $good++ }
-            Say "run $($e.name) status=$($e.status) start=$($e.start) good=$ok"
+            $ok = ($e.status -eq 'Succeeded' -and $usesNew -and (GoodRun $rep.doc))
+            if ($ok) { $good++ } else { $bad++ }
+            Say "run $($e.name) status=$($e.status) start=$($e.start) new settings=$usesNew good=$ok"
             if ($rep.line) { Say "    $($rep.line)" }
-            $runs += [ordered]@{ execution = $e.name; status = $e.status; start = $e.start; report = $rep.line; good = $ok }
-            if (-not $ok) { return @{ good = $good; runs = $runs; failed = $true } }      # one bad run on the new secrets is enough to roll back
+            $runs += [ordered]@{ execution = $e.name; status = $e.status; start = $e.start; usesNewSettings = $usesNew; report = $rep.line; good = $ok }
         }
+        $pending = @($mine | Where-Object { -not $graded.ContainsKey($_.name) } | ForEach-Object { $_.name })
+        if ($bad -gt 0) { break }
+        if ((Get-Date).ToUniversalTime() -gt $until.AddSeconds(30) -and $pending.Count -eq 0) { break }
     }
-    return @{ good = $good; runs = $runs; failed = $false }
+    return @{ good = $good; bad = $bad; pending = $pending; runs = $runs; ok = ($good -ge 2 -and $bad -eq 0 -and $pending.Count -eq 0) }
+}
+function RemoveGrant($id) {
+    # review H4: delete one exact assignment; if the resource-group lock blocks it, the same lock window as the Officer
+    # cleanup (whole lock set compared first, restore command recorded first, lock always restored and read back)
+    $del = Az-Json @('role', 'assignment', 'delete', '--ids', $id) -AllowFail
+    if (-not (Failed $del)) { return 'removed' }
+    if ($locks0.Count -ne 1) { throw 'old grant delete refused' }
+    $lk = $locks0[0]
+    if ((LockSig (LockSet)) -cne (LockSig $locks0)) { throw 'the resource-group lock is not exactly the one recorded in phase 1' }
+    $restoreCmd = "az lock create -g $Rg -n $($lk.name) --lock-type $($lk.level)"
+    if ($lk.notes) { $restoreCmd += ' --notes "' + [string]$lk.notes + '"' }
+    if ($receipt.rollback -notcontains $restoreCmd) { $receipt.rollback += @($restoreCmd) }
+    $script:lockRestoreNeeded = $true
+    $null = Save-Receipt 'IN_PROGRESS (lock window for an old grant)'
+    $result = $null
+    try {
+        Az-Json @('lock', 'delete', '--ids', $lk.id) -AllowFail | Out-Null
+        Az-Json @('role', 'assignment', 'delete', '--ids', $id) | Out-Null
+        $result = 'removed (lock window)'
+    } finally {
+        $lsNow = LockSet
+        if (@($lsNow | Where-Object { $_.id -eq $lk.id }).Count -eq 0) {
+            $a = @('lock', 'create', '-g', $Rg, '-n', $lk.name, '--lock-type', $lk.level)
+            if ($lk.notes) { $a += @('--notes', $lk.notes) }
+            Az-Json $a | Out-Null
+        }
+        if ((LockSig (LockSet)) -cne (LockSig $locks0)) { throw 'the resource-group lock was not restored exactly' }
+    }
+    return $result
 }
 
 $receipt = [ordered]@{ step = 'p11k2-team-read-keys'; utc = $Stamp; job = $Job; rollback = @() }
@@ -264,9 +349,9 @@ $snap0 = JobSnap $j0
 Say "$Job approved workload verified (Schedule every minute, P11k1 image $(($CollectorImage -split '@')[1].Substring(7,12))..., identity principal $Principal, pinned team versions, no name settings)"
 $r0 = @(RolesFor $Principal)
 Say "collector vault access (direct, inherited and via $($script:GroupCount) groups): $(RoleSig $r0)"
-if ((RoleSig $r0) -cne (ExpectSig @($Pairs | ForEach-Object { $_.personal }))) { Stop-Here 'the collector''s vault access is not exactly Secrets User on fal-billing-read and fal-requests-read' }
+if ((RoleSig $r0) -cne (ExpectSig @($Pairs | ForEach-Object { $_.personal }) $Principal)) { Stop-Here 'the collector''s vault access is not exactly its own direct Secrets User grants on fal-billing-read and fal-requests-read' }
 $OldGrants = @($r0 | ForEach-Object { [string]$_.id })
-$locks0 = @(LockSet)
+$locks0 = LockSet
 if ($locks0.Count -gt 1) { Stop-Here "unexpected locks on $Rg ($($locks0.Count))" }
 if ($locks0.Count -eq 1 -and (Lower $locks0[0].id) -ne (Lower "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.Authorization/locks/$($locks0[0].name)")) {
     Stop-Here "the lock on $Rg is not a resource-group-level lock" }
@@ -303,14 +388,37 @@ try {
               '--role', 'Key Vault Secrets Officer', '--scope', $VaultId, '--query', 'id') | Out-Null
     Az-Json @('keyvault', 'update', '-n', $Vault, '-g', $Rg, '--public-network-access', 'Enabled', '--default-action', 'Deny', '--bypass', 'None') | Out-Null
     Az-Json @('keyvault', 'network-rule', 'add', '-n', $Vault, '-g', $Rg, '--ip-address', "$myIp/32") | Out-Null
-    Say "window OPEN for $myIp/32 (Officer assignment $AssignName for $OwnerUpn); role changes can take 1-5 minutes"
-    Say "NOW, in the Azure portal: Key vaults > $Vault > Objects > Secrets (follow Claude's numbered steps):"
-    Say "  A. fal-billing-read > version $($Pairs[0].teamVersion) > Show Secret Value > copy; Generate/Import NEW secret team-fal-billing-read, paste, Create."
-    Say "  B. fal-requests-read > version $($Pairs[1].teamVersion) > Show Secret Value > copy; Generate/Import NEW secret team-fal-requests-read, paste, Create."
-    Say "  C. fal-billing-read > the OLDEST version (created before Dec 19 = your personal key) > copy; back to fal-billing-read > + New Version, paste, Create."
-    Say "  D. fal-requests-read > the OLDEST version (created before Dec 19 = your personal key) > copy; back to fal-requests-read > + New Version, paste, Create."
-    Say '  Do NOT disable or delete any version yet. Never paste a key here in PowerShell.'
-    $done = Read-Host 'Type DONE when all four are saved (anything else closes the window and changes nothing else)'
+    Say "window OPEN for $myIp/32 (Officer assignment $AssignName for $OwnerUpn); waiting for access (role changes can take 1-5 minutes)"
+    # review H3: list the versions (metadata only) so the sources are exact: the team version and the ONE personal version
+    $vers = $null
+    for ($i = 1; $i -le 24 -and -not $vers; $i++) {
+        try { $tmp = [ordered]@{}; foreach ($p in $Pairs) { $tmp[$p.personal] = Versions $p.personal }; $vers = $tmp }
+        catch { Start-Sleep -Seconds 20 }
+    }
+    if (-not $vers) { throw 'could not list the secret versions within 8 minutes (closing the window)' }
+    $sources = [ordered]@{}
+    foreach ($p in $Pairs) {
+        $vl = $vers[$p.personal]
+        $tv = @($vl | Where-Object { $_.version -ceq $p.teamVersion })
+        $pv = @($vl | Where-Object { $_.created -lt $PersonalBefore })
+        Say "$($p.personal) versions: $(@($vl | ForEach-Object { "$($_.version.Substring(0,8)) created $($_.created.ToString('yyyy-MM-dd HH:mm'))Z enabled=$($_.enabled) expires $(if ($_.expires) { $_.expires.ToString('yyyy-MM-dd') } else { 'none' })" }) -join '; ')"
+        if ($tv.Count -ne 1 -or -not $tv[0].enabled) { throw "$($p.personal): the team version $($p.teamVersion) is not listed as enabled" }
+        if ($pv.Count -ne 1 -or -not $pv[0].enabled) { throw "$($p.personal): not exactly one enabled personal version created before $($PersonalBefore.ToString('yyyy-MM-dd')) ($($pv.Count))" }
+        $sources[$p.personal] = [ordered]@{ team = $tv[0]; personal = $pv[0] }
+    }
+    $receipt.sources = [ordered]@{}
+    foreach ($k in $sources.Keys) { $receipt.sources[$k] = [ordered]@{ teamVersion = $sources[$k].team.version; teamExpires = $(if ($sources[$k].team.expires) { $sources[$k].team.expires.ToString('o') })
+                                                                      personalVersion = $sources[$k].personal.version; personalExpires = $(if ($sources[$k].personal.expires) { $sources[$k].personal.expires.ToString('o') }) } }
+    $null = Save-Receipt 'IN_PROGRESS (window open)'
+    $st = { param($x) if ($x) { "set Expiration date $($x.ToString('yyyy-MM-dd'))" } else { 'leave Expiration date unset' } }
+    $b = $sources[$Pairs[0].personal]; $q = $sources[$Pairs[1].personal]
+    Say "NOW, in the Azure portal: Key vaults > $Vault > Objects > Secrets (Claude's numbered steps):"
+    Say "  A. fal-billing-read > version $($b.team.version) > Show Secret Value > copy. Generate/Import > Name team-fal-billing-read, paste, $(& $st $b.team.expires), Create."
+    Say "  B. fal-requests-read > version $($q.team.version) > Show Secret Value > copy. Generate/Import > Name team-fal-requests-read, paste, $(& $st $q.team.expires), Create."
+    Say "  C. fal-billing-read > version $($b.personal.version) (YOUR personal key) > copy. fal-billing-read > + New Version, paste, $(& $st $b.personal.expires), Create."
+    Say "  D. fal-requests-read > version $($q.personal.version) (YOUR personal key) > copy. fal-requests-read > + New Version, paste, $(& $st $q.personal.expires), Create."
+    Say '  Do NOT disable or delete any version. Never paste a key here in PowerShell.'
+    $done = Read-Host "Type DONE when A-D are saved, C copied from $($b.personal.version.Substring(0,8)) and D from $($q.personal.version.Substring(0,8)) (anything else closes the window)"
     $ok = ($done -ceq 'DONE'); $done = $null
     Say "operator DONE accepted = $ok"
     if (-not $ok) { throw 'operator did not confirm the secrets were saved' }
@@ -327,8 +435,7 @@ try {
         try { Az-Json @('keyvault', 'update', '-n', $Vault, '-g', $Rg, '--public-network-access', 'Disabled', '--default-action', 'Deny', '--bypass', 'None') | Out-Null
               $cleanup.private = 'set' } catch { $cleanup.private = "FAILED: $($_.Exception.Message)" }
         try {
-            $exists = @(AzArray @('role', 'assignment', 'list', '--scope', $VaultId, '--query', "[?name=='$AssignName'].id"))
-            if ($exists.Count -eq 0) { $cleanup.officer = 'not present' }
+            if ((AssignCount $AssignName) -eq 0) { $cleanup.officer = 'not present' }
             else {
                 $del = Az-Json @('role', 'assignment', 'delete', '--ids', $OfficerId) -AllowFail
                 if (-not (Failed $del)) { $cleanup.officer = 'removed' }
@@ -347,7 +454,8 @@ try {
                     } catch { $cleanup.officer = "FAILED in lock window: $($_.Exception.Message)" }
                     finally {
                         try {
-                            if (@(LockSet | Where-Object { $_.id -eq $lk.id }).Count -eq 0) {
+                            $lsNow = LockSet
+                            if (@($lsNow | Where-Object { $_.id -eq $lk.id }).Count -eq 0) {
                                 $a = @('lock', 'create', '-g', $Rg, '-n', $lk.name, '--lock-type', $lk.level)
                                 if ($lk.notes) { $a += @('--notes', $lk.notes) }
                                 Az-Json $a | Out-Null
@@ -365,8 +473,8 @@ $closed = $false; $officerGone = $false; $lockOk = $false
 try {
     $s1 = VaultState
     $closed = IsClosed $s1
-    $officerGone = (@(AzArray @('role', 'assignment', 'list', '--scope', $VaultId, '--query', "[?name=='$AssignName'].id")).Count -eq 0)
-    $locksNow = @(LockSet)
+    $officerGone = ((AssignCount $AssignName) -eq 0)
+    $locksNow = LockSet
     $lockOk = ((LockSig $locksNow) -ceq (LockSig $locks0))
     Say "vault: public=$($s1.public) default=$($s1.default) bypass=$($s1.bypass) ipRules=$(@($s1.ips | Where-Object { $_ }).Count); this run's Officer gone=$officerGone; lock ok=$lockOk"
     $receipt.vault = $s1; $receipt.locks = [ordered]@{ before = $locks0; after = $locksNow; same = $lockOk; windowUsed = $script:lockRestoreNeeded }
@@ -380,20 +488,25 @@ if ($closed -and $officerGone -and $lockOk -and -not $errorText) {
     try {
         $team = [ordered]@{}; $restored = [ordered]@{}
         foreach ($p in $Pairs) {
+            $src = $sources[$p.personal]
             $t = SecretMeta $p.team
             if (-not $t) { throw "secret $($p.team) was not created" }
             if ($t.enabled -ne $true -or $t.created -lt $openedAt.AddMinutes(-1)) { throw "$($p.team) is not a new enabled secret created in this window" }
+            # review H3: the collector's reader needs a future expiry; the copy must carry the team version's expiry
+            if (-not $t.expires -or $t.expires -le (Get-Date).ToUniversalTime().AddDays(1) -or -not (SameExpiry $t.expires $src.team.expires)) {
+                throw "$($p.team) has no expiry, an expiry too soon, or not the team version's expiry" }
             $team[$p.team] = $t.version
             $m = SecretMeta $p.personal
-            $restored[$p.personal] = ($m -and $m.version -cne $p.teamVersion -and $m.enabled -eq $true -and $m.created -ge $openedAt.AddMinutes(-1))
-            Say "$($p.team): version $($t.version) created $($t.created.ToString('o')); $($p.personal): current $($m.version) (personal restored as a new version = $($restored[$p.personal]))"
+            $restored[$p.personal] = ($m -and $m.version -cne $p.teamVersion -and $m.version -cne $src.personal.version -and $m.enabled -eq $true `
+                                      -and $m.created -ge $openedAt.AddMinutes(-1) -and (SameExpiry $m.expires $src.personal.expires))
+            Say "$($p.team): version $($t.version) created $($t.created.ToString('o')) expires $($t.expires.ToString('yyyy-MM-dd')); $($p.personal): current $($m.version) (new version copied from $($src.personal.version.Substring(0,8)) with its expiry = $($restored[$p.personal]))"
         }
         $personalRestored = (@($restored.Values | Where-Object { -not $_ }).Count -eq 0)
         $receipt.teamSecrets = $team; $receipt.personalRestored = $restored
         # re-check the exact collector and its access right before the grant
         $j1 = JobGet
         if ((JobSnap $j1) -cne $snap0) { throw 'the collector job changed since phase 1' }
-        if ((RoleSig (RolesFor $Principal)) -cne (RoleSig $r0)) { throw 'the collector''s vault access changed since phase 1' }
+        if ((IdSig (RolesFor $Principal)) -cne (IdSig $r0)) { throw 'the collector''s vault access changed since phase 1' }
         if (-not (IsClosed (VaultState))) { throw 'the vault is not private right before the grant' }
         $settingsNew = @(); $settingsOld = @()
         foreach ($p in $Pairs) { $settingsNew += @("$($p.nameSetting)=$($p.team)", "$($p.versionSetting)=$($team[$p.team])"); $settingsOld += "$($p.versionSetting)=$($p.teamVersion)" }
@@ -417,25 +530,35 @@ if ($closed -and $officerGone -and $lockOk -and -not $errorText) {
         if ($bad2 -or -not $only) { throw 'the collector read-back differs after the settings change' }
         $receipt.pin = [ordered]@{ at = $pinAt.ToString('o'); settings = $settingsNew }
         $null = Save-Receipt 'IN_PROGRESS (watching the collector on the new secrets)'
-        # watch: runs that start at least 20 s after the change
-        $watch = Watch ($pinAt.AddSeconds(20)) $Container
+        # watch: every run that starts 20-170 s after the change (review H1)
+        $watch = Watch ($pinAt.AddSeconds(20)) $expect2 $Container
         $receipt.watch = $watch
-        Say "watch: good runs on the new secrets = $($watch.good) (need 2)"
-        if ($watch.good -lt 2) {
+        Say "watch: good=$($watch.good) bad=$($watch.bad) unfinished=$($watch.pending.Count) (need >= 2 good, 0 bad, 0 unfinished)"
+        if (-not $watch.ok) {
             Say 'the collector did not read the new secrets cleanly: putting the 4 settings back (old grants kept)'
             try {
                 Az-Json (@('containerapp', 'job', 'update', '-g', $Rt, '-n', $Job, '--remove-env-vars') + @($Pairs | ForEach-Object { $_.nameSetting }) + @('--set-env-vars') + $settingsOld + @('--query', 'id')) | Out-Null
                 $rolledBack = (-not (JobProblem (JobGet) $expect0))
             } catch { $rolledBack = $false }
             Say "settings put back = $rolledBack"
-            throw 'collector watch failed on the new secrets'
+            throw 'collector watch failed on the new secrets (HOLD: old access kept)'
         }
         $moved = $true
-        # remove the collector's grants on the personal secrets (exact assignment IDs from phase 1)
-        foreach ($id in $OldGrants) { Az-Json @('role', 'assignment', 'delete', '--ids', $id) | Out-Null }
+        # review H2: revalidate - the collector's access must be exactly its own direct grants: the two phase-1 grants on the
+        # personal secrets (same assignment IDs) plus the two new ones on the team secrets; nothing via a group or an ancestor
+        $r2 = @(RolesFor $Principal)
+        $want2 = ExpectSig (@($Pairs | ForEach-Object { $_.personal }) + @($Pairs | ForEach-Object { $_.team })) $Principal
+        if ((RoleSig $r2) -cne $want2) { throw 'the collector''s vault access is not exactly the expected four direct grants' }
+        foreach ($id in $OldGrants) { if (@($r2 | Where-Object { (Lower $_.id) -eq (Lower $id) -and (Lower $_.principalId) -eq (Lower $Principal) }).Count -ne 1) { throw 'a phase-1 grant is no longer the collector''s own direct grant' } }
+        $receipt.rollback += @($OldGrants | ForEach-Object { "re-create: az role assignment create --assignee-object-id $Principal --assignee-principal-type ServicePrincipal --role 'Key Vault Secrets User' --scope <the personal secret of $_>" })
+        $null = Save-Receipt 'IN_PROGRESS (removing the old grants)'
+        $removal = [ordered]@{}
+        foreach ($id in $OldGrants) { $removal[$id] = RemoveGrant $id }
+        $receipt.oldGrantRemoval = $removal
         $r3 = @(RolesFor $Principal)
-        $oldRemoved = ((RoleSig $r3) -ceq (ExpectSig @($Pairs | ForEach-Object { $_.team })))
-        Say "collector vault access now: $(RoleSig $r3); exactly the two team secrets = $oldRemoved"
+        $lockAfter = ((LockSig (LockSet)) -ceq (LockSig $locks0))
+        $oldRemoved = ((RoleSig $r3) -ceq (ExpectSig @($Pairs | ForEach-Object { $_.team }) $Principal) -and $lockAfter)
+        Say "collector vault access now: $(RoleSig $r3); exactly its own two grants on the team secrets = $oldRemoved; lock unchanged = $lockAfter"
         $receipt.collectorRolesAfter = $r3
     } catch {
         $errorText = $_.Exception.Message

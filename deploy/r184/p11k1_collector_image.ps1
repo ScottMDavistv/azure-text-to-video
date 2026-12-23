@@ -14,6 +14,8 @@ PHASE 1 (read-only): subscription; Docker linux/amd64; context + smoke SHA-256; 
 PHASE 2: build -> no-network smoke -> push to staging -> import to Production by digest (bypass only during the import, always
   restored) -> re-read the job -> PATCH the image only -> read back (only the image changed, schedule unchanged) -> one
   check-only execution on the new image (settings, name-setting code, own token role, writer protocol; no key read).
+Review (abc6b56) H: identity and every pinned setting verified before and after; PASS needs role Ledger.Collect, writer,
+account and inventory evidence.
 Receipt r184-p11k1-receipt-<utc>.json (+ .sha256). Rollback: PATCH the collector image back to d72025cf.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11k1_collector_image.ps1   [-CheckOnly]
 #>
@@ -32,6 +34,24 @@ $SmokeName = 'p11k_image_smoke_3e17428.py'; $SmokeSha = '099b8036c846d05c2be996a
 $Job = 'job-r184-collector'
 $WorkerNowImage = "$ProdReg/v43/1e5950bf27ef/worker@sha256:d72025cfccea171cb2f13deb6ee876f10c4d56197caf192c561697ca934292f7"
 $NewAccount = 'fal-e4485d481c5bbf538b79d0fa'
+# review H (abc6b56): the exact approved collector workload - identity and every ledger/vault setting - is pinned and must be
+# unchanged by the image-only update
+$CollectorClient = '23e30569-63c4-43d0-8bd7-c5541cace6f1'
+$CollectorIdentity = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-vr-prod-ledger-collector"
+$CollectorPins = [ordered]@{
+    AZURE_CLIENT_ID = $CollectorClient; STUDIO_FAL_COLLECTOR_CLIENT_ID = $CollectorClient; STUDIO_FAL_VAULT_NAME = 'kv-vr-prod-41fbffdc'
+    LEDGER_ACCOUNT_FP = 'fal-e4485d481c5bbf538b79d0fa'
+    LEDGER_INVENTORY_DIGEST = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
+    STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = '16ab6167a64645f28a0c0d98bb09bcd7'
+    STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = 'd5084425260a4511abcbbef84f679d6f'
+    LEDGER_WRITER_URL = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
+    LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod' }
+function IdentityProblem($j) {
+    $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
+    if ($ids.Count -ne 1 -or $ids[0].ToLowerInvariant() -ne $CollectorIdentity.ToLowerInvariant() -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $CollectorClient) { return 'identity' }
+    return $null
+}
+function PinProblem($envMap) { foreach ($n in $CollectorPins.Keys) { if ((EnvVal $envMap $n) -cne $CollectorPins[$n]) { return "setting $n" } }; return $null }
 $NewDigest = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
 $ArmApi = '2024-03-01'
 $SingleTypes = @('application/vnd.oci.image.manifest.v1+json', 'application/vnd.docker.distribution.manifest.v2+json')
@@ -138,7 +158,7 @@ $s0 = RegState
 Say "Production registry: public=$($s0.public) bypass=$($s0.bypass) admin=$($s0.admin) anonymous=$($s0.anonymous)"
 if (-not (IsPrivate $s0)) { Stop-Here 'Production registry is not private' }
 $jobObj = Rest 'get' $JobPath $null
-$snap0 = Snap @($jobObj.properties.template, $jobObj.properties.configuration)
+$snap0 = Snap @($jobObj.properties.template, $jobObj.properties.configuration, $jobObj.identity)
 $jcs = @($jobObj.properties.template.containers)
 $je = EnvMap $jcs[0].env
 $cron0 = $(if ($jobObj.properties.configuration.PSObject.Properties['scheduleTriggerConfig'] -and $jobObj.properties.configuration.scheduleTriggerConfig) { [string]$jobObj.properties.configuration.scheduleTriggerConfig.cronExpression } else { '' })
@@ -146,6 +166,9 @@ $ok = ($jobObj.properties.configuration.triggerType -eq 'Schedule' -and $cron0 -
        -and (EnvVal $je 'LEDGER_ACCOUNT_FP') -ceq $NewAccount -and (EnvVal $je 'LEDGER_INVENTORY_DIGEST') -ceq $NewDigest `
        -and -not $je.Contains('STUDIO_FAL_RENDER_SECRET_VERSION') -and -not $je.Contains('STUDIO_FAL_RENDER_SECRET_NAME') `
        -and -not $je.Contains('STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME') -and -not $je.Contains('STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME'))
+$pinBad = $(if (IdentityProblem $jobObj) { IdentityProblem $jobObj } else { PinProblem $je })
+Say "$Job identity and pinned settings (client, vault, account, inventory, read-key versions, writer URL/audience/environment): $(if ($pinBad) { "DIFFER ($pinBad)" } else { 'as approved' })"
+if ($pinBad) { Stop-Here "the collector job is not the approved workload ($pinBad)" }
 $run = Running
 Say "$Job trigger=$($jobObj.properties.configuration.triggerType) cron='$cron0' image=$($jcs[0].image) real inventory, no render key, no read-key names = $ok; running executions=$run"
 if (-not $ok) { Stop-Here 'the collector job is not in the expected state (Schedule every minute, P11i worker d72025cf, real inventory, no name settings)' }
@@ -217,7 +240,7 @@ $receipt.newImage = $NewImage
 
 # move the collector job (image only)
 $cur = Rest 'get' $JobPath $null
-$same = ((Snap @($cur.properties.template, $cur.properties.configuration)) -ceq $snap0)
+$same = ((Snap @($cur.properties.template, $cur.properties.configuration, $cur.identity)) -ceq $snap0)
 $run = Running
 Say "re-read before mutation: job unchanged since phase 1 = $same; running executions=$run"
 if (-not $same) { Stop-Here 'the collector job changed since phase 1; not updating it' }
@@ -237,7 +260,8 @@ for ($i = 1; $i -le 18; $i++) {
 }
 $tplA = Copy-Deep $after.properties.template; $tplB = Copy-Deep $jobObj.properties.template
 $tplA.containers[0].image = 'x'; $tplB.containers[0].image = 'x'
-$onlyImage = ((Snap $tplA) -ceq (Snap $tplB)) -and ((Snap $after.properties.configuration) -ceq (Snap $jobObj.properties.configuration))
+$onlyImage = ((Snap $tplA) -ceq (Snap $tplB)) -and ((Snap $after.properties.configuration) -ceq (Snap $jobObj.properties.configuration)) `
+    -and ((Snap $after.identity) -ceq (Snap $jobObj.identity)) -and -not (IdentityProblem $after) -and -not (PinProblem (EnvMap $after.properties.template.containers[0].env))
 Say "$Job provisioning=$($after.properties.provisioningState); image ok=$($after.properties.template.containers[0].image -eq $NewImage); only the image changed=$onlyImage; trigger=$($after.properties.configuration.triggerType)"
 if ($after.properties.provisioningState -ne 'Succeeded' -or $after.properties.template.containers[0].image -ne $NewImage -or -not $onlyImage `
     -or $after.properties.configuration.triggerType -ne 'Schedule') { Stop-Here "job read-back differs. Roll back: $rb" }
@@ -271,7 +295,12 @@ if ($line) { Say "    $($line.Trim())" }
 $pc = $null; if ($line) { try { $pc = ($line.Trim() -replace '^.*?R184P11KCHECK\s+', '') | ConvertFrom-Json } catch { $pc = $null } }
 $ok = ($status -eq 'Succeeded' -and $pc -and $pc.PSObject.Properties['pass'] -and $pc.pass -eq $true `
        -and $pc.PSObject.Properties['readNames'] -and (@($pc.readNames) -join ',') -ceq 'team-fal-billing-read,team-fal-requests-read' `
-       -and $pc.PSObject.Properties['readNamesNow'] -and (@($pc.readNamesNow) -join ',') -ceq 'fal-billing-read,fal-requests-read')
+       -and $pc.PSObject.Properties['readNamesNow'] -and (@($pc.readNamesNow) -join ',') -ceq 'fal-billing-read,fal-requests-read' `
+       -and $pc.PSObject.Properties['job'] -and $pc.job -ceq 'collector' `
+       -and $pc.PSObject.Properties['roles'] -and $pc.roles -is [System.Array] -and $pc.roles.Count -eq 1 -and $pc.roles[0] -ceq 'Ledger.Collect' `
+       -and $pc.PSObject.Properties['writer'] -and $pc.writer -ceq 'protocol and inventory ok' `
+       -and $pc.PSObject.Properties['account'] -and $pc.account -ceq $NewAccount `
+       -and $pc.PSObject.Properties['inventoryDigest'] -and $pc.inventoryDigest -ceq $NewDigest)
 $receipt.check = [ordered]@{ execution = $exName; status = $status; line = $(if ($line) { $line.Trim() }); ok = $ok }
 $rs = Save-Receipt $(if ($ok) { 'PASS' } else { 'CHECK' })
 Say "receipt r184-p11k1-receipt-$Stamp.json sha256=$rs"
