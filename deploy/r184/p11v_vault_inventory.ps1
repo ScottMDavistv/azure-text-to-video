@@ -9,6 +9,8 @@ Scott's personal keys as older versions. Before separating them (P11k) we need t
      its settings: app/job name, setting NAME and VALUE (version ids and names only; the script refuses to print any setting
      whose name looks like a key and never prints secretRef values).
 (Older versions are not listed: listing versions needs the data plane, which stays private. P11k lists them inside its window.)
+Rev 6 (run 3 HOLD): each app's identities come from the resource list; an app whose definition cannot be read is
+listed (exception type only) and gives RESULT: CHECK instead of stopping the run.
 Rev 5 (run 2 HOLD): a container with no env no longer stops the run; Key Vault secret references in each app's
 secret list are shown (vault/secret@version via identity); service principals show their display name.
 Rev 4 (run 1 HOLD): ARM reads (secret list pages, app definitions) via Invoke-RestMethod with an Azure management token;
@@ -136,13 +138,21 @@ foreach ($sc in $scopes) {
 }
 $inv.roleAssignments = $assign
 
-$users = @()
+$users = @(); $unreadable = @()
 foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
-    foreach ($res in (AzArray @('resource', 'list', '--subscription', $SubId, '--resource-type', $type, '--query', '[].id'))) {
-        if ($res -isnot [string] -or -not $res) { throw 'malformed resource id' }
-        $obj = ArmGet "https://management.azure.com$res`?api-version=2024-03-01"
+    foreach ($ri in (AzArray @('resource', 'list', '--subscription', $SubId, '--resource-type', $type, '--query', '[].{id:id,uai:identity.userAssignedIdentities}'))) {
+        if ($null -eq $ri -or -not $ri.PSObject.Properties['id'] -or $ri.id -isnot [string] -or -not $ri.id) { throw 'malformed resource id' }
+        $res = $ri.id
         $hits = [ordered]@{}
-        $props = $obj.properties
+        # rev 6: the identities each app runs as come from the list itself, so they are known even if its definition cannot be read
+        $idNames = @()
+        if ($ri.PSObject.Properties['uai'] -and $ri.uai) { $idNames = @($ri.uai.PSObject.Properties.Name | ForEach-Object { ([string]$_ -split '/')[-1] } | Where-Object { $_ -match '^[A-Za-z0-9_-]{1,128}$' }) }
+        if ($idNames.Count) { $hits['identities'] = ($idNames -join ', ') }
+        # rev 6: one app whose definition cannot be read no longer stops the run; it is listed and the result is CHECK
+        try { $obj = ArmGet "https://management.azure.com$res`?api-version=2024-03-01" }
+        catch { $unreadable += $res; Say "$type $(($res -split '/')[-1]) (rg $(($res -split '/')[4])): definition could not be read ($($_.Exception.GetType().Name)); identities: $(if ($idNames.Count) { $idNames -join ', ' } else { 'none' })"; continue }
+        $props = $(if ($obj -and $obj.PSObject.Properties['properties']) { $obj.properties } else { $null })
+        if ($null -eq $props) { $unreadable += $res; Say "$type $(($res -split '/')[-1]): definition has no properties"; continue }
         # rev 5: Key Vault references in the app's secret list (name, secret and version only; a URL holds no value)
         $cfg = $(if ($props.PSObject.Properties['configuration']) { $props.configuration } else { $null })
         if ($cfg -and $cfg.PSObject.Properties['secrets']) {
@@ -171,10 +181,11 @@ foreach ($type in @('Microsoft.App/containerApps', 'Microsoft.App/jobs')) {
         }
     }
 }
-$inv.vaultUsers = $users
+$inv.vaultUsers = $users; $inv.unreadableApps = $unreadable
 $inv | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $InvPath -Encoding utf8NoBOM
 $h = (Get-FileHash -LiteralPath $InvPath -Algorithm SHA256).Hash.ToLower()
 "$h  $(Split-Path $InvPath -Leaf)" | Set-Content -LiteralPath "$InvPath.sha256" -Encoding ascii
 Say "inventory $(Split-Path $InvPath -Leaf) sha256=$h"
+if ($unreadable.Count) { Say "RESULT: CHECK - $($unreadable.Count) app definition(s) could not be read; everything else is complete (nothing was changed). Tell Claude 'done'."; exit 1 }
 Say "RESULT: DONE (nothing was changed). Tell Claude 'done'."
 } catch { Say "ERROR: $($_.Exception.Message)"; Say "RESULT: HOLD - the inventory is incomplete (nothing was changed). Tell Claude 'done'."; exit 2 }
