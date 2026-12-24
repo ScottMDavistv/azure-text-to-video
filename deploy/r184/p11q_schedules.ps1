@@ -90,6 +90,7 @@ function JobProblem($j, $images, $client, $identityName, $pins, [string]$trigger
     if ($m.Contains('LEDGER_ATTEST_CHALLENGE')) { return 'LEDGER_ATTEST_CHALLENGE is set' }
     return $null
 }
+function IsInt($v) { return ($v -is [int] -or $v -is [long]) }
 function AzArray([string[]]$A) {
     # the CLI output must be a genuine JSON array ("[]" is valid); null, blank or malformed output throws, it never means "none"
     if ($A -notcontains '--subscription') { $A = @($A + @('--subscription', $SubId)) }
@@ -122,7 +123,28 @@ function Settled($x) {
     $s = When $x.start; $e = When (Prop $x 'end')
     return ($null -ne $s -and $null -ne $e -and $e -ge $s)
 }
-function Open-Runs($job) { return @(Executions $job | Where-Object { -not (Settled $_) }) }
+function Fail-Limit($job) {
+    # minutes after which this job's run can no longer be alive: twice its own time limit (all tries), at least 15
+    $c = (Get-Job $job).properties.configuration; $t = Prop $c 'replicaTimeout'; $n = Prop $c 'replicaRetryLimit'
+    if (-not (IsInt $t) -or -not (IsInt $n) -or $t -lt 1 -or $n -lt 0) { throw "the time limit of $job cannot be read" }
+    return [Math]::Max(15, [Math]::Ceiling(2 * $t * ($n + 1) / 60))
+}
+function Ended-Failure($job, $x, $limit) {
+    # Azure never gives a Failed run an end time (12-24: all 12 Failed runs of the four jobs, back to 12-19). Such a run counts as ended only
+    # with proof: exactly Failed with no end time, started longer ago than the job's limit, the same on an exact read, and no replica left.
+    if ([string]$x.status -cne 'Failed' -or $null -eq (When $x.start) -or "$(Prop $x 'end')" -ne '') { return $false }
+    if ((When $x.start) -gt (Get-Date).ToUniversalTime().AddMinutes(-1 * $limit)) { return $false }
+    $y = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', [string]$x.name, '--query', '{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}')
+    if ([string](Prop $y 'name') -cne [string]$x.name -or [string](Prop $y 'status') -cne 'Failed' -or "$(Prop $y 'end')" -ne '' -or (When (Prop $y 'start')) -ne (When $x.start)) { return $false }
+    return ((AzArray @('containerapp', 'job', 'replica', 'list', '-g', $Rt, '-n', $job, '--execution', [string]$x.name)).Count -eq 0)
+}
+function Open-Runs($job) {
+    # every run that is not proven to have ended
+    $open = @(Executions $job | Where-Object { -not (Settled $_) })
+    if (-not $open.Count) { return @() }
+    $limit = Fail-Limit $job
+    return @($open | Where-Object { -not (Ended-Failure $job $_ $limit) })
+}
 function Exec-Template($job, $exName) {
     # the execution's OWN template, whole (not the job's); $null while it cannot be read
     $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template') -AllowFail
@@ -238,7 +260,7 @@ foreach ($k in $Jobs.Keys) {
         $r = $null
         for ($i = 1; $i -le 40 -and -not $r; $i++) {
             Start-Sleep -Seconds 10
-            $x = @(Executions $d.job | Where-Object { [string]$_.name -ceq $exName -and ((Settled $_) -or [string]$_.status -ceq 'Degraded') })
+            $x = @(Executions $d.job | Where-Object { [string]$_.name -ceq $exName -and ((Settled $_) -or [string]$_.status -in @('Failed', 'Stopped', 'Degraded')) })
             if ($x.Count -eq 1) { $r = Proven-Run $k $d.job $x[0] $ct }
         }
         Say "trial ${exName}: $(if ($r) { "ok=$($r[0]), $($r[1]) $($r[2])" } else { 'no result' })"
@@ -270,7 +292,7 @@ foreach ($k in $Jobs.Keys) {
         if ($i % 4 -eq 0) { Say "  ... still waiting ($($i * 15) s)" }
         # the first scheduled run (by name and time) that started after the read-back; a run started by hand never counts
         $x = @(Executions $d.job | Where-Object { (Is-Scheduled $d.job $_) -and (When $_.start) -gt $from } | Sort-Object { When $_.start } | Select-Object -First 1)
-        if ($x.Count -eq 1 -and ((Settled $x[0]) -or [string]$x[0].status -ceq 'Degraded')) { $seen = [string]$x[0].name; $r = Proven-Run $k $d.job $x[0] $ct }
+        if ($x.Count -eq 1 -and ((Settled $x[0]) -or [string]$x[0].status -in @('Failed', 'Stopped', 'Degraded'))) { $seen = [string]$x[0].name; $r = Proven-Run $k $d.job $x[0] $ct }
     }
     if (-not $r) { Stop-Here "no scheduled $($d.job) run was proven in 9 minutes" }
     Say "scheduled run ${seen}: ok=$($r[0]), $($r[1]) $($r[2])"

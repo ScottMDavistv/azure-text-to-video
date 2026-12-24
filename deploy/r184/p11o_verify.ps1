@@ -133,7 +133,28 @@ function Settled($x) {
     $s = When $x.start; $e = When (Prop $x 'end')
     return ($null -ne $s -and $null -ne $e -and $e -ge $s)
 }
-function Open-Runs($job) { return @(Executions $job | Where-Object { -not (Settled $_) }) }
+function Fail-Limit($job) {
+    # minutes after which this job's run can no longer be alive: twice its own time limit (all tries), at least 15
+    $c = (Get-Job $job).properties.configuration; $t = Prop $c 'replicaTimeout'; $n = Prop $c 'replicaRetryLimit'
+    if (-not (IsInt $t) -or -not (IsInt $n) -or $t -lt 1 -or $n -lt 0) { throw "the time limit of $job cannot be read" }
+    return [Math]::Max(15, [Math]::Ceiling(2 * $t * ($n + 1) / 60))
+}
+function Ended-Failure($job, $x, $limit) {
+    # Azure never gives a Failed run an end time (12-24: all 12 Failed runs of the four jobs, back to 12-19). Such a run counts as ended only
+    # with proof: exactly Failed with no end time, started longer ago than the job's limit, the same on an exact read, and no replica left.
+    if ([string]$x.status -cne 'Failed' -or $null -eq (When $x.start) -or "$(Prop $x 'end')" -ne '') { return $false }
+    if ((When $x.start) -gt (Get-Date).ToUniversalTime().AddMinutes(-1 * $limit)) { return $false }
+    $y = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', [string]$x.name, '--query', '{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}')
+    if ([string](Prop $y 'name') -cne [string]$x.name -or [string](Prop $y 'status') -cne 'Failed' -or "$(Prop $y 'end')" -ne '' -or (When (Prop $y 'start')) -ne (When $x.start)) { return $false }
+    return ((AzArray @('containerapp', 'job', 'replica', 'list', '-g', $Rt, '-n', $job, '--execution', [string]$x.name)).Count -eq 0)
+}
+function Open-Runs($job) {
+    # every run that is not proven to have ended
+    $open = @(Executions $job | Where-Object { -not (Settled $_) })
+    if (-not $open.Count) { return @() }
+    $limit = Fail-Limit $job
+    return @($open | Where-Object { -not (Ended-Failure $job $_ $limit) })
+}
 function Exec-Template($job, $exName) {
     # the execution's OWN template, whole (not the job's); $null while it cannot be read
     $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template') -AllowFail
@@ -191,12 +212,18 @@ function Watch-Collector([int]$Need, [int]$Minutes, $WantTemplate, [int]$WantEpo
     # fixed as the boundary: everything that started up to then must be graded on a list read at least 90 seconds later. Every run ever seen
     # is remembered; while one of them is missing from a list, nothing is counted and the watch cannot pass.
     $since = (Get-Date).ToUniversalTime(); $want = TemplateKey $WantTemplate
+    # failures from before this watch are history, once each is proven ended; anything else unfinished from before still holds the count
+    $limit = Fail-Limit $CollectorJob; $history = @{}
+    foreach ($x in @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name -and [string]$_.status -ceq 'Failed' -and -not (Settled $_) -and (When $_.start) -le $since })) {
+        if (-not (Ended-Failure $CollectorJob $x $limit)) { throw "collector run $($x.name) failed shortly before this watch and is not yet proven ended; a re-run in $limit minutes is safe" }
+        $history[[string]$x.name] = 1 }
+    if ($history.Count) { Say "  $($history.Count) old failed runs are proven ended and are not part of this watch" }
     $tries = @{}; $graded = @{}; $streak = [ordered]@{}; $lastGen = [long]0; $bound = $null; $known = @{}
     for ($i = 1; $i -le ($Minutes * 6); $i++) {
         Start-Sleep -Seconds 10
         if ($i % 6 -eq 0) { Say "  ... watching the collector ($([int]($i / 6)) min, $($streak.Count) clean in a row, $Need needed)" }
         $asOf = (Get-Date).ToUniversalTime()
-        $all = @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name })
+        $all = @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name -and -not $history.ContainsKey([string]$_.name) })
         foreach ($x in $all) { $s = When $x.start; if ($null -eq $s -or $s -gt $since -or -not (Settled $x)) { $known[[string]$x.name] = 1 } }
         $here = @($all | ForEach-Object { [string]$_.name }); $gone = @($known.Keys | Where-Object { $here -cnotcontains $_ })
         if ($gone.Count) { Say "  run $($gone[0]) is missing from Azure's list; waiting for a complete list"; $bound = $null; continue }
