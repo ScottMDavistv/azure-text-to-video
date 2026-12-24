@@ -240,7 +240,8 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
         setNotice('The step was sent but the ledger has not confirmed it yet. Do not send it again; refresh the status first.')
       }
       setPending(null)
-      await refresh()
+      // Not awaited: the retrying status read must never hold `busy`, which disables Stop.
+      void refresh()
     } catch (cause) {
       if (!t.signal.aborted) {
         setNotice(problem(cause, 'The step was not confirmed. Refresh the status before doing anything else.'))
@@ -258,7 +259,7 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
     try {
       const s = await api.stop(t.signal)
       setNotice(s === 'stopped' ? 'The ledger is stopped (admission and dispatch).' : 'The stop was sent; refresh to confirm it.')
-      await refresh()
+      void refresh()          // as above: Stop stays available for another try
     } catch (cause) {
       setNotice(problem(cause, 'The stop was not confirmed. Try again.'))
     } finally {
