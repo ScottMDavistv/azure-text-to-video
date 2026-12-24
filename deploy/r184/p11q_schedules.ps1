@@ -194,11 +194,14 @@ function NonTrigger($j) {
     return (Snap @($j.properties.template, $c, $j.identity))
 }
 function EmptyObj($o, $n) { return ($o -and $o.PSObject.Properties[$n] -and $o.$n -is [System.Management.Automation.PSCustomObject] -and @($o.$n.PSObject.Properties).Count -eq 0) }
-function Only($o, [string[]]$names) { return ($o -is [System.Management.Automation.PSCustomObject] -and ((@($o.PSObject.Properties.Name) | Sort-Object) -join ',') -ceq (($names | Sort-Object) -join ',')) }
+function Only($o, [string[]]$names) { return ($o -is [System.Management.Automation.PSCustomObject] -and ((@($o.PSObject.Properties | ForEach-Object { $_.Name }) | Sort-Object) -join ',') -ceq (($names | Sort-Object) -join ',')) }
 function Idle-Report($k, $rep) {
     # the exact report of this worker when there is nothing to do
     if ($k -ceq 'adopter') { return ((Only $rep @('job', 'idle')) -and $rep.job -ceq 'adopter' -and $rep.idle -is [bool] -and $rep.idle) }
-    if (-not (Only $rep @('job', 'report')) -or $rep.job -cne 'settlement' -or -not (Only $rep.report @('expired', 'releases', 'v3'))) { return $false }
+    if (-not (Only $rep @('job', 'report')) -or $rep.job -cne 'settlement' -or -not (Only $rep.report @('expired', 'payloadCleanup', 'releases', 'v3'))) { return $false }
+    $pc = $rep.report.payloadCleanup                                  # this worker (source 9a86342) always reports its payload-row cleanup
+    if (-not (Only $pc @('deleted', 'kept', 'raced', 'unknown'))) { return $false }
+    foreach ($n in @('deleted', 'kept', 'raced', 'unknown')) { if (-not (IsInt $pc.$n) -or $pc.$n -ne 0) { return $false } }
     if (-not (EmptyObj $rep.report 'expired') -or -not (EmptyObj $rep.report 'releases')) { return $false }
     $v = $rep.report.v3
     if (-not (Only $v @('terminal', 'finalized', 'fence')) -or -not (EmptyObj $v 'terminal') -or -not (EmptyObj $v 'finalized')) { return $false }
