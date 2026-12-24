@@ -507,6 +507,9 @@ def send_once(authorization, *, fal_key, post, clock=time.monotonic, locators=No
 
 
 # ----------------------------------------------------------------------------- orchestration
+import r184_observability as diag
+
+
 class ShotResult:
     __slots__ = ("outcome", "request_id", "recorded", "bound", "detail")
 
@@ -600,11 +603,15 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
         rec = _report(client, "record_send_result", {"attempt_key": attempt, "request_id": value, **locators},
                       execution_id, attempt,
                       lambda a: a.get("state") == "submitted" and a.get("requestId") == value)
-        return ShotResult(SENT, request_id=value, recorded=rec, bound=_binding(client, item_key, value))
+        binding_result = _binding(client, item_key, value)
+        diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=SENT, record_status=rec, binding=binding_result)
+        return ShotResult(SENT, request_id=value, recorded=rec, bound=binding_result)
     if outcome == NOT_SENT:
         rec = _report(client, "burn_authorization", {"attempt_key": attempt}, execution_id, attempt,
                       lambda a: a.get("state") == "burned")
+        diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=NOT_SENT, record_status=rec)
         return ShotResult(NOT_SENT, recorded=rec, detail=value)
     rec = _report(client, "record_unknown", {"attempt_key": attempt}, execution_id, attempt,
                   lambda a: a.get("state") == "unknown")
+    diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=SEND_UNKNOWN, record_status=rec)
     return ShotResult(SEND_UNKNOWN, recorded=rec, detail=value)

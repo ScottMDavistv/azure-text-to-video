@@ -9,6 +9,9 @@ import contextvars
 from dataclasses import dataclass
 import http.client
 import json
+from uuid import uuid4
+import time
+from datetime import datetime, timezone
 import re
 
 from studio_owner_gateway import pins, routes
@@ -20,7 +23,7 @@ from studio_owner_gateway.tokens import (
 )
 from studio_owner_gateway.upstream import (
     FixedUpstream, UpstreamResponse, UpstreamUnavailable, UpstreamUnexpected,
-    build_request_headers,
+    build_request_headers, R184_TRACE,
 )
 
 MODE_KEY = "STUDIO_DURABLE_MODE"
@@ -383,9 +386,16 @@ class DurableUpstream(FixedUpstream):
         if body:
             headers["Content-Type"] = "application/json"
         conn = self._factory()
+        obs = R184_TRACE.get()
+        started = time.monotonic()
         try:
             conn.request(method, path, body=body, headers=headers)
+            if obs is not None:
+                obs["request_write_ms"] = int((time.monotonic()-started)*1000)
+            headers_started = time.monotonic()
             response = conn.getresponse()
+            if obs is not None:
+                obs.update(upstream_status=response.status, response_header_ms=int((time.monotonic()-headers_started)*1000))
             found = {}
             for key, val in response.getheaders():
                 key = key.lower()
@@ -393,7 +403,9 @@ class DurableUpstream(FixedUpstream):
                     raise UpstreamUnexpected("duplicate response header")
                 found[key] = val
             return UpstreamResponse(response.status, found, response.read, conn.close)
-        except (OSError, http.client.HTTPException, UpstreamUnexpected):
+        except (OSError, http.client.HTTPException, UpstreamUnexpected) as exc:
+            if obs is not None:
+                obs["category"] = "timeout" if isinstance(exc, TimeoutError) else "transport_failure"
             conn.close()
             raise UpstreamUnavailable("mutation outcome unconfirmed") from None
 
@@ -612,6 +624,10 @@ def _mutation_receipt(spec, doc, *, paid_duration=None):
 
 class DurableOwnerGateway(OwnerGateway):
     def __init__(self, *, environ, static_root=None, keys=None, upstream=None, **kwargs):
+        self._r184_boot = time.monotonic()
+        self._r184_started_at = datetime.now(timezone.utc).isoformat()
+        self._r184_platform = {k: environ.get(env) for k, env in (("revision", "CONTAINER_APP_REVISION"), ("replica", "CONTAINER_APP_REPLICA_NAME"))
+                               if type(environ.get(env)) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", environ[env])}
         super().__init__(environ=environ, static_root=static_root, keys=keys,
                          upstream=upstream if upstream is not None else DurableUpstream(), **kwargs)
         self.durable_mode, self.binding = _durable_binding(environ)
@@ -715,6 +731,43 @@ class DurableOwnerGateway(OwnerGateway):
         return result
 
     async def _handle(self, scope, receive, send, method):
+        path = scope.get("path")
+        if self.r184_ledger and isinstance(path, str) and re.fullmatch(
+                rf"/projects/{routes.UUID_RE}/(?:ledger/setup(?:/[a-z-]{{1,40}}(?:/preview)?)?|long-video/quotes(?:/{routes.UUID_RE}(?:/[a-z-]{{1,30}})?)?)", path):
+            # Do not use an inbound ID unless its shape is canonical and unambiguous.
+            values = [v for k,v in scope.get("headers", []) if k.lower() == b"x-video-trace-id"]
+            request = None
+            if len(values) == 1:
+                try:
+                    request = canonical_uuid(values[0].decode("ascii"))
+                except (UnicodeError, AttributeError):
+                    pass
+            ctx = {"request": request or str(uuid4())}
+            token = R184_TRACE.set(ctx)
+            started = time.monotonic()
+            route, status, decision = "none", 500, "unknown"
+            async def observe(message):
+                if message["type"] == "http.response.start":
+                    hdr = [(k,v) for k,v in message.get("headers", []) if k.lower() != b"x-video-trace-id"]
+                    message = {**message, "headers": hdr + [(b"x-video-trace-id", ctx["request"].encode("ascii"))]}
+                await send(message)
+            try:
+                route, status, decision = await self._handle_durable(scope, receive, observe, method)
+                return route, status, decision
+            finally:
+                R184_TRACE.reset(token)
+                # Nonblocking existing telemetry channel, fixed route/decision labels only.
+                try:
+                    event = {"event": "r184.gateway_request", "service": "gateway", "correlation_id": ctx["request"],
+                             "route": route, "status": status, "decision": decision, "method": method if method in ("GET", "POST") else "other",
+                             "utc": datetime.now(timezone.utc).isoformat(), "elapsed_ms": int((time.monotonic()-started)*1000)}
+                    event.update({k: ctx[k] for k in ("upstream_status", "connection_ms", "request_write_ms", "response_header_ms", "category") if k in ctx})
+                    timeline._write((json.dumps(event, separators=(",", ":")) + "\n").encode("ascii"))
+                except Exception:
+                    pass
+        return await self._handle_timeline(scope, receive, send, method)
+
+    async def _handle_timeline(self, scope, receive, send, method):
         path = scope.get("path")
         if not self.timeline_enabled or not isinstance(path, str):
             return await self._handle_durable(scope, receive, send, method)

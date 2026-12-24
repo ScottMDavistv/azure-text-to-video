@@ -57,6 +57,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import threading
+import time
+
+import r184_observability as diag
 
 from ledger_inventory import INVENTORY_KEYS, SYNTHETIC_PREFIX, validate_inventory  # noqa: F401  (moved, unchanged)
 
@@ -447,8 +450,16 @@ class Boundary:
 
     def __init__(self, app, max_body=MAX_BODY):
         self.app, self.max_body = app, max_body
+        self._started = time.monotonic()
+        self._started_at = datetime.now(timezone.utc).isoformat()
 
     async def __call__(self, scope, receive, send):
+        if scope["type"] == "lifespan":
+            async def observe(message):
+                if message["type"] == "lifespan.startup.complete":
+                    diag.startup("writer", self._started, self._started_at)
+                await send(message)
+            return await self.app(scope, receive, observe)
         if scope["type"] != "http":
             return await self.app(scope, receive, send)
         started = False
@@ -594,17 +605,60 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
                 raise BadRequest("arguments")            # v3 §7: every owner command has a receipt
             caller.execution_id = execution_id
             call = getattr(ledger, name)
-            if owner:
-                token = owner_token(request.headers.get("x-ledger-owner-token"),
-                                    request.headers.get("x-ledger-confirm"), cfg, jwks_client)
-                result = call(caller, token, **args)
-            elif name in ("stop", "pause_admission"):
-                result = _latch(call, caller)
+            challenge_context = diag.CHALLENGE.set(args.get("challenge_id"))
+            fields = {"command": name, "approval_id": args.get("approval_id"), "attempt_id": args.get("attempt_key"),
+                      "item_id": args.get("item_key")}
+            try:
+                if owner:
+                    token = owner_token(request.headers.get("x-ledger-owner-token"),
+                                        request.headers.get("x-ledger-confirm"), cfg, jwks_client)
+                    result = call(caller, token, **args)
+                elif name in ("stop", "pause_admission"):
+                    result = _latch(call, caller)
+                else:
+                    result = call(caller, **args)
+            except LedgerConflict:
+                diag.emit("writer_command", outcome="no_write", reason="concurrent_update", retryable=True, **fields)
+                raise
+            except LedgerRefused as exc:
+                diag.emit("writer_command", outcome="no_write", reason=exc.code, **fields)
+                raise
+            except LedgerAmbiguous:
+                diag.emit("writer_command", outcome="unknown", reason="outcome_unknown", **fields)
+                raise
+            except AzureError:
+                diag.emit("writer_command", outcome="unavailable", reason="storage_unavailable", **fields)
+                raise
             else:
-                result = call(caller, **args)
-            return reply(200, {"result": result})
+                if type(result) is dict:
+                    if name == "approve" and type(result.get("maxChargeNano")) is int:
+                        fields["max_charge_nano"] = result["maxChargeNano"]
+                    if name == "mark_sending":
+                        fields["authorization_issued"] = "authorization" in result
+                        fields["reason"] = result.get("reason")
+                    if name == "create_intent":
+                        fields["attempt_id"] = result.get("attempt")
+                diag.emit("writer_command", outcome="committed", **fields)
+                return reply(200, {"result": result})
+            finally:
+                diag.CHALLENGE.reset(challenge_context)
         kind = "stop" if name in STOP_COMMANDS else "control" if name in CONTROL_COMMANDS else "general"
-        return await off_loop(kind, run)
+        trace = diag.TRACE.set(diag.request_id(request.scope.get("headers", [])))
+        started = time.monotonic()
+        try:
+            response = await off_loop(kind, run)
+            refusal_code = None
+            if response.status_code >= 400 and len(response.body) <= 1024:
+                # Writer's own fixed error document; emit filters code to the contract.
+                try:
+                    refusal_code = json.loads(response.body).get("code")
+                except (ValueError, TypeError, AttributeError):
+                    pass
+            diag.emit("writer_command", command=name, stage="http_response", status=response.status_code,
+                      reason=refusal_code, elapsed_ms=int((time.monotonic()-started)*1000))
+            return response
+        finally:
+            diag.TRACE.reset(trace)
 
     @app.post("/v1/read/{kind}")
     async def read(kind: str, request: Request):
@@ -647,7 +701,15 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
                 out["bindStatus"] = ledger.bind_status(row)
                 out["providerTerminal"] = row.get("providerTerminal") or None
             return reply(200, {"result": out})
-        return await off_loop("general", run)
+        trace = diag.TRACE.set(diag.request_id(request.scope.get("headers", [])))
+        started = time.monotonic()
+        try:
+            response = await off_loop("general", run)
+            diag.emit("writer_command", command=kind, stage="read_response", status=response.status_code,
+                      elapsed_ms=int((time.monotonic()-started)*1000))
+            return response
+        finally:
+            diag.TRACE.reset(trace)
 
     return Boundary(app)
 

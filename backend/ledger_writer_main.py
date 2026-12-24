@@ -19,6 +19,8 @@ Run: uvicorn ledger_writer_main:app --host 0.0.0.0 --port 8080
 from datetime import datetime, timezone
 import json
 import os
+import time
+import r184_observability as diag
 
 from azure.data.tables import TableServiceClient
 from azure.identity import ManagedIdentityCredential
@@ -28,6 +30,7 @@ from ledger_writer_service import CachedJwks, WriterConfig, create_app
 
 
 def build_app():
+    started, started_at = time.monotonic(), datetime.now(timezone.utc).isoformat()
     cfg = WriterConfig.from_env()
     entry = cfg.entry
     if os.environ["AZURE_CLIENT_ID"] != entry["identity"]:
@@ -53,7 +56,9 @@ def build_app():
             raise RuntimeError("LEDGER_INIT_ACCOUNT does not name this writer's account")
         print(json.dumps({"ledger": "init-account", "account": cfg.account, "result": ledger.ensure_account()}),
               flush=True)
-    return create_app(ledger, cfg, CachedJwks(cfg.jwks_url))
+    app = create_app(ledger, cfg, CachedJwks(cfg.jwks_url))
+    diag.startup("writer", started, started_at, stage="initialized")
+    return app
 
 
 app = build_app() if os.environ.get("LEDGER_WRITER_AUTOSTART") == "1" else None

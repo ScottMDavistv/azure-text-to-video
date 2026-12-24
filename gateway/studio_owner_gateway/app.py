@@ -107,6 +107,16 @@ class OwnerGateway:
             while True:
                 message = await receive()
                 if message["type"] == "lifespan.startup":
+                    if getattr(self, "r184_ledger", False):
+                        try:
+                            from datetime import datetime, timezone
+                            from studio_durable_gateway import timeline
+                            event = {"event": "r184.startup", "service": "gateway", "stage": "ready",
+                                     "started_at": self._r184_started_at, "ready_at": datetime.now(timezone.utc).isoformat(),
+                                     "elapsed_ms": int((time.monotonic()-self._r184_boot)*1000), **self._r184_platform}
+                            timeline._write((json.dumps(event, separators=(",", ":")) + "\n").encode("ascii"))
+                        except Exception:
+                            pass
                     await send({"type": "lifespan.startup.complete"})
                 elif message["type"] == "lifespan.shutdown":
                     await send({"type": "lifespan.shutdown.complete"})

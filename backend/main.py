@@ -1,5 +1,11 @@
 from datetime import datetime, timezone
 import os
+import time
+
+import r184_observability as diag
+
+_START = time.monotonic()
+_STARTED_AT = datetime.now(timezone.utc).isoformat()
 from uuid import UUID, uuid4
 
 from azure.core.exceptions import ResourceNotFoundError
@@ -73,6 +79,12 @@ app.add_middleware(JobApiAuthMiddleware)
 
 from job_timeline import JobTimelineMiddleware
 app.add_middleware(JobTimelineMiddleware)
+app.add_middleware(diag.ApiTraceMiddleware)
+
+
+@app.on_event("startup")
+def _r184_startup_diagnostics():
+    diag.startup("api", _START, _STARTED_AT)
 
 
 class VideoJobRequest(BaseModel):

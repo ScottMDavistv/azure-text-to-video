@@ -20,6 +20,9 @@ decides every retry from the Outcome.
 import json
 import os
 import re
+import time
+from uuid import uuid4
+import r184_observability as diag
 from urllib.parse import urlparse
 
 PROTOCOL_VERSION = 3
@@ -365,9 +368,15 @@ class LedgerClient:
         headers = {"Authorization": "Bearer " + bearer, "Content-Type": "application/json",
                    "X-Ledger-Account": self.account, "X-Ledger-Environment": self.environment,
                    **(extra or {})}
+        trace = diag.TRACE.get()
+        if trace is not None:
+            headers["X-Video-Trace-Id"] = trace
         try:
             status, raw = self.transport("POST", self.base + path, headers, body, REQUEST_TIMEOUT_SECONDS)
-        except Exception:
+        except Exception as exc:
+            # Only classify the transport failure, not its exception message or URL.
+            diag.emit("ledger_exchange", service="client", category="timeout" if type(exc).__name__ in
+                      {"Timeout", "TimeoutError", "ReadTimeout", "ConnectTimeout"} else "transport_failure")
             return None, None
         if raw is TOO_LARGE or not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_RESPONSE_BYTES:
             return status, None
@@ -397,6 +406,25 @@ class LedgerClient:
 
     # .......................................................................... public
     def command(self, name, args=None, *, execution_id=None, owner_headers=None):
+        return self._observe_exchange(name, lambda: self._command(name, args, execution_id=execution_id,
+                                     owner_headers=owner_headers), mutation=True)
+
+    def _observe_exchange(self, name, call, *, mutation):
+        token = diag.TRACE.set(diag.TRACE.get() or str(uuid4()))
+        started = time.monotonic()
+        try:
+            o = call()
+            # Unknown external codes are not trustworthy diagnostic labels.
+            allowed = set().union(*REFUSALS.values(), {"concurrent_update", "storage_unavailable", "identity_unavailable",
+                              "outcome_unknown", "token_unavailable", "malformed_success", "receipt_mismatch"})
+            diag.emit("ledger_exchange", service="client", command=name, category="mutation" if mutation else "read",
+                      outcome=o.kind, status=o.status, reason=o.code if type(o.code) is str and o.code in allowed else None,
+                      elapsed_ms=int((time.monotonic()-started)*1000))
+            return o
+        finally:
+            diag.TRACE.reset(token)
+
+    def _command(self, name, args=None, *, execution_id=None, owner_headers=None):
         args = dict(args or {})
         check_args(name, args, execution_id)
         if COMMANDS[name]["owner"] != (owner_headers is not None):
@@ -413,6 +441,9 @@ class LedgerClient:
         return o
 
     def read(self, kind, body=None):
+        return self._observe_exchange(kind, lambda: self._read(kind, body), mutation=False)
+
+    def _read(self, kind, body=None):
         if kind not in CONTRACT["reads"]:
             raise ContractError("unknown read")
         body = dict(body or {})

@@ -73,7 +73,7 @@ COPY worker_retry.py .
 
 COPY render_budget.py .
 
-COPY operational_events.py .
+COPY operational_events.py r184_observability.py .
 
 COPY runtime_security.py .
 

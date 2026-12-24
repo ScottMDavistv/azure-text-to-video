@@ -247,7 +247,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     origin = url.origin
   }
-  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken } = {}) {
+  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken, traceId } = {}) {
     if (ownerToken !== undefined && (typeof ownerToken !== 'string' || ownerToken.length > 8192 || !OWNER_TOKEN.test(ownerToken))) {
       throw new VideoApiError(401, 'Owner sign-in for the ledger is required.')
     }
@@ -262,11 +262,17 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       cache: 'no-store',
       headers: {
         Authorization: 'Bearer ' + token,
+        ...(traceId ? { 'X-Video-Trace-Id': traceId } : {}),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
         ...(ownerToken === undefined ? {} : { 'X-Ledger-Owner-Token': ownerToken }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
+    if (traceId) {
+      // Local console only, never response contents or headers other than the
+      // generated request ID. No dispatch/read behavior depends on telemetry.
+      try { console.info('r184.http_response', { correlation_id: traceId, status: response.status }) } catch { /* telemetry only */ }
+    }
     if (!response.ok) {
       // 4.3 durable Studio: the API's intake fence refuses every write before
       // any route runs, so only its exact answer is a definite no-write. Any
@@ -392,12 +398,21 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       if (controller.signal.aborted) rejectOnAbort()
       else controller.signal.addEventListener('abort', rejectOnAbort, { once: true })
     })
+    const isLedgerRoute = /^\/projects\/[0-9a-f-]{36}\/(?:ledger\/setup(?:\/[a-z-]+(?:\/preview)?)?|long-video\/quotes(?:\/[0-9a-f-]{36}(?:\/[a-z-]+)?)?)$/.test(path)
+    const traceId = isLedgerRoute && (origin === '' || origin === globalThis.location?.origin)
+      && typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : undefined
+    const started = performance.now()
     try {
       if (controller.signal.aborted) throw controller.signal.reason
       // Cover token acquisition and body parsing, not just fetch. No retry:
       // timing out a mutation does not prove that the server rejected it.
       return await Promise.race([cancelled,
-        requestUnbounded(path, { ...options, signal: controller.signal })])
+        requestUnbounded(path, { ...options, signal: controller.signal, traceId })])
+    } catch (cause) {
+      if (traceId) { try { console.info('r184.http_failure', { correlation_id: traceId,
+        category: controller.signal.aborted ? 'aborted_or_timeout' : 'request_failed',
+        elapsed_ms: Math.round(performance.now() - started) }) } catch { /* telemetry only */ } }
+      throw cause
     } finally {
       clearTimeout(timer)
       options.signal?.removeEventListener('abort', abort)

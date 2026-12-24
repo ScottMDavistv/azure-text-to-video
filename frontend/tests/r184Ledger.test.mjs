@@ -180,3 +180,14 @@ test('P11 kit H2: every preview gets a fresh attempt ID', async () => {
   assert.equal(a.confirm, b.confirm)
   assert.notEqual(a.attempt, b.attempt)
 })
+
+test('R184 browser creates a separate correlation ID for each preview and sends no owner token on preview', async () => {
+  const { client, calls } = setupApi([json(200, SPREVIEW), json(200, SPREVIEW)])
+  await client.ledgerSetupPreview(PROJECT, 'freeze-for-baseline', {})
+  await client.ledgerSetupPreview(PROJECT, 'freeze-for-baseline', {})
+  const values=calls.map(c=>c[1].headers['X-Video-Trace-Id'])
+  assert.match(values[0], /^[0-9a-f-]{36}$/)
+  assert.match(values[1], /^[0-9a-f-]{36}$/)
+  assert.notEqual(values[0],values[1])
+  assert.equal(calls[0][1].headers['X-Ledger-Owner-Token'],undefined)
+})

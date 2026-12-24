@@ -208,6 +208,9 @@ OWNER_CONFIRM = {
     "revokeActivation": {"values": ["activationId", "stopVersion"]},
 }
 
+from r184_observability import emit as _diag
+
+
 class LedgerRefused(Exception):
     """A fixed, safe reason code. Nothing was written."""
 
@@ -1234,6 +1237,8 @@ class Ledger:
         if pilot and _utc(quote_expires_at) <= now:
             raise LedgerRefused("quote_expired")
         self._finish(acct, ops, **changes)
+        _diag("writer_command", command="approve", approval_id=approval_id, outcome="committed",
+              max_charge_nano=total, hold_nano=total)
         return result
 
     def cancel(self, caller, *, approval_id):
@@ -1987,31 +1992,39 @@ class Ledger:
 
     # ------------------------------------------------------------------ v3: activation (§§10.2-10.5)
     def _recon_evidence(self, acct, obs_gen, *, first):
-        """B3 + R184.ATT-WINDOW (12-23): the attested generation's successful balance observation and complete
-        reconciliation row, at most ATTEST_EVIDENCE_MAX_AGE old; EVERY later generation's observation and
-        reconciliation passing the same rules (for a first activation: the same balance as the attested one);
-        and the latest generation's passing them fresh (<= 2 min). The owner can then Preview and
-        Confirm in Studio while the collector keeps ticking, and anything that happened after the
-        attested reading is still checked at commit."""
+        """B3 + ATT-WINDOW: retain every original admission predicate; log only
+        fixed diagnostic names and counts, never row contents or request IDs."""
         last = int(acct.get("lastObsGeneration", 0))
-        if type(obs_gen) is not int or obs_gen <= 0 or obs_gen > last or last - obs_gen > ATTEST_EVIDENCE_MAX_GENS:
+        epoch = int(acct.get("collectorEpoch", 0))
+        raw_claim = acct.get("collectorClaim")
+        claim_number = int(raw_claim) if type(raw_claim) is str and raw_claim.isdecimal() and len(raw_claim) <= 19 else None
+        scope_fields = {"account_fp": self.account, "environment": self.env, "claim": claim_number}
+
+        def refused(predicate, *, retryable=False, **fields):
+            _diag("activation_evidence", predicate=predicate, generation=obs_gen,
+                  latest_generation=last, epoch=epoch, outcome="refused", retryable=retryable, **scope_fields, **fields)
             raise LedgerRefused("evidence_incomplete")
+
+        if type(obs_gen) is not int or obs_gen <= 0 or obs_gen > last:
+            refused("attested_generation_invalid")
+        if last - obs_gen > ATTEST_EVIDENCE_MAX_GENS:
+            refused("attested_generation_gap")
         attested = self._recon_gen(acct, obs_gen, first=first, max_age=ATTEST_EVIDENCE_MAX_AGE)
         for g in range(obs_gen + 1, last + 1):
-            # review H2: EVERY later generation needs its own complete, reconciled evidence (B3), so a request or
-            # bill seen in any of them refuses even if a later reading no longer shows it; first activation: same balance
             o = self._recon_gen(acct, g, first=first, max_age=ATTEST_EVIDENCE_MAX_AGE)
             if first and o.get("balanceNano") != attested.get("balanceNano"):
-                raise LedgerRefused("evidence_incomplete")
-        # rev 3 H1: the latest generation must be a COMPLETED run of the current collector claim (its tick row is
-        # the run's last row), the same gate as the fence release: a newer failed or unfinished run holds
-        epoch = int(acct.get("collectorEpoch", 0))
+                refused("intervening_balance_changed")
         t = self._get(f"ev:tick:d-{epoch}-g{last}")
-        if (t is None or t.get("claim") != str(acct.get("collectorClaim", "0")) or t.get("tagsRead") is not True
-                or t.get("accountFp") != self.account or t.get("env") != self.env or not t.get("committedAt")):
-            raise LedgerRefused("evidence_incomplete")
-        # rev 3 H2: a request or bill EVER reported since the baseline stays a blocker until it is bound to an
-        # item; it is never erased by a later reading that no longer shows it (first activation: none at all)
+        if t is None:
+            refused("latest_tick_missing", retryable=True)
+        if t.get("claim") != str(acct.get("collectorClaim", "0")):
+            refused("latest_tick_not_current_claim", retryable=True)
+        if t.get("tagsRead") is not True:
+            refused("latest_tick_tags_unread", retryable=True)
+        if t.get("accountFp") != self.account or t.get("env") != self.env:
+            refused("latest_tick_scope_mismatch")
+        if not t.get("committedAt"):
+            refused("latest_tick_uncommitted", retryable=True)
         seen = set()
         for r in self._rows("ev:recon:"):
             if r.get("windowStart") != acct.get("baselineAt") or r.get("accountFp") != self.account:
@@ -2019,45 +2032,91 @@ class Ledger:
             try:
                 ids = json.loads(r["requestIds"]) + json.loads(r["billedIds"])
             except (ValueError, TypeError, KeyError):
-                raise LedgerRefused("evidence_incomplete") from None
+                refused("historical_reconciliation_malformed")
             if not all(type(x) is str and UUID_RE.fullmatch(x) for x in ids):
-                raise LedgerRefused("evidence_incomplete")
+                refused("historical_reconciliation_malformed")
             seen.update(ids)
-        if (first and seen) or any((self._get("reqbind:" + x) or {}).get("item") is None for x in seen):
-            raise LedgerRefused("evidence_incomplete")
-        # rev 2 H1: the latest generation always passes the full fresh (2-minute) check, attested or not
-        return self._recon_gen(acct, last, first=first, max_age=timedelta(minutes=2))
+        if first and seen:
+            refused("historical_activity_before_activation", requests=len(seen))
+        if any((self._get("reqbind:" + x) or {}).get("item") is None for x in seen):
+            refused("historical_activity_unbound")
+        latest = self._recon_gen(acct, last, first=first, max_age=timedelta(minutes=2))
+        _diag("activation_evidence", predicate="all_checks", generation=obs_gen, latest_generation=last,
+              epoch=epoch, outcome="valid", tick_committed=True, tags_read=True, **scope_fields)
+        return latest
 
     def _recon_gen(self, acct, obs_gen, *, first, max_age):
-        """One generation's evidence (the B3 rules), with its observation and window end at most max_age old."""
+        """One generation's B3 rules. Per-predicate telemetry is advisory only."""
         epoch = int(acct.get("collectorEpoch", 0))
         now = self.clock()
+        limit_ms = int(max_age.total_seconds() * 1000)
         obs = self._get(f"ev:obs:e{epoch:010d}-g{obs_gen:012d}")
         rec = self._get(f"ev:recon:r-{epoch}-g{obs_gen}")
-        if obs is None or rec is None or obs.get("ok") is not True or obs.get("accountFp") != self.account:
+        facts = {"epoch": epoch, "generation": obs_gen, "limit_ms": limit_ms, "account_fp": self.account, "environment": self.env}
+
+        def refused(predicate, *, retryable=False):
+            _diag("activation_evidence", predicate=predicate, outcome="refused", retryable=retryable, **facts)
             raise LedgerRefused("evidence_incomplete")
+
+        if obs is None:
+            refused("observation_missing", retryable=True)
+        if rec is None:
+            refused("reconciliation_missing", retryable=True)
+        if obs.get("ok") is not True:
+            refused("observation_not_ok")
+        if obs.get("accountFp") != self.account:
+            refused("observation_scope_mismatch")
         received = _utc(obs["receivedAt"])
-        if not (timedelta(0) <= now - received <= max_age):
-            raise LedgerRefused("evidence_incomplete")
+        age = now - received
+        facts.update(age_ms=int(age.total_seconds()*1000), remaining_ms=int((max_age-age).total_seconds()*1000),
+                     observation_at=received.isoformat(), observation_ok=True)
+        if not (timedelta(0) <= age <= max_age):
+            refused("observation_age")
         try:
             req_ids, bill_ids = json.loads(rec["requestIds"]), json.loads(rec["billedIds"])
         except (ValueError, TypeError, KeyError):
-            raise LedgerRefused("evidence_incomplete") from None
+            refused("reconciliation_malformed")
         if not (isinstance(req_ids, list) and isinstance(bill_ids, list)
                 and all(type(x) is str and UUID_RE.fullmatch(x) for x in req_ids + bill_ids)):
-            raise LedgerRefused("evidence_incomplete")
+            refused("reconciliation_malformed")
         unmatched = [x for x in set(req_ids) | set(bill_ids)
                      if (self._get("reqbind:" + x) or {}).get("item") is None]
-        if (rec.get("readStatus") != "read" or rec.get("accountFp") != self.account or rec.get("env") != self.env
-                or rec.get("windowStart") != acct.get("baselineAt") or _utc(rec["windowEnd"]) > received
-                or now - _utc(rec["windowEnd"]) > max_age or unmatched):
-            raise LedgerRefused("evidence_incomplete")
-        if _n(acct.get("unmatchedNano", "0")) != 0 or self._open_conflicts() \
-                or [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]:
-            raise LedgerRefused("evidence_incomplete")
-        if first and (req_ids or bill_ids
-                      or obs.get("balanceNano") != acct.get("baselineNano") or self._rows("item:")):
-            raise LedgerRefused("evidence_incomplete")      # §10.2: nothing since the baseline
+        facts.update(requests=len(set(req_ids)), bills=len(set(bill_ids)),
+                     unmatched_requests=len(set(unmatched) & set(req_ids)), unmatched_bills=len(set(unmatched) & set(bill_ids)),
+                     read_status=rec.get("readStatus") if rec.get("readStatus") in ("read", "unread", "key_unverified") else "invalid")
+        if rec.get("readStatus") != "read":
+            refused("reconciliation_unread")
+        if rec.get("accountFp") != self.account or rec.get("env") != self.env:
+            refused("reconciliation_scope_mismatch")
+        if rec.get("windowStart") != acct.get("baselineAt"):
+            refused("reconciliation_baseline_mismatch")
+        window_end = _utc(rec["windowEnd"])
+        facts["window_age_ms"] = int((now-window_end).total_seconds()*1000)
+        if window_end > received:
+            refused("reconciliation_window_after_observation")
+        if now - window_end > max_age:
+            refused("reconciliation_window_age")
+        if unmatched:
+            refused("reconciliation_unmatched")
+        if _n(acct.get("unmatchedNano", "0")) != 0:
+            refused("unmatched_amount")
+        conflicts = self._open_conflicts()
+        if conflicts:
+            facts["conflicts"] = len(conflicts)
+            refused("open_conflicts")
+        anomalies = [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]
+        if anomalies:
+            facts["anomalies"] = len(anomalies)
+            refused("open_bill_anomalies")
+        if first and (req_ids or bill_ids):
+            refused("first_activation_activity")
+        if first and obs.get("balanceNano") != acct.get("baselineNano"):
+            refused("first_activation_balance_changed")
+        if first and self._rows("item:"):
+            refused("first_activation_items_present")
+        if max_age == timedelta(minutes=2):
+            _diag("activation_evidence", predicate="latest_reconciliation_valid", outcome="valid", **facts,
+                  conflicts=0, anomalies=0)
         return obs
 
     def _idle(self, acct):
@@ -2107,12 +2166,21 @@ class Ledger:
 
     def _open_challenge(self, acct, challenge_id, nonce=None):
         ch = self._get("challenge:" + challenge_id) if type(challenge_id) is str and challenge_id else None
-        if (ch is None or ch.get("state") != "open" or acct.get("challengeId") != challenge_id
-                or _utc(ch["expiresAt"]) <= self.clock() or (nonce is not None and ch["nonce"] != nonce)):
+        if ch is None or ch.get("state") != "open" or acct.get("challengeId") != challenge_id:
+            _diag("activation_check", challenge_id=challenge_id, predicate="challenge_missing_or_superseded", outcome="refused", retryable=False)
             raise LedgerRefused("challenge_stale")
+        remaining = _utc(ch["expiresAt"]) - self.clock()
+        if remaining <= timedelta(0) or (nonce is not None and ch["nonce"] != nonce):
+            _diag("activation_check", challenge_id=challenge_id, predicate="challenge_stale",
+                  remaining_ms=int(remaining.total_seconds()*1000), outcome="refused", retryable=False)
+            raise LedgerRefused("challenge_stale")
+        _diag("activation_check", challenge_id=challenge_id, predicate="challenge_open",
+              remaining_ms=int(remaining.total_seconds()*1000), outcome="valid")
         if ch["purpose"] == "reverify" and int(ch["stopVersion"]) != int(acct.get("stopVersion", 0)):
+            _diag("activation_check", challenge_id=challenge_id, predicate="stop_version_changed", outcome="refused", retryable=False)
             raise LedgerRefused("challenge_stale")      # a Stop invalidates a re-verification
         if int(ch.get("epoch", -1)) != int(acct.get("collectorEpoch", 0)):
+            _diag("activation_check", challenge_id=challenge_id, predicate="collector_epoch_changed", outcome="refused", retryable=False)
             raise LedgerRefused("challenge_stale")      # v3 build H3: an epoch roll voids the challenge
         return ch
 
@@ -2165,6 +2233,7 @@ class Ledger:
 
     def _same_evidence(self, acct, pp):
         if self._evidence_identity(acct, pp["obsGen"]) != (pp.get("epoch"), pp.get("obsDigest"), pp.get("reconDigest")):
+            _diag("activation_check", predicate="attested_evidence_digest_changed", generation=pp["obsGen"], outcome="refused", retryable=False)
             raise LedgerRefused("evidence_changed")
 
     def _attestations(self, challenge_id):
@@ -2248,6 +2317,7 @@ class Ledger:
         scope = self._scope()
         bad = self._policy_ok(rp, pp, scope, dashboard)
         if bad is not None:
+            _diag("activation_check", challenge_id=challenge_id, predicate=bad, outcome="refused", retryable=False)
             raise LedgerRefused("activation_invalid")
         self._same_evidence(acct, pp)
         self._recon_evidence(acct, pp["obsGen"], first=first)

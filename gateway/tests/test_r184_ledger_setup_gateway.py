@@ -150,3 +150,21 @@ def test_the_activation_preview_carries_only_the_attested_team_and_key():
     conn = _Conn(200, {**PREVIEW, "attested": {"teamFp": "t", "keyIdFp": "k"}})    # only on the activation
     g, _ = _real(conn, ON)
     assert send_to_gateway(g, "POST", ROOT + "/freeze-for-baseline/preview", {"args": {}})[0] == 502
+
+
+def test_r184_gateway_correlates_upstream_and_never_logs_token(monkeypatch):
+    from uuid import uuid4
+    from studio_durable_gateway import timeline
+    captured = []
+    monkeypatch.setattr(timeline, '_write', lambda line: captured.append(json.loads(line)))
+    trace = str(uuid4())
+    conn = _Conn(200, PREVIEW)
+    g, _ = _real(conn, ON)
+    response = send_to_gateway(g, "POST", ROOT + "/freeze-for-baseline/preview", {"args": {}},
+                               headers=headers({"args": {}}, token=None) + [(b'x-video-trace-id', trace.encode())])
+    assert response == (200, PREVIEW)
+    assert conn.calls[0][3]['X-Video-Trace-Id'] == trace
+    event = captured[-1]
+    assert event['event'] == 'r184.gateway_request' and event['correlation_id'] == trace
+    assert event['upstream_status'] == 200 and event['status'] == 200
+    assert 'Authorization' not in json.dumps(event) and OWNER_TOKEN not in json.dumps(event)

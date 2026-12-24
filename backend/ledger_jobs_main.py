@@ -51,6 +51,7 @@ import uuid
 from azure.core import MatchConditions
 
 from ledger_collector import CollectorHalt, batches, publish, start, take_claim
+import r184_observability as diag
 from ledger_settlement import SettlementHalt, settlement_tick
 
 
@@ -103,6 +104,9 @@ def settlement_main(*, env=None, connect=None, out=sys.stdout, payload_table=Non
         except Exception as exc:
             report["payloadCleanup"] = {"failed": type(exc).__name__}
             code = 5
+    diag.emit("settlement_tick", outcome="completed" if code == 0 else "cleanup_failed",
+              expiry_entries=len(report.get("expired", {})), release_entries=len(report.get("releases", {})),
+              finalization_entries=len(report.get("v3", {}).get("finalized", {})))
     out.write(json.dumps({"job": "settlement", "report": report}, sort_keys=True) + "\n")
     return code
 
@@ -322,6 +326,11 @@ def collector_main(*, env=None, connect=None, source=None, state=None, out=sys.s
     if released == "unconfirmed" and code == 0:
         code = 2                                       # the next tick would skip on a claim we could not release
         report["halted"] = "claim release unconfirmed"
+    if code != 0:
+        # Report the abandoned generation if one was acquired; never fabricate a tick receipt.
+        state_snapshot = claim.state if isinstance(claim.state, dict) else {}
+        diag.emit("collector_tick", outcome="halted", epoch=state_snapshot.get("epoch"),
+                  generation=state_snapshot.get("nextGen"), claim=claim.writer_claim)
     return _halt(out, report, code=code)
 
 
@@ -373,6 +382,30 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
     except Exception:
         return 2, {"halted": "collector state unavailable", "epoch_rolled": rolled}
     report = {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled}
+    scope_fields = {"account_fp": env.get("LEDGER_ACCOUNT_FP"), "environment": env.get("LEDGER_ENVIRONMENT")}
+    # A clean publish receipt establishes delivery, not validity of the provider reads.
+    # Do not inspect/emit provider identifiers or row values beyond the fixed fields.
+    for row in rows:
+        if row.get("kind") == "obs":
+            diag.emit("collector_tick", stage="observation", epoch=epoch, generation=row.get("gen"),
+                      claim=claim.writer_claim, observation_ok=row.get("ok"), observation_at=row.get("receivedAt"), **scope_fields)
+        elif row.get("kind") == "recon":
+            # Counts of observed IDs only; the writer decides which are unmatched.
+            counts = {}
+            for field, key in (("requestIds", "requests"), ("billedIds", "bills")):
+                try:
+                    ids = json.loads(row[field])
+                    if type(ids) is list:
+                        counts[key] = len(ids)
+                except (ValueError, TypeError, KeyError):
+                    pass
+            diag.emit("collector_tick", stage="reconciliation", epoch=epoch, generation=row.get("gen"),
+                      claim=claim.writer_claim, read_status=row.get("readStatus") if row.get("readStatus") in
+                      ("read", "unread", "key_unverified") else "invalid", **counts, **scope_fields)
+        elif row.get("kind") == "tick":
+            diag.emit("collector_tick", stage="completed_tick", epoch=epoch, generation=row.get("gen"),
+                      claim=claim.writer_claim, tick_committed=True, tags_read=row.get("tagsRead"),
+                      recorded=recorded, rows=len(rows), **scope_fields)
     diagnostics = getattr(source, "diagnostics", None)
     if diagnostics:
         report["source"] = dict(diagnostics)                  # step 3i2: surfaced, e.g. tag conflicts

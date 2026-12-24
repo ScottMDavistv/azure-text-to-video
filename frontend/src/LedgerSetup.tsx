@@ -66,6 +66,9 @@ const REASONS: Record<string, string> = {
 }
 
 function problem(cause: unknown, fallback: string) {
+  // Record a fixed reason label, never the server's message or response body.
+  const code = cause instanceof VideoApiError && cause.code && Object.hasOwn(REASONS, cause.code) ? cause.code : 'unclassified'
+  try { console.info('r184.ui_reason', { reason: code, status: cause instanceof VideoApiError ? cause.status : 0 }) } catch { /* telemetry only */ }
   if (cause instanceof VideoApiError && cause.code) return REASONS[cause.code] ?? `${fallback} (${cause.code.replace(/_/g, ' ')})`
   // 12-22 (Scott): never a bare message - say what answered and how, so a failure can be traced
   if (cause instanceof VideoApiError) return `${fallback} (HTTP ${cause.status || 'no answer'}: ${String(cause.message).slice(0, 160)})`
@@ -100,6 +103,11 @@ async function sha256Hex(file: File) {
 export default function LedgerSetup({ projectName, api, onClose }: { projectName: string; api: Api; onClose: () => void }) {
   const [status, setStatus] = useState<LedgerSetupStatus | null>(null)
   const [notice, setNotice] = useState('')
+  const [statusNotice, setStatusNotice] = useState('')
+  const [lastRefresh, setLastRefresh] = useState<string | null>(null)
+  const [refreshing, setRefreshing] = useState(false)
+  const statusTask = useRef<AbortController | null>(null)
+  const statusErrorShown = useRef(false)
   const [busy, setBusy] = useState(false)
   const [step, setStep] = useState<LedgerSetupStep>('record-cutover')
   const [pending, setPending] = useState<{ step: LedgerSetupStep; args: Record<string, unknown>; preview: SetupPreview } | null>(null)
@@ -116,15 +124,47 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   const [keyId, setKeyId] = useState('')
   const task = useRef<AbortController | null>(null)
 
+  // Only retry the read-only status request; never repeat a Preview/Confirm/Stop.
+  // Status errors stay separate from action outcomes (a later read must not erase
+  // an unknown write warning). A successful read clears just the stale status error.
   const refresh = useCallback(async () => {
+    statusTask.current?.abort()
     const t = new AbortController()
+    statusTask.current = t
+    setRefreshing(true)
     try {
-      setStatus(await api.status(t.signal))
-    } catch (cause) {
-      setNotice(problem(cause, 'The ledger status could not be read.'))
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        try {
+          const read = await api.status(t.signal)
+          if (t.signal.aborted || statusTask.current !== t) return
+          setStatus(read)
+          const cleared = statusErrorShown.current
+          statusErrorShown.current = false
+          setStatusNotice('')
+          const at = new Date().toISOString()
+          setLastRefresh(at)
+          try { console.info('r184.status_refresh', { outcome: 'success', attempt, refreshed_at: at, stale_error_cleared: cleared }) } catch { /* telemetry only */ }
+          return
+        } catch (cause) {
+          if (t.signal.aborted || statusTask.current !== t) return
+          const statusCode = cause instanceof VideoApiError ? cause.status : 0
+          statusErrorShown.current = true
+          const retryable = statusCode === 0 || statusCode === 503 || statusCode === 502 || statusCode === 504
+          try { console.info('r184.status_refresh', { outcome: 'failed', attempt, status: statusCode, retryable, state: retryable ? 'possibly_waking' : 'refused' }) } catch { /* telemetry only */ }
+          if (!retryable || attempt === 3) {
+            setStatusNotice(problem(cause, 'The ledger status could not be read.'))
+            return
+          }
+          setStatusNotice(`The API may be waking up. Retrying the read (${attempt + 1} of 3)…`)
+          await new Promise<void>(resolve => setTimeout(resolve, 1000 * attempt))
+          if (t.signal.aborted) return
+        }
+      }
+    } finally {
+      if (statusTask.current === t) { statusTask.current = null; setRefreshing(false) }
     }
   }, [api])
-  useEffect(() => { void refresh() }, [refresh])
+  useEffect(() => { void refresh(); return () => statusTask.current?.abort() }, [refresh])
   useEffect(() => () => task.current?.abort(), [])
 
   async function args(): Promise<Record<string, unknown> | null> {
@@ -239,7 +279,9 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
           <p>Baseline {a.baselineSet ? 'set' : 'not set'} · admission {a.admissionStopped ? 'stopped' : 'open'} · dispatch {a.dispatchStopped ? 'stopped' : 'open'} · collector epoch {a.collectorEpoch}</p>
           <p>Cutover {status.cutover ? 'recorded' : 'not recorded'} · freeze {status.freeze?.freezeId ? `active since ${status.freeze.freezeAt}` : 'none'} · activation {status.activation ? `${status.activation.state}, expires ${status.activation.expiresAt}` : 'none'}</p>
         </>}
-        <button type="button" className="secondary" disabled={busy} onClick={() => void refresh()}>Refresh status</button>
+        {lastRefresh && <p className="muted">Last successful status read: {new Date(lastRefresh).toLocaleTimeString()}</p>}
+        {statusNotice && <p role="status">{statusNotice}</p>}
+        <button type="button" className="secondary" disabled={busy || refreshing} onClick={() => void refresh()}>{refreshing ? 'Reading status…' : 'Refresh status'}</button>
         <button type="button" className="secondary" disabled={busy} onClick={() => void stop()}>Stop the ledger</button>
       </div>
       <label htmlFor="ledger-step" className="eyebrow">Step</label>

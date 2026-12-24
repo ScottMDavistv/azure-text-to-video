@@ -9,6 +9,11 @@ import http.client
 import socket
 import ssl
 import threading
+from contextvars import ContextVar
+import time
+
+# Only the durable R184 handler sets this per-request context. Never forward arbitrary headers.
+R184_TRACE = ContextVar("r184_gateway_trace", default=None)
 
 from . import pins
 
@@ -43,20 +48,41 @@ class UpstreamResponse:
             self._aborter()
 
     def read(self, size):
-        return self._reader(size)
+        try:
+            return self._reader(size)
+        except (OSError, http.client.HTTPException) as exc:
+            trace = R184_TRACE.get()
+            if trace is not None:
+                trace["category"] = "body_timeout" if isinstance(exc, TimeoutError) else "body_failure"
+            raise
 
     def close(self):
         self._closer()
 
 
 def build_request_headers(bearer, accept):
+    trace = R184_TRACE.get()
     return {
+        **({"X-Video-Trace-Id": trace["request"]} if trace is not None else {}),
         "Host": pins.UPSTREAM_HOST,
         "Authorization": "Bearer " + bearer,
         "Accept": accept,
         "User-Agent": "vr43-owner-gateway",
         "Connection": "close",
     }
+
+
+class _MeasuredHTTPSConnection(http.client.HTTPSConnection):
+    """Measure the original connect call (DNS + TCP + TLS); no extra connection."""
+    def connect(self):
+        trace = R184_TRACE.get()
+        if trace is None:
+            return super().connect()
+        start = time.monotonic()
+        try:
+            return super().connect()
+        finally:
+            trace["connection_ms"] = int((time.monotonic()-start)*1000)
 
 
 class FixedUpstream:
@@ -68,7 +94,7 @@ class FixedUpstream:
     @staticmethod
     def _default_connection():
         context = ssl.create_default_context()
-        return http.client.HTTPSConnection(pins.UPSTREAM_HOST, pins.UPSTREAM_PORT,
+        return _MeasuredHTTPSConnection(pins.UPSTREAM_HOST, pins.UPSTREAM_PORT,
                                            timeout=pins.UPSTREAM_TIMEOUT_SECONDS, context=context)
 
     def get(self, path_and_query, bearer, accept):
@@ -83,8 +109,12 @@ class FixedUpstream:
         conn = self._factory()
         if handle is not None:
             handle.attach(conn)
+        trace = R184_TRACE.get()
+        started = time.monotonic()
         try:
             conn.request("GET", path_and_query, headers=build_request_headers(bearer, accept))
+            if trace is not None:
+                trace["request_write_ms"] = int((time.monotonic()-started)*1000)
             if handle is not None:
                 handle.check()
             # With "Connection: close" getresponse() detaches the socket from the
@@ -92,11 +122,16 @@ class FixedUpstream:
             # read. Keep the socket to shut it down on close (Release 5.2.2
             # pre-review of cd46453, Low 1).
             sock = getattr(conn, "sock", None)
+            headers_started = time.monotonic()
             response = conn.getresponse()
+            if trace is not None:
+                trace.update(upstream_status=response.status, response_header_ms=int((time.monotonic()-headers_started)*1000))
         except UpstreamUnavailable:
             conn.close()
             raise
         except (OSError, http.client.HTTPException) as exc:
+            if trace is not None:
+                trace["category"] = "timeout" if isinstance(exc, TimeoutError) else "transport_failure"
             conn.close()
             raise UpstreamUnavailable("upstream unavailable") from exc
 
