@@ -4,8 +4,9 @@ Settlement releases holds and finishes shots in the ledger; the adopter fetches 
 and archives it. Neither can send a render: they have no render key. This script starts no render and spends nothing.
 Changes ONLY the trigger of the two jobs (Manual -> Schedule '*/5 * * * *'). Image, settings, identity, timeout and retry stay.
 PHASE 1 (read-only): both jobs are exactly the approved workloads on the real ledger, idle. A job already on this schedule is kept.
-PHASE 2, per job: one ordinary trial run that must finish cleanly -> rollback body saved to a file -> switch -> read back ->
-  one clean scheduled run (up to 9 minutes). The first problem stops the script.
+PHASE 2, per job: one ordinary trial run -> the exact original configuration saved as baseline and rollback body -> switch -> read back
+  -> one scheduled run (up to 9 minutes) -> read back again. Both runs must carry the job's exact image, command and settings and
+  print the complete idle report of this worker (nothing expired, released, recorded or finalized). The first problem stops the script.
 Receipt r184-p11q-receipt-<utc>.json (+ .sha256). Run:  pwsh -ExecutionPolicy Bypass -File .\p11q_schedules.ps1   [-CheckOnly]
 #>
 param([switch]$CheckOnly)
@@ -16,7 +17,7 @@ $Image = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/worker@sha256:ca8ed7b55
 $IdBase = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedIdentity/userAssignedIdentities"
 $LedgerPins = [ordered]@{ LEDGER_ACCOUNT_FP = 'fal-e4485d481c5bbf538b79d0fa'; LEDGER_INVENTORY_DIGEST = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
     LEDGER_WRITER_URL = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
-    LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod' }
+    LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod'; LEDGER_PROTOCOL = '3' }
 $Jobs = [ordered]@{
     settlement = @{ job = 'job-r184-settlement'; client = '950483f7-b61d-411c-96a9-4a57c4a293b2'; identity = 'id-vr-prod-ledger-settle'; command = 'python ledger_jobs_main.py settlement'
         pins = [ordered]@{ AZURE_CLIENT_ID = '950483f7-b61d-411c-96a9-4a57c4a293b2'; LEDGER_PAYLOAD_STORAGE_ACCOUNT = 'stvrprod41fbffdc'; LEDGER_PAYLOAD_TABLE = 'LvShotPayloads' } }
@@ -96,21 +97,44 @@ function AzArray([string[]]$A) {
 }
 function Executions($job) {
     # every row needs a name, a known status and a start time; anything else throws
-    $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status,start:properties.startTime}')
+    $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}')
     foreach ($x in $l) {
         if ($null -eq $x -or -not $x.PSObject.Properties['name'] -or -not $x.name -or -not $x.PSObject.Properties['status'] -or [string]$x.status -notin @('Running', 'Processing', 'Unknown', 'Succeeded', 'Failed', 'Stopped', 'Degraded')) { throw "malformed execution list for $job" }
         if (-not $x.PSObject.Properties['start'] -or -not $x.start) { if ([string]$x.status -in $Terminal) { throw "malformed execution list for $job" } }
     }
     return @($l)
 }
+function When($v) { if ($null -eq $v -or "$v" -eq '') { return $null }; try { return ([datetime]$v).ToUniversalTime() } catch { return $null } }
+function Settled($x) {
+    # positively finished: Succeeded, Failed or Stopped WITH a valid end time. Degraded, Unknown, Running, Processing or no end time is not.
+    if ([string]$x.status -notin @('Succeeded', 'Failed', 'Stopped')) { return $false }
+    $s = When $x.start; $e = When (Prop $x 'end')
+    return ($null -ne $s -and $null -ne $e -and $e -ge $s)
+}
+function Open-Runs($job) { return @(Executions $job | Where-Object { -not (Settled $_) }) }
 function Exec-Container($job, $exName) {
-    # the execution's OWN container (image and command), not the job's
-    $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template.containers[0].{image:image,command:command}') -AllowFail
-    if ((Failed $x) -or $null -eq $x -or -not $x.PSObject.Properties['image'] -or -not $x.image) { return $null }
-    return $x
+    # the execution's OWN container, whole (not the job's); $null while it cannot be read
+    $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template') -AllowFail
+    if ((Failed $x) -or $null -eq $x -or @(Prop $x 'containers').Count -ne 1 -or $null -eq @($x.containers)[0]) { return $null }
+    if (@(Prop $x 'initContainers' | Where-Object { $_ }).Count) { return $null }
+    return @($x.containers)[0]
+}
+function ContainerKey($c) {
+    # exact workload: name, image, command, args and every setting (value or secret reference)
+    $envs = @(@(Prop $c 'env') | Where-Object { $_ } | ForEach-Object { "$($_.name)=$(Prop $_ 'value')|$(Prop $_ 'secretRef')" } | Sort-Object -CaseSensitive)
+    return (@([string](Prop $c 'name'), [string](Prop $c 'image'), (@(Prop $c 'command' | Where-Object { $null -ne $_ }) -join "`t"), (@(Prop $c 'args' | Where-Object { $null -ne $_ }) -join "`t"), ($envs -join "`n")) -join "`n--`n")
+}
+function Is-Scheduled($job, $x) {
+    # Azure names a scheduled run <job>-<minutes since 1970>; a run started by hand gets a random ending
+    if ([string]$x.name -cnotmatch "^$([regex]::Escape($job))-(\d{8,9})$") { return $false }
+    $at = [DateTimeOffset]::FromUnixTimeSeconds(60 * [long]$Matches[1]).UtcDateTime; $s = When $x.start
+    return ($null -ne $s -and $s -ge $at.AddMinutes(-1) -and $s -le $at.AddMinutes(10))
 }
 function Exec-Log($job, $exName, $container) {
-    return (& az containerapp job logs show -g $Rt -n $job --subscription $SubId --execution $exName --container $container --tail 100 --format text --only-show-errors 2>$null | Out-String)
+    # empty unless the read itself succeeded
+    $t = (& az containerapp job logs show -g $Rt -n $job --subscription $SubId --execution $exName --container $container --tail 100 --format text --only-show-errors 2>$null | Out-String)
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return $t
 }
 function Prop($o, $n) { if ($o -and $o.PSObject.Properties[$n]) { return $o.$n }; return $null }
 
@@ -126,13 +150,35 @@ function Workload-Problem($j, $d) {
     $x = Copy-Deep $j; $x.properties.configuration.triggerType = 'Manual'
     return (JobProblem $x @($Image) $d.client $d.identity $d.pins 'Manual' $d.command)
 }
-function Clean-Run($job, $exName, $status, $container) {
-    # @(clean, report line) for one finished ordinary run; $null while its log is not there yet
-    $line = @((Exec-Log $job $exName $container) -split "`n" | Where-Object { $_ -match '\{.*"job": "(settlement|adopter)".*\}' }) | Select-Object -Last 1
-    if (-not $line) { return $null }
-    $rep = $null; try { $rep = ($line -replace '^[^{]*', '').Trim() | ConvertFrom-Json } catch { $rep = $null }
-    $bad = (-not $rep -or @('halted', 'refused', 'held', 'finalHeld' | Where-Object { $rep.PSObject.Properties[$_] }).Count -ne 0)
-    return ,@(($status -ceq 'Succeeded' -and -not $bad), $line.Trim())
+function NonTrigger($j) {
+    # template, identity and every configuration field except the three trigger fields
+    $c = Copy-Deep $j.properties.configuration
+    foreach ($n in @('triggerType', 'manualTriggerConfig', 'scheduleTriggerConfig')) { $c.PSObject.Properties.Remove($n) }
+    return (Snap @($j.properties.template, $c, $j.identity))
+}
+function EmptyObj($o, $n) { return ($o -and $o.PSObject.Properties[$n] -and $o.$n -is [System.Management.Automation.PSCustomObject] -and @($o.$n.PSObject.Properties).Count -eq 0) }
+function Only($o, [string[]]$names) { return ($o -is [System.Management.Automation.PSCustomObject] -and ((@($o.PSObject.Properties.Name) | Sort-Object) -join ',') -ceq (($names | Sort-Object) -join ',')) }
+function Idle-Report($k, $rep) {
+    # the exact report of this worker when there is nothing to do
+    if ($k -ceq 'adopter') { return ((Only $rep @('job', 'idle')) -and $rep.job -ceq 'adopter' -and $rep.idle -is [bool] -and $rep.idle) }
+    if (-not (Only $rep @('job', 'report')) -or $rep.job -cne 'settlement' -or -not (Only $rep.report @('expired', 'releases', 'v3'))) { return $false }
+    if (-not (EmptyObj $rep.report 'expired') -or -not (EmptyObj $rep.report 'releases')) { return $false }
+    $v = $rep.report.v3
+    if (-not (Only $v @('terminal', 'finalized', 'fence')) -or -not (EmptyObj $v 'terminal') -or -not (EmptyObj $v 'finalized')) { return $false }
+    return ($v.fence -is [System.Management.Automation.PSCustomObject] -and (Prop $v.fence 'released') -is [bool] -and -not $v.fence.released)
+}
+function Proven-Run($k, $job, $x, $container) {
+    # @(ok, reason, report line) for one finished run; $null while its template or log is not there yet
+    if ([string]$x.status -cne 'Succeeded') { return ,@($false, "it ended as $($x.status)", '') }
+    $own = Exec-Container $job ([string]$x.name)
+    if (-not $own) { return $null }
+    if ((ContainerKey $own) -cne (ContainerKey $container)) { return ,@($false, 'its image, command or settings are not the approved ones', '') }
+    $lines = @((Exec-Log $job ([string]$x.name) $container.name) -split "`n" | Where-Object { $_ -match '\{\s*"(job|report|idle|halted|refused)":' })
+    if ($lines.Count -eq 0) { return $null }
+    if ($lines.Count -ne 1) { return ,@($false, 'more than one report line', '') }
+    $rep = $null; try { $rep = ($lines[0] -replace '^[^{]*', '').Trim() | ConvertFrom-Json } catch { $rep = $null }
+    if (-not (Idle-Report $k $rep)) { return ,@($false, 'not the complete idle report of this worker', $lines[0].Trim()) }
+    return ,@($true, 'complete idle report', $lines[0].Trim())
 }
 try {
 Say "== P11q PHASE 1 (read-only). Log: $Log =="
@@ -142,6 +188,18 @@ foreach ($k in $Jobs.Keys) {
     $d = $Jobs[$k]; $j = Get-Job $d.job
     $bad = Workload-Problem $j $d
     if ($bad) { Stop-Here "$($d.job) is not the approved workload ($bad)" }
+    if (@(Prop $j.properties.configuration 'secrets' | Where-Object { $_ }).Count) { Stop-Here "$($d.job) has job secrets; not expected" }
+    $o = @(Open-Runs $d.job)
+    if ((Trigger-Of $j) -eq 'Manual' -and $o.Count) { Stop-Here "$($d.job) run $($o[0].name) is $($o[0].status) without a confirmed end" }
+    # the original configuration, saved once before the first change; every later run compares with it
+    $bf = Join-Path (Get-Location) "r184-p11q-baseline-$k.json"
+    if ((Test-Path -LiteralPath $bf) -or (Test-Path -LiteralPath "$bf.sha256")) {
+        if (-not (Test-Path -LiteralPath $bf) -or -not (Test-Path -LiteralPath "$bf.sha256") -or (Get-FileHash -LiteralPath $bf -Algorithm SHA256).Hash.ToLower() -cne ((Get-Content -LiteralPath "$bf.sha256" -Raw).Trim() -split '\s+')[0]) { Stop-Here "the saved baseline of $($d.job) is incomplete or changed" }
+        $sb = Get-Content -LiteralPath $bf -Raw | ConvertFrom-Json
+        if ($sb.job -cne $d.job -or (NonTrigger $j) -cne [string]$sb.nonTrigger) { Stop-Here "$($d.job) differs from its saved baseline in more than the trigger" }
+        if ((Trigger-Of $j) -eq 'Manual' -and (Snap $j.properties.configuration.manualTriggerConfig) -cne [string]$sb.manual) { Stop-Here "$($d.job) manual settings differ from the saved baseline" }
+    } elseif ((Trigger-Of $j) -ne 'Manual') { Stop-Here "$($d.job) is already scheduled but there is no saved baseline" }
+    elseif (-not (Prop $j.properties.configuration 'manualTriggerConfig')) { Stop-Here "$($d.job) has no manual settings to save" }
     $before[$k] = $j
     Say "$($d.job): approved workload, trigger=$(Trigger-Of $j)"
 }
@@ -149,50 +207,60 @@ if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS. Continuing (no pause: no key, no spend). About 10-20 minutes.'
 $Phase2 = $true; $null = Save-Receipt 'IN_PROGRESS'
 foreach ($k in $Jobs.Keys) {
-    $d = $Jobs[$k]; $j = $before[$k]; $cn = $j.properties.template.containers[0].name; $cfg = $j.properties.configuration
+    $d = $Jobs[$k]; $j = $before[$k]; $ct = $j.properties.template.containers[0]; $cfg = $j.properties.configuration; $keep = NonTrigger $j
     Say "== $($d.job) =="
+    $exName = ''
     if ((Trigger-Of $j) -eq 'Manual') {
-        if (@(Executions $d.job | Where-Object { $_.status -notin $Terminal }).Count) { Stop-Here "$($d.job) already has a run in flight" }
+        if (@(Open-Runs $d.job).Count) { Stop-Here "$($d.job) already has a run in flight" }
         if ((SnapOf (Get-Job $d.job)) -cne (SnapOf $j)) { Stop-Here "$($d.job) changed since phase 1" }
-        $ex = Az-Json @('containerapp', 'job', 'start', '-g', $Rt, '-n', $d.job); $exName = [string]$ex.name
+        $ex = Az-Json @('containerapp', 'job', 'start', '-g', $Rt, '-n', $d.job); $exName = [string](Prop $ex 'name')
         if (-not $exName) { Stop-Here 'the trial run returned no execution name' }
-        $status = $null; $r = $null
+        $r = $null
         for ($i = 1; $i -le 40 -and -not $r; $i++) {
             Start-Sleep -Seconds 10
-            $sx = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $d.job, '--job-execution-name', $exName, '--query', 'properties.status') -AllowFail
-            if (-not (Failed $sx)) { $status = [string]$sx }
-            if ($status -in $Terminal) { $r = Clean-Run $d.job $exName $status $cn }
+            $x = @(Executions $d.job | Where-Object { [string]$_.name -ceq $exName -and ((Settled $_) -or [string]$_.status -ceq 'Degraded') })
+            if ($x.Count -eq 1) { $r = Proven-Run $k $d.job $x[0] $ct }
         }
-        Say "trial $exName status=$status$(if ($r) { ': ' + $r[1] })"
-        if (-not $r -or -not $r[0]) { Stop-Here "$($d.job) trial run was not clean; it stays Manual" }
-        if ((SnapOf (Get-Job $d.job)) -cne (SnapOf $j)) { Stop-Here "$($d.job) changed during the trial; not scheduling" }
+        Say "trial ${exName}: $(if ($r) { "ok=$($r[0]), $($r[1]) $($r[2])" } else { 'no result' })"
+        if (-not $r -or -not $r[0]) { Stop-Here "$($d.job) trial run was not proven; it stays Manual" }
+        $bf = Join-Path (Get-Location) "r184-p11q-baseline-$k.json"
+        if (-not (Test-Path -LiteralPath $bf)) {
+            [ordered]@{ job = $d.job; nonTrigger = $keep; manual = (Snap $cfg.manualTriggerConfig) } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $bf -Encoding utf8NoBOM
+            "$((Get-FileHash -LiteralPath $bf -Algorithm SHA256).Hash.ToLower())  $(Split-Path $bf -Leaf)" | Set-Content -LiteralPath "$bf.sha256" -Encoding ascii }
+        # rollback = the exact original configuration; the change = the same configuration with only the trigger fields replaced
+        $back = Copy-Deep $cfg; $back | Add-Member -Force -NotePropertyName scheduleTriggerConfig -NotePropertyValue $null
         $rbPath = Join-Path (Get-Location) "r184-p11q-rollback-$k-$Stamp.json"
-        @{ properties = @{ configuration = [ordered]@{ triggerType = 'Manual'; scheduleTriggerConfig = $null; manualTriggerConfig = [ordered]@{ parallelism = 1; replicaCompletionCount = 1 }
-            replicaTimeout = $cfg.replicaTimeout; replicaRetryLimit = $cfg.replicaRetryLimit } } } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $rbPath -Encoding utf8NoBOM
+        @{ properties = @{ configuration = $back } } | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $rbPath -Encoding utf8NoBOM
         $rb = "az rest --method patch --url `"https://management.azure.com$(JobPath $d.job)?api-version=$ArmApi`" --body `"@$rbPath`""
         $receipt.rollback += $rb; $null = Save-Receipt 'IN_PROGRESS'; Say "ROLLBACK (back to Manual): $rb"
-        $null = Rest 'patch' (JobPath $d.job) @{ properties = @{ configuration = [ordered]@{ triggerType = 'Schedule'; manualTriggerConfig = $null
-            scheduleTriggerConfig = [ordered]@{ cronExpression = $Cron; parallelism = 1; replicaCompletionCount = 1 }; replicaTimeout = $cfg.replicaTimeout; replicaRetryLimit = $cfg.replicaRetryLimit } } }
+        $new = Copy-Deep $cfg; $new.triggerType = 'Schedule'
+        $new | Add-Member -Force -NotePropertyName scheduleTriggerConfig -NotePropertyValue ([ordered]@{ cronExpression = $Cron; parallelism = 1; replicaCompletionCount = 1 })
+        $new | Add-Member -Force -NotePropertyName manualTriggerConfig -NotePropertyValue $null
+        if (@(Open-Runs $d.job).Count) { Stop-Here "$($d.job) has a run in flight; not scheduling" }
+        if ((SnapOf (Get-Job $d.job)) -cne (SnapOf $j)) { Stop-Here "$($d.job) changed during the trial; not scheduling" }
+        $null = Rest 'patch' (JobPath $d.job) @{ properties = @{ configuration = $new } }
         for ($i = 1; $i -le 12; $i++) { Start-Sleep -Seconds 5; $a = Get-Job $d.job; if ($a.properties.provisioningState -in @('Succeeded', 'Failed')) { break } }
-    } else { $exName = ''; Say 'already on the schedule; checking one run' }
-    $a = Get-Job $d.job; $ac = $a.properties.configuration
-    $same = ((Snap $a.properties.template) -ceq (Snap $j.properties.template) -and (Snap $a.identity) -ceq (Snap $j.identity) -and $ac.replicaTimeout -eq $cfg.replicaTimeout -and $ac.replicaRetryLimit -eq $cfg.replicaRetryLimit)
-    $ok = ((Trigger-Of $a) -eq 'Schedule' -and [int]$ac.scheduleTriggerConfig.parallelism -eq 1 -and [int]$ac.scheduleTriggerConfig.replicaCompletionCount -eq 1 -and $same -and $a.properties.provisioningState -ceq 'Succeeded')
-    Say "trigger=$(Trigger-Of $a) every 5 minutes; everything else unchanged=$same"
-    if (-not $ok) { Stop-Here "$($d.job) read-back differs" }
-    $known = @(Executions $d.job | Where-Object { $_.status -in $Terminal } | ForEach-Object { [string]$_.name })
-    $r = $null; $seen = ''
+    } else { Say 'already on the schedule; checking one run' }
+    function Sched-Ok { $a = Get-Job $d.job; $ac = $a.properties.configuration
+        return ((Trigger-Of $a) -eq 'Schedule' -and [int]$ac.scheduleTriggerConfig.parallelism -eq 1 -and [int]$ac.scheduleTriggerConfig.replicaCompletionCount -eq 1 -and $null -eq (Prop $ac 'manualTriggerConfig') -and (NonTrigger $a) -ceq $keep -and $a.properties.provisioningState -ceq 'Succeeded') }
+    if (-not (Sched-Ok)) { Stop-Here "$($d.job) read-back differs" }
+    Say 'trigger=Schedule every 5 minutes; every other field unchanged'
+    $from = (Get-Date).ToUniversalTime(); $r = $null; $seen = ''
     Say 'waiting for one scheduled run (up to 9 minutes)'
     for ($i = 1; $i -le 36 -and -not $r; $i++) {
         Start-Sleep -Seconds 15
         if ($i % 4 -eq 0) { Say "  ... still waiting ($($i * 15) s)" }
-        foreach ($e in @(Executions $d.job | Where-Object { $_.status -in $Terminal -and $known -cnotcontains [string]$_.name })) { $r = Clean-Run $d.job $e.name $e.status $cn; $seen = [string]$e.name; if ($r) { break } }
+        # the first scheduled run (by name and time) that started after the read-back; a run started by hand never counts
+        $x = @(Executions $d.job | Where-Object { (Is-Scheduled $d.job $_) -and (When $_.start) -gt $from } | Sort-Object { When $_.start } | Select-Object -First 1)
+        if ($x.Count -eq 1 -and ((Settled $x[0]) -or [string]$x[0].status -ceq 'Degraded')) { $seen = [string]$x[0].name; $r = Proven-Run $k $d.job $x[0] $ct }
     }
-    if (-not $r) { Stop-Here "no scheduled $($d.job) run finished in 9 minutes" }
-    Say "scheduled run ${seen}: clean=$($r[0]): $($r[1])"
-    if (-not $r[0]) { Stop-Here "the scheduled $($d.job) run was not clean" }
-    $receipt.jobs[$k] = [ordered]@{ job = $d.job; trial = $exName; scheduledRun = $seen; report = $r[1] }; $null = Save-Receipt 'IN_PROGRESS'
+    if (-not $r) { Stop-Here "no scheduled $($d.job) run was proven in 9 minutes" }
+    Say "scheduled run ${seen}: ok=$($r[0]), $($r[1]) $($r[2])"
+    if (-not $r[0]) { Stop-Here "the scheduled $($d.job) run was not proven" }
+    if (-not (Sched-Ok)) { Stop-Here "$($d.job) changed while it was watched" }
+    $receipt.jobs[$k] = [ordered]@{ job = $d.job; trial = $exName; scheduledRun = $seen; report = $r[2] }; $null = Save-Receipt 'IN_PROGRESS'
 }
+foreach ($k in $Jobs.Keys) { $a = Get-Job $Jobs[$k].job; if ((Trigger-Of $a) -ne 'Schedule' -or (NonTrigger $a) -cne (NonTrigger $before[$k])) { Stop-Here "$($Jobs[$k].job) changed before the end" } }
 $rs = Save-Receipt 'PASS'
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
 Say "RESULT: PASS - settlement and adopter run every 5 minutes. Nothing was rendered or spent. Tell Claude 'done'."

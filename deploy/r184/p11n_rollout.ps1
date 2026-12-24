@@ -58,13 +58,17 @@ $IdBase = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedI
 $CollectorClient = '23e30569-63c4-43d0-8bd7-c5541cace6f1'; $LaneClient = 'ce476182-84be-499c-a3a5-2666fd02a3f6'; $SettleClient = '950483f7-b61d-411c-96a9-4a57c4a293b2'
 $WriterClient = '8b81bbc9-0802-46e1-a419-7745137a75c2'   # the inventory's writer identity is checked by the writer itself at start
 $LedgerPins = [ordered]@{ LEDGER_ACCOUNT_FP = $Account; LEDGER_INVENTORY_DIGEST = $InvDigest; LEDGER_WRITER_URL = $WriterUrl
-    LEDGER_WRITER_AUDIENCE = $WriterAud; LEDGER_ENVIRONMENT = 'prod' }
+    LEDGER_WRITER_AUDIENCE = $WriterAud; LEDGER_PROTOCOL = '3'; LEDGER_ENVIRONMENT = 'prod' }
 $CollectorPins = [ordered]@{ AZURE_CLIENT_ID = $CollectorClient; STUDIO_FAL_COLLECTOR_CLIENT_ID = $CollectorClient; STUDIO_FAL_VAULT_NAME = $Vault
     STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME = 'team-fal-billing-read'; STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = '486156ca458c4e939d60b6c36820c641'
     STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME = 'team-fal-requests-read'; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = '51c9a916a0894fb68400eab8512734d0' }
 $LanePins = [ordered]@{ AZURE_CLIENT_ID = $LaneClient; STUDIO_FAL_RENDER_CLIENT_ID = $LaneClient; STUDIO_FAL_VAULT_NAME = $Vault; LEDGER_LANE = 'long-video'
     STUDIO_FAL_RENDER_SECRET_NAME = 'team-fal-render'; STUDIO_FAL_RENDER_SECRET_VERSION = '5875841b00db4efbbea20e6e1b63aa1f' }
-$ApiPins = [ordered]@{ STUDIO_INTAKE_PAUSED = 'true'; STUDIO_INTAKE_SCOPES = 'long-video-quotes,ledger-setup'; R184_LONG_VIDEO_MODE = '1'; R184_LEDGER_SETUP = '1'
+$ApiPins = [ordered]@{ REQUIRE_JOB_API_AUTH = 'true'; ALLOW_UNAUTHENTICATED_DEV = 'false'; ENABLE_PAID_FAL_WORKER = 'false'; STUDIO_HOSTED_FAL_ENABLED = 'false'      # P9 receipt, before/after
+    ENABLE_ONE_CLIP_INTAKE = 'false'; ENABLE_LOCAL_STUDIO_ONE_CLIP = 'false'; ENABLE_SYNTHETIC_VIDEO_DISPATCH = 'false'; VIDEO_RENDER_PROVIDER = 'disabled'; VIDEO_PROVIDER = 'disabled'
+    PROJECT_OIDC_ISSUER = 'https://login.microsoftonline.com/773e9051-c546-4b75-9432-90f4f8242660/v2.0'; PROJECT_OIDC_AUDIENCE = 'a5a09b74-aead-455f-9de7-9b844c8a8465'
+    V52_LONG_VIDEO_REQUIRE_LEDGER_SPLIT = 'true'; V50_LONG_VIDEO_MAX_CENTS = '1200'; V50_LONG_VIDEO_MAX_CONCURRENCY = '1'; LEDGER_ENVIRONMENT = 'prod'; LEDGER_PROTOCOL = '3'
+    STUDIO_INTAKE_PAUSED = 'true'; STUDIO_INTAKE_SCOPES = 'long-video-quotes,ledger-setup'; R184_LONG_VIDEO_MODE = '1'; R184_LEDGER_SETUP = '1'
     AZURE_CLIENT_ID = 'd837c2fd-1c11-447a-9efa-fea08454f112'; LEDGER_ACCOUNT_FP = $Account; LEDGER_INVENTORY_DIGEST = $InvDigest
     LEDGER_WRITER_URL = $WriterUrl; LEDGER_WRITER_AUDIENCE = $WriterAud }
 $ApiForbidden = @('FAL_KEY', 'FAL_API_KEY', 'FAL_BILLING_KEY', 'FAL_REQUESTS_KEY', 'STUDIO_FAL_RENDER_SECRET_VERSION',
@@ -182,18 +186,38 @@ function AzArray([string[]]$A) {
 }
 function Executions($job) {
     # every row needs a name, a known status and a start time; anything else throws
-    $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status,start:properties.startTime}')
+    $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}')
     foreach ($x in $l) {
         if ($null -eq $x -or -not $x.PSObject.Properties['name'] -or -not $x.name -or -not $x.PSObject.Properties['status'] -or [string]$x.status -notin @('Running', 'Processing', 'Unknown', 'Succeeded', 'Failed', 'Stopped', 'Degraded')) { throw "malformed execution list for $job" }
         if (-not $x.PSObject.Properties['start'] -or -not $x.start) { if ([string]$x.status -in $Terminal) { throw "malformed execution list for $job" } }
     }
     return @($l)
 }
+function When($v) { if ($null -eq $v -or "$v" -eq '') { return $null }; try { return ([datetime]$v).ToUniversalTime() } catch { return $null } }
+function Settled($x) {
+    # positively finished: Succeeded, Failed or Stopped WITH a valid end time. Degraded, Unknown, Running, Processing or no end time is not.
+    if ([string]$x.status -notin @('Succeeded', 'Failed', 'Stopped')) { return $false }
+    $s = When $x.start; $e = When (Prop $x 'end')
+    return ($null -ne $s -and $null -ne $e -and $e -ge $s)
+}
+function Open-Runs($job) { return @(Executions $job | Where-Object { -not (Settled $_) }) }
 function Exec-Container($job, $exName) {
-    # the execution's OWN container (image and command), not the job's
-    $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template.containers[0].{image:image,command:command}') -AllowFail
-    if ((Failed $x) -or $null -eq $x -or -not $x.PSObject.Properties['image'] -or -not $x.image) { return $null }
-    return $x
+    # the execution's OWN container, whole (not the job's); $null while it cannot be read
+    $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template') -AllowFail
+    if ((Failed $x) -or $null -eq $x -or @(Prop $x 'containers').Count -ne 1 -or $null -eq @($x.containers)[0]) { return $null }
+    if (@(Prop $x 'initContainers' | Where-Object { $_ }).Count) { return $null }
+    return @($x.containers)[0]
+}
+function ContainerKey($c) {
+    # exact workload: name, image, command, args and every setting (value or secret reference)
+    $envs = @(@(Prop $c 'env') | Where-Object { $_ } | ForEach-Object { "$($_.name)=$(Prop $_ 'value')|$(Prop $_ 'secretRef')" } | Sort-Object -CaseSensitive)
+    return (@([string](Prop $c 'name'), [string](Prop $c 'image'), (@(Prop $c 'command' | Where-Object { $null -ne $_ }) -join "`t"), (@(Prop $c 'args' | Where-Object { $null -ne $_ }) -join "`t"), ($envs -join "`n")) -join "`n--`n")
+}
+function Is-Scheduled($job, $x) {
+    # Azure names a scheduled run <job>-<minutes since 1970>; a run started by hand gets a random ending
+    if ([string]$x.name -cnotmatch "^$([regex]::Escape($job))-(\d{8,9})$") { return $false }
+    $at = [DateTimeOffset]::FromUnixTimeSeconds(60 * [long]$Matches[1]).UtcDateTime; $s = When $x.start
+    return ($null -ne $s -and $s -ge $at.AddMinutes(-1) -and $s -le $at.AddMinutes(10))
 }
 function IsInt($v) { return ($v -is [int] -or $v -is [long]) }
 function Collector-Evidence([string]$text) {
@@ -223,41 +247,53 @@ function Collector-Evidence([string]$text) {
     if ((Prop $rc 'read_status') -cne 'read' -or -not (IsInt (Prop $rc 'requests')) -or -not (IsInt (Prop $rc 'bills')) -or $rc.requests -ne 0 -or $rc.bills -ne 0) { return @{ kind = 'incomplete'; why = "reconciliation $(Prop $rc 'read_status') with $(Prop $rc 'requests') requests and $(Prop $rc 'bills') bills" } }
     return @{ kind = 'clean'; why = ''; epoch = [long]$tk.epoch; generation = [long]$tk.generation; claim = [long]$tk.claim }
 }
-function Watch-Collector([int]$Need, [int]$Minutes, [string]$WantImage, [int]$WantEpoch) {
-    # Watches forward, because finished runs' logs disappear within minutes. Counts CONSECUTIVE clean scheduled runs that start after
-    # now, on $WantImage and the job's own command. A failed or halted run throws. An incomplete, unreadable or missing one resets the count.
-    $since = (Get-Date).ToUniversalTime(); $tries = @{}; $graded = @{}; $streak = [ordered]@{}; $gens = @{}
-    for ($i = 1; $i -le ($Minutes * 6) -and $streak.Count -lt $Need; $i++) {
+function Watch-Collector([int]$Need, [int]$Minutes, $WantContainer, [int]$WantEpoch, [string[]]$CheckIds = @()) {
+    # Watches forward, because finished runs' logs disappear within minutes. Every run that starts from now on is graded in start order;
+    # an unfinished earlier run holds the later ones. Only a scheduled run (by name and time) with exactly the approved container counts.
+    # A failed or halted run throws. Any other run, or incomplete evidence, starts the count again. When the count is reached, the time is
+    # fixed as the boundary: everything that started up to then must be graded, on a later list, before this returns.
+    $since = (Get-Date).ToUniversalTime(); $want = ContainerKey $WantContainer
+    $tries = @{}; $graded = @{}; $streak = [ordered]@{}; $lastGen = [long]0; $bound = $null
+    for ($i = 1; $i -le ($Minutes * 6); $i++) {
         Start-Sleep -Seconds 10
-        if ($i % 6 -eq 0) { Say "  ... watching the collector ($([int]($i / 6)) min, $($streak.Count) of $Need clean in a row)" }
-        $rows = @(Executions $CollectorJob | Where-Object { $_.status -in $Terminal -and ([datetime]$_.start).ToUniversalTime() -gt $since } | Sort-Object { ([datetime]$_.start).ToUniversalTime() })
+        if ($i % 6 -eq 0) { Say "  ... watching the collector ($([int]($i / 6)) min, $($streak.Count) clean in a row, $Need needed)" }
+        $asOf = (Get-Date).ToUniversalTime()
+        $rows = @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name -and -not $graded.ContainsKey([string]$_.name) })
+        foreach ($x in $rows) {                                                                    # a failure that is already visible ends the watch at once
+            if ([string]$x.status -in @('Failed', 'Stopped', 'Degraded')) { $s = When $x.start; $e = When (Prop $x 'end')
+                if ($null -eq $s -or $s -gt $since -or ($null -ne $e -and $e -gt $since)) { throw "collector run $($x.name) ended as $($x.status)" } } }
+        $rows = @($rows | Where-Object { $s = When $_.start; $null -eq $s -or $s -gt $since -or -not (Settled $_) } | Sort-Object { $s = When $_.start; if ($null -eq $s) { [datetime]::MinValue } else { $s } }, { [string]$_.name })
+        $held = $false
         foreach ($x in $rows) {
-            if ($graded.ContainsKey([string]$x.name)) { continue }
-            $own = Exec-Container $CollectorJob $x.name
-            if ($own -and (@($own.command) -join ' ') -match '^python -c ') { $graded[[string]$x.name] = 1; continue }     # a check or attestation run
-            $v = $(if (-not $own) { @{ kind = 'none'; why = 'its own template could not be read' } } else { Collector-Evidence (Exec-Log $CollectorJob $x.name $CollectorContainer) })
-            if ($v.kind -eq 'none' -and $x.status -ceq 'Succeeded') {
-                $tries[[string]$x.name] = 1 + [int]$tries[[string]$x.name]
-                if ($tries[[string]$x.name] -lt 5) { break }                                       # the log can lag the status; later runs wait their turn
-            }
-            $graded[[string]$x.name] = 1
-            if ($x.status -cne 'Succeeded' -or $v.kind -eq 'halted') { throw "scheduled collector run $($x.name) failed ($($x.status); $($v.why))" }
-            if ($own.image -cne $WantImage) { Say "  $($x.name): on another image, not counted"; continue }
-            if ($v.kind -eq 'skipped') { continue }
-            if ($v.kind -ne 'clean') { Say "  $($x.name): not complete ($($v.why)); starting the count again"; $streak = [ordered]@{}; continue }
+            $id = [string]$x.name
+            if (-not (Settled $x)) { $held = $true; break }
+            $own = Exec-Container $CollectorJob $id
+            $v = $(if (-not $own) { @{ kind = 'none'; why = 'its own template could not be read' } }
+                   elseif (-not (Is-Scheduled $CollectorJob $x)) { @{ kind = 'other'; why = 'not a scheduled run and not one of this script''s checks' } }
+                   elseif ((ContainerKey $own) -cne $want) { @{ kind = 'other'; why = 'its image, command or settings are not the approved ones' } }
+                   else { Collector-Evidence (Exec-Log $CollectorJob $id $CollectorContainer) })
+            if ($v.kind -eq 'none') { $tries[$id] = 1 + [int]$tries[$id]; if ($tries[$id] -lt 5) { $held = $true; break } }    # the log can lag the status; later runs wait
+            $graded[$id] = 1
+            if ($v.kind -eq 'halted') { throw "scheduled collector run $id failed ($($v.why))" }
+            if ($v.kind -ne 'clean') { Say "  ${id}: not counted ($($v.why)); starting the count again"; $streak = [ordered]@{}; $bound = $null; continue }
             if ($v.epoch -ne $WantEpoch) { throw "the collector epoch is $($v.epoch), not $WantEpoch" }
-            if ($gens.ContainsKey($v.generation)) { throw "generation $($v.generation) was reported twice" }
-            $gens[$v.generation] = 1
-            $streak[[string]$x.name] = [ordered]@{ epoch = $v.epoch; generation = $v.generation; claim = $v.claim; image = [string]$own.image }
-            Say "  $($x.name): complete cycle, generation $($v.generation), reconciliation read, 0 requests, 0 bills ($($streak.Count) of $Need)"
-            if ($streak.Count -ge $Need) { break }
+            if ($v.generation -le $lastGen) { throw "generation $($v.generation) does not follow $lastGen" }
+            $lastGen = $v.generation
+            $streak[$id] = [ordered]@{ epoch = $v.epoch; generation = $v.generation; claim = $v.claim; image = [string]$own.image; start = (When $x.start).ToString('u') }
+            Say "  ${id}: complete cycle, generation $($v.generation), reconciliation read, 0 requests, 0 bills ($($streak.Count))"
         }
+        if ($streak.Count -lt $Need) { continue }
+        if ($null -eq $bound) { $bound = $asOf; continue }
+        $left = @($rows | Where-Object { $s = When $_.start; -not $graded.ContainsKey([string]$_.name) -and ($null -eq $s -or $s -le $bound) })
+        if ($left.Count -eq 0) { return $streak }
     }
-    if ($streak.Count -lt $Need) { throw "$Need complete collector cycles in a row were not seen in $Minutes minutes" }
-    return $streak
+    throw "$Need complete collector cycles in a row, with every run up to that point accounted for, were not seen in $Minutes minutes"
 }
 function Exec-Log($job, $exName, $container) {
-    return (& az containerapp job logs show -g $Rt -n $job --subscription $SubId --execution $exName --container $container --tail 100 --format text --only-show-errors 2>$null | Out-String)
+    # empty unless the read itself succeeded
+    $t = (& az containerapp job logs show -g $Rt -n $job --subscription $SubId --execution $exName --container $container --tail 100 --format text --only-show-errors 2>$null | Out-String)
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return $t
 }
 function Run-Check($job, $container, [string[]]$command, $marker) {
     # one execution with a command override (own image, identity and settings); the job itself is not changed
@@ -434,6 +470,8 @@ $wOk = ($writerState -ne 'unexpected' -and $writer.properties.configuration.acti
         -and (EnvVal $we 'LEDGER_ACCOUNT_FP') -ceq $Account -and (EnvVal $we 'LEDGER_INVENTORY') -ceq $Inventory -and -not $we.Contains('LEDGER_INIT_ACCOUNT') `
         -and "https://$($ing.fqdn)" -ceq $WriterUrl -and $ing.external -eq $false)
 Say "writer: $writerState, approved configuration=$wOk"
+function Has-Client($app, $client) { return ($app.PSObject.Properties['identity'] -and $app.identity -and $app.identity.PSObject.Properties['userAssignedIdentities'] -and @($app.identity.userAssignedIdentities.PSObject.Properties | ForEach-Object { [string](Prop $_.Value 'clientId') }) -ccontains $client) }
+if (-not (Has-Client $writer $WriterClient)) { Stop-Here 'the writer does not hold its approved identity' }
 if (-not $wOk) { Stop-Here "the writer is not in the expected state ($($wc[0].image), $($writer.properties.latestRevisionName))" }
 
 function Api-State($a) {
@@ -452,12 +490,12 @@ $apiState = Api-State $api
 $ae = EnvMap $api.properties.template.containers[0].env
 $aBad = @($ApiPins.Keys | Where-Object { (EnvVal $ae $_) -cne $ApiPins[$_] }) + @($ApiForbidden | Where-Object { $ae.Contains($_) })
 Say "API: $apiState, settings not as approved: $(if ($aBad.Count) { $aBad -join ',' } else { 'none' })"
-if ($apiState -notin @('old', 'staged', 'new') -or $aBad.Count -ne 0) { Stop-Here 'the API is not in the expected state' }
+if ($apiState -notin @('old', 'staged', 'new') -or $aBad.Count -ne 0 -or -not (Has-Client $api $ApiPins.AZURE_CLIENT_ID)) { Stop-Here 'the API is not in the expected state' }
 
 $studio = Get-App $StudioApp
 $sc = @($studio.properties.template.containers); $se = EnvMap $sc[0].env
 $studioState = $(if ($sc[0].image -ceq $StudioOld) { 'old' } elseif ($sc[0].image -ceq $StudioNew -and $studio.properties.latestRevisionName -ceq "$StudioApp--$Suffix") { 'new' } else { 'unexpected' })
-$sOk = ($studioState -ne 'unexpected' -and $sc.Count -eq 1 -and (EnvVal $se 'STUDIO_DURABLE_MODE') -ceq 'owner-synthetic' -and (EnvVal $se 'STUDIO_ENABLE_R184_LEDGER') -ceq 'true' -and (EnvVal $se 'STUDIO_ENABLE_R184_SETUP') -ceq 'true')
+$sOk = ($studioState -ne 'unexpected' -and $sc.Count -eq 1 -and (EnvVal $se 'STUDIO_DURABLE_MODE') -ceq 'owner-synthetic' -and (EnvVal $se 'STUDIO_ENABLE_R184_LEDGER') -ceq 'true' -and (EnvVal $se 'STUDIO_ENABLE_R184_SETUP') -ceq 'true' -and @($ApiForbidden | Where-Object { $se.Contains($_) }).Count -eq 0)
 Say "Studio: $studioState, approved configuration=$sOk"
 if (-not $sOk) { Stop-Here "Studio is not in the expected state ($($sc[0].image))" }
 
@@ -466,7 +504,14 @@ $bad = JobProblem $collector @($CollectorOld, $WorkerNew) $CollectorClient 'id-v
 if (-not $bad) { $ce = EnvMap $collector.properties.template.containers[0].env; foreach ($n in @('STUDIO_FAL_RENDER_SECRET_NAME', 'STUDIO_FAL_RENDER_SECRET_VERSION')) { if ($ce.Contains($n)) { $bad = "setting $n present" } } }
 if ($bad) { Stop-Here "the collector is not the approved workload ($bad)" }
 $collectorState = $(if ($collector.properties.template.containers[0].image -ceq $WorkerNew) { 'new' } else { 'old' })
-Say "collector: $collectorState, every minute, approved workload"
+# before anything changes: Azure's record of recent scheduled runs must be readable and match a job configuration exactly, or step 4 could never be proven
+$cx = @(Executions $CollectorJob)
+$old = @($cx | Where-Object { -not (Settled $_) -and ($null -eq (When $_.start) -or (When $_.start) -lt (Get-Date).ToUniversalTime().AddMinutes(-15)) })
+if ($old.Count) { Stop-Here "collector run $($old[0].name) has been $($old[0].status) without a confirmed end for over 15 minutes" }
+$recent = @($cx | Where-Object { (Settled $_) -and (Is-Scheduled $CollectorJob $_) } | Sort-Object { When $_.start } -Descending | Select-Object -First 5)
+$same = @($recent | Where-Object { $o = Exec-Container $CollectorJob ([string]$_.name); $o -and (ContainerKey $o) -ceq (ContainerKey $collector.properties.template.containers[0]) })
+if ($same.Count -eq 0) { Stop-Here "none of the last $($recent.Count) scheduled collector runs can be matched to the job's image and settings" }
+Say "collector: $collectorState, every minute, approved workload; run records match it ($($same.Count) of the last $($recent.Count))"
 
 function Lane-Problem($j) {
     $b = JobProblem $j @($LaneOld, $WorkerNew) $LaneClient 'id-vr-prod-lane-long' $LanePins 'Manual' 'python ledger_worker_main.py'
@@ -479,16 +524,17 @@ $lane = Get-Job $LaneJob
 $bad = Lane-Problem $lane
 if ($bad) { Stop-Here "the lane is not the approved workload ($bad)" }
 $laneState = $(if ($lane.properties.template.containers[0].image -ceq $WorkerNew) { 'new' } else { 'old' })
-if (@(Executions $LaneJob | Where-Object { [string]$_.status -notin $Terminal }).Count) { Stop-Here 'a lane execution is in flight' }
+$lo = @(Open-Runs $LaneJob); if ($lo.Count) { Stop-Here "lane execution $($lo[0].name) is $($lo[0].status) without a confirmed end" }
 Say "lane: $laneState, Manual, idle, approved workload"
 # the approved state: saved once, while everything is still on its old image; a re-run compares with that file, never with what it finds
 $BaseFile = Join-Path (Get-Location) 'r184-p11n-baseline-f5a1888.json'
 $now = [ordered]@{ commit = $Commit; writer = (Mask $writer); api = (Mask $api); studio = (Mask $studio); collector = (Mask $collector); lane = (Mask $lane @('LEDGER_DEPLOYMENT_IMAGE_DIGEST')) }
 $allOld = (@(@($writerState, $apiState, $studioState, $collectorState, $laneState) | Where-Object { $_ -ne 'old' }).Count -eq 0)
-if ($allOld) { $Approved = [pscustomobject]$now }
+$haveBase = ((Test-Path -LiteralPath $BaseFile) -or (Test-Path -LiteralPath "$BaseFile.sha256"))
+if ($allOld -and -not $haveBase) { $Approved = [pscustomobject]$now }
 else {
     if (-not (Test-Path -LiteralPath $BaseFile) -or -not (Test-Path -LiteralPath "$BaseFile.sha256") -or (Get-FileHash -LiteralPath $BaseFile -Algorithm SHA256).Hash.ToLower() -ne ((Get-Content -LiteralPath "$BaseFile.sha256" -Raw).Trim() -split '\s+')[0]) {
-        Stop-Here 'part of the rollout is already done but the approved baseline file is missing or changed' }
+        Stop-Here 'the approved baseline file is missing, incomplete or changed' }
     $Approved = Get-Content -LiteralPath $BaseFile -Raw | ConvertFrom-Json
     if ($Approved.commit -cne $Commit) { Stop-Here 'the baseline file is for another release' }
     foreach ($k in @('writer', 'api', 'studio', 'collector', 'lane')) { if ($now[$k] -cne [string]$Approved.$k) { Stop-Here "$k differs from the approved baseline in more than its image" } }
@@ -502,7 +548,7 @@ Say 'PHASE 1 PASS. Continuing (no pause: no key, no spend). About 15-20 minutes.
 
 # ================================================================== PHASE 2
 $Phase2 = $true
-if ($allOld) { [pscustomobject]$now | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $BaseFile -Encoding utf8NoBOM; "$((Get-FileHash -LiteralPath $BaseFile -Algorithm SHA256).Hash.ToLower())  $(Split-Path $BaseFile -Leaf)" | Set-Content -LiteralPath "$BaseFile.sha256" -Encoding ascii }
+if (-not $haveBase) { [pscustomobject]$now | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $BaseFile -Encoding utf8NoBOM; "$((Get-FileHash -LiteralPath $BaseFile -Algorithm SHA256).Hash.ToLower())  $(Split-Path $BaseFile -Leaf)" | Set-Content -LiteralPath "$BaseFile.sha256" -Encoding ascii }
 $receipt.baselineSha256 = (Get-FileHash -LiteralPath $BaseFile -Algorithm SHA256).Hash.ToLower()
 $null = Save-Receipt 'IN_PROGRESS'
 Say 'Until this ends: do not start an activation check, activation or Resume in Studio.'
@@ -626,7 +672,8 @@ $ckOk = ((Bound $ck 'collector' $CollectorClient) -and (@(Prop $p 'roles') -join
          -and (@(Prop $p 'readNames') -join ',') -ceq 'team-fal-billing-read,team-fal-requests-read')
 if (-not $ckOk) { Stop-Here 'the collector check did not pass' }
 Say 'waiting for two complete scheduled collector cycles in a row on the new image (2-10 minutes)'
-$good = Watch-Collector 2 12 $WorkerNew $state0.epoch
+$good = Watch-Collector 2 15 $c2.properties.template.containers[0] $state0.epoch @([string]$ck.execution, [string]$pr.execution)
+if (-not (As-Approved 'collector' (Get-Job $CollectorJob))) { Stop-Here 'the collector changed while it was watched' }
 $receipt.collector = [ordered]@{ image = $WorkerNew; trigger = 'Schedule'; cron = '* * * * *'; check = [ordered]@{ execution = $ck.execution; status = $ck.status; line = $ck.line; ok = $ckOk }; runs = $good }
 $null = Save-Receipt 'IN_PROGRESS'
 
@@ -637,7 +684,7 @@ if (-not (Same-State $s5)) { Stop-Here 'the stop version or collector epoch chan
 if ($laneState -eq 'old') {
     $l1 = Get-Job $LaneJob
     if ((SnapOf $l1) -cne (SnapOf $lane)) { Stop-Here 'the lane changed since phase 1' }
-    if (@(Executions $LaneJob | Where-Object { [string]$_.status -notin $Terminal }).Count) { Stop-Here 'a lane execution is in flight' }
+    $lo = @(Open-Runs $LaneJob); if ($lo.Count) { Stop-Here "lane execution $($lo[0].name) is $($lo[0].status) without a confirmed end" }
     $rb = "az containerapp job update -g $Rt -n $LaneJob --subscription $SubId --image $LaneOld --set-env-vars LEDGER_DEPLOYMENT_IMAGE_DIGEST=$LaneOldDigest   (only while there is no activation)"
     $receipt.rollback += $rb; $null = Save-Receipt 'IN_PROGRESS'; Say "ROLLBACK: $rb"
     $tpl = Copy-Deep $lane.properties.template; $tpl.containers[0].image = $WorkerNew
