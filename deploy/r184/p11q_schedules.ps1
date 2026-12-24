@@ -61,9 +61,19 @@ function EnvVal($map, $n) { if ($map.Contains($n) -and $map[$n].PSObject.Propert
 function JobPath($job) { return "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/jobs/$job" }
 function Get-Job($job) { return (Rest 'get' (JobPath $job) $null) }
 function SnapOf($o) { return (Snap @($o.properties.template, $o.properties.configuration, $o.identity)) }
+function TemplateProblem($t, [string]$command = '') {
+    # one container, no init container, volume, mount or extra argument, and exactly this start command (none = the image's own)
+    if (@(Prop $t 'containers' | Where-Object { $_ }).Count -ne 1) { return 'containers' }
+    foreach ($n in @('initContainers', 'volumes', 'serviceBinds')) { if (@(Prop $t $n | Where-Object { $_ }).Count) { return "unexpected $n" } }
+    $c = @($t.containers)[0]
+    if (@(Prop $c 'volumeMounts' | Where-Object { $_ }).Count) { return 'unexpected volumeMounts' }
+    if (@(Prop $c 'args' | Where-Object { $null -ne $_ }).Count) { return "unexpected arguments: $(@($c.args) -join ' ')" }
+    if ((@(Prop $c 'command' | Where-Object { $null -ne $_ }) -join ' ') -cne $command) { return "start command: $(@(Prop $c 'command') -join ' ')" }
+    return $null
+}
 function JobProblem($j, $images, $client, $identityName, $pins, [string]$trigger, [string]$command) {
     $c = @($j.properties.template.containers)
-    if ($c.Count -ne 1) { return 'containers' }
+    $tp = TemplateProblem $j.properties.template $command; if ($tp) { return $tp }
     if ($images -cnotcontains [string]$c[0].image) { return "image $($c[0].image)" }
     $cfg = $j.properties.configuration
     if ([string]$cfg.triggerType -cne $trigger) { return "trigger $($cfg.triggerType)" }
@@ -71,7 +81,6 @@ function JobProblem($j, $images, $client, $identityName, $pins, [string]$trigger
         $cron = $(if ($cfg.PSObject.Properties['scheduleTriggerConfig'] -and $cfg.scheduleTriggerConfig) { [string]$cfg.scheduleTriggerConfig.cronExpression } else { '' })
         if ($cron -cne '* * * * *') { return "schedule '$cron'" }
     }
-    if ($command -and (@($c[0].command) -join ' ') -cne $command) { return 'command' }
     if ([string]$j.identity.type -cne 'UserAssigned') { return 'identity type' }
     $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
     if ($ids.Count -ne 1 -or $ids[0].ToLowerInvariant() -ne "$IdBase/$identityName".ToLowerInvariant() -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $client) { return 'identity' }
@@ -98,8 +107,10 @@ function AzArray([string[]]$A) {
 function Executions($job) {
     # every row needs a name, a known status and a start time; anything else throws
     $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}')
+    $names = @{}
     foreach ($x in $l) {
         if ($null -eq $x -or -not $x.PSObject.Properties['name'] -or -not $x.name -or -not $x.PSObject.Properties['status'] -or [string]$x.status -notin @('Running', 'Processing', 'Unknown', 'Succeeded', 'Failed', 'Stopped', 'Degraded')) { throw "malformed execution list for $job" }
+        if ($names.ContainsKey([string]$x.name)) { throw "execution $($x.name) is listed twice for $job" }; $names[[string]$x.name] = 1
         if (-not $x.PSObject.Properties['start'] -or -not $x.start) { if ([string]$x.status -in $Terminal) { throw "malformed execution list for $job" } }
     }
     return @($l)
@@ -112,17 +123,21 @@ function Settled($x) {
     return ($null -ne $s -and $null -ne $e -and $e -ge $s)
 }
 function Open-Runs($job) { return @(Executions $job | Where-Object { -not (Settled $_) }) }
-function Exec-Container($job, $exName) {
-    # the execution's OWN container, whole (not the job's); $null while it cannot be read
+function Exec-Template($job, $exName) {
+    # the execution's OWN template, whole (not the job's); $null while it cannot be read
     $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template') -AllowFail
-    if ((Failed $x) -or $null -eq $x -or @(Prop $x 'containers').Count -ne 1 -or $null -eq @($x.containers)[0]) { return $null }
-    if (@(Prop $x 'initContainers' | Where-Object { $_ }).Count) { return $null }
-    return @($x.containers)[0]
+    if ((Failed $x) -or $null -eq $x -or @(Prop $x 'containers' | Where-Object { $_ }).Count -eq 0) { return $null }
+    return $x
 }
-function ContainerKey($c) {
-    # exact workload: name, image, command, args and every setting (value or secret reference)
-    $envs = @(@(Prop $c 'env') | Where-Object { $_ } | ForEach-Object { "$($_.name)=$(Prop $_ 'value')|$(Prop $_ 'secretRef')" } | Sort-Object -CaseSensitive)
-    return (@([string](Prop $c 'name'), [string](Prop $c 'image'), (@(Prop $c 'command' | Where-Object { $null -ne $_ }) -join "`t"), (@(Prop $c 'args' | Where-Object { $null -ne $_ }) -join "`t"), ($envs -join "`n")) -join "`n--`n")
+function TemplateKey($t) {
+    # exact workload: every container and init container (name, image, command, args, every setting, mounts) and every volume
+    $out = @()
+    foreach ($set in @('initContainers', 'containers')) { foreach ($c in @(Prop $t $set | Where-Object { $_ })) {
+        $envs = @(Prop $c 'env' | Where-Object { $_ } | ForEach-Object { "$($_.name)=$(Prop $_ 'value')|$(Prop $_ 'secretRef')" } | Sort-Object -CaseSensitive)
+        $out += (@($set, [string](Prop $c 'name'), [string](Prop $c 'image'), (@(Prop $c 'command' | Where-Object { $null -ne $_ }) -join "`t"), (@(Prop $c 'args' | Where-Object { $null -ne $_ }) -join "`t"),
+            ($envs -join "`n"), (@(Prop $c 'volumeMounts' | Where-Object { $_ } | ForEach-Object { Snap $_ }) -join "`n")) -join "`n--`n") } }
+    $out += (@(Prop $t 'volumes' | Where-Object { $_ } | ForEach-Object { Snap $_ }) -join "`n")
+    return ($out -join "`n==`n")
 }
 function Is-Scheduled($job, $x) {
     # Azure names a scheduled run <job>-<minutes since 1970>; a run started by hand gets a random ending
@@ -167,13 +182,18 @@ function Idle-Report($k, $rep) {
     if (-not (Only $v @('terminal', 'finalized', 'fence')) -or -not (EmptyObj $v 'terminal') -or -not (EmptyObj $v 'finalized')) { return $false }
     return ($v.fence -is [System.Management.Automation.PSCustomObject] -and (Prop $v.fence 'released') -is [bool] -and -not $v.fence.released)
 }
-function Proven-Run($k, $job, $x, $container) {
+function Sched-Ok($d, $keep) {
+    $a = Get-Job $d.job; $ac = $a.properties.configuration
+    return ((Trigger-Of $a) -eq 'Schedule' -and [int]$ac.scheduleTriggerConfig.parallelism -eq 1 -and [int]$ac.scheduleTriggerConfig.replicaCompletionCount -eq 1 -and $null -eq (Prop $ac 'manualTriggerConfig') `
+            -and (NonTrigger $a) -ceq $keep -and $a.properties.provisioningState -ceq 'Succeeded' -and -not (Workload-Problem $a $d))
+}
+function Proven-Run($k, $job, $x, $template) {
     # @(ok, reason, report line) for one finished run; $null while its template or log is not there yet
     if ([string]$x.status -cne 'Succeeded') { return ,@($false, "it ended as $($x.status)", '') }
-    $own = Exec-Container $job ([string]$x.name)
+    $own = Exec-Template $job ([string]$x.name)
     if (-not $own) { return $null }
-    if ((ContainerKey $own) -cne (ContainerKey $container)) { return ,@($false, 'its image, command or settings are not the approved ones', '') }
-    $lines = @((Exec-Log $job ([string]$x.name) $container.name) -split "`n" | Where-Object { $_ -match '\{\s*"(job|report|idle|halted|refused)":' })
+    if ((TemplateKey $own) -cne (TemplateKey $template)) { return ,@($false, 'its image, command or settings are not the approved ones', '') }
+    $lines = @((Exec-Log $job ([string]$x.name) @($template.containers)[0].name) -split "`n" | Where-Object { $_ -match '\{\s*"(job|report|idle|halted|refused)":' })
     if ($lines.Count -eq 0) { return $null }
     if ($lines.Count -ne 1) { return ,@($false, 'more than one report line', '') }
     $rep = $null; try { $rep = ($lines[0] -replace '^[^{]*', '').Trim() | ConvertFrom-Json } catch { $rep = $null }
@@ -207,7 +227,7 @@ if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS. Continuing (no pause: no key, no spend). About 10-20 minutes.'
 $Phase2 = $true; $null = Save-Receipt 'IN_PROGRESS'
 foreach ($k in $Jobs.Keys) {
-    $d = $Jobs[$k]; $j = $before[$k]; $ct = $j.properties.template.containers[0]; $cfg = $j.properties.configuration; $keep = NonTrigger $j
+    $d = $Jobs[$k]; $j = $before[$k]; $ct = $j.properties.template; $cfg = $j.properties.configuration; $keep = NonTrigger $j
     Say "== $($d.job) =="
     $exName = ''
     if ((Trigger-Of $j) -eq 'Manual') {
@@ -241,9 +261,7 @@ foreach ($k in $Jobs.Keys) {
         $null = Rest 'patch' (JobPath $d.job) @{ properties = @{ configuration = $new } }
         for ($i = 1; $i -le 12; $i++) { Start-Sleep -Seconds 5; $a = Get-Job $d.job; if ($a.properties.provisioningState -in @('Succeeded', 'Failed')) { break } }
     } else { Say 'already on the schedule; checking one run' }
-    function Sched-Ok { $a = Get-Job $d.job; $ac = $a.properties.configuration
-        return ((Trigger-Of $a) -eq 'Schedule' -and [int]$ac.scheduleTriggerConfig.parallelism -eq 1 -and [int]$ac.scheduleTriggerConfig.replicaCompletionCount -eq 1 -and $null -eq (Prop $ac 'manualTriggerConfig') -and (NonTrigger $a) -ceq $keep -and $a.properties.provisioningState -ceq 'Succeeded') }
-    if (-not (Sched-Ok)) { Stop-Here "$($d.job) read-back differs" }
+    if (-not (Sched-Ok $d $keep)) { Stop-Here "$($d.job) read-back differs" }
     Say 'trigger=Schedule every 5 minutes; every other field unchanged'
     $from = (Get-Date).ToUniversalTime(); $r = $null; $seen = ''
     Say 'waiting for one scheduled run (up to 9 minutes)'
@@ -257,10 +275,10 @@ foreach ($k in $Jobs.Keys) {
     if (-not $r) { Stop-Here "no scheduled $($d.job) run was proven in 9 minutes" }
     Say "scheduled run ${seen}: ok=$($r[0]), $($r[1]) $($r[2])"
     if (-not $r[0]) { Stop-Here "the scheduled $($d.job) run was not proven" }
-    if (-not (Sched-Ok)) { Stop-Here "$($d.job) changed while it was watched" }
+    if (-not (Sched-Ok $d $keep)) { Stop-Here "$($d.job) changed while it was watched" }
     $receipt.jobs[$k] = [ordered]@{ job = $d.job; trial = $exName; scheduledRun = $seen; report = $r[2] }; $null = Save-Receipt 'IN_PROGRESS'
 }
-foreach ($k in $Jobs.Keys) { $a = Get-Job $Jobs[$k].job; if ((Trigger-Of $a) -ne 'Schedule' -or (NonTrigger $a) -cne (NonTrigger $before[$k])) { Stop-Here "$($Jobs[$k].job) changed before the end" } }
+foreach ($k in $Jobs.Keys) { if (-not (Sched-Ok $Jobs[$k] (NonTrigger $before[$k]))) { Stop-Here "$($Jobs[$k].job) changed before the end" } }
 $rs = Save-Receipt 'PASS'
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
 Say "RESULT: PASS - settlement and adopter run every 5 minutes. Nothing was rendered or spent. Tell Claude 'done'."
