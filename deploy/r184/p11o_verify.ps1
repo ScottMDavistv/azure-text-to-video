@@ -2,14 +2,25 @@
 R184 P11o - VERIFY (read-only). Reads logs and states only: starts nothing, changes nothing, prints no log content beyond fixed fields.
 First, in Studio > Ledger setup, click "Refresh status" once and wait for the status lines. Within 10 minutes run this script.
 Checks: writer, API and Studio revisions of the P11n receipt are live; an r184.startup or request event from each of the three;
-  at least one status read whose request ID appears in Studio, API and writer logs; the last three finished scheduled collector
-  runs with a clean report and observation, reconciliation (read) and completed-tick events of one epoch; slowest ledger answer.
+  at least one status read whose request ID appears in Studio, API and writer logs; slowest ledger answer; then it WATCHES the next
+  scheduled collector runs until three complete cycles in a row are proven (same account, epoch, generation and claim in all three
+  lines, reconciliation read, 0 requests, 0 bills). A failed run stops it; an incomplete or unreadable one restarts the count.
 Run:  pwsh -ExecutionPolicy Bypass -File .\p11o_verify.ps1
 #>
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $Commit = 'f5a188809ffe03e8523f6fba08d390b5d2ac31eb'
+$Account = 'fal-e4485d481c5bbf538b79d0fa'; $InvDigest = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'; $Vault = 'kv-vr-prod-41fbffdc'
+$WriterUrl = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'; $WriterAud = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'
+$CollectorJob = 'job-r184-collector'; $CollectorContainer = 'r184'; $Terminal = @('Succeeded', 'Failed', 'Stopped', 'Degraded')
+$IdBase = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedIdentity/userAssignedIdentities"
+$CollectorClient = '23e30569-63c4-43d0-8bd7-c5541cace6f1'; $LaneClient = 'ce476182-84be-499c-a3a5-2666fd02a3f6'; $SettleClient = '950483f7-b61d-411c-96a9-4a57c4a293b2'
+$LedgerPins = [ordered]@{ LEDGER_ACCOUNT_FP = $Account; LEDGER_INVENTORY_DIGEST = $InvDigest; LEDGER_WRITER_URL = $WriterUrl
+    LEDGER_WRITER_AUDIENCE = $WriterAud; LEDGER_ENVIRONMENT = 'prod' }
+$CollectorPins = [ordered]@{ AZURE_CLIENT_ID = $CollectorClient; STUDIO_FAL_COLLECTOR_CLIENT_ID = $CollectorClient; STUDIO_FAL_VAULT_NAME = $Vault
+    STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME = 'team-fal-billing-read'; STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = '486156ca458c4e939d60b6c36820c641'
+    STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME = 'team-fal-requests-read'; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = '51c9a916a0894fb68400eab8512734d0' }
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p11o-log-$Stamp.txt"; $Rp = Join-Path (Get-Location) "r184-p11o-receipt-$Stamp.json"
 $receipt = [ordered]@{ step = 'p11o-verify'; utc = $Stamp; commit = $Commit; readOnly = $true }
@@ -26,6 +37,126 @@ function Az-Json([string[]]$A, [switch]$AllowFail) {
     $t = ($out | Out-String).Trim(); if (-not $t) { return $null }; return ($t | ConvertFrom-Json)
 }
 function Failed($r) { return ($null -ne $r -and $r.PSObject.Properties.Name -contains 'failed') }
+function Copy-Deep($o) { if ($null -eq $o) { return $null }; return ($o | ConvertTo-Json -Depth 40 | ConvertFrom-Json) }
+function Snap($o) { return ($o | ConvertTo-Json -Depth 40 -Compress) }
+function EnvMap($list) { $m = [ordered]@{}; foreach ($e in @($list | Where-Object { $_ })) { $m[$e.name] = $e }; return $m }
+function EnvVal($map, $n) { if ($map.Contains($n) -and $map[$n].PSObject.Properties['value']) { return [string]$map[$n].value }; return $null }
+function JobPath($job) { return "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/jobs/$job" }
+function Get-Job($job) { return (Az-Json @('rest', '--method', 'get', '--url', "https://management.azure.com$(JobPath $job)?api-version=2024-03-01")) }
+function JobProblem($j, $images, $client, $identityName, $pins, [string]$trigger, [string]$command) {
+    $c = @($j.properties.template.containers)
+    if ($c.Count -ne 1) { return 'containers' }
+    if ($images -cnotcontains [string]$c[0].image) { return "image $($c[0].image)" }
+    $cfg = $j.properties.configuration
+    if ([string]$cfg.triggerType -cne $trigger) { return "trigger $($cfg.triggerType)" }
+    if ($trigger -ceq 'Schedule') {
+        $cron = $(if ($cfg.PSObject.Properties['scheduleTriggerConfig'] -and $cfg.scheduleTriggerConfig) { [string]$cfg.scheduleTriggerConfig.cronExpression } else { '' })
+        if ($cron -cne '* * * * *') { return "schedule '$cron'" }
+    }
+    if ($command -and (@($c[0].command) -join ' ') -cne $command) { return 'command' }
+    if ([string]$j.identity.type -cne 'UserAssigned') { return 'identity type' }
+    $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
+    if ($ids.Count -ne 1 -or $ids[0].ToLowerInvariant() -ne "$IdBase/$identityName".ToLowerInvariant() -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $client) { return 'identity' }
+    $m = EnvMap $c[0].env
+    if (@($c[0].env | Where-Object { $_ }).Count -ne $m.Count) { return 'duplicate settings' }
+    foreach ($set in @($LedgerPins, $pins)) { foreach ($n in $set.Keys) { if ((EnvVal $m $n) -cne $set[$n]) { return "setting $n" } } }
+    if ($m.Contains('LEDGER_ATTEST_CHALLENGE')) { return 'LEDGER_ATTEST_CHALLENGE is set' }
+    return $null
+}
+function AzArray([string[]]$A) {
+    # the CLI output must be a genuine JSON array ("[]" is valid); null, blank or malformed output throws, it never means "none"
+    if ($A -notcontains '--subscription') { $A = @($A + @('--subscription', $SubId)) }
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try { $out = & az @A --output json --only-show-errors 2>$errFile; $code = $LASTEXITCODE
+          $err = Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue }
+    finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { throw "az $($A[0..3] -join ' ') failed: $err" }
+    $t = ($out | Out-String).Trim()
+    if (-not $t.StartsWith('[')) { throw "az $($A[0..3] -join ' ') did not return a JSON array" }
+    $arr = ConvertFrom-Json -InputObject $t -NoEnumerate
+    if ($arr -isnot [System.Array]) { throw 'the list is not an array' }
+    return ,$arr
+}
+function Executions($job) {
+    # every row needs a name, a known status and a start time; anything else throws
+    $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status,start:properties.startTime}')
+    foreach ($x in $l) {
+        if ($null -eq $x -or -not $x.PSObject.Properties['name'] -or -not $x.name -or -not $x.PSObject.Properties['status'] -or [string]$x.status -notin @('Running', 'Processing', 'Unknown', 'Succeeded', 'Failed', 'Stopped', 'Degraded')) { throw "malformed execution list for $job" }
+        if (-not $x.PSObject.Properties['start'] -or -not $x.start) { if ([string]$x.status -in $Terminal) { throw "malformed execution list for $job" } }
+    }
+    return @($l)
+}
+function Exec-Container($job, $exName) {
+    # the execution's OWN container (image and command), not the job's
+    $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template.containers[0].{image:image,command:command}') -AllowFail
+    if ((Failed $x) -or $null -eq $x -or -not $x.PSObject.Properties['image'] -or -not $x.image) { return $null }
+    return $x
+}
+function IsInt($v) { return ($v -is [int] -or $v -is [long]) }
+function Collector-Evidence([string]$text) {
+    # one finished run's log -> @{ kind = none | halted | skipped | incomplete | clean; why; epoch; generation; claim }
+    $ln = @($text -split "`n" | Where-Object { $_ -match '\{.*"job": "collector".*\}' }) | Select-Object -Last 1
+    if (-not $ln) { return @{ kind = 'none'; why = 'no report line' } }
+    $rep = $null; try { $rep = ($ln -replace '^[^{]*', '').Trim() | ConvertFrom-Json } catch { $rep = $null }
+    if (-not $rep) { return @{ kind = 'none'; why = 'unreadable report line' } }
+    if (@('halted', 'refused' | Where-Object { $rep.PSObject.Properties[$_] }).Count) { return @{ kind = 'halted'; why = 'the run halted or was refused' } }
+    if ($rep.PSObject.Properties['skipped']) { return @{ kind = 'skipped'; why = 'another run held the claim' } }
+    if (-not (IsInt (Prop $rep 'recorded')) -or -not (IsInt (Prop $rep 'rows')) -or $rep.rows -lt 4 -or $rep.recorded -ne $rep.rows) { return @{ kind = 'incomplete'; why = 'not every row was recorded' } }
+    $ev = [System.Collections.Generic.List[object]]::new()
+    foreach ($l in ($text -split "`n")) { if ($l -match '(\{"event":"r184\.collector_tick".*\})\s*$') { try { $ev.Add(($Matches[1] | ConvertFrom-Json)) } catch { return @{ kind = 'incomplete'; why = 'unreadable diagnostic line' } } } }
+    $byStage = @{}
+    foreach ($stage in @('observation', 'reconciliation', 'completed_tick')) {
+        $m = @($ev | Where-Object { (Prop $_ 'stage') -ceq $stage })
+        if ($m.Count -ne 1) { return @{ kind = 'incomplete'; why = "$($m.Count) $stage lines" } }
+        $byStage[$stage] = $m[0]
+    }
+    $ob = $byStage['observation']; $rc = $byStage['reconciliation']; $tk = $byStage['completed_tick']
+    foreach ($e in @($ob, $rc, $tk)) {
+        foreach ($n in @('epoch', 'generation', 'claim')) { if (-not (IsInt (Prop $e $n)) -or (Prop $e $n) -lt 1 -or (Prop $e $n) -ne (Prop $tk $n)) { return @{ kind = 'incomplete'; why = "$n missing or not the same in all three lines" } } }
+        if ((Prop $e 'account_fp') -cne $LedgerPins['LEDGER_ACCOUNT_FP'] -or (Prop $e 'environment') -cne 'prod') { return @{ kind = 'incomplete'; why = 'another account or environment' } }
+    }
+    $yes = { param($v) $v -is [bool] -and $v }
+    if (-not (& $yes (Prop $ob 'observation_ok')) -or -not (& $yes (Prop $tk 'tick_committed')) -or -not (& $yes (Prop $tk 'tags_read'))) { return @{ kind = 'incomplete'; why = 'observation, tags or final tick not good' } }
+    if ((Prop $rc 'read_status') -cne 'read' -or -not (IsInt (Prop $rc 'requests')) -or -not (IsInt (Prop $rc 'bills')) -or $rc.requests -ne 0 -or $rc.bills -ne 0) { return @{ kind = 'incomplete'; why = "reconciliation $(Prop $rc 'read_status') with $(Prop $rc 'requests') requests and $(Prop $rc 'bills') bills" } }
+    return @{ kind = 'clean'; why = ''; epoch = [long]$tk.epoch; generation = [long]$tk.generation; claim = [long]$tk.claim }
+}
+function Watch-Collector([int]$Need, [int]$Minutes, [string]$WantImage, [int]$WantEpoch) {
+    # Watches forward, because finished runs' logs disappear within minutes. Counts CONSECUTIVE clean scheduled runs that start after
+    # now, on $WantImage and the job's own command. A failed or halted run throws. An incomplete, unreadable or missing one resets the count.
+    $since = (Get-Date).ToUniversalTime(); $tries = @{}; $graded = @{}; $streak = [ordered]@{}; $gens = @{}
+    for ($i = 1; $i -le ($Minutes * 6) -and $streak.Count -lt $Need; $i++) {
+        Start-Sleep -Seconds 10
+        if ($i % 6 -eq 0) { Say "  ... watching the collector ($([int]($i / 6)) min, $($streak.Count) of $Need clean in a row)" }
+        $rows = @(Executions $CollectorJob | Where-Object { $_.status -in $Terminal -and ([datetime]$_.start).ToUniversalTime() -gt $since } | Sort-Object { ([datetime]$_.start).ToUniversalTime() })
+        foreach ($x in $rows) {
+            if ($graded.ContainsKey([string]$x.name)) { continue }
+            $own = Exec-Container $CollectorJob $x.name
+            if ($own -and (@($own.command) -join ' ') -match '^python -c ') { $graded[[string]$x.name] = 1; continue }     # a check or attestation run
+            $v = $(if (-not $own) { @{ kind = 'none'; why = 'its own template could not be read' } } else { Collector-Evidence (Exec-Log $CollectorJob $x.name $CollectorContainer) })
+            if ($v.kind -eq 'none' -and $x.status -ceq 'Succeeded') {
+                $tries[[string]$x.name] = 1 + [int]$tries[[string]$x.name]
+                if ($tries[[string]$x.name] -lt 5) { break }                                       # the log can lag the status; later runs wait their turn
+            }
+            $graded[[string]$x.name] = 1
+            if ($x.status -cne 'Succeeded' -or $v.kind -eq 'halted') { throw "scheduled collector run $($x.name) failed ($($x.status); $($v.why))" }
+            if ($own.image -cne $WantImage) { Say "  $($x.name): on another image, not counted"; continue }
+            if ($v.kind -eq 'skipped') { continue }
+            if ($v.kind -ne 'clean') { Say "  $($x.name): not complete ($($v.why)); starting the count again"; $streak = [ordered]@{}; continue }
+            if ($v.epoch -ne $WantEpoch) { throw "the collector epoch is $($v.epoch), not $WantEpoch" }
+            if ($gens.ContainsKey($v.generation)) { throw "generation $($v.generation) was reported twice" }
+            $gens[$v.generation] = 1
+            $streak[[string]$x.name] = [ordered]@{ epoch = $v.epoch; generation = $v.generation; claim = $v.claim; image = [string]$own.image }
+            Say "  $($x.name): complete cycle, generation $($v.generation), reconciliation read, 0 requests, 0 bills ($($streak.Count) of $Need)"
+            if ($streak.Count -ge $Need) { break }
+        }
+    }
+    if ($streak.Count -lt $Need) { throw "$Need complete collector cycles in a row were not seen in $Minutes minutes" }
+    return $streak
+}
+function Exec-Log($job, $exName, $container) {
+    return (& az containerapp job logs show -g $Rt -n $job --subscription $SubId --execution $exName --container $container --tail 100 --format text --only-show-errors 2>$null | Out-String)
+}
+function Prop($o, $n) { if ($o -and $o.PSObject.Properties[$n]) { return $o.$n }; return $null }
 
 function Events([string]$text) {
     $o = [System.Collections.Generic.List[object]]::new()
@@ -55,8 +186,8 @@ $ok = [ordered]@{}
 $apps = [ordered]@{ writer = 'ca-vr-prod-ledger-writer'; api = 'ca-textvideo-api-v44-pilot'; studio = 'ca-textvideo-studio-v44-pilot' }
 $ev = @{}
 foreach ($k in $apps.Keys) {
-    $rv = Az-Json @('containerapp', 'revision', 'list', '-g', $Rt, '-n', $apps[$k], '--query', '[?properties.trafficWeight>`0`].{name:name,health:properties.healthState,weight:properties.trafficWeight,image:properties.template.containers[0].image}')
-    $live = @($rv | Where-Object { $_ })
+    $rv = AzArray @('containerapp', 'revision', 'list', '-g', $Rt, '-n', $apps[$k], '--query', '[].{name:name,health:properties.healthState,weight:properties.trafficWeight,image:properties.template.containers[0].image}')
+    $live = @($rv | Where-Object { $_ -and $_.weight -gt 0 })
     $ok["$k live"] = ($live.Count -eq 1 -and $live[0].name -ceq $ro.$k.revision -and $live[0].image -ceq $ro.$k.image -and $live[0].health -ceq 'Healthy' -and $live[0].weight -eq 100)
     $ev[$k] = App-Events $apps[$k]
     $ok["$k diagnostics"] = ($ev[$k].Count -gt 0)
@@ -70,27 +201,15 @@ $ok['one request ID in all three logs'] = ($joined.Count -gt 0)
 Say "request IDs found in Studio, API and writer logs: $($joined.Count)"
 $slow = @($ev['writer'] | Where-Object { (P $_ 'event') -ceq 'r184.writer_command' -and $null -ne (P $_ 'elapsed_ms') } | Sort-Object { [int](P $_ 'elapsed_ms') } -Descending | Select-Object -First 1)
 if ($slow.Count) { Say "slowest ledger answer seen: $(P $slow[0] 'command') $(P $slow[0] 'elapsed_ms') ms (the API waits 10000 ms)"; $receipt.slowestMs = [int](P $slow[0] 'elapsed_ms'); $receipt.slowest = P $slow[0] 'command' }
-$ex = @(Az-Json @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', 'job-r184-collector', '--query', '[].{name:name,status:properties.status,start:properties.startTime}') | Where-Object { $_ })
-$recent = @($ex | Where-Object { $_.status -in @('Succeeded', 'Failed', 'Stopped', 'Degraded') } | Sort-Object { ([datetime]$_.start).ToUniversalTime() } -Descending | Select-Object -First 8)
-$runs = [ordered]@{}; $epochs = @()
-$cname = Az-Json @('containerapp', 'job', 'show', '-g', $Rt, '-n', 'job-r184-collector', '--query', 'properties.template.containers[0].name')
-foreach ($e in $recent) {
-    if ($runs.Count -ge 3) { break }
-    $t = (& az containerapp job logs show -g $Rt -n 'job-r184-collector' --subscription $SubId --execution $e.name --container $cname --tail 100 --format text --only-show-errors 2>$null | Out-String)
-    if ($t -notmatch '"job": "collector"' -or $t -match '"skipped"') { continue }                      # a check, a probe, or a run that found another one active
-    $c = Events $t
-    $tick = @($c | Where-Object { (P $_ 'stage') -ceq 'completed_tick' })
-    $rec = @($c | Where-Object { (P $_ 'stage') -ceq 'reconciliation' })
-    $obs = @($c | Where-Object { (P $_ 'stage') -ceq 'observation' })
-    $good = ($e.status -ceq 'Succeeded' -and $t -notmatch '"halted"' -and $tick.Count -eq 1 -and (P $tick[0] 'tags_read') -eq $true -and (P $tick[0] 'tick_committed') -eq $true `
-             -and $rec.Count -eq 1 -and (P $rec[0] 'read_status') -ceq 'read' -and (P $rec[0] 'requests') -eq 0 -and (P $rec[0] 'bills') -eq 0 -and $obs.Count -eq 1 -and (P $obs[0] 'observation_ok') -eq $true)
-    if ($tick.Count -eq 1) { $epochs += [int](P $tick[0] 'epoch') }
-    $runs[$e.name] = $good
-    Say "collector $($e.name): generation $(if ($tick.Count) { P $tick[0] 'generation' } else { '-' }), reconciliation $(if ($rec.Count) { P $rec[0] 'read_status' } else { '-' }), clean and complete=$good"
-}
-$ok['three clean completed collector runs'] = ($runs.Count -eq 3 -and @($runs.Values | Where-Object { -not $_ }).Count -eq 0)
-$ok['collector epoch unchanged'] = ($epochs.Count -eq 3 -and @($epochs | Select-Object -Unique).Count -eq 1 -and $epochs[0] -eq [int]$ro.stateAfter.epoch)
-$receipt.checks = $ok; $receipt.collectorRuns = $runs
+$cj = Get-Job $CollectorJob
+$bad = JobProblem $cj @([string]$ro.collector.image) $CollectorClient 'id-vr-prod-ledger-collector' $CollectorPins 'Schedule' ''
+$ok['collector is the rolled-out workload'] = (-not $bad)
+Say "collector configuration: $(if ($bad) { "NOT as rolled out ($bad)" } else { 'as rolled out' })"
+Say 'watching the next collector runs (3-12 minutes)'
+$runs = [ordered]@{}; $why = $null
+try { $runs = Watch-Collector 3 14 ([string]$ro.collector.image) ([int]$ro.stateAfter.epoch) } catch { $why = $_.Exception.Message; Say "collector: $why" }
+$ok['three complete collector cycles in a row'] = ($null -eq $why -and $runs.Count -eq 3)
+$receipt.checks = $ok; $receipt.collectorRuns = $runs; $receipt.collectorProblem = $why
 $miss = @($ok.Keys | Where-Object { -not $ok[$_] })
 $receipt.result = $(if ($miss.Count) { 'CHECK' } else { 'PASS' })
 $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $Rp -Encoding utf8NoBOM
