@@ -431,8 +431,12 @@ class Ledger:
         return row
 
     def _rows(self, prefix):
-        return [r for r in self.t.query_entities(query_filter=f"PartitionKey eq '{self.pk}'")
-                if r["RowKey"].startswith(prefix)]
+        # The service selects the RowKey range [prefix, next prefix). Without it every call read the whole
+        # partition, which grows with every collector tick. The local check still decides.
+        end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        flt = (f"PartitionKey eq '{self.pk}' and RowKey ge '{prefix.replace(chr(39), chr(39) * 2)}' "
+               f"and RowKey lt '{end.replace(chr(39), chr(39) * 2)}'")
+        return [r for r in self.t.query_entities(query_filter=flt) if r["RowKey"].startswith(prefix)]
 
     def _evidence(self, kind, staged=()):
         """Effective evidence of ``kind``: rows the ledger itself recorded (``ev:<kind>:<key>``), plus,
