@@ -1,6 +1,6 @@
 <#
 R184 P13h - FINISH THE HAPPYWAN INSTALL that P13b left at stage 4 (12-26 18:17Z). Two stages:
-  1 collector (image)   2 adopter (image). Both get the ONE worker image from P13g (source 0305eba: Fal's estimate amounts written as text).
+  1 collector (image)   2 adopter (image). Both get the ONE worker image from P13g (source 021906e: Fal's estimate amounts written as text).
 WHAT CHANGES: those two images. The collector's six price shapes are already set. NOT TOUCHED: writer, API and Studio (they must be exactly what
   P13b installed and proved), the lane, settlement, every key, identity, permission, schedule, setting, the activation, both stops.
   No ledger command that writes, no render, no spend. THIS DOES NOT ENABLE HAPPYWAN (see P13b).
@@ -9,7 +9,8 @@ SAFETY GATE (before the first change, before the adopter, at the end): as P13b r
   The lane must be Manual and idle. WHILE THIS RUNS: do not use Studio.
 TWICE-LISTED RUNS (what stopped P13b): Azure sends long run lists in pages, so a run that starts during the read can push another run onto
   two pages. Such a list is thrown away WHOLE and read again, at most 5 reads. Entries are never merged; a duplicate that stays stops the script.
-PRICES: the last clean collector cycle must report an exact price for all six shapes, each HappyWan one at least $0.10 per second.
+PRICES (rev 2): the last clean collector cycle must report all six shapes with unit, price, amount and spec digest, exactly as the ledger's own
+  rule accepts them; none unpriced; each at least 0.10 USD per second.
 PHASE 1 (read-only): the P13g receipt; P13b's stopped receipt (its rollback commands are carried over); every app and job equals the baselines.
 PHASE 2: each stage re-reads its resource, saves its exact rollback BEFORE the change, changes it, reads it back and proves it.
   The first problem stops the script. A re-run is safe: a stage already done is verified, not redone.
@@ -21,11 +22,12 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'; $ArmApi = '2024-03-01'
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
-$Commit = '0305ebad7874cd09b4925f7774abc0c4a373c838'; $Short = '0305eba'
+$Commit = '021906ec23f85a953596131e1bafcca27b44318f'; $Short = '021906e'
 $P13bName = 'r184-p13b-receipt-20261226T180531Z.json'; $P13bSha = 'ff2809caef206b61d8407abbd1e9049acc81e33de0f762dc793142681cda51e4'
 $Repos = [ordered]@{ worker = 'v43/1e5950bf27ef/worker' }
 $ShapesOld = '{"wan26-720p-10s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"10","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":10},"wan26-720p-15s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"15","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":15},"wan26-720p-5s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"5","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":5}}'
 $ShapesNew = '{"happywan-720p-10s":{"allowed":{"aspect_ratio":"string","audio":"boolean","duration":{"max":10,"min":10,"type":"integer"},"enable_safety_checker":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":10,"resolution":"720p"},"endpoint":"alibaba/happy-wan/text-to-video","unit":"second","units":10},"happywan-720p-15s":{"allowed":{"aspect_ratio":"string","audio":"boolean","duration":{"max":15,"min":15,"type":"integer"},"enable_safety_checker":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":15,"resolution":"720p"},"endpoint":"alibaba/happy-wan/text-to-video","unit":"second","units":15},"happywan-720p-5s":{"allowed":{"aspect_ratio":"string","audio":"boolean","duration":{"max":5,"min":5,"type":"integer"},"enable_safety_checker":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":5,"resolution":"720p"},"endpoint":"alibaba/happy-wan/text-to-video","unit":"second","units":5},"wan26-720p-10s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"10","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":10},"wan26-720p-15s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"15","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":15},"wan26-720p-5s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"5","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":5}}'
+$ShapeDigests = [ordered]@{ 'happywan-720p-10s' = 'a47d07b29c3ea35e6eb9720f2b9c442e173175a765cdfad5fda42481213e175e'; 'happywan-720p-15s' = 'a7d49be5e515b67880dbf3e22e6204fa9e6115fbf2740b511c1cafb78b5d4263'; 'happywan-720p-5s' = 'adc8826689d4d553839c09068a5af776ed31d3e5f9dd27be9d2ab3d1d5467885'; 'wan26-720p-10s' = '9e0aa9260789a502bbd32241a7ad3b78d870f2d26a63344544975cabd864c629'; 'wan26-720p-15s' = 'ec98aee0287371580fea8bad6698342b41e78ab85f2d46664a8488c8c1c8cd85'; 'wan26-720p-5s' = 'e2ecc8c7b2f7e9b9a35df371cadbe4eb2be54025883d6237922d61435d6c63bb' }
 $ShapeNames = @('happywan-720p-10s', 'happywan-720p-15s', 'happywan-720p-5s', 'wan26-720p-10s', 'wan26-720p-15s', 'wan26-720p-5s')
 $Targets = [ordered]@{
     writer = @{ kind = 'app'; name = 'ca-vr-prod-ledger-writer'; image = 'writer'; command = ''; shapes = $true; shapesDone = $false; new = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/ledger-writer@sha256:a3cfcdec62250e75735e2ec8df314f24160b4a68560b75fc829b77ae0198416a'
@@ -508,13 +510,17 @@ function Change($k) {
     Say "$($d.name): change requested"
 }
 function Price-Problem($prices) {
-    # exactly the six shapes; each [unit price text, whole nano-USD]; HappyWan at least its 720p list price
+    # exactly the six shapes; each [unit, unit price text, whole nano-USD, spec digest]: the row the ledger's own rule accepted for that
+    # exact shape. HappyWan at least its 720p list price. Decimals are compared as decimals only (PowerShell 7.7 compares "-lt 0.10" as double).
     if ($prices -isnot [System.Management.Automation.PSCustomObject] -or (@($prices.PSObject.Properties.Name | Sort-Object -CaseSensitive) -join ',') -cne (@($ShapeNames | Sort-Object -CaseSensitive) -join ',')) { return 'not exactly the six shapes are priced' }
+    $inv = [cultureinfo]::InvariantCulture; $floor = [decimal]::Parse('0.10', $inv)
     foreach ($n in $ShapeNames) {
         $v = $prices.$n; $sec = [long]([regex]::Match($n, '-(\d+)s$').Groups[1].Value)
-        if ($v -isnot [System.Array] -or $v.Count -ne 2 -or $v[0] -isnot [string] -or $v[0] -cnotmatch '^\d{1,4}(\.\d{1,9})?$' -or -not (IsInt $v[1])) { return "$n has no exact price" }
-        if ([decimal]::Parse($v[0], [cultureinfo]::InvariantCulture) -lt 0.10 -or $v[1] -lt 100000000 * $sec) { return "$n is priced below 0.10 USD per second ($($v[0]), $($v[1]))" }
+        if ($v -isnot [System.Array] -or $v.Count -ne 4 -or $v[0] -isnot [string] -or $v[1] -isnot [string] -or $v[1] -cnotmatch '^\d{1,4}(\.\d{1,9})?$' -or -not (IsInt $v[2]) -or $v[3] -isnot [string]) { return "$n has no exact price" }
+        if ($v[0] -cne 'second' -or $v[3] -cne $ShapeDigests[$n]) { return "$n is priced for another unit or shape ($($v[0]), $($v[3]))" }
+        if ([decimal]::Compare([decimal]::Parse($v[1], $inv), $floor) -lt 0 -or [long]$v[2] -lt [long]100000000 * $sec) { return "$n is priced below 0.10 USD per second ($($v[1]), $($v[2]))" }
     }
+    if ($script:Unpriced.Count) { return "unpriced: $($script:Unpriced -join ', ')" }
     return $null
 }
 

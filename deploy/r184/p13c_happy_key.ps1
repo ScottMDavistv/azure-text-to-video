@@ -6,7 +6,8 @@ other secret stay as they are.
 This is the approved p11k6_three_keys.ps1 with one target instead of three, plus two checks: the value is not the Wan 2.6 render key,
 and the expiry is at most 31 days away. Same window: this PC's IP only, Scott's own sign-in, Officer role for the window only.
 Check (on this PC, value in memory only, only True/False printed): exactly one new version, enabled, current, expiry set, looks like a
-Fal key, not one of Scott's personal keys, not the Wan 2.6 render key. A wrong version is switched off and Scott tries again, or types STOP.
+Fal key, not one of Scott's personal keys, not the Wan 2.6 render key the lane is
+pinned to (rev 2, H4: that exact version, compared by key and by key ID). A wrong version is switched off and Scott tries again, or types STOP.
 The window ALWAYS closes afterwards: IP rule removed, vault private, Officer role removed, lock unchanged, read back.
 No workload gets access here (the lane is granted in P13d). No Fal call, no render, no spend.
 Receipt r184-p13c-receipt-<utc>.json (+ .sha256), log r184-p13c-log-<utc>.txt.
@@ -24,7 +25,7 @@ $OwnerOid = 'd707e5a8-c225-40f3-a3c2-978ab90114b7'; $OwnerUpn = 'scott@smdlcc.co
 $SecretApi = '2023-07-01'
 $Targets = @(
     [ordered]@{ n = 1; name = 'teams-fal-happy-render'; team = $true; what = 'the HappyWan render key ("teams-fal-happy-render" in Fal)'; expect = $null; expectEnabled = $null; word = 'HAPPY-RENDER' })
-$WanName = 'team-fal-render'                                    # must stay as it is, and must not be pasted here
+$WanName = 'team-fal-render'; $WanVersion = '5875841b00db4efbbea20e6e1b63aa1f'      # rev 2 (H4): the exact version the lane is pinned to; it must stay as it is, and must not be pasted here
 $PersonalNames = @('fal-render', 'fal-billing-read', 'fal-requests-read')
 $Stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssZ')
 $Log = Join-Path (Get-Location) "r184-p13c-log-$Stamp.txt"
@@ -122,14 +123,22 @@ function SecretCheck($name, $version) {
         -or [string]$r.id -cne "https://$Vault.vault.azure.net/secrets/$name/$version") { $r = $null; throw "unexpected answer for $name $($version.Substring(0,8))" }
     $t = $r.value; $r = $null
     $fmt = ($t -cmatch '^[!-9;-~]+:[!-9;-~]+$' -and $t.Length -le 512 -and -not $t.StartsWith('https:'))
-    $h = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($t))); $t = $null
-    return @{ digest = $h; looksLikeKey = $fmt }
+    $h = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($t)))
+    $kid = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes(($t -split ':', 2)[0]))); $t = $null    # the key ID's fingerprint
+    return @{ digest = $h; keyId = $kid; looksLikeKey = $fmt }
 }
 function SetDisabled($name, $version) {
     # review H1 (rev 2): a wrong copy is disabled at once (a disabled version cannot be read by anyone, the collector included)
     Az-Json @('keyvault', 'secret', 'set-attributes', '--vault-name', $Vault, '--name', $name, '--version', $version, '--enabled', 'false', '--query', 'attributes.enabled') | Out-Null
 }
 
+function LanePin {
+    # the lane's two render-key settings, read now (names and version only)
+    $e = AzArray @('containerapp', 'job', 'show', '-g', 'rg-textvideo-r4-window', '-n', 'job-r184-lane-long', '--query', 'properties.template.containers[0].env[].{name:name,value:value}')
+    $e = @($e | Where-Object { [string]$_.name -like 'STUDIO_FAL_RENDER_SECRET_*' }); $n = @($e | Where-Object { $_.name -ceq 'STUDIO_FAL_RENDER_SECRET_NAME' }); $v = @($e | Where-Object { $_.name -ceq 'STUDIO_FAL_RENDER_SECRET_VERSION' })
+    if ($e.Count -ne 2 -or $n.Count -ne 1 -or $v.Count -ne 1) { throw 'the lane render-key settings are not exactly one name and one version' }
+    return "$($n[0].value)@$($v[0].value)"
+}
 function VersionsOrNone($name) {
     # a secret that does not exist yet (team-fal-render) has no versions; the management plane says whether it exists
     if (-not (SecretMeta $name)) { return ,@() }
@@ -138,7 +147,7 @@ function VersionsOrNone($name) {
 function PersonalDigests {
     # digests (in memory only) of the CURRENT versions of Scott's personal secrets, to refuse a personal key in a team secret
     $d = @()
-    foreach ($pn in $PersonalNames) { $m = SecretMeta $pn; if ($m -and $m.enabled -eq $true) { $d += (SecretCheck $pn $m.version).digest } }
+    foreach ($pn in $PersonalNames) { $m = SecretMeta $pn; if ($m -and $m.enabled -eq $true) { $c = SecretCheck $pn $m.version; $d += $c.digest; $d += $c.keyId } }
     return ,$d
 }
 
@@ -187,7 +196,9 @@ if ($locks0.Count -gt 1) { Stop-Here "unexpected locks on $Rg ($($locks0.Count))
 if ($locks0.Count -eq 1 -and (Lower $locks0[0].id) -ne (Lower "/subscriptions/$SubId/resourceGroups/$Rg/providers/Microsoft.Authorization/locks/$($locks0[0].name)")) {
     Stop-Here "the lock on $Rg is not a resource-group-level lock" }
 $wan0 = SecretMeta $WanName
-if (-not $wan0 -or $wan0.enabled -ne $true) { Stop-Here "$WanName is not there or not enabled" }
+if (-not $wan0 -or $wan0.enabled -ne $true -or $wan0.version -cne $WanVersion) { Stop-Here "$WanName is not at the lane's exact version $($WanVersion.Substring(0,8)), enabled" }
+if ((LanePin) -cne "$WanName@$WanVersion") { Stop-Here "the lane is not pinned to $WanName version $($WanVersion.Substring(0,8))" }
+Say "${WanName}: exactly the lane's pinned version $WanVersion"
 $receipt.before = [ordered]@{ vault = $s0; current = $before; wan = $wan0.version; locks = $locks0 }
 } catch { Stop-Here "phase 1 could not complete: $($_.Exception.Message)" }
 if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
@@ -269,9 +280,13 @@ try {
             $metaOk = ($nv.enabled -and $nv.created -ge $stepStart -and $latest.version -ceq $nv.version -and $null -ne $nv.expires -and $nv.expires -gt $now.AddDays(1) -and $nv.expires -le $now.AddDays(31))
             $chk = SecretCheck $t.name $nv.version
             $personal = $false
-            if ($t.team) { $pd = PersonalDigests; $personal = ($pd -contains $chk.digest); $pd = $null }
-            $isWan = ((SecretCheck $WanName $wan0.version).digest -ceq $chk.digest)
-            $chk.digest = $null
+            if ($t.team) { $pd = PersonalDigests; $personal = ($pd -contains $chk.digest -or $pd -contains $chk.keyId); $pd = $null }
+            # rev 2 (H4): against the lane's EXACT pinned version: neither the same key nor the same key ID, and that version still in place
+            $wm = SecretMeta $WanName
+            if (-not $wm -or $wm.version -cne $WanVersion -or $wm.enabled -ne $true -or (LanePin) -cne "$WanName@$WanVersion") { throw "$WanName or the lane's pin changed during the window; the new version was not accepted" }
+            $wk = SecretCheck $WanName $WanVersion
+            $isWan = ($wk.digest -ceq $chk.digest -or $wk.keyId -ceq $chk.keyId); $wk = $null
+            $chk.digest = $null; $chk.keyId = $null
             if ($personal) {
                 $receipt.personalKeyInTeamSecret += $t.name
                 $null = Save-Receipt "IN_PROGRESS (key $($t.n) personal key in team secret recorded)"
@@ -376,7 +391,7 @@ if ($closed -and $officerGone -and $lockOk) {
               Say "$($t.name): current version $(if ($m) { $m.version } else { 'unreadable' }) = checked version: $ok1"; if (-not $ok1) { $currentOk = $false } }
         catch { Say "ERROR reading $($t.name): $($_.Exception.Message)"; $currentOk = $false }
     }
-    try { $wm = SecretMeta $WanName; $wk = ($wm -and $wm.version -ceq $wan0.version -and $wm.enabled -eq $true); Say "$WanName unchanged: $wk"; if (-not $wk) { $currentOk = $false } } catch { $currentOk = $false }
+    try { $wm = SecretMeta $WanName; $wk = ($wm -and $wm.version -ceq $WanVersion -and $wm.enabled -eq $true); Say "$WanName unchanged: $wk"; if (-not $wk) { $currentOk = $false } } catch { $currentOk = $false }
 } else { $currentOk = $false }
 $script:KvTok = $null
 $receipt.checked = $checkedAll; $receipt.currentIsChecked = $currentOk; $receipt.error = $errorText

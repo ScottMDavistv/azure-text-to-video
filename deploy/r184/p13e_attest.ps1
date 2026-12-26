@@ -7,6 +7,8 @@ Use: Studio > Ledger setup > "Activation check" > Preview > Confirm, copy the ch
 The same script serves the "reverify" check before Resume.
 RUN 1: one lane execution that calls ONLY the render attestation (reads the pinned key into memory for its key ID fingerprint; no Fal call).
 RUN 2: one collector execution that calls ONLY the key-policy attestation (Fal's key list through the team billing read key).
+REV 2 (WorkSpace H5, H6): both jobs must equal the approved P11n baseline in full, apart from the named P13d / P13h changes; each run's own
+template must be exactly what was asked for; a lane run counts as over only with proof; both ledger stops set before and after.
 Nothing on either job is changed (start-time overrides only). Run 2 is skipped if run 1 did not attest.
 Receipt r184-p13e-receipt-<utc>.json (+ .sha256), log r184-p13e-log-<utc>.txt.
 #>
@@ -31,6 +33,13 @@ $LanePins = [ordered]@{
     LEDGER_DEPLOYMENT_IMAGE_DIGEST = $LaneDigest
     LEDGER_WRITER_URL = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'
     LEDGER_WRITER_AUDIENCE = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'; LEDGER_ENVIRONMENT = 'prod' }
+$SettleJob = 'job-r184-settlement'; $SettleImage = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/worker@sha256:ca8ed7b55e76583a07a94c0105d5ca7398296d5b4670f78186bc480d58d9b39c'
+$SettleClient = '950483f7-b61d-411c-96a9-4a57c4a293b2'; $Account = 'fal-e4485d481c5bbf538b79d0fa'
+$BaseFiles = [ordered]@{ 'r184-p11n-baseline-f5a1888.json' = 'ce710aa920f5e50d8ab36c1b86cd1654f9c6099259056db9bfdc9d5540441776'
+    'r184-p11q-baseline-settlement.json' = '88f32f336f942a21868326630b45ba071e971432f5037410c4b3eb9d08065dee' }
+$ShapesOld = '{"wan26-720p-10s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"10","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":10},"wan26-720p-15s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"15","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":15},"wan26-720p-5s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"5","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":5}}'
+$ShapesNew = '{"happywan-720p-10s":{"allowed":{"aspect_ratio":"string","audio":"boolean","duration":{"max":10,"min":10,"type":"integer"},"enable_safety_checker":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":10,"resolution":"720p"},"endpoint":"alibaba/happy-wan/text-to-video","unit":"second","units":10},"happywan-720p-15s":{"allowed":{"aspect_ratio":"string","audio":"boolean","duration":{"max":15,"min":15,"type":"integer"},"enable_safety_checker":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":15,"resolution":"720p"},"endpoint":"alibaba/happy-wan/text-to-video","unit":"second","units":15},"happywan-720p-5s":{"allowed":{"aspect_ratio":"string","audio":"boolean","duration":{"max":5,"min":5,"type":"integer"},"enable_safety_checker":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":5,"resolution":"720p"},"endpoint":"alibaba/happy-wan/text-to-video","unit":"second","units":5},"wan26-720p-10s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"10","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":10},"wan26-720p-15s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"15","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":15},"wan26-720p-5s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"5","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":5}}'
+$OldSecret = 'team-fal-render'; $OldVersion = '5875841b00db4efbbea20e6e1b63aa1f'
 $OtherJobs = @('job-r184-collector', 'job-r184-settlement', 'job-r184-adopter')
 $Setting = 'STUDIO_FAL_RENDER_SECRET_VERSION'; $NameSetting = 'STUDIO_FAL_RENDER_SECRET_NAME'; $MaxDays = 31; $ArmApi = '2024-03-01'
 $Terminal = @('Succeeded', 'Failed', 'Stopped', 'Degraded')
@@ -112,13 +121,206 @@ function RolesFor($principal) {
     return @($all | Where-Object { VaultRelated $_.scope })
 }
 function OfficerCount { return @(Az-Json @('role', 'assignment', 'list', '--scope', $VaultId, '--assignee', $OwnerOid, '--role', 'Key Vault Secrets Officer', '--query', '[].id') | Where-Object { $_ }).Count }
-function InFlight($job) {
-    # review H (P11d8): an unreadable or malformed execution list throws - it is never treated as "no executions"
-    $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status}')
-    foreach ($x in $l) { if ($null -eq $x -or -not $x.PSObject.Properties['status'] -or -not $x.status -or -not $x.name) { throw 'malformed execution list' } }
-    $busy = [System.Collections.Generic.List[object]]::new()
-    foreach ($x in $l) { if ([string]$x.status -notin $Terminal) { $busy.Add($x) } }
-    return $busy.ToArray()
+# ---- approved evidence helpers, copied unchanged from p13h_finish.ps1 (which has them from P11n rev 5 / P12b); only the ledger check throws here
+$StepName = 'p13e'
+function Rest([string]$Method, [string]$Path, $Body) {
+    $a = @('rest', '--method', $Method, '--url', "https://management.azure.com$Path`?api-version=$ArmApi")
+    if ($null -eq $Body) { return (Az-Json $a) }
+    $bf = [System.IO.Path]::GetTempFileName()
+    try { $Body | ConvertTo-Json -Depth 30 | Set-Content -LiteralPath $bf -Encoding utf8NoBOM
+          return (Az-Json ($a + @('--body', "@$bf"))) }
+    finally { Remove-Item $bf -ErrorAction SilentlyContinue }
+}
+function Copy-Deep($o) { if ($null -eq $o) { return $null }; return ($o | ConvertTo-Json -Depth 40 | ConvertFrom-Json) }
+function Snap($o) { return ($o | ConvertTo-Json -Depth 40 -Compress) }
+function JobPath($job) { return "/subscriptions/$SubId/resourceGroups/$Rt/providers/Microsoft.App/jobs/$job" }
+function Get-Job($job) { return (Rest 'get' (JobPath $job) $null) }
+function Executions-Once($job) {
+    # every row needs a name, a known status and a start time; anything else throws
+    $l = AzArray @('containerapp', 'job', 'execution', 'list', '-g', $Rt, '-n', $job, '--query', '[].{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}')
+    $names = @{}
+    foreach ($x in $l) {
+        if ($null -eq $x -or -not $x.PSObject.Properties['name'] -or -not $x.name -or -not $x.PSObject.Properties['status'] -or [string]$x.status -notin @('Running', 'Processing', 'Unknown', 'Succeeded', 'Failed', 'Stopped', 'Degraded')) { throw "malformed execution list for $job" }
+        if ($names.ContainsKey([string]$x.name)) { throw [System.Data.DuplicateNameException]::new("execution $($x.name) is listed twice for $job") }; $names[[string]$x.name] = 1
+        if (-not $x.PSObject.Properties['start'] -or -not $x.start) { if ([string]$x.status -in $Terminal) { throw "malformed execution list for $job" } }
+    }
+    return @($l)
+}
+function Executions($job) {
+    # a list with a run in it twice was read across a page change: thrown away whole and read again, never merged or repaired
+    for ($n = 1; ; $n++) {
+        try { return @(Executions-Once $job) }
+        catch [System.Data.DuplicateNameException] {
+            if ($n -ge 5) { throw "$($_.Exception.Message) in $n reads in a row" }
+            Say "  $($_.Exception.Message); that list is discarded and read again ($n)"
+            Start-Sleep -Seconds 5
+        }
+    }
+}
+function When($v) { if ($null -eq $v -or "$v" -eq '') { return $null }; try { return ([datetime]$v).ToUniversalTime() } catch { return $null } }
+function Settled($x) {
+    # positively finished: Succeeded, Failed or Stopped WITH a valid end time. Degraded, Unknown, Running, Processing or no end time is not.
+    if ([string]$x.status -notin @('Succeeded', 'Failed', 'Stopped')) { return $false }
+    $s = When $x.start; $e = When (Prop $x 'end')
+    return ($null -ne $s -and $null -ne $e -and $e -ge $s)
+}
+function Fail-Limit($job) {
+    # minutes after which this job's run can no longer be alive: twice its own time limit (all tries), at least 15
+    $c = (Get-Job $job).properties.configuration; $t = Prop $c 'replicaTimeout'; $n = Prop $c 'replicaRetryLimit'
+    if (-not (IsInt $t) -or -not (IsInt $n) -or $t -lt 1 -or $n -lt 0) { throw "the time limit of $job cannot be read" }
+    return [Math]::Max(15, [Math]::Ceiling(2 * $t * ($n + 1) / 60))
+}
+function Ended-Failure($job, $x, $limit) {
+    # Azure never gives a Failed run an end time (12-24: all 12 Failed runs of the four jobs, back to 12-19). Such a run counts as ended only
+    # with proof: exactly Failed with no end time, started longer ago than the job's limit, the same on an exact read, and no replica left.
+    if ([string]$x.status -cne 'Failed' -or $null -eq (When $x.start) -or "$(Prop $x 'end')" -ne '') { return $false }
+    if ((When $x.start) -gt (Get-Date).ToUniversalTime().AddMinutes(-1 * $limit)) { return $false }
+    $y = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', [string]$x.name, '--query', '{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}')
+    if ([string](Prop $y 'name') -cne [string]$x.name -or [string](Prop $y 'status') -cne 'Failed' -or "$(Prop $y 'end')" -ne '' -or (When (Prop $y 'start')) -ne (When $x.start)) { return $false }
+    return ((AzArray @('containerapp', 'job', 'replica', 'list', '-g', $Rt, '-n', $job, '--execution', [string]$x.name)).Count -eq 0)
+}
+function Open-Runs($job) {
+    # every run that is not proven to have ended
+    $open = @(Executions $job | Where-Object { -not (Settled $_) })
+    if (-not $open.Count) { return @() }
+    $limit = Fail-Limit $job
+    return @($open | Where-Object { -not (Ended-Failure $job $_ $limit) })
+}
+function Exec-Template($job, $exName) {
+    # the execution's OWN template, whole (not the job's); $null while it cannot be read
+    $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template') -AllowFail
+    if ((Failed $x) -or $null -eq $x -or @(Prop $x 'containers' | Where-Object { $_ }).Count -eq 0) { return $null }
+    return $x
+}
+function TemplateKey($t) {
+    # exact workload: every container and init container (name, image, command, args, every setting, mounts) and every volume
+    $out = @()
+    foreach ($set in @('initContainers', 'containers')) { foreach ($c in @(Prop $t $set | Where-Object { $_ })) {
+        $envs = @(Prop $c 'env' | Where-Object { $_ } | ForEach-Object { "$($_.name)=$(Prop $_ 'value')|$(Prop $_ 'secretRef')" } | Sort-Object -CaseSensitive)
+        $out += (@($set, [string](Prop $c 'name'), [string](Prop $c 'image'), (@(Prop $c 'command' | Where-Object { $null -ne $_ }) -join "`t"), (@(Prop $c 'args' | Where-Object { $null -ne $_ }) -join "`t"),
+            ($envs -join "`n"), (@(Prop $c 'volumeMounts' | Where-Object { $_ } | ForEach-Object { Snap $_ }) -join "`n")) -join "`n--`n") } }
+    $out += (@(Prop $t 'volumes' | Where-Object { $_ } | ForEach-Object { Snap $_ }) -join "`n")
+    return ($out -join "`n==`n")
+}
+function IsInt($v) { return ($v -is [int] -or $v -is [long]) }
+function Exec-Log($job, $exName, $container) {
+    # empty unless the read itself succeeded
+    $t = (& az containerapp job logs show -g $Rt -n $job --subscription $SubId --execution $exName --container $container --tail 100 --format text --only-show-errors 2>$null | Out-String)
+    if ($LASTEXITCODE -ne 0) { return '' }
+    return $t
+}
+function Run-Check($job, $container, [string[]]$command, $marker) {
+    # one execution with a command override (own image, identity and settings); the job itself is not changed
+    $envList = @($container.env | Where-Object { $_ } | ForEach-Object { $e = [ordered]@{ name = $_.name }
+                 foreach ($p in @('value', 'secretRef')) { if ($_.PSObject.Properties[$p]) { $e[$p] = $_.PSObject.Properties[$p].Value } }; $e })
+    $body = @{ containers = @([ordered]@{ name = $container.name; image = $container.image; command = $command
+                                          resources = [ordered]@{ cpu = 0.5; memory = '1Gi' }; env = $envList }) }
+    $bf = [System.IO.Path]::GetTempFileName()
+    try { $body | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $bf -Encoding utf8NoBOM
+          $ex = Az-Json @('rest', '--method', 'post', '--url', "https://management.azure.com$(JobPath $job)/start?api-version=$ArmApi", '--body', "@$bf") }
+    finally { Remove-Item $bf -ErrorAction SilentlyContinue }
+    $exName = [string]$ex.name; if (-not $exName) { throw "$job start returned no execution name" }
+    $status = $null
+    for ($i = 1; $i -le 30; $i++) {
+        Start-Sleep -Seconds 10
+        $sx = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.status') -AllowFail
+        if (-not (Failed $sx)) { $status = [string]$sx; if ($status -in $Terminal) { break } }
+    }
+    $line = $null
+    for ($i = 1; $i -le 6 -and -not $line; $i++) {
+        $line = @((Exec-Log $job $exName $container.name) -split "`n" | Where-Object { $_ -match "$marker\s+\{" }) | Select-Object -Last 1
+        if (-not $line) { Start-Sleep -Seconds 10 }
+    }
+    $obj = $null
+    if ($line -and $line -match "$marker\s+(\{.*\})\s*$") { try { $obj = $Matches[1] | ConvertFrom-Json } catch { $obj = $null } }
+    return [ordered]@{ execution = $exName; status = $status; line = $(if ($line) { $line.Trim() }); report = $obj }
+}
+function Prop($o, $n) { if ($o -and $o.PSObject.Properties[$n]) { return $o.$n }; return $null }
+function Bound($r, $jobWord, $client) {
+    # evidence only if the run succeeded and its own line names this execution, job and identity
+    $p = $r.report
+    return ($r.status -ceq 'Succeeded' -and $p -and (Prop $p 'pass') -is [bool] -and (Prop $p 'pass') -and (Prop $p 'job') -ceq $jobWord `
+            -and (Prop $p 'execution') -ceq $r.execution -and (Prop $p 'clientId') -ceq $client)
+}
+
+function NonTrigger($j) {
+    $c = Copy-Deep $j.properties.configuration
+    foreach ($n in @('triggerType', 'manualTriggerConfig', 'scheduleTriggerConfig')) { $c.PSObject.Properties.Remove($n) }
+    return (Snap @($j.properties.template, $c, $j.identity))
+}
+function Every5($j) {
+    $c = $j.properties.configuration; $s = Prop $c 'scheduleTriggerConfig'
+    return ($c.triggerType -ceq 'Schedule' -and $s -and $s.cronExpression -ceq '*/5 * * * *' -and [int]$s.parallelism -eq 1 -and [int]$s.replicaCompletionCount -eq 1)
+}
+function Settle-Problem($j) {
+    if ([string]$j.properties.template.containers[0].image -cne $SettleImage -or -not (Every5 $j) -or (NonTrigger $j) -cne [string]$BaseSettle.nonTrigger) { return 'the settlement job is not the approved workload' }
+    return $null
+}
+function Ledger-State($why) {
+    # read-only, as settlement: no plan in progress, nothing held, unmatched or in conflict
+    $sj = Get-Job $SettleJob; $b = Settle-Problem $sj; if ($b) { throw $b }
+    $r = Run-Check $SettleJob $sj.properties.template.containers[0] @('python', '-c', $StateProg, 'ledger-state') 'R184P13E'; $p = $r.report
+    Say "ledger ($why) $($r.execution) status=$($r.status): $(if ($p) { $p | ConvertTo-Json -Compress } else { 'no report line' })"
+    if (-not (Bound $r 'ledger-state' $SettleClient) -or (Prop $p 'account') -cne $Account) { throw "the ledger could not be read ($why)" }
+    if ((Prop $p 'plan') -cne 'none') { throw "a plan is in progress ($(Prop $p 'plan')); nothing is changed now" }
+    foreach ($n in @('admissionStopped', 'dispatchStopped')) { if ((Prop $p $n) -isnot [bool] -or -not $p.$n) { throw "the ledger is not stopped (${why}: $n is not true). Scott presses 'Stop the ledger' in Studio > Ledger setup first; this script never changes a stop" } }
+    if ((Prop $p 'baselineSet') -isnot [bool] -or -not $p.baselineSet) { throw 'the baseline is not set' }
+    if ([string](Prop $p 'exposureNano') -cne '0' -or [string](Prop $p 'unmatchedNano') -cne '0') { throw "money is held or unmatched (held $(Prop $p 'exposureNano'), unmatched $(Prop $p 'unmatchedNano'))" }
+    foreach ($n in @('openBillAnomalies', 'openConflicts')) { if (-not (IsInt (Prop $p $n)) -or $p.$n -ne 0) { throw "$n is $(Prop $p $n)" } }
+    foreach ($n in @('stopVersion', 'collectorEpoch')) { if (-not (IsInt (Prop $p $n))) { throw "$n is unreadable" } }
+    return [ordered]@{ execution = $r.execution; stopVersion = [int]$p.stopVersion; epoch = [int]$p.collectorEpoch; activation = [string]$p.activation; admissionStopped = $p.admissionStopped; dispatchStopped = $p.dispatchStopped; postedNano = [string]$p.postedNano }
+}
+function Same-State($a, $b) { foreach ($n in @('stopVersion', 'epoch', 'activation', 'admissionStopped', 'dispatchStopped', 'postedNano')) { if ($a[$n] -cne $b[$n]) { return $n } }; return $null }
+$head = @'
+import base64, json, os, sys
+out = {"job": sys.argv[1], "execution": os.environ.get("CONTAINER_APP_JOB_EXECUTION_NAME", ""), "clientId": os.environ.get("AZURE_CLIENT_ID", "")}
+try:
+    from ledger_identity import LedgerSettings, connect, managed_identity_credential, require_managed_identity_backend
+    require_managed_identity_backend(os.environ)
+    s = LedgerSettings(os.environ)
+    tok = managed_identity_credential(s.client_id, os.environ).get_token(s.audience + "/.default").token
+    out["roles"] = json.loads(base64.urlsafe_b64decode(tok.split(".")[1] + "==")).get("roles")
+    client = connect(os.environ)
+    out["writer"] = "protocol and inventory ok"
+
+'@
+$tail = @'
+
+    out["pass"] = True
+except Exception as exc:
+    out["pass"], out["error"] = False, type(exc).__name__[:40]
+print("R184P13E " + json.dumps(out, sort_keys=True))
+sys.exit(0 if out["pass"] else 1)
+'@
+$StateProg = $head.Replace("    client = connect(os.environ)`n", "    import ledger_client, time`n    ledger_client.REQUEST_TIMEOUT_SECONDS = 60.0`n    client = connect(os.environ)`n") + @'
+    def read(kind):
+        # read-only; waits longer than usual and tries up to 5 times
+        for n in range(5):
+            o = client.read(kind)
+            if o.kind == "committed":
+                return o.result
+            time.sleep(3)
+        raise RuntimeError("read")
+    a, act, fence = read("account"), read("activation"), read("fence")
+    out["plan"] = "none" if fence is None else str(fence.get("approvalId"))
+    out["account"] = client.account
+    out["activation"] = "none" if act is None else str(act.get("state")) + " " + str(act.get("vaultVersion"))
+    for k in ("admissionStopped", "dispatchStopped", "baselineSet", "collectorEpoch", "stopVersion", "exposureNano", "unmatchedNano", "postedNano",
+              "openBillAnomalies", "openConflicts"):
+        out[k] = a[k]
+'@ + $tail
+function InFlight($job) { return @(Open-Runs $job) }          # every run that is not PROVEN to have ended (status alone proves nothing)
+# ---- end of the copied helpers
+function Same-Workload($j, $want, $swap) {
+    # rev 2 (H6): the COMPLETE template, configuration and identity equal the approved P11n baseline once exactly the named, separately
+    # checked settings are turned back to their old values: no extra setting, init container, mount, volume, argument or resource can hide
+    $t = Copy-Deep $j.properties.template; $c = Copy-Deep $j.properties.configuration
+    $t.containers[0].image = 'x'; $t.PSObject.Properties.Remove('revisionSuffix')
+    foreach ($n in $swap.Keys) {
+        $e = @($t.containers[0].env | Where-Object { $_ -and $_.name -ceq $n })
+        if ($e.Count -ne 1 -or [string](Prop $e[0] 'value') -cne $swap[$n][0]) { return $false }
+        $e[0].value = $swap[$n][1] }
+    return ((Snap @($t, $c, $j.identity)) -ceq [string]$want)
 }
 function LaneProblem($lj) {
     $c = @($lj.properties.template.containers)
@@ -127,6 +329,7 @@ function LaneProblem($lj) {
     if ((@($c[0].command) -join ' ') -cne 'python ledger_worker_main.py') { return 'command' }
     if ($ids.Count -ne 1 -or (Lower $ids[0]) -ne (Lower $LaneIdentity) -or [string]$lj.identity.userAssignedIdentities.($ids[0]).clientId -ne $LaneClient) { return 'identity' }
     foreach ($n in $LanePins.Keys) { if ((EnvVal $c[0].env $n) -cne $LanePins[$n]) { return "setting $n" } }
+    if (-not (Same-Workload $lj $Baseline.lane @{ LEDGER_DEPLOYMENT_IMAGE_DIGEST = @($LaneDigest, 'x'); $NameSetting = @($Secret, $OldSecret); $Setting = @($RenderVersion, $OldVersion) })) { return 'it is not the P11n baseline with only the two P13d settings changed' }
     return $null
 }
 function LaneSnap($lj, [switch]$WithoutSetting) {
@@ -223,6 +426,7 @@ function CollectorProblem($j) {
     if (@($names | Sort-Object -Unique).Count -ne $names.Count) { return 'duplicate settings' }
     foreach ($n in $CollectorPins.Keys) { if ((EnvVal $c[0].env $n) -cne $CollectorPins[$n]) { return "setting $n" } }
     foreach ($n in @($Setting, $NameSetting, $AttestSetting)) { if (@($c[0].env | Where-Object { $_ -and $_.name -eq $n }).Count) { return "setting $n present" } }
+    if (-not (Same-Workload $j $Baseline.collector @{ LEDGER_SHAPES = @($ShapesNew, $ShapesOld) })) { return 'it is not the P11n baseline with only the P13h image and the six shapes' }
     return $null
 }
 function EnvCopy($c, [hashtable]$add) {
@@ -258,6 +462,12 @@ function Wait-Line($job, $exName, $container, $pattern) {
     return [ordered]@{ status = $status; report = $obj }
 }
 
+function Own-Run($job, $exName, $c, $command, $envList) {
+    # rev 2 (H6): the execution's OWN template is exactly the workload this script asked for
+    $own = Exec-Template $job $exName
+    $want = [pscustomobject]@{ containers = @([pscustomobject]@{ name = $c.name; image = $c.image; command = $command; env = @($envList | ForEach-Object { [pscustomobject]$_ }) }) }
+    return ($null -ne $own -and (TemplateKey $own) -ceq (TemplateKey $want))
+}
 function Typed($w, $job, $exName, $client) {
     # review H (rev 2): the run is evidence only if it SUCCEEDED and its own line names this execution, this
     # challenge and the expected identity; returns the attest word, or a fixed reason
@@ -299,8 +509,12 @@ Say "== P13e attestations for check $ChallengeId (no render, no send). Log: $Log
 try {
 if ($ChallengeId -notmatch '^[0-9a-f]{32}$') { Stop-Here 'the check ID must be the 32-character ID Studio shows' }
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
+foreach ($b in $BaseFiles.Keys) { $bf = Join-Path (Get-Location) $b
+    if (-not (Test-Path -LiteralPath $bf) -or (Get-FileHash -LiteralPath $bf -Algorithm SHA256).Hash.ToLower() -cne $BaseFiles[$b]) { Stop-Here "the approved baseline $b is missing or changed" } }
+$Baseline = Get-Content -LiteralPath (Join-Path (Get-Location) 'r184-p11n-baseline-f5a1888.json') -Raw | ConvertFrom-Json
+$BaseSettle = Get-Content -LiteralPath (Join-Path (Get-Location) 'r184-p11q-baseline-settlement.json') -Raw | ConvertFrom-Json
 $rb = Receipt-Of 'r184-p13h-receipt-*.json' 'p13h-finish'
-if (-not $rb -or [string]$rb[0].commit -cne '0305ebad7874cd09b4925f7774abc0c4a373c838' -or [string]$rb[0].collector.image -cnotmatch '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$' -or [string]$rb[0].collector.image -cne [string]$rb[0].p13g.images.worker) { Stop-Here 'no SHA-checked PASS P13h receipt that proves the collector image' }
+if (-not $rb -or [string]$rb[0].commit -cne '021906ec23f85a953596131e1bafcca27b44318f' -or [string]$rb[0].collector.image -cnotmatch '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$' -or [string]$rb[0].collector.image -cne [string]$rb[0].p13g.images.worker) { Stop-Here 'no SHA-checked PASS P13h receipt that proves the collector image' }
 $CollectorImage = [string]$rb[0].collector.image
 Say "P13h PASS $($rb[1]): collector on $CollectorImage"
 $d8 = Receipt-Of 'r184-p13d-receipt-*.json' 'p13d-happy-grant'
@@ -337,31 +551,40 @@ Say 'PHASE 1 PASS.'
 # ------------------------------------------------------------------ run 1: render attestation (lane, attest mode only)
 $r1 = $null; $r2 = $null; $err = $null
 try {
+    $state0 = Ledger-State 'before the attestations'; $receipt.ledgerBefore = $state0        # both stops set, no plan, nothing held
     $envLane = EnvCopy $lc @{ $AttestSetting = $ChallengeId }
     if (@($envLane | Where-Object { $_.name -eq $AttestSetting -and $_.value -ceq $ChallengeId }).Count -ne 1) { throw 'the attest setting is not in the start request' }
     $lj2 = JobGet $Lane
     if ((LaneSnap $lj2) -cne (LaneSnap $lj) -or (LaneProblem $lj2) -or -not (LaneIdentityOk $lj2)) { throw 'the lane job changed since phase 1' }
     if (@(InFlight $Lane).Count) { throw 'a lane execution is in flight' }
     if (-not (LaneRolesOk $LanePrincipal)) { throw 'the lane''s vault access changed' }
-    $ex1 = Start-Run $Lane $lc @('python', '-c', $LaneProg) $envLane
+    $cmd1 = @('python', '-c', $LaneProg)
+    $ex1 = Start-Run $Lane $lc $cmd1 $envLane
     Say "render attestation: lane execution $ex1 started (attestation function only)"
     $w1 = Wait-Line $Lane $ex1 $lc.name 'R184P11D3'
+    if (-not (Own-Run $Lane $ex1 $lc $cmd1 $envLane)) { throw "lane execution $ex1 did not run exactly the requested workload; its attestation is not accepted (do not record the activation)" }
     $att1 = Typed $w1 'lane-attest' $ex1 $LaneClient
     $r1 = [ordered]@{ execution = $ex1; status = $w1.status; attest = $att1 }
     Say "render attestation: status=$($w1.status) attest=$att1"
     if ($att1 -cne 'attested') { throw "render attestation not recorded ($att1)" }
 
     # -------------------------------------------------------------- run 2: key-policy attestation (collector)
+    for ($i = 1; $i -le 9 -and @(InFlight $Lane).Count; $i++) { Start-Sleep -Seconds 10 }                # run 1 must be proven over
+    if (@(InFlight $Lane).Count) { throw 'the lane run is not proven to have ended' }
+    $lj4 = JobGet $Lane; if ((LaneSnap $lj4) -cne (LaneSnap $lj) -or (LaneProblem $lj4)) { throw 'the lane job changed after run 1' }
     $cj2 = JobGet $Collector
     if ((CollectorProblem $cj2) -or (CollectorSnap $cj2) -cne $snapC) { throw 'the collector job changed (template, schedule/configuration or identity)' }
     if (-not (CollectorRolesOk $CollectorPrincipalId)) { throw 'the collector''s vault access changed' }
-    $ex2 = Start-Run $Collector $cc @('python', '-c', $CollectorProg, $ChallengeId) (EnvCopy $cc @{})
+    $envColl = EnvCopy $cc @{}; $cmd2 = @('python', '-c', $CollectorProg, $ChallengeId)
+    $ex2 = Start-Run $Collector $cc $cmd2 $envColl
     Say "key-policy attestation: collector execution $ex2 started (attestation function only)"
     $w2 = Wait-Line $Collector $ex2 $cc.name 'R184P11D3'
+    if (-not (Own-Run $Collector $ex2 $cc $cmd2 $envColl)) { throw "collector execution $ex2 did not run exactly the requested workload; its attestation is not accepted (do not record the activation)" }
     $att2 = Typed $w2 'collector-attest' $ex2 $CollectorClient
     $r2 = [ordered]@{ execution = $ex2; status = $w2.status; attest = $att2 }
     Say "key-policy attestation: status=$($w2.status) attest=$att2"
     if ($att2 -cne 'attested') { throw "key-policy attestation not recorded ($att2)" }
+    $s1 = Ledger-State 'after the attestations'; $receipt.ledgerAfter = $s1; $n = Same-State $state0 $s1; if ($n) { throw "$n changed during the attestations" }
 } catch { $err = $_.Exception.Message; Say "ERROR: $err" }
 $after = $null
 try { $cj3 = JobGet $Collector

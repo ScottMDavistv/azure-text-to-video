@@ -1,5 +1,5 @@
 <#
-R184 P13g - ONE IMAGE: the worker from 0305eba (happywan-price-fix-0305eba.diff: one file, ledger_evidence_source.py, on top of 65c8657).
+R184 P13g - ONE IMAGE: the worker from 021906e (happywan-price-fix-021906e.diff: one file, ledger_evidence_source.py, on top of 65c8657).
 The approved p13a_images.ps1 with the writer, API and Studio parts removed (their images are already live). Same guards.
 NO app, job, revision, setting, identity or permission change. Nothing runs against the ledger, storage, Key Vault or Fal.
 -CheckOnly runs phase 1 alone.
@@ -25,11 +25,11 @@ $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $Stg = 'acrtextvideo1794671698'; $StgReg = "$Stg.azurecr.io"
 $StgId = "/subscriptions/$SubId/resourceGroups/rg-textvideo-dev/providers/Microsoft.ContainerRegistry/registries/$Stg"
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
-$Commit = '0305ebad7874cd09b4925f7774abc0c4a373c838'
-$Tag = "r184-0305eba-$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss'))-$([guid]::NewGuid().ToString('N').Substring(0, 8))"      # new on every run
+$Commit = '021906ec23f85a953596131e1bafcca27b44318f'
+$Tag = "r184-021906e-$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss'))-$([guid]::NewGuid().ToString('N').Substring(0, 8))"      # new on every run
 $WheelSha = '85907a07f5af16dd47d358b2752999180ab855f88df56bf13221e90252dec1d4'
-$BackTar = 'r184-p13-context-0305eba.tar'; $BackSha = 'ad36ca36b44106f28d12b984013abc64fbe29f76f4d8c4d88309352a85629de4'
-$SmokeName = 'p13g_image_smoke_0305eba.py'; $SmokeSha = '9111dc2a8a6c7e919d13c3dbdc919c0b2b0ae40e21d1d93ffb3b6f03c5914722'
+$BackTar = 'r184-p13-context-021906e.tar'; $BackSha = '8c20ca5e4cdb6835e9c6656b54fab8ea9363e8e8b258086eeb1ec6e23c65010b'
+$SmokeName = 'p13g_image_smoke_021906e.py'; $SmokeSha = '9111dc2a8a6c7e919d13c3dbdc919c0b2b0ae40e21d1d93ffb3b6f03c5914722'
 $Images = [ordered]@{
     worker = @{ ctx = 'back'; file = 'Dockerfile.worker'; repo = 'v43/1e5950bf27ef/worker' }
 }
@@ -99,7 +99,7 @@ foreach ($k in $Images.Keys) {
 $s0 = RegState
 Say "Production registry: public=$($s0.public) bypass=$($s0.bypass) admin=$($s0.admin) anonymous=$($s0.anonymous)"
 if (-not (IsPrivate $s0)) { Stop-Here 'Production registry is not private' }
-Say 'PLAN: build the worker from 0305eba, smoke, push to staging, import into Production. No app changes.'
+Say 'PLAN: build the worker from 021906e, smoke, push to staging, import into Production. No app changes.'
 if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS. Continuing (no pause).'
 Say '== PHASE 2 =='
@@ -107,7 +107,7 @@ Say '== PHASE 2 =='
 # A. contexts
 $ctxs = @{}
 foreach ($c in @(, @('back', $BackTar))) {
-    $dir = Join-Path $PSScriptRoot "build-p13g-$($c[0])-0305eba-$Stamp"
+    $dir = Join-Path $PSScriptRoot "build-p13g-$($c[0])-021906e-$Stamp"
     if (Test-Path -LiteralPath $dir) { Stop-Here "$dir already exists; move it away first" }
     New-Item -ItemType Directory -Path $dir | Out-Null
     tar -xf (Join-Path $PSScriptRoot $c[1]) -C $dir
@@ -125,7 +125,7 @@ $smoke = Join-Path $PSScriptRoot $SmokeName
 $built = [ordered]@{}
 foreach ($k in $Images.Keys) {
     $ctx = $ctxs[$Images[$k].ctx]
-    $local = "r184-${k}:local-0305eba"
+    $local = "r184-${k}:local-021906e"
     Say "== build $k ($($Images[$k].file)) =="
     if ($Images[$k].ctx -eq 'back') {
         docker build --platform linux/amd64 --pull --provenance=false --sbom=false `
