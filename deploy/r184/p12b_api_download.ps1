@@ -1,10 +1,12 @@
 <#
-R184 P12b - STUDIO DOWNLOAD FIX (API only). Source 82bd6d3 on f5a1888: four Python files.
+R184 P12b - STUDIO DOWNLOAD FIX (API only). Source d62ba23 on f5a1888: four Python files.
 Why: P12a's finished video is saved, but the API still looked for a 5.2.2 publication row that R184 never writes, and the
-download setting was off. Now, in R184 mode, the download is proved from the capacity ledger's own records and the stored bytes.
+download setting was off. Now, in R184 mode, the download is proved from the capacity ledger's own records and from the
+adopter's own receipt for the final video, which is kept outside the video folder. Only a video with such a receipt can be downloaded.
+Rev 2 (WorkSpace review 12-26): High 1, independent receipt; High 2, the probe's workload and every answer are proven.
 
-CHANGES: one new API image (the live API image plus exactly these four files) and one new API revision with three added settings
-  (ENABLE_V50_LONG_VIDEO_EXPORT, V50_LONG_VIDEO_CONTAINER, V50_LONG_VIDEO_EXPORT_MAX_BYTES).
+CHANGES: one new API image (the live API image plus exactly these four files) and one new API revision with four added settings
+  (ENABLE_V50_LONG_VIDEO_EXPORT, V50_LONG_VIDEO_CONTAINER, V50_LONG_VIDEO_EXPORT_MAX_BYTES, R184_FINAL_RECEIPTS).
 NOT TOUCHED: the lane, collector, settlement, adopter, writer, Studio, any key, identity, permission, schedule or ledger record.
   The activation and render key stay valid (they are bound to the lane image only). No render, no Fal call, no spend.
 
@@ -21,20 +23,32 @@ $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window';
 $Stg = 'acrtextvideo1794671698'; $StgReg = "$Stg.azurecr.io"
 $StgId = "/subscriptions/$SubId/resourceGroups/rg-textvideo-dev/providers/Microsoft.ContainerRegistry/registries/$Stg"
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
-$Commit = '82bd6d3'; $Repo = 'v43/1e5950bf27ef/api'; $Tag = "r184-$Commit"
+$Commit = 'd62ba23'; $Repo = 'v43/1e5950bf27ef/api'; $Tag = "r184-$Commit"
 $OldDigest = 'sha256:5606dfa109d823316c55654d107cc874fea20b0d9ff23e1d455250da2b0f5673'; $ApiOld = "$ProdReg/$Repo@$OldDigest"
 $ApiApp = 'ca-textvideo-api-v44-pilot'; $ApiOldRev = "$ApiApp--r184-f5a1888"; $ApiNewRev = "$ApiApp--r184-$Commit"
-$CollectorJob = 'job-r184-collector'
+$CollectorJob = 'job-r184-collector'; $CollectorImage = "$ProdReg/v43/1e5950bf27ef/worker@sha256:480793dabb3445a60e1277f8a47dd994eae7dbb1495e7084c3b994ea3306c003"
+# the approved P11n state (its receipt 649cf82a names this hash): the collector's whole template, configuration and identity
+$BaseName = 'r184-p11n-baseline-f5a1888.json'; $BaseSha = 'ce710aa920f5e50d8ab36c1b86cd1654f9c6099259056db9bfdc9d5540441776'
 $Account = 'fal-e4485d481c5bbf538b79d0fa'; $InvDigest = 'ad570deb0db39180ca647172766cb52106989b48b8e1373e32c4e07ed676e408'
 $WriterUrl = 'https://ca-vr-prod-ledger-writer.internal.livelystone-efc4330f.eastus.azurecontainerapps.io'; $WriterAud = 'api://b84822b9-6591-453f-ab57-3732c37f0af0'
 $BlobScope = "/subscriptions/$SubId/resourceGroups/rg-video-render-prod-foundation/providers/Microsoft.Storage/storageAccounts/stvrprod41fbffdc/blobServices/default/containers/long-video-pilot"
-$Added = [ordered]@{ ENABLE_V50_LONG_VIDEO_EXPORT = 'true'; V50_LONG_VIDEO_CONTAINER = 'long-video-pilot'; V50_LONG_VIDEO_EXPORT_MAX_BYTES = '419430400' }
+$Added = [ordered]@{ ENABLE_V50_LONG_VIDEO_EXPORT = 'true'; V50_LONG_VIDEO_CONTAINER = 'long-video-pilot'; V50_LONG_VIDEO_EXPORT_MAX_BYTES = '419430400'
+    # P12a's receipt, copied from the adopter run job-r184-adopter-29971660 (15:40:33Z), never from the current blob
+    R184_FINAL_RECEIPTS = '{"abe00d66-9f74-4402-a09f-736f07fd4e86":{"projectId":"2f5544c3-264e-42d4-8efc-89dd73a22f16","blobKey":"long-videos/2f5544c3-264e-42d4-8efc-89dd73a22f16/abe00d66-9f74-4402-a09f-736f07fd4e86/final.mp4","blobEtag":"\"0x8DF636693F655DC\"","sizeBytes":1330567,"sha256":"f33614ad7b11e1acce065f03ef98b915865eab18508bbfd1a5a2146386569ef2"}}' }
 $Files = [ordered]@{
-    'ledger_studio.py' = 'c366e7ccf3ed309e4a1e81897ea8bc9acc2fc80ea4b30153cca8757dbdf63555'
+    'ledger_studio.py' = '2526d25ef5a7cbaf6e93f2b03b1fd3d89168445d0ed6b8b773f6fe9428a28664'
     'long_video_export_routes.py' = '8db8c99a260264aef6003a00f7c73ff25cd0c31fd968af3a02dfc6215be81020'
-    'long_video_routes.py' = '42308ecdeb9756cbbd2cdf1c6fe67479427200eba2b67044f47d3aa4c47ec87f'
+    'long_video_routes.py' = 'a45bfd0ade675334f09c96c79c7e191d479ffa08a3479917064bcb87eed025ea'
     'main.py' = '1cfd1063cc832ca3c4cd8a6d9b63bca22f751decb77534b5f011e91f0b494942'
 }
+$IdBase = "/subscriptions/$SubId/resourcegroups/$Rt/providers/Microsoft.ManagedIdentity/userAssignedIdentities"
+$CollectorClient = '23e30569-63c4-43d0-8bd7-c5541cace6f1'
+$Vault = 'kv-vr-prod-41fbffdc'
+$LedgerPins = [ordered]@{ LEDGER_ACCOUNT_FP = $Account; LEDGER_INVENTORY_DIGEST = $InvDigest; LEDGER_WRITER_URL = $WriterUrl
+    LEDGER_WRITER_AUDIENCE = $WriterAud; LEDGER_PROTOCOL = '3'; LEDGER_ENVIRONMENT = 'prod' }
+$CollectorPins = [ordered]@{ AZURE_CLIENT_ID = $CollectorClient; STUDIO_FAL_COLLECTOR_CLIENT_ID = $CollectorClient; STUDIO_FAL_VAULT_NAME = $Vault
+    STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME = 'team-fal-billing-read'; STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION = '486156ca458c4e939d60b6c36820c641'
+    STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME = 'team-fal-requests-read'; STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION = '51c9a916a0894fb68400eab8512734d0' }
 $ApiPins = [ordered]@{ REQUIRE_JOB_API_AUTH = 'true'; ALLOW_UNAUTHENTICATED_DEV = 'false'; ENABLE_PAID_FAL_WORKER = 'false'; STUDIO_HOSTED_FAL_ENABLED = 'false'      # P9 receipt, before/after
     ENABLE_ONE_CLIP_INTAKE = 'false'; ENABLE_LOCAL_STUDIO_ONE_CLIP = 'false'; ENABLE_SYNTHETIC_VIDEO_DISPATCH = 'false'; VIDEO_RENDER_PROVIDER = 'disabled'; VIDEO_PROVIDER = 'disabled'
     PROJECT_OIDC_ISSUER = 'https://login.microsoftonline.com/773e9051-c546-4b75-9432-90f4f8242660/v2.0'; PROJECT_OIDC_AUDIENCE = 'a5a09b74-aead-455f-9de7-9b844c8a8465'
@@ -156,6 +170,50 @@ function Run-Check($job, $container, [string[]]$command, $marker) {
 }
 function Prop($o, $n) { if ($o -and $o.PSObject.Properties[$n]) { return $o.$n }; return $null }
 function Has-Client($app, $client) { return ($app.PSObject.Properties['identity'] -and $app.identity -and $app.identity.PSObject.Properties['userAssignedIdentities'] -and @($app.identity.userAssignedIdentities.PSObject.Properties | ForEach-Object { [string](Prop $_.Value 'clientId') }) -ccontains $client) }
+function Mask($o, [string[]]$AlsoEnv = @()) {
+    # template (image, revision suffix and named settings masked), configuration (traffic list removed: checked by Api-State) and identity
+    $t = Copy-Deep $o.properties.template; $c = Copy-Deep $o.properties.configuration
+    $t.containers[0].image = 'x'
+    $t.PSObject.Properties.Remove('revisionSuffix')
+    foreach ($e in @($t.containers[0].env | Where-Object { $_ -and $AlsoEnv -contains $_.name })) { $e.value = 'x' }
+    if ($c.PSObject.Properties['ingress'] -and $c.ingress) { $c.ingress.PSObject.Properties.Remove('traffic') }
+    return (Snap @($t, $c, $o.identity))
+}
+function JobProblem($j, $images, $client, $identityName, $pins, [string]$trigger, [string]$command) {
+    $c = @($j.properties.template.containers)
+    $tp = TemplateProblem $j.properties.template $command; if ($tp) { return $tp }
+    if ($images -cnotcontains [string]$c[0].image) { return "image $($c[0].image)" }
+    $cfg = $j.properties.configuration
+    if ([string]$cfg.triggerType -cne $trigger) { return "trigger $($cfg.triggerType)" }
+    if ($trigger -ceq 'Schedule') {
+        $cron = $(if ($cfg.PSObject.Properties['scheduleTriggerConfig'] -and $cfg.scheduleTriggerConfig) { [string]$cfg.scheduleTriggerConfig.cronExpression } else { '' })
+        if ($cron -cne '* * * * *') { return "schedule '$cron'" }
+    }
+    if ([string]$j.identity.type -cne 'UserAssigned') { return 'identity type' }
+    $ids = @($j.identity.userAssignedIdentities.PSObject.Properties.Name)
+    if ($ids.Count -ne 1 -or $ids[0].ToLowerInvariant() -ne "$IdBase/$identityName".ToLowerInvariant() -or [string]$j.identity.userAssignedIdentities.($ids[0]).clientId -ne $client) { return 'identity' }
+    $m = EnvMap $c[0].env
+    if (@($c[0].env | Where-Object { $_ }).Count -ne $m.Count) { return 'duplicate settings' }
+    foreach ($set in @($LedgerPins, $pins)) { foreach ($n in $set.Keys) { if ((EnvVal $m $n) -cne $set[$n]) { return "setting $n" } } }
+    if ($m.Contains('LEDGER_ATTEST_CHALLENGE')) { return 'LEDGER_ATTEST_CHALLENGE is set' }
+    return $null
+}
+function Exec-Template($job, $exName) {
+    # the execution's OWN template, whole (not the job's); $null while it cannot be read
+    $x = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', $exName, '--query', 'properties.template') -AllowFail
+    if ((Failed $x) -or $null -eq $x -or @(Prop $x 'containers' | Where-Object { $_ }).Count -eq 0) { return $null }
+    return $x
+}
+function TemplateKey($t) {
+    # exact workload: every container and init container (name, image, command, args, every setting, mounts) and every volume
+    $out = @()
+    foreach ($set in @('initContainers', 'containers')) { foreach ($c in @(Prop $t $set | Where-Object { $_ })) {
+        $envs = @(Prop $c 'env' | Where-Object { $_ } | ForEach-Object { "$($_.name)=$(Prop $_ 'value')|$(Prop $_ 'secretRef')" } | Sort-Object -CaseSensitive)
+        $out += (@($set, [string](Prop $c 'name'), [string](Prop $c 'image'), (@(Prop $c 'command' | Where-Object { $null -ne $_ }) -join "`t"), (@(Prop $c 'args' | Where-Object { $null -ne $_ }) -join "`t"),
+            ($envs -join "`n"), (@(Prop $c 'volumeMounts' | Where-Object { $_ } | ForEach-Object { Snap $_ }) -join "`n")) -join "`n--`n") } }
+    $out += (@(Prop $t 'volumes' | Where-Object { $_ } | ForEach-Object { Snap $_ }) -join "`n")
+    return ($out -join "`n==`n")
+}
 function Remote($ref) {
     $o = docker buildx imagetools inspect $ref 2>$null
     if ($LASTEXITCODE -ne 0) { return $null }
@@ -218,6 +276,8 @@ sys.path.insert(0, "/app")
 import main
 out["export_route"] = any(p.endswith("/long-video/quotes/{quote_id}/export") for p in main.app.openapi()["paths"])
 import ledger_studio, long_video_hosted
+q, p = "abe00d66-9f74-4402-a09f-736f07fd4e86", "2f5544c3-264e-42d4-8efc-89dd73a22f16"
+out["p12a_receipt"] = ledger_studio.final_receipt(os.environ, p, q)["sha256"] == "f33614ad7b11e1acce065f03ef98b915865eab18508bbfd1a5a2146386569ef2"
 out["r184_proof"] = callable(ledger_studio.verified_final)
 out["target"] = long_video_hosted.export_settings() == ("https://stvrprod41fbffdc.blob.core.windows.net/long-video-pilot", 419430400)
 out["no_ledger_engine"] = not os.path.exists("/app/fal_capacity_ledger.py")
@@ -236,7 +296,7 @@ function Api-State($a, [string]$new) {
     return 'unexpected traffic'
 }
 function Plain($o) {
-    # everything except image, revision name, traffic and the three added settings; settings compared by name
+    # everything except image, revision name, traffic and the added settings; settings compared by name
     $t = Copy-Deep $o.properties.template; $c = Copy-Deep $o.properties.configuration
     $t.containers[0].image = 'x'; $t.PSObject.Properties.Remove('revisionSuffix'); $c.ingress.PSObject.Properties.Remove('traffic')
     $t.containers[0].env = @($t.containers[0].env | Where-Object { $_ -and @($Added.Keys) -cnotcontains [string]$_.name })
@@ -244,6 +304,41 @@ function Plain($o) {
 }
 function Added-Ok($o) { $e = @($o.properties.template.containers[0].env); foreach ($n in $Added.Keys) { $r = @($e | Where-Object { $_.name -ceq $n }); if ($r.Count -ne 1 -or [string](Prop $r[0] 'value') -cne $Added[$n]) { return $false } }; return $true }
 function Added-None($o) { return (@($o.properties.template.containers[0].env | Where-Object { @($Added.Keys) -ccontains [string]$_.name }).Count -eq 0) }
+
+function Collector-Problem($j) {
+    # the exact approved P11n workload: pinned image, start command, schedule, identity, settings and complete template
+    $b = JobProblem $j @($CollectorImage) $CollectorClient 'id-vr-prod-ledger-collector' $CollectorPins 'Schedule' 'python ledger_jobs_main.py collector'
+    if ($b) { return $b }
+    if ((Mask $j) -cne [string]$Baseline.collector) { return 'it differs from the approved P11n baseline in more than its image' }
+    return $null
+}
+function Typed($o, $n) { $v = Prop $o $n; if ($null -eq $v) { return 'null' }; return (ConvertTo-Json -InputObject $v -Compress -Depth 5) }
+function Probe-Problem($p, $exName, $target) {
+    # every answer, with its exact JSON type and value; the report's own verdict alone proves nothing
+    if ($null -eq $p) { return 'no report' }
+    $denied = '[401,"identity_required",true]'
+    $want = [ordered]@{ job = '"probe"'; execution = (ConvertTo-Json $exName); target = (ConvertTo-Json $target); health = '200'; setup_preview = $denied; setup_status = $denied; setup_stop = $denied
+        quote_preview = $denied; export = '[401,"identity_required"]'; job_create = '[503,"studio_intake_paused"]'; writer = '[200,true,true,true]'; pass = 'true' }
+    if ((@($p.PSObject.Properties.Name | Sort-Object -CaseSensitive) -join ',') -cne (@($want.Keys | Sort-Object -CaseSensitive) -join ',')) { return 'its list of answers is not the expected one' }
+    foreach ($n in $want.Keys) { if ((Typed $p $n) -cne $want[$n]) { return "answer $n is $(Typed $p $n)" } }
+    return $null
+}
+function Staged-Problem([string]$wantState) {
+    # everything about the new API revision, read again now
+    $x = Get-App $ApiApp
+    if ((Api-State $x $ApiNew) -cne $wantState) { return "state $(Api-State $x $ApiNew)" }
+    $t = TemplateProblem $x.properties.template; if ($t) { return "template: $t" }
+    if ((Plain $x) -cne (Plain $api)) { return 'something other than the image and the four settings changed' }
+    if (-not (Added-Ok $x)) { return 'the four download settings are not exact' }
+    $e = EnvMap $x.properties.template.containers[0].env
+    foreach ($n in $ApiPins.Keys) { if ((EnvVal $e $n) -cne $ApiPins[$n]) { return "setting $n" } }
+    foreach ($n in $ApiForbidden) { if ($e.Contains($n)) { return "setting $n is present" } }
+    if (-not (Has-Client $x $ApiPins.AZURE_CLIENT_ID)) { return 'identity' }
+    $v = Az-Json @('containerapp', 'revision', 'show', '-g', $Rt, '-n', $ApiApp, '--revision', $ApiNewRev, '--query', '{health:properties.healthState,provisioning:properties.provisioningState,active:properties.active,template:properties.template}')
+    if ((Prop $v 'health') -cne 'Healthy' -or (Prop $v 'provisioning') -cne 'Provisioned' -or (Prop $v 'active') -isnot [bool] -or -not $v.active) { return 'the revision is not healthy and active' }
+    if ((TemplateKey $v.template) -cne (TemplateKey $x.properties.template)) { return "the revision's own image or settings are not the app's" }
+    return $null
+}
 
 try {
 Say "== P12b PHASE 1 (read-only). Log: $Log =="
@@ -276,6 +371,11 @@ $prin = @($api.identity.userAssignedIdentities.PSObject.Properties | Where-Objec
 $ra = @(Az-Json @('role', 'assignment', 'list', '--scope', $BlobScope, '--query', '[].{role:roleDefinitionName,principal:principalId,scope:scope}') | Where-Object { $_ -and $_.principal -ceq $prin[0] -and $_.role -ceq 'Storage Blob Data Reader' -and $_.scope -ieq $BlobScope })
 if ($prin.Count -ne 1 -or $ra.Count -ne 1) { Stop-Here 'the API does not have its read access to the video folder' }
 Say 'the API already has read-only access to the video folder'
+$bf = Join-Path (Get-Location) $BaseName
+if (-not (Test-Path -LiteralPath $bf) -or (Get-FileHash -LiteralPath $bf -Algorithm SHA256).Hash.ToLower() -cne $BaseSha) { Stop-Here "the approved P11n baseline is missing or changed ($BaseName)" }
+$Baseline = Get-Content -LiteralPath $bf -Raw | ConvertFrom-Json
+$cp = Collector-Problem (Get-Job $CollectorJob); if ($cp) { Stop-Here "the collector, whose image runs the probe, is not the approved workload ($cp)" }
+Say 'the probe workload is the approved P11n collector image, identity, configuration and template'
 if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS. Continuing (no key, no spend). About 5-10 minutes.'
 
@@ -333,27 +433,32 @@ if ($state -eq 'old') {
     Say "requested $ApiNewRev at 0% (traffic stays on $ApiOldRev)"
 }
 $st = Wait-Revision $ApiApp $ApiNewRev
-$a2 = Get-App $ApiApp
-$want = $(if ($state -eq 'new') { 'new' } else { 'staged' }); $only = ((Plain $a2) -ceq (Plain $api) -and (Added-Ok $a2))
-Say "$ApiNewRev health=$(if ($st) { $st.health } else { 'unknown' }); state=$(Api-State $a2 $ApiNew); only the image and three settings changed=$only"
-if (-not $st -or $st.health -cne 'Healthy' -or (Api-State $a2 $ApiNew) -cne $want -or -not $only) { Stop-Here 'the new API revision is not as expected (not promoted)' }
+$want = $(if ($state -eq 'new') { 'new' } else { 'staged' }); $sp = Staged-Problem $want
+Say "$ApiNewRev health=$(if ($st) { $st.health } else { 'unknown' }); check: $(if ($sp) { $sp } else { 'only the image and four settings changed' })"
+if (-not $st -or $sp) { Stop-Here 'the new API revision is not as expected (not promoted)' }
 if ([string]$st.fqdn -notmatch "^$([regex]::Escape($ApiNewRev))\.") { Stop-Here 'the new revision has no address of its own' }
 $base = "https://$($st.fqdn)"
-$cc = Copy-Deep (Get-Job $CollectorJob).properties.template.containers[0]; $cc.env = @()              # the probe gets no settings at all
-$pr = Run-Check $CollectorJob $cc @('python', '-c', $Probe, $base, $WriterUrl, $InvDigest) 'R184P12B'
+$cp = Collector-Problem (Get-Job $CollectorJob); if ($cp) { Stop-Here "the collector is not the approved workload ($cp); not promoted" }
+$cmd = @('python', '-c', $Probe, $base, $WriterUrl, $InvDigest)
+$cc = [pscustomobject]@{ name = 'r184'; image = $CollectorImage; env = @() }                          # the pinned image; the probe gets no settings at all
+$pr = Run-Check $CollectorJob $cc $cmd 'R184P12B'
 $pp = $pr.report
 Say "probe $($pr.execution) status=$($pr.status): $(if ($pp) { $pp | ConvertTo-Json -Compress } else { 'no report line' })"
-$receipt.probe = [ordered]@{ execution = $pr.execution; status = $pr.status; line = $pr.line }
-if ($pr.status -cne 'Succeeded' -or -not $pp -or (Prop $pp 'pass') -isnot [bool] -or -not $pp.pass -or (Prop $pp 'execution') -cne $pr.execution -or (Prop $pp 'target') -cne $base) { Stop-Here 'the new revision did not pass the probe (not promoted)' }
+$receipt.probe = [ordered]@{ execution = $pr.execution; status = $pr.status; line = $pr.line; image = $CollectorImage }
+if ($pr.status -cne 'Succeeded') { Stop-Here 'the probe run did not succeed (not promoted)' }
+$own = Exec-Template $CollectorJob $pr.execution
+$wantRun = [pscustomobject]@{ containers = @([pscustomobject]@{ name = 'r184'; image = $CollectorImage; command = $cmd; env = @() }) }
+if (-not $own -or (TemplateKey $own) -cne (TemplateKey $wantRun)) { Stop-Here "the probe run's own image, command or settings are not exactly what was asked for (not promoted)" }
+$prob = Probe-Problem $pp $pr.execution $base; if ($prob) { Stop-Here "the probe did not prove the new revision: $prob (not promoted)" }
+$cp = Collector-Problem (Get-Job $CollectorJob); if ($cp) { Stop-Here "the collector changed during the probe ($cp); not promoted" }
+Say 'probe proven: exact image, command and no settings; all twelve answers exact'
 if ($state -ne 'new') {
-    $ap = Get-App $ApiApp
-    if ((Api-State $ap $ApiNew) -cne 'staged' -or (Plain $ap) -cne (Plain $api)) { Stop-Here 'the API changed during the probe; not promoting' }
     $rb = "az containerapp ingress traffic set -g $Rt -n $ApiApp --subscription $SubId --revision-weight $ApiOldRev=100 $ApiNewRev=0"
     $receipt.rollback += $rb; $null = Save-Receipt 'IN_PROGRESS'; Say "ROLLBACK (do not run unless told): $rb"
+    $sp = Staged-Problem 'staged'; if ($sp) { Stop-Here "right before the switch: $sp; not promoted" }
     $null = Az-Json @('containerapp', 'ingress', 'traffic', 'set', '-g', $Rt, '-n', $ApiApp, '--revision-weight', "$ApiNewRev=100", "$ApiOldRev=0")
 }
-$a3 = Get-App $ApiApp
-if ((Api-State $a3 $ApiNew) -cne 'new' -or (Plain $a3) -cne (Plain $api) -or -not (Added-Ok $a3)) { Stop-Here "read-back after the switch differs ($(Api-State $a3 $ApiNew))" }
+$sp = Staged-Problem 'new'; if ($sp) { Stop-Here "read-back after the switch: $sp" }
 $receipt.api = [ordered]@{ revision = $ApiNewRev; image = $ApiNew; traffic = 100 }
 $rs = Save-Receipt 'PASS'
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
