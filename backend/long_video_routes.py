@@ -614,8 +614,9 @@ def r184_export_receipt(container, project_id, quote_id, authorization, *, max_b
     def run():
         quote = _r184_quote(project_id, authorization, quote_id)
         try:
+            final = ledger_studio.final_receipt(os.environ, project_id, quote_id)
             client, _ = _r184_deps()
-            receipt = ledger_studio.verified_final(client, container, quote, max_bytes=max_bytes)
+            receipt = ledger_studio.verified_final(client, container, quote, final, max_bytes=max_bytes)
         except LedgerConfigError:
             raise _problem(503, "ledger_unavailable") from None
         except ledger_studio.StudioHeld as error:

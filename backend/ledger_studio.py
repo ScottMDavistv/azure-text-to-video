@@ -137,16 +137,52 @@ def cancel(client, quote_id, *, attempts=5):
 
 # ---------------------------------------------------------------- owner download (12-26, P12a finding)
 FINAL_STATES = ("complete", "reconciled")
+FINAL_RECEIPTS_ENV = "R184_FINAL_RECEIPTS"
+_RECEIPT_KEYS = {"projectId", "blobKey", "blobEtag", "sizeBytes", "sha256"}
 _READ_CHUNK = 2 * 1024 * 1024
 
 
-def verified_final(client, container, quote, *, max_bytes):
-    """The delivery receipt for an R184 final.mp4, or StudioHeld. Read-only: no publication row exists
-    in R184 mode, so the proof is the ledger's own records plus the stored bytes:
+def final_receipt(env, project_id, quote_id):
+    """The adopter's own assembly receipt for this quote, held OUTSIDE the video container in the API's
+    deployed settings: {quote ID: {projectId, blobKey, blobEtag, sizeBytes, sha256}}. It is copied from
+    the adopter run's report (which it prints after hashing the stored bytes), never from the current
+    blob, and changes only with an approved deployment. No receipt means not downloadable."""
+    import json
+    import re
+
+    def pairs(items):
+        if len({k for k, _ in items}) != len(items):
+            raise ValueError("duplicate")
+        return dict(items)
+    raw = env.get(FINAL_RECEIPTS_ENV)
+    if raw is None:
+        raise StudioHeld("export_unavailable")
+    try:
+        table = json.loads(raw, object_pairs_hook=pairs)
+    except (ValueError, TypeError):
+        raise StudioHeld("export_receipts_invalid") from None
+    if type(table) is not dict:
+        raise StudioHeld("export_receipts_invalid")
+    if quote_id not in table:
+        raise StudioHeld("export_unavailable")
+    r = table[quote_id]
+    if (type(r) is not dict or set(r) != _RECEIPT_KEYS or type(r["sizeBytes"]) is not int or r["sizeBytes"] <= 0
+            or type(r["sha256"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", r["sha256"])
+            or type(r["blobEtag"]) is not str or not re.fullmatch(r'"[!#-~]{1,100}"', r["blobEtag"])
+            or r["projectId"] != project_id
+            or r["blobKey"] != f"long-videos/{project_id}/{quote_id}/final.mp4"):
+        raise StudioHeld("export_receipts_invalid")
+    return r
+
+
+def verified_final(client, container, quote, receipt, *, max_bytes):
+    """The delivery receipt for an R184 final.mp4, or StudioHeld. Read-only. The proof is:
     - the approval is this quote's (project and quote digest) and closed as complete or reconciled;
     - every shot of the quote has the ledger's archive record, under this plan's own path;
-    - the final's stored bytes, all read under the one ETag that delivery then pins, hash to the
-      digest the adopter wrote with them. Only the adopter identity writes there, create-only.
+    - ``receipt`` (``final_receipt``: the adopter's own, kept outside the container) names the exact
+      version, size and digest. The stored blob must BE that version, and all its bytes, read under
+      that ETag, must hash to that digest. Nothing the blob says about itself is trusted, so a
+      replaced final is refused even when its own metadata agrees with its new bytes.
     The caller has already proved the project owner (``_r184_quote``)."""
     import hashlib
 
@@ -173,16 +209,18 @@ def verified_final(client, container, quote, *, max_bytes):
         shot = record("archive", {"item_key": item})
         if shot.get("item") != item or shot.get("blobKey") != f"{root}shots/{position:03d}/{shot.get('bindId')}.mp4":
             raise StudioHeld("export_publication_unverified")
-    blob = container.get_blob_client(root + "final.mp4")
+    if receipt["blobKey"] != root + "final.mp4":
+        raise StudioHeld("export_publication_unverified")
+    size, etag, digest = receipt["sizeBytes"], receipt["blobEtag"], receipt["sha256"]
+    if size > max_bytes:
+        raise StudioHeld("export_exceeds_delivery_cap")
+    blob = container.get_blob_client(receipt["blobKey"])
     try:
         props = blob.get_blob_properties()
     except ResourceNotFoundError:
         raise StudioHeld("export_unavailable") from None
-    size, etag, digest = props.get("size"), props.get("etag"), (props.get("metadata") or {}).get("sha256")
-    if type(size) is not int or size <= 0 or type(etag) is not str or not etag or type(digest) is not str:
+    if props.get("etag") != etag or props.get("size") != size:
         raise StudioHeld("export_publication_unverified")
-    if size > max_bytes:
-        raise StudioHeld("export_exceeds_delivery_cap")
     seen, offset = hashlib.sha256(), 0
     try:
         while offset < size:
@@ -200,4 +238,4 @@ def verified_final(client, container, quote, *, max_bytes):
     return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
 
 
-__all__ = ["StudioHeld", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+__all__ = ["StudioHeld", "final_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
