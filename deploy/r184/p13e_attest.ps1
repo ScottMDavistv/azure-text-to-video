@@ -1,6 +1,6 @@
 <#
 R184 P13e - ATTESTATIONS for one Studio activation check ID, for the HappyWan key. The approved p11d3_attest.ps1 with new evidence only:
-the lane is pinned to teams-fal-happy-render (P13d receipt), its image is the unchanged one, the collector image comes from the P13b
+the lane is pinned to teams-fal-happy-render (P13d receipt), its image is the unchanged one, the collector image comes from the P13h
 receipt, and the lane's vault access is exactly the two P13d grants. The two runs and what they may do are unchanged. No render, no send.
 Use: Studio > Ledger setup > "Activation check" > Preview > Confirm, copy the check ID, then within 15 minutes:
   pwsh -ExecutionPolicy Bypass -File .\p13e_attest.ps1 -ChallengeId <check ID>
@@ -299,10 +299,10 @@ Say "== P13e attestations for check $ChallengeId (no render, no send). Log: $Log
 try {
 if ($ChallengeId -notmatch '^[0-9a-f]{32}$') { Stop-Here 'the check ID must be the 32-character ID Studio shows' }
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
-$rb = Receipt-Of 'r184-p13b-receipt-*.json' 'p13b-rollout'
-if (-not $rb -or [string]$rb[0].commit -cne '65c865767b47ac4c0110a48d6df7706b201f22b2' -or [string]$rb[0].collector.image -cnotmatch '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$' -or [string]$rb[0].collector.image -cne [string]$rb[0].p13a.images.worker) { Stop-Here 'no SHA-checked PASS P13b receipt that proves the collector image' }
+$rb = Receipt-Of 'r184-p13h-receipt-*.json' 'p13h-finish'
+if (-not $rb -or [string]$rb[0].commit -cne '0305ebad7874cd09b4925f7774abc0c4a373c838' -or [string]$rb[0].collector.image -cnotmatch '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$' -or [string]$rb[0].collector.image -cne [string]$rb[0].p13g.images.worker) { Stop-Here 'no SHA-checked PASS P13h receipt that proves the collector image' }
 $CollectorImage = [string]$rb[0].collector.image
-Say "P13b PASS $($rb[1]): collector on $CollectorImage"
+Say "P13h PASS $($rb[1]): collector on $CollectorImage"
 $d8 = Receipt-Of 'r184-p13d-receipt-*.json' 'p13d-happy-grant'
 $k9 = Receipt-Of 'r184-p11k9-receipt-*.json' 'p11k9-isolation-check'
 if (-not $d8) { Stop-Here 'no SHA-checked PASS P13d receipt' }
@@ -310,7 +310,7 @@ if (-not $k9) { Stop-Here 'no SHA-checked PASS P11k9 receipt' }
 $RenderVersion = [string]$d8[0].before.secretVersion
 $GrantName = ([string]$d8[0].plannedGrant.id -split '/')[-1]
 if ($RenderVersion -notmatch '^[0-9a-f]{32}$' -or $GrantName -notmatch '^[0-9a-f-]{36}$') { Stop-Here 'the P13d receipt lacks the pinned version or the grant' }
-$receipt.evidence = [ordered]@{ p13b = $rb[1]; p13bSha = $rb[2]; laneImage = $LaneImage; collectorImage = $CollectorImage; p13d = $d8[1]; p13dSha = $d8[2]; p11k9 = $k9[1]; p11k9Sha = $k9[2] }
+$receipt.evidence = [ordered]@{ p13h = $rb[1]; p13hSha = $rb[2]; laneImage = $LaneImage; collectorImage = $CollectorImage; p13d = $d8[1]; p13dSha = $d8[2]; p11k9 = $k9[1]; p11k9Sha = $k9[2] }
 Say "P13d PASS $($d8[1]) ($Secret $($RenderVersion.Substring(0,8)), grant $GrantName); P11k9 PASS $($k9[1])"
 $lj = JobGet $Lane
 $bad = LaneProblem $lj
@@ -325,7 +325,7 @@ if (@(InFlight $Lane).Count) { Stop-Here 'a lane execution is in flight' }
 Say "lane: approved workload, pinned to $Secret, exactly the two P13d grants, idle"
 $cj = JobGet $Collector
 $bad = CollectorProblem $cj
-if ($bad) { Stop-Here "the collector job is not the P13b workload with the P11k8 settings ($bad)" }
+if ($bad) { Stop-Here "the collector job is not the P13h workload with the P11k8 settings ($bad)" }
 $cc = $cj.properties.template.containers[0]
 $CollectorPrincipalId = CollectorPrincipal $cj
 if (-not (CollectorRolesOk $CollectorPrincipalId)) { Stop-Here 'the collector''s vault access is not exactly its two team grants' }
