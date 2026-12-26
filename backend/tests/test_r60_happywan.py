@@ -343,3 +343,65 @@ def test_h1_the_floor_is_the_quotes_own_rate():
     from long_video_plan import _MODEL_TERMS
     assert les.TIERED_LIST[FAL_HAPPYWAN_ENDPOINT]["720p"] == Decimal(_MODEL_TERMS[HAPPYWAN][2]) / 100
     assert les._tier_price(st.pilot_shapes()["wan26-720p-5s"]) is None                      # Wan 2.6 pricing is untouched
+
+
+# ------------------------------------------------------------------ Fal's real answer (P13f, 12-26 18:26Z)
+def _live_item(i, total, sub):
+    return {"index": i, "endpoint_id": FAL_HAPPYWAN_ENDPOINT, "status": "complete", "error": None, "cost_total": total,
+            "cost_subtotal": sub, "percent_discount": "50", "cost_discount": total, "warnings": [], "count": 1}
+
+
+LIVE = {"status": "complete", "confidence": "exact", "currency": "USD", "pricing": "account",
+        "cost_subtotal": "3.000000000", "cost_total": "1.500000000", "items": [
+            _live_item(0, "0.500000000", "1.000000000"), _live_item(1, "0.750000000", "1.500000000"),
+            _live_item(2, "0.250000000", "0.500000000")]}
+
+
+def _priced(answer, rate="0.025"):
+    import test_r184_ledger_evidence_source as t
+
+    class Fal(t.FakePlatform):
+        def __call__(self, method, url, headers, body, timeout):
+            if "/pricing/estimate" in url:
+                return 200, json.dumps(answer).encode()
+            return super().__call__(method, url, headers, body, timeout)
+    src = t.source(Fal(unit="seconds", unit_price=rate))
+    src.shapes = st.happywan_shapes()
+    return json.loads(t.by_kind(src.rows(1, 2), "obs")[0]["prices"]), src.diagnostics
+
+
+def test_fals_real_answer_prices_all_three_lengths_at_the_full_list_price():
+    prices, diag = _priced(LIVE)
+    assert "unpriced" not in diag and "listPriced" not in diag
+    assert diag["prices"] == {"happywan-720p-5s": ["0.1", base.USD // 2], "happywan-720p-10s": ["0.1", base.USD],
+                              "happywan-720p-15s": ["0.1", base.USD * 3 // 2]}
+    assert _hold(prices, "happywan-720p-10s", 12) == 12 * base.USD
+
+
+def test_the_undiscounted_amount_counts_even_above_the_known_list_price():
+    raised = {**LIVE, "cost_subtotal": "6.000000000", "items": [
+        _live_item(0, "0.500000000", "2.000000000"), _live_item(1, "0.750000000", "3.000000000"),
+        _live_item(2, "0.250000000", "1.000000000")]}
+    assert _hold(_priced(raised)[0], "happywan-720p-10s", 1) == 2 * base.USD
+
+
+@pytest.mark.parametrize("field", ["cost_total", "cost_subtotal"])
+@pytest.mark.parametrize("bad", ["0.5", "0.50000000", "0.5000000000", "+0.500000000", "-0.500000000", " 0.500000000", "5e-1",
+                                 "00.500000000", "NaN", "", "0,500000000", "\u0660.500000000", None, True, [], "0.500000000\n"])
+def test_any_other_amount_text_prices_nothing(field, bad):
+    items = [dict(x) for x in LIVE["items"]]
+    items[0][field] = bad
+    prices, diag = _priced({**LIVE, "items": items})
+    assert all(p == les.INVALID_PRICE for p in prices.values()) and "prices" not in diag
+
+
+@pytest.mark.parametrize("change", [{"cost_total": "1.500000001"}, {"cost_total": "1.5"}, {"confidence": "approximate"},
+                                    {"status": "partial"}, {"pricing": "public"}, {"currency": "EUR"}])
+def test_the_envelope_rules_are_unchanged(change):
+    assert all(p == les.INVALID_PRICE for p in _priced({**LIVE, **change})[0].values())
+
+
+def test_a_subtotal_below_the_total_prices_nothing():
+    items = [dict(x) for x in LIVE["items"]]
+    items[0]["cost_subtotal"] = "0.400000000"
+    assert all(p == les.INVALID_PRICE for p in _priced({**LIVE, "items": items})[0].values())

@@ -149,6 +149,17 @@ def _number(v):
     return v
 
 
+USD_TEXT = re.compile(r"(0|[1-9][0-9]{0,8})\.[0-9]{9}")
+
+
+def _usd(v):
+    """An estimate amount. Fal's live answer (P13f, 12-26 18:26Z) writes these as text with exactly nine
+    decimals ("0.500000000"); a JSON number stays valid. Any other text is None, never a guess."""
+    if type(v) is str:
+        return _number(Decimal(v)) if USD_TEXT.fullmatch(v) else None
+    return _number(v)
+
+
 def _nano(usd, rounding):
     """USD -> integer nano-USD, exact: scaleb is exact under a context wide enough for any bounded
     input (<= 30 digits, exponent >= -30), then ONE rounding to an integer."""
@@ -481,6 +492,7 @@ class FalEvidenceSource:
                         rate, total = max(price, tier[0]), max(total, tier[0] * spec["units"], price * spec["units"])
                     out[shape] = {"unit": _unit(unit), "unitPrice": _canon(rate), "specDigest": spec_digest(spec),
                                   "estimateNano": _nano(total, ROUND_CEILING)}                 # UP
+                    self.diagnostics.setdefault("prices", {})[shape] = [out[shape]["unitPrice"], out[shape]["estimateNano"]]
             except (ReadFailed, KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
                 for shape, _ in members:
                     out[shape] = dict(INVALID_PRICE)
@@ -507,14 +519,15 @@ class FalEvidenceSource:
         (P11h H1: every index 0..n-1 exactly once). Per shape: the exact account-priced total, or None
         when Fal says THIS item is not_supported (the caller then uses the list price). Any other
         answer (an error, a partial or approximate price, a non-USD or non-account call) prices nothing.
-        When every item is complete, the call total must be their exact sum."""
+        When every item is complete, the call total must be their exact sum. The amount returned is the one
+        before discounts when Fal gives it (never below the discounted one)."""
         sent = [{"endpoint_id": endpoint, "input": {**spec["billing"], "prompt": ESTIMATE_PROMPT}} for spec in specs]
         est = self.reader.post("models/pricing/estimate", [("expand", "account_pricing")], {"items": sent})
         items = est.get("items")
         if (est.get("currency") != "USD" or est.get("pricing") != "account" or type(items) is not list
                 or len(items) != len(sent) or est.get("status") not in ("complete", "partial", "unavailable")):
             raise ReadFailed("estimate envelope")
-        by_index = {}
+        by_index, full = {}, {}
         for item in items:
             idx = item.get("index") if type(item) is dict else None
             if (type(item) is not dict or type(idx) is not int or type(idx) is bool or not 0 <= idx < len(sent)
@@ -522,18 +535,22 @@ class FalEvidenceSource:
                 raise ReadFailed("estimate item")
             err = item.get("error")
             if item.get("status") == "complete" and err is None:
-                t = _number(item.get("cost_total"))
+                t = _usd(item.get("cost_total"))
                 if t is None or t < 0 or t > MAX_USD:
                     raise ReadFailed("estimate item")
-                by_index[idx] = t
+                by_index[idx], full[idx] = t, t
+                if "cost_subtotal" in item:                  # before discounts: what the price becomes when an offer ends
+                    full[idx] = _usd(item["cost_subtotal"])
+                    if full[idx] is None or not t <= full[idx] <= MAX_USD:
+                        raise ReadFailed("estimate item")
             elif (item.get("status") == "unavailable" and type(err) is dict and err.get("type") == "not_supported"
                     and "cost_total" in item and item["cost_total"] is None):            # explicit null (P11i H1)
-                by_index[idx] = None
+                by_index[idx], full[idx] = None, None
             else:
                 raise ReadFailed("estimate item")
         totals = [by_index[i] for i in range(len(sent))]
         if all(t is not None for t in totals):
-            total = _number(est.get("cost_total"))
+            total = _usd(est.get("cost_total"))
             if (est.get("status") != "complete" or est.get("confidence") != "exact" or total is None
                     or sum(totals) != total):
                 raise ReadFailed("estimate total")
@@ -545,7 +562,7 @@ class FalEvidenceSource:
                 raise ReadFailed("estimate envelope")
         else:
             raise ReadFailed("mixed estimate answer")       # P11i H1: never mix Fal estimates with list prices
-        return totals
+        return [full[i] for i in range(len(sent))]          # the undiscounted amounts: the hold never relies on an offer
 
     # ------------------------------------------------------------------ billing events
     def _events(self, source, start, end):
