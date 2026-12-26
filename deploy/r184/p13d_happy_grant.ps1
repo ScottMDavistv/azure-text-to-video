@@ -9,7 +9,8 @@ PHASE 1 (read-only): vault private; the new secret is the P13c-checked version, 
 PHASE 2: the ledger must have BOTH STOPS SET, no plan in progress, nothing held (read before the pin, before the grant and at the end; stop
   version and activation must not change). A lane run counts as over only with proof (rev 2, H5: end time, or an aged failure with an exact
   read and no replica left); that is checked again before each change. Then: change the two settings, read back that nothing else changed; then grant "Key Vault Secrets User" on teams-fal-happy-render ONLY;
-  read back exactly those two direct roles. If the settings change fails before any grant, the old settings are put back and proven.
+  read back exactly those two direct roles. If anything fails after the settings changed, the script HOLDS (rev 3): it
+  never puts the old key back by itself; the receipt has the manual rollback and what must be proven first.
 EFFECT: the current Wan 2.6 activation no longer matches the lane, so the ledger refuses every send until Scott activates the new key.
 Nothing is started. No key value is read. No Fal call, no ledger command that writes, no render, no spend.
 Receipt r184-p13d-receipt-<utc>.json (+ .sha256), log r184-p13d-log-<utc>.txt.
@@ -421,7 +422,7 @@ try {
     $lj2 = Recheck 'the pin'
     if ((LaneSnap $lj2) -cne $snapLane) { throw 'the lane job changed since phase 1' }
     if (-not (RolesAre @(RolesFor $LanePrincipal) @($OldScope))) { throw 'the lane identity''s vault access changed since phase 1' }
-    $receipt.rollback = @("az containerapp job update -g $Rt -n $Lane --set-env-vars $NameSetting=$OldSecret $Setting=$OldVersion",
+    $receipt.rollback = @("ONLY with Scott's separate approval, both ledger stops set, no plan and every lane run proven ended: az containerapp job update -g $Rt -n $Lane --subscription $SubId --set-env-vars $NameSetting=$OldSecret $Setting=$OldVersion",
                           "az role assignment delete --ids $GrantId   (only if it exists; needs the lock window on $Rg)")
     $null = Save-Receipt 'IN_PROGRESS (pin)'
     $pinSet = $true
@@ -476,13 +477,15 @@ if ($errorText -and $pinSet) {
         $recovery.pinRemoved = 'not needed (the lane is exactly its phase-1 state)'
         Say 'recovery: no grant exists and the lane is unchanged from phase 1'
     } elseif ($recovery.grantExists -eq $false -and $isOurPin) {
-        # no grant, and the lane is exactly this run's verified pinned state: put back the two old settings and prove phase 1
-        try {
-            Az-Json @('containerapp', 'job', 'update', '-g', $Rt, '-n', $Lane, '--set-env-vars', "$NameSetting=$OldSecret", "$Setting=$OldVersion", '--query', 'id') | Out-Null
-            $recovery.pinRemoved = ((LaneSnap (JobGet $Lane)) -ceq $snapLane)
-        } catch { $recovery.pinRemoved = "FAILED: $($_.Exception.Message)" }
-        Say "recovery: no grant was made; old settings put back and lane back to phase 1 = $($recovery.pinRemoved)"
-        if ($recovery.pinRemoved -ne $true) { $recovery.hold = 'putting the old settings back is not proven; reconcile explicitly' }
+        # rev 3 (WorkSpace): NEVER put the old key back automatically. The old pin matches the active Wan 2.6 activation, so restoring it while a
+        # stop is open, a plan exists or a run is unproven could make sending possible again. Without the grant the lane can read no pinned key.
+        $recovery.hold = 'the new pin is in place and verified, no grant was made; nothing was put back'
+        $recovery.manualRollback = @('ONLY after a separate approval by Scott, and only with fresh proof, in this order:',
+            '1. both ledger stops are set, no plan is in progress and nothing is held', '2. every lane run is proven to have ended, and the lane is Manual',
+            '3. no grant from this run exists', "4. az containerapp job update -g $Rt -n $Lane --subscription $SubId --set-env-vars $NameSetting=$OldSecret $Setting=$OldVersion",
+            '5. read back: the lane is exactly its phase-1 state')
+        Say 'recovery: HOLD - the new pin stays, no grant was made, nothing was put back. The lane cannot read the new key and does not match the activation, so it cannot send.'
+        foreach ($x in $recovery.manualRollback) { Say "  rollback, not run: $x" }
     } elseif ($recovery.grantExists -eq $false) {
         $recovery.hold = 'the pin was not verified or the lane is neither its phase-1 nor this run''s verified pinned state; nothing removed'
         Say 'recovery: HOLD - pin unverified or lane drifted; nothing removed. Tell Claude (pending operation in the receipt)'
