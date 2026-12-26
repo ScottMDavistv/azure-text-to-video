@@ -68,10 +68,13 @@ COMMANDS = {
                            "replaces": lambda v: type(v) is str and bool(re.fullmatch(r"activation:[0-9a-f]{32}", v))},
                           {"challenge_id", "dashboard_endpoints", "dashboard_ips", "dashboard_evidence_sha256",
                            "dashboard_team_fp", "dashboard_key_id_fp"}),
+    "revoke-activation": ("revoke_activation", {"activation_id": lambda v: type(v) is str and bool(ID.fullmatch(v))},
+                          {"activation_id"}),
+    "record-render-policy": ("record_render_policy", {"approved_render": lambda v: type(v) is dict}, {"approved_render"}),
     "resume": ("resume", {"challenge_id": lambda v: type(v) is str and bool(ID.fullmatch(v))}, {"challenge_id"}),
 }
 # Only these result fields reach Studio (an activation challenge's nonce is for the attesters only).
-RESULT_FIELDS = {"scopeKey", "freezeId", "challengeId", "expiresAt", "activationId"}
+RESULT_FIELDS = {"scopeKey", "freezeId", "challengeId", "expiresAt", "activationId", "policyDigest"}
 
 
 def checked(name, args):

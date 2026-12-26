@@ -106,6 +106,16 @@ def _verify_stored(blob, size, digest, reason):
     return etag
 
 
+def media_check(model, default):
+    """The file check for a quote's model. HappyWan has its own rules; every other model keeps the
+    strict Wan 2.6 check unchanged."""
+    from long_video_plan import HAPPYWAN
+    if model == HAPPYWAN:
+        from happywan_media import validate_happywan
+        return validate_happywan
+    return default
+
+
 def adopt_shot(client, fal, container, shot, *, validate):
     """Advance one shot by one step. Returns (state, detail). Never sends."""
     have = client.read("archive", {"item_key": shot.item_key})
@@ -135,8 +145,11 @@ def adopt_shot(client, fal, container, shot, *, validate):
         del data
     except AdopterHeld as exc:
         return HELD, str(exc)
-    except Exception:
-        return HELD, "adopter_unverified"
+    except Exception as exc:
+        from one_clip_media import ClipMediaRejected
+        # the file check's own fixed reason (never file content), so a refused format can be fixed; Fal keeps
+        # the clip, so a corrected check adopts it later without another render
+        return HELD, "adopter_unverified" + (": " + str(exc)[:80] if type(exc) is ClipMediaRejected else "")
     args = {"bind_id": bind["bindId"], "blob_key": key, "blob_etag": etag, "size_bytes": size, "sha256": digest}
     o = client.command("record_archive", args)
     if o.kind == COMMITTED:
@@ -147,6 +160,9 @@ def adopt_shot(client, fal, container, shot, *, validate):
                                          ("sizeBytes", size), ("sha256", digest))):
         return ARCHIVED, "confirmed"
     return HELD, "archive_receipt_" + (o.code or o.kind)
+
+
+MAX_CLIP_BYTES = 100 * 1024 * 1024        # the model's own file check applies its smaller limit after this
 
 
 class FalReadPort:
@@ -174,7 +190,7 @@ class FalReadPort:
         video = result.get("video")
         _need(type(video) is dict and video.get("content_type") == "video/mp4"
               and result.get("request_id") in (None, request_id), "provider_media_missing")
-        return download_mp4(video.get("url"), session=self.session, max_bytes=25 * 1024 * 1024, strict_length=True)
+        return download_mp4(video.get("url"), session=self.session, max_bytes=MAX_CLIP_BYTES, strict_length=True)
 
 
 # ----------------------------------------------------------------------------- assembly (§9.2)

@@ -23,6 +23,8 @@ from long_video_plan import MAX_SHOTS_IN_REQUEST, PlanQuote
 from long_video_reservations import valid_digest
 
 _FPS = 24
+# HappyWan's exact clip length is not documented; the filter below pads or trims to the planned length
+_INPUT_TOLERANCE = {"happywan-720p": Decimal("0.50")}
 _SAMPLE_RATE = 48_000
 _WIDTH, _HEIGHT = 1280, 720
 _CHUNK = 1024 * 1024
@@ -180,7 +182,7 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
             _verified_copy(shot, path, deadline)
             duration = expected.duration_s
             video, audio, _ = _probe(path, root=root, deadline=deadline)
-            _require(_duration(video.get("duration"), duration, Decimal("0.10")), "assembly_shot_duration_mismatch")
+            _require(_duration(video.get("duration"), duration, _INPUT_TOLERANCE.get(quote.model_id, Decimal("0.10"))), "assembly_shot_duration_mismatch")
             inputs += [*_MOV_INPUT, "-threads", "1", "-i", path.name]
             filters.append(f"[{index}:v:0]scale={_WIDTH}:{_HEIGHT}:force_original_aspect_ratio=decrease:"
                            f"force_divisible_by=2,pad={_WIDTH}:{_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"

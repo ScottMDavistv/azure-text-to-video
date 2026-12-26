@@ -393,6 +393,18 @@
     "Ledger.Settle"
    ]
   },
+  "record_render_policy": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "approved_render": "object",
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
   "record_send_result": {
    "executionId": true,
    "optional": {
@@ -526,7 +538,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
- "contractRevision": "v3-rev4-2026-12-18",
+ "contractRevision": "v3-rev5-2026-12-26",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",
@@ -764,6 +776,13 @@
     "scope"
    ]
   },
+  "recordRenderPolicy": {
+   "values": [
+    "approvedRender",
+    "currentPolicyDigest",
+    "stopVersion"
+   ]
+  },
   "resolveBillAnomaly": {
    "values": [
     "amountNano",
@@ -971,7 +990,7 @@
   },
   "owner_preview": {
    "attested": "object",
-   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume",
+   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation",
    "confirm": "sha256",
    "objects": "list[str]",
    "values": "object"
@@ -1390,6 +1409,9 @@
   "record_pilot_scope": {
    "scopeKey": "str"
   },
+  "record_render_policy": {
+   "policyDigest": "sha256"
+  },
   "release_fence": {
    "released": "bool"
   }
@@ -1456,6 +1478,9 @@
   ],
   "record_pilot_scope": [
    "scopeKey"
+  ],
+  "record_render_policy": [
+   "policyDigest"
   ],
   "release_credited_holds": [
    "released",

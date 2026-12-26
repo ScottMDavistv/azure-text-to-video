@@ -2,7 +2,7 @@ export const FAL_PREVIEW_PROFILE: 'wan26-720p'
 export const SHOT_DURATIONS: readonly [5, 10, 15]
 export const MAX_DRAFT_SHOTS: 256
 export type DraftShot = { prompt: string; duration_s: number }
-export type FalQuoteModel = 'wan26-720p' | 'wan27-720p-fixture'
+export type FalQuoteModel = 'happywan-720p' | 'wan26-720p' | 'wan27-720p-fixture'
 export const FAL_QUOTE_MODELS: Readonly<Record<FalQuoteModel, { label: string; endpoint: string }>>
 export type DraftPlan = { shared_brief: string; shots: DraftShot[]; concurrency: number; model_id?: FalQuoteModel }
 export type DraftPreview = {
@@ -19,7 +19,7 @@ export function readLedgerPreview(value: unknown, projectId: string, quote: Boun
 export function readLedgerApproval(value: unknown, projectId: string, quote: BoundQuote): 'approved' | 'approval_pending_confirmation'
 export function readLedgerCancellation(value: unknown, projectId: string, quoteId: string): QuoteCancellation
 export function readQuoteCancellation(value: unknown, projectId: string, quoteId: string, options?: { status?: boolean }): QuoteCancellation
-export function pasteShotLines(value: string, availableSlots: number): DraftShot[]
+export function pasteShotLines(value: string, availableSlots: number, model?: FalQuoteModel): DraftShot[]
 export function moveDraftShot<T extends DraftShot>(shots: T[], from: number, to: number): T[]
 export function readDraftPreview(value: unknown, projectId: string, plan: DraftPlan, now?: number): DraftPreview
 export function stopNotice(result: QuoteCancellation): string

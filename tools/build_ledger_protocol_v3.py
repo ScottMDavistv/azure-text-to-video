@@ -20,7 +20,7 @@ names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane
          svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
 out = dict(base)
 out["protocol"] = 3
-out["contractRevision"] = "v3-rev4-2026-12-18"
+out["contractRevision"] = "v3-rev5-2026-12-26"
 out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
                        "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
                    for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
@@ -59,7 +59,7 @@ out["readRequired"] = dict(base["readRequired"], **{
 out["readRequired"]["attempt"] = sorted(set(out["readRequired"]["attempt"]) | {"bindStatus", "providerTerminal"})
 out["nullableReads"] = ["activation", "fence", "freeze"]           # a 200 with result null means "none"
 out["results"] = dict(base["results"], **{
-    "record_pilot_scope": ["scopeKey"], "freeze_for_baseline": ["freezeId"],
+    "record_pilot_scope": ["scopeKey"], "record_render_policy": ["policyDigest"], "freeze_for_baseline": ["freezeId"],
     "activation_challenge": ["challengeId", "expiresAt", "nonce"], "record_activation": ["activationId"],
     "record_archive": ["archived"], "finalize_item": ["state"], "release_fence": ["released"],
     "pending_terminal_work": ["finalize", "terminal"],
@@ -99,7 +99,7 @@ out["limits"] = dict(base["limits"], challengeSeconds=900, activationExpiryMargi
                      activationMaxLifetimeDays=30, evidenceFreshSeconds=120)
 # B4: exact typed shapes for the v3 results and reads (validated by ledger_wire_schema / the client)
 out["resultTypes"] = {
-    "record_pilot_scope": {"scopeKey": "str"}, "freeze_for_baseline": {"freezeId": "str"},
+    "record_pilot_scope": {"scopeKey": "str"}, "record_render_policy": {"policyDigest": "sha256"}, "freeze_for_baseline": {"freezeId": "str"},
     "activation_challenge": {"challengeId": "str", "nonce": "str", "expiresAt": "iso"},
     "record_activation": {"activationId": "str"}, "record_archive": {"archived": "true"},
     "finalize_item": {"state": "enum:final|unresolved"}, "release_fence": {"released": "bool"},
@@ -108,7 +108,8 @@ out["resultTypes"] = {
 out["readTypes"] = {
     "approve_preview": {"confirm": "sha256", "objects": "list[str]", "values": "object"},
     "owner_preview": {"command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|"
-                                 "quiet_period_start|activation_challenge|record_activation|resume",
+                                 "quiet_period_start|activation_challenge|record_activation|resume|"
+                                 "record_render_policy|revoke_activation",
                       "confirm": "sha256", "objects": "list[str]", "values": "object",
                       "attested": "object"},                       # optional, record_activation only (P11 H1)
     "bind": {"acceptedAt": "iso", "approvalId": "str", "attemptId": "str", "bindId": "sha256", "endpoint": "str",

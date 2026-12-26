@@ -1,0 +1,277 @@
+"""12-26: HappyWan as the long-video model. Ledger policy change, quote terms and text limits, the exact
+body and ledger shapes, the activation's model limit, the file check, and adoption. No Azure, no Fal."""
+import json
+import subprocess
+import uuid
+from datetime import datetime, timezone
+
+import pytest
+
+import fal_capacity_ledger as L
+import ledger_studio as st
+import test_r184_capacity_ledger as base
+from fal_capacity_ledger import LedgerRefused, request_digest, spec_digest
+from long_video_plan import FAL_HAPPYWAN_ENDPOINT, HAPPYWAN, PlanRejected, QuoteLimits, make_quote
+from test_r184_protocol_v3 import H, code
+from test_r184_ledger_studio import Api, Rows
+from test_r184_owner_preview import KEYS, PreviewWorld
+from test_r184_protocol_v3 import ENDPOINT
+from ledger_payload_rows import PayloadRows, canonical_payload
+
+KEYS.update(record_render_policy="recordRenderPolicy", revoke_activation="revokeActivation")
+R2V = "alibaba/happy-wan/reference-to-video"
+NEW = sorted([FAL_HAPPYWAN_ENDPOINT, R2V])
+
+
+@pytest.fixture
+def w():
+    return PreviewWorld()
+
+
+def policy(w, **over):
+    return {**w.ledger._scope()["approvedRender"], "endpoints": NEW, **over}
+
+
+def record(w, doc=None):
+    doc = doc or policy(w)
+    now = w.ledger._scope()["approvedRender"]
+    return w.owner("record_render_policy", "recordRenderPolicy", ["scope"],
+                   {"approvedRender": doc, "stopVersion": int(w.acct()["stopVersion"]),
+                    "currentPolicyDigest": request_digest("render_policy", now)}, approved_render=doc)
+
+
+def revoke(w):
+    act = w.ledger._activation(w.acct())
+    aid = act["RowKey"][len("activation:"):]
+    w.owner("revoke_activation", "revokeActivation", ["activation:" + aid],
+            {"activationId": aid, "stopVersion": int(w.acct()["stopVersion"])}, activation_id=aid)
+    return act
+
+
+def test_the_policy_changes_only_the_models_and_only_when_nothing_can_send(w):
+    before = w.ledger._scope()
+    with pytest.raises(LedgerRefused) as e:                       # both stops open
+        record(w)
+    assert code(e) == "not_idle"
+    w.stop()
+    with pytest.raises(LedgerRefused) as e:                       # the old key is still active
+        record(w)
+    assert code(e) == "activation_exists"
+    revoke(w)
+    out = record(w)
+    after = w.ledger._scope()
+    assert after["approvedRender"]["endpoints"] == NEW and set(out) == {"policyDigest"}
+    assert {k: v for k, v in after.items() if k != "approvedRender"} == \
+        {k: v for k, v in before.items() if k != "approvedRender"}
+    assert json.loads(w.row("scope")["scope"]) == before                                  # the original row is untouched
+    assert json.loads(w.row("renderpolicyhist:0001")["previous"]) == before["approvedRender"]
+
+
+@pytest.mark.parametrize("over", [{"endpoints": []}, {"endpoints": ["other/model"]}, {"endpoints": NEW[::-1]},
+                                  {"egressIps": ["1.2.3.4"]}, {"permissions": ["admin"]}, {"maxLifetimeDays": 90},
+                                  {"endpoints": [ENDPOINT]}, {"extra": 1}])
+def test_anything_but_a_known_new_model_list_is_refused(w, over):
+    w.stop()
+    revoke(w)
+    with pytest.raises(LedgerRefused) as e:
+        record(w, policy(w, **over))
+    assert code(e) == "scope_record_invalid" and w.ledger._get("renderpolicy") is None
+
+
+def test_a_plan_in_progress_blocks_the_change(w):
+    w.approve("a1", w.shots(1))
+    w.stop()
+    revoke(w)
+    with pytest.raises(LedgerRefused) as e:
+        record(w)
+    assert code(e) == "not_idle"
+
+
+def activate_new(w):
+    w.stop()
+    old = revoke(w)
+    record(w)
+    ch = w.challenge("replace")
+    w.attest(ch, key=H("n"))
+    vals = w.activation_values(ch, replaces=old["RowKey"])
+    vals["dashboard"]["endpoints"] = NEW
+    w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]], vals,
+            challenge_id=ch["challengeId"], replaces=old["RowKey"])
+
+
+def test_the_new_key_must_match_the_new_policy_and_the_old_list_is_refused(w):
+    w.stop()
+    old = revoke(w)
+    record(w)
+    ch = w.challenge("replace")
+    w.attest(ch, key=H("n"))
+    with pytest.raises(LedgerRefused) as e:                       # dashboard still shows Wan 2.6
+        w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]],
+                w.activation_values(ch, replaces=old["RowKey"]), challenge_id=ch["challengeId"], replaces=old["RowKey"])
+    assert code(e) == "activation_invalid"
+
+
+def test_a_plan_for_a_model_the_key_is_not_activated_for_is_refused_before_any_hold(w):
+    activate_new(w)
+    assert json.loads(w.ledger._activation(w.acct())["dashboard"])["endpoints"] == NEW
+    held = w.acct()["exposureNano"]
+    with pytest.raises(LedgerRefused) as e:
+        w.approve("a9", w.shots(1))                               # a Wan 2.6 plan
+    assert code(e) == "activation_mismatch" and w.acct()["exposureNano"] == held
+
+
+# ------------------------------------------------------------------ quote, body, shapes
+def quote(n=12, d=10, brief="", prompt="a red kite", model=HAPPYWAN):
+    return make_quote({"model_id": model, "shared_brief": brief,
+                       "shots": [{"prompt": f"{prompt} {i}", "duration_s": d} for i in range(n)]},
+                      project_id=str(uuid.UUID(int=1)), owner_id=str(uuid.UUID(int=2)),
+                      limits=QuoteLimits(120, 12, 1, 1200), now=datetime.now(timezone.utc), model_quotes=True)
+
+
+def test_twelve_ten_second_shots_with_a_full_length_brief_cost_twelve_dollars():
+    q = quote(brief="b" * 3079, prompt="p" * 540)
+    assert (q.total_seconds, q.estimated_cents, q.model_endpoint) == (120, 1200, FAL_HAPPYWAN_ENDPOINT)
+    shots = st.ledger_shots(q)
+    assert {s["shape"] for s in shots} == {"happywan-720p-10s"}
+    assert shots[0]["body"] == {"prompt": "b" * 3079 + "\n\n" + "p" * 540 + " 0", "duration": 10, "resolution": "720p",
+                                "aspect_ratio": "16:9", "audio": True, "enable_safety_checker": True}
+
+
+def test_text_limits_are_per_model():
+    quote(brief="b" * 9000, prompt="p" * 900)
+    for kw in ({"brief": "b" * 10_001}, {"brief": "b" * 9500, "prompt": "p" * 600},
+               {"brief": "b" * 2001, "model": "wan26-720p"}):
+        with pytest.raises(PlanRejected):
+            quote(**kw)
+
+
+def test_the_shapes_accept_exactly_the_body_and_pin_the_length(w):
+    shapes = st.happywan_shapes()
+    w.ledger.shapes = {**w.ledger.shapes, **shapes}
+    for d in (5, 10, 15):
+        spec = shapes[f"happywan-720p-{d}s"]
+        assert spec["billing"]["duration"] == d and spec["units"] == d and spec_digest(spec)
+        item = {"shape": f"happywan-720p-{d}s", "endpoint": spec["endpoint"], "specDigest": spec_digest(spec)}
+        body = st.shot_body(HAPPYWAN, "x", d)
+        def check(b):
+            return w.ledger._billing_ok(item, canonical_payload(b)[0])
+        assert check(body) is None
+        for bad in ({"duration": d + 1}, {"duration": str(d)}, {"duration": None}, {"resolution": "1080p"},
+                    {"aspect_ratio": "adaptive"}, {"audio": "yes"}, {"seed": 1}):
+            assert check({**body, **bad}) is not None, bad
+        assert check({k: v for k, v in body.items() if k != "duration"}) == "billing_mismatch"
+
+
+@pytest.mark.parametrize("value,rule,ok", [("720p", "string", True), (10, {"type": "integer", "min": 10, "max": 10}, True),
+                                           (11, {"type": "integer", "min": 10, "max": 10}, False), (True, "boolean", False),
+                                           (10, "string", False), ("10", {"type": "integer", "min": 10, "max": 10}, False),
+                                           (10.0, {"type": "number", "min": 1, "max": 20}, False), (10, None, False)])
+def test_billing_values_are_exact_strings_or_whole_numbers(value, rule, ok):
+    assert L._billing_rule(value, rule) is ok
+
+
+def test_existing_wan_shapes_keep_their_identity():
+    """The live approval history and price rows name these digests; they must not move."""
+    assert {k: spec_digest(v)[:16] for k, v in st.pilot_shapes().items()} == WAN_DIGESTS
+
+
+WAN_DIGESTS = {'wan26-720p-5s': 'e2ecc8c7b2f7e9b9', 'wan26-720p-10s': '9e0aa9260789a502',
+               'wan26-720p-15s': 'ec98aee028737158'}
+
+
+# ------------------------------------------------------------------ the file check
+def clip(tmp_path, *, size="1280x720", fps="30", secs="10", codec="libx264", audio=True, extra=()):
+    out = tmp_path / f"{uuid.uuid4().hex}.mp4"
+    cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}:duration={secs}"]
+    if audio:
+        cmd += ["-f", "lavfi", "-i", f"sine=duration={secs}"]
+    subprocess.run(cmd + ["-c:v", codec, "-preset", "ultrafast", "-pix_fmt", "yuv420p", *extra, str(out)], check=True)
+    return out.read_bytes()
+
+
+@pytest.mark.parametrize("kw", [{}, {"fps": "24"}, {"fps": "60"}, {"audio": False}, {"codec": "libx265"},
+                                {"size": "1284x720"}, {"size": "1920x1080"}, {"secs": "10.2"}])
+def test_plausible_happywan_files_are_accepted(tmp_path, kw):
+    from happywan_media import validate_happywan
+    validate_happywan(clip(tmp_path, **kw), duration_s=10)
+
+
+@pytest.mark.parametrize("kw,why", [({"size": "854x480"}, "size"), ({"size": "720x1280"}, "size"), ({"secs": "8"}, "length"),
+                                    ({"fps": "10"}, "frame rate"), ({"codec": "mpeg4"}, "codec")])
+def test_wrong_files_are_refused_with_a_reason(tmp_path, kw, why):
+    from happywan_media import validate_happywan
+    from one_clip_media import ClipMediaRejected
+    with pytest.raises(ClipMediaRejected) as e:
+        validate_happywan(clip(tmp_path, **kw), duration_s=10)
+    assert why in str(e.value)
+
+
+def test_damaged_files_are_refused(tmp_path):
+    from happywan_media import validate_happywan
+    from one_clip_media import ClipMediaRejected
+    data = clip(tmp_path)
+    for bad in (data[: len(data) // 2], b"", b"x" * 5000, data[:4] + b"junk" + data[8:]):
+        with pytest.raises(ClipMediaRejected):
+            validate_happywan(bad, duration_s=10)
+
+
+# ------------------------------------------------------------------ approval -> send -> adopt -> join, one run
+def test_two_happywan_shots_through_the_real_writer_lane_adopter_and_join(tmp_path, monkeypatch):
+    import ledger_adopter as la
+    import ledger_adopter_main as lam
+    import test_r184_v3_e2e as e
+    from hosted_lv_fakes import MemContainer
+    from ledger_settlement import settlement_tick
+    w, client, _ = e.e2e.__wrapped__(tmp_path, monkeypatch) if hasattr(e.e2e, "__wrapped__") else (None, None, None)
+    if w is None:
+        pytest.skip("fixture form")
+    shapes = {**st.pilot_shapes(), **st.happywan_shapes()}
+    w.ledger.shapes = shapes
+
+    def observe(balance_usd, **_):
+        prices = {n: {"unit": "second", "unitPrice": "0.10", "specDigest": spec_digest(s),
+                      "estimateNano": int(0.05 * s["units"] * base.USD)} for n, s in shapes.items()}   # half-price launch offer
+        return w.publish(w.obs_row(str(int(balance_usd * base.USD)), json.dumps(prices)))
+    w.observe = observe
+    w.observe(w.current_balance())
+    w.recon()
+    act = w.ledger._activation(w.acct())
+    row = w.table.rows[(w.ledger.pk, act["RowKey"])]
+    row["dashboard"] = json.dumps({**json.loads(row["dashboard"]), "endpoints": NEW})
+    q = make_quote({"model_id": HAPPYWAN, "shared_brief": "b" * 3000,
+                    "shots": [{"prompt": f"offline shot {i}", "duration_s": 5} for i in range(2)]},
+                   project_id=str(uuid.UUID(int=1)), owner_id=str(uuid.UUID(int=2)), limits=QuoteLimits(120, 12, 1, 1200),
+                   now=w.clock(), quote_id=str(uuid.UUID(int=99)), model_quotes=True)
+    table, api = Rows(), Api(w)
+    pv = st.preview(api, q, w.clock())
+    assert pv["values"]["maxChargeNano"] == str(1 * base.USD)                       # the full list price is held
+    assert st.approve(PayloadRows(table, clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
+                      owner_token="t")["state"] == "approved"
+    clips = [clip(tmp_path, secs="5.1", fps="30"), clip(tmp_path, secs="5", codec="libx265", audio=False)]
+    monkeypatch.setattr(e, "ENDPOINT", FAL_HAPPYWAN_ENDPOINT)
+
+    class Fal(e.FalQueue):
+        def media(self, url, rid):
+            super().media(url, rid)
+            return clips[[p["rid"] for p in self.posts].index(rid)]
+    fal = Fal()
+    monkeypatch.setattr(w, "terminal", lambda rid, _t=w.terminal: _t(rid, endpoint=FAL_HAPPYWAN_ENDPOINT))
+    monkeypatch.setattr(w, "bill", lambda rid, usd, _b=w.bill: _b(rid, usd, endpoint=FAL_HAPPYWAN_ENDPOINT))
+    box = MemContainer("https://acct.blob.core.windows.net/media", tmp_path / "blobs2")
+    adopter, settle, final = client(e.ROLE_ADOPT_LONG, e.ADOPT_OID), e._settle_call(client), None
+    for pos in (1, 2):
+        report = e._lane(w, client, table, fal)
+        assert len(fal.posts) == pos, report
+        assert fal.posts[-1]["url"] == "https://queue.fal.run/" + FAL_HAPPYWAN_ENDPOINT
+        assert json.loads(fal.posts[-1]["body"])["duration"] == 5
+        rid = fal.posts[-1]["rid"]
+        fal.states[rid] = "COMPLETED"
+        w.terminal(rid)
+        w.bill(rid, 0.25)
+        settlement_tick(settle, v3=True)
+        rc, rep = lam.tick(adopter, fal, box, lambda qid: q, validate=None)
+        assert rc == 0 and rep["shots"][-1 if pos == 2 else 0]["state"] == la.ARCHIVED, rep
+        final = rep.get("final", final)
+    assert final and box.sha(final["blobKey"]) == final["sha256"]
+    e._lane(w, client, table, fal)
+    assert len(fal.posts) == 2 and w.acct()["exposureNano"] == "0"

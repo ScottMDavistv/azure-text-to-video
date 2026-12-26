@@ -1,6 +1,7 @@
 // Release 5.1 draft editing and wire validation for the 5.0.1 preview-only route.
 export const FAL_PREVIEW_PROFILE = 'wan26-720p'
 export const FAL_QUOTE_MODELS = Object.freeze({
+  'happywan-720p': Object.freeze({ label: 'HappyWan (720p)', endpoint: 'alibaba/happy-wan/text-to-video' }),
   'wan26-720p': Object.freeze({ label: 'Wan 2.6 (720p)', endpoint: 'wan/v2.6/text-to-video' }),
   'wan27-720p-fixture': Object.freeze({ label: 'Wan 2.7 (synthetic fixture only)', endpoint: 'fal-ai/wan/v2.7/text-to-video' }),
 })
@@ -8,6 +9,9 @@ const QUOTE_DIGEST = /^[0-9a-f]{64}$/
 export const SHOT_DURATIONS = Object.freeze([5, 10, 15])
 export const MAX_DRAFT_SHOTS = 256
 const MAX_TEXT = 2000
+// Brief, shot, and both together. Wan 2.6: Fal takes 1,500 characters, but the server decides that at the hold.
+const MODEL_TEXT = Object.freeze({ 'happywan-720p': 10000 })
+export const maxDraftText = modelId => MODEL_TEXT[modelId] ?? MAX_TEXT
 const MAX_PLAN_BYTES = 256 * 1024
 const MAX_CENTS = 2147483647
 const ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -15,7 +19,7 @@ const UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)$/
 const unsafe = /[\x00-\x08\x0b-\x1f\x7f\uD800-\uDFFF]/u
 
 const length = value => Array.from(value).length
-const validText = value => typeof value === 'string' && length(value) <= MAX_TEXT && !unsafe.test(value)
+const validText = (value, limit = MAX_TEXT) => typeof value === 'string' && length(value) <= limit && !unsafe.test(value)
 const cents = value => Number.isInteger(value) && value >= 1 && value <= MAX_CENTS
 const projectIdValid = id => typeof id === 'string' && ID.test(id) && id !== '00000000-0000-0000-0000-000000000000'
 
@@ -24,16 +28,18 @@ export function makePreviewPlan(sharedBrief, shots, modelId) {
   if (!Array.isArray(shots) || shots.length < 1 || shots.length > MAX_DRAFT_SHOTS) {
     throw new Error('Use between 1 and 256 shots in this draft.')
   }
-  if (!validText(sharedBrief)) throw new Error('The shared brief contains invalid text or is too long.')
+  const limit = maxDraftText(modelId)
+  const shown = limit.toLocaleString('en-US')
+  if (!validText(sharedBrief, limit)) throw new Error('The shared brief contains invalid text or is too long.')
   const shared_brief = sharedBrief.trim()
   const plan = { shared_brief, shots: shots.map((shot, index) => {
     const position = index + 1
-    if (!validText(shot?.prompt) || !shot.prompt.trim()) {
-      throw new Error('Shot ' + position + ' needs a prompt of 1–2,000 characters.')
+    if (!validText(shot?.prompt, limit) || !shot.prompt.trim()) {
+      throw new Error('Shot ' + position + ' needs a prompt of 1–' + shown + ' characters.')
     }
     const prompt = shot.prompt.trim()
-    if (shared_brief && length(shared_brief) + 2 + length(prompt) > MAX_TEXT) {
-      throw new Error('The shared brief plus shot ' + position + ' exceeds 2,000 characters.')
+    if (shared_brief && length(shared_brief) + 2 + length(prompt) > limit) {
+      throw new Error('The shared brief plus shot ' + position + ' exceeds ' + shown + ' characters.')
     }
     if (!SHOT_DURATIONS.includes(shot.duration_s)) throw new Error('Choose a supported shot duration.')
     return { prompt, duration_s: shot.duration_s }
@@ -45,11 +51,12 @@ export function makePreviewPlan(sharedBrief, shots, modelId) {
   return plan
 }
 
-export function pasteShotLines(value, availableSlots) {
+export function pasteShotLines(value, availableSlots, modelId) {
+  const limit = maxDraftText(modelId)
   const lines = value.split(/\r\n|\n|\r/).map(line => line.trim()).filter(Boolean)
   if (!lines.length) throw new Error('Paste at least one nonempty prompt, one shot per line.')
   if (lines.length > availableSlots) throw new Error('Those prompts would exceed the draft shot limit.')
-  if (lines.some(line => !validText(line))) throw new Error('Each pasted line must be a valid prompt of up to 2,000 characters.')
+  if (lines.some(line => !validText(line, limit))) throw new Error('Each pasted line must be a valid prompt of up to ' + limit.toLocaleString('en-US') + ' characters.')
   return lines.map(prompt => ({ prompt, duration_s: 10 }))
 }
 

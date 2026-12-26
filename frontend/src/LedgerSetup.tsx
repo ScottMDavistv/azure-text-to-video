@@ -22,6 +22,8 @@ const TITLES: Record<LedgerSetupStep, string> = {
   'activation-challenge': '5. Start an activation check',
   'record-activation': '6. Record the activation',
   resume: '7. Resume (after a re-verify check)',
+  'revoke-activation': 'Change model A: end the current activation',
+  'record-render-policy': 'Change model B: approve the new models',
 }
 
 const HELP: Record<LedgerSetupStep, string> = {
@@ -33,6 +35,8 @@ const HELP: Record<LedgerSetupStep, string> = {
   'activation-challenge': 'Opens a 15-minute check for the render key. The lane and collector jobs then attest it.',
   'record-activation': 'Records the render key after both attestations, with what Fal’s dashboard shows for its model and IP limits.',
   resume: 'Re-opens admission after a re-verify check of the active render key.',
+  'revoke-activation': 'Ends the current render key’s activation. Stop the ledger first. Nothing can be sent until a new key is activated.',
+  'record-render-policy': 'Sets which Fal models the next render key may use. Only the model list changes. Needs both stops, no plan in progress and no active activation.',
 }
 
 const REASONS: Record<string, string> = {
@@ -43,6 +47,9 @@ const REASONS: Record<string, string> = {
   scope_exists: 'The pilot scope is already recorded (it cannot be changed).',
   scope_record_invalid: 'The scope document was refused: check the keys, permissions and render policy.',
   scope_missing: 'Record the pilot scope first.',
+  not_idle: 'Stop the ledger first, and wait until no plan is in progress.',
+  not_stopped: 'Stop the ledger first.',
+  attempt_open: 'A send is still open. Wait and refresh the status.',
   freeze_active: 'A freeze is already active.',
   freeze_missing: 'There is no active freeze.',
   freeze_stale: 'That freeze is no longer the current one.',
@@ -100,6 +107,8 @@ async function sha256Hex(file: File) {
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
 }
 
+const HAPPYWAN_MODELS = 'alibaba/happy-wan/reference-to-video, alibaba/happy-wan/text-to-video'
+
 export default function LedgerSetup({ projectName, api, onClose }: { projectName: string; api: Api; onClose: () => void }) {
   const [status, setStatus] = useState<LedgerSetupStatus | null>(null)
   const [notice, setNotice] = useState('')
@@ -117,9 +126,10 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   const [scopeText, setScopeText] = useState('')
   const [purpose, setPurpose] = useState<'activate' | 'reverify' | 'replace'>('activate')
   const [challengeId, setChallengeId] = useState('')
-  const [endpoints, setEndpoints] = useState('wan/v2.6/text-to-video')
+  const [endpoints, setEndpoints] = useState(HAPPYWAN_MODELS)
   const [ips, setIps] = useState('')
   const [shot, setShot] = useState('')
+  const [policyIps, setPolicyIps] = useState('')
   const [team, setTeam] = useState('')
   const [keyId, setKeyId] = useState('')
   const task = useRef<AbortController | null>(null)
@@ -188,6 +198,13 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
       case 'quiet-period-start':
         if (!status?.freeze?.freezeId) { setNotice('There is no active freeze.'); return null }
         return { freeze_id: status.freeze.freezeId }
+      case 'revoke-activation':
+        if (!status?.activation?.activationId) { setNotice('There is no active activation.'); return null }
+        return { activation_id: status.activation.activationId.replace(/^activation:/, '') }
+      case 'record-render-policy':
+        if (!list(endpoints).length || !list(policyIps).length) { setNotice('Enter the models and the IP address.'); return null }
+        return { approved_render: { endpoints: list(endpoints), egressIps: list(policyIps),
+          permissions: ['models:requests:submit'], maxLifetimeDays: 30 } }
       case 'activation-challenge':
         return { purpose }
       case 'record-activation':
@@ -196,7 +213,9 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
           setNotice('Enter the check ID, the team and key ID, the dashboard IP allowlist and the dashboard screenshot.')
           return null
         }
-        return { challenge_id: challengeId, dashboard_endpoints: list(endpoints), dashboard_ips: list(ips),
+        return { challenge_id: challengeId, ...(purpose === 'replace' && status?.activation?.activationId
+          ? { replaces: 'activation:' + status.activation.activationId.replace(/^activation:/, '') } : {}),
+          dashboard_endpoints: list(endpoints), dashboard_ips: list(ips),
           dashboard_evidence_sha256: shot, dashboard_team_fp: await teamFingerprint(team),
           dashboard_key_id_fp: await keyFingerprint(keyId) }
       case 'resume':
@@ -307,11 +326,18 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
           <option value="replace">replace (only when idle)</option>
         </select>
       </>}
+      {step === 'record-render-policy' && <>
+        <label htmlFor="ledger-models">Models the new render key may use</label>
+        <textarea id="ledger-models" rows={2} value={endpoints} onChange={e => setEndpoints(e.target.value)} />
+        <label htmlFor="ledger-policy-ips">IP address already approved (it cannot change)</label>
+        <input id="ledger-policy-ips" value={policyIps} onChange={e => setPolicyIps(e.target.value)} />
+      </>}
       {(step === 'record-activation' || step === 'resume') && <>
         <label htmlFor="ledger-challenge">Check ID</label>
         <input id="ledger-challenge" value={challengeId} onChange={e => setChallengeId(e.target.value.trim())} />
       </>}
       {step === 'record-activation' && <>
+        <label><input type="checkbox" checked={purpose === 'replace'} onChange={e => setPurpose(e.target.checked ? 'replace' : 'activate')} /> This key replaces an ended activation</label>
         <label htmlFor="ledger-endpoints">Allowed models shown in Fal’s dashboard</label>
         <input id="ledger-endpoints" value={endpoints} onChange={e => setEndpoints(e.target.value)} />
         <label htmlFor="ledger-ips">IP allowlist shown in Fal’s dashboard (comma separated)</label>

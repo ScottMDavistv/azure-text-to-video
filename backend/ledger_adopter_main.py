@@ -42,7 +42,8 @@ def adopt_approval(client, fal, container, quote, *, validate):
     shots = []
     for position, plan_shot in enumerate(quote.shots, 1):
         state, why = la.adopt_shot(client, fal, container, la.Shot(quote.quote_id, quote.project_id, position,
-                                                                    plan_shot.duration_s), validate=validate)
+                                                                    plan_shot.duration_s),
+                                   validate=la.media_check(getattr(quote, "model_id", None), validate))
         shots.append({"position": position, "state": state, "detail": why})
         if state != la.ARCHIVED:
             break                                     # strictly in order, like the sender

@@ -101,7 +101,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [preview, setPreview] = useState<DraftPreview | null>(null)
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
-  const [model, setModel] = useState<FalQuoteModel>('wan26-720p')
+  const [model, setModel] = useState<FalQuoteModel>('happywan-720p')
   const [quote, setQuote] = useState<BoundQuote | null>(null)
   const [approval, setApproval] = useState<'idle' | 'busy' | 'reserved' | 'unknown'>('idle')
   const [ledgerHold, setLedgerHold] = useState<{ quote: string; preview: LedgerPreview } | null>(null)
@@ -201,7 +201,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     try {
       const isBlank = shots.length === 1 && !shots[0].prompt.trim()
       const existing = isBlank ? [] : shots
-      const added = pasteShotLines(pasted, MAX_DRAFT_SHOTS - existing.length).map(newShot)
+      const added = pasteShotLines(pasted, MAX_DRAFT_SHOTS - existing.length, quoteConnection ? model : undefined).map(newShot)
       changeShots([...existing, ...added])
       setPasted('')
     } catch (error) {
@@ -424,12 +424,13 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         <fieldset disabled={approval !== 'idle'}>
         {quoteConnection && <label>Fal model{' '}
           <select value={model} onChange={event => { invalidate(); setModel(event.target.value as FalQuoteModel) }}>
+            <option value="happywan-720p">{FAL_QUOTE_MODELS['happywan-720p'].label}</option>
             <option value="wan26-720p">{FAL_QUOTE_MODELS['wan26-720p'].label}</option>
             {quoteConnection.fixture && <option value="wan27-720p-fixture">{FAL_QUOTE_MODELS['wan27-720p-fixture'].label}</option>}
           </select>
         </label>}
         <label htmlFor="lv-brief">Shared visual brief (optional)</label>
-        <textarea id="lv-brief" value={sharedBrief} maxLength={4000}
+        <textarea id="lv-brief" value={sharedBrief} maxLength={20000}
           onChange={event => { invalidate(); setBrief(event.target.value) }}
           placeholder="Describe the look and continuity to carry across every shot." />
         <label htmlFor="lv-pasted">Paste shot prompts (one per line)</label>
@@ -441,7 +442,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
               <fieldset>
                 <legend>Shot {index + 1}</legend>
                 <label htmlFor={'lv-prompt-' + shot.id}>Shot {index + 1} prompt</label>
-                <textarea id={'lv-prompt-' + shot.id} value={shot.prompt} maxLength={4000}
+                <textarea id={'lv-prompt-' + shot.id} value={shot.prompt} maxLength={20000}
                   onChange={event => changeShots(shots.map(row => row.id === shot.id ? { ...row, prompt: event.target.value } : row))} />
                 <div className="long-video-shot-tools">
                   <label>Shot {index + 1} duration{' '}

@@ -200,6 +200,7 @@ OWNER_CONFIRM = {
     "resume": {"values": ["activationId", "challengeId", "evidenceDigest", "stopVersion"],
                "v2Values": ["stopVersion"]},
     "recordPilotScope": {"values": ["scope"]},
+    "recordRenderPolicy": {"values": ["approvedRender", "currentPolicyDigest", "stopVersion"]},
     "freezeForBaseline": {"values": ["cutoverDigest", "scopeKey"]},
     "cancelFreeze": {"values": ["freezeId"]},
     "activationChallenge": {"values": ["activationId", "baselineId", "purpose", "stopVersion"]},
@@ -254,6 +255,11 @@ def shot_bound_nano(units, unit_price, estimate_nano):
     return max(int(listed), int(estimate_nano))
 
 
+# 12-26: the only Fal models an owner may ever approve for a render key. Reference-to-video is here so the
+# same key can serve it later; it has no ledger shape yet, so nothing can be sent to it.
+RENDER_POLICY_ENDPOINTS = frozenset({"wan/v2.6/text-to-video", "alibaba/happy-wan/text-to-video",
+                                     "alibaba/happy-wan/reference-to-video"})
+
 FIELD_TYPES = ("string", "integer", "number", "boolean")
 BILLING_UNITS = ("second", "video", "image")
 
@@ -273,6 +279,17 @@ def _field_rule(rule):
     return rule["type"], lo, hi
 
 
+def _billing_rule(value, rule):
+    """A billing value is an exact string, or (12-26, HappyWan: Fal's ``duration`` is a number) an exact
+    integer inside its field's own integer range. Never a boolean, float or null."""
+    if type(value) is str:
+        return rule == "string"
+    if type(value) is not int or rule is None:
+        return False
+    parsed = _field_rule(rule)
+    return parsed is not None and parsed[0] == "integer" and parsed[1] <= value <= parsed[2]
+
+
 def spec_digest(spec):
     """The immutable identity of a billing spec (step-1d H1, step-1e Low 3, step-1f High). None if
     malformed; never raises on malformed configuration."""
@@ -287,7 +304,7 @@ def spec_digest(spec):
             and all(type(k) is str and k and _field_rule(v) is not None for k, v in allowed.items())):
         return None
     if not (isinstance(billing, dict) and billing
-            and all(type(k) is str and type(v) is str and allowed.get(k) == "string" for k, v in billing.items())):
+            and all(type(k) is str and _billing_rule(v, allowed.get(k)) for k, v in billing.items())):
         return None
     body = {"endpoint": endpoint, "units": units, "unit": unit, "billing": billing, "allowed": allowed}
     return sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -619,7 +636,8 @@ class Ledger:
 
     # ------------------------------------------------------------------ owner setup terms (12-22)
     OWNER_PREVIEW_COMMANDS = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
-                              "quiet_period_start", "activation_challenge", "record_activation", "resume")
+                              "quiet_period_start", "activation_challenge", "record_activation", "resume",
+                              "record_render_policy", "revoke_activation")
 
     def _owner_terms(self, acct, command, args):
         """The ONE place each owner setup command's confirmation inputs are built: (confirm key,
@@ -631,6 +649,14 @@ class Ledger:
                 "complete": args["inventory_complete"]}
         if command == "record_pilot_scope":
             return "recordPilotScope", ["scope"], {"scope": args["scope"]}
+        if command == "record_render_policy":
+            scope = self._scope()
+            return "recordRenderPolicy", ["scope"], {
+                "approvedRender": args["approved_render"], "stopVersion": int(acct.get("stopVersion", 0)),
+                "currentPolicyDigest": request_digest("render_policy", scope["approvedRender"]) if scope else ""}
+        if command == "revoke_activation":
+            return "revokeActivation", ["activation:" + str(args["activation_id"])], {
+                "activationId": args["activation_id"], "stopVersion": int(acct.get("stopVersion", 0))}
         if command == "freeze_for_baseline":
             cutover = self._get("cutover")
             return "freezeForBaseline", ["account"], {
@@ -1142,6 +1168,12 @@ class Ledger:
                 raise LedgerRefused("invalid_request")
             if quote_expiry <= self.clock():
                 raise LedgerRefused("quote_expired")
+            # 12-26: only a model the ACTIVE render key was activated for; checked before any hold
+            act = self._activation(self.account_row())
+            if act is not None and act.get("state") == "active":
+                allowed = (json.loads(act.get("dashboard") or "null") or {}).get("endpoints") or []
+                if endpoint not in allowed:
+                    raise LedgerRefused("activation_mismatch")
         elif quote_digest is not None or endpoint is not None:
             raise LedgerRefused("invalid_request")
         bounds = []
@@ -1370,7 +1402,7 @@ class Ledger:
             return "payload_unknown_field"
         if any(not _typed(v, spec["allowed"][k]) for k, v in body.items()):
             return "payload_field_type"
-        if any(body.get(k) != v for k, v in spec["billing"].items()):
+        if any(type(body.get(k)) is not type(v) or body.get(k) != v for k, v in spec["billing"].items()):
             return "billing_mismatch"
         return None
 
@@ -1764,8 +1796,60 @@ class Ledger:
     READ_ONLY_PERMISSION = re.compile(r"[a-z0-9_.-]+(:[a-z0-9_.-]+)*:read|models:list")
 
     def _scope(self):
+        """The immutable pilot scope, with the current render policy (``record_render_policy``) in place
+        of its original ``approvedRender``. Everything else in the scope can never change."""
         row = self._get("scope")
-        return json.loads(row["scope"]) if row is not None else None
+        if row is None:
+            return None
+        scope = json.loads(row["scope"])
+        policy = self._get("renderpolicy")
+        if policy is not None:
+            scope["approvedRender"] = json.loads(policy["approvedRender"])
+        return scope
+
+    def record_render_policy(self, caller, token, *, operation_id, approved_render):
+        """12-26 (HappyWan): the owner approves which Fal endpoints and permissions the NEXT render key
+        may have. Only while nothing can send: both stops set, no plan, no open attempt, no unfinished
+        shot, and no active activation. It activates nothing: a new key must still be attested and
+        activated against exactly this policy. Only the list of models can change:
+        permissions, egress IPs and key lifetime stay as recorded in the scope."""
+        acct = self._begin()
+        args = dict(approved_render=approved_render)
+        if (r := self._op_replay(operation_id, "record_render_policy", args)) is not None:
+            return r["result"]
+        uti = self._owner(caller, token, *self._owner_terms(acct, "record_render_policy", args))
+        scope = self._scope()
+        if scope is None:
+            raise LedgerRefused("scope_missing")
+        if acct.get("baselineSet") is not True:
+            raise LedgerRefused("not_ready")
+        if acct.get("freezeId"):
+            raise LedgerRefused("freeze_active")
+        if not self._idle(acct):
+            raise LedgerRefused("not_idle")
+        act = self._activation(acct)
+        if act is not None and act.get("state") != "revoked":
+            raise LedgerRefused("activation_exists")
+        now = scope["approvedRender"]
+        if (not self._scope_valid({**scope, "approvedRender": approved_render})
+                or approved_render["egressIps"] != now["egressIps"]
+                or approved_render["maxLifetimeDays"] != now["maxLifetimeDays"]
+                or approved_render["permissions"] != now["permissions"]
+                or not set(approved_render["endpoints"]) <= RENDER_POLICY_ENDPOINTS
+                or approved_render == now):
+            raise LedgerRefused("scope_record_invalid")
+        old, value = self._get("renderpolicy"), _canon_json(approved_render)
+        version = int(old["version"]) + 1 if old is not None else 1
+        digest = request_digest("render_policy", approved_render)
+        result = {"policyDigest": digest}
+        row = (self._new("renderpolicy", approvedRender=value, version=version) if old is None
+               else self._upd(old, approvedRender=value, version=version))
+        self._finish(acct, uti + [row, self._new(f"renderpolicyhist:{version:04d}", approvedRender=value,
+                                                 previous=_canon_json(now), at=_iso(self.clock())),
+                                  self._audit("recordRenderPolicy", caller, version=version, digest=digest,
+                                              uti=token.uti)]
+                     + self._op_new(operation_id, "record_render_policy", args, result), challengeId="")
+        return result
 
     def record_pilot_scope(self, caller, token, *, operation_id, scope):
         """§13: immutable. Exactly three read keys (billing, requests, adopter), read-only only."""
@@ -2343,8 +2427,7 @@ class Ledger:
         args = dict(activation_id=activation_id)
         if (r := self._op_replay(operation_id, "revoke_activation", args)) is not None:
             return r["result"]
-        uti = self._owner(caller, token, "revokeActivation", ["activation:" + str(activation_id)],
-                          {"activationId": activation_id, "stopVersion": int(acct.get("stopVersion", 0))})
+        uti = self._owner(caller, token, *self._owner_terms(acct, "revoke_activation", args))
         act = self._activation(acct)
         if act is None or act["RowKey"] != "activation:" + str(activation_id) or act.get("state") != "active":
             raise LedgerRefused("activation_missing")

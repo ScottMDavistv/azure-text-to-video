@@ -10,6 +10,7 @@ PURPOSE = {
     "cancel_freeze": "Owner. Abandons the open freeze.",
     "activation_challenge": "Owner. Opens a 15-minute challenge (`activate`, `reverify` or `replace`) for the two attestations (§10.3).",
     "record_activation": "Owner. Activates the render key from both attestations, fresh reconciliation evidence, and the owner-confirmed dashboard model limits, IP allowlist and screenshot sha256 (rev 5 split check).",
+    "record_render_policy": "Owner. Replaces the approved render policy (endpoints and submit permissions only) while idle, stopped and without an active activation.",
     "revoke_activation": "Owner. Ends the current activation; long-video sends stop at once.",
     "attest_render": "Long-video Dispatch identity. Reports the key ID fingerprint, Vault version and deployment it actually loaded.",
     "attest_key_policy": "Collector identity. Reports what Fal's key list says about that key. Rev 5: `effective` carries only what Fal reports (mode, permissions, expiry); model limits and IP allowlist come from the owner in `record_activation`.",

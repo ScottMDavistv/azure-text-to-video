@@ -111,6 +111,7 @@ MUTATIONS = (
     ("POST", re.compile(rf"/projects/(?P<project>{ID})/jobs/(?P<job>{ID})/queue\Z"), "queue", 200),
 )
 MODEL_QUOTES = {
+    "happywan-720p": "alibaba/happy-wan/text-to-video",
     "wan26-720p": "wan/v2.6/text-to-video",
     "wan27-720p-fixture": "fal-ai/wan/v2.7/text-to-video",
 }
@@ -129,7 +130,7 @@ LEDGER_MUTATIONS = (
 # (and the ledger flag). The step name rides in Mutation.job. The writer still needs the owner's
 # Ledger.Owner token (relayed on lv-setup only) and the preview's confirm hash.
 SETUP_STEPS = ("record-cutover", "record-pilot-scope", "freeze-for-baseline", "cancel-freeze", "quiet-period-start",
-               "activation-challenge", "record-activation", "resume")
+               "activation-challenge", "record-activation", "resume", "revoke-activation", "record-render-policy")
 _STEP = "(?P<job>" + "|".join(SETUP_STEPS) + ")"
 SETUP_MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/stop\Z"), "lv-setup-stop", 200),
@@ -137,7 +138,7 @@ SETUP_MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/{_STEP}\Z"), "lv-setup", 200),
 )
 SETUP_ROUTES = frozenset({"lv-setup-stop", "lv-setup-preview", "lv-setup"})
-SETUP_RESULT_FIELDS = frozenset({"scopeKey", "freezeId", "challengeId", "expiresAt", "activationId"})
+SETUP_RESULT_FIELDS = frozenset({"scopeKey", "freezeId", "challengeId", "expiresAt", "activationId", "policyDigest"})
 NO_BODY = frozenset({"queue", "lv-cancel", "lv-ledger-preview", "lv-setup-stop"})
 # One per-route body cap, enforced by the handler and the adapter alike.
 BODY_LIMITS = {"queue": 0, "lv-cancel": 0, "lv-ledger-preview": 0, "lv-mint": 256 * 1024, "lv-approve": 1024,
@@ -300,6 +301,10 @@ def _owner_token_ok(raw):
     return type(raw) is bytes and len(raw) <= OWNER_TOKEN_MAX and OWNER_TOKEN_RE.fullmatch(raw) is not None
 
 
+def _model_text(model):
+    return 10_000 if model == "happywan-720p" else 2000
+
+
 def _payload_ok(route, d, *, hosted=False, ledger=False):
     keys = set(d)
     paid = hosted and _paid_plan(d)
@@ -319,12 +324,12 @@ def _payload_ok(route, d, *, hosted=False, ledger=False):
         brief = d.get("shared_brief", "")
         return (keys <= {"model_id", "shared_brief", "concurrency", "shots"}
                 and type(model) is str and model in MODEL_QUOTES
-                and (not hosted or model == "wan26-720p")
+                and (not hosted or model in ("wan26-720p", "happywan-720p"))
                 and type(d.get("concurrency", 1)) is int and d.get("concurrency", 1) == 1
-                and type(brief) is str and len(brief) <= 2000
+                and type(brief) is str and len(brief) <= _model_text(model)
                 and type(shots) is list and 1 <= len(shots) <= 256
                 and all(type(x) is dict and set(x) == {"prompt", "duration_s"}
-                        and type(x["prompt"]) is str and 1 <= len(x["prompt"]) <= 2000
+                        and type(x["prompt"]) is str and 1 <= len(x["prompt"]) <= _model_text(model)
                         and type(x["duration_s"]) is int and x["duration_s"] in (5, 10, 15)
                         for x in shots))
     if route == "create":

@@ -46,7 +46,7 @@ QUOTE_SCOPE = "long-video-quotes"
 RENDER_SCOPE = "long-video-render"
 SETUP_SCOPE = "ledger-setup"
 _SETUP_STEP = (r"(?:record-cutover|record-pilot-scope|freeze-for-baseline|cancel-freeze|quiet-period-start|"
-               r"activation-challenge|record-activation|resume)")
+               r"activation-challenge|record-activation|resume|revoke-activation|record-render-policy)")
 _SCOPE_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 INTAKE_SCOPE_ROUTES = {
     QUOTE_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (

@@ -398,7 +398,7 @@ def _approve(project_id, authorization, quote_id, digest, *, permit=None):
                 flags = _model_quote_flags(permit)
                 if quote.model_id is not None and (
                     not flags["model_quotes"] or
-                    (quote.model_id != "wan26-720p" and not flags["fixture_model"])
+                    (quote.model_id not in ("wan26-720p", "happywan-720p") and not flags["fixture_model"])
                 ):
                     raise _problem(403, "model_quote_unavailable")
 

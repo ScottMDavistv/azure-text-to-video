@@ -20,9 +20,36 @@ class StudioHeld(Exception):
     """A fixed code for the route to return."""
 
 
-def shape_for(duration_s):
+def shape_for(duration_s, model="wan26-720p"):
     """The ledger shape name for a pilot shot; the writer's LEDGER_SHAPES must define it."""
-    return f"wan26-720p-{int(duration_s)}s"
+    return f"{model}-{int(duration_s)}s"
+
+
+def shot_body(model, text, duration_s):
+    """The exact Fal body for one shot of a quote's model (None = the first quotes, Wan 2.6)."""
+    from fal_provider import happywan_body, one_clip_body
+    from long_video_plan import HAPPYWAN
+    if model == HAPPYWAN:
+        return happywan_body(text, duration_s)
+    if model in (None, "wan26-720p"):
+        return one_clip_body(text, duration_s)
+    raise ValueError("model")
+
+
+def happywan_shapes():
+    """The HappyWan LEDGER_SHAPES, from the exact body Studio sends. ``duration`` is a price field with
+    one allowed value, so Fal's own estimate is for the real length and no other length can be sent."""
+    from duration_policy import STUDIO_DURATIONS
+    from long_video_plan import FAL_HAPPYWAN_ENDPOINT, HAPPYWAN
+    shapes = {}
+    for d in STUDIO_DURATIONS:
+        body = shot_body(HAPPYWAN, "x", d)
+        allowed = {k: ("boolean" if type(v) is bool else "string") for k, v in body.items()}
+        allowed["duration"] = {"type": "integer", "min": d, "max": d}
+        shapes[shape_for(d, HAPPYWAN)] = {
+            "endpoint": FAL_HAPPYWAN_ENDPOINT, "units": d, "unit": "second",
+            "billing": {k: body[k] for k in ("duration", "resolution", "aspect_ratio")}, "allowed": allowed}
+    return shapes
 
 
 def pilot_shapes(endpoint="wan/v2.6/text-to-video"):
@@ -42,17 +69,17 @@ def pilot_shapes(endpoint="wan/v2.6/text-to-video"):
 
 
 def ledger_shots(quote):
-    from fal_provider import one_clip_body
+    model = getattr(quote, "model_id", None)
     shots = []
     for position, shot in enumerate(quote.shots, 1):
         # the 5.2.2 rule (long_video_providers.compose_prompt), kept here so the API image carries
         # no provider adapters; a test pins the two as identical
         text = shot.prompt if not quote.shared_brief else quote.shared_brief + "\n\n" + shot.prompt
         try:
-            body = one_clip_body(text, shot.duration_s)
+            body = shot_body(model, text, shot.duration_s)
         except ValueError:
             raise StudioHeld("shot_prompt_exceeds_profile") from None
-        shots.append({"logicalShotId": f"{quote.quote_id}:{position:03d}", "shape": shape_for(shot.duration_s),
+        shots.append({"logicalShotId": f"{quote.quote_id}:{position:03d}", "shape": shape_for(shot.duration_s, model or "wan26-720p"),
                       "body": body})
     return shots
 

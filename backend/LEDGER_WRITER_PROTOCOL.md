@@ -417,7 +417,6 @@ Owner. Activates the render key from both attestations, fresh reconciliation evi
 
 - Roles: Ledger.Api. Owner: yes.
 - Arguments: `challenge_id`: str, `dashboard_endpoints`: fresh_render, `dashboard_evidence_sha256`: sha256, `dashboard_ips`: fresh_render, `dashboard_key_id_fp`: sha256, `dashboard_team_fp`: str, `operation_id`: str, `replaces`?: str.
-- 12-22 (ChatGPT P11 H1): the dashboard evidence also names the team (`teamFp`) and render key (`keyIdFp`) read from Fal's dashboard; activation is refused unless both equal the attested team and key.
 - Result: `{"activationId": "str"}`.
 
 ### `record_archive`
@@ -443,6 +442,14 @@ Settle. Records Fal's terminal status for a sent attempt from a matching `reqter
 - Roles: Ledger.Settle. Owner: no.
 - Arguments: `attempt_key`: str, `evidence_key`: str, `request_id`: str, `status`: str.
 - Result: `null`.
+
+### `record_render_policy`
+
+Owner. Replaces the approved render policy (endpoints and submit permissions only) while idle, stopped and without an active activation.
+
+- Roles: Ledger.Api. Owner: yes.
+- Arguments: `approved_render`: object, `operation_id`: str.
+- Result: `{"policyDigest": "sha256"}`.
 
 ### `release_fence`
 
@@ -475,16 +482,6 @@ Api. Exactly what `approve` will ask the owner to confirm: objects, values and t
 - Roles: Ledger.Api.
 - Fields: `{"confirm": "sha256", "objects": "list[str]", "values": "object"}`.
 - Nullable: no.
-
-### read `owner_preview`
-
-Api. For one owner setup command and its own arguments (without operation_id): exactly what the command will ask the owner to confirm, built by the same code the command uses. Commits nothing. Body `{"command", "args"}`; `command` is one of record_cutover, record_pilot_scope, freeze_for_baseline, cancel_freeze, quiet_period_start, activation_challenge, record_activation, resume (12-22).
-
-- Roles: Ledger.Api.
-- Fields: `{"command": "str", "confirm": "sha256", "objects": "list[str]", "values": "object"}`.
-- Nullable: no.
-
-- 12-22 (ChatGPT P11 H1): for `record_activation` the answer also has `attested` = `{teamFp, keyIdFp}`, the team and render key the two attestations name, for the owner to compare with what they entered. Display only; not in the confirmation.
 
 ### read `archive`
 
@@ -532,4 +529,12 @@ An owner command's receipt by operation ID (read-back after an unknown outcome).
 
 - Roles: Ledger.Api.
 - Fields: `{"committedAt": "iso", "requestDigest": "sha256", "result": "any"}`.
+- Nullable: no.
+
+### read `owner_preview`
+
+Api. For one owner setup command and its own arguments (without operation_id): exactly what the command will ask the owner to confirm, built by the same code the command uses. Commits nothing.
+
+- Roles: Ledger.Api.
+- Fields: `{"attested": "object", "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation", "confirm": "sha256", "objects": "list[str]", "values": "object"}`.
 - Nullable: no.

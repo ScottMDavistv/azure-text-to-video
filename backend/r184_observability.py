@@ -47,7 +47,8 @@ def route_label(path):
     parts = setup.split('/')
     if len(parts) > 2 and parts[2] not in {
         'record-cutover','record-pilot-scope','freeze-for-baseline','cancel-freeze',
-        'quiet-period-start','activation-challenge','record-activation','resume','stop'
+        'quiet-period-start','activation-challenge','record-activation','resume','stop',
+        'revoke-activation','record-render-policy'
     }:
         return None
     return setup.replace('/', '_').replace('-', '_')

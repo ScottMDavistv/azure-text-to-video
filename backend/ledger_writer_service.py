@@ -351,6 +351,7 @@ COMMANDS = {
                                               "dashboard_ips": _fresh, "dashboard_evidence_sha256": _sha,
                                               "dashboard_team_fp": S, "dashboard_key_id_fp": _sha},
                           {"replaces": S}, False),
+    "record_render_policy": ((ROLE_API,), True, {**OP, "approved_render": _obj}, {}, False),
     "revoke_activation": ((ROLE_API,), True, {**OP, "activation_id": S}, {}, False),
     # dispatch (lane workers)
     "acquire_lane_lock": (DISPATCH_ROLES, False, {"lane": _lane}, {}, False),
@@ -820,7 +821,8 @@ def _approve_preview(ledger, caller, body):
 
 
 OWNER_PREVIEW = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
-                 "quiet_period_start", "activation_challenge", "record_activation", "resume")
+                 "quiet_period_start", "activation_challenge", "record_activation", "resume",
+                 "record_render_policy", "revoke_activation")
 
 
 def _owner_preview(ledger, caller, body):
