@@ -373,8 +373,9 @@ def _priced(answer, rate="0.025"):
 def test_fals_real_answer_prices_all_three_lengths_at_the_full_list_price():
     prices, diag = _priced(LIVE)
     assert "unpriced" not in diag and "listPriced" not in diag
-    assert diag["prices"] == {"happywan-720p-5s": ["0.1", base.USD // 2], "happywan-720p-10s": ["0.1", base.USD],
-                              "happywan-720p-15s": ["0.1", base.USD * 3 // 2]}
+    sd = {k: spec_digest(v) for k, v in st.happywan_shapes().items()}
+    assert diag["prices"] == {f"happywan-720p-{d}s": ["second", "0.1", base.USD * d // 10, sd[f"happywan-720p-{d}s"]]
+                              for d in (5, 10, 15)}
     assert _hold(prices, "happywan-720p-10s", 12) == 12 * base.USD
 
 
@@ -405,3 +406,74 @@ def test_a_subtotal_below_the_total_prices_nothing():
     items = [dict(x) for x in LIVE["items"]]
     items[0]["cost_subtotal"] = "0.400000000"
     assert all(p == les.INVALID_PRICE for p in _priced({**LIVE, "items": items})[0].values())
+
+
+# ------------------------------------------------------------------ WorkSpace 12-26 (0305eba review) H1 and H3
+def _without(d, *keys):
+    return {k: v for k, v in d.items() if k not in keys}
+
+
+@pytest.mark.parametrize("answer", [
+    {**LIVE, "cost_subtotal": "6.000000000"},                                      # the reviewer's reproduction
+    {**LIVE, "cost_subtotal": "2.999999999"}, {**LIVE, "cost_subtotal": "3.0"}, {**LIVE, "cost_subtotal": None},
+    {**LIVE, "cost_subtotal": "x"}, {**LIVE, "cost_subtotal": True},
+    _without(LIVE, "cost_subtotal"),                                               # items have it, the envelope does not
+    {**LIVE, "items": [_without(LIVE["items"][0], "cost_subtotal")] + LIVE["items"][1:]},
+    {**LIVE, "items": [_without(x, "cost_subtotal") for x in LIVE["items"]]}])     # the envelope has it, no item does
+def test_h1_inconsistent_or_partly_missing_subtotals_price_nothing(answer):
+    prices, diag = _priced(answer)
+    assert all(p == les.INVALID_PRICE for p in prices.values())
+    assert "prices" not in diag and sorted(diag["unpriced"]) == sorted(st.happywan_shapes())
+
+
+def test_h1_with_no_subtotals_at_all_the_list_price_floor_still_holds():
+    bare = {**_without(LIVE, "cost_subtotal"), "items": [_without(x, "cost_subtotal") for x in LIVE["items"]]}
+    prices, _ = _priced(bare)
+    assert _hold(prices, "happywan-720p-10s", 12) == 12 * base.USD
+
+
+@pytest.mark.parametrize("unit", ["minutes", "minute", "requests", "video", "units", "", "SECONDS"])
+def test_h3_an_exact_estimate_with_another_price_unit_prices_and_reports_nothing(unit):
+    import test_r184_ledger_evidence_source as t
+
+    class Fal(t.FakePlatform):
+        def __call__(self, method, url, headers, body, timeout):
+            if "/pricing/estimate" in url:
+                return 200, json.dumps(LIVE).encode()
+            return super().__call__(method, url, headers, body, timeout)
+    src = t.source(Fal(unit=unit, unit_price="0.20"))
+    src.shapes = st.happywan_shapes()
+    prices = json.loads(t.by_kind(src.rows(1, 2), "obs")[0]["prices"])
+    assert all(p == les.INVALID_PRICE for p in prices.values()) and "prices" not in src.diagnostics
+
+
+def test_h3_all_six_shapes_are_reported_exactly_as_the_ledger_accepts_them():
+    """Wan 2.6 by list price, HappyWan by Fal's estimate, in one tick; one endpoint's failure never reports a part."""
+    import test_r184_ledger_evidence_source as t
+    shapes = {**st.pilot_shapes(), **st.happywan_shapes()}
+
+    class Fal(t.FakePlatform):
+        hw = LIVE
+
+        def __call__(self, method, url, headers, body, timeout):
+            if "/pricing/estimate" in url:
+                if FAL_HAPPYWAN_ENDPOINT.encode() in body:
+                    return 200, json.dumps(self.hw).encode()
+                return 200, json.dumps({"currency": "USD", "pricing": "account", "status": "partial", "confidence": "unavailable",
+                                        "cost_total": None, "items": [{**t._ns_item(i), "endpoint_id": ENDPOINT} for i in range(3)]}).encode()
+            self.unit_price = "0.025" if "happy-wan" in url else "0.1"
+            return super().__call__(method, url, headers, body, timeout)
+
+    def run(fal):
+        src = t.source(fal)
+        src.shapes = shapes
+        return json.loads(t.by_kind(src.rows(1, 2), "obs")[0]["prices"]), src.diagnostics
+    prices, diag = run(Fal(unit="seconds"))
+    assert set(diag["prices"]) == set(shapes) == set(prices) and "unpriced" not in diag
+    for k, (unit, rate, nano, digest) in diag["prices"].items():
+        assert prices[k] == {"unit": unit, "unitPrice": rate, "estimateNano": nano, "specDigest": digest}
+        assert L.valid_price(prices[k], shapes[k]) is not None and digest == spec_digest(shapes[k])
+    bad = Fal(unit="seconds")
+    bad.hw = {**LIVE, "items": LIVE["items"][:2] + [{**LIVE["items"][2], "cost_total": "9"}]}
+    _, diag = run(bad)
+    assert set(diag["prices"]) == set(st.pilot_shapes()) and sorted(diag["unpriced"]) == sorted(st.happywan_shapes())

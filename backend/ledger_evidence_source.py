@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, localcontext
 from urllib.parse import urlencode
 
-from fal_capacity_ledger import spec_digest
+from fal_capacity_ledger import spec_digest, valid_price
 from ledger_inventory import SYNTHETIC_PREFIX
 from ledger_worker import valid_fal_key
 
@@ -471,28 +471,38 @@ class FalEvidenceSource:
         for shape, spec in sorted(self.shapes.items()):
             groups.setdefault(spec.get("endpoint") if isinstance(spec, dict) else None, []).append((shape, spec))
         for endpoint, members in sorted(groups.items(), key=lambda kv: str(kv[0])):
+            priced, listed = {}, []                  # reported only once the whole endpoint is priced
             try:
                 unit, price = self._unit_price(endpoint)
+                if any(_unit(unit) != spec["unit"] for _, spec in members):          # WorkSpace P13 H3: on every path
+                    raise ReadFailed("price unit does not match the shape")
                 totals = self._estimates(endpoint, [spec for _, spec in members])
                 for (shape, spec), total in zip(members, totals):
                     tier, rate = _tier_price(spec), price
                     if total is None:
                         # 12-22 (Scott, P11p): Fal answers "The endpoint does not support request estimates
                         # yet" (error type not_supported) for wan/v2.6. Only then: Fal's own list price x the
-                        # shape's billed units, rounded UP. The unit must be the spec's billing unit.
-                        if _unit(unit) != spec["unit"] or type(spec.get("units")) is not int or spec["units"] <= 0:
-                            raise ReadFailed("list-price unit does not match the shape")
+                        # shape's billed units, rounded UP. The unit is the spec's billing unit (checked above).
+                        if type(spec.get("units")) is not int or spec["units"] <= 0:
+                            raise ReadFailed("list-price units")
                         if tier is not None and price not in tier[1]:
                             raise ReadFailed("the list rate is not one of the model's published prices")
                         total = price * spec["units"]
                         if total < 0 or total > MAX_USD:
                             raise ReadFailed("list-price total out of range")
-                        self.diagnostics.setdefault("listPriced", []).append(shape)
+                        listed.append(shape)
                     if tier is not None:             # never below this resolution's own undiscounted list price
                         rate, total = max(price, tier[0]), max(total, tier[0] * spec["units"], price * spec["units"])
-                    out[shape] = {"unit": _unit(unit), "unitPrice": _canon(rate), "specDigest": spec_digest(spec),
-                                  "estimateNano": _nano(total, ROUND_CEILING)}                 # UP
-                    self.diagnostics.setdefault("prices", {})[shape] = [out[shape]["unitPrice"], out[shape]["estimateNano"]]
+                    row = {"unit": _unit(unit), "unitPrice": _canon(rate), "specDigest": spec_digest(spec),
+                           "estimateNano": _nano(total, ROUND_CEILING)}                       # UP
+                    if row["specDigest"] is None or valid_price(row, spec) is None:           # the ledger's own rule
+                        raise ReadFailed("the ledger would not accept this price")
+                    priced[shape] = row
+                out.update(priced)
+                if listed:
+                    self.diagnostics.setdefault("listPriced", []).extend(listed)
+                self.diagnostics.setdefault("prices", {}).update(
+                    {k: [v["unit"], v["unitPrice"], v["estimateNano"], v["specDigest"]] for k, v in priced.items()})
             except (ReadFailed, KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
                 for shape, _ in members:
                     out[shape] = dict(INVALID_PRICE)
@@ -519,8 +529,9 @@ class FalEvidenceSource:
         (P11h H1: every index 0..n-1 exactly once). Per shape: the exact account-priced total, or None
         when Fal says THIS item is not_supported (the caller then uses the list price). Any other
         answer (an error, a partial or approximate price, a non-USD or non-account call) prices nothing.
-        When every item is complete, the call total must be their exact sum. The amount returned is the one
-        before discounts when Fal gives it (never below the discounted one)."""
+        When every item is complete, the call total must be their exact sum. Amounts before discounts
+        (cost_subtotal) come with every item and the envelope or with none; then the envelope's must be
+        their exact sum too (WorkSpace P13 H1), and they are what is returned."""
         sent = [{"endpoint_id": endpoint, "input": {**spec["billing"], "prompt": ESTIMATE_PROMPT}} for spec in specs]
         est = self.reader.post("models/pricing/estimate", [("expand", "account_pricing")], {"items": sent})
         items = est.get("items")
@@ -528,6 +539,7 @@ class FalEvidenceSource:
                 or len(items) != len(sent) or est.get("status") not in ("complete", "partial", "unavailable")):
             raise ReadFailed("estimate envelope")
         by_index, full = {}, {}
+        with_sub = "cost_subtotal" in est
         for item in items:
             idx = item.get("index") if type(item) is dict else None
             if (type(item) is not dict or type(idx) is not int or type(idx) is bool or not 0 <= idx < len(sent)
@@ -539,7 +551,9 @@ class FalEvidenceSource:
                 if t is None or t < 0 or t > MAX_USD:
                     raise ReadFailed("estimate item")
                 by_index[idx], full[idx] = t, t
-                if "cost_subtotal" in item:                  # before discounts: what the price becomes when an offer ends
+                if ("cost_subtotal" in item) != with_sub:
+                    raise ReadFailed("estimate subtotals are partly missing")
+                if with_sub:                                 # before discounts: what the price becomes when an offer ends
                     full[idx] = _usd(item["cost_subtotal"])
                     if full[idx] is None or not t <= full[idx] <= MAX_USD:
                         raise ReadFailed("estimate item")
@@ -554,6 +568,8 @@ class FalEvidenceSource:
             if (est.get("status") != "complete" or est.get("confidence") != "exact" or total is None
                     or sum(totals) != total):
                 raise ReadFailed("estimate total")
+            if with_sub and _usd(est["cost_subtotal"]) != sum(full.values()):
+                raise ReadFailed("estimate subtotal")
         elif all(t is None for t in totals):
             # P11i H1: the list-price fallback only for a consistent "no estimates for this endpoint" answer:
             # every item not_supported, envelope partial/unavailable, confidence unavailable, explicit null total.
