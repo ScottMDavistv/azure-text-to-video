@@ -59,6 +59,7 @@ def _mount_long_video_export():
     return build_export_router(open_tables=lambda: long_video_routes._ledger_tables(),
                                load_candidate=lambda *a, **k: hosted.load_candidate(*a, **k),
                                open_container=lambda: hosted.open_export_container(target),
+                               r184_receipt=lambda *a, **k: long_video_routes.r184_export_receipt(*a, **k),
                                target=target, max_bytes=cap)
 
 

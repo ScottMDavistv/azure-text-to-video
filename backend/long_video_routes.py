@@ -603,6 +603,30 @@ async def _r184_cancel(project_id, quote_id, request):
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
+def r184_export_receipt(container, project_id, quote_id, authorization, *, max_bytes):
+    """R184 owner download: (owner id, verified receipt). The owner is proved from the stored quote's
+    project before any ledger or Blob read, and again after the bytes were verified."""
+    import ledger_studio
+    from ledger_identity import LedgerConfigError
+    codes = {"export_unavailable": 404, "export_publication_unverified": 409,
+             "export_exceeds_delivery_cap": 413}
+
+    def run():
+        quote = _r184_quote(project_id, authorization, quote_id)
+        try:
+            client, _ = _r184_deps()
+            receipt = ledger_studio.verified_final(client, container, quote, max_bytes=max_bytes)
+        except LedgerConfigError:
+            raise _problem(503, "ledger_unavailable") from None
+        except ledger_studio.StudioHeld as error:
+            raise _problem(codes.get(str(error), 503), str(error)) from None
+        with _ledger_tables() as (owners, _):
+            if _owner(project_id, authorization, table=owners) != quote.owner_id:
+                raise _problem(403, "project_owner_required")
+        return quote.owner_id, receipt
+    return _r184_call(run)
+
+
 # ============================================================================ R184 P11: ledger setup (12-22)
 # The owner's ledger setup steps for the Studio "Ledger setup" page (ledger_setup). Off unless
 # R184_LONG_VIDEO_MODE=1 and R184_LEDGER_SETUP=1. Every command still needs the owner's Ledger.Owner

@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from long_video_delivery import deliver
 from long_video_publication_proof import PublicationCandidate
 from long_video_publisher import PublicationHeld, read_verified
-from long_video_routes import _authorization, _owner, _problem, _storage_binding
+from long_video_routes import _authorization, _owner, _problem, _r184_mode, _storage_binding
 
 
 class _ManagedStream(StreamingResponse):
@@ -37,7 +37,7 @@ class _ManagedStream(StreamingResponse):
 
 
 def build_export_router(*, open_table=None, load_candidate, open_container, target, max_bytes,
-                        open_tables=None):
+                        open_tables=None, r184_receipt=None):
     """Build but do not register a strict owner-only route.
 
     load_candidate(table, project_id, owner_id, quote_id) can only load from
@@ -47,6 +47,10 @@ def build_export_router(*, open_table=None, load_candidate, open_container, targ
     Storage comes from exactly one of open_table (one table for owner checks and
     the publication rows) or open_tables (Release 5.2.2: an (owner table, ledger
     table) pair, so owner checks only read the jobs table).
+
+    r184_receipt(container, project_id, quote_id, authorization, max_bytes=...) replaces the
+    publication-row lookup while R184_LONG_VIDEO_MODE=1: that mode writes no publication row, and
+    the capacity ledger's records are the proof (12-26, P12a finding). Delivery is the same code.
     """
     if (open_table is None) == (open_tables is None):
         raise ValueError("exactly one of open_table or open_tables is required")
@@ -61,6 +65,16 @@ def build_export_router(*, open_table=None, load_candidate, open_container, targ
     def open_export(pid, qid, authorization, ranges, if_ranges):
         resources = ExitStack()
         try:
+            if r184_receipt is not None and _r184_mode():
+                container = resources.enter_context(open_container())
+                if getattr(container, "url", None) != target:
+                    raise _problem(503, "private_delivery_unverified")
+                owner_id, receipt = r184_receipt(container, pid, qid, authorization, max_bytes=max_bytes)
+                response = deliver(container, receipt, project_id=pid, owner_id=owner_id, ranges=ranges,
+                                   if_ranges=if_ranges, max_bytes=max_bytes)
+                managed = _ManagedStream(response, resources)
+                managed.resources = resources.pop_all()
+                return managed
             owners, table = tables(resources)
             owner_id = _owner(pid, authorization, table=owners)
             # ChatGPT ed2dfea M7: in pilot mode the approved quote must carry this API's storage stamp.

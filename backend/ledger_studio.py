@@ -135,4 +135,69 @@ def cancel(client, quote_id, *, attempts=5):
     return {"state": "cancel_pending_confirmation", "approval_id": quote_id}
 
 
-__all__ = ["StudioHeld", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+# ---------------------------------------------------------------- owner download (12-26, P12a finding)
+FINAL_STATES = ("complete", "reconciled")
+_READ_CHUNK = 2 * 1024 * 1024
+
+
+def verified_final(client, container, quote, *, max_bytes):
+    """The delivery receipt for an R184 final.mp4, or StudioHeld. Read-only: no publication row exists
+    in R184 mode, so the proof is the ledger's own records plus the stored bytes:
+    - the approval is this quote's (project and quote digest) and closed as complete or reconciled;
+    - every shot of the quote has the ledger's archive record, under this plan's own path;
+    - the final's stored bytes, all read under the one ETag that delivery then pins, hash to the
+      digest the adopter wrote with them. Only the adopter identity writes there, create-only.
+    The caller has already proved the project owner (``_r184_quote``)."""
+    import hashlib
+
+    from azure.core import MatchConditions
+    from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+    from long_video_delivery import PublishedVideo
+
+    def record(kind, body):
+        got = client.read(kind, body)
+        if got.kind == REFUSED and got.code == "not_found":
+            raise StudioHeld("export_unavailable")
+        if got.kind != COMMITTED or type(got.result) is not dict:
+            raise StudioHeld("ledger_unavailable")
+        return got.result
+
+    approval = record("approval", {"key": "approval:" + quote.quote_id})
+    if approval.get("project") != quote.project_id or approval.get("quoteDigest") != quote.quote_digest:
+        raise StudioHeld("export_publication_unverified")
+    if approval.get("state") not in FINAL_STATES:
+        raise StudioHeld("export_unavailable")
+    root = f"long-videos/{quote.project_id}/{quote.quote_id}/"
+    for position in range(1, len(quote.shots) + 1):
+        item = f"item:{quote.quote_id}:{position - 1:03d}"
+        shot = record("archive", {"item_key": item})
+        if shot.get("item") != item or shot.get("blobKey") != f"{root}shots/{position:03d}/{shot.get('bindId')}.mp4":
+            raise StudioHeld("export_publication_unverified")
+    blob = container.get_blob_client(root + "final.mp4")
+    try:
+        props = blob.get_blob_properties()
+    except ResourceNotFoundError:
+        raise StudioHeld("export_unavailable") from None
+    size, etag, digest = props.get("size"), props.get("etag"), (props.get("metadata") or {}).get("sha256")
+    if type(size) is not int or size <= 0 or type(etag) is not str or not etag or type(digest) is not str:
+        raise StudioHeld("export_publication_unverified")
+    if size > max_bytes:
+        raise StudioHeld("export_exceeds_delivery_cap")
+    seen, offset = hashlib.sha256(), 0
+    try:
+        while offset < size:
+            take = min(_READ_CHUNK, size - offset)
+            part = blob.download_blob(offset=offset, length=take, etag=etag, max_concurrency=1,
+                                      match_condition=MatchConditions.IfNotModified).readall()
+            if type(part) is not bytes or len(part) != take:
+                raise StudioHeld("export_publication_unverified")
+            seen.update(part)
+            offset += take
+    except ResourceModifiedError:
+        raise StudioHeld("export_publication_unverified") from None
+    if seen.hexdigest() != digest:
+        raise StudioHeld("export_publication_unverified")
+    return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
+
+
+__all__ = ["StudioHeld", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
