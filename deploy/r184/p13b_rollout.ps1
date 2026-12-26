@@ -1,13 +1,14 @@
 <#
-R184 P13b - INSTALL HAPPYWAN SUPPORT (source 5f3e0d5, images from P13a). Five stages, in this order:
+R184 P13b - INSTALL HAPPYWAN SUPPORT (source 65c8657, images from P13a). Five stages, in this order:
   1 ledger writer (image + three new shapes)   2 API (new revision at 0% -> probe -> 100%)   3 Studio
   4 collector (image + the same shapes)        5 adopter (image)
 WHAT CHANGES: those five images, and LEDGER_SHAPES on the writer and collector (the three Wan 2.6 entries stay byte for byte, three HappyWan
   entries are added). NOT TOUCHED: the lane (its image is bound to the activation), settlement, every key, identity, permission,
   schedule, other setting, the activation, both stops, and the recorded scope. No ledger command that writes, no render, no spend.
 THIS DOES NOT ENABLE HAPPYWAN: the ledger still approves only Wan 2.6 until Scott changes the approved models and activates a new key.
-SAFETY GATE (before, during and after): the settlement identity reads the ledger: no plan in progress, nothing held or unmatched, no bill
-  anomaly, no conflict; stops, stop version, collector epoch, activation and posted total must not change. The lane must be Manual and
+SAFETY GATE (before the first change, during and after): the settlement identity reads the ledger. BOTH STOPS MUST BE SET (rev 2, WorkSpace H2):
+  Scott presses "Stop the ledger" in Studio first; this script never sets or clears a stop, and refuses while either is open. Also: no
+  plan in progress, nothing held or unmatched, no bill anomaly, no conflict; stops, stop version, collector epoch, activation and posted total must not change. The lane must be Manual and
   idle, so nothing can be sent even if someone approved a plan. WHILE THIS RUNS: do not use Studio.
 PHASE 1 (read-only): the P13a receipt; every app and job equals the baselines saved by the approved P11n, P11q and P12b runs.
 PHASE 2: each stage re-reads its resource, saves its exact rollback BEFORE the change, changes it, reads it back and proves it.
@@ -20,7 +21,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'; $ArmApi = '2024-03-01'
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
-$Commit = '5f3e0d5537a1672bb89c76e1630f447e28ba37b7'; $Short = '5f3e0d5'
+$Commit = '65c865767b47ac4c0110a48d6df7706b201f22b2'; $Short = '65c8657'
 $PageSha = '04ca606b411f0e6330279596740f86f216e97bb6512d520e7a5920b98ac7192b'; $GatewaySha = '099b8017a90ab017bbc9be8a781b6ea602d649fa87ec40a1750e8a5ca394dfe4'
 $Repos = [ordered]@{ writer = 'v43/1e5950bf27ef/ledger-writer'; api = 'v43/1e5950bf27ef/api'; worker = 'v43/1e5950bf27ef/worker'; studio = 'v43/bc54864a6f2a/studio' }
 $ShapesOld = '{"wan26-720p-10s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"10","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":10},"wan26-720p-15s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"15","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":15},"wan26-720p-5s":{"allowed":{"aspect_ratio":"string","duration":"string","enable_prompt_expansion":"boolean","enable_safety_checker":"boolean","multi_shots":"boolean","prompt":"string","resolution":"string"},"billing":{"aspect_ratio":"16:9","duration":"5","resolution":"720p"},"endpoint":"wan/v2.6/text-to-video","unit":"second","units":5}}'
@@ -28,11 +29,11 @@ $ShapesNew = '{"happywan-720p-10s":{"allowed":{"aspect_ratio":"string","audio":"
 $ShapeNames = @('happywan-720p-10s', 'happywan-720p-15s', 'happywan-720p-5s', 'wan26-720p-10s', 'wan26-720p-15s', 'wan26-720p-5s')
 $Targets = [ordered]@{
     writer = @{ kind = 'app'; name = 'ca-vr-prod-ledger-writer'; image = 'writer'; command = ''; shapes = $true; new = ''
-        old = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/ledger-writer@sha256:9fa9c4cba5dd9af24a3e864d1b9d0e506c008b96abb234ce2a6496f3f6051aef'; oldRev = 'ca-vr-prod-ledger-writer--r184-f5a1888'; newRev = 'ca-vr-prod-ledger-writer--r184-5f3e0d5' }
+        old = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/ledger-writer@sha256:9fa9c4cba5dd9af24a3e864d1b9d0e506c008b96abb234ce2a6496f3f6051aef'; oldRev = 'ca-vr-prod-ledger-writer--r184-f5a1888'; newRev = 'ca-vr-prod-ledger-writer--r184-65c8657' }
     api = @{ kind = 'app'; name = 'ca-textvideo-api-v44-pilot'; image = 'api'; command = ''; shapes = $false; new = ''
-        old = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/api@sha256:da67bb3ca255bbfa70821a4295f0a72b01165caed62f2272749dfdc70c41e7ba'; oldRev = 'ca-textvideo-api-v44-pilot--r184-d62ba23'; newRev = 'ca-textvideo-api-v44-pilot--r184-5f3e0d5' }
+        old = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/api@sha256:da67bb3ca255bbfa70821a4295f0a72b01165caed62f2272749dfdc70c41e7ba'; oldRev = 'ca-textvideo-api-v44-pilot--r184-d62ba23'; newRev = 'ca-textvideo-api-v44-pilot--r184-65c8657' }
     studio = @{ kind = 'app'; name = 'ca-textvideo-studio-v44-pilot'; image = 'studio'; command = ''; shapes = $false; new = ''
-        old = 'acrv437adb5497afca.azurecr.io/v43/bc54864a6f2a/studio@sha256:f29720e5300317ac53a11a01e8316b1af1a8013edeed6d409ef6465d45819641'; oldRev = 'ca-textvideo-studio-v44-pilot--r184-f5a1888'; newRev = 'ca-textvideo-studio-v44-pilot--r184-5f3e0d5' }
+        old = 'acrv437adb5497afca.azurecr.io/v43/bc54864a6f2a/studio@sha256:f29720e5300317ac53a11a01e8316b1af1a8013edeed6d409ef6465d45819641'; oldRev = 'ca-textvideo-studio-v44-pilot--r184-f5a1888'; newRev = 'ca-textvideo-studio-v44-pilot--r184-65c8657' }
     collector = @{ kind = 'job'; name = 'job-r184-collector'; image = 'worker'; command = 'python ledger_jobs_main.py collector'; shapes = $true; new = ''
         old = 'acrv437adb5497afca.azurecr.io/v43/1e5950bf27ef/worker@sha256:480793dabb3445a60e1277f8a47dd994eae7dbb1495e7084c3b994ea3306c003' }
     adopter = @{ kind = 'job'; name = 'job-r184-adopter'; image = 'worker'; command = 'python ledger_adopter_main.py'; shapes = $false; new = ''
@@ -514,6 +515,7 @@ function Ledger-State($why) {
     Say "ledger ($why) $($r.execution) status=$($r.status): $(if ($p) { $p | ConvertTo-Json -Compress } else { 'no report line' })"
     if (-not (Bound $r 'ledger-state' $SettleClient) -or (Prop $p 'account') -cne $Account) { Stop-Here "the ledger could not be read ($why)" }
     if ((Prop $p 'plan') -cne 'none') { Stop-Here "a plan is in progress ($(Prop $p 'plan')); nothing is changed now" }
+    foreach ($n in @('admissionStopped', 'dispatchStopped')) { if ((Prop $p $n) -isnot [bool] -or -not $p.$n) { Stop-Here "the ledger is not stopped (${why}: $n is not true). Scott presses 'Stop the ledger' in Studio > Ledger setup first; this script never changes a stop" } }
     if ((Prop $p 'baselineSet') -isnot [bool] -or -not $p.baselineSet) { Stop-Here 'the baseline is not set' }
     if ([string](Prop $p 'exposureNano') -cne '0' -or [string](Prop $p 'unmatchedNano') -cne '0') { Stop-Here "money is held or unmatched (held $(Prop $p 'exposureNano'), unmatched $(Prop $p 'unmatchedNano'))" }
     foreach ($n in @('openBillAnomalies', 'openConflicts')) { if (-not (IsInt (Prop $p $n)) -or $p.$n -ne 0) { Stop-Here "$n is $(Prop $p $n)" } }
@@ -698,9 +700,9 @@ foreach ($k in $Targets.Keys) { $b = Live-Problem $k; if ($b) { Stop-Here "final
 $b = Settle-Problem (Get-Job $SettleJob); if ($b) { Stop-Here "final check: $b" }
 $b = Lane-Problem; if ($b) { Stop-Here "final check: $b" }
 if (-not (IsPrivate (RegState))) { Stop-Here 'final check: the Production registry is not private' }
-$receipt.finalCheck = 'all five re-read: exact images, shapes, revisions, traffic and approved settings; lane and settlement unchanged; no plan in progress'
+$receipt.finalCheck = 'all five re-read: exact images, shapes, revisions, traffic and approved settings; lane and settlement unchanged; both stops still set; no plan in progress'
 $rs = Save-Receipt 'PASS'
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
-Say "RESULT: PASS - HappyWan support is installed$(if ($noPrice.Count) { ', but HappyWan HAS NO PRICE YET' }). Nothing was rendered or spent. Tell Claude 'done'."
+Say "RESULT: PASS - HappyWan support is installed, both stops still set$(if ($noPrice.Count) { ', but HappyWan HAS NO PRICE YET' }). Nothing was rendered or spent. Tell Claude 'done'."
 } catch { Say "ERROR: $($_.Exception.Message)"; if ($Phase2) { try { $null = Save-Receipt "ERROR: $($_.Exception.Message)" } catch {} }
           foreach ($x in @($receipt.rollback)) { Say "  rollback available: $x" }; Say "RESULT: STOPPED at an error. Nothing was rendered or spent. Tell Claude 'done'."; exit 2 }

@@ -152,6 +152,9 @@ if role == "worker":
     check("happywan_file_check", lambda: callable(importlib.import_module("happywan_media").validate_happywan)
           and importlib.import_module("ledger_adopter").media_check("happywan-720p", None) is importlib.import_module("happywan_media").validate_happywan
           and importlib.import_module("ledger_adopter").media_check("wan26-720p", "wan") == "wan")
+if role == "worker":
+    check("happywan_price_floor", lambda: str(importlib.import_module("ledger_evidence_source")._tier_price(SHAPES["happywan-720p-10s"])[0]) == "0.10"
+          and importlib.import_module("ledger_evidence_source")._tier_price(SHAPES["wan26-720p-10s"]) is None)
 if role == "api":
     check("api_has_download_fix", lambda: callable(importlib.import_module("ledger_studio").verified_final))
 ok = all(v for k, v in checks.items() if not k.endswith(".error"))

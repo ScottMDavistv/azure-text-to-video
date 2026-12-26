@@ -300,7 +300,7 @@ try {
 if ($ChallengeId -notmatch '^[0-9a-f]{32}$') { Stop-Here 'the check ID must be the 32-character ID Studio shows' }
 if ((az account show --subscription $SubId --query id -o tsv) -ne $SubId) { Stop-Here 'cannot read the Video Render subscription' }
 $rb = Receipt-Of 'r184-p13b-receipt-*.json' 'p13b-rollout'
-if (-not $rb -or [string]$rb[0].commit -cne '5f3e0d5537a1672bb89c76e1630f447e28ba37b7' -or [string]$rb[0].collector.image -cnotmatch '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$' -or [string]$rb[0].collector.image -cne [string]$rb[0].p13a.images.worker) { Stop-Here 'no SHA-checked PASS P13b receipt that proves the collector image' }
+if (-not $rb -or [string]$rb[0].commit -cne '65c865767b47ac4c0110a48d6df7706b201f22b2' -or [string]$rb[0].collector.image -cnotmatch '^acrv437adb5497afca\.azurecr\.io/v43/1e5950bf27ef/worker@sha256:[0-9a-f]{64}$' -or [string]$rb[0].collector.image -cne [string]$rb[0].p13a.images.worker) { Stop-Here 'no SHA-checked PASS P13b receipt that proves the collector image' }
 $CollectorImage = [string]$rb[0].collector.image
 Say "P13b PASS $($rb[1]): collector on $CollectorImage"
 $d8 = Receipt-Of 'r184-p13d-receipt-*.json' 'p13d-happy-grant'

@@ -1,9 +1,12 @@
 <#
-R184 P13a - IMAGES ONLY for HappyWan: writer, API, worker and Studio from 5f3e0d5 (happywan-review-5f3e0d5.diff on top of the live
-code). The same script as the approved P11m with new pins. Smoke-checks each image with no network, pushes to STAGING, imports
+R184 P13a - IMAGES ONLY for HappyWan: writer, API, worker and Studio from 65c8657 (happywan-review-65c8657.diff on top of the live
+code). The approved P11m script with new pins and a new staging-tag rule (rev 2, WorkSpace H3). Smoke-checks each image with no network, pushes to STAGING, imports
 into the Production registry by digest.
 NO app, job, revision, setting, identity or permission change. Nothing runs against the ledger, storage, Key Vault or Fal.
 -CheckOnly runs phase 1 alone.
+STAGING TAGS (rev 2): every run uses its own new tag (commit + time + random), so no push can land on an existing tag. A tag counts as free
+only if the registry returned a complete tag list for that repository that contains a known older tag and not this one. Any failed,
+empty or malformed answer STOPS the script. The same check runs again right before each push.
 
 PHASE 1 (read-only): subscription; Docker linux/amd64; both contexts and the smoke script match their SHA-256; the four staging
   tags are free; the Production registry is private.
@@ -23,12 +26,12 @@ $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'
 $Stg = 'acrtextvideo1794671698'; $StgReg = "$Stg.azurecr.io"
 $StgId = "/subscriptions/$SubId/resourceGroups/rg-textvideo-dev/providers/Microsoft.ContainerRegistry/registries/$Stg"
 $Prod = 'acrv437adb5497afca'; $ProdReg = "$Prod.azurecr.io"
-$Commit = '5f3e0d5537a1672bb89c76e1630f447e28ba37b7'
-$Tag = 'r184-5f3e0d5'
+$Commit = '65c865767b47ac4c0110a48d6df7706b201f22b2'
+$Tag = "r184-65c8657-$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss'))-$([guid]::NewGuid().ToString('N').Substring(0, 8))"      # new on every run
 $WheelSha = '85907a07f5af16dd47d358b2752999180ab855f88df56bf13221e90252dec1d4'
-$BackTar = 'r184-p13-context-5f3e0d5.tar'; $BackSha = '7670542a2d187e8783cdd031cf851cca50d084264ef356218ead7ab59e2f3f78'
+$BackTar = 'r184-p13-context-65c8657.tar'; $BackSha = '6e7aea001bdc76eaee38d0c9c061592c1bec0e9babd23628eac4e3a52c6e1901'
 $StudioTar = 'r184-studio-5f3e0d5.tar'; $StudioSha = 'ed6758551f99ceb792697ff9d88310fd4f91e3208dd1dbb84c513cbd97d77323'
-$SmokeName = 'p13a_image_smoke_5f3e0d5.py'; $SmokeSha = 'fc79b1deae75088d1eee9610600231f74ca99d9344eee2802a24ab32bcae6a1a'
+$SmokeName = 'p13a_image_smoke_65c8657.py'; $SmokeSha = '49938165a21710da6593ea77b3a67dd385fcffcf2aed494984cd54917870c793'
 $PageSha = '04ca606b411f0e6330279596740f86f216e97bb6512d520e7a5920b98ac7192b'
 $GatewaySha = '099b8017a90ab017bbc9be8a781b6ea602d649fa87ec40a1750e8a5ca394dfe4'
 $Images = [ordered]@{
@@ -48,6 +51,20 @@ function Remote($ref) {
     $m = ($o | Select-String '^MediaType:\s+(\S+)').Matches | Select-Object -First 1
     if (-not $d) { return $null }
     return [ordered]@{ digest = $d.Groups[1].Value; media = $m.Groups[1].Value }
+}
+function Tag-Free([string]$repo, [string]$tag) {
+    # positive proof only: a genuine, complete tag list that holds the known 12-24 tag and not this one. Everything else throws.
+    $errFile = [System.IO.Path]::GetTempFileName()
+    try { $out = & az acr repository show-tags -n $Stg --repository $repo --subscription $SubId --only-show-errors -o json 2>$errFile; $code = $LASTEXITCODE
+          $err = "$(Get-Content -Raw -Path $errFile -ErrorAction SilentlyContinue)".Trim() }
+    finally { Remove-Item $errFile -ErrorAction SilentlyContinue }
+    if ($code -ne 0) { throw "the staging tag list of $repo could not be read (exit $code): $err" }
+    $t = ($out | Out-String).Trim()
+    if (-not $t.StartsWith('[') -or -not $t.EndsWith(']')) { throw "the staging tag list of $repo is not a list" }
+    $l = ConvertFrom-Json -InputObject $t -NoEnumerate
+    if ($l -isnot [System.Array] -or $l.Count -eq 0 -or @($l | Where-Object { $_ -isnot [string] -or -not $_ }).Count) { throw "the staging tag list of $repo is empty or malformed" }
+    if ($l -cnotcontains 'r184-f5a1888') { throw "the staging tag list of $repo lacks the known tag r184-f5a1888; it is not complete" }
+    return ($l -notcontains $tag)
 }
 function RegState {
     $j = az acr show -n $Prod -g $Rt --subscription $SubId --only-show-errors `
@@ -83,14 +100,13 @@ foreach ($f in @(@($BackTar, $BackSha), @($StudioTar, $StudioSha), @($SmokeName,
 }
 foreach ($k in $Images.Keys) {
     $repo = $Images[$k].repo
-    $null = az acr repository show -n $Stg --image "${repo}:$Tag" --subscription $SubId --only-show-errors -o none 2>$null
-    if ($LASTEXITCODE -eq 0) { Stop-Here "staging already has ${repo}:$Tag; not overwriting" }
-    Say "staging ${repo}:$Tag is free"
+    if (-not (Tag-Free $repo $Tag)) { Stop-Here "staging already has ${repo}:$Tag; not overwriting" }
+    Say "staging ${repo}:$Tag is proven free"
 }
 $s0 = RegState
 Say "Production registry: public=$($s0.public) bypass=$($s0.bypass) admin=$($s0.admin) anonymous=$($s0.anonymous)"
 if (-not (IsPrivate $s0)) { Stop-Here 'Production registry is not private' }
-Say 'PLAN: build writer, API, worker and Studio from 5f3e0d5, smoke, push to staging, import into Production. No app changes.'
+Say 'PLAN: build writer, API, worker and Studio from 65c8657, smoke, push to staging, import into Production. No app changes.'
 if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS. Continuing (no pause).'
 Say '== PHASE 2 =='
@@ -98,7 +114,7 @@ Say '== PHASE 2 =='
 # A. contexts
 $ctxs = @{}
 foreach ($c in @(@('back', $BackTar), @('studio', $StudioTar))) {
-    $dir = Join-Path $PSScriptRoot "build-p13a-$($c[0])-5f3e0d5"
+    $dir = Join-Path $PSScriptRoot "build-p13a-$($c[0])-65c8657-$Stamp"
     if (Test-Path -LiteralPath $dir) { Stop-Here "$dir already exists; move it away first" }
     New-Item -ItemType Directory -Path $dir | Out-Null
     tar -xf (Join-Path $PSScriptRoot $c[1]) -C $dir
@@ -116,7 +132,7 @@ $smoke = Join-Path $PSScriptRoot $SmokeName
 $built = [ordered]@{}
 foreach ($k in $Images.Keys) {
     $ctx = $ctxs[$Images[$k].ctx]
-    $local = "r184-${k}:local-5f3e0d5"
+    $local = "r184-${k}:local-65c8657"
     Say "== build $k ($($Images[$k].file)) =="
     if ($Images[$k].ctx -eq 'back') {
         docker build --platform linux/amd64 --pull --provenance=false --sbom=false `
@@ -131,7 +147,7 @@ foreach ($k in $Images.Keys) {
     if ($k -eq 'studio') {
         $inside = (docker run --rm --platform linux/amd64 --network none --entrypoint sha256sum $local /app/static/index.html) -split '\s+' | Select-Object -First 1
         Say "studio page inside image sha256 $inside (expected $PageSha)"
-        if ($inside -ne $PageSha) { Stop-Here 'the Studio page inside the image is not the 5f3e0d5 r184 build (nothing pushed)' }
+        if ($inside -ne $PageSha) { Stop-Here 'the Studio page inside the image is not the 65c8657 r184 build (nothing pushed)' }
         $gw = (docker run --rm --platform linux/amd64 --network none --entrypoint sha256sum $local /app/studio_durable_gateway/app.py) -split '\s+' | Select-Object -First 1
         Say "studio gateway inside image sha256 $gw (expected $GatewaySha)"
         if ($gw -ne $GatewaySha) { Stop-Here 'the gateway inside the image is not the reviewed file (nothing pushed)' }
@@ -153,8 +169,9 @@ if ($LASTEXITCODE -ne 0) { Stop-Here 'staging sign-in failed (nothing pushed)' }
 $pushed = [ordered]@{}
 foreach ($k in $Images.Keys) {
     $ref = "${StgReg}/$($Images[$k].repo):$Tag"
-    if (Remote $ref) { Stop-Here "$ref appeared since the check; not overwriting" }
     docker image tag $built[$k].local $ref
+    if ($LASTEXITCODE -ne 0) { Stop-Here "could not tag the local image for $ref (nothing pushed for $k)" }
+    if (-not (Tag-Free $Images[$k].repo $Tag)) { Stop-Here "$ref appeared since the check; not overwriting" }
     docker image push $ref
     if ($LASTEXITCODE -ne 0) { Stop-Here "push failed: $ref" }
     $r = Remote $ref
