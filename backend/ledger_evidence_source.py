@@ -319,6 +319,26 @@ def _event(e, start, end):
     return rid, endpoint, canonical                       # one UTC spelling for identity and output
 
 
+# WorkSpace 12-26 (P13 H1): models whose price depends on the resolution. Fal's price list answers with ONE
+# rate per endpoint and does not say which resolution it is for, so that rate alone never prices a shape.
+# Published list prices per second (fal.ai model page, 2026-12-26). Every price recorded for a listed shape is
+# at least its own list price, whatever the list or the estimate says (launch discount included): the hold is
+# then never below the undiscounted cost, and a lower bill releases the rest.
+TIERED_LIST = {"alibaba/happy-wan/text-to-video": {"480p": Decimal("0.05"), "720p": Decimal("0.10"), "1080p": Decimal("0.20")}}
+TIERED_DISCOUNTS = (Decimal(1), Decimal("0.5"))           # the list itself, or the published 50% launch offer
+
+
+def _tier_price(spec):
+    """None for a single-price model; else (this shape's own list price, every rate Fal may answer with)."""
+    tiers = TIERED_LIST.get(spec["endpoint"])
+    if tiers is None:
+        return None
+    own = tiers.get(spec["billing"].get("resolution"))
+    if own is None or spec["unit"] != "second":
+        raise ReadFailed("no list price for this resolution")
+    return own, frozenset(t * d for t in tiers.values() for d in TIERED_DISCOUNTS)
+
+
 class FalEvidenceSource:
     """``shapes``: the writer's LEDGER_SHAPES ({shape: {endpoint, units, unit, billing, ...}})."""
 
@@ -444,17 +464,22 @@ class FalEvidenceSource:
                 unit, price = self._unit_price(endpoint)
                 totals = self._estimates(endpoint, [spec for _, spec in members])
                 for (shape, spec), total in zip(members, totals):
+                    tier, rate = _tier_price(spec), price
                     if total is None:
                         # 12-22 (Scott, P11p): Fal answers "The endpoint does not support request estimates
                         # yet" (error type not_supported) for wan/v2.6. Only then: Fal's own list price x the
                         # shape's billed units, rounded UP. The unit must be the spec's billing unit.
                         if _unit(unit) != spec["unit"] or type(spec.get("units")) is not int or spec["units"] <= 0:
                             raise ReadFailed("list-price unit does not match the shape")
+                        if tier is not None and price not in tier[1]:
+                            raise ReadFailed("the list rate is not one of the model's published prices")
                         total = price * spec["units"]
                         if total < 0 or total > MAX_USD:
                             raise ReadFailed("list-price total out of range")
                         self.diagnostics.setdefault("listPriced", []).append(shape)
-                    out[shape] = {"unit": _unit(unit), "unitPrice": _canon(price), "specDigest": spec_digest(spec),
+                    if tier is not None:             # never below this resolution's own undiscounted list price
+                        rate, total = max(price, tier[0]), max(total, tier[0] * spec["units"], price * spec["units"])
+                    out[shape] = {"unit": _unit(unit), "unitPrice": _canon(rate), "specDigest": spec_digest(spec),
                                   "estimateNano": _nano(total, ROUND_CEILING)}                 # UP
             except (ReadFailed, KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
                 for shape, _ in members:

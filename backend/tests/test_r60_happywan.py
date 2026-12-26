@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import pytest
 
 import fal_capacity_ledger as L
+import ledger_evidence_source as les
 import ledger_studio as st
 import test_r184_capacity_ledger as base
 from fal_capacity_ledger import LedgerRefused, request_digest, spec_digest
@@ -275,3 +276,70 @@ def test_two_happywan_shots_through_the_real_writer_lane_adopter_and_join(tmp_pa
     assert final and box.sha(final["blobKey"]) == final["sha256"]
     e._lane(w, client, table, fal)
     assert len(fal.posts) == 2 and w.acct()["exposureNano"] == "0"
+
+
+# ------------------------------------------------------------------ WorkSpace 12-26 P13 H1: resolution-tier prices
+def _hw_prices(unit_price, estimates=None, unit="seconds", shapes=None):
+    """The real collector pricing path over a fake Fal: ``estimates`` is a list of totals, or None = not_supported."""
+    import test_r184_ledger_evidence_source as t
+    shapes = shapes or st.happywan_shapes()
+    n = len(shapes)
+    if estimates is None:
+        est = {"status": "partial", "confidence": "unavailable", "cost_total": None,
+               "items": [{**t._ns_item(i), "endpoint_id": FAL_HAPPYWAN_ENDPOINT} for i in range(n)]}
+    else:
+        est = {"cost_total": sum(estimates), "items": [
+            {"index": i, "endpoint_id": FAL_HAPPYWAN_ENDPOINT, "status": "complete", "error": None, "cost_total": c}
+            for i, c in enumerate(estimates)]}
+    src = t.source(t.FakePlatform(unit=unit, unit_price=unit_price, estimate=est))
+    src.shapes = shapes
+    return json.loads(t.by_kind(src.rows(1, 2), "obs")[0]["prices"]), src.diagnostics
+
+
+def _hold(prices, shape, shots):
+    p, spec = prices[shape], st.happywan_shapes()[shape]
+    assert L.valid_price(p, spec) is not None
+    return shots * L.shot_bound_nano(spec["units"], p["unitPrice"], p["estimateNano"])
+
+
+@pytest.mark.parametrize("rate", ["0.05", "0.025", "0.10", "0.1"])
+def test_h1_without_an_estimate_a_lower_tier_rate_still_holds_the_full_720p_price(rate):
+    prices, diag = _hw_prices(rate)
+    assert sorted(diag["listPriced"]) == sorted(st.happywan_shapes()) and "unpriced" not in diag
+    assert _hold(prices, "happywan-720p-10s", 12) == _hold(prices, "happywan-720p-15s", 8) == 12 * base.USD
+    assert _hold(prices, "happywan-720p-5s", 1) == base.USD // 2
+
+
+def test_h1_a_1080p_rate_is_kept_as_the_higher_bound():
+    prices, _ = _hw_prices("0.20")
+    assert _hold(prices, "happywan-720p-10s", 12) == 24 * base.USD
+
+
+@pytest.mark.parametrize("rate", ["0.07", "0.01", "0", "0.12", "0.40"])
+def test_h1_without_an_estimate_an_unpublished_rate_prices_nothing(rate):
+    prices, diag = _hw_prices(rate)
+    assert len(prices) == 3 and all(p == les.INVALID_PRICE for p in prices.values())
+    assert sorted(diag["unpriced"]) == sorted(st.happywan_shapes())
+
+
+def test_h1_an_estimate_never_lowers_the_hold_below_the_list_price_but_may_raise_it():
+    names = sorted(st.happywan_shapes())                                # 10s, 15s, 5s: the order they are sent in
+    assert names == ["happywan-720p-10s", "happywan-720p-15s", "happywan-720p-5s"]
+    for rate, est in (("0.05", [0.25, 0.375, 0.125]), ("0.05", [0.5, 0.75, 0.25]), ("0.10", [1.0, 1.5, 0.5])):
+        prices, diag = _hw_prices(rate, est)
+        assert "listPriced" not in diag and _hold(prices, names[0], 12) == 12 * base.USD
+    prices, _ = _hw_prices("0.10", [1.5, 2.25, 0.75])
+    assert _hold(prices, names[0], 12) == 18 * base.USD
+
+
+def test_h1_an_unlisted_resolution_or_unit_prices_nothing():
+    odd = {k: {**v, "billing": {**v["billing"], "resolution": "4k"}} for k, v in st.happywan_shapes().items()}
+    for prices, _ in (_hw_prices("0.10", shapes=odd), _hw_prices("0.10", unit="requests")):
+        assert all(p == les.INVALID_PRICE for p in prices.values())
+
+
+def test_h1_the_floor_is_the_quotes_own_rate():
+    from decimal import Decimal
+    from long_video_plan import _MODEL_TERMS
+    assert les.TIERED_LIST[FAL_HAPPYWAN_ENDPOINT]["720p"] == Decimal(_MODEL_TERMS[HAPPYWAN][2]) / 100
+    assert les._tier_price(st.pilot_shapes()["wan26-720p-5s"]) is None                      # Wan 2.6 pricing is untouched
