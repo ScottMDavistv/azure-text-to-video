@@ -1,11 +1,13 @@
 <#
-R184 P13i - LANE SCHEDULE FOR HAPPYWAN: the long-video render job runs every 5 minutes (minutes 1, 6, 11, ...), one minute after settlement.
-Replaces p12c_lane_schedule.ps1 (never run), which was written for the Wan 2.6 key. RUN IT ONLY AFTER the HappyWan key is activated and Resume.
+R184 P13i rev 2 - LANE SCHEDULE FOR HAPPYWAN: the long-video render job runs every 5 minutes (minutes 1, 6, 11, ...), one minute after settlement.
+Replaces p12c_lane_schedule.ps1 (never run), which was written for the Wan 2.6 key. RUN IT AFTER the HappyWan activation is recorded and BEFORE Resume.
 WHY: the ledger sends shot 2 only after shot 1 is final, so a 12-shot video needs at least 12 lane runs, not one start.
-READ THIS FIRST: with this schedule on, "Approve with owner sign-in" in Studio is the only step left before Fal is paid. The lane sends
-  only shots of a plan the owner approved in the ledger, one at a time, each at most once. With no approved plan it does nothing.
-THIS SCRIPT SENDS NOTHING: before the trial, before the switch and at the end it reads the ledger and stops unless there is NO plan in progress.
-  Do not approve a plan in Studio while it runs.
+NOTHING CAN BE SENT WHILE THIS RUNS: BOTH LEDGER STOPS MUST BE SET. With them set the ledger itself refuses a plan approval
+  (admission_stopped) and a send (stopped), whatever anyone clicks in Studio. This script never changes a stop. Resume is a separate step, with
+  Scott's own approval, after PASS and a fresh reverify check (p13e_attest.ps1 rev 3).
+PROOF: every ledger read (start, right before the switch, end) needs both stops set, no plan, nothing held or unmatched, no anomaly or conflict, and
+  stop version, collector epoch, posted total and the complete activation exactly as in the first read.
+AFTER RESUME, with this schedule on, "Approve with owner sign-in" in Studio is the only step left before Fal is paid.
 Changes ONLY the trigger of job-r184-lane-long. Image, settings, key version, identity, timeout and retry stay, so the activation stays valid.
 EVIDENCE: the lane's key version comes from the P13d PASS receipt and the adopter's image from the P13h PASS receipt. Lane, settlement and
   adopter must equal their approved baselines in full. The activation must be active for this exact lane, key version and the two HappyWan
@@ -62,8 +64,8 @@ try:
     a, act, fence = read("account"), read("activation"), read("fence")
     out["account"] = client.account
     out["plan"] = "none" if fence is None else str(fence.get("approvalId"))
-    out["activation"] = None if act is None else {"state": act["state"], "expiresAt": act["expiresAt"], "vaultVersion": act["vaultVersion"], "deployment": act["deployment"], "models": (act.get("dashboard") or {}).get("endpoints")}
-    for k in ("admissionStopped", "dispatchStopped", "baselineSet", "collectorEpoch", "exposureNano", "unmatchedNano", "postedNano", "openBillAnomalies", "openConflicts"):
+    out["activation"] = None if act is None else {"id": act["activationId"], "keyIdFp": act["keyIdFp"], "baselineId": act["baselineId"], "state": act["state"], "expiresAt": act["expiresAt"], "vaultVersion": act["vaultVersion"], "deployment": act["deployment"], "models": (act.get("dashboard") or {}).get("endpoints")}
+    for k in ("admissionStopped", "dispatchStopped", "baselineSet", "collectorEpoch", "stopVersion", "exposureNano", "unmatchedNano", "postedNano", "openBillAnomalies", "openConflicts"):
         out[k] = a[k]
     out["pass"] = True
 except Exception as exc:
@@ -301,14 +303,18 @@ function Other-Problem($d) {
     if ((NonTrigger $x) -cne [string]$(if ($ad) { $BaseAdopter.nonTrigger } else { $BaseSettle.nonTrigger })) { return "$($d.job) is not the approved workload" }
     return $null
 }
+$script:FirstLedger = $null
 function Ledger-Clear($why) {
-    # read-only, as settlement: no plan in progress, nothing held or unexplained, and the activation is this exact lane
+    # read-only, as settlement: both stops set, no plan in progress, nothing held or unexplained, and the activation is this exact lane
     $s = $Others['settlement']; $b = Other-Problem $s; if ($b) { Stop-Here $b }
     $r = Run-Check $s.job (Get-Job $s.job).properties.template.containers[0] @('python', '-c', $ReadLedger, 'ledger-clear') 'R184P13I'
     $p = $r.report; Say "ledger ($why) $($r.execution) status=$($r.status): $(if ($p) { $p | ConvertTo-Json -Compress -Depth 5 } else { 'no report line' })"
     if (-not (Bound $r 'ledger-clear' $s.client) -or (Prop $p 'account') -cne $LedgerPins.LEDGER_ACCOUNT_FP) { Stop-Here "the ledger could not be read ($why)" }
     if ((Prop $p 'plan') -cne 'none') { Stop-Here "a plan is in progress ($(Prop $p 'plan')); nothing is started or scheduled now" }
-    foreach ($n in @('admissionStopped', 'dispatchStopped')) { if ((Prop $p $n) -isnot [bool] -or $p.$n) { Stop-Here "$n is set; Resume comes first" } }
+    foreach ($n in @('admissionStopped', 'dispatchStopped')) { if ((Prop $p $n) -isnot [bool] -or -not $p.$n) { Stop-Here "the ledger is not stopped ($n is not true). This change is made only while both stops are set; this script never changes a stop" } }
+    foreach ($n in @('stopVersion', 'collectorEpoch')) { if (-not (IsInt (Prop $p $n))) { Stop-Here "$n is unreadable" } }
+    if ((Prop $p 'postedNano') -isnot [string] -or $p.postedNano -cnotmatch '^\d+$') { Stop-Here 'the posted total is unreadable' }
+    foreach ($n in @('exposureNano', 'unmatchedNano')) { if ((Prop $p $n) -isnot [string]) { Stop-Here "$n is unreadable" } }
     if ((Prop $p 'baselineSet') -isnot [bool] -or -not $p.baselineSet) { Stop-Here 'the baseline is not set' }
     if ([string](Prop $p 'exposureNano') -cne '0' -or [string](Prop $p 'unmatchedNano') -cne '0') { Stop-Here "money is held or unmatched (held $(Prop $p 'exposureNano'), unmatched $(Prop $p 'unmatchedNano'))" }
     foreach ($n in @('openBillAnomalies', 'openConflicts')) { if (-not (IsInt (Prop $p $n)) -or $p.$n -ne 0) { Stop-Here "$n is $(Prop $p $n)" } }
@@ -317,6 +323,9 @@ function Ledger-Clear($why) {
         -or (Prop $dep 'revision') -cne $l.LEDGER_DEPLOYMENT_REVISION -or (Prop $dep 'clientId') -cne $l.AZURE_CLIENT_ID) { Stop-Here 'the activation is not active for this exact lane' }
     if ((@(Prop $a 'models' | Where-Object { $_ } | Sort-Object -CaseSensitive) -join ',') -cne $Models) { Stop-Here "the activation is not for exactly the two HappyWan models ($(@(Prop $a 'models') -join ','))" }
     $e = When (Prop $a 'expiresAt'); if ($null -eq $e -or $e -lt (Get-Date).ToUniversalTime().AddDays(1)) { Stop-Here 'the activation ends within a day' }
+    $sig = [ordered]@{ stopVersion = [string]$p.stopVersion; collectorEpoch = [string]$p.collectorEpoch; postedNano = [string]$p.postedNano; activation = (Snap $a) }
+    if ($null -eq $script:FirstLedger) { $script:FirstLedger = $sig }
+    foreach ($n in $sig.Keys) { if ($sig[$n] -cne $script:FirstLedger[$n]) { Stop-Here "$n changed while this script ran ($($script:FirstLedger[$n]) -> $($sig[$n]))" } }
     $receipt.ledger[$why] = [ordered]@{ execution = $r.execution; report = $p }
 }
 function One-Receipt($pattern, $step) {
@@ -350,7 +359,7 @@ function NonTrigger($j) {
 function EmptyObj($o, $n) { return ($o -and $o.PSObject.Properties[$n] -and $o.$n -is [System.Management.Automation.PSCustomObject] -and @($o.$n.PSObject.Properties).Count -eq 0) }
 function Only($o, [string[]]$names) { return ($o -is [System.Management.Automation.PSCustomObject] -and ((@($o.PSObject.Properties | ForEach-Object { $_.Name }) | Sort-Object) -join ',') -ceq (($names | Sort-Object) -join ',')) }
 function Idle-Report($k, $rep) {
-    # the exact report of the lane when nothing is approved: it took and released its lock and looked at zero shots
+    # the exact report of the lane when nothing is approved (the same with the stops set: its work list is empty, so it never asks to send): it took and released its lock and looked at zero shots
     if (-not (Only $rep @('counts', 'lane', 'lane_release', 'lane_released', 'shots', 'stopped_because')) -or $rep.lane -cne 'long-video' -or $rep.lane_release -cne 'released') { return $false }
     if ($rep.lane_released -isnot [bool] -or -not $rep.lane_released -or $null -ne $rep.stopped_because -or $rep.shots -isnot [System.Array] -or $rep.shots.Count -ne 0) { return $false }
     if (-not (Only $rep.counts @('sent', 'not_sent', 'unknown'))) { return $false }
@@ -471,5 +480,5 @@ Ledger-Clear 'end'
 foreach ($k in $Jobs.Keys) { if (-not (Sched-Ok $Jobs[$k] (NonTrigger $before[$k]))) { Stop-Here "$($Jobs[$k].job) changed before the end" } }
 $rs = Save-Receipt 'PASS'
 Say "receipt $(Split-Path $Rp -Leaf) sha256=$rs"
-Say "RESULT: PASS - the render lane runs every 5 minutes and is idle. Nothing was rendered or spent. Tell Claude 'done'."
+Say "RESULT: PASS - the render lane runs every 5 minutes and is idle; both stops are still set. Nothing was rendered or spent. Tell Claude 'done'."
 } catch { Say "ERROR: $($_.Exception.Message)"; if ($Phase2) { try { $null = Save-Receipt "ERROR: $($_.Exception.Message)" } catch {} }; foreach ($x in @($receipt.rollback)) { Say "  rollback available: $x" }; Say "RESULT: STOPPED at an error. Tell Claude 'done'."; exit 2 }

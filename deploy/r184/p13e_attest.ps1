@@ -5,6 +5,8 @@ receipt, and the lane's vault access is exactly the two P13d grants. The two run
 Use: Studio > Ledger setup > "Activation check" > Preview > Confirm, copy the check ID, then within 15 minutes:
   pwsh -ExecutionPolicy Bypass -File .\p13e_attest.ps1 -ChallengeId <check ID>
 The same script serves the "reverify" check before Resume.
+REV 3: the lane may be Manual, or on exactly the P13i schedule if a SHA-checked PASS P13i receipt exists. Everything else must still equal the
+baseline. With the schedule on, the script waits (at most 3 minutes) for a moment with no lane run; both stops are set, so a lane run sends nothing.
 RUN 1: one lane execution that calls ONLY the render attestation (reads the pinned key into memory for its key ID fingerprint; no Fal call).
 RUN 2: one collector execution that calls ONLY the key-policy attestation (Fal's key list through the team billing read key).
 REV 2 (WorkSpace H5, H6): both jobs must equal the approved P11n baseline in full, apart from the named P13d / P13h changes; each run's own
@@ -322,14 +324,39 @@ function Same-Workload($j, $want, $swap) {
         $e[0].value = $swap[$n][1] }
     return ((Snap @($t, $c, $j.identity)) -ceq [string]$want)
 }
+$LaneCron = '1-59/5 * * * *'; $P13i = $null
+function LaneTriggerOk($lj) {
+    $c = $lj.properties.configuration
+    if ($c.triggerType -ceq 'Manual') { return ($null -eq (Prop $c 'scheduleTriggerConfig')) }
+    $s = Prop $c 'scheduleTriggerConfig'
+    return ($null -ne $P13i -and $c.triggerType -ceq 'Schedule' -and $s -and [string]$s.cronExpression -ceq $LaneCron -and [int]$s.parallelism -eq 1 -and [int]$s.replicaCompletionCount -eq 1 -and $null -eq (Prop $c 'manualTriggerConfig'))
+}
+function Lane-AsBaseline($lj) {
+    # the job with only its three trigger fields (checked by LaneTriggerOk) taken from the baseline; $null if any other field is missing or extra
+    if ($lj.properties.configuration.triggerType -ceq 'Manual') { return $lj }
+    $x = $lj | ConvertTo-Json -Depth 40 | ConvertFrom-Json; $b = @([string]$Baseline.lane | ConvertFrom-Json -NoEnumerate)[0][1]
+    $trig = @('triggerType', 'manualTriggerConfig', 'scheduleTriggerConfig'); $c = $x.properties.configuration; $o = [ordered]@{}
+    $have = @($c.PSObject.Properties.Name | Where-Object { $_ -cnotin $trig } | Sort-Object -CaseSensitive) -join ','
+    if ($have -cne (@($b.PSObject.Properties.Name | Where-Object { $_ -cnotin $trig } | Sort-Object -CaseSensitive) -join ',')) { return $null }
+    foreach ($n in $b.PSObject.Properties.Name) { if ($n -cin $trig) { $o[$n] = $b.$n } else { $o[$n] = $c.$n } }
+    $x.properties.configuration = [pscustomobject]$o
+    return $x
+}
+function Lane-Busy($lj) {
+    # $true if a lane run is not proven over; on the schedule it waits up to 3 minutes for a free moment
+    $n = $(if ($lj.properties.configuration.triggerType -ceq 'Schedule') { 18 } else { 1 })
+    for ($i = 1; $i -le $n; $i++) { if (@(InFlight $Lane).Count -eq 0) { return $false }; if ($i -lt $n) { Start-Sleep -Seconds 10 } }
+    return $true
+}
 function LaneProblem($lj) {
     $c = @($lj.properties.template.containers)
     $ids = @($lj.identity.userAssignedIdentities.PSObject.Properties.Name)
-    if ($lj.properties.configuration.triggerType -ne 'Manual' -or $c.Count -ne 1 -or $c[0].image -cne $LaneImage) { return 'trigger, container or image' }
+    if (-not (LaneTriggerOk $lj) -or $c.Count -ne 1 -or $c[0].image -cne $LaneImage) { return 'trigger, container or image' }
     if ((@($c[0].command) -join ' ') -cne 'python ledger_worker_main.py') { return 'command' }
     if ($ids.Count -ne 1 -or (Lower $ids[0]) -ne (Lower $LaneIdentity) -or [string]$lj.identity.userAssignedIdentities.($ids[0]).clientId -ne $LaneClient) { return 'identity' }
     foreach ($n in $LanePins.Keys) { if ((EnvVal $c[0].env $n) -cne $LanePins[$n]) { return "setting $n" } }
-    if (-not (Same-Workload $lj $Baseline.lane @{ LEDGER_DEPLOYMENT_IMAGE_DIGEST = @($LaneDigest, 'x'); $NameSetting = @($Secret, $OldSecret); $Setting = @($RenderVersion, $OldVersion) })) { return 'it is not the P11n baseline with only the two P13d settings changed' }
+    $base = Lane-AsBaseline $lj; if ($null -eq $base) { return 'its configuration has other fields than the baseline' }
+    if (-not (Same-Workload $base $Baseline.lane @{ LEDGER_DEPLOYMENT_IMAGE_DIGEST = @($LaneDigest, 'x'); $NameSetting = @($Secret, $OldSecret); $Setting = @($RenderVersion, $OldVersion) })) { return 'it is not the P11n baseline with only the two P13d settings changed' }
     return $null
 }
 function LaneSnap($lj, [switch]$WithoutSetting) {
@@ -526,6 +553,7 @@ $GrantName = ([string]$d8[0].plannedGrant.id -split '/')[-1]
 if ($RenderVersion -notmatch '^[0-9a-f]{32}$' -or $GrantName -notmatch '^[0-9a-f-]{36}$') { Stop-Here 'the P13d receipt lacks the pinned version or the grant' }
 $receipt.evidence = [ordered]@{ p13h = $rb[1]; p13hSha = $rb[2]; laneImage = $LaneImage; collectorImage = $CollectorImage; p13d = $d8[1]; p13dSha = $d8[2]; p11k9 = $k9[1]; p11k9Sha = $k9[2] }
 Say "P13d PASS $($d8[1]) ($Secret $($RenderVersion.Substring(0,8)), grant $GrantName); P11k9 PASS $($k9[1])"
+$i9 = Receipt-Of 'r184-p13i-receipt-*.json' 'p13i-lane-schedule'; if ($i9) { $P13i = $i9; $receipt.evidence.p13i = $i9[1]; $receipt.evidence.p13iSha = $i9[2] }
 $lj = JobGet $Lane
 $bad = LaneProblem $lj
 if ($bad) { Stop-Here "the lane job is not the approved workload ($bad)" }
@@ -535,7 +563,7 @@ if ((EnvVal $lc.env $NameSetting) -cne $Secret -or (EnvVal $lc.env $Setting) -cn
 if (@($lc.env | Where-Object { $_ -and $_.name -eq $AttestSetting }).Count) { Stop-Here "the lane job itself has $AttestSetting set" }
 $LanePrincipal = [string]$lj.identity.userAssignedIdentities.(@($lj.identity.userAssignedIdentities.PSObject.Properties.Name)[0]).principalId
 if (-not (LaneRolesOk $LanePrincipal)) { Stop-Here 'the lane''s vault access is not exactly the two P13d grants' }
-if (@(InFlight $Lane).Count) { Stop-Here 'a lane execution is in flight' }
+if (Lane-Busy $lj) { Stop-Here 'a lane execution is in flight' }
 Say "lane: approved workload, pinned to $Secret, exactly the two P13d grants, idle"
 $cj = JobGet $Collector
 $bad = CollectorProblem $cj
@@ -556,7 +584,7 @@ try {
     if (@($envLane | Where-Object { $_.name -eq $AttestSetting -and $_.value -ceq $ChallengeId }).Count -ne 1) { throw 'the attest setting is not in the start request' }
     $lj2 = JobGet $Lane
     if ((LaneSnap $lj2) -cne (LaneSnap $lj) -or (LaneProblem $lj2) -or -not (LaneIdentityOk $lj2)) { throw 'the lane job changed since phase 1' }
-    if (@(InFlight $Lane).Count) { throw 'a lane execution is in flight' }
+    if (Lane-Busy $lj) { throw 'a lane execution is in flight' }
     if (-not (LaneRolesOk $LanePrincipal)) { throw 'the lane''s vault access changed' }
     $cmd1 = @('python', '-c', $LaneProg)
     $ex1 = Start-Run $Lane $lc $cmd1 $envLane
@@ -569,7 +597,7 @@ try {
     if ($att1 -cne 'attested') { throw "render attestation not recorded ($att1)" }
 
     # -------------------------------------------------------------- run 2: key-policy attestation (collector)
-    for ($i = 1; $i -le 9 -and @(InFlight $Lane).Count; $i++) { Start-Sleep -Seconds 10 }                # run 1 must be proven over
+    for ($i = 1; $i -le 18 -and @(InFlight $Lane).Count; $i++) { Start-Sleep -Seconds 10 }                # run 1 must be proven over
     if (@(InFlight $Lane).Count) { throw 'the lane run is not proven to have ended' }
     $lj4 = JobGet $Lane; if ((LaneSnap $lj4) -cne (LaneSnap $lj) -or (LaneProblem $lj4)) { throw 'the lane job changed after run 1' }
     $cj2 = JobGet $Collector

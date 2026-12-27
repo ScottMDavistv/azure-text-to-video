@@ -169,6 +169,34 @@ def test_approve_then_worker_sends_exactly_the_approved_bytes(svc):
     assert t.scans == 0                                                   # looked up by key only
 
 
+def test_with_both_stops_set_the_lane_reports_idle_and_nothing_can_be_approved_or_sent(svc):
+    """P13i rev 2 puts the lane on its schedule while both stops are set. No plan: the exact idle report the script
+    accepts, and a new approval is refused by the writer. A plan approved earlier: refused at the intent, no POST."""
+    w, client = svc
+    t, fal = FakeTable(), FakeFal()
+    api, lane_client = make_client(w, client, ROLE_API), make_client(w, client, LONG)
+    lane = lambda: run_lane(lane_client, "long-video", TablePayloadSource(t, "long-video"),       # noqa: E731
+                            read_fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    assert api.command("stop", {}).kind == lc.COMMITTED
+    assert lane() == {"lane": "long-video", "shots": [], "stopped_because": None, "lane_release": "released",
+                      "lane_released": True}
+    refused = stage(w, client, t, approval_id="late")
+    assert refused.kind != lc.COMMITTED and refused.code == "admission_stopped"
+    assert w.ledger._get("approval:late") is None
+    assert lane()["shots"] == [] and fal.calls == []
+
+
+def test_a_plan_approved_before_the_stop_is_not_sent_by_a_scheduled_lane_run(svc):
+    w, client = svc
+    t, fal = FakeTable(), FakeFal()
+    assert stage(w, client, t, n=2).kind == lc.COMMITTED
+    assert make_client(w, client, ROLE_API).command("stop", {}).kind == lc.COMMITTED
+    report = run_lane(make_client(w, client, LONG), "long-video", TablePayloadSource(t, "long-video"),
+                      read_fal_key=lambda: FAL_KEY, post=fal, clock=Clock())
+    assert report["stopped_because"] == "dispatch_stopped" and fal.calls == []
+    assert [s["outcome"] for s in report["shots"]] == ["no_intent"]
+
+
 def test_the_gate_stale_rows_ahead_of_a_pending_shot_never_hide_it(svc):
     """Step-3h3 gate: 250 stale payload rows that sort before the one pending shot."""
     w, client = svc

@@ -1,5 +1,5 @@
 <#
-R184 P13h rev 2 - FINISH THE HAPPYWAN INSTALL that P13b left at stage 4 (12-26 18:17Z). Two stages:
+R184 P13h rev 3 - FINISH THE HAPPYWAN INSTALL that P13b left at stage 4 (12-26 18:17Z). Two stages:
   1 collector (image)   2 adopter (image). Both get the ONE worker image from P13g (source 021906e: Fal's estimate amounts written as text).
 WHAT CHANGES: those two images. The collector's six price shapes are already set. NOT TOUCHED: writer, API and Studio (they must be exactly what
   P13b installed and proved), the lane, settlement, every key, identity, permission, schedule, setting, the activation, both stops.
@@ -257,37 +257,60 @@ function Collector-Evidence([string]$text) {
     if (@($script:Unpriced | Where-Object { $_ -like 'wan26-*' }).Count) { return @{ kind = 'incomplete'; why = 'a Wan 2.6 price is missing' } }
     return @{ kind = 'clean'; why = ''; epoch = [long]$tk.epoch; generation = [long]$tk.generation; claim = [long]$tk.claim }
 }
+function Late-Failure($x, $from) {
+    # a Failed, Stopped or Degraded run that started or ended after $from, or has no start time
+    if ([string]$x.status -notin @('Failed', 'Stopped', 'Degraded')) { return $false }
+    $s = When $x.start; $e = When (Prop $x 'end')
+    return ($null -eq $s -or $s -gt $from -or ($null -ne $e -and $e -gt $from))
+}
+function Exact-Success($job, $x) {
+    # the run's own record says the same as the list: Succeeded, with the same start and end; an unreadable or different record is no proof
+    $y = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $job, '--job-execution-name', [string]$x.name, '--query', '{name:name,status:properties.status,start:properties.startTime,end:properties.endTime}') -AllowFail
+    if ((Failed $y) -or $null -eq $y -or [string]$x.status -cne 'Succeeded' -or -not (Settled $y)) { return $false }
+    return ([string](Prop $y 'name') -ceq [string]$x.name -and [string](Prop $y 'status') -ceq 'Succeeded' -and (When (Prop $y 'start')) -eq (When $x.start) -and (When (Prop $y 'end')) -eq (When (Prop $x 'end')))
+}
 function Watch-Collector([int]$Need, [int]$Minutes, $WantTemplate, [int]$WantEpoch, [string[]]$CheckIds = @()) {
-    # Watches forward, because finished runs' logs disappear within minutes. Every run that starts once the old failures are proven ended is graded in start order;
+    # Watches forward, because finished runs' logs disappear within minutes. Every run that starts after the preparation is graded in start order;
     # an unfinished earlier run holds the later ones. Only a scheduled run (by name and time) with exactly the approved template counts, and generations must follow one by one.
     # A failed or halted run throws. Any other run, or incomplete evidence, starts the count again. When the count is reached, the time is
     # fixed as the boundary: everything that started up to then must be graded on a list read at least 90 seconds later. Every run ever seen
     # is remembered; while one of them is missing from a list, nothing is counted and the watch cannot pass.
-    $since = $from = (Get-Date).ToUniversalTime(); $want = TemplateKey $WantTemplate
-    # failures from before this watch are history, once each is proven ended; anything else unfinished from before still holds the count
-    $limit = Fail-Limit $CollectorJob; $history = @{}
-    foreach ($x in @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name -and [string]$_.status -ceq 'Failed' -and -not (Settled $_) -and (When $_.start) -le $since })) {
-        if (-not (Ended-Failure $CollectorJob $x $limit)) { throw "collector run $($x.name) failed shortly before this watch and is not yet proven ended; a re-run in $limit minutes is safe" }
-        $history[[string]$x.name] = 1 }
+    # Preparation: old failures are history once each is proven ended. That can take minutes, longer than finished runs keep their logs, so report
+    # collection starts afterwards ($since). But every rule about failures and missing runs counts from BEFORE the preparation ($from):
+    # a failure whose start or end is after $from ends the watch, and every run seen unfinished in either preparation list ($early) must be
+    # present and end as Succeeded, confirmed by an exact read of that run, before anything can count.
+    $want = TemplateKey $WantTemplate; $limit = Fail-Limit $CollectorJob; $history = @{}; $known = @{}; $early = @{}
+    $from = (Get-Date).ToUniversalTime().AddSeconds(-2)                                             # Azure's times are whole seconds
+    $first = @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name })
+    foreach ($x in $first) { if (Late-Failure $x $from) { throw "collector run $($x.name) ended as $($x.status)" } }
+    foreach ($x in @($first | Where-Object { -not (Settled $_) })) {
+        if ([string]$x.status -ceq 'Failed') {
+            if (-not (Ended-Failure $CollectorJob $x $limit)) { throw "collector run $($x.name) failed shortly before this watch and is not yet proven ended; a re-run in $limit minutes is safe" }
+            $history[[string]$x.name] = 1
+        } else { $known[[string]$x.name] = 1; $early[[string]$x.name] = [string]$x.start } }
     if ($history.Count) { Say "  $($history.Count) old failed runs are proven ended and are not part of this watch" }
-    # rev 2: proving them can take minutes, longer than finished runs keep their logs. So the watch starts NOW. A run that started meanwhile is not
-    # counted; if it failed the watch ends, and if it is unfinished it still holds the count.
     $since = (Get-Date).ToUniversalTime()
-    foreach ($x in @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name -and -not $history.ContainsKey([string]$_.name) -and [string]$_.status -in @('Failed', 'Stopped', 'Degraded') })) {
-        $s = When $x.start; if ($null -eq $s -or $s -gt $from -or -not (Settled $x)) { throw "collector run $($x.name) ended as $($x.status)" } }
-    $tries = @{}; $graded = @{}; $streak = [ordered]@{}; $lastGen = [long]0; $bound = $null; $known = @{}
+    foreach ($x in @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name -and -not $history.ContainsKey([string]$_.name) })) {
+        if ((Late-Failure $x $from) -or ([string]$x.status -in @('Failed', 'Stopped', 'Degraded') -and -not (Settled $x))) { throw "collector run $($x.name) ended as $($x.status)" }
+        $s = When $x.start; if ($null -eq $s -or $s -gt $from) { $known[[string]$x.name] = 1 }
+        if (-not (Settled $x)) { $known[[string]$x.name] = 1; $early[[string]$x.name] = [string]$x.start } }
+    $tries = @{}; $graded = @{}; $streak = [ordered]@{}; $lastGen = [long]0; $bound = $null
     for ($i = 1; $i -le ($Minutes * 6); $i++) {
         Start-Sleep -Seconds 10
         if ($i % 6 -eq 0) { Say "  ... watching the collector ($([int]($i / 6)) min, $($streak.Count) clean in a row, $Need needed)" }
         $asOf = (Get-Date).ToUniversalTime()
         $all = @(Executions $CollectorJob | Where-Object { $CheckIds -cnotcontains [string]$_.name -and -not $history.ContainsKey([string]$_.name) })
-        foreach ($x in $all) { $s = When $x.start; if ($null -eq $s -or $s -gt $since -or -not (Settled $x)) { $known[[string]$x.name] = 1 } }
+        foreach ($x in $all) { $s = When $x.start; if ($null -eq $s -or $s -gt $from -or -not (Settled $x)) { $known[[string]$x.name] = 1 } }
         $here = @($all | ForEach-Object { [string]$_.name }); $gone = @($known.Keys | Where-Object { $here -cnotcontains $_ })
         if ($gone.Count) { Say "  run $($gone[0]) is missing from Azure's list; waiting for a complete list"; $bound = $null; continue }
         $rows = @($all | Where-Object { -not $graded.ContainsKey([string]$_.name) })
         foreach ($x in $rows) {                                                                    # a failure that is already visible ends the watch at once
-            if ([string]$x.status -in @('Failed', 'Stopped', 'Degraded')) { $s = When $x.start; $e = When (Prop $x 'end')
-                if ($null -eq $s -or $s -gt $since -or -not (Settled $x) -or ($null -ne $e -and $e -gt $since)) { throw "collector run $($x.name) ended as $($x.status)" } } }
+            if ([string]$x.status -in @('Failed', 'Stopped', 'Degraded')) { 
+                if ((Late-Failure $x $from) -or -not (Settled $x)) { throw "collector run $($x.name) ended as $($x.status)" } } }
+        foreach ($n in @($early.Keys)) {                                                           # unfinished during the preparation: its end needs an exact read
+            $x = @($all | Where-Object { [string]$_.name -ceq $n })[0]
+            if ((Settled $x) -and [string]$x.start -ceq $early[$n] -and (Exact-Success $CollectorJob $x)) { $early.Remove($n) } }
+        if ($early.Count) { if ($i % 3 -eq 1) { Say "  run $(@($early.Keys)[0]) from before the watch is not proven ended yet; nothing counts until it is" }; $bound = $null; continue }
         $rows = @($rows | Where-Object { $s = When $_.start; $null -eq $s -or $s -gt $since -or -not (Settled $_) } | Sort-Object { $s = When $_.start; if ($null -eq $s) { [datetime]::MinValue } else { $s } }, { [string]$_.name })
         $held = $false
         foreach ($x in $rows) {
