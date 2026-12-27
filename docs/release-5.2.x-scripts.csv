@@ -1,0 +1,95 @@
+location,purpose,status,recorded result,stated revision,last commit,sha256
+deploy/r184/gap2_rollout.ps1,One-pass worker rollout that added payload cleanup to settlement,done once,PASS 2026-12-19,,561554e,31cf5af0f7b0aeaf33c70cce4fc58999f138a4b297d49efc3c2fce422cb451ab
+deploy/r184/p0_readonly_preflight.ps1,Read-only inventory of the resources R184 uses,diagnostic,ran 2026-12-19,,c028c58,d9d1d5572ea343ec3435cdbdafbfdd118abe83afa5c0f82e08f0dddfb1aac82b
+deploy/r184/p11a_image_smoke_eec3557.py,Offline image check for source eec3557,superseded,used by p11a,,ea07022,d9fe6c59b1bd0650c7c074aa3145d3a35d12769b9ae36419e27f038558bd74f0
+deploy/r184/p11a_images.ps1,"Build writer, API and Studio with the setup path",superseded,PASS 2026-12-22,,ea07022,709058a2f5143ce08c3bfc95cfaa962c8d657c79fda1b483d1bd9c632e8fab9c
+deploy/r184/p11b2_api_and_studio.ps1,First try at finishing p11b,withdrawn,STOPPED safely 2026-12-22,,35f0977,99423bb26410d6dfbe093b81728ad5e1ab203daae8ae05766c82fc04a2ac859c
+deploy/r184/p11b3_api_and_studio.ps1,Finish p11b: API and Studio,superseded,PASS 2026-12-22,,35f0977,dc65c252433688e213a389d24f0839e8f3224eb4394bd2ca5f3ae5775eec6334
+deploy/r184/p11b3_evidence_strict_test.ps1,Offline strict-mode test for p11b3,test,not a deployment step,,35f0977,c013525f4d5a8bfcd8367eb1838b7a9d7f00e7315e2830589d7977ba47638701
+deploy/r184/p11b_f2_guard_strict_test.ps1,Offline strict-mode test for p11b,test,not a deployment step,,d83d60e,59ad0ef5b861c09dfe427d06276444e8175ee8e1b5656848f4dc51722125d6a7
+deploy/r184/p11b_real_ledger_switch.ps1,Switch from the rehearsal ledger to the real one,done once,stopped by a script error; finished by p11b3,,35f0977,4e999fc191ad3758cc6a309a097cddcfe206279b32c25db609dfc07a584c2643
+deploy/r184/p11c2_collector_watch.ps1,Read-only watch of the scheduled collector,reusable,PASS 2026-12-23,,56e8330,6753cb3587a01979d634a664f073d3c8c45c60778c4eb9c8f44faba14cb8a435
+deploy/r184/p11c_collector_schedule.ps1,Collector trial and one-minute schedule,done once,CHECK 2026-12-22; schedule proven by p11c2,,97dd017,ea2ebf221382e10aec1e9b3921e5dc16b1a27fdf15d94303d30593860b854cb8
+deploy/r184/p11d0_fal_read_diag.ps1,Read-only provider read diagnostic,diagnostic,ran 2026-12-22,,62d3a34,39d3d66fbabb297662c3f0c425f8b96cce5211484bf0be777a741f7cc6e984df
+deploy/r184/p11d1_collector_read_diag.ps1,Read-only collector read diagnostic,diagnostic,ran 2026-12-22,,f7df5e3,bd243d34f5b8a32153dcdb913772882b9bd89e7375b06ff599921a8b09b29ca2
+deploy/r184/p11d2_attest.ps1,Attestations for a Studio activation check,superseded,PASS 2026-12-24,,4936f52,6b88ed170c835de47b520cdf18f84c5fe0a933058f243618ba7e4bdcdb80b5d3
+deploy/r184/p11d2_fal_limit_probe.ps1,Read-only provider rate-limit probe,diagnostic,ran 2026-12-22,,c6f332b,c6d3d40d5bfb556423c3d68a0e37b122d702687bdf5d0aa91db8992f760f66bd
+deploy/r184/p11d3_attest.ps1,Attestations after the closeout rollout,superseded,PASS 2026-12-24; replaced by p13e,,aa8defa,bfd710382729d004b2f0397188cf8eba7282265de8f6fbd32ca51cd1d6978179
+deploy/r184/p11d8_render_grant.ps1,Lane read access to the first render key,superseded,PASS 2026-12-23; replaced by p13d,,e36cbf1,b4a2457ccf7545384e401c530b159d6145b91ca4c0eb8f43e673bd078858eb88
+deploy/r184/p11d_render_key_vault.ps1,Put the team render key in the vault,superseded,CHECK 2026-12-23; completed by p11k6 and p11d8,,8142514,6e7c5f0a93c028161f5121081d90a3d5f2c47258442fefab6a0fafb35e04aebe
+deploy/r184/p11e_image_smoke_98a58f8.py,Offline image check for source 98a58f8,superseded,used by p11e,,9032f76,29db8b85f87eb2741050a89a3c64c0edb207c09988d8a728e6f97a4a9531f185
+deploy/r184/p11e_writer_models_list.ps1,Writer image: accept the billing key's list permission,superseded,PASS 2026-12-22,,9032f76,e2308631eea4bb93292353c80880ed2d2dabfaa91ddbe57c4f43b9efe80115f0
+deploy/r184/p11f_studio_owner_token.ps1,Studio image: always use a fresh owner token,superseded,PASS 2026-12-22,,965b018,d66bf59d628cb7f2182344823cf8827cc8510dc2384d6b52b5cfa9b81b770ff3
+deploy/r184/p11g_image_smoke_761c698.py,Offline image check for source 761c698,superseded,used by p11g,,96097d2,e93ceae8707bde110a488eb4b33269b83045771f9e673846d1d4848ab6429422
+deploy/r184/p11g_writer_owner_token_age.ps1,Writer image: allow for back-dated token times,superseded,PASS 2026-12-22,,96097d2,91b9e16d8f8c19dbb7f56f47aa21608cab29409401f445bc459aa8acfe902f80
+deploy/r184/p11h_collector_rate_limit.ps1,Collector image: provider rate limits,superseded,PASS 2026-12-22,,769dfae,a0b344879b232c4489bb174c8d0edc6fce8e0dbad1c5689786464393945ef415
+deploy/r184/p11h_image_smoke_1483020.py,Offline image check for source 1483020,superseded,used by p11h,,769dfae,0e2291fcbd47eaf2851531e5a7e99aed81c4a56c5c534315a31ce96b3d78986b
+deploy/r184/p11i_collector_list_price.ps1,Collector image: published list price,superseded,PASS 2026-12-23,,1537a1a,3224b894a6e6be065f8dc53703fe07de99fb942b2d586d4b2fbc8a3037bef7a5
+deploy/r184/p11i_image_smoke_44ce203.py,Offline image check for source 44ce203,superseded,used by p11i,,1537a1a,e40ef33aae1216558c2f50c8e41497831b5281217a2d95f2f8b4fade07eb4515
+deploy/r184/p11j_image_smoke_82bb700.py,Offline image check for source 82bb700,superseded,used by p11j,,1e0f16b,5c58ee9f718c613cfaf109d76d0afaafa9458d4a6d6fe31075c98afeb805ceb9
+deploy/r184/p11j_lane_render_name.ps1,Lane image: configurable render-key name,superseded,PASS 2026-12-23,,4ea722e,bfc58e8452e650df8a82753e7e4cb181950ae176fee0480282acc047dbaf0970
+deploy/r184/p11k1_collector_image.ps1,Collector image: configurable read-key names,superseded,PASS 2026-12-23,,d91c839,6f2dd56eb42ea2c15cf6d95b60623646bc5785361fe422e257901b778b893ce1
+deploy/r184/p11k2_team_read_keys.ps1,"Separate team read keys, first try",superseded,CHECK 2026-12-23; corrected by p11k7,,197bb5f,4db647a6d3192b20c65ffea3ba34216eadf703b45ac72a59b8d13df1f23c7ebd
+deploy/r184/p11k3_read_diag.ps1,Read-only check of the new team secrets,diagnostic,ran 2026-12-23,,111fd14,e3d8dbb024f215c7b14f3f8d8a35fa55341b4eafa6e0633b10b1e25b762e6376
+deploy/r184/p11k4_fix_copies.ps1,Correct the two team key copies,superseded,CHECK 2026-12-23; corrected by p11k7,,08f9535,1488da3d68ab6899db443beb81074c157c3d9a2bf029976e184b2aae6cf9f3ec
+deploy/r184/p11k5_personal_billing.ps1,Update a personal billing key,done once,PASS 2026-12-23,,0d5b130,5dcc8a93200d877da4ae6fc4739b17ed964f33f72375845a4f04271986895b0e
+deploy/r184/p11k6_three_keys.ps1,Update three keys in one vault window,superseded,CHECK 2026-12-23; completed by p11k7,,dfff32b,0017595670721e64ad13346e9c3ce23d75bcc14496d10eb696e64578888bfc67
+deploy/r184/p11k7_team_read_keys.ps1,"Enter the two team read keys, checked one at a time",reusable,PASS 2026-12-23,,71c486f,07c518afe6017c0ca0156e1441fff51d450f3245d7ad792b9598a7354b7897e0
+deploy/r184/p11k8_collector_move.ps1,Move the collector to the team read keys,done once,PASS 2026-12-23,,4a4e92b,c7c024e138ffac5698c28ab1fc194b8c52950bc62ea553631972832cb7b61eb4
+deploy/r184/p11k9_isolation_check.ps1,Read-only proof that personal keys are out of reach,reusable,PASS 2026-12-23,,0d85555,3aa7552f6c5d87dad2919efa64c4ea0684376ad45fa16b7339ab9b02a63b50b5
+deploy/r184/p11k_image_smoke_3e17428.py,Offline image check for source 3e17428,superseded,used by p11k1,,abc6b56,099b8036c846d05c2be996ae849cb44706372d07bf732c50e57064a1f5c4a7dc
+deploy/r184/p11l_image_smoke_f1087d9.py,Offline image check for source f1087d9,superseded,used by p11l,,c9080d4,e7b021b2b7b7bd1093d917e02977551e947c9785b75a7c0b1a170ae69778b91b
+deploy/r184/p11l_writer_attest_window.ps1,Writer image: attestation window,superseded,PASS 2026-12-24,,4936f52,a09a0857e30797684674eb97171fba6afe361797605e41cc36a2dedb081e653a
+deploy/r184/p11m_image_smoke_f5a1888.py,Offline image check for source f5a1888,superseded,used by p11m,,aa8defa,504561a2bc400fe9e19863d6c76663ce1726ff7f1a30cc99954b3445e0743b45
+deploy/r184/p11m_images.ps1,Build all four closeout images,superseded,PASS 2026-12-24,,aa8defa,0636034ea599af21599fc46384503635f0c2d8fea101c73d23b39ce39058dce9
+deploy/r184/p11n_rollout.ps1,Roll out the closeout images,superseded,PASS 2026-12-24,,36af0b9,c95ee95d18f752a4653f3a8008e29cfb372ed532480e47417e61381dddefe2bf
+deploy/r184/p11o_verify.ps1,Read-only rollout verification,superseded,PASS 2026-12-24; pinned to that rollout,,36af0b9,2d4dca8bc8a51df9db837ed4a90023faa504ca80f619af4c91a611176183b1e2
+deploy/r184/p11p_pricing_diag.ps1,Read-only price diagnostic,diagnostic,ran 2026-12-23,,134e0c3,cec467ab9fd8abf8fdb4174c49a7c6c68ac6fb18fe6613c39bdff0b6d6b79896
+deploy/r184/p11q_schedules.ps1,Five-minute schedules for settlement and adopter,reusable,PASS 2026-12-26,,41e26f1,66cc791ab5640f705d647374ffd9d9294d0fa7c862795e2d8450a15e4b310275
+deploy/r184/p11s_scope_inputs.ps1,Read-only inputs for ledger setup steps 1 and 2,diagnostic,ran 2026-12-22,,bf51cc5,7a0571b44cd9d82e69da360cce9a4b2ca23e7af73d66a9d3e74facf5b9302d4d
+deploy/r184/p11v_vault_inventory.ps1,"Read-only vault inventory, no secret values",reusable,ran 2026-12-23,,b340377,60172bfa8689e7f0ebc0a723ba5f260e1c5f089a3046d9889191aa8e23cc2057
+deploy/r184/p12a_assemble.ps1,Recovery: join and save one finished video,superseded,replaced by p13j; pinned to an old image,,cbb4f33,ae389bc767c1457037a83278ec99bac754f7fb582b6df9a4819de0a611a5365a
+deploy/r184/p12b_api_download.ps1,API image: owner download fix,superseded,PASS 2026-12-26,,d5ae6bc,7fb0702c6c8b869425ab08a2bc27882e8468a1212722f66d2cceaf3d9455e8fb
+deploy/r184/p12c_lane_schedule.ps1,Lane schedule for the first model,withdrawn,never run; replaced by p13i,,a628c90,54b17f575ffe0c1d3db0044e2bf4f62a93111be89b35b20965a9e17e9f2b9a86
+deploy/r184/p13a_image_smoke_65c8657.py,Offline image check for source 65c8657,reusable,used by p13a,,58f8d35,49938165a21710da6593ea77b3a67dd385fcffcf2aed494984cd54917870c793
+deploy/r184/p13a_images.ps1,Build all four images with HappyWan support,reusable,PASS 2026-12-26,,58f8d35,7c76f70c6e8d8d2a92cbd988a74b9c9464d0c601b251576ef8468bbb6939ab46
+deploy/r184/p13b_rollout.ps1,"Install HappyWan support, five stages",reusable with p13h,stopped at stage 4 on 2026-12-26; finished by p13h,,58f8d35,822ac68a5cced8643cdbc6810c67a79974fb9ffe7156926d160930b842cfa062
+deploy/r184/p13c_happy_key.ps1,Put the HappyWan render key in the vault,reusable,PASS 2026-12-27,,b2c62c9,852c1897a1b41b1eb66d17fc1d83d72a0b31bdb0157c8da50c0b332c98e6e225
+deploy/r184/p13d_happy_grant.ps1,"Point the lane at that key, with read access to it only",reusable,PASS 2026-12-27,,d2bf5ad,c4823add5422d33b016e5dc2773ffc4c260184d5bfdf208684aa7bde3216cdc5
+deploy/r184/p13e_attest.ps1,Attestations for a Studio activation check,superseded,"PASS 2026-12-27; pinned to the images before v5.2.4, replaced by its rev 5",,82596eb,2ca2f07fd13bcadd9a100d9587196f0d2af7f281e68bdfad5b791498e0232800
+deploy/r184/p13f_price_diag.ps1,Read-only HappyWan price diagnostic,diagnostic,ran 2026-12-26,,5df7843,8322d758e285d84a8c75a0a026abbf3caf181afb604e5c84c28986770f50b802
+deploy/r184/p13g_image_smoke_021906e.py,Offline image check for source 021906e,superseded,used by p13g,,b2c62c9,9111dc2a8a6c7e919d13c3dbdc919c0b2b0ae40e21d1d93ffb3b6f03c5914722
+deploy/r184/p13g_worker_image.ps1,Build one worker image,superseded,PASS 2026-12-26; replaced by p15a,,b2c62c9,099d44d14cf87db26e4c1dcafb30d661153d35105ad7b82b1b66101b60e5ae52
+deploy/r184/p13h_finish.ps1,Finish the HappyWan install: collector and adopter,superseded,PASS 2026-12-27; replaced by p15b,3,82596eb,4394baaf6e2c9731a7cdd34936aae2ca1b24bca9f1d54c3b9653522c51e25acd
+deploy/r184/p13i_lane_schedule.ps1,"Lane schedule, every five minutes",reusable,PASS 2026-12-27,2,82596eb,1cc583dd0e010b33689784799b25f9a046e4579845798bdddebfb75062e0a8d2
+deploy/r184/p13j_final_receipt.ps1,Make one finished video playable in Studio,reusable,PASS 2026-12-27,2,0c60bbf,7705cbed8d35048c1aa8e34f743b151b88525358c1936414f9a41c8252b59da3
+deploy/r184/p1_ledger_writer_app.ps1,Sign-in registration for the ledger writer,done once,ran 2026-12-19,,7e95f6d,57cde87cc6b12f343a6813ed0a1785fde6fcbdf0a583eba96c4ff2c3f023244d
+deploy/r184/p2p3_identities_tables_grants.ps1,"Identities, tables and per-table roles",done once,ran 2026-12-19,,c228cc7,b11c6d90bcd209fd270ca2b5b02994c1c199f831491936669700df3aef0458d6
+deploy/r184/p4a_vault_open_window.ps1,Open a short vault window for entering read keys,done once,ran 2026-12-19,,7445d11,7ed48e618652e0cbdaed12b06666e22c0a32abb566e2627086ac89a50522a2fa
+deploy/r184/p4b_vault_close_and_grant.ps1,Close the vault window; grant each identity its own secret,done once,ran 2026-12-19,,7445d11,b533f20d1db9953dd9638fdb7eff598ce1eb7909376990581abb187b39cbc16c
+deploy/r184/p5_image_smoke.py,Offline image check for the first images,superseded,used by p5a,,71370ed,8654ce246eb9a9cb1c8f9a08cdec460e33d21c891f38e840ca8766bed09812cc
+deploy/r184/p5_image_smoke_5758667.py,Offline image check for source 5758667,superseded,used by p5a2,,772f09e,a08b636be6c8fcbe7d5208972753781ee8e628a01cfdc7a98ce54f797f9b6d01
+deploy/r184/p5_image_smoke_9a86342.py,Offline image check for source 9a86342,superseded,used by gap2,,561554e,a08b636be6c8fcbe7d5208972753781ee8e628a01cfdc7a98ce54f797f9b6d01
+deploy/r184/p5a2_build_push_images_5758667.ps1,Rebuild worker and API with the identity fix,superseded,ran 2026-12-19,,772f09e,66f7b9b47b33f0f9d1caa4b3bbbe7811ea34476bf0c229a7a699f4c8b83b41aa
+deploy/r184/p5a_build_push_images.ps1,Build the first three images; push to staging,superseded,ran 2026-12-19,,71370ed,1ff8877cd09a76ce1a76e84ff82dd750e895f3aa6b2107ee1a5ba4c708e79fd8
+deploy/r184/p5b2_import_images_5758667.ps1,Import the rebuilt images into production by digest,superseded,PASS 2026-12-19,,772f09e,76cd1f2b242f7f6ed3877b5e212a6cbb21694b5709e8095dbeaf9ac7bc84a4b2
+deploy/r184/p5b_import_images.ps1,Import the first images into production by digest,superseded,PASS 2026-12-19,,71370ed,fefe08e1390adedda388b7e566f854c8c320402267527227301603435fec7e18
+deploy/r184/p6a_registry_pull_grants.ps1,"Registry pull rights, one image path per identity",done once,ran 2026-12-19,,f310bdd,47ce18b5d467cf940ad3a219a1788bd2362a0345fcb23b127b35ab613a6d58bc
+deploy/r184/p6b_writer_tag_secret.ps1,Create the writer's tag-signing secret in the vault,done once,ran 2026-12-19,,5bb1946,72348a27e37dffb6eecd483df8813456e02c3f8d7f1c8ce0186109bc10b32019
+deploy/r184/p6c_ledger_writer_app.ps1,Create the ledger writer app on the rehearsal ledger,done once,PASS 2026-12-19,,5bb1946,0836af3de86b63db99a133cb1b49a8a48aae8394231bca1925fb9af63fd2fa68
+deploy/r184/p7_jobs.ps1,Create the four R184 jobs and check each,done once,jobs created; its check step was finished by p7c to p7e,,ed3becf,fe6aa5e8bf676f3c5635720c6eaefd27600c4a2fccc4d6fec49187697b811ee7
+deploy/r184/p7_readonly_settings_dump.ps1,Read-only list of plain settings,diagnostic,ran 2026-12-19,,a7cfc6a,af4986f83a29af8f1eb48226903a98ee6edfcf3b49ea27cfe2fcb7cee2916f0e
+deploy/r184/p7c_checks.ps1,Finish the checks p7 stopped at,diagnostic,CHECK 2026-12-19; resolved by p7e,,c20ca91,3570c6eb68bdb949591bf9927bb1c2dc1ed23a75914fbeeaa3751876e60b3067
+deploy/r184/p7d_identity_env_probe.ps1,Print names of identity settings in one check run,diagnostic,ran 2026-12-19,,5758667,f3df0daf33640ff0f58924dcea1a53b293e79b381e09cf6efc9e7df960126d4e
+deploy/r184/p7e_update_jobs_and_check.ps1,Move the four jobs to the rebuilt image and check,superseded,PASS 2026-12-19,,772f09e,a12be662c961f2f7a74f2aede129918085588eb1d5ac1904139501d95fd53574
+deploy/r184/p8_gate.ps1,Read-only deployment gate,diagnostic,CHECK on all four runs,,1edf573,3705a4b6fa3934151f6c41ff673a8254df969e9ca113f1179e5fc9f7cbc1b933
+deploy/r184/p8c_vault_close_and_pin.ps1,Close the vault and pin the replacement read keys,done once,PASS 2026-12-19,,b8b33f5,bc3c178edbded5a5fafab7ebb1e601adbdd9a7606d94871a56791e389eaa8fc0
+deploy/r184/p9_api_and_studio.ps1,API in ledger mode; Studio with the approval screen,superseded,PASS 2026-12-21,,6a46e0e,10a3c5512826605f1ca5c2b9ee2d2fecdce2f0ef372499580318ecba849ba82d
+deploy/r184/p9b_api_source_table.ps1,Add one missing API table setting,done once,PASS 2026-12-21,,4d810ed,51d4b13b2a7341ffc24ec94b5ef66120a64bf9f59fb08cb30d8a6387b7585105
+deploy/r184/p9c_studio_mode.ps1,Switch the Studio gateway to its write mode,done once,PASS 2026-12-21,,20d4cc9,e6b692a2a7c636861c25813a9c29aac40eb4749db993e68c297dd56fc8c68f67
+deploy/r184/p9d_studio_reasons.ps1,Studio image: plain refusal reasons,superseded,PASS 2026-12-22,,0d36130,799b3a9e37bf3c6aa63d783b30e2c9b7a069f21b7decb17ccf11026726ef40e1
+deploy/r184/p9e_studio_preview_fix.ps1,Studio image: accept the writer's preview format,superseded,PASS 2026-12-22,,807d719,d7f44a0429f5239809610aef92c8a56f1a3ea923561b113e59c9cd66086d3dab
+private archive; template deploy/templates/release-5.2.x/worker_image.ps1.template,Build the v5.2.4 worker image (p15a_worker_image.ps1),reusable,PASS 2026-12-27,2,,c3065d3d519f242a3f1018d02297559a8928f47ee0a9cfec864557cc0421c5d3
+private archive; template deploy/templates/release-5.2.x/worker_image_smoke.py (identical),Offline image check for source a8f7088 (p15a_image_smoke_a8f7088.py),reusable,PASS 2026-12-27,1,,2dd13ddebc7c0727ed6c9fd5196c42f3981d8a933edb1d6116b7ffdb65988f69
+private archive; template deploy/templates/release-5.2.x/jobs_image_rollout.ps1.template,Move the collector and settlement jobs to that image (p15b_rollout.ps1),reusable,PASS 2026-12-27,3,,bfd81e8b266f8a4f91d0dcf99b26e01b43c38826077f36b36f9902de7b14e201
+private archive; template deploy/templates/release-5.2.x/key_reverify.ps1.template,"Attestations on the v5.2.4 images (p13e_attest_rev5.ps1; rev 4 passed on 2026-12-28 UTC, after its check had expired)",reusable,PASS 2026-12-28 UTC,5,,cf81c843798601fd3c05c2dd333dfcfc13d1c2159063cf22c8659b205bb29af3
