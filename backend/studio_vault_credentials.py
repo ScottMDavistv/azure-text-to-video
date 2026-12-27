@@ -21,7 +21,60 @@ _SETTLEMENT = (
     ("fal-billing-read", "STUDIO_FAL_BILLING_SECRET_VERSION"),
     ("fal-requests-read", "STUDIO_FAL_REQUESTS_SECRET_VERSION"),
 )
+_COLLECTOR = (                  # R184 steps 3i/3i2 (D2, D4): the collector's own identity, read keys only
+    ("fal-billing-read", "STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION"),
+    ("fal-requests-read", "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION"),
+)
+_ADOPTER = (                    # R184 v3 adopter: status/result reads only (models:requests:read)
+    ("fal-adopter-read", "STUDIO_FAL_ADOPTER_SECRET_VERSION"),
+)
 _KEY_ENV = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY")
+# R184 P11d (12-22): the pilot team's render key lives in its own secret ("team-fal-render"), because "fal-render" in the
+# production vault holds the owner's personal key. The name is a setting; without it the historical "fal-render" is used.
+_RENDER_NAME_ENV = "STUDIO_FAL_RENDER_SECRET_NAME"
+_READ_SECRET_NAMES = {name for name, _ in _SETTLEMENT + _COLLECTOR + _ADOPTER}
+# R184 (12-23): the pilot team's READ keys also get their own secrets ("team-fal-billing-read", "team-fal-requests-read"),
+# because "fal-billing-read" / "fal-requests-read" hold the owner's personal keys as older versions. One name setting per
+# secret; unset keeps the historical name, so every other workload is unchanged.
+_NAME_ENV = {
+    "STUDIO_FAL_BILLING_SECRET_VERSION": "STUDIO_FAL_BILLING_SECRET_NAME",
+    "STUDIO_FAL_REQUESTS_SECRET_VERSION": "STUDIO_FAL_REQUESTS_SECRET_NAME",
+    "STUDIO_FAL_COLLECTOR_BILLING_SECRET_VERSION": "STUDIO_FAL_COLLECTOR_BILLING_SECRET_NAME",
+    "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_VERSION": "STUDIO_FAL_COLLECTOR_REQUESTS_SECRET_NAME",
+}
+_RENDER_DEFAULTS = {name for name, _ in _RENDER}
+
+
+def _valid_name(name):
+    return type(name) is str and re.fullmatch(r"[a-z][a-z0-9-]{0,62}[a-z0-9]", name) is not None and "--" not in name
+
+
+def _render_secrets(env):
+    name = env.get(_RENDER_NAME_ENV)
+    if name is None:
+        return _RENDER
+    configured_reads = {env.get(var) for var in _NAME_ENV.values() if env.get(var) is not None}
+    if not _valid_name(name) or name in _READ_SECRET_NAMES or name in configured_reads:
+        raise ValueError("Approved render secret name is required")
+    return ((name, _RENDER[0][1]),)
+
+
+def _read_secrets(env, pairs):
+    """The lane's read secrets with any name settings applied. Each name must be a valid vault secret name, distinct
+    within the lane, and never a render-key secret (the historical one or the configured one)."""
+    out = []
+    for default, version_var in pairs:
+        name = env.get(_NAME_ENV[version_var])
+        if name is None:
+            name = default
+        elif not _valid_name(name):
+            raise ValueError("Approved read secret name is required")
+        out.append((name, version_var))
+    names = [n for n, _ in out]
+    render_names = _RENDER_DEFAULTS | ({env[_RENDER_NAME_ENV]} if env.get(_RENDER_NAME_ENV) is not None else set())
+    if len(set(names)) != len(names) or set(names) & render_names:
+        raise ValueError("Approved read secret name is required")
+    return tuple(out)
 
 
 class VaultCredentialUnavailable(RuntimeError):
@@ -43,7 +96,20 @@ def _config(env, lane):
     settle = env.get("STUDIO_FAL_SETTLEMENT_CLIENT_ID")
     if not _guid(render) or not _guid(settle) or render == settle:
         raise ValueError("Distinct dedicated managed identities are required")
-    client_id, secret_names = (render, _RENDER) if lane == "render" else (settle, _SETTLEMENT)
+    if lane == "collector":
+        collector = env.get("STUDIO_FAL_COLLECTOR_CLIENT_ID")
+        if not _guid(collector) or collector in (render, settle):
+            raise ValueError("Distinct dedicated managed identities are required")
+        client_id, secret_names = collector, _read_secrets(env, _COLLECTOR)
+    elif lane == "adopter":
+        adopter = env.get("STUDIO_FAL_ADOPTER_CLIENT_ID")
+        others = (render, settle, env.get("STUDIO_FAL_COLLECTOR_CLIENT_ID"))
+        if not _guid(adopter) or adopter in others:
+            raise ValueError("Distinct dedicated managed identities are required")
+        client_id, secret_names = adopter, _ADOPTER
+    else:
+        client_id, secret_names = ((render, _render_secrets(env)) if lane == "render"
+                                   else (settle, _read_secrets(env, _SETTLEMENT)))
     if env.get("AZURE_CLIENT_ID") != client_id:
         raise ValueError("This worker must run as its dedicated identity")
     refs = tuple((secret_name, env.get(var, "")) for secret_name, var in secret_names)
@@ -68,7 +134,7 @@ def _managed_client(url, client_id):
             yield client
 
 
-def _read_checked(lane, env, client_factory, clock):
+def _read_checked(lane, env, client_factory, clock, before_io=None):
     from azure.core.exceptions import HttpResponseError
 
     checkpoint('vault_config')
@@ -78,6 +144,8 @@ def _read_checked(lane, env, client_factory, clock):
     checkpoint('vault_connect')
     with client_factory(url, client_id) as client:
         for name, version in refs:
+            if before_io is not None:
+                before_io()                    # R184 step 3i3: the caller's deadline, before each read
             checkpoint('vault_read')
             try:
                 secret = client.get_secret(name, version, logging_enable=False)
@@ -108,9 +176,9 @@ def _read_checked(lane, env, client_factory, clock):
     return tuple(keys), min(expirations)
 
 
-def _read(lane, *, env, client_factory, clock):
+def _read(lane, *, env, client_factory, clock, before_io=None):
     try:
-        return _read_checked(lane, os.environ if env is None else env, client_factory, clock)
+        return _read_checked(lane, os.environ if env is None else env, client_factory, clock, before_io)
     except Exception:
         # Raise outside the handler so raw provider/SDK exceptions aren't retained
         # as exception context. Do not return partial settlement credentials.
@@ -131,8 +199,19 @@ def read_settlement_keys(*, env=None, client_factory=_managed_client, clock=_utc
     return _read("settlement", env=env, client_factory=client_factory, clock=clock)[0]
 
 
+def read_collector_keys(*, env=None, client_factory=_managed_client, clock=_utc_now, before_io=None):
+    """R184 steps 3i/3i2 (D2, D4): (billing-read, requests-read), pinned versions, the collector's
+    own identity; neither is returned if either fails."""
+    return _read("collector", env=env, client_factory=client_factory, clock=clock, before_io=before_io)[0]
+
+
 def credential_expiration(role, *, env=None, client_factory=_managed_client, clock=_utc_now):
     """Dedicated worker probe; return only the earliest expiry, never a key."""
     if role not in ("render", "settlement"):
         raise VaultCredentialUnavailable("Worker credential unavailable")
     return _read(role, env=env, client_factory=client_factory, clock=clock)[1]
+
+
+def read_adopter_key(*, env=None, client_factory=_managed_client, clock=_utc_now):
+    """R184 v3: the adopter's own read-only key (models:requests:read), pinned version, own identity."""
+    return _read("adopter", env=env, client_factory=client_factory, clock=clock)[0][0]

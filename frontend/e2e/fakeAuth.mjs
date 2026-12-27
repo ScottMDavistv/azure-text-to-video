@@ -22,3 +22,7 @@ export async function acquireApiToken() {
   if (!account) throw new Error('Authentication session changed')
   return { accessToken: 'offline-mocked-' + account.homeAccountId }
 }
+export async function acquireLedgerOwnerToken() {
+  // SecureStudio imports it; no browser fixture may ever ask for owner approval.
+  throw new Error('The ledger owner sign-in must not run in this fixture')
+}

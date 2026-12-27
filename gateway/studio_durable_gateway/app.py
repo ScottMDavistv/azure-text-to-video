@@ -9,6 +9,9 @@ import contextvars
 from dataclasses import dataclass
 import http.client
 import json
+from uuid import uuid4
+import time
+from datetime import datetime, timezone
 import re
 
 from studio_owner_gateway import pins, routes
@@ -20,7 +23,7 @@ from studio_owner_gateway.tokens import (
 )
 from studio_owner_gateway.upstream import (
     FixedUpstream, UpstreamResponse, UpstreamUnavailable, UpstreamUnexpected,
-    build_request_headers,
+    build_request_headers, R184_TRACE,
 )
 
 MODE_KEY = "STUDIO_DURABLE_MODE"
@@ -50,6 +53,40 @@ CANCEL_STATUS_ROUTE = routes.Route(
     re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/quotes/(?P<quote>{routes.UUID_RE})/cancel\Z"),
     True, "json", None)
 STATUS_STATES = frozenset({"not_cancelled", "cancellation_requested", "cancelled"})
+# R184 P11: the owner's ledger setup status (reads only), with STUDIO_ENABLE_R184_SETUP=true.
+SETUP_STATUS_ROUTE = routes.Route(
+    "lv-setup-status", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/ledger/setup\Z"), True, "json", None)
+SETUP_ACCOUNT_BOOLS = ("baselineSet", "ready", "admissionStopped", "dispatchStopped")
+SETUP_ACCOUNT_INTS = ("stopVersion", "collectorEpoch", "openBillAnomalies", "openConflicts")
+SETUP_ACCOUNT_NANOS = ("capacityNano", "reserveNano", "exposureNano", "postedNano", "unmatchedNano")
+
+
+def _setup_status(doc):
+    """Only fixed fields, each type-checked."""
+    def nano(v):
+        return type(v) is str and re.fullmatch(r"-?[0-9]{1,24}", v) is not None
+
+    def text(v, n=80):
+        return v is None or (type(v) is str and len(v) <= n)
+    if not isinstance(doc, dict) or set(doc) != {"account", "cutover", "freeze", "activation"}:
+        raise ValueError("unexpected setup status")
+    a, c, f, act = doc["account"], doc["cutover"], doc["freeze"], doc["activation"]
+    if a is not None and not (isinstance(a, dict)
+                              and set(a) == set(SETUP_ACCOUNT_BOOLS + SETUP_ACCOUNT_INTS + SETUP_ACCOUNT_NANOS)
+                              and all(type(a[k]) is bool for k in SETUP_ACCOUNT_BOOLS)
+                              and all(type(a[k]) is int and 0 <= a[k] < 2**53 for k in SETUP_ACCOUNT_INTS)
+                              and all(nano(a[k]) for k in SETUP_ACCOUNT_NANOS)):
+        raise ValueError("unexpected setup account")
+    if c is not None and not (isinstance(c, dict) and set(c) == {"inventoryDigest", "legacyExposureNano"}
+                              and text(c["inventoryDigest"], 128) and nano(c["legacyExposureNano"])):
+        raise ValueError("unexpected setup cutover")
+    if f is not None and not (isinstance(f, dict) and set(f) == {"freezeId", "freezeAt", "teamCreatedAt", "baselineAt"}
+                              and all(text(f[k]) for k in f)):
+        raise ValueError("unexpected setup freeze")
+    if act is not None and not (isinstance(act, dict) and set(act) == {"activationId", "state", "expiresAt"}
+                                and all(text(act[k]) for k in act)):
+        raise ValueError("unexpected setup activation")
+    return {"account": a, "cutover": c, "freeze": f, "activation": act}
 
 # Release 5.2.2: the owner's download of a published long video. Read-only,
 # off unless STUDIO_ENABLE_LONG_VIDEO_EXPORT=true; the API checks ownership and
@@ -74,6 +111,7 @@ MUTATIONS = (
     ("POST", re.compile(rf"/projects/(?P<project>{ID})/jobs/(?P<job>{ID})/queue\Z"), "queue", 200),
 )
 MODEL_QUOTES = {
+    "happywan-720p": "alibaba/happy-wan/text-to-video",
     "wan26-720p": "wan/v2.6/text-to-video",
     "wan27-720p-fixture": "fal-ai/wan/v2.7/text-to-video",
 }
@@ -83,9 +121,69 @@ LONG_VIDEO_MUTATIONS = (
     # Release 5.2.1: the owner's cancel is the durable live stop (no body).
     (re.compile(rf"/projects/(?P<project>{ID})/long-video/quotes/(?P<job>{ID})/cancel\Z"), "lv-cancel", 200),
 )
-NO_BODY = frozenset({"queue", "lv-cancel"})
+# R184 (protocol v3): the owner's ledger preview. Relayed only with STUDIO_ENABLE_R184_LEDGER=true;
+# no body, read-only at the ledger (approve_preview never commits).
+LEDGER_MUTATIONS = (
+    (re.compile(rf"/projects/(?P<project>{ID})/long-video/quotes/(?P<job>{ID})/ledger-preview\Z"), "lv-ledger-preview", 200),
+)
+# R184 P11 (12-22): the owner's ledger setup steps. Relayed only with STUDIO_ENABLE_R184_SETUP=true
+# (and the ledger flag). The step name rides in Mutation.job. The writer still needs the owner's
+# Ledger.Owner token (relayed on lv-setup only) and the preview's confirm hash.
+SETUP_STEPS = ("record-cutover", "record-pilot-scope", "freeze-for-baseline", "cancel-freeze", "quiet-period-start",
+               "activation-challenge", "record-activation", "resume", "revoke-activation", "record-render-policy")
+_STEP = "(?P<job>" + "|".join(SETUP_STEPS) + ")"
+SETUP_MUTATIONS = (
+    (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/stop\Z"), "lv-setup-stop", 200),
+    (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/{_STEP}/preview\Z"), "lv-setup-preview", 200),
+    (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/{_STEP}\Z"), "lv-setup", 200),
+)
+SETUP_ROUTES = frozenset({"lv-setup-stop", "lv-setup-preview", "lv-setup"})
+SETUP_RESULT_FIELDS = frozenset({"scopeKey", "freezeId", "challengeId", "expiresAt", "activationId", "policyDigest"})
+NO_BODY = frozenset({"queue", "lv-cancel", "lv-ledger-preview", "lv-setup-stop"})
 # One per-route body cap, enforced by the handler and the adapter alike.
-BODY_LIMITS = {"queue": 0, "lv-cancel": 0, "lv-mint": 256 * 1024, "lv-approve": 1024}
+BODY_LIMITS = {"queue": 0, "lv-cancel": 0, "lv-ledger-preview": 0, "lv-mint": 256 * 1024, "lv-approve": 1024,
+               "lv-setup-stop": 0, "lv-setup-preview": 16 * 1024, "lv-setup": 16 * 1024}
+# R184: the owner's delegated Ledger.Owner token (a JWT), relayed on lv-approve only, never logged.
+OWNER_TOKEN_HEADER = b"x-ledger-owner-token"
+OWNER_TOKEN_RE = re.compile(rb"[A-Za-z0-9_-]{10,4096}\.[A-Za-z0-9_-]{10,4096}\.[A-Za-z0-9_-]{10,4096}")
+OWNER_TOKEN_MAX = 8192
+CUTOFF_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00\Z")
+R184_APPROVE_STATES = frozenset({"approved", "approval_pending_confirmation"})
+R184_CANCEL_STATES = frozenset({"cancelled", "complete", "reconciled", "cancel_pending_confirmation"})
+# 12-21: the reason a long-video refusal (409/422) carries, passed to Studio only when it is one of these
+# fixed codes, so the owner sees "prices not ready" rather than a generic refusal. Nothing else is echoed.
+LV_REASON_ROUTES = frozenset({"lv-mint", "lv-approve", "lv-cancel", "lv-ledger-preview", "lv-setup-preview",
+                              "lv-setup", "lv-setup-stop"})
+LV_REASON_CODES = frozenset({
+    # capacity ledger (writer) refusals reachable from preview, approve and cancel
+    "account_missing", "price_unavailable", "price_invalid", "shape_not_allowed", "lane_disabled", "lane_fenced", "lane_busy",
+    "cutoff_passed", "quote_expired", "invalid_request", "confirm_mismatch", "approval_exists", "approval_missing",
+    "admission_stopped", "insufficient_capacity", "owner_required", "owner_token_stale", "owner_token_used",
+    "freeze_active", "stopped", "shot_prompt_exceeds_profile", "ledger_confirmation_invalid",
+    # API quote and plan refusals
+    "quote_binding_invalid", "invalid_quote_id", "quote_not_current", "quote_policy_or_snapshot_changed",
+    "insufficient_budget", "insufficient_paid_seconds", "reservation_contention", "concurrency_limit",
+    "duration_limit", "effective_prompt_too_long", "model_unavailable", "plan_shape_invalid", "plan_text_invalid",
+    "shot_duration_unsupported", "shot_limit", "shot_shape_invalid", "spend_limit", "quote_pricing_invalid",
+    # R184 P11 ledger setup refusals (contract v3 §§5.3, 10, 13)
+    "cutover_recorded", "cutover_missing", "legacy_exposure_unknown", "scope_exists", "scope_record_invalid",
+    "scope_missing", "freeze_missing", "freeze_stale", "freeze_broken", "scope_changed", "cutover_changed",
+    "work_open", "observation_incomplete", "corroboration_missing", "funding_mismatch", "baseline_already_set",
+    "not_ready", "not_idle", "not_stopped", "challenge_stale", "activation_missing", "activation_exists",
+    "activation_invalid", "activation_expired", "activation_mismatch", "activation_revoked", "evidence_incomplete",
+    "operation_conflict", "conflict_unresolved", "bill_anomaly_unresolved", "keys_unverified", "keys_mismatch",
+})
+REFUSED = "The Studio API refused this action."
+
+
+def _lv_reason(response):
+    """The API's fixed refusal code, or None. Any read or shape problem simply means no code."""
+    try:
+        detail = _response_object(response).get("detail")
+    except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
+        return None
+    code = detail.get("code") if isinstance(detail, dict) else None
+    return code if type(code) is str and code in LV_REASON_CODES else None
 
 
 def _body_limit(name):
@@ -94,7 +192,7 @@ CANCEL_STATES = frozenset({"cancellation_requested", "cancelled"})
 STATES = frozenset({"draft", "created", "queued", "processing", "completed", "failed", "cancelled"})
 SIGNED_HEADERS = frozenset({
     b"authorization", b"origin", b"content-length", b"content-type",
-    b"transfer-encoding", b"content-encoding", b"sec-fetch-site",
+    b"transfer-encoding", b"content-encoding", b"sec-fetch-site", b"x-ledger-owner-token",
 })
 RESPONSE_HEADERS = frozenset({"content-type", "content-length", "content-encoding",
                               "transfer-encoding", "location"})
@@ -115,11 +213,19 @@ class Mutation:
     status: int
 
 
-def _mutation(method, path, *, long_video=False):
+def _mutation(method, path, *, long_video=False, ledger=False, setup=False):
     for verb, pattern, name, status in MUTATIONS:
         match = pattern.fullmatch(path) if method == verb else None
         if match:
             return Mutation(name, match["project"], match.groupdict().get("job"), status)
+    if method == "POST" and long_video and ledger and setup:
+        for pattern, name, status in SETUP_MUTATIONS:
+            if match := pattern.fullmatch(path):
+                return Mutation(name, match["project"], match.groupdict().get("job"), status)
+    if method == "POST" and long_video and ledger:
+        for pattern, name, status in LEDGER_MUTATIONS:
+            if match := pattern.fullmatch(path):
+                return Mutation(name, match["project"], match.groupdict().get("job"), status)
     if method == "POST":
         for pattern, name, status in LONG_VIDEO_MUTATIONS:
             # The owner's stop stays reachable when quote flags are turned off.
@@ -191,9 +297,25 @@ def _paid_plan(d):
             and d["duration_s"] in PAID_CLIP_CENTS)
 
 
-def _payload_ok(route, d, *, hosted=False):
+def _owner_token_ok(raw):
+    return type(raw) is bytes and len(raw) <= OWNER_TOKEN_MAX and OWNER_TOKEN_RE.fullmatch(raw) is not None
+
+
+def _model_text(model):
+    return 10_000 if model == "happywan-720p" else 2000
+
+
+def _payload_ok(route, d, *, hosted=False, ledger=False):
     keys = set(d)
     paid = hosted and _paid_plan(d)
+    if route == "lv-setup-preview":                   # R184 P11: the step's own arguments (the API checks them)
+        return keys == {"args"} and type(d["args"]) is dict
+    if route == "lv-setup":                           # plus the preview's confirm hash and the attempt ID (P11 kit H2)
+        return (keys == {"args", "confirm", "attempt"} and type(d["args"]) is dict and _digest_ok(d["confirm"])
+                and type(d["attempt"]) is str and re.fullmatch(r"[0-9a-f]{32}", d["attempt"]) is not None)
+    if route == "lv-approve" and ledger:              # R184: the preview's confirm hash and cutoff, unchanged
+        return (keys == {"quote_digest", "confirm", "cutoff"} and _digest_ok(d["quote_digest"])
+                and _digest_ok(d["confirm"]) and type(d["cutoff"]) is str and CUTOFF_RE.fullmatch(d["cutoff"]) is not None)
     if route == "lv-approve":
         return keys == {"quote_digest"} and _digest_ok(d["quote_digest"])
     if route == "lv-mint":
@@ -202,12 +324,12 @@ def _payload_ok(route, d, *, hosted=False):
         brief = d.get("shared_brief", "")
         return (keys <= {"model_id", "shared_brief", "concurrency", "shots"}
                 and type(model) is str and model in MODEL_QUOTES
-                and (not hosted or model == "wan26-720p")
+                and (not hosted or model in ("wan26-720p", "happywan-720p"))
                 and type(d.get("concurrency", 1)) is int and d.get("concurrency", 1) == 1
-                and type(brief) is str and len(brief) <= 2000
+                and type(brief) is str and len(brief) <= _model_text(model)
                 and type(shots) is list and 1 <= len(shots) <= 256
                 and all(type(x) is dict and set(x) == {"prompt", "duration_s"}
-                        and type(x["prompt"]) is str and 1 <= len(x["prompt"]) <= 2000
+                        and type(x["prompt"]) is str and 1 <= len(x["prompt"]) <= _model_text(model)
                         and type(x["duration_s"]) is int and x["duration_s"] in (5, 10, 15)
                         for x in shots))
     if route == "create":
@@ -250,14 +372,18 @@ async def _read_body(receive, declared, limit):
 class DurableUpstream(FixedUpstream):
     """Only the four mutation shapes, on the same single pinned TLS target."""
 
-    def mutate(self, method, path, bearer, body):
+    def mutate(self, method, path, bearer, body, owner_token=None):
         # ChatGPT 5.2.1 High: the adapter must accept exactly the shapes the
         # handler relays (long-video included) with the same no-body rule.
-        spec = _mutation(method, path, long_video=True)
+        spec = _mutation(method, path, long_video=True, ledger=True, setup=True)
         if (spec is None or len(body) > _body_limit(spec.name)
-                or (bool(body) != (spec.name not in NO_BODY))):
+                or (bool(body) != (spec.name not in NO_BODY))
+                or (owner_token is not None and (spec.name not in ("lv-approve", "lv-setup")
+                                                 or not _owner_token_ok(owner_token)))):
             raise UpstreamUnexpected("invalid mutation")
         headers = build_request_headers(bearer, "application/json")
+        if owner_token is not None:
+            headers["X-Ledger-Owner-Token"] = owner_token.decode("ascii")
         trace = timeline.TRACE.get()
         if trace is not None:
             headers["X-Video-Trace-Id"] = trace["request"]
@@ -265,9 +391,16 @@ class DurableUpstream(FixedUpstream):
         if body:
             headers["Content-Type"] = "application/json"
         conn = self._factory()
+        obs = R184_TRACE.get()
+        started = time.monotonic()
         try:
             conn.request(method, path, body=body, headers=headers)
+            if obs is not None:
+                obs["request_write_ms"] = int((time.monotonic()-started)*1000)
+            headers_started = time.monotonic()
             response = conn.getresponse()
+            if obs is not None:
+                obs.update(upstream_status=response.status, response_header_ms=int((time.monotonic()-headers_started)*1000))
             found = {}
             for key, val in response.getheaders():
                 key = key.lower()
@@ -275,7 +408,9 @@ class DurableUpstream(FixedUpstream):
                     raise UpstreamUnexpected("duplicate response header")
                 found[key] = val
             return UpstreamResponse(response.status, found, response.read, conn.close)
-        except (OSError, http.client.HTTPException, UpstreamUnexpected):
+        except (OSError, http.client.HTTPException, UpstreamUnexpected) as exc:
+            if obs is not None:
+                obs["category"] = "timeout" if isinstance(exc, TimeoutError) else "transport_failure"
             conn.close()
             raise UpstreamUnavailable("mutation outcome unconfirmed") from None
 
@@ -356,8 +491,82 @@ def _cancel_document(doc, project, quote, states):
     return {"project_id": project, "quote_id": quote, **{k: doc[k] for k in fields}}
 
 
-def _long_video_receipt(spec, doc, sent):
+def _r184_receipt(spec, doc, sent):
+    """R184 answers. The preview is summarised (no shot specs, no digests beyond the quote's); the
+    approve and cancel answers are status words bound to the exact quote relayed."""
+    if not isinstance(doc, dict):
+        raise ValueError("unexpected ledger answer")
+    if spec.name == "lv-ledger-preview":
+        v, objects = doc.get("values"), doc.get("objects")
+        if (set(doc) != {"objects", "values", "confirm", "cutoff"} or not _digest_ok(doc["confirm"])
+                or type(doc["cutoff"]) is not str or CUTOFF_RE.fullmatch(doc["cutoff"]) is None
+                or not isinstance(v, dict) or v.get("lane") != "long-video" or v.get("project") != spec.project
+                or v.get("cutoff") != doc["cutoff"] or not _digest_ok(v.get("quoteDigest"))
+                or type(v.get("maxChargeNano")) is not str or not re.fullmatch(r"[1-9][0-9]{0,20}", v["maxChargeNano"])
+                or type(v.get("endpoint")) is not str or type(v.get("quoteExpiresAt")) is not str
+                or type(v.get("shots")) is not list or not 1 <= len(v["shots"]) <= 256
+                or not all(type(x) is list and len(x) == 5 and type(x[2]) is str and _whole(x[3]) for x in v["shots"])
+                or type(objects) is not list):
+            raise ValueError("unexpected ledger preview")
+        # ChatGPT 12-21: the writer sorts ``objects``, so the approval ID need not come first. Require the
+        # exact set instead: this quote's approval ID plus each shot's logical ID, each once, nothing else.
+        expected = ["approval:" + spec.job] + [x[0] for x in v["shots"]]
+        if (not all(type(o) is str for o in expected) or len(set(expected)) != len(expected)
+                or not all(type(o) is str for o in objects) or sorted(objects) != sorted(expected)):
+            raise ValueError("unexpected ledger preview")
+        shapes = {}
+        for x in v["shots"]:
+            shapes[x[2]] = shapes.get(x[2], 0) + 1
+        return {"quote_id": spec.job, "project_id": spec.project, "confirm": doc["confirm"], "cutoff": doc["cutoff"],
+                "quote_digest": v["quoteDigest"], "endpoint": v["endpoint"], "quote_expires_at": v["quoteExpiresAt"],
+                "max_charge_nano": v["maxChargeNano"], "shot_count": len(v["shots"]),
+                "shot_seconds": sum(x[3] for x in v["shots"]), "shapes": dict(sorted(shapes.items()))}
+    states = R184_APPROVE_STATES if spec.name == "lv-approve" else R184_CANCEL_STATES
+    if set(doc) != {"state", "approval_id"} or doc["state"] not in states or doc["approval_id"] != spec.job:
+        raise ValueError("unexpected ledger answer")
+    return {"state": doc["state"], "approval_id": spec.job, "project_id": spec.project}
+
+
+def _setup_receipt(spec, doc):
+    """R184 P11: the setup answers. The preview is what the owner confirms, so its objects and values
+    pass whole (bounded); the command and stop answers are fixed status words plus fixed ID fields."""
+    command = spec.job.replace("-", "_") if spec.job else None
+    if spec.name == "lv-setup-preview":
+        v, objects = doc.get("values"), doc.get("objects")
+        keys = {"command", "objects", "values", "confirm"} | ({"attested"} if command == "record_activation" else set())
+        a = doc.get("attested")
+        if command == "record_activation" and not (
+                isinstance(a, dict) and set(a) == {"teamFp", "keyIdFp"}
+                and all(x is None or (type(x) is str and len(x) <= 64) for x in a.values())):
+            raise ValueError("unexpected setup preview")
+        if (set(doc) != keys or doc["command"] != command
+                or not _digest_ok(doc["confirm"]) or type(objects) is not list or not 1 <= len(objects) <= 8
+                or not all(type(o) is str and 0 < len(o) <= 128 for o in objects) or not isinstance(v, dict)
+                or len(json.dumps(v)) > 8192):
+            raise ValueError("unexpected setup preview")
+        out = {"command": command, "objects": objects, "values": v, "confirm": doc["confirm"]}
+        if command == "record_activation":
+            out["attested"] = {"teamFp": a["teamFp"], "keyIdFp": a["keyIdFp"]}
+        return out
+    if spec.name == "lv-setup":
+        r = doc.get("result")
+        if (set(doc) != {"state", "command", "result"} or doc["state"] not in ("committed", "pending_confirmation")
+                or doc["command"] != command
+                or not (r is None or (isinstance(r, dict) and set(r) <= SETUP_RESULT_FIELDS
+                                      and all(type(x) is str and 0 < len(x) <= 64 for x in r.values())))):
+            raise ValueError("unexpected setup answer")
+        return {"state": doc["state"], "command": command, "result": r}
+    if set(doc) != {"state"} or doc["state"] not in ("stopped", "stop_pending_confirmation"):
+        raise ValueError("unexpected stop answer")
+    return {"state": doc["state"]}
+
+
+def _long_video_receipt(spec, doc, sent, *, ledger=False):
     """Only allowlisted data leaves the owner-only boundary, never echoed prompts."""
+    if spec.name in SETUP_ROUTES:
+        return _setup_receipt(spec, doc)
+    if ledger and spec.name in ("lv-ledger-preview", "lv-approve", "lv-cancel"):
+        return _r184_receipt(spec, doc, sent)
     if spec.name == "lv-cancel":
         return _long_video_cancel_receipt(spec, doc)
     if (doc.get("project_id") != spec.project or not canonical_uuid(doc.get("quote_id"))
@@ -420,17 +629,27 @@ def _mutation_receipt(spec, doc, *, paid_duration=None):
 
 class DurableOwnerGateway(OwnerGateway):
     def __init__(self, *, environ, static_root=None, keys=None, upstream=None, **kwargs):
+        self._r184_boot = time.monotonic()
+        self._r184_started_at = datetime.now(timezone.utc).isoformat()
+        self._r184_platform = {k: environ.get(env) for k, env in (("revision", "CONTAINER_APP_REVISION"), ("replica", "CONTAINER_APP_REPLICA_NAME"))
+                               if type(environ.get(env)) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", environ[env])}
         super().__init__(environ=environ, static_root=static_root, keys=keys,
                          upstream=upstream if upstream is not None else DurableUpstream(), **kwargs)
         self.durable_mode, self.binding = _durable_binding(environ)
         self.timeline_enabled = timeline.enabled(environ)
         self.model_quotes_enabled = environ.get("STUDIO_ENABLE_LONG_VIDEO_QUOTES") == "true"
+        # R184: preview + owner-token approve + ledger cancel. Needs the quote flag too.
+        self.r184_ledger = self.model_quotes_enabled and environ.get("STUDIO_ENABLE_R184_LEDGER") == "true"
+        # R184 P11: the owner's ledger setup steps. Needs the ledger flag too.
+        self.r184_setup = self.r184_ledger and environ.get("STUDIO_ENABLE_R184_SETUP") == "true"
         self.export_enabled = environ.get("STUDIO_ENABLE_LONG_VIDEO_EXPORT") == "true"
         self.hosted_owner_id = canonical_uuid(environ.get(HOSTED_OWNER_KEY))
         self.billing_config = billing.settings(environ)
 
     def _match_read_route(self, method, path, query):
         read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE, CANCEL_STATUS_ROUTE)
+        if self.r184_setup:
+            read_routes += (SETUP_STATUS_ROUTE,)
         if self.billing_config is not None:
             read_routes += (BILLING_ROUTE,)
         if self.export_enabled:
@@ -448,6 +667,14 @@ class DurableOwnerGateway(OwnerGateway):
     async def _forward_json(self, send, route, response):
         if route.name == CANCEL_STATUS_ROUTE.name:
             return await self._forward_cancel_status(send, route, response)
+        if route.name == SETUP_STATUS_ROUTE.name:
+            try:
+                answer = _setup_status(await asyncio.to_thread(_response_object, response))
+            except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
+                await self._deny(send, 502, "Ledger status unavailable.")
+                return route.name, 502, "upstream-unexpected"
+            await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
+            return route.name, 200, "forwarded"
         if route.name != BILLING_ROUTE.name:
             return await super()._forward_json(send, route, response)
         try:
@@ -510,6 +737,43 @@ class DurableOwnerGateway(OwnerGateway):
 
     async def _handle(self, scope, receive, send, method):
         path = scope.get("path")
+        if self.r184_ledger and isinstance(path, str) and re.fullmatch(
+                rf"/projects/{routes.UUID_RE}/(?:ledger/setup(?:/[a-z-]{{1,40}}(?:/preview)?)?|long-video/quotes(?:/{routes.UUID_RE}(?:/[a-z-]{{1,30}})?)?)", path):
+            # Do not use an inbound ID unless its shape is canonical and unambiguous.
+            values = [v for k,v in scope.get("headers", []) if k.lower() == b"x-video-trace-id"]
+            request = None
+            if len(values) == 1:
+                try:
+                    request = canonical_uuid(values[0].decode("ascii"))
+                except (UnicodeError, AttributeError):
+                    pass
+            ctx = {"request": request or str(uuid4())}
+            token = R184_TRACE.set(ctx)
+            started = time.monotonic()
+            route, status, decision = "none", 500, "unknown"
+            async def observe(message):
+                if message["type"] == "http.response.start":
+                    hdr = [(k,v) for k,v in message.get("headers", []) if k.lower() != b"x-video-trace-id"]
+                    message = {**message, "headers": hdr + [(b"x-video-trace-id", ctx["request"].encode("ascii"))]}
+                await send(message)
+            try:
+                route, status, decision = await self._handle_durable(scope, receive, observe, method)
+                return route, status, decision
+            finally:
+                R184_TRACE.reset(token)
+                # Nonblocking existing telemetry channel, fixed route/decision labels only.
+                try:
+                    event = {"event": "r184.gateway_request", "service": "gateway", "correlation_id": ctx["request"],
+                             "route": route, "status": status, "decision": decision, "method": method if method in ("GET", "POST") else "other",
+                             "utc": datetime.now(timezone.utc).isoformat(), "elapsed_ms": int((time.monotonic()-started)*1000)}
+                    event.update({k: ctx[k] for k in ("upstream_status", "connection_ms", "request_write_ms", "response_header_ms", "category") if k in ctx})
+                    timeline._write((json.dumps(event, separators=(",", ":")) + "\n").encode("ascii"))
+                except Exception:
+                    pass
+        return await self._handle_timeline(scope, receive, send, method)
+
+    async def _handle_timeline(self, scope, receive, send, method):
+        path = scope.get("path")
         if not self.timeline_enabled or not isinstance(path, str):
             return await self._handle_durable(scope, receive, send, method)
         mutation = _mutation(method, path)
@@ -561,7 +825,8 @@ class DurableOwnerGateway(OwnerGateway):
             return await super()._handle(scope, receive, send, method)
         if self.durable_mode not in {SYNTHETIC, HOSTED_PAID}:
             return await super()._handle(scope, receive, send, method)
-        spec = _mutation(method, path, long_video=self.model_quotes_enabled)
+        spec = _mutation(method, path, long_video=self.model_quotes_enabled, ledger=self.r184_ledger,
+                         setup=self.r184_setup)
         if spec is None:
             await self._deny(send, 405, "This Studio action is unavailable.")
             return "projects", 405, "method-refused"
@@ -590,6 +855,14 @@ class DurableOwnerGateway(OwnerGateway):
         if claims.get("tid") != pins.TENANT_ID or claims.get("oid") != self.binding.object_id or spec.project != self.binding.project_id:
             await self._deny(send, 403, "Access denied.")
             return spec.name, 403, "scope-refused"
+        owner_token = h.get(OWNER_TOKEN_HEADER)
+        if (self.r184_ledger and spec.name == "lv-approve") or spec.name == "lv-setup":
+            if not _owner_token_ok(owner_token):
+                await self._deny(send, 422, "Owner confirmation sign-in is required.")
+                return spec.name, 422, "owner-token-refused"
+        elif owner_token is not None:
+            await self._deny(send, 400, "Bad request.")
+            return spec.name, 400, "owner-token-unexpected"
 
         raw_length = h.get(b"content-length")
         if raw_length is not None and not re.fullmatch(rb"[0-9]{1,6}", raw_length):
@@ -609,7 +882,7 @@ class DurableOwnerGateway(OwnerGateway):
             body = await _read_body(receive, length, limit)
             document = _json_object(body) if spec.name not in NO_BODY else {}
             hosted = self.durable_mode == HOSTED_PAID
-            if spec.name not in NO_BODY and not _payload_ok(spec.name, document, hosted=hosted):
+            if spec.name not in NO_BODY and not _payload_ok(spec.name, document, hosted=hosted, ledger=self.r184_ledger):
                 raise ValueError("invalid Studio payload")
             paid_duration = document["duration_s"] if hosted and _paid_plan(document) else None
         except (ValueError, TimeoutError, RecursionError):
@@ -618,23 +891,34 @@ class DurableOwnerGateway(OwnerGateway):
             await self._deny(send, 422, detail)
             return spec.name, 422, "body-refused"
         if spec.name.startswith("lv-"):
-            return await self._forward_mutation(send, spec, method, path, bearer, body, long_video_document=document)
+            return await self._forward_mutation(send, spec, method, path, bearer, body, long_video_document=document,
+                                                owner_token=owner_token if (spec.name == "lv-approve" and self.r184_ledger)
+                                                or spec.name == "lv-setup" else None)
         return await self._forward_mutation(send, spec, method, path, bearer, body, paid_duration=paid_duration)
 
-    async def _forward_mutation(self, send, spec, method, path, bearer, body, *, paid_duration=None, long_video_document=None):
+    async def _forward_mutation(self, send, spec, method, path, bearer, body, *, paid_duration=None, long_video_document=None,
+                                owner_token=None):
         r = None
         try:
-            r = await asyncio.to_thread(self.upstream.mutate, method, path, bearer, body)
+            if owner_token is not None:
+                r = await asyncio.to_thread(self.upstream.mutate, method, path, bearer, body, owner_token)
+            else:
+                r = await asyncio.to_thread(self.upstream.mutate, method, path, bearer, body)
             if r.status == 503 and await asyncio.to_thread(_intake_paused, r):
                 result, code = INTAKE_PAUSED, 503
             elif r.status == 409 and spec.name == "create":
                 result = _known_conflict(await asyncio.to_thread(_response_object, r))
                 code = 409
+            elif r.status in {409, 422} and spec.name in LV_REASON_ROUTES:
+                reason = await asyncio.to_thread(_lv_reason, r)
+                result = {"detail": REFUSED, "code": reason} if reason else {"detail": REFUSED}
+                code = r.status
             elif r.status in {400, 401, 403, 404, 405, 409, 413, 422}:
-                result, code = {"detail": "The Studio API refused this action."}, r.status
+                result, code = {"detail": REFUSED}, r.status
             elif r.status == spec.status:
                 answer = await asyncio.to_thread(_response_object, r)
-                result = (_long_video_receipt(spec, answer, long_video_document) if long_video_document is not None
+                result = (_long_video_receipt(spec, answer, long_video_document, ledger=self.r184_ledger)
+                          if long_video_document is not None
                           else _mutation_receipt(spec, answer, paid_duration=paid_duration))
                 if paid_duration is not None and result.get("owner_id") != self.hosted_owner_id:
                     raise ValueError("unexpected hosted job owner")

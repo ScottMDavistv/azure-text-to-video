@@ -1,0 +1,2974 @@
+"""R184: capacity-admitted Fal spend ledger. Pure state machine; never calls Fal.
+
+Spec: claude/release-5.x-R184-always-on-rendering-design-v6-2026-12-16.md. The v6
+pilot rules (P9-P14) override the v5 rules (P1-P8), which override the v4 body.
+Only the ledger writer service calls this module. Each public method is one typed
+command and one entity-group transaction in the account partition ``fal:<account>``.
+
+Serialization (step 1 code review, High 1 and Medium 5): every command reads the
+account row FIRST and its batch always updates that row under its ETag (``seq``).
+Any two commands that overlap therefore conflict (HTTP 412 -> LedgerConflict, reread
+and retry), so every decision a command takes from query reads (items, attempts,
+lanes, guards) is protected by the account ETag, not only the rows it writes.
+
+Pilot money rules enforced here:
+- P1/P10 debits post by delta; no automatic release; every sent item's obligation is
+  the sum over its request IDs of max(approved maximum, observed debit), with one
+  implicit request when no ID is known; reconciliation posts that obligation.
+- P4/P12 an over-maximum, post-closure or multi-request result latches both stops and
+  a persistent conflict; resume is refused until the owner resolves each conflict.
+- P6/P13 observations fold in generation order; a gap is unready; a new collector
+  epoch invalidates the old balance and prices until fresh same-epoch evidence.
+- P7 owner commands carry a fresh single-use token id (uti) and a confirm hash.
+- P9 one baseline for the pilot, from collector quiet evidence and a recorded cutover
+  that carries legacy exposure; no top-up ever adds capacity.
+- P11 a permanent guard per (logical shot, render generation), created by the
+  authorizing markSending; one in-flight send per lane (lane slot).
+
+Proofs that need the HTTP writer, the collector or the outbound worker (token
+signature checks, the 20 s client TTL, outbound headers and bytes) are step 2-3 tests.
+All money is integer nano-USD stored as decimal strings (Azure Tables Int32 limit).
+"""
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, ROUND_CEILING
+from hashlib import sha256
+import hmac
+import re
+import json
+import secrets
+import uuid
+
+from azure.core import MatchConditions
+from azure.core.exceptions import AzureError, HttpResponseError, ResourceNotFoundError
+from azure.data.tables import UpdateMode
+
+NANO_PER_USD = 10**9
+DEFAULT_RESERVE_NANO = 2 * NANO_PER_USD
+BALANCE_FRESH = timedelta(minutes=10)
+PRICE_FRESH_INTENT = timedelta(minutes=10)
+PRICE_FRESH_SEND = timedelta(minutes=2)
+QUIET_FINAL_READING = timedelta(minutes=2)
+AUTH_TTL_SECONDS = 20
+LANE_LEASE = timedelta(minutes=10)
+# 12-22: Entra ID back-dates an access token's iat by about 5 minutes (clock-skew allowance; the first live
+# owner confirmation was refused as stale for that reason). 10 minutes from iat = about 5 minutes from issue.
+# Replay stays impossible: every owner token is single use (uti) and bound to its confirmation hash.
+OWNER_TOKEN_MAX_AGE = timedelta(minutes=10)
+FUTURE_SKEW = timedelta(seconds=60)
+QUIET_WINDOW = timedelta(minutes=60)
+QUIET_READ_GAP = timedelta(minutes=5)
+HISTORY = 30
+MAX_SHOTS = 40
+PENDING_PAGE = 100                      # step 3j: pending_items page size (dispatch work list)
+MAX_UNIT_PRICE = Decimal("10")            # USD per billing unit: above this a price is implausible
+MAX_ESTIMATE_NANO = 100 * NANO_PER_USD    # per shot
+MAX_BALANCE_NANO = 1_000_000 * NANO_PER_USD
+MAX_INTEGER = 2**53
+LANES = ("one-clip", "long-video")
+
+ROLE_API = "Ledger.Api"
+ROLE_DISPATCH = {"one-clip": "Ledger.DispatchOneClip", "long-video": "Ledger.DispatchLong"}
+ROLE_SETTLE = "Ledger.Settle"
+ROLE_COLLECT = "Ledger.Collect"
+ROLE_ADOPT_LONG = "Ledger.AdoptLong"          # v3: the long-video adopter (reads + record_archive only)
+EVIDENCE_KINDS = ("obs", "bill", "tag", "quiet", "reqterm", "corr", "recon", "keys", "tick")
+# Step-1i M3: the exact field set of each evidence kind (besides "kind" and "key"); ``object``
+# means any JSON value (billing amounts are validated later and quarantined as anomalies).
+EVIDENCE_SCHEMA = {
+    "obs": {"gen": int, "ok": bool, "accountFp": str, "env": str, "currency": str, "balanceNano": str,
+            "receivedAt": str, "prices": str},
+    "bill": {"request_id": str, "accountFp": str, "env": str, "endpoint_id": str,
+             "cost_estimate_nano_usd": object},
+    "tag": {"token": str, "request_id": str, "accountFp": str, "env": str, "endpoint_id": str,
+            "readComplete": bool, "timestamp": str},
+    "quiet": {"accountFp": str, "env": str, "complete": bool, "requestCount": int, "windowStart": str,
+              "windowEnd": str},
+    # v3 / B1: one row of Fal's documented request list (models/requests/by-endpoint) for a request
+    # that has ended: request ID, endpoint, ended_at (non-empty) and the numeric status_code. Fal's
+    # feed carries no tag and no status words; a tag-to-ID join comes only from "tag" evidence.
+    "reqterm": {"request_id": str, "accountFp": str, "env": str, "endpoint_id": str, "ended_at": str,
+                "status_code": int, "readComplete": bool},
+    # v3 §10.1: freeze-scoped corroboration (exposure since team creation; observation since freeze)
+    "corr": {"scopeKey": str, "freezeId": str, "epoch": int, "gen": int, "scanType": str, "readStatus": str,
+             "count": int, "windowStart": str, "windowEnd": str, "accountFp": str, "env": str},
+    # v3 §§10.2-10.5 / B3: post-baseline reconciliation, one row per fully read generation
+    # The collector lists the request IDs it read (request list and billed events, both JSON arrays);
+    # the WRITER decides which are unmatched (not bound to a ledger item), never the collector.
+    "recon": {"epoch": int, "gen": int, "windowStart": str, "windowEnd": str, "readStatus": str,
+              "requestIds": str, "billedIds": str, "accountFp": str, "env": str},
+    # v3 build H4: the team's key list as Fal reports it, during a freeze (fingerprints only)
+    "keys": {"freezeId": str, "epoch": int, "gen": int, "teamFp": str, "keys": str, "readStatus": str,
+             "accountFp": str, "env": str},
+    # re-review 4 (general H1 close): the last row of a collector tick. It can commit only if every
+    # earlier batch of that tick committed (the collector halts on any refused or faulted batch).
+    "tick": {"epoch": int, "gen": int, "tagsRead": bool, "tagWindowStart": str, "tagWindowEnd": str,
+             "accountFp": str, "env": str},
+}
+# Step-1h M4 / step-1i H1: worst case per published row is one evidence create, one item update,
+# one request-binding create and one provisional-hold row create or update (4 ops), plus the account update
+# and one audit row: 4 x 20 + 2 = 82,
+# inside the 100-operation entity-group limit. The collector publishes at most 20 rows per batch;
+# a refused batch changes nothing, and the collector retries it in smaller chunks in order
+# without ever skipping past it (evidence keys are create-only, so a retry is idempotent).
+MAX_EVIDENCE_ROWS = 20
+MAX_BILL_NANO = 1000 * NANO_PER_USD   # a single request's billing row above this is untrusted
+MAX_EVIDENCE_STR = 4096
+MAX_INT32 = 2**31 - 1
+UNTRUSTED = "untrusted"
+
+
+def bill_amount(row):
+    """Step-1j: the trusted nano-USD amount of a stored billing row, or None if untrusted. Amounts
+    are stored as decimal strings (Azure Tables cannot store an int above Int32)."""
+    v = row.get("cost_estimate_nano_usd")
+    if isinstance(v, str) and v.isdigit() and len(v) <= 15:
+        n = int(v)
+        return n if n <= MAX_BILL_NANO else None
+    return None
+
+# Attempt states (design §4.1)
+CREATED, SENDING, SUBMITTED, UNKNOWN, BURNED, ABORTED = (
+    "created", "sending", "submitted", "unknown", "burned", "aborted_unsent")
+SENT_STATES = (SENDING, SUBMITTED, UNKNOWN, BURNED)
+# Item states
+ADMITTED, PAUSED_PRICE, RELEASED, FINAL, UNRESOLVED = (
+    "admitted", "paused_price", "released", "final", "unresolved")
+CLOSED = (FINAL, UNRESOLVED)
+
+
+
+# ----------------------------------------------------------------------------- v3 wire helpers
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SEGMENT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+ATTEST_EVIDENCE_MAX_AGE = timedelta(minutes=10)   # R184.ATT-WINDOW: time to Preview and Confirm after attesting
+ATTEST_EVIDENCE_MAX_GENS = 15                       # at the 1-minute collector cadence, with slack
+ACTIVATION_MARGIN = timedelta(hours=1)
+APPROVAL_CLOSED = ("complete", "cancelled", "reconciled")
+
+
+def endpoint_parts(endpoint):
+    """``<owner>/<app>[/<path...>]`` with strict segments, else None (contract §8)."""
+    if type(endpoint) is not str:
+        return None
+    parts = endpoint.split("/")
+    if len(parts) < 2 or not all(SEGMENT_RE.fullmatch(p) for p in parts):
+        return None
+    return parts
+
+
+def canonical_locators(endpoint, request_id):
+    """The writer-built status and response URLs (contract §8): the app base without sub-path."""
+    parts = endpoint_parts(endpoint)
+    if parts is None or type(request_id) is not str or not UUID_RE.fullmatch(request_id):
+        return None
+    base = f"https://queue.fal.run/{parts[0]}/{parts[1]}/requests/{request_id}"
+    return base + "/status", base
+
+
+def archive_path(project, approval_id, position, bind_id):
+    """The one blob path an archive receipt may name (contract §9.2)."""
+    return f"long-videos/{project}/{approval_id}/shots/{position:03d}/{bind_id}.mp4"
+
+
+def item_index(item_key):
+    return int(item_key.rsplit(":", 1)[1])
+
+
+def _canon_json(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def request_digest(command, args):
+    """§7: sha256 of the canonical {command, args} without the operation ID."""
+    return sha256(_canon_json({"command": command, "args": args}).encode()).hexdigest()
+
+
+# v3 / B4: every owner command's exact confirmation inputs. ``_owner`` refuses to run with any other
+# key set, and the published contract's ``ownerConfirm`` must equal this table (contract test).
+# ``v2Values`` is the pre-v3 set, used only by a ledger built without the pilot rules.
+OWNER_CONFIRM = {
+    "approve": {"values": sorted(["cutoff", "endpoint", "freshRender", "lane", "maxChargeNano", "project",
+                                  "quoteDigest", "quoteExpiresAt", "shots"]),
+                "v2Values": sorted(["cutoff", "freshRender", "lane", "maxChargeNano", "project", "shots"])},
+    "quietPeriodStart": {"values": ["balanceNano", "freezeId"], "v2Values": ["balanceNano"]},
+    "reconcileJob": {"values": ["amounts"]},
+    "recordCutover": {"values": ["complete", "inventory", "legacyExposureNano"]},
+    "resolveBillAnomaly": {"values": ["amountNano", "requestId", "row"]},
+    "resolveConflict": {"values": ["anomalies", "conflictVersion", "rejectedRequests", "requests"]},
+    "resume": {"values": ["activationId", "challengeId", "evidenceDigest", "stopVersion"],
+               "v2Values": ["stopVersion"]},
+    "recordPilotScope": {"values": ["scope"]},
+    "recordRenderPolicy": {"values": ["approvedRender", "currentPolicyDigest", "stopVersion"]},
+    "freezeForBaseline": {"values": ["cutoverDigest", "scopeKey"]},
+    "cancelFreeze": {"values": ["freezeId"]},
+    "activationChallenge": {"values": ["activationId", "baselineId", "purpose", "stopVersion"]},
+    "recordActivation": {"values": ["balanceNano", "dashboard", "evidenceDigest", "obsGen", "policyDigest",
+                                    "renderDigest", "replaces"]},
+    "revokeActivation": {"values": ["activationId", "stopVersion"]},
+}
+
+from r184_observability import emit as _diag
+
+
+class LedgerRefused(Exception):
+    """A fixed, safe reason code. Nothing was written."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class LedgerConflict(LedgerRefused):
+    """A concurrent command won (HTTP 412/409). Nothing was written; reread and retry."""
+
+    def __init__(self):
+        super().__init__("concurrent_update")
+
+
+class LedgerAmbiguous(Exception):
+    """The batch may or may not have committed. Resolve with the same commandId."""
+
+
+def _utc(value):
+    t = datetime.fromisoformat(value)
+    if t.utcoffset() != timedelta(0):
+        raise ValueError("not UTC")
+    return t
+
+
+def _iso(t):
+    return t.astimezone(timezone.utc).isoformat()
+
+
+def _n(value):
+    v = int(value)
+    if v < 0:
+        raise ValueError("negative amount")
+    return v
+
+
+def shot_bound_nano(units, unit_price, estimate_nano):
+    """Design §3.2 / P5: the larger of list price x units and the account estimate, rounded up."""
+    listed = (Decimal(str(units)) * Decimal(str(unit_price)) * NANO_PER_USD).to_integral_value(ROUND_CEILING)
+    return max(int(listed), int(estimate_nano))
+
+
+# 12-26: the only Fal models an owner may ever approve for a render key. Reference-to-video is here so the
+# same key can serve it later; it has no ledger shape yet, so nothing can be sent to it.
+RENDER_POLICY_ENDPOINTS = frozenset({"wan/v2.6/text-to-video", "alibaba/happy-wan/text-to-video",
+                                     "alibaba/happy-wan/reference-to-video"})
+
+FIELD_TYPES = ("string", "integer", "number", "boolean")
+BILLING_UNITS = ("second", "video", "image")
+
+
+def _field_rule(rule):
+    """An allowed-field rule: a type name, or {"type": "integer"|"number", "min": n, "max": n}.
+    Returns (type, min, max) or None if malformed. Numbers always get a finite range."""
+    if isinstance(rule, str):
+        if rule not in FIELD_TYPES:
+            return None
+        return (rule, -MAX_INTEGER, MAX_INTEGER) if rule in ("integer", "number") else (rule, None, None)
+    if not isinstance(rule, dict) or set(rule) != {"type", "min", "max"} or rule["type"] not in ("integer", "number"):
+        return None
+    lo, hi = rule["min"], rule["max"]
+    if type(lo) is not int or type(hi) is not int or not -MAX_INTEGER <= lo <= hi <= MAX_INTEGER:
+        return None
+    return rule["type"], lo, hi
+
+
+def _billing_rule(value, rule):
+    """A billing value is an exact string, or (12-26, HappyWan: Fal's ``duration`` is a number) an exact
+    integer inside its field's own integer range. Never a boolean, float or null."""
+    if type(value) is str:
+        return rule == "string"
+    if type(value) is not int or rule is None:
+        return False
+    parsed = _field_rule(rule)
+    return parsed is not None and parsed[0] == "integer" and parsed[1] <= value <= parsed[2]
+
+
+def spec_digest(spec):
+    """The immutable identity of a billing spec (step-1d H1, step-1e Low 3, step-1f High). None if
+    malformed; never raises on malformed configuration."""
+    try:
+        endpoint, units, unit = spec["endpoint"], spec["units"], spec["unit"]
+        billing, allowed = spec["billing"], spec["allowed"]
+    except (KeyError, TypeError):
+        return None
+    if not (isinstance(endpoint, str) and endpoint and type(units) is int and units > 0 and unit in BILLING_UNITS):
+        return None
+    if not (isinstance(allowed, dict) and allowed
+            and all(type(k) is str and k and _field_rule(v) is not None for k, v in allowed.items())):
+        return None
+    if not (isinstance(billing, dict) and billing
+            and all(type(k) is str and _billing_rule(v, allowed.get(k)) for k, v in billing.items())):
+        return None
+    body = {"endpoint": endpoint, "units": units, "unit": unit, "billing": billing, "allowed": allowed}
+    return sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _no_constant(name):
+    raise ValueError("non-JSON number " + name)
+
+
+def _exact_decimal(text):
+    """Step-1f M3 / step-1g Low: JSON fractions and exponents are kept as exact Decimals, so bounds
+    are checked on the exact value (no rounding to 1.0 or -0.0, no overflow to infinity)."""
+    if len(text) > 40:
+        raise ValueError("number too long")
+    value = Decimal(text)
+    if not value.is_finite():
+        raise ValueError("non-finite number")
+    return value
+
+
+def _bounded_int(text):
+    if len(text.lstrip("-")) > 16:
+        raise ValueError("integer too large")
+    return int(text)
+
+
+def _strict_json(payload):
+    """Parse exact request bytes: UTF-8, a JSON object, no duplicate keys, no NaN/Infinity and no
+    overflowing numbers at any depth (step-1e M2, step-1f M3)."""
+    def pairs(items):
+        out = {}
+        for k, v in items:
+            if k in out:
+                raise ValueError("duplicate key")
+            out[k] = v
+        return out
+    body = json.loads(bytes(payload).decode("utf-8"), object_pairs_hook=pairs, parse_constant=_no_constant,
+                      parse_float=_exact_decimal, parse_int=_bounded_int)
+    if not isinstance(body, dict):
+        raise ValueError("not an object")
+    return body
+
+
+def _typed(value, rule):
+    kind, lo, hi = _field_rule(rule)
+    if kind == "string":
+        return type(value) is str
+    if kind == "boolean":
+        return type(value) is bool
+    if kind == "integer" and type(value) is not int:
+        return False
+    if kind == "number" and type(value) not in (int, Decimal):
+        return False
+    return lo <= value <= hi
+
+
+def valid_price(p, spec):
+    """Step-1f High: a price observation is usable only if its unit is the spec's billing unit and
+    both amounts are finite, non-negative and bounded. Returns (unit_price_str, estimate) or None."""
+    try:
+        if p.get("unit") != spec["unit"]:
+            return None
+        price = Decimal(str(p["unitPrice"]))
+        estimate = p["estimateNano"]
+        if not price.is_finite() or price < 0 or price > MAX_UNIT_PRICE:
+            return None
+        if type(estimate) is not int or not 0 <= estimate <= MAX_ESTIMATE_NANO:
+            return None
+        return str(price), estimate
+    except (KeyError, TypeError, ArithmeticError, ValueError, AttributeError):
+        return None
+
+
+def _dashboard(args):
+    """The owner's dashboard evidence for an activation (rev 5 split check; ChatGPT P11 H1 adds the
+    team and render-key identities read from the same dashboard page)."""
+    return {"endpoints": args.get("dashboard_endpoints"), "ipAllowlist": args.get("dashboard_ips"),
+            "evidenceSha256": args.get("dashboard_evidence_sha256"), "teamFp": args.get("dashboard_team_fp"),
+            "keyIdFp": args.get("dashboard_key_id_fp")}
+
+
+def confirm_hash(command, account, environment, object_ids, values):
+    """P7: what the Admin saw. Studio and the writer both compute it. Step-2a High: the hash
+    binds the exact Fal account fingerprint as well as the environment, so one owner token and
+    confirmation can never be accepted by a writer for a different account."""
+    body = json.dumps({"a": account, "c": command, "e": environment, "o": sorted(object_ids), "v": values},
+                      sort_keys=True, separators=(",", ":"))
+    return sha256(body.encode()).hexdigest()
+
+
+class Caller:
+    """An authenticated caller, as the writer service verified it (design §6.3)."""
+
+    def __init__(self, oid, role, execution_id=None):
+        self.oid, self.role, self.execution_id = oid, role, execution_id
+
+
+class OwnerToken:
+    """The Admin's single-use delegated token, already signature-checked by the service."""
+
+    def __init__(self, uti, oid, issued_at, confirm):
+        self.uti, self.oid, self.issued_at, self.confirm = uti, oid, issued_at, confirm
+
+
+class Ledger:
+    def __init__(self, table, *, account, environment, clock, shapes,
+                 reserve_nano=DEFAULT_RESERVE_NANO, owner_oids=(), tag_secret=b"", pilot_rules=True):
+        """``shapes``: server-owned billing specs (step-1c M4, step-1d H1),
+        {shape: {"endpoint": str, "units": int, "billing": {key: exact str value},
+                 "allowed": [every permitted payload key]}}.
+        Endpoint and billed units come from the spec. Approval, price observations and the
+        authorizing markSending are all bound to the spec's immutable digest; a missing,
+        malformed or changed spec refuses. Payloads may carry only ``allowed`` keys."""
+        self.t = table
+        self.account, self.env = account, environment
+        self.pk = "fal:" + account
+        self.clock = clock
+        self.shapes = dict(shapes)
+        bad = sorted(str(k) for k, v in self.shapes.items() if spec_digest(v) is None)
+        if bad:
+            raise ValueError("malformed billing spec: " + ", ".join(bad))
+        self.reserve = reserve_nano
+        self.owner_oids = frozenset(owner_oids)
+        self.tag_secret = tag_secret
+        # v3 pilot rules for the long-video lane (contract §§4, 8-12): the fence, the shot chain,
+        # activation binding, bind/archive receipts, owner operation receipts. On by default and
+        # always on in the writer service; only v2-era unit tests construct a ledger without them.
+        self.pilot = pilot_rules is True
+
+    # ------------------------------------------------------------------ storage
+    def _get(self, key):
+        try:
+            return self.t.get_entity(partition_key=self.pk, row_key=key)
+        except ResourceNotFoundError:
+            return None
+
+    def _must(self, key, code):
+        row = self._get(key)
+        if row is None:
+            raise LedgerRefused(code)
+        return row
+
+    def _rows(self, prefix):
+        # The service selects the RowKey range [prefix, next prefix). Without it every call read the whole
+        # partition, which grows with every collector tick. The local check still decides.
+        end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+        flt = (f"PartitionKey eq '{self.pk}' and RowKey ge '{prefix.replace(chr(39), chr(39) * 2)}' "
+               f"and RowKey lt '{end.replace(chr(39), chr(39) * 2)}'")
+        return [r for r in self.t.query_entities(query_filter=flt) if r["RowKey"].startswith(prefix)]
+
+    def _evidence(self, kind, staged=()):
+        """Effective evidence of ``kind``: rows the ledger itself recorded (``ev:<kind>:<key>``), plus,
+        ONLY inside publish_evidence, the rows that same command is committing (passed explicitly;
+        step-1h High 1: no shared instance state, so no other command can see uncommitted rows)."""
+        return list(self._rows(f"ev:{kind}:")) + [r for r in staged if r["kind"] == kind]
+
+    @staticmethod
+    def _upd(row, **changes):
+        entity = {k: v for k, v in row.items()}
+        entity.update(changes)
+        return ("update", entity, {"mode": UpdateMode.REPLACE, "etag": row.metadata["etag"],
+                                   "match_condition": MatchConditions.IfNotModified})
+
+    def _new(self, row_key, /, **fields):
+        return ("create", {"PartitionKey": self.pk, "RowKey": row_key, **fields})
+
+    def _audit(self, command, caller, **fields):
+        return self._new("audit:" + uuid.uuid4().hex, command=command, callerOid=caller.oid,
+                         at=_iso(self.clock()), detail=json.dumps(fields, sort_keys=True, default=str))
+
+    def _begin(self):
+        """Every command starts here: the account row whose ETag serializes all commands."""
+        return self._must("account", "account_missing")
+
+    def _finish(self, acct, ops, **account_changes):
+        """Commit ``ops`` plus the account update (seq + 1) under the account ETag."""
+        account_changes = dict(account_changes)
+        event = account_changes.pop("safetyEvent", False) is True
+        sets = [f for f in ("admissionStopped", "dispatchStopped") if account_changes.get(f) is True]
+        if sets and (event or any(acct.get(f) is not True for f in sets)):
+            # step-1d M2 / step-1e M1: every Stop, pause or NEW safety event is a new stop version,
+            # even while already stopped; a Resume confirmation covers only the version the owner saw.
+            account_changes["stopVersion"] = int(acct.get("stopVersion", 0)) + 1
+        ops = [self._upd(acct, seq=int(acct.get("seq", 0)) + 1, **account_changes)] + list(ops)
+        if len(ops) > 100:
+            raise LedgerRefused("batch_too_large")
+        try:
+            self.t.submit_transaction(ops, retry_total=0)
+        except HttpResponseError as exc:
+            if getattr(exc, "status_code", None) in (409, 412):
+                raise LedgerConflict() from exc
+            raise LedgerAmbiguous("ledger write outcome unknown") from exc
+        except AzureError as exc:
+            raise LedgerAmbiguous("ledger write outcome unknown") from exc
+
+    # ------------------------------------------------------------------ authorization helpers
+    def _role(self, caller, *roles):
+        if caller.role not in roles:
+            raise LedgerRefused("role_denied")
+
+    def _owner(self, caller, token, command, object_ids, values):
+        """P7: Ledger.Api caller plus the Admin's fresh, single-use token with a matching hash.
+        v3 / B4: the confirmation inputs are exactly the registered keys (OWNER_CONFIRM), so the
+        published contract and the code can never drift apart."""
+        spec = OWNER_CONFIRM.get(command)
+        if spec is None or sorted(values) not in (spec["values"], spec.get("v2Values")):
+            raise AssertionError("unregistered owner confirmation: " + str(command))
+        self._role(caller, ROLE_API)
+        if token is None or token.oid not in self.owner_oids:
+            raise LedgerRefused("owner_required")
+        age = self.clock() - token.issued_at
+        if age > OWNER_TOKEN_MAX_AGE or age < -FUTURE_SKEW:
+            raise LedgerRefused("owner_token_stale")
+        if not hmac.compare_digest(token.confirm, confirm_hash(command, self.account, self.env, object_ids, values)):
+            raise LedgerRefused("confirm_mismatch")
+        if self._get("uti:" + token.uti) is not None:
+            raise LedgerRefused("owner_token_used")
+        return [self._new("uti:" + token.uti, oid=token.oid, command=command, at=_iso(self.clock()))]
+
+    @staticmethod
+    def _hash(*parts):
+        return sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+    # ------------------------------------------------------------------ capacity and observations
+    def account_row(self):
+        return self._begin()
+
+    def _capacity(self, acct):
+        """Step-1i H1: published charges not yet matched to a shot (``unmatchedNano``) count against
+        capacity as a provisional debit until a binding moves them into the item."""
+        baseline, posted = _n(acct["baselineNano"]), _n(acct["postedNano"])
+        ceiling = min(baseline - posted, _n(acct["providerLowNano"]))
+        return ceiling - _n(acct["exposureNano"]) - _n(acct.get("unmatchedNano", "0")) - self.reserve
+
+    def _fold(self, acct, staged=()):
+        """P6/P13: fold every unapplied observation of the ledger's collector epoch in generation
+        order. Returns account changes. Observation rows are immutable, create-only evidence."""
+        epoch = int(acct.get("collectorEpoch", 0))
+        if epoch <= 0:
+            return {}
+        last = int(acct.get("lastObsGeneration", 0))
+        rows = [r for r in self._evidence("obs", staged) if r["key"].startswith(f"e{epoch:010d}-g")]
+        rows.sort(key=lambda r: int(r["key"].split("-g")[1]))
+        changes = {}
+        low = _n(acct["providerLowNano"])
+        prices = json.loads(acct.get("prices", "{}"))
+        hist = json.loads(acct.get("balanceHistory", "[]"))
+        now = self.clock()
+        for r in rows:
+            gen = int(r["key"].split("-g")[1])
+            if gen <= last:
+                continue
+            if gen != last + 1:
+                changes["obsGap"] = True
+            last = gen
+            if r.get("ok") is not True or r.get("accountFp") != self.account or r.get("env") != self.env \
+                    or r.get("currency") != "USD":
+                continue  # a failed or foreign poll never renews freshness
+            received = _utc(r["receivedAt"])
+            if received - now > FUTURE_SKEW:
+                continue
+            raw = r.get("balanceNano")
+            try:
+                balance = int(raw) if isinstance(raw, str) and raw.isdigit() else None
+            except ValueError:
+                balance = None
+            if balance is None or balance > MAX_BALANCE_NANO:
+                continue  # a malformed balance never counts and never renews freshness
+            if acct.get("baselineSet") is True:
+                low = min(low, balance)
+            changes["lastObsReceivedAt"] = _iso(received)
+            changes["lastObsEpoch"] = epoch
+            try:
+                observed = json.loads(r.get("prices", "{}"))
+            except (ValueError, TypeError):
+                observed = None
+            if not isinstance(observed, dict):
+                prices = {}       # step-1g M3: an invalid envelope unprices every shape until a valid poll
+                observed = {}
+            for shape, p in observed.items():
+                spec = self.shapes.get(shape)
+                ok = valid_price(p, spec) if isinstance(p, dict) and spec is not None else None
+                if ok is None:
+                    prices.pop(shape, None)  # an invalid price makes the shape unpriced, never cheaper
+                    continue
+                prices[shape] = {"unit": p["unit"], "unitPrice": ok[0], "estimateNano": str(ok[1]),
+                                 "receivedAt": _iso(received), "epoch": epoch, "specDigest": p.get("specDigest")}
+            hist = (hist + [[_iso(received), str(balance), epoch]])[-HISTORY:]
+        if last != int(acct.get("lastObsGeneration", 0)):
+            changes.update(lastObsGeneration=last, providerLowNano=str(low),
+                           prices=json.dumps(prices, sort_keys=True), balanceHistory=json.dumps(hist))
+        return changes
+
+    def _state(self, acct):
+        """The account as this command sees it: stored row plus folded observations."""
+        changes = self._fold(acct)
+        cur = dict(acct)
+        cur.update(changes)
+        return cur, changes
+
+    def _balance_fresh(self, cur):
+        if cur.get("obsGap") is True or not cur.get("lastObsReceivedAt"):
+            return False
+        if int(cur.get("lastObsEpoch", 0)) != int(cur.get("collectorEpoch", 0)):
+            return False
+        return self.clock() - _utc(cur["lastObsReceivedAt"]) <= BALANCE_FRESH
+
+    def _spec(self, shape):
+        spec = self.shapes.get(shape)
+        return spec_digest(spec) if spec is not None else None
+
+    def _price(self, cur, shape, max_age, spec=None):
+        """A fresh price for ``shape`` observed under the current epoch AND the bound spec."""
+        p = json.loads(cur.get("prices", "{}")).get(shape)
+        if p is None or int(p.get("epoch", 0)) != int(cur.get("collectorEpoch", 0)):
+            return None
+        want = spec if spec is not None else self._spec(shape)
+        if want is None or p.get("specDigest") != want:
+            return None
+        current = self.shapes.get(shape)
+        if current is None or valid_price({**p, "estimateNano": int(p["estimateNano"])}, current) is None:
+            return None
+        if self.clock() - _utc(p["receivedAt"]) > max_age:
+            return None
+        return p
+
+    def _ready(self, cur):
+        return self._balance_fresh(cur) and cur.get("baselineSet") is True
+
+    # ------------------------------------------------------------------ owner setup terms (12-22)
+    OWNER_PREVIEW_COMMANDS = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
+                              "quiet_period_start", "activation_challenge", "record_activation", "resume",
+                              "record_render_policy", "revoke_activation")
+
+    def _owner_terms(self, acct, command, args):
+        """The ONE place each owner setup command's confirmation inputs are built: (confirm key,
+        object IDs, values). The command and ``owner_preview`` both call it, so what Studio shows
+        the owner is exactly what the command checks (as approve / approve_preview)."""
+        if command == "record_cutover":
+            return "recordCutover", ["cutover"], {
+                "legacyExposureNano": str(args["legacy_exposure_nano"]), "inventory": args["inventory_digest"],
+                "complete": args["inventory_complete"]}
+        if command == "record_pilot_scope":
+            return "recordPilotScope", ["scope"], {"scope": args["scope"]}
+        if command == "record_render_policy":
+            scope = self._scope()
+            return "recordRenderPolicy", ["scope"], {
+                "approvedRender": args["approved_render"], "stopVersion": int(acct.get("stopVersion", 0)),
+                "currentPolicyDigest": request_digest("render_policy", scope["approvedRender"]) if scope else ""}
+        if command == "revoke_activation":
+            return "revokeActivation", ["activation:" + str(args["activation_id"])], {
+                "activationId": args["activation_id"], "stopVersion": int(acct.get("stopVersion", 0))}
+        if command == "freeze_for_baseline":
+            cutover = self._get("cutover")
+            return "freezeForBaseline", ["account"], {
+                "scopeKey": "scope",
+                "cutoverDigest": request_digest("cutover", dict(cutover or {})) if cutover is not None else ""}
+        if command == "cancel_freeze":
+            return "cancelFreeze", ["freeze:" + str(args["freeze_id"])], {"freezeId": args["freeze_id"]}
+        if command == "quiet_period_start" and self.pilot:
+            fr = self._get("freeze:" + str(args.get("freeze_id")))
+            return "quietPeriodStart", ["account"], {"balanceNano": (fr or {}).get("balanceNano") or None,
+                                                     "freezeId": args.get("freeze_id")}
+        if command == "activation_challenge":
+            act = self._activation(acct)
+            return "activationChallenge", ["account"], {
+                "purpose": args["purpose"], "baselineId": acct.get("baselineAt") or "",
+                "activationId": (act or {}).get("RowKey", ""), "stopVersion": int(acct.get("stopVersion", 0))}
+        if command == "record_activation":
+            cid = args["challenge_id"]
+            dashboard = _dashboard(args)
+            snap = self.challenge_snapshot(acct, cid) if self._get(f"att:{cid}:policy") else {}
+            return "recordActivation", ["challenge:" + str(cid)], {
+                **{k: snap.get(k) for k in ("renderDigest", "policyDigest", "obsGen", "balanceNano",
+                                            "evidenceDigest")},
+                "dashboard": dashboard, "replaces": args.get("replaces")}
+        if command == "resume":
+            values = {"stopVersion": int(acct.get("stopVersion", 0))}
+            if self.pilot:
+                cid = args.get("challenge_id")
+                act = self._activation(acct)
+                snap = self.challenge_snapshot(acct, cid) if (
+                    type(cid) is str and self._get(f"att:{cid}:policy")) else {}
+                values.update(activationId=(act or {}).get("RowKey", ""), challengeId=cid,
+                              evidenceDigest=snap.get("evidenceDigest"))
+            return "resume", ["account"], values
+        raise LedgerRefused("invalid_request")
+
+    def owner_preview(self, caller, *, command, args):
+        """12-22 read (Api): exactly what an owner setup command will ask the owner to confirm, built
+        by the same ``_owner_terms`` the command uses. Never commits."""
+        self._role(caller, ROLE_API)
+        if command not in self.OWNER_PREVIEW_COMMANDS or not isinstance(args, dict):
+            raise LedgerRefused("invalid_request")
+        acct = self._begin()
+        try:
+            key, objects, values = self._owner_terms(acct, command, args)
+        except (KeyError, TypeError):
+            raise LedgerRefused("invalid_request")
+        out = {"command": command, "objects": sorted(objects), "values": values,
+               "confirm": confirm_hash(key, self.account, self.env, objects, values)}
+        if command == "record_activation":
+            # ChatGPT P11 H1: show the owner WHICH team and key the jobs attested, to compare with the
+            # dashboard identities they enter (the writer also refuses a mismatch). Display only.
+            r = self._get(f"att:{args['challenge_id']}:render")
+            p = self._get(f"att:{args['challenge_id']}:policy")
+            rp, pp = (json.loads(r["payload"]) if r else {}), (json.loads(p["payload"]) if p else {})
+            out["attested"] = {"teamFp": pp.get("teamFp"), "keyIdFp": rp.get("keyIdFp")}
+        return out
+
+    def ensure_account(self):
+        """12-22: create the account row once (create-only). An existing row is never touched.
+        Returns "created" or "exists"; a lost create is decided by reading back."""
+        if self._get("account") is not None:
+            return "exists"
+        try:
+            self.init_account()
+        except Exception:                                 # a conflict or a lost reply: the read decides
+            if self._get("account") is None:
+                raise
+            return "exists"
+        return "created"
+
+    def init_account(self):
+        self.t.submit_transaction([self._new(
+            "account", seq=0, baselineNano="0", postedNano="0", exposureNano="0", providerLowNano="0",
+            legacyHoldNano="0", unmatchedNano="0", baselineSet=False, collectorEpoch=0, lastObsGeneration=0, lastObsEpoch=0,
+            lastObsReceivedAt="", obsGap=False, prices="{}", balanceHistory="[]",
+            admissionStopped=False, dispatchStopped=False)], retry_total=0)
+
+    def collector_claim_status(self, caller):
+        """Step 3h6: the active collector claim (0 if none was ever issued). Read-only."""
+        self._role(caller, ROLE_COLLECT)
+        return {"claim": int(self._begin().get("collectorClaim", "0"))}
+
+    def collector_claim(self, caller, *, expected):
+        """Steps 3h5-3h6 (protocol v2): the writer-issued collector claim, as a compare-and-increment.
+        It issues expected + 1 ONLY if the active claim still equals ``expected`` (the value the
+        caller read before its final state-row ownership check); otherwise claim_changed and
+        nothing changes. This commit IS the takeover: from here only the new claim may roll or
+        publish. A replaced run's request still in transit carries an older ``expected`` and is
+        refused once a newer claim has been issued."""
+        self._role(caller, ROLE_COLLECT)
+        if type(expected) is not int or expected < 0:
+            raise LedgerRefused("invalid_request")
+        acct = self._begin()
+        if int(acct.get("collectorClaim", "0")) != expected:
+            raise LedgerRefused("claim_changed")
+        claim = expected + 1
+        # a decimal string: the counter can exceed Int32, all an Azure Tables int column holds
+        self._finish(acct, [self._audit("collectorClaim", caller, claim=claim)], collectorClaim=str(claim))
+        return {"claim": claim}
+
+    def _claim_fence(self, acct, claim):
+        """Roll and publish require the ACTIVE writer-issued claim, exactly (step 3h5)."""
+        if type(claim) is not int or claim <= 0:
+            raise LedgerRefused("invalid_request")
+        if claim != int(acct.get("collectorClaim", "0")):
+            raise LedgerRefused("claim_superseded")
+        return {}
+
+    def collector_start(self, caller, *, claim):
+        """§2.5 / step-1g M2: a collector (Collect role) starts a new epoch. The ledger itself holds
+        the epoch; the old balance, prices and history become ineligible; providerLow is kept as a
+        floor. A collector of an older epoch can no longer publish. Step 3h5: only the active
+        writer-issued claim may roll the epoch, checked in this transaction."""
+        self._role(caller, ROLE_COLLECT)
+        acct = self._begin()
+        fence = self._claim_fence(acct, claim)
+        epoch = int(acct.get("collectorEpoch", 0)) + 1
+        broken = []
+        if acct.get("freezeId"):
+            fr = self._get("freeze:" + acct["freezeId"])
+            if fr is not None and not fr.get("broken"):
+                broken = [self._upd(fr, broken="epoch_rollover")]      # §10.1: no epoch rollover
+        self._finish(acct, broken + [self._audit("collectorStart", caller, epoch=epoch, claim=int(claim))],
+                     collectorEpoch=epoch, lastObsGeneration=0, lastObsEpoch=0, obsGap=False,
+                     lastObsReceivedAt="", prices="{}", balanceHistory="[]", **fence)
+        return {"epoch": epoch}
+
+    def publish_evidence(self, caller, *, epoch, rows, claim):
+        """Step-1g High and M2: the ONLY way evidence enters the ledger. In one account transaction
+        the writer records the rows (create-only ``ev:<kind>:<key>``) and applies their effects:
+        observations are folded; billing rows post by delta; tagged request IDs are adopted;
+        latches and stop versions advance. Evidence is effective exactly when this commits, so
+        every approval, Resume and send is serialized against it by the account ETag.
+
+        ``rows``: [{"kind": "obs"|"bill"|"tag"|"quiet", "key": str, ...fields}]."""
+        self._role(caller, ROLE_COLLECT)
+        acct = self._begin()
+        fence = self._claim_fence(acct, claim)       # step 3h5: the active claim, before the epoch check
+        if int(epoch) != int(acct.get("collectorEpoch", 0)) or int(epoch) <= 0:
+            raise LedgerRefused("epoch_stale")
+        if not 1 <= len(rows) <= MAX_EVIDENCE_ROWS:
+            raise LedgerRefused("evidence_batch_size")
+        staged, keys, faults, incoming = [], set(), [], {}
+        ambiguous = {}                                   # tag token -> request ID with conflicting rows
+        for r in rows:
+            if not isinstance(r, dict):
+                raise LedgerRefused("evidence_invalid")
+            kind, key = r.get("kind"), r.get("key")
+            if kind not in EVIDENCE_KINDS or not isinstance(key, str) or not key or len(key) > 200:
+                raise LedgerRefused("evidence_invalid")
+            schema = EVIDENCE_SCHEMA[kind]
+            if set(r) != set(schema) | {"kind", "key"} or any(
+                    t is not object and type(r[f]) is not t for f, t in schema.items()):
+                raise LedgerRefused("evidence_invalid")   # step-1i M3: exact field set and types
+            oversize = [f for f, t in schema.items()
+                         if (type(r[f]) is str and len(r[f]) > MAX_EVIDENCE_STR)
+                         or (type(r[f]) is int and t is int and not 0 <= r[f] <= MAX_INT32)]
+            if oversize and kind != "bill":
+                raise LedgerRefused("evidence_invalid")   # step-1j M3: storable bounds
+            if kind == "obs" and (r["gen"] <= 0 or key != f"e{int(epoch):010d}-g{r['gen']:012d}"):
+                raise LedgerRefused("evidence_invalid")   # step-1h H3: one canonical key per generation
+            if kind == "corr" and (r["scanType"] not in ("exposure", "observation") or r["epoch"] != int(epoch)
+                                   or key != f"c-{r['freezeId']}-{r['scanType']}-g{r['gen']}"):
+                raise LedgerRefused("evidence_invalid")
+            if kind == "reqterm" and (not UUID_RE.fullmatch(r["request_id"]) or key != "t-" + r["request_id"]):
+                raise LedgerRefused("evidence_invalid")            # one canonical row per request
+            if kind == "recon" and (r["epoch"] != int(epoch) or key != f"r-{r['epoch']}-g{r['gen']}"):
+                raise LedgerRefused("evidence_invalid")
+            if kind == "keys" and (r["epoch"] != int(epoch) or key != f"k-{r['freezeId']}-g{r['gen']}"):
+                raise LedgerRefused("evidence_invalid")
+            if kind == "tick" and (r["epoch"] != int(epoch) or key != f"d-{r['epoch']}-g{r['gen']}"):
+                raise LedgerRefused("evidence_invalid")
+            if kind in ("corr", "recon", "keys") and r["readStatus"] not in ("read", "unread", "key_unverified"):
+                raise LedgerRefused("evidence_invalid")
+            canon = self._canon(kind, r)
+            if kind == "tag" and r["readComplete"] is not True:
+                ambiguous.setdefault(r["token"], r["request_id"])   # re-review 4: kept even if the batch is refused
+            if (kind, key) in incoming:
+                # step-1i H2: a repeated key within this batch: coalesce exact copies, fault conflicts
+                if incoming[(kind, key)] != canon:
+                    faults.append(f"ev:{kind}:{key}")
+                    if kind == "tag":
+                        ambiguous[r["token"]] = r["request_id"]
+                continue
+            incoming[(kind, key)] = canon
+            keys.add((kind, key))
+            row = {**r, "RowKey": f"ev:{kind}:{key}", "epoch": int(epoch), "canon": canon}
+            if kind == "tick":
+                row["committedAt"] = _iso(self.clock())     # when the writer had every row of that tick
+                row["claim"] = str(int(claim))              # the collector run (writer-issued claim) it ended
+            if kind == "bill":
+                # step-1j/1k M3: a storage-safe representation. An oversized field is replaced by a
+                # short digest and makes the row's amount untrusted, so one bad row never refuses
+                # the valid rows published with it.
+                for f in oversize:
+                    row[f] = "oversize:" + sha256(str(r[f]).encode("utf-8", "surrogatepass")).hexdigest()[:24]
+                cost = r["cost_estimate_nano_usd"]
+                trusted = type(cost) is int and 0 <= cost <= MAX_BILL_NANO and not oversize
+                row["cost_estimate_nano_usd"] = str(cost) if trusted else UNTRUSTED
+            existing = self._get(row["RowKey"])
+            if existing is not None:
+                if existing.get("canon") != canon:
+                    faults.append(row["RowKey"])   # conflicting content for recorded evidence
+                    if kind == "tag":
+                        ambiguous[r["token"]] = r["request_id"]
+                continue                           # an exact replay (any epoch for bill/tag/quiet)
+            staged.append(row)
+        if faults:
+            # Step-1h High 3: conflicting evidence is a fault that blocks admission and dispatch.
+            # Re-review 3/4 H1: every conflicting tag row, and every valid incomplete tag row in this
+            # refused batch, leaves a durable fence blocker on its attempt tag, written with Stop in
+            # this same transaction. Blockers are never binding or terminal evidence.
+            marks = [self._new("tagamb:" + tok, requestId=rid, at=_iso(self.clock()))
+                     for tok, rid in sorted(ambiguous.items()) if self._get("tagamb:" + tok) is None]
+            self._finish(acct, marks + [self._audit("evidenceConflict", caller, rows=sorted(faults))],
+                         admissionStopped=True, dispatchStopped=True, safetyEvent=True, obsGap=True, **fence)
+            return {"recorded": 0, "faults": sorted(faults)}
+        if not staged:
+            return {"recorded": 0, "faults": []}
+        working = dict(acct)
+        working.update(self._fold(acct, staged))
+        ops = [self._new(r["RowKey"], **{k: v for k, v in r.items() if k != "RowKey"}) for r in staged]
+        ops += self._freeze_accumulate(acct, staged, int(epoch))
+        tags = self._evidence("tag", staged)
+        batch_binds = {}
+        for item in self._affected_items(staged):
+            attempt_ids = {}
+            for att in self._rows("attempt:"):
+                if att["item"] == item["RowKey"] and att["state"] in SENT_STATES and att.get("sendingAt"):
+                    attempt_ids[att["RowKey"]] = (att, self._tagged_ids(att, item, tags))
+            seen = set(json.loads(item.get("requests", "[]"))) | set(json.loads(item.get("rejectedRequests", "[]")))
+            new = [(att, rid) for att, ids in attempt_ids.values() for rid in ids if rid not in seen]
+            if new:
+                ops, changes = self._bind_requests(working, item, new[0][0], [rid for _, rid in new], ops,
+                                                   staged=staged, batch_binds=batch_binds)
+            else:
+                ops, changes = self._settle_item(working, item, ops, {}, staged=staged)
+            event = working.get("safetyEvent") is True or changes.pop("safetyEvent", False) is True
+            working.update(changes)
+            if event:
+                working["safetyEvent"] = True
+        # Step-1k H1/H2: every account-matching billing row is accounted for exactly once, by row,
+        # whatever order it arrives in relative to its tag:
+        #   untrusted amount           -> a bill anomaly (both stops; owner must account for it);
+        #   credited to a bound item   -> counted in that item's debit (valid row, approved endpoint);
+        #   anything else              -> a provisional hold for THIS row (prov:<row key>).
+        prov_total = 0
+        for r in staged:
+            if r["kind"] != "bill" or r.get("accountFp") != self.account or r.get("env") != self.env:
+                continue
+            if bill_amount(r) is None:
+                ops.append(self._new("billanomaly:" + r["key"], request_id=r["request_id"], resolved=False))
+                working["safetyEvent"] = True
+                continue
+            if self._credited(r, batch_binds):
+                continue
+            ops.append(self._new("prov:" + r["key"], requestId=r["request_id"], sourceBill=r["RowKey"],
+                                 amountNano=str(bill_amount(r))))
+            prov_total += bill_amount(r)
+        if prov_total:
+            working["unmatchedNano"] = str(_n(working.get("unmatchedNano", "0")) + prov_total)
+        ops.append(self._audit("publishEvidence", caller, epoch=int(epoch),
+                               rows=sorted(f"{k}:{v}" for k, v in keys)))
+        event = working.pop("safetyEvent", False) is True
+        account_changes = {k: v for k, v in working.items()
+                           if k not in ("PartitionKey", "RowKey") and acct.get(k) != v}
+        if event:  # a new safety event advances the stop version even if already stopped
+            account_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
+        account_changes.update(fence)
+        self._finish(acct, ops, **account_changes)
+        return {"recorded": len(staged), "faults": []}
+
+    def _credited(self, bill, batch_binds=None):
+        """True if a trusted billing row is counted in the debit of the item that owns its request
+        (bound before or within this batch) because it carries that item's approved endpoint."""
+        rid = bill["request_id"]
+        owner = (batch_binds or {}).get(rid)
+        if owner is None:
+            bound = self._get("reqbind:" + rid)
+            owner = bound["item"] if bound is not None else None
+        if owner is None:
+            return False
+        item = self._get(owner)
+        return item is not None and bill.get("endpoint_id") == item["endpoint"] and bill_amount(bill) is not None
+
+    @staticmethod
+    def _canon(kind, row):
+        """Step-1i M3/M4: the content identity of an evidence row: its schema fields only, with exact
+        values and types. The writer-added epoch is excluded for stable provider rows (bill, tag,
+        quiet), so a restarted collector replaying the same row is idempotent; an observation's
+        epoch is part of its key."""
+        try:
+            body = json.dumps({f: [type(row.get(f)).__name__, row.get(f)] for f in EVIDENCE_SCHEMA[kind]},
+                              sort_keys=True, default=str)
+        except (RecursionError, ValueError, TypeError):
+            # step-1k M: unrepresentable content still gets a bounded identity (and is untrusted)
+            body = "unrepresentable:" + repr(sorted(EVIDENCE_SCHEMA[kind]))
+        return sha256(body.encode("utf-8", "surrogatepass")).hexdigest()   # fixed 64 characters
+
+    def _affected_items(self, staged):
+        """Sent items whose billing or tag evidence is in this batch."""
+        bills = {r["request_id"] for r in staged if r["kind"] == "bill"}
+        tokens = {r["token"] for r in staged if r["kind"] == "tag"}
+        if not bills and not tokens:
+            return []
+        out = {}
+        for item in self._rows("item:"):
+            if item.get("sent") is not True:
+                continue
+            if bills & set(json.loads(item.get("requests", "[]"))):
+                out[item["RowKey"]] = item
+        if tokens:
+            for att in self._rows("attempt:"):
+                if att.get("tagToken") in tokens and att["state"] in SENT_STATES:
+                    item = self._get(att["item"])
+                    if item is not None:
+                        out[item["RowKey"]] = item
+        return [out[k] for k in sorted(out)]
+
+    # ------------------------------------------------------------------ owner: cutover and baseline (P9)
+    def record_cutover(self, caller, token, *, legacy_exposure_nano, inventory_digest, inventory_complete,
+                       operation_id=None):
+        """§7.2 steps 1-4, recorded once: the owner's verified inventory digest and the total
+        legacy exposure to carry (non-terminal, terminal-unbilled and unknown-ID legacy work)."""
+        acct = self._begin()
+        args = dict(legacy_exposure_nano=legacy_exposure_nano, inventory_digest=inventory_digest,
+                    inventory_complete=inventory_complete)
+        if (r := self._op_replay(operation_id, "record_cutover", args)) is not None:
+            return r["result"]
+        key, objects, values = self._owner_terms(acct, "record_cutover", args)
+        uti = self._owner(caller, token, key, objects, values)
+        if inventory_complete is not True:
+            raise LedgerRefused("legacy_exposure_unknown")  # unknown legacy exposure blocks the baseline
+        if self._get("cutover") is not None:
+            raise LedgerRefused("cutover_recorded")
+        self._finish(acct, uti + [self._new("cutover", legacyExposureNano=str(_n(legacy_exposure_nano)),
+                                            inventory=inventory_digest, at=_iso(self.clock())),
+                                  self._audit("recordCutover", caller, **values)]
+                     + self._op_new(operation_id, "record_cutover", args, None))
+
+    def _quiet_pair(self, cur, since=None):
+        """Step-1 review Medium 7: a fresh final reading and an earlier same-epoch reading at least
+        5 min before it, with every reading in between equal."""
+        epoch = int(cur.get("collectorEpoch", 0))
+        hist = [h for h in json.loads(cur.get("balanceHistory", "[]")) if int(h[2]) == epoch]
+        if not hist or self.clock() - _utc(hist[-1][0]) > QUIET_FINAL_READING:
+            return None
+        t2, b2 = _utc(hist[-1][0]), hist[-1][1]
+        for t, b, _ in reversed(hist[:-1]):
+            if since is not None and _utc(t) < since:
+                return None
+            if b != b2:
+                return None
+            if t2 - _utc(t) >= QUIET_READ_GAP:
+                return b2
+        return None
+
+    def _quiet_evidence(self, since):
+        rows = [r for r in self._evidence("quiet")
+                if r.get("accountFp") == self.account and r.get("env") == self.env]
+        if not rows:
+            return None
+        q = max(rows, key=lambda r: r["windowEnd"])
+        end, start = _utc(q["windowEnd"]), _utc(q["windowStart"])
+        now = self.clock()
+        if not (q.get("complete") is True and int(q.get("requestCount", -1)) == 0
+                and end - start >= QUIET_WINDOW and end <= now and start >= since
+                and now - end <= timedelta(minutes=5)):
+            return None
+        return q
+
+    def quiet_period_start(self, caller, token, *, operation_id=None, freeze_id=None):
+        """P9: the pilot's one baseline. Requires the recorded cutover, collector quiet evidence
+        for the whole account, and a corroborated balance. Legacy exposure is carried as a hold.
+        v3 (pilot rules): the freeze-and-drain baseline of contract §10.1 instead."""
+        if self.pilot:
+            return self._baseline_v3(caller, token, operation_id=operation_id, freeze_id=freeze_id)
+        acct = self._begin()
+        cur, folded = self._state(acct)
+        cutover = self._get("cutover")
+        since = _utc(cutover["at"]) if cutover is not None else None
+        balance = self._quiet_pair(cur, since) if since is not None else None
+        uti = self._owner(caller, token, "quietPeriodStart", ["account"], {"balanceNano": balance})
+        if cur.get("baselineSet") is True:
+            raise LedgerRefused("baseline_already_set")
+        if cutover is None:
+            raise LedgerRefused("cutover_missing")
+        if _n(cur["exposureNano"]) != 0 or self._rows("item:"):
+            raise LedgerRefused("work_open")
+        if balance is None or not self._balance_fresh(cur):
+            raise LedgerRefused("balance_not_corroborated")
+        q = self._quiet_evidence(since)
+        if q is None:
+            raise LedgerRefused("not_quiet")
+        b, legacy = _n(balance), _n(cutover["legacyExposureNano"])
+        self._finish(acct, uti + [self._audit("quietPeriodStart", caller, balanceNano=b, legacyNano=legacy,
+                                              quietWindowEnd=q["windowEnd"], uti=token.uti)],
+                     **{**folded, "baselineNano": str(b), "postedNano": "0", "providerLowNano": str(b),
+                        "exposureNano": str(legacy), "legacyHoldNano": str(legacy), "baselineSet": True})
+
+    # ------------------------------------------------------------------ stop / resume (P4, P12)
+    def stop(self, caller):
+        """The owner's Stop rendering control: always latches dispatch (step-1c review Low 5)."""
+        self._role(caller, ROLE_API)
+        acct = self._begin()
+        self._finish(acct, [self._audit("stop", caller)], admissionStopped=True, dispatchStopped=True,
+                     safetyEvent=True)
+
+    def pause_admission(self, caller):
+        """An admission-only pause: no new approvals or intents; prepared sends may still go."""
+        self._role(caller, ROLE_API)
+        acct = self._begin()
+        self._finish(acct, [self._audit("pauseAdmission", caller)], admissionStopped=True, safetyEvent=True)
+
+    def _open_conflicts(self):
+        return [r for r in self._rows("item:") if r.get("conflict") is True
+                and int(r.get("resolvedVersion", -1)) != int(r.get("conflictVersion", 0))]
+
+    def resume(self, caller, token, *, operation_id=None, challenge_id=None):
+        acct = self._begin()
+        args = dict(challenge_id=challenge_id)
+        if (r := self._op_replay(operation_id, "resume", args)) is not None:
+            return r["result"]
+        uti = self._owner(caller, token, *self._owner_terms(acct, "resume", args))
+        if self._open_conflicts():
+            raise LedgerRefused("conflict_unresolved")
+        if [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]:
+            raise LedgerRefused("bill_anomaly_unresolved")
+
+        ops = uti + [self._audit("resume", caller, uti=token.uti)]
+        if self.pilot:
+            ops += self._resume_reverify(acct, challenge_id)       # §10.3 (contract v3)
+        self._finish(acct, ops + self._op_new(operation_id, "resume", args, None),
+                     admissionStopped=False, dispatchStopped=False)
+
+    def resolve_bill_anomaly(self, caller, token, *, row_key, amount_nano, operation_id=None):
+        """Step-1j H2: the owner accounts for an untrusted billing row that matches no known shot by
+        entering the charge the Fal dashboard shows for that request. It becomes a durable
+        provisional debit (never released); the anomaly is marked resolved."""
+        acct = self._begin()
+        args = dict(row_key=row_key, amount_nano=amount_nano)
+        if (r := self._op_replay(operation_id, "resolve_bill_anomaly", args)) is not None:
+            return r["result"]
+        row = self._must("billanomaly:" + row_key, "anomaly_missing")
+        values = {"row": row_key, "requestId": row["request_id"], "amountNano": str(amount_nano)}
+        uti = self._owner(caller, token, "resolveBillAnomaly", ["billanomaly:" + row_key], values)
+        if row.get("resolved") is True:
+            raise LedgerRefused("anomaly_resolved")
+        if type(amount_nano) is not int or not 0 <= amount_nano <= MAX_BILL_NANO:
+            raise LedgerRefused("invalid_amount")
+        ops = uti + [self._upd(row, resolved=True, amountNano=str(amount_nano)),
+                     self._new("manualhold:" + row_key, requestId=row["request_id"], amountNano=str(amount_nano)),
+                     self._audit("resolveBillAnomaly", caller, **values, uti=token.uti)]
+        ops += self._op_new(operation_id, "resolve_bill_anomaly", args, None)
+        self._finish(acct, ops, unmatchedNano=str(_n(acct.get("unmatchedNano", "0")) + amount_nano))
+
+    def resolve_conflict(self, caller, token, *, item_key, operation_id=None):
+        """P12: the owner accounts for a conflict once the item is closed (its full obligation,
+        one maximum per distinct request, is posted)."""
+        acct = self._begin()
+        args = dict(item_key=item_key)
+        if (r := self._op_replay(operation_id, "resolve_conflict", args)) is not None:
+            return r["result"]
+        item = self._must(item_key, "item_missing")
+        version = int(item.get("conflictVersion", 0))
+        uti = self._owner(caller, token, "resolveConflict", [item_key],
+                          {"conflictVersion": version, "requests": json.loads(item.get("requests", "[]")),
+                           "rejectedRequests": json.loads(item.get("rejectedRequests", "[]")),
+                           "anomalies": json.loads(item.get("anomalies", "[]"))})
+        if item.get("conflict") is not True or item["state"] not in CLOSED:
+            raise LedgerRefused("conflict_not_closable")
+        self._finish(acct, uti + [self._upd(item, resolvedVersion=version),
+                                  self._audit("resolveConflict", caller, item=item_key, uti=token.uti)]
+                     + self._op_new(operation_id, "resolve_conflict", args, None))
+
+    # ------------------------------------------------------------------ approve = admit (§3.1)
+    def _approve_terms(self, cur, *, approval_id, lane, project, cutoff, shots, fresh_render, quote_digest,
+                       endpoint, quote_expires_at=None):
+        """The exact confirmation inputs of an approval (shared by ``approve`` and the read-only
+        ``approve_preview``, so what Studio shows is what the owner confirms)."""
+        if lane not in LANES or not 1 <= len(shots) <= MAX_SHOTS:
+            raise LedgerRefused("invalid_request")
+        try:
+            cutoff_at = _utc(cutoff)
+        except Exception:
+            raise LedgerRefused("invalid_request") from None
+        if cutoff_at <= self.clock():                   # step 3j: an approval can never commit after
+            raise LedgerRefused("cutoff_passed")        # its cutoff, so payload cleanup is safe then
+        if any(s["shape"] not in self.shapes or "units" in s or self._spec(s["shape"]) is None for s in shots):
+            raise LedgerRefused("shape_not_allowed")
+        if self.pilot and lane == "one-clip":
+            raise LedgerRefused("lane_disabled")         # B6 / v3 build H5: enforced by the writer
+        pilot = self._pilot_long(lane)
+        if pilot:
+            # v3 §5.2: the immutable quote and the one endpoint every shot of it is sent to
+            if not (type(quote_digest) is str and SHA256_RE.fullmatch(quote_digest)
+                    and type(endpoint) is str and endpoint_parts(endpoint) is not None
+                    and all(self.shapes[s["shape"]]["endpoint"] == endpoint for s in shots)):
+                raise LedgerRefused("invalid_request")
+            # 12-19 image-prep review H1: the stored quote's own expiry, separate from the send
+            # cutoff. Bound into the owner confirmation; no new approval at or after it, so slow
+            # staging can never turn an expired quote into an active approval.
+            try:
+                quote_expiry = _utc(quote_expires_at)
+            except Exception:
+                raise LedgerRefused("invalid_request") from None
+            if quote_expiry > cutoff_at:
+                raise LedgerRefused("invalid_request")
+            if quote_expiry <= self.clock():
+                raise LedgerRefused("quote_expired")
+            # 12-26: only a model the ACTIVE render key was activated for; checked before any hold
+            act = self._activation(self.account_row())
+            if act is not None and act.get("state") == "active":
+                allowed = (json.loads(act.get("dashboard") or "null") or {}).get("endpoints") or []
+                if endpoint not in allowed:
+                    raise LedgerRefused("activation_mismatch")
+        elif quote_digest is not None or endpoint is not None:
+            raise LedgerRefused("invalid_request")
+        bounds = []
+        for s in shots:
+            p = self._price(cur, s["shape"], PRICE_FRESH_INTENT)
+            if p is None:
+                raise LedgerRefused("price_unavailable")
+            bounds.append(shot_bound_nano(self.shapes[s["shape"]]["units"], p["unitPrice"], p["estimateNano"]))
+        if any(type(b) is not int or b <= 0 for b in bounds):
+            raise LedgerRefused("price_invalid")  # step-1f High: never a zero or negative hold
+        total = sum(bounds)
+        values = {"lane": lane, "project": project, "cutoff": cutoff, "maxChargeNano": str(total),
+                  "shots": [[s["logicalShotId"], s["digest"], s["shape"], self.shapes[s["shape"]]["units"],
+                             self._spec(s["shape"])] for s in shots], "freshRender": sorted(fresh_render)}
+        if pilot:
+            values.update(quoteDigest=quote_digest, endpoint=endpoint, quoteExpiresAt=quote_expires_at)
+        objects = ["approval:" + approval_id] + [s["logicalShotId"] for s in shots]
+        return bounds, total, values, objects
+
+    def approve_preview(self, caller, *, approval_id, lane, project, cutoff, shots, fresh_render=(),
+                        quote_digest=None, endpoint=None, quote_expires_at=None):
+        """v3 read (Api): exactly what ``approve`` will ask the owner to confirm. Never commits."""
+        self._role(caller, ROLE_API)
+        cur, _ = self._state(self._begin())
+        _, _, values, objects = self._approve_terms(
+            cur, approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
+            fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
+            quote_expires_at=quote_expires_at)
+        return {"objects": sorted(objects), "values": values,
+                "confirm": confirm_hash("approve", self.account, self.env, objects, values)}
+
+    def approve(self, caller, token, *, approval_id, lane, project, cutoff, shots, fresh_render=(),
+                quote_digest=None, endpoint=None, operation_id=None, quote_expires_at=None):
+        """``shots``: [{logicalShotId, digest, shape, units}]. Owner command. Creates the approval,
+        one item per shot and its hold, if capacity covers the total maximum. v3 (long video, pilot
+        rules): binds the quote digest and endpoint, needs a current activation, and takes the
+        account-level long-video fence (G3, G4)."""
+        acct = self._begin()
+        args = dict(approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
+                    fresh_render=sorted(fresh_render), quote_digest=quote_digest, endpoint=endpoint,
+                    quote_expires_at=quote_expires_at)
+        replay = self._op_replay(operation_id, "approve", args)
+        if replay is not None:
+            return replay["result"]
+        cur, folded = self._state(acct)
+        bounds, total, values, objects = self._approve_terms(
+            cur, approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
+            fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
+            quote_expires_at=quote_expires_at)
+        uti = self._owner(caller, token, "approve", objects, values)
+        if not self._ready(cur):
+            raise LedgerRefused("not_ready")
+        if cur.get("admissionStopped") is True:
+            raise LedgerRefused("admission_stopped")
+        pilot = self._pilot_long(lane)
+        if pilot:
+            self._g2_g3(acct)
+            if self._fence(acct) is not None:
+                raise LedgerRefused("lane_fenced")       # G4: survives cancel until drained (§9.1)
+        if self._get("approval:" + approval_id) is not None:
+            raise LedgerRefused("approval_exists")
+        if total > self._capacity(cur):
+            raise LedgerRefused("insufficient_capacity")
+        gens = {}
+        for s in shots:
+            sid = s["logicalShotId"]
+            if sid in fresh_render:
+                taken = [int(r["RowKey"].rsplit(":", 1)[1]) for r in self._rows("gen:" + sid + ":")]
+                gens[sid] = max(taken, default=0) + 1
+            else:
+                gens[sid] = 0
+        prices = json.loads(cur["prices"])
+        extra = dict(quoteDigest=quote_digest, endpoint=endpoint) if pilot else {}
+        ops = uti + [self._new("approval:" + approval_id, lane=lane, project=project, cutoff=cutoff,
+                               state="active", maxChargeNano=str(total), ownerOid=token.oid, **extra)]
+        ops += [self._new(f"gen:{sid}:{g}", approval=approval_id) for sid, g in gens.items() if g > 0]
+        for i, (s, bound) in enumerate(zip(shots, bounds)):
+            p = prices[s["shape"]]
+            ops.append(self._new(
+                f"item:{approval_id}:{i:03d}", approval=approval_id, lane=lane, logicalShotId=s["logicalShotId"],
+                digest=s["digest"], shape=s["shape"], endpoint=self.shapes[s["shape"]]["endpoint"],
+                units=str(self.shapes[s["shape"]]["units"]), specDigest=self._spec(s["shape"]),
+                unit=p["unit"], unitPrice=p["unitPrice"], maxChargeNano=str(bound), holdNano=str(bound),
+                appliedDebitNano="0", state=ADMITTED, sent=False, attempts=0, activeAttempt="",
+                requests="[]", conflict=False, renderGen=gens[s["logicalShotId"]]))
+        ops.append(self._audit("approve", caller, approval=approval_id, total=total, uti=token.uti))
+        result = {"approvalId": approval_id, "maxChargeNano": total}
+        ops += self._op_new(operation_id, "approve", args, result)
+        changes = dict(folded, exposureNano=str(_n(cur["exposureNano"]) + total))
+        if pilot:
+            changes["lvFence"] = json.dumps({"approvalId": approval_id, "since": _iso(self.clock())})
+        # 12-19 image-prep re-review H1: the reads above can be slow. Recheck both deadlines after the
+        # last read, immediately before the one batch is submitted (exact replay already returned).
+        now = self.clock()
+        if _utc(cutoff) <= now:
+            raise LedgerRefused("cutoff_passed")
+        if pilot and _utc(quote_expires_at) <= now:
+            raise LedgerRefused("quote_expired")
+        self._finish(acct, ops, **changes)
+        _diag("writer_command", command="approve", approval_id=approval_id, outcome="committed",
+              max_charge_nano=total, hold_nano=total)
+        return result
+
+    def cancel(self, caller, *, approval_id):
+        """Safety-increasing; serialized with every send through the account ETag. v3: on a missing
+        approval it leaves a cancelled tombstone, so a late approve gets approval_exists; a
+        tombstone never takes the long-video fence (§11)."""
+        self._role(caller, ROLE_API)
+        acct = self._begin()
+        row = self._get("approval:" + approval_id)
+        if row is None:
+            if not self.pilot:
+                raise LedgerRefused("approval_missing")
+            if not (type(approval_id) is str and 0 < len(approval_id) <= 200):
+                raise LedgerRefused("invalid_request")
+            self._finish(acct, [self._new("approval:" + approval_id, state="cancelled", tombstone=True, lane="",
+                                          project="", cutoff="", maxChargeNano="0"),
+                                self._audit("cancel", caller, approval=approval_id, tombstone=True)])
+            return
+        if row.get("state") != "active":
+            return                                       # idempotent; a closed approval stays closed
+        self._finish(acct, [self._upd(row, state="cancelled", closedAt=_iso(self.clock())),
+                            self._audit("cancel", caller, approval=approval_id)])
+
+    # ------------------------------------------------------------------ lanes (§4)
+    def acquire_lane_lock(self, caller, *, lane):
+        self._role(caller, ROLE_DISPATCH.get(lane, "-"))
+        acct = self._begin()
+        now = self.clock()
+        row = self._get("lane:" + lane)
+        execution = uuid.uuid4().hex
+        fields = dict(executionId=execution, holderOid=caller.oid, expiresAt=_iso(now + LANE_LEASE))
+        if row is None:
+            self._finish(acct, [self._new("lane:" + lane, epoch=1, inflight="", **fields)])
+            return {"executionId": execution, "epoch": 1}
+        if row.get("executionId") and _utc(row["expiresAt"]) > now:
+            raise LedgerRefused("lane_busy")
+        if row.get("inflight"):
+            raise LedgerRefused("lane_inflight")
+        epoch = int(row["epoch"]) + 1
+        self._finish(acct, [self._upd(row, epoch=epoch, **fields)])
+        return {"executionId": execution, "epoch": epoch}
+
+    def _lane_held(self, caller, lane):
+        """The caller's own live lane lease (role, identity, execution, unexpired)."""
+        self._role(caller, ROLE_DISPATCH.get(lane, "-"))
+        row = self._must("lane:" + lane, "lane_not_held")
+        if (row.get("executionId") != caller.execution_id or row.get("holderOid") != caller.oid
+                or _utc(row["expiresAt"]) <= self.clock()):
+            raise LedgerRefused("lane_not_held")
+        return row
+
+    def release_lane(self, caller, *, lane):
+        acct = self._begin()
+        row = self._lane_held(caller, lane)
+        if row.get("inflight"):
+            raise LedgerRefused("lane_inflight")
+        self._finish(acct, [self._upd(row, executionId="", holderOid="")])
+
+    def _own_attempt(self, caller, attempt_key):
+        """The attempt, its item and lane, checked as the ORIGINAL execution's (step-1 review M5)."""
+        att = self._must(attempt_key, "attempt_missing")
+        lane = self._lane_held(caller, att["lane"])
+        if att["callerOid"] != caller.oid or att["executionId"] != caller.execution_id \
+                or int(att["laneEpoch"]) != int(lane["epoch"]):
+            raise LedgerRefused("attempt_owner_mismatch")
+        return att, lane
+
+    # ------------------------------------------------------------------ attempts and authorization (§4)
+    def _shot_guard(self, item):
+        return f"shotsent:{item['logicalShotId']}:{int(item.get('renderGen', 0))}"
+
+    def create_intent(self, caller, *, item_key):
+        acct = self._begin()
+        item = self._must(item_key, "item_missing")
+        lane = self._lane_held(caller, item["lane"])
+        if self.pilot and item["lane"] == "one-clip":
+            raise LedgerRefused("lane_disabled")
+        approval = self._must("approval:" + item["approval"], "approval_missing")
+        cur, folded = self._state(acct)
+        if cur.get("admissionStopped") is True or cur.get("dispatchStopped") is True:
+            raise LedgerRefused("stopped")
+        if item["state"] != ADMITTED or approval["state"] != "active" or item.get("sent") is True:
+            raise LedgerRefused("item_not_admitted")
+        if _utc(approval["cutoff"]) <= self.clock():
+            raise LedgerRefused("cutoff_passed")
+        if item.get("activeAttempt"):
+            if self._must(item["activeAttempt"], "attempt_missing")["state"] != ABORTED:
+                raise LedgerRefused("attempt_open")
+        if self._get(self._shot_guard(item)) is not None:
+            raise LedgerRefused("shot_already_sent")
+        if not self._ready(cur) or self._capacity(cur) < 0:
+            raise LedgerRefused("insufficient_capacity")
+        if self._price(cur, item["shape"], PRICE_FRESH_INTENT) is None:
+            raise LedgerRefused("price_unavailable")
+        if self._pilot_long(item["lane"]):
+            self._g2_g3(acct)                                        # G2, G3
+            if (self._fence(acct) or {}).get("approvalId") != item["approval"]:
+                raise LedgerRefused("lane_fenced")                   # G7: the approval must own the fence
+            self._predecessor(item)                                  # G5 (raises)
+        n = int(item["attempts"]) + 1
+        key = f"attempt:{item_key[5:]}:{n:02d}"
+        send_command = uuid.uuid4().hex
+        token = hmac.new(self.tag_secret, key.encode(), sha256).hexdigest()[:24]
+        self._finish(acct, [
+            self._upd(item, attempts=n, activeAttempt=key),
+            self._new(key, item=item_key, approval=item["approval"], lane=item["lane"],
+                      logicalShotId=item["logicalShotId"], state=CREATED, callerOid=caller.oid,
+                      executionId=caller.execution_id, laneEpoch=int(lane["epoch"]), sendCommandId=send_command,
+                      createdAt=_iso(self.clock()), sendingAt="", tagToken=token, requestId=""),
+            self._audit("createIntent", caller, attempt=key)], **folded)
+        return {"attempt": key, "sendCommandId": send_command, "tag": "vr-op=" + token}
+
+    def _billing_ok(self, item, payload):
+        """Step-1c M4 / step-1d H1: the current spec must be the approved one, and the exact bytes
+        must be a strict JSON object with only allowed keys and every billing value exact."""
+        spec = self.shapes.get(item["shape"])
+        if spec is None or spec_digest(spec) is None or spec_digest(spec) != item.get("specDigest") \
+                or spec["endpoint"] != item["endpoint"]:
+            return "spec_changed"
+        try:
+            body = _strict_json(payload)
+        except (ValueError, UnicodeDecodeError, TypeError):
+            return "payload_malformed"
+        if not set(body) <= set(spec["allowed"]):
+            return "payload_unknown_field"
+        if any(not _typed(v, spec["allowed"][k]) for k, v in body.items()):
+            return "payload_field_type"
+        if any(type(body.get(k)) is not type(v) or body.get(k) != v for k, v in spec["billing"].items()):
+            return "billing_mismatch"
+        return None
+
+    def mark_sending(self, caller, *, attempt_key, command_id, payload, key_id_fp=None, vault_version=None,
+                     deployment=None):
+        """``payload``: the exact request bytes the worker will POST (it sends these bytes)."""
+        if not isinstance(payload, (bytes, bytearray)):
+            raise LedgerRefused("payload_bytes_required")
+        payload_digest = sha256(payload).hexdigest()
+        """§4.2: the last check. The single-use authorization is returned only to the committing
+        call. A replay returns state only, and only to the same identity AND execution."""
+        acct = self._begin()
+        h = self._hash("markSending", attempt_key, payload_digest)
+        prior = self._get("cmd:" + command_id)
+        if prior is not None:
+            if prior["callerOid"] != caller.oid or prior["executionId"] != (caller.execution_id or "") \
+                    or prior["attempt"] != attempt_key:
+                raise LedgerRefused("command_owner_mismatch")
+            if prior["payloadHash"] not in (h, "abandoned"):
+                raise LedgerRefused("command_payload_mismatch")
+            return json.loads(prior["result"])
+        att, lane = self._own_attempt(caller, attempt_key)
+        if command_id != att["sendCommandId"]:
+            raise LedgerRefused("command_not_issued")
+        if att["state"] != CREATED:
+            raise LedgerRefused("attempt_not_created")
+        item = self._must(att["item"], "item_missing")
+        approval = self._must("approval:" + item["approval"], "approval_missing")
+        pilot = self._pilot_long(item["lane"])
+        if self.pilot and item["lane"] == "one-clip":
+            raise LedgerRefused("lane_disabled")         # an attempt created before the pilot: no nonce
+        if pilot:
+            # §10.3: every send re-binds the credential it will use to the current activation (422,
+            # nothing issued; the worker abandons the attempt and never POSTs)
+            self._g2_g3(acct, key_id_fp=key_id_fp, vault_version=vault_version, deployment=deployment, bind=True)
+        cur, folded = self._state(acct)
+        price = self._price(cur, item["shape"], PRICE_FRESH_SEND, spec=item.get("specDigest"))
+        reason = None
+        if cur.get("dispatchStopped") is True:
+            reason = "dispatch_stopped"
+        elif pilot and (self._fence(acct) or {}).get("approvalId") != item["approval"]:
+            reason = "fence_not_owned"                                # G7
+        elif approval["state"] != "active" or item["state"] != ADMITTED or item.get("activeAttempt") != attempt_key:
+            reason = "approval_inactive"
+        elif _utc(approval["cutoff"]) <= self.clock():
+            reason = "cutoff_passed"
+        elif lane.get("inflight"):
+            reason = "lane_inflight"
+
+        elif self._get(self._shot_guard(item)) is not None:
+            reason = "shot_already_sent"
+        elif not hmac.compare_digest(payload_digest, item["digest"]):
+            reason = "payload_mismatch"
+        elif (bad := self._billing_ok(item, payload)) is not None:
+            reason = bad
+        elif not self._ready(cur):
+            reason = "not_ready"
+        elif price is None:
+            reason = "price_stale"
+        elif (price["unit"] != item["unit"] or price["unitPrice"] != item["unitPrice"]
+              or shot_bound_nano(item["units"], price["unitPrice"], price["estimateNano"])
+              > _n(item["maxChargeNano"])):
+            reason = "price_changed"
+        elif self._capacity(cur) < 0:
+            reason = "insufficient_capacity"
+        cmd_fields = dict(callerOid=caller.oid, executionId=caller.execution_id, attempt=attempt_key,
+                          payloadHash=h, command="markSending")
+        if reason is not None:
+            result = {"state": ABORTED, "reason": reason}
+            ops = [self._upd(att, state=ABORTED, reason=reason),
+                   self._new("cmd:" + command_id, result=json.dumps(result), **cmd_fields),
+                   self._audit("markSending", caller, attempt=attempt_key, refused=reason)]
+            if reason == "price_changed":
+                ops.append(self._upd(item, state=PAUSED_PRICE))
+            self._finish(acct, ops, **folded)
+            return result
+        nonce = secrets.token_hex(16)
+        stored = {"state": SENDING, "authorizationIssued": True}
+        self._finish(acct, [
+            self._upd(att, state=SENDING, sendingAt=_iso(self.clock())),
+            self._upd(item, sent=True),
+            self._upd(lane, inflight=attempt_key),
+            self._new(self._shot_guard(item), attempt=attempt_key, approval=item["approval"]),
+            self._new("cmd:" + command_id, result=json.dumps(stored), **cmd_fields),
+            self._audit("markSending", caller, attempt=attempt_key)], **folded)
+        return {**stored, "authorization": {"attempt": attempt_key, "executionId": caller.execution_id,
+                                            "nonce": nonce, "ttlSeconds": AUTH_TTL_SECONDS,
+                                            "endpoint": item["endpoint"], "payloadDigest": payload_digest}}
+
+    def _leave_sending(self, acct, att, lane, caller, command, **att_changes):
+        """sending -> submitted | unknown | burned, freeing the lane slot in the same batch."""
+        ops = [self._upd(att, **att_changes), self._audit(command, caller, attempt=att["RowKey"])]
+        if lane is not None and lane.get("inflight") == att["RowKey"]:
+            ops.append(self._upd(lane, inflight=""))
+        return ops
+
+    def abandon_attempt(self, caller, *, attempt_key):
+        """§4.3: a lost markSending reply. Only the original execution, only its issued command.
+        Tombstone first; if the original committed, the attempt is burned, never unsent."""
+        acct = self._begin()
+        att, lane = self._own_attempt(caller, attempt_key)
+        command_id = att["sendCommandId"]
+        if att["state"] == CREATED and self._get("cmd:" + command_id) is None:
+            self._finish(acct, [
+                self._new("cmd:" + command_id, callerOid=caller.oid, executionId=caller.execution_id,
+                          attempt=attempt_key, payloadHash="abandoned", command="markSending",
+                          result=json.dumps({"state": ABORTED, "reason": "abandoned"})),
+                self._upd(att, state=ABORTED, reason="abandoned"),
+                self._audit("abandonAttempt", caller, attempt=attempt_key)])
+            return {"state": ABORTED}
+        if att["state"] == SENDING:
+            self._finish(acct, self._leave_sending(acct, att, lane, caller, "abandonAttempt",
+                                                   state=BURNED, reason="reply_lost"))
+            return {"state": BURNED}
+        return {"state": att["state"]}
+
+    def burn_authorization(self, caller, *, attempt_key):
+        acct = self._begin()
+        att, lane = self._own_attempt(caller, attempt_key)
+        if att["state"] != SENDING:
+            raise LedgerRefused("attempt_not_sending")
+        self._finish(acct, self._leave_sending(acct, att, lane, caller, "burnAuthorization",
+                                               state=BURNED, reason="authorization_unused"))
+
+    def record_send_result(self, caller, *, attempt_key, request_id, status_url=None, response_url=None):
+        """Records the provider's request ID for the attempt's committed authorization (even if the
+        approval was cancelled after it: dispatch is never reopened). v3 long video: in the same
+        transaction, a bind receipt (§8) when the ID binds uniquely to this item; its locators are
+        kept only if both equal the writer-built canonical URLs byte for byte."""
+        acct = self._begin()
+        att, lane = self._own_attempt(caller, attempt_key)
+        if att["state"] != SENDING:
+            raise LedgerRefused("attempt_not_sending")
+        item = self._must(att["item"], "item_missing")
+        ops = self._leave_sending(acct, att, lane, caller, "recordSendResult", state=SUBMITTED, requestId=request_id)
+        ops, changes = self._bind_requests(acct, item, att, [request_id], ops)
+        if self._pilot_long(item["lane"]):
+            ops += self._bind_receipt(item, att, request_id, status_url, response_url, ops)
+        self._finish(acct, ops, **changes)
+
+    def record_unknown(self, caller, *, attempt_key):
+        acct = self._begin()
+        att, lane = self._own_attempt(caller, attempt_key)
+        if att["state"] != SENDING:
+            raise LedgerRefused("attempt_not_sending")
+        item = self._must(att["item"], "item_missing")
+        ops = self._leave_sending(acct, att, lane, caller, "recordUnknown", state=UNKNOWN, reason="no_response")
+        ops, changes = self._settle_item(acct, item, ops, {})
+        self._finish(acct, ops, **changes)
+
+    def abort_stale_unsent(self, caller, *, attempt_key):
+        """Recovery rule: a different execution of the lane, after the original's lease ended,
+        may abort a ``created`` attempt (provably unsent: nothing POSTs outside ``sending``)."""
+        acct = self._begin()
+        att = self._must(attempt_key, "attempt_missing")
+        lane = self._lane_held(caller, att["lane"])
+        if att["state"] != CREATED:
+            raise LedgerRefused("attempt_not_created")
+        if att["executionId"] == caller.execution_id:
+            raise LedgerRefused("own_attempt")
+        if int(att["laneEpoch"]) >= int(lane["epoch"]):
+            raise LedgerRefused("original_lease_current")
+        self._finish(acct, [self._new("cmd:" + att["sendCommandId"], callerOid=caller.oid,
+                                      executionId=caller.execution_id, attempt=attempt_key,
+                                      payloadHash="abandoned", command="markSending",
+                                      result=json.dumps({"state": ABORTED, "reason": "stale"})),
+                            self._upd(att, state=ABORTED, reason="stale"),
+                            self._audit("abortStaleUnsent", caller, attempt=attempt_key)])
+
+    def expire_sending(self, caller, *, attempt_key):
+        """Settle role recovery: a worker lost in ``sending``; once its lane lease ended -> unknown."""
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        att = self._must(attempt_key, "attempt_missing")
+        lane = self._must("lane:" + att["lane"], "lane_missing")
+        if att["state"] != SENDING:
+            raise LedgerRefused("attempt_not_sending")
+        if lane.get("executionId") == att["executionId"] and _utc(lane["expiresAt"]) > self.clock():
+            raise LedgerRefused("lane_still_held")
+        item = self._must(att["item"], "item_missing")
+        ops = self._leave_sending(acct, att, lane, caller, "expireSending", state=UNKNOWN, reason="worker_lost")
+        ops, changes = self._settle_item(acct, item, ops, {})
+        self._finish(acct, ops, **changes)
+
+    # ------------------------------------------------------------------ settlement (P1, P10, P12)
+    def _debits(self, item, staged=()):
+        """P1 / step-1c review H2: per request ID, the union of valid billing rows (approved
+        endpoint, account, environment, integer cost >= 0), never below the largest value already
+        recorded for that request. Invalid rows (negative, malformed, wrong endpoint) never count;
+        they are returned as anomalies and quarantined as a conflict."""
+        stored = json.loads(item.get("debits", "{}"))
+        out, anomalies = {}, []
+        rows = [r for r in self._evidence("bill", staged)
+                if r.get("accountFp") == self.account and r.get("env") == self.env]
+        for rid in json.loads(item.get("requests", "[]")):
+            seen = {}
+            for r in rows:
+                if r.get("request_id") != rid:
+                    continue
+                cost = bill_amount(r)
+                if r.get("endpoint_id") != item["endpoint"] or cost is None:
+                    anomalies.append(r["key"])
+                    continue
+                seen[r["key"]] = cost
+            out[rid] = max(sum(seen.values()), int(stored.get(rid, 0)))
+        return out, sorted(set(anomalies))
+
+    def _obligation(self, item, debits):
+        """P10/P12: one full maximum per distinct request (or one implicit request) at least."""
+        if item.get("sent") is not True:
+            return _n(item["maxChargeNano"]) if item["state"] in (ADMITTED, PAUSED_PRICE) else 0
+        mx = _n(item["maxChargeNano"])
+        reqs = json.loads(item.get("requests", "[]"))
+        if not reqs:
+            return mx
+        return sum(max(mx, debits.get(r, 0)) for r in reqs)
+
+    def _settle_item(self, acct, item, ops, item_changes, *, close=False, staged=()):
+        """Recompute one item's posted debit and hold; return (ops, account changes).
+
+        Open item: posted = sum of observed debits (by delta); hold = obligation - posted.
+        Closed (or closing) item: posted = max(posted, obligation); hold = 0.
+        Latch both stops on an over-maximum debit, or on any increase after closure."""
+        merged = dict(item)
+        merged.update(item_changes)
+        debits, anomalies = self._debits(merged, staged)
+        known_anomalies = json.loads(item.get("anomalies", "[]"))
+        if set(anomalies) - set(known_anomalies):
+            item_changes = dict(item_changes, anomalies=json.dumps(sorted(set(anomalies) | set(known_anomalies))),
+                                conflict=True,
+                                conflictVersion=int(merged.get("conflictVersion", 0)) + 1)
+            merged.update(item_changes)
+        obligation = self._obligation(merged, debits)
+        applied, hold = _n(item["appliedDebitNano"]), _n(item["holdNano"])
+        closed = merged["state"] in CLOSED
+        was_closed = item["state"] in CLOSED
+        mx = _n(item["maxChargeNano"])
+        if closed or close:
+            new_applied, new_hold = max(applied, obligation), 0
+        else:
+            new_applied = max(applied, sum(debits.values()))
+            new_hold = max(obligation - new_applied, 0)
+        # Step-1e M1: latch only on NEW evidence, so a repeated read of a historical charge never
+        # re-stops a resumed account, and every new event advances the stop version even while
+        # already stopped. Closing a job normally is not an event.
+        stored = json.loads(item.get("debits", "{}"))
+        over_new = any(d > mx and d > int(stored.get(r, 0)) for r, d in debits.items())
+        closed_increase = was_closed and new_applied > applied
+        conflict_new = int(merged.get("conflictVersion", 0)) != int(item.get("conflictVersion", 0))
+        latch = over_new or closed_increase or conflict_new
+        acct_changes = {}
+        acct_changes["postedNano"] = str(_n(acct["postedNano"]) + new_applied - applied)
+        acct_changes["exposureNano"] = str(_n(acct["exposureNano"]) - hold + new_hold)
+        if latch:
+            acct_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
+        merged_changes = dict(item_changes, appliedDebitNano=str(new_applied), holdNano=str(new_hold),
+                              debits=json.dumps(debits, sort_keys=True))
+        ops = list(ops) + [self._upd(item, **merged_changes)]
+        return ops, acct_changes
+
+    def _bind_requests(self, acct, item, att, request_ids, ops, *, staged=(), batch_binds=None):
+        """Bind each new request ID to this item (create-only). A request already bound to a
+        different item, or more than one ID per item, is a conflict (P12), never swallowed. Any
+        new evidence on a conflicted item bumps ``conflictVersion``, so an earlier owner
+        resolution no longer covers it (step-1c review H1)."""
+        known = json.loads(item.get("requests", "[]"))
+        rejected = json.loads(item.get("rejectedRequests", "[]"))
+        new = [r for r in sorted(set(request_ids)) if r not in known and r not in rejected]
+        conflict = item.get("conflict") is True
+        changed = False
+        batch_binds = {} if batch_binds is None else batch_binds
+        for rid in new:
+            bound = self._get("reqbind:" + rid)
+            owner = bound["item"] if bound is not None else batch_binds.get(rid)
+            if owner is not None and owner != item["RowKey"]:
+                # bound to another item, already or earlier in this same batch (step-1h High 2)
+                conflict, changed = True, True
+                rejected.append(rid)
+                continue
+            if owner is None:
+                ops = list(ops) + [self._new("reqbind:" + rid, item=item["RowKey"], attempt=att["RowKey"])]
+                batch_binds[rid] = item["RowKey"]
+            known.append(rid)
+            changed = True
+        if len(known) > 1:
+            conflict = True
+        changes = {"requests": json.dumps(sorted(known)), "rejectedRequests": json.dumps(sorted(rejected)),
+                   "conflict": conflict}
+        if conflict and changed:
+            changes["conflictVersion"] = int(item.get("conflictVersion", 0)) + 1
+        if len(known) == 1 and not item.get("requestId"):
+            changes["requestId"] = known[0]
+        ops, acct_changes = self._settle_item(acct, item, ops, changes, staged=staged)
+        return ops, acct_changes
+
+    MAX_RELEASE_ROWS = 90
+
+    def release_credited_holds(self, caller, *, request_id):
+        """Step-1l M: binding a request keeps its provisional holds (conservative: a credited row is
+        then counted twice until released). This bounded, idempotent command releases, by exact
+        source row, only ordinary holds whose billing row is now credited to the request's bound
+        item. Manual (owner-entered) holds live in another namespace and are never released here.
+        Returns how many remain, so settlement repeats it until zero (safe after a lost reply)."""
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        bound = self._get("reqbind:" + request_id)
+        if bound is None:
+            return {"released": 0, "remaining": 0}
+        item = self._must(bound["item"], "item_missing")
+        candidates = []
+        for prov in self._rows("prov:"):
+            if prov.get("requestId") != request_id or _n(prov["amountNano"]) <= 0:
+                continue
+            bill = self._get(prov.get("sourceBill", ""))
+            if (bill is not None and bill.get("request_id") == request_id
+                    and prov["RowKey"] == "prov:" + bill["key"]
+                    and bill.get("endpoint_id") == item["endpoint"] and bill_amount(bill) is not None
+                    and bill.get("accountFp") == self.account and bill.get("env") == self.env):
+                candidates.append(prov)
+        chunk = sorted(candidates, key=lambda r: r["RowKey"])[:self.MAX_RELEASE_ROWS]
+        if not chunk:
+            return {"released": 0, "remaining": 0}
+        released = sum(_n(p["amountNano"]) for p in chunk)
+        ops = [self._upd(p, amountNano="0", creditedTo=item["RowKey"]) for p in chunk]
+        ops.append(self._audit("releaseCreditedHolds", caller, request=request_id, rows=len(chunk)))
+        self._finish(acct, ops, unmatchedNano=str(_n(acct.get("unmatchedNano", "0")) - released))
+        return {"released": released, "remaining": len(candidates) - len(chunk)}
+
+    def pending_release_work(self, caller):
+        """Step-1m review: the restart-safe sweep. Read-only. Every request ID that is bound to an item
+        and still has an ordinary provisional hold whose exact source bill is credited to that item,
+        found from durable ledger rows alone (no in-memory work list), including requests bound by
+        record_send_result. Settlement calls it on every start and every tick, then runs
+        release_credited_holds for each ID until ``remaining`` is 0. An empty result means no
+        eligible releases; disputed and manual holds are never in it and stay held."""
+        self._role(caller, ROLE_SETTLE)
+        out = set()
+        for prov in self._rows("prov:"):
+            rid = prov.get("requestId")
+            if _n(prov["amountNano"]) <= 0 or rid in out:
+                continue
+            bound = self._get("reqbind:" + rid)
+            bill = self._get(prov.get("sourceBill", ""))
+            item = self._get(bound["item"]) if bound is not None else None
+            if (item is not None and bill is not None and bill.get("request_id") == rid
+                    and prov["RowKey"] == "prov:" + bill["key"] and bill.get("endpoint_id") == item["endpoint"]
+                    and bill_amount(bill) is not None):
+                out.add(rid)
+        return sorted(out)
+
+    def pending_expiry_work(self, caller):
+        """Step-2e review: the restart-safe discovery of abandoned sends. Read-only. Every attempt
+        still in ``sending`` whose sender no longer holds a live lease on its lane (the lane's
+        execution differs, or the lease has ended): exactly the attempts ``expire_sending`` will
+        accept. Settlement calls it on every start and tick and expires each one, so a worker that
+        disappears mid-send never leaves its lane blocked (lane_inflight) or its outcome open."""
+        self._role(caller, ROLE_SETTLE)
+        now, out = self.clock(), []
+        for att in self._rows("attempt:"):
+            if att.get("state") != SENDING:
+                continue
+            lane = self._get("lane:" + att["lane"]) or {}
+            if not (lane.get("executionId") == att["executionId"] and lane.get("expiresAt")
+                    and _utc(lane["expiresAt"]) > now):
+                out.append(att["RowKey"])
+        return sorted(out)
+
+    def pending_items(self, caller, *, lane, after=None, limit=PENDING_PAGE):
+        """Step 3j: the lane worker's work list, from durable ledger rows alone. Read-only.
+
+        Items of ``lane`` that are admitted, never sent, and whose approval is still active, in
+        RowKey order, strictly after ``after``, at most ``limit``. ``next`` is the last key returned
+        when more remain, else None. Only the lane's own Dispatch role may ask. The payload table is
+        then looked up by key only, so stale payload rows can never hide work (step-3h3 gate)."""
+        if lane not in LANES or ROLE_DISPATCH.get(lane) != caller.role:
+            raise LedgerRefused("role_denied")
+        if not (type(limit) is int and 1 <= limit <= PENDING_PAGE):
+            raise LedgerRefused("invalid_request")
+        if after is not None and not (type(after) is str and after.startswith("item:")):
+            raise LedgerRefused("invalid_request")
+        active = {a["RowKey"][len("approval:"):] for a in self._rows("approval:") if a.get("state") == "active"}
+        keys = sorted(r["RowKey"] for r in self._rows("item:")
+                      if r.get("lane") == lane and r.get("state") == ADMITTED and r.get("sent") is not True
+                      and r.get("approval") in active and (after is None or r["RowKey"] > after))
+        page = keys[:limit]
+        return {"items": page, "next": page[-1] if len(keys) > limit else None}
+
+    # ------------------------------------------------------------------ v3: scope, freeze, baseline (§§10.1, 13)
+    # 12-22 (Scott): Fal's BILLING preset also carries "models:list" (lists models; no write, no submit).
+    # It is read-only, so it is the one non-":read" permission accepted; everything else must end in ":read".
+    READ_ONLY_PERMISSION = re.compile(r"[a-z0-9_.-]+(:[a-z0-9_.-]+)*:read|models:list")
+
+    def _scope(self):
+        """The immutable pilot scope, with the current render policy (``record_render_policy``) in place
+        of its original ``approvedRender``. Everything else in the scope can never change."""
+        row = self._get("scope")
+        if row is None:
+            return None
+        scope = json.loads(row["scope"])
+        policy = self._get("renderpolicy")
+        if policy is not None:
+            scope["approvedRender"] = json.loads(policy["approvedRender"])
+        return scope
+
+    def record_render_policy(self, caller, token, *, operation_id, approved_render):
+        """12-26 (HappyWan): the owner approves which Fal endpoints and permissions the NEXT render key
+        may have. Only while nothing can send: both stops set, no plan, no open attempt, no unfinished
+        shot, and no active activation. It activates nothing: a new key must still be attested and
+        activated against exactly this policy. Only the list of models can change:
+        permissions, egress IPs and key lifetime stay as recorded in the scope."""
+        acct = self._begin()
+        args = dict(approved_render=approved_render)
+        if (r := self._op_replay(operation_id, "record_render_policy", args)) is not None:
+            return r["result"]
+        uti = self._owner(caller, token, *self._owner_terms(acct, "record_render_policy", args))
+        scope = self._scope()
+        if scope is None:
+            raise LedgerRefused("scope_missing")
+        if acct.get("baselineSet") is not True:
+            raise LedgerRefused("not_ready")
+        if acct.get("freezeId"):
+            raise LedgerRefused("freeze_active")
+        if not self._idle(acct):
+            raise LedgerRefused("not_idle")
+        act = self._activation(acct)
+        if act is not None and act.get("state") != "revoked":
+            raise LedgerRefused("activation_exists")
+        now = scope["approvedRender"]
+        if (not self._scope_valid({**scope, "approvedRender": approved_render})
+                or approved_render["egressIps"] != now["egressIps"]
+                or approved_render["maxLifetimeDays"] != now["maxLifetimeDays"]
+                or approved_render["permissions"] != now["permissions"]
+                or not set(approved_render["endpoints"]) <= RENDER_POLICY_ENDPOINTS
+                or approved_render == now):
+            raise LedgerRefused("scope_record_invalid")
+        old, value = self._get("renderpolicy"), _canon_json(approved_render)
+        version = int(old["version"]) + 1 if old is not None else 1
+        digest = request_digest("render_policy", approved_render)
+        result = {"policyDigest": digest}
+        row = (self._new("renderpolicy", approvedRender=value, version=version) if old is None
+               else self._upd(old, approvedRender=value, version=version))
+        self._finish(acct, uti + [row, self._new(f"renderpolicyhist:{version:04d}", approvedRender=value,
+                                                 previous=_canon_json(now), at=_iso(self.clock())),
+                                  self._audit("recordRenderPolicy", caller, version=version, digest=digest,
+                                              uti=token.uti)]
+                     + self._op_new(operation_id, "record_render_policy", args, result), challengeId="")
+        return result
+
+    def record_pilot_scope(self, caller, token, *, operation_id, scope):
+        """§13: immutable. Exactly three read keys (billing, requests, adopter), read-only only."""
+        acct = self._begin()
+        args = dict(scope=scope)
+        if (r := self._op_replay(operation_id, "record_pilot_scope", args)) is not None:
+            return r["result"]
+        uti = self._owner(caller, token, *self._owner_terms(acct, "record_pilot_scope", args))
+        if self._get("scope") is not None:
+            raise LedgerRefused("scope_exists")
+        if not self._scope_valid(scope):
+            raise LedgerRefused("scope_record_invalid")
+        result = {"scopeKey": "scope"}
+        self._finish(acct, uti + [self._new("scope", scope=_canon_json(scope), at=_iso(self.clock())),
+                                  self._audit("recordPilotScope", caller, uti=token.uti)]
+                     + self._op_new(operation_id, "record_pilot_scope", args, result))
+        return result
+
+    def _scope_valid(self, sc):
+        try:
+            if set(sc) != {"teamFp", "teamCreatedAt", "environment", "fundedNano", "paymentRefDigest", "coverage",
+                           "members", "readKeys", "keyCount", "keyListDigest", "approvedRender"}:
+                return False
+            if sc["teamFp"] != self.account or sc["environment"] != self.env:
+                return False
+            _utc(sc["teamCreatedAt"])
+            if not (type(sc["fundedNano"]) is str and sc["fundedNano"].isdigit() and int(sc["fundedNano"]) > 0):
+                return False
+            if not (SHA256_RE.fullmatch(sc["paymentRefDigest"]) and SHA256_RE.fullmatch(sc["keyListDigest"])):
+                return False
+            if sc["coverage"] != "app_only" or sc["members"] != ["owner"]:
+                return False
+            keys = sc["readKeys"]
+            if sc["keyCount"] != 3 or len(keys) != 3:                  # a fourth key is refused
+                return False
+            if sorted(k["role"] for k in keys) != ["adopter", "billing", "requests"]:
+                return False
+            if len({k["keyIdFp"] for k in keys}) != 3 or not all(SHA256_RE.fullmatch(k["keyIdFp"]) for k in keys):
+                return False
+            for k in keys:
+                perms = k["effectivePermissions"]
+                if set(k) != {"keyIdFp", "role", "effectivePermissions"} or perms != sorted(set(perms)) or not perms:
+                    return False
+                if not all(type(x) is str and self.READ_ONLY_PERMISSION.fullmatch(x) for x in perms):
+                    return False                                       # any write or submit permission
+                if k["role"] in ("requests", "adopter") and "models:requests:read" not in perms:
+                    return False
+            ar = sc["approvedRender"]
+            if set(ar) != {"endpoints", "egressIps", "permissions", "maxLifetimeDays"}:
+                return False
+            if not ar["endpoints"] or not all(endpoint_parts(e) for e in ar["endpoints"]):
+                return False
+            if ar["endpoints"] != sorted(ar["endpoints"]) or ar["egressIps"] != sorted(ar["egressIps"]) \
+                    or ar["permissions"] != sorted(ar["permissions"]) or not ar["egressIps"] or not ar["permissions"]:
+                return False
+            if ar["maxLifetimeDays"] != 30:
+                return False
+            return True
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return False
+
+    def freeze_for_baseline(self, caller, token, *, operation_id):
+        acct = self._begin()
+        args = {}
+        if (r := self._op_replay(operation_id, "freeze_for_baseline", args)) is not None:
+            return r["result"]
+        cutover = self._get("cutover")
+        uti = self._owner(caller, token, *self._owner_terms(acct, "freeze_for_baseline", args))
+        if acct.get("freezeId"):
+            raise LedgerRefused("freeze_active")
+        if self._get("scope") is None:
+            raise LedgerRefused("scope_missing")
+        if cutover is None:
+            raise LedgerRefused("cutover_missing")
+        if acct.get("baselineSet") is True or self._rows("item:") or _n(acct.get("exposureNano", "0")) != 0:
+            raise LedgerRefused("work_open")
+        fid = uuid.uuid4().hex
+        result = {"freezeId": fid}
+        self._finish(acct, uti + [self._new("freeze:" + fid, state="active", freezeAt=_iso(self.clock()),
+                                            epoch=int(acct.get("collectorEpoch", 0)), scopeKey="scope",
+                                            cutoverAt=cutover["at"], firstGen=0, firstAt="", lastGen=0, lastAt="",
+                                            balanceNano="", broken=""),
+                                  self._audit("freezeForBaseline", caller, freeze=fid, uti=token.uti)]
+                     + self._op_new(operation_id, "freeze_for_baseline", args, result),
+                     freezeId=fid, admissionStopped=True, dispatchStopped=True)
+        return result
+
+    def cancel_freeze(self, caller, token, *, operation_id, freeze_id):
+        acct = self._begin()
+        args = dict(freeze_id=freeze_id)
+        if (r := self._op_replay(operation_id, "cancel_freeze", args)) is not None:
+            return r["result"]
+        uti = self._owner(caller, token, *self._owner_terms(acct, "cancel_freeze", args))
+        if not acct.get("freezeId"):
+            raise LedgerRefused("freeze_missing")
+        if freeze_id != acct["freezeId"]:
+            raise LedgerRefused("freeze_stale")
+        fr = self._must("freeze:" + freeze_id, "freeze_missing")
+        self._finish(acct, uti + [self._upd(fr, state="cancelled"),
+                                  self._audit("cancelFreeze", caller, freeze=freeze_id, uti=token.uti)]
+                     + self._op_new(operation_id, "cancel_freeze", args, None), freezeId="")
+
+    def _freeze_accumulate(self, acct, staged, epoch):
+        """§10.1: fold each newly published observation into the active freeze. Breaks permanently on
+        a failed poll, a generation gap, more than 2 min between readings, a balance change, another
+        epoch, or a reading from the future."""
+        fid = acct.get("freezeId")
+        if not fid:
+            return []
+        fr = self._get("freeze:" + fid)
+        if fr is None or fr.get("broken") or fr.get("state") != "active":
+            return []
+        f = dict(fr)
+        freeze_at = _utc(f["freezeAt"])
+        # v3 build re-review H4: a verified key list for this freeze showing any key outside the
+        # scope's three read keys (or with other permissions) breaks the freeze for good; a later
+        # clean list cannot rescue it.
+        scope = self._scope()
+        want = {k["keyIdFp"]: k["effectivePermissions"] for k in (scope or {}).get("readKeys", [])}
+        for r in staged:
+            if r["kind"] == "keys" and r.get("freezeId") == fid and r.get("readStatus") == "read":
+                try:
+                    have = {k["keyIdFp"]: k["permissions"] for k in json.loads(r["keys"])}
+                except (ValueError, TypeError, KeyError):
+                    have = None
+                if have is None or any(want.get(fp) != perms for fp, perms in have.items()):
+                    f["broken"] = "keys_extra"
+                    return [self._upd(fr, broken="keys_extra")]
+        for r in sorted((r for r in staged if r["kind"] == "obs"), key=lambda r: r["gen"]):
+            gen = int(r["gen"])
+            received = _utc(r["receivedAt"]) if r.get("receivedAt") else None
+            if received is not None and received < freeze_at and not f["firstGen"]:
+                continue                                         # a reading from before the freeze
+            reason = None
+            if epoch != int(f["epoch"]):
+                reason = "epoch_rollover"
+            elif r.get("ok") is not True or r.get("accountFp") != self.account or r.get("env") != self.env \
+                    or not (isinstance(r.get("balanceNano"), str) and r["balanceNano"].isdigit()):
+                reason = "obs_failed"
+            elif received is None or received - self.clock() > FUTURE_SKEW:
+                reason = "future_evidence"
+            elif f["firstGen"] and gen != int(f["lastGen"]) + 1:
+                reason = "generation_gap"
+            elif f["firstGen"] and received - _utc(f["lastAt"]) > timedelta(minutes=2):
+                reason = "reading_gap"
+            elif f["firstGen"] and r["balanceNano"] != f["balanceNano"]:
+                reason = "balance_changed"
+            if reason is not None:
+                f["broken"] = reason
+                break
+            if not f["firstGen"]:
+                f.update(firstGen=gen, firstAt=_iso(received), balanceNano=r["balanceNano"])
+            f.update(lastGen=gen, lastAt=_iso(received))
+        changed = {k: f[k] for k in ("firstGen", "firstAt", "lastGen", "lastAt", "balanceNano", "broken")
+                   if f[k] != fr.get(k)}
+        return [self._upd(fr, **changed)] if changed else []
+
+    def _baseline_v3(self, caller, token, *, operation_id, freeze_id):
+        acct = self._begin()
+        args = dict(freeze_id=freeze_id)
+        if (r := self._op_replay(operation_id, "quiet_period_start", args)) is not None:
+            return r["result"]
+        fr = self._get("freeze:" + str(freeze_id))
+        uti = self._owner(caller, token, *self._owner_terms(acct, "quiet_period_start", args))
+        if acct.get("baselineSet") is True:
+            raise LedgerRefused("baseline_already_set")
+        if not acct.get("freezeId"):
+            raise LedgerRefused("freeze_missing")
+        if freeze_id != acct["freezeId"] or fr is None or fr.get("state") != "active":
+            raise LedgerRefused("freeze_stale")
+        if fr.get("broken"):
+            raise LedgerRefused("freeze_broken")
+        scope = self._scope()
+        cutover = self._get("cutover")
+        if scope is None or fr["scopeKey"] != "scope":
+            raise LedgerRefused("scope_changed")
+        if cutover is None or cutover["at"] != fr["cutoverAt"]:
+            raise LedgerRefused("cutover_changed")
+        if acct.get("admissionStopped") is not True or acct.get("dispatchStopped") is not True \
+                or self._rows("item:") or _n(acct.get("exposureNano", "0")) != 0:
+            raise LedgerRefused("work_open")
+        now = self.clock()
+        if not fr["firstGen"]:
+            raise LedgerRefused("observation_incomplete")
+        first, last, freeze_at = _utc(fr["firstAt"]), _utc(fr["lastAt"]), _utc(fr["freezeAt"])
+        if not (last - first >= QUIET_WINDOW and first - freeze_at <= timedelta(minutes=2)
+                and timedelta(0) <= now - last <= timedelta(minutes=2)):
+            raise LedgerRefused("observation_incomplete")
+        if fr["balanceNano"] != scope["fundedNano"]:
+            raise LedgerRefused("funding_mismatch")
+        gen, epoch = int(fr["lastGen"]), int(fr["epoch"])
+        for scan, start in (("exposure", _utc(scope["teamCreatedAt"])), ("observation", freeze_at)):
+            row = self._get(f"ev:corr:c-{freeze_id}-{scan}-g{gen}")
+            if (row is None or row.get("readStatus") != "read" or int(row.get("count", -1)) != 0
+                    or int(row.get("epoch", -1)) != epoch or row.get("accountFp") != self.account
+                    or row.get("env") != self.env or _utc(row["windowStart"]) > start
+                    or _utc(row["windowEnd"]) != last):
+                raise LedgerRefused("corroboration_missing")
+        self._keys_verified(scope, freeze_id, gen, epoch)
+        b = int(fr["balanceNano"])
+        legacy = _n(cutover["legacyExposureNano"])
+        result = None
+        self._finish(acct, uti + [self._upd(fr, state="committed"),
+                                  self._audit("quietPeriodStart", caller, freeze=freeze_id, balanceNano=b,
+                                              uti=token.uti)]
+                     + self._op_new(operation_id, "quiet_period_start", args, result),
+                     baselineNano=str(b), postedNano="0", providerLowNano=str(b), exposureNano=str(legacy),
+                     legacyHoldNano=str(legacy), baselineSet=True, baselineAt=_iso(now), freezeId="")
+        return result
+
+    def _keys_verified(self, scope, freeze_id, gen, epoch):
+        """v3 build H4: at baseline, Fal's own key list for this team (published by the collector at
+        the freeze's last generation) must hold exactly the scope's three read keys, each with exactly
+        the read-only permissions the scope records. A fourth key of any kind refuses the baseline."""
+        row = self._get(f"ev:keys:k-{freeze_id}-g{gen}")
+        if (row is None or row.get("readStatus") != "read" or int(row.get("epoch", -1)) != epoch
+                or row.get("teamFp") != self.account or row.get("accountFp") != self.account
+                or row.get("env") != self.env):
+            raise LedgerRefused("keys_unverified")
+        try:
+            listing = json.loads(row["keys"])
+            have = {k["keyIdFp"]: k["permissions"] for k in listing}
+        except (ValueError, TypeError, KeyError):
+            raise LedgerRefused("keys_unverified") from None
+        want = {k["keyIdFp"]: k["effectivePermissions"] for k in scope["readKeys"]}
+        if len(listing) != len(have) or have != want:
+            raise LedgerRefused("keys_mismatch")
+
+    # ------------------------------------------------------------------ v3: activation (§§10.2-10.5)
+    def _recon_evidence(self, acct, obs_gen, *, first):
+        """B3 + ATT-WINDOW: retain every original admission predicate; log only
+        fixed diagnostic names and counts, never row contents or request IDs."""
+        last = int(acct.get("lastObsGeneration", 0))
+        epoch = int(acct.get("collectorEpoch", 0))
+        raw_claim = acct.get("collectorClaim")
+        claim_number = int(raw_claim) if type(raw_claim) is str and raw_claim.isdecimal() and len(raw_claim) <= 19 else None
+        scope_fields = {"account_fp": self.account, "environment": self.env, "claim": claim_number}
+
+        def refused(predicate, *, retryable=False, **fields):
+            _diag("activation_evidence", predicate=predicate, generation=obs_gen,
+                  latest_generation=last, epoch=epoch, outcome="refused", retryable=retryable, **scope_fields, **fields)
+            raise LedgerRefused("evidence_incomplete")
+
+        if type(obs_gen) is not int or obs_gen <= 0 or obs_gen > last:
+            refused("attested_generation_invalid")
+        if last - obs_gen > ATTEST_EVIDENCE_MAX_GENS:
+            refused("attested_generation_gap")
+        attested = self._recon_gen(acct, obs_gen, first=first, max_age=ATTEST_EVIDENCE_MAX_AGE)
+        for g in range(obs_gen + 1, last + 1):
+            o = self._recon_gen(acct, g, first=first, max_age=ATTEST_EVIDENCE_MAX_AGE)
+            if first and o.get("balanceNano") != attested.get("balanceNano"):
+                refused("intervening_balance_changed")
+        t = self._get(f"ev:tick:d-{epoch}-g{last}")
+        if t is None:
+            refused("latest_tick_missing", retryable=True)
+        if t.get("claim") != str(acct.get("collectorClaim", "0")):
+            refused("latest_tick_not_current_claim", retryable=True)
+        if t.get("tagsRead") is not True:
+            refused("latest_tick_tags_unread", retryable=True)
+        if t.get("accountFp") != self.account or t.get("env") != self.env:
+            refused("latest_tick_scope_mismatch")
+        if not t.get("committedAt"):
+            refused("latest_tick_uncommitted", retryable=True)
+        seen = set()
+        for r in self._rows("ev:recon:"):
+            if r.get("windowStart") != acct.get("baselineAt") or r.get("accountFp") != self.account:
+                continue
+            try:
+                ids = json.loads(r["requestIds"]) + json.loads(r["billedIds"])
+            except (ValueError, TypeError, KeyError):
+                refused("historical_reconciliation_malformed")
+            if not all(type(x) is str and UUID_RE.fullmatch(x) for x in ids):
+                refused("historical_reconciliation_malformed")
+            seen.update(ids)
+        if first and seen:
+            refused("historical_activity_before_activation", requests=len(seen))
+        if any((self._get("reqbind:" + x) or {}).get("item") is None for x in seen):
+            refused("historical_activity_unbound")
+        latest = self._recon_gen(acct, last, first=first, max_age=timedelta(minutes=2))
+        _diag("activation_evidence", predicate="all_checks", generation=obs_gen, latest_generation=last,
+              epoch=epoch, outcome="valid", tick_committed=True, tags_read=True, **scope_fields)
+        return latest
+
+    def _recon_gen(self, acct, obs_gen, *, first, max_age):
+        """One generation's B3 rules. Per-predicate telemetry is advisory only."""
+        epoch = int(acct.get("collectorEpoch", 0))
+        now = self.clock()
+        limit_ms = int(max_age.total_seconds() * 1000)
+        obs = self._get(f"ev:obs:e{epoch:010d}-g{obs_gen:012d}")
+        rec = self._get(f"ev:recon:r-{epoch}-g{obs_gen}")
+        facts = {"epoch": epoch, "generation": obs_gen, "limit_ms": limit_ms, "account_fp": self.account, "environment": self.env}
+
+        def refused(predicate, *, retryable=False):
+            _diag("activation_evidence", predicate=predicate, outcome="refused", retryable=retryable, **facts)
+            raise LedgerRefused("evidence_incomplete")
+
+        if obs is None:
+            refused("observation_missing", retryable=True)
+        if rec is None:
+            refused("reconciliation_missing", retryable=True)
+        if obs.get("ok") is not True:
+            refused("observation_not_ok")
+        if obs.get("accountFp") != self.account:
+            refused("observation_scope_mismatch")
+        received = _utc(obs["receivedAt"])
+        age = now - received
+        facts.update(age_ms=int(age.total_seconds()*1000), remaining_ms=int((max_age-age).total_seconds()*1000),
+                     observation_at=received.isoformat(), observation_ok=True)
+        if not (timedelta(0) <= age <= max_age):
+            refused("observation_age")
+        try:
+            req_ids, bill_ids = json.loads(rec["requestIds"]), json.loads(rec["billedIds"])
+        except (ValueError, TypeError, KeyError):
+            refused("reconciliation_malformed")
+        if not (isinstance(req_ids, list) and isinstance(bill_ids, list)
+                and all(type(x) is str and UUID_RE.fullmatch(x) for x in req_ids + bill_ids)):
+            refused("reconciliation_malformed")
+        unmatched = [x for x in set(req_ids) | set(bill_ids)
+                     if (self._get("reqbind:" + x) or {}).get("item") is None]
+        facts.update(requests=len(set(req_ids)), bills=len(set(bill_ids)),
+                     unmatched_requests=len(set(unmatched) & set(req_ids)), unmatched_bills=len(set(unmatched) & set(bill_ids)),
+                     read_status=rec.get("readStatus") if rec.get("readStatus") in ("read", "unread", "key_unverified") else "invalid")
+        if rec.get("readStatus") != "read":
+            refused("reconciliation_unread")
+        if rec.get("accountFp") != self.account or rec.get("env") != self.env:
+            refused("reconciliation_scope_mismatch")
+        if rec.get("windowStart") != acct.get("baselineAt"):
+            refused("reconciliation_baseline_mismatch")
+        window_end = _utc(rec["windowEnd"])
+        facts["window_age_ms"] = int((now-window_end).total_seconds()*1000)
+        if window_end > received:
+            refused("reconciliation_window_after_observation")
+        if now - window_end > max_age:
+            refused("reconciliation_window_age")
+        if unmatched:
+            refused("reconciliation_unmatched")
+        if _n(acct.get("unmatchedNano", "0")) != 0:
+            refused("unmatched_amount")
+        conflicts = self._open_conflicts()
+        if conflicts:
+            facts["conflicts"] = len(conflicts)
+            refused("open_conflicts")
+        anomalies = [r for r in self._rows("billanomaly:") if r.get("resolved") is not True]
+        if anomalies:
+            facts["anomalies"] = len(anomalies)
+            refused("open_bill_anomalies")
+        if first and (req_ids or bill_ids):
+            refused("first_activation_activity")
+        if first and obs.get("balanceNano") != acct.get("baselineNano"):
+            refused("first_activation_balance_changed")
+        if first and self._rows("item:"):
+            refused("first_activation_items_present")
+        if max_age == timedelta(minutes=2):
+            _diag("activation_evidence", predicate="latest_reconciliation_valid", outcome="valid", **facts,
+                  conflicts=0, anomalies=0)
+        return obs
+
+    def _idle(self, acct):
+        if self._fence(acct) is not None or acct.get("admissionStopped") is not True \
+                or acct.get("dispatchStopped") is not True:
+            return False
+        if any(a.get("state") == "active" for a in self._rows("approval:")):
+            return False
+        if any(a["state"] in (CREATED, SENDING) for a in self._rows("attempt:")):
+            return False
+        for it in self._rows("item:"):
+            if it["state"] != FINAL and it.get("sent") is True:
+                return False
+        return True
+
+    def activation_challenge(self, caller, token, *, operation_id, purpose):
+        acct = self._begin()
+        args = dict(purpose=purpose)
+        if (r := self._op_replay(operation_id, "activation_challenge", args)) is not None:
+            return r["result"]
+        act = self._activation(acct)
+        uti = self._owner(caller, token, *self._owner_terms(acct, "activation_challenge", args))
+        if purpose not in ("activate", "reverify", "replace"):
+            raise LedgerRefused("invalid_request")
+        if acct.get("baselineSet") is not True or acct.get("freezeId"):
+            raise LedgerRefused("not_ready")
+        if purpose == "activate" and act is not None:
+            raise LedgerRefused("activation_exists")
+        if purpose == "reverify" and (act is None or act.get("state") != "active"):
+            raise LedgerRefused("activation_missing")
+        if purpose == "replace" and (act is None or act.get("state") != "revoked" or not self._idle(acct)):
+            raise LedgerRefused("not_idle")
+        cid = uuid.uuid4().hex
+        nonce = secrets.token_hex(16)
+        result = {"challengeId": cid, "nonce": nonce,
+                  "expiresAt": _iso(self.clock() + timedelta(minutes=15))}
+        ops = uti + [self._new("challenge:" + cid, purpose=purpose, nonce=nonce, state="open",
+                               baselineId=acct.get("baselineAt") or "", activationId=(act or {}).get("RowKey", ""),
+                               stopVersion=int(acct.get("stopVersion", 0)), expiresAt=result["expiresAt"],
+                               epoch=int(acct.get("collectorEpoch", 0))),
+                     self._audit("activationChallenge", caller, challenge=cid, purpose=purpose, uti=token.uti)]
+        prior = self._get("challenge:" + (acct.get("challengeId") or "")) if acct.get("challengeId") else None
+        if prior is not None and prior.get("state") == "open":
+            ops.append(self._upd(prior, state="superseded"))
+        self._finish(acct, ops + self._op_new(operation_id, "activation_challenge", args, result), challengeId=cid)
+        return result
+
+    def _open_challenge(self, acct, challenge_id, nonce=None):
+        ch = self._get("challenge:" + challenge_id) if type(challenge_id) is str and challenge_id else None
+        if ch is None or ch.get("state") != "open" or acct.get("challengeId") != challenge_id:
+            _diag("activation_check", challenge_id=challenge_id, predicate="challenge_missing_or_superseded", outcome="refused", retryable=False)
+            raise LedgerRefused("challenge_stale")
+        remaining = _utc(ch["expiresAt"]) - self.clock()
+        if remaining <= timedelta(0) or (nonce is not None and ch["nonce"] != nonce):
+            _diag("activation_check", challenge_id=challenge_id, predicate="challenge_stale",
+                  remaining_ms=int(remaining.total_seconds()*1000), outcome="refused", retryable=False)
+            raise LedgerRefused("challenge_stale")
+        _diag("activation_check", challenge_id=challenge_id, predicate="challenge_open",
+              remaining_ms=int(remaining.total_seconds()*1000), outcome="valid")
+        if ch["purpose"] == "reverify" and int(ch["stopVersion"]) != int(acct.get("stopVersion", 0)):
+            _diag("activation_check", challenge_id=challenge_id, predicate="stop_version_changed", outcome="refused", retryable=False)
+            raise LedgerRefused("challenge_stale")      # a Stop invalidates a re-verification
+        if int(ch.get("epoch", -1)) != int(acct.get("collectorEpoch", 0)):
+            _diag("activation_check", challenge_id=challenge_id, predicate="collector_epoch_changed", outcome="refused", retryable=False)
+            raise LedgerRefused("challenge_stale")      # v3 build H3: an epoch roll voids the challenge
+        return ch
+
+    def _attest(self, caller, role, challenge_id, nonce, which, payload):
+        self._role(caller, role)
+        acct = self._begin()
+        self._open_challenge(acct, challenge_id, nonce)
+        key = f"att:{challenge_id}:{which}"
+        digest = request_digest(which, payload)
+        prior = self._get(key)
+        if prior is not None:
+            if prior["digest"] == digest and prior["callerOid"] == caller.oid:
+                return None
+            raise LedgerRefused("attestation_exists")
+        self._finish(acct, [self._new(key, digest=digest, payload=_canon_json(payload), callerOid=caller.oid,
+                                      at=_iso(self.clock())),
+                            self._audit("attest", caller, challenge=challenge_id, which=which)])
+        return None
+
+    def attest_render(self, caller, *, challenge_id, nonce, key_id_fp, vault_version, deployment):
+        if not (type(key_id_fp) is str and SHA256_RE.fullmatch(key_id_fp) and type(vault_version) is str
+                and vault_version and isinstance(deployment, dict)
+                and set(deployment) == {"imageDigest", "revision", "clientId"}):
+            raise LedgerRefused("invalid_request")
+        return self._attest(caller, ROLE_DISPATCH["long-video"], challenge_id, nonce, "render",
+                            {"keyIdFp": key_id_fp, "vaultVersion": vault_version, "deployment": deployment})
+
+    def attest_key_policy(self, caller, *, challenge_id, nonce, found, key_list_digest, obs_gen, team_fp=None,
+                          key_id_fp=None, effective=None):
+        if type(found) is not bool or not (type(key_list_digest) is str and SHA256_RE.fullmatch(key_list_digest)):
+            raise LedgerRefused("invalid_request")
+        epoch, obs_d, rec_d = self._evidence_identity(self.account_row(), obs_gen)
+        return self._attest(caller, ROLE_COLLECT, challenge_id, nonce, "policy",
+                            {"found": found, "teamFp": team_fp, "keyIdFp": key_id_fp, "effective": effective,
+                             "keyListDigest": key_list_digest, "obsGen": obs_gen, "epoch": epoch,
+                             "obsDigest": obs_d, "reconDigest": rec_d})
+
+    def _evidence_identity(self, acct, obs_gen):
+        """v3 build H3: (collector epoch, content digest of that generation's observation row,
+        content digest of its reconciliation row). Bound into the policy attestation, hence into the
+        evidence digest the owner confirms; rechecked at activation and Resume."""
+        epoch = int(acct.get("collectorEpoch", 0))
+        if type(obs_gen) is not int or obs_gen <= 0:
+            raise LedgerRefused("evidence_incomplete")
+        obs = self._get(f"ev:obs:e{epoch:010d}-g{obs_gen:012d}")
+        rec = self._get(f"ev:recon:r-{epoch}-g{obs_gen}")
+        if obs is None or rec is None:
+            raise LedgerRefused("evidence_incomplete")
+        return epoch, self._canon("obs", obs), self._canon("recon", rec)
+
+    def _same_evidence(self, acct, pp):
+        if self._evidence_identity(acct, pp["obsGen"]) != (pp.get("epoch"), pp.get("obsDigest"), pp.get("reconDigest")):
+            _diag("activation_check", predicate="attested_evidence_digest_changed", generation=pp["obsGen"], outcome="refused", retryable=False)
+            raise LedgerRefused("evidence_changed")
+
+    def _attestations(self, challenge_id):
+        r, p = self._get(f"att:{challenge_id}:render"), self._get(f"att:{challenge_id}:policy")
+        if r is None or p is None:
+            raise LedgerRefused("activation_invalid")
+        return r, json.loads(r["payload"]), p, json.loads(p["payload"])
+
+    FAL_POLICY_FIELDS = {"mode", "permissions", "expiresAt"}
+    DASHBOARD_FIELDS = {"endpoints", "ipAllowlist", "evidenceSha256", "teamFp", "keyIdFp"}
+
+    def _policy_ok(self, rp, pp, scope, dashboard):
+        """Rev 5 split check (owner decision 12-18 after Fal ticket #95576: no API reports a key's
+        model limits or IP allowlist). From Fal, via the collector's attestation: the key is in this
+        team, Custom mode, exactly the approved permissions, expiry in range. From the owner, inside
+        the confirmed activation: the dashboard's model limits and IP allowlist, bound to the
+        screenshot's sha256; both must equal the approved render policy exactly."""
+        if pp["found"] is not True or pp["teamFp"] != self.account or pp["keyIdFp"] != rp["keyIdFp"]:
+            return "key_not_in_team"
+        eff, ar = pp["effective"], scope["approvedRender"]
+        if not isinstance(eff, dict) or set(eff) != self.FAL_POLICY_FIELDS or eff["mode"] != "custom":
+            return "policy_shape"
+        if not (isinstance(dashboard, dict) and set(dashboard) == self.DASHBOARD_FIELDS
+                and type(dashboard["evidenceSha256"]) is str and SHA256_RE.fullmatch(dashboard["evidenceSha256"])):
+            return "dashboard_shape"
+        # ChatGPT P11 H1: the dashboard evidence must name exactly the attested team and render key
+        if dashboard["teamFp"] != pp["teamFp"] or dashboard["teamFp"] != self.account \
+                or dashboard["keyIdFp"] != rp["keyIdFp"] or dashboard["keyIdFp"] != pp["keyIdFp"]:
+            return "dashboard_identity"
+        if eff["permissions"] != ar["permissions"] or dashboard["endpoints"] != ar["endpoints"] \
+                or dashboard["ipAllowlist"] != ar["egressIps"]:
+            return "policy_mismatch"
+        exp = _utc(eff["expiresAt"])
+        if exp - ACTIVATION_MARGIN <= self.clock() or exp > self.clock() + timedelta(days=ar["maxLifetimeDays"]):
+            return "expiry"
+        return None
+
+    def challenge_snapshot(self, acct, challenge_id):
+        r, rp, p, pp = self._attestations(challenge_id)
+        obs = self._get(f"ev:obs:e{int(acct.get('collectorEpoch', 0)):010d}-g{int(pp['obsGen'] or 0):012d}")
+        return {"renderDigest": r["digest"], "policyDigest": p["digest"], "obsGen": pp["obsGen"],
+                "balanceNano": (obs or {}).get("balanceNano"),
+                "evidenceDigest": request_digest("evidence", {"render": r["digest"], "policy": p["digest"],
+                                                              "obsGen": pp["obsGen"], "epoch": pp.get("epoch"),
+                                                              "obsDigest": pp.get("obsDigest"),
+                                                              "reconDigest": pp.get("reconDigest")})}
+
+    def record_activation(self, caller, token, *, operation_id, challenge_id, dashboard_endpoints=None,
+                          dashboard_ips=None, dashboard_evidence_sha256=None, dashboard_team_fp=None,
+                          dashboard_key_id_fp=None, replaces=None):
+        acct = self._begin()
+        dashboard = _dashboard(dict(dashboard_endpoints=dashboard_endpoints, dashboard_ips=dashboard_ips,
+                                    dashboard_evidence_sha256=dashboard_evidence_sha256,
+                                    dashboard_team_fp=dashboard_team_fp, dashboard_key_id_fp=dashboard_key_id_fp))
+        args = dict(challenge_id=challenge_id, dashboard=dashboard, replaces=replaces)
+        if (r := self._op_replay(operation_id, "record_activation", args)) is not None:
+            return r["result"]
+        uti = self._owner(caller, token, *self._owner_terms(acct, "record_activation", dict(
+            challenge_id=challenge_id, dashboard_endpoints=dashboard_endpoints, dashboard_ips=dashboard_ips,
+            dashboard_evidence_sha256=dashboard_evidence_sha256, dashboard_team_fp=dashboard_team_fp,
+            dashboard_key_id_fp=dashboard_key_id_fp, replaces=replaces)))
+        ch = self._open_challenge(acct, challenge_id)
+        _, rp, _, pp = self._attestations(challenge_id)
+        current = self._activation(acct)
+        if ch["purpose"] == "activate":
+            if current is not None or replaces is not None:
+                raise LedgerRefused("activation_exists")
+            first = True
+        elif ch["purpose"] == "replace":
+            if current is None or current.get("state") != "revoked" or replaces != current["RowKey"]:
+                raise LedgerRefused("activation_invalid")
+            if not self._idle(acct):
+                raise LedgerRefused("not_idle")
+            if rp["keyIdFp"] == current["keyIdFp"]:
+                raise LedgerRefused("activation_invalid")
+            first = False
+        else:
+            raise LedgerRefused("challenge_stale")
+        if ch["baselineId"] != acct.get("baselineAt"):
+            raise LedgerRefused("challenge_stale")
+        scope = self._scope()
+        bad = self._policy_ok(rp, pp, scope, dashboard)
+        if bad is not None:
+            _diag("activation_check", challenge_id=challenge_id, predicate=bad, outcome="refused", retryable=False)
+            raise LedgerRefused("activation_invalid")
+        self._same_evidence(acct, pp)
+        self._recon_evidence(acct, pp["obsGen"], first=first)
+        aid = "activation:" + uuid.uuid4().hex
+        result = {"activationId": aid}
+        ops = uti + [self._new(aid, state="active", keyIdFp=rp["keyIdFp"], vaultVersion=rp["vaultVersion"],
+                               deployment=_canon_json(rp["deployment"]), effective=_canon_json(pp["effective"]),
+                               dashboard=_canon_json(dashboard),
+                               expiresAt=pp["effective"]["expiresAt"], baselineId=acct.get("baselineAt"),
+                               replaces=replaces or ""),
+                     self._upd(ch, state="used"),
+                     self._audit("recordActivation", caller, activation=aid, uti=token.uti)]
+        self._finish(acct, ops + self._op_new(operation_id, "record_activation", args, result),
+                     activationId=aid[len("activation:"):], challengeId="")
+        return result
+
+    def revoke_activation(self, caller, token, *, operation_id, activation_id):
+        acct = self._begin()
+        args = dict(activation_id=activation_id)
+        if (r := self._op_replay(operation_id, "revoke_activation", args)) is not None:
+            return r["result"]
+        uti = self._owner(caller, token, *self._owner_terms(acct, "revoke_activation", args))
+        act = self._activation(acct)
+        if act is None or act["RowKey"] != "activation:" + str(activation_id) or act.get("state") != "active":
+            raise LedgerRefused("activation_missing")
+        if acct.get("admissionStopped") is not True or acct.get("dispatchStopped") is not True:
+            raise LedgerRefused("not_stopped")
+        if any(a["state"] in (CREATED, SENDING) for a in self._rows("attempt:")):
+            raise LedgerRefused("attempt_open")
+        self._finish(acct, uti + [self._upd(act, state="revoked"),
+                                  self._audit("revokeActivation", caller, activation=activation_id, uti=token.uti)]
+                     + self._op_new(operation_id, "revoke_activation", args, None))
+
+    def _resume_reverify(self, acct, challenge_id):
+        """§10.3: Resume needs a single-use re-verification bound to the activation and Stop version."""
+        act = self._activation(acct)
+        if act is None:
+            raise LedgerRefused("activation_missing")
+        if act.get("state") != "active":
+            raise LedgerRefused("activation_revoked")
+        if _utc(act["expiresAt"]) - ACTIVATION_MARGIN <= self.clock():
+            raise LedgerRefused("activation_expired")
+        ch = self._open_challenge(acct, challenge_id)
+        if ch["purpose"] != "reverify" or ch["activationId"] != act["RowKey"]:
+            raise LedgerRefused("challenge_stale")
+        _, rp, _, pp = self._attestations(challenge_id)
+        if (rp["keyIdFp"] != act["keyIdFp"] or rp["vaultVersion"] != act["vaultVersion"]
+                or _canon_json(rp["deployment"]) != act["deployment"] or pp["found"] is not True
+                or pp["keyIdFp"] != act["keyIdFp"] or _canon_json(pp["effective"]) != act["effective"]):
+            raise LedgerRefused("activation_mismatch")
+        self._same_evidence(acct, pp)
+        self._recon_evidence(acct, pp["obsGen"], first=False)
+        if self._capacity(self._state(acct)[0]) < self.reserve:
+            raise LedgerRefused("insufficient_capacity")
+        return [self._upd(ch, state="used")]
+
+    def read_challenge(self, caller, *, challenge_id):
+        self._role(caller, ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_API)
+        acct = self._begin()
+        ch = self._get("challenge:" + challenge_id) if type(challenge_id) is str and challenge_id else None
+        if ch is None:
+            raise LedgerRefused("not_found")
+        out = {"purpose": ch["purpose"], "state": ch["state"], "expiresAt": ch["expiresAt"]}
+        if caller.role != ROLE_API:
+            out["nonce"] = ch["nonce"]
+        r, p = self._get(f"att:{challenge_id}:render"), self._get(f"att:{challenge_id}:policy")
+        if r is not None:
+            out["renderDigest"] = r["digest"]
+            out["keyIdFp"] = json.loads(r["payload"])["keyIdFp"]
+        if p is not None:
+            out["policyDigest"] = p["digest"]
+        if caller.role == ROLE_API and r is not None and p is not None:
+            out["snapshot"] = self.challenge_snapshot(acct, challenge_id)
+        return out
+
+    def read_activation(self, caller):
+        self._role(caller, ROLE_API, ROLE_DISPATCH["long-video"], ROLE_SETTLE)
+        act = self._activation(self._begin())
+        if act is None:
+            return None
+        return {"activationId": act["RowKey"], "state": act["state"], "keyIdFp": act["keyIdFp"],
+                "vaultVersion": act["vaultVersion"], "deployment": json.loads(act["deployment"]),
+                "effective": json.loads(act["effective"]),
+                "dashboard": json.loads(act.get("dashboard") or "null"), "expiresAt": act["expiresAt"],
+                "baselineId": act["baselineId"]}
+
+    def read_freeze(self, caller):
+        self._role(caller, ROLE_COLLECT, ROLE_API)
+        acct = self._begin()
+        # The collector's window context: an active freeze (corroboration scans from team creation
+        # and from the freeze) or, after the baseline, the reconciliation window start.
+        scope = self._scope()
+        fr = self._get("freeze:" + acct["freezeId"]) if acct.get("freezeId") else None
+        if fr is None and acct.get("baselineSet") is not True:
+            return None
+        return {"freezeId": acct["freezeId"] if fr is not None else None,
+                "freezeAt": fr["freezeAt"] if fr is not None else None,
+                "epoch": int(fr["epoch"]) if fr is not None else None,
+                "scopeKey": fr["scopeKey"] if fr is not None else None,
+                "teamCreatedAt": scope["teamCreatedAt"] if scope is not None else None,
+                "baselineAt": acct.get("baselineAt") if acct.get("baselineSet") is True else None}
+
+    # ------------------------------------------------------------------ v3: shared gates and receipts
+    def _pilot_long(self, lane):
+        return self.pilot and lane == "long-video"
+
+    @staticmethod
+    def _fence(acct):
+        raw = acct.get("lvFence") or ""
+        return json.loads(raw) if raw else None
+
+    def _activation(self, acct):
+        aid = acct.get("activationId") or ""
+        return self._get("activation:" + aid) if aid else None
+
+    def _g2_g3(self, acct, *, key_id_fp=None, vault_version=None, deployment=None, bind=False):
+        """G2 (no freeze active) and G3 (baseline plus a current, unrevoked, unexpired activation).
+        With a credential binding (``mark_sending``), all three must equal the activation."""
+        if acct.get("freezeId"):
+            raise LedgerRefused("freeze_active")
+        if acct.get("baselineSet") is not True:
+            raise LedgerRefused("not_ready")
+        act = self._activation(acct)
+        if act is None:
+            raise LedgerRefused("activation_missing")
+        if act.get("state") != "active":
+            raise LedgerRefused("activation_revoked")
+        if _utc(act["expiresAt"]) - ACTIVATION_MARGIN <= self.clock():
+            raise LedgerRefused("activation_expired")
+        if bind or key_id_fp is not None or vault_version is not None or deployment is not None:
+            if (key_id_fp != act["keyIdFp"] or vault_version != act["vaultVersion"]
+                    or _canon_json(deployment) != act["deployment"]):
+                raise LedgerRefused("activation_mismatch")
+        return act
+
+    def _op_replay(self, operation_id, command, args):
+        """§7 receipts: the same operation and payload returns the stored result (no change); the
+        same operation with another payload is refused. None when the operation is new."""
+        if operation_id is None:
+            return None
+        if type(operation_id) is not str or not 0 < len(operation_id) <= 200:
+            raise LedgerRefused("invalid_request")
+        row = self._get("op:" + operation_id)
+        if row is None:
+            return None
+        if row["requestDigest"] != request_digest(command, args):
+            raise LedgerRefused("operation_conflict")
+        return {"result": json.loads(row["result"])}
+
+    def _op_new(self, operation_id, command, args, result):
+        if operation_id is None:
+            return []
+        return [self._new("op:" + operation_id, command=command, requestDigest=request_digest(command, args),
+                          result=_canon_json(result), committedAt=_iso(self.clock()))]
+
+    def read_op(self, caller, *, operation_id):
+        self._role(caller, ROLE_API)
+        row = self._get("op:" + operation_id) if type(operation_id) is str and operation_id else None
+        if row is None:
+            raise LedgerRefused("not_found")
+        return {"requestDigest": row["requestDigest"], "result": json.loads(row["result"]),
+                "committedAt": row["committedAt"]}
+
+    # ------------------------------------------------------------------ v3: shot chain (G5) and bind (§8)
+    def _attempts_of(self, item_key):
+        return [a for a in self._rows("attempt:") if a.get("item") == item_key]
+
+    def _predecessor(self, item):
+        """G5: item n > 0 may start only after item n-1 is final AND archived."""
+        idx = item_index(item["RowKey"])
+        if idx == 0:
+            return None
+        prev = self._get(f"item:{item['approval']}:{idx - 1:03d}")
+        failed = (prev is None or prev["state"] in (UNRESOLVED, RELEASED)
+                  or (lambda b: b is not None and not b.get("statusUrl"))(self._get("bind:" + prev["RowKey"]))
+                  or any(a["state"] in (UNKNOWN, BURNED) for a in self._attempts_of(prev["RowKey"])))
+        if failed:
+            raise LedgerRefused("predecessor_failed")          # the chain stops (owner cancel or reconcile)
+        if prev["state"] != FINAL or self._get("archive:" + prev["RowKey"]) is None:
+            raise LedgerRefused("predecessor_open")
+        return None
+
+    def _bind_receipt(self, item, att, request_id, status_url, response_url, ops):
+        """§8: a create-only bind receipt when this request ID binds uniquely to this item."""
+        key = item["RowKey"]
+        bound = self._get("reqbind:" + request_id)
+        bound_here = (bound is not None and bound.get("item") == key) or any(
+            op[0] == "create" and op[1]["RowKey"] == "reqbind:" + request_id and op[1].get("item") == key
+            for op in ops)
+        latest = dict(item)
+        for op in ops:
+            if op[0] == "update" and op[1].get("RowKey") == key:
+                latest = op[1]
+        if not bound_here or latest.get("conflict") is True or json.loads(latest.get("requests", "[]")) != [request_id]:
+            return []                                         # recorded, not bound (bindStatus: rejected)
+        if self._get("bind:" + key) is not None:
+            return []
+        canon = canonical_locators(item["endpoint"], request_id)
+        ok = canon is not None and status_url == canon[0] and response_url == canon[1]
+        bind_id = sha256(f"{key}|{att['RowKey']}|{request_id}".encode()).hexdigest()
+        approval = self._must("approval:" + item["approval"], "approval_missing")
+        return [self._new("bind:" + key, bindId=bind_id, approvalId=item["approval"], item=key,
+                          payloadDigest=item["digest"], attemptId=att["RowKey"], requestId=request_id,
+                          endpoint=item["endpoint"], statusUrl=canon[0] if ok else "",
+                          responseUrl=canon[1] if ok else "", acceptedAt=_iso(self.clock()),
+                          project=approval.get("project", "")),
+                self._new("bindid:" + bind_id, item=key)]
+
+    def bind_status(self, att):
+        """§6: none | rejected | bound_no_locator | adoptable, for an attempt row."""
+        if att.get("state") != SUBMITTED or not att.get("requestId"):
+            return "none"
+        bind = self._get("bind:" + att["item"])
+        if bind is None or bind.get("attemptId") != att["RowKey"]:
+            return "rejected"
+        return "adoptable" if bind.get("statusUrl") else "bound_no_locator"
+
+    def read_bind(self, caller, *, item_key):
+        self._role(caller, ROLE_ADOPT_LONG, ROLE_SETTLE, ROLE_API)
+        row = self._get("bind:" + item_key) if type(item_key) is str else None
+        if row is None or (caller.role == ROLE_ADOPT_LONG and not item_key.startswith("item:")):
+            raise LedgerRefused("not_found")
+        out = {k: row[k] for k in ("bindId", "approvalId", "item", "payloadDigest", "attemptId", "requestId",
+                                   "endpoint", "acceptedAt")}
+        out["statusUrl"] = row["statusUrl"] or None
+        out["responseUrl"] = row["responseUrl"] or None
+        return out
+
+    # ------------------------------------------------------------------ v3: archive receipt (§9.2)
+    def _complete_ops(self, approval_id, *, final_now=None, archived_now=None):
+        """Approval -> complete once every item is final and archived (whichever comes second)."""
+        approval = self._get("approval:" + approval_id)
+        if approval is None or approval.get("state") != "active":
+            return []
+        for it in self._rows(f"item:{approval_id}:"):
+            final = it["state"] == FINAL or it["RowKey"] == final_now
+            archived = it["RowKey"] == archived_now or self._get("archive:" + it["RowKey"]) is not None
+            if not (final and archived):
+                return []
+        return [self._upd(approval, state="complete", closedAt=_iso(self.clock()))]
+
+    def record_archive(self, caller, *, bind_id, blob_key, blob_etag, size_bytes, sha256_hex):
+        """AdoptLong's only write. No money, dispatch or approval rights."""
+        self._role(caller, ROLE_ADOPT_LONG)
+        acct = self._begin()
+        if not (type(bind_id) is str and SHA256_RE.fullmatch(bind_id)):
+            raise LedgerRefused("invalid_request")
+        if not (type(size_bytes) is int and 0 < size_bytes <= 2**40 and type(sha256_hex) is str
+                and SHA256_RE.fullmatch(sha256_hex) and type(blob_etag) is str and 0 < len(blob_etag) <= 200
+                and type(blob_key) is str):
+            raise LedgerRefused("invalid_request")
+        idx = self._get("bindid:" + bind_id)
+        bind = self._get("bind:" + idx["item"]) if idx is not None else None
+        if bind is None or bind.get("bindId") != bind_id:
+            raise LedgerRefused("bind_missing")
+        if not bind.get("statusUrl"):
+            raise LedgerRefused("bind_not_adoptable")
+        key = bind["item"]
+        if blob_key != archive_path(bind["project"], bind["approvalId"], item_index(key) + 1, bind_id):
+            raise LedgerRefused("archive_path_invalid")
+        payload = {"bindId": bind_id, "blobKey": blob_key, "blobEtag": blob_etag, "sizeBytes": size_bytes,
+                   "sha256": sha256_hex}
+        prior = self._get("archive:" + key)
+        if prior is not None:
+            if all(prior.get(k) == v for k, v in payload.items()):
+                return {"archived": True}
+            raise LedgerRefused("archive_exists")
+        ops = [self._new("archive:" + key, item=key, committedAt=_iso(self.clock()), **payload),
+               self._audit("recordArchive", caller, item=key)]
+        ops += self._complete_ops(bind["approvalId"], archived_now=key)
+        self._finish(acct, ops)
+        return {"archived": True}
+
+    def read_archive(self, caller, *, item_key):
+        self._role(caller, ROLE_ADOPT_LONG, ROLE_SETTLE, ROLE_API)
+        row = self._get("archive:" + item_key) if type(item_key) is str else None
+        if row is None:
+            raise LedgerRefused("not_found")
+        return {k: row[k] for k in ("item", "bindId", "blobKey", "blobEtag", "sizeBytes", "sha256", "committedAt")}
+
+    # ------------------------------------------------------------------ v3: provider-terminal (B1), finality, fence release
+    def record_provider_terminal(self, caller, *, attempt_key, request_id, status, evidence_key):
+        """B1: Fal's documented request list proves a sent attempt ended. The evidence row must be
+        for this account, environment and approved endpoint, have a non-empty ended_at and a numeric
+        status_code. The request ID must be the attempt's uniquely bound ID, or (for an attempt
+        whose ID was never learned) the one ID joined to its tag by tagged-billing evidence.
+        Missing, conflicting or ambiguous evidence changes nothing: the fence holds."""
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        att = self._must(attempt_key, "attempt_missing")
+        if att["state"] not in (SUBMITTED, UNKNOWN, BURNED):
+            raise LedgerRefused("evidence_missing")
+        item = self._must(att["item"], "item_missing")
+        ev = self._get("ev:reqterm:" + evidence_key) if type(evidence_key) is str else None
+        if (ev is None or ev.get("request_id") != request_id or ev.get("endpoint_id") != item["endpoint"]
+                or ev.get("accountFp") != self.account or ev.get("env") != self.env
+                or ev.get("readComplete") is not True or not ev.get("ended_at")
+                or type(ev.get("status_code")) is not int):
+            raise LedgerRefused("evidence_missing")
+        ended = _utc(ev["ended_at"]) if isinstance(ev.get("ended_at"), str) else None
+        if ended is None or not att.get("sendingAt") or ended < _utc(att["sendingAt"]) - FUTURE_SKEW \
+                or ended > self.clock() + FUTURE_SKEW:
+            raise LedgerRefused("evidence_missing")      # v3 build H1: it must end after this send
+        ok = 200 <= ev["status_code"] < 300
+        if status != ("COMPLETED" if ok else "FAILED"):
+            raise LedgerRefused("evidence_conflict")
+        bound = self._get("reqbind:" + request_id)
+        if att.get("requestId"):
+            if att["requestId"] != request_id or bound is None or bound.get("item") != item["RowKey"]:
+                raise LedgerRefused("evidence_conflict")
+        else:
+            if self._tagged_ids(att, item) != [request_id] or (bound is not None and bound.get("item") != item["RowKey"]):
+                raise LedgerRefused("evidence_conflict")
+        value = _canon_json({"requestId": request_id, "statusCode": ev["status_code"], "endedAt": ev["ended_at"],
+                             "evidenceKey": evidence_key})
+        if att.get("providerTerminal"):
+            if att["providerTerminal"] == value:
+                return None
+            raise LedgerRefused("evidence_conflict")
+        self._finish(acct, [self._upd(att, providerTerminal=value, providerTerminalAt=_iso(self.clock())),
+                            self._audit("recordProviderTerminal", caller, attempt=attempt_key, request=request_id)])
+        return None
+
+    def pending_terminal_work(self, caller):
+        """v3 settlement discovery, read-only: every sent attempt without provider-terminal evidence
+        for which the collector has published a matching request-list row (bound ID, or the one ID
+        its tag joins to), and every item ready to finalize. Restart-safe: durable rows only."""
+        self._role(caller, ROLE_SETTLE)
+        terminal, finalize = [], []
+        for att in self._rows("attempt:"):
+            if att["state"] not in (SUBMITTED, UNKNOWN, BURNED) or att.get("providerTerminal"):
+                continue
+            item = self._get(att["item"])
+            if item is None:
+                continue
+            if att.get("requestId"):
+                rid = att["requestId"]
+            else:
+                ids = self._tagged_ids(att, item) if att.get("sendingAt") else []
+                if len(ids) != 1:
+                    continue                                        # absent or ambiguous: the fence holds
+                rid = ids[0]
+            ev = self._get("ev:reqterm:t-" + rid)
+            if ev is not None and ev.get("ended_at") and type(ev.get("status_code")) is int:
+                terminal.append({"attemptKey": att["RowKey"], "requestId": rid, "evidenceKey": "t-" + rid,
+                                 "status": "COMPLETED" if 200 <= ev["status_code"] < 300 else "FAILED"})
+        for item in self._rows("item:"):
+            att = self._get(item.get("activeAttempt") or "")
+            if (item["state"] == ADMITTED and item.get("sent") is True and att is not None
+                    and att["state"] == SUBMITTED and att.get("providerTerminal")):
+                finalize.append(item["RowKey"])
+        return {"terminal": terminal, "finalize": sorted(finalize)}
+
+    def finalize_item(self, caller, *, item_key):
+        """Settle: a sent item whose one bound request is provider-terminal becomes final (success,
+        with billing evidence) or unresolved (failure). Closing posts the item's obligation."""
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        item = self._must(item_key, "item_missing")
+        if item["state"] != ADMITTED or item.get("sent") is not True or item.get("conflict") is True:
+            raise LedgerRefused("not_finalizable")
+        att = self._get(item.get("activeAttempt") or "")
+        if att is None or att["state"] != SUBMITTED:
+            raise LedgerRefused("not_finalizable")
+        pt = json.loads(att.get("providerTerminal") or "null")
+        if pt is None:
+            raise LedgerRefused("evidence_missing")
+        if json.loads(item.get("requests", "[]")) != [pt["requestId"]]:
+            raise LedgerRefused("not_finalizable")
+        success = 200 <= int(pt["statusCode"]) < 300
+        if success:
+            debits, _ = self._debits(item)
+            if debits.get(pt["requestId"], 0) <= 0:
+                raise LedgerRefused("billing_missing")
+        state = FINAL if success else UNRESOLVED
+        ops, changes = self._settle_item(acct, item, [], {"state": state}, close=True)
+        if success:
+            ops += self._complete_ops(item["approval"], final_now=item_key)
+        ops.append(self._audit("finalizeItem", caller, item=item_key, state=state))
+        self._finish(acct, ops, **changes)
+        return {"state": state}
+
+    def release_fence(self, caller):
+        """§9.1 (rev 3): only when the fencing approval is closed to new sends AND every earlier
+        authorization is drained (no created/sending attempt; every sent attempt provider-terminal).
+        There is no override."""
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        fence = self._fence(acct)
+        if fence is None:
+            return {"released": False}
+        approval = self._must("approval:" + fence["approvalId"], "approval_missing")
+        if approval.get("state") not in APPROVAL_CLOSED:
+            raise LedgerRefused("fence_not_releasable")
+        attempts = [a for a in self._rows("attempt:") if a.get("approval") == fence["approvalId"]]
+        for att in attempts:
+            if att["state"] in (CREATED, SENDING):
+                raise LedgerRefused("fence_not_releasable")
+            if att["state"] in SENT_STATES and not att.get("providerTerminal"):
+                raise LedgerRefused("fence_not_releasable")
+        if not self._drained(fence["approvalId"], attempts):
+            raise LedgerRefused("fence_not_releasable")
+        if not self._clean_tick_after(approval, attempts):
+            raise LedgerRefused("fence_not_releasable")
+        self._finish(acct, [self._audit("releaseFence", caller, approval=fence["approvalId"])], lvFence="")
+        return {"released": True}
+
+    def _drained(self, approval_id, attempts):
+        """v3 build H1: rechecked inside the release transaction. Every request ID the ledger links
+        to this approval's items - recorded on the item, bound in ``reqbind``, or joined to a sent
+        attempt's tag by tagged billing - must be the one ID a provider-terminal record proves for
+        that item. Any conflict, ambiguity or unproven ID holds the fence."""
+        tags = self._evidence("tag")
+        proven = {}
+        for a in attempts:
+            if a.get("providerTerminal"):
+                proven.setdefault(a["item"], set()).add(json.loads(a["providerTerminal"])["requestId"])
+        binds = self._rows("reqbind:")
+        for item in self._rows("item:"):
+            if item.get("approval") != approval_id:
+                continue
+            if item.get("conflict") is True:
+                return False
+            if any(self._get("tagamb:" + a["tagToken"]) is not None
+                   for a in attempts if a["item"] == item["RowKey"] and a.get("tagToken")):
+                return False                              # re-review 3 H1: a recorded tag ambiguity holds
+            linked = set(json.loads(item.get("requests") or "[]"))
+            linked |= {b["RowKey"][len("reqbind:"):] for b in binds if b.get("item") == item["RowKey"]}
+            for a in attempts:
+                if a["item"] == item["RowKey"] and a["state"] in SENT_STATES and a.get("sendingAt"):
+                    linked |= self._tag_linked(a, tags)
+            have = proven.get(item["RowKey"], set())
+            if len(have) > 1 or not linked <= have:
+                return False
+        return True
+
+    def _clean_tick_after(self, approval, attempts):
+        """Re-review 4/5, the general close for H1: whatever the collector saw must have reached the
+        writer before the fence opens. Release needs the tick row of the LATEST collector run: the
+        active writer-issued claim, the current epoch and the latest observation generation (each
+        run takes a new claim before anything else, so a newer run that has not finished, failed or
+        was rejected holds the fence). That tick must have read the tagged feed successfully, over a
+        window that starts before the approval's first send and ENDS (the actual read time) after
+        the approval closed and after every provider-terminal record; it must also have committed
+        after both. A refused or faulted batch halts the collector before its tick row."""
+        if not approval.get("closedAt"):
+            return False
+        acct = self.account_row()
+        epoch, gen = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
+        t = self._get(f"ev:tick:d-{epoch}-g{gen}")
+        if (t is None or t.get("claim") != str(acct.get("collectorClaim", "0")) or t.get("tagsRead") is not True
+                or t.get("accountFp") != self.account or t.get("env") != self.env or not t.get("committedAt")):
+            return False
+        after = max(_utc(m) for m in [approval["closedAt"]] + [a.get("providerTerminalAt") for a in attempts] if m)
+        end, committed = _utc(t["tagWindowEnd"]), _utc(t["committedAt"])
+        if not (end > after and committed > after and end <= committed + FUTURE_SKEW):
+            return False
+        sends = [_utc(a["sendingAt"]) for a in attempts if a.get("sendingAt")]
+        return not sends or _utc(t["tagWindowStart"]) <= min(sends) - timedelta(minutes=1)
+
+    def read_fence(self, caller):
+        # the adopter reads it to find the one active long-video approval (no other use)
+        self._role(caller, ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"], ROLE_ADOPT_LONG)
+        fence = self._fence(self._begin())
+        if fence is None:
+            return None
+        outstanding = sorted({a["item"] for a in self._rows("attempt:")
+                              if a.get("approval") == fence["approvalId"]
+                              and (a["state"] in (CREATED, SENDING)
+                                   or (a["state"] in SENT_STATES and not a.get("providerTerminal")))})
+        return {"approvalId": fence["approvalId"], "since": fence["since"], "outstanding": outstanding}
+
+    def _tag_linked(self, att, rows):
+        """Every request ID any tag row (complete or not, any endpoint) ties to this attempt's token on
+        or after its send: for holding the fence only, never for proving or joining an ID."""
+        floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
+        # re-review 2 H1: an incomplete (ambiguous) row blocks whatever timestamp it carries; the
+        # timestamp of a disagreeing row is itself ambiguous and must not decide
+        return {r["request_id"] for r in rows
+                if r.get("token") == att.get("tagToken") and r.get("accountFp") == self.account
+                and r.get("env") == self.env
+                and (r.get("readComplete") is not True or _utc(r["timestamp"]) >= floor)}
+
+    def _tagged_ids(self, att, item, rows=None):
+        floor = _utc(att["sendingAt"]) - timedelta(minutes=1)
+        rows = self._evidence("tag") if rows is None else rows
+        return [r["request_id"] for r in rows
+                if r.get("token") == att["tagToken"] and r.get("accountFp") == self.account
+                and r.get("env") == self.env and r.get("endpoint_id") == item["endpoint"]
+                and r.get("readComplete") is True and _utc(r["timestamp"]) >= floor]
+
+    def reconcile_job(self, caller, token, *, approval_id, amounts, operation_id=None):
+        """P10: owner closes a finished job. Every sent item posts its full obligation; dashboard
+        ``amounts`` ({request_id: nano}) are recorded for the audit only. Idempotent per job."""
+        acct = self._begin()
+        args = dict(approval_id=approval_id, amounts={k: str(v) for k, v in sorted(amounts.items())})
+        if (r := self._op_replay(operation_id, "reconcile_job", args)) is not None:
+            return r["result"]
+        approval = self._must("approval:" + approval_id, "approval_missing")
+        values = {"amounts": {k: str(v) for k, v in sorted(amounts.items())}}
+        uti = self._owner(caller, token, "reconcileJob", ["approval:" + approval_id], values)
+        if approval["state"] == "reconciled":
+            return {"state": "reconciled"}
+        items = sorted((r for r in self._rows("item:") if r["approval"] == approval_id), key=lambda r: r["RowKey"])
+        attempts = [a for a in self._rows("attempt:") if a["approval"] == approval_id]
+        if [a for a in attempts if a["state"] in (CREATED, SENDING)]:
+            raise LedgerRefused("job_still_running")
+        ops = uti + [self._upd(approval, state="reconciled", closedAt=_iso(self.clock()))]
+        working = dict(acct)
+        for item in items:
+            if item["state"] in CLOSED + (RELEASED,):
+                continue
+            if item.get("sent") is not True:
+                hold = _n(item["holdNano"])
+                ops.append(self._upd(item, state=RELEASED, holdNano="0"))
+                working["exposureNano"] = str(_n(working["exposureNano"]) - hold)
+                continue
+            state = FINAL if json.loads(item.get("requests", "[]")) and item.get("conflict") is not True \
+                else UNRESOLVED
+            ops, changes = self._settle_item(working, item, ops, {"state": state}, close=True)
+            working.update(changes)
+        ops.append(self._audit("reconcileJob", caller, approval=approval_id, uti=token.uti, amounts=values))
+        account_changes = {k: working[k] for k in ("postedNano", "exposureNano") if working[k] != acct[k]}
+        if working.get("safetyEvent") is True:
+            account_changes.update(admissionStopped=True, dispatchStopped=True, safetyEvent=True)
+        result = {"postedNano": int(working["postedNano"]), "exposureNano": int(working["exposureNano"])}
+        ops += self._op_new(operation_id, "reconcile_job", args, result)
+        self._finish(acct, ops, **account_changes)
+        return result
+
+    # ------------------------------------------------------------------ sweep (§7.1)
+    def sweep(self, caller, *, item_key):
+        self._role(caller, ROLE_SETTLE)
+        acct = self._begin()
+        item = self._must(item_key, "item_missing")
+        approval = self._must("approval:" + item["approval"], "approval_missing")
+        if item["state"] not in (ADMITTED, PAUSED_PRICE) or item.get("sent") is True:
+            raise LedgerRefused("not_sweepable")
+        if any(a["state"] != ABORTED for a in self._rows("attempt:") if a["item"] == item_key):
+            raise LedgerRefused("not_sweepable")
+        if approval["state"] != "cancelled" and _utc(approval["cutoff"]) > self.clock():
+            raise LedgerRefused("not_sweepable")
+        hold = _n(item["holdNano"])
+        self._finish(acct, [self._upd(item, state=RELEASED, holdNano="0"),
+                            self._audit("sweep", caller, item=item_key, released=hold)],
+                     exposureNano=str(_n(acct["exposureNano"]) - hold))
+        return {"releasedNano": hold}
+
+
+def _capacity_view(ledger):
+    """Read-only account summary for the writer service's /v1/read/account (no command, no write)."""
+    acct = ledger.account_row()
+    cur, _ = ledger._state(acct)
+    return {
+        "capacityNano": str(ledger._capacity(cur)), "baselineSet": cur.get("baselineSet") is True,
+        "ready": ledger._ready(cur), "postedNano": cur["postedNano"], "exposureNano": cur["exposureNano"],
+        "unmatchedNano": cur.get("unmatchedNano", "0"), "reserveNano": str(ledger.reserve),
+        "admissionStopped": cur.get("admissionStopped") is True,
+        "dispatchStopped": cur.get("dispatchStopped") is True,
+        "stopVersion": int(cur.get("stopVersion", 0)), "collectorEpoch": int(cur.get("collectorEpoch", 0)),
+        # step-2d review: narrow receipt fields for owner commands' read-back
+        "cutover": ({"inventoryDigest": cutover.get("inventory"), "legacyExposureNano": cutover.get("legacyExposureNano")}
+                    if (cutover := ledger._get("cutover")) is not None else None),
+        "openBillAnomalies": len([r for r in ledger._rows("billanomaly:") if r.get("resolved") is not True]),
+        "openConflicts": len(ledger._open_conflicts()),
+    }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
-  stopNotice, type QuoteCancellation } from './longVideoDraft.mjs'
+  stopNotice, approveRefusal, type LedgerPreview, type QuoteCancellation } from './longVideoDraft.mjs'
 import { VideoApiError } from './secureJourney.mjs'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
@@ -29,6 +29,37 @@ function previewProblem(cause: unknown) {
   return 'Could not verify an estimate. No render was submitted.'
 }
 
+// 12-21: the ledger's own reason, in plain words. Unknown codes fall back to the general message.
+const LEDGER_REASONS: Record<string, string> = {
+  account_missing: 'The capacity ledger has not been set up yet, so it cannot show the hold. Nothing was approved.',
+  invalid_request: 'The ledger could not read this quote’s plan. Nothing was approved.',
+  shot_prompt_exceeds_profile: 'A shot prompt is longer than the ledger allows for this model. Shorten it and request a fresh quote. Nothing was approved.',
+  quote_binding_invalid: 'This quote no longer matches what was stored. Request a fresh quote. Nothing was approved.',
+  invalid_quote_id: 'This quote ID was not accepted. Request a fresh quote. Nothing was approved.',
+  quote_policy_or_snapshot_changed: 'The quote limits changed since this quote was made. Request a fresh quote. Nothing was approved.',
+  price_unavailable: 'The ledger has no current Fal price yet, so it cannot show the hold. Prices arrive from the collector’s regular price check. Nothing was approved.',
+  price_invalid: 'The ledger’s Fal price did not pass its checks, so it cannot show the hold. Nothing was approved.',
+  shape_not_allowed: 'One of these shot lengths is not enabled in the ledger. Nothing was approved.',
+  lane_disabled: 'Long-video rendering is not enabled in the ledger. Nothing was approved.',
+  lane_fenced: 'The ledger is holding all new work until Fal’s records catch up. Nothing was approved; try again later.',
+  lane_busy: 'The ledger is busy with another plan. Nothing was approved; try again later.',
+  cutoff_passed: 'The approval window for this quote has passed. Request a fresh quote.',
+  quote_expired: 'This quote has expired. Request a fresh quote.',
+  confirm_mismatch: 'What you approved no longer matches the ledger’s preview. Review the hold again.',
+  approval_exists: 'An approval record already exists for this quote (it may be approved or stopped). Check its status before doing anything else.',
+  insufficient_capacity: 'The Fal balance cannot cover this plan’s maximum charge. Nothing was approved.',
+  admission_stopped: 'The ledger is not accepting new approvals right now. Nothing was approved.',
+  freeze_active: 'The ledger is frozen for a balance check. Nothing was approved; try again later.',
+  owner_required: 'Owner sign-in for the ledger was not accepted. Nothing was approved.',
+  owner_token_stale: 'Your owner sign-in has expired. Approve again to sign in.',
+  owner_token_used: 'That owner sign-in was already used. Approve again to sign in.',
+}
+
+function ledgerProblem(cause: unknown, fallback: string) {
+  const code = cause instanceof VideoApiError ? cause.code : undefined
+  return (code && LEDGER_REASONS[code]) || fallback
+}
+
 function downloadProblem(cause: unknown) {
   if (cause instanceof VideoApiError) {
     switch (cause.status) {
@@ -49,6 +80,11 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     mint: (plan: DraftPlan, signal: AbortSignal) => Promise<BoundQuote>
     approve: (quote: BoundQuote, signal: AbortSignal) => Promise<void>
     fixture: boolean
+    // R184 (protocol v3): approval goes through the capacity ledger with owner sign-in.
+    ledger?: {
+      preview: (quote: BoundQuote, signal: AbortSignal) => Promise<LedgerPreview>
+      approve: (quote: BoundQuote, preview: LedgerPreview, signal: AbortSignal) => Promise<'approved' | 'approval_pending_confirmation'>
+    }
   }
   // Release 5.2.1: the owner's stop, offered whatever the quote flags are.
   stop?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
@@ -65,9 +101,10 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [preview, setPreview] = useState<DraftPreview | null>(null)
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
-  const [model, setModel] = useState<FalQuoteModel>('wan26-720p')
+  const [model, setModel] = useState<FalQuoteModel>('happywan-720p')
   const [quote, setQuote] = useState<BoundQuote | null>(null)
   const [approval, setApproval] = useState<'idle' | 'busy' | 'reserved' | 'unknown'>('idle')
+  const [ledgerHold, setLedgerHold] = useState<{ quote: string; preview: LedgerPreview } | null>(null)
   const inFlight = useRef<AbortController | null>(null)
   // Release 5.2.1: the owner's live stop. Two steps, so a stray tap can't stop a plan.
   const [stopId, setStopId] = useState('')
@@ -135,6 +172,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     const timer = window.setTimeout(() => {
       setPreview(null)
       setQuote(null)
+      setLedgerHold(null)
       setNotice(current => current || 'This quote or estimate expired. Request a fresh one.')
     }, Math.max(0, preview.expires - Date.now()))
     return () => window.clearTimeout(timer)
@@ -146,6 +184,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     setBusy(false)
     setPreview(null)
     setQuote(null)
+    setLedgerHold(null)
     setNotice('')
   }
 
@@ -162,7 +201,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     try {
       const isBlank = shots.length === 1 && !shots[0].prompt.trim()
       const existing = isBlank ? [] : shots
-      const added = pasteShotLines(pasted, MAX_DRAFT_SHOTS - existing.length).map(newShot)
+      const added = pasteShotLines(pasted, MAX_DRAFT_SHOTS - existing.length, quoteConnection ? model : undefined).map(newShot)
       changeShots([...existing, ...added])
       setPasted('')
     } catch (error) {
@@ -205,7 +244,66 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
+  // R184 step 1: read back exactly what the ledger would hold. Nothing is approved or spent.
+  async function reviewLedgerHold() {
+    const ledger = quoteConnection?.ledger
+    if (!ledger || !quote || quote.model_id !== model || quote.expires <= Date.now() ||
+        approval !== 'idle' || inFlight.current) return
+    const task = new AbortController()
+    inFlight.current = task
+    setBusy(true)
+    setNotice('')
+    try {
+      const hold = await ledger.preview(quote, task.signal)
+      if (!task.signal.aborted && inFlight.current === task) setLedgerHold({ quote: quote.id, preview: hold })
+    } catch (cause) {
+      if (!task.signal.aborted && inFlight.current === task) {
+        setNotice(ledgerProblem(cause, 'The ledger preview was not confirmed. Nothing was approved; request a fresh quote.'))
+      }
+    } finally {
+      if (inFlight.current === task) {
+        inFlight.current = null
+        setBusy(false)
+      }
+    }
+  }
+
+  // R184 step 2: owner sign-in for Ledger.Owner, then approve exactly the previewed hold.
+  async function approveLedgerHold() {
+    const ledger = quoteConnection?.ledger
+    if (!ledger || !quote || !ledgerHold || ledgerHold.quote !== quote.id || quote.expires <= Date.now() ||
+        approval !== 'idle' || inFlight.current) return
+    const task = new AbortController()
+    inFlight.current = task
+    setApproval('busy')
+    setNotice('')
+    try {
+      const state = await ledger.approve(quote, ledgerHold.preview, task.signal)
+      if (!task.signal.aborted && inFlight.current === task) {
+        if (state === 'approved') {
+          setApproval('reserved')
+          setNotice('Approved in the capacity ledger. Rendering starts only when the ledger releases the plan; any charge is settled from Fal’s records.')
+        } else {
+          setApproval('unknown')
+          setNotice('The approval was recorded but the ledger has not confirmed it yet. Do not approve again; check the quote first.')
+        }
+      }
+    } catch (cause) {
+      if (!task.signal.aborted && inFlight.current === task) {
+        // ChatGPT P9d H1: a refusal of THIS request never proves the quote has no approval (an earlier
+        // approve may have committed with its reply lost), so approval stays "check the existing quote".
+        const refusal = approveRefusal(cause instanceof VideoApiError ? cause.status : undefined,
+          cause instanceof VideoApiError ? cause.code : undefined, new Set(Object.keys(LEDGER_REASONS)))
+        setApproval(refusal.approval)
+        setNotice(refusal.notice)
+      }
+    } finally {
+      if (inFlight.current === task) inFlight.current = null
+    }
+  }
+
   async function approveCurrentQuote() {
+    if (quoteConnection?.ledger) return
     if (!quoteConnection || !quote || quote.model_id !== model || quote.expires <= Date.now() ||
         approval !== 'idle' || inFlight.current) return
     const task = new AbortController()
@@ -326,12 +424,13 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         <fieldset disabled={approval !== 'idle'}>
         {quoteConnection && <label>Fal model{' '}
           <select value={model} onChange={event => { invalidate(); setModel(event.target.value as FalQuoteModel) }}>
+            <option value="happywan-720p">{FAL_QUOTE_MODELS['happywan-720p'].label}</option>
             <option value="wan26-720p">{FAL_QUOTE_MODELS['wan26-720p'].label}</option>
             {quoteConnection.fixture && <option value="wan27-720p-fixture">{FAL_QUOTE_MODELS['wan27-720p-fixture'].label}</option>}
           </select>
         </label>}
         <label htmlFor="lv-brief">Shared visual brief (optional)</label>
-        <textarea id="lv-brief" value={sharedBrief} maxLength={4000}
+        <textarea id="lv-brief" value={sharedBrief} maxLength={20000}
           onChange={event => { invalidate(); setBrief(event.target.value) }}
           placeholder="Describe the look and continuity to carry across every shot." />
         <label htmlFor="lv-pasted">Paste shot prompts (one per line)</label>
@@ -343,7 +442,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
               <fieldset>
                 <legend>Shot {index + 1}</legend>
                 <label htmlFor={'lv-prompt-' + shot.id}>Shot {index + 1} prompt</label>
-                <textarea id={'lv-prompt-' + shot.id} value={shot.prompt} maxLength={4000}
+                <textarea id={'lv-prompt-' + shot.id} value={shot.prompt} maxLength={20000}
                   onChange={event => changeShots(shots.map(row => row.id === shot.id ? { ...row, prompt: event.target.value } : row))} />
                 <div className="long-video-shot-tools">
                   <label>Shot {index + 1} duration{' '}
@@ -379,7 +478,16 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           {new Date(preview.expires).toLocaleTimeString()}
         </time></p>
         <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>
-        {quote && approval === 'idle' && <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
+        {quote && approval === 'idle' && !quoteConnection?.ledger &&
+          <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
+        {quote && approval === 'idle' && quoteConnection?.ledger && ledgerHold?.quote !== quote.id &&
+          <button type="button" className="primary" onClick={reviewLedgerHold} disabled={busy}>Review the ledger hold</button>}
+        {quote && quoteConnection?.ledger && ledgerHold?.quote === quote.id && <div className="long-video-ledger" aria-label="Ledger hold">
+          <h4>What approval will hold</h4>
+          <p>{ledgerHold.preview.shotCount} shots · {ledgerHold.preview.shotSeconds} seconds · at most {usd(ledgerHold.preview.maxChargeCents)}</p>
+          <p>Approval must arrive before <time dateTime={ledgerHold.preview.cutoff}>{new Date(ledgerHold.preview.cutoff).toLocaleTimeString()}</time>.</p>
+          {approval === 'idle' && <button type="button" className="primary" onClick={approveLedgerHold}>Approve with owner sign-in</button>}
+        </div>}
         {quote && approval === 'reserved' && stop &&
           <button type="button" onClick={() => { setStopId(quote.id); setStopArmed(false); armedQuote.current = '' }}>
             Stop this plan…</button>}

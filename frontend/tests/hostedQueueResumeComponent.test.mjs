@@ -103,6 +103,7 @@ function fixture({ entries = new Map(), fail = false, paid = true, synthetic = f
     './StudioJobList': { StudioJobList: MyJobs },
     './StudioAdmin': { StudioAdmin: Admin },
     './LongVideoStudio': { default() { throw new Error('The default-off Long Video draft must not mount') } },
+    './LedgerSetup': { default() { throw new Error('The default-off Ledger setup must not mount') } },
   }
   const exports = {}
   runInNewContext(js, { exports, require: name => {

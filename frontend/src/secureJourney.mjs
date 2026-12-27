@@ -1,5 +1,6 @@
 import { readStudioBilling } from './studioSpending.mjs'
-import { makePreviewPlan, readBoundQuote, readDraftPreview, readQuoteCancellation, readQuoteReservation } from './longVideoDraft.mjs'
+import { makePreviewPlan, readBoundQuote, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
+  readQuoteCancellation, readQuoteReservation } from './longVideoDraft.mjs'
 
 // Entra-backed video API client. No token persistence or service credentials.
 // Caller must acquire a fresh delegated token for each request.
@@ -179,7 +180,57 @@ export function duplicateOverrideOffered(pageOrigin, durableStudioOrigin, studio
 // Release 5.2.2: the most a long-video download may be (the gateway enforces the same).
 export const LONG_VIDEO_MAX_BYTES = 512 * 1024 * 1024
 
-export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false }) {
+// R184 (protocol v3): the one extra header Studio may send, only on the ledger approve.
+const OWNER_TOKEN = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}$/
+
+// R184 P11 (12-22): the owner's ledger setup steps (URL names) and the only result fields Studio keeps.
+export const LEDGER_SETUP_STEPS = Object.freeze(['record-cutover', 'record-pilot-scope', 'freeze-for-baseline',
+  'cancel-freeze', 'quiet-period-start', 'activation-challenge', 'record-activation', 'resume',
+  'revoke-activation', 'record-render-policy'])
+const SETUP_RESULT_FIELDS = ['scopeKey', 'freezeId', 'challengeId', 'expiresAt', 'activationId', 'policyDigest']
+const HEX64 = /^[0-9a-f]{64}$/
+
+function setupStep(step) {
+  if (!LEDGER_SETUP_STEPS.includes(step)) throw new Error('Unknown ledger setup step.')
+  return step
+}
+
+export function readSetupPreview(value, step) {
+  const command = step.replace(/-/g, '_')
+  const activation = command === 'record_activation'
+  const attested = value?.attested
+  if (activation && !(attested && typeof attested === 'object' && Object.keys(attested).sort().join() === 'keyIdFp,teamFp' &&
+      Object.values(attested).every(v => v === null || typeof v === 'string'))) {
+    throw new Error('The ledger preview did not match this step. Nothing was recorded.')
+  }
+  const keys = activation ? 'attested,command,confirm,objects,values' : 'command,confirm,objects,values'
+  if (!value || typeof value !== 'object' || Object.keys(value).sort().join() !== keys ||
+      value.command !== command || typeof value.confirm !== 'string' || !HEX64.test(value.confirm) ||
+      !Array.isArray(value.objects) || !value.objects.every(o => typeof o === 'string') ||
+      !value.values || typeof value.values !== 'object' || Array.isArray(value.values)) {
+    throw new Error('The ledger preview did not match this step. Nothing was recorded.')
+  }
+  const out = { command, objects: value.objects, values: value.values, confirm: value.confirm }
+  if (activation) out.attested = { teamFp: attested.teamFp, keyIdFp: attested.keyIdFp }
+  return out
+}
+
+export function readSetupResult(value, step) {
+  const command = step.replace(/-/g, '_')
+  const r = value?.result
+  if (!value || Object.keys(value).sort().join() !== 'command,result,state' || value.command !== command ||
+      !['committed', 'pending_confirmation'].includes(value.state) ||
+      !(r === null || (typeof r === 'object' && !Array.isArray(r) &&
+        Object.keys(r).every(k => SETUP_RESULT_FIELDS.includes(k) && typeof r[k] === 'string')))) {
+    throw new Error('The ledger step was not confirmed. Check the ledger status before doing anything else.')
+  }
+  return { state: value.state, result: r }
+}
+
+export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, requestTimeoutMs = 30000, studioOneClip = false,
+  r184Ledger = false, ownerTokenProvider, r184Setup = false } = {}) {
+  if (r184Ledger && typeof ownerTokenProvider !== 'function') throw new Error('Owner token provider required')
+  if (r184Setup && !r184Ledger) throw new Error('Ledger setup needs the capacity ledger')
   if (!Number.isInteger(requestTimeoutMs) || requestTimeoutMs < 1 || requestTimeoutMs > 120000) {
     throw new Error('Request deadline must be between 1 and 120000 milliseconds')
   }
@@ -197,7 +248,10 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     origin = url.origin
   }
-  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, videoLimit = 0, onDispatch, interactive = true } = {}) {
+  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken, traceId } = {}) {
+    if (ownerToken !== undefined && (typeof ownerToken !== 'string' || ownerToken.length > 8192 || !OWNER_TOKEN.test(ownerToken))) {
+      throw new VideoApiError(401, 'Owner sign-in for the ledger is required.')
+    }
     const token = await tokenProvider(interactive)
     if (typeof token !== 'string' || !token.trim()) {
       throw new VideoApiError(401, 'Microsoft API permission is required.')
@@ -209,10 +263,17 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       cache: 'no-store',
       headers: {
         Authorization: 'Bearer ' + token,
+        ...(traceId ? { 'X-Video-Trace-Id': traceId } : {}),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(ownerToken === undefined ? {} : { 'X-Ledger-Owner-Token': ownerToken }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     })
+    if (traceId) {
+      // Local console only, never response contents or headers other than the
+      // generated request ID. No dispatch/read behavior depends on telemetry.
+      try { console.info('r184.http_response', { correlation_id: traceId, status: response.status }) } catch { /* telemetry only */ }
+    }
     if (!response.ok) {
       // 4.3 durable Studio: the API's intake fence refuses every write before
       // any route runs, so only its exact answer is a definite no-write. Any
@@ -229,9 +290,13 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       // Scott 2026-12-02: a definite "you sent this exact prompt moments ago"
       // answer. Only the fixed code, an earlier job ID and a seconds count are
       // read from the body; nothing else is echoed.
+      // 12-21: one parse of a POST refusal body; only fixed fields are read from it.
+      let refusal = null
+      if ((response.status === 409 || response.status === 422) && method === 'POST') {
+        try { refusal = await response.json() } catch { refusal = null }
+      }
       if (response.status === 409 && method === 'POST') {
-        let detail = null
-        try { detail = (await response.json())?.detail } catch { detail = null }
+        const detail = refusal?.detail ?? null
         if (detail?.code === 'duplicate_check_contention') {
           // R4-03: a definite no-write for this request; safe to try again.
           const contention = new VideoApiError(409, 'Another request for this prompt is in progress. This attempt created nothing; try again.')
@@ -260,8 +325,11 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         422: 'The prompt was rejected by the server.',
         503: 'The authenticated video feature or service is unavailable.',
       }
-      throw new VideoApiError(response.status, messages[response.status] ||
+      const failure = new VideoApiError(response.status, messages[response.status] ||
         'Video API request failed.')
+      // The gateway passes a long-video refusal's reason only as one fixed lower-case code.
+      if (typeof refusal?.code === 'string' && /^[a-z][a-z_]{2,40}$/.test(refusal.code)) failure.code = refusal.code
+      throw failure
     }
     if (video || videoLimit) {
       // ChatGPT ed6f317 Low: a refused video answer's body is cancelled, never left open.
@@ -331,12 +399,21 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       if (controller.signal.aborted) rejectOnAbort()
       else controller.signal.addEventListener('abort', rejectOnAbort, { once: true })
     })
+    const isLedgerRoute = /^\/projects\/[0-9a-f-]{36}\/(?:ledger\/setup(?:\/[a-z-]+(?:\/preview)?)?|long-video\/quotes(?:\/[0-9a-f-]{36}(?:\/[a-z-]+)?)?)$/.test(path)
+    const traceId = isLedgerRoute && (origin === '' || origin === globalThis.location?.origin)
+      && typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : undefined
+    const started = performance.now()
     try {
       if (controller.signal.aborted) throw controller.signal.reason
       // Cover token acquisition and body parsing, not just fetch. No retry:
       // timing out a mutation does not prove that the server rejected it.
       return await Promise.race([cancelled,
-        requestUnbounded(path, { ...options, signal: controller.signal })])
+        requestUnbounded(path, { ...options, signal: controller.signal, traceId })])
+    } catch (cause) {
+      if (traceId) { try { console.info('r184.http_failure', { correlation_id: traceId,
+        category: controller.signal.aborted ? 'aborted_or_timeout' : 'request_failed',
+        elapsed_ms: Math.round(performance.now() - started) }) } catch { /* telemetry only */ } }
+      throw cause
     } finally {
       clearTimeout(timer)
       options.signal?.removeEventListener('abort', abort)
@@ -433,7 +510,36 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       })
       return readBoundQuote(data, id, body)
     },
+    // R184: the ledger's preview of exactly what an approval would hold, for the owner to read.
+    async longVideoLedgerPreview(projectId, quote, signal) {
+      if (!r184Ledger) throw new Error('The capacity ledger is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const quoteId = validateProjectId(quote.id)
+      const data = await request('/projects/' + id + '/long-video/quotes/' + quoteId + '/ledger-preview', {
+        method: 'POST', signal, interactive: false,
+      })
+      return readLedgerPreview(data, id, quote)
+    },
+    // R184: approve exactly the previewed hold. The owner token is asked for here (popup if
+    // needed) and sent once, on this request only. Returns the ledger state.
+    async longVideoLedgerApprove(projectId, quote, preview, signal) {
+      if (!r184Ledger) throw new Error('The capacity ledger is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const quoteId = validateProjectId(quote.id)
+      if (typeof quote.digest !== 'string' || !/^[0-9a-f]{64}$/.test(quote.digest) || quote.expires <= Date.now() ||
+          !/^[0-9a-f]{64}$/.test(preview?.confirm ?? '') || typeof preview.cutoff !== 'string') {
+        throw new Error('Request a fresh quote and preview before approving.')
+      }
+      const ownerToken = await ownerTokenProvider(true)
+      if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+      const data = await request('/projects/' + id + '/long-video/quotes/' + quoteId + '/approve', {
+        method: 'POST', body: { quote_digest: quote.digest, confirm: preview.confirm, cutoff: preview.cutoff },
+        signal, interactive: false, ownerToken,
+      })
+      return readLedgerApproval(data, id, quote)
+    },
     async longVideoApprove(projectId, quote, signal) {
+      if (r184Ledger) throw new Error('Approve through the ledger preview.')
       const id = validateProjectId(projectId)
       const quoteId = validateProjectId(quote.id)
       if (typeof quote.digest !== 'string' || !/^[0-9a-f]{64}$/.test(quote.digest) || quote.expires <= Date.now()) {
@@ -451,7 +557,49 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const data = await request('/projects/' + id + '/long-video/quotes/' + quote + '/cancel', {
         method: 'POST', signal, interactive: false,
       })
-      return readQuoteCancellation(data, id, quote)
+      return r184Ledger ? readLedgerCancellation(data, id, quote) : readQuoteCancellation(data, id, quote)
+    },
+    // R184 P11: the owner's ledger setup page. Status and previews never write; each step is sent
+    // once with a fresh owner sign-in and the preview's confirm hash, which the writer checks.
+    async ledgerSetupStatus(projectId, signal) {
+      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const data = await request('/projects/' + id + '/ledger/setup', { signal, interactive: false })
+      if (!data || typeof data !== 'object' || Object.keys(data).sort().join() !== 'account,activation,cutover,freeze') {
+        throw new Error('The ledger status could not be read.')
+      }
+      return data
+    },
+    async ledgerSetupPreview(projectId, step, args, signal) {
+      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const data = await request('/projects/' + id + '/ledger/setup/' + setupStep(step) + '/preview', {
+        method: 'POST', body: { args }, signal, interactive: false,
+      })
+      // ChatGPT P11 kit H2: a fresh attempt ID with every preview; Confirm retries reuse it
+      const bytes = crypto.getRandomValues(new Uint8Array(16))
+      return { ...readSetupPreview(data, step), attempt: [...bytes].map(b => b.toString(16).padStart(2, '0')).join('') }
+    },
+    async ledgerSetupRun(projectId, step, args, preview, signal) {
+      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      if (!preview || typeof preview.confirm !== 'string' || !HEX64.test(preview.confirm) ||
+          typeof preview.attempt !== 'string' || !/^[0-9a-f]{32}$/.test(preview.attempt)) {
+        throw new Error('Preview the step before confirming it.')
+      }
+      const ownerToken = await ownerTokenProvider(true)
+      if (signal?.aborted) throw new DOMException('Request aborted', 'AbortError')
+      const data = await request('/projects/' + id + '/ledger/setup/' + setupStep(step), {
+        method: 'POST', body: { args, confirm: preview.confirm, attempt: preview.attempt }, signal, interactive: false, ownerToken,
+      })
+      return readSetupResult(data, step)
+    },
+    async ledgerSetupStop(projectId, signal) {
+      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const data = await request('/projects/' + id + '/ledger/setup/stop', { method: 'POST', signal, interactive: false })
+      if (!data || !['stopped', 'stop_pending_confirmation'].includes(data.state)) throw new Error('The stop was not confirmed.')
+      return data.state
     },
     // Release 5.2.2: the owner's private download of a published long video.
     // Read-only; the API checks ownership and the verified publication receipt.

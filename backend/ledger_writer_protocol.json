@@ -1,0 +1,1534 @@
+{
+ "archivePath": "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4",
+ "attemptV3Types": {
+  "bindStatus": "enum:adoptable|bound_no_locator|none|rejected",
+  "providerTerminal": "str?"
+ },
+ "bindStatus": [
+  "adoptable",
+  "bound_no_locator",
+  "none",
+  "rejected"
+ ],
+ "commands": {
+  "abandon_attempt": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "abort_stale_unsent": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "acquire_lane_lock": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "lane": "lane"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "activation_challenge": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "operation_id": "str",
+    "purpose": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "approve": {
+   "executionId": false,
+   "optional": {
+    "endpoint": "str",
+    "fresh_render": "fresh_render",
+    "operation_id": "str",
+    "quote_digest": "sha256",
+    "quote_expires_at": "str"
+   },
+   "owner": true,
+   "required": {
+    "approval_id": "str",
+    "cutoff": "str",
+    "lane": "lane",
+    "project": "str",
+    "shots": "shots"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "attest_key_policy": {
+   "executionId": false,
+   "optional": {
+    "effective": "object",
+    "key_id_fp": "sha256",
+    "team_fp": "str"
+   },
+   "owner": false,
+   "required": {
+    "challenge_id": "str",
+    "found": "bool",
+    "key_list_digest": "sha256",
+    "nonce": "str",
+    "obs_gen": "int"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "attest_render": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "challenge_id": "str",
+    "deployment": "object",
+    "key_id_fp": "sha256",
+    "nonce": "str",
+    "vault_version": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong"
+   ]
+  },
+  "burn_authorization": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "cancel": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "cancel_freeze": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "freeze_id": "str",
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "collector_claim": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "expected": "nano"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "collector_claim_status": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "collector_start": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "claim": "nano"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "create_intent": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "item_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "expire_sending": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "finalize_item": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "item_key": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "freeze_for_baseline": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "mark_sending": {
+   "executionId": true,
+   "optional": {
+    "deployment": "object",
+    "key_id_fp": "sha256",
+    "vault_version": "str"
+   },
+   "owner": false,
+   "required": {
+    "attempt_key": "str",
+    "command_id": "str",
+    "payload_b64": "payload_b64"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "pause_admission": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "pending_expiry_work": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "pending_release_work": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "pending_terminal_work": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "publish_evidence": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "claim": "nano",
+    "epoch": "nano",
+    "rows": "evidence_rows"
+   },
+   "roles": [
+    "Ledger.Collect"
+   ]
+  },
+  "quiet_period_start": {
+   "executionId": false,
+   "optional": {
+    "freeze_id": "str",
+    "operation_id": "str"
+   },
+   "owner": true,
+   "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "reconcile_job": {
+   "executionId": false,
+   "optional": {
+    "operation_id": "str"
+   },
+   "owner": true,
+   "required": {
+    "amounts": "amounts",
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_activation": {
+   "executionId": false,
+   "optional": {
+    "replaces": "str"
+   },
+   "owner": true,
+   "required": {
+    "challenge_id": "str",
+    "dashboard_endpoints": "fresh_render",
+    "dashboard_evidence_sha256": "sha256",
+    "dashboard_ips": "fresh_render",
+    "dashboard_key_id_fp": "sha256",
+    "dashboard_team_fp": "str",
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_archive": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "bind_id": "sha256",
+    "blob_etag": "str",
+    "blob_key": "str",
+    "sha256": "sha256",
+    "size_bytes": "int"
+   },
+   "roles": [
+    "Ledger.AdoptLong"
+   ]
+  },
+  "record_cutover": {
+   "executionId": false,
+   "optional": {
+    "operation_id": "str"
+   },
+   "owner": true,
+   "required": {
+    "inventory_complete": "bool",
+    "inventory_digest": "str",
+    "legacy_exposure_nano": "nano"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_pilot_scope": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "operation_id": "str",
+    "scope": "object"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_provider_terminal": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str",
+    "evidence_key": "str",
+    "request_id": "str",
+    "status": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "record_render_policy": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "approved_render": "object",
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_send_result": {
+   "executionId": true,
+   "optional": {
+    "response_url": "str",
+    "status_url": "str"
+   },
+   "owner": false,
+   "required": {
+    "attempt_key": "str",
+    "request_id": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "record_unknown": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "release_credited_holds": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "request_id": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "release_fence": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "release_lane": {
+   "executionId": true,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "lane": "lane"
+   },
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "resolve_bill_anomaly": {
+   "executionId": false,
+   "optional": {
+    "operation_id": "str"
+   },
+   "owner": true,
+   "required": {
+    "amount_nano": "nano",
+    "row_key": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "resolve_conflict": {
+   "executionId": false,
+   "optional": {
+    "operation_id": "str"
+   },
+   "owner": true,
+   "required": {
+    "item_key": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "resume": {
+   "executionId": false,
+   "optional": {
+    "challenge_id": "str",
+    "operation_id": "str"
+   },
+   "owner": true,
+   "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "revoke_activation": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "activation_id": "str",
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "stop": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "sweep": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "item_key": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  }
+ },
+ "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
+ "contractRevision": "v3-rev5-2026-12-26",
+ "evidenceSchema": {
+  "bill": {
+   "accountFp": "str",
+   "cost_estimate_nano_usd": "object",
+   "endpoint_id": "str",
+   "env": "str",
+   "request_id": "str"
+  },
+  "corr": {
+   "accountFp": "str",
+   "count": "int",
+   "env": "str",
+   "epoch": "int",
+   "freezeId": "str",
+   "gen": "int",
+   "readStatus": "str",
+   "scanType": "str",
+   "scopeKey": "str",
+   "windowEnd": "str",
+   "windowStart": "str"
+  },
+  "keys": {
+   "accountFp": "str",
+   "env": "str",
+   "epoch": "int",
+   "freezeId": "str",
+   "gen": "int",
+   "keys": "str",
+   "readStatus": "str",
+   "teamFp": "str"
+  },
+  "obs": {
+   "accountFp": "str",
+   "balanceNano": "str",
+   "currency": "str",
+   "env": "str",
+   "gen": "int",
+   "ok": "bool",
+   "prices": "str",
+   "receivedAt": "str"
+  },
+  "quiet": {
+   "accountFp": "str",
+   "complete": "bool",
+   "env": "str",
+   "requestCount": "int",
+   "windowEnd": "str",
+   "windowStart": "str"
+  },
+  "recon": {
+   "accountFp": "str",
+   "billedIds": "str",
+   "env": "str",
+   "epoch": "int",
+   "gen": "int",
+   "readStatus": "str",
+   "requestIds": "str",
+   "windowEnd": "str",
+   "windowStart": "str"
+  },
+  "reqterm": {
+   "accountFp": "str",
+   "ended_at": "str",
+   "endpoint_id": "str",
+   "env": "str",
+   "readComplete": "bool",
+   "request_id": "str",
+   "status_code": "int"
+  },
+  "tag": {
+   "accountFp": "str",
+   "endpoint_id": "str",
+   "env": "str",
+   "readComplete": "bool",
+   "request_id": "str",
+   "timestamp": "str",
+   "token": "str"
+  },
+  "tick": {
+   "accountFp": "str",
+   "env": "str",
+   "epoch": "int",
+   "gen": "int",
+   "tagWindowEnd": "str",
+   "tagWindowStart": "str",
+   "tagsRead": "bool"
+  }
+ },
+ "fenceRelease": "settlement only (release_fence): the fencing approval is complete|cancelled|reconciled AND no attempt in created|sending AND every sent attempt has providerTerminal; no override",
+ "gates": {
+  "G1": "stops",
+  "G2": "freeze_active",
+  "G3": "baseline + current unrevoked unexpired activation",
+  "G4": "see fenceRelease: approve(long-video) refused lane_fenced while lvFence is held",
+  "G5": "predecessor final and archived",
+  "G6": "price, capacity, cutoff, single send",
+  "G7": "fence ownership in create_intent (lane_fenced) and mark_sending (aborted_unsent: fence_not_owned)"
+ },
+ "limits": {
+  "activationExpiryMarginSeconds": 3600,
+  "activationMaxLifetimeDays": 30,
+  "authTtlSeconds": 20,
+  "challengeSeconds": 900,
+  "controlSlots": 4,
+  "evidenceFreshSeconds": 120,
+  "generalSlots": 16,
+  "keyLockWaitSeconds": 3,
+  "laneLeaseSeconds": 600,
+  "latchAttemptsTotal": 5,
+  "maxAmounts": 1000,
+  "maxBodyBytes": 262144,
+  "maxEvidenceRows": 20,
+  "maxEvidenceStr": 4096,
+  "maxNano": 9223372036854775807,
+  "maxShots": 40,
+  "maxStr": 200,
+  "ownerTokenMaxAgeSeconds": 600,
+  "pendingPage": 100,
+  "stopSlots": 2
+ },
+ "locators": {
+  "requestId": "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+  "response": "https://queue.fal.run/<owner>/<app>/requests/<requestId>",
+  "segment": "[a-z0-9][a-z0-9._-]{0,63}",
+  "status": "https://queue.fal.run/<owner>/<app>/requests/<requestId>/status"
+ },
+ "markSendingAbortReasons": [
+  "approval_inactive",
+  "billing_mismatch",
+  "cutoff_passed",
+  "dispatch_stopped",
+  "fence_not_owned",
+  "insufficient_capacity",
+  "lane_inflight",
+  "not_ready",
+  "payload_field_type",
+  "payload_malformed",
+  "payload_mismatch",
+  "payload_unknown_field",
+  "price_changed",
+  "price_stale",
+  "shot_already_sent",
+  "spec_changed"
+ ],
+ "nullResults": [
+  "abort_stale_unsent",
+  "attest_key_policy",
+  "attest_render",
+  "burn_authorization",
+  "cancel",
+  "cancel_freeze",
+  "expire_sending",
+  "pause_admission",
+  "quiet_period_start",
+  "record_cutover",
+  "record_provider_terminal",
+  "record_send_result",
+  "record_unknown",
+  "release_lane",
+  "resolve_bill_anomaly",
+  "resolve_conflict",
+  "resume",
+  "revoke_activation",
+  "stop"
+ ],
+ "nullableReads": [
+  "activation",
+  "fence",
+  "freeze"
+ ],
+ "ownerConfirm": {
+  "activationChallenge": {
+   "values": [
+    "activationId",
+    "baselineId",
+    "purpose",
+    "stopVersion"
+   ]
+  },
+  "approve": {
+   "values": [
+    "cutoff",
+    "endpoint",
+    "freshRender",
+    "lane",
+    "maxChargeNano",
+    "project",
+    "quoteDigest",
+    "quoteExpiresAt",
+    "shots"
+   ]
+  },
+  "cancelFreeze": {
+   "values": [
+    "freezeId"
+   ]
+  },
+  "freezeForBaseline": {
+   "values": [
+    "cutoverDigest",
+    "scopeKey"
+   ]
+  },
+  "quietPeriodStart": {
+   "values": [
+    "balanceNano",
+    "freezeId"
+   ]
+  },
+  "reconcileJob": {
+   "values": [
+    "amounts"
+   ]
+  },
+  "recordActivation": {
+   "values": [
+    "balanceNano",
+    "dashboard",
+    "evidenceDigest",
+    "obsGen",
+    "policyDigest",
+    "renderDigest",
+    "replaces"
+   ]
+  },
+  "recordCutover": {
+   "values": [
+    "complete",
+    "inventory",
+    "legacyExposureNano"
+   ]
+  },
+  "recordPilotScope": {
+   "values": [
+    "scope"
+   ]
+  },
+  "recordRenderPolicy": {
+   "values": [
+    "approvedRender",
+    "currentPolicyDigest",
+    "stopVersion"
+   ]
+  },
+  "resolveBillAnomaly": {
+   "values": [
+    "amountNano",
+    "requestId",
+    "row"
+   ]
+  },
+  "resolveConflict": {
+   "values": [
+    "anomalies",
+    "conflictVersion",
+    "rejectedRequests",
+    "requests"
+   ]
+  },
+  "resume": {
+   "values": [
+    "activationId",
+    "challengeId",
+    "evidenceDigest",
+    "stopVersion"
+   ]
+  },
+  "revokeActivation": {
+   "values": [
+    "activationId",
+    "stopVersion"
+   ]
+  }
+ },
+ "protocol": 3,
+ "readRequired": {
+  "activation": [
+   "activationId",
+   "baselineId",
+   "dashboard",
+   "deployment",
+   "effective",
+   "expiresAt",
+   "keyIdFp",
+   "state",
+   "vaultVersion"
+  ],
+  "anomaly": [
+   "RowKey",
+   "resolved"
+  ],
+  "approval": [
+   "RowKey",
+   "cutoff",
+   "lane",
+   "maxChargeNano",
+   "project",
+   "state"
+  ],
+  "approve_preview": [
+   "confirm",
+   "objects",
+   "values"
+  ],
+  "archive": [
+   "bindId",
+   "blobEtag",
+   "blobKey",
+   "committedAt",
+   "item",
+   "sha256",
+   "sizeBytes"
+  ],
+  "attempt": [
+   "RowKey",
+   "bindStatus",
+   "createdAt",
+   "item",
+   "lane",
+   "providerTerminal",
+   "state"
+  ],
+  "bind": [
+   "acceptedAt",
+   "approvalId",
+   "attemptId",
+   "bindId",
+   "endpoint",
+   "item",
+   "payloadDigest",
+   "requestId",
+   "responseUrl",
+   "statusUrl"
+  ],
+  "challenge": [
+   "expiresAt",
+   "purpose",
+   "state"
+  ],
+  "fence": [
+   "approvalId",
+   "outstanding",
+   "since"
+  ],
+  "freeze": [
+   "baselineAt",
+   "epoch",
+   "freezeAt",
+   "freezeId",
+   "scopeKey",
+   "teamCreatedAt"
+  ],
+  "item": [
+   "RowKey",
+   "approval",
+   "appliedDebitNano",
+   "conflict",
+   "endpoint",
+   "holdNano",
+   "lane",
+   "logicalShotId",
+   "maxChargeNano",
+   "requests",
+   "sent",
+   "shape",
+   "state"
+  ],
+  "op": [
+   "committedAt",
+   "requestDigest",
+   "result"
+  ],
+  "owner_preview": [
+   "command",
+   "confirm",
+   "objects",
+   "values"
+  ],
+  "pending_items": [
+   "items",
+   "next"
+  ]
+ },
+ "readTypes": {
+  "activation": {
+   "activationId": "str",
+   "baselineId": "iso",
+   "dashboard": "object",
+   "deployment": "object",
+   "effective": "object",
+   "expiresAt": "iso",
+   "keyIdFp": "sha256",
+   "state": "enum:active|revoked",
+   "vaultVersion": "str"
+  },
+  "approve_preview": {
+   "confirm": "sha256",
+   "objects": "list[str]",
+   "values": "object"
+  },
+  "archive": {
+   "bindId": "sha256",
+   "blobEtag": "str",
+   "blobKey": "str",
+   "committedAt": "iso",
+   "item": "str",
+   "sha256": "sha256",
+   "sizeBytes": "int"
+  },
+  "bind": {
+   "acceptedAt": "iso",
+   "approvalId": "str",
+   "attemptId": "str",
+   "bindId": "sha256",
+   "endpoint": "str",
+   "item": "str",
+   "payloadDigest": "sha256",
+   "requestId": "str",
+   "responseUrl": "str?",
+   "statusUrl": "str?"
+  },
+  "challenge": {
+   "expiresAt": "iso",
+   "keyIdFp": "sha256",
+   "nonce": "str",
+   "policyDigest": "sha256",
+   "purpose": "enum:activate|reverify|replace",
+   "renderDigest": "sha256",
+   "snapshot": "object",
+   "state": "enum:open|used|superseded|expired"
+  },
+  "fence": {
+   "approvalId": "str",
+   "outstanding": "list[str]",
+   "since": "iso"
+  },
+  "freeze": {
+   "baselineAt": "iso?",
+   "epoch": "int?",
+   "freezeAt": "iso?",
+   "freezeId": "str?",
+   "scopeKey": "str?",
+   "teamCreatedAt": "iso?"
+  },
+  "op": {
+   "committedAt": "iso",
+   "requestDigest": "sha256",
+   "result": "any"
+  },
+  "owner_preview": {
+   "attested": "object",
+   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation",
+   "confirm": "sha256",
+   "objects": "list[str]",
+   "values": "object"
+  }
+ },
+ "reads": {
+  "account": {
+   "fields": [
+    "admissionStopped",
+    "baselineSet",
+    "capacityNano",
+    "collectorEpoch",
+    "cutover",
+    "dispatchStopped",
+    "exposureNano",
+    "openBillAnomalies",
+    "openConflicts",
+    "postedNano",
+    "ready",
+    "reserveNano",
+    "stopVersion",
+    "unmatchedNano"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
+  "activation": {
+   "fields": [
+    "activationId",
+    "baselineId",
+    "dashboard",
+    "deployment",
+    "effective",
+    "expiresAt",
+    "keyIdFp",
+    "state",
+    "vaultVersion"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.Settle"
+   ]
+  },
+  "anomaly": {
+   "fields": [
+    "RowKey",
+    "amountNano",
+    "resolved"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
+  "approval": {
+   "fields": [
+    "RowKey",
+    "cutoff",
+    "endpoint",
+    "lane",
+    "maxChargeNano",
+    "project",
+    "quoteDigest",
+    "state"
+   ],
+   "roles": [
+    "Ledger.AdoptLong",
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip",
+    "Ledger.Settle"
+   ]
+  },
+  "approve_preview": {
+   "fields": [
+    "confirm",
+    "objects",
+    "values"
+   ],
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "archive": {
+   "fields": [
+    "bindId",
+    "blobEtag",
+    "blobKey",
+    "committedAt",
+    "item",
+    "sha256",
+    "sizeBytes"
+   ],
+   "roles": [
+    "Ledger.AdoptLong",
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
+  "attempt": {
+   "fields": [
+    "RowKey",
+    "bindStatus",
+    "createdAt",
+    "item",
+    "lane",
+    "providerTerminal",
+    "reason",
+    "requestId",
+    "sendingAt",
+    "state"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip",
+    "Ledger.Settle"
+   ]
+  },
+  "bind": {
+   "fields": [
+    "acceptedAt",
+    "approvalId",
+    "attemptId",
+    "bindId",
+    "endpoint",
+    "item",
+    "payloadDigest",
+    "requestId",
+    "responseUrl",
+    "statusUrl"
+   ],
+   "roles": [
+    "Ledger.AdoptLong",
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
+  "challenge": {
+   "fields": [
+    "expiresAt",
+    "keyIdFp",
+    "nonce",
+    "policyDigest",
+    "purpose",
+    "renderDigest",
+    "snapshot",
+    "state"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Collect",
+    "Ledger.DispatchLong"
+   ]
+  },
+  "fence": {
+   "fields": [
+    "approvalId",
+    "outstanding",
+    "since"
+   ],
+   "roles": [
+    "Ledger.AdoptLong",
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.Settle"
+   ]
+  },
+  "freeze": {
+   "fields": [
+    "baselineAt",
+    "epoch",
+    "freezeAt",
+    "freezeId",
+    "scopeKey",
+    "teamCreatedAt"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Collect"
+   ]
+  },
+  "item": {
+   "fields": [
+    "RowKey",
+    "appliedDebitNano",
+    "approval",
+    "conflict",
+    "conflictVersion",
+    "endpoint",
+    "holdNano",
+    "lane",
+    "logicalShotId",
+    "maxChargeNano",
+    "rejectedRequests",
+    "requests",
+    "resolvedVersion",
+    "sent",
+    "shape",
+    "state"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip",
+    "Ledger.Settle"
+   ]
+  },
+  "op": {
+   "fields": [
+    "committedAt",
+    "requestDigest",
+    "result"
+   ],
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "owner_preview": {
+   "fields": [
+    "command",
+    "confirm",
+    "objects",
+    "values"
+   ],
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "pending_items": {
+   "fields": [
+    "items",
+    "next"
+   ],
+   "roles": [
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip"
+   ]
+  },
+  "recovery": {
+   "fields": [
+    "action",
+    "activeAttempt",
+    "advisory",
+    "attemptState",
+    "attempts",
+    "holdsLane",
+    "item",
+    "itemState",
+    "ownExecution",
+    "sent"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.DispatchLong",
+    "Ledger.DispatchOneClip",
+    "Ledger.Settle"
+   ]
+  }
+ },
+ "recoveryActions": [
+  "abandon_attempt",
+  "abort_stale_unsent",
+  "none",
+  "reacquire_lane",
+  "settlement",
+  "wait"
+ ],
+ "refusals": {
+  "400": [
+   "bad_request"
+  ],
+  "401": [
+   "unauthenticated"
+  ],
+  "403": [
+   "forbidden"
+  ],
+  "404": [
+   "unknown_command",
+   "unknown_read"
+  ],
+  "413": [
+   "too_large"
+  ],
+  "421": [
+   "wrong_ledger"
+  ],
+  "422": [
+   "account_missing",
+   "activation_exists",
+   "activation_expired",
+   "activation_invalid",
+   "activation_mismatch",
+   "activation_missing",
+   "activation_revoked",
+   "admission_stopped",
+   "anomaly_missing",
+   "anomaly_resolved",
+   "approval_exists",
+   "approval_missing",
+   "archive_exists",
+   "archive_path_invalid",
+   "attempt_missing",
+   "attempt_not_created",
+   "attempt_not_sending",
+   "attempt_open",
+   "attempt_owner_mismatch",
+   "attestation_exists",
+   "balance_not_corroborated",
+   "baseline_already_set",
+   "batch_too_large",
+   "bill_anomaly_unresolved",
+   "billing_missing",
+   "bind_missing",
+   "bind_not_adoptable",
+   "challenge_stale",
+   "claim_changed",
+   "claim_superseded",
+   "command_not_issued",
+   "command_owner_mismatch",
+   "command_payload_mismatch",
+   "confirm_mismatch",
+   "conflict_not_closable",
+   "conflict_unresolved",
+   "corroboration_missing",
+   "cutoff_passed",
+   "cutover_changed",
+   "cutover_missing",
+   "cutover_recorded",
+   "epoch_stale",
+   "evidence_batch_size",
+   "evidence_changed",
+   "evidence_conflict",
+   "evidence_incomplete",
+   "evidence_invalid",
+   "evidence_missing",
+   "fence_not_releasable",
+   "freeze_active",
+   "freeze_broken",
+   "freeze_missing",
+   "freeze_stale",
+   "funding_mismatch",
+   "insufficient_capacity",
+   "invalid_amount",
+   "invalid_request",
+   "item_missing",
+   "item_not_admitted",
+   "job_still_running",
+   "keys_mismatch",
+   "keys_unverified",
+   "lane_busy",
+   "lane_disabled",
+   "lane_fenced",
+   "lane_inflight",
+   "lane_missing",
+   "lane_not_held",
+   "lane_still_held",
+   "legacy_exposure_unknown",
+   "not_finalizable",
+   "not_found",
+   "not_idle",
+   "not_quiet",
+   "not_ready",
+   "not_stopped",
+   "not_sweepable",
+   "observation_incomplete",
+   "operation_conflict",
+   "original_lease_current",
+   "own_attempt",
+   "owner_required",
+   "owner_token_stale",
+   "owner_token_used",
+   "payload_bytes_required",
+   "predecessor_failed",
+   "predecessor_open",
+   "price_invalid",
+   "price_unavailable",
+   "quote_expired",
+   "role_denied",
+   "scope_changed",
+   "scope_exists",
+   "scope_missing",
+   "scope_record_invalid",
+   "shape_not_allowed",
+   "shot_already_sent",
+   "stopped",
+   "work_open"
+  ]
+ },
+ "resultTypes": {
+  "activation_challenge": {
+   "challengeId": "str",
+   "expiresAt": "iso",
+   "nonce": "str"
+  },
+  "finalize_item": {
+   "state": "enum:final|unresolved"
+  },
+  "freeze_for_baseline": {
+   "freezeId": "str"
+  },
+  "pending_terminal_work": {
+   "finalize": "list[str]",
+   "terminal": "any"
+  },
+  "record_activation": {
+   "activationId": "str"
+  },
+  "record_archive": {
+   "archived": "true"
+  },
+  "record_pilot_scope": {
+   "scopeKey": "str"
+  },
+  "record_render_policy": {
+   "policyDigest": "sha256"
+  },
+  "release_fence": {
+   "released": "bool"
+  }
+ },
+ "results": {
+  "abandon_attempt": [
+   "state"
+  ],
+  "acquire_lane_lock": [
+   "epoch",
+   "executionId"
+  ],
+  "activation_challenge": [
+   "challengeId",
+   "expiresAt",
+   "nonce"
+  ],
+  "approve": [
+   "approvalId",
+   "maxChargeNano"
+  ],
+  "collector_claim": [
+   "claim"
+  ],
+  "collector_claim_status": [
+   "claim"
+  ],
+  "collector_start": [
+   "epoch"
+  ],
+  "create_intent": [
+   "attempt",
+   "sendCommandId",
+   "tag"
+  ],
+  "finalize_item": [
+   "state"
+  ],
+  "freeze_for_baseline": [
+   "freezeId"
+  ],
+  "mark_sending.authorization": [
+   "attempt",
+   "endpoint",
+   "executionId",
+   "nonce",
+   "payloadDigest",
+   "ttlSeconds"
+  ],
+  "pending_expiry_work": "list[attempt_key]",
+  "pending_terminal_work": [
+   "finalize",
+   "terminal"
+  ],
+  "publish_evidence": [
+   "faults",
+   "recorded"
+  ],
+  "record_activation": [
+   "activationId"
+  ],
+  "record_archive": [
+   "archived"
+  ],
+  "record_pilot_scope": [
+   "scopeKey"
+  ],
+  "record_render_policy": [
+   "policyDigest"
+  ],
+  "release_credited_holds": [
+   "released",
+   "remaining"
+  ],
+  "release_fence": [
+   "released"
+  ],
+  "sweep": [
+   "releasedNano"
+  ]
+ },
+ "wireTypes": {
+  "account": {
+   "admissionStopped": "bool",
+   "baselineSet": "bool",
+   "capacityNano": "str",
+   "collectorEpoch": "int",
+   "cutover": "dict",
+   "dispatchStopped": "bool",
+   "exposureNano": "str",
+   "openBillAnomalies": "int",
+   "openConflicts": "int",
+   "postedNano": "str",
+   "ready": "bool",
+   "reserveNano": "str",
+   "stopVersion": "int",
+   "unmatchedNano": "str"
+  },
+  "anomaly": {
+   "amountNano": "str",
+   "resolved": "bool"
+  },
+  "cutover": {
+   "inventoryDigest": "str",
+   "legacyExposureNano": "str"
+  },
+  "item": {
+   "appliedDebitNano": "str",
+   "conflict": "bool",
+   "conflictVersion": "int",
+   "holdNano": "str",
+   "maxChargeNano": "str",
+   "rejectedRequests": "str",
+   "requests": "str",
+   "resolvedVersion": "int",
+   "sent": "bool"
+  },
+  "notes": "requests and rejectedRequests are JSON-encoded string arrays; nano amounts are decimal strings; a field the row does not have yet is absent; cutover is null until recorded"
+ }
+}

@@ -23,8 +23,12 @@ _QUOTE_LIFETIME = timedelta(minutes=10)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _PROFILE = "wan26-720p"
 FAL_WAN26_ENDPOINT = "wan/v2.6/text-to-video"
+FAL_HAPPYWAN_ENDPOINT = "alibaba/happy-wan/text-to-video"      # 12-26: Fal allows 25,000 characters
+HAPPYWAN = "happywan-720p"
+_MODEL_TEXT = MappingProxyType({HAPPYWAN: 10_000})             # brief, shot, and both together; others 2,000
 _MODEL_TERMS = MappingProxyType({
     _PROFILE: (FAL_WAN26_ENDPOINT, "r51-wan26-720p-v1", 10, _V1_DURATIONS),
+    HAPPYWAN: (FAL_HAPPYWAN_ENDPOINT, "r60-happywan-720p-v1", 10, _V1_DURATIONS),
     "wan27-720p-fixture": (FAL_WAN27_FIXTURE_ENDPOINT, "r51-wan27-fixture-720p-v1", 10, _V1_DURATIONS),
 })
 MODEL_ENDPOINTS = frozenset(terms[0] for terms in _MODEL_TERMS.values())
@@ -76,8 +80,8 @@ def _canonical_hash(data):
                              ensure_ascii=True, allow_nan=False).encode("ascii")).hexdigest()
 
 
-def _text(value, *, required):
-    if (type(value) is not str or len(value) > _MAX_TEXT or value.strip() != value
+def _text(value, *, required, limit=_MAX_TEXT):
+    if (type(value) is not str or len(value) > limit or value.strip() != value
             or (required and not value)
             or any((ord(ch) < 32 and ch not in "\n\t") or ord(ch) == 127
                    or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)):
@@ -144,7 +148,7 @@ def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None, model_
         if not model_quotes:
             raise PlanRejected("plan_shape_invalid")
         model = body["model_id"]
-        if type(model) is not str or model not in _MODEL_TERMS or (model != _PROFILE and not fixture_model):
+        if type(model) is not str or model not in _MODEL_TERMS or (model not in (_PROFILE, HAPPYWAN) and not fixture_model):
             raise PlanRejected("model_unavailable")
         _, version, rate, durations = _MODEL_TERMS[model]
         if model == _PROFILE and (rate != get_profile(WAN26_PROFILE).cents_per_second
@@ -201,19 +205,20 @@ def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_
     concurrency = body.get("concurrency", 1)
     if type(concurrency) is not int or concurrency != 1:
         raise PlanRejected("concurrency_limit")
-    brief = _text(body.get("shared_brief", ""), required=False)
+    limit = _MODEL_TEXT.get(model, _MAX_TEXT)
+    brief = _text(body.get("shared_brief", ""), required=False, limit=limit)
     seconds = cents = 0
     shots = []
     for raw in raw_shots:
         if type(raw) is not dict or set(raw) != {"prompt", "duration_s"}:
             raise PlanRejected("shot_shape_invalid")
-        prompt = _text(raw["prompt"], required=True)
+        prompt = _text(raw["prompt"], required=True, limit=limit)
         duration = raw["duration_s"]
         if type(duration) is not int or duration not in durations:
             raise PlanRejected("shot_duration_unsupported")
         # The shared brief is prepended with a blank line in the planned renderer.
         # Both the exact approved text and the effective provider prompt must fit.
-        if brief and len(brief) + 2 + len(prompt) > _MAX_TEXT:
+        if brief and len(brief) + 2 + len(prompt) > limit:
             raise PlanRejected("effective_prompt_too_long")
         estimate = rate * duration
         seconds += duration

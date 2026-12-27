@@ -1,6 +1,7 @@
 // Release 5.1 draft editing and wire validation for the 5.0.1 preview-only route.
 export const FAL_PREVIEW_PROFILE = 'wan26-720p'
 export const FAL_QUOTE_MODELS = Object.freeze({
+  'happywan-720p': Object.freeze({ label: 'HappyWan (720p)', endpoint: 'alibaba/happy-wan/text-to-video' }),
   'wan26-720p': Object.freeze({ label: 'Wan 2.6 (720p)', endpoint: 'wan/v2.6/text-to-video' }),
   'wan27-720p-fixture': Object.freeze({ label: 'Wan 2.7 (synthetic fixture only)', endpoint: 'fal-ai/wan/v2.7/text-to-video' }),
 })
@@ -8,6 +9,9 @@ const QUOTE_DIGEST = /^[0-9a-f]{64}$/
 export const SHOT_DURATIONS = Object.freeze([5, 10, 15])
 export const MAX_DRAFT_SHOTS = 256
 const MAX_TEXT = 2000
+// Brief, shot, and both together. Wan 2.6: Fal takes 1,500 characters, but the server decides that at the hold.
+const MODEL_TEXT = Object.freeze({ 'happywan-720p': 10000 })
+export const maxDraftText = modelId => MODEL_TEXT[modelId] ?? MAX_TEXT
 const MAX_PLAN_BYTES = 256 * 1024
 const MAX_CENTS = 2147483647
 const ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
@@ -15,7 +19,7 @@ const UTC = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?(?:Z|\+00:00)$/
 const unsafe = /[\x00-\x08\x0b-\x1f\x7f\uD800-\uDFFF]/u
 
 const length = value => Array.from(value).length
-const validText = value => typeof value === 'string' && length(value) <= MAX_TEXT && !unsafe.test(value)
+const validText = (value, limit = MAX_TEXT) => typeof value === 'string' && length(value) <= limit && !unsafe.test(value)
 const cents = value => Number.isInteger(value) && value >= 1 && value <= MAX_CENTS
 const projectIdValid = id => typeof id === 'string' && ID.test(id) && id !== '00000000-0000-0000-0000-000000000000'
 
@@ -24,16 +28,18 @@ export function makePreviewPlan(sharedBrief, shots, modelId) {
   if (!Array.isArray(shots) || shots.length < 1 || shots.length > MAX_DRAFT_SHOTS) {
     throw new Error('Use between 1 and 256 shots in this draft.')
   }
-  if (!validText(sharedBrief)) throw new Error('The shared brief contains invalid text or is too long.')
+  const limit = maxDraftText(modelId)
+  const shown = limit.toLocaleString('en-US')
+  if (!validText(sharedBrief, limit)) throw new Error('The shared brief contains invalid text or is too long.')
   const shared_brief = sharedBrief.trim()
   const plan = { shared_brief, shots: shots.map((shot, index) => {
     const position = index + 1
-    if (!validText(shot?.prompt) || !shot.prompt.trim()) {
-      throw new Error('Shot ' + position + ' needs a prompt of 1–2,000 characters.')
+    if (!validText(shot?.prompt, limit) || !shot.prompt.trim()) {
+      throw new Error('Shot ' + position + ' needs a prompt of 1–' + shown + ' characters.')
     }
     const prompt = shot.prompt.trim()
-    if (shared_brief && length(shared_brief) + 2 + length(prompt) > MAX_TEXT) {
-      throw new Error('The shared brief plus shot ' + position + ' exceeds 2,000 characters.')
+    if (shared_brief && length(shared_brief) + 2 + length(prompt) > limit) {
+      throw new Error('The shared brief plus shot ' + position + ' exceeds ' + shown + ' characters.')
     }
     if (!SHOT_DURATIONS.includes(shot.duration_s)) throw new Error('Choose a supported shot duration.')
     return { prompt, duration_s: shot.duration_s }
@@ -45,11 +51,12 @@ export function makePreviewPlan(sharedBrief, shots, modelId) {
   return plan
 }
 
-export function pasteShotLines(value, availableSlots) {
+export function pasteShotLines(value, availableSlots, modelId) {
+  const limit = maxDraftText(modelId)
   const lines = value.split(/\r\n|\n|\r/).map(line => line.trim()).filter(Boolean)
   if (!lines.length) throw new Error('Paste at least one nonempty prompt, one shot per line.')
   if (lines.length > availableSlots) throw new Error('Those prompts would exceed the draft shot limit.')
-  if (lines.some(line => !validText(line))) throw new Error('Each pasted line must be a valid prompt of up to 2,000 characters.')
+  if (lines.some(line => !validText(line, limit))) throw new Error('Each pasted line must be a valid prompt of up to ' + limit.toLocaleString('en-US') + ' characters.')
   return lines.map(prompt => ({ prompt, duration_s: 10 }))
 }
 
@@ -117,6 +124,51 @@ export function readQuoteReservation(value, projectId, quote) {
   }
 }
 
+// ============================================================================ R184 (protocol v3) ledger
+const LEDGER_CUTOFF = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?\+00:00$/
+const NANO = /^[1-9]\d{0,20}$/
+
+// The gateway's summary of the ledger preview. ``confirm`` and ``cutoff`` go back unchanged with the
+// owner token; the rest is what the owner reads before confirming.
+export function readLedgerPreview(value, projectId, quote) {
+  const shapes = value?.shapes
+  if (!projectIdValid(projectId) || !projectIdValid(quote?.id) || value?.project_id !== projectId ||
+      value.quote_id !== quote.id || value.quote_digest !== quote.digest ||
+      typeof value.confirm !== 'string' || !QUOTE_DIGEST.test(value.confirm) ||
+      typeof value.cutoff !== 'string' || !LEDGER_CUTOFF.test(value.cutoff) ||
+      typeof value.max_charge_nano !== 'string' || !NANO.test(value.max_charge_nano) ||
+      value.shot_count !== quote.shots.length || value.shot_seconds !== quote.duration_s ||
+      typeof value.endpoint !== 'string' || typeof shapes !== 'object' || shapes === null || Array.isArray(shapes) ||
+      !Object.values(shapes).every(wholeCount)) {
+    throw new Error('The ledger preview did not match this quote. Nothing was approved.')
+  }
+  return {
+    confirm: value.confirm, cutoff: value.cutoff, endpoint: value.endpoint,
+    // Display only: nano-USD as a whole-cent ceiling (rounded up).
+    maxChargeCents: Number((BigInt(value.max_charge_nano) + 9999999n) / 10000000n),
+    shotCount: value.shot_count, shotSeconds: value.shot_seconds,
+  }
+}
+
+export function readLedgerApproval(value, projectId, quote) {
+  if (value?.project_id !== projectId || value.approval_id !== quote?.id ||
+      !['approved', 'approval_pending_confirmation'].includes(value.state) || Object.keys(value).length !== 3) {
+    throw new Error('The ledger approval was not confirmed. Check the quote before taking another action.')
+  }
+  return value.state
+}
+
+// The ledger cancel answer, mapped onto the stop wording. A finished plan has nothing to stop.
+export function readLedgerCancellation(value, projectId, quoteId) {
+  const map = { cancelled: 'cancellation_requested', cancel_pending_confirmation: 'ledger_stop_pending',
+                complete: 'ledger_finished', reconciled: 'ledger_finished' }
+  if (value?.project_id !== projectId || value.approval_id !== quoteId || !Object.hasOwn(map, value.state) ||
+      Object.keys(value).length !== 3) {
+    throw new Error('The stop was not confirmed. Check the plan before taking another action.')
+  }
+  return { state: map[value.state], released_cents: null }
+}
+
 const CANCEL_STATES = new Set(['cancellation_requested', 'cancelled'])
 const wholeCount = n => Number.isSafeInteger(n) && n >= 0
 
@@ -142,6 +194,12 @@ export function readQuoteCancellation(value, projectId, quoteId, { status = fals
 // cancellation before its last checks, so a shot that already passed that read
 // may still be submitted; any charge comes from settlement, not from Studio.
 export function stopNotice(result) {
+  if (result.state === 'ledger_finished') {
+    return 'This plan had already finished in the ledger, so there was nothing left to stop.'
+  }
+  if (result.state === 'ledger_stop_pending') {
+    return 'The stop was sent but the ledger has not confirmed it yet. Pressing Stop rendering again is safe.'
+  }
   if (result.state === 'not_cancelled') {
     return 'No stop is recorded for this plan as of this check. If you pressed Stop earlier and it was not confirmed, it may still take effect; pressing Stop rendering again is safe.'
   }
@@ -149,4 +207,16 @@ export function stopNotice(result) {
   return result.state === 'cancelled'
     ? `Plan stopped. No new shots will be claimed. Released unused budget: ${(result.released_cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' })}.` + tail
     : 'Stop recorded. No new shots will be claimed.' + tail + ' No unused budget release has been verified.'
+}
+
+// ChatGPT P9d H1: what Studio shows when an approve request fails. A refusal of this request never proves
+// the quote has no approval (an earlier approve may have committed with its reply lost), so the state is
+// always "unknown" and the owner is sent to check the existing quote; a known code only names the reason.
+export function approveRefusal(status, code, knownCodes) {
+  const named = (status === 409 || status === 422) && typeof code === 'string' && knownCodes.has(code)
+  return {
+    approval: 'unknown',
+    notice: (named ? `The ledger refused this approval request (${code.replace(/_/g, ' ')}). ` : 'Approval was not confirmed. ') +
+      'That does not show whether this quote already has an approval: check the existing quote before taking another action.',
+  }
 }

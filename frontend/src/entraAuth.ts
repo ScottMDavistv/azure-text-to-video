@@ -12,6 +12,9 @@ const apiClientId = 'a5a09b74-aead-455f-9de7-9b844c8a8465'
 export { getRedirectUri }
 
 export const apiScopes = [`api://${apiClientId}/access_as_user`]
+// R184: the ledger writer (vr-ledger-writer) owner scope; admin-consented for this SPA (12-19 P1).
+const ledgerWriterAppId = 'b84822b9-6591-453f-ab57-3732c37f0af0'
+export const ledgerOwnerScopes = [`api://${ledgerWriterAppId}/Ledger.Owner`]
 
 const auth = createEntraAuth({
   clientId: import.meta.env.VITE_ENTRA_SPA_CLIENT_ID?.trim() ?? '',
@@ -44,4 +47,8 @@ export async function signOut(): Promise<void> {
 
 export async function acquireApiToken(interactive = true): Promise<AuthenticationResult | null> {
   return auth.acquireApiToken(interactive)
+}
+
+export async function acquireLedgerOwnerToken(interactive = true): Promise<AuthenticationResult> {
+  return auth.acquireScopedToken(ledgerOwnerScopes, interactive)
 }

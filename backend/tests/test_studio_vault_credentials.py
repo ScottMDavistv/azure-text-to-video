@@ -175,3 +175,63 @@ def test_production_factory_selects_managed_identity_and_disables_diagnostics(mo
         ("vault closed",), ("identity closed",),
     ]
     assert fixture.trace == [("get", "fal-render", VERSIONS["fal-render"])]
+
+
+# R184 P11d (12-22): the pilot team's render key has its own secret name; "fal-render" holds the owner's personal key.
+def test_render_secret_name_setting_reads_only_that_secret():
+    f = FixtureVault()
+    assert run(read_render_key, f, RENDER, STUDIO_FAL_RENDER_SECRET_NAME="team-fal-render") == "team-fal-render:fixture-only"
+    assert f.trace == [("open", URL, RENDER), ("get", "team-fal-render", VERSIONS["fal-render"]), ("closed",)]
+
+
+@pytest.mark.parametrize("name", ["", "Team-fal-render", "team--render", "-team", "team-", "fal-billing-read",
+                                  "fal-requests-read", "fal-adopter-read", "a" * 80, "team_fal", 7])
+def test_a_bad_or_read_key_render_secret_name_stops_before_open(name):
+    f = FixtureVault()
+    with pytest.raises(VaultCredentialUnavailable):
+        run(read_render_key, f, RENDER, STUDIO_FAL_RENDER_SECRET_NAME=name)
+    assert f.trace == []
+
+
+def test_the_render_secret_name_does_not_change_settlement_reads():
+    f = FixtureVault()
+    assert run(read_settlement_keys, f, SETTLEMENT, STUDIO_FAL_RENDER_SECRET_NAME="team-fal-render") == (
+        "fal-billing-read:fixture-only", "fal-requests-read:fixture-only")
+
+
+# R184 (12-23): the team READ keys have their own secrets; "fal-billing-read"/"fal-requests-read" hold personal keys.
+def test_settlement_read_secret_name_settings_read_only_those_secrets():
+    f = FixtureVault()
+    out = run(read_settlement_keys, f, SETTLEMENT, STUDIO_FAL_BILLING_SECRET_NAME="team-fal-billing-read",
+              STUDIO_FAL_REQUESTS_SECRET_NAME="team-fal-requests-read")
+    assert out == ("team-fal-billing-read:fixture-only", "team-fal-requests-read:fixture-only")
+    assert [t[1] for t in f.trace if t[0] == "get"] == ["team-fal-billing-read", "team-fal-requests-read"]
+
+
+def test_unset_read_names_keep_the_historical_secrets():
+    f = FixtureVault()
+    assert run(read_settlement_keys, f, SETTLEMENT) == ("fal-billing-read:fixture-only", "fal-requests-read:fixture-only")
+
+
+@pytest.mark.parametrize("names", [
+    {"STUDIO_FAL_BILLING_SECRET_NAME": "Team-billing"},
+    {"STUDIO_FAL_BILLING_SECRET_NAME": "team--billing"},
+    {"STUDIO_FAL_BILLING_SECRET_NAME": "fal-render"},                       # never a render secret
+    {"STUDIO_FAL_BILLING_SECRET_NAME": "same", "STUDIO_FAL_REQUESTS_SECRET_NAME": "same"},
+    {"STUDIO_FAL_REQUESTS_SECRET_NAME": "fal-billing-read"},               # collides with the other read secret
+    {"STUDIO_FAL_BILLING_SECRET_NAME": "team-render", "STUDIO_FAL_RENDER_SECRET_NAME": "team-render"},
+    {"STUDIO_FAL_BILLING_SECRET_NAME": ""},
+])
+def test_bad_read_secret_names_stop_before_open(names):
+    f = FixtureVault()
+    with pytest.raises(VaultCredentialUnavailable):
+        run(read_settlement_keys, f, SETTLEMENT, **names)
+    assert f.trace == []
+
+
+def test_a_render_name_equal_to_a_configured_read_name_is_refused():
+    f = FixtureVault()
+    with pytest.raises(VaultCredentialUnavailable):
+        run(read_render_key, f, RENDER, STUDIO_FAL_RENDER_SECRET_NAME="team-fal-billing-read",
+            STUDIO_FAL_BILLING_SECRET_NAME="team-fal-billing-read")
+    assert f.trace == []

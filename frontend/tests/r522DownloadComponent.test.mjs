@@ -184,6 +184,7 @@ function secureStudio({ readAccount }) {
     './studioSavedJob': { readSavedStudioJob: () => null, rememberSavedStudioJob() {}, forgetSavedStudioJob() {} },
     './StudioJobList': { StudioJobList: () => null }, './StudioAdmin': { StudioAdmin: () => null },
     './LongVideoStudio': { __esModule: true, default: LongVideoScreen },
+    './LedgerSetup': { __esModule: true, default() { throw new Error('The default-off Ledger setup must not mount') } },
   }
   runInNewContext(secureStudioJs, { exports, require: name => {
     assert.ok(Object.hasOwn(fixtures, name), 'unmocked module: ' + name)

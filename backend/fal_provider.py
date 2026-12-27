@@ -288,6 +288,18 @@ def one_clip_body(prompt, duration_s=None):
             "enable_prompt_expansion": False, "multi_shots": False}
 
 
+def happywan_body(prompt, duration_s):
+    """The one HappyWan text-to-video body this system sends (Fal schema read 12-26-2026): 720p, 16:9,
+    sound on, Fal's safety check on, ``duration`` a whole number. Every price-relevant field is explicit."""
+    from duration_policy import STUDIO_DURATIONS
+    if type(duration_s) is not int or duration_s not in STUDIO_DURATIONS:
+        raise ValueError("Unsupported HappyWan duration")
+    if type(prompt) is not str or not prompt.strip() or len(prompt) > 10_000:
+        raise ValueError("HappyWan prompt exceeds profile")
+    return {"prompt": prompt, "duration": duration_s, "resolution": "720p", "aspect_ratio": "16:9",
+            "audio": True, "enable_safety_checker": True}
+
+
 ONE_CLIP_TAG_KEY = "vr-op"
 
 

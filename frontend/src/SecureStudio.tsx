@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { acquireApiToken, getSignedInAccount } from './entraAuth'
+import { acquireApiToken, acquireLedgerOwnerToken, getSignedInAccount } from './entraAuth'
 import { STUDIO_OWNER_V43_ORIGIN } from './entraAuthCore'
 import { SCENES, TOTAL_SECONDS, validatePrompt } from './mockJourney.mjs'
 import {
@@ -15,6 +15,7 @@ import { DEFAULT_BRAND_TERMS } from './composer/brandTerms.mjs'
 import { StudioJobList } from './StudioJobList'
 import { StudioAdmin } from './StudioAdmin'
 import LongVideoStudio from './LongVideoStudio'
+import LedgerSetup from './LedgerSetup'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
@@ -26,6 +27,10 @@ const billingReadsEnabled = import.meta.env.VITE_ENABLE_STUDIO_BILLING_READS ===
 const longVideoDraftEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_DRAFT === 'true'
 // Release 5.2.2: the owner's download of a published long video (default off).
 const longVideoExportEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_EXPORT === 'true'
+// R184 (protocol v3): long-video approval through the capacity ledger with owner sign-in.
+const r184Ledger = import.meta.env.VITE_ENABLE_R184_LEDGER === 'true'
+// R184 P11: the owner's ledger setup page (needs the ledger flag too).
+const r184Setup = r184Ledger && import.meta.env.VITE_ENABLE_R184_SETUP === 'true'
 // 4.3 durable Studio (served from its gateway origin) forbids the duplicate override.
 const durableStudio = !apiOrigin && window.location.origin === STUDIO_OWNER_V43_ORIGIN
 const duplicateOverride = duplicateOverrideOffered(window.location.origin, STUDIO_OWNER_V43_ORIGIN, studioOneClip)
@@ -104,6 +109,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   } | { key: string; result: 'denied' | 'unavailable' } | null>(null)
   const [adminView, setAdminView] = useState(false)
   const [draftProject, setDraftProject] = useState<string | null>(null)
+  const [setupProject, setSetupProject] = useState<string | null>(null)
   const [accessRevision, setAccessRevision] = useState(0)
   const [readOnlyJobId, setReadOnlyJobId] = useState<string | null>(null)
   const [selectedScene, setSelectedScene] = useState(0)
@@ -150,6 +156,17 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   const api = useMemo(() => createVideoApi({
     baseUrl: apiOrigin,
     studioOneClip,
+    r184Ledger,
+    r184Setup,
+    // R184: the Ledger.Owner token for the signed-in owner, checked against the same account.
+    ownerTokenProvider: async (interactive = true) => {
+      const before = await getSignedInAccount()
+      if (!accountIdentity || before?.homeAccountId !== accountIdentity) throw new Error('Authentication session changed')
+      const result = await acquireLedgerOwnerToken(interactive)
+      const after = await getSignedInAccount()
+      if (after?.homeAccountId !== accountIdentity || !result?.accessToken) throw new Error('Authentication session changed')
+      return result.accessToken
+    },
     tokenProvider: async (interactive = true) => {
       const before = await getSignedInAccount()
       if (!accountIdentity || before?.homeAccountId !== accountIdentity) {
@@ -784,6 +801,16 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
   }, [api, projectId, accountIdentity])
   const canOpenLongVideo = longVideoDraftEnabled && !!accountIdentity && !!projectId &&
     validHistoryProject && projectAllowed && !studioOneClip && !creationUncertain
+  if (r184Setup && canOpenLongVideo && setupProject === projectId) return (
+    <LedgerSetup key={accountIdentity + ":setup:" + projectId} projectName={selectedProject?.name ?? projectId}
+      onClose={() => setSetupProject(null)}
+      api={{
+        status: signal => api.ledgerSetupStatus(projectId, signal),
+        preview: (step, args, signal) => api.ledgerSetupPreview(projectId, step, args, signal),
+        run: (step, args, preview, signal) => api.ledgerSetupRun(projectId, step, args, preview, signal),
+        stop: signal => api.ledgerSetupStop(projectId, signal),
+      }} />
+  )
   if (canOpenLongVideo && draftProject === projectId) return (
     <LongVideoStudio key={accountIdentity + ":" + projectId} projectName={selectedProject?.name ?? projectId}
       estimate={(plan, signal) => api.longVideoPreview(projectId, plan, signal)}
@@ -792,6 +819,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         mint: (plan, signal) => api.longVideoMint(projectId, plan, signal),
         approve: (quote, signal) => api.longVideoApprove(projectId, quote, signal),
         fixture: import.meta.env.VITE_ENABLE_LONG_VIDEO_FIXTURE_MODEL === 'true',
+        ledger: r184Ledger ? {
+          preview: (quote, signal) => api.longVideoLedgerPreview(projectId, quote, signal),
+          approve: (quote, hold, signal) => api.longVideoLedgerApprove(projectId, quote, hold, signal),
+        } : undefined,
       } : undefined}
       stop={(quoteId, signal) => api.longVideoCancel(projectId, quoteId, signal)}
       stopStatus={(quoteId, signal) => api.longVideoStopStatus(projectId, quoteId, signal)}
@@ -830,7 +861,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     <div className="dashboard">
       {canOpenLongVideo ?
         <div className="panel full"><button type="button" className="secondary" disabled={busy}
-          onClick={() => setDraftProject(projectId)}>Open Long Video draft</button></div> : null}
+          onClick={() => setDraftProject(projectId)}>Open Long Video draft</button>
+          {r184Setup ? <button type="button" className="secondary" disabled={busy}
+            onClick={() => setSetupProject(projectId)}>Open Ledger setup</button> : null}</div> : null}
       {accountIdentity && !durableStudio && validHistoryProject && projectAllowed ?
         <div className="panel full"><button type="button" className="secondary" disabled={busy}
           onClick={() => { setVideoUrl(null); setAdminCheck(null); setAdminView(true) }}>Open Studio Admin</button></div> : null}

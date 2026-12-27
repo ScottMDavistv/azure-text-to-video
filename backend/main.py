@@ -1,5 +1,11 @@
 from datetime import datetime, timezone
 import os
+import time
+
+import r184_observability as diag
+
+_START = time.monotonic()
+_STARTED_AT = datetime.now(timezone.utc).isoformat()
 from uuid import UUID, uuid4
 
 from azure.core.exceptions import ResourceNotFoundError
@@ -53,6 +59,7 @@ def _mount_long_video_export():
     return build_export_router(open_tables=lambda: long_video_routes._ledger_tables(),
                                load_candidate=lambda *a, **k: hosted.load_candidate(*a, **k),
                                open_container=lambda: hosted.open_export_container(target),
+                               r184_receipt=lambda *a, **k: long_video_routes.r184_export_receipt(*a, **k),
                                target=target, max_bytes=cap)
 
 
@@ -73,6 +80,12 @@ app.add_middleware(JobApiAuthMiddleware)
 
 from job_timeline import JobTimelineMiddleware
 app.add_middleware(JobTimelineMiddleware)
+app.add_middleware(diag.ApiTraceMiddleware)
+
+
+@app.on_event("startup")
+def _r184_startup_diagnostics():
+    diag.startup("api", _START, _STARTED_AT)
 
 
 class VideoJobRequest(BaseModel):
