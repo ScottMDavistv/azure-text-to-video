@@ -477,3 +477,46 @@ def test_h3_all_six_shapes_are_reported_exactly_as_the_ledger_accepts_them():
     bad.hw = {**LIVE, "items": LIVE["items"][:2] + [{**LIVE["items"][2], "cost_total": "9"}]}
     _, diag = run(bad)
     assert set(diag["prices"]) == set(st.pilot_shapes()) and sorted(diag["unpriced"]) == sorted(st.happywan_shapes())
+
+
+# ------------------------------------------------------------------ release review H1: a not_supported answer names no amount
+def _ns_prices(item_sub, env_sub, only=None):
+    """All items not_supported. ``item_sub`` / ``env_sub``: the cost_subtotal, or ... for a missing field.
+    ``only``: put item_sub on this item alone."""
+    import test_r184_ledger_evidence_source as t
+    n = len(st.happywan_shapes())
+    items = [{**t._ns_item(i), "endpoint_id": FAL_HAPPYWAN_ENDPOINT} for i in range(n)]
+    for i, item in enumerate(items):
+        if item_sub is not ... and only in (None, i):
+            item["cost_subtotal"] = item_sub
+    est = {"status": "partial", "confidence": "unavailable", "cost_total": None, "items": items}
+    if env_sub is not ...:
+        est["cost_subtotal"] = env_sub
+    src = t.source(t.FakePlatform(unit="seconds", unit_price="0.10", estimate=est))
+    src.shapes = st.happywan_shapes()
+    return json.loads(t.by_kind(src.rows(1, 2), "obs")[0]["prices"]), src.diagnostics
+
+
+@pytest.mark.parametrize("sub", [..., None])
+def test_release_h1_a_clean_not_supported_answer_still_uses_the_list_price(sub):
+    prices, diag = _ns_prices(sub, sub)
+    assert sorted(diag["listPriced"]) == sorted(st.happywan_shapes())
+    assert _hold(prices, "happywan-720p-10s", 12) == 12 * base.USD
+
+
+@pytest.mark.parametrize("item_sub,env_sub", [
+    ("5.000000000", "15.000000000"), ("5.000000000", "5.000000000"), (5, 15), (5.0, 15.0), (0, 0), ("0.000000000", "0.000000000"),
+    ("5.000000000", ...), (..., "5.000000000"), ("5.000000000", None), (None, "5.000000000"), (5, None), (None, 5),
+    (None, ...), (..., None),                                                                   # null in one place only
+    ("", ""), ("abc", "abc"), (True, True), (False, False), ([], []), ({}, {})])
+def test_release_h1_an_amount_or_a_malformed_or_partial_subtotal_prices_nothing(item_sub, env_sub):
+    prices, diag = _ns_prices(item_sub, env_sub)
+    assert len(prices) == 3 and all(p == les.INVALID_PRICE for p in prices.values())
+    assert "listPriced" not in diag
+
+
+@pytest.mark.parametrize("only", [0, 1, 2])
+@pytest.mark.parametrize("sub,env", [("5.000000000", ...), ("5.000000000", None), (None, ...), (None, None)])
+def test_release_h1_a_subtotal_on_one_item_only_prices_nothing(only, sub, env):
+    prices, _ = _ns_prices(sub, env, only=only)
+    assert all(p == les.INVALID_PRICE for p in prices.values())

@@ -531,7 +531,8 @@ class FalEvidenceSource:
         answer (an error, a partial or approximate price, a non-USD or non-account call) prices nothing.
         When every item is complete, the call total must be their exact sum. Amounts before discounts
         (cost_subtotal) come with every item and the envelope or with none; then the envelope's must be
-        their exact sum too (WorkSpace P13 H1), and they are what is returned."""
+        their exact sum too (WorkSpace P13 H1), and they are what is returned. A not_supported answer names no
+        amount at all: cost_subtotal is absent everywhere, or an explicit null everywhere (release H1)."""
         sent = [{"endpoint_id": endpoint, "input": {**spec["billing"], "prompt": ESTIMATE_PROMPT}} for spec in specs]
         est = self.reader.post("models/pricing/estimate", [("expand", "account_pricing")], {"items": sent})
         items = est.get("items")
@@ -558,7 +559,8 @@ class FalEvidenceSource:
                     if full[idx] is None or not t <= full[idx] <= MAX_USD:
                         raise ReadFailed("estimate item")
             elif (item.get("status") == "unavailable" and type(err) is dict and err.get("type") == "not_supported"
-                    and "cost_total" in item and item["cost_total"] is None):            # explicit null (P11i H1)
+                    and "cost_total" in item and item["cost_total"] is None              # explicit null (P11i H1)
+                    and ("cost_subtotal" in item) == with_sub and item.get("cost_subtotal") is None):   # release H1
                 by_index[idx], full[idx] = None, None
             else:
                 raise ReadFailed("estimate item")
@@ -574,7 +576,8 @@ class FalEvidenceSource:
             # P11i H1: the list-price fallback only for a consistent "no estimates for this endpoint" answer:
             # every item not_supported, envelope partial/unavailable, confidence unavailable, explicit null total.
             if (est.get("status") not in ("partial", "unavailable") or est.get("confidence") != "unavailable"
-                    or "cost_total" not in est or est["cost_total"] is not None):
+                    or "cost_total" not in est or est["cost_total"] is not None
+                    or est.get("cost_subtotal") is not None):                # release H1: no amount anywhere, before or after discounts
                 raise ReadFailed("estimate envelope")
         else:
             raise ReadFailed("mixed estimate answer")       # P11i H1: never mix Fal estimates with list prices
