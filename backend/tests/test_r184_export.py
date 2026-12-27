@@ -162,6 +162,51 @@ def test_the_p12a_receipt_setting_is_the_adopters_own_report():
     assert got == {**report["final"], "projectId": project} and report["approval"] == qid
 
 
+@pytest.fixture
+def two(r, monkeypatch):
+    """P13j: the live list with the P12a video, plus this newly finished one, exactly as the script joins them."""
+    r.joined = lambda **c: P12A_SETTING[:-1] + f',"{r.qid}":' + json.dumps({**r.receipt, **c}, separators=(",", ":")) + "}"
+    monkeypatch.setenv("R184_FINAL_RECEIPTS", P12A_SETTING)
+    return r
+
+
+def test_a_new_final_is_not_served_until_its_receipt_is_added_and_the_old_one_stays(two, monkeypatch):
+    import ledger_studio
+    old = json.loads(P12A_SETTING)
+    (old_qid, old_receipt), = old.items()
+    reads = len(two.container.reads)
+    assert two.client.get(two.url, headers=OWNER_H).status_code == 404            # today, for any new video
+    assert two.ledger184.reads == [] and len(two.container.reads) == reads
+    monkeypatch.setenv("R184_FINAL_RECEIPTS", two.joined())
+    got = two.client.get(two.url, headers=OWNER_H)
+    assert got.status_code == 200 and got.content == DATA
+    env = {"R184_FINAL_RECEIPTS": two.joined()}
+    assert ledger_studio.final_receipt(env, old_receipt["projectId"], old_qid) == old_receipt
+    for headers, code in (({}, 401), (OTHER_H, 403)):
+        assert two.client.get(two.url, headers=headers).status_code == code
+
+
+@pytest.mark.parametrize("change,code", [
+    (lambda w: w.ledger184.approval.update(state="active"), 404),                 # unfinished
+    (lambda w: w.ledger184.archives.popitem(), 404),                              # a shot is not saved
+    (lambda w: w.ledger184.approval.update(quoteDigest="0" * 64), 409),
+    (lambda w: w.ledger184.approval.update(project="other"), 409),
+    (lambda w: w.container._put(w.final, DATA[:-1] + b"!", "video/mp4",
+                                {"sha256": sha256(DATA[:-1] + b"!").hexdigest()}), 409),    # replaced
+])
+def test_the_joined_list_never_serves_an_unfinished_or_replaced_video(two, monkeypatch, change, code):
+    monkeypatch.setenv("R184_FINAL_RECEIPTS", two.joined())
+    change(two)
+    got = two.client.get(two.url, headers=OWNER_H)
+    assert got.status_code == code and b"ftyp" not in got.content
+
+
+@pytest.mark.parametrize("bad", [{"sha256": "0" * 64}, {"sizeBytes": 5}, {"blobEtag": '"other"'}])
+def test_a_wrong_receipt_in_the_joined_list_is_refused(two, monkeypatch, bad):
+    monkeypatch.setenv("R184_FINAL_RECEIPTS", two.joined(**bad))
+    assert two.client.get(two.url, headers=OWNER_H).status_code == 409
+
+
 P12A_SETTING = ('{"abe00d66-9f74-4402-a09f-736f07fd4e86":{"projectId":"2f5544c3-264e-42d4-8efc-89dd73a22f16",'
                 '"blobKey":"long-videos/2f5544c3-264e-42d4-8efc-89dd73a22f16/abe00d66-9f74-4402-a09f-736f07fd4e86/final.mp4",'
                 '"blobEtag":"\\"0x8DF636693F655DC\\"","sizeBytes":1330567,'
