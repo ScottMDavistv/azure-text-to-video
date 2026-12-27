@@ -77,6 +77,17 @@ def _payload_table(env):
                               ).get_table_client(env["LEDGER_PAYLOAD_TABLE"])
 
 
+def _plan_closed(client):
+    """True only if the ledger itself reports the fenced approval as closed to new sends (read-only)."""
+    from fal_capacity_ledger import APPROVAL_CLOSED
+    from ledger_client import COMMITTED
+    fence = client.read("fence")
+    if fence.kind != COMMITTED or not fence.result:
+        return False
+    approval = client.read("approval", {"key": "approval:" + fence.result["approvalId"]})
+    return approval.kind == COMMITTED and bool(approval.result) and approval.result.get("state") in APPROVAL_CLOSED
+
+
 def settlement_main(*, env=None, connect=None, out=sys.stdout, payload_table=None):
     """One settlement tick, then (when the payload table is configured) one payload-row cleanup pass
     for the long-video lane. Exit codes: 0 ok; 2 settlement halted (no cleanup); 3/4 refused before
@@ -91,7 +102,8 @@ def settlement_main(*, env=None, connect=None, out=sys.stdout, payload_table=Non
         out.write(json.dumps({"job": "settlement", "refused": refused[1]}) + "\n")
         return refused[0]
     try:
-        report = settlement_tick(client.settlement_call(), v3=env.get("LEDGER_PROTOCOL", "3") == "3")   # the writer defaults to v3 rules
+        report = settlement_tick(client.settlement_call(), v3=env.get("LEDGER_PROTOCOL", "3") == "3",   # the writer defaults to v3 rules
+                                 plan_closed=lambda: _plan_closed(client))
     except SettlementHalt as exc:
         out.write(json.dumps({"job": "settlement", "halted": str(exc)}) + "\n")
         return 2

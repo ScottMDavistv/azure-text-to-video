@@ -11,8 +11,12 @@ replies it received showed as released, whether any reply was lost (so that figu
 low), whether the work finished, and how many holds the last reply said remain.
 """
 
+import time
+
 MAX_CONFLICT_RETRIES = 5
 MAX_CHUNKS_PER_REQUEST = 50
+RELEASE_WAIT_SECONDS = 45         # v5.2.4: one collector tick takes about 10-15 s; the job's own limit is far above this
+RELEASE_RETRY_SECONDS = 4
 
 
 class SettlementHalt(Exception):
@@ -63,7 +67,7 @@ def expiry_tick(call):
     return report
 
 
-def settlement_tick(call, *, v3=False):
+def settlement_tick(call, *, v3=False, plan_closed=None):
     """One settlement pass: expire abandoned sends first (which settles their items), then
     release every eligible credited provisional hold.
 
@@ -85,11 +89,33 @@ def settlement_tick(call, *, v3=False):
                 break
     out = {"expired": expired, "releases": report}
     if v3:                                   # pilot (protocol v3) ledgers only
-        out["v3"] = v3_tick(call)
+        out["v3"] = v3_tick(call, plan_closed=plan_closed)
     return out
 
 
-def v3_tick(call):
+def _release_fence(call, plan_closed, sleep, clock):
+    """Ask the writer to release the fence. While a collector run is between its claim and its tick row the
+    writer refuses (correctly), and a job that asks once can lose that race for hours (live 12-27). So when
+    the fenced plan is closed, ask again for up to RELEASE_WAIT_SECONDS. Only the asking repeats: the writer
+    decides every time under its own rules, and an unknown outcome is left to the next run's discovery."""
+    deadline, waiting = clock() + RELEASE_WAIT_SECONDS, False
+    while True:
+        status, payload = call("release_fence", {})
+        if status == 200:
+            return payload["result"]
+        code = payload.get("code")
+        if status != 409 and not (status == 422 and code == "fence_not_releasable"):
+            return code
+        if not waiting:
+            if plan_closed is None or not plan_closed():
+                return code                                   # still rendering, or unknown: nothing to wait for
+            waiting = True
+        if clock() + RELEASE_RETRY_SECONDS > deadline:
+            return code
+        sleep(RELEASE_RETRY_SECONDS)
+
+
+def v3_tick(call, *, plan_closed=None, sleep=time.sleep, clock=time.monotonic):
     """Protocol v3 (long video): record provider-terminal evidence the collector has published,
     finalize ready items, then try to release the long-video fence. A refusal is never a receipt:
     each step is rediscovered from durable rows by the next tick."""
@@ -105,6 +131,5 @@ def v3_tick(call):
     for item_key in work["finalize"]:
         status, payload = call("finalize_item", {"item_key": item_key})
         out["finalized"][item_key] = payload["result"]["state"] if status == 200 else payload.get("code")
-    status, payload = call("release_fence", {})
-    out["fence"] = payload["result"] if status == 200 else payload.get("code")
+    out["fence"] = _release_fence(call, plan_closed, sleep, clock)
     return out
