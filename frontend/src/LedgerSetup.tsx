@@ -94,11 +94,11 @@ async function sha256Text(text: string) {
 
 // ChatGPT P11 H1: the owner reads the team name and the render key's ID (never the secret) off the
 // same dashboard page as the screenshot; only their fingerprints leave the browser, in the ledger's form.
-export async function teamFingerprint(username: string) {
+async function teamFingerprint(username: string) {
   return 'fal-' + (await sha256Text(username.trim())).slice(0, 24)
 }
 
-export async function keyFingerprint(keyId: string) {
+async function keyFingerprint(keyId: string) {
   return sha256Text(keyId.trim())
 }
 
@@ -174,7 +174,11 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
       if (statusTask.current === t) { statusTask.current = null; setRefreshing(false) }
     }
   }, [api])
-  useEffect(() => { void refresh(); return () => statusTask.current?.abort() }, [refresh])
+  useEffect(() => {
+    // the first read starts from a timer, not in the effect body (react-hooks/set-state-in-effect)
+    const first = setTimeout(() => void refresh(), 0)
+    return () => { clearTimeout(first); statusTask.current?.abort() }
+  }, [refresh])
   useEffect(() => () => task.current?.abort(), [])
 
   async function args(): Promise<Record<string, unknown> | null> {
