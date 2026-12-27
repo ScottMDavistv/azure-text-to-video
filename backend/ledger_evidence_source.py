@@ -50,6 +50,11 @@ MAX_PAGES = 100
 PAGE_LIMIT = 1000
 REQUESTS_PAGE_LIMIT = 100
 RECENT_WINDOW = timedelta(hours=2)
+# v5.2.4: every tick reads bills and tags back far enough to cover a whole plan. The writer closes a finished
+# plan only on a tick whose tag window starts before the plan's first send; a 2-hour window made any longer
+# plan wait for the hourly sweep (live 12-27). Sends end 6 hours after approval (ledger_studio.APPROVAL_WINDOW);
+# 2 hours are left for the last render, its billing and the close.
+PLAN_WINDOW = timedelta(hours=8)
 SWEEP_WINDOW = timedelta(days=30)
 SWEEP_EVERY_GENERATIONS = 60
 QUIET_WINDOW = timedelta(minutes=61)
@@ -379,7 +384,7 @@ class FalEvidenceSource:
             prices = self._prices()
             out = [self._obs(epoch, next_generation, now, ok=currency == "USD" and balance_nano is not None,
                              fp=fp, balance_nano=balance_nano, currency=currency, prices=prices)]
-            window = SWEEP_WINDOW if next_generation % SWEEP_EVERY_GENERATIONS == 1 else RECENT_WINDOW
+            window = SWEEP_WINDOW if next_generation % SWEEP_EVERY_GENERATIONS == 1 else PLAN_WINDOW
             out += self._bills(now - window, now)
             out += self._tags(now - window, now)
             out.append(self._quiet(now))
@@ -409,7 +414,7 @@ class FalEvidenceSource:
         reqterm, quiet - each still applies its own rules), never for post-baseline reconciliation."""
         self._tick_now, self._feeds = now, {}
         ctx = self.context or {}
-        window = SWEEP_WINDOW if generation % SWEEP_EVERY_GENERATIONS == 1 else RECENT_WINDOW
+        window = SWEEP_WINDOW if generation % SWEEP_EVERY_GENERATIONS == 1 else PLAN_WINDOW
         bill = [now - window, now - QUIET_WINDOW]
         req = [now - RECENT_WINDOW, now - UNFINISHED_LOOKBACK]
         for k, field in (("freezeId", "teamCreatedAt"), ("freezeId", "freezeAt"), ("baselineAt", "baselineAt")):

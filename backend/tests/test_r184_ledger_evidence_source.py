@@ -371,7 +371,7 @@ def test_a_repeated_cursor_stops_the_read_at_once():
     fake.fault["/v1/models/billing-events"] = "repeat_cursor"
     source(fake).rows(1, 2)
     billed = [q for _, p, q, *_ in fake.calls if p == "/v1/models/billing-events" and q["source"] == "billed"
-              and q["start"] == les._iso(T0 - les.RECENT_WINDOW)]
+              and q["start"] == les._iso(T0 - les.PLAN_WINDOW)]
     assert [q.get("cursor") for q in billed] == [None, "1"]              # the repeat is never followed
 
 
