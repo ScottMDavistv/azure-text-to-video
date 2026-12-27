@@ -1,0 +1,55 @@
+{
+ "shared_brief": "Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared brief for tests. Synthetic shared br",
+ "shots": [
+  {
+   "prompt": "Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 for tests. Synthetic shot 1 f",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests. Synthetic shot 2 for tests.",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic shot 3 for tests. Synthetic",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for tests. Synthetic shot 4 for",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Synthetic shot 5 for tests. Sy",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic shot 6 for tests. Synthetic sh",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for tests. Synthetic shot 7 for t",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synthetic shot 8 for tests. Synt",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot 9 for tests. Synthetic shot",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthetic shot 10 for tests. Synthet",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11 for tests. Synthetic shot 11",
+   "duration_s": 10
+  },
+  {
+   "prompt": "Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests. Synthetic shot 12 for tests",
+   "duration_s": 10
+  }
+ ],
+ "concurrency": 1,
+ "model_id": "happywan-720p"
+}

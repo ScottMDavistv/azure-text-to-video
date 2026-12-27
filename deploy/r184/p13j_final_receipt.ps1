@@ -1,5 +1,5 @@
 <#
-R184 P13j - MAKE ONE FINISHED VIDEO PLAYABLE IN STUDIO. Run it once, after the plan is complete. No image, no render, no Fal call, no spend.
+R184 P13j rev 2 - MAKE ONE FINISHED VIDEO PLAYABLE IN STUDIO. Run it once, after the plan is complete. No image, no render, no Fal call, no spend.
 WHY: the API serves only a final video whose adopter receipt is in its settings (R184_FINAL_RECEIPTS). A new video has none yet.
 WHERE THE RECEIPT COMES FROM: the adopter's own "assemble <quote ID>" command, run here once with the adopter job's own image, identity and
   settings. It works only if the ledger says the plan is complete. It downloads every archived shot under its ledger receipt (ETag, size,
@@ -10,9 +10,12 @@ NOT TOUCHED: every image, the jobs, the lane, keys, permissions, both stops, the
 ORDER: adopter run -> new revision at 0% -> probe -> rollback saved -> traffic. A re-run repeats the proof and finishes what is missing.
 AFTER IT: the API still checks the signed-in owner, the project, the quote digest, the ledger's completion and every shot's archive record, then
   the exact ETag, size and SHA-256 of all stored bytes, on every download.
-Run:  pwsh -ExecutionPolicy Bypass -File .\p13j_final_receipt.ps1 -QuoteId <quote ID from Studio>   [-CheckOnly]
+-LargeInputs: ONLY after a run stopped with "assembly_inputs_exceed_cap" (the saved clips together are over 400 MiB). It runs the same assemble code of the same
+  image with one number changed: 960 MiB of clips may be read, which is 12 clips at the file check's own 80 MiB limit. Every check stays; the final video
+  keeps its 400 MiB limit. No render and no Fal call: the clips are already in our storage.
+Run:  pwsh -ExecutionPolicy Bypass -File .\p13j_final_receipt.ps1 -QuoteId <quote ID from Studio>   [-CheckOnly] [-LargeInputs]
 #>
-param([Parameter(Mandatory = $true)][string]$QuoteId, [switch]$CheckOnly)
+param([Parameter(Mandatory = $true)][string]$QuoteId, [switch]$CheckOnly, [switch]$LargeInputs)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $SubId = '41fbffdc-1793-44f9-b70f-220ea8a9bc6c'; $Rt = 'rg-textvideo-r4-window'; $ArmApi = '2024-03-01'
@@ -491,6 +494,12 @@ function Probe-Problem($p, $exName, $target) {
     return $null
 }
 
+$LargeProg = @'
+import functools, sys
+import ledger_adopter, ledger_adopter_main as m
+m.assemble_only.__kwdefaults__["assemble"] = functools.partial(ledger_adopter.assemble_complete, max_input_bytes=12 * 80 * 1024 * 1024)
+sys.exit(m.main(["assemble", sys.argv[1]]))
+'@
 $ApiName = $Targets.api.name; $LiveRev = $Targets.api.newRev; $OldList = [string]$Added.R184_FINAL_RECEIPTS
 $NewRev = "$ApiName--r184-v$(($QuoteId -split '-')[0])"; $MaxBytes = 419430400
 function Api-Problem($o, [string]$list, [string]$rev, [string]$on) {
@@ -504,9 +513,14 @@ function Api-Problem($o, [string]$list, [string]$rev, [string]$on) {
     if (-not (Same-Approved 'api' $o)) { return 'its settings are not the approved ones with this receipt list' }
     return $null
 }
-function Assemble-Run($j) {
-    # one run of the adopter's own assemble command; @(receipt entry, execution, report line). Anything else stops the script
-    $c = $j.properties.template.containers[0]; $cmd = @('python', 'ledger_adopter_main.py', 'assemble', $QuoteId)
+function Assemble-Run {
+    # one run of the adopter's own assemble command; @(receipt entry, execution, report line). Anything else stops the script.
+    # rev 2 (WorkSpace H1): the job is read here, right before the start, and must be the approved workload in full (image, template, configuration,
+    # trigger and identity) and the very job phase 1 verified. The start request is built from this verified copy only.
+    $cmd = $(if ($LargeInputs) { @('python', '-c', $LargeProg, $QuoteId) } else { @('python', 'ledger_adopter_main.py', 'assemble', $QuoteId) })
+    $j = Read-One 'adopter'; $b = Problem 'adopter' $j @('new'); if ($b) { Stop-Here "the adopter job right before its start: $b (nothing was started)" }
+    if ((SnapOf $j) -cne $AdopterSnap) { Stop-Here 'the adopter job changed since phase 1 (nothing was started)' }
+    $c = $j.properties.template.containers[0]
     $envList = @($c.env | Where-Object { $_ } | ForEach-Object { $e = [ordered]@{ name = $_.name }; foreach ($p in @('value', 'secretRef')) { if ($_.PSObject.Properties[$p]) { $e[$p] = $_.PSObject.Properties[$p].Value } }; $e })
     $body = @{ containers = @([ordered]@{ name = $c.name; image = $c.image; command = $cmd; resources = [ordered]@{ cpu = [double]$c.resources.cpu; memory = [string]$c.resources.memory }; env = $envList }) }
     $bf = [System.IO.Path]::GetTempFileName()
@@ -514,7 +528,7 @@ function Assemble-Run($j) {
           $ex = Az-Json @('rest', '--method', 'post', '--url', "https://management.azure.com$(JobPath $Targets.adopter.name)/start?api-version=$ArmApi", '--body', "@$bf") }
     finally { Remove-Item $bf -ErrorAction SilentlyContinue }
     $n = [string](Prop $ex 'name'); if (-not $n) { Stop-Here 'the adopter run returned no name' }
-    Say "adopter run $n started: assemble $QuoteId (up to 20 minutes)"; $status = ''
+    Say "adopter run $n started: assemble $QuoteId$(if ($LargeInputs) { ', large inputs' }) (up to 20 minutes)"; $status = ''
     for ($i = 1; $i -le 120; $i++) { Start-Sleep -Seconds 10
         $sx = Az-Json @('containerapp', 'job', 'execution', 'show', '-g', $Rt, '-n', $Targets.adopter.name, '--job-execution-name', $n, '--query', 'properties.status') -AllowFail
         if (-not (Failed $sx)) { $status = [string]$sx; if ($status -in $Terminal) { break } }
@@ -522,6 +536,7 @@ function Assemble-Run($j) {
     $lines = @()
     for ($i = 1; $i -le 6 -and -not $lines.Count; $i++) { $lines = @((Exec-Log $Targets.adopter.name $n $c.name) -split "`n" | Where-Object { $_ -match '\{.*"job": "adopter".*\}' }); if (-not $lines.Count) { Start-Sleep -Seconds 10 } }
     Say "adopter run $n status=${status}: $(if ($lines.Count) { $lines[0].Trim() } else { 'no report line' })"
+    if (-not $lines.Count) { $why = @((Exec-Log $Targets.adopter.name $n $c.name) -split "`n" | Where-Object { $_ -match 'AssemblyHeld: \w+' } | Select-Object -Last 1); if ($why.Count) { Say "adopter reason: $($why[0].Trim())" } }
     if ($status -cne 'Succeeded' -or $lines.Count -ne 1) { Stop-Here 'the adopter did not confirm the final video (nothing on the API was changed)' }
     $own = Exec-Template $Targets.adopter.name $n
     $wantRun = [pscustomobject]@{ containers = @([pscustomobject]@{ name = $c.name; image = $c.image; command = $cmd; env = @($envList | ForEach-Object { [pscustomobject]$_ }) }) }
@@ -549,7 +564,7 @@ $BaseSettle = Get-Content -LiteralPath (Join-Path (Get-Location) 'r184-p11q-base
 $hf = Join-Path (Get-Location) 'r184-p13h-receipt-20261227T015625Z.json'
 if (-not (Test-Path -LiteralPath $hf) -or (Get-FileHash -LiteralPath $hf -Algorithm SHA256).Hash.ToLower() -cne 'c9a3ef77436c723ed9bf7fbee58ef4aea65c4fccc4595ef296ec92a59305ab69') { Stop-Here 'the PASS P13h receipt is missing or changed' }
 $hr = Get-Content -LiteralPath $hf -Raw | ConvertFrom-Json; $Targets.adopter.new = [string]$hr.adopter.image; $Targets.collector.new = [string]$hr.collector.image
-foreach ($k in @('adopter', 'collector')) { $b = Problem $k (Read-One $k) @('new'); if ($b) { Stop-Here "$($Targets[$k].name): $b" } }
+foreach ($k in @('adopter', 'collector')) { $o = Read-One $k; $b = Problem $k $o @('new'); if ($b) { Stop-Here "$($Targets[$k].name): $b" }; if ($k -ceq 'adopter') { $AdopterSnap = SnapOf $o } }
 $api = Get-App $ApiName; $rows = @($api.properties.template.containers[0].env | Where-Object { $_ -and $_.name -ceq 'R184_FINAL_RECEIPTS' })
 if ($rows.Count -ne 1) { Stop-Here 'the API does not have exactly one receipt list' }
 $have = [string](Prop $rows[0] 'value'); $started = ($have -cne $OldList)
@@ -560,7 +575,7 @@ if ($CheckOnly) { Say 'PHASE 1 PASS (check only). Nothing changed.'; exit 0 }
 Say 'PHASE 1 PASS. Continuing (no key, no render, no spend). About 10-15 minutes.'
 
 $Phase2 = $true; $null = Save-Receipt 'IN_PROGRESS'
-$got = Assemble-Run (Read-One 'adopter'); $b = Problem 'adopter' (Read-One 'adopter') @('new'); if ($b) { Stop-Here "the adopter job: $b" }
+$got = Assemble-Run; $ad = Read-One 'adopter'; $b = Problem 'adopter' $ad @('new'); if (-not $b -and (SnapOf $ad) -cne $AdopterSnap) { $b = 'it changed' }; if ($b) { Stop-Here "the adopter job after its run: $b" }
 $receipt.final = $got[0]; $receipt.adopterRun = [ordered]@{ execution = $got[1]; line = $got[2] }; $null = Save-Receipt 'IN_PROGRESS'
 $NewList = $OldList.Substring(0, $OldList.Length - 1) + ',"' + $QuoteId + '":' + ($got[0] | ConvertTo-Json -Compress) + '}'
 $back = $NewList | ConvertFrom-Json
