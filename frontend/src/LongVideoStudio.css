@@ -10,3 +10,11 @@
 /* Release 5.2.1: the owner's stop control. */
 .long-video .long-video-stop { margin-top: 1rem; }
 .long-video .long-video-stop button.danger { background: #b3261e; color: #fff; border-color: #b3261e; }
+
+/* Release 5.3: build status. Layout only; the redesign is a later release. */
+.long-video .long-video-builds { margin-top: 24px; border-top: 1px solid #405370; padding-top: 16px; }
+.long-video-builds progress { width: 100%; }
+.long-video-builds details { margin-block: 12px; }
+.long-video-money { display: flex; flex-wrap: wrap; gap: 12px 32px; }
+.long-video-money dd { margin: 4px 0 0; }
+.long-video-result video { display: block; width: 100%; max-width: 100%; height: auto; }
