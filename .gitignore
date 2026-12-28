@@ -38,3 +38,9 @@ Thumbs.db
 # Generated Bicep templates
 /infra/backend-app.json
 /infra/identity.json
+
+# Private operations folders that may sit inside a local checkout. Never commit them.
+/Powershell Scripts/
+/Claude outputs/
+/pilot-output/
+/claude-handoff-*/
