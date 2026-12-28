@@ -2966,11 +2966,14 @@ class Ledger:
             raise LedgerRefused("not_found")
         cur, _ = self._state(acct)
         attempts = {x["RowKey"]: x for x in self._rows(f"attempt:{approval_id}:")}
-        shots, posted, held = [], 0, 0
+        shots, posted, held, billed = [], 0, 0, 0
         for it in sorted(self._rows(f"item:{approval_id}:"), key=lambda x: x["RowKey"]):
             att = attempts.get(it.get("activeAttempt") or "")
             terminal = json.loads((att or {}).get("providerTerminal") or "null")
             posted, held = posted + _n(it["appliedDebitNano"]), held + _n(it["holdNano"])
+            # what Fal's bills say. A closed shot is booked (posted) at its full maximum, which is never less
+            bill = sum(int(v) for v in json.loads(it.get("debits") or "{}").values())
+            billed += bill
             shots.append({"position": item_index(it["RowKey"]) + 1, "state": it["state"], "sent": it.get("sent") is True,
                           "attempt": att["state"] if att is not None else None,
                           "reason": (att or {}).get("reason") or None,
@@ -2978,13 +2981,13 @@ class Ledger:
                           "terminal": int(terminal["statusCode"]) if terminal else None,
                           "archived": self._get("archive:" + it["RowKey"]) is not None,
                           "conflict": it.get("conflict") is True,
-                          "holdNano": it["holdNano"], "postedNano": it["appliedDebitNano"]})
+                          "holdNano": it["holdNano"], "postedNano": it["appliedDebitNano"], "billedNano": str(bill)})
         final, act = self._get("final:" + approval_id), self._activation(acct)
         return {"approvalId": approval_id, "project": a.get("project") or None, "quoteDigest": a.get("quoteDigest") or None,
                 "state": a["state"], "tombstone": a.get("tombstone") is True, "closeReason": a.get("closeReason") or None,
                 "approvedAt": a.get("approvedAt") or None, "closedAt": a.get("closedAt") or None,
                 "cutoff": a.get("cutoff") or None, "maxChargeNano": a["maxChargeNano"], "postedNano": str(posted),
-                "holdNano": str(held), "shots": shots, "finalAt": final["committedAt"] if final is not None else None,
+                "holdNano": str(held), "billedNano": str(billed), "shots": shots, "finalAt": final["committedAt"] if final is not None else None,
                 "fenced": (self._fence(acct) or {}).get("approvalId") == approval_id,
                 "stopped": cur.get("admissionStopped") is True or cur.get("dispatchStopped") is True,
                 "evidenceFresh": self._ready(cur),

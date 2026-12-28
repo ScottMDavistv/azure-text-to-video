@@ -10,11 +10,11 @@ BUILD = f"/projects/{PROJECT}/long-video/quotes/{JOB}/build"
 ON = {**MODE, "STUDIO_ENABLE_LONG_VIDEO_QUOTES": "true", "STUDIO_ENABLE_R184_LEDGER": "true"}
 T = "2026-12-28T07:00:00.123456+00:00"
 STATUS = {"quote_id": JOB, "project_id": PROJECT, "as_of": T, "phase": "rendering", "reason": "provider_rendering",
-          "shot": 2, "shot_count": 2, "max_charge_nano": "3000000000", "posted_nano": "1500000000",
+          "shot": 2, "shot_count": 2, "max_charge_nano": "3000000000", "charged_nano": "1500000000",
           "held_nano": "1500000000", "approved_at": T, "closed_at": None, "cutoff": "2026-12-28T13:00:00+00:00",
           "settling": True, "stopped": False,
-          "shots": [{"position": 1, "duration_s": 10, "state": "saved", "posted_nano": "1500000000", "held_nano": "0"},
-                    {"position": 2, "duration_s": 10, "state": "rendering", "posted_nano": "0",
+          "shots": [{"position": 1, "duration_s": 10, "state": "saved", "charged_nano": "1500000000", "held_nano": "0"},
+                    {"position": 2, "duration_s": 10, "state": "rendering", "charged_nano": "0",
                      "held_nano": "1500000000"}]}
 LIST = {"project_id": PROJECT, "as_of": T,
         "readiness": {"state": "waiting", "reasons": ["another_build_open"], "available_nano": "-5"},
@@ -51,7 +51,7 @@ def test_both_reads_are_relayed_whole_only_with_the_ledger_flag():
 
 def test_a_plan_with_no_approval_passes():
     doc = {**STATUS, "phase": "not_approved", "reason": None, "shot": None, "shots": [], "max_charge_nano": None,
-           "posted_nano": None, "held_nano": None, "approved_at": None, "cutoff": None, "settling": False}
+           "charged_nano": None, "held_nano": None, "approved_at": None, "cutoff": None, "settling": False}
     assert get(BUILD, doc)[0] == (200, doc)
 
 

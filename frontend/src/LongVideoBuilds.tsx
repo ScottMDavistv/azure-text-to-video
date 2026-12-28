@@ -39,7 +39,7 @@ export function LongVideoBuilds({ view, onRefresh, onChoose, onStop, onPlay, pla
       </>}
       {build.maxCents !== null && <dl className="long-video-money">
         <div><dt>Approved maximum</dt><dd>{usd(build.maxCents)}</dd></div>
-        <div><dt>Charged so far</dt><dd>{usd(build.postedCents ?? 0)}</dd></div>
+        <div><dt>{build.settling ? 'Charged by Fal so far' : 'Charged by Fal'}</dt><dd>{usd(build.chargedCents ?? 0)}</dd></div>
         <div><dt>Still held</dt><dd>{usd(build.heldCents ?? 0)}</dd></div>
       </dl>}
       {build.maxCents !== null && <p className="muted">{build.settling

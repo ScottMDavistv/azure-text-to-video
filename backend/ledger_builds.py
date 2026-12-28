@@ -82,7 +82,7 @@ def build_status(client, quote, now, env):
     if b is None:
         over = now > quote.expires_at + UNCONFIRMED_MARGIN
         return {**base, "phase": "not_approved" if over else "unconfirmed", "reason": None, "shot": None,
-                "shots": [], "shot_count": len(quote.shots), "max_charge_nano": None, "posted_nano": None,
+                "shots": [], "shot_count": len(quote.shots), "max_charge_nano": None, "charged_nano": None,
                 "held_nano": None, "approved_at": None, "closed_at": None, "cutoff": None, "settling": False,
                 "stopped": False}
     if b["tombstone"]:                                   # a Stop that arrived before any approval
@@ -97,9 +97,9 @@ def build_status(client, quote, now, env):
         if phase == "rendering":
             at, reason = _waiting(b)
     shots = [{"position": s["position"], "duration_s": quote.shots[s["position"] - 1].duration_s,
-              "state": _shot_word(s), "posted_nano": s["postedNano"], "held_nano": s["holdNano"]} for s in b["shots"]]
+              "state": _shot_word(s), "charged_nano": s["billedNano"], "held_nano": s["holdNano"]} for s in b["shots"]]
     return {**base, "phase": phase, "reason": reason, "shot": at, "shots": shots, "shot_count": len(quote.shots),
-            "max_charge_nano": b["maxChargeNano"], "posted_nano": b["postedNano"], "held_nano": b["holdNano"],
+            "max_charge_nano": b["maxChargeNano"], "charged_nano": b["billedNano"], "held_nano": b["holdNano"],
             "approved_at": b["approvedAt"], "closed_at": b["closedAt"], "cutoff": b["cutoff"],
             "settling": b["fenced"] or b["holdNano"] != "0", "stopped": b["stopped"]}
 

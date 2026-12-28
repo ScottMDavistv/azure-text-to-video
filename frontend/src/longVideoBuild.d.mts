@@ -1,9 +1,9 @@
 export type BuildPhase = 'not_approved' | 'unconfirmed' | 'rendering' | 'finishing' | 'ready' | 'stopped' | 'failed'
 export type Build = {
   id: string; phase: BuildPhase; reason: string | null; shot: number | null; shotCount: number
-  maxCents: number | null; postedCents: number | null; heldCents: number | null
+  maxCents: number | null; chargedCents: number | null; heldCents: number | null
   approvedAt: string | null; closedAt: string | null; cutoff: string | null; settling: boolean; stopped: boolean
-  shots: { position: number; seconds: number; state: string; postedCents: number; heldCents: number }[]
+  shots: { position: number; seconds: number; state: string; chargedCents: number; heldCents: number }[]
 }
 export type BuildRow = { id: string; phase: BuildPhase; reason: string | null; approvedAt: string | null; closedAt: string | null; maxCents: number }
 export type Readiness = { state: 'ready' | 'waiting' | 'blocked'; reasons: string[] }

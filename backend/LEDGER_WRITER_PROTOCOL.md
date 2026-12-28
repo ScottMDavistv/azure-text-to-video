@@ -544,7 +544,7 @@ The writer's bind receipt for an item: request ID and Fal's canonical status/res
 5.3: one plan's progress, holds and charges. Advisory, never a receipt.
 
 - Roles: Ledger.Api.
-- Fields: `{"activationValid": "bool", "approvalId": "str", "approvedAt": "iso?", "asOf": "iso", "closeReason": "str?", "closedAt": "iso?", "cutoff": "iso?", "evidenceFresh": "bool", "fenced": "bool", "finalAt": "iso?", "holdNano": "str", "maxChargeNano": "str", "postedNano": "str", "project": "str?", "quoteDigest": "sha256?", "shots": "any", "state": "enum:active|complete|cancelled|reconciled", "stopped": "bool", "tombstone": "bool"}`.
+- Fields: `{"activationValid": "bool", "approvalId": "str", "approvedAt": "iso?", "asOf": "iso", "billedNano": "str", "closeReason": "str?", "closedAt": "iso?", "cutoff": "iso?", "evidenceFresh": "bool", "fenced": "bool", "finalAt": "iso?", "holdNano": "str", "maxChargeNano": "str", "postedNano": "str", "project": "str?", "quoteDigest": "sha256?", "shots": "any", "state": "enum:active|complete|cancelled|reconciled", "stopped": "bool", "tombstone": "bool"}`.
 - Nullable: no.
 
 ### read `builds`

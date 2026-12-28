@@ -21,21 +21,21 @@ class VideoApiError extends secure.VideoApiError { constructor(status, message, 
 const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve)) }
 
 const STATUS = { quote_id: Q, project_id: PROJECT, as_of: T, phase: 'rendering', reason: 'provider_rendering', shot: 2,
-  shot_count: 2, max_charge_nano: '3000000001', posted_nano: '1500000000', held_nano: '1500000000', approved_at: T,
+  shot_count: 2, max_charge_nano: '3000000001', charged_nano: '1500000000', held_nano: '1500000000', approved_at: T,
   closed_at: null, cutoff: '2026-12-28T13:00:00+00:00', settling: true, stopped: false,
-  shots: [{ position: 1, duration_s: 10, state: 'saved', posted_nano: '1500000000', held_nano: '0' },
-    { position: 2, duration_s: 10, state: 'rendering', posted_nano: '0', held_nano: '1500000000' }] }
+  shots: [{ position: 1, duration_s: 10, state: 'saved', charged_nano: '1500000000', held_nano: '0' },
+    { position: 2, duration_s: 10, state: 'rendering', charged_nano: '0', held_nano: '1500000000' }] }
 const LIST = { project_id: PROJECT, as_of: T, readiness: { state: 'waiting', reasons: ['another_build_open'], available_nano: '5' },
   builds: [{ quote_id: Q, phase: 'rendering', reason: null, approved_at: T, closed_at: null, max_charge_nano: '3000000000' }] }
 const READY = { ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [] }
 const status = over => b.readBuildStatus({ ...STATUS, ...over }, PROJECT, Q)
 const unconfirmed = () => status({ phase: 'unconfirmed', reason: null, shot: null, shots: [], max_charge_nano: null,
-  posted_nano: null, held_nano: null, approved_at: null, cutoff: null, settling: false })
+  charged_nano: null, held_nano: null, approved_at: null, cutoff: null, settling: false })
 const notApproved = () => ({ ...unconfirmed(), phase: 'not_approved' })
 
 test('the server’s words are read strictly, and money rounds up to whole cents', () => {
   const s = status()
-  assert.deepEqual([s.phase, s.shot, s.maxCents, s.postedCents, s.heldCents], ['rendering', 2, 301, 150, 150])
+  assert.deepEqual([s.phase, s.shot, s.maxCents, s.chargedCents, s.heldCents], ['rendering', 2, 301, 150, 150])
   for (const bad of [{ phase: 'constructor' }, { reason: 'free text' }, { reason: 'toString' }, { shot: 3 }, { shots: STATUS.shots.slice(1) },
     { held_nano: '-1' }, { held_nano: 5 }, { extra: 1 }, { project_id: Q }, { quote_id: Q2 }, { as_of: null }, { settling: 1 },
     { shots: [STATUS.shots[0], { ...STATUS.shots[1], blobKey: 'x' }] }]) assert.throws(() => status(bad), /verified/)

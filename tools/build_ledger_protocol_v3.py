@@ -50,7 +50,7 @@ R53_READ_TYPES = {
     "build": {"approvalId": "str", "project": "str?", "quoteDigest": "sha256?",
               "state": "enum:active|complete|cancelled|reconciled", "tombstone": "bool", "closeReason": "str?",
               "approvedAt": "iso?", "closedAt": "iso?", "cutoff": "iso?", "maxChargeNano": "str", "postedNano": "str",
-              "holdNano": "str", "shots": "any", "finalAt": "iso?", "fenced": "bool", "stopped": "bool",
+              "holdNano": "str", "billedNano": "str", "shots": "any", "finalAt": "iso?", "fenced": "bool", "stopped": "bool",
               "evidenceFresh": "bool", "activationValid": "bool", "asOf": "iso"},
     "open_challenge": {"challengeId": "str", "purpose": "enum:activate|reverify|replace", "expiresAt": "iso",
                        "renderAttested": "bool", "policyAttested": "bool"},

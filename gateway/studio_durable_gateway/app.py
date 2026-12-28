@@ -131,22 +131,22 @@ def _build_status(doc, project, quote):
     """Exactly the fixed fields, each checked, for the exact project and quote relayed. Status words only:
     no prompt, request ID, Blob path or digest can pass."""
     keys = {"quote_id", "project_id", "as_of", "phase", "reason", "shot", "shots", "shot_count", "max_charge_nano",
-            "posted_nano", "held_nano", "approved_at", "closed_at", "cutoff", "settling", "stopped"}
+            "charged_nano", "held_nano", "approved_at", "closed_at", "cutoff", "settling", "stopped"}
     if (not isinstance(doc, dict) or set(doc) != keys or doc["project_id"] != project or doc["quote_id"] != quote
             or doc["phase"] not in BUILD_PHASES or not (doc["reason"] is None or doc["reason"] in BUILD_REASONS)
             or type(doc["shot_count"]) is not int or not 1 <= doc["shot_count"] <= 256
             or not (doc["shot"] is None or (type(doc["shot"]) is int and 1 <= doc["shot"] <= doc["shot_count"]))
-            or not all(_is_nano(doc[k], none=True) for k in ("max_charge_nano", "posted_nano", "held_nano"))
+            or not all(_is_nano(doc[k], none=True) for k in ("max_charge_nano", "charged_nano", "held_nano"))
             or not all(_is_time(doc[k]) for k in ("approved_at", "closed_at", "cutoff"))
             or not _is_time(doc["as_of"], none=False)
             or type(doc["settling"]) is not bool or type(doc["stopped"]) is not bool
             or type(doc["shots"]) is not list or len(doc["shots"]) not in (0, doc["shot_count"])):
         raise ValueError("unexpected build status")
     for i, s in enumerate(doc["shots"], 1):
-        if (not isinstance(s, dict) or set(s) != {"position", "duration_s", "state", "posted_nano", "held_nano"}
+        if (not isinstance(s, dict) or set(s) != {"position", "duration_s", "state", "charged_nano", "held_nano"}
                 or s["position"] != i or type(s["position"]) is not int or type(s["duration_s"]) is not int
                 or not 1 <= s["duration_s"] <= 60 or s["state"] not in SHOT_STATES
-                or not _is_nano(s["posted_nano"]) or not _is_nano(s["held_nano"])):
+                or not _is_nano(s["charged_nano"]) or not _is_nano(s["held_nano"])):
             raise ValueError("unexpected build shot")
     return doc
 

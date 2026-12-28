@@ -150,7 +150,7 @@ def test_every_stage_has_its_own_word_and_the_money_is_the_ledgers(w):
     w.ledger.abandon_attempt(lane, attempt_key=i["attempt"])
     assert seen() == ("rendering", 1, "stopped_by_administrator")
     got = status(w, q)
-    assert (got["posted_nano"], got["held_nano"]) == (w.acct()["postedNano"], w.acct()["exposureNano"])
+    assert (got["charged_nano"], got["held_nano"]) == ("0", w.acct()["exposureNano"])
     assert got["settling"] is True and [s["state"] for s in got["shots"]] == ["waiting", "waiting"]
 
 

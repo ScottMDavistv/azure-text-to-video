@@ -343,6 +343,7 @@ def test_build_status_matches_the_ledger_and_is_api_only(w):
     assert [(s["position"], s["state"], s["attempt"], s["archived"]) for s in b["shots"]] == [
         (1, "final", "submitted", True), (2, "admitted", "unknown", False)]
     assert (b["postedNano"], b["holdNano"]) == (w.acct()["postedNano"], w.acct()["exposureNano"])
+    assert b["billedNano"] == str(int(1.5 * 10**9)) == b["shots"][0]["billedNano"]        # Fal's own bill
     assert b["fenced"] is True and b["state"] == "active" and b["project"] == "p1" and b["finalAt"] is None
     refused("role_denied", w.ledger.read_build, w.adopter, approval_id="a1")
     refused("not_found", w.ledger.read_build, w.api, approval_id="a2")

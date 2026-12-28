@@ -61,24 +61,24 @@ function refuse() { throw new Error('The build status could not be verified.') }
 
 export function readBuildStatus(v, projectId, quoteId) {
   if (!keys(v, ['quote_id', 'project_id', 'as_of', 'phase', 'reason', 'shot', 'shots', 'shot_count', 'max_charge_nano',
-    'posted_nano', 'held_nano', 'approved_at', 'closed_at', 'cutoff', 'settling', 'stopped']) ||
+    'charged_nano', 'held_nano', 'approved_at', 'closed_at', 'cutoff', 'settling', 'stopped']) ||
       v.project_id !== projectId || v.quote_id !== quoteId || !has(PHASES, v.phase) ||
       !(v.reason === null || has(REASONS, v.reason)) || !time(v.as_of, false) ||
       !time(v.approved_at) || !time(v.closed_at) || !time(v.cutoff) ||
-      !nano(v.max_charge_nano, true) || !nano(v.posted_nano, true) || !nano(v.held_nano, true) ||
+      !nano(v.max_charge_nano, true) || !nano(v.charged_nano, true) || !nano(v.held_nano, true) ||
       typeof v.settling !== 'boolean' || typeof v.stopped !== 'boolean' ||
       !Number.isInteger(v.shot_count) || v.shot_count < 1 || v.shot_count > 256 ||
       !(v.shot === null || (Number.isInteger(v.shot) && v.shot >= 1 && v.shot <= v.shot_count)) ||
       !Array.isArray(v.shots) || (v.shots.length !== 0 && v.shots.length !== v.shot_count) ||
-      !v.shots.every((s, i) => keys(s, ['position', 'duration_s', 'state', 'posted_nano', 'held_nano']) &&
+      !v.shots.every((s, i) => keys(s, ['position', 'duration_s', 'state', 'charged_nano', 'held_nano']) &&
         s.position === i + 1 && Number.isInteger(s.duration_s) && has(SHOT_WORDS, s.state) &&
-        nano(s.posted_nano) && nano(s.held_nano))) refuse()
+        nano(s.charged_nano) && nano(s.held_nano))) refuse()
   const money = x => x === null ? null : cents(x)
   return { id: quoteId, phase: v.phase, reason: v.reason, shot: v.shot, shotCount: v.shot_count,
-    maxCents: money(v.max_charge_nano), postedCents: money(v.posted_nano), heldCents: money(v.held_nano),
+    maxCents: money(v.max_charge_nano), chargedCents: money(v.charged_nano), heldCents: money(v.held_nano),
     approvedAt: v.approved_at, closedAt: v.closed_at, cutoff: v.cutoff, settling: v.settling, stopped: v.stopped,
     shots: v.shots.map(s => ({ position: s.position, seconds: s.duration_s, state: s.state,
-      postedCents: cents(s.posted_nano), heldCents: cents(s.held_nano) })) }
+      chargedCents: cents(s.charged_nano), heldCents: cents(s.held_nano) })) }
 }
 
 export function readBuildList(v, projectId) {
