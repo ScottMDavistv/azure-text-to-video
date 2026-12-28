@@ -5,7 +5,7 @@ export type Build = {
   approvedAt: string | null; closedAt: string | null; cutoff: string | null; settling: boolean; stopped: boolean
   shots: { position: number; seconds: number; state: string; chargedCents: number; heldCents: number }[]
 }
-export type BuildRow = { id: string; phase: BuildPhase; reason: string | null; approvedAt: string | null; closedAt: string | null; maxCents: number }
+export type BuildRow = { id: string; phase: BuildPhase; reason: string | null; approvedAt: string | null; closedAt: string | null; maxCents: number | null }
 export type Readiness = { state: 'ready' | 'waiting' | 'blocked'; reasons: string[] }
 export type BuildList = { readiness: Readiness; builds: BuildRow[] }
 export type BuildView = { readiness: Readiness | null; builds: BuildRow[]; build: Build | null; followed: string | null

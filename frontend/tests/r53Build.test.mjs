@@ -26,7 +26,7 @@ const STATUS = { quote_id: Q, project_id: PROJECT, as_of: T, phase: 'rendering',
   shots: [{ position: 1, duration_s: 10, state: 'saved', charged_nano: '1500000000', held_nano: '0' },
     { position: 2, duration_s: 10, state: 'rendering', charged_nano: '0', held_nano: '1500000000' }] }
 const LIST = { project_id: PROJECT, as_of: T, readiness: { state: 'waiting', reasons: ['another_build_open'], available_nano: '5' },
-  builds: [{ quote_id: Q, phase: 'rendering', reason: null, approved_at: T, closed_at: null, max_charge_nano: '3000000000' }] }
+  builds: [{ quote_id: Q, phase: 'rendering', reason: null, approved_at: T, closed_at: null, opened_at: null, max_charge_nano: '3000000000' }] }
 const READY = { ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [] }
 const status = over => b.readBuildStatus({ ...STATUS, ...over }, PROJECT, Q)
 const unconfirmed = () => status({ phase: 'unconfirmed', reason: null, shot: null, shots: [], max_charge_nano: null,
@@ -255,25 +255,39 @@ test('a lost answer is never sent again: the server’s record decides, even in 
   assert.equal(never.states.get('approval'), 'idle')
 })
 
-test('a named refusal is checked against the record before Build Video is offered again', async () => {
+test('after a refusal only the server’s permanent record ends the tracking', async () => {
   const refuse = async () => { throw new VideoApiError(409, 'x', 'confirm_mismatch') }
-  const p = page({ ledger: { approve: refuse, status: async () => unconfirmed() } })
+  const p = page({ ledger: { approve: refuse, status: async () => notApproved() } })
   await p.quote()
   await p.press('Build Video')
   assert.equal(p.states.get('approval'), 'idle')
-  await p.press('Get the maximum price')                             // a price change needs the owner's eyes and a new click
-  assert.equal(p.calls.preview, 2)
-  assert.ok(p.button('Build Video'))
-  const q = page({ ledger: { approve: refuse, status: async () => status() } })
-  await q.quote()
-  await q.press('Build Video')
-  assert.match(q.shown(), /Fal is rendering/)                        // an earlier approval had committed
-  assert.equal(q.button('Build Video'), undefined)
-  const down = page({ ledger: { approve: refuse, status: async () => { throw new VideoApiError(503, 'x') } } })
-  await down.quote()
-  await down.press('Build Video')
-  assert.equal(down.states.get('approval'), 'unknown')
-  assert.equal(down.button('Build Video'), undefined)
+  assert.match(p.shown(), /price or plan changed.*Nothing was approved.*fresh quote/)
+  assert.equal(p.button('Build Video'), undefined)                   // that quote is closed; a new one shows a new maximum
+  for (const answer of [async () => unconfirmed(), async () => { throw new VideoApiError(503, 'x') }]) {   // ChatGPT 5.3 H3
+    const q = page({ ledger: { approve: refuse, status: answer } })
+    await q.quote()
+    await q.press('Build Video')
+    assert.equal(q.states.get('approval'), 'unknown')
+    assert.equal(q.button('Build Video'), undefined)
+    assert.equal(q.keep.size, 1)
+  }
+  const done = page({ ledger: { approve: refuse, status: async () => status() } })
+  await done.quote()
+  await done.press('Build Video')
+  assert.match(done.shown(), /Fal is rendering/)                     // an earlier approval had committed
+})
+
+test('a fresh browser finds a sent build in the server’s list and cannot start another', async () => {   // ChatGPT 5.3 H2
+  const sent = b.readBuildList({ ...LIST, readiness: { state: 'waiting', reasons: ['build_unconfirmed'], available_nano: '5' },
+    builds: [{ ...LIST.builds[0], phase: 'unconfirmed', approved_at: null, opened_at: T, max_charge_nano: null }] }, PROJECT)
+  const asked = []
+  const p = page({ ledger: { approve: async () => assert.fail('no'), list: async () => sent, status: async id => { asked.push(id); return unconfirmed() } } })
+  assert.equal(p.keep.size, 0)
+  await p.quote()
+  assert.equal(asked[0], Q)
+  assert.match(p.shown(), /Checking whether this build was approved/)
+  assert.equal(p.button('Build Video').props.disabled, true)
+  assert.match(p.shown(), /earlier build was sent and is still being checked/)
 })
 
 test('a sign-in that did not finish sent nothing, so Build Video stays', async () => {

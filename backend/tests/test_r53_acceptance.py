@@ -190,10 +190,16 @@ def test_c_a_lost_answer_that_did_not_commit_is_unknown_until_the_ledger_can_say
     hold = s.preview(q).json()
     s.faults[ROLE_API] = lose(["approve"], commit=False)
     assert s.build(q, hold).json()["state"] == "approval_pending_confirmation"
-    assert seen(s, q["quote_id"])["phase"] == "unconfirmed" and s.money() == (0, 0)
-    s.w.clock.step(minutes=13)
-    s.collector()
-    assert seen(s, q["quote_id"], s.new_session())["phase"] == "not_approved"
+    fresh = s.new_session()                                            # it has stored nothing
+    doc = listed(s, fresh)
+    assert (doc["builds"][0]["quote_id"], doc["builds"][0]["phase"]) == (q["quote_id"], "unconfirmed")
+    assert doc["readiness"]["reasons"] == ["build_unconfirmed"] and s.money() == (0, 0)
+    q2 = s.quote()
+    got = s.build(q2, s.preview(q2).json(), fresh)                     # a second Build cannot start meanwhile
+    assert got.status_code == 422 and got.json()["detail"]["code"] == "build_unconfirmed" and s.money() == (0, 0)
+    s.minutes(16)                                                      # nobody looks: the settlement job decides
+    assert listed(s, fresh)["builds"][0]["phase"] == "not_approved" and s.w.ledger._get("approval:" + q["quote_id"])["tombstone"]
+    assert seen(s, q["quote_id"], fresh)["phase"] == "not_approved"
     assert s.build(q, hold).status_code in (409, 422) and s.money() == (0, 0)      # the old quote is dead
     next_build_can_start(s)
 
@@ -404,6 +410,9 @@ def test_f_a_price_rise_before_build_needs_a_new_look_and_after_it_stops_the_pla
     assert got.status_code == 409 and got.json()["detail"]["code"] == "confirm_mismatch" and s.money() == (0, 0)
     higher = s.preview(q).json()
     assert int(higher["values"]["maxChargeNano"]) > int(hold["values"]["maxChargeNano"])
+    assert s.build(q, higher).status_code in (409, 422)                # the refused quote is closed for good
+    q = s.quote()
+    higher = s.preview(q).json()
     assert s.build(q, higher).json()["state"] == "approved"            # the owner saw the new maximum
     s.minutes(5)
     s.price = "0.20"

@@ -108,7 +108,7 @@ def _step(call, name, body, sleep):
 def _recover(call, out, sleep, kinds):
     """5.3: rediscovered from durable rows every time; the writer rechecks each one in its own transaction."""
     work = _call(call, "pending_recovery_work", {})
-    for kind, name, arg in (("adopt", "adopt_proven_request", "attempt_key"),
+    for kind, name, arg in (("decline", "decline_build", "approval_id"), ("adopt", "adopt_proven_request", "attempt_key"),
                             ("absent", "settle_never_arrived", "attempt_key"),
                             ("close", "close_stalled", "approval_id"), ("sweep", "sweep", "item_key")):
         if kind not in kinds:
@@ -116,7 +116,7 @@ def _recover(call, out, sleep, kinds):
         for key in work[kind]:
             status, payload = _step(call, name, {arg: key}, sleep)
             result = payload.get("result")
-            out.setdefault(kind, {})[key] = (result.get("reason") or "done") if status == 200 else payload.get("code")
+            out.setdefault(kind, {})[key] = (result.get("reason") or result.get("state") or "done") if status == 200 else payload.get("code")
     return any(work[k] for k in kinds)
 
 
@@ -156,7 +156,7 @@ def v3_tick(call, *, plan_closed=None, sleep=time.sleep, clock=time.monotonic):
             "attempt_key": w["attemptKey"], "request_id": w["requestId"], "status": w["status"],
             "evidence_key": w["evidenceKey"]}, sleep)
         out["terminal"][w["attemptKey"]] = "recorded" if status == 200 else payload.get("code")
-    adopted = _recover(call, out["recovery"], sleep, ("adopt",))
+    adopted = _recover(call, out["recovery"], sleep, ("decline", "adopt"))
     if out["terminal"] or adopted:
         work = _call(call, "pending_terminal_work", {})       # finality is rediscovered after recording
     for item_key in work["finalize"]:

@@ -142,7 +142,7 @@ def test_only_a_held_fence_or_a_clash_is_asked_again(answers, result, asked):
         if name == "pending_terminal_work":
             return 200, {"result": {"terminal": [], "finalize": []}}
         if name == "pending_recovery_work":                                    # 5.3: nothing to recover
-            return 200, {"result": {"adopt": [], "absent": [], "close": [], "sweep": []}}
+            return 200, {"result": {"decline": [], "adopt": [], "absent": [], "close": [], "sweep": []}}
         assert name == "release_fence"
         status, code = answers[len(seen)]
         seen.append(name)

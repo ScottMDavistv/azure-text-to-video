@@ -37,6 +37,7 @@ import test_r184_protocol_v3 as v3
 from fal_capacity_ledger import (ROLE_ADOPT_LONG, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE,
                                  canonical_locators, spec_digest)
 from ledger_client import LedgerClient
+from ledger_evidence_source import FalEvidenceSource
 from ledger_payload_rows import PayloadRows
 from ledger_worker_main import TablePayloadSource
 from ledger_writer_service import create_app
@@ -133,6 +134,7 @@ class SyntheticStudio:
         self.fal = SyntheticFal(self.clock, clips, **fal)
         self.rows, self.told, self.balance_nano = Rows(), set(), balance_usd * base.USD
         self.faults = {}                 # role -> transport wrapper, for contention and lost answers
+        self.source = FalEvidenceSource(None, account=base.ACCOUNT, environment=base.ENV, shapes=self.shapes)
         self._api()
         # settlement's in-run wait for a collector tick is real time; here the next scheduled run asks again
         patch.setattr(ledger_settlement, "RELEASE_WAIT_SECONDS", 0.2)
@@ -287,7 +289,12 @@ class SyntheticStudio:
         ids = sorted(self.fal.requests)
         w.recon(ids if requests_read else (), [r for r in ids if (r, "bill") in self.told],
                 status="read" if requests_read else "unread")
-        w.end_tick()
+        # the real collector's look-back: 8 hours, 30 days every 60th run, or as far as the ledger asks
+        self.source.tag_floor = (w.ledger.read_tag_floor(w.collector) or {}).get("from")
+        window = self.source._tag_window(w.clock(), w.gen)
+        w.publish({"kind": "tick", "key": f"d-{w.epoch}-g{w.gen}", "epoch": w.epoch, "gen": w.gen, "tagsRead": True,
+                   "tagWindowStart": (w.clock() - window).isoformat(), "tagWindowEnd": w.clock().isoformat(),
+                   "accountFp": base.ACCOUNT, "env": base.ENV})
 
     def minutes(self, n, *, lane=True):
         """Real schedules: the collector every minute; the lane, settlement and adopter every five."""

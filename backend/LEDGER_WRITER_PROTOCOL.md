@@ -403,6 +403,14 @@ Settle. 5.3: closes (cancels) a plan that can no longer send or complete, with t
 - Arguments: `approval_id`: str.
 - Result: `{"reason": "enum:shot_failed|price_changed|send_lost|clip_unavailable|cutoff_passed"}`.
 
+### `decline_build`
+
+Api, or Settle once the quote has expired. 5.3: decides that a Build was not approved, by a permanent tombstone under the account ETag; answers `approved` if the approval is there.
+
+- Roles: Ledger.Api, Ledger.Settle. Owner: no.
+- Arguments: `approval_id`: str.
+- Result: `{"state": "enum:not_approved|approved|stopped"}`.
+
 ### `finalize_item`
 
 Settle. FINAL when provider-terminal is 2xx and billing evidence posted a charge; otherwise UNRESOLVED (chain stops).
@@ -419,13 +427,21 @@ Owner. Latches both stops and opens a freeze; observations then accumulate (§10
 - Arguments: `operation_id`: str.
 - Result: `{"freezeId": "str"}`.
 
+### `open_build`
+
+Api. 5.3: records an owner's Build of one quote before its approval is asked for. Holds nothing. No other plan can be opened or approved until it is decided.
+
+- Roles: Ledger.Api. Owner: no.
+- Arguments: `approval_id`: str, `owner_ref`: sha256, `project`: str, `quote_digest`: sha256, `quote_expires_at`: str.
+- Result: `{"state": "enum:unconfirmed"}`.
+
 ### `pending_recovery_work`
 
-Settle. 5.3, read-only discovery: proven lost replies (`adopt`), sends proven never received (`absent`), plans that can send nothing more (`close`), unsent holds of closed plans (`sweep`).
+Settle. 5.3, read-only discovery: undecided Builds whose quote expired (`decline`), proven lost replies (`adopt`), sends proven never received (`absent`), plans that can send nothing more (`close`), unsent holds of closed plans (`sweep`).
 
 - Roles: Ledger.Settle. Owner: no.
 - Arguments: none.
-- Result: `{"absent": "list[str]", "adopt": "list[str]", "close": "list[str]", "sweep": "list[str]"}`.
+- Result: `{"absent": "list[str]", "adopt": "list[str]", "close": "list[str]", "decline": "list[str]", "sweep": "list[str]"}`.
 
 ### `pending_terminal_work`
 
@@ -507,6 +523,14 @@ Settle. 5.3, owner decision D1: closes a lost send that complete provider record
 - Arguments: `attempt_key`: str.
 - Result: `{"releasedNano": "int"}`.
 
+### `start_final_try`
+
+Adopter. 5.3: records a joining attempt and when the next is due, before it starts, so a failing plan never hides another.
+
+- Roles: Ledger.AdoptLong. Owner: no.
+- Arguments: `approval_id`: str.
+- Result: `{"tries": "int"}`.
+
 ### read `activation`
 
 The current activation, or null.
@@ -552,7 +576,7 @@ The writer's bind receipt for an item: request ID and Fal's canonical status/res
 5.3: one project's long-video plans, newest first. The API proves the project owner first.
 
 - Roles: Ledger.Api.
-- Fields: `{"builds": "any"}`.
+- Fields: `{"builds": "any", "opened": "any", "unconfirmed": "bool"}`.
 - Nullable: no.
 
 ### read `challenge`
@@ -618,3 +642,11 @@ Api. For one owner setup command and its own arguments (without operation_id): e
 - Roles: Ledger.AdoptLong.
 - Fields: `{"approvals": "list[str]"}`.
 - Nullable: no.
+
+### read `tag_floor`
+
+5.3: how far back the collector must read tags for the plan that holds the fence, or null.
+
+- Roles: Ledger.Collect.
+- Fields: `{"from": "iso"}`.
+- Nullable: yes.

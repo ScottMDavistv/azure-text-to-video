@@ -17,6 +17,7 @@ or halted (nothing unsafe happened); 3/4/5 = settings or writer refused before a
 import json
 import os
 import sys
+import time
 
 import ledger_adopter as la
 
@@ -51,15 +52,28 @@ def adopt_approval(client, fal, container, quote, *, validate):
     return {"approval": quote.quote_id, "approvalState": a.result.get("state"), "shots": shots, "allArchived": done}
 
 
-def publish_pending(client, container, load, *, assemble):
-    """5.3: every complete plan still without a final receipt, oldest first. One that is held never keeps
-    the others from being published. Returns (finals by approval, holds by approval)."""
-    from ledger_client import COMMITTED
+PUBLISH_BUDGET_SECONDS = 600       # no further video is started after this; one join may take up to 15 minutes
+
+
+def publish_pending(client, container, load, *, assemble, clock=time.monotonic):
+    """5.3: the complete plans without a final receipt that are due, untried and newest first. Each try is
+    recorded in the ledger before it starts, so one that fails, or that ends the whole run, waits its turn and
+    never keeps the others from being published. Returns (finals by approval, holds by approval)."""
+    started = clock()
+    from ledger_client import COMMITTED, REFUSED
     work = client.read("pending_finals")
     if work.kind != COMMITTED:
         return {}, {"*": "pending_finals_unread"}
     finals, held = {}, {}
     for approval_id in work.result["approvals"]:
+        if clock() - started > PUBLISH_BUDGET_SECONDS:
+            break                                             # still due: the next run starts with them
+        turn = la._receipt(client, "start_final_try", {"approval_id": approval_id})
+        if turn.kind == REFUSED:
+            continue                                          # another run has it, or it is already published
+        if turn.kind != COMMITTED:
+            held[approval_id] = "try_not_recorded"
+            continue
         try:
             quote = load(approval_id)
             finals[approval_id] = la.publish_final(client, container, quote, quote.project_id, assemble=assemble)

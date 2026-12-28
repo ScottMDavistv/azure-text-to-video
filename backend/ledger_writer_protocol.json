@@ -214,6 +214,18 @@
     "Ledger.DispatchOneClip"
    ]
   },
+  "decline_build": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Settle"
+   ]
+  },
   "expire_sending": {
    "executionId": false,
    "optional": {},
@@ -263,6 +275,21 @@
    "roles": [
     "Ledger.DispatchLong",
     "Ledger.DispatchOneClip"
+   ]
+  },
+  "open_build": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str",
+    "owner_ref": "sha256",
+    "project": "str",
+    "quote_digest": "sha256",
+    "quote_expires_at": "str"
+   },
+   "roles": [
+    "Ledger.Api"
    ]
   },
   "pause_admission": {
@@ -573,6 +600,17 @@
     "Ledger.Settle"
    ]
   },
+  "start_final_try": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.AdoptLong"
+   ]
+  },
   "stop": {
    "executionId": false,
    "optional": {},
@@ -595,7 +633,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
- "contractRevision": "v3-rev6-2026-12-28",
+ "contractRevision": "v3-rev7-2026-12-28",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",
@@ -766,7 +804,8 @@
   "activation",
   "fence",
   "freeze",
-  "open_challenge"
+  "open_challenge",
+  "tag_floor"
  ],
  "ownerConfirm": {
   "activationChallenge": {
@@ -955,7 +994,9 @@
    "tombstone"
   ],
   "builds": [
-   "builds"
+   "builds",
+   "opened",
+   "unconfirmed"
   ],
   "challenge": [
    "expiresAt",
@@ -1023,6 +1064,9 @@
   "pending_items": [
    "items",
    "next"
+  ],
+  "tag_floor": [
+   "from"
   ]
  },
  "readTypes": {
@@ -1086,7 +1130,9 @@
    "tombstone": "bool"
   },
   "builds": {
-   "builds": "any"
+   "builds": "any",
+   "opened": "any",
+   "unconfirmed": "bool"
   },
   "challenge": {
    "expiresAt": "iso",
@@ -1141,6 +1187,9 @@
   },
   "pending_finals": {
    "approvals": "list[str]"
+  },
+  "tag_floor": {
+   "from": "iso"
   }
  },
  "reads": {
@@ -1308,7 +1357,9 @@
   },
   "builds": {
    "fields": [
-    "builds"
+    "builds",
+    "opened",
+    "unconfirmed"
    ],
    "roles": [
     "Ledger.Api"
@@ -1471,6 +1522,14 @@
     "Ledger.DispatchOneClip",
     "Ledger.Settle"
    ]
+  },
+  "tag_floor": {
+   "fields": [
+    "from"
+   ],
+   "roles": [
+    "Ledger.Collect"
+   ]
   }
  },
  "recoveryActions": [
@@ -1531,6 +1590,7 @@
    "billing_missing",
    "bind_missing",
    "bind_not_adoptable",
+   "build_unconfirmed",
    "challenge_stale",
    "claim_changed",
    "claim_superseded",
@@ -1576,6 +1636,7 @@
    "lane_not_held",
    "lane_still_held",
    "legacy_exposure_unknown",
+   "not_due",
    "not_finalizable",
    "not_found",
    "not_idle",
@@ -1598,6 +1659,7 @@
    "price_invalid",
    "price_unavailable",
    "quote_expired",
+   "quote_not_expired",
    "role_denied",
    "scope_changed",
    "scope_exists",
@@ -1621,16 +1683,23 @@
   "close_stalled": {
    "reason": "enum:shot_failed|price_changed|send_lost|clip_unavailable|cutoff_passed"
   },
+  "decline_build": {
+   "state": "enum:not_approved|approved|stopped"
+  },
   "finalize_item": {
    "state": "enum:final|unresolved"
   },
   "freeze_for_baseline": {
    "freezeId": "str"
   },
+  "open_build": {
+   "state": "enum:unconfirmed"
+  },
   "pending_recovery_work": {
    "absent": "list[str]",
    "adopt": "list[str]",
    "close": "list[str]",
+   "decline": "list[str]",
    "sweep": "list[str]"
   },
   "pending_terminal_work": {
@@ -1657,6 +1726,9 @@
   },
   "settle_never_arrived": {
    "releasedNano": "int"
+  },
+  "start_final_try": {
+   "tries": "int"
   }
  },
  "results": {
@@ -1696,6 +1768,9 @@
    "sendCommandId",
    "tag"
   ],
+  "decline_build": [
+   "state"
+  ],
   "finalize_item": [
    "state"
   ],
@@ -1710,11 +1785,15 @@
    "payloadDigest",
    "ttlSeconds"
   ],
+  "open_build": [
+   "state"
+  ],
   "pending_expiry_work": "list[attempt_key]",
   "pending_recovery_work": [
    "absent",
    "adopt",
    "close",
+   "decline",
    "sweep"
   ],
   "pending_terminal_work": [
@@ -1749,6 +1828,9 @@
   ],
   "settle_never_arrived": [
    "releasedNano"
+  ],
+  "start_final_try": [
+   "tries"
   ],
   "sweep": [
    "releasedNano"

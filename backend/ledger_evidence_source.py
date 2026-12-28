@@ -363,6 +363,7 @@ class FalEvidenceSource:
         self.shapes = shapes
         self.diagnostics = {}
         self.context = None          # protocol v3: the writer's ``freeze`` read, set by the runner per tick
+        self.tag_floor = None        # 5.3: the writer's ``tag_floor`` read, set by the runner per tick
 
     # ------------------------------------------------------------------ one tick
     def rows(self, epoch, next_generation, deadline=None):
@@ -384,7 +385,7 @@ class FalEvidenceSource:
             prices = self._prices()
             out = [self._obs(epoch, next_generation, now, ok=currency == "USD" and balance_nano is not None,
                              fp=fp, balance_nano=balance_nano, currency=currency, prices=prices)]
-            window = SWEEP_WINDOW if next_generation % SWEEP_EVERY_GENERATIONS == 1 else PLAN_WINDOW
+            window = self._tag_window(now, next_generation)
             out += self._bills(now - window, now)
             out += self._tags(now - window, now)
             out.append(self._quiet(now))
@@ -406,6 +407,13 @@ class FalEvidenceSource:
             self.reader.end()
 
     # ------------------------------------------------------------------ 12-22: one read per feed per tick
+    def _tag_window(self, now, generation):
+        """The look-back for bills and tags. 5.3: never shorter than the plan that still holds the fence, so
+        any tick (not only the hourly sweep) can prove it drained; never longer than the sweep."""
+        window = SWEEP_WINDOW if generation % SWEEP_EVERY_GENERATIONS == 1 else PLAN_WINDOW
+        floor = _utc(self.tag_floor) if self.tag_floor else None
+        return min(max(window, now - floor), SWEEP_WINDOW) if floor is not None else window
+
     def _plan_tick(self, now, generation):
         """Fal rate-limits its Platform API (live 12-22: 429 after about 10 calls a minute). Every window this
         tick needs from a feed is served by ONE read of that feed from the earliest start any of them needs:
@@ -414,7 +422,7 @@ class FalEvidenceSource:
         reqterm, quiet - each still applies its own rules), never for post-baseline reconciliation."""
         self._tick_now, self._feeds = now, {}
         ctx = self.context or {}
-        window = SWEEP_WINDOW if generation % SWEEP_EVERY_GENERATIONS == 1 else PLAN_WINDOW
+        window = self._tag_window(now, generation)
         bill = [now - window, now - QUIET_WINDOW]
         req = [now - RECENT_WINDOW, now - UNFINISHED_LOOKBACK]
         for k, field in (("freezeId", "teamCreatedAt"), ("freezeId", "freezeAt"), ("baselineAt", "baselineAt")):

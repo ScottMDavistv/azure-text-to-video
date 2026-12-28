@@ -393,6 +393,10 @@ COMMANDS = {
     # 5.3: the final receipt; automatic closing and recovery
     "record_final": ((ROLE_ADOPT_LONG,), False,
                      {"approval_id": S, "blob_key": S, "blob_etag": S, "size_bytes": _int, "sha256": _sha}, {}, False),
+    "start_final_try": ((ROLE_ADOPT_LONG,), False, {"approval_id": S}, {}, False),
+    "open_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
+                                        "quote_expires_at": S}, {}, False),
+    "decline_build": ((ROLE_API, ROLE_SETTLE), False, {"approval_id": S}, {}, False),
     "pending_recovery_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "close_stalled": ((ROLE_SETTLE,), False, {"approval_id": S}, {}, False),
     "adopt_proven_request": ((ROLE_SETTLE,), False, {"attempt_key": S}, {}, False),
@@ -881,6 +885,7 @@ V3_READS = {
     "builds": _keyed(lambda l: l.read_builds, "project"),
     "build": _keyed(lambda l: l.read_build, "approval_id"),
     "open_challenge": _empty(lambda l: l.read_open_challenge),
+    "tag_floor": _empty(lambda l: l.read_tag_floor),
 }
 
 READ_ROLES = {
@@ -896,6 +901,7 @@ READ_ROLES = {
     "final": (ROLE_ADOPT_LONG, ROLE_API),
     "pending_finals": (ROLE_ADOPT_LONG,),
     "builds": (ROLE_API,),
+    "tag_floor": (ROLE_COLLECT,),
     "build": (ROLE_API,),
     "open_challenge": (ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_API),
     "pending_items": DISPATCH_ROLES,

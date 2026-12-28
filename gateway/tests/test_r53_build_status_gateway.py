@@ -19,7 +19,7 @@ STATUS = {"quote_id": JOB, "project_id": PROJECT, "as_of": T, "phase": "renderin
 LIST = {"project_id": PROJECT, "as_of": T,
         "readiness": {"state": "waiting", "reasons": ["another_build_open"], "available_nano": "-5"},
         "builds": [{"quote_id": JOB, "phase": "rendering", "reason": None, "approved_at": T, "closed_at": None,
-                    "max_charge_nano": "3000000000"}]}
+                    "opened_at": None, "max_charge_nano": "3000000000"}]}
 
 
 def get(path, doc, env=ON, status=200):
@@ -47,6 +47,13 @@ def test_both_reads_are_relayed_whole_only_with_the_ledger_flag():
         for env in (MODE, {**ON, "STUDIO_ENABLE_R184_LEDGER": "false"}):
             got, up = get(path, doc, env)
             assert got[0] in (404, 405) and up.requests == []
+
+
+def test_a_sent_build_with_no_approval_is_listed():
+    row = {**LIST["builds"][0], "phase": "unconfirmed", "approved_at": None, "opened_at": T, "max_charge_nano": None}
+    doc = {**LIST, "readiness": {**LIST["readiness"], "reasons": ["build_unconfirmed"]}, "builds": [row]}
+    assert get(BUILDS, doc)[0] == (200, doc)
+    assert get(BUILDS, {**doc, "builds": [{**row, "phase": "rendering"}]})[0][0] == 502
 
 
 def test_a_plan_with_no_approval_passes():

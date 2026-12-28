@@ -43,6 +43,8 @@ class Client:
         return self.fence if name == "fence" else self.approval
 
     def command(self, name, args):
+        if name == "start_final_try":
+            return R(COMMITTED, {"tries": 1})
         assert name == "record_final" and self.final is None
         self.final = {"blobKey": args["blob_key"], "blobEtag": args["blob_etag"], "sizeBytes": args["size_bytes"],
                       "sha256": args["sha256"]}

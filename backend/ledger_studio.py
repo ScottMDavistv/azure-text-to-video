@@ -134,6 +134,9 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token):
     shots = ledger_shots(quote)
     wire = _wire(quote, shots, cutoff)
     op = operation_id(quote.quote_id, confirm)
+    done = open_build(client, quote)
+    if done is not None:
+        return done
     from ledger_payload_rows import PayloadConflict
     try:
         outcome, _ = stage_and_approve(
@@ -143,12 +146,46 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token):
             quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
             quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS)
     except PayloadConflict:                          # another review's cutoff: nothing was approved here
-        raise StudioHeld("confirm_mismatch") from None
+        return _refused(client, quote.quote_id, "confirm_mismatch")
     if outcome.kind == COMMITTED:
         return {"state": "approved", "approval_id": quote.quote_id}
     if outcome.kind == REFUSED:
-        raise StudioHeld(outcome.code or "refused")
+        return _refused(client, quote.quote_id, outcome.code or "refused")
     return read_back(client, quote.quote_id, confirm)
+
+
+def open_build(client, quote):
+    """5.3: put this Build on the ledger's record before asking for its approval. None: recorded, go on. An
+    approval that already exists for this quote is answered as approved (pressing Build twice approves once).
+    Anything unclear stops here: no approval was asked for, and the record decides (``decline_build``)."""
+    import time
+    from hashlib import sha256
+    from ledger_client import RETRY
+    args = {"approval_id": quote.quote_id, "project": quote.project_id, "quote_digest": quote.quote_digest,
+            "owner_ref": sha256(quote.owner_id.encode()).hexdigest(), "quote_expires_at": quote.expires_at.isoformat()}
+    for wait in APPROVE_RETRY_SECONDS + (None,):
+        o = client.command("open_build", args)             # idempotent, and it holds nothing
+        if o.kind not in (RETRY, UNKNOWN) or wait is None:
+            break
+        time.sleep(wait)
+    if o.kind == COMMITTED:
+        return None
+    if o.kind == REFUSED and o.code == "approval_exists":
+        got = client.read("approval", {"key": "approval:" + quote.quote_id})
+        if got.kind == COMMITTED and got.result.get("quoteDigest") == quote.quote_digest:
+            return {"state": "approved", "approval_id": quote.quote_id}
+    if o.kind == REFUSED:
+        raise StudioHeld(o.code or "refused")
+    raise StudioHeld("ledger_unavailable")
+
+
+def _refused(client, quote_id, code):
+    """The ledger refused the approval. Another request for the same quote could still be on its way, so the
+    refusal is made final under the account ETag before the owner is told that nothing was approved."""
+    o = client.command("decline_build", {"approval_id": quote_id})
+    if o.kind == COMMITTED and o.result["state"] == "approved":
+        return {"state": "approved", "approval_id": quote_id}
+    raise StudioHeld(code)
 
 
 def read_back(client, quote_id, confirm):

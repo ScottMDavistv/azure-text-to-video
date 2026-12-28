@@ -27,7 +27,7 @@ export function LongVideoBuilds({ view, onRefresh, onChoose, onStop, onPlay, pla
     {build ? <div className="long-video-build" aria-label="Selected build">
       <h4>{PHASES[build.phase]}</h4>
       <div aria-live="polite">
-        {build.phase === 'unconfirmed' && <p>Checking whether this build was approved. Do not build it again; this is decided within about 12 minutes of the quote.</p>}
+        {build.phase === 'unconfirmed' && <p>Checking whether this build was approved. Do not build it again. This is decided within about 15 minutes.</p>}
         {build.phase === 'not_approved' && <p>This build was not approved. Nothing was held or charged.</p>}
         {build.phase === 'rendering' && <p>{build.shot ? `Shot ${build.shot} of ${build.shotCount}. ` : ''}{build.reason ? REASONS[build.reason] : ''}</p>}
         {build.phase !== 'rendering' && build.reason ? <p>{REASONS[build.reason]}</p> : null}

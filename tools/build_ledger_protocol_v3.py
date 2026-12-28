@@ -20,7 +20,7 @@ names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane
          svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
 out = dict(base)
 out["protocol"] = 3
-out["contractRevision"] = "v3-rev6-2026-12-28"
+out["contractRevision"] = "v3-rev7-2026-12-28"
 out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
                        "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
                    for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
@@ -46,7 +46,8 @@ R53_READ_TYPES = {
     "final": {"approvalId": "str", "project": "str", "blobKey": "str", "blobEtag": "str", "sizeBytes": "int",
               "sha256": "sha256", "committedAt": "iso"},
     "pending_finals": {"approvals": "list[str]"},
-    "builds": {"builds": "any"},
+    "builds": {"builds": "any", "opened": "any", "unconfirmed": "bool"},
+    "tag_floor": {"from": "iso"},
     "build": {"approvalId": "str", "project": "str?", "quoteDigest": "sha256?",
               "state": "enum:active|complete|cancelled|reconciled", "tombstone": "bool", "closeReason": "str?",
               "approvedAt": "iso?", "closedAt": "iso?", "cutoff": "iso?", "maxChargeNano": "str", "postedNano": "str",
@@ -73,13 +74,14 @@ out["readRequired"] = dict(base["readRequired"], **{
 })
 out["readRequired"].update({k: sorted(v) for k, v in R53_READ_TYPES.items()})
 out["readRequired"]["attempt"] = sorted(set(out["readRequired"]["attempt"]) | {"bindStatus", "providerTerminal"})
-out["nullableReads"] = ["activation", "fence", "freeze", "open_challenge"]           # a 200 with result null means "none"
+out["nullableReads"] = ["activation", "fence", "freeze", "open_challenge", "tag_floor"]           # a 200 with result null means "none"
 out["results"] = dict(base["results"], **{
     "record_pilot_scope": ["scopeKey"], "record_render_policy": ["policyDigest"], "freeze_for_baseline": ["freezeId"],
     "activation_challenge": ["challengeId", "expiresAt", "nonce"], "record_activation": ["activationId"],
     "record_archive": ["archived"], "finalize_item": ["state"], "release_fence": ["released"],
     "pending_terminal_work": ["finalize", "terminal"],
-    "record_final": ["recorded"], "pending_recovery_work": ["absent", "adopt", "close", "sweep"], "close_stalled": ["reason"],
+    "record_final": ["recorded"], "pending_recovery_work": ["absent", "adopt", "close", "decline", "sweep"],
+    "open_build": ["state"], "decline_build": ["state"], "start_final_try": ["tries"], "close_stalled": ["reason"],
     "adopt_proven_request": ["requestId"], "settle_never_arrived": ["releasedNano"],
 })
 out["nullResults"] = sorted(["stop", "pause_admission", "cancel", "resume", "record_cutover", "quiet_period_start",
@@ -124,7 +126,10 @@ out["resultTypes"] = {
     "finalize_item": {"state": "enum:final|unresolved"}, "release_fence": {"released": "bool"},
     "pending_terminal_work": {"terminal": "any", "finalize": "list[str]"},
     "record_final": {"recorded": "true"},
-    "pending_recovery_work": {"absent": "list[str]", "adopt": "list[str]", "close": "list[str]", "sweep": "list[str]"},
+    "pending_recovery_work": {"absent": "list[str]", "adopt": "list[str]", "close": "list[str]", "decline": "list[str]",
+                              "sweep": "list[str]"},
+    "open_build": {"state": "enum:unconfirmed"}, "decline_build": {"state": "enum:not_approved|approved|stopped"},
+    "start_final_try": {"tries": "int"},
     "close_stalled": {"reason": "enum:shot_failed|price_changed|send_lost|clip_unavailable|cutoff_passed"},
     "adopt_proven_request": {"requestId": "str"}, "settle_never_arrived": {"releasedNano": "int"},
 }

@@ -41,6 +41,7 @@ export const READINESS = Object.freeze({
   activation_missing: 'No render key is approved.',
   activation_expired: 'The render key’s approval has ended.',
   waiting_for_ledger_data: 'Waiting for a fresh balance and price reading. This usually takes a minute or two.',
+  build_unconfirmed: 'An earlier build was sent and is still being checked. This is decided within about 15 minutes.',
   another_build_open: 'Another build is still open. The next one can start when it has finished and its costs are settled.',
 })
 
@@ -88,20 +89,22 @@ export function readBuildList(v, projectId) {
       !Array.isArray(r.reasons) || !r.reasons.every(x => has(READINESS, x)) || (r.state === 'ready') !== (r.reasons.length === 0) ||
       !(r.available_nano === null || (typeof r.available_nano === 'string' && /^-?[0-9]{1,24}$/.test(r.available_nano))) ||
       !Array.isArray(v.builds) || v.builds.length > 50 ||
-      !v.builds.every(b => keys(b, ['quote_id', 'phase', 'reason', 'approved_at', 'closed_at', 'max_charge_nano']) &&
+      !v.builds.every(b => keys(b, ['quote_id', 'phase', 'reason', 'approved_at', 'closed_at', 'opened_at', 'max_charge_nano']) &&
         typeof b.quote_id === 'string' && ID.test(b.quote_id) && has(PHASES, b.phase) &&
-        (b.reason === null || has(REASONS, b.reason)) && time(b.approved_at) && time(b.closed_at) && nano(b.max_charge_nano))) refuse()
+        (b.reason === null || has(REASONS, b.reason)) && time(b.approved_at) && time(b.closed_at) && time(b.opened_at) &&
+        nano(b.max_charge_nano, b.phase === 'unconfirmed' || b.phase === 'not_approved'))) refuse()
   return { readiness: { state: r.state, reasons: [...r.reasons] },
-    builds: v.builds.map(b => ({ id: b.quote_id, phase: b.phase, reason: b.reason, approvedAt: b.approved_at,
-      closedAt: b.closed_at, maxCents: cents(b.max_charge_nano) })) }
+    builds: v.builds.map(b => ({ id: b.quote_id, phase: b.phase, reason: b.reason, approvedAt: b.approved_at ?? b.opened_at,
+      closedAt: b.closed_at, maxCents: b.max_charge_nano === null ? null : cents(b.max_charge_nano) })) }
 }
 
 export function readinessText(readiness) {
   return readiness.reasons.map(r => READINESS[r]).join(' ')
 }
 
-// ---------------------------------------------------------------- the one build whose approval is not confirmed yet
-// Only its ID is kept, only in this browser, and only until the server's own record decides.
+// ---------------------------------------------------------------- the build this browser sent
+// Only a hint, for the moments before the request reaches the server. The server records every Build before it
+// is approved, so any browser finds it in the list.
 const key = projectId => 'studio.longVideoBuild.' + projectId
 export function rememberBuild(storage, projectId, quoteId) {
   try { storage().setItem(key(projectId), quoteId) } catch { /* the server's list still shows it once approved */ }

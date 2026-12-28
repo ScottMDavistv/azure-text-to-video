@@ -10,9 +10,6 @@ from datetime import datetime, timedelta
 from ledger_client import COMMITTED, REFUSED
 from ledger_studio import StudioHeld, legacy_receipt
 
-# The writer refuses an approval at or after its quote's expiry, by its own clock. This long after it, no
-# request still on its way can be approved, so "no approval exists" is final. Before that it is not.
-UNCONFIRMED_MARGIN = timedelta(minutes=2)
 PUBLISH_WINDOW = timedelta(days=14)              # how long the adopter keeps trying (FINAL_DISCOVERY)
 
 
@@ -76,12 +73,17 @@ def _waiting(b):
 
 
 def build_status(client, quote, now, env):
-    """One plan for its proven owner. ``not_approved`` is said only when it can no longer change."""
+    """One plan for its proven owner. "Not approved" is never a matter of time: only the ledger's own
+    permanent record says it (``decline_build``). Once the quote has expired this read asks for that record;
+    the settlement job does the same when nobody is looking."""
     b = _read(client, "build", {"approval_id": quote.quote_id})
+    if b is None and now > quote.expires_at:
+        o = client.command("decline_build", {"approval_id": quote.quote_id})
+        if o.kind == COMMITTED:
+            b = _read(client, "build", {"approval_id": quote.quote_id})
     base = {"quote_id": quote.quote_id, "project_id": quote.project_id, "as_of": now.isoformat()}
-    if b is None:
-        over = now > quote.expires_at + UNCONFIRMED_MARGIN
-        return {**base, "phase": "not_approved" if over else "unconfirmed", "reason": None, "shot": None,
+    if b is None or b["closeReason"] == "not_approved":
+        return {**base, "phase": "unconfirmed" if b is None else "not_approved", "reason": None, "shot": None,
                 "shots": [], "shot_count": len(quote.shots), "max_charge_nano": None, "charged_nano": None,
                 "held_nano": None, "approved_at": None, "closed_at": None, "cutoff": None, "settling": False,
                 "stopped": False}
@@ -120,17 +122,23 @@ def _shot_word(s):
 def builds(client, project_id, now, env):
     """The project's plans, newest first, plus whether a new build can start now. The caller has proved
     the project owner."""
-    doc = _read(client, "builds", {"project": project_id})
+    doc = _read(client, "builds", {"project": project_id}) or {"builds": [], "opened": [], "unconfirmed": False}
     out = []
-    for b in (doc or {}).get("builds", []):
+    for b in doc["builds"]:
         final = b["final"] or legacy_receipt(env, project_id, b["approvalId"]) is not None
         phase, reason = _phase(b["state"], b["closeReason"], final, _time(b["closedAt"]), now)
         out.append({"quote_id": b["approvalId"], "phase": phase, "reason": reason, "approved_at": b["approvedAt"],
-                    "closed_at": b["closedAt"], "max_charge_nano": b["maxChargeNano"]})
-    return {"project_id": project_id, "as_of": now.isoformat(), "readiness": readiness(client, now), "builds": out}
+                    "closed_at": b["closedAt"], "opened_at": None, "max_charge_nano": b["maxChargeNano"]})
+    for b in doc["opened"]:                          # sent, but with no approval on record (yet)
+        out.append({"quote_id": b["approvalId"], "phase": "not_approved" if b["decided"] else "unconfirmed",
+                    "reason": None, "approved_at": None, "closed_at": None, "opened_at": b["openedAt"],
+                    "max_charge_nano": None})
+    out.sort(key=lambda b: b["approved_at"] or b["opened_at"] or "", reverse=True)
+    return {"project_id": project_id, "as_of": now.isoformat(),
+            "readiness": readiness(client, now, unconfirmed=doc["unconfirmed"]), "builds": out[:50]}
 
 
-def readiness(client, now):
+def readiness(client, now, *, unconfirmed=False):
     """Whether the ledger would take a new build. ``waiting`` clears by itself; ``blocked`` needs the
     administrator. The approval re-decides every one of these in its own transaction."""
     account = client.read("account", {})
@@ -152,8 +160,10 @@ def readiness(client, now):
         waiting.append("waiting_for_ledger_data")
     if _read(client, "fence") is not None:
         waiting.append("another_build_open")
+    if unconfirmed:
+        waiting.append("build_unconfirmed")
     state = "blocked" if blocked else "waiting" if waiting else "ready"
     return {"state": state, "reasons": blocked + waiting, "available_nano": a["capacityNano"]}
 
 
-__all__ = ["build_status", "builds", "readiness", "UNCONFIRMED_MARGIN"]
+__all__ = ["build_status", "builds", "readiness"]

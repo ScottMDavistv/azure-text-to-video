@@ -68,7 +68,7 @@ def lane(client, fal, sleeps=None):
 # ------------------------------------------------------------------ contention (requirement 14)
 @pytest.mark.parametrize("faults", [{"create_intent": (RETRY, 5)}, {"mark_sending": (RETRY, 4)},
                                     {"create_intent": (RETRY, 2), "mark_sending": (RETRY, 2)}])
-def test_a_ledger_clash_is_retried_in_the_same_run_and_sends_once(e2e, faults):  
+def test_a_ledger_clash_is_retried_in_the_same_run_and_sends_once(e2e, faults):
     w, client, _ = e2e
     w.approve("a1", w.shots(2))
     fal, c, waits = FalQueue(), Clashing(client(LONG), faults), []
@@ -77,7 +77,7 @@ def test_a_ledger_clash_is_retried_in_the_same_run_and_sends_once(e2e, faults):
     assert len(waits) == sum(n for _, n in faults.values())
 
 
-def test_a_lasting_clash_gives_up_without_a_send_and_the_next_run_sends(e2e):    
+def test_a_lasting_clash_gives_up_without_a_send_and_the_next_run_sends(e2e):
     w, client, _ = e2e
     w.approve("a1", w.shots(1))
     fal = FalQueue()
@@ -99,7 +99,7 @@ def test_a_send_permission_lost_to_clashes_is_proven_unsent_before_another_attem
 
 
 @pytest.mark.parametrize("name", ["create_intent", "mark_sending"])
-def test_an_unknown_answer_is_never_repeated(e2e, name):                          
+def test_an_unknown_answer_is_never_repeated(e2e, name):
     w, client, _ = e2e
     w.approve("a1", w.shots(1))
     fal, real = FalQueue(), client(LONG)
@@ -159,7 +159,7 @@ def test_settlement_steps_repeat_only_a_proven_no_write():
         if name == "pending_terminal_work":
             return 200, {"result": {"terminal": [], "finalize": ["i"]}}
         if name == "pending_recovery_work":
-            return 200, {"result": {"adopt": [], "absent": [], "close": [], "sweep": []}}
+            return 200, {"result": {"decline": [], "adopt": [], "absent": [], "close": [], "sweep": []}}
         if name == "release_fence":
             return 200, {"result": {"released": False}}
         status, code = answers[name].pop(0)
@@ -193,7 +193,7 @@ def final(q):
     return {"blobKey": f"long-videos/p1/{q.quote_id}/final.mp4", "blobEtag": '"0x1"', "sizeBytes": 7, "sha256": H("f")}
 
 
-def test_a_plan_whose_fence_is_already_gone_is_still_published_once(e2e):           
+def test_a_plan_whose_fence_is_already_gone_is_still_published_once(e2e):
     w, client, box = e2e
     closed_plan(w)
     made = []
@@ -205,7 +205,7 @@ def test_a_plan_whose_fence_is_already_gone_is_still_published_once(e2e):
     assert run() == (0, {"idle": True}) and made == ["a1"]
 
 
-def test_one_held_video_never_keeps_another_from_being_published(e2e):              
+def test_one_held_video_never_keeps_another_from_being_published(e2e):
     w, client, box = e2e
     closed_plan(w)
     w.clock.step(seconds=10)
@@ -220,7 +220,7 @@ def test_one_held_video_never_keeps_another_from_being_published(e2e):
 
 
 @pytest.mark.parametrize("committed", [True, False])
-def test_a_lost_final_receipt_answer_is_decided_by_the_ledger(e2e, committed):      
+def test_a_lost_final_receipt_answer_is_decided_by_the_ledger(e2e, committed):
     w, client, box = e2e
     closed_plan(w)
     real = client(ROLE_ADOPT_LONG, ADOPT_OID)
@@ -230,13 +230,53 @@ def test_a_lost_final_receipt_answer_is_decided_by_the_ledger(e2e, committed):
 
         @staticmethod
         def command(name, args, **kw):
+            if name != "record_final":
+                return real.command(name, args, **kw)
             if committed:
                 real.command(name, args, **kw)
             return Outcome(UNKNOWN)
     code, rep = lam.tick(Lost, None, box, Q, validate=None, assemble=lambda c, b, q, p: final(q))
     assert (code, "finals" in rep) == ((0, True) if committed else (2, False))
+    w.clock.step(minutes=5)
     code, rep = lam.tick(real, None, box, Q, validate=None, assemble=lambda c, b, q, p: final(q))
     assert code == 0 and w.ledger.read_final(w.api, approval_id="a1")["sha256"] == H("f")
+
+
+def test_a_run_that_dies_or_runs_long_leaves_the_next_run_to_other_videos(e2e):
+    """ChatGPT 5.3 H4: the try is recorded before the join, and one run starts no more than its time allows."""
+    w, client, box = e2e
+    for aid in ("a1", "a2", "a3"):
+        closed_plan(w, aid)
+        w.clock.step(seconds=10)
+    c, t, started = client(ROLE_ADOPT_LONG, ADOPT_OID), [0.0], []
+
+    def killed(_c, _b, q, p):
+        started.append(q.quote_id)
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        lam.publish_pending(c, box, Q, assemble=killed)
+    assert started == ["a3"]                                    # the newest first; it never got a receipt
+
+    def slow(_c, _b, q, p):
+        t[0] += lam.PUBLISH_BUDGET_SECONDS + 1
+        return final(q)
+    finals, held = lam.publish_pending(c, box, Q, assemble=slow, clock=lambda: t[0])
+    assert list(finals) == ["a2"] and held == {}
+    finals, _ = lam.publish_pending(c, box, Q, assemble=slow, clock=lambda: t[0])
+    assert list(finals) == ["a1"]
+    w.clock.step(minutes=5)
+    finals, _ = lam.publish_pending(c, box, Q, assemble=slow, clock=lambda: t[0])
+    assert list(finals) == ["a3"]
+
+
+def test_settlement_decides_an_expired_unapproved_build_with_no_browser(e2e):
+    w, client, _ = e2e
+    w.ledger.open_build(w.api, approval_id="b1", project="p1", owner_ref=H("o"), quote_digest=H("q"),
+                        quote_expires_at=w.quote_expiry())
+    assert "decline" not in settlement_tick(_settle_call(client), v3=True)["v3"]["recovery"]
+    w.clock.step(minutes=11)
+    assert settlement_tick(_settle_call(client), v3=True)["v3"]["recovery"]["decline"] == {"b1": "not_approved"}
+    assert w.ledger.read_builds(w.api, project="p1")["unconfirmed"] is False
 
 
 def test_the_input_cap_follows_the_number_of_shots():
@@ -248,7 +288,7 @@ def test_the_input_cap_follows_the_number_of_shots():
 
 
 # ------------------------------------------------------------------ the activation check nobody carries (11)
-def test_both_jobs_find_and_attest_an_open_check_by_themselves(e2e, monkeypatch):   
+def test_both_jobs_find_and_attest_an_open_check_by_themselves(e2e, monkeypatch):
     w, client, _ = e2e
     env = dict(ENV)
     ln, col = client(LONG), client(ROLE_COLLECT)
@@ -267,7 +307,7 @@ def test_both_jobs_find_and_attest_an_open_check_by_themselves(e2e, monkeypatch)
     assert w.acct()["admissionStopped"] is False                                        # it changed no Stop
 
 
-def test_attesting_never_resumes_a_stopped_ledger(e2e):                             
+def test_attesting_never_resumes_a_stopped_ledger(e2e):
     w, client, _ = e2e
     w.stop()
     w.challenge("reverify")
@@ -287,7 +327,7 @@ def test_an_attestation_problem_never_breaks_the_run():
 
 
 # ------------------------------------------------------------------ a writer that is starting (requirement 2)
-def test_jobs_wait_for_a_starting_writer_but_not_for_a_wrong_one(e2e, monkeypatch): 
+def test_jobs_wait_for_a_starting_writer_but_not_for_a_wrong_one(e2e, monkeypatch):
     import ledger_identity
     from ledger_client import LedgerClient, PROTOCOL_VERSION
     good = json.dumps({"ok": True, "protocol": PROTOCOL_VERSION, "inventory": "i"}).encode()
@@ -312,7 +352,7 @@ def test_jobs_wait_for_a_starting_writer_but_not_for_a_wrong_one(e2e, monkeypatc
     assert waits == [] and len(answers) == 1
 
 
-def test_settlement_role_is_the_only_one_that_can_close(e2e):                       
+def test_settlement_role_is_the_only_one_that_can_close(e2e):
     w, client, _ = e2e
     for role in (LONG, ROLE_COLLECT, ROLE_ADOPT_LONG):
         got = client(role).command("close_stalled", {"approval_id": "a1"})

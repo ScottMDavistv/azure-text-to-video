@@ -3,6 +3,7 @@ never received (owner decision D1), the build status reads and the open activati
 import json
 import os
 import uuid
+from datetime import timedelta
 
 import pytest
 
@@ -95,7 +96,8 @@ def test_a_failed_shot_closes_the_plan_releases_unsent_holds_and_the_next_build_
     w.approve("a1", w.shots(3))
     refused("not_stalled", w.ledger.close_stalled, w.settle, approval_id="a1")
     failed_shot(w, w.worker(), "item:a1:000")
-    assert w.ledger.pending_recovery_work(w.settle) == {"adopt": [], "absent": [], "close": ["a1"], "sweep": []}
+    assert w.ledger.pending_recovery_work(w.settle) == {"adopt": [], "absent": [], "close": ["a1"], "sweep": [],
+                                                            "decline": []}
     refused("role_denied", w.ledger.close_stalled, w.api, approval_id="a1")
     assert w.ledger.close_stalled(w.settle, approval_id="a1") == {"reason": "shot_failed"}
     work = w.ledger.pending_recovery_work(w.settle)
@@ -106,7 +108,8 @@ def test_a_failed_shot_closes_the_plan_releases_unsent_holds_and_the_next_build_
     assert int(w.row("item:a1:000")["appliedDebitNano"]) == int(w.row("item:a1:000")["maxChargeNano"])
     w.collector_tick()
     assert w.ledger.release_fence(w.settle) == {"released": True}
-    assert w.ledger.pending_recovery_work(w.settle) == {"adopt": [], "absent": [], "close": [], "sweep": []}
+    assert w.ledger.pending_recovery_work(w.settle) == {"adopt": [], "absent": [], "close": [], "sweep": [],
+                                                            "decline": []}
     w.approve("a2", w.shots(1, prefix="b"))
 
 
@@ -186,13 +189,18 @@ def bound(w):
     return sorted(k[1][len("reqbind:"):] for k in w.table.rows if k[1].startswith("reqbind:"))
 
 
-def read(w, ids=None, billed=None, **kw):
+def bills(w):
+    return sorted({r["request_id"] for k, r in w.table.rows.items() if k[1].startswith("ev:bill:")})
+
+
+def read(w, ids=None, billed=None, tick=True, **kw):
     """One full collector run: claim, balance, whole request list and billing feeds, tick row."""
     w.clock.step(seconds=1)
     w.ledger.collector_claim(w.collector, expected=w.claim)
     w.observe(w.current_balance())
-    w.recon(bound(w) if ids is None else ids, [] if billed is None else billed, **kw)
-    w.end_tick()
+    w.recon(bound(w) if ids is None else ids, bills(w) if billed is None else billed, **kw)
+    if tick:
+        w.end_tick()
 
 
 def lost(w):
@@ -262,7 +270,7 @@ def one_read(w):
 
 
 def unread(w):
-    att = provable(w); w.clock.step(minutes=1); read(w, status="unread", ids=[]); return att
+    att = provable(w); w.clock.step(minutes=1); read(w, status="unread", ids=[], billed=[]); return att
 
 
 def unknown_request(w):
@@ -277,7 +285,7 @@ def earlier_unknown_request(w):
 
 def unknown_bill(w):
     att = lost(w); w.clock.step(hours=12); read(w); w.clock.step(hours=13)
-    read(w, billed=[str(uuid.uuid4())]); return att
+    read(w, billed=bills(w) + [str(uuid.uuid4())]); return att
 
 
 def empty_list(w):
@@ -305,7 +313,45 @@ def unmatched_money(w):
     att = provable(w); w.bill(str(uuid.uuid4()), 0.5); return att
 
 
-@pytest.mark.parametrize("make", [early, one_read, unread, unknown_request, earlier_unknown_request, unknown_bill,
+def earlier_read_omits_a_known_request(w):          # ChatGPT 5.3 H1, first example
+    att = lost(w); w.clock.step(hours=12); read(w, ids=[], billed=[]); w.clock.step(hours=13); read(w); return att
+
+
+def later_read_omits_a_known_bill(w):               # ChatGPT 5.3 H1, second example
+    att = lost(w); w.clock.step(hours=12); read(w); w.clock.step(hours=13); read(w, billed=[]); return att
+
+
+def earlier_read_omits_a_known_bill(w):
+    att = lost(w); w.clock.step(hours=12); read(w, billed=[]); w.clock.step(hours=13); read(w); return att
+
+
+def later_read_omits_a_known_request(w):
+    att = lost(w); w.clock.step(hours=12); read(w); w.clock.step(hours=13); read(w, ids=[]); return att
+
+
+def contradiction_between_two_good_reads(w):
+    att = lost(w); w.clock.step(hours=12); read(w); w.clock.step(hours=6); read(w, billed=[])
+    w.clock.step(hours=7); read(w); return att
+
+
+def earlier_run_never_finished(w):
+    att = lost(w); w.clock.step(hours=12); read(w, tick=False); w.clock.step(hours=13); read(w); return att
+
+
+def tags_not_read_back_to_the_send(w):
+    att = lost(w); w.clock.step(hours=12); read(w)
+    w.clock.step(hours=13)
+    real = w.end_tick
+    w.end_tick = lambda: w.publish({"kind": "tick", "key": f"d-{w.epoch}-g{w.gen}", "epoch": w.epoch, "gen": w.gen,
+                                    "tagsRead": True, "tagWindowStart": (w.clock() - timedelta(hours=8)).isoformat(),
+                                    "tagWindowEnd": w.clock().isoformat(), "accountFp": base.ACCOUNT, "env": base.ENV})
+    read(w); w.end_tick = real; return att
+
+
+@pytest.mark.parametrize("make", [earlier_read_omits_a_known_request, later_read_omits_a_known_bill,
+                                  earlier_read_omits_a_known_bill, later_read_omits_a_known_request,
+                                  contradiction_between_two_good_reads, earlier_run_never_finished,
+                                  tags_not_read_back_to_the_send, early, one_read, unread, unknown_request, earlier_unknown_request, unknown_bill,
                                   empty_list, short_window, stale_read, newer_run_unfinished, tagged, unmatched_money],
                          ids=lambda f: f.__name__)
 def test_d1_any_doubt_keeps_the_hold_and_the_fence(w, make):
@@ -317,6 +363,43 @@ def test_d1_any_doubt_keeps_the_hold_and_the_fence(w, make):
     assert w.ledger.pending_recovery_work(w.settle)["absent"] == []
     refused("absence_not_proven", w.ledger.settle_never_arrived, w.settle, attempt_key=att)
     assert w.row("item:a1:001")["holdNano"] == hold and w.acct()["lvFence"]
+
+
+def test_d1_a_contradiction_is_overcome_only_by_two_new_agreeing_reads(w):
+    att = contradiction_between_two_good_reads(w)
+    absent = lambda: w.ledger.pending_recovery_work(w.settle)["absent"]                    # noqa: E731
+    w.clock.step(minutes=50); read(w)
+    assert absent() == []
+    w.clock.step(minutes=15); read(w)
+    assert absent() == [att]
+
+
+def lost_first_shot(w):
+    w.clock.step(minutes=3)
+    w.collector_tick()
+    w.approve("a1", w.shots(2))
+    att = lose_reply(w)
+    for hours in (12, 13):
+        w.clock.step(hours=hours)
+        read(w)
+    return att
+
+
+def test_d1_two_empty_lists_never_prove_a_first_shot_absent(w):
+    att = lost_first_shot(w)
+    assert bound(w) == bills(w) == []
+    refused("absence_not_proven", w.ledger.settle_never_arrived, w.settle, attempt_key=att)
+
+
+def test_d1_a_lost_first_shot_is_proven_against_an_earlier_plans_records(w):
+    w.clock.step(minutes=3)
+    w.collector_tick()
+    lane = complete(w, "a0", 1)
+    w.ledger.release_lane(lane, lane="long-video")
+    w.collector_tick()
+    w.ledger.release_fence(w.settle)
+    att = lost_first_shot(w)
+    assert w.ledger.settle_never_arrived(w.settle, attempt_key=att)["releasedNano"] > 0
 
 
 @pytest.mark.parametrize("state", ["sending", "submitted"])
@@ -334,6 +417,123 @@ def test_d1_never_applies_to_a_submitted_or_open_send(w, state):
     refused("absence_not_proven", w.ledger.settle_never_arrived, w.settle, attempt_key=i["attempt"])
 
 
+def test_the_collector_is_told_to_read_tags_back_to_the_open_plans_first_send(w):
+    assert w.ledger.read_tag_floor(w.collector) is None
+    w.approve("a1", w.shots(1))
+    assert w.ledger.read_tag_floor(w.collector) is None                       # nothing sent yet
+    sent = w.clock()
+    w.send(w.worker(), "item:a1:000")
+    assert w.ledger.read_tag_floor(w.collector) == {"from": (sent - timedelta(minutes=5)).isoformat()}
+    refused("role_denied", w.ledger.read_tag_floor, w.api)
+    from ledger_evidence_source import PLAN_WINDOW, SWEEP_WINDOW, FalEvidenceSource
+    src = FalEvidenceSource(None, account="a", environment="e", shapes={})
+    now = w.clock()
+    assert src._tag_window(now, 2) == PLAN_WINDOW and src._tag_window(now, 61) == SWEEP_WINDOW
+    for hours, want in ((1, PLAN_WINDOW), (26, timedelta(hours=26)), (24 * 60, SWEEP_WINDOW)):
+        src.tag_floor = (now - timedelta(hours=hours)).isoformat()
+        assert src._tag_window(now, 2) == want
+
+
+# ------------------------------------------------------------------ a Build on the record before its approval (H2, H3)
+def opened(w, aid="b1", **over):
+    args = {"approval_id": aid, "project": "p1", "owner_ref": H("owner"), "quote_digest": H("q"),
+            "quote_expires_at": (w.clock() + timedelta(minutes=10)).isoformat(), **over}
+    return w.ledger.open_build(w.api, **args), args
+
+
+def test_a_sent_build_is_listed_and_blocks_every_other_until_it_is_decided(w):
+    got, args = opened(w)
+    assert got == {"state": "unconfirmed"} == w.ledger.open_build(w.api, **args)              # the same one, again
+    doc = w.ledger.read_builds(w.api, project="p1")
+    assert doc["unconfirmed"] is True and [(b["approvalId"], b["decided"]) for b in doc["opened"]] == [("b1", False)]
+    assert w.ledger.read_builds(w.api, project="p2")["opened"] == []
+    refused("build_unconfirmed", opened, w, "b2")
+    refused("build_unconfirmed", w.approve, "a2", w.shots(1))                 # no way around it at the ledger
+    refused("operation_conflict", opened, w, "b1", quote_digest=H("other"))
+    assert w.acct()["exposureNano"] == "0"
+    w.approve("b1", w.shots(1))                                               # its own approval decides it
+    doc = w.ledger.read_builds(w.api, project="p1")
+    assert doc["unconfirmed"] is False and doc["opened"] == [] and doc["builds"][0]["approvalId"] == "b1"
+
+
+def test_not_approved_is_a_permanent_record_that_beats_a_delayed_approval(w):
+    """ChatGPT 5.3 H3: the approve has read everything and is about to commit when the Build is declined."""
+    opened(w)
+    real, late = w.table.submit_transaction, []
+
+    def delayed(ops, **kw):
+        if not late and any(op[1]["RowKey"] == "approval:b1" for op in ops):
+            late.append(1)
+            assert w.ledger.decline_build(w.api, approval_id="b1") == {"state": "not_approved"}
+        return real(ops, **kw)
+    w.table.submit_transaction = delayed
+    from fal_capacity_ledger import LedgerConflict
+    with pytest.raises(LedgerConflict):
+        w.approve("b1", w.shots(1))                                           # its ETag is no longer current
+    w.table.submit_transaction = real
+    refused("approval_exists", w.approve, "b1", w.shots(1))                   # and it can never commit later
+    refused("approval_exists", opened, w)
+    assert late and w.acct()["exposureNano"] == "0" and w.acct()["pendingBuild"] == ""
+    assert w.ledger.read_build(w.api, approval_id="b1")["closeReason"] == "not_approved"
+    w.approve("a2", w.shots(1))
+
+
+def test_the_settlement_job_declines_only_after_the_quote_expired_and_never_an_approved_build(w):
+    opened(w)
+    assert w.ledger.pending_recovery_work(w.settle)["decline"] == []
+    refused("quote_not_expired", w.ledger.decline_build, w.settle, approval_id="b1")
+    refused("quote_not_expired", w.ledger.decline_build, w.settle, approval_id="unknown")
+    w.clock.step(minutes=11)
+    assert w.ledger.pending_recovery_work(w.settle)["decline"] == ["b1"]
+    assert w.ledger.decline_build(w.settle, approval_id="b1") == {"state": "not_approved"}
+    assert w.ledger.pending_recovery_work(w.settle)["decline"] == []
+    refused("quote_expired", opened, w, "b2", quote_expires_at=w.clock().isoformat())
+    w2 = V3World()
+    opened(w2)
+    w2.approve("b1", w2.shots(1))
+    held = w2.acct()["exposureNano"]
+    assert w2.ledger.decline_build(w2.api, approval_id="b1") == {"state": "approved"} and w2.acct()["exposureNano"] == held
+
+
+def test_a_stop_also_decides_a_sent_build(w):
+    opened(w)
+    w.ledger.cancel(w.api, approval_id="b1")
+    assert w.acct()["pendingBuild"] == "" and w.ledger.decline_build(w.api, approval_id="b1") == {"state": "stopped"}
+
+
+def test_only_the_api_opens_a_build(w):
+    for caller in (w.settle, w.lane, w.adopter, w.collector):
+        refused("role_denied", w.ledger.open_build, caller, approval_id="b", project="p", owner_ref=H("o"),
+                quote_digest=H("q"), quote_expires_at=w.clock().isoformat())
+    refused("role_denied", w.ledger.decline_build, w.adopter, approval_id="b")
+
+
+# ------------------------------------------------------------------ fair publishing (H4)
+def test_ten_videos_that_cannot_be_published_never_hide_the_eleventh(w):
+    from fal_capacity_ledger import FINAL_BACKOFF
+    for i in range(12):
+        lane = complete(w, f"v{i:02d}", 1)
+        w.ledger.release_lane(lane, lane="long-video")
+        w.collector_tick()
+        w.ledger.release_fence(w.settle)
+        w.clock.step(seconds=5)
+    due = lambda: w.ledger.read_pending_finals(w.adopter)["approvals"]                        # noqa: E731
+    first = due()
+    assert len(first) == 10 and first[0] == "v11" and "v00" not in first
+    for aid in first:
+        assert w.ledger.start_final_try(w.adopter, approval_id=aid) == {"tries": 1}           # recorded, then it fails
+    assert due() == ["v01", "v00"]                                             # the rest get their turn at once
+    refused("not_due", w.ledger.start_final_try, w.adopter, approval_id="v11")
+    w.clock.step(minutes=5)
+    assert due()[:2] == ["v01", "v00"] and len(due()) == 10                    # untried still first, then the retries
+    w.ledger.record_final(w.adopter, **receipt("v00"))
+    refused("final_exists", w.ledger.start_final_try, w.adopter, approval_id="v00")
+    for wait in FINAL_BACKOFF:
+        w.ledger.start_final_try(w.adopter, approval_id="v11")
+        w.clock.step(seconds=wait.total_seconds() + 3700 * 24)
+    refused("role_denied", w.ledger.start_final_try, w.api, approval_id="v01")
+
+
 # ------------------------------------------------------------------ status reads (15, 19) and the open check (11)
 def test_build_status_matches_the_ledger_and_is_api_only(w):
     w.approve("a1", w.shots(2))
@@ -348,7 +548,7 @@ def test_build_status_matches_the_ledger_and_is_api_only(w):
     assert b["fenced"] is True and b["state"] == "active" and b["project"] == "p1" and b["finalAt"] is None
     refused("role_denied", w.ledger.read_build, w.adopter, approval_id="a1")
     refused("not_found", w.ledger.read_build, w.api, approval_id="a2")
-    assert w.ledger.read_builds(w.api, project="p2") == {"builds": []}
+    assert w.ledger.read_builds(w.api, project="p2") == {"builds": [], "opened": [], "unconfirmed": False}
     assert [x["approvalId"] for x in w.ledger.read_builds(w.api, project="p1")["builds"]] == ["a1"]
 
 
@@ -385,6 +585,7 @@ def test_reads_and_results_match_the_published_contract(w):
     for kind, got in (("build", w.ledger.read_build(w.api, approval_id="a1")),
                       ("builds", w.ledger.read_builds(w.api, project="p1")),
                       ("final", w.ledger.read_final(w.api, approval_id="a1")),
+                      ("tag_floor", {"from": "x"}),
                       ("pending_finals", w.ledger.read_pending_finals(w.adopter)),
                       ("open_challenge", w.ledger.read_open_challenge(w.api))):
         assert sorted(got) == doc["readRequired"][kind], kind

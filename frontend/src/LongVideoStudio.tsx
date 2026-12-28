@@ -48,14 +48,15 @@ const LEDGER_REASONS: Record<string, string> = {
   lane_busy: 'The ledger is busy with another plan. Nothing was approved; try again later.',
   cutoff_passed: 'The approval window for this quote has passed. Request a fresh quote.',
   quote_expired: 'This quote has expired. Request a fresh quote.',
-  confirm_mismatch: 'What you approved no longer matches the ledger’s preview. Review the hold again.',
+  confirm_mismatch: 'The price or plan changed after the maximum was shown. Nothing was approved.',
+  build_unconfirmed: 'An earlier build is still being checked. Nothing was approved.',
   approval_exists: 'An approval record already exists for this quote (it may be approved or stopped). Check its status before doing anything else.',
   insufficient_capacity: 'The Fal balance cannot cover this plan’s maximum charge. Nothing was approved.',
   admission_stopped: 'The ledger is not accepting new approvals right now. Nothing was approved.',
   freeze_active: 'The ledger is frozen for a balance check. Nothing was approved; try again later.',
   owner_required: 'Owner sign-in for the ledger was not accepted. Nothing was approved.',
-  owner_token_stale: 'Your owner sign-in has expired. Approve again to sign in.',
-  owner_token_used: 'That owner sign-in was already used. Approve again to sign in.',
+  owner_token_stale: 'Your owner sign-in has expired. Nothing was approved.',
+  owner_token_used: 'That owner sign-in was already used. Nothing was approved.',
   not_ready: 'The ledger is waiting for a fresh balance and price reading. Nothing was approved; try again in a minute or two.',
   activation_missing: 'No render key is approved. Nothing was approved.',
   activation_expired: 'The render key’s approval has ended. The administrator needs to renew it. Nothing was approved.',
@@ -379,23 +380,22 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         const code = cause instanceof VideoApiError ? cause.code : undefined
         const refusal = approveRefusal(cause instanceof VideoApiError ? cause.status : undefined, code,
           new Set(Object.keys(LEDGER_REASONS)))
-        // ChatGPT P9d H1: a refusal of THIS request never proves the quote has no approval, so ask the
-        // server's record. Only "refused, and no approval on record" lets the owner press Build Video again.
+        // ChatGPT P9d H1 and 5.3 H3: a refusal of THIS request, "unconfirmed" or elapsed time never prove
+        // the quote has no approval. Only the ledger's permanent "not approved" record ends the tracking.
         let found: Build | null
         try { found = refusal.named ? await ledger.status(quote.id, task.signal) : null } catch { found = null }
         if (task.signal.aborted || inFlight.current !== task) return
-        if (!refusal.named || !found || !['unconfirmed', 'not_approved'].includes(found.phase)) {
+        if (found?.phase !== 'not_approved') {
           follow()
           return
         }
         forgetBuild(storage, ledger.projectId)
         setApproval('idle')
         setLedgerHold(null)
-        if (found.phase === 'not_approved' || code === 'quote_expired') {
-          setPreview(null)
-          setQuote(null)
-        }
-        setNotice(ledgerProblem(cause, refusal.notice))
+        setPreview(null)                                      // that quote is closed for good
+        setQuote(null)
+        const why = ledgerProblem(cause, 'The build was not approved. Nothing was held or charged.')
+        setNotice(why.includes('fresh quote') ? why : why + ' Get a fresh quote to try again.')
       }
     } finally {
       if (inFlight.current === task) inFlight.current = null

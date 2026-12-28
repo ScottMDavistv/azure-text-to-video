@@ -365,6 +365,9 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
             from ledger_client import COMMITTED
             got = client.read("freeze")
             source.context = got.result if got.kind == COMMITTED else None
+            if hasattr(source, "tag_floor"):       # unknown -> the ordinary look-back; the fence then just waits
+                got = client.read("tag_floor")
+                source.tag_floor = got.result["from"] if got.kind == COMMITTED and got.result else None
         budget = claim.left() - CLAIM_MARGIN_SECONDS
         deadline = time.monotonic() + budget         # step-3i2 Medium: ONE deadline, runner and source alike
         try:

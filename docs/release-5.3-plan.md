@@ -26,7 +26,7 @@ The provider, money and identity rules in these files stay as they are.
 | G6 | A lost provider reply that is later proven by the provider's records cannot continue | Settlement binds the one proven request (`adopt_proven_request`); the chain continues. Nothing is sent again |
 | G7 | A ledger clash or a slow writer at start costs a whole five-minute cycle | Bounded retries inside the run, only after an answer that proves nothing was written |
 | G8 | After closing the browser there is no list, no progress and no reason for waiting | `builds` and `build` reads, two owner-only API routes, and a status page |
-| G9 | A lost Build answer cannot be resolved later | The ledger's own approval record decides. "Not approved" is said only after the quote can no longer be approved |
+| G9 | A lost Build answer cannot be resolved later | The ledger's own approval record decides. "Not approved" is said only once the ledger has recorded it for good |
 | G10 | Two clicks and a hold review before approval | One **Build Video** action, bound to the same confirmation as today |
 | G11 | A sleeping API shows errors | Reads are retried with a clear status. A Build is never retried by itself |
 | G12 | Activation check IDs are copied by hand between Studio and a script | The lane and collector find an open check themselves and attest. Studio waits and shows the result |
@@ -47,7 +47,7 @@ Play   ----->  export: owner + plan + every archive record + final receipt + sto
 
 ### Plan states shown to the owner
 ```
-not_approved   the quote can no longer be approved, and no approval exists
+not_approved   the ledger has recorded, for good, that this quote was not approved
 unconfirmed    no approval found yet, but it could still arrive
 rendering  ->  finishing (joining and publishing)  ->  ready
      |-------> stopped | failed (with the reason)  ->  closed when its sends are drained and holds released
@@ -89,7 +89,7 @@ A send that was lost before it reached the provider leaves no provider record, s
 
 - at least 24 hours have passed since the send;
 - the latest collector run finished and read the whole request list and both billing feeds, from a baseline before the send to at least 24 hours after it;
-- an earlier complete read, at least one hour before, agrees;
+- an earlier complete read by another run, at least one hour before, agrees, and both show every request and bill known by then;
 - every request and bill in those reads belongs to another known shot, and the list does contain this plan's other requests;
 - no tag link, unmatched money, conflict or billing anomaly is open.
 

@@ -28,6 +28,7 @@ class Quote:
     shots: tuple
     expires_at: object
     model_endpoint: str = ENDPOINT
+    owner_id: str = "owner-1"
 
 
 class Rows:
@@ -108,7 +109,8 @@ def test_any_change_after_preview_is_a_confirm_mismatch_never_a_silent_reprice(w
         st.approve(PayloadRows(Rows(), clock=w.clock), api, changed, cutoff=pv["cutoff"], confirm=pv["confirm"],
                    owner_token="tok")
     assert str(e.value) == "confirm_mismatch"
-    assert w.ledger._get("approval:" + q.quote_id) is None
+    row = w.ledger._get("approval:" + q.quote_id)          # 5.3: only the permanent "not approved" record
+    assert row["tombstone"] is True and row["closeReason"] == "not_approved" and row["maxChargeNano"] == "0"
 
 
 def test_an_unknown_approve_is_read_back_by_its_stable_operation_id(w):
@@ -204,7 +206,8 @@ def test_a_quote_that_expires_during_staging_creates_no_approval_fence_or_holds(
         st.approve(SlowRows(Rows(), clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
                    owner_token="tok")
     assert str(e.value) == "quote_expired"
-    assert w.ledger._get("approval:" + q.quote_id) is None
+    row = w.ledger._get("approval:" + q.quote_id)          # 5.3: only the permanent "not approved" record
+    assert row["tombstone"] is True and row["closeReason"] == "not_approved" and row["maxChargeNano"] == "0"
     assert all(w.ledger._get(f"item:{q.quote_id}:{i:03d}") is None for i in range(2))     # no items, no holds
     assert api.read("fence").result == fence_before is None
     if holds_before is not None:
@@ -234,7 +237,7 @@ def test_a_slow_read_inside_the_writer_cannot_admit_an_expired_quote(w, monkeypa
     real_get, slowed = w.ledger._get, []
 
     def slow_get(key, *a, **k):
-        if key.startswith(slow_key) and not slowed and api.calls:
+        if key.startswith(slow_key) and not slowed and "approve" in api.calls:
             slowed.append(key)
             w.clock.step(seconds=2)
         return real_get(key, *a, **k)
@@ -244,7 +247,8 @@ def test_a_slow_read_inside_the_writer_cannot_admit_an_expired_quote(w, monkeypa
                    owner_token="tok")
     monkeypatch.setattr(w.ledger, "_get", real_get)
     assert slowed and str(e.value) == "quote_expired"
-    assert w.ledger._get("approval:" + q.quote_id) is None and w.ledger._get(f"item:{q.quote_id}:000") is None
+    row = w.ledger._get("approval:" + q.quote_id)          # 5.3: only the permanent "not approved" record
+    assert row["tombstone"] is True and row["closeReason"] == "not_approved" and row["maxChargeNano"] == "0" and w.ledger._get(f"item:{q.quote_id}:000") is None
     assert api.read("fence").result is None
 
 

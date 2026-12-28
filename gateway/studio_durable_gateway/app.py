@@ -114,7 +114,7 @@ BUILD_REASONS = frozenset({
 SHOT_STATES = frozenset({"saved", "rendered", "never_received", "failed", "not_sent", "price_changed", "rendering",
                          "unconfirmed", "sending", "waiting"})
 READY_REASONS = frozenset({"ledger_not_set_up", "stopped_by_administrator", "activation_missing", "activation_expired",
-                           "waiting_for_ledger_data", "another_build_open"})
+                           "waiting_for_ledger_data", "another_build_open", "build_unconfirmed"})
 _BUILD_QUOTE = contextvars.ContextVar("lv_build_quote", default=None)
 _TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00\Z")
 
@@ -163,14 +163,14 @@ def _build_list(doc, project):
             or not (r["available_nano"] is None or (type(r["available_nano"]) is str
                                                     and re.fullmatch(r"-?[0-9]{1,24}", r["available_nano"])))):
         raise ValueError("unexpected readiness")
-    keys = {"quote_id", "phase", "reason", "approved_at", "closed_at", "max_charge_nano"}
+    keys = {"quote_id", "phase", "reason", "approved_at", "closed_at", "opened_at", "max_charge_nano"}
     if type(rows) is not list or len(rows) > 50:
         raise ValueError("unexpected build list")
     for b in rows:
         if (not isinstance(b, dict) or set(b) != keys or type(b["quote_id"]) is not str
                 or not re.fullmatch(routes.UUID_RE, b["quote_id"]) or b["phase"] not in BUILD_PHASES
-                or not (b["reason"] is None or b["reason"] in BUILD_REASONS) or not _is_nano(b["max_charge_nano"])
-                or not _is_time(b["approved_at"]) or not _is_time(b["closed_at"])):
+                or not (b["reason"] is None or b["reason"] in BUILD_REASONS) or not _is_nano(b["max_charge_nano"], none=b["phase"] in ("unconfirmed", "not_approved"))
+                or not all(_is_time(b[k]) for k in ("approved_at", "closed_at", "opened_at"))):
             raise ValueError("unexpected build row")
     if len({b["quote_id"] for b in rows}) != len(rows):
         raise ValueError("unexpected build list")
@@ -246,7 +246,7 @@ LV_REASON_CODES = frozenset({
     # capacity ledger (writer) refusals reachable from preview, approve and cancel
     "account_missing", "price_unavailable", "price_invalid", "shape_not_allowed", "lane_disabled", "lane_fenced", "lane_busy",
     "cutoff_passed", "quote_expired", "invalid_request", "confirm_mismatch", "approval_exists", "approval_missing",
-    "admission_stopped", "insufficient_capacity", "owner_required", "owner_token_stale", "owner_token_used",
+    "admission_stopped", "build_unconfirmed", "insufficient_capacity", "owner_required", "owner_token_stale", "owner_token_used",
     "freeze_active", "stopped", "shot_prompt_exceeds_profile", "ledger_confirmation_invalid",
     # API quote and plan refusals
     "quote_binding_invalid", "invalid_quote_id", "quote_not_current", "quote_policy_or_snapshot_changed",

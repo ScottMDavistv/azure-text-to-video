@@ -28,9 +28,12 @@ class Api(StudioApi):
         return super().read(kind, body)
 
 
-def quote(w, n=2):
+def quote(w, n=2, qid=None):
     """A real quote's lifetime: ten minutes."""
-    return dataclasses.replace(any_quote(w, n=n), expires_at=w.clock() + timedelta(minutes=10))
+    q = dataclasses.replace(any_quote(w, n=n), expires_at=w.clock() + timedelta(minutes=10))
+    if qid is not None:
+        q = dataclasses.replace(q, quote_id=qid)
+    return q
 
 
 @pytest.fixture
@@ -55,8 +58,8 @@ def status(w, q, env=None, api=None):
 def test_a_lost_answer_that_committed_is_found_after_the_quote_expired_with_no_second_charge(w):
     class Lost(Api):
         def command(self, name, args, owner_headers=None):
-            super().command(name, args, owner_headers)
-            return Outcome(UNKNOWN)
+            got = super().command(name, args, owner_headers)
+            return Outcome(UNKNOWN) if name == "approve" else got
 
         def read(self, kind, body=None):
             return Outcome(UNKNOWN) if kind == "op" else super().read(kind, body)
@@ -69,14 +72,62 @@ def test_a_lost_answer_that_committed_is_found_after_the_quote_expired_with_no_s
     assert [b["quote_id"] for b in lb.builds(Api(w), "p1", w.clock(), {})["builds"]] == [q.quote_id]
 
 
-def test_a_lost_answer_that_did_not_commit_is_unconfirmed_until_the_quote_can_no_longer_be_approved(w):
-    q = quote(w, n=2)
-    assert status(w, q)["phase"] == "unconfirmed"
-    w.clock.t = q.expires_at + timedelta(seconds=60)
-    assert status(w, q)["phase"] == "unconfirmed"                    # a request could still be on its way
-    w.clock.t = q.expires_at + lb.UNCONFIRMED_MARGIN + timedelta(seconds=1)
+class Silent(Api):
+    """The approve never reaches the ledger and no answer comes back; everything else works."""
+
+    def command(self, name, args, owner_headers=None):
+        return Outcome(UNKNOWN) if name == "approve" else super().command(name, args, owner_headers)
+
+
+def test_a_lost_answer_is_on_the_servers_record_for_any_browser_and_blocks_a_second_build(w):
+    """ChatGPT 5.3 H2: a fresh browser, with nothing stored, right after the lost answer."""
+    q, out = build(w, api=Silent(w))
+    assert out["state"] == "approval_pending_confirmation"
+    doc = lb.builds(Api(w), "p1", w.clock(), {})
+    assert [(b["quote_id"], b["phase"]) for b in doc["builds"]] == [(q.quote_id, "unconfirmed")]
+    assert (doc["readiness"]["state"], doc["readiness"]["reasons"]) == ("waiting", ["build_unconfirmed"])
+    other = quote(w, qid="9f1c2d3e-0000-4000-8000-0000000000aa")
+    with pytest.raises(st.StudioHeld) as e:
+        build(w, other)
+    assert str(e.value) == "build_unconfirmed" and w.acct()["exposureNano"] == "0"
+
+
+def test_only_the_ledgers_permanent_record_says_not_approved(w):
+    """ChatGPT 5.3 H3: however late it is, a read that cannot make the record says "unconfirmed"."""
+    q, _ = build(w, api=Silent(w))
+    assert status(w, q)["phase"] == "unconfirmed" and w.ledger._get("approval:" + q.quote_id) is None
+
+    class NoDecline(Api):
+        def command(self, name, args, owner_headers=None):
+            return Outcome(UNAVAILABLE)
+    w.clock.t = q.expires_at + timedelta(days=2)
+    assert status(w, q, api=NoDecline(w))["phase"] == "unconfirmed"
     got = status(w, q)
     assert got["phase"] == "not_approved" and got["max_charge_nano"] is None and w.acct()["exposureNano"] == "0"
+    row = w.ledger._get("approval:" + q.quote_id)
+    assert row["tombstone"] is True and row["closeReason"] == "not_approved"
+    doc = lb.builds(Api(w), "p1", w.clock(), {})
+    assert doc["builds"][0]["phase"] == "not_approved" and "build_unconfirmed" not in doc["readiness"]["reasons"]
+
+
+def test_an_expired_read_of_an_approved_build_never_changes_it(w):
+    q, _ = build(w)
+    w.clock.step(hours=1)
+    held = w.acct()["exposureNano"]
+    assert status(w, q)["phase"] == "rendering" and w.acct()["exposureNano"] == held
+
+
+@pytest.mark.parametrize("answer", [UNKNOWN, UNAVAILABLE])
+def test_without_the_record_no_approval_is_asked_for(w, monkeypatch, answer):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+
+    class NoRecord(Api):
+        def command(self, name, args, owner_headers=None):
+            self.calls.append(name)
+            return Outcome(answer) if name == "open_build" else pytest.fail("asked for an approval")
+    with pytest.raises(st.StudioHeld) as e:
+        build(w, api=NoRecord(w))
+    assert str(e.value) == "ledger_unavailable"
 
 
 def test_an_unreadable_ledger_is_never_reported_as_not_approved(w):
@@ -97,7 +148,7 @@ class Clash(Api):
         self.n, self.kind = n, kind
 
     def command(self, name, args, owner_headers=None):
-        if self.n > 0:
+        if self.n > 0 and name == "approve":
             self.n -= 1
             self.calls.append(name)
             return Outcome(self.kind, status=409)
@@ -117,7 +168,7 @@ def test_approve_repeats_only_a_proven_no_write(w, monkeypatch):
     assert w2.acct()["exposureNano"] == "0"
 
 
-def test_a_refused_build_can_be_tried_again_on_the_same_quote(w):
+def test_a_refused_build_is_closed_for_good_and_a_fresh_quote_works(w):
     rows, q, policy = Rows(), quote(w, n=2), w.effective()
     w.stop()
     with pytest.raises(st.StudioHeld) as e:
@@ -126,7 +177,17 @@ def test_a_refused_build_can_be_tried_again_on_the_same_quote(w):
     w.clock.step(minutes=1)
     w.collector_tick()
     w.resume(effective=policy)
-    assert build(w, q, rows=rows)[1]["state"] == "approved"          # same saved requests, same cutoff
+    with pytest.raises(st.StudioHeld):
+        build(w, q, rows=rows)
+    assert status(w, q)["phase"] == "not_approved" and w.acct()["pendingBuild"] == ""
+    assert build(w, quote(w, qid="9f1c2d3e-0000-4000-8000-0000000000aa"), rows=rows)[1]["state"] == "approved"
+
+
+def test_a_refusal_after_the_approval_committed_is_answered_as_approved(w):
+    q, _ = build(w)
+    held = w.acct()["exposureNano"]
+    assert build(w, q)[1]["state"] == "approved" and w.acct()["exposureNano"] == held
+    assert st._refused(Api(w), q.quote_id, "confirm_mismatch")["state"] == "approved"
 
 
 def test_the_cutoff_is_the_same_for_every_review_and_never_longer_than_before(w):
