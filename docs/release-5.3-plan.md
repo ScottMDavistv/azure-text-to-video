@@ -84,10 +84,16 @@ settling: true while bills or holds are still open, in any state
 - The final receipt is accepted only from the adopter's identity, only for a complete plan whose every shot is archived, only at the plan's own path, and only once.
 - The old settings-based receipts keep working for videos made before 5.3.
 
-## 6. Decision for the owner
-**D1. A send that never reached the provider.** The ledger releases a plan's fence only after the provider's records prove that each sent shot ended. If a send was lost before it arrived, no such record will ever exist, and the next build stays blocked. Today there is no way out, by design. A safe rule could accept proof of absence, for example complete provider reads over a long period that show no request with the shot's private tag. That changes a safety rule, so 5.3 does **not** include it. Until it is decided, Studio shows the plan as waiting for the provider's records. This has not happened in any real render so far.
+## 6. Owner decision D1 (answered 2026-12-28: "Unblock after proof")
+A send that was lost before it reached the provider leaves no provider record, so 5.2.4 holds the fence, and the next build, forever. 5.3 may settle it as **never received** (`settle_never_arrived`) when all of this is true:
 
-Everything else can be built without a decision.
+- at least 24 hours have passed since the send;
+- the latest collector run finished and read the whole request list and both billing feeds, from a baseline before the send to at least 24 hours after it;
+- an earlier complete read, at least one hour before, agrees;
+- every request and bill in those reads belongs to another known shot, and the list does contain this plan's other requests;
+- no tag link, unmatched money, conflict or billing anomaly is open.
+
+The hold is then released, the plan closes with the reason, and the shot is never sent again. If a tagged request or bill appears later, the ledger posts the full maximum and sets both Stops. **This is the one change to a money-safety rule in 5.3, for close review.**
 
 ## 7. Deployment notes (not authorized here)
 - Changed images: writer, API, Studio, and the worker used by the lane, collector, settlement and adopter. The writer goes first: every other change is additive to protocol 3.

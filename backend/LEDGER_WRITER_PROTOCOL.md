@@ -363,6 +363,14 @@ Owner. Opens a 15-minute challenge (`activate`, `reverify` or `replace`) for the
 - Arguments: `operation_id`: str, `purpose`: str.
 - Result: `{"challengeId": "str", "expiresAt": "iso", "nonce": "str"}`.
 
+### `adopt_proven_request`
+
+Settle. 5.3: gives a lost-reply attempt the one request ID its terminal record and private tag both prove. Sends nothing.
+
+- Roles: Ledger.Settle. Owner: no.
+- Arguments: `attempt_key`: str.
+- Result: `{"requestId": "str"}`.
+
 ### `attest_key_policy`
 
 Collector identity. Reports what Fal's key list says about that key. Rev 5: `effective` carries only what Fal reports (mode, permissions, expiry); model limits and IP allowlist come from the owner in `record_activation`.
@@ -387,6 +395,14 @@ Owner. Abandons the open freeze.
 - Arguments: `freeze_id`: str, `operation_id`: str.
 - Result: `null`.
 
+### `close_stalled`
+
+Settle. 5.3: closes (cancels) a plan that can no longer send or complete, with the reason. Releases nothing itself.
+
+- Roles: Ledger.Settle. Owner: no.
+- Arguments: `approval_id`: str.
+- Result: `{"reason": "enum:shot_failed|price_changed|send_lost|clip_unavailable|cutoff_passed"}`.
+
 ### `finalize_item`
 
 Settle. FINAL when provider-terminal is 2xx and billing evidence posted a charge; otherwise UNRESOLVED (chain stops).
@@ -402,6 +418,14 @@ Owner. Latches both stops and opens a freeze; observations then accumulate (§10
 - Roles: Ledger.Api. Owner: yes.
 - Arguments: `operation_id`: str.
 - Result: `{"freezeId": "str"}`.
+
+### `pending_recovery_work`
+
+Settle. 5.3, read-only discovery: proven lost replies (`adopt`), sends proven never received (`absent`), plans that can send nothing more (`close`), unsent holds of closed plans (`sweep`).
+
+- Roles: Ledger.Settle. Owner: no.
+- Arguments: none.
+- Result: `{"absent": "list[str]", "adopt": "list[str]", "close": "list[str]", "sweep": "list[str]"}`.
 
 ### `pending_terminal_work`
 
@@ -426,6 +450,14 @@ Adopter (`Ledger.AdoptLong`), its only write. Records the write-once archive rec
 - Roles: Ledger.AdoptLong. Owner: no.
 - Arguments: `bind_id`: sha256, `blob_etag`: str, `blob_key`: str, `sha256`: sha256, `size_bytes`: int.
 - Result: `{"archived": "true"}`.
+
+### `record_final`
+
+Adopter. 5.3: records the write-once receipt of a complete plan's finished video at its one allowed path. Moves no money.
+
+- Roles: Ledger.AdoptLong. Owner: no.
+- Arguments: `approval_id`: str, `blob_etag`: str, `blob_key`: str, `sha256`: sha256, `size_bytes`: int.
+- Result: `{"recorded": "true"}`.
 
 ### `record_pilot_scope`
 
@@ -467,6 +499,14 @@ Owner. Ends the current activation; long-video sends stop at once.
 - Arguments: `activation_id`: str, `operation_id`: str.
 - Result: `null`.
 
+### `settle_never_arrived`
+
+Settle. 5.3, owner decision D1: closes a lost send that complete provider records, at least 24 hours past it, prove was never received. Releases its hold; never re-sends. Late evidence posts the maximum and sets both Stops.
+
+- Roles: Ledger.Settle. Owner: no.
+- Arguments: `attempt_key`: str.
+- Result: `{"releasedNano": "int"}`.
+
 ### read `activation`
 
 The current activation, or null.
@@ -499,6 +539,22 @@ The writer's bind receipt for an item: request ID and Fal's canonical status/res
 - Fields: `{"acceptedAt": "iso", "approvalId": "str", "attemptId": "str", "bindId": "sha256", "endpoint": "str", "item": "str", "payloadDigest": "sha256", "requestId": "str", "responseUrl": "str?", "statusUrl": "str?"}`.
 - Nullable: no.
 
+### read `build`
+
+5.3: one plan's progress, holds and charges. Advisory, never a receipt.
+
+- Roles: Ledger.Api.
+- Fields: `{"activationValid": "bool", "approvalId": "str", "approvedAt": "iso?", "asOf": "iso", "closeReason": "str?", "closedAt": "iso?", "cutoff": "iso?", "evidenceFresh": "bool", "fenced": "bool", "finalAt": "iso?", "holdNano": "str", "maxChargeNano": "str", "postedNano": "str", "project": "str?", "quoteDigest": "sha256?", "shots": "any", "state": "enum:active|complete|cancelled|reconciled", "stopped": "bool", "tombstone": "bool"}`.
+- Nullable: no.
+
+### read `builds`
+
+5.3: one project's long-video plans, newest first. The API proves the project owner first.
+
+- Roles: Ledger.Api.
+- Fields: `{"builds": "any"}`.
+- Nullable: no.
+
 ### read `challenge`
 
 An activation challenge's state; attesters also get the nonce.
@@ -514,6 +570,14 @@ The long-video fence, or null.
 - Roles: Ledger.AdoptLong, Ledger.Api, Ledger.DispatchLong, Ledger.Settle.
 - Fields: `{"approvalId": "str", "outstanding": "list[str]", "since": "iso"}`.
 - Nullable: yes.
+
+### read `final`
+
+5.3: the receipt of a plan's finished video.
+
+- Roles: Ledger.AdoptLong, Ledger.Api.
+- Fields: `{"approvalId": "str", "blobEtag": "str", "blobKey": "str", "committedAt": "iso", "project": "str", "sha256": "sha256", "sizeBytes": "int"}`.
+- Nullable: no.
 
 ### read `freeze`
 
@@ -531,10 +595,26 @@ An owner command's receipt by operation ID (read-back after an unknown outcome).
 - Fields: `{"committedAt": "iso", "requestDigest": "sha256", "result": "any"}`.
 - Nullable: no.
 
+### read `open_challenge`
+
+5.3: the activation check open for attestation, or null. It grants nothing and carries no nonce.
+
+- Roles: Ledger.Api, Ledger.Collect, Ledger.DispatchLong.
+- Fields: `{"challengeId": "str", "expiresAt": "iso", "policyAttested": "bool", "purpose": "enum:activate|reverify|replace", "renderAttested": "bool"}`.
+- Nullable: yes.
+
 ### read `owner_preview`
 
 Api. For one owner setup command and its own arguments (without operation_id): exactly what the command will ask the owner to confirm, built by the same code the command uses. Commits nothing.
 
 - Roles: Ledger.Api.
 - Fields: `{"attested": "object", "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation", "confirm": "sha256", "objects": "list[str]", "values": "object"}`.
+- Nullable: no.
+
+### read `pending_finals`
+
+5.3: complete plans closed in the last 14 days without a final receipt.
+
+- Roles: Ledger.AdoptLong.
+- Fields: `{"approvals": "list[str]"}`.
 - Nullable: no.
