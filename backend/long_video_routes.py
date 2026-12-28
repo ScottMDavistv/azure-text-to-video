@@ -1,6 +1,6 @@
 """Additive Release 5.0 preview, exact owner approval and ledger-read API. No dispatch."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -385,15 +385,11 @@ def _redo(project_id, authorization, base_id, body):
     """5.3: a new quote that renders only the replaced shots of a finished video and reuses its other clips.
     The owner sends positions and new prompts; everything else comes from the server's own records."""
     import ledger_studio
-    import long_video_hosted as hosted
     _reservation_gate(write=True, scope_action="mint")
     base = _r184_quote(project_id, authorization, base_id)
     chosen = _replacements(body, len(base.film_slots))
     client, _ = _r184_deps()
-    settings = hosted.export_settings()
-    if settings is None:                                  # without the private videos nothing could be reused
-        raise _problem(422, "redo_base_unavailable")
-    with hosted.open_export_container(settings[0]) as container:
+    with _saved_videos() as container:
         film = ledger_studio.redo_film(client, container, base, set(chosen), silent=body["silent"])
     plan = {"shared_brief": body.get("shared_brief", base.shared_brief), "concurrency": 1,
             "shots": [{"prompt": chosen[p], "duration_s": base.film_slots[p - 1].duration_s} for p in sorted(chosen)],
@@ -409,6 +405,15 @@ def _redo(project_id, authorization, base_id, body):
     except PlanRejected as error:
         raise _problem(422, str(error)) from None
     return {**quote.preview(), "state": "quoted"}
+
+
+def _saved_videos():
+    """The private videos, read only. Without them no clip could be reused."""
+    import long_video_hosted as hosted
+    settings = hosted.export_settings()
+    if settings is None:
+        raise _problem(422, "redo_base_unavailable")
+    return hosted.open_export_container(settings[0])
 
 
 def _replacements(body, places):
@@ -673,8 +678,9 @@ async def _r184_approve(project_id, quote_id, request):
     def run():
         quote = _r184_quote(project_id, authorization, quote_id, body["quote_digest"])
         client, rows = _r184_deps()
-        return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
-                                     owner_token=token)
+        with _saved_videos() if quote.film is not None else nullcontext() as container:
+            return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
+                                         owner_token=token, container=container)
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 

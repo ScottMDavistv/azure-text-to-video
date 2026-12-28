@@ -35,7 +35,7 @@ function previewProblem(cause: unknown) {
 
 // 12-21: the ledger's own reason, in plain words. Unknown codes fall back to the general message.
 const LEDGER_REASONS: Record<string, string> = {
-  redo_base_unavailable: 'This video’s saved shots could not be confirmed, so they cannot be reused. Nothing was approved.',
+  redo_base_unavailable: 'This video’s saved shots could not be confirmed, so they cannot be reused. Nothing was approved or charged.',
   redo_invalid: 'The chosen shots were not accepted. Nothing was approved.',
   account_missing: 'The capacity ledger has not been set up yet, so it cannot show the hold. Nothing was approved.',
   invalid_request: 'The ledger could not read this quote’s plan. Nothing was approved.',

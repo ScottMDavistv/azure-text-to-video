@@ -24,9 +24,14 @@ One owner action, **Build Video**, starts a video. The scheduled jobs do the res
 | H2 A Build delayed before it arrives was unknown to another browser | Showing the maximum price now registers the exact quote (`prepare_build`: project, owner, digest, expiry) and is answered only once that is on record, so Build is never offered without it. `open_build` and `approve` refuse any quote that is not registered. A fresh browser sees the registered quote. Asking for another price closes the owner's earlier unsent quote for good, with the same tombstone and account ETag as `decline_build`; a sent Build still blocks until it is decided. No extra click | `test_c_a_build_delayed_before_it_arrives_*` (the reviewer's scenario); `test_c_a_delayed_build_that_arrives_first_*`; `test_a_build_needs_its_registered_quote`; `test_a_new_price_closes_*`; `test_a_sent_or_someone_elses_*`; `test_a_build_and_a_new_price_at_the_same_moment_*`; Studio "a quote that was only priced" |
 | Redo chosen shots | See below | `test_r53_redo.py`; `test_r53_redo_gateway.py`; Studio "redo" tests; browser walkthrough |
 
+### Changes after review round 3 (commit `3f97388`, one High)
+| High | Fix | Tests |
+|---|---|---|
+| A reused clip could change after the quote and before Build, so new shots were paid for a video that could not be joined; a redo of a redo read the current receipt, not the approved pin | One check (`_saved_clip`) for receipt, pin, path, ETag and size, used at the quote and again by `check_reused` right before every approve that is sent, retries included. It also needs each source plan complete and in this project. A failure closes the quote for good, with no hold and no send. Inherited clips are checked against the pins already approved. The full-byte checks at joining stay | `test_a_clip_that_changes_after_the_quote_*` (missing, replaced, receipt, source plan); `test_a_clip_that_changes_while_the_approval_is_being_retried_*`; `test_a_redo_of_a_redo_never_adopts_*`; `test_storage_that_cannot_be_read_*`; `test_an_approved_redo_stays_approved_*` |
+
 ### Redo chosen shots
 - **Request:** the owner sends shot positions, new prompts, "silent" and optionally a new shared brief. Never clip names, receipts or prices.
-- **Quote** (`_redo`, `redo_film`): the API proves the owner, reads the finished plan and pins every reused clip from its archive receipt: plan, position, bind ID, ETag, size and SHA-256. Each reused clip must still be stored under that ETag and size, or there is no quote. All of it is in the plan digest, and so in the quote digest the owner approves.
+- **Quote** (`_redo`, `redo_film`): the API proves the owner, reads the finished plan and pins every reused clip from its archive receipt: plan, position, bind ID, ETag, size and SHA-256. Each reused clip must still be stored under that ETag and size, or there is no quote, and this is checked again right before the approval. All of it is in the plan digest, and so in the quote digest the owner approves.
 - **Money:** the quote holds only the new shots. The ledger approves, sends, bills and settles only those. It needed no change for this.
 - **Joining** (`stage_archived`): each place in order. A reused clip is read under the earlier plan's receipt, which must still equal the pinned one, and all its bytes are hashed. A silent video uses no sound from any clip; its sound track is silence.
 - **Result:** a new video under the new plan's own path. The earlier video, its clips and its receipt are not written to. Playback also checks the reused clips' receipts.
@@ -152,9 +157,10 @@ No open High is known to the author. Independent review is still required.
 2. The build list shows the newest 50 plans of a project.
 3. A project with several owners shows each owner every build's status. Playback stays with the owner who made the quote.
 4. A lost Build answer that was not approved blocks the next build for up to about 15 minutes. With several owners, one owner's unsent quote blocks another's for the same time.
-7. A redo keeps the model, the shot lengths and the order. The old prompts are not shown; the owner writes the new ones in full.
 5. The page shows Fal's charge, not the higher amount the ledger books for a finished shot.
 6. The gateway passes on refusal reasons for actions, not for status reads.
+7. A redo keeps the model, the shot lengths and the order. The old prompts are not shown; the owner writes the new ones in full.
+8. A reused clip changed after the approval is still caught only when the video is joined; the new shots are then paid and kept.
 
 **Not tested here:** real Azure, Entra, Fal or their timing; the packaged images; the collector's real Fal reader inside the end-to-end tests (its own suites cover it); screen readers and phones.
 

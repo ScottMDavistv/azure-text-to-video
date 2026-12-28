@@ -129,8 +129,9 @@ def operation_id(quote_id, confirm):
     return "approve:" + quote_id + ":" + confirm[:16]
 
 
-def approve(rows, client, quote, *, cutoff, confirm, owner_token):
-    """Stage every payload row, then the owner approve. Unknown -> read back ``op`` by the same
+def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None):
+    """Stage every payload row, then the owner approve. A redo's reused clips (in ``container``) are checked
+    again right before it, against the pins the owner approved: nothing is held for a video that could not be joined. Unknown -> read back ``op`` by the same
     operation ID; never a refusal and never retried with a new token. Returns a status word."""
     shots = ledger_shots(quote)
     wire = _wire(quote, shots, cutoff)
@@ -145,7 +146,10 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token):
             shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
             owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
             quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
-            quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS)
+            quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS,
+            preflight=lambda: check_reused(client, container, quote))
+    except StudioHeld as held:                       # a reused clip: no approve was sent
+        return _refused(client, quote.quote_id, str(held))
     except PayloadConflict:                          # another review's cutoff: nothing was approved here
         return _refused(client, quote.quote_id, "confirm_mismatch")
     if outcome.kind == COMMITTED:
@@ -263,10 +267,8 @@ def final_receipt(env, project_id, quote_id):
 
 def redo_film(client, container, base, replaced, *, silent):
     """5.3: the film of a redo of ``base`` (a finished video of this owner): new shots at ``replaced``
-    positions, and every other place pinned to the clip the base used, by its archive receipt. Each reused
-    clip must still be stored exactly as its receipt says, so nothing new is paid for a video that could
-    not be joined."""
-    from azure.core.exceptions import ResourceNotFoundError
+    positions, and every other place pinned to the clip the base used. A clip the base itself reused keeps the
+    pin that was approved with it; a changed receipt is refused, never adopted."""
     a = client.read("approval", {"key": "approval:" + base.quote_id})
     if a.kind != COMMITTED:
         raise StudioHeld("redo_base_unavailable" if a.kind == REFUSED else "ledger_unavailable")
@@ -280,19 +282,49 @@ def redo_film(client, container, base, replaced, *, silent):
             slots.append(new)
             continue
         source, at = (base.quote_id, slot.shot) if slot.shot is not None else (slot.quote_id, slot.position)
-        r = client.read("archive", {"item_key": f"item:{source}:{at - 1:03d}"})
-        if r.kind != COMMITTED:
-            raise StudioHeld("redo_base_unavailable" if r.kind == REFUSED else "ledger_unavailable")
-        key = f"long-videos/{base.project_id}/{source}/shots/{at:03d}/{r.result['bindId']}.mp4"
-        try:
-            props = container.get_blob_client(key).get_blob_properties()
-        except ResourceNotFoundError:
-            raise StudioHeld("redo_base_unavailable") from None
-        if r.result["blobKey"] != key or (props.get("etag"), props.get("size")) != (r.result["blobEtag"], r.result["sizeBytes"]):
-            raise StudioHeld("redo_base_unavailable")
-        slots.append({"quote_id": source, "position": at, "bind_id": r.result["bindId"], "blob_etag": r.result["blobEtag"],
-                      "size_bytes": r.result["sizeBytes"], "sha256": r.result["sha256"], "duration_s": slot.duration_s})
+        r = _saved_clip(client, container, base.project_id, source, at, pin=slot if slot.shot is None else None)
+        slots.append({"quote_id": source, "position": at, "bind_id": r["bindId"], "blob_etag": r["blobEtag"],
+                      "size_bytes": r["sizeBytes"], "sha256": r["sha256"], "duration_s": slot.duration_s})
     return {"base_quote_id": base.quote_id, "silent": silent, "slots": slots}
+
+
+def check_reused(client, container, quote):
+    """Every clip this quote reuses is still exactly the one it was approved with, by the ledger's receipt and
+    by the stored file. Reads only; the quote is never changed. A plan with no reused clip needs nothing."""
+    pins = [s for s in quote.film_slots if s.shot is None]
+    if pins and container is None:
+        raise StudioHeld("redo_base_unavailable")
+    for source in sorted({p.quote_id for p in pins}):
+        a = client.read("approval", {"key": "approval:" + source})
+        if a.kind != COMMITTED:
+            raise StudioHeld("redo_base_unavailable" if a.kind == REFUSED else "ledger_unavailable")
+        if a.result.get("state") not in FINAL_STATES or a.result.get("project") != quote.project_id:
+            raise StudioHeld("redo_base_unavailable")
+    for p in pins:
+        _saved_clip(client, container, quote.project_id, p.quote_id, p.position, pin=p)
+
+
+def _saved_clip(client, container, project, source, at, *, pin):
+    """The archive receipt of one saved clip, or StudioHeld: it must equal ``pin`` when there is one, and the
+    file must be stored under exactly its path, ETag and size. (Its bytes are hashed when the video is joined.)"""
+    from azure.core.exceptions import AzureError, ResourceNotFoundError
+    r = client.read("archive", {"item_key": f"item:{source}:{at - 1:03d}"})
+    if r.kind != COMMITTED:
+        raise StudioHeld("redo_base_unavailable" if r.kind == REFUSED else "ledger_unavailable")
+    rec = r.result
+    key = f"long-videos/{project}/{source}/shots/{at:03d}/{rec['bindId']}.mp4"
+    if rec["blobKey"] != key or (pin is not None and (rec["bindId"], rec["blobEtag"], rec["sizeBytes"], rec["sha256"])
+                                 != (pin.bind_id, pin.blob_etag, pin.size_bytes, pin.sha256)):
+        raise StudioHeld("redo_base_unavailable")
+    try:
+        props = container.get_blob_client(key).get_blob_properties()
+    except ResourceNotFoundError:
+        raise StudioHeld("redo_base_unavailable") from None
+    except AzureError:
+        raise StudioHeld("ledger_unavailable") from None
+    if (props.get("etag"), props.get("size")) != (rec["blobEtag"], rec["sizeBytes"]):
+        raise StudioHeld("redo_base_unavailable")
+    return rec
 
 
 def legacy_receipt(env, project_id, quote_id):
@@ -389,4 +421,4 @@ def verified_final(client, container, quote, receipt, *, max_bytes):
     return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
 
 
-__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]

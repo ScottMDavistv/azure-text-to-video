@@ -6,6 +6,7 @@ import json
 import re
 import subprocess
 from datetime import datetime, timezone
+from hashlib import sha256
 
 import pytest
 
@@ -169,6 +170,97 @@ def test_a_damaged_clip_is_found_before_anything_is_paid(make, damage):
         s.container._put(key, s.fal.clips[0], "video/mp4", {})
     got = s.redo(base, {1: "a"})
     assert got.status_code == 422 and got.json()["detail"]["code"] == "redo_base_unavailable" and s.fal.posts == 2
+
+
+def refused_build(s, q, hold, code=422, reason="redo_base_unavailable"):
+    before = (s.fal.posts, s.money(), len(s.rows.rows))
+    got = s.build(q, hold)
+    assert (got.status_code, got.json()["detail"]["code"]) == (code, reason), got.text
+    s.minutes(15)
+    assert (s.fal.posts, s.money()) == before[:2] and not [k for k in s.w.table.rows if k[1].startswith(f"item:{q['quote_id']}")]
+    assert seen(s, q["quote_id"])["phase"] == "not_approved" and s.w.ledger.read_fence(s.w.api) is None
+
+
+@pytest.mark.parametrize("damage", ["missing", "replaced", "receipt", "source"])
+def test_a_clip_that_changes_after_the_quote_stops_the_build_before_any_hold(make, damage):
+    """ChatGPT round 3: quoted while every clip is there; one changes before Build is selected."""
+    s = make(shots=3)
+    base = finished(s)
+    q = relayed(s, base, {2: "a"}, s.redo(base, {2: "a"}))
+    hold = s.preview(q).json()
+    key = shot_blob(s, base, 3)
+    if damage == "missing":
+        s.container.objects.pop(key)
+    elif damage == "replaced":
+        s.container._put(key, s.fal.clips[0], "video/mp4", {})
+    elif damage == "receipt":
+        next(v for k, v in s.w.table.rows.items() if k[1] == f"archive:item:{base}:002")["sha256"] = "0" * 64
+    else:
+        s.w.table.rows[(s.w.ledger.pk, "approval:" + base)]["project"] = "other"
+    refused_build(s, q, hold)
+
+
+def test_a_clip_that_changes_while_the_approval_is_being_retried_stops_it(make):
+    s = make()
+    base = finished(s)
+    q = relayed(s, base, {1: "a"}, s.redo(base, {1: "a"}))
+    hold = s.preview(q).json()
+    key = shot_blob(s, base, 2)
+
+    def busy_once(send):
+        def transport(method, url, headers, body, timeout):
+            if url.endswith("/approve") and key in s.container.objects:
+                s.container.objects.pop(key)
+                return 409, json.dumps({"code": "concurrent_update", "retry": True}).encode()
+            assert not url.endswith("/approve"), "a second approve was sent"
+            return send(method, url, headers, body, timeout)
+        return transport
+    s.faults[syn.ROLE_API] = busy_once
+    refused_build(s, q, hold)
+
+
+def test_storage_that_cannot_be_read_approves_nothing(make, monkeypatch):
+    from azure.core.exceptions import ServiceRequestError
+    s = make()
+    base = finished(s)
+    q = relayed(s, base, {1: "a"}, s.redo(base, {1: "a"}))
+    hold = s.preview(q).json()
+    monkeypatch.setattr(s.container, "get_blob_client", lambda key: (_ for _ in ()).throw(ServiceRequestError("down")))
+    refused_build(s, q, hold, 503, "ledger_unavailable")
+
+
+def test_an_approved_redo_stays_approved_when_build_is_repeated_after_a_clip_changed(make):
+    s = make()
+    base = finished(s)
+    q, hold = redo(s, base, {1: "a"})
+    held = s.money()
+    s.container.objects.pop(shot_blob(s, base, 2))
+    assert s.build(q, hold).json()["state"] == "approved" and s.money() == held
+
+
+@pytest.mark.parametrize("at", ["quote", "build"])
+def test_a_redo_of_a_redo_never_adopts_a_changed_receipt(make, at):
+    """The clip and its receipt are changed together, so they agree with each other but not with the approved pin."""
+    s = make(shots=3)
+    base = finished(s)
+    one, _ = redo(s, base, {2: "b"})
+    assert until(s, one["quote_id"], ("ready",), 60)["phase"] == "ready"
+    settled(s, one["quote_id"])
+
+    def swap():
+        key, other = shot_blob(s, base, 1), s.fal.clips[2]
+        s.container._put(key, other, "video/mp4", {})
+        next(v for k, v in s.w.table.rows.items() if k[1] == f"archive:item:{base}:000").update(
+            blobEtag=s.container.objects[key]["etag"], sizeBytes=len(other), sha256=sha256(other).hexdigest())
+    if at == "quote":
+        swap()
+        got = s.redo(one["quote_id"], {3: "c"})
+        assert got.status_code == 422 and got.json()["detail"]["code"] == "redo_base_unavailable"
+        return
+    two = relayed(s, one["quote_id"], {3: "c"}, s.redo(one["quote_id"], {3: "c"}))
+    hold = s.preview(two).json()
+    swap()
+    refused_build(s, two, hold)
 
 
 def test_a_reused_clip_replaced_during_the_build_is_never_joined_or_served(make):
