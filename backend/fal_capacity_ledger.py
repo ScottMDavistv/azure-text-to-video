@@ -1255,6 +1255,12 @@ class Ledger:
             raise LedgerRefused("approval_exists")
         if acct.get("pendingBuild") not in (None, "", approval_id):
             raise LedgerRefused("build_unconfirmed")         # 5.3: another Build's fate is not decided yet
+        if pilot:                                            # 5.3: only the exact quote registered before Build
+            build = self._get("build:" + approval_id)
+            if build is None or build["state"] != "unconfirmed":
+                raise LedgerRefused("build_not_prepared")
+            if (build["project"], build["quoteDigest"], build["quoteExpiresAt"]) != (project, quote_digest, quote_expires_at):
+                raise LedgerRefused("operation_conflict")
         if total > self._capacity(cur):
             raise LedgerRefused("insufficient_capacity")
         gens = {}
@@ -1321,10 +1327,20 @@ class Ledger:
                             self._audit("cancel", caller, approval=approval_id)])
 
     # ------------------------------------------------------------------ 5.3: a Build, from before its approval
-    def open_build(self, caller, *, approval_id, project, owner_ref, quote_digest, quote_expires_at):
-        """Written before any approval is asked for: this owner's Build of this exact quote was sent. A lost
-        answer is then on the server's record, not only in one browser. It approves and holds nothing. While
-        one is undecided no other plan can be opened or approved."""
+    def prepare_build(self, caller, **quote):
+        """Written, and acknowledged, before Build is offered at all: only this exact quote may be built. So a
+        Build request that is delayed before it arrives is already on the server's record. At most one quote is
+        registered: preparing another closes this owner's earlier one for good, under the same account ETag, unless
+        its Build was sent (then that is decided first). It approves and holds nothing."""
+        return self._register(caller, False, **quote)
+
+    def open_build(self, caller, **quote):
+        """The registered Build was sent; written before its approval is asked for. A lost answer is then on the
+        server's record, not only in one browser. It approves and holds nothing. While one is undecided no other
+        plan can be prepared, opened or approved."""
+        return self._register(caller, True, **quote)
+
+    def _register(self, caller, sent, *, approval_id, project, owner_ref, quote_digest, quote_expires_at):
         self._role(caller, ROLE_API)
         acct = self._begin()
         fields = dict(project=project, ownerRef=owner_ref, quoteDigest=quote_digest, quoteExpiresAt=quote_expires_at)
@@ -1340,15 +1356,28 @@ class Ledger:
             raise LedgerRefused("operation_conflict")
         if self._get("approval:" + approval_id) is not None:
             raise LedgerRefused("approval_exists")
+        if sent and prior is None:
+            raise LedgerRefused("build_not_prepared")
+        now, ops = self.clock(), []
         if acct.get("pendingBuild") not in (None, "", approval_id):
-            raise LedgerRefused("build_unconfirmed")
-        if expires <= self.clock():
+            other = acct["pendingBuild"]
+            row = self._get("build:" + other)
+            if sent or row["state"] != "prepared" or (row["project"], row["ownerRef"]) != (project, owner_ref) \
+                    or self._get("approval:" + other) is not None:
+                raise LedgerRefused("build_unconfirmed")
+            ops = self._decline_ops(caller, other, row)
+        if expires <= now:
             raise LedgerRefused("quote_expired")
-        if prior is not None:
-            return {"state": "unconfirmed"}
-        self._finish(acct, [self._new("build:" + approval_id, state="unconfirmed", openedAt=_iso(self.clock()), **fields),
-                            self._audit("openBuild", caller, approval=approval_id)], pendingBuild=approval_id)
-        return {"state": "unconfirmed"}
+        if prior is not None and (prior["state"] == "unconfirmed" or not sent):
+            return {"state": prior["state"]}
+        if prior is None:
+            ops += [self._new("build:" + approval_id, state="prepared", openedAt=_iso(now), sentAt="", **fields),
+                    self._audit("prepareBuild", caller, approval=approval_id)]
+        else:
+            ops += [self._upd(prior, state="unconfirmed", sentAt=_iso(now)),
+                    self._audit("openBuild", caller, approval=approval_id)]
+        self._finish(acct, ops, pendingBuild=approval_id)
+        return {"state": "unconfirmed" if sent else "prepared"}
 
     def decline_build(self, caller, *, approval_id):
         """The one way a Build becomes "not approved". Under the account ETag that every approval also needs,
@@ -1365,13 +1394,16 @@ class Ledger:
                     "stopped" if row.get("tombstone") is True else "approved"}
         if caller.role == ROLE_SETTLE and (build is None or _utc(build["quoteExpiresAt"]) > self.clock()):
             raise LedgerRefused("quote_not_expired")
+        self._finish(acct, self._decline_ops(caller, approval_id, build), **self._build_decided(acct, approval_id))
+        return {"state": "not_approved"}
+
+    def _decline_ops(self, caller, approval_id, build):
         ops = [self._new("approval:" + approval_id, state="cancelled", tombstone=True, lane="", project="", cutoff="",
                          maxChargeNano="0", closeReason="not_approved"),
                self._audit("declineBuild", caller, approval=approval_id)]
         if build is not None:
             ops.append(self._upd(build, state="not_approved", decidedAt=_iso(self.clock())))
-        self._finish(acct, ops, **self._build_decided(acct, approval_id))
-        return {"state": "not_approved"}
+        return ops
 
     @staticmethod
     def _build_decided(acct, approval_id):
@@ -3085,9 +3117,13 @@ class Ledger:
             aid, row = b["RowKey"][len("build:"):], self._get("approval:" + b["RowKey"][len("build:"):])
             if b.get("project") != project or (row is not None and row.get("closeReason") != "not_approved"):
                 continue
-            opened.append({"approvalId": aid, "openedAt": b["openedAt"], "decided": row is not None})
+            if row is not None and not b["sentAt"]:
+                continue                                 # only a price that was looked at; Build never arrived
+            opened.append({"approvalId": aid, "openedAt": b["sentAt"] or b["openedAt"], "decided": row is not None,
+                           "sent": bool(b["sentAt"])})
         opened.sort(key=lambda b: (b["openedAt"], b["approvalId"]), reverse=True)
-        return {"unconfirmed": bool(self._begin().get("pendingBuild")), "opened": opened[:FINAL_PAGE],
+        pending = self._begin().get("pendingBuild")
+        return {"unconfirmed": bool(pending) and self._get("build:" + pending)["state"] == "unconfirmed", "opened": opened[:FINAL_PAGE],
                 "builds": [{"approvalId": a["RowKey"][len("approval:"):], "state": a["state"],
                             "approvedAt": a.get("approvedAt") or None, "closedAt": a.get("closedAt") or None,
                             "closeReason": a.get("closeReason") or None, "maxChargeNano": a["maxChargeNano"],

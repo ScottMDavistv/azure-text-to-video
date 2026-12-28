@@ -429,7 +429,7 @@ Owner. Latches both stops and opens a freeze; observations then accumulate (§10
 
 ### `open_build`
 
-Api. 5.3: records an owner's Build of one quote before its approval is asked for. Holds nothing. No other plan can be opened or approved until it is decided.
+Api. 5.3: marks the registered Build as sent, before its approval is asked for. Holds nothing. No other plan can be prepared, opened or approved until it is decided. `approve` needs this record for the exact project, quote digest and expiry.
 
 - Roles: Ledger.Api. Owner: no.
 - Arguments: `approval_id`: str, `owner_ref`: sha256, `project`: str, `quote_digest`: sha256, `quote_expires_at`: str.
@@ -450,6 +450,14 @@ Settle. Read-only discovery: sent attempts that have matching terminal evidence,
 - Roles: Ledger.Settle. Owner: no.
 - Arguments: none.
 - Result: `{"finalize": "list[str]", "terminal": "any"}`.
+
+### `prepare_build`
+
+Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent.
+
+- Roles: Ledger.Api. Owner: no.
+- Arguments: `approval_id`: str, `owner_ref`: sha256, `project`: str, `quote_digest`: sha256, `quote_expires_at`: str.
+- Result: `{"state": "enum:prepared|unconfirmed"}`.
 
 ### `record_activation`
 

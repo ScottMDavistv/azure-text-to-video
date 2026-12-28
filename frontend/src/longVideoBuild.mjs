@@ -7,6 +7,7 @@ const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00$/
 
 export const PHASES = Object.freeze({
   not_approved: 'Not approved',
+  prepared: 'Waiting for Build Video',
   unconfirmed: 'Checking approval',
   rendering: 'Building',
   finishing: 'Finishing',
@@ -14,6 +15,9 @@ export const PHASES = Object.freeze({
   stopped: 'Stopped',
   failed: 'Did not finish',
 })
+
+/** The server has no answer yet: only the price was read (`prepared`), or Build arrived and is being checked. */
+export const undecided = phase => phase === 'prepared' || phase === 'unconfirmed'
 
 export const REASONS = Object.freeze({
   joining_video: 'All shots are saved. The final video is being joined and checked.',
@@ -60,15 +64,26 @@ export const cents = value => Number((BigInt(value) + 9999999n) / 10000000n)
 
 function refuse() { throw new Error('The build status could not be verified.') }
 
+/** The finished video's places in order: `shot` numbers this build's own shots 1..n; null is a reused clip. */
+export function filmValid(film, shots) {
+  return Array.isArray(film) && film.length >= shots && film.length <= 256 &&
+    film.every(p => keys(p, ['duration_s', 'shot']) && Number.isInteger(p.duration_s) && p.duration_s >= 1 && p.duration_s <= 60 &&
+      (p.shot === null || Number.isInteger(p.shot))) &&
+    film.filter(p => p.shot !== null).every((p, i) => p.shot === i + 1) && film.filter(p => p.shot !== null).length === shots
+}
+/** Where this build's own shot number `shot` sits in the finished video. */
+export const placeOf = (film, shot) => film.findIndex(p => p.shot === shot) + 1
+
 export function readBuildStatus(v, projectId, quoteId) {
   if (!keys(v, ['quote_id', 'project_id', 'as_of', 'phase', 'reason', 'shot', 'shots', 'shot_count', 'max_charge_nano',
-    'charged_nano', 'held_nano', 'approved_at', 'closed_at', 'cutoff', 'settling', 'stopped']) ||
+    'charged_nano', 'held_nano', 'approved_at', 'closed_at', 'cutoff', 'settling', 'stopped', 'film']) ||
       v.project_id !== projectId || v.quote_id !== quoteId || !has(PHASES, v.phase) ||
       !(v.reason === null || has(REASONS, v.reason)) || !time(v.as_of, false) ||
       !time(v.approved_at) || !time(v.closed_at) || !time(v.cutoff) ||
       !nano(v.max_charge_nano, true) || !nano(v.charged_nano, true) || !nano(v.held_nano, true) ||
       typeof v.settling !== 'boolean' || typeof v.stopped !== 'boolean' ||
       !Number.isInteger(v.shot_count) || v.shot_count < 1 || v.shot_count > 256 ||
+      !filmValid(v.film, v.shot_count) ||
       !(v.shot === null || (Number.isInteger(v.shot) && v.shot >= 1 && v.shot <= v.shot_count)) ||
       !Array.isArray(v.shots) || (v.shots.length !== 0 && v.shots.length !== v.shot_count) ||
       !v.shots.every((s, i) => keys(s, ['position', 'duration_s', 'state', 'charged_nano', 'held_nano']) &&
@@ -78,6 +93,7 @@ export function readBuildStatus(v, projectId, quoteId) {
   return { id: quoteId, phase: v.phase, reason: v.reason, shot: v.shot, shotCount: v.shot_count,
     maxCents: money(v.max_charge_nano), chargedCents: money(v.charged_nano), heldCents: money(v.held_nano),
     approvedAt: v.approved_at, closedAt: v.closed_at, cutoff: v.cutoff, settling: v.settling, stopped: v.stopped,
+    film: v.film.map(p => ({ seconds: p.duration_s, shot: p.shot })),
     shots: v.shots.map(s => ({ position: s.position, seconds: s.duration_s, state: s.state,
       chargedCents: cents(s.charged_nano), heldCents: cents(s.held_nano) })) }
 }
@@ -92,7 +108,7 @@ export function readBuildList(v, projectId) {
       !v.builds.every(b => keys(b, ['quote_id', 'phase', 'reason', 'approved_at', 'closed_at', 'opened_at', 'max_charge_nano']) &&
         typeof b.quote_id === 'string' && ID.test(b.quote_id) && has(PHASES, b.phase) &&
         (b.reason === null || has(REASONS, b.reason)) && time(b.approved_at) && time(b.closed_at) && time(b.opened_at) &&
-        nano(b.max_charge_nano, b.phase === 'unconfirmed' || b.phase === 'not_approved'))) refuse()
+        nano(b.max_charge_nano, undecided(b.phase) || b.phase === 'not_approved'))) refuse()
   return { readiness: { state: r.state, reasons: [...r.reasons] },
     builds: v.builds.map(b => ({ id: b.quote_id, phase: b.phase, reason: b.reason, approvedAt: b.approved_at ?? b.opened_at,
       closedAt: b.closed_at, maxCents: b.max_charge_nano === null ? null : cents(b.max_charge_nano) })) }
@@ -159,16 +175,17 @@ export function createBuildWatch({ list, status, publish, now = () => Date.now()
     try {
       const got = await list(mine.signal)
       if (!current()) return
-      const followed = tracked ?? chosen ?? got.builds.find(b => OPEN.has(b.phase))?.id ?? got.builds[0]?.id ?? null
+      const followed = tracked ?? chosen ?? got.builds.find(b => OPEN.has(b.phase))?.id ??
+        got.builds.find(b => b.phase !== 'prepared')?.id ?? null
       const build = followed ? await status(followed, mine.signal) : null
       if (!current()) return
       failures = 0
-      if (tracked && build && build.phase !== 'unconfirmed') {       // the server's record has decided
+      if (tracked && build && !undecided(build.phase)) {       // the server's record has decided
         if (build.phase !== 'not_approved') chosen = tracked
         tracked = null
       }
       emit({ ...got, build, followed, lastRead: now(), problem: '', reading: false })
-      const busy = (build && (OPEN.has(build.phase) || build.settling)) || got.readiness.state === 'waiting'
+      const busy = tracked || (build && (OPEN.has(build.phase) || build.settling)) || got.readiness.state === 'waiting'
       plan(busy ? ACTIVE_WAIT_MS : IDLE_WAIT_MS)
     } catch (cause) {
       if (!current()) return

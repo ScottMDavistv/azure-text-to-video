@@ -132,14 +132,14 @@ def _verified_copy(shot, target, deadline):
 
 def _validate(quote, staged, max_input_bytes, max_output_bytes, timeout_s):
     _require(type(quote) is PlanQuote and valid_digest(quote.quote_digest)
-             and type(staged) is tuple and 0 < len(staged) == len(quote.shots) <= MAX_SHOTS_IN_REQUEST,
+             and type(staged) is tuple and 0 < len(staged) == len(quote.film_slots) <= MAX_SHOTS_IN_REQUEST,
              "assembly_plan_unverified")
     _require(type(max_input_bytes) is int and 0 < max_input_bytes < 2**63
              and type(max_output_bytes) is int and 0 < max_output_bytes < 2**63
              and type(timeout_s) is int and 0 < timeout_s <= 86_400,
              "assembly_policy_unverified")
     total_bytes, total_seconds = 0, 0
-    for position, (shot, plan_shot) in enumerate(zip(staged, quote.shots), 1):
+    for position, (shot, plan_shot) in enumerate(zip(staged, quote.film_slots), 1):
         _require(type(shot) is StagedShot and type(shot.position) is int and shot.position == position
                  and (shot.quote_id, shot.quote_digest) == (quote.quote_id, quote.quote_digest)
                  and isinstance(shot.path, Path) and type(shot.size_bytes) is int and shot.size_bytes > 0
@@ -148,7 +148,7 @@ def _validate(quote, staged, max_input_bytes, max_output_bytes, timeout_s):
                  "assembly_plan_unverified")
         total_bytes += shot.size_bytes
         total_seconds += plan_shot.duration_s
-    _require(total_seconds == quote.total_seconds, "assembly_plan_unverified")
+    _require(total_seconds == quote.film_seconds, "assembly_plan_unverified")
     _require(total_bytes <= max_input_bytes, "assembly_inputs_exceed_cap")
 
 
@@ -177,7 +177,8 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
     with TemporaryDirectory(prefix="long-video-assembly-") as work:
         root = Path(work)
         inputs, filters, tracks = [], [], []
-        for index, (shot, expected) in enumerate(zip(staged, quote.shots)):
+        silent = quote.film is not None and quote.film.silent
+        for index, (shot, expected) in enumerate(zip(staged, quote.film_slots)):
             path = root / f"shot-{index:03d}.mp4"
             _verified_copy(shot, path, deadline)
             duration = expected.duration_s
@@ -188,7 +189,7 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
                            f"force_divisible_by=2,pad={_WIDTH}:{_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
                            f"setsar=1,fps={_FPS},tpad=stop_mode=clone:stop=2,"
                            f"trim=end_frame={duration * _FPS},setpts=N/({_FPS}*TB),format=yuv420p[v{index}]")
-            src = f"[{index}:a:0]aresample={_SAMPLE_RATE}" if audio is not None else f"anullsrc=r={_SAMPLE_RATE}:cl=mono"
+            src = f"[{index}:a:0]aresample={_SAMPLE_RATE}" if audio is not None and not silent else f"anullsrc=r={_SAMPLE_RATE}:cl=mono"
             filters.append(f"{src},aformat=sample_rates={_SAMPLE_RATE}:channel_layouts=mono,"
                            f"apad,atrim=end_sample={duration * _SAMPLE_RATE},asetpts=N/({_SAMPLE_RATE}*TB)[a{index}]")
             tracks.append(f"[v{index}][a{index}]")
@@ -205,7 +206,7 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
             out_size = target.stat().st_size
             _require(0 < out_size <= max_output_bytes, "assembly_output_exceeds_cap")
             video, audio, media = _probe(target, root=root, deadline=deadline)
-            secs = quote.total_seconds
+            secs = quote.film_seconds
             _require(audio is not None and video.get("codec_name") == "h264" and
                      (video.get("width"), video.get("height"), video.get("avg_frame_rate"), video.get("nb_frames"))
                      == (_WIDTH, _HEIGHT, f"{_FPS}/1", str(secs * _FPS)) and
@@ -220,4 +221,4 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
             raise AssemblyHeld("assembly_output_unverified") from None
         ordered_bytes = tuple((shot.position, shot.size_bytes, shot.sha256) for shot in staged)
         yield LocalAssembly(quote.quote_id, quote.quote_digest, target, size, digest,
-                            quote.total_seconds, ordered_bytes)
+                            quote.film_seconds, ordered_bytes)

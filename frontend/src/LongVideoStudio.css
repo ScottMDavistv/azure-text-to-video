@@ -18,3 +18,7 @@
 .long-video-money { display: flex; flex-wrap: wrap; gap: 12px 32px; }
 .long-video-money dd { margin: 4px 0 0; }
 .long-video-result video { display: block; width: 100%; max-width: 100%; height: auto; }
+
+/* Release 5.3: redo chosen shots of a finished video. */
+.long-video-redo-shot { margin-block: 10px; }
+.long-video-redo-shot label { display: block; }

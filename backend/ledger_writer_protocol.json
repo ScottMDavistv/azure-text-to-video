@@ -337,6 +337,21 @@
     "Ledger.Settle"
    ]
   },
+  "prepare_build": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str",
+    "owner_ref": "sha256",
+    "project": "str",
+    "quote_digest": "sha256",
+    "quote_expires_at": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
   "publish_evidence": {
    "executionId": false,
    "optional": {},
@@ -633,7 +648,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
- "contractRevision": "v3-rev7-2026-12-28",
+ "contractRevision": "v3-rev8-2026-12-28",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",
@@ -1590,6 +1605,7 @@
    "billing_missing",
    "bind_missing",
    "bind_not_adoptable",
+   "build_not_prepared",
    "build_unconfirmed",
    "challenge_stale",
    "claim_changed",
@@ -1706,6 +1722,9 @@
    "finalize": "list[str]",
    "terminal": "any"
   },
+  "prepare_build": {
+   "state": "enum:prepared|unconfirmed"
+  },
   "record_activation": {
    "activationId": "str"
   },
@@ -1799,6 +1818,9 @@
   "pending_terminal_work": [
    "finalize",
    "terminal"
+  ],
+  "prepare_build": [
+   "state"
   ],
   "publish_evidence": [
    "faults",

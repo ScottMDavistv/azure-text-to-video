@@ -438,6 +438,7 @@ def test_the_collector_is_told_to_read_tags_back_to_the_open_plans_first_send(w)
 def opened(w, aid="b1", **over):
     args = {"approval_id": aid, "project": "p1", "owner_ref": H("owner"), "quote_digest": H("q"),
             "quote_expires_at": (w.clock() + timedelta(minutes=10)).isoformat(), **over}
+    w.ledger.prepare_build(w.api, **args)
     return w.ledger.open_build(w.api, **args), args
 
 
@@ -454,6 +455,73 @@ def test_a_sent_build_is_listed_and_blocks_every_other_until_it_is_decided(w):
     w.approve("b1", w.shots(1))                                               # its own approval decides it
     doc = w.ledger.read_builds(w.api, project="p1")
     assert doc["unconfirmed"] is False and doc["opened"] == [] and doc["builds"][0]["approvalId"] == "b1"
+
+
+def registered(w, aid="b1", **over):
+    args = {"approval_id": aid, "project": "p1", "owner_ref": H("owner"), "quote_digest": H("q"),
+            "quote_expires_at": (w.clock() + timedelta(minutes=10)).isoformat(), **over}
+    return w.ledger.prepare_build(w.api, **args), args
+
+
+def test_a_build_needs_its_registered_quote(w):
+    """ChatGPT round 2 H2: Build is only possible for the quote the ledger already has on record."""
+    got, args = registered(w)
+    assert got == {"state": "prepared"} == w.ledger.prepare_build(w.api, **args)
+    doc = w.ledger.read_builds(w.api, project="p1")
+    assert doc["unconfirmed"] is False and [(b["approvalId"], b["sent"], b["decided"]) for b in doc["opened"]] == [("b1", False, False)]
+    refused("build_not_prepared", w.ledger.open_build, w.api, **{**args, "approval_id": "b9"})
+    for field, value in (("quote_digest", H("x")), ("project", "p2"), ("owner_ref", H("x")),
+                         ("quote_expires_at", w.clock().isoformat())):
+        refused("operation_conflict", w.ledger.open_build, w.api, **{**args, field: value})
+    w.ledger.decline_build(w.api, approval_id="b1")
+    prepare, w.ledger.prepare_build = w.ledger.prepare_build, lambda *a, **k: None          # an approve on its own
+    refused("build_not_prepared", w.approve, "a9", w.shots(1))
+    w.ledger.prepare_build = prepare
+    assert w.acct()["exposureNano"] == "0"
+
+
+def test_a_new_price_closes_the_earlier_unsent_quote_for_good(w):
+    _, first = registered(w)
+    got, second = registered(w, "b2")
+    assert got == {"state": "prepared"} and w.acct()["pendingBuild"] == "b2"
+    row = w.ledger._get("approval:b1")
+    assert row["tombstone"] is True and row["closeReason"] == "not_approved"
+    refused("approval_exists", w.ledger.open_build, w.api, **first)                          # the delayed Build arrives
+    refused("approval_exists", w.approve, "b1", w.shots(1), quote_expires_at=first["quote_expires_at"])
+    assert [b["approvalId"] for b in w.ledger.read_builds(w.api, project="p1")["opened"]] == ["b2"]
+    w.ledger.open_build(w.api, **second)
+    assert w.acct()["exposureNano"] == "0" and w.approve("b2", w.shots(1))["approvalId"] == "b2"
+
+
+def test_a_sent_or_someone_elses_quote_is_never_closed_by_a_new_price(w):
+    registered(w)
+    for over in ({"owner_ref": H("someone")}, {"project": "p2"}):
+        refused("build_unconfirmed", registered, w, "b2", **over)
+    opened(w, "b3")                                                       # the owner's own new quote; now it is sent
+    refused("build_unconfirmed", registered, w, "b4")
+    assert w.ledger._get("approval:b3") is None
+
+
+@pytest.mark.parametrize("first", ["build", "price"])
+def test_a_build_and_a_new_price_at_the_same_moment_have_one_winner(w, first):
+    """The other browser commits between this one's reads and its write: the account ETag decides."""
+    from fal_capacity_ledger import LedgerConflict
+    _, args = registered(w)
+    real, once = w.table.submit_transaction, []
+    slow, fast = ((lambda: registered(w, "b2")), lambda: w.ledger.open_build(w.api, **args)) if first == "build" else \
+        ((lambda: w.ledger.open_build(w.api, **args)), lambda: registered(w, "b2"))
+
+    def race(ops, **kw):
+        if not once:
+            once.append(1)
+            fast()
+        return real(ops, **kw)
+    w.table.submit_transaction = race
+    with pytest.raises(LedgerConflict):
+        slow()
+    w.table.submit_transaction = real
+    refused("build_unconfirmed" if first == "build" else "approval_exists", slow)
+    assert w.acct()["pendingBuild"] == ("b1" if first == "build" else "b2")
 
 
 def test_not_approved_is_a_permanent_record_that_beats_a_delayed_approval(w):
@@ -503,8 +571,9 @@ def test_a_stop_also_decides_a_sent_build(w):
 
 def test_only_the_api_opens_a_build(w):
     for caller in (w.settle, w.lane, w.adopter, w.collector):
-        refused("role_denied", w.ledger.open_build, caller, approval_id="b", project="p", owner_ref=H("o"),
-                quote_digest=H("q"), quote_expires_at=w.clock().isoformat())
+        for command in (w.ledger.prepare_build, w.ledger.open_build):
+            refused("role_denied", command, caller, approval_id="b", project="p", owner_ref=H("o"),
+                    quote_digest=H("q"), quote_expires_at=w.clock().isoformat())
     refused("role_denied", w.ledger.decline_build, w.adopter, approval_id="b")
 
 

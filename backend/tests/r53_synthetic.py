@@ -119,7 +119,8 @@ class SyntheticFal:
         return "completed" if self.ok(rid) else "failed"
 
     def media(self, url, rid):
-        return self.clips[self.requests[rid]["n"] - 1]
+        r = self.requests[rid]                              # a later plan's shots get clips of their own
+        return self.clips[r["n"] - 1] if r["n"] <= len(self.clips) else _clip(r["n"], int(r["body"]["duration"]))
 
 
 class SyntheticStudio:
@@ -329,6 +330,11 @@ class SyntheticStudio:
         got = (session or self.api).post(self.url("quotes"), json=body, headers=OWNER_H)
         assert got.status_code == 201, got.text
         return got.json()
+
+    def redo(self, base_id, prompts, session=None, headers=None, silent=True, **extra):
+        """5.3: a quote that makes only the shots in ``prompts`` ({position: prompt}) again."""
+        body = {"replacements": [{"position": p, "prompt": t} for p, t in prompts.items()], "silent": silent, **extra}
+        return (session or self.api).post(self.url(f"quotes/{base_id}/redo"), json=body, headers=headers or OWNER_H)
 
     def preview(self, q, session=None):
         return (session or self.api).post(self.url(f"quotes/{q['quote_id']}/ledger-preview"), headers=OWNER_H)

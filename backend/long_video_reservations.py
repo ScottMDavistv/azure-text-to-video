@@ -17,7 +17,8 @@ from finance_controls import (
     load, replace, scope_key,
 )
 from long_video_plan import (
-    PlanQuote, PlanRejected, QuoteLimits, _PRICING_VERSION, check_acknowledgment, make_quote, restore_quote,
+    PlanQuote, PlanRejected, QuoteLimits, _PRICING_VERSION, check_acknowledgment, film_document,
+    make_quote, restore_quote,
 )
 from paid_admission import available_cents, duration_key
 
@@ -87,6 +88,7 @@ def _quote_payload(quote):
         "shared_brief": quote.shared_brief,
         "concurrency": quote.concurrency,
         "shots": [{"duration_s": item.duration_s, "prompt": item.prompt} for item in quote.shots],
+        **({"film": film_document(quote.film)} if quote.film is not None else {}),
     }, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 

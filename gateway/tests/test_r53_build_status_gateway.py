@@ -13,6 +13,7 @@ STATUS = {"quote_id": JOB, "project_id": PROJECT, "as_of": T, "phase": "renderin
           "shot": 2, "shot_count": 2, "max_charge_nano": "3000000000", "charged_nano": "1500000000",
           "held_nano": "1500000000", "approved_at": T, "closed_at": None, "cutoff": "2026-12-28T13:00:00+00:00",
           "settling": True, "stopped": False,
+          "film": [{"duration_s": 10, "shot": 1}, {"duration_s": 10, "shot": None}, {"duration_s": 10, "shot": 2}],
           "shots": [{"position": 1, "duration_s": 10, "state": "saved", "charged_nano": "1500000000", "held_nano": "0"},
                     {"position": 2, "duration_s": 10, "state": "rendering", "charged_nano": "0",
                      "held_nano": "1500000000"}]}
@@ -53,6 +54,8 @@ def test_a_sent_build_with_no_approval_is_listed():
     row = {**LIST["builds"][0], "phase": "unconfirmed", "approved_at": None, "opened_at": T, "max_charge_nano": None}
     doc = {**LIST, "readiness": {**LIST["readiness"], "reasons": ["build_unconfirmed"]}, "builds": [row]}
     assert get(BUILDS, doc)[0] == (200, doc)
+    waiting = {**doc, "readiness": {"state": "ready", "reasons": [], "available_nano": "5"}, "builds": [{**row, "phase": "prepared"}]}
+    assert get(BUILDS, waiting)[0] == (200, waiting)
     assert get(BUILDS, {**doc, "builds": [{**row, "phase": "rendering"}]})[0][0] == 502
 
 
@@ -67,7 +70,9 @@ def test_a_plan_with_no_approval_passes():
     (("shot",), True), (("shot_count",), 0), (("max_charge_nano",), 3000000000), (("held_nano",), "-1"),
     (("as_of",), None), (("cutoff",), "soon"), (("settling",), 1), (("quote_id",), PROJECT), (("project_id",), JOB),
     (("shots",), STATUS["shots"][:1]), (("shots", 0, "blobKey"), "x"), (("shots", 0, "state"), "archived"),
-    (("shots", 1, "position"), 1), (("shots", 0, "duration_s"), "10"), (("stopped",), KeyError)])
+    (("shots", 1, "position"), 1), (("shots", 0, "duration_s"), "10"), (("stopped",), KeyError),
+    (("film",), KeyError), (("film",), STATUS["film"][:1]), (("film", 0, "shot"), 2), (("film", 1, "sha256"), "x"),
+    (("film", 1, "duration_s"), 0), (("film", 0, "shot"), True)])
 def test_any_unexpected_build_field_is_refused(path, value):
     assert get(BUILD, change(STATUS, path, value))[0][0] == 502
 

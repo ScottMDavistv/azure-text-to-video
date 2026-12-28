@@ -271,8 +271,9 @@ def test_a_run_that_dies_or_runs_long_leaves_the_next_run_to_other_videos(e2e):
 
 def test_settlement_decides_an_expired_unapproved_build_with_no_browser(e2e):
     w, client, _ = e2e
-    w.ledger.open_build(w.api, approval_id="b1", project="p1", owner_ref=H("o"), quote_digest=H("q"),
-                        quote_expires_at=w.quote_expiry())
+    quote = dict(approval_id="b1", project="p1", owner_ref=H("o"), quote_digest=H("q"), quote_expires_at=w.quote_expiry())
+    w.ledger.prepare_build(w.api, **quote)
+    w.ledger.open_build(w.api, **quote)
     assert "decline" not in settlement_tick(_settle_call(client), v3=True)["v3"]["recovery"]
     w.clock.step(minutes=11)
     assert settlement_tick(_settle_call(client), v3=True)["v3"]["recovery"]["decline"] == {"b1": "not_approved"}
@@ -281,9 +282,9 @@ def test_settlement_decides_an_expired_unapproved_build_with_no_browser(e2e):
 
 def test_the_input_cap_follows_the_number_of_shots():
     class S:
-        shots = (1,) * 12
+        film_slots = (1,) * 12
     assert la.input_cap(S) == 12 * la.MAX_CLIP_BYTES
-    S.shots = (1,)
+    S.film_slots = (1,)
     assert la.input_cap(S) == 400 * 1024 * 1024
 
 

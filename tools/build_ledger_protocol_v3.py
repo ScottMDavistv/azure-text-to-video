@@ -20,7 +20,7 @@ names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane
          svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
 out = dict(base)
 out["protocol"] = 3
-out["contractRevision"] = "v3-rev7-2026-12-28"
+out["contractRevision"] = "v3-rev8-2026-12-28"
 out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
                        "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
                    for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
@@ -81,7 +81,7 @@ out["results"] = dict(base["results"], **{
     "record_archive": ["archived"], "finalize_item": ["state"], "release_fence": ["released"],
     "pending_terminal_work": ["finalize", "terminal"],
     "record_final": ["recorded"], "pending_recovery_work": ["absent", "adopt", "close", "decline", "sweep"],
-    "open_build": ["state"], "decline_build": ["state"], "start_final_try": ["tries"], "close_stalled": ["reason"],
+    "prepare_build": ["state"], "open_build": ["state"], "decline_build": ["state"], "start_final_try": ["tries"], "close_stalled": ["reason"],
     "adopt_proven_request": ["requestId"], "settle_never_arrived": ["releasedNano"],
 })
 out["nullResults"] = sorted(["stop", "pause_admission", "cancel", "resume", "record_cutover", "quiet_period_start",
@@ -128,7 +128,7 @@ out["resultTypes"] = {
     "record_final": {"recorded": "true"},
     "pending_recovery_work": {"absent": "list[str]", "adopt": "list[str]", "close": "list[str]", "decline": "list[str]",
                               "sweep": "list[str]"},
-    "open_build": {"state": "enum:unconfirmed"}, "decline_build": {"state": "enum:not_approved|approved|stopped"},
+    "prepare_build": {"state": "enum:prepared|unconfirmed"}, "open_build": {"state": "enum:unconfirmed"}, "decline_build": {"state": "enum:not_approved|approved|stopped"},
     "start_final_try": {"tries": "int"},
     "close_stalled": {"reason": "enum:shot_failed|price_changed|send_lost|clip_unavailable|cutoff_passed"},
     "adopt_proven_request": {"requestId": "str"}, "settle_never_arrived": {"releasedNano": "int"},

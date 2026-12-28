@@ -1,8 +1,9 @@
-export type BuildPhase = 'not_approved' | 'unconfirmed' | 'rendering' | 'finishing' | 'ready' | 'stopped' | 'failed'
+export type BuildPhase = 'not_approved' | 'prepared' | 'unconfirmed' | 'rendering' | 'finishing' | 'ready' | 'stopped' | 'failed'
 export type Build = {
   id: string; phase: BuildPhase; reason: string | null; shot: number | null; shotCount: number
   maxCents: number | null; chargedCents: number | null; heldCents: number | null
   approvedAt: string | null; closedAt: string | null; cutoff: string | null; settling: boolean; stopped: boolean
+  film: { seconds: number; shot: number | null }[]
   shots: { position: number; seconds: number; state: string; chargedCents: number; heldCents: number }[]
 }
 export type BuildRow = { id: string; phase: BuildPhase; reason: string | null; approvedAt: string | null; closedAt: string | null; maxCents: number | null }
@@ -19,6 +20,9 @@ export const WAKE_WAITS_MS: readonly number[]
 export const ACTIVE_WAIT_MS: number
 export const IDLE_WAIT_MS: number
 export function cents(value: string): number
+export function undecided(phase: BuildPhase): boolean
+export function filmValid(film: unknown, shots: number): boolean
+export function placeOf(film: readonly { shot: number | null }[], shot: number): number
 export function readBuildStatus(value: unknown, projectId: string, quoteId: string): Build
 export function readBuildList(value: unknown, projectId: string): BuildList
 export function readinessText(readiness: Readiness): string

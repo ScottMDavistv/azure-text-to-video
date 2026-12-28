@@ -381,6 +381,59 @@ def _mint(project_id, authorization, body, *, permit=None):
     return {**quote.preview(), "state": "quoted"}
 
 
+def _redo(project_id, authorization, base_id, body):
+    """5.3: a new quote that renders only the replaced shots of a finished video and reuses its other clips.
+    The owner sends positions and new prompts; everything else comes from the server's own records."""
+    import ledger_studio
+    import long_video_hosted as hosted
+    _reservation_gate(write=True, scope_action="mint")
+    base = _r184_quote(project_id, authorization, base_id)
+    chosen = _replacements(body, len(base.film_slots))
+    client, _ = _r184_deps()
+    settings = hosted.export_settings()
+    if settings is None:                                  # without the private videos nothing could be reused
+        raise _problem(422, "redo_base_unavailable")
+    with hosted.open_export_container(settings[0]) as container:
+        film = ledger_studio.redo_film(client, container, base, set(chosen), silent=body["silent"])
+    plan = {"shared_brief": body.get("shared_brief", base.shared_brief), "concurrency": 1,
+            "shots": [{"prompt": chosen[p], "duration_s": base.film_slots[p - 1].duration_s} for p in sorted(chosen)],
+            **({"model_id": base.model_id} if base.model_id is not None else {})}
+    try:
+        with _ledger_tables() as (owners, ledger):
+            if _owner(project_id, authorization, table=owners) != base.owner_id:
+                raise _problem(403, "project_owner_required")
+            quote = make_quote(plan, project_id=project_id, owner_id=base.owner_id, limits=_limits(),
+                               now=datetime.now(timezone.utc), film=film, **_model_quote_flags(None))
+            _reservation_gate(write=True, scope_action="mint")
+            persist_quote(ledger, quote, **_binding_kw())
+    except PlanRejected as error:
+        raise _problem(422, str(error)) from None
+    return {**quote.preview(), "state": "quoted"}
+
+
+def _replacements(body, places):
+    """{position: prompt} from the request, or 422. Not every shot: that is simply a new video."""
+    rows = body.get("replacements") if type(body) is dict else None
+    if (type(body) is not dict or not {"replacements", "silent"} <= set(body) <= {"replacements", "silent", "shared_brief"}
+            or type(body["silent"]) is not bool or type(rows) is not list or not 1 <= len(rows) < places
+            or not all(type(r) is dict and set(r) == {"position", "prompt"} and type(r["position"]) is int
+                       and 1 <= r["position"] <= places for r in rows)
+            or len({r["position"] for r in rows}) != len(rows)):
+        raise _problem(422, "redo_invalid")
+    return {r["position"]: r["prompt"] for r in rows}
+
+
+@router.post("/{project_id}/long-video/quotes/{quote_id}/redo", status_code=201)
+async def redo_quote(project_id: UUID, quote_id: UUID, request: Request):
+    if not _r184_mode():
+        raise _problem(404, "not_found")
+    _reservation_gate(write=True, scope_action="mint")
+    authorization = _authorization(request)
+    body = await _read_plan(request)
+    result = await run_in_threadpool(_r184_call, lambda: _redo(str(project_id), authorization, str(quote_id), body))
+    return JSONResponse(result, status_code=201, headers=_NO_STORE)
+
+
 def _approve(project_id, authorization, quote_id, digest, *, permit=None):
     gate = dict(permit=permit, action="approve", project=project_id, quote=quote_id) if permit else {}
     _reservation_gate(write=True, scope_action="approve", **gate)

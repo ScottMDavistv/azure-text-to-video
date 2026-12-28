@@ -23,6 +23,7 @@ const settle = async () => { for (let i = 0; i < 6; i += 1) await new Promise(re
 const STATUS = { quote_id: Q, project_id: PROJECT, as_of: T, phase: 'rendering', reason: 'provider_rendering', shot: 2,
   shot_count: 2, max_charge_nano: '3000000001', charged_nano: '1500000000', held_nano: '1500000000', approved_at: T,
   closed_at: null, cutoff: '2026-12-28T13:00:00+00:00', settling: true, stopped: false,
+  film: [{ duration_s: 10, shot: 1 }, { duration_s: 10, shot: 2 }],
   shots: [{ position: 1, duration_s: 10, state: 'saved', charged_nano: '1500000000', held_nano: '0' },
     { position: 2, duration_s: 10, state: 'rendering', charged_nano: '0', held_nano: '1500000000' }] }
 const LIST = { project_id: PROJECT, as_of: T, readiness: { state: 'waiting', reasons: ['another_build_open'], available_nano: '5' },
@@ -157,7 +158,7 @@ async function transpile(file) {
       (_match, slot, setter) => `const [${slot}, ${setter}] = useState(${JSON.stringify(slot)}, `)
   return ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 } }).outputText
 }
-const pageJs = await transpile('LongVideoStudio.tsx'), panelJs = await transpile('LongVideoBuilds.tsx')
+const pageJs = await transpile('LongVideoStudio.tsx'), panelJs = await transpile('LongVideoBuilds.tsx'), redoJs = await transpile('LongVideoRedo.tsx')
 
 function find(node, yes) {
   if (Array.isArray(node)) { for (const c of node) { const got = find(c, yes); if (got) return got } } else if (node && typeof node === 'object') {
@@ -195,8 +196,8 @@ function page({ ledger, stored = null }) {
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} }, performance, AbortController, Intl })
     return exports
   }
-  const { LongVideoBuilds } = load(panelJs, {})
-  const Page = load(pageJs, { './LongVideoBuilds': { LongVideoBuilds } }).default
+  const { LongVideoBuilds } = load(panelJs, {}), { LongVideoRedo } = load(redoJs, {})
+  const Page = load(pageJs, { './LongVideoBuilds': { LongVideoBuilds }, './LongVideoRedo': { LongVideoRedo } }).default
   const calls = { mint: 0, preview: 0, approve: 0 }
   const quote = { id: Q, digest: 'd'.repeat(64), model_id: 'happywan-720p', duration_s: 10, estimated_cents: 110, currency: 'USD',
     expires: Date.now() + 600000, shots: [{ position: 1, duration_s: 10, estimated_cents: 110 }] }
@@ -290,6 +291,21 @@ test('a fresh browser finds a sent build in the server’s list and cannot start
   assert.match(p.shown(), /earlier build was sent and is still being checked/)
 })
 
+test('a quote that was only priced is shown, never followed, and a sent one is tracked until decided', async () => {   // ChatGPT round 2 H2
+  const row = { ...LIST.builds[0], phase: 'prepared', approved_at: null, opened_at: T, max_charge_nano: null }
+  const priced = b.readBuildList({ ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [row] }, PROJECT)
+  const prepared = () => ({ ...unconfirmed(), phase: 'prepared' })
+  const fresh = page({ ledger: { approve: async () => assert.fail('no'), list: async () => priced, status: async () => assert.fail('nothing to follow') } })
+  fresh.render(); await settle()
+  assert.match(fresh.shown(), /priced earlier has not been built.*may still arrive.*closes it for good/)
+  const p = page({ ledger: { approve: async () => { throw new VideoApiError(0, 'timed out') }, list: async () => priced, status: async () => prepared() } })
+  await p.quote()
+  assert.doesNotMatch(p.shown(), /priced earlier/)                    // this page's own quote
+  await p.press('Build Video')
+  assert.match(p.shown(), /has not reached the server/)
+  assert.deepEqual([p.button('Build Video'), p.states.get('approval'), p.keep.size], [undefined, 'unknown', 1])
+})
+
 test('a sign-in that did not finish sent nothing, so Build Video stays', async () => {
   const p = page({ ledger: { approve: async () => { throw new OwnerSignInError() }, status: async () => unconfirmed() } })
   await p.quote()
@@ -315,6 +331,66 @@ test('a finished build plays from the list with no ID typed', async () => {
   assert.equal(find(p.render(), n => n.type === 'input'), undefined)
   await p.press('Play or download')
   assert.match(p.shown(), /Save MP4/)
+})
+
+// ---------------------------------------------------------------- redo chosen shots of a finished video
+const FILM = [{ seconds: 10, shot: 1 }, { seconds: 10, shot: 2 }, { seconds: 5, shot: 3 }]
+const redoAnswer = over => ({ state: 'quoted', submission_authorized: false, project_id: PROJECT, quote_id: Q2, quote_digest: 'd'.repeat(64),
+  profile: 'happywan-720p', model_id: 'happywan-720p', endpoint_id: 'alibaba/happy-wan/text-to-video', resolution: '720p', currency: 'USD',
+  pricing_version: 'v', expires_at: new Date(Date.now() + 500000).toISOString().replace('Z', '+00:00'), shot_count: 1, duration_s: 10,
+  concurrency: 1, estimated_cents: 100, quote_ceiling_cents: 100, shots: [{ position: 1, duration_s: 10, estimated_cents: 100 }],
+  base_quote_id: Q, silent: true, film: [{ duration_s: 10, shot: null }, { duration_s: 10, shot: 1 }, { duration_s: 5, shot: null }], ...over })
+
+test('a redo asks only for the chosen shots, and its quote must match them exactly', () => {
+  const body = draft.makeRedoRequest(FILM, new Map([[2, ' a new kite ']]), true)
+  assert.deepEqual(body, { replacements: [{ position: 2, prompt: 'a new kite' }], silent: true })
+  assert.equal(draft.makeRedoRequest(FILM, new Map([[2, 'x']]), false, ' dusk ').shared_brief, 'dusk')
+  assert.throws(() => draft.makeRedoRequest(FILM, new Map(), true), /at least one shot/)
+  assert.throws(() => draft.makeRedoRequest(FILM, new Map([[2, ' ']]), true), /Shot 2 needs/)
+  assert.throws(() => draft.makeRedoRequest(FILM, new Map([[1, 'a'], [2, 'b'], [3, 'c']]), true), /Keep at least one/)
+  const q = draft.readRedoQuote(redoAnswer(), PROJECT, Q, FILM, body)
+  assert.deepEqual([q.id, q.base, q.silent, q.duration_s, q.estimated_cents, q.film.map(p => p.shot)], [Q2, Q, true, 10, 100, [null, 1, null]])
+  const film = redoAnswer().film
+  for (const bad of [{ base_quote_id: Q2 }, { quote_id: Q }, { silent: false }, { film: undefined }, { film: film.slice(1) },
+    { film: [{ duration_s: 10, shot: 1 }, { duration_s: 10, shot: null }, film[2]] }, { film: [film[0], film[1], { duration_s: 10, shot: null }] },
+    { film: [{ ...film[0], sha256: 'x' }, film[1], film[2]] }, { model_id: 'other' },
+    { shots: [{ position: 1, duration_s: 5, estimated_cents: 100 }] }]) {
+    assert.throws(() => draft.readRedoQuote(redoAnswer(bad), PROJECT, Q, FILM, body), undefined, JSON.stringify(bad))
+  }
+})
+
+test('the owner picks shots of a finished video and builds only those', async () => {
+  const done = status({ phase: 'ready', reason: null, shot: null, settling: false, held_nano: '0',
+    film: FILM.slice(0, 2).map(p => ({ duration_s: p.seconds, shot: p.shot })) })
+  const asked = []
+  const quote = { id: Q2, base: Q, silent: true, digest: 'd'.repeat(64), model_id: 'wan26-720p', duration_s: 10, estimated_cents: 100, currency: 'USD',
+    expires: Date.now() + 600000, shots: [{ position: 1, duration_s: 10, estimated_cents: 100 }], film: [{ seconds: 10, shot: null }, { seconds: 10, shot: 1 }] }
+  const p = page({ ledger: { approve: async q => { asked.push(q.id); return 'approved' }, status: async id => id === Q ? done : unconfirmed(),
+    redo: async (id, film, body) => { asked.push([id, film.length, body]); return quote },
+    list: async () => ({ ...ready, builds: [{ ...list.builds[0], phase: 'ready' }] }) } })
+  p.render(); await settle()
+  await p.press('Redo some shots…')
+  assert.match(p.shown(), /The video you have now is kept/)
+  assert.equal(p.button('Get exact quote').props.disabled, true)
+  find(p.render(), n => n.type === 'input' && n.props.type === 'checkbox' && n.props.checked === false).props.onChange({ target: { checked: true } })
+  find(p.render(), n => n.type === 'textarea').props.onChange({ target: { value: 'a new kite' } })
+  assert.match(p.shown(), /1 of 2 shots to redo, 10 new seconds/)
+  find(p.render(), n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await settle()
+  assert.deepEqual(JSON.parse(JSON.stringify(asked)), [[Q, 2, { replacements: [{ position: 1, prompt: 'a new kite' }], silent: true }]])
+  assert.match(p.shown(), /2 shots, 20 seconds, silent\. You pay only for the 1 new shot\./)
+  assert.match(p.shown(), /Shot 1: 10 seconds, reused, \$0\.00/)
+  await p.press('Build Video')
+  assert.deepEqual([asked[1], p.calls.approve, p.calls.mint], [Q2, 1, 0])
+})
+
+test('a redo in progress shows where its shots sit in the finished video', async () => {
+  const s = status({ film: [{ duration_s: 10, shot: null }, { duration_s: 10, shot: 1 }, { duration_s: 10, shot: null }, { duration_s: 10, shot: 2 }] })
+  const p = page({ ledger: { approve: async () => assert.fail('no'), status: async () => s, list: async () => list } })
+  p.render(); await settle()
+  assert.match(p.shown(), /Shot 4 \(new shot 2 of 2\)\. Fal is rendering/)
+  assert.match(p.shown(), /1 of 2 new shots saved\. 2 reused from an earlier video\./)
+  assert.match(p.shown(), /Shot 1: 10 seconds, reused/)
+  for (const film of [[], undefined, [{ duration_s: 10, shot: 2 }, { duration_s: 10, shot: 1 }], [{ duration_s: 10, shot: 1 }]]) assert.throws(() => status({ film }), /verified/)
 })
 
 // ---------------------------------------------------------------- Resume with nothing to copy

@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
 import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
-  stopNotice, approveRefusal, type LedgerPreview, type QuoteCancellation } from './longVideoDraft.mjs'
+  stopNotice, approveRefusal, type FilmPlace, type RedoRequest, type LedgerPreview, type QuoteCancellation } from './longVideoDraft.mjs'
 import { OwnerSignInError, VideoApiError } from './secureJourney.mjs'
-import { createBuildWatch, forgetBuild, readinessText, readWhenReady, rememberBuild, rememberedBuild,
+import { createBuildWatch, forgetBuild, readinessText, readWhenReady, rememberBuild, rememberedBuild, undecided,
   type Build, type BuildList, type BuildView, type BuildWatch } from './longVideoBuild.mjs'
 import { LongVideoBuilds } from './LongVideoBuilds'
+import { LongVideoRedo } from './LongVideoRedo'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
@@ -34,6 +35,8 @@ function previewProblem(cause: unknown) {
 
 // 12-21: the ledger's own reason, in plain words. Unknown codes fall back to the general message.
 const LEDGER_REASONS: Record<string, string> = {
+  redo_base_unavailable: 'This video’s saved shots could not be confirmed, so they cannot be reused. Nothing was approved.',
+  redo_invalid: 'The chosen shots were not accepted. Nothing was approved.',
   account_missing: 'The capacity ledger has not been set up yet, so it cannot show the hold. Nothing was approved.',
   invalid_request: 'The ledger could not read this quote’s plan. Nothing was approved.',
   shot_prompt_exceeds_profile: 'A shot prompt is longer than the ledger allows for this model. Shorten it and request a fresh quote. Nothing was approved.',
@@ -49,6 +52,7 @@ const LEDGER_REASONS: Record<string, string> = {
   cutoff_passed: 'The approval window for this quote has passed. Request a fresh quote.',
   quote_expired: 'This quote has expired. Request a fresh quote.',
   confirm_mismatch: 'The price or plan changed after the maximum was shown. Nothing was approved.',
+  build_not_prepared: 'This quote is no longer the one waiting to be built. Request a fresh quote. Nothing was approved.',
   build_unconfirmed: 'An earlier build is still being checked. Nothing was approved.',
   approval_exists: 'An approval record already exists for this quote (it may be approved or stopped). Check its status before doing anything else.',
   insufficient_capacity: 'The Fal balance cannot cover this plan’s maximum charge. Nothing was approved.',
@@ -96,6 +100,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       approve: (quote: BoundQuote, preview: LedgerPreview, signal: AbortSignal) => Promise<'approved' | 'approval_pending_confirmation'>
       // Release 5.3: the server's own record of every build, so nothing depends on this page staying open.
       projectId: string
+      redo: (baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal: AbortSignal) => Promise<BoundQuote>
       list: (signal: AbortSignal) => Promise<BuildList>
       status: (quoteId: string, signal: AbortSignal) => Promise<Build>
     }
@@ -118,6 +123,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [model, setModel] = useState<FalQuoteModel>('happywan-720p')
   const [quote, setQuote] = useState<BoundQuote | null>(null)
   const [approval, setApproval] = useState<'idle' | 'busy' | 'reserved' | 'unknown'>('idle')
+  const [redo, setRedo] = useState<{ id: string; film: FilmPlace[] } | null>(null)
   const [ledgerHold, setLedgerHold] = useState<{ quote: string; preview: LedgerPreview } | null>(null)
   const inFlight = useRef<AbortController | null>(null)
   // Release 5.2.1: the owner's live stop. Two steps, so a stray tap can't stop a plan.
@@ -165,7 +171,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       publish: view => {
         setBuildView(view)
         const known = view.build
-        if (!known || known.id !== sent.current || known.phase === 'unconfirmed') return
+        if (!known || known.id !== sent.current || undecided(known.phase)) return
         sent.current = null                          // the server's record has decided
         forgetBuild(storage, buildsProject)
         if (known.phase === 'not_approved') {
@@ -309,6 +315,31 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
+  // 5.3: a quote for only the shots being made again. The server takes every reused clip from its own records.
+  async function requestRedo(body: RedoRequest) {
+    const ledger = quoteConnection?.ledger
+    if (!ledger || !redo || inFlight.current || approval !== 'idle') return
+    invalidate()
+    const task = new AbortController()
+    inFlight.current = task
+    setBusy(true)
+    try {
+      const exact = await ledger.redo(redo.id, redo.film, body, task.signal)
+      if (inFlight.current === task && !task.signal.aborted) {
+        setPreview(exact)
+        setQuote(exact)
+        await readHold(exact, task)
+      }
+    } catch (cause) {
+      if (inFlight.current === task && !task.signal.aborted) setNotice(ledgerProblem(cause, previewProblem(cause)))
+    } finally {
+      if (inFlight.current === task) {
+        inFlight.current = null
+        setBusy(false)
+      }
+    }
+  }
+
   // Reads exactly what the ledger would hold: the maximum the owner approves with Build Video. Nothing is
   // approved or spent. 5.3: it follows the quote by itself, and waits for a starting service or a price.
   async function readHold(exact: BoundQuote, task: AbortController) {
@@ -331,7 +362,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   }
 
   async function reviewLedgerHold() {
-    if (!quoteConnection?.ledger || !quote || quote.model_id !== model || quote.expires <= Date.now() ||
+    if (!quoteConnection?.ledger || !quote || (!quote.film && quote.model_id !== model) || quote.expires <= Date.now() ||
         approval !== 'idle' || inFlight.current) return
     const task = new AbortController()
     inFlight.current = task
@@ -513,6 +544,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const readiness = buildView?.readiness ?? null
   const holding = quote && ledgerHold?.quote === quote.id ? ledgerHold.preview : null
   function prepareAnother() {
+    setRedo(null)
     invalidate()
     setApproval('idle')
   }
@@ -530,7 +562,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         ? 'Approving an exact quote reserves budget. This screen does not start rendering.'
         : 'Draft and estimate only. Nothing here approves, reserves or starts a render.'}</p>
       <p><strong>Fal only</strong>{!quoteConnection && ' · Wan 2.6, 720p preview profile.'}</p>
-      <form onSubmit={requestEstimate} aria-busy={busy || approval === 'busy'}>
+      {redo ? <LongVideoRedo key={redo.id} film={redo.film} busy={busy} locked={approval !== 'idle'} onQuote={body => void requestRedo(body)}
+        onChange={invalidate} onCancel={() => { invalidate(); setRedo(null) }} /> : <form onSubmit={requestEstimate} aria-busy={busy || approval === 'busy'}>
         <fieldset disabled={approval !== 'idle'}>
         {quoteConnection && <label>Fal model{' '}
           <select value={model} onChange={event => { invalidate(); setModel(event.target.value as FalQuoteModel) }}>
@@ -579,7 +612,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           <button type="submit" className="primary" disabled={busy}>{busy ? 'Checking…' : quoteConnection ? 'Get exact quote' : 'Get server estimate'}</button>
         </div>
         </fieldset>
-      </form>
+      </form>}
       {notice ? <p role="status">{notice}</p> : null}
       {preview ? <section className="long-video-preview" aria-label="Server estimate" aria-live="polite">
         <h3>Estimated render cost: {usd(preview.estimated_cents)}</h3>
@@ -587,7 +620,11 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         <p>{preview.duration_s} seconds · {approval === 'reserved' ? (ledgerMode ? 'Approved' : 'Budget reserved') : 'Not billed'} · Expires <time dateTime={new Date(preview.expires).toISOString()}>
           {new Date(preview.expires).toLocaleTimeString()}
         </time></p>
-        <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>
+        {quote?.film ? <>
+          <p>{quote.film.length} shots, {quote.film.reduce((n, p) => n + p.seconds, 0)} seconds{quote.silent ? ', silent' : ''}. You pay only for the {quote.shots.length} new {quote.shots.length === 1 ? 'shot' : 'shots'}.</p>
+          <ol>{quote.film.map((place, i) => <li key={i}>Shot {i + 1}: {place.seconds} seconds, {place.shot === null
+            ? 'reused, $0.00' : 'new, ' + usd(quote.shots[place.shot - 1].estimated_cents)}</li>)}</ol>
+        </> : <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>}
         {quote && approval === 'idle' && !quoteConnection?.ledger &&
           <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
         {quote && approval === 'idle' && ledgerMode && !holding &&
@@ -595,7 +632,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
             {busy ? 'Getting the maximum price…' : 'Get the maximum price'}</button>}
         {holding && <div className="long-video-ledger" aria-label="Build approval">
           <h4>Most this video can cost: {usd(holding.maxChargeCents)}</h4>
-          <p>{holding.shotCount} {holding.shotCount === 1 ? 'shot' : 'shots'} · {holding.shotSeconds} seconds. This amount is held while the video is built. You pay what Fal charges, up to this maximum. Today’s price is not guaranteed; if it rises above the maximum, the build stops.</p>
+          <p>{holding.shotCount} {quote?.film ? 'new ' : ''}{holding.shotCount === 1 ? 'shot' : 'shots'} · {holding.shotSeconds} seconds. This amount is held while the video is built. You pay what Fal charges, up to this maximum. Today’s price is not guaranteed; if it rises above the maximum, the build stops.</p>
           {readiness && readiness.state !== 'ready' && approval === 'idle' && <p role="status">{readinessText(readiness)}</p>}
           {(approval === 'idle' || approval === 'busy') && <button type="button" className="primary" onClick={buildVideo}
             disabled={approval === 'busy' || busy || (readiness !== null && readiness.state !== 'ready')}>
@@ -610,9 +647,10 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       </section> : null}
       {ledgerMode && approval === 'reserved' &&
         <button type="button" className="secondary" onClick={prepareAnother}>Prepare another video</button>}
-      {ledgerMode && buildView && <LongVideoBuilds view={buildView} playBusy={downloadBusy}
+      {ledgerMode && buildView && <LongVideoBuilds view={buildView} own={quote?.id ?? null} playBusy={downloadBusy}
         onRefresh={() => buildWatch.current?.refresh()} onChoose={id => buildWatch.current?.choose(id)}
         onStop={stop ? id => { setStopId(id); setStopArmed(false); armedQuote.current = '' } : undefined}
+        onRedo={approval === 'idle' || approval === 'reserved' ? build => { prepareAnother(); setRedo({ id: build.id, film: build.film }) } : undefined}
         onPlay={download ? id => { selectDownloadQuote(id); void downloadSlot.current?.start() } : undefined} />}
       {stop && (!ledgerMode || stopId) ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
         <h3 id="long-video-stop-heading">Stop an approved plan</h3>

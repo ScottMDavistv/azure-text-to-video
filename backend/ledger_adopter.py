@@ -218,13 +218,22 @@ def stage_archived(client, container, quote, project, workdir):
     a = client.read("approval", {"key": "approval:" + quote.quote_id})
     _need(a.kind == COMMITTED and a.result["state"] == "complete", "approval_not_complete")
     _need(a.result.get("quoteDigest") == quote.quote_digest, "quote_mismatch")
-    staged = []
-    for position in range(1, len(quote.shots) + 1):
-        item = f"item:{quote.quote_id}:{position - 1:03d}"
+    staged, sources = [], {}
+    for position, slot in enumerate(quote.film_slots, 1):
+        # 5.3 redo: a reused clip is read under the earlier plan's own receipt, which must still be exactly
+        # the one this quote was approved with
+        source, at = (quote.quote_id, slot.shot) if slot.shot is not None else (slot.quote_id, slot.position)
+        if source != quote.quote_id and source not in sources:
+            sources[source] = client.read("approval", {"key": "approval:" + source})
+            _need(sources[source].kind == COMMITTED and sources[source].result.get("state") in ("complete", "reconciled")
+                  and sources[source].result.get("project") == project, "reused_plan_not_complete")
+        item = f"item:{source}:{at - 1:03d}"
         r = client.read("archive", {"item_key": item})
         _need(r.kind == COMMITTED, "archive_receipt_missing")
         rec = r.result
-        _need(rec["blobKey"] == archive_path(project, quote.quote_id, position, rec["bindId"]), "archive_path_invalid")
+        _need(rec["blobKey"] == archive_path(project, source, at, rec["bindId"]), "archive_path_invalid")
+        _need(slot.shot is not None or (rec["bindId"], rec["blobEtag"], rec["sizeBytes"], rec["sha256"])
+              == (slot.bind_id, slot.blob_etag, slot.size_bytes, slot.sha256), "reused_clip_changed")
         blob = container.get_blob_client(rec["blobKey"])
         path = Path(workdir) / f"in-{position:03d}.mp4"
         digest, offset, size = sha256(), 0, rec["sizeBytes"]
@@ -253,7 +262,7 @@ MIN_INPUT_CAP = 400 * 1024 * 1024
 
 def input_cap(quote):
     """5.3: room for every archived clip at the download limit each one already passed."""
-    return max(MIN_INPUT_CAP, len(quote.shots) * MAX_CLIP_BYTES)
+    return max(MIN_INPUT_CAP, len(quote.film_slots) * MAX_CLIP_BYTES)
 
 
 def publish_final(client, container, quote, project, *, assemble):

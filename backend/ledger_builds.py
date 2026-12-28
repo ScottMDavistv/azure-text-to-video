@@ -81,9 +81,13 @@ def build_status(client, quote, now, env):
         o = client.command("decline_build", {"approval_id": quote.quote_id})
         if o.kind == COMMITTED:
             b = _read(client, "build", {"approval_id": quote.quote_id})
-    base = {"quote_id": quote.quote_id, "project_id": quote.project_id, "as_of": now.isoformat()}
+    base = {"quote_id": quote.quote_id, "project_id": quote.project_id, "as_of": now.isoformat(),
+            "film": [{"duration_s": s.duration_s, "shot": s.shot} for s in quote.film_slots]}
     if b is None or b["closeReason"] == "not_approved":
-        return {**base, "phase": "unconfirmed" if b is None else "not_approved", "reason": None, "shot": None,
+        if b is None:                                    # was Build sent, or only its price read?
+            doc = _read(client, "builds", {"project": quote.project_id}) or {"opened": []}
+            arrived = any(o["approvalId"] == quote.quote_id and o["sent"] for o in doc["opened"])
+        return {**base, "phase": "not_approved" if b is not None else "unconfirmed" if arrived else "prepared", "reason": None, "shot": None,
                 "shots": [], "shot_count": len(quote.shots), "max_charge_nano": None, "charged_nano": None,
                 "held_nano": None, "approved_at": None, "closed_at": None, "cutoff": None, "settling": False,
                 "stopped": False}
@@ -129,8 +133,8 @@ def builds(client, project_id, now, env):
         phase, reason = _phase(b["state"], b["closeReason"], final, _time(b["closedAt"]), now)
         out.append({"quote_id": b["approvalId"], "phase": phase, "reason": reason, "approved_at": b["approvedAt"],
                     "closed_at": b["closedAt"], "opened_at": None, "max_charge_nano": b["maxChargeNano"]})
-    for b in doc["opened"]:                          # sent, but with no approval on record (yet)
-        out.append({"quote_id": b["approvalId"], "phase": "not_approved" if b["decided"] else "unconfirmed",
+    for b in doc["opened"]:                          # registered, but with no approval on record (yet)
+        out.append({"quote_id": b["approvalId"], "phase": "not_approved" if b["decided"] else "unconfirmed" if b["sent"] else "prepared",
                     "reason": None, "approved_at": None, "closed_at": None, "opened_at": b["openedAt"],
                     "max_charge_nano": None})
     out.sort(key=lambda b: b["approved_at"] or b["opened_at"] or "", reverse=True)

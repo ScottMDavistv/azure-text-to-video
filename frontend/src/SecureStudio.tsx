@@ -823,6 +823,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           preview: (quote, signal) => api.longVideoLedgerPreview(projectId, quote, signal),
           approve: (quote, hold, signal) => api.longVideoLedgerApprove(projectId, quote, hold, signal),
           projectId,
+          redo: (baseId, film, body, signal) => api.longVideoRedo(projectId, baseId, film, body, signal),
           list: signal => api.longVideoBuilds(projectId, signal),
           status: (quoteId, signal) => api.longVideoBuild(projectId, quoteId, signal),
         } : undefined,

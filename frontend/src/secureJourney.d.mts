@@ -1,6 +1,6 @@
 import type { StudioBilling } from './studioSpending.mjs'
 import type { Build, BuildList } from './longVideoBuild.mjs'
-import type { BoundQuote, DraftPlan, DraftPreview, LedgerPreview, QuoteCancellation } from './longVideoDraft.mjs'
+import type { BoundQuote, DraftPlan, DraftPreview, FilmPlace, LedgerPreview, QuoteCancellation, RedoRequest } from './longVideoDraft.mjs'
 
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; code?: string; constructor(status: number, message: string) }
 export const PAID_ONE_CLIP_PROFILE: "wan26-single-5s-720p-v1"
@@ -58,6 +58,7 @@ export function createVideoApi(options: {
   ledgerSetupRun(projectId: string, step: LedgerSetupStep, args: Record<string, unknown>, preview: SetupPreview, signal?: AbortSignal): Promise<SetupResult>
   ledgerSetupStop(projectId: string, signal?: AbortSignal): Promise<'stopped' | 'stop_pending_confirmation'>
   longVideoLedgerApprove(projectId: string, quote: BoundQuote, preview: LedgerPreview, signal?: AbortSignal): Promise<'approved' | 'approval_pending_confirmation'>
+  longVideoRedo(projectId: string, baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal?: AbortSignal): Promise<BoundQuote>
   longVideoBuilds(projectId: string, signal?: AbortSignal): Promise<BuildList>
   longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>

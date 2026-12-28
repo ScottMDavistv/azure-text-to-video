@@ -117,15 +117,18 @@ def test_an_expired_read_of_an_approved_build_never_changes_it(w):
     assert status(w, q)["phase"] == "rendering" and w.acct()["exposureNano"] == held
 
 
+@pytest.mark.parametrize("refused_at", ["prepare_build", "open_build"])
 @pytest.mark.parametrize("answer", [UNKNOWN, UNAVAILABLE])
-def test_without_the_record_no_approval_is_asked_for(w, monkeypatch, answer):
+def test_without_the_record_no_approval_is_asked_for(w, monkeypatch, answer, refused_at):
     monkeypatch.setattr("time.sleep", lambda s: None)
 
     class NoRecord(Api):
         def command(self, name, args, owner_headers=None):
             self.calls.append(name)
-            return Outcome(answer) if name == "open_build" else pytest.fail("asked for an approval")
-    with pytest.raises(st.StudioHeld) as e:
+            if name == refused_at:
+                return Outcome(answer)
+            return super().command(name, args, owner_headers) if name == "prepare_build" else pytest.fail("asked for an approval")
+    with pytest.raises(st.StudioHeld) as e:                  # at "prepare_build" not even a price is offered
         build(w, api=NoRecord(w))
     assert str(e.value) == "ledger_unavailable"
 
@@ -184,9 +187,13 @@ def test_a_refused_build_is_closed_for_good_and_a_fresh_quote_works(w):
 
 
 def test_a_refusal_after_the_approval_committed_is_answered_as_approved(w):
-    q, _ = build(w)
+    q, api = quote(w), Api(w)
+    pv = st.preview(api, q, w.clock())
+    again = lambda: st.approve(PayloadRows(Rows(), clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],  # noqa: E731
+                               owner_token="t")
+    again()
     held = w.acct()["exposureNano"]
-    assert build(w, q)[1]["state"] == "approved" and w.acct()["exposureNano"] == held
+    assert again()["state"] == "approved" and w.acct()["exposureNano"] == held
     assert st._refused(Api(w), q.quote_id, "confirm_mismatch")["state"] == "approved"
 
 

@@ -7,7 +7,7 @@ One owner action, **Build Video**, starts a video. The scheduled jobs do the res
 
 | Area | Change |
 |---|---|
-| Ledger writer | 8 commands (`open_build`, `decline_build`, `start_final_try`, `record_final`, `pending_recovery_work`, `close_stalled`, `adopt_proven_request`, `settle_never_arrived`) and 6 reads (`final`, `pending_finals`, `builds`, `build`, `open_challenge`, `tag_floor`). Protocol stays 3; contract revision `v3-rev7-2026-12-28` |
+| Ledger writer | 9 commands (`prepare_build`, `open_build`, `decline_build`, `start_final_try`, `record_final`, `pending_recovery_work`, `close_stalled`, `adopt_proven_request`, `settle_never_arrived`) and 6 reads (`final`, `pending_finals`, `builds`, `build`, `open_challenge`, `tag_floor`). Protocol stays 3; contract revision `v3-rev8-2026-12-28` |
 | Render job | Repeats a ledger step only when nothing was written; attests an open key check by itself |
 | Collector job | Reads tags as far back as the open plan needs; finishes an open key check by itself after a complete reading |
 | Settlement job | Recovers, closes and releases before it asks for the fence |
@@ -15,7 +15,23 @@ One owner action, **Build Video**, starts a video. The scheduled jobs do the res
 | API | Two owner-only reads; playback uses the ledger's receipt first; one send limit per quote |
 | Gateway | Relays the two reads with every field checked |
 | Studio | Build Video, live status, reads that recover, Resume with nothing to copy |
+| Redo shots (added 2026-12-28 by the owner) | A new quote makes only the chosen shots of a finished video and reuses its other clips |
 | Demo (R91) | `tools/demo`, outside every image |
+
+### Changes after review round 2 (commit `7a15523`: H2 open, redo required)
+| Item | Change | Tests |
+|---|---|---|
+| H2 A Build delayed before it arrives was unknown to another browser | Showing the maximum price now registers the exact quote (`prepare_build`: project, owner, digest, expiry) and is answered only once that is on record, so Build is never offered without it. `open_build` and `approve` refuse any quote that is not registered. A fresh browser sees the registered quote. Asking for another price closes the owner's earlier unsent quote for good, with the same tombstone and account ETag as `decline_build`; a sent Build still blocks until it is decided. No extra click | `test_c_a_build_delayed_before_it_arrives_*` (the reviewer's scenario); `test_c_a_delayed_build_that_arrives_first_*`; `test_a_build_needs_its_registered_quote`; `test_a_new_price_closes_*`; `test_a_sent_or_someone_elses_*`; `test_a_build_and_a_new_price_at_the_same_moment_*`; Studio "a quote that was only priced" |
+| Redo chosen shots | See below | `test_r53_redo.py`; `test_r53_redo_gateway.py`; Studio "redo" tests; browser walkthrough |
+
+### Redo chosen shots
+- **Request:** the owner sends shot positions, new prompts, "silent" and optionally a new shared brief. Never clip names, receipts or prices.
+- **Quote** (`_redo`, `redo_film`): the API proves the owner, reads the finished plan and pins every reused clip from its archive receipt: plan, position, bind ID, ETag, size and SHA-256. Each reused clip must still be stored under that ETag and size, or there is no quote. All of it is in the plan digest, and so in the quote digest the owner approves.
+- **Money:** the quote holds only the new shots. The ledger approves, sends, bills and settles only those. It needed no change for this.
+- **Joining** (`stage_archived`): each place in order. A reused clip is read under the earlier plan's receipt, which must still equal the pinned one, and all its bytes are hashed. A silent video uses no sound from any clip; its sound track is silence.
+- **Result:** a new video under the new plan's own path. The earlier video, its clips and its receipt are not written to. Playback also checks the reused clips' receipts.
+- **Earlier videos:** works for videos finished before 5.3, from their approval and archive receipts. A redo can be redone.
+- The release's own goal is one test: `test_four_of_twelve_shots_are_made_again_and_the_rest_reused_unchanged` (shots 2, 5, 10 and 12 of twelve 10-second shots).
 
 ### Changes after review round 1 (commit `717d946`, four Highs)
 | High | Fix | Tests with the reviewer's scenario |
@@ -103,6 +119,7 @@ Only `aborted_unsent` may be followed by another send. The fence opens when the 
 | 22 Reconciliation, closing | `v3_tick`, `sweep` | `test_h_*`; `test_settlement_closes_*`; `test_f_the_owners_stop_*` |
 | 23 Assembly | `assemble_complete`, `input_cap`, `publish_pending` | `test_g_an_interrupted_publication_*`; `test_one_held_video_*`; `test_the_input_cap_*` |
 | 24 Private publication | `record_final`, `delivery_receipt`, `verified_final` | `test_the_owner_plays_*`; `test_a_ledger_receipt_that_does_not_match_*`; `test_g_a_damaged_final_*`; `test_g_nobody_else_*` |
+| Redo shots | `long_video_plan._film`, `long_video_routes._redo`, `ledger_studio.redo_film`, `ledger_adopter.stage_archived`, `long_video_assembly`, `LongVideoRedo.tsx` | `test_r53_redo.py` |
 | R91 Demo | `tools/demo`, `backend/tests/r53_synthetic.py` | `test_r53_demo.py`; `frontend/e2e/r53-build-video.browser.py` |
 
 Acceptance A to H: `backend/tests/test_r53_acceptance.py`. Acceptance I: `backend/tests/test_r53_demo.py`. The R90/R91 tracker text itself is not in this repository; R91 follows the wording of the 5.3 authorization.
@@ -112,6 +129,8 @@ Acceptance A to H: `backend/tests/test_r53_acceptance.py`. Acceptance I: `backen
 |---|---|
 | `test_r184_ledger_studio` refusals | A refusal leaves the permanent "not approved" record, holding nothing, instead of no record |
 | `test_r184_ledger_studio` cutoff test | The six-hour send limit counts from when the quote was issued, so every review of one quote agrees |
+| `test_r184_protocol_v3`, `test_r184_ledger_studio`, `test_r53_*` | Approvals register their quote first, as Studio does; a refused quote no longer shows a price |
+| `test_r52_intake_scopes` | The redo route is in the matrix; it uses the existing quote scope |
 | `test_r184_export` | The ledger's `final` is read first |
 | `test_r184_adopter_main`, `test_r184_v524_prompt_close`, `test_r184_ledger_runners`, `test_r184_ledger_writer_service` | Fakes and exact lists know the new calls |
 | `test_r60_happywan_paid_plan` | Its dummy ledger must now accept the final receipt; the assertions stay |
@@ -132,7 +151,8 @@ No open High is known to the author. Independent review is still required.
 1. A shot takes about ten minutes even when Fal is faster, because the jobs run every five minutes. This is the approved schedule.
 2. The build list shows the newest 50 plans of a project.
 3. A project with several owners shows each owner every build's status. Playback stays with the owner who made the quote.
-4. A lost Build answer that was not approved blocks the next build for up to about 15 minutes.
+4. A lost Build answer that was not approved blocks the next build for up to about 15 minutes. With several owners, one owner's unsent quote blocks another's for the same time.
+7. A redo keeps the model, the shot lengths and the order. The old prompts are not shown; the owner writes the new ones in full.
 5. The page shows Fal's charge, not the higher amount the ledger books for a finished shot.
 6. The gateway passes on refusal reasons for actions, not for status reads.
 
@@ -143,7 +163,7 @@ No Bicep, schedule, permission or storage change. Each step needs the owner's ap
 
 1. Wait until no build is open. Record all image digests and settings. The administrator stops the ledger.
 2. Build the images from the approved merge commit. Smoke-test each one.
-3. Deploy the **ledger writer**. Confirm its health and contract revision 7. Older jobs keep working with it.
+3. Deploy the **ledger writer**. Confirm its health and contract revision 8. Older jobs keep working with it. The older API cannot approve against it, so keep the ledger stopped until step 5 is done.
 4. Deploy the **worker image** to settlement, collector and adopter, then the render job. *The new render job ends the current activation.*
 5. Deploy the **API**, then the **gateway with Studio**. Until the gateway is updated, the Ledger setup page cannot show its status.
 6. The owner renews the activation in Studio with a new render key, then selects **Resume the ledger**. There is nothing to copy.

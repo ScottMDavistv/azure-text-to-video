@@ -12,7 +12,9 @@ It needs the backend's Python packages (`backend/requirements*.txt`), `/usr/bin/
 **What is real:** the API, the ledger writer and client, the render, settlement and adopter jobs, the clip checks, the joining and the Studio page.
 **What is synthetic:** Fal, the tables and Blob storage (all in memory or a temporary folder), the balance and price readings, the clips, and the sign-in. The production gateway does not run, but its real rules check every request and answer.
 
-Time runs fast: one real second is about one minute.
+While a build is being made, time runs fast: one real second is about one minute. Otherwise it runs normally, so a quote lasts its usual ten minutes.
+
+When a video is ready, **Redo some shots** makes only the shots you choose again and reuses the rest.
 
 **It cannot touch production.** It refuses to start when any Azure identity, storage, ledger or Fal setting is present. It blocks every connection that is not to this computer, and listens on this computer only. Its sign-in tokens use a new random key each time, which the real ledger does not trust. No deployed image contains this folder or `backend/tests`.
 

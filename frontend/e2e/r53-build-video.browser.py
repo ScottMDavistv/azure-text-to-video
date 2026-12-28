@@ -84,8 +84,34 @@ def main():
             picture(fresh, "3-ready-to-play")
             assert fresh.approvals == [] and fresh.problems == []
             assert fresh.get_by_label("Quote ID").count() == 0
+
+            # redo one shot of three: only that one is quoted, sent and billed; the rest is reused
+            fresh.get_by_role("button", name="Redo some shots…").click()
+            fresh.get_by_label("Redo shot 2 (10 seconds)").check()
+            fresh.get_by_label("New prompt for shot 2").fill("A yellow kite")
+            expect(fresh.get_by_label("Silent video")).to_be_checked()
+            picture(fresh, "4-choose-shots-to-redo")
+            fresh.get_by_role("button", name="Get exact quote").click()
+            expect(fresh.get_by_label("Build approval")).to_contain_text("Most this video can cost: $1.00", timeout=30000)
+            expect(fresh.get_by_label("Server estimate")).to_contain_text("You pay only for the 1 new shot.")
+            build = fresh.get_by_role("button", name="Build Video")
+            expect(build).to_be_enabled(timeout=30000)
+            picture(fresh, "5-redo-ready-to-build")
+            build.click()
+            status = fresh.get_by_label("Selected build")
+            expect(status).to_contain_text("2 reused from an earlier video", timeout=20000)
+            expect(fresh.get_by_role("button", name="Play or download")).to_be_visible(timeout=120000)
+            expect(status).to_contain_text("Charged by Fal$0.50", timeout=60000)
+            fresh.get_by_role("button", name="Play or download").click()
+            fresh.wait_for_function("document.querySelector('video')?.readyState >= 1")
+            assert abs(fresh.evaluate("document.querySelector('video').duration") - 30) < 0.5
+            assert len(fresh.approvals) == 1 and fresh.problems == []
+            expect(fresh.get_by_text("All builds (2)")).to_be_visible()                 # the first video is still there
+            assert fresh.evaluate("document.documentElement.scrollWidth <= innerWidth")
+            picture(fresh, "6-redo-ready-to-play")
             browser.close()
-        print("ok: one Build Video, closed browser, fresh session played 30 s, charged $1.50, held $0.00")
+        print("ok: one Build Video, closed browser, fresh session played 30 s, charged $1.50, held $0.00; "
+              "then one shot of three redone for $0.50, the others reused")
     finally:
         demo.terminate()
         demo.wait(10)

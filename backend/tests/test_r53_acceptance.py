@@ -195,13 +195,50 @@ def test_c_a_lost_answer_that_did_not_commit_is_unknown_until_the_ledger_can_say
     assert (doc["builds"][0]["quote_id"], doc["builds"][0]["phase"]) == (q["quote_id"], "unconfirmed")
     assert doc["readiness"]["reasons"] == ["build_unconfirmed"] and s.money() == (0, 0)
     q2 = s.quote()
-    got = s.build(q2, s.preview(q2).json(), fresh)                     # a second Build cannot start meanwhile
+    got = s.preview(q2, fresh)                                         # a second Build is not even offered meanwhile
     assert got.status_code == 422 and got.json()["detail"]["code"] == "build_unconfirmed" and s.money() == (0, 0)
     s.minutes(16)                                                      # nobody looks: the settlement job decides
     assert listed(s, fresh)["builds"][0]["phase"] == "not_approved" and s.w.ledger._get("approval:" + q["quote_id"])["tombstone"]
     assert seen(s, q["quote_id"], fresh)["phase"] == "not_approved"
     assert s.build(q, hold).status_code in (409, 422) and s.money() == (0, 0)      # the old quote is dead
     next_build_can_start(s)
+
+
+def test_c_a_build_delayed_before_it_arrives_is_known_to_a_fresh_browser_and_closed_before_another(make):
+    """ChatGPT round 2 H2: browser A selects Build, its request is delayed on the way, and A closes."""
+    s = make()
+    s.collector()
+    a = s.quote()
+    a_hold = s.preview(a).json()                                       # Build was offered, so it is on record
+    fresh = s.new_session()                                            # browser B has stored nothing
+    doc = listed(s, fresh)
+    assert [(b["quote_id"], b["phase"]) for b in doc["builds"]] == [(a["quote_id"], "prepared")]
+    b = s.quote(fresh)
+    unregistered = s.build(b, a_hold, fresh)                           # B cannot build around the record
+    assert unregistered.status_code == 422 and unregistered.json()["detail"]["code"] == "build_not_prepared"
+    b_hold = s.preview(b, fresh).json()                                # B's price: A's quote is closed first, for good
+    assert seen(s, a["quote_id"], fresh)["phase"] == "not_approved"
+    late = s.build(a, a_hold)                                          # A's request arrives now
+    assert late.status_code == 409 and late.json()["detail"]["code"] == "approval_exists" and s.money() == (0, 0)
+    assert s.build(b, b_hold, fresh).json()["state"] == "approved"
+    assert s.build(a, a_hold).status_code == 409                       # and again, during B's build
+    assert until(s, b["quote_id"], ("ready",), 60)["phase"] == "ready" and s.fal.posts == 2
+    assert [x["quote_id"] for x in listed(s, fresh)["builds"]] == [b["quote_id"]]
+
+
+def test_c_a_delayed_build_that_arrives_first_is_the_one_that_runs(make):
+    s = make()
+    s.collector()
+    a = s.quote()
+    a_hold = s.preview(a).json()
+    fresh = s.new_session()
+    b = s.quote(fresh)
+    assert s.build(a, a_hold).json()["state"] == "approved"            # it arrives before B asks for a price
+    got = s.build(b, a_hold, fresh)
+    assert got.status_code in (409, 422) and seen(s, a["quote_id"], fresh)["phase"] == "rendering"
+    held = s.money()[1]
+    s.preview(b, fresh)
+    assert s.money()[1] == held and until(s, a["quote_id"], ("ready",), 60)["phase"] == "ready" and s.fal.posts == 2
 
 
 # ================================================================== D. ledger contention
@@ -408,11 +445,10 @@ def test_f_a_price_rise_before_build_needs_a_new_look_and_after_it_stops_the_pla
     s.collector()
     got = s.build(q, hold)
     assert got.status_code == 409 and got.json()["detail"]["code"] == "confirm_mismatch" and s.money() == (0, 0)
-    higher = s.preview(q).json()
-    assert int(higher["values"]["maxChargeNano"]) > int(hold["values"]["maxChargeNano"])
-    assert s.build(q, higher).status_code in (409, 422)                # the refused quote is closed for good
+    assert s.preview(q).status_code == 409                             # the refused quote is closed for good
     q = s.quote()
     higher = s.preview(q).json()
+    assert int(higher["values"]["maxChargeNano"]) > int(hold["values"]["maxChargeNano"])
     assert s.build(q, higher).json()["state"] == "approved"            # the owner saw the new maximum
     s.minutes(5)
     s.price = "0.20"

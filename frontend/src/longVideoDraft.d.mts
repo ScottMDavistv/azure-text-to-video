@@ -9,7 +9,12 @@ export type DraftPreview = {
   duration_s: number; estimated_cents: number; expires: number; currency: 'USD'
   shots: { position: number; duration_s: number; estimated_cents: number }[]
 }
-export type BoundQuote = DraftPreview & { id: string; digest: string; model_id: FalQuoteModel }
+export type FilmPlace = { seconds: number; shot: number | null }
+export type BoundQuote = DraftPreview & { id: string; digest: string; model_id: FalQuoteModel
+  base?: string; silent?: boolean; film?: FilmPlace[] }
+export type RedoRequest = { replacements: { position: number; prompt: string }[]; silent: boolean; shared_brief?: string }
+export function makeRedoRequest(film: readonly FilmPlace[], prompts: ReadonlyMap<number, string>, silent: boolean, sharedBrief?: string): RedoRequest
+export function readRedoQuote(value: unknown, projectId: string, baseId: string, film: readonly FilmPlace[], body: RedoRequest, now?: number): BoundQuote
 export function makePreviewPlan(sharedBrief: string, shots: readonly DraftShot[], model?: FalQuoteModel): DraftPlan
 export function readBoundQuote(value: unknown, projectId: string, plan: DraftPlan, now?: number): BoundQuote
 export function readQuoteReservation(value: unknown, projectId: string, quote: BoundQuote): void

@@ -1,7 +1,7 @@
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
 import { makePreviewPlan, readBoundQuote, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
-  readQuoteCancellation, readQuoteReservation } from './longVideoDraft.mjs'
+  readQuoteCancellation, readQuoteReservation, readRedoQuote } from './longVideoDraft.mjs'
 
 // Entra-backed video API client. No token persistence or service credentials.
 // Caller must acquire a fresh delegated token for each request.
@@ -515,6 +515,16 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         method: 'POST', body, signal, interactive: false,
       })
       return readBoundQuote(data, id, body)
+    },
+    // Release 5.3: a new quote that redoes chosen shots of a finished video. Nothing is approved or spent.
+    async longVideoRedo(projectId, baseId, film, body, signal) {
+      if (!r184Ledger) throw new Error('The capacity ledger is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      const base = validateProjectId(baseId)
+      const data = await request('/projects/' + id + '/long-video/quotes/' + base + '/redo', {
+        method: 'POST', body, signal, interactive: false,
+      })
+      return readRedoQuote(data, id, base, film, body)
     },
     // R184: the ledger's preview of exactly what an approval would hold, for the owner to read.
     async longVideoLedgerPreview(projectId, quote, signal) {

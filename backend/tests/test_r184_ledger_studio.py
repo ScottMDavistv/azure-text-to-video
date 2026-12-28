@@ -30,6 +30,11 @@ class Quote:
     model_endpoint: str = ENDPOINT
     owner_id: str = "owner-1"
 
+    @property
+    def film_slots(self):
+        from long_video_plan import FilmSlot
+        return tuple(FilmSlot(s.duration_s, shot=i) for i, s in enumerate(self.shots, 1))
+
 
 class Rows:
     def __init__(self):
@@ -91,7 +96,8 @@ def quote(w, qid="9f1c2d3e-0000-4000-8000-000000000001", n=2, prompt="a red kite
 def test_preview_then_approve_binds_quote_payloads_endpoint_and_stages_rows(w):
     q, api, table = quote(w), Api(w), Rows()
     pv = st.preview(api, q, w.clock())
-    assert set(pv) == {"objects", "values", "confirm", "cutoff"} and api.calls == []      # a read, nothing committed
+    assert set(pv) == {"objects", "values", "confirm", "cutoff"} and api.calls == ["prepare_build"]
+    assert w.acct()["exposureNano"] == "0" and w.ledger._get("approval:" + q.quote_id) is None    # nothing is held
     out = st.approve(PayloadRows(table, clock=w.clock), api, q, cutoff=pv["cutoff"], confirm=pv["confirm"],
                      owner_token="tok")
     assert out == {"state": "approved", "approval_id": q.quote_id}

@@ -79,6 +79,8 @@ class Demo:
         if (method, path) == ("POST", "/projects/demo-owner-token"):
             with self.lock:
                 return reply({"token": self.studio.owner_token()})
+        if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
+            return reply({"now": self.studio.clock().isoformat()})
         if path.startswith("/projects/") and "/long-video/" not in path:          # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
@@ -111,10 +113,22 @@ class Demo:
             doc = gateway._long_video_receipt(spec, doc, sent, ledger=True)
         return json.dumps(doc).encode()
 
+    def busy(self):
+        """A build is being made, joined or settled: only then does time run fast."""
+        rows = self.studio.w.table.rows
+        plans = {k[1]: v["state"] for k, v in rows.items() if k[1].startswith("approval:")}
+        finals = {k[1].split(":")[1] for k in rows if k[1].startswith("final:")}
+        return self.studio.money()[1] > 0 or any(
+            state == "active" or (state == "complete" and key.split(":")[1] not in finals) for key, state in plans.items())
+
     def run_jobs(self):
+        idle = 0.0
         while not self.stopping.wait(self.minute):
             with self.lock:
-                self.studio.minutes(1)
+                idle += self.minute
+                if self.busy() or idle >= 60:                     # otherwise a real minute takes a minute
+                    idle = 0.0
+                    self.studio.minutes(1)
 
     def close(self):
         self.stopping.set()

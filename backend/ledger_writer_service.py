@@ -396,6 +396,8 @@ COMMANDS = {
     "start_final_try": ((ROLE_ADOPT_LONG,), False, {"approval_id": S}, {}, False),
     "open_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
                                         "quote_expires_at": S}, {}, False),
+    "prepare_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
+                                           "quote_expires_at": S}, {}, False),
     "decline_build": ((ROLE_API, ROLE_SETTLE), False, {"approval_id": S}, {}, False),
     "pending_recovery_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "close_stalled": ((ROLE_SETTLE,), False, {"approval_id": S}, {}, False),
