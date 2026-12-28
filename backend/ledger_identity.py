@@ -157,13 +157,22 @@ class TokenSource:
             return self._token
 
 
-def connect(env=None, *, credential=None, transport=None):
+CONNECT_WAITS_SECONDS = (1, 2, 4, 8, 15, 20)      # 5.3: a writer that is starting up; /healthz only, never a command
+
+
+def connect(env=None, *, credential=None, transport=None, sleep=None):
     """A ready LedgerClient for this program, or LedgerConfigError. Never returns a client whose
     writer did not report the client's PROTOCOL_VERSION and the expected inventory digest."""
     settings = LedgerSettings(env)
     tokens = TokenSource(credential or managed_identity_credential(settings.client_id, env), settings.audience)
     client = LedgerClient(settings.writer_url, account=settings.account, environment=settings.environment,
                           token=tokens, transport=transport, inventory_digest=settings.inventory_digest)
-    if not client.check_health():
+    healthy = client.check_health()
+    for wait in CONNECT_WAITS_SECONDS:
+        if healthy or not client.starting:
+            break
+        (sleep or time.sleep)(wait)
+        healthy = client.check_health()
+    if not healthy:
         raise LedgerConfigError("the ledger writer is not the expected protocol and inventory")
     return client

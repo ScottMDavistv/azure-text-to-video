@@ -17,6 +17,7 @@ MAX_CONFLICT_RETRIES = 5
 MAX_CHUNKS_PER_REQUEST = 50
 RELEASE_WAIT_SECONDS = 45         # v5.2.4: one collector tick takes about 10-15 s; the job's own limit is far above this
 RELEASE_RETRY_SECONDS = 4
+STEP_RETRY_SECONDS = (0.2, 0.5, 1.0, 2.0)
 
 
 class SettlementHalt(Exception):
@@ -93,6 +94,32 @@ def settlement_tick(call, *, v3=False, plan_closed=None):
     return out
 
 
+def _step(call, name, body, sleep):
+    """5.3: one idempotent settlement step. Repeated only when nothing was written (a concurrent ledger
+    write, or storage refused it); any other answer goes back as it is and the next tick rediscovers."""
+    for wait in STEP_RETRY_SECONDS:
+        status, payload = call(name, body)
+        if not (status == 409 or (status == 503 and payload.get("code") == "storage_unavailable")):
+            return status, payload
+        sleep(wait)
+    return call(name, body)
+
+
+def _recover(call, out, sleep, kinds):
+    """5.3: rediscovered from durable rows every time; the writer rechecks each one in its own transaction."""
+    work = _call(call, "pending_recovery_work", {})
+    for kind, name, arg in (("adopt", "adopt_proven_request", "attempt_key"),
+                            ("absent", "settle_never_arrived", "attempt_key"),
+                            ("close", "close_stalled", "approval_id"), ("sweep", "sweep", "item_key")):
+        if kind not in kinds:
+            continue
+        for key in work[kind]:
+            status, payload = _step(call, name, {arg: key}, sleep)
+            result = payload.get("result")
+            out.setdefault(kind, {})[key] = (result.get("reason") or "done") if status == 200 else payload.get("code")
+    return any(work[k] for k in kinds)
+
+
 def _release_fence(call, plan_closed, sleep, clock):
     """Ask the writer to release the fence. While a collector run is between its claim and its tick row the
     writer refuses (correctly), and a job that asks once can lose that race for hours (live 12-27). So when
@@ -118,18 +145,25 @@ def _release_fence(call, plan_closed, sleep, clock):
 def v3_tick(call, *, plan_closed=None, sleep=time.sleep, clock=time.monotonic):
     """Protocol v3 (long video): record provider-terminal evidence the collector has published,
     finalize ready items, then try to release the long-video fence. A refusal is never a receipt:
-    each step is rediscovered from durable rows by the next tick."""
-    out = {"terminal": {}, "finalized": {}, "fence": None}
+    each step is rediscovered from durable rows by the next tick.
+
+    5.3: also adopt proven lost replies, settle sends proven never received, close plans that can send
+    nothing more, and release the holds of their unsent shots, all before the fence is asked for."""
+    out = {"terminal": {}, "finalized": {}, "recovery": {}, "fence": None}
     work = _call(call, "pending_terminal_work", {})
     for w in work["terminal"]:
-        status, payload = call("record_provider_terminal", {"attempt_key": w["attemptKey"],
-                                                            "request_id": w["requestId"],
-                                                            "status": w["status"], "evidence_key": w["evidenceKey"]})
+        status, payload = _step(call, "record_provider_terminal", {
+            "attempt_key": w["attemptKey"], "request_id": w["requestId"], "status": w["status"],
+            "evidence_key": w["evidenceKey"]}, sleep)
         out["terminal"][w["attemptKey"]] = "recorded" if status == 200 else payload.get("code")
-    if out["terminal"]:
+    adopted = _recover(call, out["recovery"], sleep, ("adopt",))
+    if out["terminal"] or adopted:
         work = _call(call, "pending_terminal_work", {})       # finality is rediscovered after recording
     for item_key in work["finalize"]:
-        status, payload = call("finalize_item", {"item_key": item_key})
+        status, payload = _step(call, "finalize_item", {"item_key": item_key}, sleep)
         out["finalized"][item_key] = payload["result"]["state"] if status == 200 else payload.get("code")
+    if _recover(call, out["recovery"], sleep, ("absent", "close")):
+        _recover(call, out["recovery"], sleep, ("close",))       # a plan whose lost send was just settled
+    _recover(call, out["recovery"], sleep, ("sweep",))
     out["fence"] = _release_fence(call, plan_closed, sleep, clock)
     return out

@@ -394,6 +394,9 @@ def _owned_tick(env, connect, source, claim, PreflightTimeout, _bounded):
     except Exception:
         return 2, {"halted": "collector state unavailable", "epoch_rolled": rolled}
     report = {"rows": len(rows), "recorded": recorded, "epoch_rolled": rolled}
+    attested = attest_open_check(client, source, claim.state["nextGen"] - 1)
+    if attested is not None:
+        report["attest"] = attested
     scope_fields = {"account_fp": env.get("LEDGER_ACCOUNT_FP"), "environment": env.get("LEDGER_ENVIRONMENT")}
     # A clean publish receipt establishes delivery, not validity of the provider reads.
     # Do not inspect/emit provider identifiers or row values beyond the fixed fields.
@@ -449,6 +452,25 @@ def collector_attest_main(client, reader, *, account, challenge_id, obs_gen):
     if o.kind != COMMITTED:
         return "refused:" + str(o.code or o.kind)
     return "attested" if got["effective"] is not None else "attested_key_not_found"
+
+
+def attest_open_check(client, source, obs_gen):
+    """5.3: after a complete tick, the key-policy half of an activation check an administrator opened in
+    Studio, once the render lane has attested. None when there is nothing to attest. A failure is reported
+    and never fails the tick: the evidence was already published."""
+    from ledger_client import COMMITTED
+    reader, account = getattr(source, "reader", None), getattr(source, "account", None)
+    if reader is None or account is None or obs_gen < 1:
+        return None
+    try:
+        got = client.read("open_challenge")
+        if got.kind != COMMITTED or got.result is None or not got.result["renderAttested"] \
+                or got.result["policyAttested"]:
+            return None
+        return collector_attest_main(client, reader, account=account, challenge_id=got.result["challengeId"],
+                                     obs_gen=obs_gen)
+    except Exception:
+        return "attest_error"
 
 
 COLLECTOR_SETTINGS = ("LEDGER_COLLECTOR_STORAGE_ACCOUNT", "LEDGER_COLLECTOR_STATE_TABLE", "LEDGER_ACCOUNT_FP",

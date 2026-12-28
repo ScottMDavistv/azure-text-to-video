@@ -52,6 +52,7 @@ STOPPING_CODES = frozenset({"stopped"})           # create_intent refused
 STOPPING_DECLINES = frozenset({"dispatch_stopped"})  # mark_sending declined (Stop raced the intent)
 MAX_PENDING_ITEMS = 200                  # one run looks at no more than this many shots (ledger pages)
 PREFLIGHT_MAX_SECONDS = 30               # one payload or vault read, at most (and never past the lease budget)
+SHOT_TRIES = 3                           # 5.3: only after an attempt proven aborted unsent
 RELEASE_TRIES = 4
 RELEASE_BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 
@@ -242,6 +243,21 @@ def attest_render_main(client, lane, challenge_id, read_fal_key, env):
     return "attested" if o.kind == COMMITTED else "refused:" + str(o.code or o.kind)
 
 
+def attest_open_check(client, lane, read_fal_key, env):
+    """5.3: the activation check an administrator opened in Studio, found in the ledger instead of being
+    handed over by script. None when there is nothing to attest. It never sends, and it never stops the run:
+    the ledger alone decides whether the lane may send."""
+    if lane != "long-video":
+        return None
+    try:
+        got = client.read("open_challenge")
+        if got.kind != COMMITTED or got.result is None or got.result["renderAttested"]:
+            return None
+        return attest_render_main(client, lane, got.result["challengeId"], read_fal_key, env)
+    except Exception:
+        return "attest_error"
+
+
 def _lease_left(clock, started):
     return LANE_LEASE_SECONDS - LEASE_STOP_MARGIN_SECONDS - (clock() - started)
 
@@ -302,8 +318,13 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, 
                 break
             binding = lane_binding(key, binding_env) if binding_env is not None else None
             try:
-                r = run_shot(client, item_key=item_key, execution_id=execution_id, payload=payload,
-                             fal_key=lambda: key, post=post, clock=clock, binding=binding)
+                for _ in range(SHOT_TRIES):
+                    r = run_shot(client, item_key=item_key, execution_id=execution_id, payload=payload,
+                                 fal_key=lambda: key, post=post, clock=clock, binding=binding, sleep=sleep)
+                    # another attempt only when the ledger itself says this one is aborted and unsent
+                    if not (r.outcome == "abandoned" and r.detail == "aborted_unsent") \
+                            or _lease_left(clock, started) <= 0:
+                        break
             finally:
                 key = None
             report["shots"].append({"item": item_key, "outcome": r.outcome, "recorded": r.recorded,
@@ -353,8 +374,11 @@ def main(argv=None, *, env=None, connect=None, source=None, read_fal_key=None, p
         return 0 if result == "attested" else 2
     if source is None:
         source = _production_source(env, lane)
+    attested = attest_open_check(client, lane, read_fal_key, env)
     report = run_lane(client, lane, source, read_fal_key=read_fal_key, post=post or fal_post_transport(),
                       binding_env=env)
+    if attested is not None:
+        report["attest"] = attested
     report["counts"] = summary_counts(report)
     out.write(json.dumps(report, sort_keys=True) + "\n")
     return 0

@@ -15,14 +15,29 @@ row, so a crash at any point is resumed from the receipts alone. Nothing here ca
 or resend a request.
 """
 
+import time
 from dataclasses import dataclass
 from hashlib import sha256
 
-from fal_capacity_ledger import archive_path, canonical_locators
-from ledger_client import COMMITTED, REFUSED
+from fal_capacity_ledger import archive_path, canonical_locators, final_path
+from ledger_client import COMMITTED, REFUSED, RETRY
 
 WAITING, RUNNING, ARCHIVED, HELD = "waiting_for_send", "running", "archived", "held"
 _CHUNK = 2 * 1024 * 1024
+
+
+RECEIPT_RETRY_SECONDS = (0.3, 0.7, 1.5, 3.0)
+
+
+def _receipt(client, name, args, sleep=time.sleep):
+    """5.3: a receipt command, repeated only when the ledger proved nothing was written."""
+    o = client.command(name, args)
+    for wait in RECEIPT_RETRY_SECONDS:
+        if o.kind != RETRY:
+            break
+        sleep(wait)
+        o = client.command(name, args)
+    return o
 
 
 class AdopterHeld(Exception):
@@ -151,7 +166,7 @@ def adopt_shot(client, fal, container, shot, *, validate):
         # the clip, so a corrected check adopts it later without another render
         return HELD, "adopter_unverified" + (": " + str(exc)[:80] if type(exc) is ClipMediaRejected else "")
     args = {"bind_id": bind["bindId"], "blob_key": key, "blob_etag": etag, "size_bytes": size, "sha256": digest}
-    o = client.command("record_archive", args)
+    o = _receipt(client, "record_archive", args)
     if o.kind == COMMITTED:
         return ARCHIVED, "recorded"
     again = client.read("archive", {"item_key": shot.item_key})          # a lost acknowledgement
@@ -233,7 +248,33 @@ def stage_archived(client, container, quote, project, workdir):
     return tuple(staged)
 
 
-def assemble_complete(client, container, quote, project, *, max_input_bytes=400 * 1024 * 1024,
+MIN_INPUT_CAP = 400 * 1024 * 1024
+
+
+def input_cap(quote):
+    """5.3: room for every archived clip at the download limit each one already passed."""
+    return max(MIN_INPUT_CAP, len(quote.shots) * MAX_CLIP_BYTES)
+
+
+def publish_final(client, container, quote, project, *, assemble):
+    """5.3: join the finished plan and record its receipt in the ledger, once. Restart-safe: the video is
+    write-once and re-verified from its stored bytes, and the receipt is write-once too. Returns the receipt."""
+    have = client.read("final", {"approval_id": quote.quote_id})
+    if have.kind == COMMITTED:
+        return {k: have.result[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}
+    _need(have.kind == REFUSED and have.code == "not_found", "final_read_" + have.kind)
+    final = assemble(client, container, quote, project)
+    o = _receipt(client, "record_final", {"approval_id": quote.quote_id, "blob_key": final["blobKey"],
+                                          "blob_etag": final["blobEtag"], "size_bytes": final["sizeBytes"],
+                                          "sha256": final["sha256"]})
+    if o.kind != COMMITTED:                                   # a lost answer: only the ledger's own row decides
+        again = client.read("final", {"approval_id": quote.quote_id})
+        _need(again.kind == COMMITTED and all(again.result[k] == final[k] for k in final),
+              "final_receipt_" + (o.code or o.kind))
+    return final
+
+
+def assemble_complete(client, container, quote, project, *, max_input_bytes=None,
                       max_output_bytes=400 * 1024 * 1024, timeout_s=900):
     """Assemble a complete approval from its archive receipts and store final.mp4 write-once.
     Returns {"blobKey", "sizeBytes", "sha256"}: the assembly receipt."""
@@ -241,7 +282,8 @@ def assemble_complete(client, container, quote, project, *, max_input_bytes=400 
     from azure.core.exceptions import ResourceExistsError
     from azure.storage.blob import ContentSettings
     from long_video_assembly import assemble
-    key = f"long-videos/{project}/{quote.quote_id}/final.mp4"
+    key = final_path(project, quote.quote_id)
+    max_input_bytes = input_cap(quote) if max_input_bytes is None else max_input_bytes
     with tempfile.TemporaryDirectory(prefix="r184-assembly-") as work:
         staged = stage_archived(client, container, quote, project, work)
         with assemble(quote, staged, max_input_bytes=max_input_bytes, max_output_bytes=max_output_bytes,

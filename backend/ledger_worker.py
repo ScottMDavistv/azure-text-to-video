@@ -53,6 +53,11 @@ TAG_PATTERN = re.compile(r"^vr-op=[0-9a-f]{24}$")
 MAX_REPORT_TRIES = 5
 
 SENT, NOT_SENT, SEND_UNKNOWN = "sent", "not_sent", "unknown"
+# 5.3: RETRY is the client's definitive "nothing was committed" (a concurrent ledger write won, or storage
+# refused the write). Only that outcome is repeated, a bounded number of times.
+INTENT_RETRY_SECONDS = (0.3, 0.7, 1.5, 3.0, 5.0)
+MARK_RETRY_SECONDS = (0.2, 0.4, 0.8, 1.6)
+MARK_RETRY_BUDGET_SECONDS = 6.0          # of the send window, from its fixed start; the POST needs the rest
 
 
 def canonical_endpoint(endpoint):
@@ -571,10 +576,20 @@ def _recover(client, item_key, execution_id):
     return ShotResult("recovery_pending", detail=action)
 
 
-def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=time.monotonic, binding=None):
+def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=time.monotonic, binding=None,
+             sleep=time.sleep):
     """One logical shot end to end. Never sends twice; every path ends in a ledger report, an
-    explicit recovery result, or a refusal that committed nothing."""
+    explicit recovery result, or a refusal that committed nothing.
+
+    5.3: create_intent and mark_sending are repeated only on RETRY (nothing committed), with the same
+    command ID and inside the send window fixed by the first mark_sending. An unknown outcome is never
+    repeated: it goes to the recovery view, as before."""
     intent = client.command("create_intent", {"item_key": item_key}, execution_id=execution_id)
+    for wait in INTENT_RETRY_SECONDS:
+        if intent.kind != RETRY:
+            break
+        sleep(wait)
+        intent = client.command("create_intent", {"item_key": item_key}, execution_id=execution_id)
     if intent.kind in (UNKNOWN,) or (intent.kind == REFUSED and intent.code == "attempt_open"):
         return _recover(client, item_key, execution_id)
     if intent.kind != COMMITTED:
@@ -586,6 +601,11 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
     if binding is not None:                         # v3 §10.3: the credential this send will use
         mark_args.update(binding)
     mark = client.command("mark_sending", mark_args, execution_id=execution_id)
+    for wait in MARK_RETRY_SECONDS:
+        if mark.kind != RETRY or clock() + wait - started_at > MARK_RETRY_BUDGET_SECONDS:
+            break
+        sleep(wait)
+        mark = client.command("mark_sending", mark_args, execution_id=execution_id)
     if mark.kind != COMMITTED:
         return _recover(client, item_key, execution_id)
     if "authorization" not in mark.result:

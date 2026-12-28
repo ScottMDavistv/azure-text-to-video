@@ -435,7 +435,8 @@ def test_settlement_job_runs_one_tick(svc):
         return ledger_identity.connect(env, credential=RoleCredential(ROLE_SETTLE), transport=asgi_transport(client))
     assert ledger_jobs_main.settlement_main(env=_env(w, digest), connect=connect, out=out) == 0
     assert json.loads(out.getvalue())["report"] == {"expired": {}, "releases": {},
-                                                    "v3": {"terminal": {}, "finalized": {}, "fence": {"released": False}}}
+                                                    "v3": {"terminal": {}, "finalized": {}, "recovery": {},
+                                                           "fence": {"released": False}}}
 
 
 def test_settlement_job_halts_with_exit_2(svc):

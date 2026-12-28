@@ -8,10 +8,10 @@ Each scheduled run:
   3. advances each shot in order with ledger_adopter.adopt_shot (bind -> Fal status/result with the
      adopter's read-only key -> media check -> write-once archive with stored-byte re-hash ->
      record_archive), stopping at the first shot that is not archived yet;
-  4. when every shot is archived and the approval is complete, assembles final.mp4 from the archive
-     receipts (ETag-pinned, hashed) and stores it write-once with its verified ETag.
-`assemble <approval_id>` runs step 4 alone (an owner-started manual execution, after the fence has
-been released). Output: one JSON line. Exit 0 = the run finished (whatever it advanced); 2 = held
+  4. 5.3: for every complete approval without a final receipt - whether or not it still holds the
+     fence - assembles final.mp4 from the archive receipts (ETag-pinned, hashed), stores it write-once
+     and records its verified receipt in the ledger (record_final), where the API reads it.
+`assemble <approval_id>` runs step 4 for one approval (an owner-started manual execution). Output: one JSON line. Exit 0 = the run finished (whatever it advanced); 2 = held
 or halted (nothing unsafe happened); 3/4/5 = settings or writer refused before any work.
 """
 import json
@@ -51,7 +51,44 @@ def adopt_approval(client, fal, container, quote, *, validate):
     return {"approval": quote.quote_id, "approvalState": a.result.get("state"), "shots": shots, "allArchived": done}
 
 
+def publish_pending(client, container, load, *, assemble):
+    """5.3: every complete plan still without a final receipt, oldest first. One that is held never keeps
+    the others from being published. Returns (finals by approval, holds by approval)."""
+    from ledger_client import COMMITTED
+    work = client.read("pending_finals")
+    if work.kind != COMMITTED:
+        return {}, {"*": "pending_finals_unread"}
+    finals, held = {}, {}
+    for approval_id in work.result["approvals"]:
+        try:
+            quote = load(approval_id)
+            finals[approval_id] = la.publish_final(client, container, quote, quote.project_id, assemble=assemble)
+        except la.AdopterHeld as exc:
+            held[approval_id] = str(exc)
+        except Exception as exc:                              # its fixed reason only, never content
+            reason = str(exc) if type(exc).__name__ == "AssemblyHeld" else type(exc).__name__
+            held[approval_id] = "assembly_failed: " + reason[:80]
+    return finals, held
+
+
 def tick(client, fal, container, load, *, validate, assemble=la.assemble_complete):
+    """Advance the fenced plan's clips, then publish whatever is complete. A problem with one plan's clips
+    never keeps another plan's finished video from being published."""
+    code, report = _tick_clips(client, fal, container, load, validate=validate)
+    finals, held = publish_pending(client, container, load, assemble=assemble)
+    if finals:
+        report.pop("idle", None)
+        report["finals"] = finals
+        if report.get("approval") in finals:
+            report["final"] = finals[report["approval"]]
+    if held:
+        report.pop("idle", None)
+        report["finalHeld"] = held
+        code = code or 2
+    return code, report
+
+
+def _tick_clips(client, fal, container, load, *, validate):
     from ledger_client import COMMITTED
     f = client.read("fence")
     if f.kind != COMMITTED:
@@ -60,23 +97,14 @@ def tick(client, fal, container, load, *, validate, assemble=la.assemble_complet
         return 0, {"idle": True}
     quote = load(f.result["approvalId"])
     report = adopt_approval(client, fal, container, quote, validate=validate)
-    if "held" in report:
-        return 2, report
-    if report["allArchived"]:
-        a = client.read("approval", {"key": "approval:" + quote.quote_id})
-        if a.kind == COMMITTED and a.result.get("state") == "complete":
-            try:
-                report["final"] = assemble(client, container, quote, quote.project_id)
-            except la.AdopterHeld as exc:
-                report["finalHeld"] = str(exc)
-                return 2, report
-    return 0, report
+    return (2 if "held" in report else 0), report
 
 
 def assemble_only(client, container, load, approval_id, *, assemble=la.assemble_complete):
     quote = load(approval_id)
     try:
-        return 0, {"approval": approval_id, "final": assemble(client, container, quote, quote.project_id)}
+        return 0, {"approval": approval_id, "final": la.publish_final(client, container, quote, quote.project_id,
+                                                                    assemble=assemble)}
     except la.AdopterHeld as exc:
         return 2, {"approval": approval_id, "finalHeld": str(exc)}
 
