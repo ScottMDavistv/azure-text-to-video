@@ -29,6 +29,9 @@ One owner action, **Build Video**, starts a video. The scheduled jobs do the res
 |---|---|---|
 | A reused clip could change after the quote and before Build, so new shots were paid for a video that could not be joined; a redo of a redo read the current receipt, not the approved pin | One check (`_saved_clip`) for receipt, pin, path, ETag and size, used at the quote and again by `check_reused` right before every approve that is sent, retries included. It also needs each source plan complete and in this project. A failure closes the quote for good, with no hold and no send. Inherited clips are checked against the pins already approved. The full-byte checks at joining stay | `test_a_clip_that_changes_after_the_quote_*` (missing, replaced, receipt, source plan); `test_a_clip_that_changes_while_the_approval_is_being_retried_*`; `test_a_redo_of_a_redo_never_adopts_*`; `test_storage_that_cannot_be_read_*`; `test_an_approved_redo_stays_approved_*` |
 
+### Hosted CI time limit
+On `452ee12` the hosted backend job was stopped by its 25-minute limit at 78% with no failure; the 5.3 tests add about 5 minutes to a suite that already took 17 to 20. `backend-tests.yml` now allows 40 minutes. No step, test, permission or trigger changed.
+
 ### Redo chosen shots
 - **Request:** the owner sends shot positions, new prompts, "silent" and optionally a new shared brief. Never clip names, receipts or prices.
 - **Quote** (`_redo`, `redo_film`): the API proves the owner, reads the finished plan and pins every reused clip from its archive receipt: plan, position, bind ID, ETag, size and SHA-256. Each reused clip must still be stored under that ETag and size, or there is no quote, and this is checked again right before the approval. All of it is in the plan digest, and so in the quote digest the owner approves.
