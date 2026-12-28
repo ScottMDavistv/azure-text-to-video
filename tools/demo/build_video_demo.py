@@ -1,0 +1,221 @@
+"""R91: the Build Video demo. Synthetic only; see README.md. Exit 0 ok, 1 the check failed, 2 refused to start."""
+import argparse
+import json
+import logging
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+
+
+class Refused(RuntimeError):
+    pass
+
+
+def only_this_computer(patch):
+    """Every outgoing connection in this process that is not to this computer is refused."""
+    real, real_ex = socket.socket.connect, socket.socket.connect_ex
+
+    def check(address):
+        host = address[0] if isinstance(address, tuple) else None
+        if host is not None and host not in LOOPBACK:
+            raise Refused("the demo may only connect to this computer")
+    patch.setattr(socket.socket, "connect", lambda self, a: (check(a), real(self, a))[1])
+    patch.setattr(socket.socket, "connect_ex", lambda self, a: (check(a), real_ex(self, a))[1])
+
+
+def world(folder, patch, shots, seconds):
+    sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend" / "tests"), str(ROOT / "gateway")]
+    os.chdir(ROOT / "backend")
+    import r53_synthetic as syn
+    syn.refuse_cloud_environment(os.environ)
+    import test_r184_ledger_writer_service as ws
+    import test_r184_protocol_v3 as v3
+    patch.setattr(v3, "Clock", ws.NowClock)               # start at the real time, so the page's clock agrees
+    return syn, syn.SyntheticStudio(folder, patch, shots=shots, seconds=seconds)
+
+
+class Demo:
+    """The synthetic world behind a small web server on this computer, with its jobs on a fast clock."""
+
+    def __init__(self, folder, patch, *, shots=12, seconds=10, minute=1.0):
+        self.syn, self.studio = world(folder, patch, shots, seconds)
+        self.lock, self.minute, self.stopping = threading.RLock(), minute, threading.Event()
+        self.studio.collector()
+        demo = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def _go(self):
+                body = self.rfile.read(int(self.headers.get("content-length") or 0))
+                status, headers, data = demo.answer(self.command, self.path, dict(self.headers), body)
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.send_header("content-length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            do_GET = do_POST = _go
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def answer(self, method, path, headers, body):
+        project = self.syn.PROJECT
+
+        def reply(doc, status=200):
+            return status, {"content-type": "application/json", "cache-control": "no-store"}, json.dumps(doc).encode()
+        bearer = {k.lower(): v for k, v in headers.items()}.get("authorization")
+        if (method, path) == ("POST", "/projects/demo-owner-token"):
+            with self.lock:
+                return reply({"token": self.studio.owner_token()})
+        if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
+            return reply({"now": self.studio.clock().isoformat()})
+        if path.startswith("/projects/") and "/long-video/" not in path:          # the rest of Studio, empty
+            if bearer != self.syn.OWNER_H["Authorization"]:
+                return reply({"detail": "sign in"}, 401)
+            if path == "/projects/studio-projects":
+                return reply({"projects": [{"id": project, "owner_id": self.studio.bearers[bearer], "name": "Demo project"}]})
+            if path.split("?")[0] == f"/projects/{project}/jobs":
+                return reply({"jobs": [], "next_after": None})
+            return reply({"detail": "not part of the demo"}, 403)
+        keep = {k: v for k, v in headers.items() if k.lower() in ("authorization", "content-type", "x-ledger-owner-token", "range")}
+        with self.lock:
+            got = self.studio.api.request(method, path, headers=keep, content=body or None)
+        out = {k: v for k, v in got.headers.items() if k.lower() in ("content-type", "cache-control", "content-range", "accept-ranges", "etag", "content-disposition")}
+        return got.status_code, out, self.relayed(method, path, body, got)
+
+    def relayed(self, method, path, body, got):
+        """The production gateway's own rules for each answer (its real functions): what Studio really receives."""
+        from studio_durable_gateway import app as gateway
+        if not 200 <= got.status_code < 300 or path.endswith("/export"):
+            return got.content
+        doc = got.json()
+        if method == "GET":
+            build = gateway.BUILD_ROUTE.pattern.fullmatch(path)
+            doc = (gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
+                   else gateway._build_list(doc, self.syn.PROJECT))
+        else:
+            spec = gateway._mutation(method, path, long_video=True, ledger=True)
+            sent = json.loads(body) if body else None
+            if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):
+                raise Refused("the production gateway would not relay this")
+            doc = gateway._long_video_receipt(spec, doc, sent, ledger=True)
+        return json.dumps(doc).encode()
+
+    def busy(self):
+        """A build is being made, joined or settled: only then does time run fast."""
+        rows = self.studio.w.table.rows
+        plans = {k[1]: v["state"] for k, v in rows.items() if k[1].startswith("approval:")}
+        finals = {k[1].split(":")[1] for k in rows if k[1].startswith("final:")}
+        return self.studio.money()[1] > 0 or any(
+            state == "active" or (state == "complete" and key.split(":")[1] not in finals) for key, state in plans.items())
+
+    def run_jobs(self):
+        idle = 0.0
+        while not self.stopping.wait(self.minute):
+            with self.lock:
+                idle += self.minute
+                if self.busy() or idle >= 60:                     # otherwise a real minute takes a minute
+                    idle = 0.0
+                    self.studio.minutes(1)
+
+    def close(self):
+        self.stopping.set()
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def check(folder, patch):
+    """One small build over the demo's own web server, then a summary."""
+    import urllib.request
+    demo = Demo(folder, patch, shots=3, seconds=5)
+    s, base = demo.studio, f"http://127.0.0.1:{demo.port}"
+
+    def call(method, path, doc=None, **headers):
+        req = urllib.request.Request(base + path, method=method, data=json.dumps(doc).encode() if doc is not None else None,
+                                     headers={**demo.syn.OWNER_H, "content-type": "application/json", **headers})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=60) as r:
+            return r.read()
+    try:
+        lv = f"/projects/{demo.syn.PROJECT}/long-video/"
+        q = json.loads(call("POST", lv + "quotes", {"model_id": "happywan-720p", "shared_brief": "", "concurrency": 1,
+                                                    "shots": [{"prompt": f"demo shot {i}", "duration_s": 5} for i in (1, 2, 3)]}))
+        one = lv + "quotes/" + q["quote_id"]
+        hold = json.loads(call("POST", one + "/ledger-preview"))
+        token = json.loads(call("POST", "/projects/demo-owner-token"))["token"]
+        call("POST", one + "/approve", {"quote_digest": q["quote_digest"], "confirm": hold["confirm"], "cutoff": hold["cutoff"]},
+             **{"X-Ledger-Owner-Token": token})
+        for _ in range(36):
+            s.minutes(5)
+            b = json.loads(call("GET", one + "/build"))
+            if b["phase"] != "rendering" and not b["settling"] and b["phase"] != "finishing":
+                break
+        video = call("GET", one + "/export") if b["phase"] == "ready" else b""
+        out = {"phase": b["phase"], "shots": [x["state"] for x in b["shots"]], "approvals": 1, "sent": s.fal.posts,
+               "chargedUsd": int(b["charged_nano"]) / 1e9, "heldUsd": int(b["held_nano"]) / 1e9, "videoBytes": len(video)}
+        print(json.dumps(out))
+        return 0 if b["phase"] == "ready" and out["heldUsd"] == 0 and b"ftyp" in video[:16] else 1
+    finally:
+        demo.close()
+
+
+def serve(folder, patch, shots):
+    def stop(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, stop)                    # leave nothing running behind
+    demo = Demo(folder, patch, shots=shots)
+    env = {"PATH": os.environ["PATH"], "HOME": folder, "DEMO_CACHE_DIR": str(Path(folder) / "vite")}
+    page = subprocess.Popen(["node", str(ROOT / "frontend/e2e/serve-demo-studio.mjs"), str(demo.port)], cwd=ROOT / "frontend",
+                            env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        port = page.stdout.readline().strip()
+        if not port.isdigit():
+            print("The Studio page did not start. Run `npm ci` in frontend first.", file=sys.stderr)
+            return 1
+        print(f"Demo Studio: http://127.0.0.1:{port}   (synthetic only; press Ctrl+C to stop)", flush=True)
+        demo.run_jobs()
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        demo.close()
+        page.terminate()
+
+
+def main(argv=None):
+    args = argparse.ArgumentParser(description="Build Video demo: synthetic, on this computer only")
+    args.add_argument("--check", action="store_true", help="one build without a browser")
+    args.add_argument("--shots", type=int, default=12, choices=range(1, 13), metavar="1-12")
+    args = args.parse_args(argv)
+    sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend" / "tests")]
+    logging.disable(logging.CRITICAL)
+    import pytest
+    patch = pytest.MonkeyPatch()
+    cwd = os.getcwd()
+    try:
+        # first of all, before any product module is loaded
+        found = [k for k in os.environ if k.startswith(("AZURE_", "LEDGER_", "STUDIO_FAL", "FAL_", "IDENTITY_", "MSI_", "R184_"))]
+        if found:
+            print("Refused: cloud, ledger or Fal settings are present: " + ", ".join(sorted(found)), file=sys.stderr)
+            return 2
+        only_this_computer(patch)
+        with tempfile.TemporaryDirectory(prefix="build-video-demo-") as folder:
+            return check(folder, patch) if args.check else serve(folder, patch, args.shots)
+    finally:
+        patch.undo()
+        os.chdir(cwd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

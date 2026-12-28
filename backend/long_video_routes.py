@@ -1,6 +1,6 @@
 """Additive Release 5.0 preview, exact owner approval and ledger-read API. No dispatch."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -381,6 +381,64 @@ def _mint(project_id, authorization, body, *, permit=None):
     return {**quote.preview(), "state": "quoted"}
 
 
+def _redo(project_id, authorization, base_id, body):
+    """5.3: a new quote that renders only the replaced shots of a finished video and reuses its other clips.
+    The owner sends positions and new prompts; everything else comes from the server's own records."""
+    import ledger_studio
+    _reservation_gate(write=True, scope_action="mint")
+    base = _r184_quote(project_id, authorization, base_id)
+    chosen = _replacements(body, len(base.film_slots))
+    client, _ = _r184_deps()
+    with _saved_videos() as container:
+        film = ledger_studio.redo_film(client, container, base, set(chosen), silent=body["silent"])
+    plan = {"shared_brief": body.get("shared_brief", base.shared_brief), "concurrency": 1,
+            "shots": [{"prompt": chosen[p], "duration_s": base.film_slots[p - 1].duration_s} for p in sorted(chosen)],
+            **({"model_id": base.model_id} if base.model_id is not None else {})}
+    try:
+        with _ledger_tables() as (owners, ledger):
+            if _owner(project_id, authorization, table=owners) != base.owner_id:
+                raise _problem(403, "project_owner_required")
+            quote = make_quote(plan, project_id=project_id, owner_id=base.owner_id, limits=_limits(),
+                               now=datetime.now(timezone.utc), film=film, **_model_quote_flags(None))
+            _reservation_gate(write=True, scope_action="mint")
+            persist_quote(ledger, quote, **_binding_kw())
+    except PlanRejected as error:
+        raise _problem(422, str(error)) from None
+    return {**quote.preview(), "state": "quoted"}
+
+
+def _saved_videos():
+    """The private videos, read only. Without them no clip could be reused."""
+    import long_video_hosted as hosted
+    settings = hosted.export_settings()
+    if settings is None:
+        raise _problem(422, "redo_base_unavailable")
+    return hosted.open_export_container(settings[0])
+
+
+def _replacements(body, places):
+    """{position: prompt} from the request, or 422. Not every shot: that is simply a new video."""
+    rows = body.get("replacements") if type(body) is dict else None
+    if (type(body) is not dict or not {"replacements", "silent"} <= set(body) <= {"replacements", "silent", "shared_brief"}
+            or type(body["silent"]) is not bool or type(rows) is not list or not 1 <= len(rows) < places
+            or not all(type(r) is dict and set(r) == {"position", "prompt"} and type(r["position"]) is int
+                       and 1 <= r["position"] <= places for r in rows)
+            or len({r["position"] for r in rows}) != len(rows)):
+        raise _problem(422, "redo_invalid")
+    return {r["position"]: r["prompt"] for r in rows}
+
+
+@router.post("/{project_id}/long-video/quotes/{quote_id}/redo", status_code=201)
+async def redo_quote(project_id: UUID, quote_id: UUID, request: Request):
+    if not _r184_mode():
+        raise _problem(404, "not_found")
+    _reservation_gate(write=True, scope_action="mint")
+    authorization = _authorization(request)
+    body = await _read_plan(request)
+    result = await run_in_threadpool(_r184_call, lambda: _redo(str(project_id), authorization, str(quote_id), body))
+    return JSONResponse(result, status_code=201, headers=_NO_STORE)
+
+
 def _approve(project_id, authorization, quote_id, digest, *, permit=None):
     gate = dict(permit=permit, action="approve", project=project_id, quote=quote_id) if permit else {}
     _reservation_gate(write=True, scope_action="approve", **gate)
@@ -514,6 +572,9 @@ def _r184_mode():
     return os.environ.get("R184_LONG_VIDEO_MODE") == "1"
 
 
+_CONNECT_WAITS = (1, 2)      # 5.3: a request answers within the gateway's limit; Studio asks again
+
+
 def _r184_deps():
     """(ledger client as Ledger.Api, payload rows writer). Built per request from the deployment."""
     from azure.data.tables import TableServiceClient
@@ -524,7 +585,7 @@ def _r184_deps():
                                credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
                                connection_timeout=2, read_timeout=3, retry_total=0
                                ).get_table_client(env["LEDGER_PAYLOAD_TABLE"])
-    return connect(env), PayloadRows(table)
+    return connect(env, waits=_CONNECT_WAITS), PayloadRows(table)
 
 
 def _r184_quote(project_id, authorization, quote_id, digest=None):
@@ -546,6 +607,7 @@ def _r184_quote(project_id, authorization, quote_id, digest=None):
 
 
 def _r184_call(fn):
+    from ledger_identity import LedgerConfigError
     from ledger_studio import StudioHeld
     try:
         return fn()
@@ -555,8 +617,37 @@ def _r184_call(fn):
                         "quote_expired": 422}.get(code, 422 if code != "ledger_unavailable" else 503), code) from None
     except AdmissionRejected as error:
         raise _admission_error(error) from None
-    except AzureError:
+    except (AzureError, LedgerConfigError):          # 5.3: a starting writer is a 503, never a 500
         raise _problem(503, "ledger_unavailable") from None
+
+
+# ---- 5.3: build status. Reads only, owner only; a closed browser loses nothing.
+@router.get("/{project_id}/long-video/builds")
+async def r53_builds(project_id: UUID, request: Request):
+    if not _r184_mode():
+        raise _problem(404, "not_found")
+    import ledger_builds
+    authorization = _authorization(request)
+
+    def run():
+        _setup_owner(str(project_id), authorization)              # the project owner, before any ledger read
+        client, _ = _r184_deps()
+        return ledger_builds.builds(client, str(project_id), datetime.now(timezone.utc), os.environ)
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
+
+
+@router.get("/{project_id}/long-video/quotes/{quote_id}/build")
+async def r53_build(project_id: UUID, quote_id: UUID, request: Request):
+    if not _r184_mode():
+        raise _problem(404, "not_found")
+    import ledger_builds
+    authorization = _authorization(request)
+
+    def run():
+        quote = _r184_quote(str(project_id), authorization, str(quote_id))
+        client, _ = _r184_deps()
+        return ledger_builds.build_status(client, quote, datetime.now(timezone.utc), os.environ)
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
 @router.post("/{project_id}/long-video/quotes/{quote_id}/ledger-preview")
@@ -587,8 +678,9 @@ async def _r184_approve(project_id, quote_id, request):
     def run():
         quote = _r184_quote(project_id, authorization, quote_id, body["quote_digest"])
         client, rows = _r184_deps()
-        return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
-                                     owner_token=token)
+        with _saved_videos() if quote.film is not None else nullcontext() as container:
+            return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
+                                         owner_token=token, container=container)
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
@@ -614,8 +706,8 @@ def r184_export_receipt(container, project_id, quote_id, authorization, *, max_b
     def run():
         quote = _r184_quote(project_id, authorization, quote_id)
         try:
-            final = ledger_studio.final_receipt(os.environ, project_id, quote_id)
             client, _ = _r184_deps()
+            final = ledger_studio.delivery_receipt(client, os.environ, project_id, quote_id)
             receipt = ledger_studio.verified_final(client, container, quote, final, max_bytes=max_bytes)
         except LedgerConfigError:
             raise _problem(503, "ledger_unavailable") from None
@@ -651,7 +743,7 @@ def _setup_owner(project_id, authorization):
 
 def _setup_client():
     from ledger_identity import connect
-    return connect(os.environ)
+    return connect(os.environ, waits=_CONNECT_WAITS)
 
 
 @router.get("/{project_id}/ledger/setup")

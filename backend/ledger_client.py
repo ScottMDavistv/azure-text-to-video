@@ -457,11 +457,16 @@ class LedgerClient:
 
     def check_health(self):
         """Refuse to run against another protocol or another inventory. Step-3h2 Medium: strict,
-        duplicate-free JSON with exactly ok/protocol/inventory, ok true, protocol the integer PROTOCOL_VERSION."""
+        duplicate-free JSON with exactly ok/protocol/inventory, ok true, protocol the integer PROTOCOL_VERSION.
+        5.3: ``starting`` says why it was False: True only for no answer or a gateway's 502/503/504 (a
+        writer that is starting up), never for an answer from the wrong writer."""
+        self.starting = False
         try:
             status, raw = self.transport("GET", self.base + "/healthz", {}, None, REQUEST_TIMEOUT_SECONDS)
         except Exception:
+            self.starting = True
             return False
+        self.starting = status in (502, 503, 504)
         if status != 200 or type(raw) is not bytes or len(raw) > 4096:
             return False
         h = _strict_loads(raw)

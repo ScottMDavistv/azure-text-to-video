@@ -20,7 +20,7 @@ names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane
          svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
 out = dict(base)
 out["protocol"] = 3
-out["contractRevision"] = "v3-rev5-2026-12-26"
+out["contractRevision"] = "v3-rev8-2026-12-28"
 out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
                        "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
                    for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
@@ -41,6 +41,22 @@ V3_FIELDS = {
                    "vaultVersion"],
     "freeze": ["baselineAt", "epoch", "freezeAt", "freezeId", "scopeKey", "teamCreatedAt"],
 }
+# 5.3 (rev 6): final receipt, automatic closing and recovery, build status, open activation check
+R53_READ_TYPES = {
+    "final": {"approvalId": "str", "project": "str", "blobKey": "str", "blobEtag": "str", "sizeBytes": "int",
+              "sha256": "sha256", "committedAt": "iso"},
+    "pending_finals": {"approvals": "list[str]"},
+    "builds": {"builds": "any", "opened": "any", "unconfirmed": "bool"},
+    "tag_floor": {"from": "iso"},
+    "build": {"approvalId": "str", "project": "str?", "quoteDigest": "sha256?",
+              "state": "enum:active|complete|cancelled|reconciled", "tombstone": "bool", "closeReason": "str?",
+              "approvedAt": "iso?", "closedAt": "iso?", "cutoff": "iso?", "maxChargeNano": "str", "postedNano": "str",
+              "holdNano": "str", "billedNano": "str", "shots": "any", "finalAt": "iso?", "fenced": "bool", "stopped": "bool",
+              "evidenceFresh": "bool", "activationValid": "bool", "asOf": "iso"},
+    "open_challenge": {"challengeId": "str", "purpose": "enum:activate|reverify|replace", "expiresAt": "iso",
+                       "renderAttested": "bool", "policyAttested": "bool"},
+}
+V3_FIELDS.update({k: sorted(v) for k, v in R53_READ_TYPES.items()})
 for k, f in V3_FIELDS.items():
     out["reads"][k]["fields"] = f
 out["readRequired"] = dict(base["readRequired"], **{
@@ -56,13 +72,17 @@ out["readRequired"] = dict(base["readRequired"], **{
                    "vaultVersion"],
     "freeze": ["baselineAt", "epoch", "freezeAt", "freezeId", "scopeKey", "teamCreatedAt"],
 })
+out["readRequired"].update({k: sorted(v) for k, v in R53_READ_TYPES.items()})
 out["readRequired"]["attempt"] = sorted(set(out["readRequired"]["attempt"]) | {"bindStatus", "providerTerminal"})
-out["nullableReads"] = ["activation", "fence", "freeze"]           # a 200 with result null means "none"
+out["nullableReads"] = ["activation", "fence", "freeze", "open_challenge", "tag_floor"]           # a 200 with result null means "none"
 out["results"] = dict(base["results"], **{
     "record_pilot_scope": ["scopeKey"], "record_render_policy": ["policyDigest"], "freeze_for_baseline": ["freezeId"],
     "activation_challenge": ["challengeId", "expiresAt", "nonce"], "record_activation": ["activationId"],
     "record_archive": ["archived"], "finalize_item": ["state"], "release_fence": ["released"],
     "pending_terminal_work": ["finalize", "terminal"],
+    "record_final": ["recorded"], "pending_recovery_work": ["absent", "adopt", "close", "decline", "sweep"],
+    "prepare_build": ["state"], "open_build": ["state"], "decline_build": ["state"], "start_final_try": ["tries"], "close_stalled": ["reason"],
+    "adopt_proven_request": ["requestId"], "settle_never_arrived": ["releasedNano"],
 })
 out["nullResults"] = sorted(["stop", "pause_admission", "cancel", "resume", "record_cutover", "quiet_period_start",
                              "resolve_bill_anomaly", "resolve_conflict", "release_lane", "burn_authorization",
@@ -89,6 +109,7 @@ out["locators"] = {"status": "https://queue.fal.run/<owner>/<app>/requests/<requ
                    "response": "https://queue.fal.run/<owner>/<app>/requests/<requestId>",
                    "requestId": L.UUID_RE.pattern, "segment": L.SEGMENT_RE.pattern}
 out["archivePath"] = "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4"
+out["finalPath"] = "long-videos/<project>/<approvalId>/final.mp4"
 out["fenceRelease"] = ("settlement only (release_fence): the fencing approval is complete|cancelled|reconciled AND "
                        "no attempt in created|sending AND every sent attempt has providerTerminal; no override")
 out["gates"] = {"G1": "stops", "G2": "freeze_active", "G3": "baseline + current unrevoked unexpired activation",
@@ -104,6 +125,13 @@ out["resultTypes"] = {
     "record_activation": {"activationId": "str"}, "record_archive": {"archived": "true"},
     "finalize_item": {"state": "enum:final|unresolved"}, "release_fence": {"released": "bool"},
     "pending_terminal_work": {"terminal": "any", "finalize": "list[str]"},
+    "record_final": {"recorded": "true"},
+    "pending_recovery_work": {"absent": "list[str]", "adopt": "list[str]", "close": "list[str]", "decline": "list[str]",
+                              "sweep": "list[str]"},
+    "prepare_build": {"state": "enum:prepared|unconfirmed"}, "open_build": {"state": "enum:unconfirmed"}, "decline_build": {"state": "enum:not_approved|approved|stopped"},
+    "start_final_try": {"tries": "int"},
+    "close_stalled": {"reason": "enum:shot_failed|price_changed|send_lost|clip_unavailable|cutoff_passed"},
+    "adopt_proven_request": {"requestId": "str"}, "settle_never_arrived": {"releasedNano": "int"},
 }
 out["readTypes"] = {
     "approve_preview": {"confirm": "sha256", "objects": "list[str]", "values": "object"},
@@ -125,6 +153,7 @@ out["readTypes"] = {
                    "expiresAt": "iso", "keyIdFp": "sha256", "state": "enum:active|revoked", "vaultVersion": "str"},
     "freeze": {"epoch": "int?", "freezeAt": "iso?", "freezeId": "str?", "scopeKey": "str?",
                "teamCreatedAt": "iso?", "baselineAt": "iso?"},
+    **R53_READ_TYPES,
 }
 out["attemptV3Types"] = {"bindStatus": "enum:adoptable|bound_no_locator|none|rejected", "providerTerminal": "str?"}
 with open("ledger_writer_protocol.json", "w") as f:

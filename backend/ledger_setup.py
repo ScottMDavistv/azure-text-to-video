@@ -186,7 +186,7 @@ def status(client):
     """What the setup page shows: the account summary, the cutover, the freeze, the activation."""
     acct = client.read("account", {})
     if acct.kind == REFUSED and acct.code == "account_missing":
-        return {"account": None, "cutover": None, "freeze": None, "activation": None}
+        return {"account": None, "cutover": None, "freeze": None, "activation": None, "check": None}
     if acct.kind != COMMITTED or not isinstance(acct.result, dict):
         _held(acct)
     out = {"account": {k: acct.result.get(k) for k in ACCOUNT_FIELDS}, "cutover": acct.result.get("cutover")}
@@ -198,6 +198,12 @@ def status(client):
                      if isinstance(fr.result, dict) else None)
     out["activation"] = ({k: act.result.get(k) for k in ("activationId", "state", "expiresAt")}
                          if isinstance(act.result, dict) else None)
+    # 5.3: the open activation check and which halves are done, so nobody copies its ID anywhere
+    chk = client.read("open_challenge", {})
+    if chk.kind != COMMITTED:
+        _held(chk)
+    out["check"] = ({k: chk.result[k] for k in ("challengeId", "purpose", "expiresAt", "renderAttested", "policyAttested")}
+                    if isinstance(chk.result, dict) else None)
     return out
 
 

@@ -1,3 +1,4 @@
+import { filmValid } from './longVideoBuild.mjs'
 // Release 5.1 draft editing and wire validation for the 5.0.1 preview-only route.
 export const FAL_PREVIEW_PROFILE = 'wan26-720p'
 export const FAL_QUOTE_MODELS = Object.freeze({
@@ -8,6 +9,7 @@ export const FAL_QUOTE_MODELS = Object.freeze({
 const QUOTE_DIGEST = /^[0-9a-f]{64}$/
 export const SHOT_DURATIONS = Object.freeze([5, 10, 15])
 export const MAX_DRAFT_SHOTS = 256
+const REDO_TEXT = 10000   // the server applies the video's own model limit
 const MAX_TEXT = 2000
 // Brief, shot, and both together. Wan 2.6: Fal takes 1,500 characters, but the server decides that at the hold.
 const MODEL_TEXT = Object.freeze({ 'happywan-720p': 10000 })
@@ -101,6 +103,33 @@ export function readDraftPreview(value, projectId, plan, now = Date.now()) {
     throw new Error('The estimate totals did not match the shot estimates.')
   }
   return { duration_s, estimated_cents, shots, expires, currency: 'USD' }
+}
+
+/** 5.3 redo: positions and new prompts for a finished video. An empty brief keeps the one that video used. */
+export function makeRedoRequest(film, prompts, silent, sharedBrief = '') {
+  const replacements = film.map((_, i) => i + 1).filter(p => prompts.has(p)).map(position => {
+    const prompt = prompts.get(position)
+    if (!validText(prompt, REDO_TEXT) || !prompt.trim()) throw new Error('Shot ' + position + ' needs a new prompt.')
+    return { position, prompt: prompt.trim() }
+  })
+  if (!replacements.length) throw new Error('Choose at least one shot to redo.')
+  if (replacements.length === film.length) throw new Error('Keep at least one shot. To redo every shot, prepare a new video.')
+  if (!validText(sharedBrief, REDO_TEXT)) throw new Error('The shared brief contains invalid text or is too long.')
+  const brief = sharedBrief.trim()
+  return { replacements, silent: silent === true, ...(brief ? { shared_brief: brief } : {}) }
+}
+
+/** The server's redo quote, checked against exactly what was asked for and the video on screen. */
+export function readRedoQuote(value, projectId, baseId, film, body, now = Date.now()) {
+  const chosen = body.replacements.map(r => r.position)
+  const quote = readBoundQuote(value, projectId, { model_id: value?.model_id,
+    shots: chosen.map(p => ({ duration_s: film[p - 1].seconds })) }, now)
+  if (value.base_quote_id !== baseId || value.quote_id === baseId || value.silent !== body.silent ||
+      !filmValid(value.film, chosen.length) || value.film.length !== film.length ||
+      !value.film.every((p, i) => p.duration_s === film[i].seconds && (p.shot !== null) === chosen.includes(i + 1))) {
+    throw new Error('The redo quote did not match the shots you chose.')
+  }
+  return { ...quote, base: baseId, silent: value.silent, film: value.film.map(p => ({ seconds: p.duration_s, shot: p.shot })) }
 }
 
 export function readBoundQuote(value, projectId, plan, now = Date.now()) {
@@ -216,6 +245,7 @@ export function approveRefusal(status, code, knownCodes) {
   const named = (status === 409 || status === 422) && typeof code === 'string' && knownCodes.has(code)
   return {
     approval: 'unknown',
+    named,
     notice: (named ? `The ledger refused this approval request (${code.replace(/_/g, ' ')}). ` : 'Approval was not confirmed. ') +
       'That does not show whether this quote already has an approval: check the existing quote before taking another action.',
   }

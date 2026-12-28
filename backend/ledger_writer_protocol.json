@@ -59,6 +59,17 @@
     "Ledger.Api"
    ]
   },
+  "adopt_proven_request": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
   "approve": {
    "executionId": false,
    "optional": {
@@ -149,6 +160,17 @@
     "Ledger.Api"
    ]
   },
+  "close_stalled": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
   "collector_claim": {
    "executionId": false,
    "optional": {},
@@ -190,6 +212,18 @@
    "roles": [
     "Ledger.DispatchLong",
     "Ledger.DispatchOneClip"
+   ]
+  },
+  "decline_build": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Settle"
    ]
   },
   "expire_sending": {
@@ -243,6 +277,21 @@
     "Ledger.DispatchOneClip"
    ]
   },
+  "open_build": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str",
+    "owner_ref": "sha256",
+    "project": "str",
+    "quote_digest": "sha256",
+    "quote_expires_at": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
   "pause_admission": {
    "executionId": false,
    "optional": {},
@@ -253,6 +302,15 @@
    ]
   },
   "pending_expiry_work": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {},
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "pending_recovery_work": {
    "executionId": false,
    "optional": {},
    "owner": false,
@@ -277,6 +335,21 @@
    "required": {},
    "roles": [
     "Ledger.Settle"
+   ]
+  },
+  "prepare_build": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str",
+    "owner_ref": "sha256",
+    "project": "str",
+    "quote_digest": "sha256",
+    "quote_expires_at": "str"
+   },
+   "roles": [
+    "Ledger.Api"
    ]
   },
   "publish_evidence": {
@@ -365,6 +438,21 @@
    },
    "roles": [
     "Ledger.Api"
+   ]
+  },
+  "record_final": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str",
+    "blob_etag": "str",
+    "blob_key": "str",
+    "sha256": "sha256",
+    "size_bytes": "int"
+   },
+   "roles": [
+    "Ledger.AdoptLong"
    ]
   },
   "record_pilot_scope": {
@@ -516,6 +604,28 @@
     "Ledger.Api"
    ]
   },
+  "settle_never_arrived": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "attempt_key": "str"
+   },
+   "roles": [
+    "Ledger.Settle"
+   ]
+  },
+  "start_final_try": {
+   "executionId": false,
+   "optional": {},
+   "owner": false,
+   "required": {
+    "approval_id": "str"
+   },
+   "roles": [
+    "Ledger.AdoptLong"
+   ]
+  },
   "stop": {
    "executionId": false,
    "optional": {},
@@ -538,7 +648,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
- "contractRevision": "v3-rev5-2026-12-26",
+ "contractRevision": "v3-rev8-2026-12-28",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",
@@ -628,6 +738,7 @@
   }
  },
  "fenceRelease": "settlement only (release_fence): the fencing approval is complete|cancelled|reconciled AND no attempt in created|sending AND every sent attempt has providerTerminal; no override",
+ "finalPath": "long-videos/<project>/<approvalId>/final.mp4",
  "gates": {
   "G1": "stops",
   "G2": "freeze_active",
@@ -707,7 +818,9 @@
  "nullableReads": [
   "activation",
   "fence",
-  "freeze"
+  "freeze",
+  "open_challenge",
+  "tag_floor"
  ],
  "ownerConfirm": {
   "activationChallenge": {
@@ -873,6 +986,33 @@
    "responseUrl",
    "statusUrl"
   ],
+  "build": [
+   "activationValid",
+   "approvalId",
+   "approvedAt",
+   "asOf",
+   "billedNano",
+   "closeReason",
+   "closedAt",
+   "cutoff",
+   "evidenceFresh",
+   "fenced",
+   "finalAt",
+   "holdNano",
+   "maxChargeNano",
+   "postedNano",
+   "project",
+   "quoteDigest",
+   "shots",
+   "state",
+   "stopped",
+   "tombstone"
+  ],
+  "builds": [
+   "builds",
+   "opened",
+   "unconfirmed"
+  ],
   "challenge": [
    "expiresAt",
    "purpose",
@@ -882,6 +1022,15 @@
    "approvalId",
    "outstanding",
    "since"
+  ],
+  "final": [
+   "approvalId",
+   "blobEtag",
+   "blobKey",
+   "committedAt",
+   "project",
+   "sha256",
+   "sizeBytes"
   ],
   "freeze": [
    "baselineAt",
@@ -911,15 +1060,28 @@
    "requestDigest",
    "result"
   ],
+  "open_challenge": [
+   "challengeId",
+   "expiresAt",
+   "policyAttested",
+   "purpose",
+   "renderAttested"
+  ],
   "owner_preview": [
    "command",
    "confirm",
    "objects",
    "values"
   ],
+  "pending_finals": [
+   "approvals"
+  ],
   "pending_items": [
    "items",
    "next"
+  ],
+  "tag_floor": [
+   "from"
   ]
  },
  "readTypes": {
@@ -960,6 +1122,33 @@
    "responseUrl": "str?",
    "statusUrl": "str?"
   },
+  "build": {
+   "activationValid": "bool",
+   "approvalId": "str",
+   "approvedAt": "iso?",
+   "asOf": "iso",
+   "billedNano": "str",
+   "closeReason": "str?",
+   "closedAt": "iso?",
+   "cutoff": "iso?",
+   "evidenceFresh": "bool",
+   "fenced": "bool",
+   "finalAt": "iso?",
+   "holdNano": "str",
+   "maxChargeNano": "str",
+   "postedNano": "str",
+   "project": "str?",
+   "quoteDigest": "sha256?",
+   "shots": "any",
+   "state": "enum:active|complete|cancelled|reconciled",
+   "stopped": "bool",
+   "tombstone": "bool"
+  },
+  "builds": {
+   "builds": "any",
+   "opened": "any",
+   "unconfirmed": "bool"
+  },
   "challenge": {
    "expiresAt": "iso",
    "keyIdFp": "sha256",
@@ -975,6 +1164,15 @@
    "outstanding": "list[str]",
    "since": "iso"
   },
+  "final": {
+   "approvalId": "str",
+   "blobEtag": "str",
+   "blobKey": "str",
+   "committedAt": "iso",
+   "project": "str",
+   "sha256": "sha256",
+   "sizeBytes": "int"
+  },
   "freeze": {
    "baselineAt": "iso?",
    "epoch": "int?",
@@ -988,12 +1186,25 @@
    "requestDigest": "sha256",
    "result": "any"
   },
+  "open_challenge": {
+   "challengeId": "str",
+   "expiresAt": "iso",
+   "policyAttested": "bool",
+   "purpose": "enum:activate|reverify|replace",
+   "renderAttested": "bool"
+  },
   "owner_preview": {
    "attested": "object",
    "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation",
    "confirm": "sha256",
    "objects": "list[str]",
    "values": "object"
+  },
+  "pending_finals": {
+   "approvals": "list[str]"
+  },
+  "tag_floor": {
+   "from": "iso"
   }
  },
  "reads": {
@@ -1132,6 +1343,43 @@
     "Ledger.Settle"
    ]
   },
+  "build": {
+   "fields": [
+    "activationValid",
+    "approvalId",
+    "approvedAt",
+    "asOf",
+    "billedNano",
+    "closeReason",
+    "closedAt",
+    "cutoff",
+    "evidenceFresh",
+    "fenced",
+    "finalAt",
+    "holdNano",
+    "maxChargeNano",
+    "postedNano",
+    "project",
+    "quoteDigest",
+    "shots",
+    "state",
+    "stopped",
+    "tombstone"
+   ],
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "builds": {
+   "fields": [
+    "builds",
+    "opened",
+    "unconfirmed"
+   ],
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
   "challenge": {
    "fields": [
     "expiresAt",
@@ -1160,6 +1408,21 @@
     "Ledger.Api",
     "Ledger.DispatchLong",
     "Ledger.Settle"
+   ]
+  },
+  "final": {
+   "fields": [
+    "approvalId",
+    "blobEtag",
+    "blobKey",
+    "committedAt",
+    "project",
+    "sha256",
+    "sizeBytes"
+   ],
+   "roles": [
+    "Ledger.AdoptLong",
+    "Ledger.Api"
    ]
   },
   "freeze": {
@@ -1212,6 +1475,20 @@
     "Ledger.Api"
    ]
   },
+  "open_challenge": {
+   "fields": [
+    "challengeId",
+    "expiresAt",
+    "policyAttested",
+    "purpose",
+    "renderAttested"
+   ],
+   "roles": [
+    "Ledger.Api",
+    "Ledger.Collect",
+    "Ledger.DispatchLong"
+   ]
+  },
   "owner_preview": {
    "fields": [
     "command",
@@ -1221,6 +1498,14 @@
    ],
    "roles": [
     "Ledger.Api"
+   ]
+  },
+  "pending_finals": {
+   "fields": [
+    "approvals"
+   ],
+   "roles": [
+    "Ledger.AdoptLong"
    ]
   },
   "pending_items": {
@@ -1251,6 +1536,14 @@
     "Ledger.DispatchLong",
     "Ledger.DispatchOneClip",
     "Ledger.Settle"
+   ]
+  },
+  "tag_floor": {
+   "fields": [
+    "from"
+   ],
+   "roles": [
+    "Ledger.Collect"
    ]
   }
  },
@@ -1283,6 +1576,7 @@
    "wrong_ledger"
   ],
   "422": [
+   "absence_not_proven",
    "account_missing",
    "activation_exists",
    "activation_expired",
@@ -1295,6 +1589,7 @@
    "anomaly_resolved",
    "approval_exists",
    "approval_missing",
+   "approval_not_complete",
    "archive_exists",
    "archive_path_invalid",
    "attempt_missing",
@@ -1310,6 +1605,8 @@
    "billing_missing",
    "bind_missing",
    "bind_not_adoptable",
+   "build_not_prepared",
+   "build_unconfirmed",
    "challenge_stale",
    "claim_changed",
    "claim_superseded",
@@ -1332,6 +1629,8 @@
    "evidence_invalid",
    "evidence_missing",
    "fence_not_releasable",
+   "final_exists",
+   "final_path_invalid",
    "freeze_active",
    "freeze_broken",
    "freeze_missing",
@@ -1353,11 +1652,14 @@
    "lane_not_held",
    "lane_still_held",
    "legacy_exposure_unknown",
+   "not_due",
    "not_finalizable",
    "not_found",
    "not_idle",
    "not_quiet",
    "not_ready",
+   "not_recoverable",
+   "not_stalled",
    "not_stopped",
    "not_sweepable",
    "observation_incomplete",
@@ -1373,6 +1675,7 @@
    "price_invalid",
    "price_unavailable",
    "quote_expired",
+   "quote_not_expired",
    "role_denied",
    "scope_changed",
    "scope_exists",
@@ -1390,21 +1693,46 @@
    "expiresAt": "iso",
    "nonce": "str"
   },
+  "adopt_proven_request": {
+   "requestId": "str"
+  },
+  "close_stalled": {
+   "reason": "enum:shot_failed|price_changed|send_lost|clip_unavailable|cutoff_passed"
+  },
+  "decline_build": {
+   "state": "enum:not_approved|approved|stopped"
+  },
   "finalize_item": {
    "state": "enum:final|unresolved"
   },
   "freeze_for_baseline": {
    "freezeId": "str"
   },
+  "open_build": {
+   "state": "enum:unconfirmed"
+  },
+  "pending_recovery_work": {
+   "absent": "list[str]",
+   "adopt": "list[str]",
+   "close": "list[str]",
+   "decline": "list[str]",
+   "sweep": "list[str]"
+  },
   "pending_terminal_work": {
    "finalize": "list[str]",
    "terminal": "any"
+  },
+  "prepare_build": {
+   "state": "enum:prepared|unconfirmed"
   },
   "record_activation": {
    "activationId": "str"
   },
   "record_archive": {
    "archived": "true"
+  },
+  "record_final": {
+   "recorded": "true"
   },
   "record_pilot_scope": {
    "scopeKey": "str"
@@ -1414,6 +1742,12 @@
   },
   "release_fence": {
    "released": "bool"
+  },
+  "settle_never_arrived": {
+   "releasedNano": "int"
+  },
+  "start_final_try": {
+   "tries": "int"
   }
  },
  "results": {
@@ -1429,9 +1763,15 @@
    "expiresAt",
    "nonce"
   ],
+  "adopt_proven_request": [
+   "requestId"
+  ],
   "approve": [
    "approvalId",
    "maxChargeNano"
+  ],
+  "close_stalled": [
+   "reason"
   ],
   "collector_claim": [
    "claim"
@@ -1447,6 +1787,9 @@
    "sendCommandId",
    "tag"
   ],
+  "decline_build": [
+   "state"
+  ],
   "finalize_item": [
    "state"
   ],
@@ -1461,10 +1804,23 @@
    "payloadDigest",
    "ttlSeconds"
   ],
+  "open_build": [
+   "state"
+  ],
   "pending_expiry_work": "list[attempt_key]",
+  "pending_recovery_work": [
+   "absent",
+   "adopt",
+   "close",
+   "decline",
+   "sweep"
+  ],
   "pending_terminal_work": [
    "finalize",
    "terminal"
+  ],
+  "prepare_build": [
+   "state"
   ],
   "publish_evidence": [
    "faults",
@@ -1475,6 +1831,9 @@
   ],
   "record_archive": [
    "archived"
+  ],
+  "record_final": [
+   "recorded"
   ],
   "record_pilot_scope": [
    "scopeKey"
@@ -1488,6 +1847,12 @@
   ],
   "release_fence": [
    "released"
+  ],
+  "settle_never_arrived": [
+   "releasedNano"
+  ],
+  "start_final_try": [
+   "tries"
   ],
   "sweep": [
    "releasedNano"

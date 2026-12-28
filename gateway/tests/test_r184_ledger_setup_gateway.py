@@ -23,7 +23,9 @@ STATUS = {"account": {"baselineSet": False, "ready": False, "admissionStopped": 
           "cutover": {"inventoryDigest": "inv", "legacyExposureNano": "0"},
           "freeze": {"freezeId": "f" * 32, "freezeAt": "2026-12-22T15:00:00+00:00", "teamCreatedAt": "x",
                      "baselineAt": None},
-          "activation": None}
+          "activation": None,
+          "check": {"challengeId": "c" * 32, "purpose": "reverify", "expiresAt": "2026-12-28T15:00:00+00:00",
+                    "renderAttested": True, "policyAttested": False}}
 
 
 def headers(body, token=OWNER_TOKEN):
@@ -118,9 +120,17 @@ def test_status_is_read_through_with_only_fixed_fields():
     up = RecordingUpstream(response(200, STATUS))
     g, _ = gateway(up, ON)
     assert send_to_gateway(g, "GET", ROOT) == (200, STATUS)
+    g, _ = gateway(RecordingUpstream(response(200, {**STATUS, "check": None})), ON)
+    assert send_to_gateway(g, "GET", ROOT)[1]["check"] is None
+    g, _ = gateway(RecordingUpstream(response(200, {k: v for k, v in STATUS.items() if k != "check"})), ON)
+    assert send_to_gateway(g, "GET", ROOT)[1]["check"] is None          # an API older than 5.3
     for bad in ({**STATUS, "extra": 1}, {**STATUS, "account": {**STATUS["account"], "secret": "x"}},
                 {**STATUS, "account": {**STATUS["account"], "baselineSet": "no"}},
-                {**STATUS, "freeze": {**STATUS["freeze"], "nonce": "x"}}, []):
+                {**STATUS, "freeze": {**STATUS["freeze"], "nonce": "x"}}, [],
+                {**STATUS, "check": {**STATUS["check"], "nonce": "x"}}, {**STATUS, "check": {}},
+                {**STATUS, "check": {**STATUS["check"], "purpose": "other"}},
+                {**STATUS, "check": {**STATUS["check"], "policyAttested": 1}},
+                {k: v for k, v in STATUS.items() if k != "freeze"}):
         g, _ = gateway(RecordingUpstream(response(200, bad)), ON)
         assert send_to_gateway(g, "GET", ROOT)[0] == 502
 

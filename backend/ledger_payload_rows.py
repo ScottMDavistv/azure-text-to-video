@@ -23,6 +23,7 @@ import base64
 import hashlib
 import json
 import math
+import time
 from datetime import datetime, timedelta, timezone
 
 LANES = ("one-clip", "long-video")
@@ -120,8 +121,11 @@ class PayloadRows:
 
 def stage_and_approve(rows, client, *, approval_id, lane, project, cutoff, shots, owner_headers,
                       fresh_render=None, quote_digest=None, endpoint=None, operation_id=None,
-                      quote_expires_at=None):
+                      quote_expires_at=None, retry_waits=(), preflight=None):
     """``shots``: [{logicalShotId, shape, body}] in approval order; ``body`` is the Fal request.
+    ``retry_waits`` (5.3): repeat the same approve, with its operation ID, only after RETRY (nothing
+    was committed). An unknown outcome is never repeated here. ``preflight`` (5.3) runs right before
+    every approve; if it raises, that approve is not sent.
 
     Writes every payload row (create-only) and only then sends the owner ``approve`` command with
     each shot's digest. Returns (outcome, digests). A PayloadConflict is raised before approve and
@@ -146,7 +150,18 @@ def stage_and_approve(rows, client, *, approval_id, lane, project, cutoff, shots
                         ("quote_expires_at", quote_expires_at)):
         if value is not None:                           # v3 (long video): bound into the confirm hash
             args[name] = value
-    outcome = client.command("approve", args, owner_headers=owner_headers)
+    from ledger_client import RETRY
+
+    def send():
+        if preflight is not None:
+            preflight()
+        return client.command("approve", args, owner_headers=owner_headers)
+    outcome = send()
+    for wait in retry_waits if operation_id is not None else ():
+        if outcome.kind != RETRY:
+            break
+        time.sleep(wait)
+        outcome = send()
     return outcome, [d for _, _, d, _ in built]
 
 

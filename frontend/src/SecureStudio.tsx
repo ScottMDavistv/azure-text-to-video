@@ -822,6 +822,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         ledger: r184Ledger ? {
           preview: (quote, signal) => api.longVideoLedgerPreview(projectId, quote, signal),
           approve: (quote, hold, signal) => api.longVideoLedgerApprove(projectId, quote, hold, signal),
+          projectId,
+          redo: (baseId, film, body, signal) => api.longVideoRedo(projectId, baseId, film, body, signal),
+          list: signal => api.longVideoBuilds(projectId, signal),
+          status: (quoteId, signal) => api.longVideoBuild(projectId, quoteId, signal),
         } : undefined,
       } : undefined}
       stop={(quoteId, signal) => api.longVideoCancel(projectId, quoteId, signal)}
@@ -861,7 +865,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     <div className="dashboard">
       {canOpenLongVideo ?
         <div className="panel full"><button type="button" className="secondary" disabled={busy}
-          onClick={() => setDraftProject(projectId)}>Open Long Video draft</button>
+          onClick={() => setDraftProject(projectId)}>{r184Ledger ? 'Open Long Video' : 'Open Long Video draft'}</button>
           {r184Setup ? <button type="button" className="secondary" disabled={busy}
             onClick={() => setSetupProject(projectId)}>Open Ledger setup</button> : null}</div> : null}
       {accountIdentity && !durableStudio && validHistoryProject && projectAllowed ?

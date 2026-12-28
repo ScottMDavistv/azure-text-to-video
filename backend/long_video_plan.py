@@ -103,6 +103,31 @@ class Shot:
 
 
 @dataclass(frozen=True, slots=True)
+class FilmSlot:
+    """One place in the finished video: a shot of this quote (``shot``, 1-based) or a saved clip of an
+    earlier finished video, pinned to its exact archive receipt."""
+    duration_s: int
+    shot: int | None = None
+    quote_id: str | None = None
+    position: int | None = None
+    bind_id: str | None = field(default=None, repr=False)
+    blob_etag: str | None = field(default=None, repr=False)
+    size_bytes: int | None = None
+    sha256: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class Film:
+    """5.3 redo: this quote renders only its own shots; the finished video is ``slots`` in order."""
+    base_quote_id: str
+    silent: bool
+    slots: tuple[FilmSlot, ...]
+
+
+_PIN = ("quote_id", "position", "bind_id", "blob_etag", "size_bytes", "sha256", "duration_s")
+
+
+@dataclass(frozen=True, slots=True)
 class PlanQuote:
     quote_id: str
     project_id: str
@@ -119,6 +144,18 @@ class PlanQuote:
     pricing_version: str = _PRICING_VERSION
 
     model_id: str | None = None
+    film: Film | None = None
+
+    @property
+    def film_slots(self):
+        """Every place in the finished video, in order. Without a redo, simply this quote's shots."""
+        if self.film is not None:
+            return self.film.slots
+        return tuple(FilmSlot(s.duration_s, shot=i) for i, s in enumerate(self.shots, 1))
+
+    @property
+    def film_seconds(self):
+        return sum(s.duration_s for s in self.film_slots)
 
     @property
     def model_endpoint(self):
@@ -139,11 +176,54 @@ class PlanQuote:
             "shots": [{"position": index, "duration_s": shot.duration_s,
                        "estimated_cents": shot.estimated_cents}
                       for index, shot in enumerate(self.shots, start=1)],
+            **({"base_quote_id": self.film.base_quote_id, "silent": self.film.silent,
+                "film": [{"duration_s": s.duration_s, "shot": s.shot} for s in self.film.slots]}
+               if self.film is not None else {}),
         }
 
 
-def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None, model_quotes=False, fixture_model=False):
-    """Calculate a new quote from current server-side terms only."""
+def film_document(film):
+    """The film as stored in the quote's body and bound by its digest."""
+    return {"base_quote_id": film.base_quote_id, "silent": film.silent,
+            "slots": [s.shot if s.shot is not None else {k: getattr(s, k) for k in _PIN} for s in film.slots]}
+
+
+def _film(doc, shots, durations, limits):
+    """A redo's film, strictly checked: each of this quote's shots exactly once and in order, at least one
+    saved clip, every saved clip fully pinned, and the whole video within the same limits as any other."""
+    if type(doc) is not dict or set(doc) != {"base_quote_id", "silent", "slots"} or type(doc["silent"]) is not bool \
+            or type(doc["slots"]) is not list or not len(shots) < len(doc["slots"]) <= limits.max_shots:
+        raise PlanRejected("film_invalid")
+    slots, own = [], 0
+    for raw in doc["slots"]:
+        if type(raw) is int:
+            own += 1
+            if raw != own or own > len(shots):
+                raise PlanRejected("film_invalid")
+            slots.append(FilmSlot(shots[own - 1].duration_s, shot=own))
+            continue
+        if (type(raw) is not dict or set(raw) != set(_PIN) or not _positive(raw["position"], MAX_SHOTS_IN_REQUEST)
+                or not _positive(raw["size_bytes"], 2**40) or type(raw["duration_s"]) is not int
+                or raw["duration_s"] not in durations
+                or not all(type(raw[k]) is str and _DIGEST.fullmatch(raw[k]) for k in ("bind_id", "sha256"))
+                or type(raw["blob_etag"]) is not str or not 0 < len(raw["blob_etag"]) <= 200):
+            raise PlanRejected("film_invalid")
+        _identity(raw["quote_id"])
+        slots.append(FilmSlot(**raw))
+    if own != len(shots):
+        raise PlanRejected("film_invalid")
+    if sum(s.duration_s for s in slots) > limits.max_seconds:
+        raise PlanRejected("duration_limit")
+    return Film(_identity(doc["base_quote_id"]), doc["silent"], tuple(slots))
+
+
+def make_quote(body, *, project_id, owner_id, limits, now, quote_id=None, model_quotes=False, fixture_model=False, film=None):
+    """Calculate a new quote from current server-side terms only. ``film`` (5.3 redo) comes from the server's
+    own records, never from the request body."""
+    if type(body) is dict and "film" in body:
+        raise PlanRejected("plan_shape_invalid")
+    if film is not None:
+        body = {**body, "film": film}
     if type(body) is dict and "model_id" in body:
         if not model_quotes:
             raise PlanRejected("plan_shape_invalid")
@@ -193,7 +273,7 @@ def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_
     if not isinstance(limits, QuoteLimits):
         raise PlanRejected("quote_policy_invalid")
     model = next((key for key, terms in _MODEL_TERMS.items() if terms[1] == pricing_version), None)
-    fields = {"shared_brief", "shots", "concurrency"} | ({"model_id"} if model else set())
+    fields = {"shared_brief", "shots", "concurrency", "film"} | ({"model_id"} if model else set())
     if (type(body) is not dict or "shots" not in body or set(body) - fields
             or (model is not None and body.get("model_id") != model)):
         raise PlanRejected("plan_shape_invalid")
@@ -228,6 +308,7 @@ def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_
         raise PlanRejected("duration_limit")
     if cents > limits.max_cents:
         raise PlanRejected("spend_limit")
+    film = _film(body["film"], shots, durations, limits) if "film" in body else None
 
     expires = now + _QUOTE_LIFETIME
     fingerprint = _canonical_hash({
@@ -237,6 +318,7 @@ def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_
         "profile": model or _PROFILE, "project_id": project_id,
         "owner_id": owner_id, "concurrency": concurrency, "shared_brief": brief,
         "shots": [[shot.duration_s, shot.prompt] for shot in shots],
+        **({"film": film_document(film)} if film is not None else {}),
     })
     quote_digest = _canonical_hash({
         "schema": "r50-quote-v1", "quote_id": quote_id, "plan_digest": fingerprint,
@@ -245,7 +327,7 @@ def restore_quote(body, *, project_id, owner_id, limits, now, quote_id, pricing_
         "shot_cents": [shot.estimated_cents for shot in shots], "quote_ceiling_cents": cents,
     })
     return PlanQuote(quote_id, project_id, owner_id, brief, tuple(shots), concurrency,
-                     seconds, cents, now, expires, fingerprint, quote_digest, pricing_version, model)
+                     seconds, cents, now, expires, fingerprint, quote_digest, pricing_version, model, film)
 
 
 def check_acknowledgment(server_quote, *, project_id, owner_id, quote_digest, now):

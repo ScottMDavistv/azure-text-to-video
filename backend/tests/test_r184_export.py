@@ -22,6 +22,8 @@ class Ledger:
         self.reads.append(kind)
         if self.down:
             return Outcome(UNAVAILABLE)
+        if kind == "final":                       # 5.3: none for videos published before it (its own tests: test_r53_api)
+            return Outcome(REFUSED, code="not_found")
         got = self.approval if kind == "approval" else self.archives.get(body["item_key"])
         return Outcome(COMMITTED, result=dict(got)) if got is not None else Outcome(REFUSED, code="not_found")
 
@@ -57,7 +59,7 @@ def test_owner_downloads_the_exact_bytes_without_a_publication_row(r):
     assert got.status_code == 200, got.text
     assert got.content == DATA and got.headers["content-type"] == "video/mp4"
     assert got.headers["cache-control"] == "private, no-store" and got.headers["content-length"] == str(len(DATA))
-    assert r.ledger184.reads == ["approval", "archive", "archive"]
+    assert r.ledger184.reads == ["final", "approval", "archive", "archive"]
     part = r.client.get(r.url, headers={**OWNER_H, "Range": "bytes=5-9"})
     assert part.status_code == 206 and part.content == DATA[5:10]
 
@@ -119,7 +121,7 @@ def test_no_usable_receipt_means_no_download_and_no_blob_read(r, monkeypatch, ra
         one = json.dumps(r.receipt)
         monkeypatch.setenv("R184_FINAL_RECEIPTS", raw if raw != "DUP" else f'{{"{r.qid}": {one}, "{r.qid}": {one}}}')
     assert r.client.get(r.url, headers=OWNER_H).status_code == code
-    assert r.ledger184.reads == [] and len(r.container.reads) == reads
+    assert r.ledger184.reads == ["final"] and len(r.container.reads) == reads
 
 
 def test_an_unreachable_writer_is_a_503(r, monkeypatch):
@@ -176,7 +178,7 @@ def test_a_new_final_is_not_served_until_its_receipt_is_added_and_the_old_one_st
     (old_qid, old_receipt), = old.items()
     reads = len(two.container.reads)
     assert two.client.get(two.url, headers=OWNER_H).status_code == 404            # today, for any new video
-    assert two.ledger184.reads == [] and len(two.container.reads) == reads
+    assert two.ledger184.reads == ["final"] and len(two.container.reads) == reads
     monkeypatch.setenv("R184_FINAL_RECEIPTS", two.joined())
     got = two.client.get(two.url, headers=OWNER_H)
     assert got.status_code == 200 and got.content == DATA

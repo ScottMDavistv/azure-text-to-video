@@ -24,7 +24,7 @@ or unconfirmed submit leaves an unconfirmed hold, not a proved charge). Its hold
 is kept for settlement; only untouched shots are released.
 
 Scopes:
-- long-video-quotes (API): the long-video quote POST routes (four, plus the R184 ledger preview).
+- long-video-quotes (API): the long-video quote POST routes (four, plus the R184 ledger preview and the 5.3 redo quote).
 - ledger-setup (API, R184 P11 12-22): the owner's ledger setup step previews and commands
   (record cutover, pilot scope, freeze, baseline, activation, Resume). Each command still needs the
   owner's Ledger.Owner token and the preview's confirm hash at the writer.
@@ -52,8 +52,9 @@ INTAKE_SCOPE_ROUTES = {
     QUOTE_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (
         rf"/projects/{_SCOPE_ID}/long-video/quote",
         rf"/projects/{_SCOPE_ID}/long-video/quotes",
+        rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/redo",             # 5.3: a new quote, commits nothing
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/approve",
-        rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/ledger-preview",   # R184 mode: commits nothing
+        rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/ledger-preview",   # R184 mode: registers the quote, holds nothing
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/cancel",
     )),
     # No HTTP route: only the worker's admission check consults this scope.

@@ -9,6 +9,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import * as secure from '../src/secureJourney.mjs'
 import * as draft from '../src/longVideoDraft.mjs'
+import * as builds from '../src/longVideoBuild.mjs'
 import * as downloads from '../src/longVideoDownload.mjs'
 import * as journey from '../src/mockJourney.mjs'
 
@@ -85,6 +86,8 @@ function longVideo({ download } = {}) {
   runInNewContext(longVideoJs, { exports, require: name => ({
     react: h.react, 'react/jsx-runtime': require('react/jsx-runtime'),
     './longVideoDraft.mjs': draft, './secureJourney.mjs': secure, './longVideoDownload.mjs': downloads,
+    './longVideoBuild.mjs': builds, './LongVideoBuilds': { LongVideoBuilds: () => null },
+    './LongVideoRedo': { LongVideoRedo: () => null },
     './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {},
   })[name] ?? assert.fail('unmocked module: ' + name), window: { setTimeout: () => 0, clearTimeout() {} },
   URL: { createObjectURL: () => 'blob:fixture-' + Math.random(), revokeObjectURL() {} }, performance, AbortController })

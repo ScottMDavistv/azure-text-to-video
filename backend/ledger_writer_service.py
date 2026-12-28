@@ -390,6 +390,19 @@ COMMANDS = {
     # adopter (long video): its only write
     "record_archive": ((ROLE_ADOPT_LONG,), False,
                        {"bind_id": _sha, "blob_key": S, "blob_etag": S, "size_bytes": _int, "sha256": _sha}, {}, False),
+    # 5.3: the final receipt; automatic closing and recovery
+    "record_final": ((ROLE_ADOPT_LONG,), False,
+                     {"approval_id": S, "blob_key": S, "blob_etag": S, "size_bytes": _int, "sha256": _sha}, {}, False),
+    "start_final_try": ((ROLE_ADOPT_LONG,), False, {"approval_id": S}, {}, False),
+    "open_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
+                                        "quote_expires_at": S}, {}, False),
+    "prepare_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
+                                           "quote_expires_at": S}, {}, False),
+    "decline_build": ((ROLE_API, ROLE_SETTLE), False, {"approval_id": S}, {}, False),
+    "pending_recovery_work": ((ROLE_SETTLE,), False, {}, {}, False),
+    "close_stalled": ((ROLE_SETTLE,), False, {"approval_id": S}, {}, False),
+    "adopt_proven_request": ((ROLE_SETTLE,), False, {"attempt_key": S}, {}, False),
+    "settle_never_arrived": ((ROLE_SETTLE,), False, {"attempt_key": S}, {}, False),
 }
 
 
@@ -408,7 +421,7 @@ def _args(name, body):
     out = {k: v for k, v in body.items() if k != "execution_id"}
     if name == "mark_sending":
         out["payload"] = _b64(out.pop("payload_b64"))
-    if name == "record_archive":
+    if name in ("record_archive", "record_final"):
         out["sha256_hex"] = out.pop("sha256")
     return out, body.get("execution_id")
 
@@ -868,6 +881,13 @@ V3_READS = {
     "fence": _empty(lambda l: l.read_fence),
     "activation": _empty(lambda l: l.read_activation),
     "freeze": _empty(lambda l: l.read_freeze),
+    # 5.3
+    "final": _keyed(lambda l: l.read_final, "approval_id"),
+    "pending_finals": _empty(lambda l: l.read_pending_finals),
+    "builds": _keyed(lambda l: l.read_builds, "project"),
+    "build": _keyed(lambda l: l.read_build, "approval_id"),
+    "open_challenge": _empty(lambda l: l.read_open_challenge),
+    "tag_floor": _empty(lambda l: l.read_tag_floor),
 }
 
 READ_ROLES = {
@@ -880,6 +900,12 @@ READ_ROLES = {
     "fence": (ROLE_API, ROLE_SETTLE, ROLE_DISPATCH["long-video"], ROLE_ADOPT_LONG),
     "activation": (ROLE_API, ROLE_DISPATCH["long-video"], ROLE_SETTLE),
     "freeze": (ROLE_COLLECT, ROLE_API),
+    "final": (ROLE_ADOPT_LONG, ROLE_API),
+    "pending_finals": (ROLE_ADOPT_LONG,),
+    "builds": (ROLE_API,),
+    "tag_floor": (ROLE_COLLECT,),
+    "build": (ROLE_API,),
+    "open_challenge": (ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_API),
     "pending_items": DISPATCH_ROLES,
     "anomaly": (ROLE_API, ROLE_SETTLE),
     "recovery": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,

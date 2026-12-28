@@ -226,6 +226,15 @@ class V3World(base.World):
                   "freshRender": sorted(fresh), "quoteDigest": quote, "endpoint": endpoint,
                   "quoteExpiresAt": quote_expires_at}
         tok = self.token("approve", ["approval:" + approval_id] + [s["logicalShotId"] for s in shots], values)
+        if lane == "long-video":                             # 5.3: Studio registers the exact quote first
+            from fal_capacity_ledger import LedgerRefused
+            build = dict(approval_id=approval_id, project="p1", owner_ref=H("o"), quote_digest=quote,
+                         quote_expires_at=quote_expires_at)
+            try:
+                self.ledger.prepare_build(self.api, **build)
+                self.ledger.open_build(self.api, **build)
+            except LedgerRefused:
+                pass                                         # approve gives its own reason
         return self.ledger.approve(self.api, tok, approval_id=approval_id, lane=lane, project="p1",
                                    cutoff=self.cutoff(), shots=shots, fresh_render=fresh, quote_digest=quote,
                                    endpoint=endpoint, operation_id=operation_id or self.op(),
@@ -573,7 +582,8 @@ def test_a_cancelled_approval_keeps_the_fence_until_its_sends_are_drained(w, sta
     w.collector_tick()
     assert w.ledger.release_fence(w.settle) == {"released": True}
     w.ledger.release_lane(worker, lane="long-video") if not w.row("lane:long-video").get("inflight") else None
-    assert w.approve("b1", w.shots(1, prefix="b"))["approvalId"] == "b1"
+    w.ledger.decline_build(w.api, approval_id="b1")                    # as Studio does after any refusal
+    assert w.approve("b2", w.shots(1, prefix="b"))["approvalId"] == "b2"
 
 
 def test_a_tombstone_never_takes_the_fence(w):

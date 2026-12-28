@@ -155,7 +155,7 @@ test('setup answers are checked strictly and unknown steps never leave the brows
 })
 
 test('setup status and stop', async () => {
-  const st = { account: null, cutover: null, freeze: null, activation: null }
+  const st = { account: null, cutover: null, freeze: null, activation: null, check: null }
   const { client, calls } = setupApi([json(200, st), json(200, { state: 'stopped' })])
   assert.deepEqual(await client.ledgerSetupStatus(PROJECT), st)
   assert.equal(calls[0][1].method ?? 'GET', 'GET')

@@ -16,6 +16,9 @@ LANE = "long-video"
 APPROVAL_WINDOW = timedelta(hours=6)       # cutoff = issue time of the approval + this window
 
 
+QUOTE_LIFETIME = timedelta(minutes=10)     # long_video_plan quotes
+
+
 class StudioHeld(Exception):
     """A fixed code for the route to return."""
 
@@ -96,14 +99,17 @@ def cutoff_for(quote, now):
     """The quote must still be valid when it is previewed and approved (5.2.2 quotes live 10 min);
     the ledger's send cutoff is its own window from now, not the quote's expiry (12-19 e2e finding:
     deriving it from the 10-minute quote expiry minus the 10-minute cleanup margin refused every
-    real quote)."""
+    real quote).
+
+    5.3: the same instant for every review of one quote (never later than now + APPROVAL_WINDOW). The
+    saved shot requests carry it, so a build that was refused can be tried again on the same quote."""
     if quote.expires_at <= now:
         raise StudioHeld("quote_expired")
-    return (now + APPROVAL_WINDOW).isoformat()
+    return min(quote.expires_at + APPROVAL_WINDOW - QUOTE_LIFETIME, now + APPROVAL_WINDOW).isoformat()
 
 
 def preview(client, quote, now):
-    """What Scott confirms. Returns {objects, values, confirm, cutoff}: the frontend sends ``confirm``
+    """What Scott confirms. 5.3: this also registers the quote as the one that may be built (``prepare_build``). Returns {objects, values, confirm, cutoff}: the frontend sends ``confirm``
     and ``cutoff`` back unchanged with its Ledger.Owner token."""
     cutoff = cutoff_for(quote, now)
     got = client.read("approve_preview", _wire(quote, ledger_shots(quote), cutoff))
@@ -111,7 +117,11 @@ def preview(client, quote, now):
         raise StudioHeld(got.code or "refused")
     if got.kind != COMMITTED:
         raise StudioHeld("ledger_unavailable")
+    _register(client, "prepare_build", quote)            # acknowledged first: Build is offered only after this
     return {**got.result, "cutoff": cutoff}
+
+
+APPROVE_RETRY_SECONDS = (0.3, 0.7, 1.5)     # 5.3: only after "nothing was written", same operation ID
 
 
 def operation_id(quote_id, confirm):
@@ -119,23 +129,76 @@ def operation_id(quote_id, confirm):
     return "approve:" + quote_id + ":" + confirm[:16]
 
 
-def approve(rows, client, quote, *, cutoff, confirm, owner_token):
-    """Stage every payload row, then the owner approve. Unknown -> read back ``op`` by the same
+def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None):
+    """Stage every payload row, then the owner approve. A redo's reused clips (in ``container``) are checked
+    again right before it, against the pins the owner approved: nothing is held for a video that could not be joined. Unknown -> read back ``op`` by the same
     operation ID; never a refusal and never retried with a new token. Returns a status word."""
     shots = ledger_shots(quote)
     wire = _wire(quote, shots, cutoff)
     op = operation_id(quote.quote_id, confirm)
-    outcome, _ = stage_and_approve(
-        rows, client, approval_id=wire["approval_id"], lane=LANE, project=wire["project"], cutoff=cutoff,
-        shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
-        owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
-        quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
-        quote_expires_at=wire["quote_expires_at"])
+    done = open_build(client, quote)
+    if done is not None:
+        return done
+    from ledger_payload_rows import PayloadConflict
+    try:
+        outcome, _ = stage_and_approve(
+            rows, client, approval_id=wire["approval_id"], lane=LANE, project=wire["project"], cutoff=cutoff,
+            shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
+            owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
+            quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
+            quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS,
+            preflight=lambda: check_reused(client, container, quote))
+    except StudioHeld as held:                       # a reused clip: no approve was sent
+        return _refused(client, quote.quote_id, str(held))
+    except PayloadConflict:                          # another review's cutoff: nothing was approved here
+        return _refused(client, quote.quote_id, "confirm_mismatch")
     if outcome.kind == COMMITTED:
         return {"state": "approved", "approval_id": quote.quote_id}
     if outcome.kind == REFUSED:
-        raise StudioHeld(outcome.code or "refused")
+        return _refused(client, quote.quote_id, outcome.code or "refused")
     return read_back(client, quote.quote_id, confirm)
+
+
+def open_build(client, quote):
+    """5.3: put this Build on the ledger's record before asking for its approval. None: recorded, go on. An
+    approval that already exists for this quote is answered as approved (pressing Build twice approves once).
+    Anything unclear stops here: no approval was asked for, and the record decides (``decline_build``)."""
+    try:
+        _register(client, "open_build", quote)
+    except StudioHeld as held:
+        if str(held) == "approval_exists":
+            got = client.read("approval", {"key": "approval:" + quote.quote_id})
+            if got.kind == COMMITTED and got.result.get("quoteDigest") == quote.quote_digest:
+                return {"state": "approved", "approval_id": quote.quote_id}
+        raise
+    return None
+
+
+def _register(client, command, quote):
+    """Idempotent, and it holds nothing. Returns only once the ledger has said it is on record."""
+    import time
+    from hashlib import sha256
+    from ledger_client import RETRY
+    args = {"approval_id": quote.quote_id, "project": quote.project_id, "quote_digest": quote.quote_digest,
+            "owner_ref": sha256(quote.owner_id.encode()).hexdigest(), "quote_expires_at": quote.expires_at.isoformat()}
+    for wait in APPROVE_RETRY_SECONDS + (None,):
+        o = client.command(command, args)
+        if o.kind not in (RETRY, UNKNOWN) or wait is None:
+            break
+        time.sleep(wait)
+    if o.kind == REFUSED:
+        raise StudioHeld(o.code or "refused")
+    if o.kind != COMMITTED:
+        raise StudioHeld("ledger_unavailable")
+
+
+def _refused(client, quote_id, code):
+    """The ledger refused the approval. Another request for the same quote could still be on its way, so the
+    refusal is made final under the account ETag before the owner is told that nothing was approved."""
+    o = client.command("decline_build", {"approval_id": quote_id})
+    if o.kind == COMMITTED and o.result["state"] == "approved":
+        return {"state": "approved", "approval_id": quote_id}
+    raise StudioHeld(code)
 
 
 def read_back(client, quote_id, confirm):
@@ -202,6 +265,93 @@ def final_receipt(env, project_id, quote_id):
     return r
 
 
+def redo_film(client, container, base, replaced, *, silent):
+    """5.3: the film of a redo of ``base`` (a finished video of this owner): new shots at ``replaced``
+    positions, and every other place pinned to the clip the base used. A clip the base itself reused keeps the
+    pin that was approved with it; a changed receipt is refused, never adopted."""
+    a = client.read("approval", {"key": "approval:" + base.quote_id})
+    if a.kind != COMMITTED:
+        raise StudioHeld("redo_base_unavailable" if a.kind == REFUSED else "ledger_unavailable")
+    if a.result.get("state") not in FINAL_STATES or a.result.get("quoteDigest") != base.quote_digest \
+            or a.result.get("project") != base.project_id:
+        raise StudioHeld("redo_base_unavailable")
+    slots, new = [], 0
+    for position, slot in enumerate(base.film_slots, 1):
+        if position in replaced:
+            new += 1
+            slots.append(new)
+            continue
+        source, at = (base.quote_id, slot.shot) if slot.shot is not None else (slot.quote_id, slot.position)
+        r = _saved_clip(client, container, base.project_id, source, at, pin=slot if slot.shot is None else None)
+        slots.append({"quote_id": source, "position": at, "bind_id": r["bindId"], "blob_etag": r["blobEtag"],
+                      "size_bytes": r["sizeBytes"], "sha256": r["sha256"], "duration_s": slot.duration_s})
+    return {"base_quote_id": base.quote_id, "silent": silent, "slots": slots}
+
+
+def check_reused(client, container, quote):
+    """Every clip this quote reuses is still exactly the one it was approved with, by the ledger's receipt and
+    by the stored file. Reads only; the quote is never changed. A plan with no reused clip needs nothing."""
+    pins = [s for s in quote.film_slots if s.shot is None]
+    if pins and container is None:
+        raise StudioHeld("redo_base_unavailable")
+    for source in sorted({p.quote_id for p in pins}):
+        a = client.read("approval", {"key": "approval:" + source})
+        if a.kind != COMMITTED:
+            raise StudioHeld("redo_base_unavailable" if a.kind == REFUSED else "ledger_unavailable")
+        if a.result.get("state") not in FINAL_STATES or a.result.get("project") != quote.project_id:
+            raise StudioHeld("redo_base_unavailable")
+    for p in pins:
+        _saved_clip(client, container, quote.project_id, p.quote_id, p.position, pin=p)
+
+
+def _saved_clip(client, container, project, source, at, *, pin):
+    """The archive receipt of one saved clip, or StudioHeld: it must equal ``pin`` when there is one, and the
+    file must be stored under exactly its path, ETag and size. (Its bytes are hashed when the video is joined.)"""
+    from azure.core.exceptions import AzureError, ResourceNotFoundError
+    r = client.read("archive", {"item_key": f"item:{source}:{at - 1:03d}"})
+    if r.kind != COMMITTED:
+        raise StudioHeld("redo_base_unavailable" if r.kind == REFUSED else "ledger_unavailable")
+    rec = r.result
+    key = f"long-videos/{project}/{source}/shots/{at:03d}/{rec['bindId']}.mp4"
+    if rec["blobKey"] != key or (pin is not None and (rec["bindId"], rec["blobEtag"], rec["sizeBytes"], rec["sha256"])
+                                 != (pin.bind_id, pin.blob_etag, pin.size_bytes, pin.sha256)):
+        raise StudioHeld("redo_base_unavailable")
+    try:
+        props = container.get_blob_client(key).get_blob_properties()
+    except ResourceNotFoundError:
+        raise StudioHeld("redo_base_unavailable") from None
+    except AzureError:
+        raise StudioHeld("ledger_unavailable") from None
+    if (props.get("etag"), props.get("size")) != (rec["blobEtag"], rec["sizeBytes"]):
+        raise StudioHeld("redo_base_unavailable")
+    return rec
+
+
+def legacy_receipt(env, project_id, quote_id):
+    """A pre-5.3 receipt from the API's settings for this quote, or None. Never raises: a missing or
+    invalid setting must not hide builds; ``final_receipt`` still refuses it for playback."""
+    try:
+        return final_receipt(env, project_id, quote_id)
+    except StudioHeld:
+        return None
+
+
+def delivery_receipt(client, env, project_id, quote_id):
+    """5.3: the receipt to serve a final video under. The ledger's write-once ``final`` row, recorded by
+    the adopter, comes first; the settings table is only for videos published before 5.3. The ledger being
+    unreadable is never treated as "no receipt"."""
+    got = client.read("final", {"approval_id": quote_id})
+    if got.kind == COMMITTED:
+        r = got.result
+        if (r["approvalId"] != quote_id or r["project"] != project_id
+                or r["blobKey"] != f"long-videos/{project_id}/{quote_id}/final.mp4"):
+            raise StudioHeld("export_publication_unverified")
+        return {k: r[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}
+    if got.kind != REFUSED or got.code != "not_found":
+        raise StudioHeld("ledger_unavailable")
+    return final_receipt(env, project_id, quote_id)
+
+
 def verified_final(client, container, quote, receipt, *, max_bytes):
     """The delivery receipt for an R184 final.mp4, or StudioHeld. Read-only. The proof is:
     - the approval is this quote's (project and quote digest) and closed as complete or reconciled;
@@ -236,6 +386,12 @@ def verified_final(client, container, quote, receipt, *, max_bytes):
         shot = record("archive", {"item_key": item})
         if shot.get("item") != item or shot.get("blobKey") != f"{root}shots/{position:03d}/{shot.get('bindId')}.mp4":
             raise StudioHeld("export_publication_unverified")
+    for slot in quote.film_slots:          # 5.3 redo: the reused clips' receipts, unchanged
+        if slot.shot is None:
+            clip = record("archive", {"item_key": f"item:{slot.quote_id}:{slot.position - 1:03d}"})
+            if (clip.get("bindId"), clip.get("sha256"), clip.get("sizeBytes"), clip.get("blobEtag")) \
+                    != (slot.bind_id, slot.sha256, slot.size_bytes, slot.blob_etag):
+                raise StudioHeld("export_publication_unverified")
     if receipt["blobKey"] != root + "final.mp4":
         raise StudioHeld("export_publication_unverified")
     size, etag, digest = receipt["sizeBytes"], receipt["blobEtag"], receipt["sha256"]
@@ -265,4 +421,4 @@ def verified_final(client, container, quote, receipt, *, max_bytes):
     return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
 
 
-__all__ = ["StudioHeld", "final_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "redo_film", "check_reused", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]

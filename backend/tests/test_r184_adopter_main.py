@@ -25,17 +25,33 @@ def _env(**over):
 
 
 class R:
-    def __init__(self, kind, result=None):
-        self.kind, self.result = kind, result
+    def __init__(self, kind, result=None, code=None):
+        self.kind, self.result, self.code = kind, result, code
 
 
 class Client:
     def __init__(self, fence, approval=None):
-        self.fence, self.approval, self.reads = fence, approval, []
+        self.fence, self.approval, self.reads, self.final = fence, approval, [], None
 
     def read(self, name, args=None):
         self.reads.append(name)
+        if name == "pending_finals":                              # 5.3: the ledger's own work list
+            done = self.approval is not None and self.approval.result.get("state") == "complete"
+            return R(COMMITTED, {"approvals": ["q1"] if done and self.final is None else []})
+        if name == "final":
+            return R(COMMITTED, self.final) if self.final else R("refused", code="not_found")
         return self.fence if name == "fence" else self.approval
+
+    def command(self, name, args):
+        if name == "start_final_try":
+            return R(COMMITTED, {"tries": 1})
+        assert name == "record_final" and self.final is None
+        self.final = {"blobKey": args["blob_key"], "blobEtag": args["blob_etag"], "sizeBytes": args["size_bytes"],
+                      "sha256": args["sha256"]}
+        return R(COMMITTED, {"recorded": True})
+
+
+FINAL = {"blobKey": "k", "blobEtag": '"e"', "sizeBytes": 1, "sha256": "x"}
 
 
 def _quote():
@@ -110,12 +126,17 @@ def test_shots_are_adopted_strictly_in_order_and_assembly_waits_for_complete(mon
     assert code == 0 and rep["allArchived"] is True and assembled == []          # approval not yet complete
 
     c.approval = R(COMMITTED, {"quoteDigest": "d1", "project": "p1", "state": "complete"})
-    code, rep = lam.tick(c, None, None, lambda q: _quote(), validate=None, assemble=lambda *a: {"sha256": "x"})
-    assert code == 0 and rep["final"] == {"sha256": "x"}
+    code, rep = lam.tick(c, None, None, lambda q: _quote(), validate=None, assemble=lambda *a: dict(FINAL))
+    assert code == 0 and rep["final"] == FINAL and c.final == FINAL              # 5.3: and its receipt recorded
+    code, rep = lam.tick(c, None, None, lambda q: _quote(), validate=None, assemble=lambda *a: assembled.append(1))
+    assert code == 0 and "final" not in rep and assembled == []                   # once only
 
 
 def test_an_assembly_hold_is_exit_2_in_both_modes():
     def held(*a):
         raise la.AdopterHeld("final_mismatch")
-    code, rep = lam.assemble_only(None, None, lambda q: _quote(), "q1", assemble=held)
+    c = Client(R(COMMITTED, None), R(COMMITTED, {"quoteDigest": "d1", "project": "p1", "state": "complete"}))
+    code, rep = lam.tick(c, None, None, lambda q: _quote(), validate=None, assemble=held)
+    assert code == 2 and rep["finalHeld"] == {"q1": "final_mismatch"} and c.final is None
+    code, rep = lam.assemble_only(c, None, lambda q: _quote(), "q1", assemble=held)
     assert code == 2 and rep["finalHeld"] == "final_mismatch"
