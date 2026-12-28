@@ -68,7 +68,9 @@ def _setup_status(doc):
 
     def text(v, n=80):
         return v is None or (type(v) is str and len(v) <= n)
-    if not isinstance(doc, dict) or set(doc) != {"account", "cutover", "freeze", "activation"}:
+    if isinstance(doc, dict):
+        doc = {"check": None, **doc}                  # an API older than 5.3 has no such field
+    if not isinstance(doc, dict) or set(doc) != {"account", "cutover", "freeze", "activation", "check"}:
         raise ValueError("unexpected setup status")
     a, c, f, act = doc["account"], doc["cutover"], doc["freeze"], doc["activation"]
     if a is not None and not (isinstance(a, dict)
@@ -86,7 +88,93 @@ def _setup_status(doc):
     if act is not None and not (isinstance(act, dict) and set(act) == {"activationId", "state", "expiresAt"}
                                 and all(text(act[k]) for k in act)):
         raise ValueError("unexpected setup activation")
-    return {"account": a, "cutover": c, "freeze": f, "activation": act}
+    chk = doc["check"]                                # 5.3: the open activation check, or null
+    if chk is not None and not (isinstance(chk, dict)
+                                and set(chk) == {"challengeId", "purpose", "expiresAt", "renderAttested", "policyAttested"}
+                                and type(chk["challengeId"]) is str
+                                and re.fullmatch(r"[0-9a-f]{32}", chk["challengeId"])
+                                and chk["purpose"] in ("activate", "reverify", "replace") and text(chk["expiresAt"])
+                                and chk["expiresAt"] is not None
+                                and type(chk["renderAttested"]) is bool and type(chk["policyAttested"]) is bool):
+        raise ValueError("unexpected setup check")
+    return {"account": a, "cutover": c, "freeze": f, "activation": act, "check": chk}
+
+
+# Release 5.3: build status for a returning owner. Reads only, relayed with STUDIO_ENABLE_R184_LEDGER=true.
+BUILDS_ROUTE = routes.Route(
+    "lv-builds", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/builds\Z"), True, "json", None)
+BUILD_ROUTE = routes.Route(
+    "lv-build", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/quotes/(?P<quote>{routes.UUID_RE})/build\Z"),
+    True, "json", None)
+BUILD_PHASES = frozenset({"not_approved", "unconfirmed", "rendering", "finishing", "ready", "stopped", "failed"})
+BUILD_REASONS = frozenset({
+    "joining_video", "publish_failed", "shot_failed", "price_changed", "send_lost", "clip_unavailable", "cutoff_passed",
+    "needs_review", "saving_clip", "provider_rendering", "waiting_for_billing", "send_unconfirmed", "sending",
+    "stopped_by_administrator", "activation_expired", "waiting_for_ledger_data", "waiting_to_send"})
+SHOT_STATES = frozenset({"saved", "rendered", "never_received", "failed", "not_sent", "price_changed", "rendering",
+                         "unconfirmed", "sending", "waiting"})
+READY_REASONS = frozenset({"ledger_not_set_up", "stopped_by_administrator", "activation_missing", "activation_expired",
+                           "waiting_for_ledger_data", "another_build_open"})
+_BUILD_QUOTE = contextvars.ContextVar("lv_build_quote", default=None)
+_TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00\Z")
+
+
+def _is_nano(v, *, none=False):
+    return (none and v is None) or (type(v) is str and re.fullmatch(r"[0-9]{1,24}", v) is not None)
+
+
+def _is_time(v, *, none=True):
+    return (none and v is None) or (type(v) is str and _TIME_RE.fullmatch(v) is not None)
+
+
+def _build_status(doc, project, quote):
+    """Exactly the fixed fields, each checked, for the exact project and quote relayed. Status words only:
+    no prompt, request ID, Blob path or digest can pass."""
+    keys = {"quote_id", "project_id", "as_of", "phase", "reason", "shot", "shots", "shot_count", "max_charge_nano",
+            "posted_nano", "held_nano", "approved_at", "closed_at", "cutoff", "settling", "stopped"}
+    if (not isinstance(doc, dict) or set(doc) != keys or doc["project_id"] != project or doc["quote_id"] != quote
+            or doc["phase"] not in BUILD_PHASES or not (doc["reason"] is None or doc["reason"] in BUILD_REASONS)
+            or type(doc["shot_count"]) is not int or not 1 <= doc["shot_count"] <= 256
+            or not (doc["shot"] is None or (type(doc["shot"]) is int and 1 <= doc["shot"] <= doc["shot_count"]))
+            or not all(_is_nano(doc[k], none=True) for k in ("max_charge_nano", "posted_nano", "held_nano"))
+            or not all(_is_time(doc[k]) for k in ("approved_at", "closed_at", "cutoff"))
+            or not _is_time(doc["as_of"], none=False)
+            or type(doc["settling"]) is not bool or type(doc["stopped"]) is not bool
+            or type(doc["shots"]) is not list or len(doc["shots"]) not in (0, doc["shot_count"])):
+        raise ValueError("unexpected build status")
+    for i, s in enumerate(doc["shots"], 1):
+        if (not isinstance(s, dict) or set(s) != {"position", "duration_s", "state", "posted_nano", "held_nano"}
+                or s["position"] != i or type(s["position"]) is not int or type(s["duration_s"]) is not int
+                or not 1 <= s["duration_s"] <= 60 or s["state"] not in SHOT_STATES
+                or not _is_nano(s["posted_nano"]) or not _is_nano(s["held_nano"])):
+            raise ValueError("unexpected build shot")
+    return doc
+
+
+def _build_list(doc, project):
+    if not isinstance(doc, dict) or set(doc) != {"project_id", "as_of", "readiness", "builds"} \
+            or doc["project_id"] != project or not _is_time(doc["as_of"], none=False):
+        raise ValueError("unexpected build list")
+    r, rows = doc["readiness"], doc["builds"]
+    if (not isinstance(r, dict) or set(r) != {"state", "reasons", "available_nano"}
+            or r["state"] not in ("ready", "waiting", "blocked") or type(r["reasons"]) is not list
+            or not all(type(x) is str and x in READY_REASONS for x in r["reasons"])
+            or (r["state"] == "ready") != (r["reasons"] == [])
+            or not (r["available_nano"] is None or (type(r["available_nano"]) is str
+                                                    and re.fullmatch(r"-?[0-9]{1,24}", r["available_nano"])))):
+        raise ValueError("unexpected readiness")
+    keys = {"quote_id", "phase", "reason", "approved_at", "closed_at", "max_charge_nano"}
+    if type(rows) is not list or len(rows) > 50:
+        raise ValueError("unexpected build list")
+    for b in rows:
+        if (not isinstance(b, dict) or set(b) != keys or type(b["quote_id"]) is not str
+                or not re.fullmatch(routes.UUID_RE, b["quote_id"]) or b["phase"] not in BUILD_PHASES
+                or not (b["reason"] is None or b["reason"] in BUILD_REASONS) or not _is_nano(b["max_charge_nano"])
+                or not _is_time(b["approved_at"]) or not _is_time(b["closed_at"])):
+            raise ValueError("unexpected build row")
+    if len({b["quote_id"] for b in rows}) != len(rows):
+        raise ValueError("unexpected build list")
+    return doc
 
 # Release 5.2.2: the owner's download of a published long video. Read-only,
 # off unless STUDIO_ENABLE_LONG_VIDEO_EXPORT=true; the API checks ownership and
@@ -648,6 +736,8 @@ class DurableOwnerGateway(OwnerGateway):
 
     def _match_read_route(self, method, path, query):
         read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE, CANCEL_STATUS_ROUTE)
+        if self.r184_ledger:
+            read_routes += (BUILDS_ROUTE, BUILD_ROUTE)
         if self.r184_setup:
             read_routes += (SETUP_STATUS_ROUTE,)
         if self.billing_config is not None:
@@ -667,6 +757,16 @@ class DurableOwnerGateway(OwnerGateway):
     async def _forward_json(self, send, route, response):
         if route.name == CANCEL_STATUS_ROUTE.name:
             return await self._forward_cancel_status(send, route, response)
+        if route.name in (BUILDS_ROUTE.name, BUILD_ROUTE.name):
+            try:
+                document = await asyncio.to_thread(_response_object, response)
+                answer = (_build_list(document, self.binding.project_id) if route.name == BUILDS_ROUTE.name
+                          else _build_status(document, self.binding.project_id, _BUILD_QUOTE.get()))
+            except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
+                await self._deny(send, 502, "Build status unavailable.")
+                return route.name, 502, "upstream-unexpected"
+            await self._plain(send, 200, json.dumps(answer).encode(), b"application/json", cache=b"private, no-store")
+            return route.name, 200, "forwarded"
         if route.name == SETUP_STATUS_ROUTE.name:
             try:
                 answer = _setup_status(await asyncio.to_thread(_response_object, response))
@@ -738,7 +838,7 @@ class DurableOwnerGateway(OwnerGateway):
     async def _handle(self, scope, receive, send, method):
         path = scope.get("path")
         if self.r184_ledger and isinstance(path, str) and re.fullmatch(
-                rf"/projects/{routes.UUID_RE}/(?:ledger/setup(?:/[a-z-]{{1,40}}(?:/preview)?)?|long-video/quotes(?:/{routes.UUID_RE}(?:/[a-z-]{{1,30}})?)?)", path):
+                rf"/projects/{routes.UUID_RE}/(?:ledger/setup(?:/[a-z-]{{1,40}}(?:/preview)?)?|long-video/(?:builds|quotes(?:/{routes.UUID_RE}(?:/[a-z-]{{1,30}})?)?))", path):
             # Do not use an inbound ID unless its shape is canonical and unambiguous.
             values = [v for k,v in scope.get("headers", []) if k.lower() == b"x-video-trace-id"]
             request = None
@@ -821,6 +921,12 @@ class DurableOwnerGateway(OwnerGateway):
                 return await super()._handle(scope, receive, send, method)
             finally:
                 _STATUS_QUOTE.reset(token)
+        if method == "GET" and isinstance(path, str) and (build := BUILD_ROUTE.pattern.fullmatch(path)):
+            token = _BUILD_QUOTE.set(build["quote"])
+            try:
+                return await super()._handle(scope, receive, send, method)
+            finally:
+                _BUILD_QUOTE.reset(token)
         if method == "GET" or not isinstance(path, str) or not routes.is_project_path(path):
             return await super()._handle(scope, receive, send, method)
         if self.durable_mode not in {SYNTHETIC, HOSTED_PAID}:
