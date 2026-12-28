@@ -1,6 +1,7 @@
 """Release 5.3, ledger level, offline: the final receipt, automatic closing, proven lost replies, sends proven
 never received (owner decision D1), the build status reads and the open activation check."""
 import json
+import os
 import uuid
 
 import pytest
@@ -377,7 +378,7 @@ def test_open_challenge_shows_the_check_without_its_nonce_and_only_while_it_is_o
 
 
 def test_reads_and_results_match_the_published_contract(w):
-    doc = json.load(open("ledger_writer_protocol.json"))
+    doc = json.load(open(os.path.join(os.path.dirname(__file__), "..", "ledger_writer_protocol.json")))
     complete(w)
     w.ledger.record_final(w.adopter, **receipt())
     w.challenge("reverify")

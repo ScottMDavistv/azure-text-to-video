@@ -77,6 +77,7 @@ def exercise(browser, origin):
     page.get_by_role("button", name="Open Long Video draft").click()
     page.get_by_label("Paste shot prompts (one per line)").fill("\n".join(f"Fixture shot {i}" for i in range(1, 7)))
     page.get_by_role("button", name="Add pasted shots").click()
+    page.get_by_role("combobox", name="Fal model").select_option("wan26-720p")      # this fixture's model
     page.get_by_role("button", name="Get exact quote").click()
     page.get_by_role("button", name="Approve quote").click()
     expect(page.get_by_role("status").filter(has_text="Quote approved and budget reserved")).to_be_visible()

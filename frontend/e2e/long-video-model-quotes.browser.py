@@ -74,6 +74,7 @@ def exercise(browser, origin):
     quote = page.get_by_role("region", name="Server estimate")
     request = page.get_by_role("button", name="Get exact quote")
     approve = page.get_by_role("button", name="Approve quote")
+    page.get_by_role("combobox", name="Fal model").select_option("wan26-720p")      # this fixture's first model
     request.click()
     expect(quote).to_contain_text("$6.00")
     expect(quote).to_contain_text(MODELS["wan26-720p"][0])
