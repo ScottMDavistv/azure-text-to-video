@@ -61,18 +61,32 @@ def test_the_large_input_program_changes_only_the_input_cap(monkeypatch, capsys)
     import happywan_media
     import ledger_adopter as la
     import ledger_adopter_main as m
+    from ledger_client import COMMITTED, REFUSED, Outcome
     seen = []
 
     def recorder(client, container, q, project, **kw):
         seen.append((q, project, kw))
-        return {"blobKey": "k"}
+        return {"blobKey": "k", "blobEtag": '"e"', "sizeBytes": 1, "sha256": "0" * 64}
+
+    class Ledger:                                   # 5.3: the same entry point also records the receipt
+        recorded = []
+
+        def read(self, kind, body):
+            return Outcome(REFUSED, code="not_found")
+
+        def command(self, name, args):
+            self.recorded.append((name, args["approval_id"], args["blob_key"]))
+            return Outcome(COMMITTED, result={"recorded": True})
+    ledger = Ledger()
     monkeypatch.setattr(la, "assemble_complete", recorder)
     monkeypatch.setitem(m.assemble_only.__kwdefaults__, "assemble", recorder)
     ran = []
-    monkeypatch.setattr(m, "main", lambda argv: ran.append(argv) or m.assemble_only("c", "box", lambda i: type("Q", (), {"project_id": "p"})(), argv[1])[0])
+    monkeypatch.setattr(m, "main", lambda argv: ran.append(argv) or m.assemble_only(
+        ledger, "box", lambda i: type("Q", (), {"project_id": "p", "quote_id": i})(), argv[1])[0])
     monkeypatch.setattr("sys.argv", ["-c", "qid"])
     with pytest.raises(SystemExit) as e:
         exec(large_prog(), {})
     assert e.value.code == 0 and ran == [["assemble", "qid"]]
     assert [kw for _, _, kw in seen] == [{"max_input_bytes": 12 * happywan_media.MAX_BYTES}]
+    assert ledger.recorded == [("record_final", "qid", "k")]
     assert functools.partial is type(m.assemble_only.__kwdefaults__["assemble"])

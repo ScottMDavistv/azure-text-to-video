@@ -101,6 +101,7 @@ Acceptance A to H: `backend/tests/test_r53_acceptance.py`. Acceptance I: `backen
 | `test_r184_ledger_studio` cutoff test | The six-hour send limit counts from when the quote was issued, so every review of one quote agrees |
 | `test_r184_export` | The ledger's `final` is read first |
 | `test_r184_adopter_main`, `test_r184_v524_prompt_close`, `test_r184_ledger_runners`, `test_r184_ledger_writer_service` | Fakes and exact lists know the new calls |
+| `test_r60_happywan_paid_plan` | Its dummy ledger must now accept the final receipt; the assertions stay |
 | Gateway setup status, Studio `r184Ledger`, `r522DownloadComponent` | New `check` field and modules |
 | Browser `long-video-stop`, `long-video-model-quotes` | Already failing on the base: they assumed Wan 2.6 is the default model |
 
