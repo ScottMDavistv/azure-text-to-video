@@ -16,6 +16,9 @@ LANE = "long-video"
 APPROVAL_WINDOW = timedelta(hours=6)       # cutoff = issue time of the approval + this window
 
 
+QUOTE_LIFETIME = timedelta(minutes=10)     # long_video_plan quotes
+
+
 class StudioHeld(Exception):
     """A fixed code for the route to return."""
 
@@ -96,10 +99,13 @@ def cutoff_for(quote, now):
     """The quote must still be valid when it is previewed and approved (5.2.2 quotes live 10 min);
     the ledger's send cutoff is its own window from now, not the quote's expiry (12-19 e2e finding:
     deriving it from the 10-minute quote expiry minus the 10-minute cleanup margin refused every
-    real quote)."""
+    real quote).
+
+    5.3: the same instant for every review of one quote (never later than now + APPROVAL_WINDOW). The
+    saved shot requests carry it, so a build that was refused can be tried again on the same quote."""
     if quote.expires_at <= now:
         raise StudioHeld("quote_expired")
-    return (now + APPROVAL_WINDOW).isoformat()
+    return min(quote.expires_at + APPROVAL_WINDOW - QUOTE_LIFETIME, now + APPROVAL_WINDOW).isoformat()
 
 
 def preview(client, quote, now):
@@ -114,6 +120,9 @@ def preview(client, quote, now):
     return {**got.result, "cutoff": cutoff}
 
 
+APPROVE_RETRY_SECONDS = (0.3, 0.7, 1.5)     # 5.3: only after "nothing was written", same operation ID
+
+
 def operation_id(quote_id, confirm):
     """Stable across retries of the same confirmation (3k rev 2 §1 step 4)."""
     return "approve:" + quote_id + ":" + confirm[:16]
@@ -125,12 +134,16 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token):
     shots = ledger_shots(quote)
     wire = _wire(quote, shots, cutoff)
     op = operation_id(quote.quote_id, confirm)
-    outcome, _ = stage_and_approve(
-        rows, client, approval_id=wire["approval_id"], lane=LANE, project=wire["project"], cutoff=cutoff,
-        shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
-        owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
-        quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
-        quote_expires_at=wire["quote_expires_at"])
+    from ledger_payload_rows import PayloadConflict
+    try:
+        outcome, _ = stage_and_approve(
+            rows, client, approval_id=wire["approval_id"], lane=LANE, project=wire["project"], cutoff=cutoff,
+            shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
+            owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
+            quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
+            quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS)
+    except PayloadConflict:                          # another review's cutoff: nothing was approved here
+        raise StudioHeld("confirm_mismatch") from None
     if outcome.kind == COMMITTED:
         return {"state": "approved", "approval_id": quote.quote_id}
     if outcome.kind == REFUSED:
@@ -202,6 +215,31 @@ def final_receipt(env, project_id, quote_id):
     return r
 
 
+def legacy_receipt(env, project_id, quote_id):
+    """A pre-5.3 receipt from the API's settings for this quote, or None. Never raises: a missing or
+    invalid setting must not hide builds; ``final_receipt`` still refuses it for playback."""
+    try:
+        return final_receipt(env, project_id, quote_id)
+    except StudioHeld:
+        return None
+
+
+def delivery_receipt(client, env, project_id, quote_id):
+    """5.3: the receipt to serve a final video under. The ledger's write-once ``final`` row, recorded by
+    the adopter, comes first; the settings table is only for videos published before 5.3. The ledger being
+    unreadable is never treated as "no receipt"."""
+    got = client.read("final", {"approval_id": quote_id})
+    if got.kind == COMMITTED:
+        r = got.result
+        if (r["approvalId"] != quote_id or r["project"] != project_id
+                or r["blobKey"] != f"long-videos/{project_id}/{quote_id}/final.mp4"):
+            raise StudioHeld("export_publication_unverified")
+        return {k: r[k] for k in ("blobKey", "blobEtag", "sizeBytes", "sha256")}
+    if got.kind != REFUSED or got.code != "not_found":
+        raise StudioHeld("ledger_unavailable")
+    return final_receipt(env, project_id, quote_id)
+
+
 def verified_final(client, container, quote, receipt, *, max_bytes):
     """The delivery receipt for an R184 final.mp4, or StudioHeld. Read-only. The proof is:
     - the approval is this quote's (project and quote digest) and closed as complete or reconciled;
@@ -265,4 +303,4 @@ def verified_final(client, container, quote, receipt, *, max_bytes):
     return PublishedVideo(quote.project_id, quote.owner_id, quote.quote_id, size, digest, etag)
 
 
-__all__ = ["StudioHeld", "final_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]
+__all__ = ["StudioHeld", "final_receipt", "legacy_receipt", "delivery_receipt", "verified_final", "preview", "approve", "read_back", "cancel", "ledger_shots", "operation_id", "UNKNOWN"]

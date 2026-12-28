@@ -177,11 +177,12 @@ def test_studio_prompts_are_exactly_the_5_2_2_compose_rule(w):
 
 
 def test_a_real_ten_minute_quote_is_approvable_and_the_cutoff_is_the_approval_window(w):
-    """12-19 e2e finding: 5.2.2 quotes live 10 minutes; the ledger cutoff is now + 6 h, not the expiry."""
+    """12-19 e2e finding: 5.2.2 quotes live 10 minutes; the ledger cutoff is 6 h, not the expiry.
+    5.3: counted from when the quote was issued (here 1 minute ago), so every review of it agrees."""
     q = Quote("9f1c2d3e-0000-4000-8000-000000000003", "p1", H("q3"), "", (Shot("a", 15),),
               w.clock() + timedelta(minutes=9))
     pv = st.preview(Api(w), q, w.clock())
-    assert pv["cutoff"] == (w.clock() + st.APPROVAL_WINDOW).isoformat()
+    assert pv["cutoff"] == (w.clock() - timedelta(minutes=1) + st.APPROVAL_WINDOW).isoformat()
 
 
 def test_a_quote_that_expires_during_staging_creates_no_approval_fence_or_holds(w):

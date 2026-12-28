@@ -514,6 +514,9 @@ def _r184_mode():
     return os.environ.get("R184_LONG_VIDEO_MODE") == "1"
 
 
+_CONNECT_WAITS = (1, 2)      # 5.3: a request answers within the gateway's limit; Studio asks again
+
+
 def _r184_deps():
     """(ledger client as Ledger.Api, payload rows writer). Built per request from the deployment."""
     from azure.data.tables import TableServiceClient
@@ -524,7 +527,7 @@ def _r184_deps():
                                credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
                                connection_timeout=2, read_timeout=3, retry_total=0
                                ).get_table_client(env["LEDGER_PAYLOAD_TABLE"])
-    return connect(env), PayloadRows(table)
+    return connect(env, waits=_CONNECT_WAITS), PayloadRows(table)
 
 
 def _r184_quote(project_id, authorization, quote_id, digest=None):
@@ -546,6 +549,7 @@ def _r184_quote(project_id, authorization, quote_id, digest=None):
 
 
 def _r184_call(fn):
+    from ledger_identity import LedgerConfigError
     from ledger_studio import StudioHeld
     try:
         return fn()
@@ -555,8 +559,37 @@ def _r184_call(fn):
                         "quote_expired": 422}.get(code, 422 if code != "ledger_unavailable" else 503), code) from None
     except AdmissionRejected as error:
         raise _admission_error(error) from None
-    except AzureError:
+    except (AzureError, LedgerConfigError):          # 5.3: a starting writer is a 503, never a 500
         raise _problem(503, "ledger_unavailable") from None
+
+
+# ---- 5.3: build status. Reads only, owner only; a closed browser loses nothing.
+@router.get("/{project_id}/long-video/builds")
+async def r53_builds(project_id: UUID, request: Request):
+    if not _r184_mode():
+        raise _problem(404, "not_found")
+    import ledger_builds
+    authorization = _authorization(request)
+
+    def run():
+        _setup_owner(str(project_id), authorization)              # the project owner, before any ledger read
+        client, _ = _r184_deps()
+        return ledger_builds.builds(client, str(project_id), datetime.now(timezone.utc), os.environ)
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
+
+
+@router.get("/{project_id}/long-video/quotes/{quote_id}/build")
+async def r53_build(project_id: UUID, quote_id: UUID, request: Request):
+    if not _r184_mode():
+        raise _problem(404, "not_found")
+    import ledger_builds
+    authorization = _authorization(request)
+
+    def run():
+        quote = _r184_quote(str(project_id), authorization, str(quote_id))
+        client, _ = _r184_deps()
+        return ledger_builds.build_status(client, quote, datetime.now(timezone.utc), os.environ)
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
 @router.post("/{project_id}/long-video/quotes/{quote_id}/ledger-preview")
@@ -614,8 +647,8 @@ def r184_export_receipt(container, project_id, quote_id, authorization, *, max_b
     def run():
         quote = _r184_quote(project_id, authorization, quote_id)
         try:
-            final = ledger_studio.final_receipt(os.environ, project_id, quote_id)
             client, _ = _r184_deps()
+            final = ledger_studio.delivery_receipt(client, os.environ, project_id, quote_id)
             receipt = ledger_studio.verified_final(client, container, quote, final, max_bytes=max_bytes)
         except LedgerConfigError:
             raise _problem(503, "ledger_unavailable") from None
@@ -651,7 +684,7 @@ def _setup_owner(project_id, authorization):
 
 def _setup_client():
     from ledger_identity import connect
-    return connect(os.environ)
+    return connect(os.environ, waits=_CONNECT_WAITS)
 
 
 @router.get("/{project_id}/ledger/setup")
