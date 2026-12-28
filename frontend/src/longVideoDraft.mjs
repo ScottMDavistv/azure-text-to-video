@@ -216,6 +216,7 @@ export function approveRefusal(status, code, knownCodes) {
   const named = (status === 409 || status === 422) && typeof code === 'string' && knownCodes.has(code)
   return {
     approval: 'unknown',
+    named,
     notice: (named ? `The ledger refused this approval request (${code.replace(/_/g, ' ')}). ` : 'Approval was not confirmed. ') +
       'That does not show whether this quote already has an approval: check the existing quote before taking another action.',
   }

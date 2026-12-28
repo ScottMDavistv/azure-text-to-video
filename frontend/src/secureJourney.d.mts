@@ -1,4 +1,5 @@
 import type { StudioBilling } from './studioSpending.mjs'
+import type { Build, BuildList } from './longVideoBuild.mjs'
 import type { BoundQuote, DraftPlan, DraftPreview, LedgerPreview, QuoteCancellation } from './longVideoDraft.mjs'
 
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; code?: string; constructor(status: number, message: string) }
@@ -57,6 +58,8 @@ export function createVideoApi(options: {
   ledgerSetupRun(projectId: string, step: LedgerSetupStep, args: Record<string, unknown>, preview: SetupPreview, signal?: AbortSignal): Promise<SetupResult>
   ledgerSetupStop(projectId: string, signal?: AbortSignal): Promise<'stopped' | 'stop_pending_confirmation'>
   longVideoLedgerApprove(projectId: string, quote: BoundQuote, preview: LedgerPreview, signal?: AbortSignal): Promise<'approved' | 'approval_pending_confirmation'>
+  longVideoBuilds(projectId: string, signal?: AbortSignal): Promise<BuildList>
+  longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoStopStatus(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoExport(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Blob>
@@ -80,6 +83,7 @@ export function createVideoApi(options: {
   download(projectId: string, jobId: string, signal?: AbortSignal): Promise<Blob>
 }
 
+export class OwnerSignInError extends Error { constructor() }
 export type LedgerSetupStep = 'record-cutover' | 'record-pilot-scope' | 'freeze-for-baseline' | 'cancel-freeze' |
   'quiet-period-start' | 'activation-challenge' | 'record-activation' | 'resume' | 'revoke-activation' | 'record-render-policy'
 export const LEDGER_SETUP_STEPS: readonly LedgerSetupStep[]
@@ -92,6 +96,7 @@ export type LedgerSetupStatus = {
   cutover: null | { inventoryDigest: string; legacyExposureNano: string }
   freeze: null | { freezeId: string | null; freezeAt: string | null; teamCreatedAt: string | null; baselineAt: string | null }
   activation: null | { activationId: string; state: string; expiresAt: string }
+  check: null | { challengeId: string; purpose: 'activate' | 'reverify' | 'replace'; expiresAt: string; renderAttested: boolean; policyAttested: boolean }
 }
 export function readSetupPreview(value: unknown, step: LedgerSetupStep): SetupPreview
 export function readSetupResult(value: unknown, step: LedgerSetupStep): SetupResult
