@@ -1,6 +1,6 @@
 # Release 5.4: design (revision 2)
 
-Revision 2 answers the first review of `c0ebc42` (six High findings; section 13). It is rebased on `main` after the 5.3 release notes are merged.
+Revision 2 answers the first review of `c0ebc42` (six High findings; section 13). It will be rebased on `main` once the 5.3 release notes are merged.
 
 Base: `main` at `0c7b8165fcd9ef45cfef56c7a36d72db12d7faa1` (v5.3.1). Design only: no code, no Azure change, no render and no spend is part of this document.
 
@@ -45,7 +45,7 @@ The ledger stays about Fal only. The finishing path cannot hold, release or chan
 - One priced ledger shape per length, as today: HappyWan text-to-video for 2 to 10 seconds. Fal documents 2 to 45. The shape for 15 stays only so that old records keep their meaning; no new quote may use it.
 - `STUDIO_DURATIONS` is used by old clip checks, by Wan 2.6 and by new quotes. It is split into *readable* lengths (2 to 10, and 15) and *offered* lengths per model: HappyWan 2 to 10, Wan 2.6 its existing 5 and 10.
 - A redo takes its length from the request, not from the old shot. The film's total, the price and the digest follow from it. Reused clips keep their own length.
-- Clip check: planned length plus or minus 0.5 s, as today. For a 2-second shot that is a quarter of the clip, so the first real 2-second clip is measured before the tolerance is confirmed.
+- Clip check: planned length plus or minus 0.5 s, as today, and 10% of the length for shots under 5 seconds (section 6.3).
 
 ### 4.2 One plan, two Fal endpoints
 A shot with images uses Fal's HappyWan **reference-to-video** endpoint. A shot without images keeps text-to-video. Both cost the same per second at 720p, and images add nothing. One film may mix them.
