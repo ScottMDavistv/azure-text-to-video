@@ -79,7 +79,7 @@ def main():
             expect(page.get_by_label("Selected build")).to_contain_text("Costs are final. Nothing is held.", timeout=120000)
             assert len(page.approvals) == 1 and page.problems == [], (page.approvals, page.problems)
             browser.close()
-        print("ok: refused by $1.00 with the reason, $25.00 deposit seen, its certain $23.50 confirmed and counted by itself, one click built")
+        print("ok: refused by $1.00 with the reason, $25.00 deposit seen, $23.50 above the counted level confirmed and counted by itself, one click built")
     finally:
         demo.terminate()
         demo.wait(10)

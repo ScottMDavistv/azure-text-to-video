@@ -160,9 +160,8 @@ ABSENCE_READ_GAP = timedelta(hours=1)
 ABSENCE_READ_MAX_AGE = timedelta(minutes=10)
 # Funding checkpoint (P1, 2026-12-28): new money counts only as at least this much more than Fal's own bills explain.
 FUNDING_MIN_NANO = 1 * NANO_PER_USD
-FUNDING_SETTLED = timedelta(hours=24)        # a bill this old is taken as already in Fal's balance; a newer one is not
 FUNDING_MAX_GAP = timedelta(seconds=150)     # between two readings of the steady balance (the collector runs every minute)
-FUNDING_NANOS = ("balanceNano", "billedNano", "carryNano", "countedNano", "creditNano", "postedNano")
+FUNDING_NANOS = ("balanceNano", "billedNano", "countedNano", "creditNano", "postedNano")
 FUNDING_FIELDS = tuple(sorted(FUNDING_NANOS + ("epoch", "evidenceDigest", "obsGen")))
 
 
@@ -579,14 +578,18 @@ class Ledger:
         last funding checkpoint. ``baselineNano`` and ``postedNano`` themselves are never rewritten."""
         raw = acct.get("fundingPoint") or ""
         if not raw:
-            return {"balanceNano": _n(acct["baselineNano"]), "billedNano": 0, "postedNano": 0, "carryNano": 0}
+            return {"balanceNano": _n(acct["baselineNano"]), "billedNano": 0, "postedNano": 0}
         point = json.loads(raw)
-        return {k: _n(point[k]) for k in ("balanceNano", "billedNano", "postedNano", "carryNano")}
+        return {k: _n(point[k]) for k in ("balanceNano", "billedNano", "postedNano")}
+
+    def _mark(self, acct):
+        """All money counted so far, before any bill: the highest balance a funding point was made at."""
+        point = self._funding_point(acct)
+        return point["balanceNano"] + point["billedNano"]
 
     def _bills(self):
         """Every billing row of this account since the baseline: {row key: (request ID, nano, recorded at)}; None
-        if one cannot be trusted. A row from before 5.3 has no time of its own; its plan closed only after every
-        bill was on record, so that time is used. With neither it has None: never settled."""
+        if one cannot be trusted. Rows from before 5.3 carry no time."""
         out = {}
         for r in self._evidence("bill"):
             if r.get("accountFp") != self.account or r.get("env") != self.env:
@@ -594,25 +597,8 @@ class Ledger:
             cost = bill_amount(r)
             if cost is None:
                 return None
-            at = r.get("committedAt")
-            if not at:
-                item = self._get((self._get("reqbind:" + r["request_id"]) or {}).get("item") or "item:") or {}
-                plan = self._get("approval:" + str(item.get("approval"))) or {}
-                at = plan.get("closedAt") if plan.get("state") == "complete" else None
-            out[r["key"]] = (r["request_id"], cost, at)
+            out[r["key"]] = (r["request_id"], cost, r.get("committedAt"))
         return out
-
-    def _rise(self, cur, balance):
-        """How far Fal's balance has really been seen to rise: above the lowest reading since the last funding
-        point, plus what that point saw rise but did not count. A balance that only lags its bills never rises."""
-        return balance - _n(cur["providerLowNano"]) + self._funding_point(cur)["carryNano"]
-
-    def _new_money(self, cur, balance, bills):
-        """New money as it appears, for display and for the refusal's words only; it raises nothing. Fal has no
-        feed of deposits. ``_funding_terms`` decides what is proven."""
-        point = self._funding_point(cur)
-        return min(balance - (point["balanceNano"] - (sum(b[1] for b in bills.values()) - point["billedNano"])),
-                   self._rise(cur, balance))
 
     def _latest_balance(self, cur):
         hist = json.loads(cur.get("balanceHistory", "[]"))
@@ -631,11 +617,12 @@ class Ledger:
           FUNDING_MAX_GAP apart, and all of them are later than the last bill;
         - the credit is at least FUNDING_MIN_NANO.
 
-        The credit never rests on Fal's balance being up to date. Every deposit so far is at least the balance
-        plus the bills that are certainly in it, and only bills older than FUNDING_SETTLED are taken as certain.
-        A balance that lags newer bills therefore looks like less money, never like more. The credit is also at
-        most the rise really seen (``_rise``). What this leaves out can be proven later (``carryNano``).
-        ``countedNano``, where the money limit restarts, takes every bill off, in the balance or not.
+        Fal has no feed of deposits, and nothing says when a bill reaches its balance, so neither time nor a
+        steady balance proves a deposit. The credit is only what lifts the balance above ``_mark``, the money
+        already counted before any bill. With no deposit no balance, however old or late, can be above that.
+        ``countedNano``, where the money limit restarts, is the balance less EVERY bill, in it or not: whatever
+        Fal's balance really is, all deposits less all bills are at least that. A deposit that does not lift the
+        balance above the mark counts nothing.
 
         ``gen``: the reading the owner confirmed (at most ATTEST_EVIDENCE_MAX_GENS runs and
         ATTEST_EVIDENCE_MAX_AGE old); None proposes the newest finished run's."""
@@ -684,7 +671,7 @@ class Ledger:
             return None
         # the balance: the same in every reading of the window, all after the last bill reached the ledger
         newest = self._get(f"ev:obs:e{epoch:010d}-g{last:012d}")
-        balance, latest, since, g, at = newest["balanceNano"], _utc(newest["receivedAt"]), None, last, None
+        balance, latest, since, g = newest["balanceNano"], _utc(newest["receivedAt"]), None, last
         while since is None or latest - since < QUIET_READ_GAP or g >= gen:
             o = self._get(f"ev:obs:e{epoch:010d}-g{g:012d}") if last - g <= HISTORY else None
             if o is None or o.get("ok") is not True or o.get("accountFp") != self.account or o.get("env") != self.env \
@@ -693,24 +680,20 @@ class Ledger:
             when = _utc(o["receivedAt"])
             if since is not None and not timedelta(0) <= since - when <= FUNDING_MAX_GAP:
                 return None
-            at, since, g = when if g == gen else at, when, g - 1
+            since, g = when, g - 1
         if any(b[2] and _utc(b[2]) > since for b in bills.values()):
             return None
-        # settled as of the confirmed reading, so the same reading always proves the same amounts
-        point, billed_all = self._funding_point(acct), sum(b[1] for b in bills.values())
-        settled = sum(b[1] for b in bills.values() if b[2] and _utc(b[2]) <= at - FUNDING_SETTLED)
-        rise = self._rise(cur, _n(balance))
-        credit = min(_n(balance) + settled - (point["balanceNano"] + point["billedNano"]), rise)
-        counted = point["balanceNano"] + point["billedNano"] + credit - billed_all
+        billed_all = sum(b[1] for b in bills.values())
+        credit, counted = _n(balance) - self._mark(acct), _n(balance) - billed_all
         if credit < FUNDING_MIN_NANO or counted < 0:
             return None
         digest = request_digest("funding_checkpoint", {
             "account": self.account, "env": self.env, "baselineAt": acct.get("baselineAt"),
-            "point": point, "lowNano": cur["providerLowNano"], "requests": sorted(requests),
-            "bills": sorted([k, b[0], str(b[1]), b[2]] for k, b in bills.items())})
-        return {"balanceNano": balance, "billedNano": str(billed_all), "carryNano": str(rise - credit),
-                "countedNano": str(counted), "creditNano": str(credit), "epoch": epoch, "evidenceDigest": digest,
-                "obsGen": gen, "postedNano": acct["postedNano"]}
+            "point": self._funding_point(acct), "requests": sorted(requests),
+            "bills": sorted([k, b[0], str(b[1])] for k, b in bills.items())})
+        return {"balanceNano": balance, "billedNano": str(billed_all), "countedNano": str(counted),
+                "creditNano": str(credit), "epoch": epoch, "evidenceDigest": digest, "obsGen": gen,
+                "postedNano": acct["postedNano"]}
 
     def _newer_agrees(self, epoch, last, tick):
         """Whether everything the unfinished run ``last`` has recorded so far agrees with the finished run before
@@ -733,7 +716,7 @@ class Ledger:
         from, the baseline and the posted total stay as they are."""
         return dict(cur, providerLowNano=funding["balanceNano"], fundingPoint=_canon_json(
             {"at": _iso(self.clock()), "balanceNano": funding["countedNano"], "observedNano": funding["balanceNano"],
-             **{k: funding[k] for k in ("billedNano", "postedNano", "carryNano", "obsGen", "epoch")}}))
+             **{k: funding[k] for k in ("billedNano", "postedNano", "obsGen", "epoch")}}))
 
     def _short(self, acct, cur, needed):
         """Why ``needed`` does not fit, as precisely as the records allow."""
@@ -741,7 +724,7 @@ class Ledger:
         if got is None or bills is None or needed > got[0] - _n(cur["exposureNano"]) \
                 - _n(cur.get("unmatchedNano", "0")) - self.reserve:
             return "insufficient_capacity"                   # Fal's balance itself is too low
-        return "funding_unproven" if self._new_money(cur, got[0], bills) >= FUNDING_MIN_NANO else "funding_limit_reached"
+        return "funding_unproven" if got[0] - self._mark(acct) >= FUNDING_MIN_NANO else "funding_limit_reached"
 
     def account_summary(self, caller, *, project, viewer):
         """Api read (``/v1/read/account``, view ``summary``): the money and the state behind the next Build,
@@ -764,11 +747,9 @@ class Ledger:
         cur, _ = self._state(acct)
         got, bills, point = self._latest_balance(cur), self._bills(), json.loads(acct.get("fundingPoint") or "null")
         fresh = self._balance_fresh(cur)
-        new = self._new_money(cur, got[0], bills) if self.pilot and cur.get("baselineSet") is True and got and bills is not None \
-            else 0
+        new = got[0] - self._mark(acct) if self.pilot and cur.get("baselineSet") is True and got and bills is not None else 0
         proof = self._prove_funding(acct, cur) if new >= FUNDING_MIN_NANO else None
         eff = self._funded(cur, proof) if proof is not None else cur
-        new = _n(proof["creditNano"]) if proof is not None else new
         limit, balance = self._bounds(eff)
         capacity, unmatched = self._capacity(eff), _n(cur.get("unmatchedNano", "0"))
         out = {
@@ -783,6 +764,7 @@ class Ledger:
             "newMoneyNano": str(new) if new >= FUNDING_MIN_NANO else "0",
             "capacityNano": str(capacity), "limitedBy": "balance" if balance < limit else "funding",
             "quoteId": None, "quoteMaxNano": None, "quoteShortNano": None, "quoteReason": None,
+            "quoteDepositNano": None,
             "baselineSet": cur.get("baselineSet") is True, "ready": self._ready(cur),
             "planOpen": self._fence(acct) is not None, "admissionStopped": cur.get("admissionStopped") is True,
             "dispatchStopped": cur.get("dispatchStopped") is True, "collectorEpoch": int(cur.get("collectorEpoch", 0)),
@@ -795,6 +777,10 @@ class Ledger:
             out.update(quoteId=build["RowKey"][len("build:"):], quoteMaxNano=str(needed),
                        quoteShortNano=str(max(needed - have, 0)),
                        quoteReason=self._short(acct, cur, needed) if needed > have else None)
+            if out["quoteReason"] in ("insufficient_capacity", "funding_limit_reached") and bills is not None and not out["planOpen"]:
+                # the deposit that makes this quote fit: the balance must pass the mark and cover every bill too
+                out["quoteDepositNano"] = str(max(self._mark(acct) + FUNDING_MIN_NANO,
+                                                  needed + self.reserve + sum(b[1] for b in bills.values())) - got[0])
         return out
 
     def _fold(self, acct, staged=()):

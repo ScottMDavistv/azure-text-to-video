@@ -162,7 +162,8 @@ def _build_status(doc, project, quote):
 
 ACCOUNT_NANOS = ("baseline_nano", "lowest_nano", "posted_nano", "posted_since_nano", "held_nano", "unmatched_nano",
                  "reserve_nano", "new_money_nano")
-ACCOUNT_NANOS_OR_NULL = ("balance_nano", "checkpoint_nano", "billed_nano", "quote_max_nano", "quote_short_nano")
+ACCOUNT_NANOS_OR_NULL = ("balance_nano", "checkpoint_nano", "billed_nano", "quote_max_nano", "quote_short_nano",
+                         "quote_deposit_nano")
 ACCOUNT_BOOLS = ("baseline_set", "ready", "plan_open", "admission_stopped", "dispatch_stopped")
 ACCOUNT_INTS = ("collector_epoch", "collector_generation", "open_conflicts", "open_bill_anomalies")
 ACCOUNT_ENUMS = {"evidence": ("fresh", "stale", "unavailable"), "new_money": ("none", "waiting", "proven"),
@@ -184,7 +185,8 @@ def _account_ok(a):
         and _is_time(a["as_of"], none=False) and _is_time(a["observed_at"]) and _is_time(a["checkpoint_at"])
         and (a["balance_nano"] is None) == (a["observed_at"] is None) == (a["evidence"] == "unavailable")
         and (a["quote_id"] is None or (type(a["quote_id"]) is str and re.fullmatch(routes.UUID_RE, a["quote_id"]) is not None))
-        and (a["quote_id"] is None) == (a["quote_max_nano"] is None) == (a["quote_short_nano"] is None))
+        and (a["quote_id"] is None) == (a["quote_max_nano"] is None) == (a["quote_short_nano"] is None)
+        and (a["quote_deposit_nano"] is None or a["quote_reason"] is not None))
 
 
 def _build_list(doc, project):

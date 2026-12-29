@@ -24,6 +24,7 @@
   "planOpen": "bool",
   "postedNano": "str",
   "postedSinceNano": "str",
+  "quoteDepositNano": "str?",
   "quoteId": "str?",
   "quoteMaxNano": "str?",
   "quoteReason": "enum:insufficient_capacity|funding_unproven|funding_limit_reached?",

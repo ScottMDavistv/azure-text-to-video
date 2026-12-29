@@ -161,7 +161,7 @@ out["accountSummary"] = {
     "baselineNano": "str", "checkpointNano": "str?", "checkpointAt": "iso?", "lowestNano": "str",
     "postedNano": "str", "postedSinceNano": "str", "billedNano": "str?", "heldNano": "str", "unmatchedNano": "str",
     "reserveNano": "str", "newMoney": "enum:none|waiting|proven", "newMoneyNano": "str", "capacityNano": "str",
-    "limitedBy": "enum:funding|balance", "quoteId": "str?", "quoteMaxNano": "str?", "quoteShortNano": "str?",
+    "limitedBy": "enum:funding|balance", "quoteId": "str?", "quoteMaxNano": "str?", "quoteShortNano": "str?", "quoteDepositNano": "str?",
     "quoteReason": "enum:insufficient_capacity|funding_unproven|funding_limit_reached?", "baselineSet": "bool", "ready": "bool",
     "planOpen": "bool", "admissionStopped": "bool", "dispatchStopped": "bool", "collectorEpoch": "int",
     "collectorGeneration": "int", "openConflicts": "int", "openBillAnomalies": "int"}

@@ -413,7 +413,7 @@ def test_f_the_two_dollar_refusal_and_the_deposit_that_now_counts(make):
     q = s.quote(shots=4)
     hold = s.preview(q).json()
     a = listed(s)["account"]
-    assert (a["new_money"], a["new_money_nano"], a["quote_reason"]) == ("waiting", "25000000000", "funding_unproven")
+    assert (a["new_money"], a["new_money_nano"], a["quote_reason"]) == ("waiting", "22500000000", "funding_unproven")
     got = s.build(q, hold)
     assert got.status_code == 422 and got.json()["detail"]["code"] == "funding_unproven" and s.money() == money
 
@@ -422,7 +422,7 @@ def test_f_the_two_dollar_refusal_and_the_deposit_that_now_counts(make):
     hold = s.preview(q).json()
     a = listed(s)["account"]
     assert (a["new_money"], a["quote_reason"], a["quote_short_nano"], a["capacity_nano"]) == ("proven", None, "0", "26000000000")
-    assert hold["values"]["funding"]["creditNano"] == "22500000000"      # $2.50 billed today may not be in the balance yet
+    assert hold["values"]["funding"]["creditNano"] == "22500000000"      # what lifts $5.50 + $25 above the $8 counted
     assert s.build(q, hold).json()["state"] == "approved" and s.money() == (money[0], 2 * 10**9)
     a = listed(s)["account"]
     assert (a["checkpoint_nano"], a["posted_since_nano"], a["held_nano"], a["plan_open"]) == (
@@ -431,7 +431,7 @@ def test_f_the_two_dollar_refusal_and_the_deposit_that_now_counts(make):
     b = settled(s, q["quote_id"])
     a = listed(s)["account"]
     assert b["charged_nano"] == "1000000000" and a["posted_since_nano"] == "2000000000"
-    assert (a["baseline_nano"], a["new_money"], a["capacity_nano"]) == ("8000000000", "waiting", "24000000000")   # the rest is left for a day later
+    assert (a["baseline_nano"], a["new_money"], a["capacity_nano"]) == ("8000000000", "none", "24000000000")   # never counted twice
 
 
 def test_f_the_account_is_shown_only_to_an_owner_of_the_ledger(make):

@@ -15,7 +15,7 @@ export type AccountSummary = { asOf: string; evidence: 'fresh' | 'stale' | 'unav
   unmatchedCents: number; reserveCents: number; newMoney: 'none' | 'waiting' | 'proven'; newMoneyCents: number
   capacityCents: number; limitedBy: 'funding' | 'balance'; planOpen: boolean; admissionStopped: boolean
   dispatchStopped: boolean; epoch: number; generation: number; conflicts: number; anomalies: number
-  quote: { id: string; maxCents: number; shortCents: number; reason: string | null } | null }
+  quote: { id: string; maxCents: number; shortCents: number; depositCents: number | null; reason: string | null } | null }
 export type BuildList = { readiness: Readiness; builds: BuildRow[]; account: AccountSummary | null }
 export type BuildView = { readiness: Readiness | null; account: AccountSummary | null; builds: BuildRow[]; build: Build | null; followed: string | null
   lastRead: number | null; problem: string; reading: boolean }

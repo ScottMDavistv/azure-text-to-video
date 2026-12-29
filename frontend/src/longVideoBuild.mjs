@@ -102,7 +102,7 @@ export function readBuildStatus(v, projectId, quoteId) {
 // down; what is taken off rounds up (``cents``).
 const ACCOUNT_NANOS = ['baseline_nano', 'lowest_nano', 'posted_nano', 'posted_since_nano', 'held_nano', 'unmatched_nano',
   'reserve_nano', 'new_money_nano']
-const ACCOUNT_OR_NULL = ['balance_nano', 'checkpoint_nano', 'billed_nano', 'quote_max_nano', 'quote_short_nano']
+const ACCOUNT_OR_NULL = ['balance_nano', 'checkpoint_nano', 'billed_nano', 'quote_max_nano', 'quote_short_nano', 'quote_deposit_nano']
 const ACCOUNT_BOOLS = ['baseline_set', 'ready', 'plan_open', 'admission_stopped', 'dispatch_stopped']
 const ACCOUNT_INTS = ['collector_epoch', 'collector_generation', 'open_conflicts', 'open_bill_anomalies']
 const ACCOUNT_KEYS = [...ACCOUNT_NANOS, ...ACCOUNT_OR_NULL, ...ACCOUNT_BOOLS, ...ACCOUNT_INTS, 'as_of', 'evidence',
@@ -116,7 +116,8 @@ export const LIMITED_BY = Object.freeze({
 /** Which limit is too low for the shown quote, and by how much; '' when it fits. */
 export function shortText(account) {
   const usd = amount => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
-  return account?.quote?.reason ? `It is short by ${usd(account.quote.shortCents)}. The limit is ${LIMITED_BY[account.limitedBy]}.` : ''
+  return !account?.quote?.reason ? '' : `It is short by ${usd(account.quote.shortCents)}. The limit is ${LIMITED_BY[account.limitedBy]}.` +
+    (account.quote.depositCents === null ? '' : ` A Fal deposit of ${usd(account.quote.depositCents)} or more makes it fit.`)
 }
 
 export function readAccount(a) {
@@ -128,6 +129,7 @@ export function readAccount(a) {
       !['funding', 'balance'].includes(a.limited_by) || !time(a.as_of, false) || !time(a.observed_at) || !time(a.checkpoint_at) ||
       (a.balance_nano === null) !== (a.observed_at === null) || (a.balance_nano === null) !== (a.evidence === 'unavailable') ||
       !(a.quote_reason === null || SHORT_REASONS.includes(a.quote_reason)) ||
+      (a.quote_deposit_nano !== null && a.quote_reason === null) ||
       !(a.quote_id === null ? a.quote_max_nano === null && a.quote_short_nano === null
         : typeof a.quote_id === 'string' && ID.test(a.quote_id) && nano(a.quote_max_nano) && nano(a.quote_short_nano))) refuse()
   const left = x => x === null ? null : down(x)
@@ -140,6 +142,7 @@ export function readAccount(a) {
     planOpen: a.plan_open, admissionStopped: a.admission_stopped, dispatchStopped: a.dispatch_stopped,
     epoch: a.collector_epoch, generation: a.collector_generation, conflicts: a.open_conflicts, anomalies: a.open_bill_anomalies,
     quote: a.quote_id === null ? null : { id: a.quote_id, maxCents: cents(a.quote_max_nano), shortCents: cents(a.quote_short_nano),
+      depositCents: a.quote_deposit_nano === null ? null : cents(a.quote_deposit_nano),
       reason: a.quote_reason } }
 }
 

@@ -22,7 +22,7 @@ ACCOUNT = {"as_of": T, "evidence": "fresh", "balance_nano": "36000000000", "obse
            "posted_since_nano": "17500000000", "billed_nano": "9000000000", "held_nano": "0", "unmatched_nano": "0",
            "reserve_nano": "2000000000", "new_money": "waiting", "new_money_nano": "25000000000", "capacity_nano": "500000000",
            "limited_by": "funding", "quote_id": JOB, "quote_max_nano": "2000000000", "quote_short_nano": "1500000000",
-           "quote_reason": "funding_unproven", "baseline_set": True, "ready": True, "plan_open": False,
+           "quote_reason": "funding_unproven", "quote_deposit_nano": None, "baseline_set": True, "ready": True, "plan_open": False,
            "admission_stopped": False, "dispatch_stopped": False, "collector_epoch": 3, "collector_generation": 41,
            "open_conflicts": 0, "open_bill_anomalies": 0}
 LIST = {"project_id": PROJECT, "as_of": T, "account": ACCOUNT,
@@ -101,7 +101,7 @@ def test_every_account_field_is_required_and_typed(key):
 
 
 @pytest.mark.parametrize("over", [{"token": "x"}, {"balance_nano": None}, {"evidence": "unavailable"}, {"quote_id": None},
-                                  {"quote_id": "x"}, {"ready": 1}, {"collector_epoch": True}, {"collector_epoch": -1}])
+                                  {"quote_id": "x"}, {"quote_reason": None, "quote_deposit_nano": "5"}, {"ready": 1}, {"collector_epoch": True}, {"collector_epoch": -1}])
 def test_an_account_that_contradicts_itself_or_carries_more_is_refused(over):
     assert get(BUILDS, {**LIST, "account": {**ACCOUNT, **over}})[0][0] == 502
 

@@ -34,7 +34,7 @@ export function LongVideoMoney({ account, lastRead }: { account: AccountSummary 
     <dl className="long-video-money">{rows.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
     {account.newMoney !== 'none' && <p role="status">{account.newMoney === 'proven'
       ? `${usd(account.newMoneyCents)} of new Fal money is confirmed. The next video that needs it counts it.`
-      : `${usd(account.newMoneyCents)} of new Fal money was seen. It is confirmed once the balance stays the same for five minutes and no video is open. An amount equal to the charges of the last 24 hours follows a day later.`}</p>}
+      : `${usd(account.newMoneyCents)} of new Fal money was seen. It is confirmed once the balance stays the same for five minutes and no video is open.`}</p>}
     <details><summary>Spending details</summary>
       <dl>{more.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl></details>
     <p className="muted">Balance read {at(account.observedAt)}. Updated {at(account.asOf)}. It updates by itself.</p>

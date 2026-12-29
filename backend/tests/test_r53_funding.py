@@ -126,13 +126,12 @@ def spent():
     w = Money()
     w.film("f1", 8)
     w.film("f2", 3)
-    a_day_later(w)
     assert (w.nano, w.acct()["postedNano"], w.capacity()) == (11_750_000_000, "16500000000", 1_500_000_000)
     return w
 
 
 def a_day_later(w):
-    """Every bill so far is now older than FUNDING_SETTLED."""
+    """A day passes; the collector starts a new epoch."""
     w.clock.step(hours=24)
     w.new_epoch()
     w.run(minutes=7)
@@ -153,10 +152,10 @@ def test_the_refusal_with_and_without_the_deposit_is_reproduced_and_the_deposit_
     deposit(w)
     assert w.nano == 36_750_000_000 and w.capacity() == 1_500_000_000   # the old rule alone: the deposit changes nothing
     got, funding = w.build("r2", 2)
-    assert got["maxChargeNano"] == 3 * USD and funding["creditNano"] == str(25 * USD)
+    assert got["maxChargeNano"] == 3 * USD and funding["creditNano"] == str(16_750_000_000)   # above the $20 mark
     a = w.acct()
     assert (a["baselineNano"], a["postedNano"], a["exposureNano"]) == (str(20 * USD), "16500000000", str(3 * USD))
-    assert w.capacity() == 36_750_000_000 - 3 * USD - 2 * USD
+    assert w.capacity() == 28_500_000_000 - 3 * USD - 2 * USD             # $36.75 less every bill
     rows = w.rows("funding:")
     assert len(rows) == 1 and next(iter(rows.values()))["approval"] == "r2"
     now = json.dumps([[k[1], dict(w.table.rows[k])] for k in sorted(before)], default=str)
@@ -177,18 +176,42 @@ def test_after_the_checkpoint_charges_count_from_it_and_a_second_deposit_counts_
     w = spent
     deposit(w)
     w.film("r1", 2)
-    assert w.capacity() == 36_750_000_000 - 3 * USD - 2 * USD           # posted at list since the checkpoint; balance 35.25
+    assert w.capacity() == 28_500_000_000 - 3 * USD - 2 * USD           # posted at list since the checkpoint
     assert w.show("r2", 2)[2]["values"].get("funding") is None          # fits: nothing to count
     w.ledger.decline_build(w.api, approval_id="r2")
-    w.film("r3", 20)                                                    # 30 more at list, 15 billed
-    assert w.nano == 20_250_000_000 and w.capacity() == 1_750_000_000
+    w.film("r3", 14)
+    assert w.nano == 24_750_000_000 and w.capacity() == 2_500_000_000
     refused("funding_limit_reached", w.build, "r4", 2)
+    need = int(summary(w)["quoteDepositNano"])                          # $36.75 is counted; past it by $1
+    assert need == 37_750_000_000 - 24_750_000_000
     w.ledger.decline_build(w.api, approval_id="r4")
-    a_day_later(w)
-    deposit(w, 10)
-    _, funding = w.build("r5", 2)
-    assert funding["creditNano"] == str(10 * USD) and len(w.rows("funding:")) == 2
-    assert w.capacity() == 30_250_000_000 - 5 * USD
+    deposit(w, 10)                                                      # real money, but below the mark: not provable
+    refused("funding_limit_reached", w.build, "r5", 2)
+    assert summary(w)["quoteDepositNano"] == str(3 * USD) and summary(w)["newMoney"] == "none"
+    w.ledger.decline_build(w.api, approval_id="r5")
+    deposit(w, 3)                                                       # exactly what the summary asked for
+    _, funding = w.build("r6", 2)
+    assert funding["creditNano"] == str(1 * USD) and len(w.rows("funding:")) == 2
+    assert w.capacity() == 37_750_000_000 - 20_250_000_000 - 5 * USD
+
+
+@pytest.mark.parametrize("shots", [2, 9, 24])
+def test_the_deposit_the_summary_asks_for_is_exactly_enough(spent, shots):
+    w = spent
+    w.show("r1", shots)
+    need = int(summary(w)["quoteDepositNano"])
+    w.ledger.decline_build(w.api, approval_id="r1")
+    if need > 9_250_000_000:                                            # a cent less is not enough, unless $1 of new money is the reason
+        w.nano += need - 10_000_000
+        w.run(minutes=7)
+        with pytest.raises(LedgerRefused):
+            w.build("r2", shots)
+        w.ledger.decline_build(w.api, approval_id="r2")
+        need = 10_000_000
+    w.nano += need
+    w.run(minutes=7)
+    w.build("r3", shots)
+    assert w.capacity() >= 0
 
 
 def test_a_plan_that_fits_without_new_money_counts_nothing(spent):
@@ -327,7 +350,7 @@ def test_the_balance_must_be_steady_for_five_minutes(spent):
         w.run()
         assert shown_funding(w, f"z{minute}") is None, minute
     w.run()
-    assert shown_funding(w)["creditNano"] == str(25 * USD)
+    assert shown_funding(w)["creditNano"] == str(16_750_000_000)
 
 
 FAULTS = {
@@ -443,10 +466,8 @@ def test_a_bill_that_arrives_after_the_reading_restarts_the_wait_and_is_not_coun
     w.run(minutes=2)
     assert shown_funding(w, "z1") is None
     w.run(minutes=4)
-    f = shown_funding(w, "z2")                                          # that bill may not be in the balance yet: left out
-    assert (f["creditNano"], f["carryNano"]) == (str(24_750_000_000), str(250_000_000 - 250_000_000))
-    a_day_later(w)
-    assert shown_funding(w, "z3")["creditNano"] == str(24_750_000_000)  # the balance rose by no more than this
+    f = shown_funding(w, "z2")
+    assert (f["creditNano"], f["countedNano"]) == (str(16_500_000_000), str(36_500_000_000 - 8_500_000_000))
 
 
 @pytest.mark.parametrize("lag", [0.75, 1, 2, 5.25, 8.25])
@@ -485,9 +506,9 @@ def test_a_deposit_beside_a_lagging_balance_counts_only_what_is_certain():
 
 @pytest.mark.parametrize("seed", range(40))
 def test_whatever_lags_the_limit_never_passes_the_money_that_is_really_there(seed):
-    """Random deposits, films, lags of under a day and checkpoints. ``w.nano`` is the true balance."""
+    """Random deposits, films, balances that miss any bills however old, and checkpoints. ``w.nano`` is the truth."""
     import random
-    rnd, w, plans, counted, old = random.Random(seed), Money(40), 0, 0, 0
+    rnd, w, plans, counted = random.Random(seed), Money(40), 0, 0
     for step in range(14):
         act = rnd.choice(["film", "deposit", "lag", "settle", "day", "build"])
         if act == "film" and w.capacity() >= 3 * USD:
@@ -496,12 +517,11 @@ def test_whatever_lags_the_limit_never_passes_the_money_that_is_really_there(see
         elif act == "deposit":
             w.nano += rnd.choice([1, 5, 25]) * USD
         elif act == "lag":
-            w.hidden = min(rnd.choice([1, 2, 4]) * USD, 750_000_000 * (len(w.billed) - old))    # only bills of the last day
+            w.hidden = min(rnd.choice([1, 2, 4]) * USD, 750_000_000 * len(w.billed))    # any bill, however old
         elif act in ("settle", "day"):
             w.hidden = 0
             if act == "day":
                 a_day_later(w)
-                old = len(w.billed)
         w.run(minutes=7)
         plans += 1
         want = max(1, int((w.capacity() // 1_500_000_000) + 1))
@@ -525,57 +545,52 @@ def test_whatever_lags_the_limit_never_passes_the_money_that_is_really_there(see
         assert counted == len(w.rows("funding:"))
 
 
-def test_what_was_left_out_is_proven_a_day_later_and_never_twice():
+@pytest.mark.parametrize("deposit_usd", [0, 1, 5])
+@pytest.mark.parametrize("days", [0, 1, 3])
+def test_an_older_higher_balance_that_comes_back_days_later_is_never_new_money(spent, deposit_usd, days):
+    """Review round 2, H1. A bill was in the balance, days pass, then Fal shows an older balance again, steadily,
+    with and without a small real deposit."""
+    w = spent
+    for _ in range(days):
+        a_day_later(w)
+    w.nano += deposit_usd * USD
+    w.hidden = 8_250_000_000                                            # every bill is missing from the balance
+    w.run(minutes=9)
+    f = shown_funding(w, n=2)
+    if deposit_usd == 0:
+        assert f is None
+    if f:                                                               # above the mark: real money, and never too much
+        assert int(f["creditNano"]) == deposit_usd * USD and int(f["countedNano"]) <= w.nano
+
+
+def test_the_same_money_is_never_counted_twice():
     w = Money()
     w.film("f1", 8)
     w.film("f2", 3)
     deposit(w)
-    _, f = w.build("r1", 2)
-    assert (f["creditNano"], f["carryNano"], f["countedNano"]) == (str(16_750_000_000), str(8_250_000_000), str(28_500_000_000))
+    w.build("r1", 2)
     w.ledger.cancel(w.api, approval_id="r1")
     for i in range(2):
         w.ledger.sweep(w.settle, item_key=f"item:r1:{i:03d}")
     w.run()
     w.ledger.release_fence(w.settle)
-    w.run(minutes=6)
-    assert shown_funding(w, "z1", 18) is None                           # the same day: nothing more is certain
-    a_day_later(w)
-    f = shown_funding(w, "z2", 18)
-    assert (f["creditNano"], f["carryNano"], f["countedNano"]) == (str(8_250_000_000), "0", str(36_750_000_000))
-    w.build("r2", 18)
-    assert w.capacity() == 36_750_000_000 - 27 * USD - 2 * USD
-    w.ledger.cancel(w.api, approval_id="r2")
-    for i in range(18):
-        w.ledger.sweep(w.settle, item_key=f"item:r2:{i:03d}")
-    w.run()
-    w.ledger.release_fence(w.settle)
-    a_day_later(w)
-    assert shown_funding(w, "z3", 24) is None                           # all 25 counted, once
+    for aid in ("z1", "z2", "z3"):
+        a_day_later(w)
+        assert shown_funding(w, aid, 24) is None
 
 
-def test_the_production_history_after_a_day():
-    """The incident's own amounts as whole shots: $18 at list, $9 billed, $20 baseline, $25 deposited."""
+def test_the_incidents_own_history():
+    """The incident as whole shots: $18 at list, $9 billed, $20 baseline, $25 deposited. $25 becomes usable, now
+    and a day later: time proves nothing."""
     w = Money()
     w.film("f1", 11)
     w.film("f2", 1)
     assert w.capacity() == 0 and w.nano == 11 * USD
     deposit(w)
-    assert int(shown_funding(w, "z1")["countedNano"]) == 27 * USD       # the same day: $25 usable instead of $34
-    a_day_later(w)
-    assert int(shown_funding(w, "z2")["countedNano"]) == 36 * USD
-
-
-def test_an_old_bill_without_a_time_uses_its_plans_closing_time(spent):
-    w = spent
-    for (_, rk), row in w.table.rows.items():
-        if rk.startswith("ev:bill:"):
-            row.pop("committedAt", None)
-    deposit(w)
-    assert shown_funding(w, "z1")["creditNano"] == str(25 * USD)
-    for (_, rk), row in w.table.rows.items():
-        if rk.startswith("approval:f"):
-            row.pop("closedAt", None)
-    assert shown_funding(w, "z2")["creditNano"] == str(16_750_000_000)  # no time at all: never settled
+    for aid in ("z1", "z2"):
+        f = shown_funding(w, aid)
+        assert (f["creditNano"], f["countedNano"]) == (str(16 * USD), str(27 * USD))
+        a_day_later(w)
 
 
 @pytest.mark.parametrize("usd", [0, 0.5, 0.999999999])
@@ -591,7 +606,7 @@ def test_expired_credit_and_unexplained_spending_reduce_what_a_deposit_adds(spen
     w.run(minutes=2)
     deposit(w, 25)
     _, f = w.build("r1", 2)
-    assert f["creditNano"] == str(21 * USD) and w.capacity() == 32_750_000_000 - 5 * USD
+    assert f["creditNano"] == str(12_750_000_000) and w.capacity() == 32_750_000_000 - 8_250_000_000 - 5 * USD
 
 
 def test_a_drop_after_the_checkpoint_lowers_the_limit_at_once(spent):
@@ -655,7 +670,7 @@ def test_an_unfinished_plan_blocks_and_a_failed_unbilled_shot_does_not(spent):
     w.ledger.release_fence(w.settle)
     w.run(minutes=5)
     _, f = w.build("r1", 2)
-    assert f["creditNano"] == str(25 * USD)
+    assert f["creditNano"] == str(16_750_000_000)
 
 
 def test_a_finished_request_with_no_bill_blocks(spent):
@@ -715,17 +730,17 @@ def test_the_summary_explains_the_refusal_and_the_replenishment(spent):
     deposit(w, minutes=1)
     s = summary(w)
     assert (s["newMoney"], s["newMoneyNano"], s["capacityNano"], s["quoteReason"]) == (
-        "waiting", str(25 * USD), str(1_500_000_000), "funding_unproven")
+        "waiting", str(16_750_000_000), str(1_500_000_000), "funding_unproven")
     w.run(minutes=5)
     s = summary(w)                                                      # proven, but this quote was shown without it
-    assert (s["newMoney"], s["capacityNano"], s["quoteReason"]) == ("proven", str(34_750_000_000), "funding_unproven")
+    assert (s["newMoney"], s["capacityNano"], s["quoteReason"]) == ("proven", str(26_500_000_000), "funding_unproven")
     shown = w.show("r1", 2, expires)                                    # Studio reads the maximum again by itself
     s = summary(w)
     assert (s["quoteReason"], s["quoteShortNano"]) == (None, "0")
     w.press(shown)
     s = summary(w)
     assert (s["checkpointNano"], s["postedSinceNano"], s["heldNano"], s["capacityNano"], s["planOpen"], s["quoteId"]) == (
-        str(36_750_000_000), "0", str(3 * USD), str(31_750_000_000), True, None)
+        str(28_500_000_000), "0", str(3 * USD), str(23_500_000_000), True, None)
     assert s["postedNano"] == str(16_500_000_000) and s["baselineNano"] == str(20 * USD)
 
 
@@ -772,7 +787,7 @@ def test_the_summary_never_mixes_two_snapshots(spent):
         return real()
     w.ledger._bills = slow
     s = summary(w)
-    assert s["balanceNano"] == str(w.nano) and s["collectorGeneration"] == w.gen and s["newMoneyNano"] == str(30 * USD)
+    assert s["balanceNano"] == str(w.nano) and s["collectorGeneration"] == w.gen and s["newMoneyNano"] == str(21_750_000_000)
 
     def never():
         w.run()

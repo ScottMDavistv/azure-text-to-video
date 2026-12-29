@@ -32,7 +32,7 @@ const ACCOUNT = { as_of: T, evidence: 'fresh', balance_nano: '36000000000', obse
   checkpoint_nano: null, checkpoint_at: null, lowest_nano: '11000000000', posted_nano: '17500000000', posted_since_nano: '17500000000',
   billed_nano: '9000000001', held_nano: '0', unmatched_nano: '0', reserve_nano: '2000000000', new_money: 'waiting',
   new_money_nano: '25009999999', capacity_nano: '500000000', limited_by: 'funding', quote_id: Q, quote_max_nano: '1500000000',
-  quote_short_nano: '1000000000', quote_reason: 'funding_unproven', baseline_set: true, ready: true, plan_open: false,
+  quote_short_nano: '1000000000', quote_deposit_nano: null, quote_reason: 'funding_unproven', baseline_set: true, ready: true, plan_open: false,
   admission_stopped: false, dispatch_stopped: false, collector_epoch: 3, collector_generation: 41, open_conflicts: 0, open_bill_anomalies: 0 }
 const READY = { ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [] }
 const status = over => b.readBuildStatus({ ...STATUS, ...over }, PROJECT, Q)
@@ -68,11 +68,12 @@ test('the account summary is read strictly: what there is rounds down, what is t
   assert.deepEqual([-1, -10000000, -10000001].map(n => b.readAccount({ ...ACCOUNT, capacity_nano: String(n) }).capacityCents), [-1, -1, -2])
   assert.equal(b.shortText(a), 'It is short by $1.00. The limit is the money counted so far (your deposits, less finished shots at list price).')
   assert.equal(b.shortText(null), '')
+  assert.match(b.shortText(b.readAccount({ ...ACCOUNT, quote_reason: 'funding_limit_reached', quote_deposit_nano: '13500000001' })), /A Fal deposit of \$13\.51 or more makes it fit\.$/)
   assert.equal(b.readBuildList(LIST, PROJECT).account, null)           // an older service
   for (const key of Object.keys(ACCOUNT)) {
     for (const bad of [undefined, ['x'], 'free text', 1.5]) assert.throws(() => b.readAccount({ ...ACCOUNT, [key]: bad }), /verified/, key)
   }
-  for (const bad of [{ token: 'x' }, { balance_nano: null }, { quote_id: null }, { evidence: 'unavailable' }]) assert.throws(() => b.readAccount({ ...ACCOUNT, ...bad }), /verified/)
+  for (const bad of [{ token: 'x' }, { balance_nano: null }, { quote_id: null }, { evidence: 'unavailable' }, { quote_reason: null, quote_deposit_nano: '5' }]) assert.throws(() => b.readAccount({ ...ACCOUNT, ...bad }), /verified/)
 })
 
 // ---------------------------------------------------------------- reading by itself
@@ -263,7 +264,7 @@ test('a plan that does not fit says by how much, and fits by itself once the led
       shotCount: 1, shotSeconds: 10, newMoneyCents: account.new_money === 'proven' ? 2500 : null } } } })
   await p.quote(); p.render(); await settle()
   assert.match(p.shown(), /Fal balance\$36\.00/)
-  assert.match(p.shown(), /not enough of it is confirmed yet.*short by \$1\.00/)
+  assert.match(p.shown(), /not confirmed yet.*short by \$1\.00/)
   assert.match(p.shown(), /\$25\.00 of new Fal money was seen/)
   assert.equal(p.button('Build Video').props.disabled, true)
   account = { ...ACCOUNT, as_of: '2026-12-28T07:06:00+00:00', new_money: 'proven', capacity_nano: '34000000000' }
