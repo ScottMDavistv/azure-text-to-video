@@ -23,7 +23,8 @@ import ledger_adopter as la
 
 ADOPTER_SETTINGS = ("LV_QUOTE_STORAGE_ACCOUNT", "LV_QUOTE_TABLE", "LV_ARCHIVE_STORAGE_ACCOUNT",
                     "LV_ARCHIVE_CONTAINER", "AZURE_CLIENT_ID", "STUDIO_FAL_VAULT_NAME",
-                    "STUDIO_FAL_ADOPTER_CLIENT_ID", "STUDIO_FAL_ADOPTER_SECRET_VERSION")
+                    "STUDIO_FAL_ADOPTER_CLIENT_ID", "STUDIO_FAL_ADOPTER_SECRET_VERSION",
+                    "STUDIO_FAL_COLLECTOR_CLIENT_ID")          # 5.4: without it, "not the collector" was never checked
 
 
 def load_quote(table, quote_id, limits):
@@ -43,7 +44,8 @@ def adopt_approval(client, fal, container, quote, *, validate):
     shots = []
     for position, plan_shot in enumerate(quote.shots, 1):
         state, why = la.adopt_shot(client, fal, container, la.Shot(quote.quote_id, quote.project_id, position,
-                                                                    plan_shot.duration_s),
+                                                                    plan_shot.duration_s,
+                                                                    quote.shot_endpoint(plan_shot)),
                                    validate=la.media_check(getattr(quote, "model_id", None), validate))
         shots.append({"position": position, "state": state, "detail": why})
         if state != la.ARCHIVED:

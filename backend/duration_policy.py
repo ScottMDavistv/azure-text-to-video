@@ -32,7 +32,20 @@ class ProfilePolicy:
 
 SYNTHETIC_PROFILE = "synthetic-300s"
 WAN26_PROFILE = "wan26-single-5s-720p-v1"  # persisted compatibility ID
-STUDIO_DURATIONS = (5, 10, 15)  # supported by this Fal endpoint
+STUDIO_DURATIONS = (5, 10, 15)  # Wan 2.6: the only lengths that endpoint accepts
+# 5.4 (R190): lengths a new or redone long-video shot may have, by model, and every length a saved clip may
+# have. 15 seconds is no longer offered; clips and records that have it stay readable.
+MAX_NEW_SHOT_SECONDS = 10
+HAPPYWAN_OFFERED = tuple(range(2, MAX_NEW_SHOT_SECONDS + 1))
+WAN26_OFFERED = tuple(d for d in STUDIO_DURATIONS if d <= MAX_NEW_SHOT_SECONDS)
+HAPPYWAN_READABLE = HAPPYWAN_OFFERED + (15,)
+CLIP_DURATIONS = tuple(sorted({*STUDIO_DURATIONS, *HAPPYWAN_READABLE}))
+
+
+def happywan_tolerance_ms(duration_s):
+    """How far a HappyWan clip's real length may be from its planned one. Fal does not document it. One rule
+    for the clip check, for saving a clip and for joining, so a clip that is accepted can always be joined."""
+    return 500 if duration_s >= 5 else duration_s * 100
 
 # Frozen allowlist. Adding a paid model is out of R4 scope (R44).
 PROFILES = {

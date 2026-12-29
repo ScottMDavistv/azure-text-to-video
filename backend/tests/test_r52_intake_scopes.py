@@ -28,6 +28,7 @@ IN_SCOPE = {
     f"/projects/{P}/long-video/quotes",
     f"/projects/{P}/long-video/quotes/{Q}/approve",
     f"/projects/{P}/long-video/quotes/{Q}/redo",               # 5.3: a new quote from a finished video
+    f"/projects/{P}/long-video/images",                         # 5.4: one private reference picture
     f"/projects/{P}/long-video/quotes/{Q}/cancel",
     f"/projects/{P}/long-video/quotes/{Q}/ledger-preview",     # R184 mode: commits nothing
 }
@@ -319,7 +320,7 @@ def test_every_write_gate_call_names_a_scoped_action():
     source = inspect.getsource(long_video_routes)
     calls = re.findall(r"_reservation_gate\((write=[a-zA-Z]+)([^)]*)\)", source)
     writes = [rest for kind, rest in calls if kind != "write=False"]
-    assert len(writes) == 12
+    assert len(writes) == 13
     for rest in writes:
         action = re.search(r'scope_action="([a-z]+)"', rest)
         assert action and action.group(1) in api_access.INTAKE_SCOPE_ACTIONS[SCOPE], rest

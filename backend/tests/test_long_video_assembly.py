@@ -196,3 +196,47 @@ def test_lv05_sixty_second_saved_fixture():
                 else:
                     cycles = sum(a <= 0 < b for a, b in zip(sample, sample[1:]))
                     assert abs(cycles * 5 - hz) <= 10
+
+
+# ------------------------------------------------------------------ 5.4: each clip's own timing, never only the total
+def _colour_clip(tmp_path, q, i, *source, name=None):
+    path = tmp_path / f"{name or 'timing'}-{i}.mp4"
+    run(*source, "-c:v", "libx264", "-threads:v", "1", "-pix_fmt", "yuv420p", "-fps_mode", "vfr", path)
+    return staged(q, i, path)
+
+
+def _plain(colour, seconds, fps=24):
+    return ("-f", "lavfi", "-i", f"color=c={colour}:s=320x180:r={fps}:d={seconds}",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={seconds}")
+
+
+@pytest.mark.parametrize("kind", ["hole", "late start", "early end", "one picture"])
+def test_a_clip_with_a_hole_in_its_pictures_is_refused_though_its_header_and_the_total_look_right(tmp_path, kind):
+    q = quote()
+    video = "color=c=green:s=320x180:r=24:d=5"
+    sound = ("-f", "lavfi", "-i", "sine=duration=5")
+    odd = {"hole": ("-f", "lavfi", "-i", video, *sound, "-vf", "select='not(between(t,1,3))'"),
+           "late start": ("-f", "lavfi", "-i", video, *sound, "-vf", "select='gte(t,1)'"),
+           "early end": ("-f", "lavfi", "-i", video, *sound, "-vf", "select='lt(t,3)+gte(t,4.95)'"),
+           "one picture": ("-f", "lavfi", "-i", video, *sound, "-vf", "select='eq(n,0)+eq(n,119)'")}[kind]
+    shots = (_colour_clip(tmp_path, q, 1, *_plain("red", 5)), _colour_clip(tmp_path, q, 2, *odd), _colour_clip(tmp_path, q, 3, *_plain("blue", 5)))
+    with pytest.raises(AssemblyHeld, match="assembly_shot_(timing|duration)_mismatch"):
+        with local(q, shots):
+            pytest.fail("joined")
+
+
+def test_short_and_long_clips_never_move_the_next_clips_first_picture_or_sound(tmp_path):
+    q = quote(4)
+    shots = (_colour_clip(tmp_path, q, 1, *_plain("red", "4.92")), _colour_clip(tmp_path, q, 2, *_plain("green", "5.08", 30)),
+             _colour_clip(tmp_path, q, 3, *_plain("blue", "4.92", 25)), _colour_clip(tmp_path, q, 4, *_plain("red", 5)))
+    with local(q, shots) as out:
+        px = run("-i", out.path, "-map", "0:v", "-vf", "crop=12:12:634:354,scale=1:1,format=rgb24", "-f", "rawvideo", "-")
+        assert len(px) == 20 * 24 * 3
+        seen = ["rgb"[max(range(3), key=lambda c: px[3 * i + c])] for i in range(480)]          # noqa: B023
+        assert "".join(seen) == "r" * 120 + "g" * 120 + "b" * 120 + "r" * 120
+        audio = array("h")
+        audio.frombytes(run("-i", out.path, "-map", "0:a", "-ac", 1, "-ar", 48000, "-f", "s16le", "-"))
+        if sys.byteorder != "little":
+            audio.byteswap()
+        loud = lambda t: max(map(abs, audio[int(t * 48000):int(t * 48000) + 480]))                # noqa: E731
+        assert loud(4.96) < loud(4.5) / 4 and all(loud(t) > 1000 for t in (4.8, 5.02, 9.9, 10.02, 14.8, 15.02, 19.9))

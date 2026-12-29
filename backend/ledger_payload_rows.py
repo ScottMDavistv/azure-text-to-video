@@ -135,15 +135,15 @@ def stage_and_approve(rows, client, *, approval_id, lane, project, cutoff, shots
     _utc(cutoff)                                        # before any row is written
     built = []
     for i, s in enumerate(shots):
-        if set(s) != {"logicalShotId", "shape", "body"}:
+        if set(s) - {"endpoint"} != {"logicalShotId", "shape", "body"} or ("endpoint" in s) != ("endpoint" in shots[0]):
             raise PayloadInvalid("shot")
         data, digest = canonical_payload(s["body"])
         built.append((item_key(approval_id, i), data, digest, s))
     for key, data, _, _ in built:                       # every row before the approval
         rows.put(lane, key, data, approval_id=approval_id, cutoff=cutoff)
     args = {"approval_id": approval_id, "lane": lane, "project": project, "cutoff": cutoff,
-            "shots": [{"logicalShotId": s["logicalShotId"], "digest": d, "shape": s["shape"]}
-                      for _, _, d, s in built]}
+            "shots": [{"logicalShotId": s["logicalShotId"], "digest": d, "shape": s["shape"],
+                       **({"endpoint": s["endpoint"]} if "endpoint" in s else {})} for _, _, d, s in built]}
     if fresh_render is not None:
         args["fresh_render"] = list(fresh_render)
     for name, value in (("quote_digest", quote_digest), ("endpoint", endpoint), ("operation_id", operation_id),

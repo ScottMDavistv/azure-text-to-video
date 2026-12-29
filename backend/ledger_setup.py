@@ -29,7 +29,6 @@ def request_digest(command, args):
                              default=str).encode()).hexdigest()
 
 
-TEAM = re.compile(r"[A-Za-z0-9._:-]{1,64}")   # the writer requires it to equal its own account fingerprint
 SHA = re.compile(r"[0-9a-f]{64}")
 ID = re.compile(r"[0-9a-f]{32}")                  # writer-issued freeze, challenge and activation IDs (uuid4 hex)
 
@@ -40,10 +39,6 @@ def _str(v, n=200):
 
 def _nat(v):
     return type(v) is int and 0 <= v < 10 ** 18
-
-
-def _strs(v):
-    return type(v) is list and 0 < len(v) <= 16 and all(_str(x, 256) for x in v) and v == sorted(set(v))
 
 
 # URL name -> (ledger command, {arg: validator}, required args). Writer validation still applies.
@@ -61,13 +56,9 @@ COMMANDS = {
                              {"purpose": lambda v: v in ("activate", "reverify", "replace")}, {"purpose"}),
     "record-activation": ("record_activation",
                           {"challenge_id": lambda v: type(v) is str and bool(ID.fullmatch(v)),
-                           "dashboard_endpoints": _strs, "dashboard_ips": _strs,
-                           "dashboard_evidence_sha256": lambda v: type(v) is str and bool(SHA.fullmatch(v)),
-                           "dashboard_team_fp": lambda v: type(v) is str and bool(TEAM.fullmatch(v)),
-                           "dashboard_key_id_fp": lambda v: type(v) is str and bool(SHA.fullmatch(v)),
                            "replaces": lambda v: type(v) is str and bool(re.fullmatch(r"activation:[0-9a-f]{32}", v))},
-                          {"challenge_id", "dashboard_endpoints", "dashboard_ips", "dashboard_evidence_sha256",
-                           "dashboard_team_fp", "dashboard_key_id_fp"}),
+                          {"challenge_id"}),
+    "accept-key-policy": ("accept_key_policy", {}, set()),
     "revoke-activation": ("revoke_activation", {"activation_id": lambda v: type(v) is str and bool(ID.fullmatch(v))},
                           {"activation_id"}),
     "record-render-policy": ("record_render_policy", {"approved_render": lambda v: type(v) is dict}, {"approved_render"}),
@@ -125,10 +116,7 @@ def operation_id(command, attempt):
 def _ledger_args(command, args):
     """The ledger's own argument shape for the §7 request digest (only record_activation differs)."""
     if command == "record_activation":
-        return {"challenge_id": args["challenge_id"], "replaces": args.get("replaces"),
-                "dashboard": {"endpoints": args["dashboard_endpoints"], "ipAllowlist": args["dashboard_ips"],
-                              "evidenceSha256": args["dashboard_evidence_sha256"],
-                              "teamFp": args["dashboard_team_fp"], "keyIdFp": args["dashboard_key_id_fp"]}}
+        return {"challenge_id": args["challenge_id"], "replaces": args.get("replaces")}
     if command == "resume":
         return {"challenge_id": args.get("challenge_id")}
     return dict(args)
@@ -186,7 +174,7 @@ def status(client):
     """What the setup page shows: the account summary, the cutover, the freeze, the activation."""
     acct = client.read("account", {})
     if acct.kind == REFUSED and acct.code == "account_missing":
-        return {"account": None, "cutover": None, "freeze": None, "activation": None, "check": None}
+        return {"account": None, "cutover": None, "freeze": None, "activation": None, "check": None, "policy": None}
     if acct.kind != COMMITTED or not isinstance(acct.result, dict):
         _held(acct)
     out = {"account": {k: acct.result.get(k) for k in ACCOUNT_FIELDS}, "cutover": acct.result.get("cutover")}
@@ -204,6 +192,14 @@ def status(client):
         _held(chk)
     out["check"] = ({k: chk.result[k] for k in ("challengeId", "purpose", "expiresAt", "renderAttested", "policyAttested")}
                     if isinstance(chk.result, dict) else None)
+    # 5.4: what the approved key policy asks of a key, and whether the owner accepted its unchecked part
+    pol = client.read("key_policy", {})
+    if pol.kind != COMMITTED:
+        _held(pol)
+    render = pol.result["approvedRender"]
+    out["policy"] = {"digest": pol.result["policyDigest"], "acceptedAt": pol.result["acceptedAt"],
+                     "endpoints": render["endpoints"], "egressIps": render["egressIps"],
+                     "permissions": render["permissions"], "maxLifetimeDays": render["maxLifetimeDays"]} if render else None
     return out
 
 

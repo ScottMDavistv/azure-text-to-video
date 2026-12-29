@@ -24,7 +24,7 @@ ACCOUNT = {"as_of": T, "evidence": "fresh", "balance_nano": "36000000000", "obse
            "baseline_set": True, "ready": True, "plan_open": False, "admission_stopped": False, "dispatch_stopped": False,
            "collector_epoch": 3, "collector_generation": 41, "open_conflicts": 0, "open_bill_anomalies": 0}
 LIST = {"project_id": PROJECT, "as_of": T, "account": ACCOUNT,
-        "readiness": {"state": "waiting", "reasons": ["another_build_open"], "available_nano": "-5"},
+        "readiness": {"state": "waiting", "reasons": ["another_build_open"], "available_nano": "-5", "key_ends": None},
         "builds": [{"quote_id": JOB, "phase": "rendering", "reason": None, "approved_at": T, "closed_at": None,
                     "opened_at": None, "max_charge_nano": "3000000000"}]}
 
@@ -60,7 +60,7 @@ def test_a_sent_build_with_no_approval_is_listed():
     row = {**LIST["builds"][0], "phase": "unconfirmed", "approved_at": None, "opened_at": T, "max_charge_nano": None}
     doc = {**LIST, "readiness": {**LIST["readiness"], "reasons": ["build_unconfirmed"]}, "builds": [row]}
     assert get(BUILDS, doc)[0] == (200, doc)
-    waiting = {**doc, "readiness": {"state": "ready", "reasons": [], "available_nano": "5"}, "builds": [{**row, "phase": "prepared"}]}
+    waiting = {**doc, "readiness": {"state": "ready", "reasons": [], "available_nano": "5", "key_ends": {"key": "read", "at": "2027-01-05T00:00:00+00:00"}}, "builds": [{**row, "phase": "prepared"}]}
     assert get(BUILDS, waiting)[0] == (200, waiting)
     assert get(BUILDS, {**doc, "builds": [{**row, "phase": "rendering"}]})[0][0] == 502
 
@@ -85,7 +85,7 @@ def test_any_unexpected_build_field_is_refused(path, value):
 
 @pytest.mark.parametrize("path,value", [
     (("extra",), 1), (("readiness", "state"), "ready"), (("readiness", "reasons"), []),
-    (("readiness", "reasons"), ["other"]), (("readiness", "available_nano"), 5), (("project_id",), JOB),
+    (("readiness", "reasons"), ["other"]), (("readiness", "available_nano"), 5), (("readiness", "key_ends"), {"key": "read"}), (("readiness", "key_ends"), {"key": "x", "at": "2027-01-05T00:00:00+00:00"}), (("project_id",), JOB),
     (("builds",), LIST["builds"] * 2), (("builds",), LIST["builds"] * 51), (("builds", 0, "quote_id"), "x"),
     (("builds", 0, "phase"), None), (("builds", 0, "digest"), "x"), (("builds", 0, "max_charge_nano"), None)])
 def test_any_unexpected_list_field_is_refused(path, value):
@@ -107,6 +107,8 @@ def test_an_account_that_contradicts_itself_or_carries_more_is_refused(over):
 def test_an_unavailable_account_and_an_older_api_still_show_the_builds():
     old = {k: v for k, v in LIST.items() if k != "account"}
     assert get(BUILDS, old)[0] == get(BUILDS, {**LIST, "account": None})[0] == (200, {**LIST, "account": None})
+    no_ends = {**LIST, "readiness": {k: v for k, v in LIST["readiness"].items() if k != "key_ends"}}      # an API before 5.4
+    assert get(BUILDS, no_ends)[0] == (200, LIST)
     unread = {**ACCOUNT, "evidence": "unavailable", "balance_nano": None, "observed_at": None, "capacity_nano": "-2000000000",
               "quote_id": None, "quote_max_nano": None, "quote_short_nano": None}
     assert get(BUILDS, {**LIST, "account": unread})[0] == (200, {**LIST, "account": unread})

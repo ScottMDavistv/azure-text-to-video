@@ -27,6 +27,8 @@ COPY studio_billing_snapshot.py studio_billing_routes.py .
 COPY one_clip_intake_routes.py .
 COPY long_video_plan.py long_video_reservations.py long_video_routes.py long_video_storage_names.py .
 # R184 v3: Studio R184 mode (ledger preview/approve/cancel). Ledger client side only; no writer, no worker.
+# 5.4: reference images (Pillow decodes and re-encodes them here; the sender only reads their records).
+COPY reference_images.py .
 COPY ledger_studio.py ledger_builds.py ledger_identity.py ledger_payload_rows.py ledger_client.py ledger_wire_schema.py ledger_inventory.py ledger_setup.py ledger_writer_protocol.json .
 COPY long_video_cancel.py long_video_cancel_proof.py long_video_settlement.py long_video_billing.py long_video_attempt_proof.py .
 # Release 5.0.1: owner-only private export route and its verified-receipt dependencies.
@@ -63,6 +65,7 @@ COPY video_delivery.py .
 COPY fal_renderer.py .
 COPY render_pipeline.py .
 
+# 5.4: the API does not run as root. It writes nothing under /app in Azure.
 EXPOSE 8000
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -116,3 +119,5 @@ COPY project_signing_keys.py .
 COPY fal_one_clip.py one_clip_media.py one_clip_receipts.py one_clip_events.py one_clip_diagnostics.py .
 
 COPY v43_private_probe/ /app/v43_private_probe/
+
+USER 10001:10001

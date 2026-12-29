@@ -291,13 +291,30 @@ def one_clip_body(prompt, duration_s=None):
 def happywan_body(prompt, duration_s):
     """The one HappyWan text-to-video body this system sends (Fal schema read 12-26-2026): 720p, 16:9,
     sound on, Fal's safety check on, ``duration`` a whole number. Every price-relevant field is explicit."""
-    from duration_policy import STUDIO_DURATIONS
-    if type(duration_s) is not int or duration_s not in STUDIO_DURATIONS:
+    from duration_policy import HAPPYWAN_READABLE
+    if type(duration_s) is not int or duration_s not in HAPPYWAN_READABLE:
         raise ValueError("Unsupported HappyWan duration")
     if type(prompt) is not str or not prompt.strip() or len(prompt) > 10_000:
         raise ValueError("HappyWan prompt exceeds profile")
     return {"prompt": prompt, "duration": duration_s, "resolution": "720p", "aspect_ratio": "16:9",
             "audio": True, "enable_safety_checker": True}
+
+
+MAX_REFERENCE_IMAGES = 4
+
+
+def happywan_reference_body(prompt, duration_s, image_urls):
+    """5.4: the one HappyWan reference-to-video body this system sends (Fal schema read 12-29-2026). The same
+    explicit price fields as text-to-video. Reference video is billed by Fal, so neither it nor reference
+    audio has a place here; the ledger's shape refuses both by name."""
+    from duration_policy import HAPPYWAN_OFFERED
+    if type(duration_s) is not int or duration_s not in HAPPYWAN_OFFERED:
+        raise ValueError("Unsupported HappyWan duration")
+    if (type(image_urls) not in (list, tuple) or not 1 <= len(image_urls) <= MAX_REFERENCE_IMAGES
+            or not all(type(u) is str and u.startswith("https://") and len(u) <= 300 for u in image_urls)
+            or len(set(image_urls)) != len(image_urls)):
+        raise ValueError("Unsupported reference images")
+    return {**happywan_body(prompt, duration_s), "reference_image_urls": list(image_urls)}
 
 
 ONE_CLIP_TAG_KEY = "vr-op"

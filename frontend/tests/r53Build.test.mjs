@@ -210,7 +210,7 @@ function page({ ledger, stored = null }) {
     const exports = {}
     runInNewContext(js, { exports, require: name => ({ react, 'react/jsx-runtime': require('react/jsx-runtime'),
       './longVideoDraft.mjs': draft, './secureJourney.mjs': secure, './longVideoDownload.mjs': downloads, './longVideoBuild.mjs': b,
-      './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {}, ...extra })[name] ?? assert.fail('unmocked module: ' + name),
+      './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {}, './LongVideoShotImages': { LongVideoShotImages: () => null }, ...extra })[name] ?? assert.fail('unmocked module: ' + name),
     window: { setTimeout: (fn, ms) => (ms === 0 ? setImmediate(fn) : 0), clearTimeout() {}, localStorage: storage },
     document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} }, performance, AbortController, Intl })
@@ -221,7 +221,7 @@ function page({ ledger, stored = null }) {
   const calls = { mint: 0, preview: 0, approve: 0 }
   const quote = { id: Q, digest: 'd'.repeat(64), model_id: 'happywan-720p', duration_s: 10, estimated_cents: 110, currency: 'USD',
     expires: Date.now() + 600000, shots: [{ position: 1, duration_s: 10, estimated_cents: 110 }] }
-  const hold = { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoint: 'x', maxChargeCents: 150, shotCount: 1, shotSeconds: 10 }
+  const hold = { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoints: ['x'], maxChargeCents: 150, shotCount: 1, shotSeconds: 10 }
   const props = { projectName: 'Fixture', estimate: async () => assert.fail('no estimate'), onClose() {}, download: async () => new Blob(['v']),
     stop: async () => assert.fail('no stop'), quoteConnection: { fixture: false, approve: async () => assert.fail('old approve'),
       mint: async () => { calls.mint += 1; return quote },
@@ -260,7 +260,7 @@ test('a plan that does not fit says by how much, and fits by itself once Fal sho
   let account = ACCOUNT, previews = 0
   const list = async () => b.readBuildList({ ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [], account }, PROJECT)
   const p = page({ ledger: { list, status: async () => unconfirmed(), approve: async () => assert.fail('nothing was pressed'),
-    preview: async () => { previews += 1; return { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoint: 'x', maxChargeCents: 150, shotCount: 1, shotSeconds: 10 } } } })
+    preview: async () => { previews += 1; return { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoints: ['x'], maxChargeCents: 150, shotCount: 1, shotSeconds: 10 } } } })
   await p.quote(); p.render(); await settle()
   assert.match(p.shown(), /Fal balance\$4\.00Held for open work\$0\.00New charges\$1\.01Always kept back\$2\.00Can be used for a new video\$0\.99/)
   assert.match(p.shown(), /it counts by itself within a few minutes.*short by \$0\.51/)
@@ -389,27 +389,44 @@ test('a finished build plays from the list with no ID typed', async () => {
 
 // ---------------------------------------------------------------- redo chosen shots of a finished video
 const FILM = [{ seconds: 10, shot: 1 }, { seconds: 10, shot: 2 }, { seconds: 5, shot: 3 }]
+const row = (prompt, seconds = 10, images = []) => ({ prompt, seconds, images })
 const redoAnswer = over => ({ state: 'quoted', submission_authorized: false, project_id: PROJECT, quote_id: Q2, quote_digest: 'd'.repeat(64),
   profile: 'happywan-720p', model_id: 'happywan-720p', endpoint_id: 'alibaba/happy-wan/text-to-video', resolution: '720p', currency: 'USD',
   pricing_version: 'v', expires_at: new Date(Date.now() + 500000).toISOString().replace('Z', '+00:00'), shot_count: 1, duration_s: 10,
-  concurrency: 1, estimated_cents: 100, quote_ceiling_cents: 100, shots: [{ position: 1, duration_s: 10, estimated_cents: 100 }],
+  concurrency: 1, estimated_cents: 100, quote_ceiling_cents: 100, shots: [{ position: 1, duration_s: 10, estimated_cents: 100, reference_images: 0 }], sound: 'silent',
   base_quote_id: Q, silent: true, film: [{ duration_s: 10, shot: null }, { duration_s: 10, shot: 1 }, { duration_s: 5, shot: null }], ...over })
 
 test('a redo asks only for the chosen shots, and its quote must match them exactly', () => {
-  const body = draft.makeRedoRequest(FILM, new Map([[2, ' a new kite ']]), true)
-  assert.deepEqual(body, { replacements: [{ position: 2, prompt: 'a new kite' }], silent: true })
-  assert.equal(draft.makeRedoRequest(FILM, new Map([[2, 'x']]), false, ' dusk ').shared_brief, 'dusk')
-  assert.throws(() => draft.makeRedoRequest(FILM, new Map(), true), /at least one shot/)
-  assert.throws(() => draft.makeRedoRequest(FILM, new Map([[2, ' ']]), true), /Shot 2 needs/)
-  assert.throws(() => draft.makeRedoRequest(FILM, new Map([[1, 'a'], [2, 'b'], [3, 'c']]), true), /Keep at least one/)
+  const body = draft.makeRedoRequest(FILM, new Map([[2, row(' a new kite ')]]), 'silent')
+  assert.deepEqual(body, { replacements: [{ position: 2, prompt: 'a new kite', duration_s: 10 }], silent: true, sound: 'silent' })
+  assert.equal(draft.makeRedoRequest(FILM, new Map([[2, row('x')]]), 'all', ' dusk ').shared_brief, 'dusk')
+  assert.throws(() => draft.makeRedoRequest(FILM, new Map(), 'silent'), /at least one shot/)
+  assert.throws(() => draft.makeRedoRequest(FILM, new Map([[2, row(' ')]]), 'silent'), /Shot 2 needs/)
+  assert.throws(() => draft.makeRedoRequest(FILM, new Map([[1, row('a')], [2, row('b')], [3, row('c')]]), 'silent'), /Keep at least one/)
   const q = draft.readRedoQuote(redoAnswer(), PROJECT, Q, FILM, body)
   assert.deepEqual([q.id, q.base, q.silent, q.duration_s, q.estimated_cents, q.film.map(p => p.shot)], [Q2, Q, true, 10, 100, [null, 1, null]])
   const film = redoAnswer().film
   for (const bad of [{ base_quote_id: Q2 }, { quote_id: Q }, { silent: false }, { film: undefined }, { film: film.slice(1) },
     { film: [{ duration_s: 10, shot: 1 }, { duration_s: 10, shot: null }, film[2]] }, { film: [film[0], film[1], { duration_s: 10, shot: null }] },
     { film: [{ ...film[0], sha256: 'x' }, film[1], film[2]] }, { model_id: 'other' },
-    { shots: [{ position: 1, duration_s: 5, estimated_cents: 100 }] }]) {
+    { shots: [{ position: 1, duration_s: 5, estimated_cents: 100, reference_images: 0 }] }, { sound: 'all' }, { sound: undefined },
+    { shots: [{ position: 1, duration_s: 10, estimated_cents: 100, reference_images: 1 }] }]) {
     assert.throws(() => draft.readRedoQuote(redoAnswer(bad), PROJECT, Q, FILM, body), undefined, JSON.stringify(bad))
+  }
+})
+
+test('5.4: a redone shot may have a new length and images, and the quote must show both', () => {
+  const pic = 'e'.repeat(64)
+  const body = draft.makeRedoRequest(FILM, new Map([[2, row('kite', 7, [pic])]]), 'scene')
+  assert.deepEqual(body.replacements, [{ position: 2, prompt: 'kite', duration_s: 7, images: [pic] }])
+  const good = { duration_s: 7, estimated_cents: 70, quote_ceiling_cents: 70, sound: 'scene', silent: false,
+    shots: [{ position: 1, duration_s: 7, estimated_cents: 70, reference_images: 1 }],
+    film: [{ duration_s: 10, shot: null }, { duration_s: 7, shot: 1 }, { duration_s: 5, shot: null }] }
+  const q = draft.readRedoQuote(redoAnswer(good), PROJECT, Q, FILM, body)
+  assert.deepEqual([q.duration_s, q.images, q.sound], [7, [1], 'scene'])
+  assert.throws(() => draft.readRedoQuote(redoAnswer({ ...good, film: redoAnswer().film }), PROJECT, Q, FILM, body))
+  for (const r of [row('k', 11), row('k', 1), row('k', 2.5), row('k', 7, [pic, pic]), row('k', 7, ['https://x']), row('k', 7, ['a', 'b', 'c', 'd', 'e'].map(c => c.repeat(64)))]) {
+    assert.throws(() => draft.makeRedoRequest(FILM, new Map([[2, r]]), 'scene'))
   }
 })
 
@@ -430,7 +447,7 @@ test('the owner picks shots of a finished video and builds only those', async ()
   find(p.render(), n => n.type === 'textarea').props.onChange({ target: { value: 'a new kite' } })
   assert.match(p.shown(), /1 of 2 shots to redo, 10 new seconds/)
   find(p.render(), n => n.type === 'form').props.onSubmit({ preventDefault() {} }); await settle()
-  assert.deepEqual(JSON.parse(JSON.stringify(asked)), [[Q, 2, { replacements: [{ position: 1, prompt: 'a new kite' }], silent: true }]])
+  assert.deepEqual(JSON.parse(JSON.stringify(asked)), [[Q, 2, { replacements: [{ position: 1, prompt: 'a new kite', duration_s: 10 }], silent: true, sound: 'silent' }]])
   assert.match(p.shown(), /2 shots, 20 seconds, silent\. You pay only for the 1 new shot\./)
   assert.match(p.shown(), /Shot 1: 10 seconds, reused, \$0\.00/)
   await p.press('Build Video')
@@ -463,10 +480,34 @@ test('Resume starts the check, waits for both jobs, and tells the ID to nobody',
   assert.ok(!seen.join().includes(id))
 })
 
+test('5.4: a Fal key that ends soon is named, and it blocks nothing', () => {
+  const at = '2027-03-18T12:00:00+00:00', now = Date.parse('2027-03-10T00:00:00Z')
+  const got = ends => b.readBuildList({ ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5', key_ends: ends } }, PROJECT).readiness
+  assert.deepEqual(got({ key: 'read', at }), { state: 'ready', reasons: [], keyEnds: { key: 'read', at } })
+  assert.equal(b.readBuildList(LIST, PROJECT).readiness.keyEnds, null)                 // a service before 5.4
+  for (const bad of [{ key: 'read' }, { key: 'x', at }, { key: 'read', at: 'soon' }, 'x']) assert.throws(() => got(bad), /verified/)
+  assert.match(b.keyEndsText({ key: 'read', at }, now), /reads prices or results ends on .*18.* Replace it before then/)
+  assert.match(b.keyEndsText({ key: 'read', at }, Date.parse(at) + 1), /ended on .* If it was not replaced, builds stop/)
+  assert.match(b.keyEndsText({ key: 'render', at }, now), /starts clips ends on .* Replace it in Ledger setup/)
+})
+
+test('5.4: the page names the one next step, from the ledger\u2019s own status', () => {
+  const key = { activationId: 'x', state: 'active', expiresAt: new Date(Date.now() + 864e5).toISOString() }
+  const policy = { acceptedAt: '2026-12-29T00:00:00+00:00' }
+  const s = (account, activation, p = policy) => ({ account: { baselineSet: true, admissionStopped: false, dispatchStopped: false, ...account }, activation, policy: p })
+  const off = { admissionStopped: true, dispatchStopped: true }
+  const old = { ...key, expiresAt: new Date(Date.now() + 6e5).toISOString() }
+  for (const [status, step] of [[null, 'none'], [s({}, key), 'open'], [s(off, key), 'resume'], [s({ dispatchStopped: true }, key), 'resume'],
+    [s({}, old), 'stop'], [s(off, old), 'end-key'], [s(off, { ...key, state: 'revoked' }), 'new-key'], [s(off, null), 'new-key'],
+    [s(off, null, { acceptedAt: null }), 'accept'], [s({}, key, { acceptedAt: null }), 'accept'], [s({ ...off, baselineSet: false }, null), 'baseline']]) {
+    assert.equal(resume.nextStep(status), step)
+  }
+})
+
 test('a Stop or an expired check ends Resume', async () => {
   for (const c of [null, check({ challengeId: 'd'.repeat(32) }), check({ expiresAt: '2020-01-01T00:00:00Z' })]) {
     const api = { preview: async () => ({}), run: async () => ({ state: 'committed', result: { challengeId: 'c'.repeat(32) } }), status: async () => ({ check: c }) }
-    await assert.rejects(resume.runCheck(api, { signal: new AbortController().signal, sleep: async () => {} }), /Start Resume again/)
+    await assert.rejects(resume.runCheck(api, { signal: new AbortController().signal, sleep: async () => {} }), /Start the check again/)
   }
 })
 

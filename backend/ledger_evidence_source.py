@@ -340,7 +340,9 @@ def _event(e, start, end):
 # Published list prices per second (fal.ai model page, 2026-12-26). Every price recorded for a listed shape is
 # at least its own list price, whatever the list or the estimate says (launch discount included): the hold is
 # then never below the undiscounted cost, and a lower bill releases the rest.
-TIERED_LIST = {"alibaba/happy-wan/text-to-video": {"480p": Decimal("0.05"), "720p": Decimal("0.10"), "1080p": Decimal("0.20")}}
+_HAPPYWAN_LIST = {"480p": Decimal("0.05"), "720p": Decimal("0.10"), "1080p": Decimal("0.20")}
+REFERENCE_ENDPOINT = "alibaba/happy-wan/reference-to-video"       # 5.4: the same price a second; images are free
+TIERED_LIST = {"alibaba/happy-wan/text-to-video": _HAPPYWAN_LIST, REFERENCE_ENDPOINT: _HAPPYWAN_LIST}
 TIERED_DISCOUNTS = (Decimal(1), Decimal("0.5"))           # the list itself, or the published 50% launch offer
 
 
@@ -546,7 +548,9 @@ class FalEvidenceSource:
         (cost_subtotal) come with every item and the envelope or with none; then the envelope's must be
         their exact sum too (WorkSpace P13 H1), and they are what is returned. A not_supported answer names no
         amount at all: cost_subtotal is absent everywhere, or an explicit null everywhere (release H1)."""
-        sent = [{"endpoint_id": endpoint, "input": {**spec["billing"], "prompt": ESTIMATE_PROMPT}} for spec in specs]
+        # 5.4: this endpoint needs an image. An estimate makes nothing, so it names a public example, never a real one.
+        extra = {"reference_image_urls": ["https://example.com/reference.png"]} if endpoint == REFERENCE_ENDPOINT else {}
+        sent = [{"endpoint_id": endpoint, "input": {**spec["billing"], "prompt": ESTIMATE_PROMPT, **extra}} for spec in specs]
         est = self.reader.post("models/pricing/estimate", [("expand", "account_pricing")], {"items": sent})
         items = est.get("items")
         if (est.get("currency") != "USD" or est.get("pricing") != "account" or type(items) is not list
@@ -951,5 +955,6 @@ def key_policy_attestation(reader, *, account, key_id_fp):
     if found is not None and type(found.get("expires_at")) is str and type(found.get("permissions")) is list:
         effective = {"mode": found["mode"], "permissions": sorted(found["permissions"]),
                      "expiresAt": found["expires_at"]}
-    return {"found": found is not None, "key_list_digest": digest, "team_fp": team_fp,
+    ends = {e["keyIdFp"]: e["expiresAt"] for e in listing if type(e["expiresAt"]) is str and e["keyIdFp"] != key_id_fp}
+    return {"key_ends": ends or None, "found": found is not None, "key_list_digest": digest, "team_fp": team_fp,
             "key_id_fp": key_id_fp if found is not None else None, "effective": effective}

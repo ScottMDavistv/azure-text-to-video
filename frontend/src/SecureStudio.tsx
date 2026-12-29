@@ -17,6 +17,7 @@ import { StudioAdmin } from './StudioAdmin'
 import LongVideoStudio from './LongVideoStudio'
 import LedgerSetup from './LedgerSetup'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
+import { readProjects, rememberProjects } from './studioProjectCache.mjs'
 
 const apiOrigin = import.meta.env.VITE_VIDEO_API_ORIGIN?.trim() || ''
 const studioOneClip = import.meta.env.VITE_ENABLE_LOCAL_STUDIO_ONE_CLIP === 'true' && !apiOrigin &&
@@ -71,14 +72,17 @@ function notDraftNotice(status: string): string {
   }
 }
 
+const browserStore = () => window.localStorage
+
 export default function SecureStudio({ accountIdentity }: { accountIdentity: string | null }) {
-  const [projectId, setProjectId] = useState(initialProject)
-  const [projects, setProjects] = useState<StudioProject[] | null>(null)
+  const [known] = useState(() => projectPicker ? readProjects(browserStore, accountIdentity) : null)
+  const [projectId, setProjectId] = useState<string>(initialProject || known?.selected || '')
+  const [projects, setProjects] = useState<StudioProject[] | null>(known?.projects ?? null)
   const [projectListError, setProjectListError] = useState(false)
   const [projectListRevision, setProjectListRevision] = useState(0)
   const manualProjectSelection = useRef(false)
   const restoredJob = useRef(false)
-  const projectRef = useRef(initialProject)
+  const projectRef = useRef(projectId)
   projectRef.current = projectId
   const [uncertainProjects, setUncertainProjects] = useState<ReadonlySet<string>>(() => new Set())
   const [availableRecoveries, setAvailableRecoveries] = useState<ReadonlySet<string>>(() => new Set())
@@ -195,12 +199,20 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       const current = await getSignedInAccount()
       if (task.signal.aborted || current?.homeAccountId !== accountIdentity) return
       setProjects(list)
+      rememberProjects(browserStore, accountIdentity, list, projectRef.current)
       if (manualProjectSelection.current || projectRef.current) return
       const saved = readSavedStudioJob(accountIdentity)
       if (saved && list.some(project => project.id === saved.project)) {
         setProjectId((previous: string) => previous || saved.project)
       }
-    }).catch(() => { if (!task.signal.aborted) setProjectListError(true) })
+    }).catch(cause => {
+      if (task.signal.aborted) return
+      if (cause instanceof Error && 'status' in cause && (cause.status === 401 || cause.status === 403)) {     // refused: show nothing remembered
+        rememberProjects(browserStore, accountIdentity, [], '')
+        setProjects(null)
+      }
+      setProjectListError(true)
+    })
     return () => task.abort()
   }, [api, accountIdentity, projectListRevision])
   const selectedProject = projects?.find(project => project.id === projectId)
@@ -823,6 +835,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           preview: (quote, signal) => api.longVideoLedgerPreview(projectId, quote, signal),
           approve: (quote, hold, signal) => api.longVideoLedgerApprove(projectId, quote, hold, signal),
           projectId,
+          addImage: (file, signal) => api.longVideoImage(projectId, file, signal),
           redo: (baseId, film, body, signal) => api.longVideoRedo(projectId, baseId, film, body, signal),
           list: signal => api.longVideoBuilds(projectId, signal),
           status: (quoteId, signal) => api.longVideoBuild(projectId, quoteId, signal),
@@ -881,7 +894,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
             <select id="project-id" value={projectId} disabled={!accountIdentity || !projects?.length || busy}
               onChange={event => {
                 const id = event.target.value
-                if (!id || projects?.some(project => project.id === id)) selectProject(id)
+                if (id && !projects?.some(project => project.id === id)) return
+                selectProject(id)
+                rememberProjects(browserStore, accountIdentity, projects ?? [], id)
               }}>
               <option value="">{!accountIdentity ? 'Sign in to select a project' :
                 projects === null ? 'Projects not yet loaded' :

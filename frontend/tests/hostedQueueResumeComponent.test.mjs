@@ -99,7 +99,7 @@ function fixture({ entries = new Map(), fail = false, paid = true, synthetic = f
     './statusPolling.mjs': {},
     './composer/questions.mjs': { readyToConfirm: () => true },
     './composer/brandTerms.mjs': { DEFAULT_BRAND_TERMS: [] },
-    './studioSavedJob': savedJobExports,
+    './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': savedJobExports,
     './StudioJobList': { StudioJobList: MyJobs },
     './StudioAdmin': { StudioAdmin: Admin },
     './LongVideoStudio': { default() { throw new Error('The default-off Long Video draft must not mount') } },

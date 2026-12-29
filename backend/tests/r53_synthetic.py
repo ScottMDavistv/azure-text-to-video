@@ -36,12 +36,13 @@ import test_r184_ledger_writer_service as ws
 import test_r184_protocol_v3 as v3
 from fal_capacity_ledger import (ROLE_ADOPT_LONG, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE,
                                  canonical_locators, spec_digest)
+from hosted_lv_fakes import MemContainer
 from ledger_client import LedgerClient
 from ledger_evidence_source import FalEvidenceSource
 from ledger_payload_rows import PayloadRows
 from ledger_worker_main import TablePayloadSource
 from ledger_writer_service import create_app
-from long_video_plan import FAL_HAPPYWAN_ENDPOINT, HAPPYWAN, QuoteLimits
+from long_video_plan import FAL_HAPPYWAN_ENDPOINT, FAL_HAPPYWAN_REFERENCE_ENDPOINT, HAPPYWAN, QuoteLimits
 from long_video_providers import synthetic_media
 from project_access import Actor
 from test_r184_adopter_main import _env as adopter_env
@@ -54,7 +55,9 @@ OWNER_H, OTHER_H = api_world.OWNER_H, api_world.OTHER_H
 LONG = ROLE_DISPATCH["long-video"]
 ADOPT_OID = str(uuid.UUID(int=15))
 FAL_KEY = "r:synthetic-not-a-key"                       # its ID "r" is the fingerprint the activation attested
-ENDPOINTS = [FAL_HAPPYWAN_ENDPOINT, base.ENDPOINT]
+ENDPOINTS = sorted([FAL_HAPPYWAN_ENDPOINT, FAL_HAPPYWAN_REFERENCE_ENDPOINT, base.ENDPOINT])
+ORIGIN = "https://studio.example"
+REFERENCE_KEY = "5a" * 32                       # synthetic: signs only the addresses of these tests
 CLOUD_SETTINGS = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY", "AZURE_CLIENT_SECRET",
                   "AZURE_FEDERATED_TOKEN_FILE", "IDENTITY_ENDPOINT", "MSI_ENDPOINT", "AZURE_STORAGE_CONNECTION_STRING",
                   "AZURE_STORAGE_KEY", "LEDGER_WRITER_URL", "R184_FINAL_RECEIPTS")
@@ -126,6 +129,15 @@ class SyntheticFal:
         return self.clips[r["n"] - 1] if r["n"] <= len(self.clips) else _clip(r["n"], int(r["body"]["duration"]))
 
 
+class World(v3.V3World):
+    """5.4: the approved key policy names every endpoint a plan here may use."""
+
+    def scope_doc(self, **over):
+        doc = super().scope_doc(**over)
+        doc["approvedRender"] = {**doc["approvedRender"], "endpoints": ENDPOINTS}
+        return doc
+
+
 class SyntheticStudio:
     """``patch`` is a pytest MonkeyPatch: everything replaced here is put back by its undo()."""
 
@@ -147,9 +159,9 @@ class SyntheticStudio:
 
     # ---------------------------------------------------------------- the ledger and its writer
     def _ledger(self, balance, now):
-        w = self.w = v3.V3World(balance_usd=balance)
+        w = self.w = World(balance_usd=balance)
         self.clock = w.clock
-        shapes = self.shapes = {**st.pilot_shapes(), **st.happywan_shapes()}
+        shapes = self.shapes = {**st.pilot_shapes(), **st.happywan_shapes(ORIGIN)}
         w.ledger.shapes = shapes
         self.price = "0.10"
 
@@ -160,9 +172,6 @@ class SyntheticStudio:
             return w.publish(w.obs_row(str(usd), json.dumps(prices)))
         w.observe = observe
         w.ledger.owner_oids = frozenset({ws.OWNER_OID, base.OWNER})
-        act = w.ledger._activation(w.acct())
-        row = w.table.rows[(w.ledger.pk, act["RowKey"])]
-        row["dashboard"] = json.dumps({**json.loads(row["dashboard"]), "endpoints": ENDPOINTS})
         # the world was set up on its own clock; the signed tokens are checked against the same clock
         outer = self
 
@@ -207,10 +216,13 @@ class SyntheticStudio:
                      "V50_LONG_VIDEO_EXPORT_MAX_BYTES": "419430400", "AZURE_CLIENT_ID": str(UUID(int=0x9100)),
                      "V50_LONG_VIDEO_MAX_TOTAL_SECONDS": "300", "V50_LONG_VIDEO_MAX_SHOTS": "24",
                      "V50_LONG_VIDEO_MAX_CENTS": "3000", "AZURE_JOBS_TABLE": JOBS, routes.LEDGER_TABLE_ENV: LEDGER,
-                     "R184_LONG_VIDEO_MODE": "1"}.items():
+                     "R184_LONG_VIDEO_MODE": "1", "STUDIO_PUBLIC_ORIGIN": ORIGIN, "STUDIO_REFERENCE_KEY": REFERENCE_KEY,
+                     "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}.items():
             p.setenv(k, v)
         store = api_world.World(self.root, p)
         self.container = store.container
+        self.images = MemContainer("https://synthetic.blob.core.windows.net/references", self.root / "references")
+        p.setattr(routes, "_reference_container", lambda: nullcontext(self.images))
         self.owners, self.quotes = _split_tables(store.jobs)
         self.people = {OWNER: ws.OWNER_OID, OTHER: str(UUID(int=0x77))}      # who they are at Microsoft
         self.bearers = {OWNER_H["Authorization"]: OWNER, OTHER_H["Authorization"]: OTHER}
@@ -247,7 +259,7 @@ class SyntheticStudio:
                "LEDGER_DEPLOYMENT_IMAGE_DIGEST": v3.DEPLOY["imageDigest"],
                "LEDGER_DEPLOYMENT_REVISION": v3.DEPLOY["revision"], "AZURE_CLIENT_ID": v3.DEPLOY["clientId"]}
         out = io.StringIO()
-        code = lwm.main(env=env, connect=lambda e: self.client(LONG), source=TablePayloadSource(self.rows, "long-video"),
+        code = lwm.main(env=env, connect=lambda e: self.client(LONG), source=TablePayloadSource(self.rows, "long-video", lambda: nullcontext(self.images), self.clock, ORIGIN),
                         read_fal_key=lambda: FAL_KEY, post=self.fal.post, out=out)
         return self._job("lane", code, out)
 
@@ -328,9 +340,13 @@ class SyntheticStudio:
     def url(self, tail):
         return f"/projects/{PROJECT}/long-video/{tail}"
 
-    def quote(self, session=None, *, shots=None, model=HAPPYWAN, brief="synthetic brief"):
-        body = {"model_id": model, "shared_brief": brief, "concurrency": 1,
-                "shots": [{"prompt": f"synthetic shot {i + 1}", "duration_s": self.seconds} for i in range(shots or self.shots)]}
+    def image(self, raw, session=None, headers=None, kind="image/png"):
+        return (session or self.api).post(self.url("images"), content=raw, headers={**(headers or OWNER_H), "Content-Type": kind})
+
+    def quote(self, session=None, *, shots=None, model=HAPPYWAN, brief="synthetic brief", rows=None, **extra):
+        """``rows``: the shots exactly as Studio sends them; otherwise ``shots`` equal ones."""
+        body = {"model_id": model, "shared_brief": brief, "concurrency": 1, **extra,
+                "shots": rows or [{"prompt": f"synthetic shot {i + 1}", "duration_s": self.seconds} for i in range(shots or self.shots)]}
         got = (session or self.api).post(self.url("quotes"), json=body, headers=OWNER_H)
         assert got.status_code == 201, got.text
         return got.json()

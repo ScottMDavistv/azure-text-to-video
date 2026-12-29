@@ -135,21 +135,30 @@ export function readAccount(a) {
 }
 
 export function readBuildList(v, projectId) {
-  const r = v?.readiness
+  const r = v?.readiness && typeof v.readiness === 'object' ? { key_ends: null, ...v.readiness } : undefined   // before 5.4: no such field
   v = v && typeof v === 'object' ? { account: null, ...v } : v              // an older service has no account summary
   if (!keys(v, ['project_id', 'as_of', 'readiness', 'builds', 'account']) || v.project_id !== projectId || !time(v.as_of, false) ||
-      !keys(r, ['state', 'reasons', 'available_nano']) || !['ready', 'waiting', 'blocked'].includes(r.state) ||
+      !keys(r, ['state', 'reasons', 'available_nano', 'key_ends']) || !['ready', 'waiting', 'blocked'].includes(r.state) ||
       !Array.isArray(r.reasons) || !r.reasons.every(x => has(READINESS, x)) || (r.state === 'ready') !== (r.reasons.length === 0) ||
+      !(r.key_ends === null || (keys(r.key_ends, ['key', 'at']) && ['render', 'read'].includes(r.key_ends.key) && time(r.key_ends.at, false))) ||
       !(r.available_nano === null || (typeof r.available_nano === 'string' && /^-?[0-9]{1,24}$/.test(r.available_nano))) ||
       !Array.isArray(v.builds) || v.builds.length > 50 ||
       !v.builds.every(b => keys(b, ['quote_id', 'phase', 'reason', 'approved_at', 'closed_at', 'opened_at', 'max_charge_nano']) &&
         typeof b.quote_id === 'string' && ID.test(b.quote_id) && has(PHASES, b.phase) &&
         (b.reason === null || has(REASONS, b.reason)) && time(b.approved_at) && time(b.closed_at) && time(b.opened_at) &&
         nano(b.max_charge_nano, undecided(b.phase) || b.phase === 'not_approved'))) refuse()
-  return { readiness: { state: r.state, reasons: [...r.reasons] },
+  return { readiness: { state: r.state, reasons: [...r.reasons], keyEnds: r.key_ends },
     account: readAccount(v.account),
     builds: v.builds.map(b => ({ id: b.quote_id, phase: b.phase, reason: b.reason, approvedAt: b.approved_at ?? b.opened_at,
       closedAt: b.closed_at, maxCents: b.max_charge_nano === null ? null : cents(b.max_charge_nano) })) }
+}
+
+/** 5.4: the Fal key that ends first, once that is near. A warning only. */
+export function keyEndsText(ends, now = Date.now()) {
+  const day = new Date(ends.at).toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })
+  const past = Date.parse(ends.at) <= now
+  return ends.key === 'render' ? `The Fal key that starts clips ${past ? 'ended' : 'ends'} on ${day}. Replace it in Ledger setup.`
+    : `A Fal key that reads prices or results ${past ? 'ended' : 'ends'} on ${day}. ${past ? 'If it was not replaced, builds stop.' : 'Replace it before then, or builds stop.'}`
 }
 
 export function readinessText(readiness) {

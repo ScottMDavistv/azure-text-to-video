@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { LedgerSetupStatus, LedgerSetupStep, SetupPreview, SetupResult } from './secureJourney.mjs'
 import { VideoApiError } from './secureJourney.mjs'
-import { checkProgress, confirmResume, previewResume, runCheck } from './ledgerResume.mjs'
+import { checkProgress, confirmChecked, nextStep, previewChecked, runCheck } from './ledgerResume.mjs'
 
 // R184 P11 (12-22): the owner's capacity-ledger setup. Each step is previewed (nothing is written),
 // then confirmed once with a fresh Microsoft owner sign-in; the writer checks that the confirmation
@@ -25,6 +25,7 @@ const TITLES: Record<LedgerSetupStep, string> = {
   resume: '7. Resume (after a re-verify check)',
   'revoke-activation': 'Change model A: end the current activation',
   'record-render-policy': 'Change model B: approve the new models',
+  'accept-key-policy': 'Accept the key risk (once for each approved model list)',
 }
 
 const HELP: Record<LedgerSetupStep, string> = {
@@ -34,10 +35,11 @@ const HELP: Record<LedgerSetupStep, string> = {
   'cancel-freeze': 'Ends the current freeze without setting a baseline.',
   'quiet-period-start': 'Sets the baseline from the frozen balance. Intake stays stopped until Resume.',
   'activation-challenge': 'Opens a 15-minute check for the render key. The render and collector jobs find it and complete it by themselves.',
-  'record-activation': 'Records the render key after both attestations, with what Fal’s dashboard shows for its model and IP limits.',
+  'record-activation': 'Records the render key after both jobs have checked it.',
   resume: 'Re-opens admission after a re-verify check of the active render key.',
   'revoke-activation': 'Ends the current render key’s activation. Stop the ledger first. Nothing can be sent until a new key is activated.',
   'record-render-policy': 'Sets which Fal models the next render key may use. Only the model list changes. Needs both stops, no plan in progress and no active activation.',
+  'accept-key-policy': 'Fal does not report which models or addresses a key is limited to, so nothing can check it. You accept that once for the approved list.',
 }
 
 const REASONS: Record<string, string> = {
@@ -63,7 +65,11 @@ const REASONS: Record<string, string> = {
   not_ready: 'The baseline must be set first.',
   activation_exists: 'An activation already exists.',
   activation_missing: 'There is no active activation.',
-  activation_invalid: 'The activation checks failed (key, policy, dashboard limits or expiry).',
+  activation_invalid: 'The key check failed: the key, its permission or its expiry is not what was approved.',
+  activation_mismatch: 'The key was approved for a different list of models. End it and turn on a new key.',
+  format_not_enabled: 'Accept the key risk first. It also confirms that there is no way back to a release before 5.4.',
+  policy_not_accepted: 'Accept the key risk for the approved model list first.',
+  policy_already_accepted: 'The key risk is already accepted for this model list.',
   challenge_stale: 'The check has expired or was replaced. Start a new one.',
   evidence_incomplete: 'A balance reading is still under way. Wait a few seconds and try again.',
   confirm_mismatch: 'The ledger changed since the preview. Preview again.',
@@ -88,27 +94,24 @@ function list(text: string) {
   return [...new Set(text.split(/[\s,]+/).map(s => s.trim()).filter(Boolean))].sort()
 }
 
-async function sha256Text(text: string) {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
-  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
-}
-
-// ChatGPT P11 H1: the owner reads the team name and the render key's ID (never the secret) off the
-// same dashboard page as the screenshot; only their fingerprints leave the browser, in the ledger's form.
-async function teamFingerprint(username: string) {
-  return 'fal-' + (await sha256Text(username.trim())).slice(0, 24)
-}
-
-async function keyFingerprint(keyId: string) {
-  return sha256Text(keyId.trim())
-}
-
-async function sha256Hex(file: File) {
-  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer())
-  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('')
-}
-
 const HAPPYWAN_MODELS = 'alibaba/happy-wan/reference-to-video, alibaba/happy-wan/text-to-video'
+
+// One thing at a time: check, show, confirm. ``step`` and ``args`` are exactly what the confirmation sends.
+type Guided = { phase: 'checking' | 'ready' | 'sending'; text: string; step: LedgerSetupStep; args?: Record<string, unknown>; preview?: SetupPreview }
+const DONE: Partial<Record<LedgerSetupStep, string>> = { resume: 'The ledger is open again.', 'record-activation': 'The new key is on. Resume the ledger to use it.',
+  'accept-key-policy': 'Accepted. You are asked again only if the approved model list changes.', 'revoke-activation': 'The old key is off.' }
+
+const NEXT = {
+  none: { title: 'Ledger setup', text: 'Open the steps below to set up the ledger.', button: '' },
+  baseline: { title: 'Ledger setup', text: 'The balance is not set yet. Continue with the steps below.', button: '' },
+  open: { title: 'The ledger is open', text: 'Nothing to do. Videos can be built.', button: '' },
+  resume: { title: 'Resume the ledger', text: 'Checks the render key, then opens the ledger for new builds. You sign in twice; there is nothing to copy.', button: 'Resume the ledger' },
+  stop: { title: 'The render key has ended', text: 'Stop the ledger first. Then you can turn on a new key.', button: '' },
+  'end-key': { title: 'The render key has ended', text: 'End it in the ledger, so a new key can be turned on.', button: 'End this key' },
+  accept: { title: 'Accept the key risk', text: 'Asked once for each approved list of models. It replaces the screenshot.', button: 'Read and accept' },
+  'new-key': { title: 'Turn on a new render key', text: 'You sign in twice; there is nothing to copy into this page.', button: 'Turn on the new key' },
+} as const
+const CONFIRM: Partial<Record<LedgerSetupStep, string>> = { resume: 'Resume now', 'record-activation': 'Turn it on', 'accept-key-policy': 'I accept', 'revoke-activation': 'End this key' }
 
 export default function LedgerSetup({ projectName, api, onClose }: { projectName: string; api: Api; onClose: () => void }) {
   const [status, setStatus] = useState<LedgerSetupStatus | null>(null)
@@ -126,14 +129,10 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   const [complete, setComplete] = useState(false)
   const [scopeText, setScopeText] = useState('')
   const [purpose, setPurpose] = useState<'activate' | 'reverify' | 'replace'>('activate')
-  const [resume, setResume] = useState<{ phase: 'checking' | 'ready' | 'sending'; text: string; id?: string; preview?: SetupPreview } | null>(null)
+  const [resume, setResume] = useState<Guided | null>(null)
   const resumeTask = useRef<AbortController | null>(null)
   const [endpoints, setEndpoints] = useState(HAPPYWAN_MODELS)
-  const [ips, setIps] = useState('')
-  const [shot, setShot] = useState('')
   const [policyIps, setPolicyIps] = useState('')
-  const [team, setTeam] = useState('')
-  const [keyId, setKeyId] = useState('')
   const task = useRef<AbortController | null>(null)
 
   // Only retry the read-only status request; never repeat a Preview/Confirm/Stop.
@@ -183,7 +182,10 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   }, [refresh])
   useEffect(() => () => { task.current?.abort(); resumeTask.current?.abort() }, [])
 
-  async function args(): Promise<Record<string, unknown> | null> {
+  const activationArgs = (id: string, why: string) => ({ challenge_id: id, ...(why === 'replace' && status?.activation?.activationId
+    ? { replaces: 'activation:' + status.activation.activationId.replace(/^activation:/, '') } : {}) })
+
+  function args(): Record<string, unknown> | null {
     switch (step) {
       case 'record-cutover':
         if (!inventory.trim()) { setNotice('Enter the inventory digest.'); return null }
@@ -215,15 +217,9 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
         return { purpose }
       case 'record-activation':
         if (!status?.check) { setNotice('There is no open check. Start an activation check first.'); return null }
-        if (!/^[0-9a-f]{64}$/.test(shot) || !list(ips).length || !team.trim() || !keyId.trim()) {
-          setNotice('Enter the team and key ID, the dashboard IP allowlist and the dashboard screenshot.')
-          return null
-        }
-        return { challenge_id: status.check.challengeId, ...(status.check.purpose === 'replace' && status?.activation?.activationId
-          ? { replaces: 'activation:' + status.activation.activationId.replace(/^activation:/, '') } : {}),
-          dashboard_endpoints: list(endpoints), dashboard_ips: list(ips),
-          dashboard_evidence_sha256: shot, dashboard_team_fp: await teamFingerprint(team),
-          dashboard_key_id_fp: await keyFingerprint(keyId) }
+        return activationArgs(status.check.challengeId, status.check.purpose)
+      case 'accept-key-policy':
+        return {}
       case 'resume':
         if (!status?.check) { setNotice('There is no open check. Use “Resume the ledger” above.'); return null }
         return { challenge_id: status.check.challengeId }
@@ -231,7 +227,7 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   }
 
   async function preview() {
-    const a = await args()
+    const a = args()
     if (!a || busy) return
     const t = new AbortController()
     task.current = t
@@ -275,41 +271,52 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
     }
   }
 
-  // 5.3: Resume in two clicks and two sign-ins, with nothing to copy. The first opens a check that the jobs
-  // complete by themselves; the second sends exactly the Resume shown. It never runs without both clicks.
-  async function startResume() {
+  // 5.3 and 5.4: with nothing to copy. A first click opens a check, when one is needed, that the jobs complete by
+  // themselves; the second sends exactly the step shown. Nothing is recorded without both clicks and a sign-in.
+  async function startGuided(what: 'resume' | 'new-key' | 'accept' | 'end-key') {
     if (busy || resumeTask.current) return
     const t = resumeTask.current = new AbortController()
-    const say = (text: string | null) => { if (!t.signal.aborted && text) setResume({ phase: 'checking', text }) }
+    const goal: LedgerSetupStep = what === 'resume' ? 'resume' : what === 'new-key' ? 'record-activation'
+      : what === 'accept' ? 'accept-key-policy' : 'revoke-activation'
+    const say = (text: string | null) => { if (!t.signal.aborted && text) setResume({ phase: 'checking', text, step: goal }) }
     setNotice('')
-    setResume({ phase: 'checking', text: 'Starting the key check…' })
+    say(what === 'resume' || what === 'new-key' ? 'Starting the key check…' : 'Reading what you will confirm…')
     try {
-      const id = await runCheck(api, { signal: t.signal, onProgress: say })
-      const ready = await previewResume(api, id, { signal: t.signal })
-      if (!t.signal.aborted) setResume({ phase: 'ready', text: 'Both key checks are done. The ledger is ready to resume.', id, preview: ready })
+      let sending: Record<string, unknown> = {}
+      if (what === 'end-key') sending = { activation_id: (status?.activation?.activationId ?? '').replace(/^activation:/, '') }
+      if (what === 'resume' || what === 'new-key') {
+        const purpose = what === 'resume' ? 'reverify' : status?.activation ? 'replace' : 'activate'
+        const id = await runCheck(api, { signal: t.signal, purpose, onProgress: say })
+        sending = what === 'resume' ? { challenge_id: id } : activationArgs(id, purpose)
+      }
+      const ready = await previewChecked(api, goal, sending, { signal: t.signal })
+      if (!t.signal.aborted) setResume({ phase: 'ready', step: goal, args: sending, preview: ready,
+        text: what === 'resume' ? 'Both key checks are done. The ledger is ready to resume.'
+          : what === 'new-key' ? 'Both key checks are done. The new key can be turned on.'
+          : what === 'accept' ? [ready.values.statement, ready.values.rollback].filter(Boolean).join(' ') : 'Ending this key stops all sending until a new key is on.' })
     } catch (cause) {
-      if (!t.signal.aborted) { setResume(null); setNotice(problem(cause, 'The ledger was not resumed.')) }
+      if (!t.signal.aborted) { setResume(null); setNotice(problem(cause, what === 'resume' ? 'The ledger was not resumed.' : 'Nothing was recorded.')) }
     } finally {
       if (resumeTask.current === t) resumeTask.current = null
       void refresh()
     }
   }
 
-  async function sendResume() {
-    if (busy || resumeTask.current || resume?.phase !== 'ready' || !resume.id || !resume.preview) return
-    const { id, preview: shown } = resume
+  async function sendGuided() {
+    if (busy || resumeTask.current || resume?.phase !== 'ready' || !resume.args || !resume.preview) return
+    const { step: goal, args: sending, preview: shown } = resume
     const t = resumeTask.current = new AbortController()
     setNotice('')
-    setResume({ phase: 'sending', text: 'Resuming…' })
+    setResume({ phase: 'sending', step: goal, text: goal === 'resume' ? 'Resuming…' : 'Recording…' })
     try {
-      const r = await confirmResume(api, id, shown, { signal: t.signal,
-        onProgress: text => { if (!t.signal.aborted && text) setResume({ phase: 'sending', text }) } })
+      const r = await confirmChecked(api, goal, sending, shown, { signal: t.signal,
+        onProgress: text => { if (!t.signal.aborted && text) setResume({ phase: 'sending', step: goal, text }) } })
       if (t.signal.aborted) return
       setResume(null)
-      setNotice(r.state === 'committed' ? 'The ledger is open again.'
-        : 'Resume was sent but is not confirmed yet. Refresh the status before doing anything else.')
+      setNotice(r.state === 'committed' ? DONE[goal] ?? 'Recorded.'
+        : 'The step was sent but is not confirmed yet. Refresh the status before doing anything else.')
     } catch (cause) {
-      if (!t.signal.aborted) { setResume(null); setNotice(problem(cause, 'Resume was not confirmed. Refresh the status before doing anything else.')) }
+      if (!t.signal.aborted) { setResume(null); setNotice(problem(cause, 'The step was not confirmed. Refresh the status before doing anything else.')) }
     } finally {
       if (resumeTask.current === t) resumeTask.current = null
       void refresh()
@@ -335,6 +342,7 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
   }
 
   const a = status?.account
+  const next = nextStep(status)
   return (
     <section className="panel full" aria-labelledby="ledger-setup-heading">
       <div className="panel-heading">
@@ -352,17 +360,33 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
         <button type="button" className="secondary" disabled={busy || refreshing} onClick={() => void refresh()}>{refreshing ? 'Reading status…' : 'Refresh status'}</button>
         <button type="button" className="secondary" disabled={busy} onClick={() => void stop()}>Stop the ledger</button>
       </div>
-      {a && status.activation?.state === 'active' && (a.admissionStopped || a.dispatchStopped || resume) &&
-        <div className="ledger-resume" aria-label="Resume the ledger">
-          <h3>Resume the ledger</h3>
-          <p className="muted">Checks the render key, then opens the ledger for new builds. You sign in twice; there is nothing to copy.</p>
-          {resume && <p role="status">{resume.text}</p>}
-          {!resume && <button type="button" className="primary" disabled={busy} onClick={() => void startResume()}>Resume the ledger</button>}
-          {resume?.phase === 'ready' && <>
-            <details><summary>What you will confirm</summary><pre>{JSON.stringify(resume.preview?.values, null, 2)}</pre></details>
-            <button type="button" className="primary" disabled={busy} onClick={() => void sendResume()}>Resume now</button>
-          </>}
-        </div>}
+      {a && <div className="ledger-resume" aria-label="Next step">
+        <h3>{NEXT[next].title}</h3>
+        <p className="muted">{NEXT[next].text}</p>
+        {next === 'new-key' && status.policy && <ol>
+          <li>In Fal, make a new API key for this team: Custom permissions, only {status.policy.permissions.join(', ')}, ending within {status.policy.maxLifetimeDays} days.</li>
+          <li>Limit it to these models: {status.policy.endpoints.join(', ')}. Limit it to this address: {status.policy.egressIps.join(', ')}.
+            Studio cannot check these two limits, so set them with care.</li>
+          <li>Paste the key into the Azure Key Vault page, never here.</li>
+          <li>Come back here and select <strong>Turn on the new key</strong>.</li>
+        </ol>}
+        {resume && <p role="status">{resume.text}</p>}
+        {!resume && next !== 'none' && next !== 'open' && next !== 'baseline' && next !== 'stop' &&
+          <button type="button" className="primary" disabled={busy} onClick={() => void startGuided(next)}>{NEXT[next].button}</button>}
+        {!resume && next === 'stop' && <button type="button" className="primary" disabled={busy} onClick={() => void stop()}>Stop the ledger</button>}
+        {resume?.phase === 'ready' && <>
+          <details><summary>What you will confirm</summary><pre>{JSON.stringify(resume.preview?.values, null, 2)}</pre></details>
+          <button type="button" className="primary" disabled={busy} onClick={() => void sendGuided()}>{CONFIRM[resume.step]}</button>
+          <button type="button" className="secondary" onClick={() => setResume(null)}>Not now</button>
+        </>}
+      </div>}
+      {status && status.policy && <div className="ledger-facts" aria-label="The render key">
+        <h3>The render key</h3>
+        <p><strong>Checked by the system:</strong> it belongs to this team, it is the key in the vault, it can only submit renders, and it ends within {status.policy.maxLifetimeDays} days.</p>
+        <p><strong>Not checked, because Fal does not report it:</strong> which models and addresses the key is limited to. {status.policy.acceptedAt
+          ? `You accepted this on ${new Date(status.policy.acceptedAt).toLocaleDateString()}.` : 'You have not accepted this yet.'}</p>
+      </div>}
+      <details className="ledger-all-steps" open={!!a && next === 'baseline' || undefined}><summary>All setup steps</summary>
       <label htmlFor="ledger-step" className="eyebrow">Step</label>
       <select id="ledger-step" value={step} disabled={busy} onChange={e => { setStep(e.target.value as LedgerSetupStep); setPending(null); setNotice('') }}>
         {(Object.keys(TITLES) as LedgerSetupStep[]).map(s => <option key={s} value={s}>{TITLES[s]}</option>)}
@@ -394,40 +418,16 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
       {(step === 'record-activation' || step === 'resume') && <>
         <p role="status">{checkProgress(status?.check ?? null) ?? 'No check is open. Start one first.'}</p>
       </>}
-      {step === 'record-activation' && <>
-        <label htmlFor="ledger-endpoints">Allowed models shown in Fal’s dashboard</label>
-        <input id="ledger-endpoints" value={endpoints} onChange={e => setEndpoints(e.target.value)} />
-        <label htmlFor="ledger-ips">IP allowlist shown in Fal’s dashboard (comma separated)</label>
-        <input id="ledger-ips" value={ips} onChange={e => setIps(e.target.value)} />
-        <label htmlFor="ledger-team">Team name shown on that dashboard page</label>
-        <input id="ledger-team" value={team} onChange={e => setTeam(e.target.value)} autoComplete="off" />
-        <label htmlFor="ledger-key">Render key ID shown on that page (the ID, never the secret)</label>
-        <input id="ledger-key" value={keyId} onChange={e => setKeyId(e.target.value)} autoComplete="off" />
-        <label htmlFor="ledger-shot">Dashboard screenshot (only its fingerprint is sent)</label>
-        <input id="ledger-shot" type="file" accept="image/*" onChange={async e => {
-          const f = e.target.files?.[0]
-          setShot(f ? await sha256Hex(f) : '')
-        }} />
-        {shot && <p className="muted">Screenshot fingerprint {shot.slice(0, 16)}…</p>}
-      </>}
       <div>
         <button type="button" className="primary" disabled={busy} onClick={() => void preview()}>Preview this step</button>
       </div>
       {pending && pending.step === step && <div className="ledger-preview" aria-label="Step preview">
         <h3>What you will confirm</h3>
         <pre>{JSON.stringify(pending.preview.values, null, 2)}</pre>
-        {pending.preview.attested && (() => {
-          const d = (pending.preview.values as { dashboard?: { teamFp?: string; keyIdFp?: string } }).dashboard
-          const same = d?.teamFp === pending.preview.attested.teamFp && d?.keyIdFp === pending.preview.attested.keyIdFp
-          return <p role="note" className={same ? 'muted' : 'warning'}>
-            {same ? 'The team and key you entered match the ones the jobs attested.'
-              : 'The team or key you entered does not match the attested ones. The ledger will refuse this; check the dashboard page.'}
-            {' '}Attested team {pending.preview.attested.teamFp ?? 'none'}, key {(pending.preview.attested.keyIdFp ?? 'none').slice(0, 16)}…
-          </p>
-        })()}
         <p className="muted">Confirmation {pending.preview.confirm.slice(0, 16)}…</p>
         <button type="button" className="primary" disabled={busy} onClick={() => void confirm()}>Confirm with owner sign-in</button>
       </div>}
+      </details>
       {notice && <p role="status">{notice}</p>}
     </section>
   )

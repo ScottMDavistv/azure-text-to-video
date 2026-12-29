@@ -64,11 +64,6 @@ class V3World(base.World):
         return f"op-{self.ops}"
 
     def owner(self, method, command, objects, values, **args):
-        if method == "record_activation":
-            d = values["dashboard"]
-            args = {"dashboard_endpoints": d["endpoints"], "dashboard_ips": d["ipAllowlist"],
-                    "dashboard_evidence_sha256": d["evidenceSha256"], "dashboard_team_fp": d["teamFp"],
-                    "dashboard_key_id_fp": d["keyIdFp"], **args}
         return getattr(self.ledger, method)(self.api, self.token(command, objects, values), operation_id=self.op(),
                                             **args)
 
@@ -88,7 +83,9 @@ class V3World(base.World):
 
     def scope(self, doc=None):
         doc = doc or self.scope_doc()
-        return self.owner("record_pilot_scope", "recordPilotScope", ["scope"], {"scope": doc}, scope=doc)
+        got = self.owner("record_pilot_scope", "recordPilotScope", ["scope"], {"scope": doc}, scope=doc)
+        self.accept_policy()
+        return got
 
     def freeze(self):
         cut = dict(self.row("cutover"))
@@ -186,17 +183,21 @@ class V3World(base.World):
         eff.update(over)
         return eff
 
-    dashboard_over = {}
+    def policy_digest(self):
+        return self.ledger._policy_digest(self.ledger._scope())
 
-    def dashboard(self):
-        """Rev 5: what the owner reads in Fal's dashboard (inside the confirmed activation)."""
-        return {"endpoints": [ENDPOINT], "ipAllowlist": EGRESS, "evidenceSha256": H("screenshot"),
-                "teamFp": ACCOUNT, "keyIdFp": getattr(self, "render_key", H("r")), **self.dashboard_over}
+    def accept_policy(self):
+        """5.4: the owner's one-time acceptance for the approved policy now in force."""
+        from fal_capacity_ledger import KEY_POLICY_STATEMENT, ROLLBACK_STATEMENT
+        return self.owner("accept_key_policy", "acceptKeyPolicy", ["scope"],
+                          {"approvedRender": self.ledger._scope()["approvedRender"],
+                           "currentPolicyDigest": self.policy_digest(), "statement": KEY_POLICY_STATEMENT,
+                           "rollback": ROLLBACK_STATEMENT})
 
     def activation_values(self, ch, replaces=None):
         snap = self.ledger.challenge_snapshot(self.acct(), ch["challengeId"])
         return {**{k: snap[k] for k in ("renderDigest", "policyDigest", "obsGen", "balanceNano", "evidenceDigest")},
-                "dashboard": self.dashboard(), "replaces": replaces}
+                "approvedPolicyDigest": self.policy_digest(), "replaces": replaces}
 
     def activate(self, key=H("r"), **kw):
         ch = self.challenge("activate")
@@ -402,14 +403,9 @@ def test_activation_needs_the_key_in_this_teams_list_and_the_exact_policy():
                      ({"policy_key": H("x")}, "activation_invalid"),
                      ({"effective": "preset"}, "activation_invalid"),
                      ({"effective": "wider-permissions"}, "activation_invalid"),
-                     ({"dashboard": {"endpoints": ["fal-ai/other"]}}, "activation_invalid"),
-                     ({"dashboard": {"ipAllowlist": []}}, "activation_invalid"),
-                     ({"dashboard": {"evidenceSha256": "not-a-hash"}}, "activation_invalid"),
                      ({"effective": "31-days"}, "activation_invalid")):
         w = V3World(activate=False)
         kw = dict(kw)
-        if "dashboard" in kw:
-            w.dashboard_over = kw.pop("dashboard")
         if kw.get("effective") == "preset":
             kw["effective"] = w.effective(mode="preset")
         elif kw.get("effective") == "wider-permissions":

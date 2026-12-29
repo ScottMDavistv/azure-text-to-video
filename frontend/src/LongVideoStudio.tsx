@@ -1,19 +1,20 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
-import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, SHOT_DURATIONS,
+import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, pasteShotLines, shotSeconds, SOUNDS, type Sound,
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
   stopNotice, approveRefusal, type FilmPlace, type RedoRequest, type LedgerPreview, type QuoteCancellation } from './longVideoDraft.mjs'
 import { OwnerSignInError, VideoApiError } from './secureJourney.mjs'
-import { createBuildWatch, forgetBuild, readinessText, readWhenReady, rememberBuild, rememberedBuild, shortText, undecided,
+import { createBuildWatch, forgetBuild, keyEndsText, readinessText, readWhenReady, rememberBuild, rememberedBuild, shortText, undecided,
   type Build, type BuildList, type BuildView, type BuildWatch } from './longVideoBuild.mjs'
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { LongVideoRedo } from './LongVideoRedo'
+import { LongVideoShotImages, type AddImage, type PickedImage } from './LongVideoShotImages'
 import { LongVideoMoney } from './LongVideoMoney'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
 import './LongVideoStudio.css'
 
-type EditableShot = DraftShot & { id: number }
+type EditableShot = Omit<DraftShot, 'images'> & { id: number; images?: readonly PickedImage[] }
 // Event-time clock for the stop controls (never called while rendering).
 const eventTime = () => performance.now()
 const QUOTE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -37,6 +38,15 @@ function previewProblem(cause: unknown) {
 // 12-21: the ledger's own reason, in plain words. Unknown codes fall back to the general message.
 const LEDGER_REASONS: Record<string, string> = {
   redo_base_unavailable: 'This video’s saved shots could not be confirmed, so they cannot be reused. Nothing was approved or charged.',
+  reference_image_changed: 'A reference image is no longer the one this quote was made with. Get a fresh quote. Nothing was approved.',
+  reference_images_off: 'Reference images are not turned on yet. Remove them to continue. Nothing was approved.',
+  reference_images_invalid: 'The reference images were not accepted. Remove them and add them again. Nothing was approved.',
+  image_missing: 'A reference image could not be found. Remove it and add it again. Nothing was approved.',
+  format_not_enabled: 'The administrator needs to accept the key risk in Ledger setup before this model or pictures can be used.',
+  policy_not_accepted: 'The administrator needs to accept the key policy first. Nothing was approved.',
+  activation_mismatch: 'The render key was approved for a different list of models. The administrator needs to renew it. Nothing was approved.',
+  shot_duration_unsupported: 'One of these lengths is not offered for this video’s model. Nothing was approved.',
+  sound_invalid: 'This video’s model does not offer that sound choice. Choose Silent or All sound. Nothing was approved.',
   redo_invalid: 'The chosen shots were not accepted. Nothing was approved.',
   account_missing: 'The capacity ledger has not been set up yet, so it cannot show the hold. Nothing was approved.',
   invalid_request: 'The ledger could not read this quote’s plan. Nothing was approved.',
@@ -101,6 +111,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       approve: (quote: BoundQuote, preview: LedgerPreview, signal: AbortSignal) => Promise<'approved' | 'approval_pending_confirmation'>
       // Release 5.3: the server's own record of every build, so nothing depends on this page staying open.
       projectId: string
+      addImage?: AddImage
       redo: (baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal: AbortSignal) => Promise<BoundQuote>
       list: (signal: AbortSignal) => Promise<BuildList>
       status: (quoteId: string, signal: AbortSignal) => Promise<Build>
@@ -122,6 +133,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const [notice, setNotice] = useState('')
   const [busy, setBusy] = useState(false)
   const [model, setModel] = useState<FalQuoteModel>('happywan-720p')
+  const [sound, setSound] = useState<Sound>('scene')
   const [quote, setQuote] = useState<BoundQuote | null>(null)
   const [approval, setApproval] = useState<'idle' | 'busy' | 'reserved' | 'unknown'>('idle')
   const [redo, setRedo] = useState<{ id: string; film: FilmPlace[] } | null>(null)
@@ -264,7 +276,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     setShots(next)
   }
 
-  function newShot(shot: DraftShot): EditableShot {
+  function newShot(shot: Omit<DraftShot, 'images'>): EditableShot {
     return { ...shot, id: nextId.current++ }
   }
 
@@ -280,12 +292,24 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
+  const happy = !!quoteConnection && model === 'happywan-720p'
+  const lengths = shotSeconds(quoteConnection ? model : undefined)
+  // Another model may not offer a shot's length: the nearest one it has is shown, never sent unseen.
+  function changeModel(next: FalQuoteModel) {
+    invalidate()
+    setModel(next)
+    const offered = shotSeconds(next)
+    setShots(shots.map(row => offered.includes(row.duration_s) ? row
+      : { ...row, duration_s: offered.reduce((a, b) => Math.abs(b - row.duration_s) < Math.abs(a - row.duration_s) ? b : a) }))
+  }
+
   async function requestEstimate(event: FormEvent) {
     event.preventDefault()
     if (inFlight.current || approval !== 'idle') return
     let plan
     try {
-      plan = makePreviewPlan(sharedBrief, shots, quoteConnection ? model : undefined)
+      plan = makePreviewPlan(sharedBrief, shots.map(({ prompt, duration_s, images }) => ({ prompt, duration_s,
+        ...(happy && images?.length ? { images: images.map(x => x.image) } : {}) })), quoteConnection ? model : undefined, happy ? sound : undefined)
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'This draft could not be verified.')
       return
@@ -307,7 +331,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         if (inFlight.current === task && !task.signal.aborted) setPreview(result)
       }
     } catch (error) {
-      if (inFlight.current === task && !task.signal.aborted) setNotice(previewProblem(error))
+      if (inFlight.current === task && !task.signal.aborted) setNotice(ledgerProblem(error, previewProblem(error)))
     } finally {
       if (inFlight.current === task) {
         inFlight.current = null
@@ -543,7 +567,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
   }
 
-  const ledgerMode = !!quoteConnection?.ledger
+  const ledger = quoteConnection?.ledger
+  const ledgerMode = !!ledger
   const readiness = buildView?.readiness ?? null
   const holding = quote && ledgerHold?.quote === quote.id ? ledgerHold.preview : null
   const account = buildView?.account ?? null
@@ -567,16 +592,22 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         ? 'Approving an exact quote reserves budget. This screen does not start rendering.'
         : 'Draft and estimate only. Nothing here approves, reserves or starts a render.'}</p>
       <p><strong>Fal only</strong>{!quoteConnection && ' · Wan 2.6, 720p preview profile.'}</p>
-      {redo ? <LongVideoRedo key={redo.id} film={redo.film} busy={busy} locked={approval !== 'idle'} onQuote={body => void requestRedo(body)}
+      {redo ? <LongVideoRedo key={redo.id} film={redo.film} busy={busy} addImage={ledger?.addImage} locked={approval !== 'idle'} onQuote={body => void requestRedo(body)}
         onChange={invalidate} onCancel={() => { invalidate(); setRedo(null) }} /> : <form onSubmit={requestEstimate} aria-busy={busy || approval === 'busy'}>
         <fieldset disabled={approval !== 'idle'}>
         {quoteConnection && <label>Fal model{' '}
-          <select value={model} onChange={event => { invalidate(); setModel(event.target.value as FalQuoteModel) }}>
+          <select value={model} onChange={event => changeModel(event.target.value as FalQuoteModel)}>
             <option value="happywan-720p">{FAL_QUOTE_MODELS['happywan-720p'].label}</option>
             <option value="wan26-720p">{FAL_QUOTE_MODELS['wan26-720p'].label}</option>
             {quoteConnection.fixture && <option value="wan27-720p-fixture">{FAL_QUOTE_MODELS['wan27-720p-fixture'].label}</option>}
           </select>
         </label>}
+        {happy && <><label>Sound{' '}
+          <select value={sound} onChange={event => { invalidate(); setSound(event.target.value as Sound) }}>
+            {(Object.keys(SOUNDS) as Sound[]).map(k => <option key={k} value={k}>{SOUNDS[k]}</option>)}
+          </select>
+        </label>
+        {sound === 'scene' && <p className="muted">The model is asked for no music. It may not always follow that.</p>}</>}
         <label htmlFor="lv-brief">Shared visual brief (optional)</label>
         <textarea id="lv-brief" value={sharedBrief} maxLength={20000}
           onChange={event => { invalidate(); setBrief(event.target.value) }}
@@ -596,7 +627,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
                   <label>Shot {index + 1} duration{' '}
                     <select value={shot.duration_s}
                       onChange={event => changeShots(shots.map(row => row.id === shot.id ? { ...row, duration_s: Number(event.target.value) } : row))}>
-                      {SHOT_DURATIONS.map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
+                      {lengths.map(seconds => <option key={seconds} value={seconds}>{seconds} seconds</option>)}
                     </select>
                   </label>
                   <button type="button" className="secondary" aria-label={'Move shot ' + (index + 1) + ' up'} disabled={!index}
@@ -606,6 +637,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
                   <button type="button" className="secondary" aria-label={'Remove shot ' + (index + 1)} disabled={shots.length === 1}
                     onClick={() => changeShots(shots.filter(row => row.id !== shot.id))}>Remove</button>
                 </div>
+                {happy && ledger?.addImage && <LongVideoShotImages label={'Shot ' + (index + 1)} images={shot.images ?? []} add={ledger.addImage}
+                  onImages={apply => { invalidate(); setShots(now => now.map(row => row.id === shot.id ? { ...row, images: apply(row.images ?? []) } : row)) }} />}
               </fieldset>
             </li>
           ))}
@@ -629,7 +662,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           <p>{quote.film.length} shots, {quote.film.reduce((n, p) => n + p.seconds, 0)} seconds{quote.silent ? ', silent' : ''}. You pay only for the {quote.shots.length} new {quote.shots.length === 1 ? 'shot' : 'shots'}.</p>
           <ol>{quote.film.map((place, i) => <li key={i}>Shot {i + 1}: {place.seconds} seconds, {place.shot === null
             ? 'reused, $0.00' : 'new, ' + usd(quote.shots[place.shot - 1].estimated_cents)}</li>)}</ol>
-        </> : <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}</li>)}</ol>}
+        </> : <ol>{preview.shots.map(shot => <li key={shot.position}>Shot {shot.position}: {shot.duration_s} seconds, {usd(shot.estimated_cents)}{quote?.images?.[shot.position - 1]
+          ? `, ${quote.images[shot.position - 1]} reference ${quote.images[shot.position - 1] === 1 ? 'image' : 'images'}` : ''}</li>)}</ol>}
         {quote && approval === 'idle' && !quoteConnection?.ledger &&
           <button type="button" className="primary" onClick={approveCurrentQuote}>Approve quote</button>}
         {quote && approval === 'idle' && ledgerMode && !holding &&
@@ -639,6 +673,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           <h4>Most this video can cost: {usd(holding.maxChargeCents)}</h4>
           <p>{holding.shotCount} {quote?.film ? 'new ' : ''}{holding.shotCount === 1 ? 'shot' : 'shots'} · {holding.shotSeconds} seconds. This amount is held while the video is built. You pay what Fal charges, up to this maximum. Today’s price is not guaranteed; if it rises above the maximum, the build stops.</p>
           {short && account && approval === 'idle' && <p role="status">{LEDGER_REASONS.insufficient_capacity} {shortText(account)}</p>}
+          {readiness?.keyEnds && approval === 'idle' && <p role="status">{keyEndsText(readiness.keyEnds)}</p>}
           {readiness && readiness.state !== 'ready' && approval === 'idle' && <p role="status">{readinessText(readiness)}</p>}
           {(approval === 'idle' || approval === 'busy') && <button type="button" className="primary" onClick={buildVideo}
             disabled={approval === 'busy' || busy || (readiness !== null && readiness.state !== 'ready') || short}>

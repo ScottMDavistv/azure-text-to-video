@@ -180,3 +180,15 @@ test('stop wording never promises a recall, a charge or a release the receipt di
   assert.match(none, /again is safe/)
   assert.doesNotMatch(none, /Nothing was changed/)
 })
+
+test('5.4: whole seconds from 2 to 10, sound and images are per model, and the quote must repeat them', () => {
+  const pic = 'e'.repeat(64)
+  const plan = makePreviewPlan('', [{ prompt: 'a', duration_s: 3 }, { prompt: 'b', duration_s: 7, images: [pic] }], 'happywan-720p', 'scene')
+  assert.deepEqual(plan.shots, [{ prompt: 'a', duration_s: 3 }, { prompt: 'b', duration_s: 7, images: [pic] }])
+  assert.equal(plan.sound, 'scene')
+  for (const [shot, model, sound] of [[{ duration_s: 11 }, 'happywan-720p'], [{ duration_s: 1 }, 'happywan-720p'], [{ duration_s: 15 }, 'happywan-720p'],
+    [{ duration_s: 3 }, 'wan26-720p'], [{ duration_s: 5, images: [pic] }, 'wan26-720p'], [{ duration_s: 5 }, 'wan26-720p', 'scene'],
+    [{ duration_s: 5 }, 'happywan-720p', 'music'], [{ duration_s: 5, images: ['https://a'] }, 'happywan-720p'], [{ duration_s: 5, images: [pic, pic] }, 'happywan-720p']]) {
+    assert.throws(() => makePreviewPlan('', [{ prompt: 'a', ...shot }], model, sound), undefined, JSON.stringify([shot, model, sound]))
+  }
+})

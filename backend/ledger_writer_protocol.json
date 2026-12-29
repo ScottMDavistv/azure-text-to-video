@@ -63,6 +63,17 @@
     "Ledger.DispatchOneClip"
    ]
   },
+  "accept_key_policy": {
+   "executionId": false,
+   "optional": {},
+   "owner": true,
+   "required": {
+    "operation_id": "str"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
   "acquire_lane_lock": {
    "executionId": false,
    "optional": {},
@@ -123,6 +134,7 @@
    "executionId": false,
    "optional": {
     "effective": "object",
+    "key_ends": "object",
     "key_id_fp": "sha256",
     "team_fp": "str"
    },
@@ -429,11 +441,6 @@
    "owner": true,
    "required": {
     "challenge_id": "str",
-    "dashboard_endpoints": "fresh_render",
-    "dashboard_evidence_sha256": "sha256",
-    "dashboard_ips": "fresh_render",
-    "dashboard_key_id_fp": "sha256",
-    "dashboard_team_fp": "str",
     "operation_id": "str"
    },
    "roles": [
@@ -680,7 +687,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
- "contractRevision": "v3-rev9-2026-12-29",
+ "contractRevision": "v3-rev10-2026-12-29",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",
@@ -855,6 +862,14 @@
   "tag_floor"
  ],
  "ownerConfirm": {
+  "acceptKeyPolicy": {
+   "values": [
+    "approvedRender",
+    "currentPolicyDigest",
+    "rollback",
+    "statement"
+   ]
+  },
   "activationChallenge": {
    "values": [
     "activationId",
@@ -900,8 +915,8 @@
   },
   "recordActivation": {
    "values": [
+    "approvedPolicyDigest",
     "balanceNano",
-    "dashboard",
     "evidenceDigest",
     "obsGen",
     "policyDigest",
@@ -962,6 +977,7 @@
  "readRequired": {
   "activation": [
    "activationId",
+   "approvedPolicyDigest",
    "baselineId",
    "dashboard",
    "deployment",
@@ -1087,6 +1103,13 @@
    "shape",
    "state"
   ],
+  "key_policy": [
+   "acceptedAt",
+   "approvedRender",
+   "format54At",
+   "policyDigest",
+   "readKeysEndAt"
+  ],
   "op": [
    "committedAt",
    "requestDigest",
@@ -1119,8 +1142,9 @@
  "readTypes": {
   "activation": {
    "activationId": "str",
+   "approvedPolicyDigest": "sha256?",
    "baselineId": "iso",
-   "dashboard": "object",
+   "dashboard": "object?",
    "deployment": "object",
    "effective": "object",
    "expiresAt": "iso",
@@ -1213,6 +1237,13 @@
    "scopeKey": "str?",
    "teamCreatedAt": "iso?"
   },
+  "key_policy": {
+   "acceptedAt": "iso?",
+   "approvedRender": "object?",
+   "format54At": "iso?",
+   "policyDigest": "sha256?",
+   "readKeysEndAt": "iso?"
+  },
   "op": {
    "committedAt": "iso",
    "requestDigest": "sha256",
@@ -1227,7 +1258,7 @@
   },
   "owner_preview": {
    "attested": "object",
-   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation",
+   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation|accept_key_policy",
    "confirm": "sha256",
    "objects": "list[str]",
    "values": "object"
@@ -1265,6 +1296,7 @@
   "activation": {
    "fields": [
     "activationId",
+    "approvedPolicyDigest",
     "baselineId",
     "dashboard",
     "deployment",
@@ -1296,6 +1328,7 @@
     "RowKey",
     "cutoff",
     "endpoint",
+    "endpoints",
     "lane",
     "maxChargeNano",
     "project",
@@ -1497,6 +1530,18 @@
     "Ledger.Settle"
    ]
   },
+  "key_policy": {
+   "fields": [
+    "acceptedAt",
+    "approvedRender",
+    "format54At",
+    "policyDigest",
+    "readKeysEndAt"
+   ],
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
   "op": {
    "fields": [
     "committedAt",
@@ -1663,6 +1708,7 @@
    "fence_not_releasable",
    "final_exists",
    "final_path_invalid",
+   "format_not_enabled",
    "freeze_active",
    "freeze_broken",
    "freeze_missing",
@@ -1702,6 +1748,8 @@
    "owner_token_stale",
    "owner_token_used",
    "payload_bytes_required",
+   "policy_already_accepted",
+   "policy_not_accepted",
    "predecessor_failed",
    "predecessor_open",
    "price_invalid",
@@ -1720,6 +1768,9 @@
   ]
  },
  "resultTypes": {
+  "accept_key_policy": {
+   "policyDigest": "sha256"
+  },
   "activation_challenge": {
    "challengeId": "str",
    "expiresAt": "iso",
@@ -1785,6 +1836,9 @@
  "results": {
   "abandon_attempt": [
    "state"
+  ],
+  "accept_key_policy": [
+   "policyDigest"
   ],
   "acquire_lane_lock": [
    "epoch",

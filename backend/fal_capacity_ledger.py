@@ -225,8 +225,9 @@ OWNER_CONFIRM = {
     "freezeForBaseline": {"values": ["cutoverDigest", "scopeKey"]},
     "cancelFreeze": {"values": ["freezeId"]},
     "activationChallenge": {"values": ["activationId", "baselineId", "purpose", "stopVersion"]},
-    "recordActivation": {"values": ["balanceNano", "dashboard", "evidenceDigest", "obsGen", "policyDigest",
+    "recordActivation": {"values": ["approvedPolicyDigest", "balanceNano", "evidenceDigest", "obsGen", "policyDigest",
                                     "renderDigest", "replaces"]},
+    "acceptKeyPolicy": {"values": ["approvedRender", "currentPolicyDigest", "rollback", "statement"]},
     "revokeActivation": {"values": ["activationId", "stopVersion"]},
 }
 
@@ -278,10 +279,28 @@ def shot_bound_nano(units, unit_price, estimate_nano):
 
 # 12-26: the only Fal models an owner may ever approve for a render key. Reference-to-video is here so the
 # same key can serve it later; it has no ledger shape yet, so nothing can be sent to it.
+# every (endpoint, seconds) that release 5.3.1 can read, settle and list
+SHAPES_BEFORE_54 = frozenset((e, s) for e in ("wan/v2.6/text-to-video", "alibaba/happy-wan/text-to-video") for s in (5, 10, 15))
 RENDER_POLICY_ENDPOINTS = frozenset({"wan/v2.6/text-to-video", "alibaba/happy-wan/text-to-video",
                                      "alibaba/happy-wan/reference-to-video"})
 
 FIELD_TYPES = ("string", "integer", "number", "boolean")
+# 5.4: the only list a Fal body may hold. Exactly the addresses this system's gateway serves images at, so no
+# other address, video or audio can be sent as a reference.
+REFERENCE_URLS = "reference_urls"
+REFERENCE_ENDPOINT = "alibaba/happy-wan/reference-to-video"
+REFERENCE_FIELDS = frozenset(["aspect_ratio", "audio", "duration", "enable_safety_checker", "prompt", "reference_image_urls", "resolution"])
+MAX_REFERENCE_URLS = 4
+REFERENCE_ORIGIN = re.compile(r"https://[a-z0-9.-]{3,200}")
+REFERENCE_PATH = re.compile(r"/fal-reference/[A-Za-z0-9_-]{112}")
+
+# 5.4 (owner decision 12-29): what the owner accepts once for each approved key policy, because Fal reports
+# neither a key's model limits nor its address limits. The words are part of the confirmation.
+KEY_POLICY_STATEMENT = ("Fal does not report which models or addresses a key is limited to, so this system cannot check it. "
+                        "If a render key with wider limits leaked, it could be used outside this ledger, up to the Fal "
+                        "balance. I accept this risk for the approved policy shown here.")
+# 5.4 rollback barrier: the same confirmation, before anything a release before 5.4 cannot read may be written.
+ROLLBACK_STATEMENT = "From now on this system can only go back to a 5.4 fallback version, never to an earlier release."
 BILLING_UNITS = ("second", "video", "image")
 
 
@@ -292,6 +311,11 @@ def _field_rule(rule):
         if rule not in FIELD_TYPES:
             return None
         return (rule, -MAX_INTEGER, MAX_INTEGER) if rule in ("integer", "number") else (rule, None, None)
+    if isinstance(rule, dict) and rule.get("type") == REFERENCE_URLS:
+        lo, hi, origin = rule.get("min"), rule.get("max"), rule.get("origin")
+        return (REFERENCE_URLS, lo, hi) if (set(rule) == {"type", "min", "max", "origin"} and type(lo) is int and type(hi) is int
+                                            and 1 <= lo <= hi <= MAX_REFERENCE_URLS and type(origin) is str
+                                            and REFERENCE_ORIGIN.fullmatch(origin)) else None
     if not isinstance(rule, dict) or set(rule) != {"type", "min", "max"} or rule["type"] not in ("integer", "number"):
         return None
     lo, hi = rule["min"], rule["max"]
@@ -323,6 +347,11 @@ def spec_digest(spec):
         return None
     if not (isinstance(allowed, dict) and allowed
             and all(type(k) is str and k and _field_rule(v) is not None for k, v in allowed.items())):
+        return None
+    # 5.4: only this endpoint takes reference pictures, with exactly these fields; every other one takes none
+    named = {k for k, v in allowed.items() if k.startswith("reference_") or (isinstance(v, dict) and v.get("type") == REFERENCE_URLS)}
+    if named != ({"reference_image_urls"} if endpoint == REFERENCE_ENDPOINT else set()) or (
+            endpoint == REFERENCE_ENDPOINT and (set(allowed) != REFERENCE_FIELDS or _field_rule(allowed["reference_image_urls"])[0] != REFERENCE_URLS)):
         return None
     if not (isinstance(billing, dict) and billing
             and all(type(k) is str and _billing_rule(v, allowed.get(k)) for k, v in billing.items())):
@@ -371,6 +400,10 @@ def _strict_json(payload):
 
 def _typed(value, rule):
     kind, lo, hi = _field_rule(rule)
+    if kind == REFERENCE_URLS:
+        return (type(value) is list and lo <= len(value) <= hi
+                and all(type(u) is str and u.startswith(rule["origin"]) and REFERENCE_PATH.fullmatch(u[len(rule["origin"]):])
+                        for u in value) and len(set(value)) == len(value))
     if kind == "string":
         return type(value) is str
     if kind == "boolean":
@@ -397,14 +430,6 @@ def valid_price(p, spec):
         return str(price), estimate
     except (KeyError, TypeError, ArithmeticError, ValueError, AttributeError):
         return None
-
-
-def _dashboard(args):
-    """The owner's dashboard evidence for an activation (rev 5 split check; ChatGPT P11 H1 adds the
-    team and render-key identities read from the same dashboard page)."""
-    return {"endpoints": args.get("dashboard_endpoints"), "ipAllowlist": args.get("dashboard_ips"),
-            "evidenceSha256": args.get("dashboard_evidence_sha256"), "teamFp": args.get("dashboard_team_fp"),
-            "keyIdFp": args.get("dashboard_key_id_fp")}
 
 
 def confirm_hash(command, account, environment, object_ids, values):
@@ -742,7 +767,7 @@ class Ledger:
     # ------------------------------------------------------------------ owner setup terms (12-22)
     OWNER_PREVIEW_COMMANDS = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
                               "quiet_period_start", "activation_challenge", "record_activation", "resume",
-                              "record_render_policy", "revoke_activation")
+                              "record_render_policy", "revoke_activation", "accept_key_policy")
 
     def _owner_terms(self, acct, command, args):
         """The ONE place each owner setup command's confirmation inputs are built: (confirm key,
@@ -759,6 +784,12 @@ class Ledger:
             return "recordRenderPolicy", ["scope"], {
                 "approvedRender": args["approved_render"], "stopVersion": int(acct.get("stopVersion", 0)),
                 "currentPolicyDigest": request_digest("render_policy", scope["approvedRender"]) if scope else ""}
+        if command == "accept_key_policy":
+            scope = self._scope()
+            return "acceptKeyPolicy", ["scope"], {
+                "approvedRender": scope["approvedRender"] if scope else None,
+                "currentPolicyDigest": self._policy_digest(scope), "statement": KEY_POLICY_STATEMENT,
+                "rollback": ROLLBACK_STATEMENT}
         if command == "revoke_activation":
             return "revokeActivation", ["activation:" + str(args["activation_id"])], {
                 "activationId": args["activation_id"], "stopVersion": int(acct.get("stopVersion", 0))}
@@ -780,12 +811,11 @@ class Ledger:
                 "activationId": (act or {}).get("RowKey", ""), "stopVersion": int(acct.get("stopVersion", 0))}
         if command == "record_activation":
             cid = args["challenge_id"]
-            dashboard = _dashboard(args)
             snap = self.challenge_snapshot(acct, cid) if self._get(f"att:{cid}:policy") else {}
             return "recordActivation", ["challenge:" + str(cid)], {
                 **{k: snap.get(k) for k in ("renderDigest", "policyDigest", "obsGen", "balanceNano",
                                             "evidenceDigest")},
-                "dashboard": dashboard, "replaces": args.get("replaces")}
+                "approvedPolicyDigest": self._policy_digest(self._scope()), "replaces": args.get("replaces")}
         if command == "resume":
             values = {"stopVersion": int(acct.get("stopVersion", 0))}
             if self.pilot:
@@ -812,8 +842,7 @@ class Ledger:
         out = {"command": command, "objects": sorted(objects), "values": values,
                "confirm": confirm_hash(key, self.account, self.env, objects, values)}
         if command == "record_activation":
-            # ChatGPT P11 H1: show the owner WHICH team and key the jobs attested, to compare with the
-            # dashboard identities they enter (the writer also refuses a mismatch). Display only.
+            # ChatGPT P11 H1: show the owner WHICH team and key the jobs attested. Display only.
             r = self._get(f"att:{args['challenge_id']}:render")
             p = self._get(f"att:{args['challenge_id']}:policy")
             rp, pp = (json.loads(r["payload"]) if r else {}), (json.loads(p["payload"]) if p else {})
@@ -1258,10 +1287,18 @@ class Ledger:
             raise LedgerRefused("lane_disabled")         # B6 / v3 build H5: enforced by the writer
         pilot = self._pilot_long(lane)
         if pilot:
-            # v3 §5.2: the immutable quote and the one endpoint every shot of it is sent to
+            # v3 §5.2: the immutable quote and the endpoint each shot of it is sent to. 5.4: a plan names
+            # either one endpoint for all its shots (every plan before 5.4) or one for each shot, never both.
+            # Whichever it is, it must be the endpoint of that shot's own price shape.
+            per_shot = endpoint is None
+            # whatever the form of the request: a shape a release before 5.4 does not know needs the marker
+            if per_shot or any((self.shapes[s["shape"]]["endpoint"], self.shapes[s["shape"]]["units"]) not in SHAPES_BEFORE_54 for s in shots):
+                self._need_format(cur)
+            named = [s.get("endpoint") if per_shot else endpoint for s in shots]
             if not (type(quote_digest) is str and SHA256_RE.fullmatch(quote_digest)
-                    and type(endpoint) is str and endpoint_parts(endpoint) is not None
-                    and all(self.shapes[s["shape"]]["endpoint"] == endpoint for s in shots)):
+                    and all(("endpoint" in s) == per_shot for s in shots)
+                    and all(type(e) is str and endpoint_parts(e) is not None
+                            and self.shapes[s["shape"]]["endpoint"] == e for s, e in zip(shots, named))):
                 raise LedgerRefused("invalid_request")
             # 12-19 image-prep review H1: the stored quote's own expiry, separate from the send
             # cutoff. Bound into the owner confirmation; no new approval at or after it, so slow
@@ -1277,10 +1314,9 @@ class Ledger:
             # 12-26: only a model the ACTIVE render key was activated for; checked before any hold
             act = self._activation(self.account_row())
             if act is not None and act.get("state") == "active":
-                allowed = (json.loads(act.get("dashboard") or "null") or {}).get("endpoints") or []
-                if endpoint not in allowed:
+                if not set(named) <= set(self._activated_endpoints(act)):
                     raise LedgerRefused("activation_mismatch")
-        elif quote_digest is not None or endpoint is not None:
+        elif quote_digest is not None or endpoint is not None or any("endpoint" in s for s in shots):
             raise LedgerRefused("invalid_request")
         bounds = []
         for s in shots:
@@ -1293,9 +1329,11 @@ class Ledger:
         total = sum(bounds)
         values = {"lane": lane, "project": project, "cutoff": cutoff, "maxChargeNano": str(total),
                   "shots": [[s["logicalShotId"], s["digest"], s["shape"], self.shapes[s["shape"]]["units"],
-                             self._spec(s["shape"])] for s in shots], "freshRender": sorted(fresh_render)}
+                             self._spec(s["shape"])] + ([s["endpoint"]] if "endpoint" in s else [])
+                            for s in shots], "freshRender": sorted(fresh_render)}
         if pilot:
-            values.update(quoteDigest=quote_digest, endpoint=endpoint, quoteExpiresAt=quote_expires_at)
+            values.update(quoteDigest=quote_digest, endpoint=sorted(set(named)) if per_shot else endpoint,
+                          quoteExpiresAt=quote_expires_at)
         objects = ["approval:" + approval_id] + [s["logicalShotId"] for s in shots]
         return bounds, total, values, objects
 
@@ -1360,7 +1398,10 @@ class Ledger:
             else:
                 gens[sid] = 0
         prices = json.loads(cur["prices"])
-        extra = dict(quoteDigest=quote_digest, endpoint=endpoint) if pilot else {}
+        extra = {}
+        if pilot:
+            extra = dict(quoteDigest=quote_digest, **({"endpoint": endpoint} if endpoint is not None else
+                                                      {"endpoints": json.dumps(sorted({s["endpoint"] for s in shots}))}))
         ops = uti + [self._new("approval:" + approval_id, lane=lane, project=project, cutoff=cutoff,
                                state="active", maxChargeNano=str(total), ownerOid=token.oid,
                                approvedAt=_iso(self.clock()), **extra)]
@@ -1606,6 +1647,8 @@ class Ledger:
             return "payload_malformed"
         if not set(body) <= set(spec["allowed"]):
             return "payload_unknown_field"
+        if spec["endpoint"] == REFERENCE_ENDPOINT and (set(body) != set(spec["allowed"]) or body["enable_safety_checker"] is not True):
+            return "payload_unknown_field"               # 5.4: every field of this endpoint is mandatory, and Fal's check stays on
         if any(not _typed(v, spec["allowed"][k]) for k, v in body.items()):
             return "payload_field_type"
         if any(type(body.get(k)) is not type(v) or body.get(k) != v for k, v in spec["billing"].items()):
@@ -2507,15 +2550,25 @@ class Ledger:
         return self._attest(caller, ROLE_DISPATCH["long-video"], challenge_id, nonce, "render",
                             {"keyIdFp": key_id_fp, "vaultVersion": vault_version, "deployment": deployment})
 
+    def _read_keys_end(self, scope, pp):
+        """5.4: when the first of the team's read keys ends, as Fal said at the last key check; "" if not known.
+        For a warning only: nothing is ever decided on it."""
+        ends = pp.get("keyEnds") or {}
+        named = [ends.get(k["keyIdFp"]) for k in (scope or {}).get("readKeys", [])]
+        try:
+            return min(named, key=datetime.fromisoformat) if named and all(type(x) is str for x in named) else ""
+        except (ValueError, TypeError):
+            return ""
+
     def attest_key_policy(self, caller, *, challenge_id, nonce, found, key_list_digest, obs_gen, team_fp=None,
-                          key_id_fp=None, effective=None):
+                          key_id_fp=None, effective=None, key_ends=None):
         if type(found) is not bool or not (type(key_list_digest) is str and SHA256_RE.fullmatch(key_list_digest)):
             raise LedgerRefused("invalid_request")
         epoch, obs_d, rec_d = self._evidence_identity(self.account_row(), obs_gen)
         return self._attest(caller, ROLE_COLLECT, challenge_id, nonce, "policy",
                             {"found": found, "teamFp": team_fp, "keyIdFp": key_id_fp, "effective": effective,
                              "keyListDigest": key_list_digest, "obsGen": obs_gen, "epoch": epoch,
-                             "obsDigest": obs_d, "reconDigest": rec_d})
+                             "obsDigest": obs_d, "reconDigest": rec_d, **({"keyEnds": key_ends} if key_ends else {})})
 
     def _evidence_identity(self, acct, obs_gen):
         """v3 build H3: (collector epoch, content digest of that generation's observation row,
@@ -2542,28 +2595,62 @@ class Ledger:
         return r, json.loads(r["payload"]), p, json.loads(p["payload"])
 
     FAL_POLICY_FIELDS = {"mode", "permissions", "expiresAt"}
-    DASHBOARD_FIELDS = {"endpoints", "ipAllowlist", "evidenceSha256", "teamFp", "keyIdFp"}
 
-    def _policy_ok(self, rp, pp, scope, dashboard):
-        """Rev 5 split check (owner decision 12-18 after Fal ticket #95576: no API reports a key's
-        model limits or IP allowlist). From Fal, via the collector's attestation: the key is in this
-        team, Custom mode, exactly the approved permissions, expiry in range. From the owner, inside
-        the confirmed activation: the dashboard's model limits and IP allowlist, bound to the
-        screenshot's sha256; both must equal the approved render policy exactly."""
+    @staticmethod
+    def _policy_digest(scope):
+        return request_digest("render_policy", scope["approvedRender"]) if scope else ""
+
+    @staticmethod
+    def _need_format(acct):
+        """5.4 rollback barrier. ``format54At`` is written once and for good by the owner's first
+        ``accept_key_policy``, before anything a release before 5.4 cannot read. Without it every such write is
+        refused: here a per-shot approval and an activation; in the API every quote and picture (``read_key_policy``)."""
+        if not acct.get("format54At"):
+            raise LedgerRefused("format_not_enabled")
+
+    def _activated_endpoints(self, act):
+        """The Fal endpoints an activation covers. Since 5.4 it is bound to the approved policy, which must still
+        be the one in force. An activation from before 5.4 keeps the limits its owner recorded with it."""
+        if not act.get("approvedPolicyDigest"):
+            return (json.loads(act.get("dashboard") or "null") or {}).get("endpoints") or []
+        scope = self._scope()
+        if self._policy_digest(scope) != act["approvedPolicyDigest"]:
+            raise LedgerRefused("activation_mismatch")
+        return scope["approvedRender"]["endpoints"]
+
+    def accept_key_policy(self, caller, token, *, operation_id):
+        """5.4: the owner's one-time acceptance that a key's model and address limits are not checked, for exactly
+        the approved policy in force. A changed policy needs a new one. It activates nothing."""
+        acct = self._begin()
+        if (r := self._op_replay(operation_id, "accept_key_policy", {})) is not None:
+            return r["result"]
+        uti = self._owner(caller, token, *self._owner_terms(acct, "accept_key_policy", {}))
+        scope = self._scope()
+        if scope is None:
+            raise LedgerRefused("scope_missing")
+        digest = self._policy_digest(scope)
+        if self._get("keyrisk:" + digest) is not None:
+            raise LedgerRefused("policy_already_accepted")
+        result = {"policyDigest": digest}
+        self._finish(acct, uti + [self._new("keyrisk:" + digest, statement=KEY_POLICY_STATEMENT,
+                                            approvedRender=_canon_json(scope["approvedRender"]),
+                                            ownerOid=token.oid, at=_iso(self.clock())),
+                                  self._audit("acceptKeyPolicy", caller, digest=digest, uti=token.uti)]
+                     + self._op_new(operation_id, "accept_key_policy", {}, result),
+                     **({} if acct.get("format54At") else {"format54At": _iso(self.clock())}))
+        return result
+
+    def _policy_ok(self, rp, pp, scope):
+        """What Fal itself reports, via the collector's attestation: the key is in this team and is the one in
+        the vault, Custom mode, exactly the approved permissions, expiry in range. Fal does not report a key's
+        model or address limits (ticket #95576); since 5.4 the owner accepts that once for each approved policy
+        (``accept_key_policy``) in place of a screenshot for every key."""
         if pp["found"] is not True or pp["teamFp"] != self.account or pp["keyIdFp"] != rp["keyIdFp"]:
             return "key_not_in_team"
         eff, ar = pp["effective"], scope["approvedRender"]
         if not isinstance(eff, dict) or set(eff) != self.FAL_POLICY_FIELDS or eff["mode"] != "custom":
             return "policy_shape"
-        if not (isinstance(dashboard, dict) and set(dashboard) == self.DASHBOARD_FIELDS
-                and type(dashboard["evidenceSha256"]) is str and SHA256_RE.fullmatch(dashboard["evidenceSha256"])):
-            return "dashboard_shape"
-        # ChatGPT P11 H1: the dashboard evidence must name exactly the attested team and render key
-        if dashboard["teamFp"] != pp["teamFp"] or dashboard["teamFp"] != self.account \
-                or dashboard["keyIdFp"] != rp["keyIdFp"] or dashboard["keyIdFp"] != pp["keyIdFp"]:
-            return "dashboard_identity"
-        if eff["permissions"] != ar["permissions"] or dashboard["endpoints"] != ar["endpoints"] \
-                or dashboard["ipAllowlist"] != ar["egressIps"]:
+        if eff["permissions"] != ar["permissions"]:
             return "policy_mismatch"
         exp = _utc(eff["expiresAt"])
         if exp - ACTIVATION_MARGIN <= self.clock() or exp > self.clock() + timedelta(days=ar["maxLifetimeDays"]):
@@ -2580,20 +2667,12 @@ class Ledger:
                                                               "obsDigest": pp.get("obsDigest"),
                                                               "reconDigest": pp.get("reconDigest")})}
 
-    def record_activation(self, caller, token, *, operation_id, challenge_id, dashboard_endpoints=None,
-                          dashboard_ips=None, dashboard_evidence_sha256=None, dashboard_team_fp=None,
-                          dashboard_key_id_fp=None, replaces=None):
+    def record_activation(self, caller, token, *, operation_id, challenge_id, replaces=None):
         acct = self._begin()
-        dashboard = _dashboard(dict(dashboard_endpoints=dashboard_endpoints, dashboard_ips=dashboard_ips,
-                                    dashboard_evidence_sha256=dashboard_evidence_sha256,
-                                    dashboard_team_fp=dashboard_team_fp, dashboard_key_id_fp=dashboard_key_id_fp))
-        args = dict(challenge_id=challenge_id, dashboard=dashboard, replaces=replaces)
+        args = dict(challenge_id=challenge_id, replaces=replaces)
         if (r := self._op_replay(operation_id, "record_activation", args)) is not None:
             return r["result"]
-        uti = self._owner(caller, token, *self._owner_terms(acct, "record_activation", dict(
-            challenge_id=challenge_id, dashboard_endpoints=dashboard_endpoints, dashboard_ips=dashboard_ips,
-            dashboard_evidence_sha256=dashboard_evidence_sha256, dashboard_team_fp=dashboard_team_fp,
-            dashboard_key_id_fp=dashboard_key_id_fp, replaces=replaces)))
+        uti = self._owner(caller, token, *self._owner_terms(acct, "record_activation", args))
         ch = self._open_challenge(acct, challenge_id)
         _, rp, _, pp = self._attestations(challenge_id)
         current = self._activation(acct)
@@ -2614,7 +2693,11 @@ class Ledger:
         if ch["baselineId"] != acct.get("baselineAt"):
             raise LedgerRefused("challenge_stale")
         scope = self._scope()
-        bad = self._policy_ok(rp, pp, scope, dashboard)
+        self._need_format(acct)
+        policy = self._policy_digest(scope)
+        if self._get("keyrisk:" + policy) is None:
+            raise LedgerRefused("policy_not_accepted")
+        bad = self._policy_ok(rp, pp, scope)
         if bad is not None:
             _diag("activation_check", challenge_id=challenge_id, predicate=bad, outcome="refused", retryable=False)
             raise LedgerRefused("activation_invalid")
@@ -2624,13 +2707,13 @@ class Ledger:
         result = {"activationId": aid}
         ops = uti + [self._new(aid, state="active", keyIdFp=rp["keyIdFp"], vaultVersion=rp["vaultVersion"],
                                deployment=_canon_json(rp["deployment"]), effective=_canon_json(pp["effective"]),
-                               dashboard=_canon_json(dashboard),
+                               approvedPolicyDigest=policy,
                                expiresAt=pp["effective"]["expiresAt"], baselineId=acct.get("baselineAt"),
                                replaces=replaces or ""),
                      self._upd(ch, state="used"),
                      self._audit("recordActivation", caller, activation=aid, uti=token.uti)]
         self._finish(acct, ops + self._op_new(operation_id, "record_activation", args, result),
-                     activationId=aid[len("activation:"):], challengeId="")
+                     activationId=aid[len("activation:"):], challengeId="", readKeysEndAt=self._read_keys_end(scope, pp))
         return result
 
     def revoke_activation(self, caller, token, *, operation_id, activation_id):
@@ -2667,6 +2750,7 @@ class Ledger:
                 or _canon_json(rp["deployment"]) != act["deployment"] or pp["found"] is not True
                 or pp["keyIdFp"] != act["keyIdFp"] or _canon_json(pp["effective"]) != act["effective"]):
             raise LedgerRefused("activation_mismatch")
+        self._activated_endpoints(act)                   # 5.4: the policy it was made for is still in force
         self._same_evidence(acct, pp)
         self._recon_evidence(acct, pp["obsGen"], first=False)
         if self._capacity(self._state(acct)[0]) < self.reserve:
@@ -2700,8 +2784,20 @@ class Ledger:
         return {"activationId": act["RowKey"], "state": act["state"], "keyIdFp": act["keyIdFp"],
                 "vaultVersion": act["vaultVersion"], "deployment": json.loads(act["deployment"]),
                 "effective": json.loads(act["effective"]),
-                "dashboard": json.loads(act.get("dashboard") or "null"), "expiresAt": act["expiresAt"],
+                "dashboard": json.loads(act.get("dashboard") or "null"),
+                "approvedPolicyDigest": act.get("approvedPolicyDigest") or None, "expiresAt": act["expiresAt"],
                 "baselineId": act["baselineId"]}
+
+    def read_key_policy(self, caller):
+        """5.4, Api: the approved key policy in force, when the owner accepted its unchecked part (None: not yet),
+        and when the first record only 5.4 can read was written (after it, no rollback to an earlier release)."""
+        self._role(caller, ROLE_API)
+        acct, scope = self._begin(), self._scope()
+        row = self._get("keyrisk:" + self._policy_digest(scope)) if scope else None
+        return {"approvedRender": scope["approvedRender"] if scope else None,
+                "policyDigest": self._policy_digest(scope) or None, "acceptedAt": row["at"] if row else None,
+                "format54At": acct.get("format54At") or None,
+                "readKeysEndAt": acct.get("readKeysEndAt") or None}
 
     def read_freeze(self, caller):
         self._role(caller, ROLE_COLLECT, ROLE_API)
@@ -2746,6 +2842,7 @@ class Ledger:
             raise LedgerRefused("activation_revoked")
         if _utc(act["expiresAt"]) - ACTIVATION_MARGIN <= self.clock():
             raise LedgerRefused("activation_expired")
+        self._activated_endpoints(act)                   # 5.4: approval and every send, against the policy in force
         if bind or key_id_fp is not None or vault_version is not None or deployment is not None:
             if (key_id_fp != act["keyIdFp"] or vault_version != act["vaultVersion"]
                     or _canon_json(deployment) != act["deployment"]):

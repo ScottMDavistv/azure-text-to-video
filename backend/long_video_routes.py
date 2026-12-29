@@ -5,19 +5,20 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
-from uuid import UUID
+import threading
+from uuid import UUID, uuid4
 
 from azure.core.exceptions import AzureError
 from azure.identity import ManagedIdentityCredential
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from api_access import dev_quote_mode_requested, dev_quote_request_permit, intake_scope_allows
 from intake_scope import DEV_QUOTE_FLAG
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
-from long_video_plan import PlanRejected, QuoteLimits, make_quote
+from long_video_plan import HAPPYWAN, PlanRejected, QuoteLimits, make_quote
 from long_video_storage_names import (
     LEDGER_TABLE_ENV, TABLE_NAME, StorageNamesInvalid, split_required, storage_binding, table_names,
 )
@@ -34,6 +35,7 @@ from storage import JOBS_TABLE, STORAGE_ACCOUNT, get_jobs_table_client
 router = APIRouter(prefix="/projects", tags=["long-video"])
 _NO_STORE = {"Cache-Control": "private, no-store"}
 _MAX_REQUEST_BYTES = 256 * 1024
+_ONE_IMAGE = threading.Lock()
 _MAX_JSON_DEPTH = 8
 _CANCEL_PATH = "/projects/{project_id}/long-video/quotes/{quote_id}/cancel"
 
@@ -360,6 +362,142 @@ def _limits():
         raise _problem(503, "quote_policy_unavailable") from None
 
 
+# ---- 5.4: the owner's reference images (reference_images). Off unless the container and address are set.
+_IMAGE_PROBLEMS = {"unavailable": 503, "image_too_large": 413}
+
+
+def _image_problem(refused):
+    code = str(refused)
+    return _problem(_IMAGE_PROBLEMS.get(code, 422), "reference_storage_unavailable" if code == "unavailable" else code)
+
+
+def _reference_container():
+    import reference_images
+    return reference_images.open_container(os.environ)
+
+
+def _split_images(rows):
+    """(the shots without their ``images``, {shot number: images}) or 422. ``images``: SHA-256 names of images
+    this project's owner uploaded. An address is never accepted from a request."""
+    chosen = {n: r["images"] for n, r in enumerate(rows, 1) if type(r) is dict and "images" in r}
+    if any(type(v) is not list or not 1 <= len(v) <= 4 or not all(type(x) is str for x in v) or len(set(v)) != len(v)
+           for v in chosen.values()):
+        raise _problem(422, "reference_images_invalid")
+    return [{k: v for k, v in r.items() if k != "images"} if type(r) is dict else r for r in rows], chosen
+
+
+_FORMAT_ON = threading.Event()          # it is never turned off again, so a "yes" is kept for this process
+
+
+def _need_format():
+    """5.4 rollback barrier: nothing an earlier release cannot read is written (a HappyWan quote, a picture, a
+    grant) before the ledger holds the owner's confirmation that there is no way back past 5.4."""
+    if not _r184_mode() or _FORMAT_ON.is_set():
+        return
+    from ledger_client import COMMITTED
+    client, _ = _r184_deps()
+    got = client.read("key_policy", {})
+    if got.kind != COMMITTED:
+        raise _problem(503, "ledger_unavailable")
+    if not got.result["format54At"]:
+        raise _problem(422, "format_not_enabled")
+    _FORMAT_ON.set()
+
+
+def _stored_images(chosen, *, project_id, owner_id, quote_id, now):
+    """{shot number: reference documents, each with a new address}. Reads the private container only."""
+    if not chosen:
+        return None
+    import ledger_studio
+    import reference_images
+    from long_video_plan import _QUOTE_LIFETIME
+    if not _r184_mode():
+        raise _problem(422, "reference_images_off")
+    try:
+        with _reference_container() as container:
+            return reference_images.resolve(container, chosen, project_id=project_id, owner_id=owner_id, quote_id=quote_id,
+                                            last_send=now + _QUOTE_LIFETIME + ledger_studio.APPROVAL_WINDOW - ledger_studio.QUOTE_LIFETIME,
+                                            origin=os.environ.get(reference_images.ORIGIN_ENV),
+                                            key=reference_images.signing_key(os.environ))
+    except reference_images.ReferenceRefused as refused:
+        raise _image_problem(refused) from None
+
+
+def _grant_images(quote):
+    """The grants of a new quote, recorded before the quote is stored. They open nothing by themselves."""
+    if not any(s.references for s in quote.shots):
+        return
+    import ledger_studio
+    import reference_images
+    from ledger_identity import LedgerConfigError
+    try:
+        _, rows = _r184_deps()
+        reference_images.create_grants(rows.table, quote, ledger_studio.last_send(quote))
+    except (reference_images.ReferenceRefused, LedgerConfigError):
+        raise _problem(503, "reference_storage_unavailable") from None
+
+
+@router.post("/{project_id}/long-video/images", status_code=201)
+async def upload_reference_image(project_id: UUID, request: Request):
+    """One picture as the request body. Answers with its name (the SHA-256 of what is kept) and size."""
+    import reference_images as ri
+    if not _r184_mode() or not os.environ.get(ri.CONTAINER_ENV):
+        raise _problem(404, "not_found")
+    _reservation_gate(write=True, scope_action="mint")
+    authorization = _authorization(request)
+    pid = str(project_id)
+
+    def allowed():                                                # before the picture is read
+        _setup_owner(pid, authorization)
+        _need_format()
+    await run_in_threadpool(_r184_call, allowed)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > ri.MAX_UPLOAD:
+            raise _problem(413, "image_too_large")
+        raw.extend(chunk)
+
+    def run():
+        try:
+            with _ONE_IMAGE:                                      # one large picture in memory at a time
+                data, width, height = ri.clean(bytes(raw))
+            with _reference_container() as container:
+                return {"image": ri.store(container, pid, data), "size_bytes": len(data), "width": width, "height": height}
+        except ri.ReferenceRefused as refused:
+            raise _image_problem(refused) from None
+    return JSONResponse(await run_in_threadpool(_r184_call, run), status_code=201, headers=_NO_STORE)
+
+
+reference_router = APIRouter()
+
+
+@reference_router.api_route("/fal-reference", methods=["GET", "HEAD"], include_in_schema=False)
+async def reference_image(request: Request):
+    """For the Studio gateway only: Fal reading one image it was sent. The grant arrives in a header, so it is
+    in no path and no access log. Every refusal is the same 404."""
+    import reference_images as ri
+    from ledger_identity import LedgerConfigError
+    grants = request.headers.getlist("x-reference-grant")
+
+    def run():
+        if not _r184_mode() or not os.environ.get(ri.CONTAINER_ENV) or len(grants) != 1:
+            return None
+        try:
+            if not ri.signed(ri.signing_key(os.environ), grants[0], datetime.now(timezone.utc)):
+                return None                                       # before any storage or ledger call
+            client, rows = _r184_deps()
+            with _reference_container() as container:
+                return ri.serve(rows.table, container, client, grants[0], body=request.method == "GET",
+                                now=datetime.now(timezone.utc), key=ri.signing_key(os.environ))
+        except (ri.ReferenceRefused, AzureError, LedgerConfigError, KeyError, ValueError, TypeError):
+            return None
+    got = await run_in_threadpool(run)
+    if got is None:
+        return Response(status_code=404, headers=_NO_STORE)
+    data, size = got
+    return Response(data or b"", media_type="image/jpeg", headers={**_NO_STORE, "Content-Length": str(size)})
+
+
 def _mint(project_id, authorization, body, *, permit=None):
     gate = dict(permit=permit, action="mint", project=project_id) if permit else {}
     _reservation_gate(write=True, scope_action="mint", **gate)
@@ -367,9 +505,19 @@ def _mint(project_id, authorization, body, *, permit=None):
         with _ledger_tables() as (owners, ledger):
             owner_id = _owner(project_id, authorization, table=owners)
             _dev_quote_constraints(permit, "mint", project_id, owner_id, body)
-            quote = make_quote(body, project_id=project_id, owner_id=owner_id,
-                               limits=_limits(), now=datetime.now(timezone.utc), **_model_quote_flags(permit))
+            chosen = {}
+            if type(body) is dict and type(body.get("shots")) is list:
+                rows, chosen = _split_images(body["shots"])
+                body = {**body, "shots": rows}
+            terms = dict(project_id=project_id, owner_id=owner_id, limits=_limits(), **_model_quote_flags(permit))
+            quote = make_quote(body, now=datetime.now(timezone.utc), **terms)     # everything but the pictures
+            if quote.per_shot:
+                _need_format()
+            if chosen:                                    # the same quote again, with its pictures' addresses
+                images = _stored_images(chosen, project_id=project_id, owner_id=owner_id, quote_id=quote.quote_id, now=quote.issued_at)
+                quote = make_quote(body, now=quote.issued_at, quote_id=quote.quote_id, references=images, **terms)
             _reservation_gate(write=True, scope_action="mint", **gate)
+            _grant_images(quote)
             binding = _storage_binding()
             # Outside pilot mode the call is exactly 5.2.1's.
             persist_quote(ledger, quote, **({} if binding is None else {"storage_binding": binding}))
@@ -386,7 +534,8 @@ def _mint(project_id, authorization, body, *, permit=None):
 
 def _redo(project_id, authorization, base_id, body):
     """5.3: a new quote that renders only the replaced shots of a finished video and reuses its other clips.
-    The owner sends positions and new prompts; everything else comes from the server's own records."""
+    The owner sends positions, new prompts and (5.4) each new shot's length, images and the sound choice;
+    everything else comes from the server's own records."""
     import ledger_studio
     _reservation_gate(write=True, scope_action="mint")
     base = _r184_quote(project_id, authorization, base_id)
@@ -395,19 +544,39 @@ def _redo(project_id, authorization, base_id, body):
     with _saved_videos() as container:
         film = ledger_studio.redo_film(client, container, base, set(chosen), silent=body["silent"])
     plan = {"shared_brief": body.get("shared_brief", base.shared_brief), "concurrency": 1,
-            "shots": [{"prompt": chosen[p], "duration_s": base.film_slots[p - 1].duration_s} for p in sorted(chosen)],
-            **({"model_id": base.model_id} if base.model_id is not None else {})}
+            "shots": [{"prompt": chosen[p]["prompt"],
+                       "duration_s": chosen[p].get("duration_s", base.film_slots[p - 1].duration_s)} for p in sorted(chosen)],
+            **({"model_id": base.model_id} if base.model_id is not None else {}),
+            **_redo_sound(base, body)}
+    _, pictures = _split_images([chosen[p] for p in sorted(chosen)])
+    now, new_id = datetime.now(timezone.utc), str(uuid4())
+    if base.model_id == HAPPYWAN:
+        _need_format()
+    images = _stored_images(pictures, project_id=project_id, owner_id=base.owner_id, quote_id=new_id, now=now)
     try:
         with _ledger_tables() as (owners, ledger):
             if _owner(project_id, authorization, table=owners) != base.owner_id:
                 raise _problem(403, "project_owner_required")
             quote = make_quote(plan, project_id=project_id, owner_id=base.owner_id, limits=_limits(),
-                               now=datetime.now(timezone.utc), film=film, **_model_quote_flags(None))
+                               now=now, quote_id=new_id, film=film, references=images, **_model_quote_flags(None))
             _reservation_gate(write=True, scope_action="mint")
+            _grant_images(quote)
             persist_quote(ledger, quote, **_binding_kw())
     except PlanRejected as error:
         raise _problem(422, str(error)) from None
     return {**quote.preview(), "state": "quoted"}
+
+
+def _redo_sound(base, body):
+    """The sound of a redo. A model without the choice can only keep all its sound or be silent."""
+    asked = body.get("sound")
+    if base.model_id != HAPPYWAN:
+        if asked == "scene":
+            raise _problem(422, "sound_invalid")
+        return {}
+    if asked is None:
+        asked = "silent" if body["silent"] else base.sound if base.sound in ("scene", "all") else "all"
+    return {"sound": asked}
 
 
 def _saved_videos():
@@ -420,15 +589,17 @@ def _saved_videos():
 
 
 def _replacements(body, places):
-    """{position: prompt} from the request, or 422. Not every shot: that is simply a new video."""
+    """{position: that shot's row} from the request, or 422. Not every shot: that is simply a new video."""
     rows = body.get("replacements") if type(body) is dict else None
-    if (type(body) is not dict or not {"replacements", "silent"} <= set(body) <= {"replacements", "silent", "shared_brief"}
+    if (type(body) is not dict or not {"replacements", "silent"} <= set(body) <= {"replacements", "silent", "shared_brief", "sound"}
             or type(body["silent"]) is not bool or type(rows) is not list or not 1 <= len(rows) < places
-            or not all(type(r) is dict and set(r) == {"position", "prompt"} and type(r["position"]) is int
+            or ("sound" in body and (type(body["sound"]) is not str or (body["sound"] == "silent") != body["silent"]))
+            or not all(type(r) is dict and {"position", "prompt"} <= set(r) <= {"position", "prompt", "duration_s", "images"}
+                       and type(r["position"]) is int
                        and 1 <= r["position"] <= places for r in rows)
             or len({r["position"] for r in rows}) != len(rows)):
         raise _problem(422, "redo_invalid")
-    return {r["position"]: r["prompt"] for r in rows}
+    return {r["position"]: r for r in rows}
 
 
 @router.post("/{project_id}/long-video/quotes/{quote_id}/redo", status_code=201)
@@ -683,9 +854,15 @@ async def _r184_approve(project_id, quote_id, request):
     def run():
         quote = _r184_quote(project_id, authorization, quote_id, body["quote_digest"])
         client, rows = _r184_deps()
-        with _saved_videos() if quote.film is not None else nullcontext() as container:
-            return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
-                                         owner_token=token, container=container)
+        import reference_images
+        pictures = any(s.references for s in quote.shots)
+        try:
+            with (_saved_videos() if quote.film is not None else nullcontext() as container,
+                  _reference_container() if pictures else nullcontext() as images):
+                return ledger_studio.approve(rows, client, quote, cutoff=body["cutoff"], confirm=body["confirm"],
+                                             owner_token=token, container=container, images=images)
+        except reference_images.ReferenceRefused as refused:                 # not set up: nothing was asked for
+            raise _image_problem(refused) from None
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 

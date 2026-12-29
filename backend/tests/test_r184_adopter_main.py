@@ -18,6 +18,7 @@ def _env(**over):
            "STUDIO_FAL_ADOPTER_CLIENT_ID": ADOPTER, "STUDIO_FAL_ADOPTER_SECRET_VERSION": "d" * 32,
            "STUDIO_FAL_RENDER_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
            "STUDIO_FAL_SETTLEMENT_CLIENT_ID": "00000000-0000-0000-0000-000000000002",
+           "STUDIO_FAL_COLLECTOR_CLIENT_ID": "00000000-0000-0000-0000-000000000004",
            "V50_LONG_VIDEO_MAX_TOTAL_SECONDS": "120", "V50_LONG_VIDEO_MAX_SHOTS": "12",
            "V50_LONG_VIDEO_MAX_CONCURRENCY": "1", "V50_LONG_VIDEO_MAX_CENTS": "1200"}
     env.update(over)
@@ -56,7 +57,7 @@ FINAL = {"blobKey": "k", "blobEtag": '"e"', "sizeBytes": 1, "sha256": "x"}
 
 def _quote():
     from types import SimpleNamespace as NS
-    return NS(quote_id="q1", project_id="p1", quote_digest="d1", shots=(NS(duration_s=5), NS(duration_s=5), NS(duration_s=5)))
+    return NS(quote_id="q1", project_id="p1", quote_digest="d1", shot_endpoint=lambda s: "fal-ai/x", shots=(NS(duration_s=5), NS(duration_s=5), NS(duration_s=5)))
 
 
 def _main(env, *, args=(), client=None, deps=None, connect_error=None):
@@ -72,6 +73,7 @@ def _main(env, *, args=(), client=None, deps=None, connect_error=None):
 
 @pytest.mark.parametrize("over", [{"LV_QUOTE_TABLE": None}, {"V50_LONG_VIDEO_MAX_CENTS": None}, {"AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000002"},
                                   {"STUDIO_FAL_ADOPTER_SECRET_VERSION": "latest"},
+                                  {"STUDIO_FAL_COLLECTOR_CLIENT_ID": None}, {"STUDIO_FAL_COLLECTOR_CLIENT_ID": ADOPTER},
                                   {"STUDIO_FAL_ADOPTER_CLIENT_ID": "00000000-0000-0000-0000-000000000001",
                                    "AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000001"}])
 def test_bad_settings_are_refused_before_any_connection(over):

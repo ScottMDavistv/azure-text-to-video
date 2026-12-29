@@ -178,6 +178,8 @@ def test_local_build_script_verifies_and_never_rewrites_pins():
 
 def test_worker_image_runs_as_non_root():
     assert instructions(BACKEND / "Dockerfile.worker", "USER") == ["10001:10001"]
+    api = (BACKEND / "Dockerfile").read_text().rstrip()
+    assert instructions(BACKEND / "Dockerfile", "USER") == ["10001:10001"] and api.endswith("USER 10001:10001")     # 5.4
 
 
 def stage(recipe, path):

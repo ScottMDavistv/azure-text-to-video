@@ -69,7 +69,17 @@ jobs:
         run: bandit -r backend -ll -ii -x backend/tests
 
       - name: Audit Python dependencies against vulnerability advisories
-        run: python -m pip_audit --requirement backend/requirements.txt --progress-spinner off
+        # One dated exception, approved by the owner on 2026-12-29. GHSA-rr9w-vmjp-9cg9 (CVE-2026-137940) is in
+        # Pillow's ImageMath integer divide and modulo; every release up to 13.0.0 has it and no fixed one exists yet.
+        # The backend never loads ImageMath: test_r54_part1.py decodes PNG, JPEG and WebP with that module blocked.
+        # From 2027-01-13 this step fails again by itself. Remove the exception as soon as the fixed Pillow is pinned.
+        run: |
+          accepted=()
+          if [[ "$(date -u +%F)" < "2027-01-13" ]] && grep -qx 'pillow==13.0.0' backend/requirements.txt; then
+            accepted=(--ignore-vuln GHSA-rr9w-vmjp-9cg9)
+            echo '- Accepted until 2027-01-12: GHSA-rr9w-vmjp-9cg9 (Pillow ImageMath, not used).' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          python -m pip_audit --requirement backend/requirements.txt --progress-spinner off "${accepted[@]}"
 
       - name: Summarize safeguards
         if: always()

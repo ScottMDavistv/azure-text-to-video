@@ -100,10 +100,7 @@ def test_api_trace_is_propagated_to_real_writer_service_and_back(events):
     w.clock.step(minutes=-11)  # keep the final synthetic owner JWT within real PyJWT time
     w.new_epoch(); w.cutover(0); w.scope(); w.freeze_id=w.freeze(); w.poll(20); w.corroborate(); w.baseline()
     ch, values = _attested_activation(w)
-    dashboard=values['dashboard']
-    args = dict(challenge_id=ch['challengeId'], dashboard_endpoints=dashboard['endpoints'],
-                dashboard_ips=dashboard['ipAllowlist'], dashboard_evidence_sha256=dashboard['evidenceSha256'],
-                dashboard_team_fp=dashboard['teamFp'], dashboard_key_id_fp=dashboard['keyIdFp'])
+    args = dict(challenge_id=ch['challengeId'])
     _ticks(w,11)
     app = FastAPI()
     app.add_middleware(diag.ApiTraceMiddleware)

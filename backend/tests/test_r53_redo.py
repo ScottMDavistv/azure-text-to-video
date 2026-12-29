@@ -128,7 +128,7 @@ def test_a_redo_can_be_redone_and_keeps_sound_when_asked(make, tmp_path):
     {"replacements": [{"position": 1, "prompt": "a"}, {"position": 2, "prompt": "b"}], "silent": True},
     {"replacements": [{"position": 1, "prompt": ""}], "silent": True},
     {"replacements": [{"position": 1, "prompt": 5}], "silent": True},
-    {"replacements": [{"position": 1, "prompt": "a", "duration_s": 5}], "silent": True},
+    {"replacements": [{"position": 1, "prompt": "a", "duration_s": 11}], "silent": True},          # 5.4: 2 to 10 may be asked for
     {"replacements": [{"position": 1, "prompt": "a"}], "silent": 1},
     {"replacements": [{"position": 1, "prompt": "a"}], "silent": True, "film": {}}, []])
 def test_a_wrong_request_is_refused(make, body):
@@ -321,7 +321,7 @@ def film(slots, **over):
 @pytest.mark.parametrize("bad", [
     film([1]), film([PIN]), film([1, 1]), film([2, PIN]), film([True, PIN]), film([PIN] * 5 + [1]), film([1, PIN], silent=1),
     film([1, PIN], extra=1), film([1, {**PIN, "sha256": "x"}]), film([1, {**PIN, "position": 0}]),
-    film([1, {**PIN, "size_bytes": 0}]), film([1, {**PIN, "duration_s": 7}]), film([1, {**PIN, "blob_etag": ""}]),
+    film([1, {**PIN, "size_bytes": 0}]), film([1, {**PIN, "duration_s": 11}]), film([1, {**PIN, "blob_etag": ""}]),
     film([1, {k: v for k, v in PIN.items() if k != "bind_id"}]), film([1, {**PIN, "quote_id": "x"}]), []])
 def test_a_film_is_strict(bad):
     assert quoted(film([1, PIN])).film_seconds == 10
