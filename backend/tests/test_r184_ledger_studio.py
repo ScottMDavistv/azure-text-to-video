@@ -58,6 +58,12 @@ class Rows:
     def get_entity(self, partition_key, row_key):
         return self.rows[(partition_key, row_key)]
 
+    def query_entities(self, _filter, *, parameters, select=None):
+        """Only the one filter that is used: a partition and a range of row keys."""
+        assert _filter == "PartitionKey eq @p and RowKey ge @a and RowKey lt @b"
+        p = parameters
+        return [dict(v) for k, v in sorted(self.rows.items()) if k[0] == p["p"] and p["a"] <= k[1] < p["b"]]
+
 
 class Api:
     """Ledger.Api over the in-memory ledger; owner headers become the token the writer would verify."""

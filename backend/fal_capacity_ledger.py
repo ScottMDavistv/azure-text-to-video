@@ -279,6 +279,8 @@ def shot_bound_nano(units, unit_price, estimate_nano):
 
 # 12-26: the only Fal models an owner may ever approve for a render key. Reference-to-video is here so the
 # same key can serve it later; it has no ledger shape yet, so nothing can be sent to it.
+# every (endpoint, seconds) that release 5.3.1 can read, settle and list
+SHAPES_BEFORE_54 = frozenset((e, s) for e in ("wan/v2.6/text-to-video", "alibaba/happy-wan/text-to-video") for s in (5, 10, 15))
 RENDER_POLICY_ENDPOINTS = frozenset({"wan/v2.6/text-to-video", "alibaba/happy-wan/text-to-video",
                                      "alibaba/happy-wan/reference-to-video"})
 
@@ -1289,7 +1291,8 @@ class Ledger:
             # either one endpoint for all its shots (every plan before 5.4) or one for each shot, never both.
             # Whichever it is, it must be the endpoint of that shot's own price shape.
             per_shot = endpoint is None
-            if per_shot:
+            # whatever the form of the request: a shape a release before 5.4 does not know needs the marker
+            if per_shot or any((self.shapes[s["shape"]]["endpoint"], self.shapes[s["shape"]]["units"]) not in SHAPES_BEFORE_54 for s in shots):
                 self._need_format(cur)
             named = [s.get("endpoint") if per_shot else endpoint for s in shots]
             if not (type(quote_digest) is str and SHA256_RE.fullmatch(quote_digest)

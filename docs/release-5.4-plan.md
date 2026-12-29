@@ -72,7 +72,7 @@ Today `_approve_terms` requires one endpoint for the whole quote. That becomes o
 
 | Rule | Detail |
 |---|---|
-| Address | 256 random bits, its expiry, a commitment (SHA-256) to its whole record, and a signature made with a key only the API and the gateway hold. It is created before the approval, so the approved payload digest covers all of it. The sender and the serving path both recompute the commitment, so a record changed after the approval is refused by both. The gateway checks the signature and expiry by itself: a made-up address costs no call behind it. It also limits a real one: 40 uses each, 240 a minute and 8 at once |
+| Address | 256 random bits, its expiry, a commitment (SHA-256) to its whole record, and a signature made with a key only the API and the gateway hold. It is created before the approval, so the approved payload digest covers all of it. The sender and the serving path both recompute the commitment, so a record changed after the approval is refused by both. The gateway checks the signature and expiry by itself: a made-up address costs no call behind it. It also limits a real one in memory (240 a minute, 8 at once). The lasting limit of 40 uses is in the table, taken before the record, the ledger or the picture is read, so a restart or a second replica starts from there |
 | Record | Project, owner, plan, shot, position in the order, image SHA-256, storage version, purpose and expiry. The address works only through this record, so it can be revoked at once |
 | When it answers | Only after the ledger has committed permission to send **that shot**, and until that shot is final. An approved or open build is not enough |
 | What it returns | The exact stored bytes, hashed before the first byte leaves. No redirect, listing, range or cache |
@@ -237,11 +237,13 @@ One rollout, four reviewed parts:
 | After it | **Never to v5.3.1.** Back to the *fallback set*: images built from the 5.4 code with every new writer switched off. They read old and new records, finish and settle open plans, play every film and version, and accept only the kinds of build that v5.3.1 accepts |
 
   - The fallback set is built, reviewed and rehearsed together with the release, before the rollout.
-  - **The barrier comes first.** The owner's acceptance of the key policy also confirms, in its own words, that there is no way back past 5.4. It writes the marker in the same transaction, once and for good. Without the marker the ledger refuses a per-shot approval and an activation, and the API refuses every HappyWan quote, picture and grant. The rollback script refuses the v5.3.1 images once the marker is there.
+  - **The barrier comes first.** The owner's acceptance of the key policy also confirms, in its own words, that there is no way back past 5.4. It writes the marker in the same transaction, once and for good. Without the marker the ledger refuses an activation, a per-shot approval, and any approval with a shape 5.3.1 does not know, however the endpoint is given; and the API refuses every HappyWan quote, picture and grant. The rollback script refuses the v5.3.1 images once the marker is there.
   - A fault in the 5.4 readers themselves is repaired forward. No record is deleted, rewritten or reinterpreted to make a rollback work.
   - Parts 2 to 4 also have a switch each. With them off, films and finished versions still play.
 
 **Settings the rollout adds for part 1.** `STUDIO_REFERENCE_KEY` (32 random bytes as hex, made by the rollout script straight into the vault, read by the API and the gateway, shown to nobody); `STUDIO_REFERENCE_CONTAINER` and `STUDIO_PUBLIC_ORIGIN` (API and rendering job); the reference price shapes, which name that same exact address; `STUDIO_FAL_COLLECTOR_CLIENT_ID` on the finishing job, which now refuses to start without it. The API's role on the payload table is add and read only, so it cannot change a grant.
+
+**Waking the API.** Opening the page wakes a sleeping API only for a browser the owner has signed in on within 30 days. A signed mark in a cookie shows that; it opens nothing else. No other visitor can cause a wake, whatever restarts.
 
 **Four older findings, added on 12-29 at the owner's request.** Studio warns 14 days before the first Fal key ends; the API image no longer runs as root; the finishing job checks the clips' total size and the free disk space before it downloads anything; the finishing job requires the collector's identity in its settings, so it can prove it is not that identity.
 

@@ -310,6 +310,19 @@ def test_every_refusal_looks_the_same_and_the_limits_are_exact(grant):
     assert not any(one.rpartition("/")[2] in json.dumps(x) for x in logs)
 
 
+def test_the_limits_outlast_a_restart_and_hold_across_two_gateways(grant, monkeypatch):
+    """Review H3: every use of a real address counts in the table first. New processes start from there."""
+    s, fetch, (one, _), _ = grant
+    assert sum(fetch(one, "HEAD")[0] == 200 for _ in range(30)) == ri.MAX_REQUESTS
+    records, original = [], ri._record
+    monkeypatch.setattr(ri, "_record", lambda *a: records.append(1) or original(*a))
+    opened = s.images.clients[:]
+    for _ in range(3):                                                          # another replica, then restarts
+        again, _logs = gateway(s, monkeypatch)
+        assert {again(one)[0] for _ in range(20)} == {404}
+    assert len(records) == ri.MAX_TRIES - 30 and s.images.clients == opened     # past the limit: not even the record is read
+
+
 def test_two_requests_at_once_cannot_share_a_place(grant):
     from concurrent.futures import ThreadPoolExecutor
     s, _, (one, _two), _ = grant
@@ -564,7 +577,20 @@ def test_without_the_marker_an_activation_and_a_per_shot_approval_are_refused_an
     with pytest.raises(LedgerRefused) as e:
         terms(two, [shot(1, "happywan-720p-3s", T2V)])
     assert code(e) == "format_not_enabled" and "format54At" not in two.acct()
-    terms(two, [shot(1, "happywan-720p-3s")], endpoint=T2V)                      # the form 5.3 also reads still works
+    before = json.dumps(sorted(k[1] for k in two.table.rows))
+    for name, endpoint in (("happywan-720p-3s", T2V), ("happywan-ref-720p-5s", R2V)):               # review H4: the old form, a new shape
+        t = dict(approval_id="a1", lane="long-video", project="p1", cutoff=two.cutoff(), shots=[shot(1, name)], quote_digest=H("q"),
+                 endpoint=endpoint, quote_expires_at=two.quote_expiry())
+        with pytest.raises(LedgerRefused) as e:
+            two.ledger.approve_preview(two.api, **t)
+        assert code(e) == "format_not_enabled"
+        with pytest.raises(LedgerRefused) as e:
+            two.ledger.approve(two.api, two.token("approve", [], {}), operation_id="op-" + name, **t)
+        assert code(e) == "format_not_enabled"
+    assert json.dumps(sorted(k[1] for k in two.table.rows)) == before and not two.ledger._get("approval:a1")   # no hold, approval or item
+    assert L.SHAPES_BEFORE_54 == {(s["endpoint"], s["units"]) for s in {**st.pilot_shapes(), **{
+        k: v for k, v in st.happywan_shapes(ORIGIN).items() if k in ("happywan-720p-5s", "happywan-720p-10s", "happywan-720p-15s")}}.values()}
+    terms(two, [shot(1, "happywan-720p-5s")], endpoint=T2V)                      # what 5.3 also reads still works
     w = V3World(activate=False)
     w.table.rows[(w.ledger.pk, "account")].pop("format54At")
     with pytest.raises(LedgerRefused) as e:

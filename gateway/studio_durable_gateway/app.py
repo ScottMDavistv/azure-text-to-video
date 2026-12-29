@@ -16,6 +16,7 @@ from uuid import uuid4
 import time
 from datetime import datetime, timezone
 import re
+import secrets
 
 from studio_owner_gateway import pins, routes
 from . import billing, timeline
@@ -308,6 +309,35 @@ WAKES_PER_DAY = 24
 # 5.4 (review H3): limits on addresses this Studio really made. A made-up one never gets this far.
 REFERENCE_KEY = "STUDIO_REFERENCE_KEY"
 REFERENCE_AT_ONCE, REFERENCE_PER_MINUTE, REFERENCE_PER_GRANT = 8, 240, 40
+
+
+# 5.4 (review H3): opening the page wakes the API only for a browser the owner signed in on before. The mark is
+# signed, so a restart or another replica needs no memory to refuse everyone else. It opens nothing else.
+SEEN_COOKIE, SEEN_FOR_S, SEEN_AGAIN_S = "__Host-vr_seen", 30 * 86400, 7 * 86400
+
+
+class SeenMark:
+    def __init__(self, raw_key, *, wall=time.time):
+        ok = type(raw_key) is str and re.fullmatch(r"[0-9a-f]{64}", raw_key)
+        self._key, self._wall = bytes.fromhex(raw_key) if ok else None, wall
+
+    def _mac(self, head):
+        return hmac.new(self._key, b"vr-seen-v1" + head, "sha256").digest()[:16]
+
+    def left(self, headers):
+        """Seconds the browser's mark still has; 0 for none, a made-up or an old one."""
+        for value in [v for k, v in headers if k.lower() == b"cookie"][:1]:
+            m = re.search(rb"(?:^|; )" + SEEN_COOKIE.encode() + rb"=([A-Za-z0-9_-]{48})(?:;|\Z)", value[:4096])
+            if m and self._key is not None:
+                raw = base64.urlsafe_b64decode(m[1])
+                if hmac.compare_digest(raw[20:], self._mac(raw[:20])):
+                    return max(0, int.from_bytes(raw[:4], "big") - int(self._wall()))
+        return 0
+
+    def header(self):
+        head = (int(self._wall()) + SEEN_FOR_S).to_bytes(4, "big") + secrets.token_bytes(16)
+        mark = base64.urlsafe_b64encode(head + self._mac(head)).decode()
+        return b"set-cookie", f"{SEEN_COOKIE}={mark}; Path=/; Max-Age={SEEN_FOR_S}; Secure; HttpOnly; SameSite=Lax".encode()
 
 
 class ReferenceGate:
@@ -920,7 +950,7 @@ class DurableOwnerGateway(OwnerGateway):
     def __init__(self, *, environ, static_root=None, keys=None, upstream=None, **kwargs):
         self._r184_boot = time.monotonic()
         self._wakes, self._waking = deque(), None
-        self._references = ReferenceGate(environ.get(REFERENCE_KEY))
+        self._references, self._seen = ReferenceGate(environ.get(REFERENCE_KEY)), SeenMark(environ.get(REFERENCE_KEY))
         self._r184_started_at = datetime.now(timezone.utc).isoformat()
         self._r184_platform = {k: environ.get(env) for k, env in (("revision", "CONTAINER_APP_REVISION"), ("replica", "CONTAINER_APP_REPLICA_NAME"))
                                if type(environ.get(env)) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", environ[env])}
@@ -1039,8 +1069,8 @@ class DurableOwnerGateway(OwnerGateway):
         return result
 
     def _wake_api(self):
-        """Opening the page starts a sleeping API, at most once in WAKE_EVERY_S and WAKES_PER_DAY times in any 24 hours,
-        whoever asks, so nobody can keep it running from outside. Never waited for, and nothing depends on it."""
+        """The owner's browser opening the page starts a sleeping API, at most once in WAKE_EVERY_S and WAKES_PER_DAY
+        times in any 24 hours. Anyone else's never does (``SeenMark``). Never waited for, and nothing depends on it."""
         now, wake = time.monotonic(), getattr(self.upstream, "wake", None)
         while self._wakes and self._wakes[0] <= now - 86400:
             self._wakes.popleft()
@@ -1051,7 +1081,8 @@ class DurableOwnerGateway(OwnerGateway):
 
     async def _reference(self, scope, send, method):
         """5.4: Fal reads one image. No sign-in: the signed ID is the credential. A made-up, expired or overused
-        one ends here with no call behind it; the API checks a real one against its record and the ledger. Every refusal is the same 404. The record of it names the route and the outcome only."""
+        one ends here with no call behind it. The counts here are this process's own; the API keeps the lasting ones in
+        its table, before it reads anything else for a real address. Every refusal is the same 404. The record of it names the route and the outcome only."""
         async def refuse(why):
             await self._deny(send, 404, "Not found.")
             return "fal-reference", 404, why
@@ -1096,8 +1127,16 @@ class DurableOwnerGateway(OwnerGateway):
 
     async def _handle(self, scope, receive, send, method):
         path = scope.get("path")
-        if path in ("/", "/index.html") and method == "GET" and self.binding is not None:
+        if path in ("/", "/index.html") and method == "GET" and self.binding is not None and self._seen.left(scope.get("headers", [])):
             self._wake_api()
+        if isinstance(path, str) and routes.is_project_path(path) and self._seen._key is not None \
+                and self._seen.left(scope.get("headers", [])) < SEEN_FOR_S - SEEN_AGAIN_S:
+            onward = send
+
+            async def send(message):                              # a project path answers 200 only to the signed-in owner
+                if message["type"] == "http.response.start" and message["status"] == 200:
+                    message = {**message, "headers": [*message.get("headers", []), self._seen.header()]}
+                await onward(message)
         if isinstance(path, str) and path.startswith(FAL_REFERENCE_PREFIX):
             return await self._reference(scope, send, method)
         if self.r184_ledger and isinstance(path, str) and re.fullmatch(

@@ -227,41 +227,88 @@ def test_a_limited_or_failed_read_always_gives_its_place_back():
 
 
 # ------------------------------------------------------------------ waking the API
-def test_opening_the_page_wakes_the_api_at_most_every_five_minutes_and_24_times_a_day_and_the_page_never_waits_for_it():
+def _open(g, *paths, cookie=None, headers=()):
+    """Opens pages; returns the headers of each answer."""
+    out = []
+
+    async def recv():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def run():
+        for path in paths:
+            async def send(m):
+                if m["type"] == "http.response.start":
+                    out.append((m["status"], m["headers"]))
+            h = [*headers, *([(b"cookie", cookie)] if cookie else [])]
+            await g({"type": "http", "method": "GET", "path": path, "raw_path": path.encode(), "query_string": b"", "headers": h}, recv, send)
+        if g._waking is not None:
+            await g._waking
+    asyncio.run(run())
+    return out
+
+
+def _waking():
     woken = []
     g, _ = _real(_Conn(200, {}), ON)
     g.upstream = type("U", (), {"wake": lambda self: woken.append(1)})()
+    return g, woken
 
-    def opened(*paths):
-        async def recv():
-            return {"type": "http.request", "body": b"", "more_body": False}
 
-        async def send(_m):
-            pass
+def _mark(g):
+    return g._seen.header()[1].split(b";")[0]
 
-        async def run():
-            for path in paths:
-                await g({"type": "http", "method": "GET", "path": path, "raw_path": path.encode(), "query_string": b"", "headers": []}, recv, send)
-            if g._waking is not None:
-                await g._waking
-        asyncio.run(run())
-    opened("/healthz", "/assets/x.js")
+
+def test_the_owners_browser_wakes_the_api_at_most_every_five_minutes_and_24_times_a_day():
+    g, woken = _waking()
+    mark = b"theme=dark; " + _mark(g)
+    _open(g, "/healthz", "/assets/x.js", cookie=mark)
     assert not woken
-    opened("/", "/", "/index.html")
-    opened("/")
+    _open(g, "/", "/", "/index.html", cookie=mark)
     assert len(woken) == 1
+
     def later(seconds):
         g._wakes = type(g._wakes)(t - seconds for t in g._wakes)
-    later(app.WAKE_EVERY_S)
-    opened("/")
-    assert len(woken) == 2
-    for _ in range(40):                                                          # a script that never stops asking
+    for _ in range(40):
         later(app.WAKE_EVERY_S)
-        opened("/")
+        _open(g, "/", cookie=mark)
     assert len(woken) == app.WAKES_PER_DAY
     later(86400)
-    opened("/")
+    _open(g, "/", cookie=mark)
     assert len(woken) == app.WAKES_PER_DAY + 1
+
+
+def test_nobody_else_wakes_it_however_often_the_gateway_restarts():
+    real = _mark(_waking()[0])
+    name, _, value = real.partition(b"=")
+    for bad in (None, b"x=1", name + b"=", name + b"=" + b"A" * 48, real[:-1] + (b"A" if real[-1:] != b"A" else b"B") * 1, b"x" + real, name + b"=" + value + b"A"):
+        for _ in range(5):                                                       # a new process each time: no memory to rely on
+            g, woken = _waking()
+            _open(g, "/", "/index.html", cookie=bad)
+            assert not woken, bad
+    g, woken = _waking()
+    g._seen._wall = lambda: 4_000_000_000                                        # the mark ended
+    _open(g, "/", cookie=real)
+    g2, _ = _real(_Conn(200, {}), {k: v for k, v in ON.items() if k != "STUDIO_REFERENCE_KEY"})
+    assert not woken and g2._seen.left([(b"cookie", real)]) == 0
+
+
+def test_only_an_answer_to_the_signed_in_owner_sets_the_mark_and_it_opens_nothing():
+    from test_durable_owner_gateway import make_token
+    from test_r53_build_status_gateway import BUILDS, LIST
+    signed_in = [(b"authorization", ("Bearer " + make_token()).encode())]
+    conn = _Conn(200, LIST)
+    g, _ = _real(conn, ON)
+    marks = lambda answer: [v for k, v in answer[1] if k == b"set-cookie"]       # noqa: E731
+    for headers, cookie in (((), None), ([(b"authorization", b"Bearer x")], None), ((), _mark(g))):
+        [got] = _open(g, BUILDS, headers=headers, cookie=cookie)
+        assert got[0] == 401 and not marks(got)
+    assert not conn.calls
+    [got] = _open(g, BUILDS, headers=signed_in)
+    [mark] = marks(got)
+    assert got[0] == 200 and mark.endswith(b"; Path=/; Max-Age=2592000; Secure; HttpOnly; SameSite=Lax")
+    assert g._seen.left([(b"cookie", mark.split(b";")[0])]) > 29 * 86400
+    [again] = _open(g, BUILDS, headers=signed_in, cookie=mark.split(b";")[0])
+    assert again[0] == 200 and not marks(again)                                  # not on every answer
 
 
 def test_the_wake_is_one_health_read_with_no_credential_and_no_failure():

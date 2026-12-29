@@ -12,8 +12,9 @@ record, and a signature:
   refused by both; nothing in storage can point an approved address at other bytes;
 - the signature lets the gateway refuse any made-up or expired ID by itself, with no call behind it.
 Only the ID's SHA-256 is stored, as the record's key. It answers only while the ledger says that exact shot was
-authorized to be sent and is not final, and at most MAX_REQUESTS times and MAX_BODIES full copies. Both limits
-are create-only rows, so two requests can never use the same place. Every refusal looks the same. The ID is
+authorized to be sent and is not final, and at most MAX_REQUESTS times and MAX_BODIES full copies; any use at all
+counts against MAX_TRIES first. The limits are create-only rows in the table, so two requests, two processes or a
+restart can never use the same place twice. Every refusal looks the same. The ID is
 never logged, and never put in a path of the private API.
 
 The sender checks the same records before it spends an attempt (``check_payload``). A failed fetch is never a
@@ -36,6 +37,7 @@ MAX_UPLOAD_SIDE = 8000
 MIN_SIDE = 64
 MAX_SIDE = 2048                             # what is kept and sent; the video is 1280 x 720
 MAX_STORED = 12 * 1024 * 1024
+MAX_TRIES = 40                              # every use of a real address, whatever its answer
 MAX_REQUESTS = 20
 MAX_BODIES = 10                             # full copies: ten times the image's size
 LATE = timedelta(hours=24)                  # Fal may accept a request at the send limit and fetch later
@@ -292,9 +294,15 @@ def check_payload(table, container, item_key, payload, now, origin):
 
 
 def _take(table, key, kind, limit):
-    """Use one of ``limit`` numbered places, atomically: each is a row that can be created only once."""
+    """Use one of ``limit`` numbered places, atomically: each is a row that can be created only once. A used-up
+    limit costs one read, here and in every other process, now and after any restart."""
     from azure.core.exceptions import AzureError, ResourceExistsError
-    for n in range(1, limit + 1):
+    try:
+        used = sum(1 for _ in table.query_entities("PartitionKey eq @p and RowKey ge @a and RowKey lt @b", select=["RowKey"], parameters={
+            "p": PARTITION, "a": f"{key}:{kind}:", "b": f"{key}:{kind};"}))
+    except AzureError:
+        raise ReferenceRefused("unavailable") from None
+    for n in range(used + 1, limit + 1):
         try:
             table.create_entity({"PartitionKey": PARTITION, "RowKey": f"{key}:{kind}:{n:02d}"})
             return
@@ -312,6 +320,7 @@ def serve(table, container, client, grant, *, body, now, key):
     if not signed(key, grant, now):
         raise ReferenceRefused("reference_grant_missing")
     name = _hash(grant)
+    _take(table, name, "try", MAX_TRIES)                            # durable, and before the record, the ledger and the picture
     r = _record(table, name)
     if not _commits_to(grant, r) or r.get("purpose") != PURPOSE or now >= datetime.fromisoformat(r["expiresAt"]):
         raise ReferenceRefused("expired")
