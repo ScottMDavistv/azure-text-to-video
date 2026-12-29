@@ -390,9 +390,9 @@ def test_f_insufficient_funds_is_refused_and_holds_nothing(make):
     assert got.status_code == 422 and got.json()["detail"]["code"] == "insufficient_capacity" and s.money() == (0, 0)
 
 
-def test_f_the_two_dollar_refusal_and_the_deposit_that_now_counts(make):
+def test_f_the_two_dollar_refusal_and_the_deposit_confirmed_once(make):
     """The 12-28 incident, end to end: finished shots count at list price, so a build is refused although Fal shows
-    money, and a deposit did not help. The ledger's own proof of new money, bound to this quote, now lets it through."""
+    money, and a deposit did not help. The owner confirms the deposit once; every later build is still one click."""
     s = make(balance_usd=8, shots=10)                                    # ten shots: $5 list, $2.50 charged by Fal
     first, _ = start(s)
     until(s, first, ("ready",), 240)
@@ -402,36 +402,46 @@ def test_f_the_two_dollar_refusal_and_the_deposit_that_now_counts(make):
     a = listed(s)["account"]
     assert (a["evidence"], a["quote_id"], a["quote_max_nano"], a["quote_short_nano"], a["quote_reason"], a["limited_by"]) == (
         "fresh", q["quote_id"], "2000000000", "1000000000", "funding_limit_reached", "funding")
-    assert (a["balance_nano"], a["posted_nano"], a["billed_nano"], a["capacity_nano"]) == (
-        "5500000000", "5000000000", "2500000000", "1000000000")
+    assert (a["balance_nano"], a["posted_nano"], a["billed_nano"], a["capacity_nano"], a["unconfirmed_nano"]) == (
+        "5500000000", "5000000000", "2500000000", "1000000000", "0")
     money = s.money()
     got = s.build(q, hold)
     assert got.status_code == 422 and got.json()["detail"]["code"] == "funding_limit_reached" and s.money() == money
 
-    s.balance_nano += 25 * 10**9                                         # the deposit
-    s.minutes(1)
+    s.balance_nano += 25 * 10**9                                         # the deposit: seen, never counted by itself
+    s.minutes(7)
     q = s.quote(shots=4)
     hold = s.preview(q).json()
     a = listed(s)["account"]
-    assert (a["new_money"], a["new_money_nano"], a["quote_reason"]) == ("waiting", "22500000000", "funding_unproven")
+    assert (a["unconfirmed_nano"], a["deposit_ready"], a["quote_reason"], a["capacity_nano"]) == (
+        "25000000000", True, "deposit_unconfirmed", "1000000000")
     got = s.build(q, hold)
-    assert got.status_code == 422 and got.json()["detail"]["code"] == "funding_unproven" and s.money() == money
+    assert got.status_code == 422 and got.json()["detail"]["code"] == "deposit_unconfirmed" and s.money() == money
 
-    s.minutes(6)
-    q = s.quote(shots=4)
-    hold = s.preview(q).json()
+    wrong, _ = s.deposit(20)
+    assert wrong.status_code == 422 and wrong.json()["detail"]["code"] == "deposit_mismatch"
+    shown, done = s.deposit(25)
+    assert (shown.json()["values"]["balanceNano"], shown.json()["values"]["countedNano"]) == ("30500000000", "30500000000")
+    assert done.json()["state"] == "committed" and s.money() == money    # nothing spent, held or released
+    url, body = s.sent_deposit
+    again = s.api.post(url, json=body, headers={**OWNER_H, "X-Ledger-Owner-Token": s.owner_token()})
+    assert again.json()["state"] == "committed"                          # the same press again: the same answer
+    twice, _ = s.deposit(25)
+    assert twice.status_code == 422                                      # the same money is never a second deposit
     a = listed(s)["account"]
-    assert (a["new_money"], a["quote_reason"], a["quote_short_nano"], a["capacity_nano"]) == ("proven", None, "0", "26000000000")
-    assert hold["values"]["funding"]["creditNano"] == "22500000000"      # what lifts $5.50 + $25 above the $8 counted
-    assert s.build(q, hold).json()["state"] == "approved" and s.money() == (money[0], 2 * 10**9)
-    a = listed(s)["account"]
-    assert (a["checkpoint_nano"], a["posted_since_nano"], a["held_nano"], a["plan_open"]) == (
-        "28000000000", "0", "2000000000", True)
-    until(s, q["quote_id"], ("ready",), 120)
-    b = settled(s, q["quote_id"])
-    a = listed(s)["account"]
-    assert b["charged_nano"] == "1000000000" and a["posted_since_nano"] == "2000000000"
-    assert (a["baseline_nano"], a["new_money"], a["capacity_nano"]) == ("8000000000", "none", "24000000000")   # never counted twice
+    assert (a["unconfirmed_nano"], a["checkpoint_nano"], a["posted_since_nano"], a["capacity_nano"], a["quote_reason"]) == (
+        "0", "30500000000", "0", "28500000000", None)
+
+    for spent in ("500000000", "1000000000"):                            # two builds, each one click, no new confirmation
+        q = s.quote(shots=2)
+        got = s.build(q, s.preview(q).json())
+        assert got.json().get("state") == "approved", (spent, got.text)
+        until(s, q["quote_id"], ("ready",), 120)
+        assert settled(s, q["quote_id"])["charged_nano"] == "500000000"
+        a = listed(s)["account"]
+        assert (a["baseline_nano"], a["unconfirmed_nano"], a["balance_nano"]) == (
+            "8000000000", "0", str(30500000000 - int(spent)))
+    assert a["capacity_nano"] == "26500000000"                           # $30.50 less $2 at list price less the $2 reserve
 
 
 def test_f_the_account_is_shown_only_to_an_owner_of_the_ledger(make):
@@ -446,7 +456,10 @@ def test_f_the_account_is_shown_only_to_an_owner_of_the_ledger(make):
     s.balance_nano += 100 * 10**9
     s.minutes(7)
     hold = s.preview(s.quote(shots=24)).json()
-    assert "funding" not in hold["values"] and str(s.balance_nano) not in json.dumps(hold)
+    assert str(s.balance_nano) not in json.dumps(hold)
+    shown, done = s.deposit(100)                                         # nor may they look at or confirm a deposit
+    assert shown.status_code == 422 and shown.json()["detail"]["code"] == "owner_required" and done is None
+    assert str(s.balance_nano) not in shown.text
     s.people[syn.OWNER] = None                                           # a token that names nobody at Microsoft
     assert listed(s)["account"] is None
 

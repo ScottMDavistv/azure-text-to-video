@@ -2,6 +2,8 @@
 client and the project-owner check are stubbed; the setup logic itself is tested in
 test_r184_owner_preview.py against the real writer service."""
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -20,6 +22,7 @@ ON = {"R184_LONG_VIDEO_MODE": "1", "R184_LEDGER_SETUP": "1", "STUDIO_INTAKE_PAUS
 
 
 ATTEMPT = "a1" * 16
+ME = "00000000-0000-0000-0000-0000000000aa"
 
 
 class FakeClient:
@@ -53,7 +56,8 @@ def api(monkeypatch):
     import main
     fake, owners = FakeClient(), []
     monkeypatch.setattr(r, "_setup_client", lambda: fake)
-    monkeypatch.setattr(r, "_setup_owner", lambda pid, auth: owners.append((pid, auth)))
+    monkeypatch.setattr(r, "_setup_owner", lambda pid, auth, seen=None: (
+        owners.append((pid, auth)), seen is None or seen.append(SimpleNamespace(entra_object_id=ME))))
     return TestClient(main.app), fake, owners
 
 
@@ -83,6 +87,25 @@ def test_preview_then_command_with_the_owner_token_only_on_the_command(api):
     assert name == "freeze_for_baseline" and args["operation_id"] == "setup:freeze_for_baseline:" + ATTEMPT
     assert headers == {"X-Ledger-Owner-Token": "tok", "X-Ledger-Confirm": CONFIRM}
     assert owners and all(o == (P, "Bearer x") for o in owners)
+
+
+def test_a_deposit_preview_says_who_is_looking_and_the_command_needs_the_owner_token(api):
+    """5.3.1: the look shows team money, so the writer is told who asked; the confirmation is the owner's sign-in."""
+    c, fake, _ = api
+    args = {"deposit_nano": 25 * 10**9}
+    assert post(c, BASE + "/record-deposit/preview", {"args": args}).status_code == 200
+    assert fake.calls[-1] == ("read", "owner_preview", {"command": "record_deposit", "args": args, "viewer": ME})
+    body = {"args": {**args, "obs_gen": 41}, "confirm": CONFIRM, "attempt": ATTEMPT}
+    calls = len(fake.calls)
+    assert post(c, BASE + "/record-deposit", body).status_code == 422 and len(fake.calls) == calls
+    assert post(c, BASE + "/record-deposit", body, **{"X-Ledger-Owner-Token": "tok"}).json()["state"] == "committed"
+    _, name, sent, headers = fake.calls[-1]
+    assert name == "record_deposit" and headers == {"X-Ledger-Owner-Token": "tok", "X-Ledger-Confirm": CONFIRM}
+    assert sent == {**args, "obs_gen": 41, "operation_id": "setup:record_deposit:" + ATTEMPT}
+    for bad in ({}, {"deposit_nano": "25"}, {"deposit_nano": True}, {**args, "account": "other"}):
+        calls = len([x for x in fake.calls if x[0] == "command"])
+        got = post(c, BASE + "/record-deposit", {"args": bad, "confirm": CONFIRM, "attempt": ATTEMPT}, **{"X-Ledger-Owner-Token": "tok"})
+        assert got.status_code == 422 and len([x for x in fake.calls if x[0] == "command"]) == calls, bad
 
 
 def test_a_challenge_result_never_carries_the_nonce(api):

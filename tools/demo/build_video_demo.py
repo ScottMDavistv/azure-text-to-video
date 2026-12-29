@@ -88,7 +88,7 @@ class Demo:
             return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
-        if path.startswith("/projects/") and "/long-video/" not in path:          # the rest of Studio, empty
+        if path.startswith("/projects/") and "/long-video/" not in path and "/ledger/setup/" not in path:   # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
             if path == "/projects/studio-projects":
@@ -105,6 +105,10 @@ class Demo:
     def relayed(self, method, path, body, got):
         """The production gateway's own rules for each answer (its real functions): what Studio really receives."""
         from studio_durable_gateway import app as gateway
+        if got.status_code in (409, 422) and method == "POST":             # a refusal: its fixed code, as in production
+            detail = got.json().get("detail")
+            code = detail.get("code") if isinstance(detail, dict) and detail.get("code") in gateway.LV_REASON_CODES else None
+            return json.dumps({"detail": gateway.REFUSED, **({"code": code} if code else {})}).encode()
         if not 200 <= got.status_code < 300 or path.endswith("/export"):
             return got.content
         doc = got.json()
@@ -113,7 +117,7 @@ class Demo:
             doc = (gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
                    else gateway._build_list(doc, self.syn.PROJECT))
         else:
-            spec = gateway._mutation(method, path, long_video=True, ledger=True)
+            spec = gateway._mutation(method, path, long_video=True, ledger=True, setup=True)
             sent = json.loads(body) if body else None
             if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):
                 raise Refused("the production gateway would not relay this")

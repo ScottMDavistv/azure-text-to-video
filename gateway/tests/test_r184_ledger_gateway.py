@@ -50,20 +50,9 @@ def test_the_preview_is_relayed_bodyless_and_summarised_only_when_both_flags_are
     assert doc == {"quote_id": JOB, "project_id": PROJECT, "confirm": CONFIRM, "cutoff": CUTOFF, "quote_digest": QD,
                    "endpoint": "wan/v2.6/text-to-video", "quote_expires_at": "2026-12-19T22:10:00+00:00",
                    "max_charge_nano": "1500000000", "shot_count": 2, "shot_seconds": 30,
-                   "shapes": {"wan26-720p-15s": 2}, "new_money_nano": None}
+                   "shapes": {"wan26-720p-15s": 2}}
     assert "d" * 64 not in json.dumps(doc)                        # no shot digests or specs leave
     assert send_to_gateway(g, "POST", PREVIEW, {"x": 1})[0] in (413, 422)   # bodyless only
-
-
-def test_the_preview_shows_only_the_amount_of_new_money():
-    funding = {"balanceNano": "36000000000", "billedNano": "9000000000", "creditNano": "25000000000", "epoch": 3,
-               "evidenceDigest": "e" * 64, "obsGen": 41, "postedNano": "17500000000"}
-    g, _ = _real(_Conn(200, {**PREVIEW_DOC, "values": {**PREVIEW_DOC["values"], "funding": funding}}), ON)
-    status, doc = send_to_gateway(g, "POST", PREVIEW)
-    assert (status, doc["new_money_nano"]) == (200, "25000000000") and "e" * 64 not in json.dumps(doc)
-    for bad in ("25", [], {}, {**funding, "creditNano": 25}, {**funding, "creditNano": "-1"}):
-        g, _ = _real(_Conn(200, {**PREVIEW_DOC, "values": {**PREVIEW_DOC["values"], "funding": bad}}), ON)
-        assert send_to_gateway(g, "POST", PREVIEW)[0] == 502
 
 
 @pytest.mark.parametrize("bad", [

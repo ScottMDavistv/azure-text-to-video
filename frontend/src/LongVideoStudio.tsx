@@ -7,7 +7,7 @@ import { createBuildWatch, forgetBuild, readinessText, readWhenReady, rememberBu
   type Build, type BuildList, type BuildView, type BuildWatch } from './longVideoBuild.mjs'
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { LongVideoRedo } from './LongVideoRedo'
-import { LongVideoMoney } from './LongVideoMoney'
+import { LongVideoMoney, type DepositApi } from './LongVideoMoney'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
@@ -56,10 +56,9 @@ const LEDGER_REASONS: Record<string, string> = {
   build_not_prepared: 'This quote is no longer the one waiting to be built. Request a fresh quote. Nothing was approved.',
   build_unconfirmed: 'An earlier build is still being checked. Nothing was approved.',
   approval_exists: 'An approval record already exists for this quote (it may be approved or stopped). Check its status before doing anything else.',
-  insufficient_capacity: 'The Fal balance, less the reserve, cannot cover this plan’s maximum charge. Add money in Fal, then get a fresh quote about ten minutes later. Nothing was approved.',
-  funding_unproven: 'New Fal money was found, but it is not confirmed yet. The balance must stay the same for five minutes, with every charge matched. This page then counts it by itself. If the quote expires first, get a fresh one. Nothing was approved.',
-  funding_changed: 'The Fal balance or charges changed after the maximum was shown. Get a fresh quote. Nothing was approved.',
-  funding_limit_reached: 'Fal still has money, but the spending limit from the last deposit is used up: finished shots count at full list price, not at Fal’s discounted charge. It rises only when a deposit lifts Fal’s balance above the highest level counted so far. Nothing was approved.',
+  insufficient_capacity: 'The Fal balance, less the reserve, cannot cover this plan’s maximum charge. Add money at Fal and confirm the deposit under “Money available”. Nothing was approved.',
+  deposit_unconfirmed: 'Fal has money that you have not confirmed yet. Confirm the deposit under “Money available”; this plan then fits. Nothing was approved.',
+  funding_limit_reached: 'Fal still has money, but the spending limit is used up: finished shots count at full list price, not at Fal’s discounted charge. Your next confirmed deposit resets this to Fal’s real balance. Nothing was approved.',
   admission_stopped: 'The ledger is not accepting new approvals right now. Nothing was approved.',
   freeze_active: 'The ledger is frozen for a balance check. Nothing was approved; try again later.',
   owner_required: 'Owner sign-in for the ledger was not accepted. Nothing was approved.',
@@ -107,6 +106,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       redo: (baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal: AbortSignal) => Promise<BoundQuote>
       list: (signal: AbortSignal) => Promise<BuildList>
       status: (quoteId: string, signal: AbortSignal) => Promise<Build>
+      // Release 5.3.1: money added at Fal, confirmed once with owner sign-in. Absent when owner steps are off.
+      deposit?: DepositApi
     }
   }
   // Release 5.2.1: the owner's stop, offered whatever the quote flags are.
@@ -366,9 +367,6 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     }
   }
 
-  const recountHold = useRef(() => {})
-  const recounted = useRef('')
-  useEffect(() => { recountHold.current = () => { void reviewLedgerHold() } })
   async function reviewLedgerHold() {
     if (!quoteConnection?.ledger || !quote || (!quote.film && quote.model_id !== model) || quote.expires <= Date.now() ||
         approval !== 'idle' || inFlight.current) return
@@ -554,14 +552,6 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const holding = quote && ledgerHold?.quote === quote.id ? ledgerHold.preview : null
   const account = buildView?.account ?? null
   const short = holding && account?.quote?.id === quote?.id ? account?.quote?.reason ?? null : null
-  // New money was confirmed after this quote's maximum was shown: show it again, with that money counted.
-  const recount = short === 'funding_unproven' && account?.newMoney === 'proven' && approval === 'idle' && !busy
-  const asOf = account?.asOf ?? ''
-  useEffect(() => {
-    if (!recount || recounted.current === asOf) return         // once for each reading, never in a loop
-    recounted.current = asOf
-    recountHold.current()
-  }, [recount, asOf])
   function prepareAnother() {
     setRedo(null)
     invalidate()
@@ -652,7 +642,6 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {holding && <div className="long-video-ledger" aria-label="Build approval">
           <h4>Most this video can cost: {usd(holding.maxChargeCents)}</h4>
           <p>{holding.shotCount} {quote?.film ? 'new ' : ''}{holding.shotCount === 1 ? 'shot' : 'shots'} · {holding.shotSeconds} seconds. This amount is held while the video is built. You pay what Fal charges, up to this maximum. Today’s price is not guaranteed; if it rises above the maximum, the build stops.</p>
-          {holding.newMoneyCents !== null && <p>This build also counts {usd(holding.newMoneyCents)} of new Fal money.</p>}
           {short && account && approval === 'idle' && <p role="status">{LEDGER_REASONS[short]} {shortText(account)}</p>}
           {readiness && readiness.state !== 'ready' && approval === 'idle' && <p role="status">{readinessText(readiness)}</p>}
           {(approval === 'idle' || approval === 'busy') && <button type="button" className="primary" onClick={buildVideo}
@@ -668,7 +657,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       </section> : null}
       {ledgerMode && approval === 'reserved' &&
         <button type="button" className="secondary" onClick={prepareAnother}>Prepare another video</button>}
-      {ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead} />}
+      {ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead}
+        deposit={quoteConnection?.ledger?.deposit} onConfirmed={() => buildWatch.current?.refresh()} />}
       {ledgerMode && buildView && <LongVideoBuilds view={buildView} own={quote?.id ?? null} playBusy={downloadBusy}
         onRefresh={() => buildWatch.current?.refresh()} onChoose={id => buildWatch.current?.choose(id)}
         onStop={stop ? id => { setStopId(id); setStopArmed(false); armedQuote.current = '' } : undefined}

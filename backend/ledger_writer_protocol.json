@@ -11,13 +11,12 @@
   "checkpointNano": "str?",
   "collectorEpoch": "int",
   "collectorGeneration": "int",
+  "depositReady": "bool",
   "dispatchStopped": "bool",
   "evidence": "enum:fresh|stale|unavailable",
   "heldNano": "str",
   "limitedBy": "enum:funding|balance",
   "lowestNano": "str",
-  "newMoney": "enum:none|waiting|proven",
-  "newMoneyNano": "str",
   "observedAt": "iso?",
   "openBillAnomalies": "int",
   "openConflicts": "int",
@@ -27,10 +26,11 @@
   "quoteDepositNano": "str?",
   "quoteId": "str?",
   "quoteMaxNano": "str?",
-  "quoteReason": "enum:insufficient_capacity|funding_unproven|funding_limit_reached?",
+  "quoteReason": "enum:insufficient_capacity|deposit_unconfirmed|funding_limit_reached?",
   "quoteShortNano": "str?",
   "ready": "bool",
   "reserveNano": "str",
+  "unconfirmedNano": "str",
   "unmatchedNano": "str"
  },
  "archivePath": "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4",
@@ -374,7 +374,6 @@
   "prepare_build": {
    "executionId": false,
    "optional": {
-    "funding": "object",
     "max_charge_nano": "str"
    },
    "owner": false,
@@ -472,6 +471,20 @@
     "inventory_complete": "bool",
     "inventory_digest": "str",
     "legacy_exposure_nano": "nano"
+   },
+   "roles": [
+    "Ledger.Api"
+   ]
+  },
+  "record_deposit": {
+   "executionId": false,
+   "optional": {
+    "obs_gen": "int"
+   },
+   "owner": true,
+   "required": {
+    "deposit_nano": "nano",
+    "operation_id": "str"
    },
    "roles": [
     "Ledger.Api"
@@ -842,6 +855,7 @@
   "pause_admission",
   "quiet_period_start",
   "record_cutover",
+  "record_deposit",
   "record_provider_terminal",
   "record_send_result",
   "record_unknown",
@@ -869,18 +883,6 @@
    ]
   },
   "approve": {
-   "fundedValues": [
-    "cutoff",
-    "endpoint",
-    "freshRender",
-    "funding",
-    "lane",
-    "maxChargeNano",
-    "project",
-    "quoteDigest",
-    "quoteExpiresAt",
-    "shots"
-   ],
    "values": [
     "cutoff",
     "endpoint",
@@ -931,6 +933,19 @@
     "complete",
     "inventory",
     "legacyExposureNano"
+   ]
+  },
+  "recordDeposit": {
+   "values": [
+    "balanceNano",
+    "billedNano",
+    "countedNano",
+    "depositNano",
+    "epoch",
+    "evidenceDigest",
+    "lowestNano",
+    "obsGen",
+    "postedNano"
    ]
   },
   "recordPilotScope": {
@@ -1089,17 +1104,6 @@
    "scopeKey",
    "teamCreatedAt"
   ],
-  "funding": [
-   "balanceNano",
-   "heldNano",
-   "limitNano",
-   "newMoneyNano",
-   "observedAt",
-   "postedNano",
-   "reserveNano",
-   "unmatchedNano",
-   "usableNano"
-  ],
   "item": [
    "RowKey",
    "approval",
@@ -1255,7 +1259,7 @@
   },
   "owner_preview": {
    "attested": "object",
-   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation",
+   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation|record_deposit",
    "confirm": "sha256",
    "objects": "list[str]",
    "values": "object"
@@ -1681,6 +1685,10 @@
    "cutover_changed",
    "cutover_missing",
    "cutover_recorded",
+   "deposit_mismatch",
+   "deposit_too_small",
+   "deposit_unconfirmed",
+   "deposit_unproven",
    "epoch_stale",
    "evidence_batch_size",
    "evidence_changed",
@@ -1695,10 +1703,8 @@
    "freeze_broken",
    "freeze_missing",
    "freeze_stale",
-   "funding_changed",
    "funding_limit_reached",
    "funding_mismatch",
-   "funding_unproven",
    "insufficient_capacity",
    "invalid_amount",
    "invalid_request",

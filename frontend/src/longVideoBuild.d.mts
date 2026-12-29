@@ -12,7 +12,7 @@ export type Readiness = { state: 'ready' | 'waiting' | 'blocked'; reasons: strin
 export type AccountSummary = { asOf: string; evidence: 'fresh' | 'stale' | 'unavailable'; observedAt: string | null
   balanceCents: number | null; baselineCents: number; checkpointCents: number | null; checkpointAt: string | null
   lowestCents: number; postedCents: number; postedSinceCents: number; billedCents: number | null; heldCents: number
-  unmatchedCents: number; reserveCents: number; newMoney: 'none' | 'waiting' | 'proven'; newMoneyCents: number
+  unmatchedCents: number; reserveCents: number; unconfirmedCents: number; depositReady: boolean
   capacityCents: number; limitedBy: 'funding' | 'balance'; planOpen: boolean; admissionStopped: boolean
   dispatchStopped: boolean; epoch: number; generation: number; conflicts: number; anomalies: number
   quote: { id: string; maxCents: number; shortCents: number; depositCents: number | null; reason: string | null } | null }
@@ -34,6 +34,10 @@ export function placeOf(film: readonly { shot: number | null }[], shot: number):
 export function readBuildStatus(value: unknown, projectId: string, quoteId: string): Build
 export function readBuildList(value: unknown, projectId: string): BuildList
 export const SHORT_REASONS: readonly string[]
+export type DepositTerms = { depositCents: number; balanceCents: number; countedCents: number; reading: number }
+export function depositCents(text: string): number | null
+export function depositNano(amount: number): number
+export function readDeposit(values: Record<string, unknown>, amount: number): DepositTerms
 export const LIMITED_BY: Readonly<Record<'funding' | 'balance', string>>
 export function shortText(account: AccountSummary | null | undefined): string
 export function readAccount(value: unknown): AccountSummary | null

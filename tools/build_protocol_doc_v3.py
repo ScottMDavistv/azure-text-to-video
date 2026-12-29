@@ -8,6 +8,7 @@ PURPOSE = {
     "record_pilot_scope": "Owner. Records the pilot scope: fresh team, app-only coverage, exactly three read keys, the approved render policy (§10.0).",
     "freeze_for_baseline": "Owner. Latches both stops and opens a freeze; observations then accumulate (§10.1).",
     "cancel_freeze": "Owner. Abandons the open freeze.",
+    "record_deposit": "Owner. 5.3.1: confirms one deposit made at Fal, once. Refused unless Fal's settled balance equals what the ledger can explain plus exactly that deposit, with nothing open and every bill read. The money limit then restarts at that balance; the baseline, the posted total, the bills, the reserve and both stops stay as they are.",
     "activation_challenge": "Owner. Opens a 15-minute challenge (`activate`, `reverify` or `replace`) for the two attestations (§10.3).",
     "record_activation": "Owner. Activates the render key from both attestations, fresh reconciliation evidence, and the owner-confirmed dashboard model limits, IP allowlist and screenshot sha256 (rev 5 split check).",
     "record_render_policy": "Owner. Replaces the approved render policy (endpoints and submit permissions only) while idle, stopped and without an active activation.",
@@ -21,7 +22,7 @@ PURPOSE = {
     "record_archive": "Adopter (`Ledger.AdoptLong`), its only write. Records the write-once archive receipt for a bound shot at the one allowed path, after re-hashing the stored bytes (B2).",
     "record_final": "Adopter. 5.3: records the write-once receipt of a complete plan's finished video at its one allowed path. Moves no money.",
     "start_final_try": "Adopter. 5.3: records a joining attempt and when the next is due, before it starts, so a failing plan never hides another.",
-    "prepare_build": "Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent. `funding` (rev 9): the funding checkpoint `approve_preview` showed for it; it counts nothing here.",
+    "prepare_build": "Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent. `max_charge_nano` (rev 9): the maximum shown for it, kept for the account summary only.",
     "open_build": "Api. 5.3: marks the registered Build as sent, before its approval is asked for. Holds nothing. No other plan can be prepared, opened or approved until it is decided. `approve` needs this record for the exact project, quote digest and expiry.",
     "decline_build": "Api, or Settle once the quote has expired. 5.3: decides that a Build was not approved, by a permanent tombstone under the account ETag; answers `approved` if the approval is there.",
     "pending_recovery_work": "Settle. 5.3, read-only discovery: undecided Builds whose quote expired (`decline`), proven lost replies (`adopt`), sends proven never received (`absent`), plans that can send nothing more (`close`), unsent holds of closed plans (`sweep`).",
@@ -30,7 +31,7 @@ PURPOSE = {
     "settle_never_arrived": "Settle. 5.3, owner decision D1: closes a lost send that complete provider records, at least 24 hours past it, prove was never received. Releases its hold; never re-sends. Late evidence posts the maximum and sets both Stops.",
 }
 READ_PURPOSE = {
-    "approve_preview": "Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing. Rev 9: when the plan fits only with new Fal money and the records prove that money, `values.funding` names the exact funding checkpoint; `approve` proves it again and commits it with the hold. It is there only when `viewer`, the signed-in person the Api verified, is an owner of the ledger.",
+    "approve_preview": "Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing.",
     "owner_preview": "Api. For one owner setup command and its own arguments (without operation_id): exactly what the command will ask the owner to confirm, built by the same code the command uses. Commits nothing.",
     "bind": "The writer's bind receipt for an item: request ID and Fal's canonical status/response URLs.",
     "archive": "The archive receipt for an item.",
@@ -67,7 +68,7 @@ for kind in sorted(READ_PURPOSE):
 lines += ["### read `account`, view `summary`", "",
           "Api only (rev 9). Body `{\"view\": \"summary\", \"project\": <id>, \"viewer\": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier "
           "exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity and "
-          "funding proof functions as `approve`. Writes nothing. `postedNano` is what the ledger booked (finished "
+          "reason functions as `approve`. Writes nothing. `postedNano` is what the ledger booked (finished "
           "shots at their full maximum); `billedNano` is what Fal's matched bills say. `capacityNano` can be negative. "
           "`quote*` describe the registered quote of that project only.", "",
           f"- Fields: `{json.dumps(d['accountSummary'])}`.", ""]

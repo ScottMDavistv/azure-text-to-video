@@ -591,12 +591,12 @@ def _r184_deps():
     return connect(env, waits=_CONNECT_WAITS), PayloadRows(table)
 
 
-def _r184_quote(project_id, authorization, quote_id, digest=None, seen=None):
+def _r184_quote(project_id, authorization, quote_id, digest=None):
     """The stored, digest-checked quote (5.2.2 reader), for its owner only."""
     from long_video_reservations import _check_storage_binding, _frozen_snapshot, _read_quote
     from long_video_plan import check_acknowledgment
     with _ledger_tables() as (owners, ledger):
-        owner_id = _owner(project_id, authorization, table=owners, seen=seen)
+        owner_id = _owner(project_id, authorization, table=owners)
         row = _read_quote(ledger, project_id, owner_id, quote_id)
         _check_storage_binding(row)
         quote = _frozen_snapshot(row, quote_id=quote_id, project=project_id, owner=owner_id, limits=_limits())
@@ -663,10 +663,9 @@ async def r184_preview(project_id: UUID, quote_id: UUID, request: Request):
     authorization = _authorization(request)
 
     def run():
-        who = []
-        quote = _r184_quote(str(project_id), authorization, str(quote_id), seen=who)
+        quote = _r184_quote(str(project_id), authorization, str(quote_id))
         client, _ = _r184_deps()
-        return ledger_studio.preview(client, quote, datetime.now(timezone.utc), who[0].entra_object_id)
+        return ledger_studio.preview(client, quote, datetime.now(timezone.utc))
     result = await run_in_threadpool(_r184_call, run)
     return JSONResponse(result, headers=_NO_STORE)
 
@@ -792,8 +791,9 @@ async def ledger_setup_preview(project_id: UUID, step: str, request: Request):
         raise _problem(422, "invalid_request")
 
     def run():
-        _setup_owner(str(project_id), authorization)
-        return ledger_setup.preview(_setup_client(), step, body["args"])
+        who = []
+        _setup_owner(str(project_id), authorization, who)
+        return ledger_setup.preview(_setup_client(), step, body["args"], who[0].entra_object_id)
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 

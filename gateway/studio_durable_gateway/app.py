@@ -161,14 +161,14 @@ def _build_status(doc, project, quote):
 
 
 ACCOUNT_NANOS = ("baseline_nano", "lowest_nano", "posted_nano", "posted_since_nano", "held_nano", "unmatched_nano",
-                 "reserve_nano", "new_money_nano")
+                 "reserve_nano", "unconfirmed_nano")
 ACCOUNT_NANOS_OR_NULL = ("balance_nano", "checkpoint_nano", "billed_nano", "quote_max_nano", "quote_short_nano",
                          "quote_deposit_nano")
-ACCOUNT_BOOLS = ("baseline_set", "ready", "plan_open", "admission_stopped", "dispatch_stopped")
+ACCOUNT_BOOLS = ("baseline_set", "ready", "deposit_ready", "plan_open", "admission_stopped", "dispatch_stopped")
 ACCOUNT_INTS = ("collector_epoch", "collector_generation", "open_conflicts", "open_bill_anomalies")
-ACCOUNT_ENUMS = {"evidence": ("fresh", "stale", "unavailable"), "new_money": ("none", "waiting", "proven"),
+ACCOUNT_ENUMS = {"evidence": ("fresh", "stale", "unavailable"),
                  "limited_by": ("funding", "balance"),
-                 "quote_reason": (None, "insufficient_capacity", "funding_unproven", "funding_limit_reached")}
+                 "quote_reason": (None, "insufficient_capacity", "deposit_unconfirmed", "funding_limit_reached")}
 ACCOUNT_KEYS = frozenset(ACCOUNT_NANOS + ACCOUNT_NANOS_OR_NULL + ACCOUNT_BOOLS + ACCOUNT_INTS + tuple(ACCOUNT_ENUMS)
                          + ("as_of", "observed_at", "checkpoint_at", "capacity_nano", "quote_id"))
 
@@ -261,7 +261,8 @@ LEDGER_MUTATIONS = (
 # (and the ledger flag). The step name rides in Mutation.job. The writer still needs the owner's
 # Ledger.Owner token (relayed on lv-setup only) and the preview's confirm hash.
 SETUP_STEPS = ("record-cutover", "record-pilot-scope", "freeze-for-baseline", "cancel-freeze", "quiet-period-start",
-               "activation-challenge", "record-activation", "resume", "revoke-activation", "record-render-policy")
+               "activation-challenge", "record-activation", "resume", "revoke-activation", "record-render-policy",
+               "record-deposit")                        # 5.3.1: money added at Fal, confirmed once by the owner
 _STEP = "(?P<job>" + "|".join(SETUP_STEPS) + ")"
 SETUP_MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/stop\Z"), "lv-setup-stop", 200),
@@ -290,7 +291,7 @@ LV_REASON_CODES = frozenset({
     "account_missing", "price_unavailable", "price_invalid", "shape_not_allowed", "lane_disabled", "lane_fenced", "lane_busy",
     "cutoff_passed", "quote_expired", "invalid_request", "confirm_mismatch", "approval_exists", "approval_missing",
     "admission_stopped", "build_unconfirmed", "build_not_prepared", "insufficient_capacity",
-    "funding_unproven", "funding_changed", "funding_limit_reached", "owner_required", "owner_token_stale", "owner_token_used",
+    "deposit_unconfirmed", "funding_limit_reached", "deposit_unproven", "deposit_mismatch", "deposit_too_small", "owner_required", "owner_token_stale", "owner_token_used",
     "freeze_active", "stopped", "shot_prompt_exceeds_profile", "ledger_confirmation_invalid",
     # API quote and plan refusals
     "redo_invalid", "redo_base_unavailable", "film_invalid",
@@ -650,11 +651,6 @@ def _r184_receipt(spec, doc, sent):
                 or not all(type(x) is list and len(x) == 5 and type(x[2]) is str and _whole(x[3]) for x in v["shots"])
                 or type(objects) is not list):
             raise ValueError("unexpected ledger preview")
-        # New Fal money this Build also counts: only its amount is shown; the confirm hash binds the rest.
-        funding = v.get("funding")
-        if funding is not None and not (isinstance(funding, dict) and _is_nano(funding.get("creditNano"))
-                                        and _is_nano(funding.get("balanceNano"))):
-            raise ValueError("unexpected ledger preview")
         # ChatGPT 12-21: the writer sorts ``objects``, so the approval ID need not come first. Require the
         # exact set instead: this quote's approval ID plus each shot's logical ID, each once, nothing else.
         expected = ["approval:" + spec.job] + [x[0] for x in v["shots"]]
@@ -667,8 +663,7 @@ def _r184_receipt(spec, doc, sent):
         return {"quote_id": spec.job, "project_id": spec.project, "confirm": doc["confirm"], "cutoff": doc["cutoff"],
                 "quote_digest": v["quoteDigest"], "endpoint": v["endpoint"], "quote_expires_at": v["quoteExpiresAt"],
                 "max_charge_nano": v["maxChargeNano"], "shot_count": len(v["shots"]),
-                "shot_seconds": sum(x[3] for x in v["shots"]), "shapes": dict(sorted(shapes.items())),
-                "new_money_nano": funding["creditNano"] if funding is not None else None}
+                "shot_seconds": sum(x[3] for x in v["shots"]), "shapes": dict(sorted(shapes.items()))}
     states = R184_APPROVE_STATES if spec.name == "lv-approve" else R184_CANCEL_STATES
     if set(doc) != {"state", "approval_id"} or doc["state"] not in states or doc["approval_id"] != spec.job:
         raise ValueError("unexpected ledger answer")

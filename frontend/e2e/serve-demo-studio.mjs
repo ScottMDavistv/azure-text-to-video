@@ -6,7 +6,7 @@ import react from '@vitejs/plugin-react'
 const port = Number(process.argv[2]), here = import.meta.dirname, frontend = resolve(here, '..')
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Expected the demo API port')
 for (const name of ['VITE_ENABLE_AUTHENTICATED_JOURNEY', 'VITE_ENABLE_LONG_VIDEO_DRAFT', 'VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES',
-  'VITE_ENABLE_LONG_VIDEO_EXPORT', 'VITE_ENABLE_R184_LEDGER', 'VITE_ENABLE_STUDIO_PROJECT_PICKER']) process.env[name] = 'true'
+  'VITE_ENABLE_LONG_VIDEO_EXPORT', 'VITE_ENABLE_R184_LEDGER', 'VITE_ENABLE_R184_SETUP', 'VITE_ENABLE_STUDIO_PROJECT_PICKER']) process.env[name] = 'true'
 process.env.VITE_VIDEO_PROJECT_ID = ''
 process.env.VITE_VIDEO_API_ORIGIN = ''
 const server = await createServer({

@@ -116,6 +116,29 @@ def test_setup_refusal_codes_pass_and_unknown_steps_do_not_route():
     assert not conn.calls
 
 
+def test_a_deposit_is_previewed_and_confirmed_with_the_owner_token():
+    """5.3.1: the same relay as every owner step; its refusals keep their names."""
+    preview = {"command": "record_deposit", "objects": ["account"], "confirm": CONFIRM,
+               "values": {"depositNano": "25000000000", "balanceNano": "36000000000", "obsGen": 41}}
+    args = {"args": {"deposit_nano": 25000000000}}
+    g, _ = _real(_Conn(200, preview), ON)
+    assert send_to_gateway(g, "POST", ROOT + "/record-deposit/preview", args) == (200, preview)
+    body = {"args": {"deposit_nano": 25000000000, "obs_gen": 41}, "confirm": CONFIRM, "attempt": "a1" * 16}
+    done = {"state": "committed", "command": "record_deposit", "result": None}
+    conn = _Conn(200, done)
+    g, _ = _real(conn, ON)
+    assert send_to_gateway(g, "POST", ROOT + "/record-deposit", body, headers=headers(body)) == (200, done)
+    assert conn.calls[0][3]["X-Ledger-Owner-Token"] == OWNER_TOKEN and json.loads(conn.calls[0][2]) == body
+    conn = _Conn(200, done)
+    g, _ = _real(conn, ON)
+    assert send_to_gateway(g, "POST", ROOT + "/record-deposit", body, headers=headers(body, None))[0] == 422 and not conn.calls
+    for code in ("deposit_mismatch", "deposit_unproven", "deposit_too_small", "owner_required"):
+        g, _ = _real(_Conn(422, {"detail": {"code": code}}), ON)
+        assert send_to_gateway(g, "POST", ROOT + "/record-deposit/preview", args) == (422, {"detail": app.REFUSED, "code": code})
+    g, _ = _real(_Conn(200, preview), LEDGER_ONLY)
+    assert send_to_gateway(g, "POST", ROOT + "/record-deposit/preview", args)[0] == 405
+
+
 def test_status_is_read_through_with_only_fixed_fields():
     up = RecordingUpstream(response(200, STATUS))
     g, _ = gateway(up, ON)

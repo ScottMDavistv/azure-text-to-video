@@ -88,9 +88,9 @@ out["nullResults"] = sorted(["stop", "pause_admission", "cancel", "resume", "rec
                              "resolve_bill_anomaly", "resolve_conflict", "release_lane", "burn_authorization",
                              "record_send_result", "record_unknown", "abort_stale_unsent", "expire_sending",
                              "cancel_freeze", "revoke_activation", "attest_render", "attest_key_policy",
-                             "record_provider_terminal"])
+                             "record_provider_terminal", "record_deposit"])
 out["evidenceSchema"] = {k: {f: t.__name__ for f, t in v.items()} for k, v in L.EVIDENCE_SCHEMA.items()}
-out["ownerConfirm"] = {c: {k: spec[k] for k in ("values", "fundedValues") if k in spec} for c, spec in sorted(L.OWNER_CONFIRM.items())}
+out["ownerConfirm"] = {c: {"values": spec["values"]} for c, spec in sorted(L.OWNER_CONFIRM.items())}
 codes = {"not_found"}
 for n in ast.walk(ast.parse(inspect.getsource(L))):
     if isinstance(n, ast.Call):
@@ -137,7 +137,7 @@ out["readTypes"] = {
     "approve_preview": {"confirm": "sha256", "objects": "list[str]", "values": "object"},
     "owner_preview": {"command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|"
                                  "quiet_period_start|activation_challenge|record_activation|resume|"
-                                 "record_render_policy|revoke_activation",
+                                 "record_render_policy|revoke_activation|record_deposit",
                       "confirm": "sha256", "objects": "list[str]", "values": "object",
                       "attested": "object"},                       # optional, record_activation only (P11 H1)
     "bind": {"acceptedAt": "iso", "approvalId": "str", "attemptId": "str", "bindId": "sha256", "endpoint": "str",
@@ -160,9 +160,9 @@ out["accountSummary"] = {
     "asOf": "iso", "evidence": "enum:fresh|stale|unavailable", "balanceNano": "str?", "observedAt": "iso?",
     "baselineNano": "str", "checkpointNano": "str?", "checkpointAt": "iso?", "lowestNano": "str",
     "postedNano": "str", "postedSinceNano": "str", "billedNano": "str?", "heldNano": "str", "unmatchedNano": "str",
-    "reserveNano": "str", "newMoney": "enum:none|waiting|proven", "newMoneyNano": "str", "capacityNano": "str",
+    "reserveNano": "str", "unconfirmedNano": "str", "depositReady": "bool", "capacityNano": "str",
     "limitedBy": "enum:funding|balance", "quoteId": "str?", "quoteMaxNano": "str?", "quoteShortNano": "str?", "quoteDepositNano": "str?",
-    "quoteReason": "enum:insufficient_capacity|funding_unproven|funding_limit_reached?", "baselineSet": "bool", "ready": "bool",
+    "quoteReason": "enum:insufficient_capacity|deposit_unconfirmed|funding_limit_reached?", "baselineSet": "bool", "ready": "bool",
     "planOpen": "bool", "admissionStopped": "bool", "dispatchStopped": "bool", "collectorEpoch": "int",
     "collectorGeneration": "int", "openConflicts": "int", "openBillAnomalies": "int"}
 out["attemptV3Types"] = {"bindStatus": "enum:adoptable|bound_no_locator|none|rejected", "providerTerminal": "str?"}

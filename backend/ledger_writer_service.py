@@ -346,6 +346,7 @@ COMMANDS = {
     "record_pilot_scope": ((ROLE_API,), True, {**OP, "scope": _obj}, {}, False),
     "freeze_for_baseline": ((ROLE_API,), True, dict(OP), {}, False),
     "cancel_freeze": ((ROLE_API,), True, {**OP, "freeze_id": S}, {}, False),
+    "record_deposit": ((ROLE_API,), True, {**OP, "deposit_nano": N}, {"obs_gen": _int}, False),
     "activation_challenge": ((ROLE_API,), True, {**OP, "purpose": S}, {}, False),
     "record_activation": ((ROLE_API,), True, {**OP, "challenge_id": S, "dashboard_endpoints": _fresh,
                                               "dashboard_ips": _fresh, "dashboard_evidence_sha256": _sha,
@@ -397,7 +398,7 @@ COMMANDS = {
     "open_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
                                         "quote_expires_at": S}, {}, False),
     "prepare_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
-                                           "quote_expires_at": S}, {"funding": _obj, "max_charge_nano": S}, False),
+                                           "quote_expires_at": S}, {"max_charge_nano": S}, False),
     "decline_build": ((ROLE_API, ROLE_SETTLE), False, {"approval_id": S}, {}, False),
     "pending_recovery_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "close_stalled": ((ROLE_SETTLE,), False, {"approval_id": S}, {}, False),
@@ -827,12 +828,12 @@ def _exact(body, keys):
 
 def _approve_preview(ledger, caller, body):
     allowed = {"approval_id", "lane", "project", "cutoff", "shots", "fresh_render", "quote_digest", "endpoint",
-               "quote_expires_at", "viewer"}
+               "quote_expires_at"}
     required = {"approval_id", "lane", "project", "cutoff", "shots"}
     if type(body) is not dict or not required <= set(body) <= allowed:
         raise BadRequest("read")
     checks = {"approval_id": S, "lane": _lane, "project": S, "cutoff": S, "shots": _shots, "fresh_render": _fresh,
-              "quote_digest": _sha, "endpoint": S, "quote_expires_at": S, "viewer": S}
+              "quote_digest": _sha, "endpoint": S, "quote_expires_at": S}
     if not all(checks[k](v) for k, v in body.items()):
         raise BadRequest("read")
     return ledger.approve_preview(caller, **body)
@@ -840,13 +841,17 @@ def _approve_preview(ledger, caller, body):
 
 OWNER_PREVIEW = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
                  "quiet_period_start", "activation_challenge", "record_activation", "resume",
-                 "record_render_policy", "revoke_activation")
+                 "record_render_policy", "revoke_activation", "record_deposit")
 
 
 def _owner_preview(ledger, caller, body):
     """12-22: {command, args}; args are exactly that owner command's own arguments without
     operation_id, validated by the same table as the command itself."""
-    b = _exact(body, {"command", "args"})
+    b = dict(body)
+    viewer = b.pop("viewer", None)                       # the signed-in person; record_deposit needs it
+    b = _exact(b, {"command", "args"})
+    if viewer is not None and not _str(viewer):
+        raise BadRequest("read")
     name, args = b["command"], b["args"]
     if name not in OWNER_PREVIEW or type(args) is not dict:
         raise BadRequest("read")
@@ -857,7 +862,7 @@ def _owner_preview(ledger, caller, body):
         raise BadRequest("read")
     if not all({**required, **optional}[k](v) for k, v in args.items()):
         raise BadRequest("read")
-    return ledger.owner_preview(caller, command=name, args=args)
+    return ledger.owner_preview(caller, command=name, args=args, viewer=viewer)
 
 
 def _keyed(fn, field):

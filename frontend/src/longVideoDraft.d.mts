@@ -19,7 +19,7 @@ export function makePreviewPlan(sharedBrief: string, shots: readonly DraftShot[]
 export function readBoundQuote(value: unknown, projectId: string, plan: DraftPlan, now?: number): BoundQuote
 export function readQuoteReservation(value: unknown, projectId: string, quote: BoundQuote): void
 export type QuoteCancellation = { state: 'not_cancelled' | 'cancellation_requested' | 'cancelled' | 'ledger_finished' | 'ledger_stop_pending'; released_cents: number | null }
-export type LedgerPreview = { confirm: string; cutoff: string; endpoint: string; maxChargeCents: number; newMoneyCents: number | null; shotCount: number; shotSeconds: number }
+export type LedgerPreview = { confirm: string; cutoff: string; endpoint: string; maxChargeCents: number; shotCount: number; shotSeconds: number }
 export function readLedgerPreview(value: unknown, projectId: string, quote: BoundQuote): LedgerPreview
 export function readLedgerApproval(value: unknown, projectId: string, quote: BoundQuote): 'approved' | 'approval_pending_confirmation'
 export function readLedgerCancellation(value: unknown, projectId: string, quoteId: string): QuoteCancellation

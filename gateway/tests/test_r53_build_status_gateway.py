@@ -20,9 +20,9 @@ STATUS = {"quote_id": JOB, "project_id": PROJECT, "as_of": T, "phase": "renderin
 ACCOUNT = {"as_of": T, "evidence": "fresh", "balance_nano": "36000000000", "observed_at": T, "baseline_nano": "20000000000",
            "checkpoint_nano": None, "checkpoint_at": None, "lowest_nano": "11000000000", "posted_nano": "17500000000",
            "posted_since_nano": "17500000000", "billed_nano": "9000000000", "held_nano": "0", "unmatched_nano": "0",
-           "reserve_nano": "2000000000", "new_money": "waiting", "new_money_nano": "25000000000", "capacity_nano": "500000000",
+           "reserve_nano": "2000000000", "unconfirmed_nano": "25000000000", "deposit_ready": False, "capacity_nano": "500000000",
            "limited_by": "funding", "quote_id": JOB, "quote_max_nano": "2000000000", "quote_short_nano": "1500000000",
-           "quote_reason": "funding_unproven", "quote_deposit_nano": None, "baseline_set": True, "ready": True, "plan_open": False,
+           "quote_reason": "deposit_unconfirmed", "quote_deposit_nano": None, "baseline_set": True, "ready": True, "plan_open": False,
            "admission_stopped": False, "dispatch_stopped": False, "collector_epoch": 3, "collector_generation": 41,
            "open_conflicts": 0, "open_bill_anomalies": 0}
 LIST = {"project_id": PROJECT, "as_of": T, "account": ACCOUNT,

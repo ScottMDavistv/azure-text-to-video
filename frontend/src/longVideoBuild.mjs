@@ -101,23 +101,40 @@ export function readBuildStatus(v, projectId, quoteId) {
 // The ledger's own account summary. Every figure is its figure: nothing is worked out here. What is there rounds
 // down; what is taken off rounds up (``cents``).
 const ACCOUNT_NANOS = ['baseline_nano', 'lowest_nano', 'posted_nano', 'posted_since_nano', 'held_nano', 'unmatched_nano',
-  'reserve_nano', 'new_money_nano']
+  'reserve_nano', 'unconfirmed_nano']
 const ACCOUNT_OR_NULL = ['balance_nano', 'checkpoint_nano', 'billed_nano', 'quote_max_nano', 'quote_short_nano', 'quote_deposit_nano']
-const ACCOUNT_BOOLS = ['baseline_set', 'ready', 'plan_open', 'admission_stopped', 'dispatch_stopped']
+const ACCOUNT_BOOLS = ['baseline_set', 'ready', 'deposit_ready', 'plan_open', 'admission_stopped', 'dispatch_stopped']
 const ACCOUNT_INTS = ['collector_epoch', 'collector_generation', 'open_conflicts', 'open_bill_anomalies']
 const ACCOUNT_KEYS = [...ACCOUNT_NANOS, ...ACCOUNT_OR_NULL, ...ACCOUNT_BOOLS, ...ACCOUNT_INTS, 'as_of', 'evidence',
-  'observed_at', 'checkpoint_at', 'new_money', 'capacity_nano', 'limited_by', 'quote_id', 'quote_reason']
-export const SHORT_REASONS = Object.freeze(['insufficient_capacity', 'funding_unproven', 'funding_limit_reached'])
+  'observed_at', 'checkpoint_at', 'capacity_nano', 'limited_by', 'quote_id', 'quote_reason']
+export const SHORT_REASONS = Object.freeze(['insufficient_capacity', 'deposit_unconfirmed', 'funding_limit_reached'])
 const down = x => Number((x => x < 0n && x % 10000000n !== 0n ? x / 10000000n - 1n : x / 10000000n)(BigInt(x)))
+
+/** Dollars as typed, in cents; null when it is not a plain amount of at least $1. */
+export function depositCents(text) {
+  const m = /^\s*\$?\s*(\d{1,5})(?:\.(\d{1,2}))?\s*$/.exec(String(text))
+  const amount = m ? Number(m[1]) * 100 + Number((m[2] ?? '').padEnd(2, '0')) : 0
+  return amount >= 100 ? amount : null
+}
+export const depositNano = amount => amount * 10000000
+/** The ledger's own terms for exactly this deposit, or an error. Shown before the owner confirms. */
+export function readDeposit(values, amount) {
+  if (!keys(values, ['balanceNano', 'billedNano', 'countedNano', 'depositNano', 'epoch', 'evidenceDigest', 'lowestNano', 'obsGen', 'postedNano']) ||
+      !['balanceNano', 'countedNano', 'depositNano'].every(k => nano(values[k])) ||
+      values.depositNano !== String(depositNano(amount)) || !Number.isInteger(values.obsGen) || values.obsGen < 1) {
+    throw new Error('The ledger’s answer did not match this deposit. Nothing was recorded.')
+  }
+  return { depositCents: amount, balanceCents: down(values.balanceNano), countedCents: down(values.countedNano), reading: values.obsGen }
+}
 
 export const LIMITED_BY = Object.freeze({
   funding: 'the money counted so far (your deposits, less finished shots at list price)',
-  balance: 'the lowest balance Fal has shown since the last deposit check' })
+  balance: 'the lowest balance Fal has shown since your last confirmed deposit' })
 /** Which limit is too low for the shown quote, and by how much; '' when it fits. */
 export function shortText(account) {
   const usd = amount => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
   return !account?.quote?.reason ? '' : `It is short by ${usd(account.quote.shortCents)}. The limit is ${LIMITED_BY[account.limitedBy]}.` +
-    (account.quote.depositCents === null ? '' : ` A Fal deposit of ${usd(account.quote.depositCents)} or more makes it fit.`)
+    (account.quote.depositCents === null ? '' : ` Adding ${usd(account.quote.depositCents)} or more at Fal, and confirming it here, makes it fit.`)
 }
 
 export function readAccount(a) {
@@ -125,7 +142,7 @@ export function readAccount(a) {
   if (!keys(a, ACCOUNT_KEYS) || !ACCOUNT_NANOS.every(k => nano(a[k])) || !ACCOUNT_OR_NULL.every(k => nano(a[k], true)) ||
       typeof a.capacity_nano !== 'string' || !/^-?[0-9]{1,24}$/.test(a.capacity_nano) ||
       !ACCOUNT_BOOLS.every(k => typeof a[k] === 'boolean') || !ACCOUNT_INTS.every(k => Number.isInteger(a[k]) && a[k] >= 0) ||
-      !['fresh', 'stale', 'unavailable'].includes(a.evidence) || !['none', 'waiting', 'proven'].includes(a.new_money) ||
+      !['fresh', 'stale', 'unavailable'].includes(a.evidence) ||
       !['funding', 'balance'].includes(a.limited_by) || !time(a.as_of, false) || !time(a.observed_at) || !time(a.checkpoint_at) ||
       (a.balance_nano === null) !== (a.observed_at === null) || (a.balance_nano === null) !== (a.evidence === 'unavailable') ||
       !(a.quote_reason === null || SHORT_REASONS.includes(a.quote_reason)) ||
@@ -137,8 +154,8 @@ export function readAccount(a) {
     baselineCents: down(a.baseline_nano), checkpointCents: left(a.checkpoint_nano), checkpointAt: a.checkpoint_at,
     lowestCents: down(a.lowest_nano), postedCents: cents(a.posted_nano), postedSinceCents: cents(a.posted_since_nano),
     billedCents: a.billed_nano === null ? null : cents(a.billed_nano), heldCents: cents(a.held_nano),
-    unmatchedCents: cents(a.unmatched_nano), reserveCents: cents(a.reserve_nano), newMoney: a.new_money,
-    newMoneyCents: down(a.new_money_nano), capacityCents: down(a.capacity_nano), limitedBy: a.limited_by,
+    unmatchedCents: cents(a.unmatched_nano), reserveCents: cents(a.reserve_nano), unconfirmedCents: down(a.unconfirmed_nano),
+    depositReady: a.deposit_ready, capacityCents: down(a.capacity_nano), limitedBy: a.limited_by,
     planOpen: a.plan_open, admissionStopped: a.admission_stopped, dispatchStopped: a.dispatch_stopped,
     epoch: a.collector_epoch, generation: a.collector_generation, conflicts: a.open_conflicts, anomalies: a.open_bill_anomalies,
     quote: a.quote_id === null ? null : { id: a.quote_id, maxCents: cents(a.quote_max_nano), shortCents: cents(a.quote_short_nano),
@@ -236,7 +253,7 @@ export function createBuildWatch({ list, status, publish, now = () => Date.now()
       }
       emit({ ...got, build, followed, lastRead: now(), problem: '', reading: false })
       const busy = tracked || (build && (OPEN.has(build.phase) || build.settling)) || got.readiness.state === 'waiting' ||
-        (got.account?.quote && got.account.newMoney === 'waiting')
+        (got.account && got.account.unconfirmedCents > 0 && !got.account.depositReady)
       plan(busy ? ACTIVE_WAIT_MS : IDLE_WAIT_MS)
     } catch (cause) {
       if (!current()) return

@@ -204,7 +204,7 @@ class SyntheticStudio:
                      "V50_LONG_VIDEO_EXPORT_MAX_BYTES": "419430400", "AZURE_CLIENT_ID": str(UUID(int=0x9100)),
                      "V50_LONG_VIDEO_MAX_TOTAL_SECONDS": "300", "V50_LONG_VIDEO_MAX_SHOTS": "24",
                      "V50_LONG_VIDEO_MAX_CENTS": "3000", "AZURE_JOBS_TABLE": JOBS, routes.LEDGER_TABLE_ENV: LEDGER,
-                     "R184_LONG_VIDEO_MODE": "1"}.items():
+                     "R184_LONG_VIDEO_MODE": "1", "R184_LEDGER_SETUP": "1"}.items():
             p.setenv(k, v)
         store = api_world.World(self.root, p)
         self.container = store.container
@@ -223,6 +223,7 @@ class SyntheticStudio:
                   lambda ledger_name=None: nullcontext(self.quotes if ledger_name == LEDGER else self.owners))
         p.setattr(routes, "get_jobs_table_client", lambda: self.owners)
         p.setattr(routes, "_r184_deps", lambda: (self.client(ROLE_API), PayloadRows(self.rows, clock=self.clock)))
+        p.setattr(routes, "_setup_client", lambda: self.client(ROLE_API))
         p.setattr(hosted, "open_export_container", lambda target, env=None: nullcontext(self.container))
         import main
         self.main = importlib.reload(main)
@@ -345,6 +346,18 @@ class SyntheticStudio:
         body = {"quote_digest": q["quote_digest"], "confirm": hold["confirm"], "cutoff": hold["cutoff"], **over}
         return (session or self.api).post(self.url(f"quotes/{q['quote_id']}/approve"), json=body,
                                           headers={**OWNER_H, "X-Ledger-Owner-Token": token or self.owner_token()})
+
+    def deposit(self, usd, session=None, headers=None):
+        """5.3.1: what Studio does to confirm a deposit: look, then one owner sign-in. Returns both answers."""
+        url, nano = f"/projects/{PROJECT}/ledger/setup/record-deposit", int(usd * base.USD)
+        on = session or self.api
+        shown = on.post(url + "/preview", json={"args": {"deposit_nano": nano}}, headers=headers or OWNER_H)
+        if shown.status_code != 200:
+            return shown, None
+        args = {"deposit_nano": nano, "obs_gen": shown.json()["values"]["obsGen"]}
+        body = {"args": args, "confirm": shown.json()["confirm"], "attempt": uuid.uuid4().hex}
+        self.sent_deposit = (url, body)
+        return shown, on.post(url, json=body, headers={**(headers or OWNER_H), "X-Ledger-Owner-Token": self.owner_token()})
 
     def status(self, quote_id, session=None, headers=None):
         return (session or self.api).get(self.url(f"quotes/{quote_id}/build"), headers=headers or OWNER_H)

@@ -30,9 +30,9 @@ const LIST = { project_id: PROJECT, as_of: T, readiness: { state: 'waiting', rea
   builds: [{ quote_id: Q, phase: 'rendering', reason: null, approved_at: T, closed_at: null, opened_at: null, max_charge_nano: '3000000000' }] }
 const ACCOUNT = { as_of: T, evidence: 'fresh', balance_nano: '36000000000', observed_at: T, baseline_nano: '20000000000',
   checkpoint_nano: null, checkpoint_at: null, lowest_nano: '11000000000', posted_nano: '17500000000', posted_since_nano: '17500000000',
-  billed_nano: '9000000001', held_nano: '0', unmatched_nano: '0', reserve_nano: '2000000000', new_money: 'waiting',
-  new_money_nano: '25009999999', capacity_nano: '500000000', limited_by: 'funding', quote_id: Q, quote_max_nano: '1500000000',
-  quote_short_nano: '1000000000', quote_deposit_nano: null, quote_reason: 'funding_unproven', baseline_set: true, ready: true, plan_open: false,
+  billed_nano: '9000000001', held_nano: '0', unmatched_nano: '0', reserve_nano: '2000000000', unconfirmed_nano: '25009999999',
+  deposit_ready: false, capacity_nano: '500000000', limited_by: 'funding', quote_id: Q, quote_max_nano: '1500000000',
+  quote_short_nano: '1000000000', quote_deposit_nano: null, quote_reason: 'deposit_unconfirmed', baseline_set: true, ready: true, plan_open: false,
   admission_stopped: false, dispatch_stopped: false, collector_epoch: 3, collector_generation: 41, open_conflicts: 0, open_bill_anomalies: 0 }
 const READY = { ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [] }
 const status = over => b.readBuildStatus({ ...STATUS, ...over }, PROJECT, Q)
@@ -64,11 +64,11 @@ test('every phase, reason and shot word the server can send has plain words here
 
 test('the account summary is read strictly: what there is rounds down, what is taken rounds up', () => {
   const a = b.readAccount(ACCOUNT)
-  assert.deepEqual([a.balanceCents, a.newMoneyCents, a.billedCents, a.capacityCents, a.quote.maxCents, a.quote.shortCents], [3600, 2500, 901, 50, 150, 100])
+  assert.deepEqual([a.balanceCents, a.unconfirmedCents, a.billedCents, a.capacityCents, a.quote.maxCents, a.quote.shortCents], [3600, 2500, 901, 50, 150, 100])
   assert.deepEqual([-1, -10000000, -10000001].map(n => b.readAccount({ ...ACCOUNT, capacity_nano: String(n) }).capacityCents), [-1, -1, -2])
   assert.equal(b.shortText(a), 'It is short by $1.00. The limit is the money counted so far (your deposits, less finished shots at list price).')
   assert.equal(b.shortText(null), '')
-  assert.match(b.shortText(b.readAccount({ ...ACCOUNT, quote_reason: 'funding_limit_reached', quote_deposit_nano: '13500000001' })), /A Fal deposit of \$13\.51 or more makes it fit\.$/)
+  assert.match(b.shortText(b.readAccount({ ...ACCOUNT, quote_reason: 'funding_limit_reached', quote_deposit_nano: '13500000001' })), /Adding \$13\.51 or more at Fal, and confirming it here, makes it fit\.$/)
   assert.equal(b.readBuildList(LIST, PROJECT).account, null)           // an older service
   for (const key of Object.keys(ACCOUNT)) {
     for (const bad of [undefined, ['x'], 'free text', 1.5]) assert.throws(() => b.readAccount({ ...ACCOUNT, [key]: bad }), /verified/, key)
@@ -172,13 +172,13 @@ test('the status reads are GETs with no owner token, and a sign-in that did not 
 const open = []
 afterEach(() => { for (const p of open.splice(0)) p.unmount() })
 
-async function transpile(file) {
+async function transpile(file, own = '') {
   const source = (await readFile(new URL('../src/' + file, import.meta.url), 'utf8'))
     .replace(/const \[(\w+), (\w+)\] = useState(?:<[\s\S]*?>)?\(/g,
-      (_match, slot, setter) => `const [${slot}, ${setter}] = useState(${JSON.stringify(slot)}, `)
+      (_match, slot, setter) => `const [${slot}, ${setter}] = useState(${JSON.stringify(own + slot)}, `)
   return ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 } }).outputText
 }
-const pageJs = await transpile('LongVideoStudio.tsx'), panelJs = await transpile('LongVideoBuilds.tsx'), redoJs = await transpile('LongVideoRedo.tsx'), moneyJs = await transpile('LongVideoMoney.tsx')
+const pageJs = await transpile('LongVideoStudio.tsx'), panelJs = await transpile('LongVideoBuilds.tsx'), redoJs = await transpile('LongVideoRedo.tsx'), moneyJs = await transpile('LongVideoMoney.tsx', 'money.')
 
 function find(node, yes) {
   if (Array.isArray(node)) { for (const c of node) { const got = find(c, yes); if (got) return got } } else if (node && typeof node === 'object') {
@@ -221,7 +221,7 @@ function page({ ledger, stored = null }) {
   const calls = { mint: 0, preview: 0, approve: 0 }
   const quote = { id: Q, digest: 'd'.repeat(64), model_id: 'happywan-720p', duration_s: 10, estimated_cents: 110, currency: 'USD',
     expires: Date.now() + 600000, shots: [{ position: 1, duration_s: 10, estimated_cents: 110 }] }
-  const hold = { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoint: 'x', maxChargeCents: 150, shotCount: 1, shotSeconds: 10, newMoneyCents: null }
+  const hold = { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoint: 'x', maxChargeCents: 150, shotCount: 1, shotSeconds: 10 }
   const props = { projectName: 'Fixture', estimate: async () => assert.fail('no estimate'), onClose() {}, download: async () => new Blob(['v']),
     stop: async () => assert.fail('no stop'), quoteConnection: { fixture: false, approve: async () => assert.fail('old approve'),
       mint: async () => { calls.mint += 1; return quote },
@@ -256,26 +256,55 @@ test('one quote, one maximum, one Build Video; then the server’s status is sho
   assert.equal(p.keep.size, 0)
 })
 
-test('a plan that does not fit says by how much, and fits by itself once the ledger has confirmed the deposit', async () => {
-  let account = ACCOUNT, previews = 0
+const TERMS = { balanceNano: '36000000000', billedNano: '9000000000', countedNano: '36000000000', depositNano: '25000000000',
+  epoch: 3, evidenceDigest: 'e'.repeat(64), lowestNano: '11000000000', obsGen: 41, postedNano: '17500000000' }
+test('a deposit is read strictly: a plain amount in, the ledger’s own terms for exactly that amount out', () => {
+  assert.deepEqual(['25', '$25.00', ' 25.5 ', '1', '0.99', '25.001', '-25', '1e3', '', '1,000', '100000'].map(b.depositCents),
+    [2500, 2500, 2550, 100, null, null, null, null, null, null, null])
+  assert.deepEqual(b.readDeposit(TERMS, 2500), { depositCents: 2500, balanceCents: 3600, countedCents: 3600, reading: 41 })
+  for (const bad of [{ depositNano: '24000000000' }, { countedNano: 36 }, { obsGen: '41' }, { obsGen: 0 }, { extra: 1 }]) {
+    assert.throws(() => b.readDeposit({ ...TERMS, ...bad }, 2500), /did not match this deposit/)
+  }
+})
+
+test('a plan that does not fit says by how much; the owner confirms the deposit once and then builds with one click', async () => {
+  let account = { ...ACCOUNT, deposit_ready: true }, answer = 'mismatch'
+  const sent = [], said = code => { throw Object.assign(new VideoApiError(422, 'x'), { code }) }
   const list = async () => b.readBuildList({ ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [], account }, PROJECT)
-  const p = page({ ledger: { list, status: async () => unconfirmed(), approve: async () => assert.fail('nothing was pressed'),
-    preview: async () => { previews += 1; return { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoint: 'x', maxChargeCents: 150,
-      shotCount: 1, shotSeconds: 10, newMoneyCents: account.new_money === 'proven' ? 2500 : null } } } })
+  const p = page({ ledger: { list, status: async () => unconfirmed(), approve: async () => assert.fail('nothing was pressed'), deposit: {
+    check: async nano => { sent.push(['check', nano]); return answer === 'mismatch' ? said('deposit_mismatch') : { values: TERMS, confirm: 'c'.repeat(64), attempt: 'a'.repeat(32) } },
+    confirm: async (nano, reading, shown) => { sent.push(['confirm', nano, reading, shown.attempt]); return answer === 'lost' ? assert.fail('lost') : answer === 'signin' ? Promise.reject(new OwnerSignInError())
+      : { state: 'committed', result: null } } } } })
   await p.quote(); p.render(); await settle()
   assert.match(p.shown(), /Fal balance\$36\.00/)
   assert.match(p.shown(), /not confirmed yet.*short by \$1\.00/)
-  assert.match(p.shown(), /\$25\.00 of new Fal money was seen/)
+  assert.match(p.shown(), /Fal has \$25\.00 more than the ledger has counted/)
   assert.equal(p.button('Build Video').props.disabled, true)
-  account = { ...ACCOUNT, as_of: '2026-12-28T07:06:00+00:00', new_money: 'proven', capacity_nano: '34000000000' }
-  p.button('Refresh').props.onClick(); await settle()
-  for (let i = 0; i < 4; i += 1) { p.render(); await settle() }        // the ledger still says "not counted": asked once, no loop
-  assert.equal(previews, 2)
-  account = { ...account, as_of: '2026-12-28T07:07:00+00:00', quote_reason: null, quote_short_nano: '0' }
-  p.button('Refresh').props.onClick(); await settle()
-  assert.match(p.shown(), /also counts \$25\.00 of new Fal money/)
+  assert.equal(p.button('Check deposit').props.disabled, true)          // no amount yet
+  const type = value => find(p.render(), n => n.props?.id === 'long-video-deposit' && n.type === 'input').props.onChange({ target: { value } })
+  const press = async name => { p.button(name).props.onClick(); await settle() }
+  type('24'); await press('Check deposit')
+  assert.match(p.shown(), /does not show exactly this deposit/)
+  answer = 'signin'; type('25'); await press('Check deposit')
+  assert.match(p.shown(), /Your deposit\$25\.00.*Counted by the ledger from now on\$36\.00/)
+  await press('Confirm deposit')
+  assert.match(p.shown(), /Sign-in did not finish\. Nothing was recorded/)
+  answer = 'lost'; await press('Confirm deposit')
+  assert.match(p.shown(), /It cannot count twice/)
+  answer = 'ok'
+  account = { ...account, unconfirmed_nano: '0', deposit_ready: false, capacity_nano: '34000000000', quote_reason: null, quote_short_nano: '0' }
+  await press('Confirm deposit'); p.render(); await settle()
+  assert.match(p.shown(), /Your deposit of \$25\.00 is confirmed/)
+  assert.deepEqual(sent.filter(c => c[0] === 'confirm'), Array(3).fill(['confirm', 25000000000, 41, 'a'.repeat(32)]))   // one attempt, whatever is retried
   assert.equal(p.button('Build Video').props.disabled, false)
-  assert.equal(previews, 2)
+  assert.equal(p.calls.approve, 0)
+})
+
+test('without owner steps the page only reports, and offers no confirmation', async () => {
+  const p = page({ ledger: { list: async () => b.readBuildList({ ...READY, account: ACCOUNT }, PROJECT), status: async () => unconfirmed() } })
+  p.render(); await settle()
+  assert.match(p.shown(), /once Fal’s balance has stayed the same for five minutes/)
+  assert.equal(p.button('Check deposit'), undefined)
 })
 
 test('stale and unreadable spending details are said plainly', async () => {
