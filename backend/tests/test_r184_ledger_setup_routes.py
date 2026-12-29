@@ -33,6 +33,8 @@ class FakeClient:
                                               "confirm": CONFIRM})
         if kind == "account":
             return Outcome(COMMITTED, result={"admissionStopped": True, "dispatchStopped": True, "baselineSet": False})
+        if kind == "key_policy":                     # 5.4: the ledger always answers with this document
+            return Outcome(COMMITTED, result={"approvedRender": None, "policyDigest": None, "acceptedAt": None, "format54At": None, "readKeysEndAt": None})
         return Outcome(COMMITTED, result=None)
 
     def command(self, name, args=None, owner_headers=None, **k):
@@ -121,7 +123,7 @@ def test_stop_and_status(api):
     c, fake, _ = api
     assert post(c, BASE + "/stop", {}).json() == {"state": "stopped"}
     st = c.get(BASE, headers={"Authorization": "Bearer x"}).json()
-    assert st["account"]["admissionStopped"] is True and st["freeze"] is None and st["activation"] is None
+    assert st["account"]["admissionStopped"] is True and st["freeze"] is None and st["activation"] is None and st["policy"] is None
 
 
 def test_intake_admits_setup_only_with_its_scope_and_stop_always(monkeypatch, api):
