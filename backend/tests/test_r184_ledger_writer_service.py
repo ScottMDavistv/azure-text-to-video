@@ -1131,7 +1131,7 @@ def test_contract_fixture_matches_the_code():
             assert spec["fields"] == sorted(set(svc.SAFE_FIELDS[k]) | extra), k
     assert c["evidenceSchema"] == {k: {f: t.__name__ for f, t in v.items()} for k, v in L.EVIDENCE_SCHEMA.items()}
     # owner confirmation inputs: the ledger's runtime-enforced registry (B4) equals the contract
-    assert c["ownerConfirm"] == {k: {"values": v["values"]} for k, v in L.OWNER_CONFIRM.items()}
+    assert c["ownerConfirm"] == {k: {s: v[s] for s in ("values", "fundedValues") if s in v} for k, v in L.OWNER_CONFIRM.items()}
     import ast
     import inspect
     owner_calls = set()

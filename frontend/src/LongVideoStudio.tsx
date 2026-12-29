@@ -57,7 +57,7 @@ const LEDGER_REASONS: Record<string, string> = {
   build_unconfirmed: 'An earlier build is still being checked. Nothing was approved.',
   approval_exists: 'An approval record already exists for this quote (it may be approved or stopped). Check its status before doing anything else.',
   insufficient_capacity: 'The Fal balance, less the reserve, cannot cover this plan’s maximum charge. Add money in Fal, then get a fresh quote about ten minutes later. Nothing was approved.',
-  funding_unproven: 'New Fal money was found, but it is not confirmed yet. The balance must stay the same for five minutes, with every charge matched. Get a fresh quote in about ten minutes. Nothing was approved.',
+  funding_unproven: 'New Fal money was found, but it is not confirmed yet. The balance must stay the same for five minutes, with every charge matched. This page then counts it by itself. If the quote expires first, get a fresh one. Nothing was approved.',
   funding_changed: 'The Fal balance or charges changed after the maximum was shown. Get a fresh quote. Nothing was approved.',
   funding_limit_reached: 'Fal still has money, but the spending limit from the last deposit is used up: finished shots count at full list price, not at Fal’s discounted charge. It rises again with your next Fal deposit. Nothing was approved.',
   admission_stopped: 'The ledger is not accepting new approvals right now. Nothing was approved.',
