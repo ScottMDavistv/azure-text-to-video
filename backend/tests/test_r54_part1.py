@@ -272,7 +272,18 @@ def test_only_the_picture_reader_uses_pillow_and_never_its_calculator():
     from pathlib import Path
     users = {p.name: p.read_text() for p in Path(ri.__file__).parent.glob("*.py") if re.search(r"^\s*(from|import) PIL", p.read_text(), re.M)}
     assert set(users) == {"reference_images.py"} and "ImageMath" not in users["reference_images.py"]
-    assert users["reference_images.py"].count("Image.open(") == 1 and "formats=" in users["reference_images.py"]
+    assert users["reference_images.py"].count("Image.open(") == 1 and 'formats=("PNG", "JPEG", "WEBP")' in users["reference_images.py"]
+    root = Path(ri.__file__).parent
+    assert not [p.name for p in root.glob("*.py") if "ImageMath" in p.read_text()]
+    code = ("import io, sys; sys.modules['PIL.ImageMath'] = None\n"                 # any import of it now fails
+            "from PIL import Image; import reference_images as r\n"
+            "for kind in ('PNG', 'JPEG', 'WEBP'):\n"
+            "    for mode in ('RGB', 'RGBA', 'P', 'L'):\n"
+            "        if kind == 'JPEG' and mode in ('RGBA', 'P'): continue\n"
+            "        b = io.BytesIO(); Image.new(mode, (300, 200)).save(b, kind); assert r.clean(b.getvalue())[1:] == (300, 200)\n"
+            "print('ok')")
+    done = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True)
+    assert done.stdout.strip() == "ok", done.stderr[-400:]
 
 
 # ------------------------------------------------------------------ the address Fal reads
