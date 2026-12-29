@@ -1,6 +1,6 @@
 # Release 5.4: design (revision 3)
 
-Revision 3 answers the reviews of `c0ebc42` and `2ef909a` (section 13). It will be rebased on `main` once the 5.3 release notes are merged.
+Revision 3 answers the reviews of `c0ebc42` and `2ef909a` (section 13). It is based on `main` with the 5.3 release notes merged.
 
 Base: `main` at `0c7b8165fcd9ef45cfef56c7a36d72db12d7faa1` (v5.3.1). Design only: no code, no Azure change, no render and no spend is part of this document.
 
