@@ -110,7 +110,8 @@ BUILD_PHASES = frozenset({"not_approved", "prepared", "unconfirmed", "rendering"
 BUILD_REASONS = frozenset({
     "joining_video", "publish_failed", "shot_failed", "price_changed", "send_lost", "clip_unavailable", "cutoff_passed",
     "needs_review", "saving_clip", "provider_rendering", "waiting_for_billing", "send_unconfirmed", "sending",
-    "stopped_by_administrator", "activation_expired", "waiting_for_ledger_data", "waiting_to_send"})
+    "stopped_by_administrator", "activation_expired", "waiting_for_ledger_data", "waiting_to_send", "fal_refused",
+    "waiting_for_funds"})
 SHOT_STATES = frozenset({"saved", "rendered", "never_received", "failed", "not_sent", "price_changed", "rendering",
                          "unconfirmed", "sending", "waiting"})
 READY_REASONS = frozenset({"ledger_not_set_up", "stopped_by_administrator", "activation_missing", "activation_expired",
@@ -160,17 +161,13 @@ def _build_status(doc, project, quote):
     return doc
 
 
-ACCOUNT_NANOS = ("baseline_nano", "lowest_nano", "posted_nano", "posted_since_nano", "held_nano", "unmatched_nano",
-                 "reserve_nano", "unconfirmed_nano")
-ACCOUNT_NANOS_OR_NULL = ("balance_nano", "checkpoint_nano", "billed_nano", "quote_max_nano", "quote_short_nano",
-                         "quote_deposit_nano")
-ACCOUNT_BOOLS = ("baseline_set", "ready", "deposit_ready", "plan_open", "admission_stopped", "dispatch_stopped")
+ACCOUNT_NANOS = ("counted_nano", "held_nano", "unmatched_nano", "recent_nano", "reserve_nano", "baseline_nano", "lowest_nano",
+                 "posted_nano")
+ACCOUNT_NANOS_OR_NULL = ("balance_nano", "billed_nano", "quote_max_nano", "quote_short_nano")
+ACCOUNT_BOOLS = ("baseline_set", "ready", "plan_open", "admission_stopped", "dispatch_stopped")
 ACCOUNT_INTS = ("collector_epoch", "collector_generation", "open_conflicts", "open_bill_anomalies")
-ACCOUNT_ENUMS = {"evidence": ("fresh", "stale", "unavailable"),
-                 "limited_by": ("funding", "balance"),
-                 "quote_reason": (None, "insufficient_capacity", "deposit_unconfirmed", "funding_limit_reached")}
-ACCOUNT_KEYS = frozenset(ACCOUNT_NANOS + ACCOUNT_NANOS_OR_NULL + ACCOUNT_BOOLS + ACCOUNT_INTS + tuple(ACCOUNT_ENUMS)
-                         + ("as_of", "observed_at", "checkpoint_at", "capacity_nano", "quote_id"))
+ACCOUNT_KEYS = frozenset(ACCOUNT_NANOS + ACCOUNT_NANOS_OR_NULL + ACCOUNT_BOOLS + ACCOUNT_INTS
+                         + ("as_of", "observed_at", "evidence", "capacity_nano", "quote_id"))
 
 
 def _account_ok(a):
@@ -181,12 +178,11 @@ def _account_ok(a):
         and type(a["capacity_nano"]) is str and re.fullmatch(r"-?[0-9]{1,24}", a["capacity_nano"]) is not None
         and all(type(a[k]) is bool for k in ACCOUNT_BOOLS)
         and all(type(a[k]) is int and 0 <= a[k] < 2**53 for k in ACCOUNT_INTS)
-        and all(a[k] in words and type(a[k]) in (str, type(None)) for k, words in ACCOUNT_ENUMS.items())
-        and _is_time(a["as_of"], none=False) and _is_time(a["observed_at"]) and _is_time(a["checkpoint_at"])
+        and type(a["evidence"]) is str and a["evidence"] in ("fresh", "stale", "unavailable")
+        and _is_time(a["as_of"], none=False) and _is_time(a["observed_at"])
         and (a["balance_nano"] is None) == (a["observed_at"] is None) == (a["evidence"] == "unavailable")
         and (a["quote_id"] is None or (type(a["quote_id"]) is str and re.fullmatch(routes.UUID_RE, a["quote_id"]) is not None))
-        and (a["quote_id"] is None) == (a["quote_max_nano"] is None) == (a["quote_short_nano"] is None)
-        and (a["quote_deposit_nano"] is None or a["quote_reason"] is not None))
+        and (a["quote_id"] is None) == (a["quote_max_nano"] is None) == (a["quote_short_nano"] is None))
 
 
 def _build_list(doc, project):
@@ -261,8 +257,7 @@ LEDGER_MUTATIONS = (
 # (and the ledger flag). The step name rides in Mutation.job. The writer still needs the owner's
 # Ledger.Owner token (relayed on lv-setup only) and the preview's confirm hash.
 SETUP_STEPS = ("record-cutover", "record-pilot-scope", "freeze-for-baseline", "cancel-freeze", "quiet-period-start",
-               "activation-challenge", "record-activation", "resume", "revoke-activation", "record-render-policy",
-               "record-deposit")                        # 5.3.1: money added at Fal, confirmed once by the owner
+               "activation-challenge", "record-activation", "resume", "revoke-activation", "record-render-policy")
 _STEP = "(?P<job>" + "|".join(SETUP_STEPS) + ")"
 SETUP_MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/stop\Z"), "lv-setup-stop", 200),
@@ -290,8 +285,7 @@ LV_REASON_CODES = frozenset({
     # capacity ledger (writer) refusals reachable from preview, approve and cancel
     "account_missing", "price_unavailable", "price_invalid", "shape_not_allowed", "lane_disabled", "lane_fenced", "lane_busy",
     "cutoff_passed", "quote_expired", "invalid_request", "confirm_mismatch", "approval_exists", "approval_missing",
-    "admission_stopped", "build_unconfirmed", "build_not_prepared", "insufficient_capacity",
-    "deposit_unconfirmed", "funding_limit_reached", "deposit_unproven", "deposit_mismatch", "deposit_too_small", "owner_required", "owner_token_stale", "owner_token_used",
+    "admission_stopped", "build_unconfirmed", "build_not_prepared", "insufficient_capacity", "owner_required", "owner_token_stale", "owner_token_used",
     "freeze_active", "stopped", "shot_prompt_exceeds_profile", "ledger_confirmation_invalid",
     # API quote and plan refusals
     "redo_invalid", "redo_base_unavailable", "film_invalid",

@@ -8,7 +8,6 @@ PURPOSE = {
     "record_pilot_scope": "Owner. Records the pilot scope: fresh team, app-only coverage, exactly three read keys, the approved render policy (§10.0).",
     "freeze_for_baseline": "Owner. Latches both stops and opens a freeze; observations then accumulate (§10.1).",
     "cancel_freeze": "Owner. Abandons the open freeze.",
-    "record_deposit": "Owner. 5.3.1: confirms one deposit made at Fal, once. Refused unless Fal's settled balance equals what the ledger can explain plus exactly that deposit, with nothing open and every bill read. The money limit then restarts at that balance; the baseline, the posted total, the bills, the reserve and both stops stay as they are.",
     "activation_challenge": "Owner. Opens a 15-minute challenge (`activate`, `reverify` or `replace`) for the two attestations (§10.3).",
     "record_activation": "Owner. Activates the render key from both attestations, fresh reconciliation evidence, and the owner-confirmed dashboard model limits, IP allowlist and screenshot sha256 (rev 5 split check).",
     "record_render_policy": "Owner. Replaces the approved render policy (endpoints and submit permissions only) while idle, stopped and without an active activation.",
@@ -67,9 +66,10 @@ for kind in sorted(READ_PURPOSE):
               f"- Nullable: {'yes' if kind in d['nullableReads'] else 'no'}.", ""]
 lines += ["### read `account`, view `summary`", "",
           "Api only (rev 9). Body `{\"view\": \"summary\", \"project\": <id>, \"viewer\": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier "
-          "exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity and "
-          "reason functions as `approve`. Writes nothing. `postedNano` is what the ledger booked (finished "
-          "shots at their full maximum); `billedNano` is what Fal's matched bills say. `capacityNano` can be negative. "
+          "exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity function "
+          "as `approve`: `countedNano` (the lower of Fal's last two balance readings) less `heldNano`, `unmatchedNano`, "
+          "`recentNano` and `reserveNano`. Writes nothing. `baselineNano`, `lowestNano`, `postedNano` (finished shots at "
+          "their full maximum) and `billedNano` are history and limit nothing. `capacityNano` can be negative. "
           "`quote*` describe the registered quote of that project only.", "",
           f"- Fields: `{json.dumps(d['accountSummary'])}`.", ""]
 text = open("LEDGER_WRITER_PROTOCOL.md").read()

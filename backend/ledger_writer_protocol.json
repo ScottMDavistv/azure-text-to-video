@@ -7,30 +7,24 @@
   "baselineSet": "bool",
   "billedNano": "str?",
   "capacityNano": "str",
-  "checkpointAt": "iso?",
-  "checkpointNano": "str?",
   "collectorEpoch": "int",
   "collectorGeneration": "int",
-  "depositReady": "bool",
+  "countedNano": "str",
   "dispatchStopped": "bool",
   "evidence": "enum:fresh|stale|unavailable",
   "heldNano": "str",
-  "limitedBy": "enum:funding|balance",
   "lowestNano": "str",
   "observedAt": "iso?",
   "openBillAnomalies": "int",
   "openConflicts": "int",
   "planOpen": "bool",
   "postedNano": "str",
-  "postedSinceNano": "str",
-  "quoteDepositNano": "str?",
   "quoteId": "str?",
   "quoteMaxNano": "str?",
-  "quoteReason": "enum:insufficient_capacity|deposit_unconfirmed|funding_limit_reached?",
   "quoteShortNano": "str?",
   "ready": "bool",
+  "recentNano": "str",
   "reserveNano": "str",
-  "unconfirmedNano": "str",
   "unmatchedNano": "str"
  },
  "archivePath": "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4",
@@ -476,20 +470,6 @@
     "Ledger.Api"
    ]
   },
-  "record_deposit": {
-   "executionId": false,
-   "optional": {
-    "obs_gen": "int"
-   },
-   "owner": true,
-   "required": {
-    "deposit_nano": "nano",
-    "operation_id": "str"
-   },
-   "roles": [
-    "Ledger.Api"
-   ]
-  },
   "record_final": {
    "executionId": false,
    "optional": {},
@@ -561,7 +541,9 @@
   },
   "record_unknown": {
    "executionId": true,
-   "optional": {},
+   "optional": {
+    "fal_status": "int"
+   },
    "owner": false,
    "required": {
     "attempt_key": "str"
@@ -855,7 +837,6 @@
   "pause_admission",
   "quiet_period_start",
   "record_cutover",
-  "record_deposit",
   "record_provider_terminal",
   "record_send_result",
   "record_unknown",
@@ -933,19 +914,6 @@
     "complete",
     "inventory",
     "legacyExposureNano"
-   ]
-  },
-  "recordDeposit": {
-   "values": [
-    "balanceNano",
-    "billedNano",
-    "countedNano",
-    "depositNano",
-    "epoch",
-    "evidenceDigest",
-    "lowestNano",
-    "obsGen",
-    "postedNano"
    ]
   },
   "recordPilotScope": {
@@ -1259,7 +1227,7 @@
   },
   "owner_preview": {
    "attested": "object",
-   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation|record_deposit",
+   "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation",
    "confirm": "sha256",
    "objects": "list[str]",
    "values": "object"
@@ -1685,10 +1653,6 @@
    "cutover_changed",
    "cutover_missing",
    "cutover_recorded",
-   "deposit_mismatch",
-   "deposit_too_small",
-   "deposit_unconfirmed",
-   "deposit_unproven",
    "epoch_stale",
    "evidence_batch_size",
    "evidence_changed",
@@ -1703,7 +1667,6 @@
    "freeze_broken",
    "freeze_missing",
    "freeze_stale",
-   "funding_limit_reached",
    "funding_mismatch",
    "insufficient_capacity",
    "invalid_amount",

@@ -71,8 +71,6 @@ COMMANDS = {
     "revoke-activation": ("revoke_activation", {"activation_id": lambda v: type(v) is str and bool(ID.fullmatch(v))},
                           {"activation_id"}),
     "record-render-policy": ("record_render_policy", {"approved_render": lambda v: type(v) is dict}, {"approved_render"}),
-    # 5.3.1: money added at Fal, confirmed once. ``obs_gen``: the balance reading the preview showed.
-    "record-deposit": ("record_deposit", {"deposit_nano": _nat, "obs_gen": _nat}, {"deposit_nano"}),
     "resume": ("resume", {"challenge_id": lambda v: type(v) is str and bool(ID.fullmatch(v))}, {"challenge_id"}),
 }
 # Only these result fields reach Studio (an activation challenge's nonce is for the attesters only).
@@ -96,11 +94,9 @@ def _held(outcome):
     raise StudioHeld("ledger_unavailable")
 
 
-def preview(client, name, args, viewer=None):
-    """``viewer``: the signed-in person the API verified; only an owner of the ledger is shown a deposit's terms."""
+def preview(client, name, args):
     command, args = checked(name, args)
-    got = client.read("owner_preview", {"command": command, "args": args,
-                                        **({"viewer": viewer} if command == "record_deposit" and viewer else {})})
+    got = client.read("owner_preview", {"command": command, "args": args})
     if got.kind != COMMITTED:
         _held(got)
     r = got.result

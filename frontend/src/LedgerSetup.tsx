@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { LedgerSetupStatus, LedgerSetupStep as OwnerStep, SetupPreview, SetupResult } from './secureJourney.mjs'
+import type { LedgerSetupStatus, LedgerSetupStep, SetupPreview, SetupResult } from './secureJourney.mjs'
 import { VideoApiError } from './secureJourney.mjs'
 import { checkProgress, confirmResume, previewResume, runCheck } from './ledgerResume.mjs'
 
@@ -7,12 +7,10 @@ import { checkProgress, confirmResume, previewResume, runCheck } from './ledgerR
 // then confirmed once with a fresh Microsoft owner sign-in; the writer checks that the confirmation
 // matches what was shown. Nothing here renders, spends or sends to Fal.
 
-// A deposit is confirmed on the long-video page, next to the money it adds to.
-type LedgerSetupStep = Exclude<OwnerStep, 'record-deposit'>
 type Api = {
   status: (signal: AbortSignal) => Promise<LedgerSetupStatus>
-  preview: (step: OwnerStep, args: Record<string, unknown>, signal: AbortSignal) => Promise<SetupPreview>
-  run: (step: OwnerStep, args: Record<string, unknown>, preview: SetupPreview, signal: AbortSignal) => Promise<SetupResult>
+  preview: (step: LedgerSetupStep, args: Record<string, unknown>, signal: AbortSignal) => Promise<SetupPreview>
+  run: (step: LedgerSetupStep, args: Record<string, unknown>, preview: SetupPreview, signal: AbortSignal) => Promise<SetupResult>
   stop: (signal: AbortSignal) => Promise<'stopped' | 'stop_pending_confirmation'>
 }
 

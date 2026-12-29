@@ -826,11 +826,6 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
           redo: (baseId, film, body, signal) => api.longVideoRedo(projectId, baseId, film, body, signal),
           list: signal => api.longVideoBuilds(projectId, signal),
           status: (quoteId, signal) => api.longVideoBuild(projectId, quoteId, signal),
-          deposit: r184Setup ? {
-            check: (nano, signal) => api.ledgerSetupPreview(projectId, 'record-deposit', { deposit_nano: nano }, signal),
-            confirm: (nano, reading, shown, signal) => api.ledgerSetupRun(projectId, 'record-deposit',
-              { deposit_nano: nano, obs_gen: reading }, shown, signal),
-          } : undefined,
         } : undefined,
       } : undefined}
       stop={(quoteId, signal) => api.longVideoCancel(projectId, quoteId, signal)}

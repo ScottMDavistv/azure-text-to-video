@@ -84,11 +84,11 @@ class Demo:
             with self.lock:
                 self.studio.balance_nano += 25 * 10**9
                 self.studio.minutes(1)
-                self.fast = 6
+                self.fast = 2
             return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
-        if path.startswith("/projects/") and "/long-video/" not in path and "/ledger/setup/" not in path:   # the rest of Studio, empty
+        if path.startswith("/projects/") and "/long-video/" not in path:          # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
             if path == "/projects/studio-projects":
@@ -117,7 +117,7 @@ class Demo:
             doc = (gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
                    else gateway._build_list(doc, self.syn.PROJECT))
         else:
-            spec = gateway._mutation(method, path, long_video=True, ledger=True, setup=True)
+            spec = gateway._mutation(method, path, long_video=True, ledger=True)
             sent = json.loads(body) if body else None
             if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):
                 raise Refused("the production gateway would not relay this")

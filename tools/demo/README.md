@@ -14,7 +14,7 @@ It needs the backend's Python packages (`backend/requirements*.txt`), `/usr/bin/
 
 While a build is being made, time runs fast: one real second is about one minute. Otherwise it runs normally, so a quote lasts its usual ten minutes.
 
-To try a used-up balance and a deposit, start it with `--balance 5`, build three shots, then send `POST /projects/demo-deposit` ($25 of synthetic money) and confirm the deposit in the page. `frontend/e2e/r53-funding.browser.py` does exactly that.
+To try a used-up balance and a deposit, start it with `--balance 5`, build three shots, then send `POST /projects/demo-deposit` ($25 of synthetic money). It counts by itself after two readings. `frontend/e2e/r53-funding.browser.py` does exactly that.
 
 When a video is ready, **Redo some shots** makes only the shots you choose again and reuses the rest.
 

@@ -3,11 +3,11 @@ import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, past
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
   stopNotice, approveRefusal, type FilmPlace, type RedoRequest, type LedgerPreview, type QuoteCancellation } from './longVideoDraft.mjs'
 import { OwnerSignInError, VideoApiError } from './secureJourney.mjs'
-import { createBuildWatch, forgetBuild, readinessText, readWhenReady, rememberBuild, rememberedBuild, SHORT_REASONS, shortText, undecided,
+import { createBuildWatch, forgetBuild, readinessText, readWhenReady, rememberBuild, rememberedBuild, shortText, undecided,
   type Build, type BuildList, type BuildView, type BuildWatch } from './longVideoBuild.mjs'
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { LongVideoRedo } from './LongVideoRedo'
-import { LongVideoMoney, type DepositApi } from './LongVideoMoney'
+import { LongVideoMoney } from './LongVideoMoney'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
@@ -56,9 +56,7 @@ const LEDGER_REASONS: Record<string, string> = {
   build_not_prepared: 'This quote is no longer the one waiting to be built. Request a fresh quote. Nothing was approved.',
   build_unconfirmed: 'An earlier build is still being checked. Nothing was approved.',
   approval_exists: 'An approval record already exists for this quote (it may be approved or stopped). Check its status before doing anything else.',
-  insufficient_capacity: 'The Fal balance, less the reserve, cannot cover this plan’s maximum charge. Add money at Fal and confirm the deposit under “Money available”. Nothing was approved.',
-  deposit_unconfirmed: 'Fal has money that you have not confirmed yet. Confirm the deposit under “Money available”; this plan then fits. Nothing was approved.',
-  funding_limit_reached: 'Fal still has money, but the spending limit is used up: finished shots count at full list price, not at Fal’s discounted charge. Your next confirmed deposit resets this to Fal’s real balance. Nothing was approved.',
+  insufficient_capacity: 'The money at Fal, less what is held and the reserve, does not cover this plan’s maximum charge. If you add money at Fal, it counts by itself within a few minutes. Nothing was approved.',
   admission_stopped: 'The ledger is not accepting new approvals right now. Nothing was approved.',
   freeze_active: 'The ledger is frozen for a balance check. Nothing was approved; try again later.',
   owner_required: 'Owner sign-in for the ledger was not accepted. Nothing was approved.',
@@ -106,8 +104,6 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       redo: (baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal: AbortSignal) => Promise<BoundQuote>
       list: (signal: AbortSignal) => Promise<BuildList>
       status: (quoteId: string, signal: AbortSignal) => Promise<Build>
-      // Release 5.3.1: money added at Fal, confirmed once with owner sign-in. Absent when owner steps are off.
-      deposit?: DepositApi
     }
   }
   // Release 5.2.1: the owner's stop, offered whatever the quote flags are.
@@ -431,7 +427,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         setLedgerHold(null)
         setPreview(null)                                      // that quote is closed for good
         setQuote(null)
-        const detail = SHORT_REASONS.includes(code ?? '') && buildView?.account?.quote?.id === quote.id ? shortText(buildView.account) : ''
+        const detail = code === 'insufficient_capacity' && buildView?.account?.quote?.id === quote.id ? shortText(buildView.account) : ''
         const why = (ledgerProblem(cause, 'The build was not approved. Nothing was held or charged.') + ' ' + detail).trim()
         setNotice(why.includes('fresh quote') ? why : why + ' Get a fresh quote to try again.')
       }
@@ -551,7 +547,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   const readiness = buildView?.readiness ?? null
   const holding = quote && ledgerHold?.quote === quote.id ? ledgerHold.preview : null
   const account = buildView?.account ?? null
-  const short = holding && account?.quote?.id === quote?.id ? account?.quote?.reason ?? null : null
+  const short = holding && account?.quote?.id === quote?.id ? !!account?.quote?.shortCents : false
   function prepareAnother() {
     setRedo(null)
     invalidate()
@@ -642,10 +638,10 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {holding && <div className="long-video-ledger" aria-label="Build approval">
           <h4>Most this video can cost: {usd(holding.maxChargeCents)}</h4>
           <p>{holding.shotCount} {quote?.film ? 'new ' : ''}{holding.shotCount === 1 ? 'shot' : 'shots'} · {holding.shotSeconds} seconds. This amount is held while the video is built. You pay what Fal charges, up to this maximum. Today’s price is not guaranteed; if it rises above the maximum, the build stops.</p>
-          {short && account && approval === 'idle' && <p role="status">{LEDGER_REASONS[short]} {shortText(account)}</p>}
+          {short && account && approval === 'idle' && <p role="status">{LEDGER_REASONS.insufficient_capacity} {shortText(account)}</p>}
           {readiness && readiness.state !== 'ready' && approval === 'idle' && <p role="status">{readinessText(readiness)}</p>}
           {(approval === 'idle' || approval === 'busy') && <button type="button" className="primary" onClick={buildVideo}
-            disabled={approval === 'busy' || busy || (readiness !== null && readiness.state !== 'ready') || short !== null}>
+            disabled={approval === 'busy' || busy || (readiness !== null && readiness.state !== 'ready') || short}>
             {approval === 'busy' ? 'Starting…' : 'Build Video'}</button>}
         </div>}
         {!ledgerMode && quote && approval === 'reserved' && stop &&
@@ -657,8 +653,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       </section> : null}
       {ledgerMode && approval === 'reserved' &&
         <button type="button" className="secondary" onClick={prepareAnother}>Prepare another video</button>}
-      {ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead}
-        deposit={quoteConnection?.ledger?.deposit} onConfirmed={() => buildWatch.current?.refresh()} />}
+      {ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead} />}
       {ledgerMode && buildView && <LongVideoBuilds view={buildView} own={quote?.id ?? null} playBusy={downloadBusy}
         onRefresh={() => buildWatch.current?.refresh()} onChoose={id => buildWatch.current?.choose(id)}
         onStop={stop ? id => { setStopId(id); setStopArmed(false); armedQuote.current = '' } : undefined}

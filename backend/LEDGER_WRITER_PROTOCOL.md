@@ -475,14 +475,6 @@ Adopter (`Ledger.AdoptLong`), its only write. Records the write-once archive rec
 - Arguments: `bind_id`: sha256, `blob_etag`: str, `blob_key`: str, `sha256`: sha256, `size_bytes`: int.
 - Result: `{"archived": "true"}`.
 
-### `record_deposit`
-
-Owner. 5.3.1: confirms one deposit made at Fal, once. Refused unless Fal's settled balance equals what the ledger can explain plus exactly that deposit, with nothing open and every bill read. The money limit then restarts at that balance; the baseline, the posted total, the bills, the reserve and both stops stay as they are.
-
-- Roles: Ledger.Api. Owner: yes.
-- Arguments: `deposit_nano`: nano, `operation_id`: str, `obs_gen`?: int.
-- Result: `null`.
-
 ### `record_final`
 
 Adopter. 5.3: records the write-once receipt of a complete plan's finished video at its one allowed path. Moves no money.
@@ -648,7 +640,7 @@ An owner command's receipt by operation ID (read-back after an unknown outcome).
 Api. For one owner setup command and its own arguments (without operation_id): exactly what the command will ask the owner to confirm, built by the same code the command uses. Commits nothing.
 
 - Roles: Ledger.Api.
-- Fields: `{"attested": "object", "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation|record_deposit", "confirm": "sha256", "objects": "list[str]", "values": "object"}`.
+- Fields: `{"attested": "object", "command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|quiet_period_start|activation_challenge|record_activation|resume|record_render_policy|revoke_activation", "confirm": "sha256", "objects": "list[str]", "values": "object"}`.
 - Nullable: no.
 
 ### read `pending_finals`
@@ -669,6 +661,6 @@ Api. For one owner setup command and its own arguments (without operation_id): e
 
 ### read `account`, view `summary`
 
-Api only (rev 9). Body `{"view": "summary", "project": <id>, "viewer": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity and reason functions as `approve`. Writes nothing. `postedNano` is what the ledger booked (finished shots at their full maximum); `billedNano` is what Fal's matched bills say. `capacityNano` can be negative. `quote*` describe the registered quote of that project only.
+Api only (rev 9). Body `{"view": "summary", "project": <id>, "viewer": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity function as `approve`: `countedNano` (the lower of Fal's last two balance readings) less `heldNano`, `unmatchedNano`, `recentNano` and `reserveNano`. Writes nothing. `baselineNano`, `lowestNano`, `postedNano` (finished shots at their full maximum) and `billedNano` are history and limit nothing. `capacityNano` can be negative. `quote*` describe the registered quote of that project only.
 
-- Fields: `{"admissionStopped": "bool", "asOf": "iso", "balanceNano": "str?", "baselineNano": "str", "baselineSet": "bool", "billedNano": "str?", "capacityNano": "str", "checkpointAt": "iso?", "checkpointNano": "str?", "collectorEpoch": "int", "collectorGeneration": "int", "depositReady": "bool", "dispatchStopped": "bool", "evidence": "enum:fresh|stale|unavailable", "heldNano": "str", "limitedBy": "enum:funding|balance", "lowestNano": "str", "observedAt": "iso?", "openBillAnomalies": "int", "openConflicts": "int", "planOpen": "bool", "postedNano": "str", "postedSinceNano": "str", "quoteDepositNano": "str?", "quoteId": "str?", "quoteMaxNano": "str?", "quoteReason": "enum:insufficient_capacity|deposit_unconfirmed|funding_limit_reached?", "quoteShortNano": "str?", "ready": "bool", "reserveNano": "str", "unconfirmedNano": "str", "unmatchedNano": "str"}`.
+- Fields: `{"admissionStopped": "bool", "asOf": "iso", "balanceNano": "str?", "baselineNano": "str", "baselineSet": "bool", "billedNano": "str?", "capacityNano": "str", "collectorEpoch": "int", "collectorGeneration": "int", "countedNano": "str", "dispatchStopped": "bool", "evidence": "enum:fresh|stale|unavailable", "heldNano": "str", "lowestNano": "str", "observedAt": "iso?", "openBillAnomalies": "int", "openConflicts": "int", "planOpen": "bool", "postedNano": "str", "quoteId": "str?", "quoteMaxNano": "str?", "quoteShortNano": "str?", "ready": "bool", "recentNano": "str", "reserveNano": "str", "unmatchedNano": "str"}`.

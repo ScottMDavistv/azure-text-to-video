@@ -187,7 +187,7 @@ const OWNER_TOKEN = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
 // R184 P11 (12-22): the owner's ledger setup steps (URL names) and the only result fields Studio keeps.
 export const LEDGER_SETUP_STEPS = Object.freeze(['record-cutover', 'record-pilot-scope', 'freeze-for-baseline',
   'cancel-freeze', 'quiet-period-start', 'activation-challenge', 'record-activation', 'resume',
-  'revoke-activation', 'record-render-policy', 'record-deposit'])
+  'revoke-activation', 'record-render-policy'])
 const SETUP_RESULT_FIELDS = ['scopeKey', 'freezeId', 'challengeId', 'expiresAt', 'activationId', 'policyDigest']
 const HEX64 = /^[0-9a-f]{64}$/
 

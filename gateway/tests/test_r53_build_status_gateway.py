@@ -17,14 +17,12 @@ STATUS = {"quote_id": JOB, "project_id": PROJECT, "as_of": T, "phase": "renderin
           "shots": [{"position": 1, "duration_s": 10, "state": "saved", "charged_nano": "1500000000", "held_nano": "0"},
                     {"position": 2, "duration_s": 10, "state": "rendering", "charged_nano": "0",
                      "held_nano": "1500000000"}]}
-ACCOUNT = {"as_of": T, "evidence": "fresh", "balance_nano": "36000000000", "observed_at": T, "baseline_nano": "20000000000",
-           "checkpoint_nano": None, "checkpoint_at": None, "lowest_nano": "11000000000", "posted_nano": "17500000000",
-           "posted_since_nano": "17500000000", "billed_nano": "9000000000", "held_nano": "0", "unmatched_nano": "0",
-           "reserve_nano": "2000000000", "unconfirmed_nano": "25000000000", "deposit_ready": False, "capacity_nano": "500000000",
-           "limited_by": "funding", "quote_id": JOB, "quote_max_nano": "2000000000", "quote_short_nano": "1500000000",
-           "quote_reason": "deposit_unconfirmed", "quote_deposit_nano": None, "baseline_set": True, "ready": True, "plan_open": False,
-           "admission_stopped": False, "dispatch_stopped": False, "collector_epoch": 3, "collector_generation": 41,
-           "open_conflicts": 0, "open_bill_anomalies": 0}
+ACCOUNT = {"as_of": T, "evidence": "fresh", "balance_nano": "36000000000", "observed_at": T, "counted_nano": "36000000000",
+           "held_nano": "0", "unmatched_nano": "0", "recent_nano": "1000000000", "reserve_nano": "2000000000",
+           "capacity_nano": "33000000000", "quote_id": JOB, "quote_max_nano": "2000000000", "quote_short_nano": "0",
+           "baseline_nano": "20000000000", "lowest_nano": "11000000000", "posted_nano": "17500000000", "billed_nano": "9000000000",
+           "baseline_set": True, "ready": True, "plan_open": False, "admission_stopped": False, "dispatch_stopped": False,
+           "collector_epoch": 3, "collector_generation": 41, "open_conflicts": 0, "open_bill_anomalies": 0}
 LIST = {"project_id": PROJECT, "as_of": T, "account": ACCOUNT,
         "readiness": {"state": "waiting", "reasons": ["another_build_open"], "available_nano": "-5"},
         "builds": [{"quote_id": JOB, "phase": "rendering", "reason": None, "approved_at": T, "closed_at": None,
@@ -101,7 +99,7 @@ def test_every_account_field_is_required_and_typed(key):
 
 
 @pytest.mark.parametrize("over", [{"token": "x"}, {"balance_nano": None}, {"evidence": "unavailable"}, {"quote_id": None},
-                                  {"quote_id": "x"}, {"quote_reason": None, "quote_deposit_nano": "5"}, {"ready": 1}, {"collector_epoch": True}, {"collector_epoch": -1}])
+                                  {"quote_id": "x"}, {"ready": 1}, {"collector_epoch": True}, {"collector_epoch": -1}])
 def test_an_account_that_contradicts_itself_or_carries_more_is_refused(over):
     assert get(BUILDS, {**LIST, "account": {**ACCOUNT, **over}})[0][0] == 502
 
@@ -110,7 +108,7 @@ def test_an_unavailable_account_and_an_older_api_still_show_the_builds():
     old = {k: v for k, v in LIST.items() if k != "account"}
     assert get(BUILDS, old)[0] == get(BUILDS, {**LIST, "account": None})[0] == (200, {**LIST, "account": None})
     unread = {**ACCOUNT, "evidence": "unavailable", "balance_nano": None, "observed_at": None, "capacity_nano": "-2000000000",
-              "quote_id": None, "quote_max_nano": None, "quote_short_nano": None, "quote_reason": None}
+              "quote_id": None, "quote_max_nano": None, "quote_short_nano": None}
     assert get(BUILDS, {**LIST, "account": unread})[0] == (200, {**LIST, "account": unread})
 
 

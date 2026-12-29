@@ -26,7 +26,7 @@ is kept for settlement; only untouched shots are released.
 Scopes:
 - long-video-quotes (API): the long-video quote POST routes (four, plus the R184 ledger preview and the 5.3 redo quote).
 - ledger-setup (API, R184 P11 12-22): the owner's ledger setup step previews and commands
-  (record cutover, pilot scope, freeze, baseline, activation, deposit, Resume). Each command still needs the
+  (record cutover, pilot scope, freeze, baseline, activation, Resume). Each command still needs the
   owner's Ledger.Owner token and the preview's confirm hash at the writer.
 - long-video-render (worker job, Release 5.2.1): lets the long-video worker admit
   a new paid or synthetic shot while intake is paused. It has no HTTP routes, so
@@ -46,7 +46,7 @@ QUOTE_SCOPE = "long-video-quotes"
 RENDER_SCOPE = "long-video-render"
 SETUP_SCOPE = "ledger-setup"
 _SETUP_STEP = (r"(?:record-cutover|record-pilot-scope|freeze-for-baseline|cancel-freeze|quiet-period-start|"
-               r"activation-challenge|record-activation|resume|revoke-activation|record-render-policy|record-deposit)")
+               r"activation-challenge|record-activation|resume|revoke-activation|record-render-policy)")
 _SCOPE_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 INTAKE_SCOPE_ROUTES = {
     QUOTE_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (

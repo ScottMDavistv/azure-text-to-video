@@ -631,7 +631,9 @@ def run_shot(client, *, item_key, execution_id, payload, fal_key, post, clock=ti
                       lambda a: a.get("state") == "burned")
         diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=NOT_SENT, record_status=rec)
         return ShotResult(NOT_SENT, recorded=rec, detail=value)
-    rec = _report(client, "record_unknown", {"attempt_key": attempt}, execution_id, attempt,
+    # 5.3.1: if Fal answered with a refusal, its status goes on record so the owner is told why. It proves nothing.
+    refused = {"fal_status": int(value[len("status_"):])} if value.startswith("status_") else {}
+    rec = _report(client, "record_unknown", {"attempt_key": attempt, **refused}, execution_id, attempt,
                   lambda a: a.get("state") == "unknown")
     diag.emit("worker_shot", attempt_id=attempt, item_id=item_key, outcome=SEND_UNKNOWN, record_status=rec)
     return ShotResult(SEND_UNKNOWN, recorded=rec, detail=value)

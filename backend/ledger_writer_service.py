@@ -346,7 +346,6 @@ COMMANDS = {
     "record_pilot_scope": ((ROLE_API,), True, {**OP, "scope": _obj}, {}, False),
     "freeze_for_baseline": ((ROLE_API,), True, dict(OP), {}, False),
     "cancel_freeze": ((ROLE_API,), True, {**OP, "freeze_id": S}, {}, False),
-    "record_deposit": ((ROLE_API,), True, {**OP, "deposit_nano": N}, {"obs_gen": _int}, False),
     "activation_challenge": ((ROLE_API,), True, {**OP, "purpose": S}, {}, False),
     "record_activation": ((ROLE_API,), True, {**OP, "challenge_id": S, "dashboard_endpoints": _fresh,
                                               "dashboard_ips": _fresh, "dashboard_evidence_sha256": _sha,
@@ -364,7 +363,7 @@ COMMANDS = {
     "burn_authorization": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
     "record_send_result": (DISPATCH_ROLES, False, {"attempt_key": S, "request_id": S},
                            {"status_url": S, "response_url": S}, True),
-    "record_unknown": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
+    "record_unknown": (DISPATCH_ROLES, False, {"attempt_key": S}, {"fal_status": _int}, True),
     "abort_stale_unsent": (DISPATCH_ROLES, False, {"attempt_key": S}, {}, True),
     "attest_render": ((ROLE_DISPATCH["long-video"],), False,
                       {"challenge_id": S, "nonce": S, "key_id_fp": _sha, "vault_version": S, "deployment": _obj},
@@ -841,17 +840,13 @@ def _approve_preview(ledger, caller, body):
 
 OWNER_PREVIEW = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
                  "quiet_period_start", "activation_challenge", "record_activation", "resume",
-                 "record_render_policy", "revoke_activation", "record_deposit")
+                 "record_render_policy", "revoke_activation")
 
 
 def _owner_preview(ledger, caller, body):
     """12-22: {command, args}; args are exactly that owner command's own arguments without
     operation_id, validated by the same table as the command itself."""
-    b = dict(body)
-    viewer = b.pop("viewer", None)                       # the signed-in person; record_deposit needs it
-    b = _exact(b, {"command", "args"})
-    if viewer is not None and not _str(viewer):
-        raise BadRequest("read")
+    b = _exact(body, {"command", "args"})
     name, args = b["command"], b["args"]
     if name not in OWNER_PREVIEW or type(args) is not dict:
         raise BadRequest("read")
@@ -862,7 +857,7 @@ def _owner_preview(ledger, caller, body):
         raise BadRequest("read")
     if not all({**required, **optional}[k](v) for k, v in args.items()):
         raise BadRequest("read")
-    return ledger.owner_preview(caller, command=name, args=args, viewer=viewer)
+    return ledger.owner_preview(caller, command=name, args=args)
 
 
 def _keyed(fn, field):

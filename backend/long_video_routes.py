@@ -791,9 +791,8 @@ async def ledger_setup_preview(project_id: UUID, step: str, request: Request):
         raise _problem(422, "invalid_request")
 
     def run():
-        who = []
-        _setup_owner(str(project_id), authorization, who)
-        return ledger_setup.preview(_setup_client(), step, body["args"], who[0].entra_object_id)
+        _setup_owner(str(project_id), authorization)
+        return ledger_setup.preview(_setup_client(), step, body["args"])
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 

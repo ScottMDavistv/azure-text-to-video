@@ -61,7 +61,7 @@ def _waiting(b):
             return at, "provider_rendering"
         return at, "waiting_for_billing"
     if shot["attempt"] in ("unknown", "burned"):
-        return at, "send_unconfirmed"
+        return at, "fal_refused" if shot["reason"] == "fal_refused" else "send_unconfirmed"
     if shot["attempt"] in ("created", "sending"):
         return at, "sending"
     if b["stopped"]:
@@ -103,6 +103,10 @@ def build_status(client, quote, now, env):
         at = None
         if phase == "rendering":
             at, reason = _waiting(b)
+            if reason == "waiting_to_send":
+                money = client.read("account", {})           # the same figure every send is decided by
+                if money.kind == COMMITTED and int(money.result["capacityNano"]) < 0:
+                    reason = "waiting_for_funds"
     shots = [{"position": s["position"], "duration_s": quote.shots[s["position"] - 1].duration_s,
               "state": _shot_word(s), "charged_nano": s["billedNano"], "held_nano": s["holdNano"]} for s in b["shots"]]
     return {**base, "phase": phase, "reason": reason, "shot": at, "shots": shots, "shot_count": len(quote.shots),

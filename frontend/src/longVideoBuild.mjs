@@ -24,14 +24,16 @@ export const REASONS = Object.freeze({
   publish_failed: 'The shots are saved, but the final video could not be joined and checked. The administrator needs to look at it.',
   shot_failed: 'Fal could not make one of the shots, so the rest were not sent.',
   price_changed: 'Fal’s price rose above the approved maximum, so no more shots were sent.',
-  send_lost: 'One shot’s request was lost on the way to Fal, so the rest were not sent.',
+  send_lost: 'Fal never accepted one of the shots, so the rest were not sent. If this happens again, check Fal’s billing page: Fal refuses work when the balance is too low.',
   clip_unavailable: 'Fal finished a shot, but its clip could not be collected, so the rest were not sent.',
   cutoff_passed: 'The time limit for sending shots passed before every shot was sent.',
   needs_review: 'Fal’s records for this shot do not agree. The administrator needs to look at it.',
   saving_clip: 'The shot is finished. Its clip is being checked and saved.',
   provider_rendering: 'Fal is rendering this shot.',
   waiting_for_billing: 'Fal finished this shot. Waiting for its bill before the next shot.',
-  send_unconfirmed: 'Fal’s answer for this shot was lost. It will not be sent again. Waiting for Fal’s records; if Fal never received it, this can take about a day.',
+  send_unconfirmed: 'Fal did not confirm this shot. It will not be sent again, and no more shots are sent. Fal’s answer was lost, or Fal refused it, for example because the balance is too low: check Fal’s billing page. Waiting for Fal’s records; if Fal never accepted it, this can take about a day.',
+  fal_refused: 'Fal refused a shot, so no more are sent. Fal does this when the account is locked, usually for a low balance, or when it does not accept the render key. Check Fal’s billing page. Nothing is sent again or paid automatically. Its hold is released when Fal’s records show it was never received, which can take about a day.',
+  waiting_for_funds: 'Fal’s balance no longer covers the rest of this video, so nothing more is sent. It continues by itself once there is enough money at Fal.',
   sending: 'This shot is being sent to Fal.',
   stopped_by_administrator: 'The administrator has stopped new work. This continues after a Resume.',
   activation_expired: 'The render key’s approval has ended. The administrator needs to renew it.',
@@ -100,41 +102,16 @@ export function readBuildStatus(v, projectId, quoteId) {
 
 // The ledger's own account summary. Every figure is its figure: nothing is worked out here. What is there rounds
 // down; what is taken off rounds up (``cents``).
-const ACCOUNT_NANOS = ['baseline_nano', 'lowest_nano', 'posted_nano', 'posted_since_nano', 'held_nano', 'unmatched_nano',
-  'reserve_nano', 'unconfirmed_nano']
-const ACCOUNT_OR_NULL = ['balance_nano', 'checkpoint_nano', 'billed_nano', 'quote_max_nano', 'quote_short_nano', 'quote_deposit_nano']
-const ACCOUNT_BOOLS = ['baseline_set', 'ready', 'deposit_ready', 'plan_open', 'admission_stopped', 'dispatch_stopped']
+const ACCOUNT_NANOS = ['counted_nano', 'held_nano', 'unmatched_nano', 'recent_nano', 'reserve_nano', 'baseline_nano', 'lowest_nano', 'posted_nano']
+const ACCOUNT_OR_NULL = ['balance_nano', 'billed_nano', 'quote_max_nano', 'quote_short_nano']
+const ACCOUNT_BOOLS = ['baseline_set', 'ready', 'plan_open', 'admission_stopped', 'dispatch_stopped']
 const ACCOUNT_INTS = ['collector_epoch', 'collector_generation', 'open_conflicts', 'open_bill_anomalies']
-const ACCOUNT_KEYS = [...ACCOUNT_NANOS, ...ACCOUNT_OR_NULL, ...ACCOUNT_BOOLS, ...ACCOUNT_INTS, 'as_of', 'evidence',
-  'observed_at', 'checkpoint_at', 'capacity_nano', 'limited_by', 'quote_id', 'quote_reason']
-export const SHORT_REASONS = Object.freeze(['insufficient_capacity', 'deposit_unconfirmed', 'funding_limit_reached'])
+const ACCOUNT_KEYS = [...ACCOUNT_NANOS, ...ACCOUNT_OR_NULL, ...ACCOUNT_BOOLS, ...ACCOUNT_INTS, 'as_of', 'evidence', 'observed_at', 'capacity_nano', 'quote_id']
 const down = x => Number((x => x < 0n && x % 10000000n !== 0n ? x / 10000000n - 1n : x / 10000000n)(BigInt(x)))
 
-/** Dollars as typed, in cents; null when it is not a plain amount of at least $1. */
-export function depositCents(text) {
-  const m = /^\s*\$?\s*(\d{1,5})(?:\.(\d{1,2}))?\s*$/.exec(String(text))
-  const amount = m ? Number(m[1]) * 100 + Number((m[2] ?? '').padEnd(2, '0')) : 0
-  return amount >= 100 ? amount : null
-}
-export const depositNano = amount => amount * 10000000
-/** The ledger's own terms for exactly this deposit, or an error. Shown before the owner confirms. */
-export function readDeposit(values, amount) {
-  if (!keys(values, ['balanceNano', 'billedNano', 'countedNano', 'depositNano', 'epoch', 'evidenceDigest', 'lowestNano', 'obsGen', 'postedNano']) ||
-      !['balanceNano', 'countedNano', 'depositNano'].every(k => nano(values[k])) ||
-      values.depositNano !== String(depositNano(amount)) || !Number.isInteger(values.obsGen) || values.obsGen < 1) {
-    throw new Error('The ledger’s answer did not match this deposit. Nothing was recorded.')
-  }
-  return { depositCents: amount, balanceCents: down(values.balanceNano), countedCents: down(values.countedNano), reading: values.obsGen }
-}
-
-export const LIMITED_BY = Object.freeze({
-  funding: 'the money counted so far (your deposits, less finished shots at list price)',
-  balance: 'the lowest balance Fal has shown since your last confirmed deposit' })
-/** Which limit is too low for the shown quote, and by how much; '' when it fits. */
+/** By how much the shown quote does not fit; '' when it fits. */
 export function shortText(account) {
-  const usd = amount => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
-  return !account?.quote?.reason ? '' : `It is short by ${usd(account.quote.shortCents)}. The limit is ${LIMITED_BY[account.limitedBy]}.` +
-    (account.quote.depositCents === null ? '' : ` Adding ${usd(account.quote.depositCents)} or more at Fal, and confirming it here, makes it fit.`)
+  return !account?.quote?.shortCents ? '' : `It is short by ${new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(account.quote.shortCents / 100)}.`
 }
 
 export function readAccount(a) {
@@ -142,25 +119,19 @@ export function readAccount(a) {
   if (!keys(a, ACCOUNT_KEYS) || !ACCOUNT_NANOS.every(k => nano(a[k])) || !ACCOUNT_OR_NULL.every(k => nano(a[k], true)) ||
       typeof a.capacity_nano !== 'string' || !/^-?[0-9]{1,24}$/.test(a.capacity_nano) ||
       !ACCOUNT_BOOLS.every(k => typeof a[k] === 'boolean') || !ACCOUNT_INTS.every(k => Number.isInteger(a[k]) && a[k] >= 0) ||
-      !['fresh', 'stale', 'unavailable'].includes(a.evidence) ||
-      !['funding', 'balance'].includes(a.limited_by) || !time(a.as_of, false) || !time(a.observed_at) || !time(a.checkpoint_at) ||
+      !['fresh', 'stale', 'unavailable'].includes(a.evidence) || !time(a.as_of, false) || !time(a.observed_at) ||
       (a.balance_nano === null) !== (a.observed_at === null) || (a.balance_nano === null) !== (a.evidence === 'unavailable') ||
-      !(a.quote_reason === null || SHORT_REASONS.includes(a.quote_reason)) ||
-      (a.quote_deposit_nano !== null && a.quote_reason === null) ||
       !(a.quote_id === null ? a.quote_max_nano === null && a.quote_short_nano === null
         : typeof a.quote_id === 'string' && ID.test(a.quote_id) && nano(a.quote_max_nano) && nano(a.quote_short_nano))) refuse()
   const left = x => x === null ? null : down(x)
   return { asOf: a.as_of, evidence: a.evidence, observedAt: a.observed_at, balanceCents: left(a.balance_nano),
-    baselineCents: down(a.baseline_nano), checkpointCents: left(a.checkpoint_nano), checkpointAt: a.checkpoint_at,
-    lowestCents: down(a.lowest_nano), postedCents: cents(a.posted_nano), postedSinceCents: cents(a.posted_since_nano),
-    billedCents: a.billed_nano === null ? null : cents(a.billed_nano), heldCents: cents(a.held_nano),
-    unmatchedCents: cents(a.unmatched_nano), reserveCents: cents(a.reserve_nano), unconfirmedCents: down(a.unconfirmed_nano),
-    depositReady: a.deposit_ready, capacityCents: down(a.capacity_nano), limitedBy: a.limited_by,
-    planOpen: a.plan_open, admissionStopped: a.admission_stopped, dispatchStopped: a.dispatch_stopped,
-    epoch: a.collector_epoch, generation: a.collector_generation, conflicts: a.open_conflicts, anomalies: a.open_bill_anomalies,
-    quote: a.quote_id === null ? null : { id: a.quote_id, maxCents: cents(a.quote_max_nano), shortCents: cents(a.quote_short_nano),
-      depositCents: a.quote_deposit_nano === null ? null : cents(a.quote_deposit_nano),
-      reason: a.quote_reason } }
+    countedCents: down(a.counted_nano), heldCents: cents(a.held_nano), unmatchedCents: cents(a.unmatched_nano),
+    recentCents: cents(a.recent_nano), reserveCents: cents(a.reserve_nano), capacityCents: down(a.capacity_nano),
+    baselineCents: down(a.baseline_nano), lowestCents: down(a.lowest_nano), postedCents: cents(a.posted_nano),
+    billedCents: a.billed_nano === null ? null : cents(a.billed_nano), planOpen: a.plan_open,
+    admissionStopped: a.admission_stopped, dispatchStopped: a.dispatch_stopped, epoch: a.collector_epoch,
+    generation: a.collector_generation, conflicts: a.open_conflicts, anomalies: a.open_bill_anomalies,
+    quote: a.quote_id === null ? null : { id: a.quote_id, maxCents: cents(a.quote_max_nano), shortCents: cents(a.quote_short_nano) } }
 }
 
 export function readBuildList(v, projectId) {
@@ -253,7 +224,7 @@ export function createBuildWatch({ list, status, publish, now = () => Date.now()
       }
       emit({ ...got, build, followed, lastRead: now(), problem: '', reading: false })
       const busy = tracked || (build && (OPEN.has(build.phase) || build.settling)) || got.readiness.state === 'waiting' ||
-        (got.account && got.account.unconfirmedCents > 0 && !got.account.depositReady)
+        (got.account?.quote?.shortCents > 0)
       plan(busy ? ACTIVE_WAIT_MS : IDLE_WAIT_MS)
     } catch (cause) {
       if (!current()) return
