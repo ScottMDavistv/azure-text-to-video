@@ -1,6 +1,6 @@
-# Release 5.4: design (revision 2)
+# Release 5.4: design (revision 3)
 
-Revision 2 answers the first review of `c0ebc42` (six High findings; section 13). It will be rebased on `main` once the 5.3 release notes are merged.
+Revision 3 answers the reviews of `c0ebc42` and `2ef909a` (section 13). It will be rebased on `main` once the 5.3 release notes are merged.
 
 Base: `main` at `0c7b8165fcd9ef45cfef56c7a36d72db12d7faa1` (v5.3.1). Design only: no code, no Azure change, no render and no spend is part of this document.
 
@@ -123,12 +123,18 @@ A new Container Apps job, started by a storage queue and scaled to zero when the
 The image and identity are fixed in the deployment. A message holds only a version ID.
 
 **No lost and no double work**
-1. The API adds the message first, and commits the approval second, in one conditional write. A message without a committed approval is ignored after a short wait. A committed approval therefore always has a message.
-2. The job claims the version with a lease and a rising claim number. Every write carries that number, so a run that lost its lease can write nothing.
-3. Before any paid call it checks the owner, version, settings digest, approval and remaining budget again.
-4. Every paid step has a fixed ID and its own write-once result. A repeated message reads the result and does not pay again.
-5. After five failed deliveries the version becomes `failed` with its reason. Only the owner can try again, inside the same approved maximum or with a new approval.
-6. Reading a status never starts, retries or pays for anything.
+
+A version row moves through `intent` (with an expiry of 15 minutes), then exactly one of `approved` or `expired`; an approved version ends as `ready` or `failed`. `expired`, `ready` and `failed` are final.
+
+1. The API writes the `intent`, then adds the message, which has no expiry of its own. Then it commits `approved` in one conditional write that succeeds only on an unexpired `intent`. If adding the message fails, no approval is made.
+2. **The job deletes a message only after it has read a final state.** On an unexpired `intent` it leaves the message to come back later. On an expired one it writes `expired` under the same condition the approval needs. So only one of the two can win: either the approval is refused for good, or it is committed while its message still exists. An approved version can never be left without a message, and no browser is involved.
+3. Waiting on an `intent` does not count as a failed delivery. Failed deliveries of an approved version do: after five, the job writes `failed` with its reason, and only then deletes the message.
+4. If the job cannot start at all, the messages stay, and an alert reports work older than 30 minutes. The next working image continues.
+5. The job claims the version with a lease and a rising claim number. Every write carries that number, so a run that lost its lease can write nothing.
+6. Before any paid call it checks the owner, version, settings digest, approval and remaining budget again.
+7. **Every paid attempt is recorded before it is made.** One transaction writes the attempt (step, number, full possible price) and lowers the budget. Then the call is made. Then the result is stored once.
+8. If a run dies after the service accepted a call and before the result was stored, the attempt stays `unknown` and stays counted. It is never assumed free or finished. Another attempt for that step needs a second attempt that was reserved in the original maximum; without one, the version fails with the reason.
+9. Reading a status never starts, retries or pays for anything. A new try by the owner after `failed` is a new approval.
 
 ### 6.1 Voice-over
 1. **Script:** pasted, or a UTF-8 `.txt` file of at most 20,000 characters. `Shot 3:` at the start of a line ties it to a shot. An unknown or repeated shot number is an error, not a guess.
@@ -143,7 +149,12 @@ The image and identity are fixed in the deployment. A message holds only a versi
 Built from the approved text and the final sentence times, measured after any change of speed, as WebVTT for the player and SRT for download. At most two lines at a time. Right-to-left and Japanese, Chinese and Korean line breaking are tested. Captions are never burned in.
 
 ### 6.3 Timeline
-- Joining already works by exact counts: every clip, whether silent, with sound or reused, is trimmed or padded to `length x 24` frames and `length x 48,000` samples, mono. A missing sound track becomes silence. So shot boundaries are exact and small differences cannot add up. 5.4 keeps this rule for every new length.
+- **The rule:** in the joined film every clip takes exactly `length x 24` frames and `length x 48,000` samples, mono. A missing sound track becomes silence. So shot boundaries are exact and small differences cannot add up.
+- **A gap in today's code, found by the reviewer.** A HappyWan clip may be 0.5 s off its planned length, but joining adds at most 2 frames to a short clip. A local test with the same filter confirmed it: a clip 0.4 s short gives 233 of 240 frames. The final check then refuses the film. Nothing wrong is published and the paid clips are kept, but the video does not finish. Part 1 fixes this for every length:
+  - The number of added frames is the accepted shortfall in frames plus one (13 for 0.5 s), and never more.
+  - Before joining, each clip's frames are decoded and counted. Fewer than the planned frames minus the accepted shortfall is refused.
+  - After joining, the frames are decoded and counted, not read from the file's header.
+  - The sound is decoded and its samples counted. AAC may add a last partial block, so the count must be at least the exact number and less than 1,024 above it, and the file's own play length must be exact.
 - A clip more than 0.5 s off its planned length is refused. For lengths under 5 seconds the limit becomes 10% of the length, unless a measured real clip shows Fal needs more; that change would come back for review.
 - The finishing job takes shot boundaries from the film's plan, not from the picture, and checks the film's frame count, sample count, codecs and SHA-256 before it starts.
 - The output must have the film's exact frame count and length. Speech and captions must lie inside the film and inside their shot. The largest allowed difference between a caption and its sentence is one frame.
@@ -170,15 +181,26 @@ Facts (shots, redone, reused, length, sound) come from the records. One short se
 |---|---|
 | Each version, approved by the owner | The shown maximum, never above $1.00 |
 | Previews, translations, shorter wording, logo descriptions and table descriptions together | $0.25 a day for the project |
-| Everything in this section | $3.00 a day for the project |
+| Everything paid by use in this section | $3.00 a day for the project |
+| Stored versions, uploads and previews | 50 GB for the project |
 
-1. **Reserve first.** An approval reserves its maximum against the day's limit in one conditional write. Two approvals at the same moment cannot both take the last dollar.
-2. **Count before calling.** Every speech, translation and language model call is written to the budget at its full possible price before it is made. If the answer is lost, it stays counted. A retry needs room in the same authorization.
-3. **Hard ceilings:** characters, tokens, number of calls, retries, run time and output size, for each version and each kind of call.
-4. **Prices** come from a table with a source and a date. A missing price, or one older than 30 days, stops paid work.
-5. **Compute, storage and traffic** are bounded by the ceilings on run time, size and starts, and included in the maximum as a fixed amount.
-6. When a limit is reached, new paid work stops with a clear reason. Playing and downloading always work.
-7. Azure cost alerts are added as a second warning. They stop nothing.
+**Paid by use**
+1. **One rule at every moment:** money spent today, plus everything still reserved, may never pass the daily limit. "Reserved" covers **every** open version, whatever day it was approved.
+2. An approval succeeds only if its maximum fits that rule. The reservation and the approval are one transaction, so two approvals at the same moment cannot both take the last dollar.
+3. When a call is made, its full possible price moves from reserved to spent, on the day of the call. At midnight UTC the spent amount starts at zero, but open reservations stay. A version approved at 23:59 therefore uses up part of the new day before anyone can approve more.
+4. Previews and descriptions have no reservation. Each is counted, before the call, against both the $0.25 and the daily limit.
+5. A lost answer stays counted. A retry needs an attempt already reserved in the same maximum.
+6. **Hard ceilings:** characters, tokens, number of calls, attempts for each step, run time and output size, for each version and each kind of call.
+7. **Prices** come from a table with a source and a date. A missing price, or one older than 30 days, stops paid work.
+
+**Compute.** Each version reserves the price of all five allowed runs at their longest run time. A run first records itself; without room for it, it ends at once. A start that dies before it can record anything is limited by the deployment instead: one run at a time, no automatic retry inside a run, a fixed longest run time and a slow, growing wait between deliveries. The deployment plan must state the worst cost of a full day of such starts, show that it fits inside the $3.00, and hold that amount back from the daily limit.
+
+**Storage and other standing costs** go on for as long as a video is kept, so they are not part of a version's price. They get their own limit:
+- At 50 GB no new version, upload or preview can be made. Studio warns at 80%.
+- Nothing is ever deleted to make room. Raising the limit is the owner's decision.
+- The deployment plan states the monthly cost at the full 50 GB and of the queue, network and logs, for the owner's separate approval.
+
+When any limit is reached, new paid work stops with a clear reason. Playing and downloading always work. Azure cost alerts are added as a second warning. They stop nothing.
 
 ## 8. New Azure resources
 Speech, Translator, one small language model deployment, one queue-started job, one queue, one identity, one private container and one table. The deployment plan must prove that the queue can start the job inside the private network. All use managed identities, with no keys. All are billed by use, with no fixed monthly fee expected; confirm this in the deployment plan. Nothing is created without the owner's approval.
@@ -207,7 +229,17 @@ One rollout, four reviewed parts:
 - **Before the rollout:** no open plan, nothing held or unmatched, both stops set, every image and setting pinned and recorded.
 - **During it:** no approval or send until every render component is updated and checked, the new activation is recorded and a full reconciliation has passed. No mixed set of render components may run.
 - **Data:** new fields and tables only. No old record is rewritten. Old films, plans and activations are tested against the new code before the rollout.
-- **Rollback:** parts 2 to 4 have a switch each. With them off, films and finished versions still play. The render path goes back only with the recorded images, on a drained ledger, with its own approval; plans that use two endpoints must be finished first, because older code cannot read them.
+- **Rollback.** Finishing a plan does not remove its record, and older code would still meet it in history, reconciliation and playback. So:
+
+| When | Way back |
+|---|---|
+| Before the first record in the new format is committed | The recorded v5.3.1 images, on a drained ledger, with its own approval |
+| After it | **Never to v5.3.1.** Back to the *fallback set*: images built from the 5.4 code with every new writer switched off. They read old and new records, finish and settle open plans, play every film and version, and accept only the kinds of build that v5.3.1 accepts |
+
+  - The fallback set is built, reviewed and rehearsed together with the release, before the rollout.
+  - The ledger records the moment the first new-format record is committed, and the rollback script refuses the v5.3.1 images after it.
+  - A fault in the 5.4 readers themselves is repaired forward. No record is deleted, rewritten or reinterpreted to make a rollback work.
+  - Parts 2 to 4 also have a switch each. With them off, films and finished versions still play.
 
 ## 11. Tests
 | Area | Must prove |
@@ -217,11 +249,12 @@ One rollout, four reviewed parts:
 | Images | Order and hash reach the exact payload; a swapped or missing image stops before the send |
 | Grants | A copied address before permission to send, after the shot is final, after expiry and after revoking; another owner's image; changed bytes; too many requests; a fetch late in the queue; no address in any log. A failed fetch never causes a second send |
 | Activation | Every fact from Fal still blocks; a changed policy, wrong key, wrong vault version and expired check are refused; no path without the recorded acceptance; old activations read unchanged; a key with wider limits is shown as unverified |
-| Budget | Approvals at the same moment, repeated status reads, repeated messages and lost answers never pass the maximum; an old price stops paid work; an empty budget stops new work and not playback |
-| Queue | A crash after every step, repeated and reordered messages, a lost lease, an approval that never commits; one set of results each time |
+| Budget | Approvals at the same moment, a version from yesterday running beside new ones, repeated status reads, messages, previews, failed deliveries and lost answers never pass a limit; an old price stops paid work; an empty budget or full storage stops new work and not playback; nothing is deleted |
+| Queue | An approval delayed past the message's wait, and one that races with `expired`; an approval that never commits; a crash after every step, above all between Azure's acceptance and the stored result; repeated and reordered messages; a stale lease. One set of results each time, and no approved version without a message |
 | Versions | No version changes another; a crash at any step leaves no false `ready`; two runs give one result; another owner is refused everywhere |
 | Voice-over | Marked and unmarked scripts, all languages, too-long lines, an edit after approval, a lost speech answer, the character limit, one language failing while the others finish |
-| Timeline | Films that mix silent, sound and reused clips and every length from 2 to 10 have exact frame and sample counts; all languages and a logo together can be made again from the receipt with no Fal send |
+| Rollback | Complete, stopped and failed plans with two endpoints, new activations, new lengths and all versions are read, settled, listed and played by the fallback set; the v5.3.1 images are refused after the first new record |
+| Timeline | The shortest and longest accepted clip at every length; one frame too short is refused; decoded frame and sample counts; caption and speech times in every language. Films that mix silent, sound and reused clips and every length from 2 to 10 have exact frame and sample counts; all languages and a logo together can be made again from the receipt with no Fal send |
 | Captions | Timing against the measured sentences, right-to-left text, correct track after a language change |
 | Logo | The two treatments the owner approved by hand on 2026-12-29, all corners, cuts, damaged and hostile files |
 | Language model | Output outside the ranges, instructions hidden in a prompt or script, no answer |
@@ -230,16 +263,16 @@ One rollout, four reviewed parts:
 
 ## 12. Open points
 1. The owner's one-time acceptance in 4.4.
-2. The owner's agreement to the budget limits in section 7.
+2. The owner's agreement to the four limits in section 7.
 3. Prices for translation and the language model, before part 2.
 
-## 13. First review and answers
-| Finding | Answer |
-|---|---|
-| H1 Mixed endpoints | 4.2: endpoint, payload and shape fixed per shot at every step |
-| H2 Image delivery | 4.2.1: a revocable grant with its own record, open only between permission to send and the final shot |
-| H3 Activation | 4.4: policy digest bound to the activation; verified and unverified facts apart; one-time owner acceptance |
-| H4 Azure spending | Section 7: reserve first, count before calling, hard ceilings, dated prices |
-| H5 Job identity | Section 6: queue-started job; the API can only add a message; claims and write-once results |
-| H6 Media integrity | 5, 6.1 to 6.3: the script's own language, receipts per language, exact timeline |
-| One rollout | Section 10: drained ledger, no mixed components, additive data, tested switches |
+## 13. Reviews and answers
+| Finding | Review 2 | Answer |
+|---|---|---|
+| H1 Mixed endpoints | Closed | 4.2 |
+| H2 Image delivery | Closed in design. The build must prove atomic limits and that no address reaches a log | 4.2.1 |
+| H3 Activation | Closed in design. The owner's acceptance is still needed | 4.4 |
+| H4 Azure spending | Open | Section 7: spent today plus all open reservations stay under the daily limit, across midnight; compute reserved by run; storage has its own limit and approval |
+| H5 Job durability | Open | Section 6: a message is deleted only after a final state, and approval and expiry exclude each other; every attempt is recorded and paid for in one transaction before the call |
+| H6 Media integrity | Open | 6.3: padding matches the accepted shortfall; decoded frame and sample counts |
+| H7 Rollback | New | Section 10: after the first new record, only the fallback set that reads both formats |
