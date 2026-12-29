@@ -1,0 +1,305 @@
+"""Release 5.4 part 2: the API of versions (design sections 5 to 7). Owner only, off until every setting is there.
+
+The API writes drafts and approvals and puts a version's ID in the queue. It cannot start, change or run the job,
+read the queue, or write a version's files. Reading a status never starts, retries or pays for anything.
+"""
+import json
+import os
+import threading
+from uuid import UUID
+
+from azure.core.exceptions import AzureError
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
+
+import film_logo as fl
+import film_versions as fv
+import long_video_routes as lv
+from intake_scope import VERSION_SCOPE, intake_scope_allows
+from long_video_routes import _NO_STORE, _authorization, _problem
+
+router = APIRouter(prefix="/projects", tags=["film-versions"])
+_ONE_LOGO = threading.Lock()
+MAX_BODY = 16 * 1024
+_STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
+           "version_id_used": 409, "confirm_mismatch": 409}
+
+
+def _versions_table():
+    from ledger_identity import managed_identity_credential
+    return fv.open_table(os.environ, managed_identity_credential(os.environ["AZURE_CLIENT_ID"], os.environ))
+
+
+def _versions_container():
+    from azure.storage.blob import ContainerClient
+    from ledger_identity import managed_identity_credential
+    env = os.environ
+    return ContainerClient.from_container_url(env["STUDIO_VERSIONS_CONTAINER"], credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
+                                              connection_timeout=5, read_timeout=60, retry_total=1)
+
+
+def _queue():
+    from azure.storage.queue import QueueClient
+    from ledger_identity import managed_identity_credential
+    env = os.environ
+    return QueueClient.from_queue_url(env["STUDIO_FINISHING_QUEUE"], credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env), retry_total=1)
+
+
+def _on():
+    env = os.environ
+    if not lv._r184_mode() or not fv.QUEUE.fullmatch(env.get("STUDIO_FINISHING_QUEUE", "")) or not fv.CONTAINER.fullmatch(env.get("STUDIO_VERSIONS_CONTAINER", "")) \
+            or not env.get("STUDIO_REFERENCE_CONTAINER"):
+        raise _problem(404, "versions_off")
+    try:
+        return fv.Limits(env)
+    except fv.VersionRefused:
+        raise _problem(404, "versions_off") from None
+
+
+def _writes():
+    if not intake_scope_allows(VERSION_SCOPE, "version"):
+        raise _problem(503, "studio_intake_paused")
+
+
+def _run(fn):
+    """Every refusal is a fixed code; an unknown outcome is 503 and never a success."""
+    def call():
+        try:
+            return fn()
+        except (fv.VersionRefused, fl.LogoRefused) as refused:
+            raise _problem(_STATUS.get(str(refused), 422), str(refused)) from None
+        except fv.VersionUncertain as unsure:
+            raise _problem(503, str(unsure)) from None
+        except AzureError:
+            raise _problem(503, "unavailable") from None
+    return run_in_threadpool(lv._r184_call, call)
+
+
+def _owner_of(project, authorization):
+    with lv._ledger_tables() as (owners, _):
+        return lv._owner(project, authorization, table=owners)
+
+
+async def _bytes(request, limit, code):
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > limit:
+            raise _problem(413, code)
+        raw.extend(chunk)
+    return bytes(raw)
+
+
+def _document(raw, keys):
+    def once(pairs):
+        if len({k for k, _ in pairs}) != len(pairs):
+            raise ValueError
+        return dict(pairs)
+    try:
+        doc = json.loads(raw, object_pairs_hook=once)
+    except (ValueError, RecursionError):
+        doc = None
+    if type(doc) is not dict or set(doc) != keys:
+        raise _problem(422, "invalid_request")
+    return doc
+
+
+# ------------------------------------------------------------------------------- the logo file
+@router.post("/{project_id}/film-logos", status_code=201)
+async def upload_logo(project_id: UUID, request: Request):
+    """The file as the request body. Answers with what is kept: a new PNG's SHA-256 and size."""
+    _on()
+    _writes()
+    pid, authorization = str(project_id), _authorization(request)
+    await _run(lambda: lv._setup_owner(pid, authorization))             # before the file is read
+    raw = await _bytes(request, fl.MAX_UPLOAD, "logo_too_large")
+
+    def keep():
+        with _ONE_LOGO:
+            data, *_ = fl.clean(raw)
+        with lv._reference_container() as container:
+            fl.store(container, pid, data)
+        return fl.facts(data)
+    return JSONResponse(await _run(keep), status_code=201, headers=_NO_STORE)
+
+
+@router.post("/{project_id}/film-logos/{logo}/treated", status_code=201)
+async def treat_logo(project_id: UUID, logo: str, request: Request):
+    """The stored logo without its plain background, or in white: kept as another logo, the first one unchanged."""
+    _on()
+    _writes()
+    pid, authorization = str(project_id), _authorization(request)
+    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), {"remove_background", "white"})
+    if any(type(v) is not bool for v in doc.values()):
+        raise _problem(422, "invalid_request")
+
+    def keep():
+        lv._setup_owner(pid, authorization)
+        with lv._reference_container() as container:
+            before = fl.stored(container, pid, logo)
+            with _ONE_LOGO:
+                data, *_ = fl.clean(before, **doc)
+            fl.store(container, pid, data)
+        return fl.facts(data)
+    return JSONResponse(await _run(keep), status_code=201, headers=_NO_STORE)
+
+
+# ------------------------------------------------------------------------------- versions
+def _base(project, authorization, quote_id):
+    """(owner, the exact original film) from the plan and the ledger's own receipt, never from the request."""
+    import ledger_studio
+    quote = lv._r184_quote(project, authorization, quote_id)
+    client, _ = lv._r184_deps()
+    try:
+        final = ledger_studio.delivery_receipt(client, os.environ, project, quote_id)
+    except ledger_studio.StudioHeld as held:
+        raise fv.VersionRefused("film_missing" if str(held) == "export_unavailable" else "unavailable") from None
+    return quote.owner_id, {"quote_id": quote_id, "blob_key": final["blobKey"], "blob_etag": final["blobEtag"], "size_bytes": final["sizeBytes"],
+                            "sha256": final["sha256"], "seconds": quote.film_seconds}
+
+
+def _plan(project, authorization, doc):
+    if doc["kind"] not in fv.KINDS or type(doc["logo"]) is not dict or set(doc["logo"]) != {"image", "appearances"} or type(doc["quote_id"]) is not str:
+        raise fv.VersionRefused("invalid_request")
+    try:
+        quote_id = str(UUID(doc["quote_id"]))
+    except ValueError:
+        raise fv.VersionRefused("invalid_request") from None
+    owner, base = _base(project, authorization, quote_id)
+    with lv._reference_container() as container:
+        known = fl.facts(fl.stored(container, project, doc["logo"]["image"]))
+    settings = {"logo": fl.checked({**known, "appearances": doc["logo"]["appearances"]}, base["seconds"])}
+    return owner, base, settings, fv.settings_digest(doc["kind"], base, settings)
+
+
+def _view(v):
+    """What Studio may see of a version: no storage name, no ETag."""
+    done = v["receipt"]
+    return {"version_id": v["id"], "kind": v["kind"], "quote_id": v["base"]["quote_id"], "seconds": v["base"]["seconds"], "state": v["state"], "reason": v["reason"],
+            "created_at": v["createdAt"], "ended_at": v["endedAt"], "maximum_micro": v["maximum"], "settings": v["settings"], "settings_digest": v["digest"],
+            "notes": v["notes"], "files": [{k: f[k] for k in ("name", "type", "size_bytes", "sha256")} for f in done["files"]] if done else []}
+
+
+_ASK = {"kind", "quote_id", "logo"}
+
+
+@router.post("/{project_id}/film-versions/preview")
+async def preview_version(project_id: UUID, request: Request):
+    """What the owner will confirm: the settings' digest and the most this can cost. Writes nothing."""
+    limits = _on()
+    _writes()
+    pid, authorization = str(project_id), _authorization(request)
+    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK)
+
+    def look():
+        store = fv.Store(_versions_table())
+        _, base, settings, digest = _plan(pid, authorization, doc)
+        limits.current(store.clock())
+        return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
+                "maximum_micro": limits.maximum(), "money": store.money(pid, limits)}
+    return JSONResponse(await _run(look), headers=_NO_STORE)
+
+
+@router.post("/{project_id}/film-versions", status_code=202)
+async def approve_version(project_id: UUID, request: Request):
+    """The owner's approval of exactly the previewed settings and maximum. Safe to repeat with the same ID."""
+    limits = _on()
+    _writes()
+    pid, authorization = str(project_id), _authorization(request)
+    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK | {"version_id", "settings_digest", "maximum_micro"})
+
+    def approve():
+        owner, base, settings, digest = _plan(pid, authorization, doc)
+        if (doc["settings_digest"], doc["maximum_micro"]) != (digest, limits.maximum()) or type(doc["maximum_micro"]) is not int:
+            raise fv.VersionRefused("confirm_mismatch")
+        store = fv.Store(_versions_table())
+        limits.current(store.clock())
+        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, maximum=limits.maximum())
+        if v["state"] == fv.INTENT:
+            try:
+                with _queue() as queue:                             # first the message, then the approval
+                    queue.send_message(v["id"], time_to_live=-1)
+            except AzureError:
+                raise fv.VersionUncertain("versions_unavailable") from None
+            v = store.approve(v["id"], limits)
+        return _view(v)
+    return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
+
+
+@router.get("/{project_id}/film-versions")
+async def list_versions(project_id: UUID, request: Request):
+    limits = _on()
+    pid, authorization = str(project_id), _authorization(request)
+
+    def read():
+        store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
+        return {"versions": [_view(v) for v in store.listed(pid, owner)], "money": store.money(pid, limits)}
+    return JSONResponse(await _run(read), headers=_NO_STORE)
+
+
+@router.get("/{project_id}/film-versions/{version_id}")
+async def read_version(project_id: UUID, version_id: UUID, request: Request):
+    _on()
+    pid, authorization = str(project_id), _authorization(request)
+    return JSONResponse(await _run(lambda: _view(fv.Store(_versions_table()).owned(pid, _owner_of(pid, authorization), str(version_id)))), headers=_NO_STORE)
+
+
+@router.get("/{project_id}/film-versions/{version_id}/stills")
+async def version_stills(project_id: UUID, version_id: UUID, request: Request):
+    """The still pictures of one look at the settings, inside one private answer."""
+    _on()
+    pid, vid, authorization = str(project_id), str(version_id), _authorization(request)
+
+    def read():
+        import base64
+        v = _finished(pid, authorization, vid, "stills")
+        with _versions_container() as container:
+            return {"version_id": vid, "stills": [{"name": f["name"], "jpeg": base64.b64encode(_whole(container, f)).decode()} for f in v["receipt"]["files"]]}
+    return JSONResponse(await _run(read), headers=_NO_STORE)
+
+
+def _finished(project, authorization, version_id, kind):
+    v = fv.Store(_versions_table()).owned(project, _owner_of(project, authorization), version_id)
+    if v["state"] != fv.READY or v["kind"] != kind:
+        raise fv.VersionRefused("file_missing")
+    return v
+
+
+@router.get("/{project_id}/film-versions/{version_id}/file")
+async def version_file(project_id: UUID, version_id: UUID, request: Request):
+    """The finished video, only under its own receipt and the original film's."""
+    from long_video_delivery import PublishedVideo, deliver
+    from long_video_export_routes import _ManagedStream
+    _on()
+    pid, vid, authorization = str(project_id), str(version_id), _authorization(request)
+
+    def open_file():
+        from contextlib import ExitStack
+        v = _finished(pid, authorization, vid, "film")
+        _, base = _base(pid, authorization, v["base"]["quote_id"])
+        if base != v["base"]:
+            raise fv.VersionRefused("film_missing")
+        [f] = v["receipt"]["files"]
+        with ExitStack() as resources:
+            container = resources.enter_context(_versions_container())
+            receipt = PublishedVideo(pid, v["owner"], vid, f["size_bytes"], f["sha256"], f["etag"], f["key"])
+            stream = _ManagedStream(deliver(container, receipt, project_id=pid, owner_id=v["owner"], ranges=request.headers.getlist("range"),
+                                            if_ranges=request.headers.getlist("if-range"), max_bytes=fv.MAX_OUTPUT["film"]), resources)
+            stream.resources = resources.pop_all()
+            return stream
+    return await _run(open_file)
+
+
+def _whole(container, f):
+    from hashlib import sha256
+
+    from azure.core import MatchConditions
+    from azure.core.exceptions import AzureError
+    try:
+        data = container.get_blob_client(f["key"]).download_blob(offset=0, length=f["size_bytes"] + 1, etag=f["etag"],
+                                                                 match_condition=MatchConditions.IfNotModified, max_concurrency=1).readall()
+    except AzureError:
+        raise fv.VersionUncertain("versions_unavailable") from None
+    if sha256(data).hexdigest() != f["sha256"]:
+        raise fv.VersionRefused("file_missing")
+    return data

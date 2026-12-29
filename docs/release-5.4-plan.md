@@ -245,6 +245,15 @@ One rollout, four reviewed parts:
 
 **Waking the API.** Opening the page wakes a sleeping API only for a browser the owner has signed in on within 30 days. A signed mark in a cookie shows that; it opens nothing else. No other visitor can cause a wake, whatever restarts.
 
+**Part 2 as built.** `film_versions` (states, money, transactions), `film_logo`, `finishing_media`, `finishing_job_main` with its own image `Dockerfile.finishing`, `film_version_routes`, gateway `versions`.
+- An approval refused by a limit ends the intent at once, so its message starts no more runs.
+- Stills are a small job of the same kind (`kind: stills`), because the API has no FFmpeg. They come with two warnings: a cut inside an appearance, and a logo as bright as what is behind it.
+- A logo can lose a plain background or turn white. Each result is kept as another logo.
+- Filling the form in from a description needs the language model, which arrives with translation in part 3. Until then the form is filled in by hand.
+- **Settings:** `STUDIO_FINISHING_DAILY_MICRO`, `_VERSION_MICRO`, `_HELD_BACK_MICRO`, `_RUN_MICRO`, `_STORAGE_BYTES`, `_PRICES_READ`; `STUDIO_VERSIONS_TABLE_ACCOUNT`, `STUDIO_VERSIONS_TABLE`, `STUDIO_VERSIONS_CONTAINER`, `STUDIO_FINISHING_QUEUE`, `STUDIO_FILMS_CONTAINER` (job); gateway `STUDIO_ENABLE_FILM_VERSIONS`; intake scope `film-versions`. A missing one keeps the feature off.
+- **Rights:** API: add and change rows in the versions table, add queue messages, create uploads, read versions. Job: the same table, take queue messages, read films and uploads, create versions. No Fal key, vault or ledger for the job; it refuses to start with such a setting.
+- **Deployment must set:** one run at a time, no retry inside a run, a longest run of 900 seconds, and an alert for messages older than 30 minutes.
+
 **Four older findings, added on 12-29 at the owner's request.** Studio warns 14 days before the first Fal key ends; the API image no longer runs as root; the finishing job checks the clips' total size and the free disk space before it downloads anything; the finishing job requires the collector's identity in its settings, so it can prove it is not that identity.
 
 ## 11. Tests

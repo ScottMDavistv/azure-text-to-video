@@ -41,6 +41,8 @@ app.include_router(one_clip_intake_router)
 
 from long_video_routes import router as long_video_router
 app.include_router(long_video_router)
+from film_version_routes import router as film_version_router
+app.include_router(film_version_router)
 from long_video_routes import reference_router
 app.include_router(reference_router)
 

@@ -1,0 +1,89 @@
+"""Release 5.4 part 2 at the gateway: off by default, owner only, exact shapes in both directions."""
+import copy
+import json
+
+import pytest
+
+from studio_durable_gateway import app, versions
+from test_durable_owner_gateway import PROJECT, _Conn, _real, send_to_gateway
+from test_r184_ledger_gateway import ON
+
+FILM = {**ON, "STUDIO_ENABLE_FILM_VERSIONS": "true"}
+ROOT = f"/projects/{PROJECT}/"
+VID, QUOTE = "77777777-7777-4777-8777-777777777777", "55555555-5555-4555-8555-555555555555"
+SHOW = {"start_ms": 0, "end_ms": 2000, "position": "center", "width_percent": 20, "fade_in_ms": 0, "fade_out_ms": 500, "black_from_ms": None, "black_to_ms": None}
+LOGO = {"image": "a" * 64, "width": 400, "height": 100, "light": 255}
+ASK = {"kind": "film", "quote_id": QUOTE, "logo": {"image": "a" * 64, "appearances": [SHOW]}}
+SEND = {**ASK, "version_id": VID, "settings_digest": "b" * 64, "maximum_micro": 500000}
+VERSION = {"version_id": VID, "kind": "film", "quote_id": QUOTE, "seconds": 20, "state": "approved", "reason": None, "created_at": "2026-12-29T23:00:00+00:00", "ended_at": None,
+           "maximum_micro": 500000, "settings": {"logo": {**LOGO, "appearances": [SHOW]}}, "settings_digest": "b" * 64, "notes": None, "files": []}
+READY = {**VERSION, "state": "ready", "ended_at": "2026-12-29T23:05:00.5+00:00", "files": [{"name": "version.mp4", "type": "video/mp4", "size_bytes": 9, "sha256": "c" * 64}]}
+MONEY = {"spent_micro": 1, "reserved_micro": 2, "daily_micro": 3, "stored_bytes": 4, "storage_bytes": 5}
+SEEN = {"kind": "film", "quote_id": QUOTE, "seconds": 20, "settings": VERSION["settings"], "settings_digest": "b" * 64, "maximum_micro": 500000, "money": MONEY}
+WRITES = [("film-logos", None, 201, LOGO), (f"film-logos/{'a' * 64}/treated", {"remove_background": True, "white": False}, 201, LOGO),
+          ("film-versions/preview", ASK, 200, SEEN), ("film-versions", SEND, 202, VERSION)]
+READS = [("film-versions", {"versions": [READY], "money": MONEY}), (f"film-versions/{VID}", READY),
+         (f"film-versions/{VID}/stills", {"version_id": VID, "stills": [{"name": "still-1.jpg", "jpeg": "/9j/AAAA"}]})]
+
+
+def write(env, tail, doc, status, answer, **kw):
+    conn = _Conn(status, answer)
+    g, log = _real(conn, env)
+    if doc is None:
+        got = send_to_gateway(g, "POST", ROOT + tail, raw_body=b"file", headers=[(b"content-length", b"4"), (b"content-type", b"image/png")], **kw)
+    else:
+        got = send_to_gateway(g, "POST", ROOT + tail, doc, **kw)
+    return got, conn, log
+
+
+@pytest.mark.parametrize("tail,doc,status,answer", WRITES)
+def test_each_write_passes_once_with_its_exact_answer_and_only_when_switched_on(tail, doc, status, answer):
+    got, conn, log = write(FILM, tail, doc, status, answer)
+    assert got == (status, answer) and len(conn.calls) == 1 and log[-1]["route"] in versions.NAMES
+    got, conn, _ = write(ON, tail, doc, status, answer)
+    assert got[0] in (404, 405) and not conn.calls
+    got, conn, _ = write(FILM, tail, doc, status, answer, token=False)
+    assert got[0] == 401 and not conn.calls
+
+
+@pytest.mark.parametrize("tail,answer", READS)
+def test_each_read_passes_only_when_switched_on(tail, answer):
+    g, _ = _real(_Conn(200, answer), FILM)
+    assert send_to_gateway(g, "GET", ROOT + tail) == (200, answer)
+    conn = _Conn(200, answer)
+    g, _ = _real(conn, ON)
+    assert send_to_gateway(g, "GET", ROOT + tail)[0] == 404 and not conn.calls
+
+
+@pytest.mark.parametrize("change", [{"kind": "voice"}, {"quote_id": "x"}, {"extra": 1}, {"settings_digest": "x"}, {"maximum_micro": 1.0}, {"maximum_micro": True}, {"version_id": None},
+                                    {"logo": {**ASK["logo"], "width": 1}}, {"logo": {"image": "../x", "appearances": [SHOW]}}, {"logo": {"image": "a" * 64, "appearances": []}},
+                                    {"logo": {"image": "a" * 64, "appearances": [SHOW] * 4}}, {"logo": {"image": "a" * 64, "appearances": [{**SHOW, "position": "left;x"}]}}])
+def test_a_wrong_request_never_reaches_the_api(change):
+    got, conn, _ = write(FILM, "film-versions", {**SEND, **change}, 202, VERSION)
+    assert got[0] == 422 and not conn.calls
+
+
+@pytest.mark.parametrize("change", [{"etag": "x"}, {"state": "done"}, {"reason": "free text"}, {"version_id": QUOTE}, {"settings_digest": "d" * 64}, {"maximum_micro": 1}, {"seconds": -1},
+                                    {"files": READY["files"]}, {"settings": {"logo": {**LOGO, "appearances": [{**SHOW, "end_ms": 1999}]}}}, {"created_at": "today"}, {"notes": {"cuts": []}}])
+def test_an_answer_for_anything_else_is_unconfirmed_never_a_success(change):
+    got, _, _ = write(FILM, "film-versions", SEND, 202, {**VERSION, **change})
+    assert got[0] == 502
+
+
+def test_a_known_reason_reaches_the_owner_and_free_text_does_not():
+    for code, shown in (("daily_limit_reached", True), ("some free text", False)):
+        got, _, _ = write(FILM, "film-versions", SEND, 422, {"detail": {"code": code}})
+        assert got[0] == 422 and (got[1].get("code") == code) is shown
+
+
+def test_the_finished_file_streams_as_a_video_and_a_changed_read_is_refused():
+    assert versions.FILE.kind == "video"
+    g, _ = _real(_Conn(200, {}), FILM)
+    assert g._video_limit(versions.FILE) == app.LONG_VIDEO_MAX_BYTES and g._video_stream_policy(versions.FILE) == app.LONG_VIDEO_STREAM_DEADLINE_S
+    bad = copy.deepcopy(READS)
+    bad[0][1]["versions"].append(READY)                                          # the same version twice
+    bad[2][1]["stills"][0]["jpeg"] = "PHN2Zz4="                                  # not a JPEG
+    for tail, answer in (bad[0], bad[2]):
+        g, _ = _real(_Conn(200, answer), FILM)
+        assert send_to_gateway(g, "GET", ROOT + tail)[0] == 502
+    assert json.dumps(READY)

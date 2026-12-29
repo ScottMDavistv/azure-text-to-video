@@ -666,3 +666,34 @@ def test_r184_images_carry_the_ledger_contract_and_the_writer_runs_only_the_writ
     assert [json.loads(c) for c in instructions(writer, "CMD")] == [
         ["uvicorn", "ledger_writer_main:app", "--host", "0.0.0.0", "--port", "8080"]]
     assert instructions(writer, "USER") == ["10001:10001"] and not instructions(writer, "ENTRYPOINT")
+
+
+def test_the_finishing_job_has_its_own_small_image_without_any_sender(tmp_path):
+    """5.4 part 2: the same pinned base, packages and FFmpeg as the worker, and none of its senders."""
+    recipe = BACKEND / "Dockerfile.finishing"
+    worker = (BACKEND / "Dockerfile.worker").read_text()
+    text = recipe.read_text()
+    assert instructions(recipe, "USER") == ["10001:10001"] and [json.loads(c) for c in instructions(recipe, "CMD")] == [["python", "finishing_job_main.py"]]
+    for line in ("FROM ", "pip install", "ffmpeg="):
+        assert [x for x in worker.splitlines() if line in x] == [x for x in text.splitlines() if line in x]
+    packed = {n for n in payload(recipe) if n.endswith(".py")}
+    assert not packed & {"ledger_worker_main.py", "ledger_adopter.py", "fal_provider.py", "studio_vault_credentials.py", "fal_capacity_ledger.py", "ledger_writer_service.py",
+                         "reference_images.py", "fal_safe_submission.py"}, packed
+    if not shutil.which("ffmpeg", path="/usr/bin"):
+        pytest.skip("requires local ffmpeg")
+    # the whole job, storage and queue in memory, from the packed files alone
+    code = """
+import io, json, sys, uuid
+from datetime import datetime, timezone
+sys.path[:0] = [sys.argv[1]]
+import finishing_job_main as job, film_versions as fv
+here = {m.__name__ for m in sys.modules.values() if getattr(m, "__file__", None) and "/backend/" in str(m.__file__) and "/tests/" not in str(m.__file__)}
+assert not here, here
+sys.path.append(sys.argv[2])
+from test_r54_part2_box import box
+print(json.dumps(box(job, fv, sys.argv[3])))
+"""
+    done = subprocess.run([sys.executable, "-c", code, str(stage("Dockerfile.finishing", tmp_path / "app")), str(BACKEND / "tests"), str(tmp_path)],
+                          cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert done.returncode == 0, done.stderr[-1500:]
+    assert json.loads(done.stdout) == {"state": "ready", "files": ["version.mp4"]}
