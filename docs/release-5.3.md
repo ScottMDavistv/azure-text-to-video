@@ -67,7 +67,7 @@ The 5.2 releases proved that the system could render, join and publish a two-min
 - **One send per shot.** Each shot is sent only after the previous one is final. A shot that may have reached Fal is never sent again.
 
 ### Redo some shots
-- Works on any finished video, including those made before 5.3. A redone video can be redone again.
+- Works on a completed video that belongs to the signed-in owner and whose approved storage records and clips are all intact. That includes videos made before 5.3 that meet the same conditions. A redone video can be redone again.
 - The owner chooses the shots and writes a full new prompt for each. Only those shots are held, sent and billed.
 - The other clips are reused unchanged. Each one is pinned by its storage record, size and SHA-256, checked at the quote, checked again right before the approval, and read in full when the video is joined.
 - The new video can be made silent. In that case no sound from any clip is used.
@@ -107,10 +107,12 @@ After v5.3.0 went live, a small build was refused for lack of money although the
 **Cause:** the spending limit was a starting balance, minus the list price of every shot ever finished, minus the reserve. It could only go down. It did not see money added later, and it counted list prices, which can be higher than the real charges.
 
 ### The new rule
-> **Usable money = Fal's current balance, less money held for open work, charges not matched to a shot yet, charges of the last ten minutes, and a $2 reserve.**
+> **Usable money = Fal's current balance, less money held for open work, charges not matched to a shot yet, recent charges the balance may not show yet, and a $2 reserve.**
 
 - The balance used is the lower of the last two readings. A drop counts at once. A rise needs two readings made at different times.
-- After a restart of the billing reader, or a long gap, a single reading raises nothing.
+- Only readings from the current run period of the billing reader count, and only those within ten minutes of the newest. If that leaves a single reading, for example after a restart or a long gap, it counts for no more than the lowest balance on record.
+- **Recent charges** are those recorded after a point ten minutes before the older of the balance readings in use. The window therefore reaches back a little further than ten minutes from now. It goes by the time the ledger recorded the charge. Charges already counted as "not matched" are not taken off twice.
+- For a few minutes a charge can be counted twice, once in the balance and once as recent. That errs on the safe side.
 - A balance older than ten minutes blocks new builds and every send.
 - Money added at Fal counts by itself. There is nothing to type or confirm.
 - The old starting balance and list-price total stay on record and no longer limit anything.
@@ -166,7 +168,7 @@ Two earlier designs were built and dropped before release. The first tried to pr
 **Changed, by the owner's decision**
 1. **Lost sends (v5.3.0).** A send with no trace in 24 hours of complete, agreeing Fal records may be settled as never received. Before, it blocked the ledger for good. If a trace appears later, the full price is booked and the ledger stops.
 2. **Spending limit (v5.3.1).** The limit is the current balance and no longer a fixed total. The old ceiling also capped total spending since the start; that cap is gone. The Fal balance and the maximum of each build are now the limits.
-3. **Late charges (v5.3.1).** Fal does not promise when a charge appears in its balance. A charge that appears more than ten minutes late makes the usable amount too high by that charge until it shows. The owner accepted this risk.
+3. **Late charges (v5.3.1).** Fal does not promise when a charge appears in its balance. The recent-charge window in section 4 covers that delay. If a charge has left the window and the balance still does not show it, the usable amount is too high by that charge until it does. The owner accepted this risk.
 
 ---
 
@@ -228,7 +230,9 @@ The four jobs were left on v5.3.0 on purpose. A new image for the rendering job 
 - No voice-over, translation or added music.
 - No logos or titles added by Studio.
 - Shot lengths are fixed at 5, 10 or 15 seconds. A redone shot keeps its old length.
+- No reference images for shots.
 - No rendering outside Fal.
+- **No content safety checks of our own.** Fal's built-in safety checker is requested for every render. The system does not separately check prompts or finished videos.
 
 ### Known limits when building
 - A shot takes about ten minutes even if Fal is faster, because the jobs run every five minutes.
@@ -238,7 +242,7 @@ The four jobs were left on v5.3.0 on purpose. A new image for the rendering job 
 - If the joining job is down from a shot's end until two hours after the six-hour limit, that paid clip is not collected.
 - If a reused clip changes after the approval, it is caught only at joining. The new shots are then already paid for, and are kept.
 - If the joining software changes between storing a video and recording it, the build can stay on "Finishing". The stored video is never overwritten.
-- There is no check of total clip size and free disk space before joining starts.
+- Before joining, the total size of the clips is checked against a limit, but only after they have been downloaded. There is no check of total size or free disk space before the download starts.
 
 ### Known limits in Studio
 - The first visit after a quiet period can be slow while the services start.
@@ -258,15 +262,22 @@ The four jobs were left on v5.3.0 on purpose. A new image for the rendering job 
 
 ## 10. What comes next
 
-Planned for **v5.4**. Coding has not started, and details may change.
+Planned, not started. Details may change.
 
-- **Voice-over** from a script that is uploaded or pasted, in up to ten languages, with a check that it fits the video. It adds English when the script is in another language.
-- **"No musical audio"** in place of "no audio": it removes music and keeps scene sounds, dialogue and voice-over.
-- **A table of builds** with play and download, the time built and a short description.
+**v5.4**
+- **Voice-over** from a script that is uploaded or pasted, in up to ten languages, with a check that it fits the video and a chance to read each translation first. It can be added to a finished video, as a separate version, without rendering any shot again.
+- **Your own voice:** record a sample and use it for the voice-over. This needs clear consent, is private to the signed-in account, and can be withdrawn and deleted. What the speech service supports still has to be confirmed.
+- **Captions** in the language of the voice-over, which viewers can turn on or off.
+- **"No musical audio"** in place of "no audio". The aim is to leave out music and keep scene sounds, dialogue and voice-over. How well music can be separated is not proven yet.
+- **Reference images** for each shot, next to its length and prompt, if the chosen model accepts them.
 - **Shot lengths in whole seconds**, up to 10, for new and redone shots.
 - **Logo upload:** describe where and when a logo appears, check still pictures, and get a new version of the finished video. No shot is rendered again.
+- **A table of builds** with play and download, the time built and a short description.
 
-Later: activation without a screenshot, automatic download, and rendering on Azure.
+**v5.5**
+- **Content safety:** checks of prompts, scripts, images, voice, captions and finished videos, using Azure's content safety services, before anything is paid for or published.
+
+**Later:** activation without a screenshot, automatic download, and rendering on Azure.
 
 ---
 
@@ -275,7 +286,12 @@ Later: activation without a screenshot, automatic download, and rendering on Azu
 - **From 5.2.x:** update the ledger writer first, then the jobs, then the API, then the gateway and Studio. Keep the ledger stopped until the API is updated. The new rendering job needs a new key activation.
 - **From v5.3.0 to v5.3.1:** only the ledger writer, API, and gateway with Studio need to change.
 - **Schedules, permissions and storage:** no changes.
-- **Rollback:** stop the ledger and restore the earlier images in reverse order. Do not move the ledger writer back to 5.2 while a plan with a "never received" shot is still open. A video published only by 5.3 needs the old settings step to play on 5.2.
+- **Rollback is not a routine step.** Each one needs its own approval from the owner, and these conditions:
+  - The ledger is stopped and proven drained: no open plan, nothing held, nothing unmatched and no uncertain send.
+  - Only the exact images and settings in the recorded deployment receipts are restored, and each part is checked before the next.
+  - **Ledger writer back to v5.3.0:** the old spending limit returns with it. Builds may be refused again although there is money, and Resume may be refused too.
+  - **Rendering job to another image:** this can end the key activation and require a new one.
+  - **Ledger writer back to 5.2:** not while a plan with a "never received" shot is still open. A video published only by 5.3 needs the old settings step to play on 5.2.
 
 More detail: [`docs/release-5.3-plan.md`](https://github.com/ScottMDavistv/azure-text-to-video/blob/v5.3.1/docs/release-5.3-plan.md), [`docs/release-5.3-review.md`](https://github.com/ScottMDavistv/azure-text-to-video/blob/v5.3.1/docs/release-5.3-review.md) (written before the merge, so it says "not deployed") and [`backend/LEDGER_WRITER_PROTOCOL.md`](https://github.com/ScottMDavistv/azure-text-to-video/blob/v5.3.1/backend/LEDGER_WRITER_PROTOCOL.md).
 
