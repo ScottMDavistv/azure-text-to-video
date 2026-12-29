@@ -168,7 +168,7 @@ Two earlier designs were built and dropped before release. The first tried to pr
 **Changed, by the owner's decision**
 1. **Lost sends (v5.3.0).** A send with no trace in 24 hours of complete, agreeing Fal records may be settled as never received. Before, it blocked the ledger for good. If a trace appears later, the full price is booked and the ledger stops.
 2. **Spending limit (v5.3.1).** The limit is the current balance and no longer a fixed total. The old ceiling also capped total spending since the start; that cap is gone. The Fal balance and the maximum of each build are now the limits.
-3. **Late charges (v5.3.1).** Fal does not promise when a charge appears in its balance. The recent-charge window in section 4 covers that delay. If a charge has left the window and the balance still does not show it, the usable amount is too high by that charge until it does. The owner accepted this risk.
+3. **Late charges (v5.3.1).** Fal does not promise when a charge appears in its balance. The recent-charge window in section 4 covers that delay. If a charge has left the window and the balance still does not show it, this can overstate the usable amount until it does. The owner accepted this risk.
 
 ---
 
@@ -275,7 +275,7 @@ Planned, not started. Details may change.
 - **A table of builds** with play and download, the time built and a short description.
 
 **v5.5**
-- **Content safety:** checks of prompts, scripts, images, voice, captions and finished videos, using Azure's content safety services, before anything is paid for or published.
+- **Content safety**, using Azure's content safety services: screen inputs (prompts, scripts, reference images and voice recordings) before paid video generation or voice synthesis, and screen generated outputs (videos, audio and captions) before publication.
 
 **Later:** activation without a screenshot, automatic download, and rendering on Azure.
 
