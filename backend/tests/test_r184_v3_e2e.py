@@ -133,7 +133,7 @@ def test_eight_shots_end_to_end_with_faults_and_never_a_ninth_post(e2e):
         _lane(w, client, table, fal)                             # fault: a second worker run sends nothing
         assert len(fal.posts) == before + 1, pos
         rid = fal.posts[-1]["rid"]
-        shot = la.Shot(q.quote_id, "p1", pos, 15)
+        shot = la.Shot(q.quote_id, "p1", pos, 15, ENDPOINT)
         assert la.adopt_shot(adopter, fal, box, shot, validate=validate)[0] == la.RUNNING
         fal.states[rid] = "COMPLETED"
         _collector_sees_end(w, rid)

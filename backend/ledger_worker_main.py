@@ -106,11 +106,11 @@ class TablePayloadSource(PayloadSource):
     Read-only, point reads by key only; the table client is the worker's own managed identity
     with read rights only."""
 
-    def __init__(self, table, lane, images=None, clock=lambda: datetime.now(timezone.utc)):
+    def __init__(self, table, lane, images=None, clock=lambda: datetime.now(timezone.utc), origin=None):
         if lane not in LANES:
             raise ValueError("lane")
         self.table, self.lane = table, lane
-        self.clock = clock
+        self.clock, self.origin = clock, origin      # 5.4: Studio's exact public address
         self.images = images                 # 5.4: opens the private image container (read only), or None
 
     def check_references(self, item_key, payload):
@@ -119,7 +119,7 @@ class TablePayloadSource(PayloadSource):
             raise PayloadUnavailable("reference_images_off")
         try:
             with self.images() as container:
-                check_payload(self.table, container, item_key, payload, self.clock())
+                check_payload(self.table, container, item_key, payload, self.clock(), self.origin)
         except ReferenceRefused as exc:
             raise PayloadUnavailable("reference_" + str(exc).removeprefix("reference_")) from None
 
@@ -166,8 +166,13 @@ def _exact_payload(source, item_key):
 def _check_references(source, item_key, payload):
     """5.4: a shot with reference images is sent only while every one of them can be read. Skipped otherwise,
     before any attempt is made, and looked at again by the next run."""
-    if b'"reference_image_urls"' in payload:
-        source.check_references(item_key, payload)
+    from reference_images import ReferenceRefused, references_in
+    try:
+        if references_in(payload) is None:
+            return
+    except ReferenceRefused:
+        raise PayloadUnavailable("reference_grant_missing") from None
+    source.check_references(item_key, payload)
 
 
 def _prepare_shot(client, item_key, execution_id):
@@ -413,8 +418,9 @@ def _production_source(env, lane):
                                credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
                                connection_timeout=2, read_timeout=3, retry_total=0
                                ).get_table_client(env["LEDGER_PAYLOAD_TABLE"])
-    from reference_images import CONTAINER_ENV, open_container
-    return TablePayloadSource(table, lane, (lambda: open_container(env)) if env.get(CONTAINER_ENV) else None)
+    from reference_images import CONTAINER_ENV, ORIGIN_ENV, open_container
+    return TablePayloadSource(table, lane, (lambda: open_container(env)) if env.get(CONTAINER_ENV) else None,
+                              origin=env.get(ORIGIN_ENV))
 
 
 if __name__ == "__main__":

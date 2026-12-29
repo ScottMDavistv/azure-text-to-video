@@ -480,6 +480,17 @@ test('Resume starts the check, waits for both jobs, and tells the ID to nobody',
   assert.ok(!seen.join().includes(id))
 })
 
+test('5.4: a Fal key that ends soon is named, and it blocks nothing', () => {
+  const at = '2027-03-18T12:00:00+00:00', now = Date.parse('2027-03-10T00:00:00Z')
+  const got = ends => b.readBuildList({ ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5', key_ends: ends } }, PROJECT).readiness
+  assert.deepEqual(got({ key: 'read', at }), { state: 'ready', reasons: [], keyEnds: { key: 'read', at } })
+  assert.equal(b.readBuildList(LIST, PROJECT).readiness.keyEnds, null)                 // a service before 5.4
+  for (const bad of [{ key: 'read' }, { key: 'x', at }, { key: 'read', at: 'soon' }, 'x']) assert.throws(() => got(bad), /verified/)
+  assert.match(b.keyEndsText({ key: 'read', at }, now), /reads prices or results ends on .*18.* Replace it before then/)
+  assert.match(b.keyEndsText({ key: 'read', at }, Date.parse(at) + 1), /ended on .* If it was not replaced, builds stop/)
+  assert.match(b.keyEndsText({ key: 'render', at }, now), /starts clips ends on .* Replace it in Ledger setup/)
+})
+
 test('5.4: the page names the one next step, from the ledger\u2019s own status', () => {
   const key = { activationId: 'x', state: 'active', expiresAt: new Date(Date.now() + 864e5).toISOString() }
   const policy = { acceptedAt: '2026-12-29T00:00:00+00:00' }
@@ -488,7 +499,7 @@ test('5.4: the page names the one next step, from the ledger\u2019s own status',
   const old = { ...key, expiresAt: new Date(Date.now() + 6e5).toISOString() }
   for (const [status, step] of [[null, 'none'], [s({}, key), 'open'], [s(off, key), 'resume'], [s({ dispatchStopped: true }, key), 'resume'],
     [s({}, old), 'stop'], [s(off, old), 'end-key'], [s(off, { ...key, state: 'revoked' }), 'new-key'], [s(off, null), 'new-key'],
-    [s(off, null, { acceptedAt: null }), 'accept'], [s({ ...off, baselineSet: false }, null), 'baseline']]) {
+    [s(off, null, { acceptedAt: null }), 'accept'], [s({}, key, { acceptedAt: null }), 'accept'], [s({ ...off, baselineSet: false }, null), 'baseline']]) {
     assert.equal(resume.nextStep(status), step)
   }
 })

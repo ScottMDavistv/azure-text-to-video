@@ -955,5 +955,6 @@ def key_policy_attestation(reader, *, account, key_id_fp):
     if found is not None and type(found.get("expires_at")) is str and type(found.get("permissions")) is list:
         effective = {"mode": found["mode"], "permissions": sorted(found["permissions"]),
                      "expiresAt": found["expires_at"]}
-    return {"found": found is not None, "key_list_digest": digest, "team_fp": team_fp,
+    ends = {e["keyIdFp"]: e["expiresAt"] for e in listing if type(e["expiresAt"]) is str and e["keyIdFp"] != key_id_fp}
+    return {"key_ends": ends or None, "found": found is not None, "key_list_digest": digest, "team_fp": team_fp,
             "key_id_fp": key_id_fp if found is not None else None, "effective": effective}

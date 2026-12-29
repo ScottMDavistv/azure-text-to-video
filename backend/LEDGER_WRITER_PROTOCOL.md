@@ -384,7 +384,7 @@ Settle. 5.3: gives a lost-reply attempt the one request ID its terminal record a
 Collector identity. Reports what Fal's key list says about that key. Rev 5: `effective` carries only what Fal reports (mode, permissions, expiry); model limits and IP allowlist are not reported and not checked (`accept_key_policy`).
 
 - Roles: Ledger.Collect. Owner: no.
-- Arguments: `challenge_id`: str, `found`: bool, `key_list_digest`: sha256, `nonce`: str, `obs_gen`: int, `effective`?: object, `key_id_fp`?: sha256, `team_fp`?: str.
+- Arguments: `challenge_id`: str, `found`: bool, `key_list_digest`: sha256, `nonce`: str, `obs_gen`: int, `effective`?: object, `key_ends`?: object, `key_id_fp`?: sha256, `team_fp`?: str.
 - Result: `null`.
 
 ### `attest_render`
@@ -629,10 +629,10 @@ The collector's window context: the open freeze, the team creation time and the 
 
 ### read `key_policy`
 
-5.4: the approved key policy in force, when the owner accepted it (null: not yet), and `format54At`, the time of the first record that a release before 5.4 cannot read (null: none; after it, going back is only to the 5.4 fallback set).
+5.4: the approved key policy in force, when the owner accepted it (null: not yet), and `format54At`, the time of the owner's first acceptance, which also confirms that going back is only to the 5.4 fallback set (null: not yet; until then nothing a release before 5.4 cannot read is written). `readKeysEndAt`: when the first read key ends, as Fal said at the last key check; for a warning only.
 
 - Roles: Ledger.Api.
-- Fields: `{"acceptedAt": "iso?", "approvedRender": "object?", "format54At": "iso?", "policyDigest": "sha256?"}`.
+- Fields: `{"acceptedAt": "iso?", "approvedRender": "object?", "format54At": "iso?", "policyDigest": "sha256?", "readKeysEndAt": "iso?"}`.
 - Nullable: no.
 
 ### read `op`

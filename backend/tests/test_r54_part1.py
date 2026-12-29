@@ -63,8 +63,10 @@ def gateway(s, monkeypatch):
 
         def close(self):
             pass
-    g = gw.DurableOwnerGateway(environ={"STUDIO_ENABLE_LONG_VIDEO_QUOTES": "true", "STUDIO_ENABLE_R184_LEDGER": "true"},
+    g = gw.DurableOwnerGateway(environ={"STUDIO_ENABLE_LONG_VIDEO_QUOTES": "true", "STUDIO_ENABLE_R184_LEDGER": "true",
+                                        "STUDIO_REFERENCE_KEY": syn.REFERENCE_KEY},
                                upstream=gw.DurableUpstream(Conn), logger=logs.append)
+    g._references._wall = lambda: s.clock().timestamp()
 
     def fetch(url, method="GET", headers=(), query=b""):
         import asyncio
@@ -253,7 +255,7 @@ def test_a_quote_takes_only_this_projects_stored_pictures_and_never_an_address(m
         return s.api.post(s.url("quotes"), headers=OWNER_H, json={"model_id": plan.HAPPYWAN, "shared_brief": "", "concurrency": 1,
                                                                  "shots": [{"prompt": "a", "duration_s": 5, "images": images, **row}]})
     assert ask([pic]).status_code == 201
-    for bad in ([], [pic, pic], ["f" * 64], ["https://studio.example/fal-reference/" + "A" * 43], [pic] * 5, pic, [1], None):
+    for bad in ([], [pic, pic], ["f" * 64], ["https://studio.example/fal-reference/" + "A" * 112], [pic] * 5, pic, [1], None):
         assert ask(bad).status_code == 422, bad
     assert ask([pic], references=[]).status_code == 422 and ask([pic], duration_s=11).status_code == 422
     other = s.images.objects.pop(ri.blob_key(PROJECT, pic))
@@ -262,6 +264,15 @@ def test_a_quote_takes_only_this_projects_stored_pictures_and_never_an_address(m
     wan = s.api.post(s.url("quotes"), headers=OWNER_H, json={"model_id": "wan26-720p", "shared_brief": "", "concurrency": 1,
                                                             "shots": [{"prompt": "a", "duration_s": 5, "images": [pic]}]})
     assert wan.status_code == 422
+
+
+def test_only_the_picture_reader_uses_pillow_and_never_its_calculator():
+    """CVE-2026-137940 is in Pillow's ImageMath. Nothing here imports it, and only one module opens a picture."""
+    import re
+    from pathlib import Path
+    users = {p.name: p.read_text() for p in Path(ri.__file__).parent.glob("*.py") if re.search(r"^\s*(from|import) PIL", p.read_text(), re.M)}
+    assert set(users) == {"reference_images.py"} and "ImageMath" not in users["reference_images.py"]
+    assert users["reference_images.py"].count("Image.open(") == 1 and "formats=" in users["reference_images.py"]
 
 
 # ------------------------------------------------------------------ the address Fal reads
@@ -284,9 +295,9 @@ def test_only_the_shot_being_made_opens_its_own_address(grant):
 def test_every_refusal_looks_the_same_and_the_limits_are_exact(grant):
     s, fetch, (one, two), logs = grant
     refused = fetch(two)
-    for url in (ORIGIN + "/fal-reference/" + "A" * 43, one + "A", one[:-1], ORIGIN + "/fal-reference/", one + "/..", one.replace("fal-ref", "fal-Ref")):
+    for url in (ORIGIN + "/fal-reference/" + "A" * 112, one + "A", one[:-1], ORIGIN + "/fal-reference/", one + "/..", one.replace("fal-ref", "fal-Ref")):
         assert fetch(url)[0] in (400, 404)
-    assert fetch(ORIGIN + "/fal-reference/" + "A" * 43) == refused and fetch(one, "POST")[:2] == refused[:2]
+    assert fetch(ORIGIN + "/fal-reference/" + "A" * 112) == refused and fetch(one, "POST")[:2] == refused[:2]
     assert fetch(one, query=b"a=1") == refused and fetch(one, headers=[(b"content-length", b"3")]) == refused
     ranged = fetch(one, headers=[(b"range", b"bytes=0-1")])
     assert ranged[0] == 200 and len(ranged[1]) > 2 and ranged[2][b"accept-ranges"] == b"none"          # always whole
@@ -352,18 +363,18 @@ def test_the_grant_outlives_the_send_limit_by_a_day_and_the_sender_checks_its_ow
     assert datetime.fromisoformat(row["expiresAt"]) == last + timedelta(hours=24)
     url = stored_addresses(s, q["quote_id"])[0]
     good, item, now = json.dumps({"reference_image_urls": [url]}).encode(), row["item"], last
-    ri.check_payload(s.rows, s.images, item, good, now)
+    ri.check_payload(s.rows, s.images, item, good, now, ORIGIN)
     for payload, key, at in ((good, item[:-1] + "1", now), (good, item, now + timedelta(hours=25)),
                              (json.dumps({"reference_image_urls": [url, url]}).encode(), item, now),
                              (json.dumps({"reference_image_urls": ["https://evil.example/x.png"]}).encode(), item, now)):
         with pytest.raises(ri.ReferenceRefused):
-            ri.check_payload(s.rows, s.images, key, payload, at)
+            ri.check_payload(s.rows, s.images, key, payload, at, ORIGIN)
 
 
 # ------------------------------------------------------------------ plans, shapes and the ledger's rules
 def ref(n=1, **over):
     return {"image": f"{n:064x}", "etag": '"1"', "size_bytes": 9, "media_type": "image/jpeg",
-            "url": f"{ORIGIN}/fal-reference/{chr(64 + n) * 43}", **over}
+            "url": f"{ORIGIN}/fal-reference/{chr(64 + n) * 112}", **over}
 
 
 def quote(shots=({"prompt": "a", "duration_s": 3},), references=None, **body):
@@ -381,7 +392,7 @@ def test_every_whole_second_from_2_to_10_is_offered_and_nothing_else():
     for bad in (2.5, "5", True, None):
         with pytest.raises(plan.PlanRejected):
             quote([{"prompt": "a", "duration_s": bad}])
-    assert set(st.happywan_shapes()) == {f"happywan-720p-{d}s" for d in (*range(2, 11), 15)} | {f"happywan-ref-720p-{d}s" for d in range(2, 11)}
+    assert set(st.happywan_shapes(ORIGIN)) == {f"happywan-720p-{d}s" for d in (*range(2, 11), 15)} | {f"happywan-ref-720p-{d}s" for d in range(2, 11)}
 
 
 def test_every_part_of_a_picture_and_the_sound_is_in_the_quote_digest():
@@ -413,7 +424,7 @@ def test_the_music_sentence_counts_against_the_text_limit():
 
 def test_a_shape_takes_only_this_systems_addresses_and_no_video_or_audio():
     w = V3World(activate=False)
-    shape = st.happywan_shapes()["happywan-ref-720p-5s"]
+    shape = st.happywan_shapes(ORIGIN)["happywan-ref-720p-5s"]
     w.ledger.shapes = {"r": shape}
     body = st.shot_body(plan.HAPPYWAN, "x", 5, quote(references={1: [ref(), ref(2)]}).shots[0].references)
     from ledger_payload_rows import canonical_payload
@@ -425,7 +436,7 @@ def test_a_shape_takes_only_this_systems_addresses_and_no_video_or_audio():
         assert ok({**body, "reference_image_urls": urls}) is not None, urls
     for name in ("reference_video_urls", "reference_audio_urls", "video_url", "image_url"):
         assert ok({**body, name: [ref()["url"]]}) is not None
-    text = st.happywan_shapes()["happywan-720p-5s"]
+    text = st.happywan_shapes(ORIGIN)["happywan-720p-5s"]
     w.ledger.shapes = {"r": text}
     assert w.ledger._billing_ok({"shape": "r", "endpoint": text["endpoint"], "specDigest": L.spec_digest(text)}, canonical_payload(body)[0]) is not None
 
@@ -434,7 +445,7 @@ def test_a_shape_takes_only_this_systems_addresses_and_no_video_or_audio():
 def two():
     """A ledger whose policy allows both HappyWan endpoints, with prices for every shape."""
     w = syn.World()
-    shapes = w.ledger.shapes = {**st.pilot_shapes(), **st.happywan_shapes()}
+    shapes = w.ledger.shapes = {**st.pilot_shapes(), **st.happywan_shapes(ORIGIN)}
     prices = {n: {"unit": "second", "unitPrice": "0.10", "specDigest": L.spec_digest(s), "estimateNano": s["units"] * 10**8} for n, s in shapes.items()}
     w.observe = lambda *_a, **_k: w.publish(w.obs_row(str(20 * 10**9), json.dumps(prices)))
     w.observe()
@@ -516,31 +527,200 @@ def test_a_policy_that_changes_under_an_activation_ends_its_use_for_approval_sen
 def test_the_acceptance_needs_the_owner_and_its_exact_words():
     w = V3World(activate=False)
     w.table.rows.pop((w.ledger.pk, "keyrisk:" + w.policy_digest()))
-    values = {"approvedRender": w.ledger._scope()["approvedRender"], "currentPolicyDigest": w.policy_digest(), "statement": "something softer"}
+    values = {"approvedRender": w.ledger._scope()["approvedRender"], "currentPolicyDigest": w.policy_digest(), "statement": "something softer",
+              "rollback": L.ROLLBACK_STATEMENT}
     with pytest.raises(LedgerRefused) as e:
         w.owner("accept_key_policy", "acceptKeyPolicy", ["scope"], values)
     assert code(e) == "confirm_mismatch"
     w.accept_policy()
 
 
-def test_the_rollback_marker_is_written_with_the_first_new_record_and_never_moves(two):
+def test_nothing_a_release_before_5_4_cannot_read_is_written_before_the_owners_acceptance():
+    """The barrier is one transaction: before it every new-form write is refused; with it the marker is there."""
+    w = V3World(activate=False)
+    acct, key = (w.ledger.pk, "account"), (w.ledger.pk, "keyrisk:" + w.policy_digest())
+    w.table.rows.pop(key)
+    w.table.rows[acct].pop("format54At")
+    before = json.dumps(sorted((k[1] for k in w.table.rows)))
+    real = w.table.submit_transaction
+
+    def crash(*_a, **_k):
+        raise ConnectionError("cut before the commit")
+    w.table.submit_transaction = crash
+    with pytest.raises(Exception):
+        w.accept_policy()
+    w.table.submit_transaction = real
+    assert json.dumps(sorted((k[1] for k in w.table.rows))) == before and "format54At" not in w.acct()   # neither half
+    w.accept_policy()
+    first = w.acct()["format54At"]
+    assert first and w.ledger.read_key_policy(w.api)["acceptedAt"]                                      # both halves
+    w.activate()
+    assert w.acct()["format54At"] == first                                                              # it never moves
+
+
+def test_without_the_marker_an_activation_and_a_per_shot_approval_are_refused_and_a_preview_never_sets_it(two):
     acct = (two.ledger.pk, "account")
-    first = two.acct()["format54At"]                                             # the activation itself is a new-form record
-    assert first
     two.table.rows[acct].pop("format54At")
-    q = quote([{"prompt": "a", "duration_s": 3}])
-    shots = [{**x, "digest": H("z")} for x in ({k: v for k, v in s.items() if k != "body"} for s in st.ledger_shots(q))]
-    build = dict(approval_id=q.quote_id, project="p1", owner_ref=H("o"), quote_digest=H("q"), quote_expires_at=two.quote_expiry())
-    two.ledger.prepare_build(two.api, **build)
-    two.ledger.open_build(two.api, **build)
-    t = dict(approval_id=q.quote_id, lane="long-video", project="p1", cutoff=two.cutoff(), shots=shots, quote_digest=H("q"),
-             quote_expires_at=build["quote_expires_at"])
-    pv = two.ledger.approve_preview(two.api, **t)
-    assert "format54At" not in two.acct()                                       # a preview commits nothing
-    two.ledger.approve(two.api, two.token("approve", pv["objects"], pv["values"]), operation_id="op-new", **t)
-    mark = two.acct()["format54At"]
-    row = two.ledger._get("approval:" + q.quote_id)
-    assert mark and json.loads(row["endpoints"]) == [T2V] and "endpoint" not in row
+    with pytest.raises(LedgerRefused) as e:
+        terms(two, [shot(1, "happywan-720p-3s", T2V)])
+    assert code(e) == "format_not_enabled" and "format54At" not in two.acct()
+    terms(two, [shot(1, "happywan-720p-3s")], endpoint=T2V)                      # the form 5.3 also reads still works
+    w = V3World(activate=False)
+    w.table.rows[(w.ledger.pk, "account")].pop("format54At")
+    with pytest.raises(LedgerRefused) as e:
+        w.activate()
+    assert code(e) == "format_not_enabled" and w.ledger._activation(w.acct()) is None
+
+
+def test_the_api_writes_no_new_quote_picture_or_grant_before_the_marker(make, monkeypatch):
+    s = make()
+    monkeypatch.setattr(routes, "_FORMAT_ON", __import__("threading").Event())
+    row = s.w.table.rows[(s.w.ledger.pk, "account")]
+    mark = row.pop("format54At")
+    quotes = len(s.quotes.rows)
+    ask = lambda model: s.api.post(s.url("quotes"), headers=OWNER_H, json={"model_id": model, "shared_brief": "", "concurrency": 1,  # noqa: E731
+                                                                          "shots": [{"prompt": "a", "duration_s": 5}]})
+    for got in (ask(plan.HAPPYWAN), s.image(png())):
+        assert got.status_code == 422 and "format_not_enabled" in got.text
+    assert len(s.quotes.rows) == quotes and not s.images.objects and not [k for k in s.rows.rows if k[0] == ri.PARTITION]
+    assert ask("wan26-720p").status_code == 201                                  # the 5.3 form is not held up
+    row["format54At"] = mark
+    assert ask(plan.HAPPYWAN).status_code == 201 and s.image(png()).status_code in (200, 201)
+
+
+# ------------------------------------------------------------------ review H1 to H3: the address decides for itself
+def _repin(s, url, pic):
+    """What someone who can change the table could do: point an approved address at another stored picture."""
+    row = s.rows.rows[(ri.PARTITION, ri._hash(url.rpartition("/")[2]))]
+    blob = s.images.objects[ri.blob_key(PROJECT, pic)]
+    row.update(image=pic, blobKey=ri.blob_key(PROJECT, pic), blobEtag=blob["etag"], sizeBytes=blob["path"].stat().st_size)
+
+
+def test_a_grant_pointed_at_another_picture_after_approval_is_never_sent_and_never_served(make, monkeypatch):
+    s = make()
+    a, b = (s.image(png(c)).json()["image"] for c in ("red", "blue"))
+    q, _ = built(s, [{"prompt": "a", "duration_s": 5, "images": [a]}, {"prompt": "b", "duration_s": 5}])
+    [one] = stored_addresses(s, q["quote_id"])
+    good = dict(s.rows.rows[(ri.PARTITION, ri._hash(one.rpartition("/")[2]))])
+    _repin(s, one, b)
+    s.lane()
+    assert not [r for r in s.fal.requests.values() if "reference_image_urls" in r["body"]]            # the sender refused it
+    s.rows.rows[(ri.PARTITION, good["RowKey"])].update(good)
+    s.lane()
+    fetch, _logs = gateway(s, monkeypatch)
+    assert fetch(one, "HEAD")[0] == 200
+    _repin(s, one, b)
+    assert fetch(one)[0] == 404                                                  # and so does the serving path
+
+
+@pytest.mark.parametrize("field", ri._COMMITTED)
+def test_every_field_of_a_grant_is_bound_to_its_address(grant, field):
+    s, fetch, (one, _), _ = grant
+    row = s.rows.rows[(ri.PARTITION, ri._hash(one.rpartition("/")[2]))]
+    row[field] = row[field] + 1 if type(row[field]) is int else row[field] + "0"
+    assert fetch(one)[0] == 404
+    with pytest.raises(ri.ReferenceRefused):
+        ri.check_payload(s.rows, s.images, row["item"], json.dumps({"reference_image_urls": [one]}).encode(), s.clock(), ORIGIN)
+
+
+def test_the_sender_reads_the_request_as_json_and_only_this_studios_address(make):
+    s = make()
+    pic = s.image(png()).json()["image"]
+    q = s.quote(rows=[{"prompt": "a", "duration_s": 5, "images": [pic]}])
+    [row], [url] = [v for k, v in s.rows.rows.items() if k[0] == ri.PARTITION], stored_addresses(s, q["quote_id"])
+    check = lambda raw, origin=ORIGIN: ri.check_payload(s.rows, s.images, row["item"], raw, s.clock(), origin)      # noqa: E731
+    body = json.dumps({"reference_image_urls": [url]}).encode()
+    check(body)
+    escaped = lambda b: b.replace(b"reference_image_urls", b"reference_image\\u005furls")             # noqa: E731
+    assert ri.references_in(escaped(body)) == [url] and ri.references_in(b'{"prompt":"reference_image_urls"}') is None
+    evil = body.replace(b"studio.example", b"evil.example")
+    for raw in (evil, escaped(evil), body[:-1] + b',"reference_image_urls":[]}', b'{"reference_image_urls":[]}', b'{"reference_image_urls":null}',
+                b'{"reference_video_urls":["x"]}', b"[]", b"{"):
+        with pytest.raises(ri.ReferenceRefused):
+            check(raw)
+    for origin in (None, "", "https://evil.example", "http://studio.example"):
+        with pytest.raises(ri.ReferenceRefused):
+            check(body, origin)
+
+
+def test_the_writer_takes_the_reference_endpoint_only_whole_and_only_from_the_exact_address():
+    w, shape = V3World(activate=False), st.happywan_shapes(ORIGIN)["happywan-ref-720p-5s"]
+    from ledger_payload_rows import canonical_payload
+    body = st.shot_body(plan.HAPPYWAN, "x", 5, quote(references={1: [ref()]}).shots[0].references)
+    w.ledger.shapes = {"r": shape}
+    item = {"shape": "r", "endpoint": shape["endpoint"], "specDigest": L.spec_digest(shape)}
+    ok = lambda b: w.ledger._billing_ok(item, canonical_payload(b)[0])           # noqa: E731
+    assert ok(body) is None
+    for name in body:
+        assert ok({k: v for k, v in body.items() if k != name}) is not None, name
+    assert ok({**body, "enable_safety_checker": False}) is not None
+    for host in ("https://studio.example.evil.example", "https://evil.example", "https://studio.exampl", "https://studio.example:444", "https://STUDIO.example"):
+        assert ok({**body, "reference_image_urls": [ref()["url"].replace(ORIGIN, host)]}) is not None, host
+    refs, text = shape["allowed"]["reference_image_urls"], st.happywan_shapes(ORIGIN)["happywan-720p-5s"]
+    assert L.spec_digest({**shape, "allowed": {**shape["allowed"], "reference_image_urls": {**refs, "origin": ORIGIN + "/"}}}) is None
+    assert L.spec_digest({**shape, "allowed": {**shape["allowed"], "reference_image_urls": {k: v for k, v in refs.items() if k != "origin"}}}) is None
+    assert L.spec_digest({**shape, "allowed": {k: v for k, v in shape["allowed"].items() if k != "reference_image_urls"}}) is None
+    assert L.spec_digest({**text, "allowed": {**text["allowed"], "reference_image_urls": refs}}) is None
+    assert not [k for k in st.happywan_shapes() if "-ref-" in k]                 # no address, no such shape
+
+
+def test_made_up_addresses_cost_nothing_behind_the_gateway(grant, monkeypatch):
+    import base64
+    s, fetch, (one, _), logs = grant
+    raw = base64.urlsafe_b64decode(one.rpartition("/")[2])
+    late = raw[:32] + (int.from_bytes(raw[32:36], "big") + 86400).to_bytes(4, "big") + raw[36:]
+    calls, reads, real = [], [], s.api.request
+    monkeypatch.setattr(s.api, "request", lambda *a, **k: calls.append(a) or real(*a, **k))
+    monkeypatch.setattr(ri, "_record", lambda *a: reads.append(a))
+    forged = [ORIGIN + ri.PATH + base64.urlsafe_b64encode(x).decode() for x in
+              [late, *(bytes([i % 256, i // 256]) + raw[2:] for i in range(500) if bytes([i % 256, i // 256]) != raw[:2])]]
+    assert {fetch(u)[0] for u in forged} == {404} and calls == [] and reads == []
+    direct = s.new_session().get("/fal-reference", headers={"X-Reference-Grant": forged[0].rpartition("/")[2]})
+    assert direct.status_code == 404 and reads == []                             # the API makes the same check first
+    assert {x["decision"] for x in logs[-500:]} == {"reference-refused"} and not any("Aw" * 8 in json.dumps(x) for x in logs)
+
+
+# ------------------------------------------------------------------ the four older findings
+def test_a_key_that_ends_soon_is_said_and_nothing_is_refused_for_it(make):
+    s = make()
+    show = lambda: s.api.get(s.url("builds"), headers=OWNER_H).json()["readiness"]                      # noqa: E731
+    s.collector()
+    usual = show()
+    assert usual["key_ends"] is None
+    row = s.w.table.rows[(s.w.ledger.pk, "account")]
+    soon = (s.clock() + timedelta(days=13)).isoformat()
+    row["readKeysEndAt"] = soon
+    assert show() == {**usual, "key_ends": {"key": "read", "at": soon}}
+    act = s.w.table.rows[(s.w.ledger.pk, s.w.ledger._activation(s.w.acct())["RowKey"])]
+    act["expiresAt"] = sooner = (s.clock() + timedelta(days=2)).isoformat()
+    assert show()["key_ends"] == {"key": "render", "at": sooner} and show()["state"] == usual["state"]
+
+
+def test_the_key_check_records_when_the_read_keys_end():
+    w = V3World(activate=False)
+    ends = {k["keyIdFp"]: (w.clock() + timedelta(days=30 + i)).isoformat() for i, k in enumerate(w.scope_doc()["readKeys"])}
+    real = w.ledger.attest_key_policy
+    w.ledger.attest_key_policy = lambda c, **k: real(c, **k, key_ends=ends)
+    w.activate()
+    assert w.ledger.read_key_policy(w.api)["readKeysEndAt"] == min(ends.values())
+    for bad in ({}, {**ends, list(ends)[0]: None}, {**ends, list(ends)[0]: "soon"}):
+        assert w.ledger._read_keys_end(w.ledger._scope(), {"keyEnds": bad}) == ""
+
+
+def test_clips_too_large_or_a_full_disk_stop_the_joining_before_any_download(make, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    la._room([10, 20], "/tmp", 30, 100)
+    with pytest.raises(la.AdopterHeld, match="clips_too_large"):
+        la._room([10, 21], "/tmp", 30, 100)
+    need = 30 + 60 + la.SPARE_DISK
+    for free, fits in ((need, True), (need - 1, False)):
+        monkeypatch.setattr(shutil, "disk_usage", lambda _p, f=free: SimpleNamespace(free=f))
+        if fits:
+            la._room([10, 20], "/tmp", 30, 100)
+        else:
+            with pytest.raises(la.AdopterHeld, match="not_enough_disk"):
+                la._room([10, 20], "/tmp", 30, 100)
 
 
 # ------------------------------------------------------------------ adoption

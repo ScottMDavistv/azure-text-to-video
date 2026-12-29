@@ -110,8 +110,24 @@ def _decoded(path, stream, *, root, deadline):
     return int(text)
 
 
+def _steady(path, media, duration, tolerance, *, root, deadline):
+    """5.4: from the decoded pictures' own times, never the header: this one clip starts, ends and runs on without
+    a hole larger than the tolerance. The film's total could not show it, since a hole is filled by repeating."""
+    out = _invoke("ffprobe", [*_MOV_INPUT, "-threads", "1", "-select_streams", "v:0", "-show_entries", "frame=best_effort_timestamp_time",
+                              "-of", "csv=p=0", path.name], root=root, deadline=deadline, probe=True)
+    try:
+        start = Decimal(media.get("start_time") or "0")                 # ffmpeg counts from here too
+        at = [Decimal(x.strip().strip(",")) - start for x in out.decode("ascii", "replace").split()]
+        _require(2 <= len(at) <= 100_000 and all(t.is_finite() for t in at), "assembly_media_rejected")
+    except (InvalidOperation, TypeError):
+        raise AssemblyHeld("assembly_media_rejected") from None
+    steps = [b - a for a, b in zip(at, at[1:])]
+    _require(min(steps) > 0 and 0 <= at[0] <= tolerance and max(steps) <= tolerance
+             and at[-1] + sorted(steps)[len(steps) // 2] >= duration - tolerance, "assembly_shot_timing_mismatch")
+
+
 def _probe(path, *, root, deadline):
-    data = _invoke("ffprobe", [*_MOV_INPUT, "-show_entries", "format=format_name,duration:stream=codec_type,codec_name,width,height,"
+    data = _invoke("ffprobe", [*_MOV_INPUT, "-show_entries", "format=format_name,duration,start_time:stream=codec_type,codec_name,width,height,"
                    "duration,avg_frame_rate,sample_rate,channels,nb_frames",
                    "-of", "json", path.name], root=root, deadline=deadline, probe=True)
     try:
@@ -203,15 +219,16 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
             path = root / f"shot-{index:03d}.mp4"
             _verified_copy(shot, path, deadline)
             duration = expected.duration_s
-            video, audio, _ = _probe(path, root=root, deadline=deadline)
+            video, audio, clip = _probe(path, root=root, deadline=deadline)
             tolerance, missing = _accepted_shortfall(quote.model_id, duration)
             _require(_duration(video.get("duration"), duration, tolerance), "assembly_shot_duration_mismatch")
+            _steady(path, clip, duration, tolerance, root=root, deadline=deadline)
             inputs += [*_MOV_INPUT, "-threads", "1", "-i", path.name]
             filters.append(f"[{index}:v:0]scale={_WIDTH}:{_HEIGHT}:force_original_aspect_ratio=decrease:"
                            f"force_divisible_by=2,pad={_WIDTH}:{_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
-                           f"setsar=1,fps={_FPS},tpad=stop_mode=clone:stop={missing + 1},"
+                           f"setsar=1,fps={_FPS}:start_time=0,tpad=stop_mode=clone:stop={missing + 1},"
                            f"trim=end_frame={duration * _FPS},setpts=N/({_FPS}*TB),format=yuv420p[v{index}]")
-            src = f"[{index}:a:0]aresample={_SAMPLE_RATE}" if audio is not None and not silent else f"anullsrc=r={_SAMPLE_RATE}:cl=mono"
+            src = f"[{index}:a:0]aresample={_SAMPLE_RATE}:async=1:first_pts=0" if audio is not None and not silent else f"anullsrc=r={_SAMPLE_RATE}:cl=mono"
             filters.append(f"{src},aformat=sample_rates={_SAMPLE_RATE}:channel_layouts=mono,"
                            f"apad,atrim=end_sample={duration * _SAMPLE_RATE},asetpts=N/({_SAMPLE_RATE}*TB)[a{index}]")
             tracks.append(f"[v{index}][a{index}]")

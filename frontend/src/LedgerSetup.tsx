@@ -67,6 +67,7 @@ const REASONS: Record<string, string> = {
   activation_missing: 'There is no active activation.',
   activation_invalid: 'The key check failed: the key, its permission or its expiry is not what was approved.',
   activation_mismatch: 'The key was approved for a different list of models. End it and turn on a new key.',
+  format_not_enabled: 'Accept the key risk first. It also confirms that there is no way back to a release before 5.4.',
   policy_not_accepted: 'Accept the key risk for the approved model list first.',
   policy_already_accepted: 'The key risk is already accepted for this model list.',
   challenge_stale: 'The check has expired or was replaced. Start a new one.',
@@ -292,7 +293,7 @@ export default function LedgerSetup({ projectName, api, onClose }: { projectName
       if (!t.signal.aborted) setResume({ phase: 'ready', step: goal, args: sending, preview: ready,
         text: what === 'resume' ? 'Both key checks are done. The ledger is ready to resume.'
           : what === 'new-key' ? 'Both key checks are done. The new key can be turned on.'
-          : what === 'accept' ? String(ready.values.statement ?? '') : 'Ending this key stops all sending until a new key is on.' })
+          : what === 'accept' ? [ready.values.statement, ready.values.rollback].filter(Boolean).join(' ') : 'Ending this key stops all sending until a new key is on.' })
     } catch (cause) {
       if (!t.signal.aborted) { setResume(null); setNotice(problem(cause, what === 'resume' ? 'The ledger was not resumed.' : 'Nothing was recorded.')) }
     } finally {

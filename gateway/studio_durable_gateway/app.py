@@ -5,8 +5,11 @@ enforces intake, ownership and synthetic dispatch. This gateway never starts
 the worker, follows a redirect, retries a mutation, or logs a request body.
 """
 import asyncio
+import base64
+from collections import deque
 import contextvars
 from dataclasses import dataclass
+import hmac
 import http.client
 import json
 from uuid import uuid4
@@ -204,7 +207,11 @@ def _build_list(doc, project):
             or doc["project_id"] != project or not _is_time(doc["as_of"], none=False):
         raise ValueError("unexpected build list")
     r, rows = doc["readiness"], doc["builds"]
-    if (not isinstance(r, dict) or set(r) != {"state", "reasons", "available_nano"}
+    if isinstance(r, dict):
+        r = doc["readiness"] = {"key_ends": None, **r}        # an API before 5.4 has no such field
+    if (not isinstance(r, dict) or set(r) != {"state", "reasons", "available_nano", "key_ends"}
+            or not (r["key_ends"] is None or (isinstance(r["key_ends"], dict) and set(r["key_ends"]) == {"key", "at"}
+                                              and r["key_ends"]["key"] in ("render", "read") and _is_time(r["key_ends"]["at"], none=False)))
             or r["state"] not in ("ready", "waiting", "blocked") or type(r["reasons"]) is not list
             or not all(type(x) is str and x in READY_REASONS for x in r["reasons"])
             or (r["state"] == "ready") != (r["reasons"] == [])
@@ -294,9 +301,50 @@ IMAGE_CHUNKS, IMAGE_TIMEOUT = 4096, 60
 # 5.4: the address Fal reads one reference image from. The 256-bit ID is the only credential: it is never logged,
 # and it goes to the private API in a header, never in a path.
 FAL_REFERENCE_PREFIX = "/fal-reference/"
-_GRANT = re.compile(r"/fal-reference/([A-Za-z0-9_-]{43})\Z")
+_GRANT = re.compile(r"/fal-reference/([A-Za-z0-9_-]{112})\Z")
 MAX_REFERENCE_BYTES = 12 * 1024 * 1024
-WAKE_EVERY_S = 60
+WAKE_EVERY_S = 300
+WAKES_PER_DAY = 24
+# 5.4 (review H3): limits on addresses this Studio really made. A made-up one never gets this far.
+REFERENCE_KEY = "STUDIO_REFERENCE_KEY"
+REFERENCE_AT_ONCE, REFERENCE_PER_MINUTE, REFERENCE_PER_GRANT = 8, 240, 40
+
+
+class ReferenceGate:
+    """Decides on an address by itself, before anything is called: its signature and expiry (the same check as
+    the API's ``reference_images.signed``), then how often it was used here and how much is running."""
+
+    def __init__(self, raw_key, *, wall=time.time, clock=time.monotonic):
+        ok = type(raw_key) is str and re.fullmatch(r"[0-9a-f]{64}", raw_key)
+        self._key, self._wall, self._clock = bytes.fromhex(raw_key) if ok else None, wall, clock
+        self._used, self._recent, self._running = {}, deque(), 0
+
+    def enter(self, grant):
+        """None: go on, and call ``leave`` afterwards. Otherwise why not."""
+        if self._key is None:
+            return "reference-refused"
+        raw, now = base64.urlsafe_b64decode(grant), self._wall()
+        ends = int.from_bytes(raw[32:36], "big")
+        if not hmac.compare_digest(raw[68:], hmac.new(self._key, b"vr-reference-v1" + raw[:68], "sha256").digest()[:16]) \
+                or now >= ends:
+            return "reference-refused"
+        tick = self._clock()
+        while self._recent and self._recent[0] <= tick - 60:
+            self._recent.popleft()
+        used = self._used.get(raw[:32], (0, ends))[0]
+        if used >= REFERENCE_PER_GRANT or self._running >= REFERENCE_AT_ONCE or len(self._recent) >= REFERENCE_PER_MINUTE:
+            return "reference-limited"
+        if len(self._used) >= 4096:                          # only real, unexpired addresses are ever counted
+            self._used = {k: v for k, v in self._used.items() if v[1] > now}
+            if len(self._used) >= 4096 and raw[:32] not in self._used:
+                return "reference-limited"
+        self._used[raw[:32]] = (used + 1, ends)
+        self._recent.append(tick)
+        self._running += 1
+        return None
+
+    def leave(self):
+        self._running -= 1
 # R184: the owner's delegated Ledger.Owner token (a JWT), relayed on lv-approve only, never logged.
 OWNER_TOKEN_HEADER = b"x-ledger-owner-token"
 OWNER_TOKEN_RE = re.compile(rb"[A-Za-z0-9_-]{10,4096}\.[A-Za-z0-9_-]{10,4096}\.[A-Za-z0-9_-]{10,4096}")
@@ -317,7 +365,7 @@ LV_REASON_CODES = frozenset({
     # API quote and plan refusals
     "redo_invalid", "redo_base_unavailable", "film_invalid",
     "image_invalid", "image_too_small", "image_missing", "reference_images_invalid", "reference_images_off",
-    "reference_image_changed", "sound_invalid", "policy_not_accepted", "policy_already_accepted",
+    "reference_image_changed", "sound_invalid", "policy_not_accepted", "policy_already_accepted", "format_not_enabled", "reference_images_off",
     "quote_binding_invalid", "invalid_quote_id", "quote_not_current", "quote_policy_or_snapshot_changed",
     "insufficient_budget", "insufficient_paid_seconds", "reservation_contention", "concurrency_limit",
     "duration_limit", "effective_prompt_too_long", "model_unavailable", "plan_shape_invalid", "plan_text_invalid",
@@ -871,7 +919,8 @@ def _mutation_receipt(spec, doc, *, paid_duration=None):
 class DurableOwnerGateway(OwnerGateway):
     def __init__(self, *, environ, static_root=None, keys=None, upstream=None, **kwargs):
         self._r184_boot = time.monotonic()
-        self._next_wake, self._waking = 0.0, None
+        self._wakes, self._waking = deque(), None
+        self._references = ReferenceGate(environ.get(REFERENCE_KEY))
         self._r184_started_at = datetime.now(timezone.utc).isoformat()
         self._r184_platform = {k: environ.get(env) for k, env in (("revision", "CONTAINER_APP_REVISION"), ("replica", "CONTAINER_APP_REPLICA_NAME"))
                                if type(environ.get(env)) is str and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", environ[env])}
@@ -990,17 +1039,19 @@ class DurableOwnerGateway(OwnerGateway):
         return result
 
     def _wake_api(self):
-        """Opening the page starts a sleeping API, at most once in WAKE_EVERY_S whoever asks. Never waited for,
-        and nothing about the page depends on it."""
+        """Opening the page starts a sleeping API, at most once in WAKE_EVERY_S and WAKES_PER_DAY times in any 24 hours,
+        whoever asks, so nobody can keep it running from outside. Never waited for, and nothing depends on it."""
         now, wake = time.monotonic(), getattr(self.upstream, "wake", None)
-        if wake is None or now < self._next_wake:
+        while self._wakes and self._wakes[0] <= now - 86400:
+            self._wakes.popleft()
+        if wake is None or len(self._wakes) >= WAKES_PER_DAY or (self._wakes and now < self._wakes[-1] + WAKE_EVERY_S):
             return
-        self._next_wake = now + WAKE_EVERY_S
+        self._wakes.append(now)
         self._waking = asyncio.get_running_loop().run_in_executor(None, wake)
 
     async def _reference(self, scope, send, method):
-        """5.4: Fal reads one image. No sign-in: the 256-bit ID is the credential, and the API checks it against
-        the ledger. Every refusal is the same 404. The record of it names the route and the outcome only."""
+        """5.4: Fal reads one image. No sign-in: the signed ID is the credential. A made-up, expired or overused
+        one ends here with no call behind it; the API checks a real one against its record and the ledger. Every refusal is the same 404. The record of it names the route and the outcome only."""
         async def refuse(why):
             await self._deny(send, 404, "Not found.")
             return "fal-reference", 404, why
@@ -1011,8 +1062,16 @@ class DurableOwnerGateway(OwnerGateway):
                 or scope.get("query_string", b"") != b""
                 or h.get(b"content-length", b"0") != b"0" or b"transfer-encoding" in h):
             return await refuse("reference-refused")
+        if (why := self._references.enter(grant[1])) is not None:
+            return await refuse(why)
         try:
-            r = await asyncio.to_thread(self.upstream.reference, method, grant[1])
+            return await self._forward_reference(send, method, grant[1], refuse)
+        finally:
+            self._references.leave()
+
+    async def _forward_reference(self, send, method, grant, refuse):
+        try:
+            r = await asyncio.to_thread(self.upstream.reference, method, grant)
         except (UpstreamUnavailable, UpstreamUnexpected):
             return await refuse("upstream-unavailable")
         try:

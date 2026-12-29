@@ -7,7 +7,7 @@ export type Build = {
   shots: { position: number; seconds: number; state: string; chargedCents: number; heldCents: number }[]
 }
 export type BuildRow = { id: string; phase: BuildPhase; reason: string | null; approvedAt: string | null; closedAt: string | null; maxCents: number | null }
-export type Readiness = { state: 'ready' | 'waiting' | 'blocked'; reasons: string[] }
+export type Readiness = { state: 'ready' | 'waiting' | 'blocked'; reasons: string[]; keyEnds: { key: 'render' | 'read'; at: string } | null }
 /** The ledger's account summary, in cents. */
 export type AccountSummary = { asOf: string; evidence: 'fresh' | 'stale' | 'unavailable'; observedAt: string | null
   balanceCents: number | null; countedCents: number; heldCents: number; unmatchedCents: number; recentCents: number
@@ -34,6 +34,7 @@ export function readBuildStatus(value: unknown, projectId: string, quoteId: stri
 export function readBuildList(value: unknown, projectId: string): BuildList
 export function shortText(account: AccountSummary | null | undefined): string
 export function readAccount(value: unknown): AccountSummary | null
+export function keyEndsText(ends: NonNullable<Readiness['keyEnds']>, now?: number): string
 export function readinessText(readiness: Readiness): string
 export function rememberBuild(storage: () => Storage, projectId: string, quoteId: string): void
 export function rememberedBuild(storage: () => Storage, projectId: string): string | null

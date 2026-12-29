@@ -72,7 +72,7 @@ Today `_approve_terms` requires one endpoint for the whole quote. That becomes o
 
 | Rule | Detail |
 |---|---|
-| Address | A random 256-bit ID and nothing else. It is created before the approval, so the approved payload digest covers it |
+| Address | 256 random bits, its expiry, a commitment (SHA-256) to its whole record, and a signature made with a key only the API and the gateway hold. It is created before the approval, so the approved payload digest covers all of it. The sender and the serving path both recompute the commitment, so a record changed after the approval is refused by both. The gateway checks the signature and expiry by itself: a made-up address costs no call behind it. It also limits a real one: 40 uses each, 240 a minute and 8 at once |
 | Record | Project, owner, plan, shot, position in the order, image SHA-256, storage version, purpose and expiry. The address works only through this record, so it can be revoked at once |
 | When it answers | Only after the ledger has committed permission to send **that shot**, and until that shot is final. An approved or open build is not enough |
 | What it returns | The exact stored bytes, hashed before the first byte leaves. No redirect, listing, range or cache |
@@ -233,13 +233,17 @@ One rollout, four reviewed parts:
 
 | When | Way back |
 |---|---|
-| Before the first record in the new format is committed | The recorded v5.3.1 images, on a drained ledger, with its own approval |
+| Before the owner accepts the key policy (nothing new-format can be written until then) | The recorded v5.3.1 images, on a drained ledger, with its own approval |
 | After it | **Never to v5.3.1.** Back to the *fallback set*: images built from the 5.4 code with every new writer switched off. They read old and new records, finish and settle open plans, play every film and version, and accept only the kinds of build that v5.3.1 accepts |
 
   - The fallback set is built, reviewed and rehearsed together with the release, before the rollout.
-  - The ledger records the moment the first new-format record is committed, and the rollback script refuses the v5.3.1 images after it.
+  - **The barrier comes first.** The owner's acceptance of the key policy also confirms, in its own words, that there is no way back past 5.4. It writes the marker in the same transaction, once and for good. Without the marker the ledger refuses a per-shot approval and an activation, and the API refuses every HappyWan quote, picture and grant. The rollback script refuses the v5.3.1 images once the marker is there.
   - A fault in the 5.4 readers themselves is repaired forward. No record is deleted, rewritten or reinterpreted to make a rollback work.
   - Parts 2 to 4 also have a switch each. With them off, films and finished versions still play.
+
+**Settings the rollout adds for part 1.** `STUDIO_REFERENCE_KEY` (32 random bytes as hex, made by the rollout script straight into the vault, read by the API and the gateway, shown to nobody); `STUDIO_REFERENCE_CONTAINER` and `STUDIO_PUBLIC_ORIGIN` (API and rendering job); the reference price shapes, which name that same exact address; `STUDIO_FAL_COLLECTOR_CLIENT_ID` on the finishing job, which now refuses to start without it. The API's role on the payload table is add and read only, so it cannot change a grant.
+
+**Four older findings, added on 12-29 at the owner's request.** Studio warns 14 days before the first Fal key ends; the API image no longer runs as root; the finishing job checks the clips' total size and the free disk space before it downloads anything; the finishing job requires the collector's identity in its settings, so it can prove it is not that identity.
 
 ## 11. Tests
 | Area | Must prove |

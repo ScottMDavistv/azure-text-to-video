@@ -6,7 +6,7 @@ import json
 import os
 import re
 import threading
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from azure.core.exceptions import AzureError
 from azure.identity import ManagedIdentityCredential
@@ -18,7 +18,7 @@ from api_access import dev_quote_mode_requested, dev_quote_request_permit, intak
 from intake_scope import DEV_QUOTE_FLAG
 from deadline_send import guarded_table_client
 from long_video_cancel import CancellationHeld, cancel_original, read_cancellation
-from long_video_plan import PlanRejected, QuoteLimits, make_quote
+from long_video_plan import HAPPYWAN, PlanRejected, QuoteLimits, make_quote
 from long_video_storage_names import (
     LEDGER_TABLE_ENV, TABLE_NAME, StorageNamesInvalid, split_required, storage_binding, table_names,
 )
@@ -386,16 +386,39 @@ def _split_images(rows):
     return [{k: v for k, v in r.items() if k != "images"} if type(r) is dict else r for r in rows], chosen
 
 
-def _stored_images(project_id, chosen):
+_FORMAT_ON = threading.Event()          # it is never turned off again, so a "yes" is kept for this process
+
+
+def _need_format():
+    """5.4 rollback barrier: nothing an earlier release cannot read is written (a HappyWan quote, a picture, a
+    grant) before the ledger holds the owner's confirmation that there is no way back past 5.4."""
+    if not _r184_mode() or _FORMAT_ON.is_set():
+        return
+    from ledger_client import COMMITTED
+    client, _ = _r184_deps()
+    got = client.read("key_policy", {})
+    if got.kind != COMMITTED:
+        raise _problem(503, "ledger_unavailable")
+    if not got.result["format54At"]:
+        raise _problem(422, "format_not_enabled")
+    _FORMAT_ON.set()
+
+
+def _stored_images(chosen, *, project_id, owner_id, quote_id, now):
     """{shot number: reference documents, each with a new address}. Reads the private container only."""
     if not chosen:
         return None
+    import ledger_studio
     import reference_images
+    from long_video_plan import _QUOTE_LIFETIME
     if not _r184_mode():
         raise _problem(422, "reference_images_off")
     try:
         with _reference_container() as container:
-            return reference_images.resolve(container, project_id, chosen, os.environ.get(reference_images.ORIGIN_ENV))
+            return reference_images.resolve(container, chosen, project_id=project_id, owner_id=owner_id, quote_id=quote_id,
+                                            last_send=now + _QUOTE_LIFETIME + ledger_studio.APPROVAL_WINDOW - ledger_studio.QUOTE_LIFETIME,
+                                            origin=os.environ.get(reference_images.ORIGIN_ENV),
+                                            key=reference_images.signing_key(os.environ))
     except reference_images.ReferenceRefused as refused:
         raise _image_problem(refused) from None
 
@@ -409,8 +432,7 @@ def _grant_images(quote):
     from ledger_identity import LedgerConfigError
     try:
         _, rows = _r184_deps()
-        reference_images.create_grants(rows.table, quote,
-                                       quote.expires_at + ledger_studio.APPROVAL_WINDOW - ledger_studio.QUOTE_LIFETIME)
+        reference_images.create_grants(rows.table, quote, ledger_studio.last_send(quote))
     except (reference_images.ReferenceRefused, LedgerConfigError):
         raise _problem(503, "reference_storage_unavailable") from None
 
@@ -424,7 +446,11 @@ async def upload_reference_image(project_id: UUID, request: Request):
     _reservation_gate(write=True, scope_action="mint")
     authorization = _authorization(request)
     pid = str(project_id)
-    await run_in_threadpool(_r184_call, lambda: _setup_owner(pid, authorization))     # before the picture is read
+
+    def allowed():                                                # before the picture is read
+        _setup_owner(pid, authorization)
+        _need_format()
+    await run_in_threadpool(_r184_call, allowed)
     raw = bytearray()
     async for chunk in request.stream():
         if len(raw) + len(chunk) > ri.MAX_UPLOAD:
@@ -457,10 +483,12 @@ async def reference_image(request: Request):
         if not _r184_mode() or not os.environ.get(ri.CONTAINER_ENV) or len(grants) != 1:
             return None
         try:
+            if not ri.signed(ri.signing_key(os.environ), grants[0], datetime.now(timezone.utc)):
+                return None                                       # before any storage or ledger call
             client, rows = _r184_deps()
             with _reference_container() as container:
                 return ri.serve(rows.table, container, client, grants[0], body=request.method == "GET",
-                                now=datetime.now(timezone.utc))
+                                now=datetime.now(timezone.utc), key=ri.signing_key(os.environ))
         except (ri.ReferenceRefused, AzureError, LedgerConfigError, KeyError, ValueError, TypeError):
             return None
     got = await run_in_threadpool(run)
@@ -482,10 +510,12 @@ def _mint(project_id, authorization, body, *, permit=None):
                 rows, chosen = _split_images(body["shots"])
                 body = {**body, "shots": rows}
             terms = dict(project_id=project_id, owner_id=owner_id, limits=_limits(), **_model_quote_flags(permit))
-            if chosen:                                    # everything but the images is right before storage is read
-                make_quote(body, now=datetime.now(timezone.utc), **terms)
-            images = _stored_images(project_id, chosen)
-            quote = make_quote(body, now=datetime.now(timezone.utc), references=images, **terms)
+            quote = make_quote(body, now=datetime.now(timezone.utc), **terms)     # everything but the pictures
+            if quote.per_shot:
+                _need_format()
+            if chosen:                                    # the same quote again, with its pictures' addresses
+                images = _stored_images(chosen, project_id=project_id, owner_id=owner_id, quote_id=quote.quote_id, now=quote.issued_at)
+                quote = make_quote(body, now=quote.issued_at, quote_id=quote.quote_id, references=images, **terms)
             _reservation_gate(write=True, scope_action="mint", **gate)
             _grant_images(quote)
             binding = _storage_binding()
@@ -519,13 +549,16 @@ def _redo(project_id, authorization, base_id, body):
             **({"model_id": base.model_id} if base.model_id is not None else {}),
             **_redo_sound(base, body)}
     _, pictures = _split_images([chosen[p] for p in sorted(chosen)])
-    images = _stored_images(project_id, pictures)
+    now, new_id = datetime.now(timezone.utc), str(uuid4())
+    if base.model_id == HAPPYWAN:
+        _need_format()
+    images = _stored_images(pictures, project_id=project_id, owner_id=base.owner_id, quote_id=new_id, now=now)
     try:
         with _ledger_tables() as (owners, ledger):
             if _owner(project_id, authorization, table=owners) != base.owner_id:
                 raise _problem(403, "project_owner_required")
             quote = make_quote(plan, project_id=project_id, owner_id=base.owner_id, limits=_limits(),
-                               now=datetime.now(timezone.utc), film=film, references=images, **_model_quote_flags(None))
+                               now=now, quote_id=new_id, film=film, references=images, **_model_quote_flags(None))
             _reservation_gate(write=True, scope_action="mint")
             _grant_images(quote)
             persist_quote(ledger, quote, **_binding_kw())
@@ -536,7 +569,6 @@ def _redo(project_id, authorization, base_id, body):
 
 def _redo_sound(base, body):
     """The sound of a redo. A model without the choice can only keep all its sound or be silent."""
-    from long_video_plan import HAPPYWAN
     asked = body.get("sound")
     if base.model_id != HAPPYWAN:
         if asked == "scene":

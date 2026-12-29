@@ -386,7 +386,7 @@ COMMANDS = {
     "publish_evidence": ((ROLE_COLLECT,), False, {"epoch": N, "rows": _rows, "claim": N}, {}, False),
     "attest_key_policy": ((ROLE_COLLECT,), False,
                           {"challenge_id": S, "nonce": S, "found": B, "key_list_digest": _sha, "obs_gen": _int},
-                          {"team_fp": S, "key_id_fp": _sha, "effective": _obj}, False),
+                          {"team_fp": S, "key_id_fp": _sha, "effective": _obj, "key_ends": _obj}, False),
     # adopter (long video): its only write
     "record_archive": ((ROLE_ADOPT_LONG,), False,
                        {"bind_id": _sha, "blob_key": S, "blob_etag": S, "size_bytes": _int, "sha256": _sha}, {}, False),

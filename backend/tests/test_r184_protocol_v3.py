@@ -188,10 +188,11 @@ class V3World(base.World):
 
     def accept_policy(self):
         """5.4: the owner's one-time acceptance for the approved policy now in force."""
-        from fal_capacity_ledger import KEY_POLICY_STATEMENT
+        from fal_capacity_ledger import KEY_POLICY_STATEMENT, ROLLBACK_STATEMENT
         return self.owner("accept_key_policy", "acceptKeyPolicy", ["scope"],
                           {"approvedRender": self.ledger._scope()["approvedRender"],
-                           "currentPolicyDigest": self.policy_digest(), "statement": KEY_POLICY_STATEMENT})
+                           "currentPolicyDigest": self.policy_digest(), "statement": KEY_POLICY_STATEMENT,
+                           "rollback": ROLLBACK_STATEMENT})
 
     def activation_values(self, ch, replaces=None):
         snap = self.ledger.challenge_snapshot(self.acct(), ch["challengeId"])

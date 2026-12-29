@@ -23,7 +23,8 @@ import ledger_adopter as la
 
 ADOPTER_SETTINGS = ("LV_QUOTE_STORAGE_ACCOUNT", "LV_QUOTE_TABLE", "LV_ARCHIVE_STORAGE_ACCOUNT",
                     "LV_ARCHIVE_CONTAINER", "AZURE_CLIENT_ID", "STUDIO_FAL_VAULT_NAME",
-                    "STUDIO_FAL_ADOPTER_CLIENT_ID", "STUDIO_FAL_ADOPTER_SECRET_VERSION")
+                    "STUDIO_FAL_ADOPTER_CLIENT_ID", "STUDIO_FAL_ADOPTER_SECRET_VERSION",
+                    "STUDIO_FAL_COLLECTOR_CLIENT_ID")          # 5.4: without it, "not the collector" was never checked
 
 
 def load_quote(table, quote_id, limits):

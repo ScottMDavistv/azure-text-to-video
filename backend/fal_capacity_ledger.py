@@ -227,7 +227,7 @@ OWNER_CONFIRM = {
     "activationChallenge": {"values": ["activationId", "baselineId", "purpose", "stopVersion"]},
     "recordActivation": {"values": ["approvedPolicyDigest", "balanceNano", "evidenceDigest", "obsGen", "policyDigest",
                                     "renderDigest", "replaces"]},
-    "acceptKeyPolicy": {"values": ["approvedRender", "currentPolicyDigest", "statement"]},
+    "acceptKeyPolicy": {"values": ["approvedRender", "currentPolicyDigest", "rollback", "statement"]},
     "revokeActivation": {"values": ["activationId", "stopVersion"]},
 }
 
@@ -286,14 +286,19 @@ FIELD_TYPES = ("string", "integer", "number", "boolean")
 # 5.4: the only list a Fal body may hold. Exactly the addresses this system's gateway serves images at, so no
 # other address, video or audio can be sent as a reference.
 REFERENCE_URLS = "reference_urls"
+REFERENCE_ENDPOINT = "alibaba/happy-wan/reference-to-video"
+REFERENCE_FIELDS = frozenset(["aspect_ratio", "audio", "duration", "enable_safety_checker", "prompt", "reference_image_urls", "resolution"])
 MAX_REFERENCE_URLS = 4
-REFERENCE_URL = re.compile(r"https://[a-z0-9.-]{3,200}/fal-reference/[A-Za-z0-9_-]{43}")
+REFERENCE_ORIGIN = re.compile(r"https://[a-z0-9.-]{3,200}")
+REFERENCE_PATH = re.compile(r"/fal-reference/[A-Za-z0-9_-]{112}")
 
 # 5.4 (owner decision 12-29): what the owner accepts once for each approved key policy, because Fal reports
 # neither a key's model limits nor its address limits. The words are part of the confirmation.
 KEY_POLICY_STATEMENT = ("Fal does not report which models or addresses a key is limited to, so this system cannot check it. "
                         "If a render key with wider limits leaked, it could be used outside this ledger, up to the Fal "
                         "balance. I accept this risk for the approved policy shown here.")
+# 5.4 rollback barrier: the same confirmation, before anything a release before 5.4 cannot read may be written.
+ROLLBACK_STATEMENT = "From now on this system can only go back to a 5.4 fallback version, never to an earlier release."
 BILLING_UNITS = ("second", "video", "image")
 
 
@@ -304,12 +309,14 @@ def _field_rule(rule):
         if rule not in FIELD_TYPES:
             return None
         return (rule, -MAX_INTEGER, MAX_INTEGER) if rule in ("integer", "number") else (rule, None, None)
-    if not isinstance(rule, dict) or set(rule) != {"type", "min", "max"} \
-            or rule["type"] not in ("integer", "number", REFERENCE_URLS):
+    if isinstance(rule, dict) and rule.get("type") == REFERENCE_URLS:
+        lo, hi, origin = rule.get("min"), rule.get("max"), rule.get("origin")
+        return (REFERENCE_URLS, lo, hi) if (set(rule) == {"type", "min", "max", "origin"} and type(lo) is int and type(hi) is int
+                                            and 1 <= lo <= hi <= MAX_REFERENCE_URLS and type(origin) is str
+                                            and REFERENCE_ORIGIN.fullmatch(origin)) else None
+    if not isinstance(rule, dict) or set(rule) != {"type", "min", "max"} or rule["type"] not in ("integer", "number"):
         return None
     lo, hi = rule["min"], rule["max"]
-    if rule["type"] == REFERENCE_URLS and not (type(lo) is int and type(hi) is int and 1 <= lo <= hi <= MAX_REFERENCE_URLS):
-        return None
     if type(lo) is not int or type(hi) is not int or not -MAX_INTEGER <= lo <= hi <= MAX_INTEGER:
         return None
     return rule["type"], lo, hi
@@ -338,6 +345,11 @@ def spec_digest(spec):
         return None
     if not (isinstance(allowed, dict) and allowed
             and all(type(k) is str and k and _field_rule(v) is not None for k, v in allowed.items())):
+        return None
+    # 5.4: only this endpoint takes reference pictures, with exactly these fields; every other one takes none
+    named = {k for k, v in allowed.items() if k.startswith("reference_") or (isinstance(v, dict) and v.get("type") == REFERENCE_URLS)}
+    if named != ({"reference_image_urls"} if endpoint == REFERENCE_ENDPOINT else set()) or (
+            endpoint == REFERENCE_ENDPOINT and (set(allowed) != REFERENCE_FIELDS or _field_rule(allowed["reference_image_urls"])[0] != REFERENCE_URLS)):
         return None
     if not (isinstance(billing, dict) and billing
             and all(type(k) is str and _billing_rule(v, allowed.get(k)) for k, v in billing.items())):
@@ -388,7 +400,8 @@ def _typed(value, rule):
     kind, lo, hi = _field_rule(rule)
     if kind == REFERENCE_URLS:
         return (type(value) is list and lo <= len(value) <= hi
-                and all(type(u) is str and REFERENCE_URL.fullmatch(u) for u in value) and len(set(value)) == len(value))
+                and all(type(u) is str and u.startswith(rule["origin"]) and REFERENCE_PATH.fullmatch(u[len(rule["origin"]):])
+                        for u in value) and len(set(value)) == len(value))
     if kind == "string":
         return type(value) is str
     if kind == "boolean":
@@ -773,7 +786,8 @@ class Ledger:
             scope = self._scope()
             return "acceptKeyPolicy", ["scope"], {
                 "approvedRender": scope["approvedRender"] if scope else None,
-                "currentPolicyDigest": self._policy_digest(scope), "statement": KEY_POLICY_STATEMENT}
+                "currentPolicyDigest": self._policy_digest(scope), "statement": KEY_POLICY_STATEMENT,
+                "rollback": ROLLBACK_STATEMENT}
         if command == "revoke_activation":
             return "revokeActivation", ["activation:" + str(args["activation_id"])], {
                 "activationId": args["activation_id"], "stopVersion": int(acct.get("stopVersion", 0))}
@@ -1275,6 +1289,8 @@ class Ledger:
             # either one endpoint for all its shots (every plan before 5.4) or one for each shot, never both.
             # Whichever it is, it must be the endpoint of that shot's own price shape.
             per_shot = endpoint is None
+            if per_shot:
+                self._need_format(cur)
             named = [s.get("endpoint") if per_shot else endpoint for s in shots]
             if not (type(quote_digest) is str and SHA256_RE.fullmatch(quote_digest)
                     and all(("endpoint" in s) == per_shot for s in shots)
@@ -1402,8 +1418,6 @@ class Ledger:
         changes = dict(folded, exposureNano=str(_n(cur["exposureNano"]) + total), **self._build_decided(acct, approval_id))
         if pilot:
             changes["lvFence"] = json.dumps({"approvalId": approval_id, "since": _iso(self.clock())})
-            if endpoint is None:
-                changes.update(self._new_format(acct))
         # 12-19 image-prep re-review H1: the reads above can be slow. Recheck both deadlines after the
         # last read, immediately before the one batch is submitted (exact replay already returned).
         now = self.clock()
@@ -1630,6 +1644,8 @@ class Ledger:
             return "payload_malformed"
         if not set(body) <= set(spec["allowed"]):
             return "payload_unknown_field"
+        if spec["endpoint"] == REFERENCE_ENDPOINT and (set(body) != set(spec["allowed"]) or body["enable_safety_checker"] is not True):
+            return "payload_unknown_field"               # 5.4: every field of this endpoint is mandatory, and Fal's check stays on
         if any(not _typed(v, spec["allowed"][k]) for k, v in body.items()):
             return "payload_field_type"
         if any(type(body.get(k)) is not type(v) or body.get(k) != v for k, v in spec["billing"].items()):
@@ -2531,15 +2547,25 @@ class Ledger:
         return self._attest(caller, ROLE_DISPATCH["long-video"], challenge_id, nonce, "render",
                             {"keyIdFp": key_id_fp, "vaultVersion": vault_version, "deployment": deployment})
 
+    def _read_keys_end(self, scope, pp):
+        """5.4: when the first of the team's read keys ends, as Fal said at the last key check; "" if not known.
+        For a warning only: nothing is ever decided on it."""
+        ends = pp.get("keyEnds") or {}
+        named = [ends.get(k["keyIdFp"]) for k in (scope or {}).get("readKeys", [])]
+        try:
+            return min(named, key=datetime.fromisoformat) if named and all(type(x) is str for x in named) else ""
+        except (ValueError, TypeError):
+            return ""
+
     def attest_key_policy(self, caller, *, challenge_id, nonce, found, key_list_digest, obs_gen, team_fp=None,
-                          key_id_fp=None, effective=None):
+                          key_id_fp=None, effective=None, key_ends=None):
         if type(found) is not bool or not (type(key_list_digest) is str and SHA256_RE.fullmatch(key_list_digest)):
             raise LedgerRefused("invalid_request")
         epoch, obs_d, rec_d = self._evidence_identity(self.account_row(), obs_gen)
         return self._attest(caller, ROLE_COLLECT, challenge_id, nonce, "policy",
                             {"found": found, "teamFp": team_fp, "keyIdFp": key_id_fp, "effective": effective,
                              "keyListDigest": key_list_digest, "obsGen": obs_gen, "epoch": epoch,
-                             "obsDigest": obs_d, "reconDigest": rec_d})
+                             "obsDigest": obs_d, "reconDigest": rec_d, **({"keyEnds": key_ends} if key_ends else {})})
 
     def _evidence_identity(self, acct, obs_gen):
         """v3 build H3: (collector epoch, content digest of that generation's observation row,
@@ -2571,10 +2597,13 @@ class Ledger:
     def _policy_digest(scope):
         return request_digest("render_policy", scope["approvedRender"]) if scope else ""
 
-    def _new_format(self, acct):
-        """5.4 rollback barrier: the first record that code before 5.4 cannot read marks the account in the
-        same transaction, once and for good. After it, the only way back is the 5.4 fallback set."""
-        return {} if acct.get("format54At") else {"format54At": _iso(self.clock())}
+    @staticmethod
+    def _need_format(acct):
+        """5.4 rollback barrier. ``format54At`` is written once and for good by the owner's first
+        ``accept_key_policy``, before anything a release before 5.4 cannot read. Without it every such write is
+        refused: here a per-shot approval and an activation; in the API every quote and picture (``read_key_policy``)."""
+        if not acct.get("format54At"):
+            raise LedgerRefused("format_not_enabled")
 
     def _activated_endpoints(self, act):
         """The Fal endpoints an activation covers. Since 5.4 it is bound to the approved policy, which must still
@@ -2604,7 +2633,8 @@ class Ledger:
                                             approvedRender=_canon_json(scope["approvedRender"]),
                                             ownerOid=token.oid, at=_iso(self.clock())),
                                   self._audit("acceptKeyPolicy", caller, digest=digest, uti=token.uti)]
-                     + self._op_new(operation_id, "accept_key_policy", {}, result))
+                     + self._op_new(operation_id, "accept_key_policy", {}, result),
+                     **({} if acct.get("format54At") else {"format54At": _iso(self.clock())}))
         return result
 
     def _policy_ok(self, rp, pp, scope):
@@ -2660,6 +2690,7 @@ class Ledger:
         if ch["baselineId"] != acct.get("baselineAt"):
             raise LedgerRefused("challenge_stale")
         scope = self._scope()
+        self._need_format(acct)
         policy = self._policy_digest(scope)
         if self._get("keyrisk:" + policy) is None:
             raise LedgerRefused("policy_not_accepted")
@@ -2679,7 +2710,7 @@ class Ledger:
                      self._upd(ch, state="used"),
                      self._audit("recordActivation", caller, activation=aid, uti=token.uti)]
         self._finish(acct, ops + self._op_new(operation_id, "record_activation", args, result),
-                     activationId=aid[len("activation:"):], challengeId="", **self._new_format(acct))
+                     activationId=aid[len("activation:"):], challengeId="", readKeysEndAt=self._read_keys_end(scope, pp))
         return result
 
     def revoke_activation(self, caller, token, *, operation_id, activation_id):
@@ -2762,7 +2793,8 @@ class Ledger:
         row = self._get("keyrisk:" + self._policy_digest(scope)) if scope else None
         return {"approvedRender": scope["approvedRender"] if scope else None,
                 "policyDigest": self._policy_digest(scope) or None, "acceptedAt": row["at"] if row else None,
-                "format54At": acct.get("format54At") or None}
+                "format54At": acct.get("format54At") or None,
+                "readKeysEndAt": acct.get("readKeysEndAt") or None}
 
     def read_freeze(self, caller):
         self._role(caller, ROLE_COLLECT, ROLE_API)

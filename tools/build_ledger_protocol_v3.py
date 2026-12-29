@@ -48,7 +48,7 @@ R53_READ_TYPES = {
     "pending_finals": {"approvals": "list[str]"},
     "builds": {"builds": "any", "opened": "any", "unconfirmed": "bool"},
     "tag_floor": {"from": "iso"},
-    "key_policy": {"approvedRender": "object?", "policyDigest": "sha256?", "acceptedAt": "iso?", "format54At": "iso?"},   # 5.4
+    "key_policy": {"approvedRender": "object?", "policyDigest": "sha256?", "acceptedAt": "iso?", "format54At": "iso?", "readKeysEndAt": "iso?"},   # 5.4
     "build": {"approvalId": "str", "project": "str?", "quoteDigest": "sha256?",
               "state": "enum:active|complete|cancelled|reconciled", "tombstone": "bool", "closeReason": "str?",
               "approvedAt": "iso?", "closedAt": "iso?", "cutoff": "iso?", "maxChargeNano": "str", "postedNano": "str",

@@ -12,6 +12,7 @@ export function nextStep(status, now = Date.now()) {
   if (!a) return 'none'
   const key = status.activation
   const live = key?.state === 'active' && Date.parse(key.expiresAt) > now + 3600000
+  if (live && status.policy && !status.policy.acceptedAt) return 'accept'
   if (live) return a.admissionStopped || a.dispatchStopped ? 'resume' : 'open'
   if (!a.baselineSet) return 'baseline'
   if (!a.admissionStopped || !a.dispatchStopped) return 'stop'

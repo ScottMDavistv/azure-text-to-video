@@ -65,6 +65,7 @@ COPY video_delivery.py .
 COPY fal_renderer.py .
 COPY render_pipeline.py .
 
+# 5.4: the API does not run as root. It writes nothing under /app in Azure.
 EXPOSE 8000
 
 CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
@@ -118,3 +119,5 @@ COPY project_signing_keys.py .
 COPY fal_one_clip.py one_clip_media.py one_clip_receipts.py one_clip_events.py one_clip_diagnostics.py .
 
 COPY v43_private_probe/ /app/v43_private_probe/
+
+USER 10001:10001

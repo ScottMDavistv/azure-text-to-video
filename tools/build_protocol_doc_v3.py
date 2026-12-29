@@ -41,7 +41,7 @@ READ_PURPOSE = {
     "tag_floor": "5.3: how far back the collector must read tags for the plan that holds the fence, or null.",
     "build": "5.3: one plan's progress, holds and charges. Advisory, never a receipt.",
     "open_challenge": "5.3: the activation check open for attestation, or null. It grants nothing and carries no nonce.",
-    "key_policy": "5.4: the approved key policy in force, when the owner accepted it (null: not yet), and `format54At`, the time of the first record that a release before 5.4 cannot read (null: none; after it, going back is only to the 5.4 fallback set).",
+    "key_policy": "5.4: the approved key policy in force, when the owner accepted it (null: not yet), and `format54At`, the time of the owner's first acceptance, which also confirms that going back is only to the 5.4 fallback set (null: not yet; until then nothing a release before 5.4 cannot read is written). `readKeysEndAt`: when the first read key ends, as Fal said at the last key check; for a warning only.",
     "op": "An owner command's receipt by operation ID (read-back after an unknown outcome).",
     "challenge": "An activation challenge's state; attesters also get the nonce.",
     "fence": "The long-video fence, or null.",

@@ -1,7 +1,9 @@
 """Release 5.4 through the durable gateway: picture uploads, lengths, sound and pictures in quotes, one endpoint for each
 shot in the ledger preview, the key policy step, the address Fal reads a picture from, and waking the API."""
 import asyncio
+import base64
 import copy
+import hmac
 import json
 
 import pytest
@@ -13,7 +15,18 @@ from test_r184_ledger_gateway import ON, PREVIEW, PREVIEW_DOC, QUOTES_ONLY
 IMAGES = f"/projects/{PROJECT}/long-video/images"
 PIC, STORED = b"\x89PNG fixture", {"image": "a" * 64, "size_bytes": 900, "width": 320, "height": 180}
 T2V, R2V = "alibaba/happy-wan/text-to-video", "alibaba/happy-wan/reference-to-video"
-GRANT = "/fal-reference/" + "Ab_-" * 10 + "xyz"
+KEY = "5a" * 32                                       # synthetic
+
+
+def made(n=0, ends=4_000_000_000, key=KEY):
+    """An address as the API makes it (``reference_images._make``)."""
+    head = bytes([n % 256, n // 256]) + b"\x01\xbf\xbe" * 10 + ends.to_bytes(4, "big") + b"\x01" * 32
+    mac = hmac.new(bytes.fromhex(key), b"vr-reference-v1" + head, "sha256").digest()[:16]
+    return "/fal-reference/" + base64.urlsafe_b64encode(head + mac).decode()
+
+
+GRANT = made()
+ON = {**ON, "STUDIO_REFERENCE_KEY": KEY}
 
 
 def upload(g, raw=PIC, kind=b"image/png", length=None, path=IMAGES, extra=()):
@@ -157,14 +170,14 @@ def test_a_picture_goes_out_without_a_sign_in_and_its_address_only_in_a_header()
     [(method, path, sent, headers)] = conn.calls
     assert (method, path, sent) == ("GET", "/fal-reference", None) and headers["X-Reference-Grant"] == GRANT.rpartition("/")[2]
     assert "Authorization" not in headers
-    assert log == [{**log[0], "route": "fal-reference", "status": 200, "decision": "forwarded"}] and "Ab_-" not in json.dumps(log)
+    assert log == [{**log[0], "route": "fal-reference", "status": 200, "decision": "forwarded"}] and GRANT[15:60] not in json.dumps(log)
 
 
 @pytest.mark.parametrize("conn", [Image(404), Image(302, location="https://x"), Image(500), Image(body=b"x", **{"content-length": "2"}),
                                   Image(**{"content-type": "text/html"}), Image(**{"content-length": str(13 * 1024 * 1024)}), Image(206)])
 def test_anything_but_a_whole_picture_is_the_same_404(conn):
     status, body, log = fetch(conn)
-    assert (status, json.loads(body)) == (404, {"detail": "Not found."}) and "Ab_-" not in json.dumps(log)
+    assert (status, json.loads(body)) == (404, {"detail": "Not found."}) and GRANT[15:60] not in json.dumps(log)
 
 
 @pytest.mark.parametrize("kw", [{"path": GRANT + "a"}, {"path": GRANT[:-1]}, {"path": GRANT + "/"}, {"query": b"x=1"}, {"method": "POST"},
@@ -172,11 +185,49 @@ def test_anything_but_a_whole_picture_is_the_same_404(conn):
 def test_a_wrong_address_or_request_never_reaches_the_api(kw):
     conn = Image()
     status, body, log = fetch(conn, **kw)
-    assert status in (400, 404) and not conn.calls and "Ab_-" not in json.dumps(log)
+    assert status in (400, 404) and not conn.calls and GRANT[15:60] not in json.dumps(log)
+
+
+@pytest.mark.parametrize("path", [made(key="5b" * 32), made(ends=1), GRANT[:-3] + "AAA", made(ends=1)[:70] + GRANT[70:]])
+def test_a_made_up_or_expired_address_never_reaches_the_api(path):
+    conn = Image()
+    assert fetch(conn, path=path)[0] == 404 and not conn.calls
+
+
+def test_without_the_signing_key_no_address_is_served():
+    for raw in (None, "", "x", "5A" * 32, "5a" * 31):
+        gate = app.ReferenceGate(raw)
+        assert gate.enter(GRANT.rpartition("/")[2]) == "reference-refused"
+
+
+def test_a_real_address_is_limited_each_by_itself_all_together_and_at_once():
+    now = [1000.0]
+    gate = app.ReferenceGate(KEY, clock=lambda: now[0])
+    use = lambda n=0: (gate.enter(made(n).rpartition("/")[2]), gate._running)    # noqa: E731
+    assert [use(i)[0] for i in range(app.REFERENCE_AT_ONCE + 1)] == [None] * app.REFERENCE_AT_ONCE + ["reference-limited"]
+    for _ in range(app.REFERENCE_AT_ONCE):
+        gate.leave()
+
+    def went(n):
+        why = gate.enter(made(n).rpartition("/")[2])
+        if why is None:
+            gate.leave()
+        return why is None
+    assert sum(went(0) for _ in range(100)) == app.REFERENCE_PER_GRANT - 1       # one use above
+    assert sum(went(100 + i) for i in range(400)) == app.REFERENCE_PER_MINUTE - app.REFERENCE_AT_ONCE - app.REFERENCE_PER_GRANT + 1
+    now[0] += 60
+    assert went(700) and not went(0)                                             # a minute later: others go on, the used-up one never does
+
+
+def test_a_limited_or_failed_read_always_gives_its_place_back():
+    g, log = _real(Image(500), ON)
+    for _ in range(app.REFERENCE_AT_ONCE + 2):
+        assert send_to_gateway(g, "GET", GRANT)[0] == 404
+    assert g._references._running == 0 and {x["decision"] for x in log} == {"upstream-denied"}
 
 
 # ------------------------------------------------------------------ waking the API
-def test_opening_the_page_wakes_the_api_once_a_minute_and_the_page_never_waits_for_it():
+def test_opening_the_page_wakes_the_api_at_most_every_five_minutes_and_24_times_a_day_and_the_page_never_waits_for_it():
     woken = []
     g, _ = _real(_Conn(200, {}), ON)
     g.upstream = type("U", (), {"wake": lambda self: woken.append(1)})()
@@ -199,9 +250,18 @@ def test_opening_the_page_wakes_the_api_once_a_minute_and_the_page_never_waits_f
     opened("/", "/", "/index.html")
     opened("/")
     assert len(woken) == 1
-    g._next_wake -= app.WAKE_EVERY_S
+    def later(seconds):
+        g._wakes = type(g._wakes)(t - seconds for t in g._wakes)
+    later(app.WAKE_EVERY_S)
     opened("/")
     assert len(woken) == 2
+    for _ in range(40):                                                          # a script that never stops asking
+        later(app.WAKE_EVERY_S)
+        opened("/")
+    assert len(woken) == app.WAKES_PER_DAY
+    later(86400)
+    opened("/")
+    assert len(woken) == app.WAKES_PER_DAY + 1
 
 
 def test_the_wake_is_one_health_read_with_no_credential_and_no_failure():

@@ -187,6 +187,7 @@ def adopt_shot(client, fal, container, shot, *, validate):
     return HELD, "archive_receipt_" + (o.code or o.kind)
 
 
+MAX_FINAL_BYTES = 400 * 1024 * 1024
 MAX_CLIP_BYTES = 100 * 1024 * 1024        # the model's own file check applies its smaller limit after this
 
 
@@ -219,7 +220,19 @@ class FalReadPort:
 
 
 # ----------------------------------------------------------------------------- assembly (§9.2)
-def stage_archived(client, container, quote, project, workdir):
+SPARE_DISK = 64 * 1024 * 1024
+
+
+def _room(sizes, workdir, max_input_bytes, max_output_bytes):
+    """5.4: from the receipts alone, before any download: the clips fit the limit, and the disk has room for
+    them and for the joined video (as large as the clips twice over, or its own limit if that is less)."""
+    import shutil
+    total = sum(sizes)
+    _need(total <= max_input_bytes, "clips_too_large")
+    _need(shutil.disk_usage(workdir).free >= total + min(2 * total, max_output_bytes) + SPARE_DISK, "not_enough_disk")
+
+
+def stage_archived(client, container, quote, project, workdir, *, max_input_bytes=None, max_output_bytes=MAX_FINAL_BYTES):
     """Download every archived shot of a COMPLETE approval with If-Match on its receipt's ETag and
     verify size and sha256 before use. A missing or replaced blob, or any mismatch, holds."""
     from pathlib import Path
@@ -228,7 +241,7 @@ def stage_archived(client, container, quote, project, workdir):
     a = client.read("approval", {"key": "approval:" + quote.quote_id})
     _need(a.kind == COMMITTED and a.result["state"] == "complete", "approval_not_complete")
     _need(a.result.get("quoteDigest") == quote.quote_digest, "quote_mismatch")
-    staged, sources = [], {}
+    staged, sources, receipts = [], {}, []
     for position, slot in enumerate(quote.film_slots, 1):
         # 5.3 redo: a reused clip is read under the earlier plan's own receipt, which must still be exactly
         # the one this quote was approved with
@@ -244,6 +257,10 @@ def stage_archived(client, container, quote, project, workdir):
         _need(rec["blobKey"] == archive_path(project, source, at, rec["bindId"]), "archive_path_invalid")
         _need(slot.shot is not None or (rec["bindId"], rec["blobEtag"], rec["sizeBytes"], rec["sha256"])
               == (slot.bind_id, slot.blob_etag, slot.size_bytes, slot.sha256), "reused_clip_changed")
+        receipts.append(rec)
+    _room([rec["sizeBytes"] for rec in receipts], workdir,
+          input_cap(quote) if max_input_bytes is None else max_input_bytes, max_output_bytes)
+    for position, rec in enumerate(receipts, 1):
         blob = container.get_blob_client(rec["blobKey"])
         path = Path(workdir) / f"in-{position:03d}.mp4"
         digest, offset, size = sha256(), 0, rec["sizeBytes"]
@@ -294,7 +311,7 @@ def publish_final(client, container, quote, project, *, assemble):
 
 
 def assemble_complete(client, container, quote, project, *, max_input_bytes=None,
-                      max_output_bytes=400 * 1024 * 1024, timeout_s=900):
+                      max_output_bytes=MAX_FINAL_BYTES, timeout_s=900):
     """Assemble a complete approval from its archive receipts and store final.mp4 write-once.
     Returns {"blobKey", "sizeBytes", "sha256"}: the assembly receipt."""
     import tempfile
@@ -304,7 +321,8 @@ def assemble_complete(client, container, quote, project, *, max_input_bytes=None
     key = final_path(project, quote.quote_id)
     max_input_bytes = input_cap(quote) if max_input_bytes is None else max_input_bytes
     with tempfile.TemporaryDirectory(prefix="r184-assembly-") as work:
-        staged = stage_archived(client, container, quote, project, work)
+        staged = stage_archived(client, container, quote, project, work, max_input_bytes=max_input_bytes,
+                                max_output_bytes=max_output_bytes)
         with assemble(quote, staged, max_input_bytes=max_input_bytes, max_output_bytes=max_output_bytes,
                       timeout_s=timeout_s) as out:
             data = out.path.read_bytes()

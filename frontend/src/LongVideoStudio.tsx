@@ -3,7 +3,7 @@ import { FAL_QUOTE_MODELS, makePreviewPlan, MAX_DRAFT_SHOTS, moveDraftShot, past
   type BoundQuote, type DraftPlan, type DraftPreview, type DraftShot, type FalQuoteModel,
   stopNotice, approveRefusal, type FilmPlace, type RedoRequest, type LedgerPreview, type QuoteCancellation } from './longVideoDraft.mjs'
 import { OwnerSignInError, VideoApiError } from './secureJourney.mjs'
-import { createBuildWatch, forgetBuild, readinessText, readWhenReady, rememberBuild, rememberedBuild, shortText, undecided,
+import { createBuildWatch, forgetBuild, keyEndsText, readinessText, readWhenReady, rememberBuild, rememberedBuild, shortText, undecided,
   type Build, type BuildList, type BuildView, type BuildWatch } from './longVideoBuild.mjs'
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { LongVideoRedo } from './LongVideoRedo'
@@ -42,6 +42,7 @@ const LEDGER_REASONS: Record<string, string> = {
   reference_images_off: 'Reference images are not turned on yet. Remove them to continue. Nothing was approved.',
   reference_images_invalid: 'The reference images were not accepted. Remove them and add them again. Nothing was approved.',
   image_missing: 'A reference image could not be found. Remove it and add it again. Nothing was approved.',
+  format_not_enabled: 'The administrator needs to accept the key risk in Ledger setup before this model or pictures can be used.',
   policy_not_accepted: 'The administrator needs to accept the key policy first. Nothing was approved.',
   activation_mismatch: 'The render key was approved for a different list of models. The administrator needs to renew it. Nothing was approved.',
   shot_duration_unsupported: 'One of these lengths is not offered for this video’s model. Nothing was approved.',
@@ -672,6 +673,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           <h4>Most this video can cost: {usd(holding.maxChargeCents)}</h4>
           <p>{holding.shotCount} {quote?.film ? 'new ' : ''}{holding.shotCount === 1 ? 'shot' : 'shots'} · {holding.shotSeconds} seconds. This amount is held while the video is built. You pay what Fal charges, up to this maximum. Today’s price is not guaranteed; if it rises above the maximum, the build stops.</p>
           {short && account && approval === 'idle' && <p role="status">{LEDGER_REASONS.insufficient_capacity} {shortText(account)}</p>}
+          {readiness?.keyEnds && approval === 'idle' && <p role="status">{keyEndsText(readiness.keyEnds)}</p>}
           {readiness && readiness.state !== 'ready' && approval === 'idle' && <p role="status">{readinessText(readiness)}</p>}
           {(approval === 'idle' || approval === 'busy') && <button type="button" className="primary" onClick={buildVideo}
             disabled={approval === 'busy' || busy || (readiness !== null && readiness.state !== 'ready') || short}>

@@ -6,7 +6,7 @@ as the one that approved. Nothing here is a receipt: playback still proves every
 (``ledger_studio.verified_final``), and money is decided only by the ledger.
 """
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from ledger_client import COMMITTED, REFUSED
 from ledger_studio import StudioHeld, legacy_receipt
@@ -174,7 +174,21 @@ def readiness(client, now, *, unconfirmed=False):
     if unconfirmed:
         waiting.append("build_unconfirmed")
     state = "blocked" if blocked else "waiting" if waiting else "ready"
-    return {"state": state, "reasons": blocked + waiting, "available_nano": a["capacityNano"]}
+    return {"state": state, "reasons": blocked + waiting, "available_nano": a["capacityNano"],
+            "key_ends": _key_ends(client, act, now)}
+
+
+KEY_WARNING = timedelta(days=14)
+
+
+def _key_ends(client, act, now):
+    """5.4: the Fal key that ends first, once that is near: {"key": "render"|"read", "at"}. Only a warning: a read
+    key's end is what Fal said at the last key check, and nothing is refused because of it."""
+    got = client.read("key_policy", {})
+    ends = [("read", got.result.get("readKeysEndAt") if got.kind == COMMITTED and isinstance(got.result, dict) else None),
+            ("render", act.get("expiresAt") if act and act.get("state") == "active" else None)]
+    near = [(_time(at), key) for key, at in ends if at and _time(at) - KEY_WARNING <= now]
+    return {"key": min(near)[1], "at": min(near)[0].astimezone(timezone.utc).isoformat()} if near else None
 
 
 def account(client, project_id, viewer):

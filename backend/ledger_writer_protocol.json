@@ -134,6 +134,7 @@
    "executionId": false,
    "optional": {
     "effective": "object",
+    "key_ends": "object",
     "key_id_fp": "sha256",
     "team_fp": "str"
    },
@@ -865,6 +866,7 @@
    "values": [
     "approvedRender",
     "currentPolicyDigest",
+    "rollback",
     "statement"
    ]
   },
@@ -1105,7 +1107,8 @@
    "acceptedAt",
    "approvedRender",
    "format54At",
-   "policyDigest"
+   "policyDigest",
+   "readKeysEndAt"
   ],
   "op": [
    "committedAt",
@@ -1238,7 +1241,8 @@
    "acceptedAt": "iso?",
    "approvedRender": "object?",
    "format54At": "iso?",
-   "policyDigest": "sha256?"
+   "policyDigest": "sha256?",
+   "readKeysEndAt": "iso?"
   },
   "op": {
    "committedAt": "iso",
@@ -1531,7 +1535,8 @@
     "acceptedAt",
     "approvedRender",
     "format54At",
-    "policyDigest"
+    "policyDigest",
+    "readKeysEndAt"
    ],
    "roles": [
     "Ledger.Api"
@@ -1703,6 +1708,7 @@
    "fence_not_releasable",
    "final_exists",
    "final_path_invalid",
+   "format_not_enabled",
    "freeze_active",
    "freeze_broken",
    "freeze_missing",

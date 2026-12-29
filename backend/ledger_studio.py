@@ -46,9 +46,11 @@ def shot_body(model, text, duration_s, references=()):
     raise ValueError("model")
 
 
-def happywan_shapes():
+def happywan_shapes(origin=None):
     """The HappyWan LEDGER_SHAPES, from the exact body Studio sends. ``duration`` is a price field with
-    one allowed value, so Fal's own estimate is for the real length and no other length can be sent."""
+    one allowed value, so Fal's own estimate is for the real length and no other length can be sent.
+    ``origin``: Studio's exact public address, the only one a reference image may come from; without it there are
+    no reference shapes, so such a shot cannot be approved."""
     from duration_policy import HAPPYWAN_OFFERED, HAPPYWAN_READABLE
     from fal_provider import MAX_REFERENCE_IMAGES, happywan_reference_body
     from long_video_plan import FAL_HAPPYWAN_ENDPOINT, FAL_HAPPYWAN_REFERENCE_ENDPOINT, HAPPYWAN
@@ -60,13 +62,14 @@ def happywan_shapes():
         shapes[shape_for(d, HAPPYWAN)] = {
             "endpoint": FAL_HAPPYWAN_ENDPOINT, "units": d, "unit": "second",
             "billing": {k: body[k] for k in ("duration", "resolution", "aspect_ratio")}, "allowed": allowed}
-        if d not in HAPPYWAN_OFFERED:
+        if d not in HAPPYWAN_OFFERED or origin is None:
             continue
         body = happywan_reference_body("x", d, ["https://x/fal-reference/x"])
         shapes[shape_for(d, REFERENCE_MODEL)] = {
             "endpoint": FAL_HAPPYWAN_REFERENCE_ENDPOINT, "units": d, "unit": "second",
             "billing": {k: body[k] for k in ("duration", "resolution", "aspect_ratio")},
-            "allowed": {**allowed, "reference_image_urls": {"type": "reference_urls", "min": 1, "max": MAX_REFERENCE_IMAGES}}}
+            "allowed": {**allowed, "reference_image_urls": {"type": "reference_urls", "min": 1, "max": MAX_REFERENCE_IMAGES,
+                                                         "origin": origin}}}
     return shapes
 
 
@@ -173,6 +176,11 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None
     return read_back(client, quote.quote_id, confirm)
 
 
+def last_send(quote):
+    """The latest send limit this quote can get (``cutoff_for``)."""
+    return quote.expires_at + APPROVAL_WINDOW - QUOTE_LIFETIME
+
+
 def check_references(rows, images, quote):
     """5.4: every reference image is still the stored version the quote names, under its own grant."""
     if not any(s.references for s in quote.shots):
@@ -181,7 +189,7 @@ def check_references(rows, images, quote):
     if images is None:
         raise StudioHeld("reference_images_off")
     try:
-        check_quote(rows.table, images, quote)
+        check_quote(rows.table, images, quote, last_send(quote))
     except ReferenceRefused as refused:
         code = str(refused)
         raise StudioHeld("ledger_unavailable" if code == "unavailable" else "reference_image_changed") from None

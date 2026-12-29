@@ -151,7 +151,7 @@ def test_text_limits_are_per_model():
 
 
 def test_the_shapes_accept_exactly_the_body_and_pin_the_length(w):
-    shapes = st.happywan_shapes()
+    shapes = st.happywan_shapes("https://studio.example")
     w.ledger.shapes = {**w.ledger.shapes, **shapes}
     for d in (5, 10, 15):
         spec = shapes[f"happywan-720p-{d}s"]
@@ -230,7 +230,7 @@ def test_two_happywan_shots_through_the_real_writer_lane_adopter_and_join(tmp_pa
     w, client, _ = e.e2e.__wrapped__(tmp_path, monkeypatch) if hasattr(e.e2e, "__wrapped__") else (None, None, None)
     if w is None:
         pytest.skip("fixture form")
-    shapes = {**st.pilot_shapes(), **st.happywan_shapes()}
+    shapes = {**st.pilot_shapes(), **st.happywan_shapes("https://studio.example")}
     w.ledger.shapes = shapes
 
     def observe(balance_usd, **_):
@@ -286,7 +286,7 @@ def test_two_happywan_shots_through_the_real_writer_lane_adopter_and_join(tmp_pa
 # ------------------------------------------------------------------ WorkSpace 12-26 P13 H1: resolution-tier prices
 def three():
     """The text-to-video shapes for 10, 15 and 5 seconds: Fal's recorded answer covers exactly these."""
-    return {k: v for k, v in st.happywan_shapes().items() if k in ("happywan-720p-5s", "happywan-720p-10s", "happywan-720p-15s")}
+    return {k: v for k, v in st.happywan_shapes("https://studio.example").items() if k in ("happywan-720p-5s", "happywan-720p-10s", "happywan-720p-15s")}
 
 
 def _hw_prices(unit_price, estimates=None, unit="seconds", shapes=None):

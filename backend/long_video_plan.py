@@ -34,7 +34,7 @@ SOUND_SENTENCE = MappingProxyType({
     "scene": "Sound: natural scene sounds and speech only. No music, no singing, no soundtrack.",
     "all": None, "silent": None})
 _REFERENCE = ("image", "etag", "size_bytes", "media_type", "url")
-_REFERENCE_URL = re.compile(r"https://[a-z0-9.-]{3,200}/fal-reference/[A-Za-z0-9_-]{43}")
+_REFERENCE_URL = re.compile(r"https://[a-z0-9.-]{3,200}/fal-reference/[A-Za-z0-9_-]{112}")
 _HAPPYWAN_V2 = "r64-happywan-720p-v2"                          # 5.4: whole seconds, sound, reference images
 _MODEL_TERMS = MappingProxyType({
     _PROFILE: (FAL_WAN26_ENDPOINT, "r51-wan26-720p-v1", 10, _V1_DURATIONS),
