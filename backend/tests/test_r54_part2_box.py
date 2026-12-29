@@ -21,7 +21,15 @@ def box(job, fv, root):
     uploads._put(f"logos/{project}/{name}.png", logo, "image/png", {})
     limits = fv.Limits({"STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "0",
                         "STUDIO_FINISHING_RUN_MICRO": "1000", "STUDIO_FINISHING_PREVIEW_MICRO": "250000", "STUDIO_FINISHING_STORAGE_BYTES": "9000000000", "STUDIO_FINISHING_PRICES_READ": datetime.now(timezone.utc).date().isoformat()})
-    store = fv.Store(MemTable())
+    table = MemTable()
+    get, now = table.get_entity, datetime.now(timezone.utc)
+
+    def stamped(**kw):
+        row = get(**kw)
+        row.metadata = {**row.metadata, "timestamp": now}
+        return row
+    table.get_entity = stamped
+    store = fv.Store(table)
     show = {"start_ms": 0, "end_ms": 1000, "position": "center", "width_percent": 20, "fade_in_ms": 0, "fade_out_ms": 0, "black_from_ms": None, "black_to_ms": None}
     base = {"quote_id": version, "blob_key": f"long-videos/{project}/{version}/final.mp4", "blob_etag": next(iter(films.objects.values()))["etag"], "size_bytes": len(film), "sha256": sha256(film).hexdigest(), "seconds": 2}
     store.begin(version, project=project, owner=project, kind="film", base=base, limits=limits,

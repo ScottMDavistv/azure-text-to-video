@@ -38,9 +38,12 @@ class Clock:
 
 class Table(MemTable):
     """With the table service's own time on every row, as Azure keeps it."""
-    clock, stamps = None, None
+    clock, stamps, during = None, None, None
 
     def submit_transaction(self, operations, **options):
+        if self.during:
+            hook, self.during = self.during, None
+            hook()                                                              # time passes while the request is on its way
         super().submit_transaction(operations, **options)
         self.stamps = {**(self.stamps or {}), **{(o[1]["PartitionKey"], o[1]["RowKey"]): self.clock() for o in operations if self.clock}}
 
@@ -52,7 +55,8 @@ class Table(MemTable):
     def query_entities(self, flt, *, parameters):
         """Only the one filter the store uses."""
         assert flt == "PartitionKey eq @p and project eq @j and RowKey ge 'version:' and RowKey lt 'version;'"
-        return [dict(v) for (p, r), v in sorted(self.rows.items()) if p == parameters["p"] and v["project"] == parameters["j"] and r.startswith("version:")]
+        return [self.get_entity(partition_key=p, row_key=r) for (p, r), v in sorted(self.rows.items())
+                if p == parameters["p"] and v["project"] == parameters["j"] and r.startswith("version:")]
 
 
 @pytest.fixture
@@ -262,16 +266,22 @@ def test_time_that_passes_inside_the_approval_is_seen_before_the_write(world):
     assert store.get(vid(1))["state"] == "intent" and budget(store)["reserved"] == 0
 
 
-def test_an_approval_the_table_wrote_after_the_deadline_starts_nothing(world):
-    """H6: the request left in time and was stored late. The table's own time decides."""
+def held(store, limits, table, version=1):
+    """Nothing about the version may move anyone's money, start a run or give a result."""
+    before = {k: v["doc"] for k, v in table.rows.items()}
+    assert store.claim(vid(version), limits) == ("held", None)
+    assert {k: v["doc"] for k, v in table.rows.items()} == before
+    return True
+
+
+@pytest.mark.parametrize("stamp", [NOW + timedelta(minutes=15, seconds=1), None, "2026-12-29T23:31:00Z", NOW.replace(tzinfo=None)])
+def test_an_approval_not_proven_in_time_by_the_tables_own_clock_starts_nothing(world, stamp):
+    """H6: late, missing, not a time, or without a zone."""
     store, limits, clock, table = world
     approved(store, limits)
-    key = (fv.PARTITION, "version:" + vid(1))
-    table.stamps[key] = NOW + timedelta(minutes=15, seconds=1)
+    table.stamps[(fv.PARTITION, "approval:" + vid(1))] = stamp
     clock.go(minutes=16)
-    what, (doc, why) = store.claim(vid(1), limits)
-    assert (what, why) == ("close", "approval_too_late") and store.close(doc, why, used=0)
-    assert (budget(store)["spent"], budget(store)["reserved"], budget(store)["stored"]) == (0, 0, 0) and not [k for k in table.rows if k[1].startswith("run:")]
+    assert held(store, limits, table)
 
 
 def test_previews_have_their_own_smaller_daily_limit_across_midnight(world):
@@ -298,7 +308,7 @@ def test_an_old_or_changed_price_starts_no_run_and_charges_nothing(world, change
     store, limits, clock, table = world
     approved(store, limits)
     if change == "old":
-        clock.go(days=30)
+        clock.go(days=29)
     else:
         limits = fv.Limits({**ENV, "STUDIO_FINISHING_RUN_MICRO": "90000"})
     what, (doc, said) = store.claim(vid(1), limits)
@@ -307,17 +317,62 @@ def test_an_old_or_changed_price_starts_no_run_and_charges_nothing(world, change
 
 
 @pytest.mark.parametrize("where,value", [("settings", {"logo": 2}), ("kind", "stills"), ("maximum", 1), ("id", vid(9)), ("project", str(uuid.UUID(int=0x77))),
-                                         ("base", {**BASE, "sha256": "b" * 64}), ("base", {**BASE, "blob_key": "long-videos/other/final.mp4"})])
-def test_a_row_changed_after_the_approval_starts_no_run(world, where, value):
+                                         ("owner", str(uuid.UUID(int=0x78))), ("reserved", 900_000), ("heldBytes", 0), ("runs", -1), ("lostRuns", 3), ("runPrice", 1),
+                                         ("intentEndsAt", "2030-01-01T00:00:00+00:00"), ("base", {**BASE, "sha256": "b" * 64}), ("base", {**BASE, "blob_key": "long-videos/other/final.mp4"})])
+def test_a_row_changed_after_the_approval_is_held_and_moves_nobodys_money(world, where, value):
+    """H5: also with a digest made to fit the change, and also when the change comes while a run is working."""
     store, limits, _, table = world
     approved(store, limits)
+    approved(store, limits, 9)                                                   # the version a changed ID would point at
     key = (fv.PARTITION, "version:" + vid(1))
-    doc = json.loads(table.rows[key]["doc"])
-    if where == "base" and value["sha256"] == BASE["sha256"]:                    # even with a digest that fits, only this project's film
-        doc["digest"] = fv.settings_digest(doc["kind"], value, doc["settings"])
-    table.rows[key]["doc"] = json.dumps({**doc, where: value})
-    what, (_, why) = store.claim(vid(1), limits)
-    assert (what, why) == ("close", "settings_changed") and not [k for k in table.rows if k[1].startswith("run:")] and budget(store)["spent"] == 0
+    real = table.rows[key]["doc"]
+    for fitted in (False, True):
+        doc = {**json.loads(real), where: value}
+        if fitted:
+            doc["digest"] = fv.settings_digest(doc["kind"], doc["base"], doc["settings"])
+        table.rows[key]["doc"] = json.dumps(doc)
+        assert held(store, limits, table)
+        assert where == "id" or not store.close(doc, "x", used=0)               # claim never hands out another ID than it was asked for
+    table.rows[key]["doc"] = real
+    _, mine = store.claim(vid(1), limits)
+    good = table.rows[key]["doc"]
+    table.rows[key]["doc"] = json.dumps({**json.loads(good), where: value})
+    before = {k: v["doc"] for k, v in table.rows.items()}
+    assert not store.finish(mine, "ready", receipt={}, used=1) and {k: v["doc"] for k, v in table.rows.items()} == before
+
+
+def test_a_run_is_never_charged_to_a_day_that_is_over(world):
+    """H2: midnight passes before the write, and inside it."""
+    store, limits, clock, table = world
+    approved(store, limits, 1, kind="stills")
+    clock.go(minutes=29, seconds=30)                                             # 23:59:30
+    assert store.claim(vid(1), limits) == ("later", 31) and budget(store)["spent"] == 0
+    clock.go(seconds=-60)                                                        # 23:58:30, and the write takes two minutes
+    table.during = lambda: clock.go(minutes=2)
+    what, mine = store.claim(vid(1), limits)
+    b = budget(store)
+    assert what == "work" and b["day"] == "2026-12-30" and (b["spent"], b["previewSpent"], b["reserved"]) == (100_000, 100_000, 100_000)
+
+
+def test_a_result_is_never_given_after_the_lease(world):
+    """H4: the lease ends while the budget is read, and while the final write is on its way. Nobody else took over."""
+    store, limits, clock, table = world
+    approved(store, limits)
+    _, mine = store.claim(vid(1), limits)
+    real = store._budget
+
+    def slow(project):
+        out = real(project)
+        clock.go(seconds=fv.LEASE.total_seconds())
+        return out
+    store._budget = slow
+    assert store.finish(mine, "ready", receipt={"x": 1}, used=1) is False and store.get(vid(1))["state"] == "approved"
+    store._budget = real
+    _, mine = store.claim(vid(1), limits)
+    table.during = lambda: clock.go(seconds=fv.LEASE.total_seconds() + 1)
+    store.finish(mine, "ready", receipt={"x": 2}, used=1)
+    for seen in (store.get(vid(1)), store.listed(P1, OWNER_ID)[0]):
+        assert (seen["state"], seen["reason"], seen["receipt"]) == ("failed", "published_too_late", None)
 
 
 def test_an_ended_lease_publishes_nothing_even_when_nobody_took_over(world):
@@ -803,6 +858,39 @@ def test_a_run_that_outlived_its_lease_stores_and_publishes_nothing(studio, monk
     assert report["reason"] == "lease_lost" and len(st.outputs.objects) == 1
     v = st.get(f"film-versions/{vid(1)}").json()
     assert v["state"] == "ready" and v["files"][0]["sha256"] == st.outputs.sha(next(iter(st.outputs.objects)))
+
+
+@pytest.mark.parametrize("where,value", [("project", str(uuid.UUID(int=0x77))), ("id", vid(9)), ("kind", "stills"), ("owner", str(uuid.UUID(int=0x78)))])
+def test_the_job_leaves_a_changed_version_alone(studio, where, value):
+    """H5, through the message: no run, no file, no close, and the message stays for a person to look at."""
+    st = studio
+    st.made()
+    key = (fv.PARTITION, "version:" + vid(1))
+    st.table.rows[key]["doc"] = json.dumps({**json.loads(st.table.rows[key]["doc"]), where: value})
+    before = {k: v["doc"] for k, v in st.table.rows.items()}
+    code, report = st.run()
+    assert (code, report["state"], report["reason"]) == (2, "held", "approval_not_proven") and len(st.queue.rows) == 1
+    assert {k: v["doc"] for k, v in st.table.rows.items()} == before and not st.outputs.objects
+
+
+def test_no_picture_is_kept_without_the_storage_limits_settings(studio, monkeypatch):
+    """H1: missing or malformed settings turn pictures off; nothing is written."""
+    st = studio
+    kept = len(st.s.images.objects)
+    for name in ENV:
+        for bad in (None, "x"):
+            with monkeypatch.context() as m:
+                m.delenv(name) if bad is None else m.setenv(name, bad)
+                got = st.s.image(logo_file())
+                assert got.status_code == 422 and "reference_images_off" in got.text, name
+    from film_versions import open_table
+    for name in ("STUDIO_VERSIONS_TABLE", "STUDIO_VERSIONS_TABLE_ACCOUNT"):
+        for bad in (None, "", "x/y"):
+            with monkeypatch.context() as m:
+                m.setattr(fvr, "_versions_table", lambda: open_table(__import__("os").environ, None))
+                m.delenv(name) if bad is None else m.setenv(name, bad)
+                assert st.s.image(logo_file()).status_code == 422, (name, bad)
+    assert len(st.s.images.objects) == kept
 
 
 def test_a_reference_picture_is_in_the_same_storage_limit(studio, monkeypatch):

@@ -461,9 +461,8 @@ async def upload_reference_image(project_id: UUID, request: Request):
         try:
             with _ONE_IMAGE:                                      # one large picture in memory at a time
                 data, width, height = ri.clean(bytes(raw))
-            if os.environ.get("STUDIO_VERSIONS_TABLE"):            # 5.4 part 2: every upload is in the storage limit
-                import film_version_routes
-                film_version_routes.count_picture(pid, data)
+            import film_version_routes                                # 5.4 part 2: no upload outside the storage limit
+            film_version_routes.count_picture(pid, data)
             with _reference_container() as container:
                 return {"image": ri.store(container, pid, data), "size_bytes": len(data), "width": width, "height": height}
         except ri.ReferenceRefused as refused:

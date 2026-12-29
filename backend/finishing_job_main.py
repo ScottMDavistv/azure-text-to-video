@@ -24,6 +24,7 @@ SETTINGS = ("AZURE_CLIENT_ID", "STUDIO_VERSIONS_TABLE_ACCOUNT", "STUDIO_VERSIONS
 FORBIDDEN = ("FAL_KEY", "FAL_API_KEY", "LEDGER_WRITER_URL", "STUDIO_FAL_VAULT_NAME")
 _CHUNK = 2 * 1024 * 1024
 SPARE_DISK = 64 * 1024 * 1024
+HELD_FOR = 6 * 3600                                         # a person must look; the alert for old messages says so
 
 
 class TryAgain(RuntimeError):
@@ -146,6 +147,8 @@ def handle(version_id, store, limits, *, films, uploads, outputs, first=False, c
         return "delete", {"state": "final"}
     if what == "later":                                            # the approval usually follows its message within a second
         return min(version, 20) if first else version, {"state": "waiting"}
+    if what == "held":                                             # nothing here can say whose version or money it is
+        return HELD_FOR, {"state": "held", "reason": "approval_not_proven"}
     if what == "close":
         version, why = version
         try:
@@ -188,7 +191,7 @@ def one_message(queue, store, limits, **containers):
         queue.delete_message(message)
     else:
         queue.update_message(message, visibility_timeout=act)
-    return 0, {"version": message.content, **report}
+    return 2 if report["state"] == "held" else 0, {"version": message.content, **report}
 
 
 def validate_settings(env):

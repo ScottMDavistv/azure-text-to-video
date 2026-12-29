@@ -38,6 +38,8 @@ STOP = {f"/projects/{P}/long-video/quotes/{Q}/cancel",
         f"/projects/{P}/ledger/setup/stop"}                    # R184 P11: the ledger's global Stop
 # R184 P11 (12-22): the owner's ledger setup steps, admitted only by the ledger-setup scope.
 SETUP_SCOPE_NAME = "ledger-setup"
+VERSION_SCOPE_NAME, LOGO = "film-versions", "a" * 64         # 5.4 part 2: its own scope
+IN_VERSIONS = {f"/projects/{P}/film-logos", f"/projects/{P}/film-logos/{LOGO}/treated", f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions"}
 SETUP_STEP = "record-cutover"                                 # one of the eight fixed step names
 IN_SETUP = {f"/projects/{P}/ledger/setup/{SETUP_STEP}", f"/projects/{P}/ledger/setup/{SETUP_STEP}/preview"}
 # Every write route of the real app (OpenAPI at v5.1.0) plus the env-gated Dev
@@ -60,6 +62,7 @@ ALL_WRITES = {
     ("POST", "/dev/v501/enrollment/claim"),
     *{("POST", path) for path in IN_SCOPE},
     *{("POST", path) for path in IN_SETUP},
+    *{("POST", path) for path in IN_VERSIONS},
     ("POST", f"/projects/{P}/ledger/setup/stop"),
 }
 CLEAR = ("STUDIO_INTAKE_PAUSED", "STUDIO_INTAKE_SCOPES", "ENABLE_V501_DEV_QUOTE_ONLY",
@@ -96,7 +99,7 @@ def test_route_inventory_matches_the_real_app():
     paths = main.app.openapi()["paths"]
     real = {(m.upper(), p) for p, ops in paths.items() for m in ops if m in ("post", "put", "patch", "delete")}
     concrete = {(m, re.sub(r"\{[a-z_]+\}", "{}", p)) for m, p in real}
-    ours = {(m, re.sub(rf"{P}|{Q}|{J}|{SETUP_STEP}", "{}", p)) for m, p in ALL_WRITES if not p.startswith("/dev/")}
+    ours = {(m, re.sub(rf"{P}|{Q}|{J}|{SETUP_STEP}|{LOGO}", "{}", p)) for m, p in ALL_WRITES if not p.startswith("/dev/")}
     assert ours == concrete, "a write route was added or removed: update this matrix"
 
 
@@ -217,7 +220,9 @@ def test_intake_scope_module_needs_no_web_framework():
 
 
 def test_scope_helpers():
-    assert set(INTAKE_SCOPE_ROUTES) == {SCOPE, "long-video-render", SETUP_SCOPE_NAME}
+    assert set(INTAKE_SCOPE_ROUTES) == {SCOPE, "long-video-render", SETUP_SCOPE_NAME, VERSION_SCOPE_NAME}
+    for path in IN_VERSIONS:
+        assert intake_scope_for("POST", path) == VERSION_SCOPE_NAME and intake_scope_for("GET", path) is None
     for path in IN_SETUP:
         assert intake_scope_for("POST", path) == SETUP_SCOPE_NAME
     assert INTAKE_SCOPE_ROUTES["long-video-render"] == ()  # worker-only: no HTTP route

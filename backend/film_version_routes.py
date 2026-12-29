@@ -169,10 +169,11 @@ def count_picture(project, data):
     """A reference picture, in the same storage limit. Refusals carry the same fixed codes."""
     try:
         _count(project, data, fv.Limits(os.environ))
-    except fv.VersionRefused as refused:
-        raise _problem(422, str(refused)) from None
-    except fv.VersionUncertain as unsure:
-        raise _problem(503, str(unsure)) from None
+    except fv.VersionRefused as refused:                           # without the limit's settings, pictures are off too
+        code = str(refused)
+        raise _problem(422, "reference_images_off" if code == "versions_off" else code) from None
+    except (fv.VersionUncertain, AzureError):
+        raise _problem(503, "versions_unavailable") from None
 
 
 def _plan(project, authorization, doc):
