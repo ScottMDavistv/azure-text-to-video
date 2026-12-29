@@ -157,7 +157,7 @@ def test_the_exact_production_amounts():
     acct = w.acct()
     def state(balance):
         return {**acct, "postedNano": "17500000000", "providerLowNano": str(11 * USD),
-                "balanceHistory": json.dumps([["2026-12-28T00:00:00+00:00", str(balance), int(acct["collectorEpoch"])]] * 2)}
+                "balanceHistory": json.dumps([[f"2026-12-28T00:0{m}:00+00:00", str(balance), int(acct["collectorEpoch"])] for m in (0, 1)])}
     assert (w.ledger._capacity(state(11 * USD)), w.ledger._capacity(state(36 * USD))) == (9 * USD, 34 * USD)
 
 
@@ -188,6 +188,97 @@ def test_one_wrong_high_reading_is_never_used(spent):
     assert w.capacity() == 9_750_000_000
     w.run()
     assert w.capacity() == 9_750_000_000
+
+
+def new_epoch_reads(w, usd):
+    """The collector restarts; the first reading of its new epoch says ``usd``."""
+    w.new_epoch()
+    w.run(balance=int(usd * USD))
+
+
+def test_the_first_reading_of_a_new_epoch_raises_nothing_for_a_build(spent):     # review round 4, H2
+    w = spent
+    new_epoch_reads(w, 50)                                              # wrong: $11.75 is there
+    assert w.ledger._ready(w.ledger._state(w.acct())[0]) is True        # fresh, with prices
+    assert w.capacity() == 9_750_000_000
+    refused("insufficient_capacity", w.build, "r1", 7)
+    w.ledger.decline_build(w.api, approval_id="r1")
+    w.run()                                                             # the second reading is the true one
+    assert w.capacity() == 9_750_000_000
+    refused("insufficient_capacity", w.build, "r2", 7)
+    assert w.acct()["exposureNano"] == "0"
+
+
+def test_the_first_reading_of_a_new_epoch_raises_nothing_for_a_send(spent):
+    w = spent
+    w.build("r1", 6)                                                    # $9.00 held of $9.75
+    lane = w.worker()
+    w.nano -= 5 * USD
+    w.run()
+    refused("insufficient_capacity", w.ledger.create_intent, lane, item_key="item:r1:000")
+    new_epoch_reads(w, 50)
+    refused("insufficient_capacity", w.ledger.create_intent, lane, item_key="item:r1:000")
+    w.run()
+    refused("insufficient_capacity", w.ledger.create_intent, lane, item_key="item:r1:000")
+    deposit(w, 10)                                                      # really there, and read twice
+    w.shot(lane, "item:r1:000")
+
+
+def test_a_new_epoch_counts_a_true_deposit_after_its_second_reading_and_a_drop_at_once(spent):
+    w = spent
+    deposit(w)
+    new_epoch_reads(w, 36.75)
+    assert w.capacity() == 9_750_000_000
+    w.run()
+    assert w.capacity() == 34_750_000_000
+    new_epoch_reads(w, 4)
+    assert w.capacity() == 2 * USD
+
+
+def test_two_readings_far_apart_or_at_the_same_time_are_one(spent):
+    w = spent
+    deposit(w, minutes=0)
+    w.run(minutes=1)
+    w.publish(w.obs_row(str(w.nano), w.prices()))                       # the same moment again
+    assert w.capacity() == 9_750_000_000
+    w.publish(w.obs_row(str(5 * USD), w.prices()))                      # lower, then higher again, all in one moment
+    w.publish(w.obs_row(str(w.nano), w.prices()))
+    assert w.capacity() == 3 * USD
+    w.clock.step(minutes=11)
+    w.publish(w.obs_row(str(w.nano), w.prices()))
+    assert w.capacity() == 3 * USD
+    w.run()
+    assert w.capacity() == 34_750_000_000
+
+
+def test_a_newer_unfinished_run_counts_downwards_only(spent):
+    w = spent
+    deposit(w)
+    shown = w.show("r1", 20)
+    w.run(balance=5 * USD, recon=False, tick=False)                     # this run has not finished
+    assert w.capacity() == 3 * USD
+    refused("insufficient_capacity", w.press, shown)
+    w.ledger.decline_build(w.api, approval_id="r1")
+    w.run(balance=500 * USD, recon=False, tick=False)
+    assert w.capacity() == 3 * USD
+
+
+def test_a_newer_unfinished_run_that_shows_less_stops_a_send(spent):
+    w = spent
+    w.build("r1", 6)
+    lane = w.worker()
+    w.run(balance=5 * USD, recon=False, tick=False)
+    refused("insufficient_capacity", w.ledger.create_intent, lane, item_key="item:r1:000")
+
+
+def test_a_reading_that_contradicts_itself_stops_builds_and_sends(spent):
+    w = spent
+    w.build("r1", 1)
+    lane = w.worker()
+    w.publish(w.obs_row(str(999 * USD), w.prices(), gen=w.gen))         # the same reading with another balance
+    a = w.acct()
+    assert a["admissionStopped"] is True and a["dispatchStopped"] is True
+    refused("stopped", w.ledger.create_intent, lane, item_key="item:r1:000")
 
 
 FAULTS = {
@@ -264,7 +355,10 @@ def test_the_limit_never_passes_the_money_that_is_really_there(seed):
     import random
     rnd, w, films = random.Random(seed), Money(40), 0
     for step in range(20):
-        act = rnd.choice(["film", "film", "deposit", "reverse", "outside", "quiet"])
+        act = rnd.choice(["film", "film", "deposit", "reverse", "outside", "quiet", "restart"])
+        if act == "restart":                                            # a new epoch, first told anything at all
+            new_epoch_reads(w, rnd.choice([0, w.nano / USD, 500]))
+            assert w.capacity() <= w.nano - 2 * USD, (step, act)
         if act == "film" and w.capacity() >= 3 * USD:
             films += 1
             n = rnd.choice([1, 2])
@@ -286,7 +380,8 @@ def test_the_limit_never_passes_the_money_that_is_really_there(seed):
 
 # ------------------------------------------------------------------ what this design cannot promise
 def test_limit_a_charge_missing_for_longer_than_ten_minutes_is_counted_until_it_shows(spent):
-    """Stated openly: Fal gives no promise. The excess is that charge, and it ends with the next true reading."""
+    """Stated openly: Fal gives no promise, and Scott accepted this limit (2026-12-29). The excess is every such
+    charge together, and it ends with the first true reading."""
     w = spent
     w.hidden = 750_000_000
     w.film("r1", 1)

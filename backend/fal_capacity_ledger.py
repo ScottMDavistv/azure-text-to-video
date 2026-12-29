@@ -46,7 +46,9 @@ from azure.data.tables import UpdateMode
 NANO_PER_USD = 10**9
 DEFAULT_RESERVE_NANO = 2 * NANO_PER_USD
 BALANCE_FRESH = timedelta(minutes=10)
-BALANCE_LAG = timedelta(minutes=10)          # 5.3.1: how long a charge may be missing from Fal's balance
+# 5.3.1: how long a new charge is taken off again, because Fal's balance may not show it yet. Fal promises no limit.
+# Scott accepted the risk of a later one on 2026-12-29, over holding every charge until the balance is seen to drop.
+BALANCE_LAG = timedelta(minutes=10)
 FAL_REFUSED = frozenset({401, 402, 403})     # Fal did not take the request: locked or empty account, or the key
 PRICE_FRESH_INTENT = timedelta(minutes=10)
 PRICE_FRESH_SEND = timedelta(minutes=2)
@@ -561,30 +563,41 @@ class Ledger:
         - the reserve.
 
         5.3.1 (Scott, 2026-12-29): the baseline and the posted total are history and limit nothing, so money added
-        at Fal counts as soon as it is read, and credit that is gone stops counting as soon as that is read."""
+        at Fal counts once it is read twice, and credit that is gone stops counting as soon as that is read."""
         return self._shown(acct) - _n(acct["exposureNano"]) - _n(acct.get("unmatchedNano", "0")) \
             - self._recent(acct) - self.reserve
 
     @staticmethod
     def _readings(cur):
-        """The newest accepted balance readings of the current collector epoch, oldest first: [(time, nano)]."""
+        """(the accepted balance readings in use, oldest first: [(time, nano)], whether they span two moments).
+        They are the newest of the current collector epoch and every one back to, and with, the last made at an
+        earlier time, at most BALANCE_FRESH before it."""
         epoch = int(cur.get("collectorEpoch", 0))
-        return [(h[0], _n(h[1])) for h in json.loads(cur.get("balanceHistory", "[]")) if int(h[2]) == epoch][-2:]
+        got = [(h[0], _n(h[1])) for h in json.loads(cur.get("balanceHistory", "[]")) if int(h[2]) == epoch]
+        if not got:
+            return [], False
+        newest = _utc(got[-1][0])
+        got = [h for h in got if abs(newest - _utc(h[0])) <= BALANCE_FRESH]
+        old = [i for i, h in enumerate(got) if _utc(h[0]) < newest]
+        return got[old[-1]:] if old else got, bool(old)
 
     def _shown(self, cur):
         """The lower of Fal's last two balance readings: a drop counts at once, a rise once it is read twice.
-        A new collector epoch starts with its first reading alone; without one there is nothing."""
-        return min((b for _, b in self._readings(cur)), default=0)
+        A single reading (a new collector epoch, or after a long gap) raises nothing: until the second it counts for
+        no more than the lowest balance Fal has shown since the baseline. Without any reading there is nothing.
+        Two readings guard against one wrong answer; they do not prove that Fal's own figure is up to date."""
+        got, twice = self._readings(cur)
+        return min([b for _, b in got] + ([] if twice else [_n(cur["providerLowNano"])])) if got else 0
 
     def _recent(self, cur):
         """Every charge recorded after, or less than BALANCE_LAG before, the older reading in use. Fal publishes no
         promise that a charge is in the balance at once, so until then it is taken off again. That can count a
-        charge twice for a few minutes, never too little. One still in ``unmatchedNano`` is already taken off there.
+        charge twice for a few minutes; it counts too little only if Fal shows a charge later than that. One still in ``unmatchedNano`` is already taken off there.
         Rows from before 5.3 carry no time and are old."""
-        got = self._readings(cur)
+        got, _ = self._readings(cur)
         if not got:
             return 0
-        since = _utc(got[0][0]) - BALANCE_LAG
+        since = min(_utc(t) for t, _ in got) - BALANCE_LAG
         held = {r["sourceBill"] for r in self._rows("prov:") if _n(r["amountNano"]) > 0}
         return sum(bill_amount(r) or 0 for r in self._evidence("bill")
                    if r.get("accountFp") == self.account and r.get("env") == self.env
@@ -609,7 +622,7 @@ class Ledger:
 
     def _summary(self, acct, project):
         cur, _ = self._state(acct)
-        got, capacity = self._readings(cur), self._capacity(cur)
+        got, capacity = self._readings(cur)[0], self._capacity(cur)
         bills = [bill_amount(r) for r in self._evidence("bill") if r.get("accountFp") == self.account and r.get("env") == self.env]
         out = {
             "asOf": _iso(self.clock()), "evidence": "unavailable" if not got else "fresh" if self._balance_fresh(cur) else "stale",

@@ -67,7 +67,7 @@ for kind in sorted(READ_PURPOSE):
 lines += ["### read `account`, view `summary`", "",
           "Api only (rev 9). Body `{\"view\": \"summary\", \"project\": <id>, \"viewer\": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier "
           "exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity function "
-          "as `approve`: `countedNano` (the lower of Fal's last two balance readings) less `heldNano`, `unmatchedNano`, "
+          "as `approve`: `countedNano` (the lower of Fal's last two balance readings; a single one, as after a collector restart, counts for no more than `lowestNano`) less `heldNano`, `unmatchedNano`, "
           "`recentNano` and `reserveNano`. Writes nothing. `baselineNano`, `lowestNano`, `postedNano` (finished shots at "
           "their full maximum) and `billedNano` are history and limit nothing. `capacityNano` can be negative. "
           "`quote*` describe the registered quote of that project only.", "",
