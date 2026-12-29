@@ -32,7 +32,7 @@ def only_this_computer(patch):
     patch.setattr(socket.socket, "connect_ex", lambda self, a: (check(a), real_ex(self, a))[1])
 
 
-def world(folder, patch, shots, seconds):
+def world(folder, patch, shots, seconds, balance):
     sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend" / "tests"), str(ROOT / "gateway")]
     os.chdir(ROOT / "backend")
     import r53_synthetic as syn
@@ -40,14 +40,15 @@ def world(folder, patch, shots, seconds):
     import test_r184_ledger_writer_service as ws
     import test_r184_protocol_v3 as v3
     patch.setattr(v3, "Clock", ws.NowClock)               # start at the real time, so the page's clock agrees
-    return syn, syn.SyntheticStudio(folder, patch, shots=shots, seconds=seconds)
+    return syn, syn.SyntheticStudio(folder, patch, shots=shots, seconds=seconds, balance_usd=balance)
 
 
 class Demo:
     """The synthetic world behind a small web server on this computer, with its jobs on a fast clock."""
 
-    def __init__(self, folder, patch, *, shots=12, seconds=10, minute=1.0):
-        self.syn, self.studio = world(folder, patch, shots, seconds)
+    def __init__(self, folder, patch, *, shots=12, seconds=10, minute=1.0, balance=40):
+        self.syn, self.studio = world(folder, patch, shots, seconds, balance)
+        self.fast = 0                                              # minutes still to pass quickly after a deposit
         self.lock, self.minute, self.stopping = threading.RLock(), minute, threading.Event()
         self.studio.collector()
         demo = self
@@ -79,6 +80,12 @@ class Demo:
         if (method, path) == ("POST", "/projects/demo-owner-token"):
             with self.lock:
                 return reply({"token": self.studio.owner_token()})
+        if (method, path) == ("POST", "/projects/demo-deposit"):       # $25 more in the synthetic Fal account
+            with self.lock:
+                self.studio.balance_nano += 25 * 10**9
+                self.studio.minutes(1)
+                self.fast = 2
+            return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
         if path.startswith("/projects/") and "/long-video/" not in path:          # the rest of Studio, empty
@@ -98,6 +105,10 @@ class Demo:
     def relayed(self, method, path, body, got):
         """The production gateway's own rules for each answer (its real functions): what Studio really receives."""
         from studio_durable_gateway import app as gateway
+        if got.status_code in (409, 422) and method == "POST":             # a refusal: its fixed code, as in production
+            detail = got.json().get("detail")
+            code = detail.get("code") if isinstance(detail, dict) and detail.get("code") in gateway.LV_REASON_CODES else None
+            return json.dumps({"detail": gateway.REFUSED, **({"code": code} if code else {})}).encode()
         if not 200 <= got.status_code < 300 or path.endswith("/export"):
             return got.content
         doc = got.json()
@@ -126,8 +137,8 @@ class Demo:
         while not self.stopping.wait(self.minute):
             with self.lock:
                 idle += self.minute
-                if self.busy() or idle >= 60:                     # otherwise a real minute takes a minute
-                    idle = 0.0
+                if self.busy() or self.fast > 0 or idle >= 60:                     # otherwise a real minute takes a minute
+                    idle, self.fast = 0.0, max(self.fast - 1, 0)
                     self.studio.minutes(1)
 
     def close(self):
@@ -170,11 +181,11 @@ def check(folder, patch):
         demo.close()
 
 
-def serve(folder, patch, shots):
+def serve(folder, patch, shots, balance=40):
     def stop(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, stop)                    # leave nothing running behind
-    demo = Demo(folder, patch, shots=shots)
+    demo = Demo(folder, patch, shots=shots, balance=balance)
     env = {"PATH": os.environ["PATH"], "HOME": folder, "DEMO_CACHE_DIR": str(Path(folder) / "vite")}
     page = subprocess.Popen(["node", str(ROOT / "frontend/e2e/serve-demo-studio.mjs"), str(demo.port)], cwd=ROOT / "frontend",
                             env=env, stdout=subprocess.PIPE, text=True)
@@ -197,6 +208,7 @@ def main(argv=None):
     args = argparse.ArgumentParser(description="Build Video demo: synthetic, on this computer only")
     args.add_argument("--check", action="store_true", help="one build without a browser")
     args.add_argument("--shots", type=int, default=12, choices=range(1, 13), metavar="1-12")
+    args.add_argument("--balance", type=int, default=40, help="US dollars in the synthetic Fal account")
     args = args.parse_args(argv)
     sys.path[:0] = [str(ROOT / "backend"), str(ROOT / "backend" / "tests")]
     logging.disable(logging.CRITICAL)
@@ -211,7 +223,7 @@ def main(argv=None):
             return 2
         only_this_computer(patch)
         with tempfile.TemporaryDirectory(prefix="build-video-demo-") as folder:
-            return check(folder, patch) if args.check else serve(folder, patch, args.shots)
+            return check(folder, patch) if args.check else serve(folder, patch, args.shots, args.balance)
     finally:
         patch.undo()
         os.chdir(cwd)

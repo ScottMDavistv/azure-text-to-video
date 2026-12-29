@@ -87,7 +87,7 @@ function longVideo({ download } = {}) {
     react: h.react, 'react/jsx-runtime': require('react/jsx-runtime'),
     './longVideoDraft.mjs': draft, './secureJourney.mjs': secure, './longVideoDownload.mjs': downloads,
     './longVideoBuild.mjs': builds, './LongVideoBuilds': { LongVideoBuilds: () => null },
-    './LongVideoRedo': { LongVideoRedo: () => null },
+    './LongVideoMoney': { LongVideoMoney: () => null }, './LongVideoRedo': { LongVideoRedo: () => null },
     './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {},
   })[name] ?? assert.fail('unmocked module: ' + name), window: { setTimeout: () => 0, clearTimeout() {} },
   URL: { createObjectURL: () => 'blob:fixture-' + Math.random(), revokeObjectURL() {} }, performance, AbortController })

@@ -110,7 +110,8 @@ BUILD_PHASES = frozenset({"not_approved", "prepared", "unconfirmed", "rendering"
 BUILD_REASONS = frozenset({
     "joining_video", "publish_failed", "shot_failed", "price_changed", "send_lost", "clip_unavailable", "cutoff_passed",
     "needs_review", "saving_clip", "provider_rendering", "waiting_for_billing", "send_unconfirmed", "sending",
-    "stopped_by_administrator", "activation_expired", "waiting_for_ledger_data", "waiting_to_send"})
+    "stopped_by_administrator", "activation_expired", "waiting_for_ledger_data", "waiting_to_send", "fal_refused",
+    "waiting_for_funds"})
 SHOT_STATES = frozenset({"saved", "rendered", "never_received", "failed", "not_sent", "price_changed", "rendering",
                          "unconfirmed", "sending", "waiting"})
 READY_REASONS = frozenset({"ledger_not_set_up", "stopped_by_administrator", "activation_missing", "activation_expired",
@@ -160,8 +161,35 @@ def _build_status(doc, project, quote):
     return doc
 
 
+ACCOUNT_NANOS = ("counted_nano", "held_nano", "unmatched_nano", "recent_nano", "reserve_nano", "baseline_nano", "lowest_nano",
+                 "posted_nano")
+ACCOUNT_NANOS_OR_NULL = ("balance_nano", "billed_nano", "quote_max_nano", "quote_short_nano")
+ACCOUNT_BOOLS = ("baseline_set", "ready", "plan_open", "admission_stopped", "dispatch_stopped")
+ACCOUNT_INTS = ("collector_epoch", "collector_generation", "open_conflicts", "open_bill_anomalies")
+ACCOUNT_KEYS = frozenset(ACCOUNT_NANOS + ACCOUNT_NANOS_OR_NULL + ACCOUNT_BOOLS + ACCOUNT_INTS
+                         + ("as_of", "observed_at", "evidence", "capacity_nano", "quote_id"))
+
+
+def _account_ok(a):
+    """The ledger's account summary: exactly these amounts, times, counts and fixed words, or null."""
+    return a is None or (
+        isinstance(a, dict) and set(a) == ACCOUNT_KEYS
+        and all(_is_nano(a[k]) for k in ACCOUNT_NANOS) and all(_is_nano(a[k], none=True) for k in ACCOUNT_NANOS_OR_NULL)
+        and type(a["capacity_nano"]) is str and re.fullmatch(r"-?[0-9]{1,24}", a["capacity_nano"]) is not None
+        and all(type(a[k]) is bool for k in ACCOUNT_BOOLS)
+        and all(type(a[k]) is int and 0 <= a[k] < 2**53 for k in ACCOUNT_INTS)
+        and type(a["evidence"]) is str and a["evidence"] in ("fresh", "stale", "unavailable")
+        and _is_time(a["as_of"], none=False) and _is_time(a["observed_at"])
+        and (a["balance_nano"] is None) == (a["observed_at"] is None) == (a["evidence"] == "unavailable")
+        and (a["quote_id"] is None or (type(a["quote_id"]) is str and re.fullmatch(routes.UUID_RE, a["quote_id"]) is not None))
+        and (a["quote_id"] is None) == (a["quote_max_nano"] is None) == (a["quote_short_nano"] is None))
+
+
 def _build_list(doc, project):
-    if not isinstance(doc, dict) or set(doc) != {"project_id", "as_of", "readiness", "builds"} \
+    if isinstance(doc, dict):
+        doc = {"account": None, **doc}                    # an API older than the account summary has no such field
+    if not isinstance(doc, dict) or set(doc) != {"project_id", "as_of", "readiness", "builds", "account"} \
+            or not _account_ok(doc["account"]) \
             or doc["project_id"] != project or not _is_time(doc["as_of"], none=False):
         raise ValueError("unexpected build list")
     r, rows = doc["readiness"], doc["builds"]

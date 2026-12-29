@@ -42,7 +42,8 @@ def _problem(status, code):
     return HTTPException(status, {"code": code}, headers=_NO_STORE)
 
 
-def _owner(project_id, authorization, *, table=None):
+def _owner(project_id, authorization, *, table=None, seen=None):
+    """The proven project owner's user ID. ``seen``: a list that also receives the verified Actor."""
     try:
         if table is None:
             table = get_jobs_table_client()
@@ -60,6 +61,8 @@ def _owner(project_id, authorization, *, table=None):
         raise _problem(error.status_code, code) from None
     except (AzureError, ValueError, KeyError, TypeError):
         raise _problem(503, "long_video_unavailable") from None
+    if seen is not None:
+        seen.append(actor)
     return actor.user_id
 
 
@@ -630,9 +633,11 @@ async def r53_builds(project_id: UUID, request: Request):
     authorization = _authorization(request)
 
     def run():
-        _setup_owner(str(project_id), authorization)              # the project owner, before any ledger read
+        who = []
+        _setup_owner(str(project_id), authorization, who)         # the project owner, before any ledger read
         client, _ = _r184_deps()
-        return ledger_builds.builds(client, str(project_id), datetime.now(timezone.utc), os.environ)
+        return ledger_builds.builds(client, str(project_id), datetime.now(timezone.utc), os.environ,
+                                    viewer=who[0].entra_object_id)
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
@@ -736,9 +741,9 @@ def _setup_gate():
         raise _problem(503, "studio_intake_paused")
 
 
-def _setup_owner(project_id, authorization):
+def _setup_owner(project_id, authorization, seen=None):
     with _ledger_tables() as (owners, _ledger):
-        _owner(project_id, authorization, table=owners)
+        _owner(project_id, authorization, table=owners, seen=seen)
 
 
 def _setup_client():

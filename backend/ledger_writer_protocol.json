@@ -1,4 +1,32 @@
 {
+ "accountSummary": {
+  "admissionStopped": "bool",
+  "asOf": "iso",
+  "balanceNano": "str?",
+  "baselineNano": "str",
+  "baselineSet": "bool",
+  "billedNano": "str?",
+  "capacityNano": "str",
+  "collectorEpoch": "int",
+  "collectorGeneration": "int",
+  "countedNano": "str",
+  "dispatchStopped": "bool",
+  "evidence": "enum:fresh|stale|unavailable",
+  "heldNano": "str",
+  "lowestNano": "str",
+  "observedAt": "iso?",
+  "openBillAnomalies": "int",
+  "openConflicts": "int",
+  "planOpen": "bool",
+  "postedNano": "str",
+  "quoteId": "str?",
+  "quoteMaxNano": "str?",
+  "quoteShortNano": "str?",
+  "ready": "bool",
+  "recentNano": "str",
+  "reserveNano": "str",
+  "unmatchedNano": "str"
+ },
  "archivePath": "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4",
  "attemptV3Types": {
   "bindStatus": "enum:adoptable|bound_no_locator|none|rejected",
@@ -339,7 +367,9 @@
   },
   "prepare_build": {
    "executionId": false,
-   "optional": {},
+   "optional": {
+    "max_charge_nano": "str"
+   },
    "owner": false,
    "required": {
     "approval_id": "str",
@@ -511,7 +541,9 @@
   },
   "record_unknown": {
    "executionId": true,
-   "optional": {},
+   "optional": {
+    "fal_status": "int"
+   },
    "owner": false,
    "required": {
     "attempt_key": "str"
@@ -648,7 +680,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
- "contractRevision": "v3-rev8-2026-12-28",
+ "contractRevision": "v3-rev9-2026-12-29",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",

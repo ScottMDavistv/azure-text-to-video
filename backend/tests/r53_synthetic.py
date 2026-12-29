@@ -86,6 +86,7 @@ class SyntheticFal:
         self.never_arrive = set()        # POST numbers lost before Fal: no record will ever exist
         self.fail = set()                # shots (1-based order of arrival) that Fal reports as failed
         self.hide_locators = False
+        self.refuse = {}                 # POST number -> the HTTP status Fal refuses it with (no request exists)
 
     def post(self, url, headers, body, deadline):
         self.posts += 1
@@ -93,6 +94,8 @@ class SyntheticFal:
         if n in self.never_arrive:
             raise ConnectionResetError("synthetic: lost before Fal")
         rid, endpoint = str(uuid.uuid4()), url[len("https://queue.fal.run/"):]
+        if n in self.refuse:
+            return self.refuse[n], b"", "/" + endpoint
         tag = {k.lower(): v for k, v in headers.items()}["x-fal-tags"].removeprefix("vr-op=")      # as the collector does
         self.requests[rid] = {"n": len(self.requests) + 1, "endpoint": endpoint, "body": json.loads(body),
                               "tag": tag, "at": self.clock()}
@@ -209,13 +212,14 @@ class SyntheticStudio:
         store = api_world.World(self.root, p)
         self.container = store.container
         self.owners, self.quotes = _split_tables(store.jobs)
+        self.people = {OWNER: ws.OWNER_OID, OTHER: str(UUID(int=0x77))}      # who they are at Microsoft
         self.bearers = {OWNER_H["Authorization"]: OWNER, OTHER_H["Authorization"]: OTHER}
 
         def actor(_table, authorization):
             who = self.bearers.get(authorization)
             if who is None:
                 raise HTTPException(401)
-            return Actor(who, True)
+            return Actor(who, True, entra_tenant_id=ws.TENANT, entra_object_id=self.people.get(who))
         p.setattr(routes, "verified_actor", actor)
         p.setattr(routes, "JOBS_TABLE", JOBS)
         p.setattr(routes, "_reservation_table",

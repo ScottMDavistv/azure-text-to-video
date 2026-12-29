@@ -17,6 +17,9 @@
 .long-video-builds details { margin-block: 12px; }
 .long-video-money { display: flex; flex-wrap: wrap; gap: 12px 32px; }
 .long-video-money dd { margin: 4px 0 0; }
+.long-video-account { margin-top: 24px; border-top: 1px solid #405370; padding-top: 16px; }
+.long-video-account details dl > div { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-block: 6px; }
+.long-video-account details dd { margin: 0; }
 .long-video-result video { display: block; width: 100%; max-width: 100%; height: auto; }
 
 /* Release 5.3: redo chosen shots of a finished video. */

@@ -21,7 +21,7 @@ PURPOSE = {
     "record_archive": "Adopter (`Ledger.AdoptLong`), its only write. Records the write-once archive receipt for a bound shot at the one allowed path, after re-hashing the stored bytes (B2).",
     "record_final": "Adopter. 5.3: records the write-once receipt of a complete plan's finished video at its one allowed path. Moves no money.",
     "start_final_try": "Adopter. 5.3: records a joining attempt and when the next is due, before it starts, so a failing plan never hides another.",
-    "prepare_build": "Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent.",
+    "prepare_build": "Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent. `max_charge_nano` (rev 9): the maximum shown for it, kept for the account summary only.",
     "open_build": "Api. 5.3: marks the registered Build as sent, before its approval is asked for. Holds nothing. No other plan can be prepared, opened or approved until it is decided. `approve` needs this record for the exact project, quote digest and expiry.",
     "decline_build": "Api, or Settle once the quote has expired. 5.3: decides that a Build was not approved, by a permanent tombstone under the account ETag; answers `approved` if the approval is there.",
     "pending_recovery_work": "Settle. 5.3, read-only discovery: undecided Builds whose quote expired (`decline`), proven lost replies (`adopt`), sends proven never received (`absent`), plans that can send nothing more (`close`), unsent holds of closed plans (`sweep`).",
@@ -64,6 +64,14 @@ for kind in sorted(READ_PURPOSE):
               f"- Roles: {', '.join(r['roles'])}.",
               f"- Fields: `{json.dumps(d['readTypes'].get(kind, r.get('fields')))}`.",
               f"- Nullable: {'yes' if kind in d['nullableReads'] else 'no'}.", ""]
+lines += ["### read `account`, view `summary`", "",
+          "Api only (rev 9). Body `{\"view\": \"summary\", \"project\": <id>, \"viewer\": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier "
+          "exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity function "
+          "as `approve`: `countedNano` (the lower of Fal's last two balance readings; a single one, as after a collector restart, counts for no more than `lowestNano`) less `heldNano`, `unmatchedNano`, "
+          "`recentNano` and `reserveNano`. Writes nothing. `baselineNano`, `lowestNano`, `postedNano` (finished shots at "
+          "their full maximum) and `billedNano` are history and limit nothing. `capacityNano` can be negative. "
+          "`quote*` describe the registered quote of that project only.", "",
+          f"- Fields: `{json.dumps(d['accountSummary'])}`.", ""]
 text = open("LEDGER_WRITER_PROTOCOL.md").read()
 text = re.split(r"\n## 10\. Protocol v3 reference \(generated\)\n", text)[0].rstrip("\n")
 open("LEDGER_WRITER_PROTOCOL.md", "w").write(text + "\n\n" + "\n".join(lines))

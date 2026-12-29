@@ -240,7 +240,8 @@ def test_single_baseline_for_the_pilot():                           # v5 review 
     w.quiet_evidence()
     with pytest.raises(LedgerRefused, match="baseline_already_set"):
         w.quiet_start()
-    assert w.capacity() == int(16.5 * USD)
+    assert w.capacity() == 28 * USD                                  # 5.3.1: what Fal shows now, less the reserve
+    assert int(w.acct()["baselineNano"]) == 20 * USD                 # the baseline itself never moves
 
 
 def _bare_world():
@@ -1359,7 +1360,7 @@ def test_disputed_provisional_charge_survives_binding_and_resolution():   # step
     w.reconcile("a1")
     resolve(w, "item:a1:000")
     resume(w)
-    assert w.capacity() == int(14.5 * USD)                         # 20 - 1.50 posted - 2 disputed - 2
+    assert w.capacity() == 16 * USD                                # 5.3.1: Fal shows 20; - 2 disputed - 2 reserve
     with pytest.raises(LedgerRefused, match="insufficient_capacity"):
         w.approve("a2", w.shots(11, "b"))                          # $16.50 does not fit
 

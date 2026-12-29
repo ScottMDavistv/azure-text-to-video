@@ -453,10 +453,10 @@ Settle. Read-only discovery: sent attempts that have matching terminal evidence,
 
 ### `prepare_build`
 
-Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent.
+Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent. `max_charge_nano` (rev 9): the maximum shown for it, kept for the account summary only.
 
 - Roles: Ledger.Api. Owner: no.
-- Arguments: `approval_id`: str, `owner_ref`: sha256, `project`: str, `quote_digest`: sha256, `quote_expires_at`: str.
+- Arguments: `approval_id`: str, `owner_ref`: sha256, `project`: str, `quote_digest`: sha256, `quote_expires_at`: str, `max_charge_nano`?: str.
 - Result: `{"state": "enum:prepared|unconfirmed"}`.
 
 ### `record_activation`
@@ -658,3 +658,9 @@ Api. For one owner setup command and its own arguments (without operation_id): e
 - Roles: Ledger.Collect.
 - Fields: `{"from": "iso"}`.
 - Nullable: yes.
+
+### read `account`, view `summary`
+
+Api only (rev 9). Body `{"view": "summary", "project": <id>, "viewer": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity function as `approve`: `countedNano` (the lower of Fal's last two balance readings; a single one, as after a collector restart, counts for no more than `lowestNano`) less `heldNano`, `unmatchedNano`, `recentNano` and `reserveNano`. Writes nothing. `baselineNano`, `lowestNano`, `postedNano` (finished shots at their full maximum) and `billedNano` are history and limit nothing. `capacityNano` can be negative. `quote*` describe the registered quote of that project only.
+
+- Fields: `{"admissionStopped": "bool", "asOf": "iso", "balanceNano": "str?", "baselineNano": "str", "baselineSet": "bool", "billedNano": "str?", "capacityNano": "str", "collectorEpoch": "int", "collectorGeneration": "int", "countedNano": "str", "dispatchStopped": "bool", "evidence": "enum:fresh|stale|unavailable", "heldNano": "str", "lowestNano": "str", "observedAt": "iso?", "openBillAnomalies": "int", "openConflicts": "int", "planOpen": "bool", "postedNano": "str", "quoteId": "str?", "quoteMaxNano": "str?", "quoteShortNano": "str?", "ready": "bool", "recentNano": "str", "reserveNano": "str", "unmatchedNano": "str"}`.

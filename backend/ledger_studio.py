@@ -117,7 +117,8 @@ def preview(client, quote, now):
         raise StudioHeld(got.code or "refused")
     if got.kind != COMMITTED:
         raise StudioHeld("ledger_unavailable")
-    _register(client, "prepare_build", quote)            # acknowledged first: Build is offered only after this
+    # acknowledged first: Build is offered only after this. The maximum lets the account summary say if it fits.
+    _register(client, "prepare_build", quote, max_charge_nano=got.result["values"]["maxChargeNano"])
     return {**got.result, "cutoff": cutoff}
 
 
@@ -174,13 +175,13 @@ def open_build(client, quote):
     return None
 
 
-def _register(client, command, quote):
+def _register(client, command, quote, **shown):
     """Idempotent, and it holds nothing. Returns only once the ledger has said it is on record."""
     import time
     from hashlib import sha256
     from ledger_client import RETRY
     args = {"approval_id": quote.quote_id, "project": quote.project_id, "quote_digest": quote.quote_digest,
-            "owner_ref": sha256(quote.owner_id.encode()).hexdigest(), "quote_expires_at": quote.expires_at.isoformat()}
+            "owner_ref": sha256(quote.owner_id.encode()).hexdigest(), "quote_expires_at": quote.expires_at.isoformat(), **shown}
     for wait in APPROVE_RETRY_SECONDS + (None,):
         o = client.command(command, args)
         if o.kind not in (RETRY, UNKNOWN) or wait is None:

@@ -46,6 +46,10 @@ from azure.data.tables import UpdateMode
 NANO_PER_USD = 10**9
 DEFAULT_RESERVE_NANO = 2 * NANO_PER_USD
 BALANCE_FRESH = timedelta(minutes=10)
+# 5.3.1: how long a new charge is taken off again, because Fal's balance may not show it yet. Fal promises no limit.
+# Scott accepted the risk of a later one on 2026-12-29, over holding every charge until the balance is seen to drop.
+BALANCE_LAG = timedelta(minutes=10)
+FAL_REFUSED = frozenset({401, 402, 403})     # Fal did not take the request: locked or empty account, or the key
 PRICE_FRESH_INTENT = timedelta(minutes=10)
 PRICE_FRESH_SEND = timedelta(minutes=2)
 QUIET_FINAL_READING = timedelta(minutes=2)
@@ -550,11 +554,95 @@ class Ledger:
         return self._begin()
 
     def _capacity(self, acct):
-        """Step-1i H1: published charges not yet matched to a shot (``unmatchedNano``) count against
-        capacity as a provisional debit until a binding moves them into the item."""
-        baseline, posted = _n(acct["baselineNano"]), _n(acct["postedNano"])
-        ceiling = min(baseline - posted, _n(acct["providerLowNano"]))
-        return ceiling - _n(acct["exposureNano"]) - _n(acct.get("unmatchedNano", "0")) - self.reserve
+        """What a new hold may use: the money Fal shows now, less everything that may still have to come out of it.
+
+        - ``_shown``: Fal's own balance, from the collector's readings of its billing API;
+        - ``exposureNano``: what open work may still cost, at its approved maximum;
+        - ``unmatchedNano`` (step-1i H1): published charges not yet matched to a shot;
+        - ``_recent``: charges so new that the balance may not show them yet;
+        - the reserve.
+
+        5.3.1 (Scott, 2026-12-29): the baseline and the posted total are history and limit nothing, so money added
+        at Fal counts once it is read twice, and credit that is gone stops counting as soon as that is read."""
+        return self._shown(acct) - _n(acct["exposureNano"]) - _n(acct.get("unmatchedNano", "0")) \
+            - self._recent(acct) - self.reserve
+
+    @staticmethod
+    def _readings(cur):
+        """(the accepted balance readings in use, oldest first: [(time, nano)], whether they span two moments).
+        They are the newest of the current collector epoch and every one back to, and with, the last made at an
+        earlier time, at most BALANCE_FRESH before it."""
+        epoch = int(cur.get("collectorEpoch", 0))
+        got = [(h[0], _n(h[1])) for h in json.loads(cur.get("balanceHistory", "[]")) if int(h[2]) == epoch]
+        if not got:
+            return [], False
+        newest = _utc(got[-1][0])
+        got = [h for h in got if abs(newest - _utc(h[0])) <= BALANCE_FRESH]
+        old = [i for i, h in enumerate(got) if _utc(h[0]) < newest]
+        return got[old[-1]:] if old else got, bool(old)
+
+    def _shown(self, cur):
+        """The lower of Fal's last two balance readings: a drop counts at once, a rise once it is read twice.
+        A single reading (a new collector epoch, or after a long gap) raises nothing: until the second it counts for
+        no more than the lowest balance Fal has shown since the baseline. Without any reading there is nothing.
+        Two readings guard against one wrong answer; they do not prove that Fal's own figure is up to date."""
+        got, twice = self._readings(cur)
+        return min([b for _, b in got] + ([] if twice else [_n(cur["providerLowNano"])])) if got else 0
+
+    def _recent(self, cur):
+        """Every charge recorded after, or less than BALANCE_LAG before, the older reading in use. Fal publishes no
+        promise that a charge is in the balance at once, so until then it is taken off again. That can count a
+        charge twice for a few minutes; it counts too little only if Fal shows a charge later than that. One still in ``unmatchedNano`` is already taken off there.
+        Rows from before 5.3 carry no time and are old."""
+        got, _ = self._readings(cur)
+        if not got:
+            return 0
+        since = min(_utc(t) for t, _ in got) - BALANCE_LAG
+        held = {r["sourceBill"] for r in self._rows("prov:") if _n(r["amountNano"]) > 0}
+        return sum(bill_amount(r) or 0 for r in self._evidence("bill")
+                   if r.get("accountFp") == self.account and r.get("env") == self.env
+                   and r["RowKey"] not in held and r.get("committedAt") and _utc(r["committedAt"]) > since)
+
+    def account_summary(self, caller, *, project, viewer):
+        """Api read (``/v1/read/account``, view ``summary``): the money and the state behind the next Build,
+        from ONE account snapshot and the same ``_capacity`` that ``approve`` uses.
+        It writes nothing. Advisory: every approval decides again in its own transaction. No request ID, key,
+        prompt or raw row leaves; the registered quote is shown only to its own project. The money belongs to
+        the whole Fal team, so it is shown only if ``viewer``, the signed-in person the API verified, is one of
+        this ledger's configured owners. Owning a project is not enough."""
+        self._role(caller, ROLE_API)
+        if viewer not in self.owner_oids:
+            raise LedgerRefused("owner_required")
+        for _ in range(3):
+            acct = self._begin()
+            out = self._summary(acct, project)
+            if self._begin().metadata["etag"] == acct.metadata["etag"]:
+                return out                                   # nothing was committed while it was put together
+        raise LedgerConflict()
+
+    def _summary(self, acct, project):
+        cur, _ = self._state(acct)
+        got, capacity = self._readings(cur)[0], self._capacity(cur)
+        bills = [bill_amount(r) for r in self._evidence("bill") if r.get("accountFp") == self.account and r.get("env") == self.env]
+        out = {
+            "asOf": _iso(self.clock()), "evidence": "unavailable" if not got else "fresh" if self._balance_fresh(cur) else "stale",
+            "balanceNano": str(got[-1][1]) if got else None, "observedAt": got[-1][0] if got else None,
+            "countedNano": str(self._shown(cur)), "heldNano": cur["exposureNano"], "unmatchedNano": cur.get("unmatchedNano", "0"),
+            "recentNano": str(self._recent(cur)), "reserveNano": str(self.reserve), "capacityNano": str(capacity),
+            "quoteId": None, "quoteMaxNano": None, "quoteShortNano": None,
+            "baselineNano": cur["baselineNano"], "lowestNano": cur["providerLowNano"], "postedNano": cur["postedNano"],
+            "billedNano": str(sum(bills)) if None not in bills else None,
+            "baselineSet": cur.get("baselineSet") is True, "ready": self._ready(cur),
+            "planOpen": self._fence(acct) is not None, "admissionStopped": cur.get("admissionStopped") is True,
+            "dispatchStopped": cur.get("dispatchStopped") is True, "collectorEpoch": int(cur.get("collectorEpoch", 0)),
+            "collectorGeneration": int(cur.get("lastObsGeneration", 0)), "openConflicts": len(self._open_conflicts()),
+            "openBillAnomalies": len([r for r in self._rows("billanomaly:") if r.get("resolved") is not True])}
+        build = self._get("build:" + acct["pendingBuild"]) if acct.get("pendingBuild") else None
+        if build is not None and build["project"] == project and build.get("maxChargeNano"):
+            needed = _n(build["maxChargeNano"])
+            out.update(quoteId=build["RowKey"][len("build:"):], quoteMaxNano=str(needed),
+                       quoteShortNano=str(max(needed - capacity, 0)))
+        return out
 
     def _fold(self, acct, staged=()):
         """P6/P13: fold every unapplied observation of the ledger's collector epoch in generation
@@ -1327,12 +1415,16 @@ class Ledger:
                             self._audit("cancel", caller, approval=approval_id)])
 
     # ------------------------------------------------------------------ 5.3: a Build, from before its approval
-    def prepare_build(self, caller, **quote):
+    def prepare_build(self, caller, *, max_charge_nano=None, **quote):
         """Written, and acknowledged, before Build is offered at all: only this exact quote may be built. So a
         Build request that is delayed before it arrives is already on the server's record. At most one quote is
         registered: preparing another closes this owner's earlier one for good, under the same account ETag, unless
-        its Build was sent (then that is decided first). It approves and holds nothing."""
-        return self._register(caller, False, **quote)
+        its Build was sent (then that is decided first). It approves and holds nothing.
+
+        ``max_charge_nano``: the maximum shown for it, kept only so that ``account_summary`` can say whether it fits."""
+        if max_charge_nano is not None and not (type(max_charge_nano) is str and re.fullmatch(r"[1-9][0-9]{0,17}", max_charge_nano)):
+            raise LedgerRefused("invalid_request")
+        return self._register(caller, False, shown=max_charge_nano or "", **quote)
 
     def open_build(self, caller, **quote):
         """The registered Build was sent; written before its approval is asked for. A lost answer is then on the
@@ -1340,7 +1432,7 @@ class Ledger:
         plan can be prepared, opened or approved."""
         return self._register(caller, True, **quote)
 
-    def _register(self, caller, sent, *, approval_id, project, owner_ref, quote_digest, quote_expires_at):
+    def _register(self, caller, sent, *, approval_id, project, owner_ref, quote_digest, quote_expires_at, shown=""):
         self._role(caller, ROLE_API)
         acct = self._begin()
         fields = dict(project=project, ownerRef=owner_ref, quoteDigest=quote_digest, quoteExpiresAt=quote_expires_at)
@@ -1368,11 +1460,14 @@ class Ledger:
             ops = self._decline_ops(caller, other, row)
         if expires <= now:
             raise LedgerRefused("quote_expired")
-        if prior is not None and (prior["state"] == "unconfirmed" or not sent):
+        if prior is not None and (prior["state"] == "unconfirmed" or (not sent and prior.get("maxChargeNano", "") == shown)):
             return {"state": prior["state"]}
         if prior is None:
-            ops += [self._new("build:" + approval_id, state="prepared", openedAt=_iso(now), sentAt="", **fields),
+            ops += [self._new("build:" + approval_id, state="prepared", openedAt=_iso(now), sentAt="",
+                              maxChargeNano=shown, **fields),
                     self._audit("prepareBuild", caller, approval=approval_id)]
+        elif not sent:                                       # registered before the maximum was kept, or shown again
+            ops += [self._upd(prior, maxChargeNano=shown), self._audit("prepareBuild", caller, approval=approval_id)]
         else:
             ops += [self._upd(prior, state="unconfirmed", sentAt=_iso(now)),
                     self._audit("openBuild", caller, approval=approval_id)]
@@ -1654,13 +1749,18 @@ class Ledger:
             ops += self._bind_receipt(item, att, request_id, status_url, response_url, ops)
         self._finish(acct, ops, **changes)
 
-    def record_unknown(self, caller, *, attempt_key):
+    def record_unknown(self, caller, *, attempt_key, fal_status=None):
+        """``fal_status``: the HTTP status Fal answered with, if it answered. It explains, and proves nothing: the
+        hold stays and the shot is never sent again until Fal's records decide, as after a lost answer."""
+        if fal_status is not None and not (type(fal_status) is int and 100 <= fal_status <= 599):
+            raise LedgerRefused("invalid_request")
         acct = self._begin()
         att, lane = self._own_attempt(caller, attempt_key)
         if att["state"] != SENDING:
             raise LedgerRefused("attempt_not_sending")
         item = self._must(att["item"], "item_missing")
-        ops = self._leave_sending(acct, att, lane, caller, "recordUnknown", state=UNKNOWN, reason="no_response")
+        ops = self._leave_sending(acct, att, lane, caller, "recordUnknown", state=UNKNOWN,
+                                  reason="fal_refused" if fal_status in FAL_REFUSED else "no_response", falStatus=fal_status or 0)
         ops, changes = self._settle_item(acct, item, ops, {})
         self._finish(acct, ops, **changes)
 
@@ -2880,7 +2980,7 @@ class Ledger:
                 any(it.get("conflict") is True for it in items):
             return None
         if any(a.get("absenceProvenAt") for a in attempts):
-            return "send_lost"
+            return "fal_refused" if any(a.get("falStatus") in FAL_REFUSED for a in attempts) else "send_lost"
         if any(it["state"] == UNRESOLVED for it in items):
             return "shot_failed"
         if any(it["state"] == PAUSED_PRICE for it in items):

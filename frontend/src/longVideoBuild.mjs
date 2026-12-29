@@ -24,14 +24,16 @@ export const REASONS = Object.freeze({
   publish_failed: 'The shots are saved, but the final video could not be joined and checked. The administrator needs to look at it.',
   shot_failed: 'Fal could not make one of the shots, so the rest were not sent.',
   price_changed: 'Fal’s price rose above the approved maximum, so no more shots were sent.',
-  send_lost: 'One shot’s request was lost on the way to Fal, so the rest were not sent.',
+  send_lost: 'Fal never accepted one of the shots, so the rest were not sent. If this happens again, check Fal’s billing page: Fal refuses work when the balance is too low.',
   clip_unavailable: 'Fal finished a shot, but its clip could not be collected, so the rest were not sent.',
   cutoff_passed: 'The time limit for sending shots passed before every shot was sent.',
   needs_review: 'Fal’s records for this shot do not agree. The administrator needs to look at it.',
   saving_clip: 'The shot is finished. Its clip is being checked and saved.',
   provider_rendering: 'Fal is rendering this shot.',
   waiting_for_billing: 'Fal finished this shot. Waiting for its bill before the next shot.',
-  send_unconfirmed: 'Fal’s answer for this shot was lost. It will not be sent again. Waiting for Fal’s records; if Fal never received it, this can take about a day.',
+  send_unconfirmed: 'Fal did not confirm this shot. It will not be sent again, and no more shots are sent. Fal’s answer was lost, or Fal refused it, for example because the balance is too low: check Fal’s billing page. Waiting for Fal’s records; if Fal never accepted it, this can take about a day.',
+  fal_refused: 'Fal refused a shot, so no more are sent. Fal does this when the account is locked, usually for a low balance, or when it does not accept the render key. Check Fal’s billing page. Nothing is sent again or paid automatically. Its hold is released when Fal’s records show it was never received, which can take about a day.',
+  waiting_for_funds: 'Fal’s balance no longer covers the rest of this video, so nothing more is sent. It continues by itself once there is enough money at Fal.',
   sending: 'This shot is being sent to Fal.',
   stopped_by_administrator: 'The administrator has stopped new work. This continues after a Resume.',
   activation_expired: 'The render key’s approval has ended. The administrator needs to renew it.',
@@ -98,9 +100,44 @@ export function readBuildStatus(v, projectId, quoteId) {
       chargedCents: cents(s.charged_nano), heldCents: cents(s.held_nano) })) }
 }
 
+// The ledger's own account summary. Every figure is its figure: nothing is worked out here. What is there rounds
+// down; what is taken off rounds up (``cents``).
+const ACCOUNT_NANOS = ['counted_nano', 'held_nano', 'unmatched_nano', 'recent_nano', 'reserve_nano', 'baseline_nano', 'lowest_nano', 'posted_nano']
+const ACCOUNT_OR_NULL = ['balance_nano', 'billed_nano', 'quote_max_nano', 'quote_short_nano']
+const ACCOUNT_BOOLS = ['baseline_set', 'ready', 'plan_open', 'admission_stopped', 'dispatch_stopped']
+const ACCOUNT_INTS = ['collector_epoch', 'collector_generation', 'open_conflicts', 'open_bill_anomalies']
+const ACCOUNT_KEYS = [...ACCOUNT_NANOS, ...ACCOUNT_OR_NULL, ...ACCOUNT_BOOLS, ...ACCOUNT_INTS, 'as_of', 'evidence', 'observed_at', 'capacity_nano', 'quote_id']
+const down = x => Number((x => x < 0n && x % 10000000n !== 0n ? x / 10000000n - 1n : x / 10000000n)(BigInt(x)))
+
+/** By how much the shown quote does not fit; '' when it fits. */
+export function shortText(account) {
+  return !account?.quote?.shortCents ? '' : `It is short by ${new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(account.quote.shortCents / 100)}.`
+}
+
+export function readAccount(a) {
+  if (a === null) return null
+  if (!keys(a, ACCOUNT_KEYS) || !ACCOUNT_NANOS.every(k => nano(a[k])) || !ACCOUNT_OR_NULL.every(k => nano(a[k], true)) ||
+      typeof a.capacity_nano !== 'string' || !/^-?[0-9]{1,24}$/.test(a.capacity_nano) ||
+      !ACCOUNT_BOOLS.every(k => typeof a[k] === 'boolean') || !ACCOUNT_INTS.every(k => Number.isInteger(a[k]) && a[k] >= 0) ||
+      !['fresh', 'stale', 'unavailable'].includes(a.evidence) || !time(a.as_of, false) || !time(a.observed_at) ||
+      (a.balance_nano === null) !== (a.observed_at === null) || (a.balance_nano === null) !== (a.evidence === 'unavailable') ||
+      !(a.quote_id === null ? a.quote_max_nano === null && a.quote_short_nano === null
+        : typeof a.quote_id === 'string' && ID.test(a.quote_id) && nano(a.quote_max_nano) && nano(a.quote_short_nano))) refuse()
+  const left = x => x === null ? null : down(x)
+  return { asOf: a.as_of, evidence: a.evidence, observedAt: a.observed_at, balanceCents: left(a.balance_nano),
+    countedCents: down(a.counted_nano), heldCents: cents(a.held_nano), unmatchedCents: cents(a.unmatched_nano),
+    recentCents: cents(a.recent_nano), reserveCents: cents(a.reserve_nano), capacityCents: down(a.capacity_nano),
+    baselineCents: down(a.baseline_nano), lowestCents: down(a.lowest_nano), postedCents: cents(a.posted_nano),
+    billedCents: a.billed_nano === null ? null : cents(a.billed_nano), planOpen: a.plan_open,
+    admissionStopped: a.admission_stopped, dispatchStopped: a.dispatch_stopped, epoch: a.collector_epoch,
+    generation: a.collector_generation, conflicts: a.open_conflicts, anomalies: a.open_bill_anomalies,
+    quote: a.quote_id === null ? null : { id: a.quote_id, maxCents: cents(a.quote_max_nano), shortCents: cents(a.quote_short_nano) } }
+}
+
 export function readBuildList(v, projectId) {
   const r = v?.readiness
-  if (!keys(v, ['project_id', 'as_of', 'readiness', 'builds']) || v.project_id !== projectId || !time(v.as_of, false) ||
+  v = v && typeof v === 'object' ? { account: null, ...v } : v              // an older service has no account summary
+  if (!keys(v, ['project_id', 'as_of', 'readiness', 'builds', 'account']) || v.project_id !== projectId || !time(v.as_of, false) ||
       !keys(r, ['state', 'reasons', 'available_nano']) || !['ready', 'waiting', 'blocked'].includes(r.state) ||
       !Array.isArray(r.reasons) || !r.reasons.every(x => has(READINESS, x)) || (r.state === 'ready') !== (r.reasons.length === 0) ||
       !(r.available_nano === null || (typeof r.available_nano === 'string' && /^-?[0-9]{1,24}$/.test(r.available_nano))) ||
@@ -110,6 +147,7 @@ export function readBuildList(v, projectId) {
         (b.reason === null || has(REASONS, b.reason)) && time(b.approved_at) && time(b.closed_at) && time(b.opened_at) &&
         nano(b.max_charge_nano, undecided(b.phase) || b.phase === 'not_approved'))) refuse()
   return { readiness: { state: r.state, reasons: [...r.reasons] },
+    account: readAccount(v.account),
     builds: v.builds.map(b => ({ id: b.quote_id, phase: b.phase, reason: b.reason, approvedAt: b.approved_at ?? b.opened_at,
       closedAt: b.closed_at, maxCents: b.max_charge_nano === null ? null : cents(b.max_charge_nano) })) }
 }
@@ -151,7 +189,7 @@ export function isWaking(cause) {
  *  Publishes { readiness, builds, build, followed, lastRead, problem, reading }. */
 export function createBuildWatch({ list, status, publish, now = () => Date.now(),
   setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = id => clearTimeout(id), visible = () => true }) {
-  let view = { readiness: null, builds: [], build: null, followed: null, lastRead: null, problem: '', reading: false }
+  let view = { readiness: null, account: null, builds: [], build: null, followed: null, lastRead: null, problem: '', reading: false }
   let closed = false
   let chosen = null            // the owner's own choice
   let tracked = null           // approval sent from here, not yet decided
@@ -185,7 +223,8 @@ export function createBuildWatch({ list, status, publish, now = () => Date.now()
         tracked = null
       }
       emit({ ...got, build, followed, lastRead: now(), problem: '', reading: false })
-      const busy = tracked || (build && (OPEN.has(build.phase) || build.settling)) || got.readiness.state === 'waiting'
+      const busy = tracked || (build && (OPEN.has(build.phase) || build.settling)) || got.readiness.state === 'waiting' ||
+        (got.account?.quote?.shortCents > 0)
       plan(busy ? ACTIVE_WAIT_MS : IDLE_WAIT_MS)
     } catch (cause) {
       if (!current()) return

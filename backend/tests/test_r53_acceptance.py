@@ -390,6 +390,101 @@ def test_f_insufficient_funds_is_refused_and_holds_nothing(make):
     assert got.status_code == 422 and got.json()["detail"]["code"] == "insufficient_capacity" and s.money() == (0, 0)
 
 
+def test_f_the_two_dollar_incident_is_over_and_money_added_at_fal_counts_by_itself(make):
+    """The 12-28 incident, end to end: finished shots count at list price only in the history. A build may use what
+    Fal shows, less holds, recent charges and the reserve. Money added at Fal needs no step here."""
+    s = make(balance_usd=8, shots=10)                                    # ten shots: $5 list, $2.50 charged by Fal
+    first, _ = start(s)
+    until(s, first, ("ready",), 240)
+    settled(s, first)
+    s.minutes(12)
+    q = s.quote(shots=8)                                                 # $4 at list price
+    hold = s.preview(q).json()
+    a = listed(s)["account"]
+    assert (a["balance_nano"], a["posted_nano"], a["billed_nano"], a["recent_nano"], a["capacity_nano"]) == (
+        "5500000000", "5000000000", "2500000000", "0", "3500000000")
+    assert (a["evidence"], a["quote_id"], a["quote_max_nano"], a["quote_short_nano"]) == (
+        "fresh", q["quote_id"], "4000000000", "500000000")
+    money = s.money()
+    got = s.build(q, hold)
+    assert got.status_code == 422 and got.json()["detail"]["code"] == "insufficient_capacity" and s.money() == money
+    q = s.quote(shots=4)                                                 # the $2 that was refused in production
+    hold = s.preview(q).json()
+    assert listed(s)["account"]["quote_short_nano"] == "0"
+    assert s.build(q, hold).json()["state"] == "approved"
+    until(s, q["quote_id"], ("ready",), 120)
+    assert settled(s, q["quote_id"])["charged_nano"] == "1000000000"
+
+    s.balance_nano += 25 * 10**9                                         # money added at Fal; nothing is done here
+    s.minutes(12)
+    q = s.quote(shots=10)
+    assert s.build(q, s.preview(q).json()).json()["state"] == "approved"
+    until(s, q["quote_id"], ("ready",), 240)
+    settled(s, q["quote_id"])
+    a = listed(s)["account"]
+    assert (a["baseline_nano"], a["balance_nano"], a["posted_nano"]) == ("8000000000", "27000000000", "12000000000")
+
+
+@pytest.mark.parametrize("status", [402, 403])
+def test_f_a_refusal_by_fal_stops_the_build_says_why_and_is_never_repeated(make, status):
+    s = make(shots=3)
+    s.fal.refuse = {2: status}
+    quote_id, _ = start(s)
+    s.minutes(60)
+    b = seen(s, quote_id)
+    assert (b["phase"], b["reason"], b["shot"], s.fal.posts) == ("rendering", "fal_refused", 2, 2)
+    assert b["held_nano"] != "0" and listed(s)["readiness"]["reasons"] == ["another_build_open"]
+    s.balance_nano += 25 * 10**9                                         # money alone repeats nothing
+    s.minutes(30)
+    assert s.fal.posts == 2 and seen(s, quote_id)["reason"] == "fal_refused"
+    s.quiet(24)
+    b = until(s, quote_id, ("failed",), 15)
+    assert (b["phase"], b["reason"]) == ("failed", "fal_refused")
+    b = settled(s, quote_id)
+    assert [x["state"] for x in b["shots"]] == ["saved", "never_received", "not_sent"] and s.fal.posts == 2
+    next_build_can_start(s)
+
+
+def test_f_a_balance_that_falls_too_low_pauses_the_build_says_so_and_it_goes_on_by_itself(make):
+    s = make(balance_usd=5, shots=4)                                     # $2 at list, $3 usable
+    quote_id, _ = start(s)
+    s.balance_nano -= 3 * 10**9                                          # spent outside this system
+    s.minutes(40)
+    b, sent = seen(s, quote_id), s.fal.posts
+    assert (b["phase"], b["reason"]) == ("rendering", "waiting_for_funds") and sent < 4
+    s.minutes(30)
+    assert s.fal.posts == sent
+    s.balance_nano += 5 * 10**9
+    assert until(s, quote_id, ("ready", "failed"), 120)["phase"] == "ready" and s.fal.posts == 4
+
+
+def test_f_the_account_is_shown_only_to_an_owner_of_the_ledger(make):
+    """Review round 1, H3: someone else who owns this very project sees the project's videos and no team money."""
+    s = make()
+    quote_id, _ = start(s)
+    until(s, quote_id, ("ready",), 60)
+    assert listed(s)["account"]["quote_id"] is None and listed(s)["readiness"]["available_nano"] is not None
+    s.people[syn.OWNER] = "00000000-0000-0000-0000-000000000099"
+    doc = listed(s)
+    assert doc["account"] is None and doc["readiness"]["available_nano"] is None and doc["builds"][0]["quote_id"] == quote_id
+    s.people[syn.OWNER] = None                                           # a token that names nobody at Microsoft
+    assert listed(s)["account"] is None
+
+
+def test_f_an_unreadable_summary_is_said_and_hides_nothing_else(make, monkeypatch):
+    s = make()
+    s.collector()
+    real = s.w.ledger.account_summary
+
+    def down(*a, **k):
+        raise RuntimeError("down")
+    monkeypatch.setattr(s.w.ledger, "account_summary", down)
+    s.writer = type(s.writer)(s.writer.app, headers=s.writer.headers, raise_server_exceptions=False)
+    assert listed(s)["account"] is None and listed(s)["readiness"]["state"] == "ready"
+    monkeypatch.setattr(s.w.ledger, "account_summary", real)
+    assert listed(s)["account"]["evidence"] == "fresh"
+
+
 @pytest.mark.parametrize("change", ["digest", "confirm", "cutoff", "token_reused", "no_token"])
 def test_f_a_changed_or_unsigned_build_is_refused_and_holds_nothing(make, change):
     s = make()

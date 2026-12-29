@@ -20,7 +20,7 @@ names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane
          svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
 out = dict(base)
 out["protocol"] = 3
-out["contractRevision"] = "v3-rev8-2026-12-28"
+out["contractRevision"] = "v3-rev9-2026-12-29"
 out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
                        "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
                    for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
@@ -155,6 +155,14 @@ out["readTypes"] = {
                "teamCreatedAt": "iso?", "baselineAt": "iso?"},
     **R53_READ_TYPES,
 }
+# rev 9: read ``account`` with {"view": "summary", "project": <id>, "viewer": <person>}; Api only. Without a body it is unchanged.
+out["accountSummary"] = {
+    "asOf": "iso", "evidence": "enum:fresh|stale|unavailable", "balanceNano": "str?", "observedAt": "iso?",
+    "countedNano": "str", "heldNano": "str", "unmatchedNano": "str", "recentNano": "str", "reserveNano": "str",
+    "capacityNano": "str", "quoteId": "str?", "quoteMaxNano": "str?", "quoteShortNano": "str?",
+    "baselineNano": "str", "lowestNano": "str", "postedNano": "str", "billedNano": "str?", "baselineSet": "bool",
+    "ready": "bool", "planOpen": "bool", "admissionStopped": "bool", "dispatchStopped": "bool", "collectorEpoch": "int",
+    "collectorGeneration": "int", "openConflicts": "int", "openBillAnomalies": "int"}
 out["attemptV3Types"] = {"bindStatus": "enum:adoptable|bound_no_locator|none|rejected", "providerTerminal": "str?"}
 with open("ledger_writer_protocol.json", "w") as f:
     f.write(json.dumps(out, indent=1, sort_keys=True) + "\n")

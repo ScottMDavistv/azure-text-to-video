@@ -5,6 +5,7 @@ module turns the ledger's own rows into fixed status words, so a new browser ses
 as the one that approved. Nothing here is a receipt: playback still proves every record and byte
 (``ledger_studio.verified_final``), and money is decided only by the ledger.
 """
+import re
 from datetime import datetime, timedelta
 
 from ledger_client import COMMITTED, REFUSED
@@ -60,7 +61,7 @@ def _waiting(b):
             return at, "provider_rendering"
         return at, "waiting_for_billing"
     if shot["attempt"] in ("unknown", "burned"):
-        return at, "send_unconfirmed"
+        return at, "fal_refused" if shot["reason"] == "fal_refused" else "send_unconfirmed"
     if shot["attempt"] in ("created", "sending"):
         return at, "sending"
     if b["stopped"]:
@@ -102,6 +103,10 @@ def build_status(client, quote, now, env):
         at = None
         if phase == "rendering":
             at, reason = _waiting(b)
+            if reason == "waiting_to_send":
+                money = client.read("account", {})           # the same figure every send is decided by
+                if money.kind == COMMITTED and int(money.result["capacityNano"]) < 0:
+                    reason = "waiting_for_funds"
     shots = [{"position": s["position"], "duration_s": quote.shots[s["position"] - 1].duration_s,
               "state": _shot_word(s), "charged_nano": s["billedNano"], "held_nano": s["holdNano"]} for s in b["shots"]]
     return {**base, "phase": phase, "reason": reason, "shot": at, "shots": shots, "shot_count": len(quote.shots),
@@ -123,9 +128,9 @@ def _shot_word(s):
             "sending": "sending"}.get(s["attempt"], "waiting")
 
 
-def builds(client, project_id, now, env):
+def builds(client, project_id, now, env, viewer=None):
     """The project's plans, newest first, plus whether a new build can start now. The caller has proved
-    the project owner."""
+    the project owner. ``viewer``: the verified signed-in person; see ``account``."""
     doc = _read(client, "builds", {"project": project_id}) or {"builds": [], "opened": [], "unconfirmed": False}
     out = []
     for b in doc["builds"]:
@@ -138,8 +143,10 @@ def builds(client, project_id, now, env):
                     "reason": None, "approved_at": None, "closed_at": None, "opened_at": b["openedAt"],
                     "max_charge_nano": None})
     out.sort(key=lambda b: b["approved_at"] or b["opened_at"] or "", reverse=True)
+    money, ready = account(client, project_id, viewer), readiness(client, now, unconfirmed=doc["unconfirmed"])
     return {"project_id": project_id, "as_of": now.isoformat(),
-            "readiness": readiness(client, now, unconfirmed=doc["unconfirmed"]), "builds": out[:50]}
+            "readiness": {**ready, "available_nano": ready["available_nano"] if money else None}, "builds": out[:50],
+            "account": money}
 
 
 def readiness(client, now, *, unconfirmed=False):
@@ -168,6 +175,18 @@ def readiness(client, now, *, unconfirmed=False):
         waiting.append("build_unconfirmed")
     state = "blocked" if blocked else "waiting" if waiting else "ready"
     return {"state": state, "reasons": blocked + waiting, "available_nano": a["capacityNano"]}
+
+
+def account(client, project_id, viewer):
+    """The ledger's own summary of the money and state behind the next Build, for display (snake_case, nothing
+    recalculated here). None if it cannot be read now, or if the signed-in ``viewer`` is not an owner of the
+    ledger: the figures are the whole Fal team's, not one project's. It never blocks anything by itself."""
+    if not viewer:
+        return None
+    got = client.read("account", {"view": "summary", "project": project_id, "viewer": viewer})
+    if got.kind != COMMITTED:
+        return None
+    return {re.sub("([A-Z])", lambda m: "_" + m.group(1).lower(), k): v for k, v in got.result.items()}
 
 
 __all__ = ["build_status", "builds", "readiness"]
