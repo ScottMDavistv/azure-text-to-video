@@ -390,6 +390,64 @@ def test_f_insufficient_funds_is_refused_and_holds_nothing(make):
     assert got.status_code == 422 and got.json()["detail"]["code"] == "insufficient_capacity" and s.money() == (0, 0)
 
 
+def test_f_the_two_dollar_refusal_and_the_deposit_that_now_counts(make):
+    """The 12-28 incident, end to end: finished shots count at list price, so a build is refused although Fal shows
+    money, and a deposit did not help. The ledger's own proof of new money, bound to this quote, now lets it through."""
+    s = make(balance_usd=8, shots=10)                                    # ten shots: $5 list, $2.50 charged by Fal
+    first, _ = start(s)
+    until(s, first, ("ready",), 240)
+    settled(s, first)
+    q = s.quote(shots=4)                                                 # $2 at list price
+    hold = s.preview(q).json()
+    a = listed(s)["account"]
+    assert (a["evidence"], a["quote_id"], a["quote_max_nano"], a["quote_short_nano"], a["quote_reason"], a["limited_by"]) == (
+        "fresh", q["quote_id"], "2000000000", "1000000000", "funding_limit_reached", "funding")
+    assert (a["balance_nano"], a["posted_nano"], a["billed_nano"], a["capacity_nano"]) == (
+        "5500000000", "5000000000", "2500000000", "1000000000")
+    money = s.money()
+    got = s.build(q, hold)
+    assert got.status_code == 422 and got.json()["detail"]["code"] == "funding_limit_reached" and s.money() == money
+
+    s.balance_nano += 25 * 10**9                                         # the deposit
+    s.minutes(1)
+    q = s.quote(shots=4)
+    hold = s.preview(q).json()
+    a = listed(s)["account"]
+    assert (a["new_money"], a["new_money_nano"], a["quote_reason"]) == ("waiting", "25000000000", "funding_unproven")
+    got = s.build(q, hold)
+    assert got.status_code == 422 and got.json()["detail"]["code"] == "funding_unproven" and s.money() == money
+
+    s.minutes(6)
+    q = s.quote(shots=4)
+    hold = s.preview(q).json()
+    a = listed(s)["account"]
+    assert (a["new_money"], a["quote_reason"], a["quote_short_nano"], a["capacity_nano"]) == ("proven", None, "0", "28500000000")
+    assert hold["values"]["funding"]["creditNano"] == "25000000000"
+    assert s.build(q, hold).json()["state"] == "approved" and s.money() == (money[0], 2 * 10**9)
+    a = listed(s)["account"]
+    assert (a["checkpoint_nano"], a["posted_since_nano"], a["held_nano"], a["plan_open"]) == (
+        "30500000000", "0", "2000000000", True)
+    until(s, q["quote_id"], ("ready",), 120)
+    b = settled(s, q["quote_id"])
+    a = listed(s)["account"]
+    assert b["charged_nano"] == "1000000000" and a["posted_since_nano"] == "2000000000"
+    assert (a["baseline_nano"], a["new_money"], a["capacity_nano"]) == ("8000000000", "none", "26500000000")   # never counted twice
+
+
+def test_f_an_unreadable_summary_is_said_and_hides_nothing_else(make, monkeypatch):
+    s = make()
+    s.collector()
+    real = s.w.ledger.account_summary
+
+    def down(*a, **k):
+        raise RuntimeError("down")
+    monkeypatch.setattr(s.w.ledger, "account_summary", down)
+    s.writer = type(s.writer)(s.writer.app, headers=s.writer.headers, raise_server_exceptions=False)
+    assert listed(s)["account"] is None and listed(s)["readiness"]["state"] == "ready"
+    monkeypatch.setattr(s.w.ledger, "account_summary", real)
+    assert listed(s)["account"]["evidence"] == "fresh"
+
+
 @pytest.mark.parametrize("change", ["digest", "confirm", "cutoff", "token_reused", "no_token"])
 def test_f_a_changed_or_unsigned_build_is_refused_and_holds_nothing(make, change):
     s = make()

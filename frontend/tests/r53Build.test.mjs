@@ -28,6 +28,12 @@ const STATUS = { quote_id: Q, project_id: PROJECT, as_of: T, phase: 'rendering',
     { position: 2, duration_s: 10, state: 'rendering', charged_nano: '0', held_nano: '1500000000' }] }
 const LIST = { project_id: PROJECT, as_of: T, readiness: { state: 'waiting', reasons: ['another_build_open'], available_nano: '5' },
   builds: [{ quote_id: Q, phase: 'rendering', reason: null, approved_at: T, closed_at: null, opened_at: null, max_charge_nano: '3000000000' }] }
+const ACCOUNT = { as_of: T, evidence: 'fresh', balance_nano: '36000000000', observed_at: T, baseline_nano: '20000000000',
+  checkpoint_nano: null, checkpoint_at: null, lowest_nano: '11000000000', posted_nano: '17500000000', posted_since_nano: '17500000000',
+  billed_nano: '9000000001', held_nano: '0', unmatched_nano: '0', reserve_nano: '2000000000', new_money: 'waiting',
+  new_money_nano: '25009999999', capacity_nano: '500000000', limited_by: 'funding', quote_id: Q, quote_max_nano: '1500000000',
+  quote_short_nano: '1000000000', quote_reason: 'funding_unproven', baseline_set: true, ready: true, plan_open: false,
+  admission_stopped: false, dispatch_stopped: false, collector_epoch: 3, collector_generation: 41, open_conflicts: 0, open_bill_anomalies: 0 }
 const READY = { ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [] }
 const status = over => b.readBuildStatus({ ...STATUS, ...over }, PROJECT, Q)
 const unconfirmed = () => status({ phase: 'unconfirmed', reason: null, shot: null, shots: [], max_charge_nano: null,
@@ -54,6 +60,19 @@ test('every phase, reason and shot word the server can send has plain words here
   assert.deepEqual(Object.keys(b.REASONS).sort(), words('BUILD_REASONS'))
   assert.deepEqual(Object.keys(b.SHOT_WORDS).sort(), words('SHOT_STATES'))
   assert.deepEqual(Object.keys(b.READINESS).sort(), words('READY_REASONS'))
+})
+
+test('the account summary is read strictly: what there is rounds down, what is taken rounds up', () => {
+  const a = b.readAccount(ACCOUNT)
+  assert.deepEqual([a.balanceCents, a.newMoneyCents, a.billedCents, a.capacityCents, a.quote.maxCents, a.quote.shortCents], [3600, 2500, 901, 50, 150, 100])
+  assert.deepEqual([-1, -10000000, -10000001].map(n => b.readAccount({ ...ACCOUNT, capacity_nano: String(n) }).capacityCents), [-1, -1, -2])
+  assert.equal(b.shortText(a), 'It is short by $1.00. The limit is the money counted so far (your deposits, less finished shots at list price).')
+  assert.equal(b.shortText(null), '')
+  assert.equal(b.readBuildList(LIST, PROJECT).account, null)           // an older service
+  for (const key of Object.keys(ACCOUNT)) {
+    for (const bad of [undefined, ['x'], 'free text', 1.5]) assert.throws(() => b.readAccount({ ...ACCOUNT, [key]: bad }), /verified/, key)
+  }
+  for (const bad of [{ token: 'x' }, { balance_nano: null }, { quote_id: null }, { evidence: 'unavailable' }]) assert.throws(() => b.readAccount({ ...ACCOUNT, ...bad }), /verified/)
 })
 
 // ---------------------------------------------------------------- reading by itself
@@ -158,7 +177,7 @@ async function transpile(file) {
       (_match, slot, setter) => `const [${slot}, ${setter}] = useState(${JSON.stringify(slot)}, `)
   return ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022 } }).outputText
 }
-const pageJs = await transpile('LongVideoStudio.tsx'), panelJs = await transpile('LongVideoBuilds.tsx'), redoJs = await transpile('LongVideoRedo.tsx')
+const pageJs = await transpile('LongVideoStudio.tsx'), panelJs = await transpile('LongVideoBuilds.tsx'), redoJs = await transpile('LongVideoRedo.tsx'), moneyJs = await transpile('LongVideoMoney.tsx')
 
 function find(node, yes) {
   if (Array.isArray(node)) { for (const c of node) { const got = find(c, yes); if (got) return got } } else if (node && typeof node === 'object') {
@@ -196,12 +215,12 @@ function page({ ledger, stored = null }) {
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} }, performance, AbortController, Intl })
     return exports
   }
-  const { LongVideoBuilds } = load(panelJs, {}), { LongVideoRedo } = load(redoJs, {})
-  const Page = load(pageJs, { './LongVideoBuilds': { LongVideoBuilds }, './LongVideoRedo': { LongVideoRedo } }).default
+  const { LongVideoBuilds } = load(panelJs, {}), { LongVideoRedo } = load(redoJs, {}), { LongVideoMoney } = load(moneyJs, {})
+  const Page = load(pageJs, { './LongVideoBuilds': { LongVideoBuilds }, './LongVideoRedo': { LongVideoRedo }, './LongVideoMoney': { LongVideoMoney } }).default
   const calls = { mint: 0, preview: 0, approve: 0 }
   const quote = { id: Q, digest: 'd'.repeat(64), model_id: 'happywan-720p', duration_s: 10, estimated_cents: 110, currency: 'USD',
     expires: Date.now() + 600000, shots: [{ position: 1, duration_s: 10, estimated_cents: 110 }] }
-  const hold = { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoint: 'x', maxChargeCents: 150, shotCount: 1, shotSeconds: 10 }
+  const hold = { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoint: 'x', maxChargeCents: 150, shotCount: 1, shotSeconds: 10, newMoneyCents: null }
   const props = { projectName: 'Fixture', estimate: async () => assert.fail('no estimate'), onClose() {}, download: async () => new Blob(['v']),
     stop: async () => assert.fail('no stop'), quoteConnection: { fixture: false, approve: async () => assert.fail('old approve'),
       mint: async () => { calls.mint += 1; return quote },
@@ -234,6 +253,37 @@ test('one quote, one maximum, one Build Video; then the server’s status is sho
   assert.match(p.shown(), /You can close this page/)
   assert.equal(p.button('Build Video'), undefined)
   assert.equal(p.keep.size, 0)
+})
+
+test('a plan that does not fit says by how much, and fits by itself once the ledger has confirmed the deposit', async () => {
+  let account = ACCOUNT, previews = 0
+  const list = async () => b.readBuildList({ ...LIST, readiness: { state: 'ready', reasons: [], available_nano: '5' }, builds: [], account }, PROJECT)
+  const p = page({ ledger: { list, status: async () => unconfirmed(), approve: async () => assert.fail('nothing was pressed'),
+    preview: async () => { previews += 1; return { confirm: 'c'.repeat(64), cutoff: '2026-12-28T13:00:00+00:00', endpoint: 'x', maxChargeCents: 150,
+      shotCount: 1, shotSeconds: 10, newMoneyCents: account.new_money === 'proven' ? 2500 : null } } } })
+  await p.quote(); p.render(); await settle()
+  assert.match(p.shown(), /Fal balance\$36\.00/)
+  assert.match(p.shown(), /not confirmed yet.*short by \$1\.00/)
+  assert.match(p.shown(), /\$25\.00 of new Fal money was seen/)
+  assert.equal(p.button('Build Video').props.disabled, true)
+  account = { ...ACCOUNT, as_of: '2026-12-28T07:06:00+00:00', new_money: 'proven', capacity_nano: '34000000000' }
+  p.button('Refresh').props.onClick(); await settle()
+  for (let i = 0; i < 4; i += 1) { p.render(); await settle() }        // the ledger still says "not counted": asked once, no loop
+  assert.equal(previews, 2)
+  account = { ...account, as_of: '2026-12-28T07:07:00+00:00', quote_reason: null, quote_short_nano: '0' }
+  p.button('Refresh').props.onClick(); await settle()
+  assert.match(p.shown(), /also counts \$25\.00 of new Fal money/)
+  assert.equal(p.button('Build Video').props.disabled, false)
+  assert.equal(previews, 2)
+})
+
+test('stale and unreadable spending details are said plainly', async () => {
+  for (const [account, words] of [[{ ...ACCOUNT, evidence: 'stale' }, /Out of date/], [null, /cannot be read right now/],
+    [{ ...ACCOUNT, evidence: 'unavailable', balance_nano: null, observed_at: null }, /has not been read yet/]]) {
+    const p = page({ ledger: { list: async () => b.readBuildList({ ...READY, account }, PROJECT), status: async () => unconfirmed() } })
+    p.render(); await settle()
+    assert.match(p.shown(), words)
+  }
 })
 
 test('a lost answer is never sent again: the server’s record decides, even in a new page', async () => {

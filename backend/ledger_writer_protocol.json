@@ -1,4 +1,37 @@
 {
+ "accountSummary": {
+  "admissionStopped": "bool",
+  "asOf": "iso",
+  "balanceNano": "str?",
+  "baselineNano": "str",
+  "baselineSet": "bool",
+  "billedNano": "str?",
+  "capacityNano": "str",
+  "checkpointAt": "iso?",
+  "checkpointNano": "str?",
+  "collectorEpoch": "int",
+  "collectorGeneration": "int",
+  "dispatchStopped": "bool",
+  "evidence": "enum:fresh|stale|unavailable",
+  "heldNano": "str",
+  "limitedBy": "enum:funding|balance",
+  "lowestNano": "str",
+  "newMoney": "enum:none|waiting|proven",
+  "newMoneyNano": "str",
+  "observedAt": "iso?",
+  "openBillAnomalies": "int",
+  "openConflicts": "int",
+  "planOpen": "bool",
+  "postedNano": "str",
+  "postedSinceNano": "str",
+  "quoteId": "str?",
+  "quoteMaxNano": "str?",
+  "quoteReason": "enum:insufficient_capacity|funding_unproven|funding_limit_reached?",
+  "quoteShortNano": "str?",
+  "ready": "bool",
+  "reserveNano": "str",
+  "unmatchedNano": "str"
+ },
  "archivePath": "long-videos/<project>/<approvalId>/shots/<position:03d>/<bindId>.mp4",
  "attemptV3Types": {
   "bindStatus": "enum:adoptable|bound_no_locator|none|rejected",
@@ -339,7 +372,10 @@
   },
   "prepare_build": {
    "executionId": false,
-   "optional": {},
+   "optional": {
+    "funding": "object",
+    "max_charge_nano": "str"
+   },
    "owner": false,
    "required": {
     "approval_id": "str",
@@ -648,7 +684,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
- "contractRevision": "v3-rev8-2026-12-28",
+ "contractRevision": "v3-rev9-2026-12-29",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",
@@ -832,6 +868,18 @@
    ]
   },
   "approve": {
+   "fundedValues": [
+    "cutoff",
+    "endpoint",
+    "freshRender",
+    "funding",
+    "lane",
+    "maxChargeNano",
+    "project",
+    "quoteDigest",
+    "quoteExpiresAt",
+    "shots"
+   ],
    "values": [
     "cutoff",
     "endpoint",
@@ -1039,6 +1087,17 @@
    "freezeId",
    "scopeKey",
    "teamCreatedAt"
+  ],
+  "funding": [
+   "balanceNano",
+   "heldNano",
+   "limitNano",
+   "newMoneyNano",
+   "observedAt",
+   "postedNano",
+   "reserveNano",
+   "unmatchedNano",
+   "usableNano"
   ],
   "item": [
    "RowKey",
@@ -1635,7 +1694,10 @@
    "freeze_broken",
    "freeze_missing",
    "freeze_stale",
+   "funding_changed",
+   "funding_limit_reached",
    "funding_mismatch",
+   "funding_unproven",
    "insufficient_capacity",
    "invalid_amount",
    "invalid_request",

@@ -451,6 +451,8 @@ class LedgerClient:
         status, parsed = self._exchange("/v1/read/" + kind, body)
         if kind == "pending_items":
             return self._classify(status, parsed, lambda r: pending_page_ok(r, body.get("after")), mutation=False)
+        if kind == "account" and body.get("view") == "summary":
+            return self._classify(status, parsed, lambda r: wire_schema.shape_ok(CONTRACT["accountSummary"], r), mutation=False)
         if kind in CONTRACT["readTypes"]:
             return self._classify(status, parsed, lambda r: wire_schema.read_ok(kind, r), mutation=False)
         return self._classify(status, parsed, lambda r: _read_shape(kind, r, expected), mutation=False)

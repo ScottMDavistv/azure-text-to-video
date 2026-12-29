@@ -7,6 +7,7 @@ item:<quote_id>:<position-1:03d>. Payload bytes: canonical_payload(one_clip_body
 duration)) from the stored, digest-checked 5.2.2 quote. The confirm hash binds the quote digest, every
 payload digest, the endpoint, the cutoff and the maximum charge; any change gives a new preview.
 """
+import time
 from datetime import timedelta
 
 from ledger_client import COMMITTED, REFUSED, UNKNOWN
@@ -117,11 +118,17 @@ def preview(client, quote, now):
         raise StudioHeld(got.code or "refused")
     if got.kind != COMMITTED:
         raise StudioHeld("ledger_unavailable")
-    _register(client, "prepare_build", quote)            # acknowledged first: Build is offered only after this
+    # acknowledged first: Build is offered only after this. New Fal money the owner is about to confirm is
+    # registered with the exact quote, so the approval proves that very checkpoint again.
+    values = got.result["values"]
+    _register(client, "prepare_build", quote, funding=values.get("funding"), max_charge_nano=values["maxChargeNano"])
     return {**got.result, "cutoff": cutoff}
 
 
 APPROVE_RETRY_SECONDS = (0.3, 0.7, 1.5)     # 5.3: only after "nothing was written", same operation ID
+# The proof of new money needs the collector's newest finished run. A refusal wrote nothing, so the same
+# operation is asked again briefly before the quote is given up.
+FUNDING_RETRY_SECONDS = (2, 4)
 
 
 def operation_id(quote_id, confirm):
@@ -140,14 +147,22 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None
     if done is not None:
         return done
     from ledger_payload_rows import PayloadConflict
-    try:
-        outcome, _ = stage_and_approve(
+
+    def ask():
+        return stage_and_approve(
             rows, client, approval_id=wire["approval_id"], lane=LANE, project=wire["project"], cutoff=cutoff,
             shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
             owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
             quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
             quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS,
-            preflight=lambda: check_reused(client, container, quote))
+            preflight=lambda: check_reused(client, container, quote))[0]
+    try:
+        outcome = ask()
+        for wait in FUNDING_RETRY_SECONDS:
+            if outcome.kind != REFUSED or outcome.code != "funding_unproven":
+                break
+            time.sleep(wait)
+            outcome = ask()
     except StudioHeld as held:                       # a reused clip: no approve was sent
         return _refused(client, quote.quote_id, str(held))
     except PayloadConflict:                          # another review's cutoff: nothing was approved here
@@ -174,13 +189,13 @@ def open_build(client, quote):
     return None
 
 
-def _register(client, command, quote):
+def _register(client, command, quote, **shown):
     """Idempotent, and it holds nothing. Returns only once the ledger has said it is on record."""
-    import time
     from hashlib import sha256
     from ledger_client import RETRY
     args = {"approval_id": quote.quote_id, "project": quote.project_id, "quote_digest": quote.quote_digest,
             "owner_ref": sha256(quote.owner_id.encode()).hexdigest(), "quote_expires_at": quote.expires_at.isoformat()}
+    args.update({k: v for k, v in shown.items() if v is not None})
     for wait in APPROVE_RETRY_SECONDS + (None,):
         o = client.command(command, args)
         if o.kind not in (RETRY, UNKNOWN) or wait is None:

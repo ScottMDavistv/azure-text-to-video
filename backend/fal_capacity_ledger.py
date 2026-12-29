@@ -158,6 +158,9 @@ ETAG_RE = re.compile(r'"[!#-~]{1,100}"')
 ABSENCE_WINDOW = timedelta(hours=24)
 ABSENCE_READ_GAP = timedelta(hours=1)
 ABSENCE_READ_MAX_AGE = timedelta(minutes=10)
+# Funding checkpoint (P1, 2026-12-28): new money counts only as at least this much more than Fal's own bills explain.
+FUNDING_MIN_NANO = 1 * NANO_PER_USD
+FUNDING_FIELDS = ("balanceNano", "billedNano", "creditNano", "epoch", "evidenceDigest", "obsGen", "postedNano")
 
 
 def endpoint_parts(endpoint):
@@ -208,7 +211,10 @@ def request_digest(command, args):
 OWNER_CONFIRM = {
     "approve": {"values": sorted(["cutoff", "endpoint", "freshRender", "lane", "maxChargeNano", "project",
                                   "quoteDigest", "quoteExpiresAt", "shots"]),
-                "v2Values": sorted(["cutoff", "freshRender", "lane", "maxChargeNano", "project", "shots"])},
+                "v2Values": sorted(["cutoff", "freshRender", "lane", "maxChargeNano", "project", "shots"]),
+                # only when this Build also counts new Fal money: the exact funding checkpoint it confirms
+                "fundedValues": sorted(["cutoff", "endpoint", "freshRender", "funding", "lane", "maxChargeNano",
+                                        "project", "quoteDigest", "quoteExpiresAt", "shots"])},
     "quietPeriodStart": {"values": ["balanceNano", "freezeId"], "v2Values": ["balanceNano"]},
     "reconcileJob": {"values": ["amounts"]},
     "recordCutover": {"values": ["complete", "inventory", "legacyExposureNano"]},
@@ -527,7 +533,8 @@ class Ledger:
         v3 / B4: the confirmation inputs are exactly the registered keys (OWNER_CONFIRM), so the
         published contract and the code can never drift apart."""
         spec = OWNER_CONFIRM.get(command)
-        if spec is None or sorted(values) not in (spec["values"], spec.get("v2Values")):
+        if spec is None or sorted(values) not in (spec["values"], spec.get("v2Values"),
+                                                          spec.get("fundedValues")):
             raise AssertionError("unregistered owner confirmation: " + str(command))
         self._role(caller, ROLE_API)
         if token is None or token.oid not in self.owner_oids:
@@ -551,10 +558,189 @@ class Ledger:
 
     def _capacity(self, acct):
         """Step-1i H1: published charges not yet matched to a shot (``unmatchedNano``) count against
-        capacity as a provisional debit until a binding moves them into the item."""
-        baseline, posted = _n(acct["baselineNano"]), _n(acct["postedNano"])
-        ceiling = min(baseline - posted, _n(acct["providerLowNano"]))
-        return ceiling - _n(acct["exposureNano"]) - _n(acct.get("unmatchedNano", "0")) - self.reserve
+        capacity as a provisional debit until a binding moves them into the item.
+
+        The first limit is the last funding point: the baseline, or the latest funding checkpoint, less
+        everything posted since. The second is the lowest balance Fal has shown since that point."""
+        return min(self._bounds(acct)) - _n(acct["exposureNano"]) - _n(acct.get("unmatchedNano", "0")) - self.reserve
+
+    def _bounds(self, acct):
+        """The two limits of ``_capacity``, before holds and the reserve: (funding, balance)."""
+        point = self._funding_point(acct)
+        return point["balanceNano"] - (_n(acct["postedNano"]) - point["postedNano"]), _n(acct["providerLowNano"])
+
+    # ------------------------------------------------------------------ funding checkpoints (P1, 2026-12-28)
+    @staticmethod
+    def _funding_point(acct):
+        """Where the money limit starts: the owner's baseline (nothing billed or posted before it), or the
+        last funding checkpoint. ``baselineNano`` and ``postedNano`` themselves are never rewritten."""
+        raw = acct.get("fundingPoint") or ""
+        if not raw:
+            return {"balanceNano": _n(acct["baselineNano"]), "billedNano": 0, "postedNano": 0}
+        point = json.loads(raw)
+        return {k: _n(point[k]) for k in ("balanceNano", "billedNano", "postedNano")}
+
+    def _bills(self):
+        """Every billing row of this account since the baseline: {row key: (request ID, nano)}; None if one
+        cannot be trusted."""
+        out = {}
+        for r in self._evidence("bill"):
+            if r.get("accountFp") != self.account or r.get("env") != self.env:
+                continue
+            cost = bill_amount(r)
+            if cost is None:
+                return None
+            out[r["key"]] = (r["request_id"], cost, r.get("committedAt"))
+        return out
+
+    def _new_money(self, acct, balance, bills):
+        """Fal's balance now, less what it would be with no new money: the balance at the last funding point
+        minus every bill since. Fal has no feed of deposits, so this difference is the only claim made."""
+        point = self._funding_point(acct)
+        return balance - (point["balanceNano"] - (sum(b[1] for b in bills.values()) - point["billedNano"]))
+
+    def _latest_balance(self, cur):
+        hist = json.loads(cur.get("balanceHistory", "[]"))
+        return (_n(hist[-1][1]), hist[-1][0]) if hist and int(hist[-1][2]) == int(cur.get("collectorEpoch", 0)) else None
+
+    def _prove_funding(self, acct, cur, *, gen=None):
+        """The funding checkpoint the records prove now, or None. Every condition must hold:
+
+        - nothing is open: no plan holds the fence, no hold, no unmatched money, every send ended or proven
+          never received, no conflict, bill anomaly or tag ambiguity;
+        - one finished collector run no older than two minutes read every request and bill since the baseline,
+          and both lists agree with the ledger: each bill it lists is on record and each on record is listed,
+          each request the ledger bound is listed, and one with no bill ended in failure at Fal;
+        - every balance reading of at least the last QUIET_READ_GAP is good, in USD and the same, and all of
+          them are later than the last bill;
+        - that balance is at least FUNDING_MIN_NANO above what the bills explain.
+
+        ``gen``: the reading the owner confirmed (at most ATTEST_EVIDENCE_MAX_GENS runs and
+        ATTEST_EVIDENCE_MAX_AGE old); None proposes the newest finished run's."""
+        try:
+            return self._funding_terms(acct, cur, gen)
+        except (LedgerRefused, KeyError, ValueError, TypeError):
+            return None                                      # unreadable evidence is no evidence
+
+    def _funding_terms(self, acct, cur, gen):
+        if not self.pilot or not self._ready(cur) or acct.get("freezeId") or self._fence(acct) is not None \
+                or _n(acct.get("exposureNano", "0")) != 0 or _n(acct.get("unmatchedNano", "0")) != 0 \
+                or self._rows("tagamb:") or any(a.get("state") == "active" for a in self._rows("approval:")):
+            return None
+        attempts = [a for a in self._rows("attempt:") if a["state"] != ABORTED]
+        if any(a["state"] not in SENT_STATES or a["state"] == SENDING
+               or not (a.get("providerTerminal") or a.get("absenceProvenAt")) for a in attempts):
+            return None
+        epoch, last = int(acct.get("collectorEpoch", 0)), int(acct.get("lastObsGeneration", 0))
+        tick, done = self._get(f"ev:tick:d-{epoch}-g{last}"), last
+        if tick is None:                                     # the newest run is still going: the one before it
+            done, tick = last - 1, self._get(f"ev:tick:d-{epoch}-g{last - 1}")
+        elif tick.get("claim") != str(acct.get("collectorClaim", "0")):
+            return None
+        if tick is None or tick.get("tagsRead") is not True or not tick.get("committedAt") \
+                or tick.get("accountFp") != self.account or tick.get("env") != self.env:
+            return None
+        gen = done if gen is None else gen
+        if type(gen) is not int or not 0 < gen <= done or done - gen > ATTEST_EVIDENCE_MAX_GENS:
+            return None
+        # the same reconciliation proof Resume uses: complete, bound, no conflict, anomaly or unmatched money
+        self._recon_gen(acct, done, first=False, max_age=QUIET_FINAL_READING)
+        if gen != done:
+            self._recon_gen(acct, gen, first=False, max_age=ATTEST_EVIDENCE_MAX_AGE)
+        bills = self._bills()
+        if bills is None:
+            return None
+        rec = self._get(f"ev:recon:r-{epoch}-g{done}")
+        requests, billed = set(json.loads(rec["requestIds"])), set(json.loads(rec["billedIds"]))
+        bound = {b["RowKey"][len("reqbind:"):] for b in self._rows("reqbind:")}
+        ended = {t["requestId"]: int(t["statusCode"]) for t in
+                 (json.loads(a["providerTerminal"]) for a in attempts if a.get("providerTerminal"))}
+        if billed != {b[0] for b in bills.values()} or not bound <= requests \
+                or any(ended.get(rid, 0) < 300 for rid in requests - billed):
+            return None
+        # the balance: the same in every reading of the window, all after the last bill reached the ledger
+        newest = self._get(f"ev:obs:e{epoch:010d}-g{last:012d}")
+        balance, latest, since, g = newest["balanceNano"], _utc(newest["receivedAt"]), None, last
+        while since is None or latest - since < QUIET_READ_GAP or g >= gen:
+            o = self._get(f"ev:obs:e{epoch:010d}-g{g:012d}") if last - g <= HISTORY else None
+            if o is None or o.get("ok") is not True or o.get("accountFp") != self.account or o.get("env") != self.env \
+                    or o.get("currency") != "USD" or o.get("balanceNano") != balance:
+                return None
+            since, g = _utc(o["receivedAt"]), g - 1
+        if any(b[2] and _utc(b[2]) > since for b in bills.values()):    # rows older than 5.3 carry no time
+            return None
+        credit = self._new_money(acct, _n(balance), bills)
+        if credit < FUNDING_MIN_NANO:
+            return None
+        digest = request_digest("funding_checkpoint", {
+            "account": self.account, "env": self.env, "baselineAt": acct.get("baselineAt"),
+            "point": self._funding_point(acct), "requests": sorted(requests),
+            "bills": sorted([k, b[0], str(b[1])] for k, b in bills.items())})
+        return {"balanceNano": balance, "billedNano": str(sum(b[1] for b in bills.values())), "creditNano": str(credit),
+                "epoch": epoch, "evidenceDigest": digest, "obsGen": gen, "postedNano": acct["postedNano"]}
+
+    def _funded(self, cur, funding):
+        """The account as it stands once ``funding`` is counted. No history is rewritten: the row it came
+        from, the baseline and the posted total stay as they are."""
+        return dict(cur, providerLowNano=funding["balanceNano"], fundingPoint=_canon_json(
+            {"at": _iso(self.clock()), **{k: funding[k] for k in ("balanceNano", "billedNano", "postedNano", "obsGen", "epoch")}}))
+
+    def _short(self, acct, cur, needed):
+        """Why ``needed`` does not fit, as precisely as the records allow."""
+        got, bills = self._latest_balance(cur), self._bills() if self.pilot else None
+        if got is None or bills is None or needed > got[0] - _n(cur["exposureNano"]) \
+                - _n(cur.get("unmatchedNano", "0")) - self.reserve:
+            return "insufficient_capacity"                   # Fal's balance itself is too low
+        return "funding_unproven" if self._new_money(acct, got[0], bills) >= FUNDING_MIN_NANO else "funding_limit_reached"
+
+    def account_summary(self, caller, *, project):
+        """Api read (``/v1/read/account``, view ``summary``): the money and the state behind the next Build,
+        from ONE account snapshot and the same ``_capacity`` and ``_prove_funding`` that ``approve`` uses.
+        It writes nothing. Advisory: every approval decides again in its own transaction. No request ID, key,
+        prompt or raw row leaves; the registered quote is shown only to its own project."""
+        self._role(caller, ROLE_API)
+        for _ in range(3):
+            acct = self._begin()
+            out = self._summary(acct, project)
+            if self._begin().metadata["etag"] == acct.metadata["etag"]:
+                return out                                   # nothing was committed while it was put together
+        raise LedgerConflict()
+
+    def _summary(self, acct, project):
+        cur, _ = self._state(acct)
+        got, bills, point = self._latest_balance(cur), self._bills(), json.loads(acct.get("fundingPoint") or "null")
+        fresh = self._balance_fresh(cur)
+        new = self._new_money(acct, got[0], bills) if self.pilot and cur.get("baselineSet") is True and got and bills is not None \
+            else 0
+        proof = self._prove_funding(acct, cur) if new >= FUNDING_MIN_NANO else None
+        eff = self._funded(cur, proof) if proof is not None else cur
+        limit, balance = self._bounds(eff)
+        capacity, unmatched = self._capacity(eff), _n(cur.get("unmatchedNano", "0"))
+        out = {
+            "asOf": _iso(self.clock()), "evidence": "unavailable" if got is None else "fresh" if fresh else "stale",
+            "balanceNano": str(got[0]) if got else None, "observedAt": got[1] if got else None,
+            "baselineNano": cur["baselineNano"], "checkpointNano": point["balanceNano"] if point else None,
+            "checkpointAt": point["at"] if point else None, "lowestNano": cur["providerLowNano"],
+            "postedNano": cur["postedNano"], "postedSinceNano": str(_n(cur["postedNano"]) - self._funding_point(cur)["postedNano"]),
+            "billedNano": str(sum(b[1] for b in bills.values()) - unmatched) if bills is not None else None,
+            "heldNano": cur["exposureNano"], "unmatchedNano": str(unmatched), "reserveNano": str(self.reserve),
+            "newMoney": "none" if new < FUNDING_MIN_NANO else "waiting" if proof is None else "proven",
+            "newMoneyNano": str(new) if new >= FUNDING_MIN_NANO else "0",
+            "capacityNano": str(capacity), "limitedBy": "balance" if balance < limit else "funding",
+            "quoteId": None, "quoteMaxNano": None, "quoteShortNano": None, "quoteReason": None,
+            "baselineSet": cur.get("baselineSet") is True, "ready": self._ready(cur),
+            "planOpen": self._fence(acct) is not None, "admissionStopped": cur.get("admissionStopped") is True,
+            "dispatchStopped": cur.get("dispatchStopped") is True, "collectorEpoch": int(cur.get("collectorEpoch", 0)),
+            "collectorGeneration": int(cur.get("lastObsGeneration", 0)), "openConflicts": len(self._open_conflicts()),
+            "openBillAnomalies": len([r for r in self._rows("billanomaly:") if r.get("resolved") is not True])}
+        build = self._get("build:" + acct["pendingBuild"]) if acct.get("pendingBuild") else None
+        if build is not None and build["project"] == project and build.get("maxChargeNano"):
+            # exactly what ``approve`` would have for this quote: new money only if the quote was shown with it
+            needed, have = _n(build["maxChargeNano"]), capacity if build.get("funding") else self._capacity(cur)
+            out.update(quoteId=build["RowKey"][len("build:"):], quoteMaxNano=str(needed),
+                       quoteShortNano=str(max(needed - have, 0)),
+                       quoteReason=self._short(acct, cur, needed) if needed > have else None)
+        return out
 
     def _fold(self, acct, staged=()):
         """P6/P13: fold every unapplied observation of the ledger's collector epoch in generation
@@ -1153,7 +1339,7 @@ class Ledger:
 
     # ------------------------------------------------------------------ approve = admit (§3.1)
     def _approve_terms(self, cur, *, approval_id, lane, project, cutoff, shots, fresh_render, quote_digest,
-                       endpoint, quote_expires_at=None):
+                       endpoint, quote_expires_at=None, funding=None):
         """The exact confirmation inputs of an approval (shared by ``approve`` and the read-only
         ``approve_preview``, so what Studio shows is what the owner confirms)."""
         if lane not in LANES or not 1 <= len(shots) <= MAX_SHOTS:
@@ -1208,18 +1394,26 @@ class Ledger:
                              self._spec(s["shape"])] for s in shots], "freshRender": sorted(fresh_render)}
         if pilot:
             values.update(quoteDigest=quote_digest, endpoint=endpoint, quoteExpiresAt=quote_expires_at)
+            if funding is not None:
+                values["funding"] = funding                  # the owner confirms this exact checkpoint too
         objects = ["approval:" + approval_id] + [s["logicalShotId"] for s in shots]
         return bounds, total, values, objects
 
     def approve_preview(self, caller, *, approval_id, lane, project, cutoff, shots, fresh_render=(),
                         quote_digest=None, endpoint=None, quote_expires_at=None):
-        """v3 read (Api): exactly what ``approve`` will ask the owner to confirm. Never commits."""
+        """v3 read (Api): exactly what ``approve`` will ask the owner to confirm. Never commits. If the plan
+        does not fit and the records prove new Fal money, ``values.funding`` is the checkpoint that counts it."""
         self._role(caller, ROLE_API)
-        cur, _ = self._state(self._begin())
-        _, _, values, objects = self._approve_terms(
-            cur, approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
-            fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
-            quote_expires_at=quote_expires_at)
+        acct = self._begin()
+        cur, _ = self._state(acct)
+        terms = dict(approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
+                     fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
+                     quote_expires_at=quote_expires_at)
+        _, total, values, objects = self._approve_terms(cur, **terms)
+        if self._pilot_long(lane) and total > self._capacity(cur):
+            funding = self._prove_funding(acct, cur)
+            if funding is not None and total <= self._capacity(self._funded(cur, funding)):
+                _, _, values, objects = self._approve_terms(cur, **terms, funding=funding)
         return {"objects": sorted(objects), "values": values,
                 "confirm": confirm_hash("approve", self.account, self.env, objects, values)}
 
@@ -1237,10 +1431,12 @@ class Ledger:
         if replay is not None:
             return replay["result"]
         cur, folded = self._state(acct)
+        build = self._get("build:" + approval_id) if self._pilot_long(lane) else None
+        funding = json.loads((build or {}).get("funding") or "null")       # registered with this exact quote
         bounds, total, values, objects = self._approve_terms(
             cur, approval_id=approval_id, lane=lane, project=project, cutoff=cutoff, shots=shots,
             fresh_render=fresh_render, quote_digest=quote_digest, endpoint=endpoint,
-            quote_expires_at=quote_expires_at)
+            quote_expires_at=quote_expires_at, funding=funding)
         uti = self._owner(caller, token, "approve", objects, values)
         if not self._ready(cur):
             raise LedgerRefused("not_ready")
@@ -1256,12 +1452,25 @@ class Ledger:
         if acct.get("pendingBuild") not in (None, "", approval_id):
             raise LedgerRefused("build_unconfirmed")         # 5.3: another Build's fate is not decided yet
         if pilot:                                            # 5.3: only the exact quote registered before Build
-            build = self._get("build:" + approval_id)
             if build is None or build["state"] != "unconfirmed":
                 raise LedgerRefused("build_not_prepared")
             if (build["project"], build["quoteDigest"], build["quoteExpiresAt"]) != (project, quote_digest, quote_expires_at):
                 raise LedgerRefused("operation_conflict")
+        if funding is not None:
+            # proven again from this transaction's own reads; the account ETag then serializes it with every
+            # collector write, so the money counted is exactly what the owner confirmed, once
+            proven = self._prove_funding(acct, cur, gen=funding.get("obsGen"))
+            if proven is None:
+                raise LedgerRefused("funding_unproven")
+            if proven != funding:
+                raise LedgerRefused("funding_changed")
+            before, cur = cur, self._funded(cur, funding)
         if total > self._capacity(cur):
+            short = self._short(acct, cur, total)
+            if short == "funding_unproven":
+                raise LedgerRefused("funding_unproven")
+            if short == "funding_limit_reached":
+                raise LedgerRefused("funding_limit_reached")
             raise LedgerRefused("insufficient_capacity")
         gens = {}
         for s in shots:
@@ -1286,7 +1495,14 @@ class Ledger:
                 unit=p["unit"], unitPrice=p["unitPrice"], maxChargeNano=str(bound), holdNano=str(bound),
                 appliedDebitNano="0", state=ADMITTED, sent=False, attempts=0, activeAttempt="",
                 requests="[]", conflict=False, renderGen=gens[s["logicalShotId"]]))
-        ops.append(self._audit("approve", caller, approval=approval_id, total=total, uti=token.uti))
+        if funding is not None:                              # create-only: one reading can be counted once
+            ops.append(self._new(f"funding:e{funding['epoch']:010d}-g{funding['obsGen']:012d}", **funding,
+                                 approval=approval_id, quoteDigest=quote_digest, ownerOid=token.oid,
+                                 at=_iso(self.clock()), priorPoint=_canon_json(self._funding_point(acct)),
+                                 priorLowNano=before["providerLowNano"], baselineNano=acct["baselineNano"]))
+            folded = dict(folded, providerLowNano=cur["providerLowNano"], fundingPoint=cur["fundingPoint"])
+        ops.append(self._audit("approve", caller, approval=approval_id, total=total, uti=token.uti,
+                               **({"funding": funding} if funding is not None else {})))
         result = {"approvalId": approval_id, "maxChargeNano": total}
         ops += self._op_new(operation_id, "approve", args, result)
         changes = dict(folded, exposureNano=str(_n(cur["exposureNano"]) + total), **self._build_decided(acct, approval_id))
@@ -1327,12 +1543,26 @@ class Ledger:
                             self._audit("cancel", caller, approval=approval_id)])
 
     # ------------------------------------------------------------------ 5.3: a Build, from before its approval
-    def prepare_build(self, caller, **quote):
+    def prepare_build(self, caller, *, funding=None, max_charge_nano=None, **quote):
         """Written, and acknowledged, before Build is offered at all: only this exact quote may be built. So a
         Build request that is delayed before it arrives is already on the server's record. At most one quote is
         registered: preparing another closes this owner's earlier one for good, under the same account ETag, unless
-        its Build was sent (then that is decided first). It approves and holds nothing."""
-        return self._register(caller, False, **quote)
+        its Build was sent (then that is decided first). It approves and holds nothing.
+
+        ``funding``: the checkpoint ``approve_preview`` showed for this quote, or None. It counts nothing here:
+        ``approve`` proves it again, and the owner's confirmation must name it. ``max_charge_nano``: the maximum
+        shown for it, kept only so that ``account_summary`` can say whether it fits."""
+        if max_charge_nano is not None and not (type(max_charge_nano) is str and re.fullmatch(r"[1-9][0-9]{0,17}", max_charge_nano)):
+            raise LedgerRefused("invalid_request")
+        if funding is not None and not (
+                type(funding) is dict and set(funding) == set(FUNDING_FIELDS)
+                and all(type(funding[k]) is str and re.fullmatch(r"[0-9]{1,18}", funding[k])
+                        for k in ("balanceNano", "billedNano", "creditNano", "postedNano"))
+                and all(type(funding[k]) is int and 0 < funding[k] <= MAX_INT32 for k in ("epoch", "obsGen"))
+                and type(funding["evidenceDigest"]) is str and SHA256_RE.fullmatch(funding["evidenceDigest"])):
+            raise LedgerRefused("invalid_request")
+        return self._register(caller, False, funding=_canon_json(funding) if funding else "",
+                              shown=max_charge_nano or "", **quote)
 
     def open_build(self, caller, **quote):
         """The registered Build was sent; written before its approval is asked for. A lost answer is then on the
@@ -1340,7 +1570,8 @@ class Ledger:
         plan can be prepared, opened or approved."""
         return self._register(caller, True, **quote)
 
-    def _register(self, caller, sent, *, approval_id, project, owner_ref, quote_digest, quote_expires_at):
+    def _register(self, caller, sent, *, approval_id, project, owner_ref, quote_digest, quote_expires_at, funding="",
+                  shown=""):
         self._role(caller, ROLE_API)
         acct = self._begin()
         fields = dict(project=project, ownerRef=owner_ref, quoteDigest=quote_digest, quoteExpiresAt=quote_expires_at)
@@ -1368,11 +1599,15 @@ class Ledger:
             ops = self._decline_ops(caller, other, row)
         if expires <= now:
             raise LedgerRefused("quote_expired")
-        if prior is not None and (prior["state"] == "unconfirmed" or not sent):
+        if prior is not None and (prior["state"] == "unconfirmed"
+                                  or (not sent and (prior.get("funding", ""), prior.get("maxChargeNano", "")) == (funding, shown))):
             return {"state": prior["state"]}
         if prior is None:
-            ops += [self._new("build:" + approval_id, state="prepared", openedAt=_iso(now), sentAt="", **fields),
+            ops += [self._new("build:" + approval_id, state="prepared", openedAt=_iso(now), sentAt="", funding=funding,
+                              maxChargeNano=shown, **fields),
                     self._audit("prepareBuild", caller, approval=approval_id)]
+        elif not sent:                                       # the same quote, shown again with a newer reading
+            ops += [self._upd(prior, funding=funding, maxChargeNano=shown), self._audit("prepareBuild", caller, approval=approval_id)]
         else:
             ops += [self._upd(prior, state="unconfirmed", sentAt=_iso(now)),
                     self._audit("openBuild", caller, approval=approval_id)]
@@ -2569,8 +2804,13 @@ class Ledger:
             raise LedgerRefused("activation_mismatch")
         self._same_evidence(acct, pp)
         self._recon_evidence(acct, pp["obsGen"], first=False)
-        if self._capacity(self._state(acct)[0]) < self.reserve:
-            raise LedgerRefused("insufficient_capacity")
+        cur = self._state(acct)[0]
+        if self._capacity(cur) < self.reserve:
+            # New Fal money may still be waiting for the Build that counts it. Resume counts nothing: it only
+            # needs the same proof that such a Build would fit. Every Build decides its own capacity.
+            funding = self._prove_funding(acct, cur)
+            if funding is None or self._capacity(self._funded(cur, funding)) < self.reserve:
+                raise LedgerRefused("insufficient_capacity")
         return [self._upd(ch, state="used")]
 
     def read_challenge(self, caller, *, challenge_id):

@@ -8,8 +8,16 @@ export type Build = {
 }
 export type BuildRow = { id: string; phase: BuildPhase; reason: string | null; approvedAt: string | null; closedAt: string | null; maxCents: number | null }
 export type Readiness = { state: 'ready' | 'waiting' | 'blocked'; reasons: string[] }
-export type BuildList = { readiness: Readiness; builds: BuildRow[] }
-export type BuildView = { readiness: Readiness | null; builds: BuildRow[]; build: Build | null; followed: string | null
+/** The ledger's account summary, in cents. */
+export type AccountSummary = { asOf: string; evidence: 'fresh' | 'stale' | 'unavailable'; observedAt: string | null
+  balanceCents: number | null; baselineCents: number; checkpointCents: number | null; checkpointAt: string | null
+  lowestCents: number; postedCents: number; postedSinceCents: number; billedCents: number | null; heldCents: number
+  unmatchedCents: number; reserveCents: number; newMoney: 'none' | 'waiting' | 'proven'; newMoneyCents: number
+  capacityCents: number; limitedBy: 'funding' | 'balance'; planOpen: boolean; admissionStopped: boolean
+  dispatchStopped: boolean; epoch: number; generation: number; conflicts: number; anomalies: number
+  quote: { id: string; maxCents: number; shortCents: number; reason: string | null } | null }
+export type BuildList = { readiness: Readiness; builds: BuildRow[]; account: AccountSummary | null }
+export type BuildView = { readiness: Readiness | null; account: AccountSummary | null; builds: BuildRow[]; build: Build | null; followed: string | null
   lastRead: number | null; problem: string; reading: boolean }
 export type BuildWatch = { refresh(): void; choose(id: string): void; track(id: string): void; close(): void }
 export const PHASES: Readonly<Record<BuildPhase, string>>
@@ -25,6 +33,10 @@ export function filmValid(film: unknown, shots: number): boolean
 export function placeOf(film: readonly { shot: number | null }[], shot: number): number
 export function readBuildStatus(value: unknown, projectId: string, quoteId: string): Build
 export function readBuildList(value: unknown, projectId: string): BuildList
+export const SHORT_REASONS: readonly string[]
+export const LIMITED_BY: Readonly<Record<'funding' | 'balance', string>>
+export function shortText(account: AccountSummary | null | undefined): string
+export function readAccount(value: unknown): AccountSummary | null
 export function readinessText(readiness: Readiness): string
 export function rememberBuild(storage: () => Storage, projectId: string, quoteId: string): void
 export function rememberedBuild(storage: () => Storage, projectId: string): string | null

@@ -278,6 +278,16 @@ def test_reads_are_role_scoped(svc):
     w, client = svc
     assert client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]["baselineSet"] is True
     assert client.post("/v1/read/account", headers=hdr(ROLE_DISPATCH["long-video"]), json={}).status_code == 403
+    # 5.3 funding: the summary view is the API's alone; the plain read keeps its exact old shape
+    summary = {"view": "summary", "project": "p1"}
+    got = client.post("/v1/read/account", headers=hdr(ROLE_API), json=summary)
+    assert got.status_code == 200 and "capacityNano" in got.json()["result"] and "baselineSet" in got.json()["result"]
+    for role in (ROLE_SETTLE, ROLE_COLLECT, ROLE_DISPATCH["long-video"]):
+        assert client.post("/v1/read/account", headers=hdr(role), json=summary).status_code == 403
+    unsigned = {k: v for k, v in hdr(ROLE_API).items() if k != "Authorization"}
+    assert client.post("/v1/read/account", headers=unsigned, json=summary).status_code == 401
+    for bad in ({"view": "summary"}, {"view": "rows", "project": "p1"}, {**summary, "x": 1}, {"project": "p1"}, {**summary, "project": 1}):
+        assert client.post("/v1/read/account", headers=hdr(ROLE_API), json=bad).status_code in (400, 422), bad
     approve(w, client)
     long_role = ROLE_DISPATCH["long-video"]
     ex = lane(client)
@@ -313,6 +323,7 @@ def test_every_ledger_command_is_routed_or_deliberately_internal():
     from ledger_writer_service import READ_ROLES
     internal = {"apply_observations",   # backstop folding; commands fold on demand
                 "bind_status", "challenge_snapshot"}   # v3 helpers used by reads
+    internal |= {"account_summary"}                      # read ``account``, view ``summary``
     internal |= {"ensure_account", "init_account"}       # 12-22: create-once at writer startup, not routed
     routed_reads = {"pending_items", "approve_preview", "owner_preview", "read_bind", "read_archive", "read_op", "read_challenge",
                     "read_fence", "read_activation", "read_freeze",

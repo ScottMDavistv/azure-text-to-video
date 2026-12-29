@@ -5,6 +5,7 @@ module turns the ledger's own rows into fixed status words, so a new browser ses
 as the one that approved. Nothing here is a receipt: playback still proves every record and byte
 (``ledger_studio.verified_final``), and money is decided only by the ledger.
 """
+import re
 from datetime import datetime, timedelta
 
 from ledger_client import COMMITTED, REFUSED
@@ -139,7 +140,8 @@ def builds(client, project_id, now, env):
                     "max_charge_nano": None})
     out.sort(key=lambda b: b["approved_at"] or b["opened_at"] or "", reverse=True)
     return {"project_id": project_id, "as_of": now.isoformat(),
-            "readiness": readiness(client, now, unconfirmed=doc["unconfirmed"]), "builds": out[:50]}
+            "readiness": readiness(client, now, unconfirmed=doc["unconfirmed"]), "builds": out[:50],
+            "account": account(client, project_id)}
 
 
 def readiness(client, now, *, unconfirmed=False):
@@ -168,6 +170,15 @@ def readiness(client, now, *, unconfirmed=False):
         waiting.append("build_unconfirmed")
     state = "blocked" if blocked else "waiting" if waiting else "ready"
     return {"state": state, "reasons": blocked + waiting, "available_nano": a["capacityNano"]}
+
+
+def account(client, project_id):
+    """The ledger's own summary of the money and state behind the next Build, for display (snake_case, nothing
+    recalculated here). None if it cannot be read now; it never blocks anything by itself."""
+    got = client.read("account", {"view": "summary", "project": project_id})
+    if got.kind != COMMITTED:
+        return None
+    return {re.sub("([A-Z])", lambda m: "_" + m.group(1).lower(), k): v for k, v in got.result.items()}
 
 
 __all__ = ["build_status", "builds", "readiness"]

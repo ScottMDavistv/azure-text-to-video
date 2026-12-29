@@ -20,7 +20,7 @@ names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane
          svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
 out = dict(base)
 out["protocol"] = 3
-out["contractRevision"] = "v3-rev8-2026-12-28"
+out["contractRevision"] = "v3-rev9-2026-12-29"
 out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
                        "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
                    for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
@@ -90,7 +90,7 @@ out["nullResults"] = sorted(["stop", "pause_admission", "cancel", "resume", "rec
                              "cancel_freeze", "revoke_activation", "attest_render", "attest_key_policy",
                              "record_provider_terminal"])
 out["evidenceSchema"] = {k: {f: t.__name__ for f, t in v.items()} for k, v in L.EVIDENCE_SCHEMA.items()}
-out["ownerConfirm"] = {c: {"values": spec["values"]} for c, spec in sorted(L.OWNER_CONFIRM.items())}
+out["ownerConfirm"] = {c: {k: spec[k] for k in ("values", "fundedValues") if k in spec} for c, spec in sorted(L.OWNER_CONFIRM.items())}
 codes = {"not_found"}
 for n in ast.walk(ast.parse(inspect.getsource(L))):
     if isinstance(n, ast.Call):
@@ -155,6 +155,16 @@ out["readTypes"] = {
                "teamCreatedAt": "iso?", "baselineAt": "iso?"},
     **R53_READ_TYPES,
 }
+# rev 9: read ``account`` with {"view": "summary", "project": <id>}; Api only. Without a body it is unchanged.
+out["accountSummary"] = {
+    "asOf": "iso", "evidence": "enum:fresh|stale|unavailable", "balanceNano": "str?", "observedAt": "iso?",
+    "baselineNano": "str", "checkpointNano": "str?", "checkpointAt": "iso?", "lowestNano": "str",
+    "postedNano": "str", "postedSinceNano": "str", "billedNano": "str?", "heldNano": "str", "unmatchedNano": "str",
+    "reserveNano": "str", "newMoney": "enum:none|waiting|proven", "newMoneyNano": "str", "capacityNano": "str",
+    "limitedBy": "enum:funding|balance", "quoteId": "str?", "quoteMaxNano": "str?", "quoteShortNano": "str?",
+    "quoteReason": "enum:insufficient_capacity|funding_unproven|funding_limit_reached?", "baselineSet": "bool", "ready": "bool",
+    "planOpen": "bool", "admissionStopped": "bool", "dispatchStopped": "bool", "collectorEpoch": "int",
+    "collectorGeneration": "int", "openConflicts": "int", "openBillAnomalies": "int"}
 out["attemptV3Types"] = {"bindStatus": "enum:adoptable|bound_no_locator|none|rejected", "providerTerminal": "str?"}
 with open("ledger_writer_protocol.json", "w") as f:
     f.write(json.dumps(out, indent=1, sort_keys=True) + "\n")

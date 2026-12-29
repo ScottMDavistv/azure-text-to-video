@@ -397,7 +397,7 @@ COMMANDS = {
     "open_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
                                         "quote_expires_at": S}, {}, False),
     "prepare_build": ((ROLE_API,), False, {"approval_id": S, "project": S, "owner_ref": _sha, "quote_digest": _sha,
-                                           "quote_expires_at": S}, {}, False),
+                                           "quote_expires_at": S}, {"funding": _obj, "max_charge_nano": S}, False),
     "decline_build": ((ROLE_API, ROLE_SETTLE), False, {"approval_id": S}, {}, False),
     "pending_recovery_work": ((ROLE_SETTLE,), False, {}, {}, False),
     "close_stalled": ((ROLE_SETTLE,), False, {"approval_id": S}, {}, False),
@@ -692,9 +692,13 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             if kind == "pending_items":
                 return reply(200, {"result": _pending_items(ledger, caller, body)})
             if kind == "account":
-                if body:
+                if not body:                             # unchanged: running jobs check this exact shape
+                    return reply(200, {"result": _capacity_view(ledger)})
+                if set(body) != {"view", "project"} or body["view"] != "summary" or not _str(body["project"]):
                     raise BadRequest("read")
-                return reply(200, {"result": _capacity_view(ledger)})
+                if caller.role != ROLE_API:
+                    raise PermissionDenied("role")
+                return reply(200, {"result": ledger.account_summary(caller, project=body["project"])})
             if kind in V3_READS:
                 return reply(200, {"result": V3_READS[kind](ledger, caller, body)})
             allowed = {"key", "execution_id"} if (kind == "attempt" and dispatch) else {"key"}

@@ -168,6 +168,7 @@ export function readLedgerPreview(value, projectId, quote) {
       typeof value.max_charge_nano !== 'string' || !NANO.test(value.max_charge_nano) ||
       value.shot_count !== quote.shots.length || value.shot_seconds !== quote.duration_s ||
       typeof value.endpoint !== 'string' || typeof shapes !== 'object' || shapes === null || Array.isArray(shapes) ||
+      !(value.new_money_nano === null || (typeof value.new_money_nano === 'string' && NANO.test(value.new_money_nano))) ||
       !Object.values(shapes).every(wholeCount)) {
     throw new Error('The ledger preview did not match this quote. Nothing was approved.')
   }
@@ -176,6 +177,8 @@ export function readLedgerPreview(value, projectId, quote) {
     // Display only: nano-USD as a whole-cent ceiling (rounded up).
     maxChargeCents: Number((BigInt(value.max_charge_nano) + 9999999n) / 10000000n),
     shotCount: value.shot_count, shotSeconds: value.shot_seconds,
+    // New Fal money that this Build also counts, rounded down; null when it needs none.
+    newMoneyCents: value.new_money_nano === null ? null : Number(BigInt(value.new_money_nano) / 10000000n),
   }
 }
 

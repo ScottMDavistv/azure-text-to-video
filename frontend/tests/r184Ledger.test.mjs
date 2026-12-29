@@ -14,7 +14,7 @@ const quote = () => ({ id: QUOTE_ID, digest: QD, expires: Date.now() + 600000, m
   duration_s: 30, estimated_cents: 150, shots: [{ position: 1, duration_s: 15 }, { position: 2, duration_s: 15 }] })
 const SUMMARY = { quote_id: QUOTE_ID, project_id: PROJECT, confirm: CONFIRM, cutoff: CUTOFF, quote_digest: QD,
   endpoint: 'wan/v2.6/text-to-video', quote_expires_at: '2026-12-19T22:10:00+00:00', max_charge_nano: '1500000001',
-  shot_count: 2, shot_seconds: 30, shapes: { 'wan26-720p-15s': 2 } }
+  shot_count: 2, shot_seconds: 30, shapes: { 'wan26-720p-15s': 2 }, new_money_nano: null }
 const json = (status, doc) => new Response(JSON.stringify(doc), { status, headers: { 'content-type': 'application/json' } })
 
 function api(answers, { r184Ledger = true, owner = async () => OWNER } = {}) {
@@ -26,10 +26,12 @@ function api(answers, { r184Ledger = true, owner = async () => OWNER } = {}) {
 
 test('the preview summary is read strictly and the charge ceiling rounds up to whole cents', () => {
   const p = readLedgerPreview(SUMMARY, PROJECT, quote())
-  assert.deepEqual(p, { confirm: CONFIRM, cutoff: CUTOFF, endpoint: 'wan/v2.6/text-to-video', maxChargeCents: 151, shotCount: 2, shotSeconds: 30 })
+  assert.deepEqual(p, { confirm: CONFIRM, cutoff: CUTOFF, endpoint: 'wan/v2.6/text-to-video', maxChargeCents: 151, shotCount: 2, shotSeconds: 30, newMoneyCents: null })
+  assert.equal(readLedgerPreview({ ...SUMMARY, new_money_nano: '25009999999' }, PROJECT, quote()).newMoneyCents, 2500)   // rounded down
   for (const bad of [{ ...SUMMARY, quote_digest: 'b'.repeat(64) }, { ...SUMMARY, project_id: QUOTE_ID },
     { ...SUMMARY, cutoff: '2026-12-20T04:00:00Z' }, { ...SUMMARY, max_charge_nano: '0' }, { ...SUMMARY, shot_count: 3 },
-    { ...SUMMARY, shot_seconds: 31 }, { ...SUMMARY, confirm: 'x' }, { ...SUMMARY, shapes: [] }, null]) {
+    { ...SUMMARY, shot_seconds: 31 }, { ...SUMMARY, confirm: 'x' }, { ...SUMMARY, shapes: [] }, null,
+    { ...SUMMARY, new_money_nano: 25 }, { ...SUMMARY, new_money_nano: '-1' }]) {
     assert.throws(() => readLedgerPreview(bad, PROJECT, quote()), /did not match/)
   }
 })

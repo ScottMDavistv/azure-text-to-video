@@ -98,9 +98,55 @@ export function readBuildStatus(v, projectId, quoteId) {
       chargedCents: cents(s.charged_nano), heldCents: cents(s.held_nano) })) }
 }
 
+// The ledger's own account summary. Every figure is its figure: nothing is worked out here. What is there rounds
+// down; what is taken off rounds up (``cents``).
+const ACCOUNT_NANOS = ['baseline_nano', 'lowest_nano', 'posted_nano', 'posted_since_nano', 'held_nano', 'unmatched_nano',
+  'reserve_nano', 'new_money_nano']
+const ACCOUNT_OR_NULL = ['balance_nano', 'checkpoint_nano', 'billed_nano', 'quote_max_nano', 'quote_short_nano']
+const ACCOUNT_BOOLS = ['baseline_set', 'ready', 'plan_open', 'admission_stopped', 'dispatch_stopped']
+const ACCOUNT_INTS = ['collector_epoch', 'collector_generation', 'open_conflicts', 'open_bill_anomalies']
+const ACCOUNT_KEYS = [...ACCOUNT_NANOS, ...ACCOUNT_OR_NULL, ...ACCOUNT_BOOLS, ...ACCOUNT_INTS, 'as_of', 'evidence',
+  'observed_at', 'checkpoint_at', 'new_money', 'capacity_nano', 'limited_by', 'quote_id', 'quote_reason']
+export const SHORT_REASONS = Object.freeze(['insufficient_capacity', 'funding_unproven', 'funding_limit_reached'])
+const down = x => Number((x => x < 0n && x % 10000000n !== 0n ? x / 10000000n - 1n : x / 10000000n)(BigInt(x)))
+
+export const LIMITED_BY = Object.freeze({
+  funding: 'the money counted so far (your deposits, less finished shots at list price)',
+  balance: 'the lowest balance Fal has shown since the last deposit check' })
+/** Which limit is too low for the shown quote, and by how much; '' when it fits. */
+export function shortText(account) {
+  const usd = amount => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
+  return account?.quote?.reason ? `It is short by ${usd(account.quote.shortCents)}. The limit is ${LIMITED_BY[account.limitedBy]}.` : ''
+}
+
+export function readAccount(a) {
+  if (a === null) return null
+  if (!keys(a, ACCOUNT_KEYS) || !ACCOUNT_NANOS.every(k => nano(a[k])) || !ACCOUNT_OR_NULL.every(k => nano(a[k], true)) ||
+      typeof a.capacity_nano !== 'string' || !/^-?[0-9]{1,24}$/.test(a.capacity_nano) ||
+      !ACCOUNT_BOOLS.every(k => typeof a[k] === 'boolean') || !ACCOUNT_INTS.every(k => Number.isInteger(a[k]) && a[k] >= 0) ||
+      !['fresh', 'stale', 'unavailable'].includes(a.evidence) || !['none', 'waiting', 'proven'].includes(a.new_money) ||
+      !['funding', 'balance'].includes(a.limited_by) || !time(a.as_of, false) || !time(a.observed_at) || !time(a.checkpoint_at) ||
+      (a.balance_nano === null) !== (a.observed_at === null) || (a.balance_nano === null) !== (a.evidence === 'unavailable') ||
+      !(a.quote_reason === null || SHORT_REASONS.includes(a.quote_reason)) ||
+      !(a.quote_id === null ? a.quote_max_nano === null && a.quote_short_nano === null
+        : typeof a.quote_id === 'string' && ID.test(a.quote_id) && nano(a.quote_max_nano) && nano(a.quote_short_nano))) refuse()
+  const left = x => x === null ? null : down(x)
+  return { asOf: a.as_of, evidence: a.evidence, observedAt: a.observed_at, balanceCents: left(a.balance_nano),
+    baselineCents: down(a.baseline_nano), checkpointCents: left(a.checkpoint_nano), checkpointAt: a.checkpoint_at,
+    lowestCents: down(a.lowest_nano), postedCents: cents(a.posted_nano), postedSinceCents: cents(a.posted_since_nano),
+    billedCents: a.billed_nano === null ? null : cents(a.billed_nano), heldCents: cents(a.held_nano),
+    unmatchedCents: cents(a.unmatched_nano), reserveCents: cents(a.reserve_nano), newMoney: a.new_money,
+    newMoneyCents: down(a.new_money_nano), capacityCents: down(a.capacity_nano), limitedBy: a.limited_by,
+    planOpen: a.plan_open, admissionStopped: a.admission_stopped, dispatchStopped: a.dispatch_stopped,
+    epoch: a.collector_epoch, generation: a.collector_generation, conflicts: a.open_conflicts, anomalies: a.open_bill_anomalies,
+    quote: a.quote_id === null ? null : { id: a.quote_id, maxCents: cents(a.quote_max_nano), shortCents: cents(a.quote_short_nano),
+      reason: a.quote_reason } }
+}
+
 export function readBuildList(v, projectId) {
   const r = v?.readiness
-  if (!keys(v, ['project_id', 'as_of', 'readiness', 'builds']) || v.project_id !== projectId || !time(v.as_of, false) ||
+  v = v && typeof v === 'object' ? { account: null, ...v } : v              // an older service has no account summary
+  if (!keys(v, ['project_id', 'as_of', 'readiness', 'builds', 'account']) || v.project_id !== projectId || !time(v.as_of, false) ||
       !keys(r, ['state', 'reasons', 'available_nano']) || !['ready', 'waiting', 'blocked'].includes(r.state) ||
       !Array.isArray(r.reasons) || !r.reasons.every(x => has(READINESS, x)) || (r.state === 'ready') !== (r.reasons.length === 0) ||
       !(r.available_nano === null || (typeof r.available_nano === 'string' && /^-?[0-9]{1,24}$/.test(r.available_nano))) ||
@@ -110,6 +156,7 @@ export function readBuildList(v, projectId) {
         (b.reason === null || has(REASONS, b.reason)) && time(b.approved_at) && time(b.closed_at) && time(b.opened_at) &&
         nano(b.max_charge_nano, undecided(b.phase) || b.phase === 'not_approved'))) refuse()
   return { readiness: { state: r.state, reasons: [...r.reasons] },
+    account: readAccount(v.account),
     builds: v.builds.map(b => ({ id: b.quote_id, phase: b.phase, reason: b.reason, approvedAt: b.approved_at ?? b.opened_at,
       closedAt: b.closed_at, maxCents: b.max_charge_nano === null ? null : cents(b.max_charge_nano) })) }
 }
@@ -151,7 +198,7 @@ export function isWaking(cause) {
  *  Publishes { readiness, builds, build, followed, lastRead, problem, reading }. */
 export function createBuildWatch({ list, status, publish, now = () => Date.now(),
   setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = id => clearTimeout(id), visible = () => true }) {
-  let view = { readiness: null, builds: [], build: null, followed: null, lastRead: null, problem: '', reading: false }
+  let view = { readiness: null, account: null, builds: [], build: null, followed: null, lastRead: null, problem: '', reading: false }
   let closed = false
   let chosen = null            // the owner's own choice
   let tracked = null           // approval sent from here, not yet decided
@@ -185,7 +232,8 @@ export function createBuildWatch({ list, status, publish, now = () => Date.now()
         tracked = null
       }
       emit({ ...got, build, followed, lastRead: now(), problem: '', reading: false })
-      const busy = tracked || (build && (OPEN.has(build.phase) || build.settling)) || got.readiness.state === 'waiting'
+      const busy = tracked || (build && (OPEN.has(build.phase) || build.settling)) || got.readiness.state === 'waiting' ||
+        (got.account?.quote && got.account.newMoney === 'waiting')
       plan(busy ? ACTIVE_WAIT_MS : IDLE_WAIT_MS)
     } catch (cause) {
       if (!current()) return

@@ -453,10 +453,10 @@ Settle. Read-only discovery: sent attempts that have matching terminal evidence,
 
 ### `prepare_build`
 
-Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent.
+Api. 5.3: registers one exact quote before Build is offered. Holds nothing. Closes the same owner's earlier registered quote for good, by the `decline_build` tombstone, unless its Build was sent. `funding` (rev 9): the funding checkpoint `approve_preview` showed for it; it counts nothing here.
 
 - Roles: Ledger.Api. Owner: no.
-- Arguments: `approval_id`: str, `owner_ref`: sha256, `project`: str, `quote_digest`: sha256, `quote_expires_at`: str.
+- Arguments: `approval_id`: str, `owner_ref`: sha256, `project`: str, `quote_digest`: sha256, `quote_expires_at`: str, `funding`?: object, `max_charge_nano`?: str.
 - Result: `{"state": "enum:prepared|unconfirmed"}`.
 
 ### `record_activation`
@@ -549,7 +549,7 @@ The current activation, or null.
 
 ### read `approve_preview`
 
-Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing.
+Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing. Rev 9: when the plan fits only with new Fal money and the records prove that money, `values.funding` names the exact funding checkpoint; `approve` proves it again and commits it with the hold.
 
 - Roles: Ledger.Api.
 - Fields: `{"confirm": "sha256", "objects": "list[str]", "values": "object"}`.
@@ -658,3 +658,9 @@ Api. For one owner setup command and its own arguments (without operation_id): e
 - Roles: Ledger.Collect.
 - Fields: `{"from": "iso"}`.
 - Nullable: yes.
+
+### read `account`, view `summary`
+
+Api only (rev 9). Body `{"view": "summary", "project": <id>}`; an empty body still returns the earlier exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity and funding proof functions as `approve`. Writes nothing. `postedNano` is what the ledger booked (finished shots at their full maximum); `billedNano` is what Fal's matched bills say. `capacityNano` can be negative. `quote*` describe the registered quote of that project only.
+
+- Fields: `{"admissionStopped": "bool", "asOf": "iso", "balanceNano": "str?", "baselineNano": "str", "baselineSet": "bool", "billedNano": "str?", "capacityNano": "str", "checkpointAt": "iso?", "checkpointNano": "str?", "collectorEpoch": "int", "collectorGeneration": "int", "dispatchStopped": "bool", "evidence": "enum:fresh|stale|unavailable", "heldNano": "str", "limitedBy": "enum:funding|balance", "lowestNano": "str", "newMoney": "enum:none|waiting|proven", "newMoneyNano": "str", "observedAt": "iso?", "openBillAnomalies": "int", "openConflicts": "int", "planOpen": "bool", "postedNano": "str", "postedSinceNano": "str", "quoteId": "str?", "quoteMaxNano": "str?", "quoteReason": "enum:insufficient_capacity|funding_unproven|funding_limit_reached?", "quoteShortNano": "str?", "ready": "bool", "reserveNano": "str", "unmatchedNano": "str"}`.

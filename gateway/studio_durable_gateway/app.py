@@ -160,8 +160,38 @@ def _build_status(doc, project, quote):
     return doc
 
 
+ACCOUNT_NANOS = ("baseline_nano", "lowest_nano", "posted_nano", "posted_since_nano", "held_nano", "unmatched_nano",
+                 "reserve_nano", "new_money_nano")
+ACCOUNT_NANOS_OR_NULL = ("balance_nano", "checkpoint_nano", "billed_nano", "quote_max_nano", "quote_short_nano")
+ACCOUNT_BOOLS = ("baseline_set", "ready", "plan_open", "admission_stopped", "dispatch_stopped")
+ACCOUNT_INTS = ("collector_epoch", "collector_generation", "open_conflicts", "open_bill_anomalies")
+ACCOUNT_ENUMS = {"evidence": ("fresh", "stale", "unavailable"), "new_money": ("none", "waiting", "proven"),
+                 "limited_by": ("funding", "balance"),
+                 "quote_reason": (None, "insufficient_capacity", "funding_unproven", "funding_limit_reached")}
+ACCOUNT_KEYS = frozenset(ACCOUNT_NANOS + ACCOUNT_NANOS_OR_NULL + ACCOUNT_BOOLS + ACCOUNT_INTS + tuple(ACCOUNT_ENUMS)
+                         + ("as_of", "observed_at", "checkpoint_at", "capacity_nano", "quote_id"))
+
+
+def _account_ok(a):
+    """The ledger's account summary: exactly these amounts, times, counts and fixed words, or null."""
+    return a is None or (
+        isinstance(a, dict) and set(a) == ACCOUNT_KEYS
+        and all(_is_nano(a[k]) for k in ACCOUNT_NANOS) and all(_is_nano(a[k], none=True) for k in ACCOUNT_NANOS_OR_NULL)
+        and type(a["capacity_nano"]) is str and re.fullmatch(r"-?[0-9]{1,24}", a["capacity_nano"]) is not None
+        and all(type(a[k]) is bool for k in ACCOUNT_BOOLS)
+        and all(type(a[k]) is int and 0 <= a[k] < 2**53 for k in ACCOUNT_INTS)
+        and all(a[k] in words and type(a[k]) in (str, type(None)) for k, words in ACCOUNT_ENUMS.items())
+        and _is_time(a["as_of"], none=False) and _is_time(a["observed_at"]) and _is_time(a["checkpoint_at"])
+        and (a["balance_nano"] is None) == (a["observed_at"] is None) == (a["evidence"] == "unavailable")
+        and (a["quote_id"] is None or (type(a["quote_id"]) is str and re.fullmatch(routes.UUID_RE, a["quote_id"]) is not None))
+        and (a["quote_id"] is None) == (a["quote_max_nano"] is None) == (a["quote_short_nano"] is None))
+
+
 def _build_list(doc, project):
-    if not isinstance(doc, dict) or set(doc) != {"project_id", "as_of", "readiness", "builds"} \
+    if isinstance(doc, dict):
+        doc = {"account": None, **doc}                    # an API older than the account summary has no such field
+    if not isinstance(doc, dict) or set(doc) != {"project_id", "as_of", "readiness", "builds", "account"} \
+            or not _account_ok(doc["account"]) \
             or doc["project_id"] != project or not _is_time(doc["as_of"], none=False):
         raise ValueError("unexpected build list")
     r, rows = doc["readiness"], doc["builds"]
@@ -257,7 +287,8 @@ LV_REASON_CODES = frozenset({
     # capacity ledger (writer) refusals reachable from preview, approve and cancel
     "account_missing", "price_unavailable", "price_invalid", "shape_not_allowed", "lane_disabled", "lane_fenced", "lane_busy",
     "cutoff_passed", "quote_expired", "invalid_request", "confirm_mismatch", "approval_exists", "approval_missing",
-    "admission_stopped", "build_unconfirmed", "build_not_prepared", "insufficient_capacity", "owner_required", "owner_token_stale", "owner_token_used",
+    "admission_stopped", "build_unconfirmed", "build_not_prepared", "insufficient_capacity",
+    "funding_unproven", "funding_changed", "funding_limit_reached", "owner_required", "owner_token_stale", "owner_token_used",
     "freeze_active", "stopped", "shot_prompt_exceeds_profile", "ledger_confirmation_invalid",
     # API quote and plan refusals
     "redo_invalid", "redo_base_unavailable", "film_invalid",
@@ -617,6 +648,11 @@ def _r184_receipt(spec, doc, sent):
                 or not all(type(x) is list and len(x) == 5 and type(x[2]) is str and _whole(x[3]) for x in v["shots"])
                 or type(objects) is not list):
             raise ValueError("unexpected ledger preview")
+        # New Fal money this Build also counts: only its amount is shown; the confirm hash binds the rest.
+        funding = v.get("funding")
+        if funding is not None and not (isinstance(funding, dict) and _is_nano(funding.get("creditNano"))
+                                        and _is_nano(funding.get("balanceNano"))):
+            raise ValueError("unexpected ledger preview")
         # ChatGPT 12-21: the writer sorts ``objects``, so the approval ID need not come first. Require the
         # exact set instead: this quote's approval ID plus each shot's logical ID, each once, nothing else.
         expected = ["approval:" + spec.job] + [x[0] for x in v["shots"]]
@@ -629,7 +665,8 @@ def _r184_receipt(spec, doc, sent):
         return {"quote_id": spec.job, "project_id": spec.project, "confirm": doc["confirm"], "cutoff": doc["cutoff"],
                 "quote_digest": v["quoteDigest"], "endpoint": v["endpoint"], "quote_expires_at": v["quoteExpiresAt"],
                 "max_charge_nano": v["maxChargeNano"], "shot_count": len(v["shots"]),
-                "shot_seconds": sum(x[3] for x in v["shots"]), "shapes": dict(sorted(shapes.items()))}
+                "shot_seconds": sum(x[3] for x in v["shots"]), "shapes": dict(sorted(shapes.items())),
+                "new_money_nano": funding["creditNano"] if funding is not None else None}
     states = R184_APPROVE_STATES if spec.name == "lv-approve" else R184_CANCEL_STATES
     if set(doc) != {"state", "approval_id"} or doc["state"] not in states or doc["approval_id"] != spec.job:
         raise ValueError("unexpected ledger answer")
