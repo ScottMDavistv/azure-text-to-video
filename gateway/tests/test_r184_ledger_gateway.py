@@ -48,7 +48,7 @@ def test_the_preview_is_relayed_bodyless_and_summarised_only_when_both_flags_are
     method, path, body, headers = conn.calls[0]
     assert (method, path, body) == ("POST", PREVIEW, b"") and "X-Ledger-Owner-Token" not in headers
     assert doc == {"quote_id": JOB, "project_id": PROJECT, "confirm": CONFIRM, "cutoff": CUTOFF, "quote_digest": QD,
-                   "endpoint": "wan/v2.6/text-to-video", "quote_expires_at": "2026-12-19T22:10:00+00:00",
+                   "endpoints": ["wan/v2.6/text-to-video"], "quote_expires_at": "2026-12-19T22:10:00+00:00",
                    "max_charge_nano": "1500000000", "shot_count": 2, "shot_seconds": 30,
                    "shapes": {"wan26-720p-15s": 2}}
     assert "d" * 64 not in json.dumps(doc)                        # no shot digests or specs leave

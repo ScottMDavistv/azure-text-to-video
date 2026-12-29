@@ -8,7 +8,7 @@ object or publication receipt. It is not an API or worker entrypoint.
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,13 +18,11 @@ import stat
 import subprocess
 import time
 
-from duration_policy import STUDIO_DURATIONS
+from duration_policy import CLIP_DURATIONS, happywan_tolerance_ms
 from long_video_plan import MAX_SHOTS_IN_REQUEST, PlanQuote
 from long_video_reservations import valid_digest
 
 _FPS = 24
-# HappyWan's exact clip length is not documented; the filter below pads or trims to the planned length
-_INPUT_TOLERANCE = {"happywan-720p": Decimal("0.50")}
 _SAMPLE_RATE = 48_000
 _WIDTH, _HEIGHT = 1280, 720
 _CHUNK = 1024 * 1024
@@ -89,6 +87,29 @@ def _duration(raw, target, tolerance):
         return False
 
 
+def _accepted_shortfall(model_id, duration_s):
+    """(seconds, frames) by which a clip may miss its planned length. The filter below adds at most that many
+    frames plus one, and always trims to exactly length x 24, so every accepted clip fills its place exactly."""
+    seconds = Decimal(happywan_tolerance_ms(duration_s)) / 1000 if model_id == "happywan-720p" else Decimal("0.10")
+    return seconds, int((seconds * _FPS).to_integral_value(rounding=ROUND_CEILING))
+
+
+def _decoded(path, stream, *, root, deadline):
+    """How many frames ("v") or samples ("a") really decode, never what the file's header says."""
+    if stream == "v":
+        out = _invoke("ffprobe", [*_MOV_INPUT, "-threads", "1", "-count_frames", "-select_streams", "v:0", "-show_entries",
+                                  "stream=nb_read_frames", "-of", "csv=p=0", path.name], root=root, deadline=deadline, probe=True)
+        text = out.decode("ascii", "replace").strip().strip(",")
+    else:
+        out = _invoke("ffprobe", [*_MOV_INPUT, "-select_streams", "a:0", "-show_entries", "frame=nb_samples",
+                                  "-of", "csv=p=0", path.name], root=root, deadline=deadline, probe=True)
+        parts = [p.strip().strip(",") for p in out.decode("ascii", "replace").split()]
+        _require(all(p.isdigit() for p in parts), "assembly_media_rejected")
+        text = str(sum(map(int, parts)))
+    _require(text.isdigit() and len(text) <= 12, "assembly_media_rejected")
+    return int(text)
+
+
 def _probe(path, *, root, deadline):
     data = _invoke("ffprobe", [*_MOV_INPUT, "-show_entries", "format=format_name,duration:stream=codec_type,codec_name,width,height,"
                    "duration,avg_frame_rate,sample_rate,channels,nb_frames",
@@ -144,7 +165,7 @@ def _validate(quote, staged, max_input_bytes, max_output_bytes, timeout_s):
                  and (shot.quote_id, shot.quote_digest) == (quote.quote_id, quote.quote_digest)
                  and isinstance(shot.path, Path) and type(shot.size_bytes) is int and shot.size_bytes > 0
                  and valid_digest(shot.sha256), "assembly_shot_unverified")
-        _require(type(plan_shot.duration_s) is int and plan_shot.duration_s in STUDIO_DURATIONS,
+        _require(type(plan_shot.duration_s) is int and plan_shot.duration_s in CLIP_DURATIONS,
                  "assembly_plan_unverified")
         total_bytes += shot.size_bytes
         total_seconds += plan_shot.duration_s
@@ -177,17 +198,18 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
     with TemporaryDirectory(prefix="long-video-assembly-") as work:
         root = Path(work)
         inputs, filters, tracks = [], [], []
-        silent = quote.film is not None and quote.film.silent
+        silent = quote.silent
         for index, (shot, expected) in enumerate(zip(staged, quote.film_slots)):
             path = root / f"shot-{index:03d}.mp4"
             _verified_copy(shot, path, deadline)
             duration = expected.duration_s
             video, audio, _ = _probe(path, root=root, deadline=deadline)
-            _require(_duration(video.get("duration"), duration, _INPUT_TOLERANCE.get(quote.model_id, Decimal("0.10"))), "assembly_shot_duration_mismatch")
+            tolerance, missing = _accepted_shortfall(quote.model_id, duration)
+            _require(_duration(video.get("duration"), duration, tolerance), "assembly_shot_duration_mismatch")
             inputs += [*_MOV_INPUT, "-threads", "1", "-i", path.name]
             filters.append(f"[{index}:v:0]scale={_WIDTH}:{_HEIGHT}:force_original_aspect_ratio=decrease:"
                            f"force_divisible_by=2,pad={_WIDTH}:{_HEIGHT}:(ow-iw)/2:(oh-ih)/2,"
-                           f"setsar=1,fps={_FPS},tpad=stop_mode=clone:stop=2,"
+                           f"setsar=1,fps={_FPS},tpad=stop_mode=clone:stop={missing + 1},"
                            f"trim=end_frame={duration * _FPS},setpts=N/({_FPS}*TB),format=yuv420p[v{index}]")
             src = f"[{index}:a:0]aresample={_SAMPLE_RATE}" if audio is not None and not silent else f"anullsrc=r={_SAMPLE_RATE}:cl=mono"
             filters.append(f"{src},aformat=sample_rates={_SAMPLE_RATE}:channel_layouts=mono,"
@@ -214,6 +236,10 @@ def assemble(quote, staged, *, max_input_bytes, max_output_bytes, timeout_s):
                      == ("aac", str(_SAMPLE_RATE), 1) and
                      all(_duration(view.get("duration"), secs, _TOLERANCE) for view in (video, audio, media)),
                      "assembly_output_unverified")
+            # 5.4 (R190): counted by decoding. AAC may end with a part block, always less than one block long.
+            samples = _decoded(target, "a", root=root, deadline=deadline)
+            _require(_decoded(target, "v", root=root, deadline=deadline) == secs * _FPS
+                     and secs * _SAMPLE_RATE <= samples < secs * _SAMPLE_RATE + 1024, "assembly_output_unverified")
             _invoke("ffmpeg", ["-nostdin", "-xerror", *_MOV_INPUT, "-threads", "1", "-i", target.name, "-map", "0:v:0", "-map", "0:a:0",
                                "-f", "null", "-"], root=root, deadline=deadline)
             size, digest = _hash_file(target, max_output_bytes, deadline)

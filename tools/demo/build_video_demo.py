@@ -118,7 +118,8 @@ class Demo:
                    else gateway._build_list(doc, self.syn.PROJECT))
         else:
             spec = gateway._mutation(method, path, long_video=True, ledger=True)
-            sent = json.loads(body) if body else None
+            picture = spec is not None and spec.name == "lv-image"            # 5.4: the body is the picture itself
+            sent = json.loads(body) if body and not picture else None
             if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):
                 raise Refused("the production gateway would not relay this")
             doc = gateway._long_video_receipt(spec, doc, sent, ledger=True)

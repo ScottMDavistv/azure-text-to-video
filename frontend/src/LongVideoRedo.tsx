@@ -1,36 +1,41 @@
 import { useState, type FormEvent } from 'react'
-import { makeRedoRequest, type FilmPlace, type RedoRequest } from './longVideoDraft.mjs'
+import { makeRedoRequest, shotSeconds, SOUNDS, type FilmPlace, type RedoRequest, type Sound } from './longVideoDraft.mjs'
+import { LongVideoShotImages, type AddImage, type PickedImage } from './LongVideoShotImages'
+
+type Redo = { prompt: string; seconds: number; images: readonly PickedImage[] }
+const SECONDS = shotSeconds('happywan-720p')
 
 // Release 5.3: choose the shots of a finished video to make again. The other clips are reused as they are, and the
 // finished video is kept. This only asks for a quote; Build Video is still the one approval.
-export function LongVideoRedo({ film, busy, locked, onQuote, onChange, onCancel }: {
+export function LongVideoRedo({ film, busy, locked, addImage, onQuote, onChange, onCancel }: {
   film: readonly FilmPlace[]
   busy: boolean
   locked: boolean
+  addImage?: AddImage
   onQuote: (body: RedoRequest) => void
   onChange: () => void
   onCancel: () => void
 }) {
-  const [prompts, setPrompts] = useState<ReadonlyMap<number, string>>(new Map())
-  const [silent, setSilent] = useState(true)
+  const [chosen, setChosen] = useState<ReadonlyMap<number, Redo>>(new Map())
+  const [redoSound, setRedoSound] = useState<Sound>('silent')
   const [brief, setBrief] = useState('')
   const [problem, setProblem] = useState('')
   const change = (apply: () => void) => { apply(); setProblem(''); onChange() }
-  const put = (position: number, prompt: string | null) => change(() => {
-    const next = new Map(prompts)
-    if (prompt === null) next.delete(position)
-    else next.set(position, prompt)
-    setPrompts(next)
-  })
+  const put = (position: number, edit: ((now: Redo) => Redo) | null) => change(() => setChosen(current => {
+    const next = new Map(current)
+    if (edit === null) next.delete(position)
+    else next.set(position, edit(next.get(position) ?? { prompt: '', seconds: Math.min(film[position - 1].seconds, 10), images: [] }))
+    return next
+  }))
   function submit(event: FormEvent) {
     event.preventDefault()
     try {
-      onQuote(makeRedoRequest(film, prompts, silent, brief))
+      onQuote(makeRedoRequest(film, new Map([...chosen].map(([p, r]) => [p, { ...r, images: r.images.map(x => x.image) }])), redoSound, brief))
     } catch (cause) {
       setProblem(cause instanceof Error ? cause.message : 'Check the shots you chose.')
     }
   }
-  const seconds = film.reduce((total, place, i) => total + (prompts.has(i + 1) ? place.seconds : 0), 0)
+  const seconds = [...chosen.values()].reduce((total, r) => total + r.seconds, 0)
   return <form className="long-video-redo" aria-labelledby="long-video-redo-heading" onSubmit={submit}>
     <h3 id="long-video-redo-heading">Redo some shots</h3>
     <p>Choose the shots to make again and write a full new prompt for each. The other shots are reused unchanged. The video you have now is kept.</p>
@@ -38,21 +43,32 @@ export function LongVideoRedo({ film, busy, locked, onQuote, onChange, onCancel 
       <legend>Shots</legend>
       {film.map((place, i) => {
         const position = i + 1
-        const chosen = prompts.has(position)
+        const row = chosen.get(position)
         return <div key={position} className="long-video-redo-shot">
-          <label><input type="checkbox" checked={chosen} onChange={event => put(position, event.target.checked ? '' : null)} />
+          <label><input type="checkbox" checked={!!row} onChange={event => put(position, event.target.checked ? now => now : null)} />
             {' '}Redo shot {position} ({place.seconds} seconds)</label>
-          {chosen && <label>New prompt for shot {position}
-            <textarea value={prompts.get(position)} maxLength={10000} onChange={event => put(position, event.target.value)} /></label>}
+          {row && <>
+            <label>New prompt for shot {position}
+              <textarea value={row.prompt} maxLength={10000} onChange={event => put(position, now => ({ ...now, prompt: event.target.value }))} /></label>
+            <label>New length for shot {position}{' '}
+              <select value={row.seconds} onChange={event => put(position, now => ({ ...now, seconds: Number(event.target.value) }))}>
+                {SECONDS.map(n => <option key={n} value={n}>{n} seconds</option>)}
+              </select></label>
+            {addImage && <LongVideoShotImages label={`Shot ${position}`} images={row.images} add={addImage}
+              onImages={apply => put(position, now => ({ ...now, images: apply(now.images) }))} />}
+          </>}
         </div>
       })}
       <label>Shared visual brief for the new shots (leave empty to keep the one this video used)
         <textarea value={brief} maxLength={10000} onChange={event => change(() => setBrief(event.target.value))} /></label>
-      <label><input type="checkbox" checked={silent} onChange={event => change(() => setSilent(event.target.checked))} />
-        {' '}Silent video (no sound from any shot)</label>
+      <label>Sound{' '}
+        <select value={redoSound} onChange={event => change(() => setRedoSound(event.target.value as Sound))}>
+          {(Object.keys(SOUNDS) as Sound[]).map(k => <option key={k} value={k}>{k === 'silent' ? 'Silent (no sound from any shot)' : SOUNDS[k]}</option>)}
+        </select></label>
+      {redoSound !== 'silent' && <p className="muted">The choice shapes the new shots. Reused shots keep the sound they have.</p>}
       <div className="actions">
-        <span>{prompts.size} of {film.length} shots to redo, {seconds} new seconds</span>
-        <button type="submit" className="primary" disabled={!prompts.size}>{busy ? 'Checking…' : 'Get exact quote'}</button>
+        <span>{chosen.size} of {film.length} shots to redo, {seconds} new seconds</span>
+        <button type="submit" className="primary" disabled={!chosen.size}>{busy ? 'Checking…' : 'Get exact quote'}</button>
         <button type="button" className="secondary" onClick={onCancel}>Cancel</button>
       </div>
     </fieldset>

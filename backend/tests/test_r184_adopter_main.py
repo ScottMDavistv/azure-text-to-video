@@ -56,7 +56,7 @@ FINAL = {"blobKey": "k", "blobEtag": '"e"', "sizeBytes": 1, "sha256": "x"}
 
 def _quote():
     from types import SimpleNamespace as NS
-    return NS(quote_id="q1", project_id="p1", quote_digest="d1", shots=(NS(duration_s=5), NS(duration_s=5), NS(duration_s=5)))
+    return NS(quote_id="q1", project_id="p1", quote_digest="d1", shot_endpoint=lambda s: "fal-ai/x", shots=(NS(duration_s=5), NS(duration_s=5), NS(duration_s=5)))
 
 
 def _main(env, *, args=(), client=None, deps=None, connect_error=None):

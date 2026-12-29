@@ -13,7 +13,7 @@ const OWNER = 'eyJhbGciOiJSUzI1NiJ9.eyJzY3AiOiJMZWRnZXIuT3duZXIifQ.c2lnbmF0dXJlL
 const quote = () => ({ id: QUOTE_ID, digest: QD, expires: Date.now() + 600000, model_id: 'wan26-720p',
   duration_s: 30, estimated_cents: 150, shots: [{ position: 1, duration_s: 15 }, { position: 2, duration_s: 15 }] })
 const SUMMARY = { quote_id: QUOTE_ID, project_id: PROJECT, confirm: CONFIRM, cutoff: CUTOFF, quote_digest: QD,
-  endpoint: 'wan/v2.6/text-to-video', quote_expires_at: '2026-12-19T22:10:00+00:00', max_charge_nano: '1500000001',
+  endpoints: ['wan/v2.6/text-to-video'], quote_expires_at: '2026-12-19T22:10:00+00:00', max_charge_nano: '1500000001',
   shot_count: 2, shot_seconds: 30, shapes: { 'wan26-720p-15s': 2 } }
 const json = (status, doc) => new Response(JSON.stringify(doc), { status, headers: { 'content-type': 'application/json' } })
 
@@ -26,7 +26,7 @@ function api(answers, { r184Ledger = true, owner = async () => OWNER } = {}) {
 
 test('the preview summary is read strictly and the charge ceiling rounds up to whole cents', () => {
   const p = readLedgerPreview(SUMMARY, PROJECT, quote())
-  assert.deepEqual(p, { confirm: CONFIRM, cutoff: CUTOFF, endpoint: 'wan/v2.6/text-to-video', maxChargeCents: 151, shotCount: 2, shotSeconds: 30 })
+  assert.deepEqual(p, { confirm: CONFIRM, cutoff: CUTOFF, endpoints: ['wan/v2.6/text-to-video'], maxChargeCents: 151, shotCount: 2, shotSeconds: 30 })
   for (const bad of [{ ...SUMMARY, quote_digest: 'b'.repeat(64) }, { ...SUMMARY, project_id: QUOTE_ID },
     { ...SUMMARY, cutoff: '2026-12-20T04:00:00Z' }, { ...SUMMARY, max_charge_nano: '0' }, { ...SUMMARY, shot_count: 3 },
     { ...SUMMARY, shot_seconds: 31 }, { ...SUMMARY, confirm: 'x' }, { ...SUMMARY, shapes: [] }, null]) {
@@ -155,7 +155,7 @@ test('setup answers are checked strictly and unknown steps never leave the brows
 })
 
 test('setup status and stop', async () => {
-  const st = { account: null, cutover: null, freeze: null, activation: null, check: null }
+  const st = { account: null, cutover: null, freeze: null, activation: null, check: null, policy: null }
   const { client, calls } = setupApi([json(200, st), json(200, { state: 'stopped' })])
   assert.deepEqual(await client.ledgerSetupStatus(PROJECT), st)
   assert.equal(calls[0][1].method ?? 'GET', 'GET')

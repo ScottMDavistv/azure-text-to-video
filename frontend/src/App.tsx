@@ -4,6 +4,7 @@ import {
   isAuthConfigured, signIn, signOut,
 } from './entraAuth'
 import SecureStudio from './SecureStudio'
+import { forgetProjects } from './studioProjectCache.mjs'
 import './App.css'
 
 const authenticatedJourneyEnabled = import.meta.env.VITE_ENABLE_AUTHENTICATED_JOURNEY === 'true'
@@ -66,6 +67,7 @@ export default function App() {
     } finally { authTransition.current = false; setBusy(false) }
   }
   async function logout() {
+    forgetProjects(() => window.localStorage)
     authTransition.current = true
     authEpoch.current += 1
     // Unmount SecureStudio and revoke any owned Blob URL before MSAL popup.

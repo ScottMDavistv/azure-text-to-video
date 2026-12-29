@@ -88,6 +88,7 @@ function longVideo({ download } = {}) {
     './longVideoDraft.mjs': draft, './secureJourney.mjs': secure, './longVideoDownload.mjs': downloads,
     './longVideoBuild.mjs': builds, './LongVideoBuilds': { LongVideoBuilds: () => null },
     './LongVideoMoney': { LongVideoMoney: () => null }, './LongVideoRedo': { LongVideoRedo: () => null },
+    './LongVideoShotImages': { LongVideoShotImages: () => null },
     './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {},
   })[name] ?? assert.fail('unmocked module: ' + name), window: { setTimeout: () => 0, clearTimeout() {} },
   URL: { createObjectURL: () => 'blob:fixture-' + Math.random(), revokeObjectURL() {} }, performance, AbortController })
@@ -184,7 +185,7 @@ function secureStudio({ readAccount }) {
     './mockJourney.mjs': journey, './statusPolling.mjs': {},
     './composer/questions.mjs': { readyToConfirm: () => true },
     './composer/brandTerms.mjs': { DEFAULT_BRAND_TERMS: [] },
-    './studioSavedJob': { readSavedStudioJob: () => null, rememberSavedStudioJob() {}, forgetSavedStudioJob() {} },
+    './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': { readSavedStudioJob: () => null, rememberSavedStudioJob() {}, forgetSavedStudioJob() {} },
     './StudioJobList': { StudioJobList: () => null }, './StudioAdmin': { StudioAdmin: () => null },
     './LongVideoStudio': { __esModule: true, default: LongVideoScreen },
     './LedgerSetup': { __esModule: true, default() { throw new Error('The default-off Ledger setup must not mount') } },

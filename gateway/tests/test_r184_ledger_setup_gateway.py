@@ -25,7 +25,9 @@ STATUS = {"account": {"baselineSet": False, "ready": False, "admissionStopped": 
                      "baselineAt": None},
           "activation": None,
           "check": {"challengeId": "c" * 32, "purpose": "reverify", "expiresAt": "2026-12-28T15:00:00+00:00",
-                    "renderAttested": True, "policyAttested": False}}
+                    "renderAttested": True, "policyAttested": False},
+          "policy": {"digest": "a" * 64, "acceptedAt": None, "endpoints": ["alibaba/happy-wan/text-to-video"],
+                     "egressIps": ["203.0.113.7"], "permissions": ["models:requests:submit"], "maxLifetimeDays": 30}}
 
 
 def headers(body, token=OWNER_TOKEN):
@@ -124,12 +126,16 @@ def test_status_is_read_through_with_only_fixed_fields():
     assert send_to_gateway(g, "GET", ROOT)[1]["check"] is None
     g, _ = gateway(RecordingUpstream(response(200, {k: v for k, v in STATUS.items() if k != "check"})), ON)
     assert send_to_gateway(g, "GET", ROOT)[1]["check"] is None          # an API older than 5.3
+    g, _ = gateway(RecordingUpstream(response(200, {k: v for k, v in STATUS.items() if k != "policy"})), ON)
+    assert send_to_gateway(g, "GET", ROOT)[1]["policy"] is None         # an API older than 5.4
     for bad in ({**STATUS, "extra": 1}, {**STATUS, "account": {**STATUS["account"], "secret": "x"}},
                 {**STATUS, "account": {**STATUS["account"], "baselineSet": "no"}},
                 {**STATUS, "freeze": {**STATUS["freeze"], "nonce": "x"}}, [],
                 {**STATUS, "check": {**STATUS["check"], "nonce": "x"}}, {**STATUS, "check": {}},
                 {**STATUS, "check": {**STATUS["check"], "purpose": "other"}},
                 {**STATUS, "check": {**STATUS["check"], "policyAttested": 1}},
+                {**STATUS, "policy": {**STATUS["policy"], "key": "x"}}, {**STATUS, "policy": {**STATUS["policy"], "digest": "x"}},
+                {**STATUS, "policy": {**STATUS["policy"], "endpoints": []}}, {**STATUS, "policy": {**STATUS["policy"], "maxLifetimeDays": "30"}},
                 {k: v for k, v in STATUS.items() if k != "freeze"}):
         g, _ = gateway(RecordingUpstream(response(200, bad)), ON)
         assert send_to_gateway(g, "GET", ROOT)[0] == 502

@@ -46,12 +46,14 @@ QUOTE_SCOPE = "long-video-quotes"
 RENDER_SCOPE = "long-video-render"
 SETUP_SCOPE = "ledger-setup"
 _SETUP_STEP = (r"(?:record-cutover|record-pilot-scope|freeze-for-baseline|cancel-freeze|quiet-period-start|"
-               r"activation-challenge|record-activation|resume|revoke-activation|record-render-policy)")
+               r"activation-challenge|record-activation|resume|revoke-activation|record-render-policy|"
+               r"accept-key-policy)")
 _SCOPE_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 INTAKE_SCOPE_ROUTES = {
     QUOTE_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (
         rf"/projects/{_SCOPE_ID}/long-video/quote",
         rf"/projects/{_SCOPE_ID}/long-video/quotes",
+        rf"/projects/{_SCOPE_ID}/long-video/images",                              # 5.4: keeps one private picture
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/redo",             # 5.3: a new quote, commits nothing
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/approve",
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/ledger-preview",   # R184 mode: registers the quote, holds nothing

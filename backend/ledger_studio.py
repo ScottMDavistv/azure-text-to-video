@@ -28,10 +28,17 @@ def shape_for(duration_s, model="wan26-720p"):
     return f"{model}-{int(duration_s)}s"
 
 
-def shot_body(model, text, duration_s):
+REFERENCE_MODEL = "happywan-ref-720p"      # the shape family of HappyWan shots that have reference images
+
+
+def shot_body(model, text, duration_s, references=()):
     """The exact Fal body for one shot of a quote's model (None = the first quotes, Wan 2.6)."""
-    from fal_provider import happywan_body, one_clip_body
+    from fal_provider import happywan_body, happywan_reference_body, one_clip_body
     from long_video_plan import HAPPYWAN
+    if references:
+        if model != HAPPYWAN:
+            raise ValueError("model")
+        return happywan_reference_body(text, duration_s, [r.url for r in references])
     if model == HAPPYWAN:
         return happywan_body(text, duration_s)
     if model in (None, "wan26-720p"):
@@ -42,16 +49,24 @@ def shot_body(model, text, duration_s):
 def happywan_shapes():
     """The HappyWan LEDGER_SHAPES, from the exact body Studio sends. ``duration`` is a price field with
     one allowed value, so Fal's own estimate is for the real length and no other length can be sent."""
-    from duration_policy import STUDIO_DURATIONS
-    from long_video_plan import FAL_HAPPYWAN_ENDPOINT, HAPPYWAN
+    from duration_policy import HAPPYWAN_OFFERED, HAPPYWAN_READABLE
+    from fal_provider import MAX_REFERENCE_IMAGES, happywan_reference_body
+    from long_video_plan import FAL_HAPPYWAN_ENDPOINT, FAL_HAPPYWAN_REFERENCE_ENDPOINT, HAPPYWAN
     shapes = {}
-    for d in STUDIO_DURATIONS:
+    for d in HAPPYWAN_READABLE:                      # 15 stays defined for records that name it; no quote offers it
         body = shot_body(HAPPYWAN, "x", d)
         allowed = {k: ("boolean" if type(v) is bool else "string") for k, v in body.items()}
         allowed["duration"] = {"type": "integer", "min": d, "max": d}
         shapes[shape_for(d, HAPPYWAN)] = {
             "endpoint": FAL_HAPPYWAN_ENDPOINT, "units": d, "unit": "second",
             "billing": {k: body[k] for k in ("duration", "resolution", "aspect_ratio")}, "allowed": allowed}
+        if d not in HAPPYWAN_OFFERED:
+            continue
+        body = happywan_reference_body("x", d, ["https://x/fal-reference/x"])
+        shapes[shape_for(d, REFERENCE_MODEL)] = {
+            "endpoint": FAL_HAPPYWAN_REFERENCE_ENDPOINT, "units": d, "unit": "second",
+            "billing": {k: body[k] for k in ("duration", "resolution", "aspect_ratio")},
+            "allowed": {**allowed, "reference_image_urls": {"type": "reference_urls", "min": 1, "max": MAX_REFERENCE_IMAGES}}}
     return shapes
 
 
@@ -75,23 +90,21 @@ def ledger_shots(quote):
     model = getattr(quote, "model_id", None)
     shots = []
     for position, shot in enumerate(quote.shots, 1):
-        # the 5.2.2 rule (long_video_providers.compose_prompt), kept here so the API image carries
-        # no provider adapters; a test pins the two as identical
-        text = shot.prompt if not quote.shared_brief else quote.shared_brief + "\n\n" + shot.prompt
         try:
-            body = shot_body(model, text, shot.duration_s)
+            body = shot_body(model, quote.provider_text(shot), shot.duration_s, shot.references)
         except ValueError:
             raise StudioHeld("shot_prompt_exceeds_profile") from None
-        shots.append({"logicalShotId": f"{quote.quote_id}:{position:03d}", "shape": shape_for(shot.duration_s, model or "wan26-720p"),
-                      "body": body})
+        shots.append({"logicalShotId": f"{quote.quote_id}:{position:03d}",
+                      "shape": shape_for(shot.duration_s, REFERENCE_MODEL if shot.references else model or "wan26-720p"),
+                      **({"endpoint": quote.shot_endpoint(shot)} if quote.per_shot else {}), "body": body})
     return shots
 
 
 def _wire(quote, shots, cutoff):
     return {"approval_id": quote.quote_id, "lane": LANE, "project": quote.project_id, "cutoff": cutoff,
             "shots": [{"logicalShotId": s["logicalShotId"], "digest": canonical_payload(s["body"])[1],
-                       "shape": s["shape"]} for s in shots],
-            "quote_digest": quote.quote_digest, "endpoint": quote.model_endpoint,
+                       "shape": s["shape"], **({"endpoint": s["endpoint"]} if quote.per_shot else {})} for s in shots],
+            "quote_digest": quote.quote_digest, **({} if quote.per_shot else {"endpoint": quote.model_endpoint}),
             "quote_expires_at": quote.expires_at.isoformat()}
 
 
@@ -130,7 +143,7 @@ def operation_id(quote_id, confirm):
     return "approve:" + quote_id + ":" + confirm[:16]
 
 
-def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None):
+def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None, images=None):
     """Stage every payload row, then the owner approve. A redo's reused clips (in ``container``) are checked
     again right before it, against the pins the owner approved: nothing is held for a video that could not be joined. Unknown -> read back ``op`` by the same
     operation ID; never a refusal and never retried with a new token. Returns a status word."""
@@ -144,12 +157,12 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None
     try:
         outcome, _ = stage_and_approve(
             rows, client, approval_id=wire["approval_id"], lane=LANE, project=wire["project"], cutoff=cutoff,
-            shots=[{"logicalShotId": s["logicalShotId"], "shape": s["shape"], "body": s["body"]} for s in shots],
+            shots=shots,
             owner_headers={"X-Ledger-Owner-Token": owner_token, "X-Ledger-Confirm": confirm},
-            quote_digest=wire["quote_digest"], endpoint=wire["endpoint"], operation_id=op,
+            quote_digest=wire["quote_digest"], endpoint=wire.get("endpoint"), operation_id=op,
             quote_expires_at=wire["quote_expires_at"], retry_waits=APPROVE_RETRY_SECONDS,
-            preflight=lambda: check_reused(client, container, quote))
-    except StudioHeld as held:                       # a reused clip: no approve was sent
+            preflight=lambda: (check_reused(client, container, quote), check_references(rows, images, quote)))
+    except StudioHeld as held:                       # a reused clip or a reference image: no approve was sent
         return _refused(client, quote.quote_id, str(held))
     except PayloadConflict:                          # another review's cutoff: nothing was approved here
         return _refused(client, quote.quote_id, "confirm_mismatch")
@@ -158,6 +171,20 @@ def approve(rows, client, quote, *, cutoff, confirm, owner_token, container=None
     if outcome.kind == REFUSED:
         return _refused(client, quote.quote_id, outcome.code or "refused")
     return read_back(client, quote.quote_id, confirm)
+
+
+def check_references(rows, images, quote):
+    """5.4: every reference image is still the stored version the quote names, under its own grant."""
+    if not any(s.references for s in quote.shots):
+        return
+    from reference_images import ReferenceRefused, check_quote
+    if images is None:
+        raise StudioHeld("reference_images_off")
+    try:
+        check_quote(rows.table, images, quote)
+    except ReferenceRefused as refused:
+        code = str(refused)
+        raise StudioHeld("ledger_unavailable" if code == "unavailable" else "reference_image_changed") from None
 
 
 def open_build(client, quote):

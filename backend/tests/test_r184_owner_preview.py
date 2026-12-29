@@ -18,7 +18,7 @@ from fal_capacity_ledger import (ROLE_API, ROLE_COLLECT, Caller, Ledger, LedgerR
 KEYS = {"record_cutover": "recordCutover", "record_pilot_scope": "recordPilotScope",
         "freeze_for_baseline": "freezeForBaseline", "cancel_freeze": "cancelFreeze",
         "quiet_period_start": "quietPeriodStart", "activation_challenge": "activationChallenge",
-        "record_activation": "recordActivation", "resume": "resume"}
+        "record_activation": "recordActivation", "resume": "resume", "accept_key_policy": "acceptKeyPolicy"}
 
 
 class PreviewWorld(V3World):
@@ -29,11 +29,6 @@ class PreviewWorld(V3World):
     def owner(self, method, command, objects, values, **args):
         self.previews = self.previews or []
         wire = dict(args)
-        if method == "record_activation":
-            d = values["dashboard"]
-            wire.update(dashboard_endpoints=d["endpoints"], dashboard_ips=d["ipAllowlist"],
-                        dashboard_evidence_sha256=d["evidenceSha256"], dashboard_team_fp=d["teamFp"],
-                        dashboard_key_id_fp=d["keyIdFp"])
         p = self.ledger.owner_preview(self.api, command=method, args=wire)
         assert p["command"] == method and KEYS[method] == command
         assert p["objects"] == sorted(objects) and p["values"] == values            # the oracle
@@ -52,7 +47,7 @@ class PreviewWorld(V3World):
 
 def test_the_whole_setup_runs_on_preview_confirmations_alone():
     w = PreviewWorld()
-    assert w.previews == ["record_cutover", "record_pilot_scope", "freeze_for_baseline", "quiet_period_start",
+    assert w.previews == ["record_cutover", "record_pilot_scope", "accept_key_policy", "freeze_for_baseline", "quiet_period_start",
                           "activation_challenge", "record_activation", "activation_challenge", "resume"]
     acct = w.acct()
     assert acct["baselineSet"] is True and acct["admissionStopped"] is False and w.ledger._activation(acct)
@@ -235,11 +230,6 @@ class HttpSetupWorld(v3.V3World):
 
     def owner(self, method, command, objects, values, **args):
         wire = dict(args)
-        if method == "record_activation":
-            d = values["dashboard"]
-            wire.update(dashboard_endpoints=d["endpoints"], dashboard_ips=d["ipAllowlist"],
-                        dashboard_evidence_sha256=d["evidenceSha256"], dashboard_team_fp=d["teamFp"],
-                        dashboard_key_id_fp=d["keyIdFp"])
         name = method.replace("_", "-")
         p = ls.preview(self.client, name, wire)
         assert p["values"] == values and p["objects"] == sorted(objects)
@@ -276,7 +266,7 @@ def test_the_whole_setup_through_the_api_helper_and_the_writers_http_service(mon
     monkeypatch.setattr(v3, "Clock", NowClock)
     w = HttpSetupWorld()
     w.run_all()
-    assert w.steps == ["record_cutover", "record_pilot_scope", "freeze_for_baseline", "quiet_period_start",
+    assert w.steps == ["record_cutover", "record_pilot_scope", "accept_key_policy", "freeze_for_baseline", "quiet_period_start",
                        "activation_challenge", "record_activation", "activation_challenge", "resume"]
     st = ls.status(w.client)
     assert st["account"]["baselineSet"] is True and st["account"]["admissionStopped"] is False
@@ -309,13 +299,8 @@ def test_a_lost_reply_is_decided_by_the_receipt_digest_and_a_wrong_digest_is_pen
                                          "inventory_complete": False}),
     ("record-cutover", {"legacy_exposure_nano": -1, "inventory_digest": "d", "inventory_complete": True}),
     ("cancel-freeze", {"freeze_id": "not-hex"}), ("activation-challenge", {"purpose": "other"}),
-    ("record-activation", {"challenge_id": "0" * 32, "dashboard_endpoints": ["b", "a"], "dashboard_ips": ["1"],
-                           "dashboard_evidence_sha256": "0" * 64}),
-    ("record-activation", {"challenge_id": "0" * 32, "dashboard_endpoints": ["a"], "dashboard_ips": ["1"],
-                           "dashboard_evidence_sha256": "0" * 64}),            # no team or key identities
-    ("record-activation", {"challenge_id": "0" * 32, "dashboard_endpoints": ["a"], "dashboard_ips": ["1"],
-                           "dashboard_evidence_sha256": "0" * 64, "dashboard_team_fp": "t",
-                           "dashboard_key_id_fp": "not-a-digest"}),
+    ("record-activation", {"challenge_id": "0" * 32, "dashboard_endpoints": ["a"]}),      # 5.4: no screenshot values
+    ("record-activation", {}), ("accept-key-policy", {"policy": "x"}),
     ("resume", {}), ("freeze-for-baseline", {"x": 1}), ("record-pilot-scope", None)])
 def test_the_api_checks_shapes_before_calling_the_writer(name, args):
     calls = []
@@ -343,47 +328,20 @@ def test_run_refuses_a_malformed_confirmation_without_calling_the_writer():
     assert calls == []
 
 
-# ---------------------------------------------------------------- ChatGPT P11 H1: dashboard identities
-def _activation_world(**dash):
-    w = PreviewWorld(activate=False)
-    w.dashboard_over = dash
-    return w
-
-
-@pytest.mark.parametrize("over", [
-    {"teamFp": "fal-" + "0" * 24},                        # a screenshot of another team
-    {"keyIdFp": "e" * 64},                                 # a screenshot of another key
-    {"teamFp": None}, {"keyIdFp": None},
-])
-def test_activation_is_refused_unless_the_dashboard_names_the_attested_team_and_key(over):
-    w = _activation_world(**over)
-    with pytest.raises(LedgerRefused) as e:
-        w.activate()
-    assert e.value.code == "activation_invalid"
-    assert w.ledger._activation(w.acct()) is None
-
-
-def test_the_preview_shows_the_attested_team_and_key_next_to_the_dashboard_ones():
+# ---------------------------------------------------------------- 5.4: the policy acceptance replaces the screenshot
+def test_the_preview_shows_the_attested_team_and_key():
     w = PreviewWorld(activate=False)
     ch = w.challenge("activate")
     w.attest(ch)
-    d = w.dashboard()
-    p = w.ledger.owner_preview(w.api, command="record_activation", args={
-        "challenge_id": ch["challengeId"], "dashboard_endpoints": d["endpoints"], "dashboard_ips": d["ipAllowlist"],
-        "dashboard_evidence_sha256": d["evidenceSha256"], "dashboard_team_fp": d["teamFp"],
-        "dashboard_key_id_fp": d["keyIdFp"]})
+    p = w.ledger.owner_preview(w.api, command="record_activation", args={"challenge_id": ch["challengeId"]})
     assert p["attested"] == {"teamFp": ACCOUNT, "keyIdFp": w.render_key}
-    assert p["values"]["dashboard"]["teamFp"] == ACCOUNT and p["values"]["dashboard"]["keyIdFp"] == w.render_key
-    assert "nonce" not in json.dumps(p)
+    assert p["values"]["approvedPolicyDigest"] == w.policy_digest() and "nonce" not in json.dumps(p)
 
 
 def test_the_api_side_request_digest_is_the_ledgers():
     import fal_capacity_ledger as fcl
     for cmd, args in (("record_cutover", {"inventory_digest": "x", "legacy_exposure_nano": 0}),
-                      ("record_activation", {"challenge_id": "a" * 32, "replaces": None,
-                                             "dashboard": {"endpoints": ["e"], "ipAllowlist": ["1"],
-                                                           "evidenceSha256": "0" * 64, "teamFp": "t",
-                                                           "keyIdFp": "k"}})):
+                      ("record_activation", {"challenge_id": "a" * 32, "replaces": None})):
         assert ls.request_digest(cmd, args) == fcl.request_digest(cmd, args)
 
 

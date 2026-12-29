@@ -15,7 +15,7 @@ DOC = {"state": "quoted", "submission_authorized": False, "project_id": PROJECT,
        "profile": "happywan-720p", "model_id": "happywan-720p", "endpoint_id": "alibaba/happy-wan/text-to-video",
        "resolution": "720p", "currency": "USD", "pricing_version": "v", "expires_at": "x", "shot_count": 1, "duration_s": 10,
        "concurrency": 1, "estimated_cents": 100, "quote_ceiling_cents": 100, "base_quote_id": JOB, "silent": True,
-       "shots": [{"position": 1, "duration_s": 10, "estimated_cents": 100}],
+       "sound": "silent", "shots": [{"position": 1, "duration_s": 10, "estimated_cents": 100, "reference_images": 0}],
        "film": [{"duration_s": 10, "shot": None}, {"duration_s": 10, "shot": 1}]}
 SPEC = gw._mutation("POST", PATH, long_video=True, ledger=True)
 

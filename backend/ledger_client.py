@@ -98,8 +98,8 @@ def _nano(v):
 ARG_TYPES = {
     "str": _str, "nano": _nano, "bool": lambda v: type(v) is bool, "lane": lambda v: v in LANES,
     "shots": lambda v: (type(v) is list and 1 <= len(v) <= LIMITS["maxShots"] and all(
-        type(s) is dict and set(s) == {"logicalShotId", "digest", "shape"} and all(_str(x) for x in s.values())
-        for s in v)),
+        type(s) is dict and set(s) - {"endpoint"} == {"logicalShotId", "digest", "shape"} and set(s) == set(v[0])
+        and all(_str(x) for x in s.values()) for s in v)),
     "fresh_render": lambda v: type(v) is list and len(v) <= LIMITS["maxShots"] and all(_str(x) for x in v),
     "amounts": lambda v: (type(v) is dict and len(v) <= LIMITS["maxAmounts"]
                           and all(_str(k) and _nano(x) for k, x in v.items())),

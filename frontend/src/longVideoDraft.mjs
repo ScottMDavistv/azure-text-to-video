@@ -7,7 +7,16 @@ export const FAL_QUOTE_MODELS = Object.freeze({
   'wan27-720p-fixture': Object.freeze({ label: 'Wan 2.7 (synthetic fixture only)', endpoint: 'fal-ai/wan/v2.7/text-to-video' }),
 })
 const QUOTE_DIGEST = /^[0-9a-f]{64}$/
-export const SHOT_DURATIONS = Object.freeze([5, 10, 15])
+// 5.4: whole seconds, up to 10. Wan 2.6 itself takes only 5 or 10. Without a model: the older estimate.
+const SHOT_SECONDS = Object.freeze({ 'happywan-720p': Object.freeze([2, 3, 4, 5, 6, 7, 8, 9, 10]), 'wan26-720p': Object.freeze([5, 10]) })
+const OLD_SECONDS = Object.freeze([5, 10, 15])
+export const shotSeconds = modelId => SHOT_SECONDS[modelId] ?? OLD_SECONDS
+export const SOUNDS = Object.freeze({ scene: 'Scene sounds and speech, no music', all: 'All sound', silent: 'Silent' })
+export const MAX_SHOT_IMAGES = 4
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+export const IMAGE_TYPES = Object.freeze(['image/png', 'image/jpeg', 'image/webp'])
+const imagesValid = v => Array.isArray(v) && v.length >= 1 && v.length <= MAX_SHOT_IMAGES &&
+  v.every(x => typeof x === 'string' && QUOTE_DIGEST.test(x)) && new Set(v).size === v.length
 export const MAX_DRAFT_SHOTS = 256
 const REDO_TEXT = 10000   // the server applies the video's own model limit
 const MAX_TEXT = 2000
@@ -25,7 +34,9 @@ const validText = (value, limit = MAX_TEXT) => typeof value === 'string' && leng
 const cents = value => Number.isInteger(value) && value >= 1 && value <= MAX_CENTS
 const projectIdValid = id => typeof id === 'string' && ID.test(id) && id !== '00000000-0000-0000-0000-000000000000'
 
-export function makePreviewPlan(sharedBrief, shots, modelId) {
+export function makePreviewPlan(sharedBrief, shots, modelId, sound) {
+  const happy = modelId === 'happywan-720p'
+  if (sound !== undefined && (!happy || !Object.hasOwn(SOUNDS, sound))) throw new Error('Choose one of the sound options.')
   if (modelId !== undefined && !Object.hasOwn(FAL_QUOTE_MODELS, modelId)) throw new Error('Choose an available Fal model.')
   if (!Array.isArray(shots) || shots.length < 1 || shots.length > MAX_DRAFT_SHOTS) {
     throw new Error('Use between 1 and 256 shots in this draft.')
@@ -43,14 +54,26 @@ export function makePreviewPlan(sharedBrief, shots, modelId) {
     if (shared_brief && length(shared_brief) + 2 + length(prompt) > limit) {
       throw new Error('The shared brief plus shot ' + position + ' exceeds ' + shown + ' characters.')
     }
-    if (!SHOT_DURATIONS.includes(shot.duration_s)) throw new Error('Choose a supported shot duration.')
-    return { prompt, duration_s: shot.duration_s }
-  }), concurrency: 1 }
+    if (!shotSeconds(modelId).includes(shot.duration_s)) throw new Error('Choose a supported length for shot ' + position + '.')
+    if (shot.images?.length && (!happy || !imagesValid(shot.images))) {
+      throw new Error(happy ? 'Shot ' + position + ' can have up to 4 different images.' : 'Reference images need the HappyWan model.')
+    }
+    return { prompt, duration_s: shot.duration_s, ...(shot.images?.length ? { images: [...shot.images] } : {}) }
+  }), concurrency: 1, ...(sound !== undefined ? { sound } : {}) }
   if (modelId !== undefined) plan.model_id = modelId
   if (new TextEncoder().encode(JSON.stringify(plan)).length > MAX_PLAN_BYTES) {
     throw new Error('The draft is too large for one estimate.')
   }
   return plan
+}
+
+/** 5.4: the stored picture's name, exactly as the server gave it. */
+export function readStoredImage(value) {
+  if (!value || Object.keys(value).sort().join() !== 'height,image,size_bytes,width' || typeof value.image !== 'string' ||
+      !QUOTE_DIGEST.test(value.image) || ![value.width, value.height, value.size_bytes].every(n => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error('The image was not confirmed. Add it again.')
+  }
+  return { image: value.image, width: value.width, height: value.height }
 }
 
 export function pasteShotLines(value, availableSlots, modelId) {
@@ -105,28 +128,33 @@ export function readDraftPreview(value, projectId, plan, now = Date.now()) {
   return { duration_s, estimated_cents, shots, expires, currency: 'USD' }
 }
 
-/** 5.3 redo: positions and new prompts for a finished video. An empty brief keeps the one that video used. */
-export function makeRedoRequest(film, prompts, silent, sharedBrief = '') {
-  const replacements = film.map((_, i) => i + 1).filter(p => prompts.has(p)).map(position => {
-    const prompt = prompts.get(position)
+/** 5.3 redo: positions, new prompts and (5.4) lengths and images for a finished video. ``chosen``: position to
+ *  {prompt, seconds, images}. An empty brief keeps the one that video used. ``sound`` undefined: an older model. */
+export function makeRedoRequest(film, chosen, sound, sharedBrief = '') {
+  if (sound !== undefined && !Object.hasOwn(SOUNDS, sound)) throw new Error('Choose one of the sound options.')
+  const replacements = film.map((_, i) => i + 1).filter(p => chosen.has(p)).map(position => {
+    const { prompt, seconds, images } = chosen.get(position)
     if (!validText(prompt, REDO_TEXT) || !prompt.trim()) throw new Error('Shot ' + position + ' needs a new prompt.')
-    return { position, prompt: prompt.trim() }
+    if (!SHOT_SECONDS['happywan-720p'].includes(seconds)) throw new Error('Choose a length of 2 to 10 seconds for shot ' + position + '.')
+    if (images?.length && !imagesValid(images)) throw new Error('Shot ' + position + ' can have up to 4 different images.')
+    return { position, prompt: prompt.trim(), duration_s: seconds, ...(images?.length ? { images: [...images] } : {}) }
   })
   if (!replacements.length) throw new Error('Choose at least one shot to redo.')
   if (replacements.length === film.length) throw new Error('Keep at least one shot. To redo every shot, prepare a new video.')
   if (!validText(sharedBrief, REDO_TEXT)) throw new Error('The shared brief contains invalid text or is too long.')
   const brief = sharedBrief.trim()
-  return { replacements, silent: silent === true, ...(brief ? { shared_brief: brief } : {}) }
+  return { replacements, silent: sound === 'silent', ...(sound !== undefined ? { sound } : {}), ...(brief ? { shared_brief: brief } : {}) }
 }
 
 /** The server's redo quote, checked against exactly what was asked for and the video on screen. */
 export function readRedoQuote(value, projectId, baseId, film, body, now = Date.now()) {
   const chosen = body.replacements.map(r => r.position)
-  const quote = readBoundQuote(value, projectId, { model_id: value?.model_id,
-    shots: chosen.map(p => ({ duration_s: film[p - 1].seconds })) }, now)
+  const seconds = new Map(body.replacements.map(r => [r.position, r.duration_s]))
+  const quote = readBoundQuote(value, projectId, { model_id: value?.model_id, sound: body.sound,
+    shots: body.replacements }, now)
   if (value.base_quote_id !== baseId || value.quote_id === baseId || value.silent !== body.silent ||
       !filmValid(value.film, chosen.length) || value.film.length !== film.length ||
-      !value.film.every((p, i) => p.duration_s === film[i].seconds && (p.shot !== null) === chosen.includes(i + 1))) {
+      !value.film.every((p, i) => p.duration_s === (seconds.get(i + 1) ?? film[i].seconds) && (p.shot !== null) === chosen.includes(i + 1))) {
     throw new Error('The redo quote did not match the shots you chose.')
   }
   return { ...quote, base: baseId, silent: value.silent, film: value.film.map(p => ({ seconds: p.duration_s, shot: p.shot })) }
@@ -138,8 +166,14 @@ export function readBoundQuote(value, projectId, plan, now = Date.now()) {
       !QUOTE_DIGEST.test(value.quote_digest)) {
     throw new Error('The server did not return an approvable model quote.')
   }
+  if (plan.model_id === 'happywan-720p' && (!Object.hasOwn(SOUNDS, value.sound) ||
+      (plan.sound !== undefined && value.sound !== plan.sound) || !Array.isArray(value.shots) ||
+      !value.shots.every((s, i) => s?.reference_images === (plan.shots[i]?.images?.length ?? 0)))) {
+    throw new Error('The quote did not match the sound or the images you chose.')
+  }
   const preview = readDraftPreview({ ...value, state: 'quote_preview' }, projectId, plan, now)
-  return { ...preview, id: value.quote_id, digest: value.quote_digest, model_id: plan.model_id }
+  return { ...preview, id: value.quote_id, digest: value.quote_digest, model_id: plan.model_id,
+    ...(plan.model_id === 'happywan-720p' ? { sound: value.sound, images: value.shots.map(s => s.reference_images) } : {}) }
 }
 
 export function readQuoteReservation(value, projectId, quote) {
@@ -167,12 +201,13 @@ export function readLedgerPreview(value, projectId, quote) {
       typeof value.cutoff !== 'string' || !LEDGER_CUTOFF.test(value.cutoff) ||
       typeof value.max_charge_nano !== 'string' || !NANO.test(value.max_charge_nano) ||
       value.shot_count !== quote.shots.length || value.shot_seconds !== quote.duration_s ||
-      typeof value.endpoint !== 'string' || typeof shapes !== 'object' || shapes === null || Array.isArray(shapes) ||
+      !Array.isArray(value.endpoints) || !value.endpoints.length || !value.endpoints.every(e => typeof e === 'string') ||
+      typeof shapes !== 'object' || shapes === null || Array.isArray(shapes) ||
       !Object.values(shapes).every(wholeCount)) {
     throw new Error('The ledger preview did not match this quote. Nothing was approved.')
   }
   return {
-    confirm: value.confirm, cutoff: value.cutoff, endpoint: value.endpoint,
+    confirm: value.confirm, cutoff: value.cutoff, endpoints: value.endpoints,
     // Display only: nano-USD as a whole-cent ceiling (rounded up).
     maxChargeCents: Number((BigInt(value.max_charge_nano) + 9999999n) / 10000000n),
     shotCount: value.shot_count, shotSeconds: value.shot_seconds,

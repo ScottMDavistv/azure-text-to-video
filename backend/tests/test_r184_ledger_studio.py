@@ -17,6 +17,7 @@ from test_r184_protocol_v3 import ENDPOINT, H, V3World
 class Shot:
     prompt: str
     duration_s: int
+    references: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -29,6 +30,13 @@ class Quote:
     expires_at: object
     model_endpoint: str = ENDPOINT
     owner_id: str = "owner-1"
+    per_shot = False                                # a plan from before 5.4: one endpoint for all its shots
+
+    def shot_endpoint(self, shot):
+        return self.model_endpoint
+
+    def provider_text(self, shot):
+        return self.shared_brief + "\n\n" + shot.prompt if self.shared_brief else shot.prompt
 
     @property
     def film_slots(self):

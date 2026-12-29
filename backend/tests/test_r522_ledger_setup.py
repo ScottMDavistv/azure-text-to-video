@@ -197,10 +197,10 @@ def test_provisioned_limits_admit_one_eight_by_fifteen_plan(monkeypatch):
     from long_video_reservations import AdmissionRejected, approve, persist_quote
     ledger = MemTable()
     assert run(ledger, owners_table())[0] == 0
-    policy = QuoteLimits.from_env({"V50_LONG_VIDEO_MAX_TOTAL_SECONDS": "120", "V50_LONG_VIDEO_MAX_SHOTS": "8",
+    policy = QuoteLimits.from_env({"V50_LONG_VIDEO_MAX_TOTAL_SECONDS": "120", "V50_LONG_VIDEO_MAX_SHOTS": "12",
                                    "V50_LONG_VIDEO_MAX_CONCURRENCY": "1", "V50_LONG_VIDEO_MAX_CENTS": "1200"})
     body = {"shared_brief": "pilot", "model_id": "wan26-720p",
-            "shots": [{"prompt": f"shot {i}", "duration_s": 15} for i in range(8)]}
+            "shots": [{"prompt": f"shot {i}", "duration_s": 10} for i in range(12)]}
 
     def quote_and_approve():
         q = make_quote(body, project_id=PROJECT, owner_id=OWNER, limits=policy, now=datetime.now(timezone.utc),

@@ -1,0 +1,215 @@
+"""Release 5.4 through the durable gateway: picture uploads, lengths, sound and pictures in quotes, one endpoint for each
+shot in the ledger preview, the key policy step, the address Fal reads a picture from, and waking the API."""
+import asyncio
+import copy
+import json
+
+import pytest
+
+from studio_durable_gateway import app
+from test_durable_owner_gateway import JOB, PROJECT, _Conn, _real, send_to_gateway
+from test_r184_ledger_gateway import ON, PREVIEW, PREVIEW_DOC, QUOTES_ONLY
+
+IMAGES = f"/projects/{PROJECT}/long-video/images"
+PIC, STORED = b"\x89PNG fixture", {"image": "a" * 64, "size_bytes": 900, "width": 320, "height": 180}
+T2V, R2V = "alibaba/happy-wan/text-to-video", "alibaba/happy-wan/reference-to-video"
+GRANT = "/fal-reference/" + "Ab_-" * 10 + "xyz"
+
+
+def upload(g, raw=PIC, kind=b"image/png", length=None, path=IMAGES, extra=()):
+    h = [(b"content-length", str(len(raw) if length is None else length).encode()), (b"content-type", kind), *extra]
+    return send_to_gateway(g, "POST", path, raw_body=raw, headers=h)
+
+
+def test_a_picture_is_relayed_whole_with_its_type_and_only_its_name_comes_back():
+    conn = _Conn(201, STORED)
+    g, log = _real(conn, ON)
+    assert upload(g) == (201, STORED)
+    [(method, path, body, headers)] = conn.calls
+    assert (method, path, bytes(body), headers["Content-Type"]) == ("POST", IMAGES, PIC, "image/png")
+    assert log[-1]["route"] == "lv-image"
+    for bad in ({**STORED, "blob": "x"}, {**STORED, "image": "x"}, {**STORED, "width": 0}):
+        g, _ = _real(_Conn(201, bad), ON)
+        assert upload(g)[0] == 502
+
+
+def test_a_wrong_picture_request_never_reaches_the_api():
+    conn = _Conn(201, STORED)
+    g, _ = _real(conn, ON)
+    assert upload(g, kind=b"image/svg+xml")[0] == 422 and upload(g, kind=b"application/json")[0] == 422
+    assert upload(g, b"")[0] == 422 and upload(g, length=99)[0] == 422
+    assert upload(g, length=10 * 1024 * 1024 + 1)[0] == 413
+    assert upload(g, extra=[(b"x-ledger-owner-token", b"x")])[0] == 400
+    assert upload(g, path=IMAGES.replace(PROJECT, JOB))[0] == 403
+    g, _ = _real(conn, QUOTES_ONLY)
+    assert upload(g)[0] == 405 and not conn.calls
+    g, _ = _real(_Conn(422, {"detail": {"code": "image_too_small"}}), ON)
+    assert upload(g) == (422, {"detail": app.REFUSED, "code": "image_too_small"})
+
+
+def mint(shots, model="happywan-720p", **kw):
+    return {"model_id": model, "shared_brief": "", "concurrency": 1, "shots": shots, **kw}
+
+
+SHOT = {"prompt": "a", "duration_s": 3}
+
+
+def test_the_quote_request_takes_the_models_own_lengths_sound_and_picture_names_only():
+    ok = lambda d, ledger=True: app._payload_ok("lv-mint", d, hosted=True, ledger=ledger)          # noqa: E731
+    for d in range(0, 17):
+        assert ok(mint([{**SHOT, "duration_s": d}])) is (2 <= d <= 10)
+        assert ok(mint([{**SHOT, "duration_s": d}], "wan26-720p")) is (d in (5, 10))
+    assert ok(mint([{**SHOT, "images": ["a" * 64, "b" * 64]}], sound="scene"))
+    assert not ok(mint([{**SHOT, "images": ["a" * 64]}]), ledger=False)
+    for bad in ([], ["a" * 64] * 2, ["https://x/a.png"], [f"{i:064x}" for i in range(5)], "a" * 64, None):
+        assert not ok(mint([{**SHOT, "images": bad}])), bad
+    assert not ok(mint([SHOT], sound="music")) and not ok(mint([{"prompt": "a", "duration_s": 5}], "wan26-720p", sound="all"))
+    assert not ok(mint([{"prompt": "a", "duration_s": 5, "images": ["a" * 64]}], "wan26-720p"))
+    assert not ok(mint([{**SHOT, "references": []}])) and not ok(mint([{**SHOT, "duration_s": 3.0}]))
+
+
+def test_the_quote_answer_must_repeat_the_sound_and_the_number_of_pictures():
+    spec = app._mutation("POST", f"/projects/{PROJECT}/long-video/quotes", long_video=True, ledger=True)
+    sent = mint([SHOT, {**SHOT, "images": ["a" * 64]}], sound="scene")
+    doc = {"state": "quoted", "submission_authorized": False, "project_id": PROJECT, "quote_id": JOB, "quote_digest": "d" * 64,
+           "profile": "happywan-720p", "model_id": "happywan-720p", "endpoint_id": T2V, "resolution": "720p", "currency": "USD",
+           "pricing_version": "v", "expires_at": "x", "shot_count": 2, "duration_s": 6, "concurrency": 1, "estimated_cents": 60,
+           "quote_ceiling_cents": 60, "sound": "scene",
+           "shots": [{"position": i, "duration_s": 3, "estimated_cents": 30, "reference_images": i - 1} for i in (1, 2)]}
+    assert app._long_video_receipt(spec, {**doc, "prompt": "secret"}, sent, ledger=True) == doc
+    for change in ({"sound": "all"}, {"sound": None}):
+        with pytest.raises(ValueError):
+            app._long_video_receipt(spec, {**doc, **change}, sent, ledger=True)
+    for n in (0, 2, True, None):
+        bad = copy.deepcopy(doc)
+        bad["shots"][1]["reference_images"] = n
+        with pytest.raises(ValueError):
+            app._long_video_receipt(spec, bad, sent, ledger=True)
+
+
+def preview_doc(endpoint, *per_shot):
+    doc = copy.deepcopy(PREVIEW_DOC)
+    doc["values"]["endpoint"] = endpoint
+    for row, one in zip(doc["values"]["shots"], per_shot):
+        if one is not None:
+            row.append(one)
+    return doc
+
+
+def test_the_ledger_preview_names_every_endpoint_and_any_disagreement_is_refused():
+    g, _ = _real(_Conn(200, preview_doc(sorted([T2V, R2V]), T2V, R2V)), ON)
+    status, doc = send_to_gateway(g, "POST", PREVIEW)
+    assert status == 200 and doc["endpoints"] == sorted([T2V, R2V])
+    for bad in (preview_doc([T2V], T2V, R2V), preview_doc([R2V, T2V][::-1], T2V, R2V), preview_doc(T2V, T2V, T2V), preview_doc([T2V], T2V),
+                preview_doc([T2V]), preview_doc(["other/model"], "other/model", "other/model"), preview_doc("other/model"), preview_doc(None)):
+        g, _ = _real(_Conn(200, bad), ON)
+        assert send_to_gateway(g, "POST", PREVIEW)[0] == 502
+
+
+def test_the_policy_step_is_routed_like_the_other_setup_steps():
+    path = f"/projects/{PROJECT}/ledger/setup/accept-key-policy"
+    assert app._mutation("POST", path, long_video=True, ledger=True, setup=True) == app.Mutation("lv-setup", PROJECT, "accept-key-policy", 200)
+    assert {"policy_not_accepted", "policy_already_accepted", "activation_mismatch"} <= app.LV_REASON_CODES
+
+
+# ------------------------------------------------------------------ the address Fal reads
+class Image:
+    """The API's answer to one picture request."""
+
+    def __init__(self, status=200, body=b"jpeg-bytes", **headers):
+        self.status, self.body, self.calls = status, body, []
+        self.headers = {"content-type": "image/jpeg", "content-length": str(len(body)), **headers}
+
+    def request(self, method, path, body=None, headers=None):
+        self.calls.append((method, path, body, headers))
+
+    def getresponse(self):
+        return self
+
+    def getheaders(self):
+        return list(self.headers.items())
+
+    def read(self, n=-1):
+        return self.body[:n] if n >= 0 else self.body
+
+    def close(self):
+        pass
+
+
+def fetch(conn, path=GRANT, method="GET", env=ON, **kw):
+    g, log = _real(conn, env)
+    sent = []
+
+    async def recv():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(m):
+        sent.append(m)
+    asyncio.run(g({"type": "http", "method": method, "path": path, "raw_path": path.encode(), "query_string": kw.get("query", b""),
+                   "headers": kw.get("headers", [])}, recv, send))
+    return sent[0]["status"], b"".join(m.get("body", b"") for m in sent[1:]), log
+
+
+def test_a_picture_goes_out_without_a_sign_in_and_its_address_only_in_a_header():
+    conn = Image()
+    status, body, log = fetch(conn)
+    assert (status, body) == (200, b"jpeg-bytes")
+    [(method, path, sent, headers)] = conn.calls
+    assert (method, path, sent) == ("GET", "/fal-reference", None) and headers["X-Reference-Grant"] == GRANT.rpartition("/")[2]
+    assert "Authorization" not in headers
+    assert log == [{**log[0], "route": "fal-reference", "status": 200, "decision": "forwarded"}] and "Ab_-" not in json.dumps(log)
+
+
+@pytest.mark.parametrize("conn", [Image(404), Image(302, location="https://x"), Image(500), Image(body=b"x", **{"content-length": "2"}),
+                                  Image(**{"content-type": "text/html"}), Image(**{"content-length": str(13 * 1024 * 1024)}), Image(206)])
+def test_anything_but_a_whole_picture_is_the_same_404(conn):
+    status, body, log = fetch(conn)
+    assert (status, json.loads(body)) == (404, {"detail": "Not found."}) and "Ab_-" not in json.dumps(log)
+
+
+@pytest.mark.parametrize("kw", [{"path": GRANT + "a"}, {"path": GRANT[:-1]}, {"path": GRANT + "/"}, {"query": b"x=1"}, {"method": "POST"},
+                                {"headers": [(b"content-length", b"1")]}, {"env": QUOTES_ONLY}])
+def test_a_wrong_address_or_request_never_reaches_the_api(kw):
+    conn = Image()
+    status, body, log = fetch(conn, **kw)
+    assert status in (400, 404) and not conn.calls and "Ab_-" not in json.dumps(log)
+
+
+# ------------------------------------------------------------------ waking the API
+def test_opening_the_page_wakes_the_api_once_a_minute_and_the_page_never_waits_for_it():
+    woken = []
+    g, _ = _real(_Conn(200, {}), ON)
+    g.upstream = type("U", (), {"wake": lambda self: woken.append(1)})()
+
+    def opened(*paths):
+        async def recv():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(_m):
+            pass
+
+        async def run():
+            for path in paths:
+                await g({"type": "http", "method": "GET", "path": path, "raw_path": path.encode(), "query_string": b"", "headers": []}, recv, send)
+            if g._waking is not None:
+                await g._waking
+        asyncio.run(run())
+    opened("/healthz", "/assets/x.js")
+    assert not woken
+    opened("/", "/", "/index.html")
+    opened("/")
+    assert len(woken) == 1
+    g._next_wake -= app.WAKE_EVERY_S
+    opened("/")
+    assert len(woken) == 2
+
+
+def test_the_wake_is_one_health_read_with_no_credential_and_no_failure():
+    conn = Image(body=b"{}")
+    app.DurableUpstream(connection_factory=lambda: conn).wake()
+    assert conn.calls == [("GET", "/health", None, conn.calls[0][3])] and "Authorization" not in conn.calls[0][3]
+
+    class Down(Image):
+        def getresponse(self):
+            raise OSError("asleep")
+    app.DurableUpstream(connection_factory=Down).wake()

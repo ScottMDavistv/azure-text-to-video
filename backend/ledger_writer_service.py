@@ -284,9 +284,11 @@ def _nano(v):
 
 
 def _shots(v):
+    """5.4: every shot names its endpoint, or none does (then the plan has one endpoint)."""
     keys = {"logicalShotId", "digest", "shape"}
     return (type(v) is list and 1 <= len(v) <= MAX_SHOTS
-            and all(type(s) is dict and set(s) == keys and all(_str(s[k]) for k in keys) for s in v))
+            and all(type(s) is dict and set(s) in (keys, keys | {"endpoint"}) and set(s) == set(v[0])
+                    and all(_str(x) for x in s.values()) for s in v))
 
 
 def _fresh(v):
@@ -347,10 +349,8 @@ COMMANDS = {
     "freeze_for_baseline": ((ROLE_API,), True, dict(OP), {}, False),
     "cancel_freeze": ((ROLE_API,), True, {**OP, "freeze_id": S}, {}, False),
     "activation_challenge": ((ROLE_API,), True, {**OP, "purpose": S}, {}, False),
-    "record_activation": ((ROLE_API,), True, {**OP, "challenge_id": S, "dashboard_endpoints": _fresh,
-                                              "dashboard_ips": _fresh, "dashboard_evidence_sha256": _sha,
-                                              "dashboard_team_fp": S, "dashboard_key_id_fp": _sha},
-                          {"replaces": S}, False),
+    "record_activation": ((ROLE_API,), True, {**OP, "challenge_id": S}, {"replaces": S}, False),
+    "accept_key_policy": ((ROLE_API,), True, dict(OP), {}, False),
     "record_render_policy": ((ROLE_API,), True, {**OP, "approved_render": _obj}, {}, False),
     "revoke_activation": ((ROLE_API,), True, {**OP, "activation_id": S}, {}, False),
     # dispatch (lane workers)
@@ -840,7 +840,7 @@ def _approve_preview(ledger, caller, body):
 
 OWNER_PREVIEW = ("record_cutover", "record_pilot_scope", "freeze_for_baseline", "cancel_freeze",
                  "quiet_period_start", "activation_challenge", "record_activation", "resume",
-                 "record_render_policy", "revoke_activation")
+                 "record_render_policy", "revoke_activation", "accept_key_policy")
 
 
 def _owner_preview(ledger, caller, body):
@@ -893,6 +893,7 @@ V3_READS = {
     "build": _keyed(lambda l: l.read_build, "approval_id"),
     "open_challenge": _empty(lambda l: l.read_open_challenge),
     "tag_floor": _empty(lambda l: l.read_tag_floor),
+    "key_policy": _empty(lambda l: l.read_key_policy),                 # 5.4
 }
 
 READ_ROLES = {
@@ -909,6 +910,7 @@ READ_ROLES = {
     "pending_finals": (ROLE_ADOPT_LONG,),
     "builds": (ROLE_API,),
     "tag_floor": (ROLE_COLLECT,),
+    "key_policy": (ROLE_API,),
     "build": (ROLE_API,),
     "open_challenge": (ROLE_COLLECT, ROLE_DISPATCH["long-video"], ROLE_API),
     "pending_items": DISPATCH_ROLES,
@@ -920,7 +922,8 @@ READ_ROLES = {
     "attempt": (ROLE_API, ROLE_SETTLE) + DISPATCH_ROLES,
 }
 SAFE_FIELDS = {
-    "approval": {"RowKey", "lane", "project", "cutoff", "state", "maxChargeNano", "quoteDigest", "endpoint"},
+    "approval": {"RowKey", "lane", "project", "cutoff", "state", "maxChargeNano", "quoteDigest", "endpoint",
+                 "endpoints"},
     "item": {"RowKey", "approval", "lane", "logicalShotId", "shape", "endpoint", "state", "sent",
              "maxChargeNano", "holdNano", "appliedDebitNano", "requests", "rejectedRequests", "conflict",
              "conflictVersion", "resolvedVersion"},

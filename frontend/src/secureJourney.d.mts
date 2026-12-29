@@ -1,6 +1,6 @@
 import type { StudioBilling } from './studioSpending.mjs'
 import type { Build, BuildList } from './longVideoBuild.mjs'
-import type { BoundQuote, DraftPlan, DraftPreview, FilmPlace, LedgerPreview, QuoteCancellation, RedoRequest } from './longVideoDraft.mjs'
+import type { BoundQuote, DraftPlan, DraftPreview, FilmPlace, LedgerPreview, QuoteCancellation, RedoRequest, StoredImage } from './longVideoDraft.mjs'
 
 export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; code?: string; constructor(status: number, message: string) }
 export const PAID_ONE_CLIP_PROFILE: "wan26-single-5s-720p-v1"
@@ -58,6 +58,7 @@ export function createVideoApi(options: {
   ledgerSetupRun(projectId: string, step: LedgerSetupStep, args: Record<string, unknown>, preview: SetupPreview, signal?: AbortSignal): Promise<SetupResult>
   ledgerSetupStop(projectId: string, signal?: AbortSignal): Promise<'stopped' | 'stop_pending_confirmation'>
   longVideoLedgerApprove(projectId: string, quote: BoundQuote, preview: LedgerPreview, signal?: AbortSignal): Promise<'approved' | 'approval_pending_confirmation'>
+  longVideoImage(projectId: string, file: File, signal?: AbortSignal): Promise<StoredImage>
   longVideoRedo(projectId: string, baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal?: AbortSignal): Promise<BoundQuote>
   longVideoBuilds(projectId: string, signal?: AbortSignal): Promise<BuildList>
   longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
@@ -86,7 +87,8 @@ export function createVideoApi(options: {
 
 export class OwnerSignInError extends Error { constructor() }
 export type LedgerSetupStep = 'record-cutover' | 'record-pilot-scope' | 'freeze-for-baseline' | 'cancel-freeze' |
-  'quiet-period-start' | 'activation-challenge' | 'record-activation' | 'resume' | 'revoke-activation' | 'record-render-policy'
+  'quiet-period-start' | 'activation-challenge' | 'record-activation' | 'resume' | 'revoke-activation' | 'record-render-policy' |
+  'accept-key-policy'
 export const LEDGER_SETUP_STEPS: readonly LedgerSetupStep[]
 export type SetupPreview = { command: string; objects: string[]; values: Record<string, unknown>; confirm: string; attempt: string; attested?: { teamFp: string | null; keyIdFp: string | null } }
 export type SetupResult = { state: 'committed' | 'pending_confirmation'; result: Record<string, string> | null }
@@ -98,6 +100,7 @@ export type LedgerSetupStatus = {
   freeze: null | { freezeId: string | null; freezeAt: string | null; teamCreatedAt: string | null; baselineAt: string | null }
   activation: null | { activationId: string; state: string; expiresAt: string }
   check: null | { challengeId: string; purpose: 'activate' | 'reverify' | 'replace'; expiresAt: string; renderAttested: boolean; policyAttested: boolean }
+  policy: null | { digest: string; acceptedAt: string | null; endpoints: string[]; egressIps: string[]; permissions: string[]; maxLifetimeDays: number }
 }
 export function readSetupPreview(value: unknown, step: LedgerSetupStep): SetupPreview
 export function readSetupResult(value: unknown, step: LedgerSetupStep): SetupResult

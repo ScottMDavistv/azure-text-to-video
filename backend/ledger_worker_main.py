@@ -41,6 +41,7 @@ import os
 import sys
 import threading
 import time
+from datetime import datetime, timezone
 
 from ledger_client import COMMITTED, REFUSED, RETRY, UNAVAILABLE, UNKNOWN
 from ledger_worker import NOT_SENT, SEND_UNKNOWN, SENT, fal_post_transport, run_shot, valid_fal_key
@@ -105,10 +106,22 @@ class TablePayloadSource(PayloadSource):
     Read-only, point reads by key only; the table client is the worker's own managed identity
     with read rights only."""
 
-    def __init__(self, table, lane):
+    def __init__(self, table, lane, images=None, clock=lambda: datetime.now(timezone.utc)):
         if lane not in LANES:
             raise ValueError("lane")
         self.table, self.lane = table, lane
+        self.clock = clock
+        self.images = images                 # 5.4: opens the private image container (read only), or None
+
+    def check_references(self, item_key, payload):
+        from reference_images import ReferenceRefused, check_payload
+        if self.images is None:
+            raise PayloadUnavailable("reference_images_off")
+        try:
+            with self.images() as container:
+                check_payload(self.table, container, item_key, payload, self.clock())
+        except ReferenceRefused as exc:
+            raise PayloadUnavailable("reference_" + str(exc).removeprefix("reference_")) from None
 
     def payload(self, item_key):
         import base64
@@ -148,6 +161,13 @@ def _exact_payload(source, item_key):
     if hashlib.sha256(data).hexdigest() != digest:
         raise PayloadUnavailable("payload digest mismatch")         # never asked of the ledger
     return data
+
+
+def _check_references(source, item_key, payload):
+    """5.4: a shot with reference images is sent only while every one of them can be read. Skipped otherwise,
+    before any attempt is made, and looked at again by the next run."""
+    if b'"reference_image_urls"' in payload:
+        source.check_references(item_key, payload)
 
 
 def _prepare_shot(client, item_key, execution_id):
@@ -291,6 +311,7 @@ def run_lane(client, lane, source, *, read_fal_key, post, clock=time.monotonic, 
                 continue
             try:
                 payload = _bounded(lambda: _exact_payload(source, item_key), _lease_left(clock, started))
+                _bounded(lambda: _check_references(source, item_key, payload), _lease_left(clock, started))
             except PreflightTimeout:
                 report["stopped_because"] = "lease_low"
                 break
@@ -392,7 +413,8 @@ def _production_source(env, lane):
                                credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env),
                                connection_timeout=2, read_timeout=3, retry_total=0
                                ).get_table_client(env["LEDGER_PAYLOAD_TABLE"])
-    return TablePayloadSource(table, lane)
+    from reference_images import CONTAINER_ENV, open_container
+    return TablePayloadSource(table, lane, (lambda: open_container(env)) if env.get(CONTAINER_ENV) else None)
 
 
 if __name__ == "__main__":

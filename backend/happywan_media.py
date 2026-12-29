@@ -6,6 +6,7 @@ join step re-encodes every clip to H.264, 1280x720, 24 frames a second, so none 
 unchecked. Every frame is decoded once here; a truncated or damaged file is refused."""
 import json
 import math
+from decimal import Decimal
 import tempfile
 from pathlib import Path
 
@@ -16,8 +17,8 @@ CODECS = ("h264", "hevc")
 
 
 def validate_happywan(data, *, duration_s):
-    from duration_policy import STUDIO_DURATIONS
-    if type(duration_s) is not int or duration_s not in STUDIO_DURATIONS:
+    from duration_policy import HAPPYWAN_READABLE, happywan_tolerance_ms
+    if type(duration_s) is not int or duration_s not in HAPPYWAN_READABLE:
         raise ClipMediaRejected("HappyWan duration policy rejected")
     if type(data) is not bytes or not 12 <= len(data) <= MAX_BYTES or data[4:8] != b"ftyp":
         raise ClipMediaRejected("HappyWan file size or container rejected")
@@ -45,7 +46,7 @@ def validate_happywan(data, *, duration_s):
             if den <= 0 or not 15 <= num / den <= 61:
                 raise ClipMediaRejected("HappyWan frame rate rejected: " + str(v["avg_frame_rate"])[:12])
             for name, value in (("file", probe["format"]["duration"]), ("video", v["duration"])):
-                if not math.isfinite(float(value)) or abs(float(value) - duration_s) > 0.5:
+                if not math.isfinite(float(value)) or abs(Decimal(value) - duration_s) * 1000 > happywan_tolerance_ms(duration_s):
                     raise ClipMediaRejected(f"HappyWan {name} length rejected: {str(value)[:10]}")
             if any(float(side.get("rotation", 0)) != 0 for side in v.get("side_data_list", [])):
                 raise ClipMediaRejected("HappyWan rotation rejected")

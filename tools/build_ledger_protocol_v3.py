@@ -20,7 +20,7 @@ names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane
          svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
 out = dict(base)
 out["protocol"] = 3
-out["contractRevision"] = "v3-rev9-2026-12-29"
+out["contractRevision"] = "v3-rev10-2026-12-29"
 out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
                        "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
                    for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
@@ -37,7 +37,7 @@ V3_FIELDS = {
     "op": ["committedAt", "requestDigest", "result"],
     "challenge": ["expiresAt", "keyIdFp", "nonce", "policyDigest", "purpose", "renderDigest", "snapshot", "state"],
     "fence": ["approvalId", "outstanding", "since"],
-    "activation": ["activationId", "baselineId", "dashboard", "deployment", "effective", "expiresAt", "keyIdFp", "state",
+    "activation": ["activationId", "approvedPolicyDigest", "baselineId", "dashboard", "deployment", "effective", "expiresAt", "keyIdFp", "state",
                    "vaultVersion"],
     "freeze": ["baselineAt", "epoch", "freezeAt", "freezeId", "scopeKey", "teamCreatedAt"],
 }
@@ -48,6 +48,7 @@ R53_READ_TYPES = {
     "pending_finals": {"approvals": "list[str]"},
     "builds": {"builds": "any", "opened": "any", "unconfirmed": "bool"},
     "tag_floor": {"from": "iso"},
+    "key_policy": {"approvedRender": "object?", "policyDigest": "sha256?", "acceptedAt": "iso?", "format54At": "iso?"},   # 5.4
     "build": {"approvalId": "str", "project": "str?", "quoteDigest": "sha256?",
               "state": "enum:active|complete|cancelled|reconciled", "tombstone": "bool", "closeReason": "str?",
               "approvedAt": "iso?", "closedAt": "iso?", "cutoff": "iso?", "maxChargeNano": "str", "postedNano": "str",
@@ -68,7 +69,7 @@ out["readRequired"] = dict(base["readRequired"], **{
     "op": ["committedAt", "requestDigest", "result"],
     "challenge": ["expiresAt", "purpose", "state"],
     "fence": ["approvalId", "outstanding", "since"],
-    "activation": ["activationId", "baselineId", "dashboard", "deployment", "effective", "expiresAt", "keyIdFp", "state",
+    "activation": ["activationId", "approvedPolicyDigest", "baselineId", "dashboard", "deployment", "effective", "expiresAt", "keyIdFp", "state",
                    "vaultVersion"],
     "freeze": ["baselineAt", "epoch", "freezeAt", "freezeId", "scopeKey", "teamCreatedAt"],
 })
@@ -76,7 +77,7 @@ out["readRequired"].update({k: sorted(v) for k, v in R53_READ_TYPES.items()})
 out["readRequired"]["attempt"] = sorted(set(out["readRequired"]["attempt"]) | {"bindStatus", "providerTerminal"})
 out["nullableReads"] = ["activation", "fence", "freeze", "open_challenge", "tag_floor"]           # a 200 with result null means "none"
 out["results"] = dict(base["results"], **{
-    "record_pilot_scope": ["scopeKey"], "record_render_policy": ["policyDigest"], "freeze_for_baseline": ["freezeId"],
+    "record_pilot_scope": ["scopeKey"], "record_render_policy": ["policyDigest"], "accept_key_policy": ["policyDigest"], "freeze_for_baseline": ["freezeId"],
     "activation_challenge": ["challengeId", "expiresAt", "nonce"], "record_activation": ["activationId"],
     "record_archive": ["archived"], "finalize_item": ["state"], "release_fence": ["released"],
     "pending_terminal_work": ["finalize", "terminal"],
@@ -120,7 +121,7 @@ out["limits"] = dict(base["limits"], challengeSeconds=900, activationExpiryMargi
                      activationMaxLifetimeDays=30, evidenceFreshSeconds=120)
 # B4: exact typed shapes for the v3 results and reads (validated by ledger_wire_schema / the client)
 out["resultTypes"] = {
-    "record_pilot_scope": {"scopeKey": "str"}, "record_render_policy": {"policyDigest": "sha256"}, "freeze_for_baseline": {"freezeId": "str"},
+    "record_pilot_scope": {"scopeKey": "str"}, "record_render_policy": {"policyDigest": "sha256"}, "accept_key_policy": {"policyDigest": "sha256"}, "freeze_for_baseline": {"freezeId": "str"},
     "activation_challenge": {"challengeId": "str", "nonce": "str", "expiresAt": "iso"},
     "record_activation": {"activationId": "str"}, "record_archive": {"archived": "true"},
     "finalize_item": {"state": "enum:final|unresolved"}, "release_fence": {"released": "bool"},
@@ -137,7 +138,7 @@ out["readTypes"] = {
     "approve_preview": {"confirm": "sha256", "objects": "list[str]", "values": "object"},
     "owner_preview": {"command": "enum:record_cutover|record_pilot_scope|freeze_for_baseline|cancel_freeze|"
                                  "quiet_period_start|activation_challenge|record_activation|resume|"
-                                 "record_render_policy|revoke_activation",
+                                 "record_render_policy|revoke_activation|accept_key_policy",
                       "confirm": "sha256", "objects": "list[str]", "values": "object",
                       "attested": "object"},                       # optional, record_activation only (P11 H1)
     "bind": {"acceptedAt": "iso", "approvalId": "str", "attemptId": "str", "bindId": "sha256", "endpoint": "str",
@@ -149,7 +150,7 @@ out["readTypes"] = {
                   "purpose": "enum:activate|reverify|replace", "renderDigest": "sha256", "snapshot": "object",
                   "state": "enum:open|used|superseded|expired"},
     "fence": {"approvalId": "str", "outstanding": "list[str]", "since": "iso"},
-    "activation": {"activationId": "str", "baselineId": "iso", "dashboard": "object", "deployment": "object", "effective": "object",
+    "activation": {"activationId": "str", "baselineId": "iso", "approvedPolicyDigest": "sha256?", "dashboard": "object?", "deployment": "object", "effective": "object",
                    "expiresAt": "iso", "keyIdFp": "sha256", "state": "enum:active|revoked", "vaultVersion": "str"},
     "freeze": {"epoch": "int?", "freezeAt": "iso?", "freezeId": "str?", "scopeKey": "str?",
                "teamCreatedAt": "iso?", "baselineAt": "iso?"},

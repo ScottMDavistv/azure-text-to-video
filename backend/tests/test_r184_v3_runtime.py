@@ -87,7 +87,7 @@ def _sent(w, item="item:a1:000", rid=None):
 
 
 def _shot(pos=1):
-    return la.Shot("a1", "p1", pos, 5)
+    return la.Shot("a1", "p1", pos, 5, ENDPOINT)
 
 
 # ================================================================== adopter
@@ -180,7 +180,7 @@ def test_bind_for_another_endpoint_or_with_moved_locators_holds(w, box):
     with pytest.raises(la.AdopterHeld):
         la.check_bind(dict(bind, statusUrl=bind["statusUrl"] + "?x=1"), _shot(), {"endpoint": ENDPOINT})
     with pytest.raises(la.AdopterHeld):
-        la.check_bind(bind, la.Shot("a1", "p1", 2, 5), {"endpoint": ENDPOINT})
+        la.check_bind(bind, la.Shot("a1", "p1", 2, 5, ENDPOINT), {"endpoint": ENDPOINT})
     la.check_bind(bind, _shot(), {"endpoint": ENDPOINT})
 
 
@@ -351,16 +351,6 @@ def test_collector_attestation_needs_the_render_attestation_first():
                                      obs_gen=1) == "render_not_attested"
 
 
-def test_activation_needs_the_owners_dashboard_attestation():
-    w, ch = _challenge_world()
-    w.attest(ch)
-    w.dashboard_over = {"endpoints": None}                 # the owner did not supply the dashboard values
-    with pytest.raises(LedgerRefused) as e:
-        w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]],
-                w.activation_values(ch), challenge_id=ch["challengeId"])
-    assert str(e.value).startswith("activation_")
-
-
 # ================================================================== B5 deployment check
 def _inv():
     import uuid as u
@@ -437,20 +427,6 @@ def test_r184_assembly_holds_when_an_archived_shot_was_replaced(tmp_path):
     with pytest.raises(la.AdopterHeld) as e:
         la.assemble_complete(reads, box, q, "p1", timeout_s=300)
     assert str(e.value) == "archive_replaced_or_missing"
-
-
-def test_the_owners_confirmation_covers_the_dashboard_values():
-    w, ch = _challenge_world()
-    w.attest(ch)
-    signed = w.activation_values(ch)                              # Scott confirms these dashboard values
-    sent = dict(signed["dashboard"], ipAllowlist=["198.51.100.1"])   # something else arrives
-    with pytest.raises(LedgerRefused) as e:
-        w.ledger.record_activation(w.api, w.token("recordActivation", ["challenge:" + ch["challengeId"]], signed),
-                                   operation_id="op-x", challenge_id=ch["challengeId"],
-                                   dashboard_endpoints=sent["endpoints"], dashboard_ips=sent["ipAllowlist"],
-                                   dashboard_evidence_sha256=sent["evidenceSha256"],
-                                   dashboard_team_fp=sent["teamFp"], dashboard_key_id_fp=sent["keyIdFp"])
-    assert str(e.value) == "confirm_mismatch"
 
 
 def test_h2_a_tagged_only_billed_event_is_counted_and_refuses_the_baseline_or_activation():

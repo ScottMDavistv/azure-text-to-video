@@ -94,27 +94,31 @@ def activate_new(w):
     record(w)
     ch = w.challenge("replace")
     w.attest(ch, key=H("n"))
+    w.accept_policy()
     vals = w.activation_values(ch, replaces=old["RowKey"])
-    vals["dashboard"]["endpoints"] = NEW
     w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]], vals,
             challenge_id=ch["challengeId"], replaces=old["RowKey"])
 
 
-def test_the_new_key_must_match_the_new_policy_and_the_old_list_is_refused(w):
+def test_a_changed_policy_needs_its_own_acceptance_before_a_key_is_activated(w):
     w.stop()
     old = revoke(w)
     record(w)
     ch = w.challenge("replace")
     w.attest(ch, key=H("n"))
-    with pytest.raises(LedgerRefused) as e:                       # dashboard still shows Wan 2.6
+    with pytest.raises(LedgerRefused) as e:                       # only the old policy was accepted
         w.owner("record_activation", "recordActivation", ["challenge:" + ch["challengeId"]],
                 w.activation_values(ch, replaces=old["RowKey"]), challenge_id=ch["challengeId"], replaces=old["RowKey"])
-    assert code(e) == "activation_invalid"
+    assert code(e) == "policy_not_accepted"
+    with pytest.raises(LedgerRefused) as e:                       # the old key cannot come back under the new policy
+        w.accept_policy() and w.accept_policy()
+    assert code(e) == "policy_already_accepted"
 
 
 def test_a_plan_for_a_model_the_key_is_not_activated_for_is_refused_before_any_hold(w):
     activate_new(w)
-    assert json.loads(w.ledger._activation(w.acct())["dashboard"])["endpoints"] == NEW
+    act = w.ledger._activation(w.acct())
+    assert w.ledger._activated_endpoints(act) == NEW and "dashboard" not in act and w.acct()["format54At"]
     held = w.acct()["exposureNano"]
     with pytest.raises(LedgerRefused) as e:
         w.approve("a9", w.shots(1))                               # a Wan 2.6 plan
@@ -238,7 +242,8 @@ def test_two_happywan_shots_through_the_real_writer_lane_adopter_and_join(tmp_pa
     w.recon()
     act = w.ledger._activation(w.acct())
     row = w.table.rows[(w.ledger.pk, act["RowKey"])]
-    row["dashboard"] = json.dumps({**json.loads(row["dashboard"]), "endpoints": NEW})
+    row.pop("approvedPolicyDigest")                                # an activation from before 5.4
+    row["dashboard"] = json.dumps({"endpoints": NEW})
     q = make_quote({"model_id": HAPPYWAN, "shared_brief": "b" * 3000,
                     "shots": [{"prompt": f"offline shot {i}", "duration_s": 5} for i in range(2)]},
                    project_id=str(uuid.UUID(int=1)), owner_id=str(uuid.UUID(int=2)), limits=QuoteLimits(120, 12, 1, 1200),
@@ -279,10 +284,15 @@ def test_two_happywan_shots_through_the_real_writer_lane_adopter_and_join(tmp_pa
 
 
 # ------------------------------------------------------------------ WorkSpace 12-26 P13 H1: resolution-tier prices
+def three():
+    """The text-to-video shapes for 10, 15 and 5 seconds: Fal's recorded answer covers exactly these."""
+    return {k: v for k, v in st.happywan_shapes().items() if k in ("happywan-720p-5s", "happywan-720p-10s", "happywan-720p-15s")}
+
+
 def _hw_prices(unit_price, estimates=None, unit="seconds", shapes=None):
     """The real collector pricing path over a fake Fal: ``estimates`` is a list of totals, or None = not_supported."""
     import test_r184_ledger_evidence_source as t
-    shapes = shapes or st.happywan_shapes()
+    shapes = shapes or three()
     n = len(shapes)
     if estimates is None:
         est = {"status": "partial", "confidence": "unavailable", "cost_total": None,
@@ -297,7 +307,7 @@ def _hw_prices(unit_price, estimates=None, unit="seconds", shapes=None):
 
 
 def _hold(prices, shape, shots):
-    p, spec = prices[shape], st.happywan_shapes()[shape]
+    p, spec = prices[shape], three()[shape]
     assert L.valid_price(p, spec) is not None
     return shots * L.shot_bound_nano(spec["units"], p["unitPrice"], p["estimateNano"])
 
@@ -305,7 +315,7 @@ def _hold(prices, shape, shots):
 @pytest.mark.parametrize("rate", ["0.05", "0.025", "0.10", "0.1"])
 def test_h1_without_an_estimate_a_lower_tier_rate_still_holds_the_full_720p_price(rate):
     prices, diag = _hw_prices(rate)
-    assert sorted(diag["listPriced"]) == sorted(st.happywan_shapes()) and "unpriced" not in diag
+    assert sorted(diag["listPriced"]) == sorted(three()) and "unpriced" not in diag
     assert _hold(prices, "happywan-720p-10s", 12) == _hold(prices, "happywan-720p-15s", 8) == 12 * base.USD
     assert _hold(prices, "happywan-720p-5s", 1) == base.USD // 2
 
@@ -319,11 +329,11 @@ def test_h1_a_1080p_rate_is_kept_as_the_higher_bound():
 def test_h1_without_an_estimate_an_unpublished_rate_prices_nothing(rate):
     prices, diag = _hw_prices(rate)
     assert len(prices) == 3 and all(p == les.INVALID_PRICE for p in prices.values())
-    assert sorted(diag["unpriced"]) == sorted(st.happywan_shapes())
+    assert sorted(diag["unpriced"]) == sorted(three())
 
 
 def test_h1_an_estimate_never_lowers_the_hold_below_the_list_price_but_may_raise_it():
-    names = sorted(st.happywan_shapes())                                # 10s, 15s, 5s: the order they are sent in
+    names = sorted(three())                                # 10s, 15s, 5s: the order they are sent in
     assert names == ["happywan-720p-10s", "happywan-720p-15s", "happywan-720p-5s"]
     for rate, est in (("0.05", [0.25, 0.375, 0.125]), ("0.05", [0.5, 0.75, 0.25]), ("0.10", [1.0, 1.5, 0.5])):
         prices, diag = _hw_prices(rate, est)
@@ -333,7 +343,7 @@ def test_h1_an_estimate_never_lowers_the_hold_below_the_list_price_but_may_raise
 
 
 def test_h1_an_unlisted_resolution_or_unit_prices_nothing():
-    odd = {k: {**v, "billing": {**v["billing"], "resolution": "4k"}} for k, v in st.happywan_shapes().items()}
+    odd = {k: {**v, "billing": {**v["billing"], "resolution": "4k"}} for k, v in three().items()}
     for prices, _ in (_hw_prices("0.10", shapes=odd), _hw_prices("0.10", unit="requests")):
         assert all(p == les.INVALID_PRICE for p in prices.values())
 
@@ -366,14 +376,14 @@ def _priced(answer, rate="0.025"):
                 return 200, json.dumps(answer).encode()
             return super().__call__(method, url, headers, body, timeout)
     src = t.source(Fal(unit="seconds", unit_price=rate))
-    src.shapes = st.happywan_shapes()
+    src.shapes = three()
     return json.loads(t.by_kind(src.rows(1, 2), "obs")[0]["prices"]), src.diagnostics
 
 
 def test_fals_real_answer_prices_all_three_lengths_at_the_full_list_price():
     prices, diag = _priced(LIVE)
     assert "unpriced" not in diag and "listPriced" not in diag
-    sd = {k: spec_digest(v) for k, v in st.happywan_shapes().items()}
+    sd = {k: spec_digest(v) for k, v in three().items()}
     assert diag["prices"] == {f"happywan-720p-{d}s": ["second", "0.1", base.USD * d // 10, sd[f"happywan-720p-{d}s"]]
                               for d in (5, 10, 15)}
     assert _hold(prices, "happywan-720p-10s", 12) == 12 * base.USD
@@ -423,7 +433,7 @@ def _without(d, *keys):
 def test_h1_inconsistent_or_partly_missing_subtotals_price_nothing(answer):
     prices, diag = _priced(answer)
     assert all(p == les.INVALID_PRICE for p in prices.values())
-    assert "prices" not in diag and sorted(diag["unpriced"]) == sorted(st.happywan_shapes())
+    assert "prices" not in diag and sorted(diag["unpriced"]) == sorted(three())
 
 
 def test_h1_with_no_subtotals_at_all_the_list_price_floor_still_holds():
@@ -442,7 +452,7 @@ def test_h3_an_exact_estimate_with_another_price_unit_prices_and_reports_nothing
                 return 200, json.dumps(LIVE).encode()
             return super().__call__(method, url, headers, body, timeout)
     src = t.source(Fal(unit=unit, unit_price="0.20"))
-    src.shapes = st.happywan_shapes()
+    src.shapes = three()
     prices = json.loads(t.by_kind(src.rows(1, 2), "obs")[0]["prices"])
     assert all(p == les.INVALID_PRICE for p in prices.values()) and "prices" not in src.diagnostics
 
@@ -450,7 +460,7 @@ def test_h3_an_exact_estimate_with_another_price_unit_prices_and_reports_nothing
 def test_h3_all_six_shapes_are_reported_exactly_as_the_ledger_accepts_them():
     """Wan 2.6 by list price, HappyWan by Fal's estimate, in one tick; one endpoint's failure never reports a part."""
     import test_r184_ledger_evidence_source as t
-    shapes = {**st.pilot_shapes(), **st.happywan_shapes()}
+    shapes = {**st.pilot_shapes(), **three()}
 
     class Fal(t.FakePlatform):
         hw = LIVE
@@ -476,7 +486,7 @@ def test_h3_all_six_shapes_are_reported_exactly_as_the_ledger_accepts_them():
     bad = Fal(unit="seconds")
     bad.hw = {**LIVE, "items": LIVE["items"][:2] + [{**LIVE["items"][2], "cost_total": "9"}]}
     _, diag = run(bad)
-    assert set(diag["prices"]) == set(st.pilot_shapes()) and sorted(diag["unpriced"]) == sorted(st.happywan_shapes())
+    assert set(diag["prices"]) == set(st.pilot_shapes()) and sorted(diag["unpriced"]) == sorted(three())
 
 
 # ------------------------------------------------------------------ release review H1: a not_supported answer names no amount
@@ -484,7 +494,7 @@ def _ns_prices(item_sub, env_sub, only=None):
     """All items not_supported. ``item_sub`` / ``env_sub``: the cost_subtotal, or ... for a missing field.
     ``only``: put item_sub on this item alone."""
     import test_r184_ledger_evidence_source as t
-    n = len(st.happywan_shapes())
+    n = len(three())
     items = [{**t._ns_item(i), "endpoint_id": FAL_HAPPYWAN_ENDPOINT} for i in range(n)]
     for i, item in enumerate(items):
         if item_sub is not ... and only in (None, i):
@@ -493,14 +503,14 @@ def _ns_prices(item_sub, env_sub, only=None):
     if env_sub is not ...:
         est["cost_subtotal"] = env_sub
     src = t.source(t.FakePlatform(unit="seconds", unit_price="0.10", estimate=est))
-    src.shapes = st.happywan_shapes()
+    src.shapes = three()
     return json.loads(t.by_kind(src.rows(1, 2), "obs")[0]["prices"]), src.diagnostics
 
 
 @pytest.mark.parametrize("sub", [..., None])
 def test_release_h1_a_clean_not_supported_answer_still_uses_the_list_price(sub):
     prices, diag = _ns_prices(sub, sub)
-    assert sorted(diag["listPriced"]) == sorted(st.happywan_shapes())
+    assert sorted(diag["listPriced"]) == sorted(three())
     assert _hold(prices, "happywan-720p-10s", 12) == 12 * base.USD
 
 

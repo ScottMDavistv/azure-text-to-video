@@ -15,6 +15,8 @@ row, so a crash at any point is resumed from the receipts alone. Nothing here ca
 or resend a request.
 """
 
+import json
+import json
 import time
 from dataclasses import dataclass
 from hashlib import sha256
@@ -50,6 +52,7 @@ class Shot:
     project: str
     position: int          # 1-based
     duration_s: int
+    endpoint: str          # the one this shot was quoted for
 
     @property
     def item_key(self):
@@ -62,9 +65,16 @@ def _need(ok, reason):
 
 
 def check_bind(bind, shot, approval):
-    """The bind must be this approval's item, at its endpoint, with the writer's canonical locators."""
+    """The bind must be this approval's item, at this shot's own endpoint (from the stored quote), with the
+    writer's canonical locators. The approval names that endpoint too: alone, or (5.4) in its list."""
     _need(bind["approvalId"] == shot.approval_id and bind["item"] == shot.item_key, "bind_mismatch")
-    _need(approval.get("endpoint") and bind["endpoint"] == approval["endpoint"], "bind_mismatch")
+    one, many = approval.get("endpoint"), approval.get("endpoints")
+    _need(bool(one) != bool(many), "bind_mismatch")
+    try:
+        named = [one] if one else json.loads(many)
+    except (ValueError, TypeError):
+        raise AdopterHeld("bind_mismatch") from None
+    _need(type(named) is list and shot.endpoint in named and bind["endpoint"] == shot.endpoint, "bind_mismatch")
     _need(bind["statusUrl"] is not None and bind["responseUrl"] is not None, "result_locator_missing")
     canon = canonical_locators(bind["endpoint"], bind["requestId"])
     _need(canon is not None and (bind["statusUrl"], bind["responseUrl"]) == canon, "bind_mismatch")

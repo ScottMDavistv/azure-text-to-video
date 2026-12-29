@@ -1,6 +1,6 @@
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
-import { makePreviewPlan, readBoundQuote, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
+import { IMAGE_TYPES, MAX_IMAGE_BYTES, makePreviewPlan, readBoundQuote, readStoredImage, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
   readQuoteCancellation, readQuoteReservation, readRedoQuote } from './longVideoDraft.mjs'
 
 // Entra-backed video API client. No token persistence or service credentials.
@@ -187,7 +187,7 @@ const OWNER_TOKEN = /^[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}
 // R184 P11 (12-22): the owner's ledger setup steps (URL names) and the only result fields Studio keeps.
 export const LEDGER_SETUP_STEPS = Object.freeze(['record-cutover', 'record-pilot-scope', 'freeze-for-baseline',
   'cancel-freeze', 'quiet-period-start', 'activation-challenge', 'record-activation', 'resume',
-  'revoke-activation', 'record-render-policy'])
+  'revoke-activation', 'record-render-policy', 'accept-key-policy'])
 const SETUP_RESULT_FIELDS = ['scopeKey', 'freezeId', 'challengeId', 'expiresAt', 'activationId', 'policyDigest']
 const HEX64 = /^[0-9a-f]{64}$/
 
@@ -254,7 +254,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     }
     origin = url.origin
   }
-  async function requestUnbounded(path, { method = 'GET', body, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken, traceId } = {}) {
+  async function requestUnbounded(path, { method = 'GET', body, file, signal, video = false, videoLimit = 0, onDispatch, interactive = true, ownerToken, traceId } = {}) {
     if (ownerToken !== undefined && (typeof ownerToken !== 'string' || ownerToken.length > 8192 || !OWNER_TOKEN.test(ownerToken))) {
       throw new VideoApiError(401, 'Owner sign-in for the ledger is required.')
     }
@@ -271,9 +271,11 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         Authorization: 'Bearer ' + token,
         ...(traceId ? { 'X-Video-Trace-Id': traceId } : {}),
         ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
+        ...(file === undefined ? {} : { 'Content-Type': file.type }),
         ...(ownerToken === undefined ? {} : { 'X-Ledger-Owner-Token': ownerToken }),
       },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(file === undefined ? {} : { body: file }),
     })
     if (traceId) {
       // Local console only, never response contents or headers other than the
@@ -395,7 +397,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     // Only a read may ask for a longer limit (a long-video download); never a write.
     const limit = options.readTimeoutMs && (options.method ?? 'GET') === 'GET' &&
       Number.isInteger(options.readTimeoutMs) && options.readTimeoutMs > 0 && options.readTimeoutMs <= 600000
-      ? options.readTimeoutMs : requestTimeoutMs
+      ? options.readTimeoutMs : options.file ? Math.max(requestTimeoutMs, 90000) : requestTimeoutMs   // 5.4: a picture, safe to send again
     const timer = setTimeout(() => controller.abort(new VideoApiError(0,
       'The request timed out. Its outcome may be unknown. Check job status before retrying.')),
     limit)
@@ -405,7 +407,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       if (controller.signal.aborted) rejectOnAbort()
       else controller.signal.addEventListener('abort', rejectOnAbort, { once: true })
     })
-    const isLedgerRoute = /^\/projects\/[0-9a-f-]{36}\/(?:ledger\/setup(?:\/[a-z-]+(?:\/preview)?)?|long-video\/(?:builds|quotes(?:\/[0-9a-f-]{36}(?:\/[a-z-]+)?)?))$/.test(path)
+    const isLedgerRoute = /^\/projects\/[0-9a-f-]{36}\/(?:ledger\/setup(?:\/[a-z-]+(?:\/preview)?)?|long-video\/(?:builds|images|quotes(?:\/[0-9a-f-]{36}(?:\/[a-z-]+)?)?))$/.test(path)
     const traceId = isLedgerRoute && (origin === '' || origin === globalThis.location?.origin)
       && typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : undefined
     const started = performance.now()
@@ -509,12 +511,22 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
     },
     async longVideoMint(projectId, plan, signal) {
       const id = validateProjectId(projectId)
-      const body = makePreviewPlan(plan.shared_brief, plan.shots, plan.model_id)
+      const body = makePreviewPlan(plan.shared_brief, plan.shots, plan.model_id, plan.sound)
       if (!body.model_id) throw new Error('Choose a Fal model before requesting a quote.')
       const data = await request('/projects/' + id + '/long-video/quotes', {
         method: 'POST', body, signal, interactive: false,
       })
       return readBoundQuote(data, id, body)
+    },
+    // Release 5.4: one reference picture. The server decodes it, writes a clean copy and stores it privately.
+    async longVideoImage(projectId, file, signal) {
+      if (!r184Ledger) throw new Error('The capacity ledger is not enabled in this Studio.')
+      const id = validateProjectId(projectId)
+      if (!IMAGE_TYPES.includes(file?.type)) throw new Error('Choose a PNG, JPEG or WebP image.')
+      if (!(file.size > 0) || file.size > MAX_IMAGE_BYTES) throw new Error('Choose an image of up to 10 MB.')
+      return readStoredImage(await request('/projects/' + id + '/long-video/images', {
+        method: 'POST', file, signal, interactive: false,
+      }))
     },
     // Release 5.3: a new quote that redoes chosen shots of a finished video. Nothing is approved or spent.
     async longVideoRedo(projectId, baseId, film, body, signal) {
@@ -599,7 +611,10 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
       const id = validateProjectId(projectId)
       const data = await request('/projects/' + id + '/ledger/setup', { signal, interactive: false })
-      if (!data || typeof data !== 'object' || Object.keys(data).sort().join() !== 'account,activation,check,cutover,freeze' ||
+      if (!data || typeof data !== 'object' || Object.keys(data).sort().join() !== 'account,activation,check,cutover,freeze,policy' ||
+          !(data.policy === null || (typeof data.policy === 'object' && HEX64.test(data.policy.digest) &&
+            (data.policy.acceptedAt === null || Number.isFinite(Date.parse(data.policy.acceptedAt))) &&
+            [data.policy.endpoints, data.policy.egressIps, data.policy.permissions].every(v => Array.isArray(v) && v.every(x => typeof x === 'string')))) ||
           !(data.check === null || (typeof data.check === 'object' && /^[0-9a-f]{32}$/.test(data.check.challengeId) &&
             ['activate', 'reverify', 'replace'].includes(data.check.purpose) && Number.isFinite(Date.parse(data.check.expiresAt)) &&
             typeof data.check.renderAttested === 'boolean' && typeof data.check.policyAttested === 'boolean'))) {
