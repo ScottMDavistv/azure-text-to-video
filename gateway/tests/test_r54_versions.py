@@ -18,7 +18,7 @@ SEND = {**ASK, "version_id": VID, "settings_digest": "b" * 64, "maximum_micro": 
 VERSION = {"version_id": VID, "kind": "film", "quote_id": QUOTE, "seconds": 20, "state": "approved", "reason": None, "created_at": "2026-12-29T23:00:00+00:00", "ended_at": None,
            "maximum_micro": 500000, "settings": {"logo": {**LOGO, "appearances": [SHOW]}}, "settings_digest": "b" * 64, "notes": None, "files": []}
 READY = {**VERSION, "state": "ready", "ended_at": "2026-12-29T23:05:00.5+00:00", "files": [{"name": "version.mp4", "type": "video/mp4", "size_bytes": 9, "sha256": "c" * 64}]}
-MONEY = {"spent_micro": 1, "reserved_micro": 2, "daily_micro": 3, "stored_bytes": 4, "storage_bytes": 5}
+MONEY = {"spent_micro": 1, "reserved_micro": 2, "daily_micro": 3, "preview_spent_micro": 0, "preview_reserved_micro": 0, "preview_daily_micro": 250000, "stored_bytes": 4, "storage_bytes": 5}
 SEEN = {"kind": "film", "quote_id": QUOTE, "seconds": 20, "settings": VERSION["settings"], "settings_digest": "b" * 64, "maximum_micro": 500000, "money": MONEY}
 WRITES = [("film-logos", None, 201, LOGO), (f"film-logos/{'a' * 64}/treated", {"remove_background": True, "white": False}, 201, LOGO),
           ("film-versions/preview", ASK, 200, SEEN), ("film-versions", SEND, 202, VERSION)]

@@ -21,8 +21,8 @@ from hosted_lv_fakes import MemTable
 NOW = datetime(2026, 12, 29, 23, 30, tzinfo=timezone.utc)
 P1, OWNER_ID = str(uuid.UUID(int=0x51)), str(uuid.UUID(int=0x52))
 ENV = {"STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "200000",
-       "STUDIO_FINISHING_RUN_MICRO": "100000", "STUDIO_FINISHING_STORAGE_BYTES": str(50 * 1024**3), "STUDIO_FINISHING_PRICES_READ": "2026-12-20"}
-BASE = {"quote_id": str(uuid.UUID(int=9)), "blob_key": "x", "blob_etag": '"1"', "size_bytes": 1, "sha256": "a" * 64, "seconds": 4}
+       "STUDIO_FINISHING_RUN_MICRO": "100000", "STUDIO_FINISHING_PREVIEW_MICRO": "250000", "STUDIO_FINISHING_STORAGE_BYTES": str(50 * 1024**3), "STUDIO_FINISHING_PRICES_READ": "2026-12-20"}
+BASE = {"quote_id": str(uuid.UUID(int=9)), "blob_key": f"long-videos/{P1}/{uuid.UUID(int=9)}/final.mp4", "blob_etag": '"1"', "size_bytes": 1, "sha256": "a" * 64, "seconds": 4}
 
 
 class Clock:
@@ -37,6 +37,18 @@ class Clock:
 
 
 class Table(MemTable):
+    """With the table service's own time on every row, as Azure keeps it."""
+    clock, stamps = None, None
+
+    def submit_transaction(self, operations, **options):
+        super().submit_transaction(operations, **options)
+        self.stamps = {**(self.stamps or {}), **{(o[1]["PartitionKey"], o[1]["RowKey"]): self.clock() for o in operations if self.clock}}
+
+    def get_entity(self, **kw):
+        row = super().get_entity(**kw)
+        row.metadata = {**row.metadata, "timestamp": (self.stamps or {}).get((kw["partition_key"], kw["row_key"]))}
+        return row
+
     def query_entities(self, flt, *, parameters):
         """Only the one filter the store uses."""
         assert flt == "PartitionKey eq @p and project eq @j and RowKey ge 'version:' and RowKey lt 'version;'"
@@ -47,6 +59,7 @@ class Table(MemTable):
 def world():
     clock = Clock()
     table = Table()
+    table.clock = clock
     return fv.Store(table, clock=clock), fv.Limits(ENV), clock, table
 
 
@@ -55,7 +68,7 @@ def vid(n):
 
 
 def begun(store, limits, n=1, **kw):
-    return store.begin(vid(n), **{**dict(project=P1, owner=OWNER_ID, kind="film", base=BASE, settings={"logo": n}, maximum=limits.maximum()), **kw})
+    return store.begin(vid(n), **{**dict(project=P1, owner=OWNER_ID, kind="film", base=BASE, settings={"logo": n}, limits=limits), **kw})
 
 
 def approved(store, limits, n=1, **kw):
@@ -77,9 +90,9 @@ def reason(call, *a, **k):
 def test_an_approval_is_one_step_with_its_reservation_and_is_safe_to_repeat(world):
     store, limits, _, table = world
     begun(store, limits)
-    assert budget(store) == {"project": P1, "day": "2026-12-29", "spent": 0, "reserved": 0, "stored": 0}
+    assert budget(store) == {"project": P1, "day": "2026-12-29", "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0}
     got = store.approve(vid(1), limits)
-    assert got["state"] == "approved" and budget(store)["reserved"] == limits.maximum() == 500_000
+    assert got["state"] == "approved" and budget(store)["reserved"] == limits.maximum("film") == 500_000
     assert store.approve(vid(1), limits)["approvedAt"] == got["approvedAt"] and budget(store)["reserved"] == 500_000
     assert begun(store, limits)["state"] == "approved"                           # the same request again reads it
     assert reason(begun, store, limits, settings={"logo": 99}) == "version_id_used"
@@ -108,6 +121,11 @@ def test_approval_and_expiry_exclude_each_other_whatever_the_order(world):
     assert reason(store.approve, vid(1), limits) == "approval_too_late"
     assert store.claim(vid(1), limits) == ("drop", None) and store.get(vid(1))["state"] == "expired"
     assert reason(store.approve, vid(1), limits) == "approval_too_late" and budget(store)["reserved"] == 0
+    # an answer that is late by seconds: the last minute belongs to nobody
+    begun(store, limits, 3)
+    clock.go(minutes=14, seconds=1)
+    assert reason(store.approve, vid(3), limits) == "approval_too_late" and store.get(vid(3))["state"] == "intent"
+    clock.go(minutes=-14, seconds=-1)
     # the race itself: the job expires the intent between the approval's read and its write
     begun(store, limits, 2)
     real = store._budget
@@ -163,7 +181,7 @@ def test_yesterdays_open_version_still_counts_after_midnight(world):
 def test_every_run_is_recorded_and_paid_before_it_starts_and_the_rest_is_given_back(world):
     store, limits, clock, table = world
     approved(store, limits)
-    for n in range(1, fv.MAX_RUNS + 1):
+    for n in range(1, fv.MAX_RUNS["film"] + 1):
         what, mine = store.claim(vid(1), limits)
         assert (what, mine["runs"], mine["claim"]) == ("work", n, n)
         assert (fv.PARTITION, f"run:{vid(1)}:{n:02d}") in table.rows
@@ -171,8 +189,8 @@ def test_every_run_is_recorded_and_paid_before_it_starts_and_the_rest_is_given_b
         assert store.claim(vid(1), limits)[0] == "later"                         # someone is on it
         clock.go(seconds=1)
         store.give_back(mine, "media_refused")
-    what, doc = store.claim(vid(1), limits)
-    assert what == "used up" and store.finish(doc, "failed", reason=doc["reason"], used=0)
+    what, (doc, why) = store.claim(vid(1), limits)
+    assert (what, why) == ("close", "media_refused") and store.close(doc, why, used=0)
     b = budget(store)
     assert (b["spent"], b["reserved"], b["stored"]) == (500_000, 0, 0) and store.get(vid(1))["reason"] == "media_refused"
     approved(store, limits, 2)
@@ -198,7 +216,7 @@ def test_an_old_price_a_changed_price_and_full_storage_stop_new_work_only(world)
     store, limits, clock, _ = world
     done = approved(store, limits)
     begun(store, limits, 2)
-    small = fv.Limits({**ENV, "STUDIO_FINISHING_STORAGE_BYTES": str(fv.MAX_OUTPUT["film"] * 2 - 1)})
+    small = fv.Limits({**ENV, "STUDIO_FINISHING_STORAGE_BYTES": str(fv.MAX_OUTPUT["film"] * 10 - 1)})
     assert reason(store.approve, vid(2), small) == "storage_full"
     assert store.claim(vid(2), limits) == ("drop", None) and reason(store.approve, vid(2), limits) == "storage_full"        # decided for good
     for n, over in ((3, {"STUDIO_FINISHING_RUN_MICRO": "100001"}), (4, {"STUDIO_FINISHING_VERSION_MICRO": "499999"})):
@@ -225,6 +243,114 @@ def test_someone_elses_version_looks_like_a_missing_one(world):
         assert reason(store.owned, project, owner, version) == "version_missing"
     assert store.listed(P1, other) == [] and store.listed(other, OWNER_ID) == []
     assert reason(begun, store, limits, owner=other) == "version_missing"
+
+
+# ------------------------------------------------------------------ review of 0bf8fea: H1 to H6
+def test_time_that_passes_inside_the_approval_is_seen_before_the_write(world):
+    """H6: the deadline is over while the budget is read, and no job has touched the row."""
+    store, limits, clock, table = world
+    begun(store, limits)
+    real = store._budget
+
+    def slow(project):
+        out = real(project)
+        clock.go(minutes=15)
+        return out
+    store._budget = slow
+    assert reason(store.approve, vid(1), limits) == "approval_too_late"
+    store._budget = real
+    assert store.get(vid(1))["state"] == "intent" and budget(store)["reserved"] == 0
+
+
+def test_an_approval_the_table_wrote_after_the_deadline_starts_nothing(world):
+    """H6: the request left in time and was stored late. The table's own time decides."""
+    store, limits, clock, table = world
+    approved(store, limits)
+    key = (fv.PARTITION, "version:" + vid(1))
+    table.stamps[key] = NOW + timedelta(minutes=15, seconds=1)
+    clock.go(minutes=16)
+    what, (doc, why) = store.claim(vid(1), limits)
+    assert (what, why) == ("close", "approval_too_late") and store.close(doc, why, used=0)
+    assert (budget(store)["spent"], budget(store)["reserved"], budget(store)["stored"]) == (0, 0, 0) and not [k for k in table.rows if k[1].startswith("run:")]
+
+
+def test_previews_have_their_own_smaller_daily_limit_across_midnight(world):
+    store, limits, clock, _ = world
+    first = approved(store, limits, 1, kind="stills")
+    assert first["maximum"] == 200_000 and budget(store)["previewReserved"] == 200_000
+    begun(store, limits, 2, kind="stills")
+    assert reason(store.approve, vid(2), limits) == "preview_limit_reached"
+    assert approved(store, limits, 3)["state"] == "approved"                     # a film is not a preview
+    clock.go(hours=1)                                                            # after midnight the open one still counts
+    begun(store, limits, 4, kind="stills")
+    assert reason(store.approve, vid(4), limits) == "preview_limit_reached"
+    _, mine = store.claim(vid(1), limits)
+    assert (budget(store)["previewSpent"], budget(store)["previewReserved"]) == (100_000, 100_000)
+    assert store.finish(mine, "ready", receipt={}, used=1) and (budget(store)["previewSpent"], budget(store)["previewReserved"]) == (100_000, 0)
+    begun(store, limits, 5, kind="stills")
+    assert reason(store.approve, vid(5), limits) == "preview_limit_reached"      # 0.10 spent + 0.20 would pass 0.25
+    clock.go(days=1)
+    assert approved(store, limits, 6, kind="stills")["state"] == "approved"
+
+
+@pytest.mark.parametrize("change,why", [("old", "price_too_old"), ("run price", "price_changed")])
+def test_an_old_or_changed_price_starts_no_run_and_charges_nothing(world, change, why):
+    store, limits, clock, table = world
+    approved(store, limits)
+    if change == "old":
+        clock.go(days=30)
+    else:
+        limits = fv.Limits({**ENV, "STUDIO_FINISHING_RUN_MICRO": "90000"})
+    what, (doc, said) = store.claim(vid(1), limits)
+    assert (what, said) == ("close", why) and store.close(doc, said, used=0)
+    assert (budget(store)["spent"], budget(store)["reserved"]) == (0, 0) and store.get(vid(1))["reason"] == why
+
+
+@pytest.mark.parametrize("where,value", [("settings", {"logo": 2}), ("kind", "stills"), ("maximum", 1), ("id", vid(9)), ("project", str(uuid.UUID(int=0x77))),
+                                         ("base", {**BASE, "sha256": "b" * 64}), ("base", {**BASE, "blob_key": "long-videos/other/final.mp4"})])
+def test_a_row_changed_after_the_approval_starts_no_run(world, where, value):
+    store, limits, _, table = world
+    approved(store, limits)
+    key = (fv.PARTITION, "version:" + vid(1))
+    doc = json.loads(table.rows[key]["doc"])
+    if where == "base" and value["sha256"] == BASE["sha256"]:                    # even with a digest that fits, only this project's film
+        doc["digest"] = fv.settings_digest(doc["kind"], value, doc["settings"])
+    table.rows[key]["doc"] = json.dumps({**doc, where: value})
+    what, (_, why) = store.claim(vid(1), limits)
+    assert (what, why) == ("close", "settings_changed") and not [k for k in table.rows if k[1].startswith("run:")] and budget(store)["spent"] == 0
+
+
+def test_an_ended_lease_publishes_nothing_even_when_nobody_took_over(world):
+    """H4: and the room of a run that never said how it ended stays counted for good."""
+    store, limits, clock, _ = world
+    approved(store, limits)
+    _, old = store.claim(vid(1), limits)
+    assert store.still_mine(old)
+    clock.go(seconds=fv.LEASE.total_seconds())
+    assert not store.still_mine(old) and not store.finish(old, "ready", receipt={"x": 1}, used=1) and store.get(vid(1))["state"] == "approved"
+    _, new = store.claim(vid(1), limits)
+    assert new["lostRuns"] == 1 and store.finish(new, "ready", receipt={"x": 2}, used=10)
+    assert budget(store)["stored"] == 10 + fv.MAX_OUTPUT["film"]
+
+
+def test_storage_is_held_for_every_run_an_approval_allows_and_for_every_upload_before_it_is_written(world):
+    """H1: at the limit, with retries that all leave a file."""
+    store, _, clock, _ = world
+    room = fv.MAX_OUTPUT["film"]
+    limits = fv.Limits({**ENV, "STUDIO_FINISHING_STORAGE_BYTES": str(5 * room + 100)})
+    store.count_upload(P1, "a" * 64, 101, limits)
+    begun(store, limits)
+    assert reason(store.approve, vid(1), limits) == "storage_full"
+    limits = fv.Limits({**ENV, "STUDIO_FINISHING_STORAGE_BYTES": str(5 * room + 101)})
+    approved(store, limits, 2)
+    assert budget(store)["stored"] == limits.storage and reason(store.count_upload, P1, "b" * 64, 1, limits) == "storage_full"
+    store.count_upload(P1, "a" * 64, 101, limits)                                # the same file again takes nothing
+    for _ in range(5):
+        _, mine = store.claim(vid(2), limits)
+        store.give_back(mine, "storage_unavailable", uncertain=True)
+        assert budget(store)["stored"] <= limits.storage
+    _, (doc, why) = store.claim(vid(2), limits)
+    assert store.close(doc, why, used=5 * room) and budget(store)["stored"] == limits.storage
 
 
 # ------------------------------------------------------------------ the logo file
@@ -416,6 +542,7 @@ class Studio54:
 
     def __init__(self, s, monkeypatch, tmp_path):
         self.s, self.table, self.queue = s, Table(), Queue(s.clock)
+        self.table.clock = s.clock
         self.outputs = Outputs(CONTAINERS["STUDIO_VERSIONS_CONTAINER"], tmp_path / "versions")
         self.env = {**ENV, **CONTAINERS, "STUDIO_FINISHING_PRICES_READ": s.clock().date().isoformat()}
         for k, v in self.env.items():
@@ -500,7 +627,7 @@ def test_a_logo_becomes_a_new_version_beside_an_unchanged_film_and_nothing_goes_
     assert white.status_code == 201 and white.json()["light"] == 255
     doc = st.ask(white.json()["image"])
     seen = st.preview(doc)
-    assert seen.status_code == 200 and seen.json()["maximum_micro"] == 500_000 and not st.table.rows and not st.queue.rows        # a look writes nothing
+    assert seen.status_code == 200 and seen.json()["maximum_micro"] == 500_000 and not [k for k in st.table.rows if k[1].startswith("version:")] and not st.queue.rows        # a look writes nothing
     st.checked("lv-logo", kept, {})
     st.checked("lv-logo-treated", white, {"remove_background": False, "white": True})
     st.checked("lv-version-preview", seen, doc)
@@ -521,7 +648,7 @@ def test_a_logo_becomes_a_new_version_beside_an_unchanged_film_and_nothing_goes_
     st.checked("lv-version-read", st.get(f"film-versions/{vid(1)}"))
     listed = st.get("film-versions").json()
     assert [x["version_id"] for x in listed["versions"]] == [vid(1)] and listed["money"]["reserved_micro"] == 0 and listed["money"]["spent_micro"] == 100_000
-    assert listed["money"]["stored_bytes"] == len(body.content)
+    assert listed["money"]["stored_bytes"] == len(body.content) + sum(len(v["path"].read_bytes()) for k, v in s.images.objects.items() if k.startswith("logos/"))
     logs = capfd.readouterr()
     assert white.json()["image"] not in logs.out + logs.err and "appearances" not in logs.out + logs.err
 
@@ -562,7 +689,7 @@ def test_a_changed_setting_price_or_film_needs_a_new_look(studio):
         assert st.approve(changed, seen, **over).status_code == 409, over
     for bad in ({**doc, "extra": 1}, {**doc, "kind": "voice"}, {**doc, "quote_id": "x"}, {**doc, "logo": {**doc["logo"], "width": 5}}, st.ask("f" * 64), st.ask("../../x")):
         assert st.preview(bad).status_code in (404, 422), bad
-    assert not st.table.rows and not st.queue.rows
+    assert not [k for k in st.table.rows if k[1].startswith("version:")] and not st.queue.rows
 
 
 def test_without_a_message_there_is_no_approval_and_no_money_is_held(studio):
@@ -608,7 +735,10 @@ def test_a_crash_at_any_step_leaves_no_false_result_and_the_next_run_finishes_on
     assert (code, report["state"], st.queue.rows, done["state"]) == (0, "ready" if step != "delete" else "final", [], "ready")
     b = budget(fv.Store(st.table), PROJECT)
     assert b["reserved"] == 0 and b["spent"] == (100_000 if step == "delete" else 200_000)
-    assert b["stored"] == sum(f["size"] for f in st.outputs.list_blobs(name_starts_with="film-versions/"))          # a lost run's file still counts
+    kept = sum(f["size"] for f in st.outputs.list_blobs(name_starts_with="film-versions/")) + sum(
+        json.loads(r["doc"])["size"] for k, r in st.table.rows.items() if k[1].startswith("upload:"))
+    unsure = step != "delete"                                                    # what a lost run may still write stays counted
+    assert b["stored"] == kept + unsure * fv.MAX_OUTPUT["film"]
 
 
 def test_a_repeated_and_a_reordered_message_make_nothing_twice(studio):
@@ -653,6 +783,37 @@ def test_five_runs_that_cannot_reach_storage_end_with_the_reason(studio, monkeyp
     v = st.get(f"film-versions/{vid(1)}").json()
     st.checked("lv-version-list", st.get("film-versions"))
     assert (v["state"], v["reason"]) == ("failed", "storage_unavailable") and budget(fv.Store(st.table), PROJECT)["spent"] <= 500_000
+
+
+def test_a_run_that_outlived_its_lease_stores_and_publishes_nothing(studio, monkeypatch):
+    """H4: the old run comes back after another one finished, right before it would store its file."""
+    st = studio
+    st.made()
+    real, held = fm.make_film, []
+
+    def slow(*a, **k):
+        out = real(*a, **k)
+        if not held:
+            held.append(1)
+            st.s.clock.t += fv.LEASE + timedelta(seconds=1)
+            assert st.run()[1]["state"] == "ready"                               # the next delivery does all of it meanwhile
+        return out
+    monkeypatch.setattr(fm, "make_film", slow)
+    code, report = st.run()
+    assert report["reason"] == "lease_lost" and len(st.outputs.objects) == 1
+    v = st.get(f"film-versions/{vid(1)}").json()
+    assert v["state"] == "ready" and v["files"][0]["sha256"] == st.outputs.sha(next(iter(st.outputs.objects)))
+
+
+def test_a_reference_picture_is_in_the_same_storage_limit(studio, monkeypatch):
+    st = studio
+    before = budget(fv.Store(st.table), PROJECT)["stored"]
+    got = st.s.image(logo_file())
+    assert got.status_code == 201 and budget(fv.Store(st.table), PROJECT)["stored"] == before + got.json()["size_bytes"]
+    monkeypatch.setenv("STUDIO_FINISHING_STORAGE_BYTES", str(before + got.json()["size_bytes"]))
+    kept = len(st.s.images.objects)
+    for refused in (st.s.image(logo_file(ink="green")), st.upload(logo_file(ink="green"))):
+        assert refused.status_code == 422 and "storage_full" in refused.text and len(st.s.images.objects) == kept
 
 
 def test_it_is_off_until_every_setting_is_there_and_paused_with_the_intake(studio, monkeypatch):

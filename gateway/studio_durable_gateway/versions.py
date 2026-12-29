@@ -27,7 +27,7 @@ NAMES = frozenset(BODY_LIMITS) | {"lv-version-list", "lv-version-read", "lv-vers
 REASONS = frozenset({
     "logo_invalid", "logo_too_large", "logo_too_small", "logo_empty", "logo_background_not_plain", "logo_missing", "logo_changed", "logo_settings_invalid",
     "logo_time_invalid", "logo_times_overlap", "logo_too_tall", "film_missing", "film_changed", "confirm_mismatch", "approval_too_late", "price_changed",
-    "price_too_old", "daily_limit_reached", "storage_full", "version_id_used", "settings_too_large"})
+    "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk"}
 STATES = frozenset({"intent", "approved", "expired", "ready", "failed"})
@@ -81,7 +81,8 @@ def _settings(d):
 
 
 def _money(d):
-    _need(type(d) is dict and set(d) == {"spent_micro", "reserved_micro", "daily_micro", "stored_bytes", "storage_bytes"} and all(map(_whole, d.values())))
+    _need(type(d) is dict and set(d) == {"spent_micro", "reserved_micro", "daily_micro", "preview_spent_micro", "preview_reserved_micro",
+                                           "preview_daily_micro", "stored_bytes", "storage_bytes"} and all(map(_whole, d.values())))
     return d
 
 

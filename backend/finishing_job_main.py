@@ -30,6 +30,14 @@ class TryAgain(RuntimeError):
     """Storage was not reachable or changed under us: another delivery may work."""
 
 
+class WriteUncertain(TryAgain):
+    """A file was being stored and its fate is not known: its room stays counted for good."""
+
+
+class LeaseLost(RuntimeError):
+    """Another run may have the version now. This one stores and says nothing more."""
+
+
 def prefix(project, version_id):
     return f"film-versions/{project}/{version_id}/"
 
@@ -86,13 +94,18 @@ def _keep(container, key, path, kind):
         blob.upload_blob(data, overwrite=False, length=len(data), max_concurrency=1, content_settings=ContentSettings(content_type=kind),
                          metadata={"sha256": digest})
         etag = _read_back(blob, len(data), digest)
-    except AzureError:
-        raise TryAgain("storage_unavailable") from None
+    except (AzureError, TryAgain):
+        raise WriteUncertain("storage_unavailable") from None
     return {"name": path.name, "key": key, "etag": etag, "size_bytes": len(data), "sha256": digest, "type": kind}
 
 
-def make(version, *, films, uploads, outputs, deadline):
-    """Everything for one version, from the original film. Returns (receipt, notes)."""
+def make(version, *, films, uploads, outputs, deadline, mine=lambda: True):
+    """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
+    version; asked right before every file is stored."""
+    def keep(at, path, kind):
+        if not mine():
+            raise LeaseLost("lease_lost")
+        return _keep(outputs, at + path.name, path, kind)
     base, logo = version["base"], version["settings"]["logo"]
     with tempfile.TemporaryDirectory(prefix="film-version-") as work:
         root = Path(work)
@@ -110,11 +123,11 @@ def make(version, *, films, uploads, outputs, deadline):
         at = prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"          # each run its own place
         if version["kind"] == "film":
             path, _, _ = fm.make_film(root / "film.mp4", logo, base["seconds"], root=root, max_bytes=fv.MAX_OUTPUT["film"], deadline=deadline)
-            return {"files": [_keep(outputs, at + path.name, path, "video/mp4")]}, None
+            return {"files": [keep(at, path, "video/mp4")]}, None
         paths, notes = fm.make_stills(root / "film.mp4", logo, base["seconds"], root=root, deadline=deadline)
         if sum(p.stat().st_size for p in paths) > fv.MAX_OUTPUT["stills"]:
             raise fm.MediaRefused("version_unexpected")
-        return {"files": [_keep(outputs, at + p.name, p, "image/jpeg") for p in paths]}, notes
+        return {"files": [keep(at, p, "image/jpeg") for p in paths]}, notes
 
 
 def _stored_bytes(outputs, version):
@@ -133,18 +146,25 @@ def handle(version_id, store, limits, *, films, uploads, outputs, first=False, c
         return "delete", {"state": "final"}
     if what == "later":                                            # the approval usually follows its message within a second
         return min(version, 20) if first else version, {"state": "waiting"}
-    try:
-        if what == "used up":
-            store.finish(version, fv.FAILED, reason=version["reason"] or "stopped_too_often", used=_stored_bytes(outputs, version))
-        else:
+    if what == "close":
+        version, why = version
+        try:
+            store.close(version, why, used=_stored_bytes(outputs, version))
+        except TryAgain as again:
+            return 300, {"state": "approved", "reason": str(again)}
+    else:
+        try:
             try:
-                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=clock() + fv.RUN_SECONDS - 60)
+                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=clock() + fv.RUN_SECONDS - 60,
+                                      mine=lambda: store.still_mine(version))
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
             except (fm.MediaRefused, fl.LogoRefused) as refused:
                 store.finish(version, fv.FAILED, reason=str(refused), used=_stored_bytes(outputs, version))
-    except TryAgain as again:
-        store.give_back(version, str(again))
-        return min(60 * 2 ** version["runs"], 900), {"state": "approved", "run": version["runs"], "reason": str(again)}
+        except LeaseLost:
+            return 60, {"state": "waiting", "reason": "lease_lost"}
+        except TryAgain as again:
+            store.give_back(version, str(again), uncertain=isinstance(again, WriteUncertain))
+            return min(60 * 2 ** version["runs"], 900), {"state": "approved", "run": version["runs"], "reason": str(again)}
     now = store.get(version_id)                                    # a message goes only after a final state was read
     if now is not None and now["state"] in fv.FINAL:
         return "delete", {"state": now["state"], "run": version["runs"], **({"reason": now["reason"]} if now["reason"] else {})}

@@ -108,7 +108,7 @@ def _document(raw, keys):
 @router.post("/{project_id}/film-logos", status_code=201)
 async def upload_logo(project_id: UUID, request: Request):
     """The file as the request body. Answers with what is kept: a new PNG's SHA-256 and size."""
-    _on()
+    limits = _on()
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     await _run(lambda: lv._setup_owner(pid, authorization))             # before the file is read
@@ -117,6 +117,7 @@ async def upload_logo(project_id: UUID, request: Request):
     def keep():
         with _ONE_LOGO:
             data, *_ = fl.clean(raw)
+        _count(pid, data, limits)                                   # before a byte is written
         with lv._reference_container() as container:
             fl.store(container, pid, data)
         return fl.facts(data)
@@ -126,7 +127,7 @@ async def upload_logo(project_id: UUID, request: Request):
 @router.post("/{project_id}/film-logos/{logo}/treated", status_code=201)
 async def treat_logo(project_id: UUID, logo: str, request: Request):
     """The stored logo without its plain background, or in white: kept as another logo, the first one unchanged."""
-    _on()
+    limits = _on()
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), {"remove_background", "white"})
@@ -139,6 +140,7 @@ async def treat_logo(project_id: UUID, logo: str, request: Request):
             before = fl.stored(container, pid, logo)
             with _ONE_LOGO:
                 data, *_ = fl.clean(before, **doc)
+            _count(pid, data, limits)
             fl.store(container, pid, data)
         return fl.facts(data)
     return JSONResponse(await _run(keep), status_code=201, headers=_NO_STORE)
@@ -156,6 +158,21 @@ def _base(project, authorization, quote_id):
         raise fv.VersionRefused("film_missing" if str(held) == "export_unavailable" else "unavailable") from None
     return quote.owner_id, {"quote_id": quote_id, "blob_key": final["blobKey"], "blob_etag": final["blobEtag"], "size_bytes": final["sizeBytes"],
                             "sha256": final["sha256"], "seconds": quote.film_seconds}
+
+
+def _count(project, data, limits):
+    from hashlib import sha256
+    fv.Store(_versions_table()).count_upload(project, sha256(data).hexdigest(), len(data), limits)
+
+
+def count_picture(project, data):
+    """A reference picture, in the same storage limit. Refusals carry the same fixed codes."""
+    try:
+        _count(project, data, fv.Limits(os.environ))
+    except fv.VersionRefused as refused:
+        raise _problem(422, str(refused)) from None
+    except fv.VersionUncertain as unsure:
+        raise _problem(503, str(unsure)) from None
 
 
 def _plan(project, authorization, doc):
@@ -196,7 +213,7 @@ async def preview_version(project_id: UUID, request: Request):
         _, base, settings, digest = _plan(pid, authorization, doc)
         limits.current(store.clock())
         return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
-                "maximum_micro": limits.maximum(), "money": store.money(pid, limits)}
+                "maximum_micro": limits.maximum(doc["kind"]), "money": store.money(pid, limits)}
     return JSONResponse(await _run(look), headers=_NO_STORE)
 
 
@@ -210,11 +227,11 @@ async def approve_version(project_id: UUID, request: Request):
 
     def approve():
         owner, base, settings, digest = _plan(pid, authorization, doc)
-        if (doc["settings_digest"], doc["maximum_micro"]) != (digest, limits.maximum()) or type(doc["maximum_micro"]) is not int:
+        if (doc["settings_digest"], doc["maximum_micro"]) != (digest, limits.maximum(doc["kind"])) or type(doc["maximum_micro"]) is not int:
             raise fv.VersionRefused("confirm_mismatch")
         store = fv.Store(_versions_table())
         limits.current(store.clock())
-        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, maximum=limits.maximum())
+        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits)
         if v["state"] == fv.INTENT:
             try:
                 with _queue() as queue:                             # first the message, then the approval

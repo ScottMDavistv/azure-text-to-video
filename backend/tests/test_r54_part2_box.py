@@ -16,15 +16,15 @@ def box(job, fv, root):
     project, version = str(uuid.UUID(int=5)), str(uuid.UUID(int=6))
     films, uploads, outputs = (MemContainer(f"https://synthetic.blob.core.windows.net/{n}", f"{root}/{n}") for n in ("films", "uploads", "outputs"))
     outputs.list_blobs = lambda name_starts_with: [{"name": k, "size": v["path"].stat().st_size} for k, v in outputs.objects.items()]
-    films._put("film", film, "video/mp4", {})
+    films._put(f"long-videos/{project}/{version}/final.mp4", film, "video/mp4", {})
     name = sha256(logo).hexdigest()
     uploads._put(f"logos/{project}/{name}.png", logo, "image/png", {})
     limits = fv.Limits({"STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "0",
-                        "STUDIO_FINISHING_RUN_MICRO": "1000", "STUDIO_FINISHING_STORAGE_BYTES": "1000000000", "STUDIO_FINISHING_PRICES_READ": datetime.now(timezone.utc).date().isoformat()})
+                        "STUDIO_FINISHING_RUN_MICRO": "1000", "STUDIO_FINISHING_PREVIEW_MICRO": "250000", "STUDIO_FINISHING_STORAGE_BYTES": "9000000000", "STUDIO_FINISHING_PRICES_READ": datetime.now(timezone.utc).date().isoformat()})
     store = fv.Store(MemTable())
     show = {"start_ms": 0, "end_ms": 1000, "position": "center", "width_percent": 20, "fade_in_ms": 0, "fade_out_ms": 0, "black_from_ms": None, "black_to_ms": None}
-    base = {"quote_id": version, "blob_key": "film", "blob_etag": films.objects["film"]["etag"], "size_bytes": len(film), "sha256": sha256(film).hexdigest(), "seconds": 2}
-    store.begin(version, project=project, owner=project, kind="film", base=base, maximum=limits.maximum(),
+    base = {"quote_id": version, "blob_key": f"long-videos/{project}/{version}/final.mp4", "blob_etag": next(iter(films.objects.values()))["etag"], "size_bytes": len(film), "sha256": sha256(film).hexdigest(), "seconds": 2}
+    store.begin(version, project=project, owner=project, kind="film", base=base, limits=limits,
                 settings={"logo": {"image": name, "width": 40, "height": 20, "light": 255, "appearances": [show]}})
     store.approve(version, limits)
     rows = [SimpleNamespace(content=version, dequeue_count=1)]
