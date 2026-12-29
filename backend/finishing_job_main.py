@@ -39,10 +39,6 @@ class LeaseLost(RuntimeError):
     """Another run may have the version now. This one stores and says nothing more."""
 
 
-def prefix(project, version_id):
-    return f"film-versions/{project}/{version_id}/"
-
-
 def _film(container, base, path):
     """The original film's exact bytes, or a fixed refusal."""
     from azure.core import MatchConditions
@@ -121,7 +117,7 @@ def make(version, *, films, uploads, outputs, deadline, mine=lambda: True):
             if str(refused) == "unavailable":
                 raise TryAgain("storage_unavailable") from None
             raise
-        at = prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"          # each run its own place
+        at = fv.prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"          # each run its own place
         if version["kind"] == "film":
             path, _, _ = fm.make_film(root / "film.mp4", logo, base["seconds"], root=root, max_bytes=fv.MAX_OUTPUT["film"], deadline=deadline)
             return {"files": [keep(at, path, "video/mp4")]}, None
@@ -135,7 +131,7 @@ def _stored_bytes(outputs, version):
     """What this version really keeps, earlier runs' files included."""
     from azure.core.exceptions import AzureError
     try:
-        return sum(b["size"] for b in outputs.list_blobs(name_starts_with=prefix(version["project"], version["id"])))
+        return sum(b["size"] for b in outputs.list_blobs(name_starts_with=fv.prefix(version["project"], version["id"])))
     except AzureError:
         raise TryAgain("storage_unavailable") from None
 

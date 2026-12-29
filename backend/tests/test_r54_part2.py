@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw
 import film_logo as fl
 import film_versions as fv
 import finishing_media as fm
+from azure.core.exceptions import ServiceRequestError
 from hosted_lv_fakes import MemTable
 
 NOW = datetime(2026, 12, 29, 23, 30, tzinfo=timezone.utc)
@@ -54,9 +55,9 @@ class Table(MemTable):
 
     def query_entities(self, flt, *, parameters):
         """Only the one filter the store uses."""
-        assert flt == "PartitionKey eq @p and project eq @j and RowKey ge 'version:' and RowKey lt 'version;'"
+        assert flt == "PartitionKey eq @p and project eq @j and RowKey ge @a and RowKey lt @b"
         return [self.get_entity(partition_key=p, row_key=r) for (p, r), v in sorted(self.rows.items())
-                if p == parameters["p"] and v["project"] == parameters["j"] and r.startswith("version:")]
+                if p == parameters["p"] and v["project"] == parameters["j"] and parameters["a"] <= r < parameters["b"]]
 
 
 @pytest.fixture
@@ -78,6 +79,11 @@ def begun(store, limits, n=1, **kw):
 def approved(store, limits, n=1, **kw):
     begun(store, limits, n, **kw)
     return store.approve(vid(n), limits)
+
+
+def gave(n=1, tag="x"):
+    """A receipt with one file in this version's own place."""
+    return {"files": [{"key": fv.prefix(P1, vid(n)) + tag}]}
 
 
 def budget(store, project=P1):
@@ -209,10 +215,10 @@ def test_a_run_that_lost_its_lease_can_write_nothing(world):
     _, old = store.claim(vid(1), limits)
     clock.go(seconds=fv.LEASE.total_seconds())
     _, new = store.claim(vid(1), limits)
-    assert not store.finish(old, "ready", receipt={"from": "old"}, used=1)
+    assert not store.finish(old, "ready", receipt=gave(1, "old"), used=1)
     store.give_back(old, "x")
     assert store.claim(vid(1), limits)[0] == "later"                             # the old run could not free the new lease
-    assert store.finish(new, "ready", receipt={"from": "new"}, used=1) and store.get(vid(1))["receipt"] == {"from": "new"}
+    assert store.finish(new, "ready", receipt=gave(1, "new"), used=1) and store.get(vid(1))["receipt"] == gave(1, "new")
     assert not store.finish(new, "failed", reason="x") and store.claim(vid(1), limits) == ("drop", None)
 
 
@@ -317,7 +323,7 @@ def test_an_old_or_changed_price_starts_no_run_and_charges_nothing(world, change
 
 
 @pytest.mark.parametrize("where,value", [("settings", {"logo": 2}), ("kind", "stills"), ("maximum", 1), ("id", vid(9)), ("project", str(uuid.UUID(int=0x77))),
-                                         ("owner", str(uuid.UUID(int=0x78))), ("reserved", 900_000), ("heldBytes", 0), ("runs", -1), ("lostRuns", 3), ("runPrice", 1),
+                                         ("owner", str(uuid.UUID(int=0x78))), ("reserved", 900_000), ("heldBytes", 0), ("charging", 1), ("runs", -1), ("lostRuns", 3), ("runPrice", 1),
                                          ("intentEndsAt", "2030-01-01T00:00:00+00:00"), ("base", {**BASE, "sha256": "b" * 64}), ("base", {**BASE, "blob_key": "long-videos/other/final.mp4"})])
 def test_a_row_changed_after_the_approval_is_held_and_moves_nobodys_money(world, where, value):
     """H5: also with a digest made to fit the change, and also when the change comes while a run is working."""
@@ -354,6 +360,65 @@ def test_a_run_is_never_charged_to_a_day_that_is_over(world):
     assert what == "work" and b["day"] == "2026-12-30" and (b["spent"], b["previewSpent"], b["reserved"]) == (100_000, 100_000, 100_000)
 
 
+@pytest.mark.parametrize("kind,why,fill", [("stills", "preview_limit_reached", 0), ("film", "daily_limit_reached", 4)])
+def test_no_approval_slips_in_while_a_run_crosses_midnight(world, kind, why, fill):
+    """H2, second review: the run's amount is held against everyone until its day is certain."""
+    store, limits, clock, table = world
+    limits = fv.Limits({**ENV, "STUDIO_FINISHING_DAILY_MICRO": "2700000"})
+    approved(store, limits, 1, kind=kind)
+    for _ in range(fv.MAX_RUNS[kind] - 1):
+        _, mine = store.claim(vid(1), limits)
+        store.give_back(mine, "storage_unavailable")
+    for n in range(20, 20 + fill):
+        approved(store, limits, n)
+    clock.go(minutes=28, seconds=30)
+    table.during = lambda: clock.go(minutes=2)
+    real, tried = store._settle, []
+
+    def between(version_id):
+        begun(store, limits, 2, kind=kind)
+        begun(store, limits, 3)
+        tried.append(reason(store.approve, vid(2), limits))
+        return real(version_id)
+    store._settle = between
+    what, _ = store.claim(vid(1), limits)
+    b = budget(store)
+    assert what == "work" and tried == [why] and b["day"] == "2026-12-30"
+    assert b["previewSpent"] + b["previewReserved"] <= limits.previews and b["spent"] + b["reserved"] + limits.held_back <= limits.daily
+
+
+@pytest.mark.parametrize("step", [1, 2])
+@pytest.mark.parametrize("lost", ["before", "after"])
+@pytest.mark.parametrize("late", [False, True])
+def test_a_lost_answer_in_either_step_of_paying_starts_nothing_and_is_counted_once(world, step, lost, late):
+    store, limits, clock, table = world
+    approved(store, limits)
+    if late:
+        clock.go(minutes=28, seconds=30)
+        table.during = lambda: clock.go(minutes=2)
+    seen, real = [], table.submit_transaction
+
+    def flaky(ops, **kw):
+        seen.append(1)
+        if len(seen) == step and lost == "before":
+            raise ServiceRequestError("synthetic")
+        real(ops, **kw)
+        if len(seen) == step and lost == "after":
+            raise ServiceRequestError("synthetic")
+    table.submit_transaction = flaky
+    with pytest.raises(fv.VersionUncertain):
+        store.claim(vid(1), limits)
+    table.submit_transaction = real
+    b = budget(store)
+    assert b["spent"] + b["reserved"] >= 500_000 - 100_000 * (step == 2 and lost == "after" and b["spent"] == 0)    # never less than what is open
+    clock.go(seconds=fv.LEASE.total_seconds() + 1)
+    what, mine = store.claim(vid(1), limits)
+    first = not (step == 1 and lost == "before")
+    assert what == "work" and mine["runs"] == 1 + first and mine["charging"] == 0
+    b = budget(store)
+    assert b["reserved"] == 500_000 - 100_000 * mine["runs"] == mine["reserved"] and len([k for k in table.rows if k[1].startswith("run:")]) == mine["runs"]
+
+
 def test_a_result_is_never_given_after_the_lease(world):
     """H4: the lease ends while the budget is read, and while the final write is on its way. Nobody else took over."""
     store, limits, clock, table = world
@@ -366,11 +431,11 @@ def test_a_result_is_never_given_after_the_lease(world):
         clock.go(seconds=fv.LEASE.total_seconds())
         return out
     store._budget = slow
-    assert store.finish(mine, "ready", receipt={"x": 1}, used=1) is False and store.get(vid(1))["state"] == "approved"
+    assert store.finish(mine, "ready", receipt=gave(), used=1) is False and store.get(vid(1))["state"] == "approved"
     store._budget = real
     _, mine = store.claim(vid(1), limits)
     table.during = lambda: clock.go(seconds=fv.LEASE.total_seconds() + 1)
-    store.finish(mine, "ready", receipt={"x": 2}, used=1)
+    store.finish(mine, "ready", receipt=gave(), used=1)
     for seen in (store.get(vid(1)), store.listed(P1, OWNER_ID)[0]):
         assert (seen["state"], seen["reason"], seen["receipt"]) == ("failed", "published_too_late", None)
 
@@ -544,7 +609,6 @@ def test_a_film_that_is_not_what_its_plan_says_is_refused(tmp_path, film):
 import film_version_routes as fvr  # noqa: E402
 import finishing_job_main as job  # noqa: E402
 import intake_scope  # noqa: E402
-from azure.core.exceptions import ServiceRequestError  # noqa: E402
 from hosted_lv_fakes import MemContainer  # noqa: E402
 from r53_synthetic import OTHER_H, OWNER_H, PROJECT  # noqa: E402
 from test_r53_acceptance import make, pytestmark as needs_ffmpeg, until  # noqa: E402, F401
@@ -873,6 +937,35 @@ def test_the_job_leaves_a_changed_version_alone(studio, where, value):
     assert {k: v["doc"] for k, v in st.table.rows.items()} == before and not st.outputs.objects
 
 
+@pytest.mark.parametrize("kind", ["film", "stills"])
+def test_a_finished_version_moved_to_another_owner_shows_that_owner_nothing(studio, monkeypatch, kind):
+    """H5, second review: through the real signed-in routes, for a second person who owns a project of their own."""
+    st = studio
+    st.made(kind=kind)
+    assert st.run()[1]["state"] == "ready"
+    theirs, them = str(uuid.UUID(int=0x99)), str(uuid.UUID(int=0x98))
+    monkeypatch.setattr(fvr, "_owner_of", lambda project, authorization: {PROJECT: json.loads(real)["owner"], theirs: them}[project])
+    key = (fv.PARTITION, "version:" + vid(1))
+    real = st.table.rows[key]["doc"]
+    api = st.s.api
+    get = lambda project, tail: api.get(f"/projects/{project}/{tail}", headers=OWNER_H)                 # noqa: E731
+    tails = (f"film-versions/{vid(1)}", f"film-versions/{vid(1)}/file", f"film-versions/{vid(1)}/stills")
+    assert get(PROJECT, tails[0]).status_code == 200
+    reads = len(st.outputs.reads)
+    for change in ({"project": theirs, "owner": them}, {"owner": them}, {"project": theirs, "owner": them, "digest": "f" * 64}):
+        st.table.rows[key].update(doc=json.dumps({**json.loads(real), **change}), project=change.get("project", PROJECT))
+        for project in (theirs, PROJECT):
+            assert {get(project, t).status_code for t in tails} == {404}
+            assert get(project, "film-versions").json()["versions"] == []
+    st.table.rows[key].update(doc=real, project=PROJECT)
+    moved = json.loads(real)
+    moved["receipt"]["files"][0]["key"] = "film-versions/" + theirs + "/x/version.mp4"
+    st.table.rows[key]["doc"] = json.dumps(moved)
+    assert {get(PROJECT, t).status_code for t in tails} == {404} and len(st.outputs.reads) == reads
+    st.table.rows[key]["doc"] = real
+    assert get(PROJECT, tails[0]).json()["state"] == "ready"
+
+
 def test_no_picture_is_kept_without_the_storage_limits_settings(studio, monkeypatch):
     """H1: missing or malformed settings turn pictures off; nothing is written."""
     st = studio
@@ -941,5 +1034,5 @@ def test_every_reason_the_code_can_give_is_known_to_the_gateway():
     root = Path(fv.__file__).parent
     text = "".join((root / n).read_text() for n in ("film_logo.py", "film_versions.py", "finishing_media.py", "finishing_job_main.py"))
     said = set(re.findall(r'(?:LogoRefused|MediaRefused|TryAgain|VersionRefused)\("([a-z_]+)"\)', text)) | set(re.findall(r'_need\(.*, "([a-z_]+)"\)', text))
-    internal = {"unavailable", "version_missing", "version_invalid", "versions_off"}                # a 404 or 503, never a reason
+    internal = {"unavailable", "approval_not_proven", "version_missing", "version_invalid", "versions_off"}                # a 404 or 503, never a reason
     assert said - internal <= gwv._ENDED, said - internal - gwv._ENDED

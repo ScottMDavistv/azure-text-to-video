@@ -3,13 +3,15 @@
 A version is made from the original joined film, never from another version, and never touches Fal or the ledger.
 One table partition holds everything, so each rule below is one conditional transaction:
 - ``version:<id>``  settings, their digest, the exact film, state, and the receipt once it is made;
-- ``approval:<id>``  written once with the approval and never changed: what was approved, for whom, for how much;
+- ``origin:<id>``  written once with the version and never changed: whose it is, and exactly what it asks for;
+- ``approval:<id>``  written once with the approval and never changed: the same, and the room it holds;
 - ``budget:<project>``  spent today, reserved by open versions, bytes stored;
 - ``upload:<project>:<name>``  every kept upload, counted before it is written;
 - ``run:<id>:<n>``  every run of the finishing job, written before it does anything.
 
 Money: spent today + everything reserved + the held-back part never passes the daily limit. Approval and its
-reservation are one transaction. A run moves its price from reserved to spent before it starts; a lost run stays
+reservation are one transaction. A run is spent before it starts, and its reservation is given up only after the table's own time
+has shown which day it belongs to; until then it counts twice, never not at all. A lost run stays
 spent. At midnight UTC the spent amount starts at zero and open reservations stay. Stills count against their own
 smaller daily limit as well. The price is part of the approval and is checked again, with its date, before each run.
 Storage: an approval holds room for the output of every run it allows. A run that lost its lease keeps its whole
@@ -21,7 +23,8 @@ expires only an intent whose time is over. Both writes are conditional on the sa
 approval is not even sent in the intent's last minute, a request lives for seconds, and the job needs the table's
 own time on the approval row to show that it was stored before the intent's end.
 
-A version row that no longer agrees with its approval row is held: no run, no result, and nobody's money is touched,
+No reader sees a version whose row disagrees with its origin row. A version row that no longer agrees with its
+approval row is held: no run, no result, and nobody's money is touched,
 because nothing in it can be trusted to say whose money it would be.
 Amounts are whole millionths of a dollar. Nothing here logs settings, texts or addresses.
 """
@@ -121,11 +124,19 @@ def _intact(version_id, doc):
         return False
 
 
+def prefix(project, version_id):
+    return f"film-versions/{project}/{version_id}/"
+
+
 _APPROVED = ("id", "project", "owner", "kind", "digest", "maximum", "runPrice", "intentEndsAt")
 
 
+def _origin(doc):
+    return {k: doc[k] for k in _APPROVED}
+
+
 def _approval(doc, room):
-    return {**{k: doc[k] for k in _APPROVED}, "room": room}
+    return {**_origin(doc), "room": room}
 
 
 def _uuid(value):
@@ -166,13 +177,21 @@ class Store:
             return False
         try:
             return (_approval(doc, known["room"]) == known and doc["heldBytes"] == known["room"] and 0 <= doc["runs"] <= MAX_RUNS[doc["kind"]]
-                    and doc["reserved"] == doc["maximum"] - doc["runs"] * doc["runPrice"] and 0 <= doc["lostRuns"] <= doc["runs"])
+                    and doc["charging"] in (0, doc["runs"])
+                    and doc["reserved"] == doc["maximum"] - (doc["runs"] - bool(doc["charging"])) * doc["runPrice"] and 0 <= doc["lostRuns"] <= doc["runs"])
         except (KeyError, TypeError):
             return False
 
-    def _seen(self, doc, stamp):
-        """A result that the table stored after its run's lease had ended was never that run's to give."""
-        if doc is not None and doc["state"] == READY and not self._by(stamp, doc["publishBy"]):
+    def _seen(self, version_id, doc, stamp, origin):
+        """What any reader may see, or None: only a row that agrees with its origin, and files in its own place. A
+        result that the table stored after its run's lease had ended was never that run's to give."""
+        try:
+            if doc is None or origin is None or _origin(doc) != origin or not _intact(version_id, doc) or (doc["state"] == READY) != (doc["receipt"] is not None) \
+                    or not all(f["key"].startswith(prefix(doc["project"], version_id)) for f in (doc["receipt"] or {"files": []})["files"]):
+                return None
+        except (KeyError, TypeError, AttributeError):
+            return None
+        if doc["state"] == READY and not self._by(stamp, doc["publishBy"]):
             return {**doc, "state": FAILED, "reason": "published_too_late", "receipt": None, "notes": None}
         return doc
 
@@ -209,7 +228,7 @@ class Store:
     def get(self, version_id):
         _need(_uuid(version_id), "version_missing")
         doc, _, stamp = self._read_stamped("version:" + version_id)
-        return self._seen(doc, stamp)
+        return None if doc is None else self._seen(version_id, doc, stamp, self._read("origin:" + version_id)[0])
 
     def owned(self, project, owner, version_id):
         """The version, or the same refusal for a missing one and for someone else's."""
@@ -220,12 +239,13 @@ class Store:
     def listed(self, project, owner):
         from azure.core.exceptions import AzureError
         try:
-            rows = list(self.t.query_entities("PartitionKey eq @p and project eq @j and RowKey ge 'version:' and RowKey lt 'version;'",
-                                              parameters={"p": PARTITION, "j": project}))
+            rows, origins = (list(self.t.query_entities("PartitionKey eq @p and project eq @j and RowKey ge @a and RowKey lt @b",
+                                                        parameters={"p": PARTITION, "j": project, "a": k + ":", "b": k + ";"})) for k in ("version", "origin"))
         except AzureError:
             raise VersionUncertain("versions_unavailable") from None
-        docs = [self._seen(json.loads(r["doc"]), r.metadata.get("timestamp")) for r in rows if r["RowKey"].startswith("version:") and r["project"] == project]
-        docs = [d for d in docs if d["owner"] == owner]
+        known = {r["RowKey"].partition(":")[2]: json.loads(r["doc"]) for r in origins}
+        docs = [self._seen(v, json.loads(r["doc"]), r.metadata.get("timestamp"), known.get(v)) for r in rows for v in [r["RowKey"].partition(":")[2]]]
+        docs = [d for d in docs if d is not None and (d["project"], d["owner"]) == (project, owner)]
         docs.sort(key=lambda d: (d["createdAt"], d["id"]), reverse=True)
         return docs[:PAGE]
 
@@ -243,8 +263,8 @@ class Store:
         doc = {"id": version_id, "project": project, "owner": owner, "kind": kind, "base": base, "settings": settings,
                "digest": settings_digest(kind, base, settings), "maximum": maximum, "runPrice": limits.run, "state": INTENT, "reason": None,
                "createdAt": now.isoformat(), "intentEndsAt": (now + INTENT_FOR).isoformat(), "approvedAt": None, "endedAt": None,
-               "reserved": 0, "heldBytes": 0, "runs": 0, "lostRuns": 0, "claim": 0, "leaseEndsAt": None, "publishBy": None, "receipt": None, "notes": None}
-        if self._commit(("version:" + version_id, doc, None)):
+               "reserved": 0, "heldBytes": 0, "runs": 0, "lostRuns": 0, "charging": 0, "claim": 0, "leaseEndsAt": None, "publishBy": None, "receipt": None, "notes": None}
+        if self._commit(("version:" + version_id, doc, None), ("origin:" + version_id, _origin(doc), None)):
             return doc
         have = self.owned(project, owner, version_id)
         _need((have["digest"], have["maximum"]) == (doc["digest"], maximum), "version_id_used")
@@ -299,8 +319,10 @@ class Store:
         runs, and nothing was charged now; the job looks what is stored and then writes ``failed``."""
         for _ in range(8):
             doc, etag = self._read("version:" + version_id)
-            if doc is None or doc["state"] in FINAL:
+            if doc is None:
                 return "drop", None                           # a message is sent only after its row, so no row: not ours
+            if doc["state"] in FINAL:
+                return ("drop" if self.get(version_id) is not None else "held"), None
             now = self.clock()
             if doc["state"] == INTENT:
                 if now < datetime.fromisoformat(doc["intentEndsAt"]):
@@ -312,6 +334,9 @@ class Store:
                 return "held", None
             if doc["leaseEndsAt"] and now < datetime.fromisoformat(doc["leaseEndsAt"]):
                 return "later", max(1, int((datetime.fromisoformat(doc["leaseEndsAt"]) - now).total_seconds()) + 1)
+            if doc["charging"]:                               # an earlier run ended between its two steps of paying
+                self._settle(version_id)
+                continue
             if doc["leaseEndsAt"]:                            # its run never said how it ended: its room stays counted
                 self._commit(("version:" + version_id, {**doc, "leaseEndsAt": None, "lostRuns": doc["lostRuns"] + 1, "claim": doc["claim"] + 1}, etag))
                 continue
@@ -330,22 +355,33 @@ class Store:
             if b["day"] != now.date().isoformat() or tomorrow - now <= SURE:
                 return "later", max(1, int((tomorrow - now).total_seconds()) + 1) if tomorrow - now <= SURE else 1
             n = doc["runs"] + 1
-            new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "reserved": doc["reserved"] - limits.run}
-            run = {"project": doc["project"], "version": version_id, "n": n, "at": now.isoformat(), "price": limits.run}
-            if self._commit(("budget:" + doc["project"], {**b, "reserved": b["reserved"] - limits.run, "spent": b["spent"] + limits.run,
-                                                             "previewReserved": b["previewReserved"] - look, "previewSpent": b["previewSpent"] + look}, betag),
+            new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "charging": n}
+            run = {"project": doc["project"], "version": version_id, "n": n, "day": b["day"], "price": limits.run}
+            if self._commit(("budget:" + doc["project"], {**b, "spent": b["spent"] + limits.run, "previewSpent": b["previewSpent"] + look}, betag),
                             ("version:" + version_id, new, etag), (f"run:{version_id}:{n:02d}", run, None)):
-                if self.clock().date().isoformat() != b["day"]:       # stored late after all: count it today as well
-                    self._count_again(doc["project"], limits.run, look)
-                return "work", new
+                return "work", self._settle(version_id)       # nothing starts before the day is certain
         return "later", 60
 
-    def _count_again(self, project, price, look):
-        """A run whose day is not certain is spent on both days, before it does anything."""
+    def _settle(self, version_id):
+        """The second step of paying for a run. The table's own time on the run's row says on which day it was made.
+        Was that the day it was counted on, its reservation is given up. Otherwise it is counted on the day it is now
+        and the reservation given up in one transaction, so the amount was held against everyone at every moment."""
         for _ in range(8):
-            b, betag = self._budget(project)
-            if self._commit(("budget:" + project, {**b, "spent": b["spent"] + price, "previewSpent": b["previewSpent"] + look}, betag)):
-                return
+            doc, etag = self._read("version:" + version_id)
+            _need(doc is not None and self._proved(version_id, doc), "approval_not_proven")
+            if not doc["charging"]:
+                return doc
+            run, _, stamp = self._read_stamped(f"run:{version_id}:{doc['charging']:02d}")
+            if run is None or not isinstance(stamp, datetime) or stamp.tzinfo is None:
+                raise VersionUncertain("run_not_proven")
+            b, betag = self._budget(doc["project"])
+            price, late = doc["runPrice"], stamp.astimezone(timezone.utc).date().isoformat() != run["day"]
+            look = price if doc["kind"] == "stills" else 0
+            new = {**doc, "charging": 0, "reserved": doc["reserved"] - price}
+            if self._commit(("budget:" + doc["project"], {**b, "reserved": b["reserved"] - price, "previewReserved": b["previewReserved"] - look,
+                                                         "spent": b["spent"] + price * late, "previewSpent": b["previewSpent"] + look * late}, betag),
+                            ("version:" + version_id, new, etag)):
+                return new
         raise VersionUncertain("versions_busy")
 
     def _end(self, doc, etag, state, *, mine=None, reason=None, receipt=None, notes=None, used=None):
