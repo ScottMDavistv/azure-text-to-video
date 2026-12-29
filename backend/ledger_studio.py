@@ -109,11 +109,12 @@ def cutoff_for(quote, now):
     return min(quote.expires_at + APPROVAL_WINDOW - QUOTE_LIFETIME, now + APPROVAL_WINDOW).isoformat()
 
 
-def preview(client, quote, now):
+def preview(client, quote, now, viewer=None):
     """What Scott confirms. 5.3: this also registers the quote as the one that may be built (``prepare_build``). Returns {objects, values, confirm, cutoff}: the frontend sends ``confirm``
-    and ``cutoff`` back unchanged with its Ledger.Owner token."""
+    and ``cutoff`` back unchanged with its Ledger.Owner token. ``viewer``: the verified signed-in person; new Fal
+    money is offered only to an owner of the ledger."""
     cutoff = cutoff_for(quote, now)
-    got = client.read("approve_preview", _wire(quote, ledger_shots(quote), cutoff))
+    got = client.read("approve_preview", {**_wire(quote, ledger_shots(quote), cutoff), **({"viewer": viewer} if viewer else {})})
     if got.kind == REFUSED:
         raise StudioHeld(got.code or "refused")
     if got.kind != COMMITTED:

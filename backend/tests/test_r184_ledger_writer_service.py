@@ -279,14 +279,16 @@ def test_reads_are_role_scoped(svc):
     assert client.post("/v1/read/account", headers=hdr(ROLE_API), json={}).json()["result"]["baselineSet"] is True
     assert client.post("/v1/read/account", headers=hdr(ROLE_DISPATCH["long-video"]), json={}).status_code == 403
     # 5.3 funding: the summary view is the API's alone; the plain read keeps its exact old shape
-    summary = {"view": "summary", "project": "p1"}
+    summary = {"view": "summary", "project": "p1", "viewer": OWNER_OID}
     got = client.post("/v1/read/account", headers=hdr(ROLE_API), json=summary)
     assert got.status_code == 200 and "capacityNano" in got.json()["result"] and "baselineSet" in got.json()["result"]
+    other = client.post("/v1/read/account", headers=hdr(ROLE_API), json={**summary, "viewer": str(uuid.UUID(int=99))})
+    assert other.status_code == 422 and other.json()["code"] == "owner_required" and "Nano" not in other.text
     for role in (ROLE_SETTLE, ROLE_COLLECT, ROLE_DISPATCH["long-video"]):
         assert client.post("/v1/read/account", headers=hdr(role), json=summary).status_code == 403
     unsigned = {k: v for k, v in hdr(ROLE_API).items() if k != "Authorization"}
     assert client.post("/v1/read/account", headers=unsigned, json=summary).status_code == 401
-    for bad in ({"view": "summary"}, {"view": "rows", "project": "p1"}, {**summary, "x": 1}, {"project": "p1"}, {**summary, "project": 1}):
+    for bad in ({"view": "summary"}, {**summary, "view": "rows"}, {"view": "summary", "project": "p1"}, {**summary, "x": 1}, {"project": "p1"}, {**summary, "project": 1}):
         assert client.post("/v1/read/account", headers=hdr(ROLE_API), json=bad).status_code in (400, 422), bad
     approve(w, client)
     long_role = ROLE_DISPATCH["long-video"]

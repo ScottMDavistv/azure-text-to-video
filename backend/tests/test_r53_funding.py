@@ -18,6 +18,9 @@ from test_r184_protocol_v3 import ENDPOINT, H, V3World
 USD, SHAPE = base.USD, base.SHAPE
 
 
+OWNER_OID = base.OWNER
+
+
 def refused(code, fn, *a, **kw):
     with pytest.raises(LedgerRefused) as e:
         fn(*a, **kw)
@@ -29,7 +32,7 @@ class Money(V3World):
 
     def __init__(self, balance_usd=20):
         super().__init__(balance_usd=balance_usd)
-        self.requests, self.billed, self.nano = [], [], balance_usd * USD
+        self.requests, self.billed, self.nano, self.hidden = [], [], balance_usd * USD, 0   # hidden: billed, not in the balance yet
 
     def current_balance(self):
         return self.nano / USD if hasattr(self, "nano") else self.balance
@@ -44,7 +47,7 @@ class Money(V3World):
         for _ in range(minutes):
             self.clock.step(seconds=60)
             self.ledger.collector_claim(self.collector, expected=self.claim)
-            row = self.obs_row(str(self.nano if balance is None else balance), self.prices())
+            row = self.obs_row(str(self.nano + min(self.hidden, 750_000_000 * len(self.billed)) if balance is None else balance), self.prices())
             self.publish({**row, **obs})
             if recon:
                 self.recon(self.requests if requests is None else requests, self.billed if billed is None else billed,
@@ -90,7 +93,7 @@ class Money(V3World):
         shots = self.shots(n, prefix=aid)
         q = dict(approval_id=aid, lane="long-video", project="p1", cutoff=self.cutoff(), shots=shots, quote_digest=H("q" + aid),
                  endpoint=ENDPOINT, quote_expires_at=expires or self.quote_expiry())
-        got = self.ledger.approve_preview(self.api, **q)
+        got = self.ledger.approve_preview(self.api, **q, viewer=OWNER_OID)
         assert wire_schema.read_ok("approve_preview", got)
         reg = dict(approval_id=aid, project="p1", owner_ref=H("o"), quote_digest=q["quote_digest"],
                    quote_expires_at=q["quote_expires_at"])
@@ -123,8 +126,16 @@ def spent():
     w = Money()
     w.film("f1", 8)
     w.film("f2", 3)
+    a_day_later(w)
     assert (w.nano, w.acct()["postedNano"], w.capacity()) == (11_750_000_000, "16500000000", 1_500_000_000)
     return w
+
+
+def a_day_later(w):
+    """Every bill so far is now older than FUNDING_SETTLED."""
+    w.clock.step(hours=24)
+    w.new_epoch()
+    w.run(minutes=7)
 
 
 def deposit(w, usd=25, minutes=6):
@@ -173,6 +184,7 @@ def test_after_the_checkpoint_charges_count_from_it_and_a_second_deposit_counts_
     assert w.nano == 20_250_000_000 and w.capacity() == 1_750_000_000
     refused("funding_limit_reached", w.build, "r4", 2)
     w.ledger.decline_build(w.api, approval_id="r4")
+    a_day_later(w)
     deposit(w, 10)
     _, funding = w.build("r5", 2)
     assert funding["creditNano"] == str(10 * USD) and len(w.rows("funding:")) == 2
@@ -365,6 +377,40 @@ def test_the_run_still_going_is_tolerated_once(spent):
     assert w.build("r1", 2)[1]["obsGen"] == w.gen - 1
 
 
+NEWER = {
+    "its list was not read": lambda w: w.run(status="unread", tick=False),
+    "its key was not verified": lambda w: w.run(status="key_unverified", tick=False),
+    "a request nobody knows": lambda w: w.run(requests=w.requests + [str(uuid.uuid4())], tick=False),
+    "a bill nobody knows": lambda w: w.run(billed=w.billed + [str(uuid.uuid4())], tick=False),
+    "a request missing": lambda w: w.run(requests=w.requests[1:], tick=False),
+    "a bill missing": lambda w: w.run(billed=w.billed[1:], tick=False),
+    "another balance": lambda w: w.run(balance=w.nano + USD, tick=False),
+    "a newly ended request": lambda w: (w.run(recon=False, tick=False), w.terminal(str(uuid.uuid4()), code=200)),
+}
+
+
+@pytest.mark.parametrize("what", NEWER)
+def test_a_newer_unfinished_run_that_disagrees_blocks_the_older_proof(spent, what):     # review round 1, H2
+    w = spent
+    deposit(w)
+    shown = w.show("r1", 2)
+    assert shown[2]["values"].get("funding")
+    NEWER[what](w)
+    with pytest.raises(LedgerRefused):
+        w.press(shown)
+    assert w.rows("funding:") == {} and w.acct()["exposureNano"] == "0"
+
+
+@pytest.mark.parametrize("seconds,good", [(60, True), (150, True), (151, False), (360, False)])
+def test_the_steady_readings_must_be_close_together(spent, seconds, good):              # review round 1, H2
+    w = spent
+    w.nano += 25 * USD
+    for _ in range(max(2, 420 // seconds + 1)):
+        w.clock.step(seconds=seconds - 60)
+        w.run()
+    assert (shown_funding(w) is not None) is good
+
+
 def test_reordered_or_repeated_rows_change_nothing(spent):
     w = spent
     deposit(w)
@@ -397,14 +443,139 @@ def test_a_bill_that_arrives_after_the_reading_restarts_the_wait_and_is_not_coun
     w.run(minutes=2)
     assert shown_funding(w, "z1") is None
     w.run(minutes=4)
-    assert shown_funding(w, "z2")["creditNano"] == str(25 * USD)        # exactly the deposit: the bill is explained
+    f = shown_funding(w, "z2")                                          # that bill may not be in the balance yet: left out
+    assert (f["creditNano"], f["carryNano"]) == (str(24_750_000_000), str(250_000_000 - 250_000_000))
+    a_day_later(w)
+    assert shown_funding(w, "z3")["creditNano"] == str(24_750_000_000)  # the balance rose by no more than this
 
 
-def test_a_bill_not_yet_taken_from_the_balance_cannot_pass_as_new_money(spent):
-    w = spent
-    w.run(minutes=6, balance=w.nano + 750_000_000)                      # Fal's balance lags its own bill
+@pytest.mark.parametrize("lag", [0.75, 1, 2, 5.25, 8.25])
+@pytest.mark.parametrize("seen_before", [False, True])
+def test_a_balance_that_lags_its_bills_is_never_new_money(lag, seen_before):
+    """Review round 1, H1. Bills are on record, Fal's balance does not show them for a long while, no deposit."""
+    w = Money()
+    if not seen_before:                                                 # the balance never showed those bills at all
+        w.hidden = int(lag * USD)
+    w.film("f1", 8)
+    w.film("f2", 3)
+    if seen_before:                                                     # it did once, then an older balance came back
+        w.hidden = int(lag * USD)
+    w.run(minutes=9)
     assert shown_funding(w) is None
-    assert summary(w)["newMoney"] == "none"
+    with pytest.raises(LedgerRefused) as e:
+        w.build("r1", 2)
+    assert str(e.value) in ("funding_limit_reached", "funding_unproven")
+    assert w.rows("funding:") == {} and w.acct()["exposureNano"] == "0" and w.capacity() == 1_500_000_000
+
+
+def test_a_deposit_beside_a_lagging_balance_counts_only_what_is_certain():
+    w = Money()
+    w.hidden = 3 * USD                                                  # $3 of the $8.25 billed is not in the balance yet
+    w.film("f1", 8)
+    w.film("f2", 3)
+    w.nano += 25 * USD
+    w.run(minutes=7)
+    f = shown_funding(w, "z1")
+    assert f["balanceNano"] == str(39_750_000_000) and int(f["countedNano"]) <= w.nano == 36_750_000_000
+    w.build("r1", 2)
+    w.hidden = 0                                                        # the bills arrive in the balance
+    w.run()
+    assert w.capacity() <= w.nano - 5 * USD
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_whatever_lags_the_limit_never_passes_the_money_that_is_really_there(seed):
+    """Random deposits, films, lags of under a day and checkpoints. ``w.nano`` is the true balance."""
+    import random
+    rnd, w, plans, counted, old = random.Random(seed), Money(40), 0, 0, 0
+    for step in range(14):
+        act = rnd.choice(["film", "deposit", "lag", "settle", "day", "build"])
+        if act == "film" and w.capacity() >= 3 * USD:
+            plans += 1
+            w.film(f"f{plans}", rnd.choice([1, 2]))
+        elif act == "deposit":
+            w.nano += rnd.choice([1, 5, 25]) * USD
+        elif act == "lag":
+            w.hidden = min(rnd.choice([1, 2, 4]) * USD, 750_000_000 * (len(w.billed) - old))    # only bills of the last day
+        elif act in ("settle", "day"):
+            w.hidden = 0
+            if act == "day":
+                a_day_later(w)
+                old = len(w.billed)
+        w.run(minutes=7)
+        plans += 1
+        want = max(1, int((w.capacity() // 1_500_000_000) + 1))
+        if want <= 24:
+            q, reg, got = w.show(f"p{plans}", want)
+            f = got["values"].get("funding")
+            if f:
+                counted += 1
+                assert int(f["countedNano"]) <= w.nano, (step, act, f, w.nano)
+                assert w.ledger._capacity(w.ledger._funded(w.ledger._state(w.acct())[0], f)) <= w.nano - 2 * USD
+                w.press((q, reg, got))
+                w.ledger.cancel(w.api, approval_id=f"p{plans}")
+                for i in range(want):
+                    w.ledger.sweep(w.settle, item_key=f"item:p{plans}:{i:03d}")
+                w.run()
+                w.ledger.release_fence(w.settle)
+            else:
+                w.ledger.decline_build(w.api, approval_id=f"p{plans}")
+        assert w.capacity() <= w.nano - 2 * USD, (step, act)
+    if any(True for _ in w.rows("funding:")):
+        assert counted == len(w.rows("funding:"))
+
+
+def test_what_was_left_out_is_proven_a_day_later_and_never_twice():
+    w = Money()
+    w.film("f1", 8)
+    w.film("f2", 3)
+    deposit(w)
+    _, f = w.build("r1", 2)
+    assert (f["creditNano"], f["carryNano"], f["countedNano"]) == (str(16_750_000_000), str(8_250_000_000), str(28_500_000_000))
+    w.ledger.cancel(w.api, approval_id="r1")
+    for i in range(2):
+        w.ledger.sweep(w.settle, item_key=f"item:r1:{i:03d}")
+    w.run()
+    w.ledger.release_fence(w.settle)
+    w.run(minutes=6)
+    assert shown_funding(w, "z1", 18) is None                           # the same day: nothing more is certain
+    a_day_later(w)
+    f = shown_funding(w, "z2", 18)
+    assert (f["creditNano"], f["carryNano"], f["countedNano"]) == (str(8_250_000_000), "0", str(36_750_000_000))
+    w.build("r2", 18)
+    assert w.capacity() == 36_750_000_000 - 27 * USD - 2 * USD
+    w.ledger.cancel(w.api, approval_id="r2")
+    for i in range(18):
+        w.ledger.sweep(w.settle, item_key=f"item:r2:{i:03d}")
+    w.run()
+    w.ledger.release_fence(w.settle)
+    a_day_later(w)
+    assert shown_funding(w, "z3", 24) is None                           # all 25 counted, once
+
+
+def test_the_production_history_after_a_day():
+    """The incident's own amounts as whole shots: $18 at list, $9 billed, $20 baseline, $25 deposited."""
+    w = Money()
+    w.film("f1", 11)
+    w.film("f2", 1)
+    assert w.capacity() == 0 and w.nano == 11 * USD
+    deposit(w)
+    assert int(shown_funding(w, "z1")["countedNano"]) == 27 * USD       # the same day: $25 usable instead of $34
+    a_day_later(w)
+    assert int(shown_funding(w, "z2")["countedNano"]) == 36 * USD
+
+
+def test_an_old_bill_without_a_time_uses_its_plans_closing_time(spent):
+    w = spent
+    for (_, rk), row in w.table.rows.items():
+        if rk.startswith("ev:bill:"):
+            row.pop("committedAt", None)
+    deposit(w)
+    assert shown_funding(w, "z1")["creditNano"] == str(25 * USD)
+    for (_, rk), row in w.table.rows.items():
+        if rk.startswith("approval:f"):
+            row.pop("closedAt", None)
+    assert shown_funding(w, "z2")["creditNano"] == str(16_750_000_000)  # no time at all: never settled
 
 
 @pytest.mark.parametrize("usd", [0, 0.5, 0.999999999])
@@ -525,7 +696,7 @@ def test_a_stop_an_ended_activation_or_a_missing_quote_still_refuse(spent):
 
 # ------------------------------------------------------------------ the account summary (read account, view summary)
 def summary(w, project="p1"):
-    got = w.ledger.account_summary(w.api, project=project)
+    got = w.ledger.account_summary(w.api, project=project, viewer=OWNER_OID)
     assert wire_schema.shape_ok(CONTRACT["accountSummary"], got), got
     return got
 
@@ -576,8 +747,14 @@ def test_the_summary_and_the_approval_always_agree(spent, shots, money):
 def test_the_summary_is_for_the_api_and_the_quote_only_for_its_own_project(spent):
     w = spent
     for caller in (w.collector, w.settle, w.lane, w.adopter):
-        refused("role_denied", w.ledger.account_summary, caller, project="p1")
-    w.show("r1", 2)
+        refused("role_denied", w.ledger.account_summary, caller, project="p1", viewer=OWNER_OID)
+    for viewer in (str(uuid.uuid4()), "", None):                        # review round 1, H3: a project owner is not enough
+        refused("owner_required", w.ledger.account_summary, w.api, project="p1", viewer=viewer)
+    deposit(w)
+    q, _, got = w.show("r1", 2)
+    assert got["values"].get("funding")
+    for viewer in (str(uuid.uuid4()), None):
+        assert "funding" not in w.ledger.approve_preview(w.api, **q, viewer=viewer)["values"]
     other = summary(w, "p2")
     assert [other[k] for k in ("quoteId", "quoteMaxNano", "quoteShortNano", "quoteReason")] == [None] * 4
 
@@ -602,7 +779,7 @@ def test_the_summary_never_mixes_two_snapshots(spent):
         return real()
     w.ledger._bills = never
     with pytest.raises(LedgerConflict):                                 # it never settles: no answer, not a mixed one
-        w.ledger.account_summary(w.api, project="p1")
+        w.ledger.account_summary(w.api, project="p1", viewer=OWNER_OID)
 
 
 def test_the_summary_labels_stale_and_missing_evidence(spent):
@@ -629,7 +806,7 @@ def test_reads_write_nothing(spent):
         summary(w)
     q = dict(approval_id="r9", lane="long-video", project="p1", cutoff=w.cutoff(), shots=w.shots(2, prefix="r9"),
              quote_digest=H("q"), endpoint=ENDPOINT, quote_expires_at=w.quote_expiry())
-    assert w.ledger.approve_preview(w.api, **q)["values"]["funding"]
+    assert w.ledger.approve_preview(w.api, **q, viewer=OWNER_OID)["values"]["funding"]
     assert json.dumps([[k, dict(v)] for k, v in sorted(w.table.rows.items())], default=str) == before
     assert dict(w.table.versions) == versions
 

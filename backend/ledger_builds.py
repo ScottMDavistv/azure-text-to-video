@@ -124,9 +124,9 @@ def _shot_word(s):
             "sending": "sending"}.get(s["attempt"], "waiting")
 
 
-def builds(client, project_id, now, env):
+def builds(client, project_id, now, env, viewer=None):
     """The project's plans, newest first, plus whether a new build can start now. The caller has proved
-    the project owner."""
+    the project owner. ``viewer``: the verified signed-in person; see ``account``."""
     doc = _read(client, "builds", {"project": project_id}) or {"builds": [], "opened": [], "unconfirmed": False}
     out = []
     for b in doc["builds"]:
@@ -139,9 +139,10 @@ def builds(client, project_id, now, env):
                     "reason": None, "approved_at": None, "closed_at": None, "opened_at": b["openedAt"],
                     "max_charge_nano": None})
     out.sort(key=lambda b: b["approved_at"] or b["opened_at"] or "", reverse=True)
+    money, ready = account(client, project_id, viewer), readiness(client, now, unconfirmed=doc["unconfirmed"])
     return {"project_id": project_id, "as_of": now.isoformat(),
-            "readiness": readiness(client, now, unconfirmed=doc["unconfirmed"]), "builds": out[:50],
-            "account": account(client, project_id)}
+            "readiness": {**ready, "available_nano": ready["available_nano"] if money else None}, "builds": out[:50],
+            "account": money}
 
 
 def readiness(client, now, *, unconfirmed=False):
@@ -172,10 +173,13 @@ def readiness(client, now, *, unconfirmed=False):
     return {"state": state, "reasons": blocked + waiting, "available_nano": a["capacityNano"]}
 
 
-def account(client, project_id):
+def account(client, project_id, viewer):
     """The ledger's own summary of the money and state behind the next Build, for display (snake_case, nothing
-    recalculated here). None if it cannot be read now; it never blocks anything by itself."""
-    got = client.read("account", {"view": "summary", "project": project_id})
+    recalculated here). None if it cannot be read now, or if the signed-in ``viewer`` is not an owner of the
+    ledger: the figures are the whole Fal team's, not one project's. It never blocks anything by itself."""
+    if not viewer:
+        return None
+    got = client.read("account", {"view": "summary", "project": project_id, "viewer": viewer})
     if got.kind != COMMITTED:
         return None
     return {re.sub("([A-Z])", lambda m: "_" + m.group(1).lower(), k): v for k, v in got.result.items()}

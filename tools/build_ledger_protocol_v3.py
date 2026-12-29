@@ -155,7 +155,7 @@ out["readTypes"] = {
                "teamCreatedAt": "iso?", "baselineAt": "iso?"},
     **R53_READ_TYPES,
 }
-# rev 9: read ``account`` with {"view": "summary", "project": <id>}; Api only. Without a body it is unchanged.
+# rev 9: read ``account`` with {"view": "summary", "project": <id>, "viewer": <person>}; Api only. Without a body it is unchanged.
 out["accountSummary"] = {
     "asOf": "iso", "evidence": "enum:fresh|stale|unavailable", "balanceNano": "str?", "observedAt": "iso?",
     "baselineNano": "str", "checkpointNano": "str?", "checkpointAt": "iso?", "lowestNano": "str",

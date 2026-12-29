@@ -263,7 +263,7 @@ test('a plan that does not fit says by how much, and fits by itself once the led
       shotCount: 1, shotSeconds: 10, newMoneyCents: account.new_money === 'proven' ? 2500 : null } } } })
   await p.quote(); p.render(); await settle()
   assert.match(p.shown(), /Fal balance\$36\.00/)
-  assert.match(p.shown(), /not confirmed yet.*short by \$1\.00/)
+  assert.match(p.shown(), /not enough of it is confirmed yet.*short by \$1\.00/)
   assert.match(p.shown(), /\$25\.00 of new Fal money was seen/)
   assert.equal(p.button('Build Video').props.disabled, true)
   account = { ...ACCOUNT, as_of: '2026-12-28T07:06:00+00:00', new_money: 'proven', capacity_nano: '34000000000' }
@@ -278,7 +278,7 @@ test('a plan that does not fit says by how much, and fits by itself once the led
 })
 
 test('stale and unreadable spending details are said plainly', async () => {
-  for (const [account, words] of [[{ ...ACCOUNT, evidence: 'stale' }, /Out of date/], [null, /cannot be read right now/],
+  for (const [account, words] of [[{ ...ACCOUNT, evidence: 'stale' }, /Out of date/], [null, /not available right now/],
     [{ ...ACCOUNT, evidence: 'unavailable', balance_nano: null, observed_at: null }, /has not been read yet/]]) {
     const p = page({ ledger: { list: async () => b.readBuildList({ ...READY, account }, PROJECT), status: async () => unconfirmed() } })
     p.render(); await settle()

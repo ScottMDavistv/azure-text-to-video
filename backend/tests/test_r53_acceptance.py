@@ -421,17 +421,34 @@ def test_f_the_two_dollar_refusal_and_the_deposit_that_now_counts(make):
     q = s.quote(shots=4)
     hold = s.preview(q).json()
     a = listed(s)["account"]
-    assert (a["new_money"], a["quote_reason"], a["quote_short_nano"], a["capacity_nano"]) == ("proven", None, "0", "28500000000")
-    assert hold["values"]["funding"]["creditNano"] == "25000000000"
+    assert (a["new_money"], a["quote_reason"], a["quote_short_nano"], a["capacity_nano"]) == ("proven", None, "0", "26000000000")
+    assert hold["values"]["funding"]["creditNano"] == "22500000000"      # $2.50 billed today may not be in the balance yet
     assert s.build(q, hold).json()["state"] == "approved" and s.money() == (money[0], 2 * 10**9)
     a = listed(s)["account"]
     assert (a["checkpoint_nano"], a["posted_since_nano"], a["held_nano"], a["plan_open"]) == (
-        "30500000000", "0", "2000000000", True)
+        "28000000000", "0", "2000000000", True)
     until(s, q["quote_id"], ("ready",), 120)
     b = settled(s, q["quote_id"])
     a = listed(s)["account"]
     assert b["charged_nano"] == "1000000000" and a["posted_since_nano"] == "2000000000"
-    assert (a["baseline_nano"], a["new_money"], a["capacity_nano"]) == ("8000000000", "none", "26500000000")   # never counted twice
+    assert (a["baseline_nano"], a["new_money"], a["capacity_nano"]) == ("8000000000", "waiting", "24000000000")   # the rest is left for a day later
+
+
+def test_f_the_account_is_shown_only_to_an_owner_of_the_ledger(make):
+    """Review round 1, H3: someone else who owns this very project sees the project's videos and no team money."""
+    s = make()
+    quote_id, _ = start(s)
+    until(s, quote_id, ("ready",), 60)
+    assert listed(s)["account"]["quote_id"] is None and listed(s)["readiness"]["available_nano"] is not None
+    s.people[syn.OWNER] = "00000000-0000-0000-0000-000000000099"
+    doc = listed(s)
+    assert doc["account"] is None and doc["readiness"]["available_nano"] is None and doc["builds"][0]["quote_id"] == quote_id
+    s.balance_nano += 100 * 10**9
+    s.minutes(7)
+    hold = s.preview(s.quote(shots=24)).json()
+    assert "funding" not in hold["values"] and str(s.balance_nano) not in json.dumps(hold)
+    s.people[syn.OWNER] = None                                           # a token that names nobody at Microsoft
+    assert listed(s)["account"] is None
 
 
 def test_f_an_unreadable_summary_is_said_and_hides_nothing_else(make, monkeypatch):

@@ -324,7 +324,7 @@ def test_other_people_reach_nothing(pub):
 
 def test_the_status_routes_answer_the_owner_and_are_off_outside_r184(r, monkeypatch):          # noqa: F811
     seen = []
-    monkeypatch.setattr(lb, "builds", lambda c, p, now, env: seen.append(p) or {"project_id": p, "builds": []})
+    monkeypatch.setattr(lb, "builds", lambda c, p, now, env, viewer=None: seen.append(p) or {"project_id": p, "builds": []})
     monkeypatch.setattr(lb, "build_status", lambda c, q, now, env: {"quote_id": q.quote_id})
     url = f"/projects/{PROJECT}/long-video"
     got = r.client.get(url + "/builds", headers=OWNER_H)

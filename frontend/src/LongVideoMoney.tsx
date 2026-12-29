@@ -5,7 +5,7 @@ import { LIMITED_BY, type AccountSummary } from './longVideoBuild.mjs'
 const usd = (amount: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
 const at = (value: string | null) => value ? new Date(value).toLocaleTimeString() : 'never'
 export function LongVideoMoney({ account, lastRead }: { account: AccountSummary | null; lastRead: number | null }) {
-  if (!account) return lastRead === null ? null : <p role="status">Spending details cannot be read right now. They refresh by themselves.</p>
+  if (!account) return lastRead === null ? null : <p role="status">Spending details are not available right now. They refresh by themselves.</p>
   const rows: [string, string][] = [
     ['Fal balance', account.balanceCents === null ? 'Unavailable' : usd(account.balanceCents)],
     ['Can be used for a new video', usd(account.capacityCents)],
@@ -34,7 +34,7 @@ export function LongVideoMoney({ account, lastRead }: { account: AccountSummary 
     <dl className="long-video-money">{rows.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>
     {account.newMoney !== 'none' && <p role="status">{account.newMoney === 'proven'
       ? `${usd(account.newMoneyCents)} of new Fal money is confirmed. The next video that needs it counts it.`
-      : `${usd(account.newMoneyCents)} of new Fal money was seen. It is confirmed once the balance stays the same for five minutes and no video is open.`}</p>}
+      : `${usd(account.newMoneyCents)} of new Fal money was seen. It is confirmed once the balance stays the same for five minutes and no video is open. An amount equal to the charges of the last 24 hours follows a day later.`}</p>}
     <details><summary>Spending details</summary>
       <dl>{more.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl></details>
     <p className="muted">Balance read {at(account.observedAt)}. Updated {at(account.asOf)}. It updates by itself.</p>

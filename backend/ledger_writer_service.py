@@ -694,11 +694,12 @@ def create_app(ledger: Ledger, cfg: WriterConfig, jwks_client):
             if kind == "account":
                 if not body:                             # unchanged: running jobs check this exact shape
                     return reply(200, {"result": _capacity_view(ledger)})
-                if set(body) != {"view", "project"} or body["view"] != "summary" or not _str(body["project"]):
+                if set(body) != {"view", "project", "viewer"} or body["view"] != "summary" \
+                        or not _str(body["project"]) or not _str(body["viewer"]):
                     raise BadRequest("read")
                 if caller.role != ROLE_API:
                     raise PermissionDenied("role")
-                return reply(200, {"result": ledger.account_summary(caller, project=body["project"])})
+                return reply(200, {"result": ledger.account_summary(caller, project=body["project"], viewer=body["viewer"])})
             if kind in V3_READS:
                 return reply(200, {"result": V3_READS[kind](ledger, caller, body)})
             allowed = {"key", "execution_id"} if (kind == "attempt" and dispatch) else {"key"}
@@ -826,12 +827,12 @@ def _exact(body, keys):
 
 def _approve_preview(ledger, caller, body):
     allowed = {"approval_id", "lane", "project", "cutoff", "shots", "fresh_render", "quote_digest", "endpoint",
-               "quote_expires_at"}
+               "quote_expires_at", "viewer"}
     required = {"approval_id", "lane", "project", "cutoff", "shots"}
     if type(body) is not dict or not required <= set(body) <= allowed:
         raise BadRequest("read")
     checks = {"approval_id": S, "lane": _lane, "project": S, "cutoff": S, "shots": _shots, "fresh_render": _fresh,
-              "quote_digest": _sha, "endpoint": S, "quote_expires_at": S}
+              "quote_digest": _sha, "endpoint": S, "quote_expires_at": S, "viewer": S}
     if not all(checks[k](v) for k, v in body.items()):
         raise BadRequest("read")
     return ledger.approve_preview(caller, **body)

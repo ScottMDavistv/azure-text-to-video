@@ -30,7 +30,7 @@ PURPOSE = {
     "settle_never_arrived": "Settle. 5.3, owner decision D1: closes a lost send that complete provider records, at least 24 hours past it, prove was never received. Releases its hold; never re-sends. Late evidence posts the maximum and sets both Stops.",
 }
 READ_PURPOSE = {
-    "approve_preview": "Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing. Rev 9: when the plan fits only with new Fal money and the records prove that money, `values.funding` names the exact funding checkpoint; `approve` proves it again and commits it with the hold.",
+    "approve_preview": "Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing. Rev 9: when the plan fits only with new Fal money and the records prove that money, `values.funding` names the exact funding checkpoint; `approve` proves it again and commits it with the hold. It is there only when `viewer`, the signed-in person the Api verified, is an owner of the ledger.",
     "owner_preview": "Api. For one owner setup command and its own arguments (without operation_id): exactly what the command will ask the owner to confirm, built by the same code the command uses. Commits nothing.",
     "bind": "The writer's bind receipt for an item: request ID and Fal's canonical status/response URLs.",
     "archive": "The archive receipt for an item.",
@@ -65,7 +65,7 @@ for kind in sorted(READ_PURPOSE):
               f"- Fields: `{json.dumps(d['readTypes'].get(kind, r.get('fields')))}`.",
               f"- Nullable: {'yes' if kind in d['nullableReads'] else 'no'}.", ""]
 lines += ["### read `account`, view `summary`", "",
-          "Api only (rev 9). Body `{\"view\": \"summary\", \"project\": <id>}`; an empty body still returns the earlier "
+          "Api only (rev 9). Body `{\"view\": \"summary\", \"project\": <id>, \"viewer\": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier "
           "exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity and "
           "funding proof functions as `approve`. Writes nothing. `postedNano` is what the ledger booked (finished "
           "shots at their full maximum); `billedNano` is what Fal's matched bills say. `capacityNano` can be negative. "

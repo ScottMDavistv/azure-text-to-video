@@ -549,7 +549,7 @@ The current activation, or null.
 
 ### read `approve_preview`
 
-Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing. Rev 9: when the plan fits only with new Fal money and the records prove that money, `values.funding` names the exact funding checkpoint; `approve` proves it again and commits it with the hold.
+Api. Exactly what `approve` will ask the owner to confirm: objects, values and the confirm hash. Commits nothing. Rev 9: when the plan fits only with new Fal money and the records prove that money, `values.funding` names the exact funding checkpoint; `approve` proves it again and commits it with the hold. It is there only when `viewer`, the signed-in person the Api verified, is an owner of the ledger.
 
 - Roles: Ledger.Api.
 - Fields: `{"confirm": "sha256", "objects": "list[str]", "values": "object"}`.
@@ -661,6 +661,6 @@ Api. For one owner setup command and its own arguments (without operation_id): e
 
 ### read `account`, view `summary`
 
-Api only (rev 9). Body `{"view": "summary", "project": <id>}`; an empty body still returns the earlier exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity and funding proof functions as `approve`. Writes nothing. `postedNano` is what the ledger booked (finished shots at their full maximum); `billedNano` is what Fal's matched bills say. `capacityNano` can be negative. `quote*` describe the registered quote of that project only.
+Api only (rev 9). Body `{"view": "summary", "project": <id>, "viewer": <the verified signed-in person>}`, refused (`owner_required`) unless the viewer is an owner of the ledger; an empty body still returns the earlier exact shape. One account snapshot (checked again by ETag before it is returned) and the same capacity and funding proof functions as `approve`. Writes nothing. `postedNano` is what the ledger booked (finished shots at their full maximum); `billedNano` is what Fal's matched bills say. `capacityNano` can be negative. `quote*` describe the registered quote of that project only.
 
 - Fields: `{"admissionStopped": "bool", "asOf": "iso", "balanceNano": "str?", "baselineNano": "str", "baselineSet": "bool", "billedNano": "str?", "capacityNano": "str", "checkpointAt": "iso?", "checkpointNano": "str?", "collectorEpoch": "int", "collectorGeneration": "int", "dispatchStopped": "bool", "evidence": "enum:fresh|stale|unavailable", "heldNano": "str", "limitedBy": "enum:funding|balance", "lowestNano": "str", "newMoney": "enum:none|waiting|proven", "newMoneyNano": "str", "observedAt": "iso?", "openBillAnomalies": "int", "openConflicts": "int", "planOpen": "bool", "postedNano": "str", "postedSinceNano": "str", "quoteId": "str?", "quoteMaxNano": "str?", "quoteReason": "enum:insufficient_capacity|funding_unproven|funding_limit_reached?", "quoteShortNano": "str?", "ready": "bool", "reserveNano": "str", "unmatchedNano": "str"}`.

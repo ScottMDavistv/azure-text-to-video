@@ -209,13 +209,14 @@ class SyntheticStudio:
         store = api_world.World(self.root, p)
         self.container = store.container
         self.owners, self.quotes = _split_tables(store.jobs)
+        self.people = {OWNER: ws.OWNER_OID, OTHER: str(UUID(int=0x77))}      # who they are at Microsoft
         self.bearers = {OWNER_H["Authorization"]: OWNER, OTHER_H["Authorization"]: OTHER}
 
         def actor(_table, authorization):
             who = self.bearers.get(authorization)
             if who is None:
                 raise HTTPException(401)
-            return Actor(who, True)
+            return Actor(who, True, entra_tenant_id=ws.TENANT, entra_object_id=self.people.get(who))
         p.setattr(routes, "verified_actor", actor)
         p.setattr(routes, "JOBS_TABLE", JOBS)
         p.setattr(routes, "_reservation_table",

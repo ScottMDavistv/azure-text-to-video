@@ -66,7 +66,7 @@ def main():
             expect(money).to_contain_text("of new Fal money was seen", timeout=20000)
             expect(build).to_be_disabled()
             base.picture(page, "2-deposit-seen")
-            expect(approval).to_contain_text("also counts $25.00 of new Fal money", timeout=90000)     # by itself
+            expect(approval).to_contain_text("also counts $23.50 of new Fal money", timeout=90000)     # by itself
             expect(build).to_be_enabled(timeout=30000)
             fits(page)
             base.picture(page, "3-deposit-counted")
@@ -79,7 +79,7 @@ def main():
             expect(page.get_by_label("Selected build")).to_contain_text("Costs are final. Nothing is held.", timeout=120000)
             assert len(page.approvals) == 1 and page.problems == [], (page.approvals, page.problems)
             browser.close()
-        print("ok: refused by $1.00 with the reason, $25.00 deposit seen, confirmed and counted by itself, one click built")
+        print("ok: refused by $1.00 with the reason, $25.00 deposit seen, its certain $23.50 confirmed and counted by itself, one click built")
     finally:
         demo.terminate()
         demo.wait(10)
