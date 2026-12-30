@@ -274,6 +274,7 @@ Types:
 - The claim is checked **first**, before the epoch, with the same rule as `collector_start`: it must be the active claim. A publish never changes the claim.
 - A **committed fault receipt** (200 with non-empty `faults`) is different from a **refused request** (422). A fault receipt commits the latched stops and the audit, but no rows. A refusal (`claim_superseded`, `epoch_stale`, `evidence_batch_size`, `evidence_invalid`) commits nothing at all.
 - result: `{recorded, faults}`. If `faults` is non-empty, **the whole batch was rejected**: `recorded` is 0 and no row in the batch was published, not only the listed ones. In the same transaction, admission and dispatch latch (a safety event). The collector must not advance its generation or cursor past that batch. It reports the fault, and the batch stays unpublished until the owner resolves it.
+- text length (rev 11, 5.4.1): a text field holds at most `limits.maxEvidenceStr` characters, except the fields named in `limits.maxEvidenceStrByField`: `recon.requestIds` and `recon.billedIds` (32,000: 800 request IDs) and `obs.prices` (16,000). A row over its bound refuses the whole batch with `evidence_invalid`. Only the writer checks this; the rows and the client are unchanged.
 - refusals: `claim_superseded`, `invalid_request`, `epoch_stale`, `evidence_batch_size`, `evidence_invalid`.
 - unknown outcome: retry the same batch (evidence keys are create-only, and an exact replay is skipped). Before each retry, prove again that the run still owns its claim. Never skip a generation.
 

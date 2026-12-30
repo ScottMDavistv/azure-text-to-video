@@ -118,6 +118,12 @@ EVIDENCE_SCHEMA = {
 MAX_EVIDENCE_ROWS = 20
 MAX_BILL_NANO = 1000 * NANO_PER_USD   # a single request's billing row above this is untrusted
 MAX_EVIDENCE_STR = 4096
+# 5.4.1: three fields grow with use and have their own room; every other field keeps the bound above. A collector
+# run travels in one batch, so one text over its bound refused the run's balance, bills and tick as well.
+# Request IDs: 40 characters each, 800 of them (before: 102). Prices: about 170 a shape, some 90 shapes (before: 23);
+# the account row keeps each price with more fields, so this bound is lower. Azure Tables holds 32,768 characters in
+# one text. This is room, not a cure: the collector still reads every ID since the baseline on every run.
+MAX_EVIDENCE_STR_BY_FIELD = {"recon": {"requestIds": 32_000, "billedIds": 32_000}, "obs": {"prices": 16_000}}
 MAX_INT32 = 2**31 - 1
 UNTRUSTED = "untrusted"
 
@@ -947,7 +953,7 @@ class Ledger:
                     t is not object and type(r[f]) is not t for f, t in schema.items()):
                 raise LedgerRefused("evidence_invalid")   # step-1i M3: exact field set and types
             oversize = [f for f, t in schema.items()
-                         if (type(r[f]) is str and len(r[f]) > MAX_EVIDENCE_STR)
+                         if (type(r[f]) is str and len(r[f]) > MAX_EVIDENCE_STR_BY_FIELD.get(kind, {}).get(f, MAX_EVIDENCE_STR))
                          or (type(r[f]) is int and t is int and not 0 <= r[f] <= MAX_INT32)]
             if oversize and kind != "bill":
                 raise LedgerRefused("evidence_invalid")   # step-1j M3: storable bounds

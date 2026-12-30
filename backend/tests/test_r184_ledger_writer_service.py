@@ -1119,6 +1119,7 @@ def test_contract_fixture_matches_the_code():
         (svc.MAX_BODY, svc.MAX_STR, svc.MAX_NANO, svc.MAX_AMOUNTS)
     assert (lim["maxShots"], lim["maxEvidenceRows"], lim["maxEvidenceStr"], lim["authTtlSeconds"]) == \
         (L.MAX_SHOTS, L.MAX_EVIDENCE_ROWS, L.MAX_EVIDENCE_STR, L.AUTH_TTL_SECONDS)
+    assert lim["maxEvidenceStrByField"] == L.MAX_EVIDENCE_STR_BY_FIELD
     assert (lim["stopSlots"], lim["controlSlots"], lim["generalSlots"], lim["latchAttemptsTotal"],
             lim["keyLockWaitSeconds"]) == (svc.STOP_SLOTS, svc.CONTROL_SLOTS, svc.GENERAL_SLOTS,
                                            svc.LATCH_CONFLICT_RETRIES, svc.KEY_LOCK_WAIT_SECONDS)

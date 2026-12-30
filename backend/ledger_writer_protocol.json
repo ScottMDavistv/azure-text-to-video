@@ -687,7 +687,7 @@
   }
  },
  "confirmHash": "sha256(json.dumps({'a': account, 'c': command, 'e': environment, 'o': sorted(objects), 'v': values}, sort_keys=True, separators=(',', ':')))",
- "contractRevision": "v3-rev10-2026-12-29",
+ "contractRevision": "v3-rev11-2026-12-30",
  "evidenceSchema": {
   "bill": {
    "accountFp": "str",
@@ -802,6 +802,15 @@
   "maxBodyBytes": 262144,
   "maxEvidenceRows": 20,
   "maxEvidenceStr": 4096,
+  "maxEvidenceStrByField": {
+   "obs": {
+    "prices": 16000
+   },
+   "recon": {
+    "billedIds": 32000,
+    "requestIds": 32000
+   }
+  },
   "maxNano": 9223372036854775807,
   "maxShots": 40,
   "maxStr": 200,
