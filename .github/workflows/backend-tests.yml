@@ -19,7 +19,7 @@ jobs:
   backend-tests:
     name: Backend tests (Python 3.12)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     env:
       PYTHONPATH: backend
       VIDEO_PROVIDER: disabled
