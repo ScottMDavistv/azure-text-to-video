@@ -27,7 +27,7 @@ _ONE_LOGO = threading.Lock()
 MAX_BODY = 16 * 1024
 MAX_SCRIPT_BODY = 768 * 1024
 _STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
-           "version_id_used": 409, "another_being_made": 409, "services_stopped": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
+           "version_id_used": 409, "another_being_made": 409, "services_stopped": 409, "stop_not_finished": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
 
 
 def _versions_table():
@@ -50,9 +50,10 @@ def _queue():
     return QueueClient.from_queue_url(env["STUDIO_FINISHING_QUEUE"], credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env), retry_total=1)
 
 
-def _on():
+def _on(project_id):
+    """The limits, only for the one project that may have versions."""
     env = os.environ
-    if not lv._r184_mode() or not fv.QUEUE.fullmatch(env.get("STUDIO_FINISHING_QUEUE", "")) or not fv.CONTAINER.fullmatch(env.get("STUDIO_VERSIONS_CONTAINER", "")) \
+    if env.get("STUDIO_FINISHING_PROJECT") != str(project_id) or not lv._r184_mode() or not fv.QUEUE.fullmatch(env.get("STUDIO_FINISHING_QUEUE", "")) or not fv.CONTAINER.fullmatch(env.get("STUDIO_VERSIONS_CONTAINER", "")) \
             or not env.get("STUDIO_REFERENCE_CONTAINER"):
         raise _problem(404, "versions_off")
     try:
@@ -114,7 +115,7 @@ def _document(raw, keys):
 @router.post("/{project_id}/film-logos", status_code=201)
 async def upload_logo(project_id: UUID, request: Request):
     """The file as the request body. Answers with what is kept: a new PNG's SHA-256 and size."""
-    limits = _on()
+    limits = _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     await _run(lambda: lv._setup_owner(pid, authorization))             # before the file is read
@@ -133,7 +134,7 @@ async def upload_logo(project_id: UUID, request: Request):
 @router.post("/{project_id}/film-logos/{logo}/treated", status_code=201)
 async def treat_logo(project_id: UUID, logo: str, request: Request):
     """The stored logo without its plain background, or in white: kept as another logo, the first one unchanged."""
-    limits = _on()
+    limits = _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), {"remove_background", "white"})
@@ -156,7 +157,7 @@ async def treat_logo(project_id: UUID, logo: str, request: Request):
 @router.post("/{project_id}/film-scripts/parsed")
 async def parse_script(project_id: UUID, request: Request):
     """Pasted text or a .txt file as lines and shots. Keeps nothing and costs nothing."""
-    _on()
+    _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     doc = _document(await _bytes(request, MAX_SCRIPT_BODY, "script_too_long"), {"script"})
@@ -170,7 +171,7 @@ async def parse_script(project_id: UUID, request: Request):
 @router.post("/{project_id}/film-scripts", status_code=201)
 async def keep_script(project_id: UUID, request: Request):
     """The text the owner approved, in every language it will be spoken in: kept once under its own SHA-256."""
-    limits = _on()
+    limits = _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     doc = _document(await _bytes(request, MAX_SCRIPT_BODY, "script_too_long"), {"source", "lines"})
@@ -310,7 +311,7 @@ _ASK = {"kind", "quote_id", "logo", "voice", "words"}
 @router.post("/{project_id}/film-versions/preview")
 async def preview_version(project_id: UUID, request: Request):
     """What the owner will confirm: the settings' digest and the most this can cost. Writes nothing."""
-    limits = _on()
+    limits = _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK)
@@ -320,7 +321,7 @@ async def preview_version(project_id: UUID, request: Request):
         _, base, settings, digest = _plan(pid, authorization, doc)
         limits.current(store.clock())
         return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
-                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(limits),
+                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits),
                 "approve_before": (store.clock() + fv.INTENT_FOR).isoformat()}
     return JSONResponse(await _run(look), headers=_NO_STORE)
 
@@ -339,7 +340,7 @@ def _before(doc, now):
 @router.post("/{project_id}/film-versions", status_code=202)
 async def approve_version(project_id: UUID, request: Request):
     """The owner's approval of exactly the previewed settings and maximum. Safe to repeat with the same ID."""
-    limits = _on()
+    limits = _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK | {"version_id", "settings_digest", "maximum_micro", "approve_before"})
@@ -364,7 +365,7 @@ async def describe_film(project_id: UUID, request: Request):
     """A name and one sentence for one finished video, from its own prompts. The owner decided once that Studio writes
     these; each counts against the small daily limit. One a video: asking again gives the one there is, and after a
     failure at most one new try a day, three in all. The row that says so belongs to the video, not to any list."""
-    limits = _on()
+    limits = _on(project_id)
     _writes()
     pid, authorization = str(project_id), _authorization(request)
     doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), {"quote_id"})
@@ -395,7 +396,7 @@ async def describe_film(project_id: UUID, request: Request):
             text = film_words.unpack(data, name)
             words = film_words.checked({"task": "describe", "script": name}, text)
             settings = {"words": words, "units": film_words.units(words, text), "services": limits.services}
-            money = store.money(limits)                        # a full day's limit does not use up a try
+            money = store.money(pid, limits)                        # a full day's limit does not use up a try
             if money["preview_spent_micro"] + money["preview_reserved_micro"] + limits.maximum("words", settings) > limits.previews:
                 raise fv.VersionRefused("preview_limit_reached")
             _keep_text(pid, data, name, limits)
@@ -412,91 +413,127 @@ def _send(store, v, limits):
     """First the message, then the approval: an approved version always has its message."""
     if v["state"] != fv.INTENT:
         return v
-    try:
-        with _queue() as queue:
-            queue.send_message(v["id"], time_to_live=-1)
-    except AzureError:
-        raise fv.VersionUncertain("versions_unavailable") from None
-    return store.approve(v["id"], limits)
+    before = store.state(v["project"])
+    fv._need(not before["stoppedAt"], "services_stopped")
+    _messages([v["id"]])
+    return store.approve(v["id"], limits, stops=before["stops"])
 
 
-def _services(store, project, owner, limits):
-    """What the owner sees next to Stop and Start. Counts are for the whole installation, details only for this project."""
-    held, waiting = store.open_work()
+_NOT_INSTALLED = {"installed": False}
+
+
+def _services_project(project_id):
+    """Stop and the report work whatever else is wrong with the settings. None ("not installed") only when no part of the
+    installation is there, or when it belongs to another project."""
+    env, pid = os.environ, str(project_id)
+    named = env.get("STUDIO_FINISHING_PROJECT", "")
+    if not lv._r184_mode() or not (named or env.get("STUDIO_FINISHING_QUEUE") or env.get("STUDIO_VERSIONS_CONTAINER")) or (fv._uuid(named) and named != pid):
+        return None
+    return pid
+
+
+def _services(store, project, owner):
+    """What the owner sees next to Stop and Start. An unknown count is said as unknown, never as empty."""
+    held, waiting = store.open_work(project)
     now, mine = store.clock(), store.listed(project, owner)
     failed = [v for v in mine if v["state"] == fv.FAILED and v["endedAt"] and now - datetime.fromisoformat(v["endedAt"]) < timedelta(days=1)]
     try:
         with _queue() as queue:
             messages = queue.get_queue_properties().approximate_message_count
-    except AzureError:                                              # said as unknown, never as empty
+    except Exception:                                               # unavailable, or a setting that is not valid
         messages = None
-    b = store.switch_state()
-    return {"stopped": b["stoppedAt"] is not None, "stopped_at": b["stoppedAt"], "running": len(held), "waiting": len(waiting),
+    try:
+        money = store.money(project, _on(project))
+    except HTTPException:                                           # nothing new can be approved then; Stop does not need them
+        money = None
+    b = store.state(project)
+    return {"stopped": b["stoppedAt"] is not None, "stopped_at": b["stoppedAt"], "emptied": b["emptied"], "running": len(held), "waiting": len(waiting),
             "running_until": max((d["leaseEndsAt"] for d in held), default=None), "runs_today": b["runs"], "messages": messages,
             "failed": [{"version_id": v["id"], "kind": v["kind"], "reason": v["reason"], "ended_at": v["endedAt"]} for v in failed[:10]],
-            "money": store.money(limits), "as_of": now.isoformat()}
+            "money": money, "as_of": now.isoformat()}
 
 
 @router.get("/{project_id}/film-services")
 async def read_services(project_id: UUID, request: Request):
-    limits = _on()
-    pid, authorization = str(project_id), _authorization(request)
+    pid, authorization = _services_project(project_id), _authorization(request)
 
     def read():
-        store = fv.Store(_versions_table())
-        return _services(store, pid, _owner_of(pid, authorization), limits)
+        owner = _owner_of(str(project_id), authorization)
+        return _services(fv.Store(_versions_table()), pid, owner) if pid else _NOT_INSTALLED
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
 @router.post("/{project_id}/film-services/stop")
 async def stop_services(project_id: UUID, request: Request):
-    return await _switch(project_id, request, "stop")
+    """First the Stop itself, then the queue is emptied so that Azure has nothing to start the job for, then that is noted.
+    Safe to press again; that finishes an emptying that failed."""
+    pid, authorization = _services_project(project_id), _authorization(request)
+
+    def stop():
+        owner = _owner_of(str(project_id), authorization)
+        if pid is None:
+            return _NOT_INSTALLED
+        store = fv.Store(_versions_table())
+        number = store.stop(pid)
+        try:
+            with _queue() as queue:
+                if store.state(pid)["stops"] == number:             # a later Stop empties it itself
+                    queue.clear_messages()
+                    store.emptied(pid, number)
+        except Exception:                                           # stopped all the same, and shown as not emptied
+            pass
+        return _services(store, pid, owner)
+    return JSONResponse(await _run(stop), headers=_NO_STORE)
 
 
 @router.post("/{project_id}/film-services/start")
 async def start_services(project_id: UUID, request: Request):
-    return await _switch(project_id, request, "start")
-
-
-async def _switch(project_id, request, what):
-    """The owner's Stop and Start of the finishing job's work, safe to repeat. Stop is written first; then the queue is
-    emptied, so Azure has nothing to start the job for. Start is written first; then every approved version gets a
-    new message. If that fails the answer is 503, and asking again sends them again; a message too many does nothing."""
-    limits = _on()
-    if what == "start":
-        _writes()
+    """First a message for every approved version, then open. If a message cannot be sent it stays stopped; safe to press
+    again, a message too many does nothing."""
+    _on(project_id)
+    _writes()
     pid, authorization = str(project_id), _authorization(request)
 
-    def switch():
+    def start():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        store.switch(stop=what == "stop")
-        with _queue() as queue:
-            if what == "stop":
-                try:
-                    queue.clear_messages()
-                except AzureError:                                  # stopped all the same: a message that is left does nothing
-                    pass
-            else:
-                for v in store.open_work()[1]:
-                    queue.send_message(v["id"], time_to_live=-1)
-        return _services(store, pid, owner, limits)
-    return JSONResponse(await _run(switch), headers=_NO_STORE)
+        b = store.state(pid)
+        if b["stoppedAt"]:
+            fv._need(b["emptied"], "stop_not_finished")
+            held, waiting = store.open_work(pid)
+            _messages([v["id"] for v in held + waiting])
+            store.start(pid, b["stops"])
+        return _services(store, pid, owner)
+    return JSONResponse(await _run(start), headers=_NO_STORE)
+
+
+def _messages(ids):
+    try:
+        if ids:
+            with _queue() as queue:
+                for i in ids:
+                    queue.send_message(i, time_to_live=-1)
+    except AzureError:
+        raise fv.VersionUncertain("versions_unavailable") from None
 
 
 @router.get("/{project_id}/film-versions")
 async def list_versions(project_id: UUID, request: Request):
-    limits = _on()
+    limits = _on(project_id)
     pid, authorization = str(project_id), _authorization(request)
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(limits), "as_of": store.clock().isoformat()}
+        try:
+            _messages(store.wake(pid))                              # approved work whose message was lost; it was paid for by its approval
+        except fv.VersionUncertain:
+            pass
+        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
 @router.get("/{project_id}/film-versions/{version_id}")
 async def read_version(project_id: UUID, version_id: UUID, request: Request):
-    _on()
+    _on(project_id)
     pid, authorization = str(project_id), _authorization(request)
 
     def read():
@@ -508,7 +545,7 @@ async def read_version(project_id: UUID, version_id: UUID, request: Request):
 @router.get("/{project_id}/film-versions/{version_id}/stills")
 async def version_stills(project_id: UUID, version_id: UUID, request: Request):
     """The still pictures of one look at the settings, inside one private answer."""
-    _on()
+    _on(project_id)
     pid, vid, authorization = str(project_id), str(version_id), _authorization(request)
 
     def read():
@@ -529,7 +566,7 @@ def _finished(project, authorization, version_id, kind):
 @router.get("/{project_id}/film-versions/{version_id}/words")
 async def version_words(project_id: UUID, version_id: UUID, request: Request):
     """What a language task suggests. The owner decides what to do with it."""
-    _on()
+    _on(project_id)
     pid, vid, authorization = str(project_id), str(version_id), _authorization(request)
 
     def read():
@@ -542,7 +579,7 @@ async def version_words(project_id: UUID, version_id: UUID, request: Request):
 @router.get("/{project_id}/film-versions/{version_id}/captions")
 async def version_captions(project_id: UUID, version_id: UUID, request: Request):
     """Every language's captions, for the player (WebVTT) and for download (SRT)."""
-    _on()
+    _on(project_id)
     pid, vid, authorization = str(project_id), str(version_id), _authorization(request)
 
     def read():
@@ -569,7 +606,7 @@ async def version_file(project_id: UUID, version_id: UUID, request: Request):
 async def _video(project_id, version_id, request, kind, name):
     from long_video_delivery import PublishedVideo, deliver
     from long_video_export_routes import _ManagedStream
-    _on()
+    _on(project_id)
     pid, vid, authorization = str(project_id), str(version_id), _authorization(request)
 
     def open_file():

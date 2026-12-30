@@ -161,9 +161,9 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
 
 
-def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, services=None):
+def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, services=None, check=lambda: None):
     """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
-    version; asked right before every file is stored."""
+    version; asked right before every file is stored. ``check``: raises after a Stop; asked right before every paid call."""
     at = fv.prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"              # each run its own place
 
     def keep(path, kind):
@@ -182,7 +182,7 @@ def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, servi
         raise voice.VoiceRefused("script_changed")
     if units and services is None:
         raise TryAgain("services_off")
-    called = services(fs.Meter(ends=deadline, **units)) if units else None
+    called = services(fs.Meter(ends=deadline, before=check, **units)) if units else None
     room = fv.output_room(version["kind"], base, wanted)
     with tempfile.TemporaryDirectory(prefix="film-version-") as work:
         root = Path(work)
@@ -231,23 +231,6 @@ def _stored_bytes(outputs, version):
         raise TryAgain("storage_unavailable") from None
 
 
-class _Until:
-    """The services of one run. The owner's Stop is looked at before every paid call."""
-
-    def __init__(self, services, check):
-        self._services, self._check = services, check
-
-    def __getattr__(self, name):
-        found = getattr(self._services, name)
-        if not callable(found):
-            return found
-
-        def call(*args, **kwargs):
-            self._check()
-            return found(*args, **kwargs)
-        return call
-
-
 def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic):
     """(what to do with the message: "delete" or seconds to wait, report)."""
     began = clock()                                                # before the claim: the lease can only end later than this says
@@ -266,7 +249,7 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
             return 300, {"state": "approved", "reason": str(again)}
     else:
         def check():
-            if store.stopped():
+            if store.stopped_for(version):
                 raise TryAgain("services_stopped")
 
         def mine():
@@ -276,7 +259,7 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
             try:
                 check()
                 receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=began + fv.RUN_SECONDS - 60,
-                                      mine=mine, services=services and (lambda meter: _Until(services(meter), check)))
+                                      mine=mine, services=services, check=check)
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
                 lines = getattr(refused, "where", {}).get("lines")
@@ -328,7 +311,10 @@ def validate_settings(env):
         raise ValueError("films, uploads and versions need their own containers")
     if any(env.get(n) for n in ("STUDIO_SPEECH_URL", "STUDIO_SPEECH_RESOURCE", "STUDIO_TRANSLATOR_HOST", "STUDIO_MODEL_HOST", "STUDIO_MODEL_NAME")):
         fs.settings(env)                                            # all of them, or none
-    return fv.Limits(env)
+    limits = fv.Limits(env)
+    if limits.project is None:
+        raise ValueError("missing setting STUDIO_FINISHING_PROJECT")
+    return limits
 
 
 def _production(env):

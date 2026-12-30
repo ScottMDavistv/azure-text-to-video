@@ -134,7 +134,7 @@ class Demo:
         doc = got.json()
         if method == "GET":
             build, old = gateway.BUILD_ROUTE.pattern.fullmatch(path), gateway.PROMPTS_ROUTE.pattern.fullmatch(path)
-            film = next((r for r in versions.READS if r.pattern.fullmatch(path)), None)
+            film = next((r for r in (*versions.READS, versions.SERVICES) if r.pattern.fullmatch(path)), None)
             doc = (gateway._setup_status(doc) if path.endswith("/ledger/setup") else versions.read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
                    gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
                    else gateway._build_list(doc, self.syn.PROJECT))

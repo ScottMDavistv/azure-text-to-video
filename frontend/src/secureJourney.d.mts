@@ -42,9 +42,9 @@ export function duplicateOverrideOffered(pageOrigin: string, durableStudioOrigin
 /** Release 5.4: versions of a finished video in one project. */
 export type FilmsApi = {
   list(signal?: AbortSignal): Promise<VersionList>
-  services(signal?: AbortSignal): Promise<Services>
-  stopServices(signal?: AbortSignal): Promise<Services>
-  startServices(signal?: AbortSignal): Promise<Services>
+  services(signal?: AbortSignal): Promise<Services | 'off'>
+  stopServices(signal?: AbortSignal): Promise<Services | 'off'>
+  startServices(signal?: AbortSignal): Promise<Services | 'off'>
   read(id: string, signal?: AbortSignal): Promise<Version>
   preview(ask: Ask, signal?: AbortSignal): Promise<VersionPreview>
   approve(ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>

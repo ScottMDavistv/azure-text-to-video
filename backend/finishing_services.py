@@ -31,15 +31,16 @@ class ServiceDown(RuntimeError):
 class Meter:
     """``ends``: every call is over by then. None starts with less than a whole call's time left."""
 
-    def __init__(self, *, ends=float("inf"), clock=time.monotonic, **units):
-        self.left, self.ends, self.clock = units, ends, clock
+    def __init__(self, *, ends=float("inf"), clock=time.monotonic, before=lambda: None, **units):
+        self.left, self.ends, self.clock, self.before = units, ends, clock, before
 
     def in_time(self):
         if self.clock() + CALL_SECONDS > self.ends:
             raise MediaRefused("took_too_long")
 
     def take(self, kind, units):
-        """The last step before a call: nothing slow may come between the two."""
+        """The last step before a call: nothing slow may come between the two. ``before`` raises after the owner's Stop."""
+        self.before()
         self.in_time()
         if type(units) is not int or units <= 0 or units > self.left.get(kind, 0):
             raise MediaRefused("over_the_approved_amount")

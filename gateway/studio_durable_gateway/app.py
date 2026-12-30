@@ -479,7 +479,7 @@ def _mutation(method, path, *, long_video=False, ledger=False, setup=False, film
         if match:
             return Mutation(name, match["project"], match.groupdict().get("job"), status)
     if method == "POST" and long_video and ledger and setup:
-        for pattern, name, status in SETUP_MUTATIONS:
+        for pattern, name, status in (*SETUP_MUTATIONS, *versions.STOP):
             if match := pattern.fullmatch(path):
                 return Mutation(name, match["project"], match.groupdict().get("job"), status)
     if method == "POST" and long_video and ledger:
@@ -1002,7 +1002,7 @@ class DurableOwnerGateway(OwnerGateway):
         if self.r184_ledger:
             read_routes += (BUILDS_ROUTE, BUILD_ROUTE, PROMPTS_ROUTE)
         if self.r184_setup:
-            read_routes += (SETUP_STATUS_ROUTE,)
+            read_routes += (SETUP_STATUS_ROUTE, versions.SERVICES)
         if self.billing_config is not None:
             read_routes += (BILLING_ROUTE,)
         if self.export_enabled:
