@@ -1,0 +1,115 @@
+"""Release 5.4 part 3: the voice-over's sound. Samples are placed by number, so nothing can drift.
+
+The scene's sound is lowered while someone speaks, every line has the same loudness, and nothing clips. The mix has
+exactly the film's length. The picture is copied, never encoded again.
+"""
+import subprocess
+import sys
+from array import array
+from pathlib import Path
+
+import film_voice as voice
+import finishing_media as fm
+from long_video_assembly import _MOV_INPUT
+
+TARGET, PEAK = 3300, 26_000                                  # about -20 dB, and never above -2 dB
+RAMP = voice.RATE * 3 // 20
+
+
+def samples(data):
+    out = array("h")
+    out.frombytes(data)
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out
+
+
+def raw(values):
+    if sys.byteorder != "little":
+        values = array("h", values)
+        values.byteswap()
+    return values.tobytes()
+
+
+def level(line):
+    """The factor that brings a line to the usual loudness, measured where it is not silent."""
+    loud = [v * v for v in line if abs(v) > 200]
+    if not loud:
+        raise fm.MediaRefused("speech_refused")
+    return min(TARGET / (sum(loud) / len(loud)) ** 0.5, PEAK / max(map(abs, line)))
+
+
+def faster(data, speed, size, *, root, deadline):
+    """The same words in exactly ``size`` samples, at most 8% faster, with the voice's own pitch."""
+    (Path(root) / "slow.raw").write_bytes(data)
+    target = Path(root) / "fast.raw"
+    target.unlink(missing_ok=True)
+    form = ["-f", "s16le", "-ar", str(voice.RATE), "-ac", "1"]
+    fm._run([*form, "-i", "slow.raw", "-af", f"atempo={speed:.6f},apad,atrim=end_sample={size}", *form, target.name], root=root, deadline=deadline)
+    out = target.read_bytes()
+    if len(out) != size * 2:
+        raise fm.MediaRefused("version_unexpected")
+    return out
+
+
+def scene(film, seconds, *, root, deadline):
+    """The film's own sound as exactly its length in samples."""
+    target = Path(root) / "scene.raw"
+    fm._run([*_MOV_INPUT, "-i", film.name, "-map", "0:a:0", "-af", f"apad,atrim=end_sample={seconds * voice.RATE}", "-f", "s16le", "-ar", str(voice.RATE), "-ac", "1",
+             target.name], root=root, deadline=deadline)
+    out = samples(target.read_bytes())
+    if len(out) != seconds * voice.RATE:
+        raise fm.MediaRefused("film_unexpected")
+    return out
+
+
+def mix(background, spoken, percent):
+    """``spoken``: [(first sample, that line's samples)] in order. Returns the new sound, as long as ``background``."""
+    out, low = array("h", background), percent / 100
+    end = len(out)
+    spans = []                                               # lines closer together than two ramps share one lowering
+    for at, line in spoken:
+        if at < 0 or at + len(line) > end:
+            raise fm.MediaRefused("version_unexpected")
+        if spans and at - spans[-1][1] < 2 * RAMP:
+            spans[-1][1] = at + len(line)
+        else:
+            spans.append([at, at + len(line)])
+    for a, b in spans:
+        for i in range(max(0, a - RAMP), a):
+            out[i] = int(out[i] * (low + (1 - low) * (a - i) / RAMP))
+        out[a:b] = array("h", [int(v * low) for v in out[a:b]])
+        for i in range(b, min(end, b + RAMP)):
+            out[i] = int(out[i] * (low + (1 - low) * (i - b) / RAMP))
+    for at, line in spoken:
+        gain = level(line)
+        out[at:at + len(line)] = array("h", [max(-32_000, min(32_000, v + int(w * gain))) for v, w in zip(out[at:at + len(line)], line, strict=True)])
+    return out
+
+
+def join(film, sound, seconds, name, *, root, max_bytes, deadline):
+    """The film's picture, copied, with the new sound."""
+    (Path(root) / "mix.raw").write_bytes(raw(sound))
+    target = Path(root) / name
+    fm._run([*_MOV_INPUT, "-i", film.name, "-f", "s16le", "-ar", str(voice.RATE), "-ac", "1", "-i", "mix.raw", "-map", "0:v:0", "-map", "1:a:0", "-map_metadata", "-1",
+             "-map_chapters", "-1", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-fs", str(max_bytes), target.name], root=root, deadline=deadline)
+    fm.film_facts(target, seconds, root=root, deadline=deadline)
+    if picture(target, root=root, deadline=deadline) != picture(film, root=root, deadline=deadline):
+        raise fm.MediaRefused("version_unexpected")
+    return target
+
+
+def picture(path, *, root, deadline):
+    """A digest of the encoded picture alone: a copy must have the same one."""
+    import time
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise fm.MediaRefused("took_too_long")
+    try:
+        return subprocess.run([fm._TOOLS["ffmpeg"], "-v", "error", "-nostdin", *_MOV_INPUT, "-i", path.name, "-map", "0:v:0", "-c", "copy", "-bsf:v", "h264_mp4toannexb",
+                               "-f", "hash", "-hash", "sha256", "-"], cwd=root, env=fm._TOOL_ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              check=True, timeout=left).stdout.strip()
+    except subprocess.TimeoutExpired:
+        raise fm.MediaRefused("took_too_long") from None
+    except subprocess.CalledProcessError:
+        raise fm.MediaRefused("media_refused") from None

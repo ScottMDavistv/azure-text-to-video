@@ -65,6 +65,8 @@ INTAKE_SCOPE_ROUTES = {
     VERSION_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (           # 5.4: its own money limit, never Fal
         rf"/projects/{_SCOPE_ID}/film-logos",
         rf"/projects/{_SCOPE_ID}/film-logos/[0-9a-f]{{64}}/treated",
+        rf"/projects/{_SCOPE_ID}/film-scripts/parsed",
+        rf"/projects/{_SCOPE_ID}/film-scripts",
         rf"/projects/{_SCOPE_ID}/film-versions/preview",
         rf"/projects/{_SCOPE_ID}/film-versions",
     )),

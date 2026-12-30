@@ -39,7 +39,8 @@ STOP = {f"/projects/{P}/long-video/quotes/{Q}/cancel",
 # R184 P11 (12-22): the owner's ledger setup steps, admitted only by the ledger-setup scope.
 SETUP_SCOPE_NAME = "ledger-setup"
 VERSION_SCOPE_NAME, LOGO = "film-versions", "a" * 64         # 5.4 part 2: its own scope
-IN_VERSIONS = {f"/projects/{P}/film-logos", f"/projects/{P}/film-logos/{LOGO}/treated", f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions"}
+IN_VERSIONS = {f"/projects/{P}/film-logos", f"/projects/{P}/film-logos/{LOGO}/treated", f"/projects/{P}/film-scripts/parsed", f"/projects/{P}/film-scripts",
+               f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions"}
 SETUP_STEP = "record-cutover"                                 # one of the eight fixed step names
 IN_SETUP = {f"/projects/{P}/ledger/setup/{SETUP_STEP}", f"/projects/{P}/ledger/setup/{SETUP_STEP}/preview"}
 # Every write route of the real app (OpenAPI at v5.1.0) plus the env-gated Dev

@@ -14,24 +14,34 @@ LOGO = "lv-logo"
 MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/film-logos\Z"), LOGO, 201),
     (re.compile(rf"/projects/(?P<project>{ID})/film-logos/(?P<job>{SHA})/treated\Z"), "lv-logo-treated", 201),
+    (re.compile(rf"/projects/(?P<project>{ID})/film-scripts/parsed\Z"), "lv-script-parsed", 200),
+    (re.compile(rf"/projects/(?P<project>{ID})/film-scripts\Z"), "lv-script", 201),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions/preview\Z"), "lv-version-preview", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), "lv-version", 202),
 )
-BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024}
+BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024}
 _ONE = rf"/projects/(?P<project>{ID})/film-versions/{ID}"
-FILE = routes.Route("lv-version-file", re.compile(_ONE + r"/file\Z"), True, "video", None)
+FILE = routes.Route("lv-version-file", re.compile(_ONE + r"/file(?:/[a-z]{2})?\Z"), True, "video", None)
 READS = (routes.Route("lv-version-list", re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), True, "json", None),
          routes.Route("lv-version-read", re.compile(_ONE + r"\Z"), True, "json", None),
-         routes.Route("lv-version-stills", re.compile(_ONE + r"/stills\Z"), True, "json", None), FILE)
-NAMES = frozenset(BODY_LIMITS) | {"lv-version-list", "lv-version-read", "lv-version-stills"}
+         routes.Route("lv-version-stills", re.compile(_ONE + r"/stills\Z"), True, "json", None),
+         routes.Route("lv-version-words", re.compile(_ONE + r"/words\Z"), True, "json", None),
+         routes.Route("lv-version-captions", re.compile(_ONE + r"/captions\Z"), True, "json", None), FILE)
+NAMES = frozenset(BODY_LIMITS) | {"lv-version-list", "lv-version-read", "lv-version-stills", "lv-version-words", "lv-version-captions"}
 REASONS = frozenset({
     "logo_invalid", "logo_too_large", "logo_too_small", "logo_empty", "logo_background_not_plain", "logo_missing", "logo_changed", "logo_settings_invalid",
     "logo_time_invalid", "logo_times_overlap", "logo_too_tall", "film_missing", "film_changed", "confirm_mismatch", "approval_too_late", "price_changed",
-    "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large"})
+    "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
+    "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
+    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
-                    "not_enough_disk", "published_too_late"}
+                    "not_enough_disk", "published_too_late",
+                    "service_unavailable", "speech_refused", "translation_refused", "model_refused", "over_the_approved_amount"}
 STATES = frozenset({"intent", "approved", "expired", "ready", "failed"})
-KINDS = ("film", "stills")
+KINDS = ("film", "stills", "voice", "words")
+LANGUAGES = ("en", "fr", "de", "it", "uk", "sv", "ja", "zh", "ko", "ar", "es")
+_VOICE = re.compile(r"[a-z]{2}-[A-Z]{2}-[A-Za-z]{2,30}Neural")
+MAX_TEXT = 40_000
 _SHOWN = {"start_ms", "end_ms", "position", "width_percent", "fade_in_ms", "fade_out_ms", "black_from_ms", "black_to_ms"}
 _POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right", "center")
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00\Z")
@@ -59,12 +69,54 @@ def _appearances(rows):
     return type(rows) is list and 1 <= len(rows) <= 3 and all(map(_appearance, rows))
 
 
+def _text(v, high=MAX_TEXT):
+    return type(v) is str and 1 <= len(v) <= high
+
+
+def _language(v):
+    return type(v) is str and v in LANGUAGES
+
+
+def _lines(rows, languages=None):
+    return (type(rows) is list and 1 <= len(rows) <= 200 and all(
+        type(r) is dict and set(r) == {"shot", "text"} and (r["shot"] is None or (_whole(r["shot"], 999) and r["shot"] > 0))
+        and (_text(r["text"]) if languages is None else type(r["text"]) is dict and languages in r["text"] and all(_language(k) and _text(t) for k, t in r["text"].items())) for r in rows))
+
+
+def _voice(d, *, billed=False):
+    keys = {"language", "voice"} | ({"billed"} if billed else set())
+    return (type(d) is dict and set(d) == {"script", "languages", "scene_percent", "captions"} and _sha(d["script"]) and _whole(d["scene_percent"], 100) and type(d["captions"]) is bool
+            and type(d["languages"]) is list and 1 <= len(d["languages"]) <= len(LANGUAGES)
+            and all(type(r) is dict and set(r) == keys and _language(r["language"]) and type(r["voice"]) is str and _VOICE.fullmatch(r["voice"]) is not None
+                    and (not billed or _whole(r["billed"], 10**6)) for r in d["languages"]))
+
+
+def _words(d):
+    if type(d) is not dict:
+        return False
+    if d.get("task") == "logo":
+        return set(d) == {"task", "description"} and _text(d["description"], 1000)
+    if d.get("task") == "translate":
+        return set(d) == {"task", "script", "to"} and _sha(d["script"]) and type(d["to"]) is list and 1 <= len(d["to"]) <= 10 and all(map(_language, d["to"]))
+    return (d.get("task") == "shorten" and set(d) == {"task", "script", "language", "line", "characters"} and _sha(d["script"]) and _language(d["language"])
+            and _whole(d["line"], 200) and d["line"] > 0 and _whole(d["characters"], MAX_TEXT))
+
+
+_PARTS = {"film": ({"logo"},), "stills": ({"logo"},), "voice": ({"voice"}, {"voice", "logo"}), "words": ({"words"},)}
+
+
 def payload_ok(name, d):
+    if name == "lv-script-parsed":
+        return set(d) == {"script"} and _text(d["script"], 20_000)
+    if name == "lv-script":
+        return set(d) == {"source", "lines"} and _language(d["source"]) and _lines(d["lines"], d["source"])
     if name == "lv-logo-treated":
         return set(d) == {"remove_background", "white"} and all(type(v) is bool for v in d.values())
-    keys = {"kind", "quote_id", "logo"} | ({"version_id", "settings_digest", "maximum_micro"} if name == "lv-version" else set())
-    return (name in ("lv-version-preview", "lv-version") and set(d) == keys and d["kind"] in KINDS and bool(canonical_uuid(d["quote_id"])) and type(d["logo"]) is dict
-            and set(d["logo"]) == {"image", "appearances"} and _sha(d["logo"]["image"]) and _appearances(d["logo"]["appearances"])
+    keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro"} if name == "lv-version" else set())
+    return (name in ("lv-version-preview", "lv-version") and set(d) == keys and type(d["kind"]) is str and d["kind"] in KINDS and bool(canonical_uuid(d["quote_id"]))
+            and {k for k in ("logo", "voice", "words") if d[k] is not None} in _PARTS[d["kind"]]
+            and (d["logo"] is None or (type(d["logo"]) is dict and set(d["logo"]) == {"image", "appearances"} and _sha(d["logo"]["image"]) and _appearances(d["logo"]["appearances"])))
+            and (d["voice"] is None or _voice(d["voice"])) and (d["words"] is None or _words(d["words"]))
             and (name != "lv-version" or (bool(canonical_uuid(d["version_id"])) and _sha(d["settings_digest"]) and _whole(d["maximum_micro"]))))
 
 
@@ -74,9 +126,14 @@ def _logo(d):
 
 
 def _settings(d):
-    _need(type(d) is dict and set(d) == {"logo"} and type(d["logo"]) is dict)
-    _logo({k: v for k, v in d["logo"].items() if k != "appearances"})
-    _need(_appearances(d["logo"].get("appearances")))
+    _need(type(d) is dict and set(d) - {"units"} in ({"logo"}, {"voice"}, {"voice", "logo"}, {"words"}) and ("units" in d) == bool({"voice", "words"} & set(d)))
+    if "logo" in d:
+        _need(type(d["logo"]) is dict)
+        _logo({k: v for k, v in d["logo"].items() if k != "appearances"})
+        _need(_appearances(d["logo"].get("appearances")))
+    _need(("voice" not in d or _voice(d["voice"], billed=True)) and ("words" not in d or _words(d["words"])))
+    if "units" in d:
+        _need(type(d["units"]) is dict and d["units"] and set(d["units"]) <= {"speech", "translate", "model_in", "model_out"} and all(map(_whole, d["units"].values())))
     return d
 
 
@@ -86,7 +143,15 @@ def _money(d):
     return d
 
 
+def _long(rows):
+    return type(rows) is list and len(rows) <= 200 and all(type(r) is dict and set(r) == {"language", "line", "over_ms"} and _language(r["language"]) and _whole(r["line"], 200)
+                                                           and _whole(r["over_ms"], 10**7) for r in rows)
+
+
 def _notes(d):
+    if type(d) is dict and set(d) == {"lines"}:                 # the lines that did not fit, by number only
+        _need(_long(d["lines"]))
+        return d
     ok = lambda rows: type(rows) is list and len(rows) <= 60 and all(  # noqa: E731
         type(r) is dict and set(r) == {"appearance", "at_ms"} and all(_whole(v, 10**6) for v in r.values()) for r in rows)
     _need(d is None or (type(d) is dict and set(d) == {"cuts", "hard_to_see"} and ok(d["cuts"]) and ok(d["hard_to_see"])))
@@ -99,9 +164,9 @@ def _version(d):
           and bool(canonical_uuid(d["version_id"])) and bool(canonical_uuid(d["quote_id"])) and d["kind"] in KINDS and _whole(d["seconds"], 3600)
           and d["state"] in STATES and (d["reason"] is None or d["reason"] in _ENDED) and type(d["created_at"]) is str and _TIME.fullmatch(d["created_at"]) is not None
           and (d["ended_at"] is None or (type(d["ended_at"]) is str and _TIME.fullmatch(d["ended_at"]) is not None)) and _whole(d["maximum_micro"])
-          and _sha(d["settings_digest"]) and type(d["files"]) is list and len(d["files"]) <= 9 and (d["state"] == "ready") == bool(d["files"])
-          and all(type(f) is dict and set(f) == {"name", "type", "size_bytes", "sha256"} and type(f["name"]) is str and re.fullmatch(r"version\.mp4|still-[1-9]\.jpg", f["name"])
-                  and f["type"] in ("video/mp4", "image/jpeg") and _whole(f["size_bytes"]) and _sha(f["sha256"]) for f in d["files"]))
+          and _sha(d["settings_digest"]) and type(d["files"]) is list and len(d["files"]) <= 33 and (d["state"] == "ready") == bool(d["files"])
+          and all(type(f) is dict and set(f) == {"name", "type", "size_bytes", "sha256"} and type(f["name"]) is str and re.fullmatch(r"version\.mp4|still-[1-9]\.jpg|words\.json|voice-[a-z]{2}\.mp4|captions-[a-z]{2}\.(?:vtt|srt)", f["name"])
+                  and f["type"] in ("video/mp4", "image/jpeg", "application/json", "text/vtt", "application/x-subrip") and _whole(f["size_bytes"]) and _sha(f["sha256"]) for f in d["files"]))
     _settings(d["settings"])
     _notes(d["notes"])
     return d
@@ -111,16 +176,24 @@ def receipt(name, d, sent):
     """The API's answer to a write, checked against what was asked."""
     if name in (LOGO, "lv-logo-treated"):
         return _logo(d)
+    if name == "lv-script-parsed":
+        _need(set(d) == {"lines"} and _lines(d["lines"]))
+        return d
+    if name == "lv-script":
+        _need(set(d) == {"script", "lines", "languages"} and _sha(d["script"]) and d["lines"] == len(sent["lines"]) and d["languages"] == sorted(sent["lines"][0]["text"]))
+        return d
     if name == "lv-version-preview":
-        _need(set(d) == {"kind", "quote_id", "seconds", "settings", "settings_digest", "maximum_micro", "money"} and _sha(d["settings_digest"])
+        _need(_long(d.get("probably_too_long")) and set(d) == {"probably_too_long", "kind", "quote_id", "seconds", "settings", "settings_digest", "maximum_micro", "money"} and _sha(d["settings_digest"])
               and _whole(d["maximum_micro"]) and _whole(d["seconds"], 3600))
         _money(d["money"])
         _settings(d["settings"])
     else:
         _version(d)
         _need((d["version_id"], d["settings_digest"], d["maximum_micro"]) == (sent["version_id"], sent["settings_digest"], sent["maximum_micro"]))
-    logo = d["settings"]["logo"]
-    _need((d["kind"], d["quote_id"], logo["image"], logo["appearances"]) == (sent["kind"], sent["quote_id"], sent["logo"]["image"], sent["logo"]["appearances"]))
+    s, spoken = d["settings"], d["settings"].get("voice")
+    _need((d["kind"], d["quote_id"]) == (sent["kind"], sent["quote_id"]) and s.get("words") == sent["words"]
+          and ({k: s["logo"][k] for k in ("image", "appearances")} if "logo" in s else None) == sent["logo"]
+          and ({**spoken, "languages": [{k: r[k] for k in ("language", "voice")} for r in spoken["languages"]]} if spoken else None) == sent["voice"])
     return d
 
 
@@ -134,6 +207,19 @@ def read(name, d):
         return d
     if name == "lv-version-read":
         return _version(d)
+    if name == "lv-version-words":
+        w = d.get("words")
+        _need(set(d) == {"version_id", "words"} and bool(canonical_uuid(d["version_id"])) and type(w) is dict)
+        _need((w.get("task") == "translate" and set(w) == {"task", "lines"} and type(w["lines"]) is dict and w["lines"]
+               and all(_language(k) and type(v) is list and 1 <= len(v) <= 200 and all(map(_text, v)) for k, v in w["lines"].items()))
+              or (w.get("task") == "shorten" and set(w) == {"task", "line"} and (w["line"] is None or _text(w["line"])))
+              or (w.get("task") == "logo" and set(w) == {"task", "appearances"} and (w["appearances"] is None or _appearances(w["appearances"]))))
+        return d
+    if name == "lv-version-captions":
+        _need(set(d) == {"version_id", "captions"} and bool(canonical_uuid(d["version_id"])) and type(d["captions"]) is list and len(d["captions"]) <= len(LANGUAGES))
+        for c in d["captions"]:
+            _need(type(c) is dict and set(c) == {"language", "vtt", "srt"} and _language(c["language"]) and _text(c["vtt"], 200_000) and c["vtt"].startswith("WEBVTT\n") and _text(c["srt"], 200_000))
+        return d
     _need(name == "lv-version-stills" and set(d) == {"version_id", "stills"} and bool(canonical_uuid(d["version_id"])) and type(d["stills"]) is list and 1 <= len(d["stills"]) <= 9)
     for s in d["stills"]:
         _need(type(s) is dict and set(s) == {"name", "jpeg"} and type(s["name"]) is str and re.fullmatch(r"still-[1-9]\.jpg", s["name"]) and type(s["jpeg"]) is str)

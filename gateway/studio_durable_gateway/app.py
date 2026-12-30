@@ -420,7 +420,10 @@ def _lv_reason(response):
     except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
         return None
     code = detail.get("code") if isinstance(detail, dict) else None
-    return code if type(code) is str and code in LV_REASON_CODES else None
+    if type(code) is not str or code not in LV_REASON_CODES:
+        return None
+    # 5.4 part 3: which line or shot of the owner's own script it is about, as a small number only
+    return {"code": code, **{k: detail[k] for k in ("line", "shot") if type(detail.get(k)) is int and 0 < detail[k] <= 999}}
 
 
 def _body_limit(name):
@@ -1352,7 +1355,7 @@ class DurableOwnerGateway(OwnerGateway):
                 code = 409
             elif r.status in {409, 422} and spec.name in LV_REASON_ROUTES:
                 reason = await asyncio.to_thread(_lv_reason, r)
-                result = {"detail": REFUSED, "code": reason} if reason else {"detail": REFUSED}
+                result = {"detail": REFUSED, **reason} if reason else {"detail": REFUSED}
                 code = r.status
             elif r.status in {400, 401, 403, 404, 405, 409, 413, 422}:
                 result, code = {"detail": REFUSED}, r.status

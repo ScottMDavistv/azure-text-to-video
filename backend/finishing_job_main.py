@@ -17,13 +17,18 @@ from uuid import UUID
 
 import film_logo as fl
 import film_versions as fv
+import film_voice as voice
+import film_words
 import finishing_media as fm
+import finishing_services as fs
+import finishing_sound as sound
 
 SETTINGS = ("AZURE_CLIENT_ID", "STUDIO_VERSIONS_TABLE_ACCOUNT", "STUDIO_VERSIONS_TABLE", "STUDIO_FILMS_CONTAINER", "STUDIO_REFERENCE_CONTAINER",
             "STUDIO_VERSIONS_CONTAINER", "STUDIO_FINISHING_QUEUE")
 FORBIDDEN = ("FAL_KEY", "FAL_API_KEY", "LEDGER_WRITER_URL", "STUDIO_FAL_VAULT_NAME")
 _CHUNK = 2 * 1024 * 1024
 SPARE_DISK = 64 * 1024 * 1024
+MAX_TEXT = 1024 * 1024
 HELD_FOR = 6 * 3600                                         # a person must look; the alert for old messages says so
 
 
@@ -96,35 +101,124 @@ def _keep(container, key, path, kind):
     return {"name": path.name, "key": key, "etag": etag, "size_bytes": len(data), "sha256": digest, "type": kind}
 
 
-def make(version, *, films, uploads, outputs, deadline, mine=lambda: True):
+def _script(uploads, project, name):
+    """The approved text, checked against its own name."""
+    from azure.core import MatchConditions
+    from azure.core.exceptions import AzureError, ResourceNotFoundError
+    blob = uploads.get_blob_client(voice.blob_key(project, name))
+    try:
+        props, got = blob.get_blob_properties(), b""
+        if not 0 < props["size"] <= MAX_TEXT:
+            raise voice.VoiceRefused("script_changed")
+        while len(got) < props["size"]:
+            part = blob.download_blob(offset=len(got), length=min(_CHUNK, props["size"] - len(got)), etag=props["etag"], match_condition=MatchConditions.IfNotModified,
+                                      max_concurrency=1).readall()
+            if not part:
+                break
+            got += part
+    except ResourceNotFoundError:
+        raise voice.VoiceRefused("script_missing") from None
+    except AzureError:
+        raise TryAgain("storage_unavailable") from None
+    return voice.unpack(got, name)
+
+
+def _voices(version, film, script, *, root, services, deadline, room, keep):
+    """One video, and captions if wanted, for every chosen language. A line that does not fit names itself; the other
+    languages are still tried, so the owner sees every such line at once."""
+    base, chosen = version["base"], version["settings"]["voice"]
+    background, bad, made = sound.scene(film, base["seconds"], root=root, deadline=deadline), [], []
+    for row in chosen["languages"]:
+        code = row["language"]
+        parts = [[services.speak(s, code, row["voice"]) for s in voice.sentences(x["text"][code])] for x in script["lines"]]
+        try:
+            placed, speeds = voice.place(script, base["shots"], [[len(p) // 2 for p in line] for line in parts])
+        except voice.VoiceRefused as refused:
+            bad.append({"language": code, **refused.where})
+            continue
+        spoken = []
+        for line, at, speed in zip(parts, placed, speeds, strict=True):
+            begin, end = at[0][0], at[-1][0] + at[-1][1]
+            whole = sound.array("h", bytes(2 * (end - begin)))
+            for data, (start, size) in zip(line, at, strict=True):
+                if speed > 1:
+                    data = sound.faster(data, speed, size, root=root, deadline=deadline)
+                whole[start - begin:start - begin + size] = sound.samples(data)[:size]
+            spoken.append((begin, whole))
+        path = sound.join(film, sound.mix(background, spoken, chosen["scene_percent"]), base["seconds"], f"voice-{code}.mp4", root=root,
+                          max_bytes=room // len(chosen["languages"]), deadline=deadline)
+        made.append((path, "video/mp4"))
+        if chosen["captions"]:
+            rows = voice.cues(script, code, placed)
+            for name, text, kind in ((f"captions-{code}.vtt", voice.vtt(rows), "text/vtt"), (f"captions-{code}.srt", voice.srt(rows), "application/x-subrip")):
+                (root / name).write_text(text, encoding="utf-8", newline="\n")
+                made.append((root / name, kind))
+    if bad:
+        raise voice.VoiceRefused("line_too_long", lines=bad)
+    if sum(p.stat().st_size for p, _ in made) > room:
+        raise fm.MediaRefused("version_unexpected")
+    return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
+
+
+def make(version, *, films, uploads, outputs, deadline, mine=lambda: True, services=None):
     """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
     version; asked right before every file is stored."""
-    def keep(at, path, kind):
+    at = fv.prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"              # each run its own place
+
+    def keep(path, kind):
         if not mine():
             raise LeaseLost("lease_lost")
         return _keep(outputs, at + path.name, path, kind)
-    base, logo = version["base"], version["settings"]["logo"]
+    base, wanted = version["base"], version["settings"]
+    logo, spoken, words = wanted.get("logo"), wanted.get("voice"), wanted.get("words")
+    name = (spoken or words or {}).get("script")
+    script = _script(uploads, version["project"], name) if name else None
+    if spoken and voice.checked({k: spoken[k] for k in ("script", "languages", "scene_percent", "captions")}
+                                | {"languages": [{k: r[k] for k in ("language", "voice")} for r in spoken["languages"]]}, script, base["shots"]) != spoken:
+        raise voice.VoiceRefused("script_changed")
+    units = {"speech": sum(r["billed"] for r in spoken["languages"])} if spoken else film_words.units(film_words.checked(words, script), script) if words else {}
+    if units != wanted.get("units", {}):
+        raise voice.VoiceRefused("script_changed")
+    if units and services is None:
+        raise TryAgain("services_off")
+    called = services(fs.Meter(ends=deadline, **units)) if units else None
+    room = fv.output_room(version["kind"], base, wanted)
     with tempfile.TemporaryDirectory(prefix="film-version-") as work:
         root = Path(work)
-        room = base["size_bytes"] + fv.MAX_OUTPUT[version["kind"]] + SPARE_DISK
-        if shutil.disk_usage(work).free < room:
+        # a voice-over also needs its raw sound, the film with a logo, and one language's mix on the disk
+        free = base["size_bytes"] + room + SPARE_DISK + (base["seconds"] * voice.RATE * 8 + fv.MAX_OUTPUT["film"] * bool(logo) if spoken else 0)
+        if shutil.disk_usage(work).free < free:
             raise TryAgain("not_enough_disk")
-        fl.checked(logo, base["seconds"])
+        if words:
+            path = root / "words.json"
+            path.write_text(json.dumps(film_words.do(words, script, base["seconds"], called), ensure_ascii=False), encoding="utf-8")
+            if path.stat().st_size > room:
+                raise fm.MediaRefused("version_unexpected")
+            return {"files": [keep(path, "application/json")]}, None
+        if logo:
+            fl.checked(logo, base["seconds"])
         _film(films, base, root / "film.mp4")
         try:
-            (root / "logo.png").write_bytes(fl.stored(uploads, version["project"], logo["image"]))
+            if logo:
+                (root / "logo.png").write_bytes(fl.stored(uploads, version["project"], logo["image"]))
         except fl.LogoRefused as refused:
             if str(refused) == "unavailable":
                 raise TryAgain("storage_unavailable") from None
             raise
-        at = fv.prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"          # each run its own place
+        if spoken:
+            film = root / "film.mp4"
+            if logo:                                            # the picture is encoded once, whatever the number of languages
+                film = fm.make_film(film, logo, base["seconds"], root=root, max_bytes=fv.MAX_OUTPUT["film"], deadline=deadline)[0]
+            else:
+                fm.film_facts(film, base["seconds"], root=root, deadline=deadline)
+            return {"files": _voices(version, film, script, root=root, services=called, deadline=deadline, room=room, keep=keep)}, None
         if version["kind"] == "film":
             path, _, _ = fm.make_film(root / "film.mp4", logo, base["seconds"], root=root, max_bytes=fv.MAX_OUTPUT["film"], deadline=deadline)
-            return {"files": [keep(at, path, "video/mp4")]}, None
+            return {"files": [keep(path, "video/mp4")]}, None
         paths, notes = fm.make_stills(root / "film.mp4", logo, base["seconds"], root=root, deadline=deadline)
         if sum(p.stat().st_size for p in paths) > fv.MAX_OUTPUT["stills"]:
             raise fm.MediaRefused("version_unexpected")
-        return {"files": [keep(at, p, "image/jpeg") for p in paths]}, notes
+        return {"files": [keep(p, "image/jpeg") for p in paths]}, notes
 
 
 def _stored_bytes(outputs, version):
@@ -136,7 +230,7 @@ def _stored_bytes(outputs, version):
         raise TryAgain("storage_unavailable") from None
 
 
-def handle(version_id, store, limits, *, films, uploads, outputs, first=False, clock=time.monotonic):
+def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic):
     """(what to do with the message: "delete" or seconds to wait, report)."""
     what, version = store.claim(version_id, limits)
     if what == "drop":
@@ -155,10 +249,13 @@ def handle(version_id, store, limits, *, films, uploads, outputs, first=False, c
         try:
             try:
                 receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=clock() + fv.RUN_SECONDS - 60,
-                                      mine=lambda: store.still_mine(version))
+                                      mine=lambda: store.still_mine(version), services=services)
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
-            except (fm.MediaRefused, fl.LogoRefused) as refused:
-                store.finish(version, fv.FAILED, reason=str(refused), used=_stored_bytes(outputs, version))
+            except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
+                lines = getattr(refused, "where", {}).get("lines")
+                store.finish(version, fv.FAILED, reason=str(refused), notes={"lines": lines} if lines else None, used=_stored_bytes(outputs, version))
+            except fs.ServiceDown:
+                raise TryAgain("service_unavailable") from None
         except LeaseLost:
             return 60, {"state": "waiting", "reason": "lease_lost"}
         except TryAgain as again:
@@ -202,6 +299,8 @@ def validate_settings(env):
         raise ValueError("a storage address is not valid")
     if len({env[n] for n in ("STUDIO_FILMS_CONTAINER", "STUDIO_REFERENCE_CONTAINER", "STUDIO_VERSIONS_CONTAINER")}) != 3:
         raise ValueError("films, uploads and versions need their own containers")
+    if any(env.get(n) for n in ("STUDIO_SPEECH_URL", "STUDIO_SPEECH_RESOURCE", "STUDIO_TRANSLATOR_HOST", "STUDIO_MODEL_HOST", "STUDIO_MODEL_NAME")):
+        fs.settings(env)                                            # all of them, or none
     return fv.Limits(env)
 
 
@@ -214,7 +313,8 @@ def _production(env):
     def container(name):
         return ContainerClient.from_container_url(env[name], credential=cred, connection_timeout=5, read_timeout=60, retry_total=1)
     return (QueueClient.from_queue_url(env["STUDIO_FINISHING_QUEUE"], credential=cred, retry_total=1), fv.Store(fv.open_table(env, cred)),
-            {"films": container("STUDIO_FILMS_CONTAINER"), "uploads": container("STUDIO_REFERENCE_CONTAINER"), "outputs": container("STUDIO_VERSIONS_CONTAINER")})
+            {"films": container("STUDIO_FILMS_CONTAINER"), "uploads": container("STUDIO_REFERENCE_CONTAINER"), "outputs": container("STUDIO_VERSIONS_CONTAINER"),
+             "services": (lambda meter: fs.Services(env, lambda scope: cred.get_token(scope).token, meter)) if env.get("STUDIO_SPEECH_URL") else None})
 
 
 def main(*, env=None, deps=None, out=sys.stdout):

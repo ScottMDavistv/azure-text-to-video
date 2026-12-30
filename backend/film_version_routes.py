@@ -9,12 +9,14 @@ import threading
 from uuid import UUID
 
 from azure.core.exceptions import AzureError
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 import film_logo as fl
 import film_versions as fv
+import film_voice as voice
+import film_words
 import long_video_routes as lv
 from intake_scope import VERSION_SCOPE, intake_scope_allows
 from long_video_routes import _NO_STORE, _authorization, _problem
@@ -22,8 +24,9 @@ from long_video_routes import _NO_STORE, _authorization, _problem
 router = APIRouter(prefix="/projects", tags=["film-versions"])
 _ONE_LOGO = threading.Lock()
 MAX_BODY = 16 * 1024
+MAX_SCRIPT_BODY = 768 * 1024
 _STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
-           "version_id_used": 409, "approval_not_proven": 409, "confirm_mismatch": 409}
+           "version_id_used": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
 
 
 def _versions_table():
@@ -67,6 +70,8 @@ def _run(fn):
     def call():
         try:
             return fn()
+        except voice.VoiceRefused as refused:                       # the line or shot it is about, never its words
+            raise HTTPException(_STATUS.get(str(refused), 422), {"code": str(refused), **refused.where}, headers=_NO_STORE) from None
         except (fv.VersionRefused, fl.LogoRefused) as refused:
             raise _problem(_STATUS.get(str(refused), 422), str(refused)) from None
         except fv.VersionUncertain as unsure:
@@ -146,6 +151,60 @@ async def treat_logo(project_id: UUID, logo: str, request: Request):
     return JSONResponse(await _run(keep), status_code=201, headers=_NO_STORE)
 
 
+# ------------------------------------------------------------------------------- the voice-over's text
+@router.post("/{project_id}/film-scripts/parsed")
+async def parse_script(project_id: UUID, request: Request):
+    """Pasted text or a .txt file as lines and shots. Keeps nothing and costs nothing."""
+    _on()
+    _writes()
+    pid, authorization = str(project_id), _authorization(request)
+    doc = _document(await _bytes(request, MAX_SCRIPT_BODY, "script_too_long"), {"script"})
+
+    def read():
+        lv._setup_owner(pid, authorization)
+        return {"lines": voice.parse(doc["script"])}
+    return JSONResponse(await _run(read), headers=_NO_STORE)
+
+
+@router.post("/{project_id}/film-scripts", status_code=201)
+async def keep_script(project_id: UUID, request: Request):
+    """The text the owner approved, in every language it will be spoken in: kept once under its own SHA-256."""
+    limits = _on()
+    _writes()
+    pid, authorization = str(project_id), _authorization(request)
+    doc = _document(await _bytes(request, MAX_SCRIPT_BODY, "script_too_long"), {"source", "lines"})
+
+    def keep():
+        from azure.core.exceptions import ResourceExistsError
+        from azure.storage.blob import ContentSettings
+        lv._setup_owner(pid, authorization)
+        data, name = voice.pack(doc)
+        _count(pid, data, limits)
+        with lv._reference_container() as container:
+            try:
+                container.get_blob_client(voice.blob_key(pid, name)).upload_blob(data, overwrite=False, length=len(data), max_concurrency=1, metadata={},
+                                                                                 content_settings=ContentSettings(content_type="application/json"))
+            except ResourceExistsError:
+                pass
+            _script(container, pid, name)                           # read back whole
+        return {"script": name, "lines": len(doc["lines"]), "languages": sorted(doc["lines"][0]["text"])}
+    return JSONResponse(await _run(keep), status_code=201, headers=_NO_STORE)
+
+
+def _script(container, project, name):
+    if type(name) is not str or not voice.SHA.fullmatch(name):
+        raise voice.VoiceRefused("script_missing")
+    from azure.core.exceptions import ResourceNotFoundError
+    blob = container.get_blob_client(voice.blob_key(project, name))
+    try:
+        size = blob.get_blob_properties()["size"]
+    except ResourceNotFoundError:
+        raise voice.VoiceRefused("script_missing") from None
+    if not 0 < size <= 1024 * 1024:
+        raise voice.VoiceRefused("script_changed")
+    return voice.unpack(_whole(container, {"key": voice.blob_key(project, name), "size_bytes": size, "sha256": name, "etag": blob.get_blob_properties()["etag"]}), name)
+
+
 # ------------------------------------------------------------------------------- versions
 def _base(project, authorization, quote_id):
     """(owner, the exact original film) from the plan and the ledger's own receipt, never from the request."""
@@ -157,7 +216,7 @@ def _base(project, authorization, quote_id):
     except ledger_studio.StudioHeld as held:
         raise fv.VersionRefused("film_missing" if str(held) == "export_unavailable" else "unavailable") from None
     return quote.owner_id, {"quote_id": quote_id, "blob_key": final["blobKey"], "blob_etag": final["blobEtag"], "size_bytes": final["sizeBytes"],
-                            "sha256": final["sha256"], "seconds": quote.film_seconds}
+                            "sha256": final["sha256"], "seconds": quote.film_seconds, "shots": [s.duration_s for s in quote.film_slots]}
 
 
 def _count(project, data, limits):
@@ -177,17 +236,51 @@ def count_picture(project, data):
 
 
 def _plan(project, authorization, doc):
-    if doc["kind"] not in fv.KINDS or type(doc["logo"]) is not dict or set(doc["logo"]) != {"image", "appearances"} or type(doc["quote_id"]) is not str:
+    parts = {k for k in ("logo", "voice", "words") if doc[k] is not None}
+    if doc["kind"] not in fv.KINDS or parts not in _PARTS[doc["kind"]] or type(doc["quote_id"]) is not str \
+            or ("logo" in parts and (type(doc["logo"]) is not dict or set(doc["logo"]) != {"image", "appearances"})):
         raise fv.VersionRefused("invalid_request")
     try:
         quote_id = str(UUID(doc["quote_id"]))
     except ValueError:
         raise fv.VersionRefused("invalid_request") from None
     owner, base = _base(project, authorization, quote_id)
+    settings = {}
     with lv._reference_container() as container:
-        known = fl.facts(fl.stored(container, project, doc["logo"]["image"]))
-    settings = {"logo": fl.checked({**known, "appearances": doc["logo"]["appearances"]}, base["seconds"])}
+        if "logo" in parts:
+            known = fl.facts(fl.stored(container, project, doc["logo"]["image"]))
+            settings["logo"] = fl.checked({**known, "appearances": doc["logo"]["appearances"]}, base["seconds"])
+        about = doc["voice"] or doc["words"]
+        script = _script(container, project, about["script"]) if type(about) is dict and "script" in about else None
+    if "voice" in parts:
+        if script is None:
+            raise voice.VoiceRefused("voice_settings_invalid")
+        settings["voice"] = voice.checked(doc["voice"], script, base["shots"])
+        settings["units"] = {"speech": sum(r["billed"] for r in settings["voice"]["languages"])}
+    if "words" in parts:
+        settings["words"] = film_words.checked(doc["words"], script)
+        settings["units"] = film_words.units(settings["words"], script)
+    if about is not None and not services_on():
+        raise fv.VersionRefused("services_off")
     return owner, base, settings, fv.settings_digest(doc["kind"], base, settings)
+
+
+# what each kind is made of
+_PARTS = {"film": [{"logo"}], "stills": [{"logo"}], "voice": [{"voice"}, {"voice", "logo"}], "words": [{"words"}]}
+
+
+def services_on():
+    """The rollout sets this only together with the job's own service addresses."""
+    return os.environ.get("STUDIO_FINISHING_SERVICES") == "1"
+
+
+def _notice(project, doc, settings, base):
+    """Lines that will probably not fit, said before anything is paid."""
+    if "voice" not in settings:
+        return []
+    with lv._reference_container() as container:
+        script = _script(container, project, settings["voice"]["script"])
+    return [x for r in settings["voice"]["languages"] for x in voice.estimate(script, base["shots"], r["language"])][:200]
 
 
 def _view(v):
@@ -198,7 +291,7 @@ def _view(v):
             "notes": v["notes"], "files": [{k: f[k] for k in ("name", "type", "size_bytes", "sha256")} for f in done["files"]] if done else []}
 
 
-_ASK = {"kind", "quote_id", "logo"}
+_ASK = {"kind", "quote_id", "logo", "voice", "words"}
 
 
 @router.post("/{project_id}/film-versions/preview")
@@ -214,7 +307,7 @@ async def preview_version(project_id: UUID, request: Request):
         _, base, settings, digest = _plan(pid, authorization, doc)
         limits.current(store.clock())
         return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
-                "maximum_micro": limits.maximum(doc["kind"]), "money": store.money(pid, limits)}
+                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits)}
     return JSONResponse(await _run(look), headers=_NO_STORE)
 
 
@@ -228,7 +321,7 @@ async def approve_version(project_id: UUID, request: Request):
 
     def approve():
         owner, base, settings, digest = _plan(pid, authorization, doc)
-        if (doc["settings_digest"], doc["maximum_micro"]) != (digest, limits.maximum(doc["kind"])) or type(doc["maximum_micro"]) is not int:
+        if (doc["settings_digest"], doc["maximum_micro"]) != (digest, limits.maximum(doc["kind"], settings)) or type(doc["maximum_micro"]) is not int:
             raise fv.VersionRefused("confirm_mismatch")
         store = fv.Store(_versions_table())
         limits.current(store.clock())
@@ -283,9 +376,47 @@ def _finished(project, authorization, version_id, kind):
     return v
 
 
+@router.get("/{project_id}/film-versions/{version_id}/words")
+async def version_words(project_id: UUID, version_id: UUID, request: Request):
+    """What a language task suggests. The owner decides what to do with it."""
+    _on()
+    pid, vid, authorization = str(project_id), str(version_id), _authorization(request)
+
+    def read():
+        v = _finished(pid, authorization, vid, "words")
+        with _versions_container() as container:
+            return {"version_id": vid, "words": json.loads(_whole(container, v["receipt"]["files"][0]))}
+    return JSONResponse(await _run(read), headers=_NO_STORE)
+
+
+@router.get("/{project_id}/film-versions/{version_id}/captions")
+async def version_captions(project_id: UUID, version_id: UUID, request: Request):
+    """Every language's captions, for the player (WebVTT) and for download (SRT)."""
+    _on()
+    pid, vid, authorization = str(project_id), str(version_id), _authorization(request)
+
+    def read():
+        v = _finished(pid, authorization, vid, "voice")
+        files = {f["name"]: f for f in v["receipt"]["files"]}
+        with _versions_container() as container:
+            return {"version_id": vid, "captions": [{"language": c, **{k: _whole(container, files[f"captions-{c}.{k}"]).decode() for k in ("vtt", "srt")}}
+                                                    for c in [r["language"] for r in v["settings"]["voice"]["languages"]] if f"captions-{c}.vtt" in files]}
+    return JSONResponse(await _run(read), headers=_NO_STORE)
+
+
+@router.get("/{project_id}/film-versions/{version_id}/file/{language}")
+async def version_language(project_id: UUID, version_id: UUID, language: str, request: Request):
+    """The finished video in one language."""
+    return await _video(project_id, version_id, request, "voice", f"voice-{language}.mp4")
+
+
 @router.get("/{project_id}/film-versions/{version_id}/file")
 async def version_file(project_id: UUID, version_id: UUID, request: Request):
     """The finished video, only under its own receipt and the original film's."""
+    return await _video(project_id, version_id, request, "film", "version.mp4")
+
+
+async def _video(project_id, version_id, request, kind, name):
     from long_video_delivery import PublishedVideo, deliver
     from long_video_export_routes import _ManagedStream
     _on()
@@ -293,16 +424,19 @@ async def version_file(project_id: UUID, version_id: UUID, request: Request):
 
     def open_file():
         from contextlib import ExitStack
-        v = _finished(pid, authorization, vid, "film")
+        v = _finished(pid, authorization, vid, kind)
         _, base = _base(pid, authorization, v["base"]["quote_id"])
         if base != v["base"]:
             raise fv.VersionRefused("film_missing")
-        [f] = v["receipt"]["files"]
+        mine = [f for f in v["receipt"]["files"] if f["name"] == name and f["type"] == "video/mp4"]
+        if len(mine) != 1:
+            raise fv.VersionRefused("file_missing")
+        f = mine[0]
         with ExitStack() as resources:
             container = resources.enter_context(_versions_container())
             receipt = PublishedVideo(pid, v["owner"], vid, f["size_bytes"], f["sha256"], f["etag"], f["key"])
             stream = _ManagedStream(deliver(container, receipt, project_id=pid, owner_id=v["owner"], ranges=request.headers.getlist("range"),
-                                            if_ranges=request.headers.getlist("if-range"), max_bytes=fv.MAX_OUTPUT["film"]), resources)
+                                            if_ranges=request.headers.getlist("if-range"), max_bytes=500 * 1024 * 1024), resources)
             stream.resources = resources.pop_all()
             return stream
     return await _run(open_file)

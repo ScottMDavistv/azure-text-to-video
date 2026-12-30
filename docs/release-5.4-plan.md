@@ -256,6 +256,15 @@ One rollout, four reviewed parts:
 - **Rights:** API: add and change rows in the versions table, add queue messages, create uploads, read versions. Job: the same table, take queue messages, read films and uploads, create versions. No Fal key, vault or ledger for the job; it refuses to start with such a setting.
 - **Deployment must set:** one run at a time, no retry inside a run, a longest run of 900 seconds, and an alert for messages older than 30 minutes. The held-back amount must cover every start that charges nothing here: expired, refused and repeated messages, waits for a lease, and the start that closes a version after its last run. The rollout record shows that sum for a full day.
 
+**Part 3 as built.** `film_voice` (script, sentences, timing, captions), `film_words` (translate, shorten, logo form), `finishing_services` (Speech, Translator and the language model, with the job's own identity and no keys), `finishing_sound` (mix), and two new kinds of version: `voice` and `words`.
+- **Money.** The design records every paid call by itself. As built, a run is the unit: its price is its computing plus the full price of every paid call it may make, each made at most once, and two runs are allowed. So the whole amount is reserved with the approval and counted before the first call, by the rules reviewed in part 2. A meter in the job stops a call beyond the approved units before it is made. A lost answer is never assumed free.
+- **Text.** Every approved text is kept once under its own SHA-256, and that name is in the settings the owner confirms. Another word is another name and needs another approval. The job checks the bytes.
+- **One failing language.** All languages are tried and every line that does not fit is named. A version is ready only when every chosen language is, and nothing is stored before.
+- **Suggestions.** Translations, shorter lines and logo values are files the owner reads. They change nothing by themselves. Values outside the ranges are no answer.
+- **Voices** are Azure's ready-made neural voices, two for each of the eleven languages.
+- **Settings:** `STUDIO_SPEECH_URL`, `STUDIO_SPEECH_RESOURCE`, `STUDIO_TRANSLATOR_HOST`, `STUDIO_MODEL_HOST`, `STUDIO_MODEL_NAME` (job only); `STUDIO_SPEECH_MICRO_PER_MILLION`, `STUDIO_TRANSLATOR_MICRO_PER_MILLION`, `STUDIO_MODEL_IN_MICRO_PER_MILLION`, `STUDIO_MODEL_OUT_MICRO_PER_MILLION` (API and job); `STUDIO_FINISHING_SERVICES=1` (API). Without them only these two kinds are off.
+- **To prove at the rollout, with a few cents and the owner's approval:** the exact speech address and sign-in form on the private network, that all 22 voices exist, how each service counts characters, the prices, and that no service keeps the texts.
+
 **Four older findings, added on 12-29 at the owner's request.** Studio warns 14 days before the first Fal key ends; the API image no longer runs as root; the finishing job checks the clips' total size and the free disk space before it downloads anything; the finishing job requires the collector's identity in its settings, so it can prove it is not that identity.
 
 ## 11. Tests
