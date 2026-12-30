@@ -9,13 +9,16 @@
 #   R184: "r184" is the pilot build plus VITE_ENABLE_R184_LEDGER=true (ledger preview and owner sign-in approve;
 #   the gateway relays them only with STUDIO_ENABLE_R184_LEDGER=true on the app) and, since 12-22,
 #   VITE_ENABLE_R184_SETUP=true (the owner's Ledger setup page; relayed only with STUDIO_ENABLE_R184_SETUP=true).
+#   5.4: "r54" is the r184 build plus VITE_ENABLE_STUDIO_PAGES=true and VITE_ENABLE_FILM_VERSIONS=true (Studio's pages, and
+#   versions of finished videos; the gateway relays those only with STUDIO_ENABLE_FILM_VERSIONS=true on the app).
 set -euo pipefail
 out=${1:?output directory required}
 case "${2:-}" in
-  "") quotes=false; export_video=false; ledger=false; setup=false ;;
-  pilot) quotes=true; export_video=true; ledger=false; setup=false ;;
-  r184) quotes=true; export_video=true; ledger=true; setup=true ;;
-  *) echo "refusing: second argument must be empty, 'pilot' or 'r184'" >&2; exit 2 ;;
+  "") quotes=false; export_video=false; ledger=false; setup=false; pages=false ;;
+  pilot) quotes=true; export_video=true; ledger=false; setup=false; pages=false ;;
+  r184) quotes=true; export_video=true; ledger=true; setup=true; pages=false ;;
+  r54) quotes=true; export_video=true; ledger=true; setup=true; pages=true ;;
+  *) echo "refusing: second argument must be empty, 'pilot', 'r184' or 'r54'" >&2; exit 2 ;;
 esac
 [ ! -e "$out" ] || { echo "refusing: $out exists" >&2; exit 2; }
 root=$(git rev-parse --show-toplevel)
@@ -35,6 +38,8 @@ VITE_ENABLE_LONG_VIDEO_MODEL_QUOTES=$quotes \
 VITE_ENABLE_LONG_VIDEO_EXPORT=$export_video \
 VITE_ENABLE_R184_LEDGER=$ledger \
 VITE_ENABLE_R184_SETUP=$setup \
+VITE_ENABLE_STUDIO_PAGES=$pages \
+VITE_ENABLE_FILM_VERSIONS=$pages \
 VITE_ENABLE_LONG_VIDEO_FIXTURE_MODEL=false \
 VITE_ENABLE_STUDIO_BILLING_READS=false \
 VITE_STUDIO_BILLING_ENV= \

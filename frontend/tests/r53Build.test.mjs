@@ -210,7 +210,7 @@ function page({ ledger, stored = null }) {
     const exports = {}
     runInNewContext(js, { exports, require: name => ({ react, 'react/jsx-runtime': require('react/jsx-runtime'),
       './longVideoDraft.mjs': draft, './secureJourney.mjs': secure, './longVideoDownload.mjs': downloads, './longVideoBuild.mjs': b,
-      './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {}, './LongVideoShotImages': { LongVideoShotImages: () => null }, ...extra })[name] ?? assert.fail('unmocked module: ' + name),
+      './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {}, './StudioPages': { StudioPages: () => null }, './LongVideoShotImages': { LongVideoShotImages: () => null }, ...extra })[name] ?? assert.fail('unmocked module: ' + name),
     window: { setTimeout: (fn, ms) => (ms === 0 ? setImmediate(fn) : 0), clearTimeout() {}, localStorage: storage },
     document: { visibilityState: 'visible', addEventListener() {}, removeEventListener() {} },
     URL: { createObjectURL: () => 'blob:x', revokeObjectURL() {} }, performance, AbortController, Intl })

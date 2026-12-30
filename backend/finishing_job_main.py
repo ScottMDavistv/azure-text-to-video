@@ -120,7 +120,7 @@ def _script(uploads, project, name):
         raise voice.VoiceRefused("script_missing") from None
     except AzureError:
         raise TryAgain("storage_unavailable") from None
-    return voice.unpack(got, name)
+    return film_words.unpack(got, name)
 
 
 def _voices(version, film, script, *, root, services, deadline, room, keep):

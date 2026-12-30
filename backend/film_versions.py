@@ -308,7 +308,16 @@ class Store:
         docs = [self._seen(v, json.loads(r["doc"]), r.metadata.get("timestamp"), known.get(v)) for r in rows for v in [r["RowKey"].partition(":")[2]]]
         docs = [d for d in docs if d is not None and (d["project"], d["owner"]) == (project, owner)]
         docs.sort(key=lambda d: (d["createdAt"], d["id"]), reverse=True)
-        return docs[:PAGE]
+        # suggestions and stills never push a finished video off the page
+        kept = ([d for d in docs if d["kind"] not in LOOKS][:PAGE // 2 + 40] + [d for d in docs if d["kind"] in LOOKS])[:PAGE]
+        return sorted(kept, key=lambda d: (d["createdAt"], d["id"]), reverse=True)
+
+    def description(self, project, owner, video):
+        """The IDs of every try to describe one finished video, oldest first: a row of its own, so no list and no page size
+        decides whether another one may be paid."""
+        doc, etag = self._read(f"described:{project}:{video}")
+        _need(doc is None or (doc["project"], doc["owner"], doc["video"]) == (project, owner, video), "version_missing")
+        return (doc["tries"] if doc else []), etag
 
     def money(self, project, limits):
         b, _ = self._budget(project)
@@ -317,19 +326,44 @@ class Store:
                 "stored_bytes": b["stored"], "storage_bytes": limits.storage}
 
     # ------------------------------------------------------------------------------- the API's three steps
-    def begin(self, version_id, *, project, owner, kind, base, settings, limits):
-        """Write the intent. The same ID with the same content gives the version as it is now."""
+    def _open(self, doc, now):
+        """An approval of it exists, or could still be made. An intent past its whole time is over for certain: the job takes
+        no approval that the table stamped later."""
+        return doc is not None and (doc["state"] == APPROVED or (doc["state"] == INTENT and now < datetime.fromisoformat(doc["intentEndsAt"])))
+
+    def begin(self, version_id, *, project, owner, kind, base, settings, limits, before=None, tries=None):
+        """Write the intent. The same ID with the same content gives the version as it is now.
+
+        ``before``: when the price that the owner saw ends; a request that arrives later makes nothing, so its ID can be
+        given up for good then. The intent ends then too, so nothing slow after it, like the queue, stretches that time. A film has one version in the making at a time, whichever page or browser asks.
+        ``tries``: (those before it, their row's ETag, this one) for a description: its row and the intent are one write."""
         _need(_uuid(version_id) and kind in KINDS, "version_invalid")
-        now, maximum = self.clock(), limits.maximum(kind, settings)
-        doc = {"id": version_id, "project": project, "owner": owner, "kind": kind, "base": base, "settings": settings,
-               "digest": settings_digest(kind, base, settings), "maximum": maximum, "runPrice": limits.one_run(settings), "state": INTENT, "reason": None,
-               "createdAt": now.isoformat(), "intentEndsAt": (now + INTENT_FOR).isoformat(), "approvedAt": None, "endedAt": None,
-               "reserved": 0, "heldBytes": 0, "runs": 0, "lostRuns": 0, "charging": 0, "runDay": None, "claim": 0, "leaseEndsAt": None, "publishBy": None, "receipt": None, "notes": None}
-        if self._commit(("version:" + version_id, doc, None), ("origin:" + version_id, _origin(doc), None)):
-            return doc
-        have = self.owned(project, owner, version_id)
-        _need((have["digest"], have["maximum"]) == (doc["digest"], maximum), "version_id_used")
-        return have
+        maximum, digest = limits.maximum(kind, settings), settings_digest(kind, base, settings)
+        for _ in range(8):
+            if self._read("version:" + version_id)[0] is not None:
+                have = self.owned(project, owner, version_id)
+                _need((have["digest"], have["maximum"]) == (digest, maximum), "version_id_used")
+                return have
+            more = []
+            if kind not in LOOKS:
+                place = f"making:{project}:{base['quote_id']}"
+                other, etag = self._read(place)
+                _need(other is None or not self._open(self.get(other["id"]), self.clock()), "another_being_made")
+                more.append((place, {"project": project, "id": version_id}, etag))
+            if tries is not None:
+                past, etag, this = tries
+                more.append((f"described:{project}:{base['quote_id']}", {"project": project, "owner": owner, "video": base["quote_id"], "tries": [*past, this]}, etag))
+            now = self.clock()                                # read last
+            _need(before is None or now < before - SURE, "approval_too_late")
+            doc = {"id": version_id, "project": project, "owner": owner, "kind": kind, "base": base, "settings": settings,
+                   "digest": digest, "maximum": maximum, "runPrice": limits.one_run(settings), "state": INTENT, "reason": None,
+                   "createdAt": now.isoformat(), "intentEndsAt": min(now + INTENT_FOR, before or now + INTENT_FOR).astimezone(timezone.utc).isoformat(), "approvedAt": None, "endedAt": None,
+                   "reserved": 0, "heldBytes": 0, "runs": 0, "lostRuns": 0, "charging": 0, "runDay": None, "claim": 0, "leaseEndsAt": None, "publishBy": None, "receipt": None, "notes": None}
+            if self._commit(("version:" + version_id, doc, None), ("origin:" + version_id, _origin(doc), None), *more):
+                return doc
+            if tries is not None:
+                return None                                   # another request was first: its try counts
+        raise VersionUncertain("versions_busy")
 
     def approve(self, version_id, limits):
         """After the message is in the queue: the approval and its reservation, in one transaction."""

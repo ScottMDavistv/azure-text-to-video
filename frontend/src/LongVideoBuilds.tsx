@@ -4,7 +4,7 @@ import { placeOf, PHASES, REASONS, SHOT_WORDS, type Build, type BuildView } from
 const usd = (amount: number) => new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount / 100)
 const when = (value: string | null) => value ? new Date(value).toLocaleString() : 'Unknown time'
 
-export function LongVideoBuilds({ view, onRefresh, onChoose, onStop, onPlay, onRedo, own, playBusy }: {
+export function LongVideoBuilds({ view, onRefresh, onChoose, onStop, onPlay, onRedo, own, playBusy, choices = true }: {
   view: BuildView
   onRefresh: () => void
   onChoose: (id: string) => void
@@ -13,6 +13,7 @@ export function LongVideoBuilds({ view, onRefresh, onChoose, onStop, onPlay, onR
   onRedo?: (build: Build) => void
   own: string | null      // the quote on this page
   playBusy: boolean
+  choices?: boolean       // the list of all builds; 5.4's pages have a table instead
 }) {
   const { build, builds } = view
   const saved = build ? build.shots.filter(s => s.state === 'saved').length : 0
@@ -63,7 +64,7 @@ export function LongVideoBuilds({ view, onRefresh, onChoose, onStop, onPlay, onR
     </div> : null}
     {waiting ? <p>A video priced earlier has not been built. If Build Video was selected for it, that request may still arrive. Getting a price for another video closes it for good.</p> : null}
     {!build && view.lastRead !== null && !builds.length ? <p>No builds yet.</p> : null}
-    {builds.length > 1 && <details>
+    {choices && builds.length > 1 && <details>
       <summary>All builds ({builds.length})</summary>
       <ul>{builds.map(b => <li key={b.id}>
         <button type="button" className="secondary" aria-current={b.id === view.followed} onClick={() => onChoose(b.id)}>

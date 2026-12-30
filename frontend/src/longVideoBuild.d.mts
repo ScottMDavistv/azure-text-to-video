@@ -3,6 +3,7 @@ export type Build = {
   id: string; phase: BuildPhase; reason: string | null; shot: number | null; shotCount: number
   maxCents: number | null; chargedCents: number | null; heldCents: number | null
   approvedAt: string | null; closedAt: string | null; cutoff: string | null; settling: boolean; stopped: boolean
+  sound: 'scene' | 'all' | 'silent' | null; finishedAt: string | null
   film: { seconds: number; shot: number | null }[]
   shots: { position: number; seconds: number; state: string; chargedCents: number; heldCents: number }[]
 }

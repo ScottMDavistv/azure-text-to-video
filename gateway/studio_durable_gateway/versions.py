@@ -16,10 +16,11 @@ MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/film-logos/(?P<job>{SHA})/treated\Z"), "lv-logo-treated", 201),
     (re.compile(rf"/projects/(?P<project>{ID})/film-scripts/parsed\Z"), "lv-script-parsed", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/film-scripts\Z"), "lv-script", 201),
+    (re.compile(rf"/projects/(?P<project>{ID})/film-descriptions\Z"), "lv-description", 202),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions/preview\Z"), "lv-version-preview", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), "lv-version", 202),
 )
-BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024}
+BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-description": 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024}
 _ONE = rf"/projects/(?P<project>{ID})/film-versions/{ID}"
 FILE = routes.Route("lv-version-file", re.compile(_ONE + r"/file(?:/[a-z]{2})?\Z"), True, "video", None)
 READS = (routes.Route("lv-version-list", re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), True, "json", None),
@@ -33,7 +34,7 @@ REASONS = frozenset({
     "logo_time_invalid", "logo_times_overlap", "logo_too_tall", "film_missing", "film_changed", "confirm_mismatch", "approval_too_late", "price_changed",
     "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
     "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
-    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed"})
+    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
                     "service_unavailable", "speech_refused", "translation_refused", "model_refused", "over_the_approved_amount"}
@@ -45,6 +46,10 @@ MAX_TEXT = 40_000
 _SHOWN = {"start_ms", "end_ms", "position", "width_percent", "fade_in_ms", "fade_out_ms", "black_from_ms", "black_to_ms"}
 _POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right", "center")
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00\Z")
+
+
+def _time(v):
+    return type(v) is str and _TIME.fullmatch(v) is not None
 
 
 def _whole(v, high=10**14):
@@ -91,9 +96,11 @@ def _voice(d, *, billed=False):
                     and (not billed or _whole(r["billed"], 10**6)) for r in d["languages"]))
 
 
-def _words(d):
+def _words(d, *, asked=True):
     if type(d) is not dict:
         return False
+    if d.get("task") == "describe":                             # the API alone makes these
+        return not asked and set(d) == {"task", "script"} and _sha(d["script"])
     if d.get("task") == "logo":
         return set(d) == {"task", "description"} and _text(d["description"], 1000)
     if d.get("task") == "translate":
@@ -110,14 +117,16 @@ def payload_ok(name, d):
         return set(d) == {"script"} and _text(d["script"], 20_000)
     if name == "lv-script":
         return set(d) == {"source", "lines"} and _language(d["source"]) and _lines(d["lines"], d["source"])
+    if name == "lv-description":
+        return set(d) == {"quote_id"} and bool(canonical_uuid(d["quote_id"]))
     if name == "lv-logo-treated":
         return set(d) == {"remove_background", "white"} and all(type(v) is bool for v in d.values())
-    keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro"} if name == "lv-version" else set())
+    keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro", "approve_before"} if name == "lv-version" else set())
     return (name in ("lv-version-preview", "lv-version") and set(d) == keys and type(d["kind"]) is str and d["kind"] in KINDS and bool(canonical_uuid(d["quote_id"]))
             and {k for k in ("logo", "voice", "words") if d[k] is not None} in _PARTS[d["kind"]]
             and (d["logo"] is None or (type(d["logo"]) is dict and set(d["logo"]) == {"image", "appearances"} and _sha(d["logo"]["image"]) and _appearances(d["logo"]["appearances"])))
             and (d["voice"] is None or _voice(d["voice"])) and (d["words"] is None or _words(d["words"]))
-            and (name != "lv-version" or (bool(canonical_uuid(d["version_id"])) and _sha(d["settings_digest"]) and _whole(d["maximum_micro"]))))
+            and (name != "lv-version" or (bool(canonical_uuid(d["version_id"])) and _sha(d["settings_digest"]) and _whole(d["maximum_micro"]) and _time(d["approve_before"]))))
 
 
 def _logo(d):
@@ -131,7 +140,7 @@ def _settings(d):
         _need(type(d["logo"]) is dict)
         _logo({k: v for k, v in d["logo"].items() if k != "appearances"})
         _need(_appearances(d["logo"].get("appearances")))
-    _need(("voice" not in d or _voice(d["voice"], billed=True)) and ("words" not in d or _words(d["words"])))
+    _need(("voice" not in d or _voice(d["voice"], billed=True)) and ("words" not in d or _words(d["words"], asked=False)))
     if "units" in d:
         _need(_sha(d["services"]))
         _need(type(d["units"]) is dict and d["units"] and set(d["units"]) <= {"speech", "translate", "model_in", "model_out"} and all(map(_whole, d["units"].values())))
@@ -186,8 +195,12 @@ def receipt(name, d, sent):
     if name == "lv-script":
         _need(set(d) == {"script", "lines", "languages"} and _sha(d["script"]) and d["lines"] == len(sent["lines"]) and d["languages"] == sorted(sent["lines"][0]["text"]))
         return d
+    if name == "lv-description":
+        _version(d)
+        _need(d["quote_id"] == sent["quote_id"] and d["settings"].get("words", {}).get("task") == "describe")
+        return d
     if name == "lv-version-preview":
-        _need(_long(d.get("probably_too_long")) and set(d) == {"probably_too_long", "kind", "quote_id", "seconds", "settings", "settings_digest", "maximum_micro", "money"} and _sha(d["settings_digest"])
+        _need(_long(d.get("probably_too_long")) and set(d) == {"probably_too_long", "kind", "quote_id", "seconds", "settings", "settings_digest", "maximum_micro", "money", "approve_before"} and _time(d["approve_before"]) and _sha(d["settings_digest"])
               and _whole(d["maximum_micro"]) and _whole(d["seconds"], 3600))
         _money(d["money"])
         _settings(d["settings"])
@@ -203,7 +216,7 @@ def receipt(name, d, sent):
 
 def read(name, d):
     if name == "lv-version-list":
-        _need(set(d) == {"versions", "money"} and type(d["versions"]) is list and len(d["versions"]) <= 200)
+        _need(set(d) == {"versions", "money", "as_of"} and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
         _money(d["money"])
         for v in d["versions"]:
             _version(v)
@@ -217,6 +230,8 @@ def read(name, d):
         _need((w.get("task") == "translate" and set(w) == {"task", "lines"} and type(w["lines"]) is dict and w["lines"]
                and all(_language(k) and type(v) is list and 1 <= len(v) <= 200 and all(map(_text, v)) for k, v in w["lines"].items()))
               or (w.get("task") == "shorten" and set(w) == {"task", "line"} and (w["line"] is None or _text(w["line"])))
+              or (w.get("task") == "describe" and set(w) == {"task", "name", "about"} and (w["name"] is None) == (w["about"] is None)
+                  and all(v is None or (_text(v, 160) and v.isprintable()) for v in (w["name"], w["about"])))
               or (w.get("task") == "logo" and set(w) == {"task", "appearances"} and (w["appearances"] is None or _appearances(w["appearances"]))))
         return d
     if name == "lv-version-captions":

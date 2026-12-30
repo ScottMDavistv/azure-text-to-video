@@ -12,6 +12,8 @@ import { LongVideoMoney } from './LongVideoMoney'
 import { createDownloadSlot, type DownloadSlot, type DownloadView } from './longVideoDownload.mjs'
 import { StudioSpending } from './StudioSpending'
 import type { StudioBilling } from './studioSpending.mjs'
+import type { OldPrompt } from './filmVersions.mjs'
+import { StudioPages, type StudioExtras } from './StudioPages'
 import './LongVideoStudio.css'
 
 type EditableShot = Omit<DraftShot, 'images'> & { id: number; images?: readonly PickedImage[] }
@@ -98,7 +100,7 @@ function downloadProblem(cause: unknown) {
   return 'The download did not finish. Nothing was changed; you can try again.'
 }
 
-export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop, stopStatus, download }: {
+export default function LongVideoStudio({ projectName, estimate, onClose, quoteConnection, readBilling, stop, stopStatus, download, pages, oldPrompts }: {
   projectName: string
   estimate: (plan: DraftPlan, signal: AbortSignal) => Promise<DraftPreview>
   quoteConnection?: {
@@ -122,6 +124,9 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
   stopStatus?: (quoteId: string, signal: AbortSignal) => Promise<QuoteCancellation>
   // Release 5.2.2: the owner's private download of a published long video.
   download?: (quoteId: string, signal: AbortSignal) => Promise<Blob>
+  // Release 5.4: Studio's pages around the same quotes and builds, and the stored prompts for a redo.
+  pages?: StudioExtras
+  oldPrompts?: (quoteId: string, signal: AbortSignal) => Promise<OldPrompt[]>
   onClose: () => void
   readBilling?: (signal: AbortSignal) => Promise<StudioBilling>
 }) {
@@ -579,21 +584,13 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
     setApproval('idle')
   }
   const duration = shots.reduce((total, shot) => total + shot.duration_s, 0)
-  return <div className="dashboard long-video">
-    <section className="panel full" aria-labelledby="long-video-heading">
-      <div className="panel-heading">
-        <h2 id="long-video-heading">Long Video</h2>
-        <button type="button" className="secondary" disabled={approval === 'busy'} onClick={onClose}>Back to single-clip Studio</button>
-      </div>
-      <p className="muted">Project: {projectName}. Drafts are kept only while this screen is open.</p>
-      <p className="demo-flag">{ledgerMode
-        ? 'Prepare the video, check the maximum price, then select Build Video once. It keeps going if you close this page.'
-        : quoteConnection
-        ? 'Approving an exact quote reserves budget. This screen does not start rendering.'
-        : 'Draft and estimate only. Nothing here approves, reserves or starts a render.'}</p>
-      <p><strong>Fal only</strong>{!quoteConnection && ' · Wan 2.6, 720p preview profile.'}</p>
-      {redo ? <LongVideoRedo key={redo.id} film={redo.film} busy={busy} addImage={ledger?.addImage} locked={approval !== 'idle'} onQuote={body => void requestRedo(body)}
-        onChange={invalidate} onCancel={() => { invalidate(); setRedo(null) }} /> : <form onSubmit={requestEstimate} aria-busy={busy || approval === 'busy'}>
+  function startRedo(build: Pick<Build, 'id' | 'film'>) {
+    prepareAnother()
+    setRedo({ id: build.id, film: build.film })
+  }
+  const redoForm = redo && <LongVideoRedo key={redo.id} film={redo.film} busy={busy} addImage={ledger?.addImage} locked={approval !== 'idle'} onQuote={body => void requestRedo(body)}
+        onChange={invalidate} oldPrompt={oldPrompts ? async position => (await oldPrompts(redo.id, new AbortController().signal))[position - 1] : undefined} onCancel={() => { invalidate(); setRedo(null) }} />
+  const editor = <form onSubmit={requestEstimate} aria-busy={busy || approval === 'busy'}>
         <fieldset disabled={approval !== 'idle'}>
         {quoteConnection && <label>Fal model{' '}
           <select value={model} onChange={event => changeModel(event.target.value as FalQuoteModel)}>
@@ -608,7 +605,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           </select>
         </label>
         {sound === 'scene' && <p className="muted">The model is asked for no music. It may not always follow that.</p>}</>}
-        <label htmlFor="lv-brief">Shared visual brief (optional)</label>
+        <label htmlFor="lv-brief">{pages ? 'Look and style for every shot (optional)' : 'Shared visual brief (optional)'}</label>
         <textarea id="lv-brief" value={sharedBrief} maxLength={20000}
           onChange={event => { invalidate(); setBrief(event.target.value) }}
           placeholder="Describe the look and continuity to carry across every shot." />
@@ -650,7 +647,8 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           <button type="submit" className="primary" disabled={busy}>{busy ? 'Checking…' : quoteConnection ? 'Get exact quote' : 'Get server estimate'}</button>
         </div>
         </fieldset>
-      </form>}
+      </form>
+  const quotePanel = <>
       {notice ? <p role="status">{notice}</p> : null}
       {preview ? <section className="long-video-preview" aria-label="Server estimate" aria-live="polite">
         <h3>Estimated render cost: {usd(preview.estimated_cents)}</h3>
@@ -686,15 +684,17 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
           <button type="button" onClick={() => selectDownloadQuote(quote.id)}>
             Download this video…</button>}
       </section> : null}
-      {ledgerMode && approval === 'reserved' &&
-        <button type="button" className="secondary" onClick={prepareAnother}>Prepare another video</button>}
-      {ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead} />}
-      {ledgerMode && buildView && <LongVideoBuilds view={buildView} own={quote?.id ?? null} playBusy={downloadBusy}
-        onRefresh={() => buildWatch.current?.refresh()} onChoose={id => buildWatch.current?.choose(id)}
-        onStop={stop ? id => { setStopId(id); setStopArmed(false); armedQuote.current = '' } : undefined}
-        onRedo={approval === 'idle' || approval === 'reserved' ? build => { prepareAnother(); setRedo({ id: build.id, film: build.film }) } : undefined}
-        onPlay={download ? id => { selectDownloadQuote(id); void downloadSlot.current?.start() } : undefined} />}
-      {stop && (!ledgerMode || stopId) ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
+  </>
+  const anotherButton = ledgerMode && approval === 'reserved' &&
+        <button type="button" className="secondary" onClick={prepareAnother}>Prepare another video</button>
+  const moneyPanel = ledgerMode && buildView && <LongVideoMoney account={buildView.account} lastRead={buildView.lastRead} />
+  const onStop = stop ? (id: string) => { setStopId(id); setStopArmed(false); armedQuote.current = '' } : undefined
+  const canRedo = approval === 'idle' || approval === 'reserved'
+  const refresh = () => buildWatch.current?.refresh()
+  const buildsPanel = ledgerMode && buildView && <LongVideoBuilds view={buildView} own={quote?.id ?? null} playBusy={downloadBusy}
+    onRefresh={refresh} onChoose={id => buildWatch.current?.choose(id)} onStop={onStop} onRedo={canRedo ? startRedo : undefined}
+    onPlay={download ? id => { selectDownloadQuote(id); void downloadSlot.current?.start() } : undefined} />
+  const stopPanel = stop && (!ledgerMode || stopId) ? <section className="long-video-stop" aria-labelledby="long-video-stop-heading">
         <h3 id="long-video-stop-heading">Stop an approved plan</h3>
         <p>After the stop, no new shots are claimed. A shot that had already passed the stop check may still be submitted; any charge is settled from Fal’s records.</p>
         {!ledgerMode && <label>Quote ID{' '}
@@ -709,7 +709,31 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
         {!ledgerMode && stopStatus && <button type="button" onClick={checkStop}
           disabled={stopBusy || !QUOTE_ID.test(stopId.trim().toLowerCase())}>Check stop status</button>}
         {stopNoticeFor && stopNoticeFor.quote === selectedQuote ? <p role="status">{stopNoticeFor.text}</p> : null}
-      </section> : null}
+      </section> : null
+  // Release 5.4: the pages. Everything above stays the one owner of quotes, approvals and builds.
+  if (pages && ledger) return <div className="long-video studio-pages"><StudioPages {...pages} projectName={projectName} projectId={ledger.projectId} editor={editor} redoForm={redoForm}
+    redoing={redo?.id ?? null} onStartRedo={startRedo} onLeaveRedo={prepareAnother} quotePanel={quotePanel} anotherButton={anotherButton} moneyPanel={moneyPanel}
+    stopPanel={stopPanel} buildView={buildView} ownQuote={quote?.id ?? null} onRefresh={refresh} onStop={onStop} approval={approval} shots={shots.length} seconds={duration}
+    onReadBuild={ledger.status} onDownload={download} onClose={onClose} /></div>
+  return <div className="dashboard long-video">
+    <section className="panel full" aria-labelledby="long-video-heading">
+      <div className="panel-heading">
+        <h2 id="long-video-heading">Long Video</h2>
+        <button type="button" className="secondary" disabled={approval === 'busy'} onClick={onClose}>Back to single-clip Studio</button>
+      </div>
+      <p className="muted">Project: {projectName}. Drafts are kept only while this screen is open.</p>
+      <p className="demo-flag">{ledgerMode
+        ? 'Prepare the video, check the maximum price, then select Build Video once. It keeps going if you close this page.'
+        : quoteConnection
+        ? 'Approving an exact quote reserves budget. This screen does not start rendering.'
+        : 'Draft and estimate only. Nothing here approves, reserves or starts a render.'}</p>
+      <p><strong>Fal only</strong>{!quoteConnection && ' · Wan 2.6, 720p preview profile.'}</p>
+      {redo ? redoForm : editor}
+      {quotePanel}
+      {anotherButton}
+      {moneyPanel}
+      {buildsPanel}
+      {stopPanel}
       {download && (!ledgerMode || selectedDownload) ? <section className="long-video-download" aria-labelledby="long-video-download-heading">
         <h3 id="long-video-download-heading">{ledgerMode ? 'Finished video' : 'Download a finished video'}</h3>
         {!ledgerMode && <><p>Available once every shot is settled and the final video is assembled. Only the project owner can download it.</p>

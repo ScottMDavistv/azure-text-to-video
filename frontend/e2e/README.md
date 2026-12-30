@@ -44,3 +44,6 @@ the exact legacy limits response, project and account switches, saved-job
 restore, and definite refusal (422) versus outcome unknown (503) with exactly
 one write. All API traffic is a `page.route` fixture; set `CHROMIUM_BINARY`.
 Without the 4.4 path its cases are reported NOT RUN.
+
+`python e2e/r54-studio-pages.browser.py [folder]` goes through 5.4's pages against the synthetic demo: one video, its own name, the automatic
+download, a voice-over with captions in two languages, a logo that keeps it, and every page at phone width.

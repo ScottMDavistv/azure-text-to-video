@@ -6,7 +6,8 @@ read the queue, or write a version's files. Reading a status never starts, retri
 import json
 import os
 import threading
-from uuid import UUID
+from datetime import datetime
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from azure.core.exceptions import AzureError
 from fastapi import APIRouter, HTTPException, Request
@@ -26,7 +27,7 @@ _ONE_LOGO = threading.Lock()
 MAX_BODY = 16 * 1024
 MAX_SCRIPT_BODY = 768 * 1024
 _STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
-           "version_id_used": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
+           "version_id_used": 409, "another_being_made": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
 
 
 def _versions_table():
@@ -175,20 +176,24 @@ async def keep_script(project_id: UUID, request: Request):
     doc = _document(await _bytes(request, MAX_SCRIPT_BODY, "script_too_long"), {"source", "lines"})
 
     def keep():
-        from azure.core.exceptions import ResourceExistsError
-        from azure.storage.blob import ContentSettings
         lv._setup_owner(pid, authorization)
         data, name = voice.pack(doc)
-        _count(pid, data, limits)
-        with lv._reference_container() as container:
-            try:
-                container.get_blob_client(voice.blob_key(pid, name)).upload_blob(data, overwrite=False, length=len(data), max_concurrency=1, metadata={},
-                                                                                 content_settings=ContentSettings(content_type="application/json"))
-            except ResourceExistsError:
-                pass
-            _script(container, pid, name)                           # read back whole
+        _keep_text(pid, data, name, limits)
         return {"script": name, "lines": len(doc["lines"]), "languages": sorted(doc["lines"][0]["text"])}
     return JSONResponse(await _run(keep), status_code=201, headers=_NO_STORE)
+
+
+def _keep_text(project, data, name, limits):
+    from azure.core.exceptions import ResourceExistsError
+    from azure.storage.blob import ContentSettings
+    _count(project, data, limits)
+    with lv._reference_container() as container:
+        try:
+            container.get_blob_client(voice.blob_key(project, name)).upload_blob(data, overwrite=False, length=len(data), max_concurrency=1, metadata={},
+                                                                                 content_settings=ContentSettings(content_type="application/json"))
+        except ResourceExistsError:
+            pass
+        _script(container, project, name)                           # read back whole
 
 
 def _script(container, project, name):
@@ -202,7 +207,7 @@ def _script(container, project, name):
         raise voice.VoiceRefused("script_missing") from None
     if not 0 < size <= 1024 * 1024:
         raise voice.VoiceRefused("script_changed")
-    return voice.unpack(_whole(container, {"key": voice.blob_key(project, name), "size_bytes": size, "sha256": name, "etag": blob.get_blob_properties()["etag"]}), name)
+    return film_words.unpack(_whole(container, {"key": voice.blob_key(project, name), "size_bytes": size, "sha256": name, "etag": blob.get_blob_properties()["etag"]}), name)
 
 
 # ------------------------------------------------------------------------------- versions
@@ -253,11 +258,13 @@ def _plan(project, authorization, doc):
         about = doc["voice"] or doc["words"]
         script = _script(container, project, about["script"]) if type(about) is dict and "script" in about else None
     if "voice" in parts:
-        if script is None:
+        if script is None or "schema" in script:
             raise voice.VoiceRefused("voice_settings_invalid")
         settings["voice"] = voice.checked(doc["voice"], script, base["shots"])
         settings["units"] = {"speech": sum(r["billed"] for r in settings["voice"]["languages"])}
     if "words" in parts:
+        if type(doc["words"]) is dict and doc["words"].get("task") == "describe":
+            raise voice.VoiceRefused("words_settings_invalid")       # only describe_film makes these
         settings["words"] = film_words.checked(doc["words"], script)
         settings["units"] = film_words.units(settings["words"], script)
     if about is not None:
@@ -286,8 +293,11 @@ def _notice(project, doc, settings, base):
     return [voice.summary(r["language"], bad) for r in settings["voice"]["languages"] if (bad := voice.estimate(script, base["shots"], r["language"]))]
 
 
-def _view(v):
-    """What Studio may see of a version: no storage name, no ETag."""
+def _view(v, now=None):
+    """What Studio may see of a version: no storage name, no ETag. An intent past its time can never be approved any more,
+    whether or not its message still comes to say so."""
+    if v["state"] == fv.INTENT and now is not None and now >= datetime.fromisoformat(v["intentEndsAt"]):
+        v = {**v, "state": fv.EXPIRED, "reason": "approval_too_late", "endedAt": v["intentEndsAt"]}
     done = v["receipt"]
     return {"version_id": v["id"], "kind": v["kind"], "quote_id": v["base"]["quote_id"], "seconds": v["base"]["seconds"], "state": v["state"], "reason": v["reason"],
             "created_at": v["createdAt"], "ended_at": v["endedAt"], "maximum_micro": v["maximum"], "settings": v["settings"], "settings_digest": v["digest"],
@@ -310,8 +320,20 @@ async def preview_version(project_id: UUID, request: Request):
         _, base, settings, digest = _plan(pid, authorization, doc)
         limits.current(store.clock())
         return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
-                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits)}
+                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits),
+                "approve_before": (store.clock() + fv.INTENT_FOR).isoformat()}
     return JSONResponse(await _run(look), headers=_NO_STORE)
+
+
+def _before(doc, now):
+    """When the price that is being approved ends: the time the preview gave, never later than a new one would get."""
+    try:
+        at = datetime.fromisoformat(doc["approve_before"]) if type(doc["approve_before"]) is str else None
+        if at is None or at.utcoffset() is None:
+            raise ValueError
+    except ValueError:
+        raise fv.VersionRefused("invalid_request") from None
+    return min(at, now + fv.INTENT_FOR)
 
 
 @router.post("/{project_id}/film-versions", status_code=202)
@@ -320,7 +342,7 @@ async def approve_version(project_id: UUID, request: Request):
     limits = _on()
     _writes()
     pid, authorization = str(project_id), _authorization(request)
-    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK | {"version_id", "settings_digest", "maximum_micro"})
+    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK | {"version_id", "settings_digest", "maximum_micro", "approve_before"})
 
     def approve():
         owner, base, settings, digest = _plan(pid, authorization, doc)
@@ -328,16 +350,74 @@ async def approve_version(project_id: UUID, request: Request):
             raise fv.VersionRefused("confirm_mismatch")
         store = fv.Store(_versions_table())
         limits.current(store.clock())
-        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits)
-        if v["state"] == fv.INTENT:
-            try:
-                with _queue() as queue:                             # first the message, then the approval
-                    queue.send_message(v["id"], time_to_live=-1)
-            except AzureError:
-                raise fv.VersionUncertain("versions_unavailable") from None
-            v = store.approve(v["id"], limits)
-        return _view(v)
+        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
+        return _view(_send(store, v, limits))
     return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
+
+
+# ------------------------------------------------------------------------------- what a finished video is
+TRIES = 3
+
+
+@router.post("/{project_id}/film-descriptions", status_code=202)
+async def describe_film(project_id: UUID, request: Request):
+    """A name and one sentence for one finished video, from its own prompts. The owner decided once that Studio writes
+    these; each counts against the small daily limit. One a video: asking again gives the one there is, and after a
+    failure at most one new try a day, three in all. The row that says so belongs to the video, not to any list."""
+    limits = _on()
+    _writes()
+    pid, authorization = str(project_id), _authorization(request)
+    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), {"quote_id"})
+
+    def describe():
+        try:
+            quote_id = str(UUID(doc["quote_id"])) if type(doc["quote_id"]) is str else None
+        except ValueError:
+            quote_id = None
+        if quote_id is None:
+            raise fv.VersionRefused("invalid_request")
+        owner, store = _owner_of(pid, authorization), fv.Store(_versions_table())
+        for _ in range(8):
+            now = store.clock()
+            tries, etag = store.description(pid, owner, quote_id)
+            if tries:
+                last = store.owned(pid, owner, tries[-1]["id"])       # written together with its try
+                if last["state"] == fv.INTENT and now < datetime.fromisoformat(last["intentEndsAt"]) - fv.SURE:
+                    return _view(_send(store, last, limits), now)       # its message or approval was lost: both again, for the same one
+                if store._open(last, now) or last["state"] == fv.READY or len(tries) >= TRIES or tries[-1]["day"] == now.date().isoformat():
+                    return _view(last, now)
+            if not services_on() or limits.services is None:
+                raise fv.VersionRefused("services_off")
+            limits.current(now)
+            quote = lv._r184_quote(pid, authorization, quote_id)
+            _, base = _base(pid, authorization, quote_id)
+            data, name = film_words.prompts(quote.shared_brief, [x["prompt"] for x in lv.film_prompts(pid, authorization, quote)])
+            text = film_words.unpack(data, name)
+            words = film_words.checked({"task": "describe", "script": name}, text)
+            settings = {"words": words, "units": film_words.units(words, text), "services": limits.services}
+            money = store.money(pid, limits)                        # a full day's limit does not use up a try
+            if money["preview_spent_micro"] + money["preview_reserved_micro"] + limits.maximum("words", settings) > limits.previews:
+                raise fv.VersionRefused("preview_limit_reached")
+            _keep_text(pid, data, name, limits)
+            new = {"id": str(uuid5(NAMESPACE_URL, f"film-description:{pid}:{quote_id}:{len(tries) + 1}")), "day": now.date().isoformat()}
+            v = store.begin(new["id"], project=pid, owner=owner, kind="words", base=base, settings=settings, limits=limits, tries=(tries, etag, new))
+            if v is None:
+                continue
+            return _view(_send(store, v, limits), now)
+        raise fv.VersionUncertain("versions_busy")
+    return JSONResponse(await _run(describe), status_code=202, headers=_NO_STORE)
+
+
+def _send(store, v, limits):
+    """First the message, then the approval: an approved version always has its message."""
+    if v["state"] != fv.INTENT:
+        return v
+    try:
+        with _queue() as queue:
+            queue.send_message(v["id"], time_to_live=-1)
+    except AzureError:
+        raise fv.VersionUncertain("versions_unavailable") from None
+    return store.approve(v["id"], limits)
 
 
 @router.get("/{project_id}/film-versions")
@@ -347,7 +427,7 @@ async def list_versions(project_id: UUID, request: Request):
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        return {"versions": [_view(v) for v in store.listed(pid, owner)], "money": store.money(pid, limits)}
+        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
@@ -355,7 +435,11 @@ async def list_versions(project_id: UUID, request: Request):
 async def read_version(project_id: UUID, version_id: UUID, request: Request):
     _on()
     pid, authorization = str(project_id), _authorization(request)
-    return JSONResponse(await _run(lambda: _view(fv.Store(_versions_table()).owned(pid, _owner_of(pid, authorization), str(version_id)))), headers=_NO_STORE)
+
+    def read():
+        store = fv.Store(_versions_table())
+        return _view(store.owned(pid, _owner_of(pid, authorization), str(version_id)), store.clock())
+    return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
 @router.get("/{project_id}/film-versions/{version_id}/stills")

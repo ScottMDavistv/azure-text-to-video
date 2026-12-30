@@ -43,12 +43,31 @@ def world(folder, patch, shots, seconds, balance):
     return syn, syn.SyntheticStudio(folder, patch, shots=shots, seconds=seconds, balance_usd=balance)
 
 
+def finishing(studio, patch, folder):
+    """5.4: the versions table, queue and storage, and stand-ins for Speech, Translator and the model."""
+    import test_r54_part2 as two
+    import test_r54_part3 as three
+    for k, v in {**three.RATES, **three.SERVICES, "STUDIO_FINISHING_PREVIEW_MICRO": "2000000", "STUDIO_FINISHING_DAILY_MICRO": "20000000"}.items():
+        two.ENV[k] = v
+    films = two.Studio54(studio, patch, Path(folder), film=False)
+
+    class Azure(three.Azure):
+        def __call__(self, url, *, headers, body, limit):
+            asked = json.loads(body)["response_format"]["json_schema"]["schema"]["required"] if body and b"json_schema" in body else []
+            self.answer = ({"name": "Kites in the wind", "about": "Colored kites rise over a quiet beach."} if "name" in asked else {"line": "Shorter words."} if "line" in asked else
+                           {"appearances": [{"start_ms": 0, "end_ms": 3000, "position": "bottom-right", "width_percent": 18, "fade_in_ms": 0, "fade_out_ms": 1000, "black_from_ms": None, "black_to_ms": None}]})
+            return super().__call__(url, headers=headers, body=body, limit=limit)
+    films.azure = Azure()
+    return films
+
+
 class Demo:
     """The synthetic world behind a small web server on this computer, with its jobs on a fast clock."""
 
     def __init__(self, folder, patch, *, shots=12, seconds=10, minute=1.0, balance=40):
         self.syn, self.studio = world(folder, patch, shots, seconds, balance)
         self.fast = 0                                              # minutes still to pass quickly after a deposit
+        self.films = finishing(self.studio, patch, folder)
         self.lock, self.minute, self.stopping = threading.RLock(), minute, threading.Event()
         self.studio.collector()
         demo = self
@@ -88,7 +107,7 @@ class Demo:
             return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
-        if path.startswith("/projects/") and "/long-video/" not in path:          # the rest of Studio, empty
+        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path:          # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
             if path == "/projects/studio-projects":
@@ -105,20 +124,23 @@ class Demo:
     def relayed(self, method, path, body, got):
         """The production gateway's own rules for each answer (its real functions): what Studio really receives."""
         from studio_durable_gateway import app as gateway
+        from studio_durable_gateway import versions
         if got.status_code in (409, 422) and method == "POST":             # a refusal: its fixed code, as in production
             detail = got.json().get("detail")
             code = detail.get("code") if isinstance(detail, dict) and detail.get("code") in gateway.LV_REASON_CODES else None
-            return json.dumps({"detail": gateway.REFUSED, **({"code": code} if code else {})}).encode()
-        if not 200 <= got.status_code < 300 or path.endswith("/export"):
+            return json.dumps({"detail": gateway.REFUSED, **({k: detail[k] for k in ("code", "line", "shot") if k in detail} if code else {})}).encode()
+        if not 200 <= got.status_code < 300 or path.endswith("/export") or versions.FILE.pattern.fullmatch(path):
             return got.content
         doc = got.json()
         if method == "GET":
-            build = gateway.BUILD_ROUTE.pattern.fullmatch(path)
-            doc = (gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
+            build, old = gateway.BUILD_ROUTE.pattern.fullmatch(path), gateway.PROMPTS_ROUTE.pattern.fullmatch(path)
+            film = next((r for r in versions.READS if r.pattern.fullmatch(path)), None)
+            doc = (versions.read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
+                   gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
                    else gateway._build_list(doc, self.syn.PROJECT))
         else:
-            spec = gateway._mutation(method, path, long_video=True, ledger=True)
-            picture = spec is not None and spec.name == "lv-image"            # 5.4: the body is the picture itself
+            spec = gateway._mutation(method, path, long_video=True, ledger=True, film=True)
+            picture = spec is not None and spec.name in gateway.FILE_ROUTES            # 5.4: the body is the picture itself
             sent = json.loads(body) if body and not picture else None
             if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):
                 raise Refused("the production gateway would not relay this")
@@ -138,6 +160,8 @@ class Demo:
         while not self.stopping.wait(self.minute):
             with self.lock:
                 idle += self.minute
+                if any(r["at"] <= self.studio.clock() for r in self.films.queue.rows):
+                    self.films.run(services=self.films.azure.services)
                 if self.busy() or self.fast > 0 or idle >= 60:                     # otherwise a real minute takes a minute
                     idle, self.fast = 0.0, max(self.fast - 1, 0)
                     self.studio.minutes(1)
