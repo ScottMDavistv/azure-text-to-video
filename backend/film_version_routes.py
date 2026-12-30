@@ -23,7 +23,7 @@ router = APIRouter(prefix="/projects", tags=["film-versions"])
 _ONE_LOGO = threading.Lock()
 MAX_BODY = 16 * 1024
 _STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
-           "version_id_used": 409, "confirm_mismatch": 409}
+           "version_id_used": 409, "approval_not_proven": 409, "confirm_mismatch": 409}
 
 
 def _versions_table():

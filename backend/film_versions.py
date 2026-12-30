@@ -10,8 +10,8 @@ One table partition holds everything, so each rule below is one conditional tran
 - ``run:<id>:<n>``  every run of the finishing job, written before it does anything.
 
 Money: spent today + everything reserved + the held-back part never passes the daily limit. Approval and its
-reservation are one transaction. A run is spent before it starts, and its reservation is given up only after the table's own time
-has shown which day it belongs to; until then it counts twice, never not at all. A lost run stays
+reservation are one transaction. A run is spent before it starts, and its reservation is given up only when it has ended. While it
+works it counts twice, never not at all; if it ends on another day, it is counted on that day too. A lost run stays
 spent. At midnight UTC the spent amount starts at zero and open reservations stay. Stills count against their own
 smaller daily limit as well. The price is part of the approval and is checked again, with its date, before each run.
 Storage: an approval holds room for the output of every run it allows. A run that lost its lease keeps its whole
@@ -173,12 +173,24 @@ class Store:
     def _proved(self, version_id, doc):
         """The version row is exactly what was approved, by the row that was written once with the approval."""
         known, _, stamp = self._read_stamped("approval:" + version_id)
-        if known is None or not _intact(version_id, doc) or not self._by(stamp, known["intentEndsAt"]):
+        if known is None or not self._original(version_id, doc) or not self._by(stamp, known["intentEndsAt"]):
             return False
         try:
+            if doc["charging"]:                               # the day is the one on the run's own write-once row
+                run = self._read(f"run:{version_id}:{doc['charging']:02d}")[0]
+                if run is None or run["day"] != doc["runDay"]:
+                    return False
             return (_approval(doc, known["room"]) == known and doc["heldBytes"] == known["room"] and 0 <= doc["runs"] <= MAX_RUNS[doc["kind"]]
-                    and doc["charging"] in (0, doc["runs"])
+                    and doc["charging"] in (0, doc["runs"]) and bool(doc["charging"]) == bool(doc["leaseEndsAt"]) == bool(doc["runDay"])
                     and doc["reserved"] == doc["maximum"] - (doc["runs"] - bool(doc["charging"])) * doc["runPrice"] and 0 <= doc["lostRuns"] <= doc["runs"])
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def _original(self, version_id, doc):
+        """The version row still asks for exactly what its write-once origin row says, for the same owner."""
+        origin = self._read("origin:" + version_id)[0]
+        try:
+            return origin is not None and _origin(doc) == origin and _intact(version_id, doc)
         except (KeyError, TypeError):
             return False
 
@@ -263,7 +275,7 @@ class Store:
         doc = {"id": version_id, "project": project, "owner": owner, "kind": kind, "base": base, "settings": settings,
                "digest": settings_digest(kind, base, settings), "maximum": maximum, "runPrice": limits.run, "state": INTENT, "reason": None,
                "createdAt": now.isoformat(), "intentEndsAt": (now + INTENT_FOR).isoformat(), "approvedAt": None, "endedAt": None,
-               "reserved": 0, "heldBytes": 0, "runs": 0, "lostRuns": 0, "charging": 0, "claim": 0, "leaseEndsAt": None, "publishBy": None, "receipt": None, "notes": None}
+               "reserved": 0, "heldBytes": 0, "runs": 0, "lostRuns": 0, "charging": 0, "runDay": None, "claim": 0, "leaseEndsAt": None, "publishBy": None, "receipt": None, "notes": None}
         if self._commit(("version:" + version_id, doc, None), ("origin:" + version_id, _origin(doc), None)):
             return doc
         have = self.owned(project, owner, version_id)
@@ -276,13 +288,13 @@ class Store:
         for _ in range(8):
             doc, etag = self._read("version:" + version_id)
             _need(doc is not None, "version_missing")
+            _need(self._original(version_id, doc), "approval_not_proven")       # nothing is written about a changed row
             if doc["state"] != INTENT:
                 _need(doc["state"] != EXPIRED, doc["reason"])
                 return doc                                    # approved before; its answer was lost
             b, betag = self._budget(doc["project"])
             room, look = MAX_RUNS[doc["kind"]] * MAX_OUTPUT[doc["kind"]], doc["maximum"] if doc["kind"] == "stills" else 0
-            no = ("settings_changed" if not _intact(version_id, doc) else
-                  "price_changed" if not doc["maximum"] == limits.maximum(doc["kind"]) <= limits.version or doc["runPrice"] != limits.run else
+            no = ("price_changed" if not doc["maximum"] == limits.maximum(doc["kind"]) <= limits.version or doc["runPrice"] != limits.run else
                   "daily_limit_reached" if b["spent"] + b["reserved"] + doc["maximum"] + limits.held_back > limits.daily else
                   "preview_limit_reached" if look and b["previewSpent"] + b["previewReserved"] + look > limits.previews else
                   "storage_full" if b["stored"] + room > limits.storage else None)
@@ -323,6 +335,8 @@ class Store:
                 return "drop", None                           # a message is sent only after its row, so no row: not ours
             if doc["state"] in FINAL:
                 return ("drop" if self.get(version_id) is not None else "held"), None
+            if not self._original(version_id, doc):
+                return "held", None
             now = self.clock()
             if doc["state"] == INTENT:
                 if now < datetime.fromisoformat(doc["intentEndsAt"]):
@@ -334,11 +348,10 @@ class Store:
                 return "held", None
             if doc["leaseEndsAt"] and now < datetime.fromisoformat(doc["leaseEndsAt"]):
                 return "later", max(1, int((datetime.fromisoformat(doc["leaseEndsAt"]) - now).total_seconds()) + 1)
-            if doc["charging"]:                               # an earlier run ended between its two steps of paying
-                self._settle(version_id)
-                continue
             if doc["leaseEndsAt"]:                            # its run never said how it ended: its room stays counted
-                self._commit(("version:" + version_id, {**doc, "leaseEndsAt": None, "lostRuns": doc["lostRuns"] + 1, "claim": doc["claim"] + 1}, etag))
+                b, betag = self._budget(doc["project"])
+                money, mine = self._paid(doc, b)
+                self._commit(("budget:" + doc["project"], {**b, **money}, betag), ("version:" + version_id, {**doc, **mine, "leaseEndsAt": None, "lostRuns": doc["lostRuns"] + 1, "claim": doc["claim"] + 1}, etag))
                 continue
             if doc["runs"] >= MAX_RUNS[doc["kind"]] or doc["reserved"] < doc["runPrice"]:
                 return "close", (doc, doc["reason"] or "stopped_too_often")
@@ -355,38 +368,30 @@ class Store:
             if b["day"] != now.date().isoformat() or tomorrow - now <= SURE:
                 return "later", max(1, int((tomorrow - now).total_seconds()) + 1) if tomorrow - now <= SURE else 1
             n = doc["runs"] + 1
-            new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "charging": n}
+            new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "charging": n, "runDay": b["day"]}
             run = {"project": doc["project"], "version": version_id, "n": n, "day": b["day"], "price": limits.run}
             if self._commit(("budget:" + doc["project"], {**b, "spent": b["spent"] + limits.run, "previewSpent": b["previewSpent"] + look}, betag),
                             ("version:" + version_id, new, etag), (f"run:{version_id}:{n:02d}", run, None)):
-                return "work", self._settle(version_id)       # nothing starts before the day is certain
+                return "work", new
         return "later", 60
 
-    def _settle(self, version_id):
-        """The second step of paying for a run. The table's own time on the run's row says on which day it was made.
-        Was that the day it was counted on, its reservation is given up. Otherwise it is counted on the day it is now
-        and the reservation given up in one transaction, so the amount was held against everyone at every moment."""
-        for _ in range(8):
-            doc, etag = self._read("version:" + version_id)
-            _need(doc is not None and self._proved(version_id, doc), "approval_not_proven")
-            if not doc["charging"]:
-                return doc
-            run, _, stamp = self._read_stamped(f"run:{version_id}:{doc['charging']:02d}")
-            if run is None or not isinstance(stamp, datetime) or stamp.tzinfo is None:
-                raise VersionUncertain("run_not_proven")
-            b, betag = self._budget(doc["project"])
-            price, late = doc["runPrice"], stamp.astimezone(timezone.utc).date().isoformat() != run["day"]
-            look = price if doc["kind"] == "stills" else 0
-            new = {**doc, "charging": 0, "reserved": doc["reserved"] - price}
-            if self._commit(("budget:" + doc["project"], {**b, "reserved": b["reserved"] - price, "previewReserved": b["previewReserved"] - look,
-                                                         "spent": b["spent"] + price * late, "previewSpent": b["previewSpent"] + look * late}, betag),
-                            ("version:" + version_id, new, etag)):
-                return new
-        raise VersionUncertain("versions_busy")
+    @staticmethod
+    def _paid(doc, b):
+        """What the end of a run gives up and counts: ({budget changes}, {version changes}). The amount stayed reserved
+        for as long as the run could work. If the day is no longer the one it was counted on, it is counted on this one
+        as well, in the same transaction, so no day has work that it did not pay for."""
+        if not doc["charging"]:
+            return {}, {}
+        price, again = doc["runPrice"], doc["runPrice"] * (b["day"] != doc["runDay"])
+        look = doc["kind"] == "stills"
+        return ({"reserved": b["reserved"] - price, "previewReserved": b["previewReserved"] - price * look, "spent": b["spent"] + again,
+                 "previewSpent": b["previewSpent"] + again * look}, {"charging": 0, "runDay": None, "reserved": doc["reserved"] - price})
 
     def _end(self, doc, etag, state, *, mine=None, reason=None, receipt=None, notes=None, used=None):
         """The one final write: state, receipt, and everything still reserved given back."""
         b, betag = self._budget(doc["project"])
+        money, mine_now = self._paid(doc, b)
+        b, doc = {**b, **money}, {**doc, **mine_now}
         kept = doc["heldBytes"] if used is None else min(doc["heldBytes"], used + doc["lostRuns"] * MAX_OUTPUT[doc["kind"]])
         look = doc["reserved"] if doc["kind"] == "stills" else 0
         new = {**doc, "state": state, "reason": reason, "receipt": receipt, "notes": notes, "endedAt": self.clock().isoformat(),
@@ -425,5 +430,7 @@ class Store:
         """This run stopped for a reason that may pass: the next delivery may start at once. ``uncertain``: a file of
         it may still arrive, so its whole room stays counted."""
         doc, etag = self._read("version:" + mine["id"])
-        if self._holds(doc, mine):
-            self._commit(("version:" + mine["id"], {**doc, "leaseEndsAt": None, "reason": reason, "lostRuns": doc["lostRuns"] + uncertain}, etag))
+        if self._holds(doc, mine) and self._proved(mine["id"], doc):
+            b, betag = self._budget(doc["project"])
+            money, now_mine = self._paid(doc, b)
+            self._commit(("budget:" + doc["project"], {**b, **money}, betag), ("version:" + mine["id"], {**doc, **now_mine, "leaseEndsAt": None, "reason": reason, "lostRuns": doc["lostRuns"] + uncertain}, etag))

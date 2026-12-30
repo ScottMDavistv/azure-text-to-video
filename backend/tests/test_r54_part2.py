@@ -180,9 +180,9 @@ def test_yesterdays_open_version_still_counts_after_midnight(world):
     for n in range(1, 6):
         approved(store, limits, n)
     assert store.claim(vid(1), limits)[0] == "work"
-    assert (budget(store)["spent"], budget(store)["reserved"]) == (100_000, 2_400_000)
+    assert (budget(store)["spent"], budget(store)["reserved"]) == (100_000, 2_500_000)               # it stays reserved while the run works
     clock.go(hours=1)                                                            # 00:30 UTC
-    assert (budget(store)["spent"], budget(store)["reserved"]) == (0, 2_400_000)
+    assert (budget(store)["spent"], budget(store)["reserved"]) == (0, 2_500_000)
     begun(store, limits, 7)
     assert reason(store.approve, vid(7), limits) == "daily_limit_reached"
     assert store.claim(vid(2), limits)[0] == "work" and budget(store)["spent"] == 100_000    # a run is paid on the day it is made
@@ -195,10 +195,11 @@ def test_every_run_is_recorded_and_paid_before_it_starts_and_the_rest_is_given_b
         what, mine = store.claim(vid(1), limits)
         assert (what, mine["runs"], mine["claim"]) == ("work", n, n)
         assert (fv.PARTITION, f"run:{vid(1)}:{n:02d}") in table.rows
-        assert budget(store)["spent"] == n * limits.run and budget(store)["reserved"] == (5 - n) * limits.run
+        assert budget(store)["spent"] == n * limits.run and budget(store)["reserved"] == (6 - n) * limits.run        # twice while it works
         assert store.claim(vid(1), limits)[0] == "later"                         # someone is on it
         clock.go(seconds=1)
         store.give_back(mine, "media_refused")
+        assert budget(store)["spent"] == n * limits.run and budget(store)["reserved"] == (5 - n) * limits.run        # once when it ended
     what, (doc, why) = store.claim(vid(1), limits)
     assert (what, why) == ("close", "media_refused") and store.close(doc, why, used=0)
     b = budget(store)
@@ -301,7 +302,7 @@ def test_previews_have_their_own_smaller_daily_limit_across_midnight(world):
     begun(store, limits, 4, kind="stills")
     assert reason(store.approve, vid(4), limits) == "preview_limit_reached"
     _, mine = store.claim(vid(1), limits)
-    assert (budget(store)["previewSpent"], budget(store)["previewReserved"]) == (100_000, 100_000)
+    assert (budget(store)["previewSpent"], budget(store)["previewReserved"]) == (100_000, 200_000)
     assert store.finish(mine, "ready", receipt={}, used=1) and (budget(store)["previewSpent"], budget(store)["previewReserved"]) == (100_000, 0)
     begun(store, limits, 5, kind="stills")
     assert reason(store.approve, vid(5), limits) == "preview_limit_reached"      # 0.10 spent + 0.20 would pass 0.25
@@ -323,7 +324,7 @@ def test_an_old_or_changed_price_starts_no_run_and_charges_nothing(world, change
 
 
 @pytest.mark.parametrize("where,value", [("settings", {"logo": 2}), ("kind", "stills"), ("maximum", 1), ("id", vid(9)), ("project", str(uuid.UUID(int=0x77))),
-                                         ("owner", str(uuid.UUID(int=0x78))), ("reserved", 900_000), ("heldBytes", 0), ("charging", 1), ("runs", -1), ("lostRuns", 3), ("runPrice", 1),
+                                         ("owner", str(uuid.UUID(int=0x78))), ("reserved", 900_000), ("heldBytes", 0), ("charging", 3), ("runDay", "2026-01-01"), ("runs", -1), ("lostRuns", 3), ("runPrice", 1),
                                          ("intentEndsAt", "2030-01-01T00:00:00+00:00"), ("base", {**BASE, "sha256": "b" * 64}), ("base", {**BASE, "blob_key": "long-videos/other/final.mp4"})])
 def test_a_row_changed_after_the_approval_is_held_and_moves_nobodys_money(world, where, value):
     """H5: also with a digest made to fit the change, and also when the change comes while a run is working."""
@@ -357,12 +358,17 @@ def test_a_run_is_never_charged_to_a_day_that_is_over(world):
     table.during = lambda: clock.go(minutes=2)
     what, mine = store.claim(vid(1), limits)
     b = budget(store)
-    assert what == "work" and b["day"] == "2026-12-30" and (b["spent"], b["previewSpent"], b["reserved"]) == (100_000, 100_000, 100_000)
+    assert what == "work" and (b["day"], b["spent"], b["previewSpent"], b["reserved"], b["previewReserved"]) == ("2026-12-30", 0, 0, 200_000, 200_000)
+    assert store.finish(mine, "ready", receipt=gave(), used=1)                   # the day it worked on has paid for it
+    b = budget(store)
+    assert (b["spent"], b["previewSpent"], b["reserved"], b["previewReserved"]) == (100_000, 100_000, 0, 0)
 
 
+@pytest.mark.parametrize("when", ["inside the claim", "while it works", "inside the end"])
+@pytest.mark.parametrize("end", ["finish", "give back", "lost"])
 @pytest.mark.parametrize("kind,why,fill", [("stills", "preview_limit_reached", 0), ("film", "daily_limit_reached", 4)])
-def test_no_approval_slips_in_while_a_run_crosses_midnight(world, kind, why, fill):
-    """H2, second review: the run's amount is held against everyone until its day is certain."""
+def test_no_approval_slips_in_wherever_midnight_falls(world, kind, why, fill, end, when):
+    """H2, second and third review: a run's amount is held against everyone until the run has ended."""
     store, limits, clock, table = world
     limits = fv.Limits({**ENV, "STUDIO_FINISHING_DAILY_MICRO": "2700000"})
     approved(store, limits, 1, kind=kind)
@@ -371,52 +377,80 @@ def test_no_approval_slips_in_while_a_run_crosses_midnight(world, kind, why, fil
         store.give_back(mine, "storage_unavailable")
     for n in range(20, 20 + fill):
         approved(store, limits, n)
+    tries = iter(range(30, 60))
+
+    def nobody_gets_in():
+        n = next(tries)
+        begun(store, limits, n, kind=kind)
+        assert reason(store.approve, vid(n), limits) == why
+        b = budget(store)
+        extra = limits.run if store.get(vid(1))["charging"] and b["spent"] else 0             # counted twice on its own day
+        assert b["previewSpent"] + b["previewReserved"] - extra * (kind == "stills") <= limits.previews
+        assert b["spent"] + b["reserved"] + limits.held_back - extra <= limits.daily
     clock.go(minutes=28, seconds=30)
-    table.during = lambda: clock.go(minutes=2)
-    real, tried = store._settle, []
-
-    def between(version_id):
-        begun(store, limits, 2, kind=kind)
-        begun(store, limits, 3)
-        tried.append(reason(store.approve, vid(2), limits))
-        return real(version_id)
-    store._settle = between
-    what, _ = store.claim(vid(1), limits)
+    if when == "inside the claim":
+        table.during = lambda: clock.go(minutes=2)
+    what, mine = store.claim(vid(1), limits)
+    assert what == "work"
+    nobody_gets_in()
+    if when == "while it works":
+        clock.go(minutes=2)
+        nobody_gets_in()
+    if when == "inside the end":
+        table.during = lambda: clock.go(minutes=2)
+    if end == "finish":
+        assert store.finish(mine, "ready", receipt=gave(), used=1)
+    elif end == "give back":
+        store.give_back(mine, "storage_unavailable")
+    else:
+        clock.go(seconds=fv.LEASE.total_seconds() + 1)
+        assert store.claim(vid(1), limits)[0] == "close"
     b = budget(store)
-    assert what == "work" and tried == [why] and b["day"] == "2026-12-30"
-    assert b["previewSpent"] + b["previewReserved"] <= limits.previews and b["spent"] + b["reserved"] + limits.held_back <= limits.daily
+    paid = when != "inside the end" or end == "lost"                             # in the other case it had ended before midnight
+    assert b["day"] == "2026-12-30" and b["spent"] == limits.run * paid and b["reserved"] == 500_000 * fill
 
 
-@pytest.mark.parametrize("step", [1, 2])
+@pytest.mark.parametrize("step", ["claim", "finish", "give back"])
 @pytest.mark.parametrize("lost", ["before", "after"])
-@pytest.mark.parametrize("late", [False, True])
-def test_a_lost_answer_in_either_step_of_paying_starts_nothing_and_is_counted_once(world, step, lost, late):
+def test_a_lost_answer_in_either_step_of_paying_never_gives_the_amount_away(world, step, lost):
     store, limits, clock, table = world
     approved(store, limits)
-    if late:
-        clock.go(minutes=28, seconds=30)
-        table.during = lambda: clock.go(minutes=2)
-    seen, real = [], table.submit_transaction
+    mine = None if step == "claim" else store.claim(vid(1), limits)[1]
+    real = table.submit_transaction
 
     def flaky(ops, **kw):
-        seen.append(1)
-        if len(seen) == step and lost == "before":
-            raise ServiceRequestError("synthetic")
-        real(ops, **kw)
-        if len(seen) == step and lost == "after":
-            raise ServiceRequestError("synthetic")
+        if lost == "after":
+            real(ops, **kw)
+        raise ServiceRequestError("synthetic")
     table.submit_transaction = flaky
     with pytest.raises(fv.VersionUncertain):
-        store.claim(vid(1), limits)
+        store.claim(vid(1), limits) if step == "claim" else store.finish(mine, "failed", reason="media_refused", used=0) if step == "finish" else store.give_back(mine, "x")
     table.submit_transaction = real
-    b = budget(store)
-    assert b["spent"] + b["reserved"] >= 500_000 - 100_000 * (step == 2 and lost == "after" and b["spent"] == 0)    # never less than what is open
     clock.go(seconds=fv.LEASE.total_seconds() + 1)
-    what, mine = store.claim(vid(1), limits)
-    first = not (step == 1 and lost == "before")
-    assert what == "work" and mine["runs"] == 1 + first and mine["charging"] == 0
-    b = budget(store)
-    assert b["reserved"] == 500_000 - 100_000 * mine["runs"] == mine["reserved"] and len([k for k in table.rows if k[1].startswith("run:")]) == mine["runs"]
+    what, now = store.claim(vid(1), limits)
+    b, runs = budget(store), len([k for k in table.rows if k[1].startswith("run:")])
+    if step == "finish" and lost == "after":
+        assert what == "drop" and (b["spent"], b["reserved"], runs) == (100_000, 0, 1)
+    else:
+        first = 0 if (step, lost) == ("claim", "before") else 1
+        assert what == "work" and now["runs"] == runs == 1 + first and (b["spent"], b["reserved"]) == (100_000 * runs, 600_000 - 100_000 * runs)
+
+
+@pytest.mark.parametrize("change", [{"settings": {"logo": 2}}, {"owner": str(uuid.UUID(int=0x78))}, {"project": str(uuid.UUID(int=0x77))}, {"kind": "stills"}, {"maximum": 1}])
+def test_a_draft_changed_before_the_approval_is_never_approved(world, change):
+    """H5, third review: with a digest made to fit. No hold, no run, no close, nothing written."""
+    store, limits, clock, table = world
+    begun(store, limits)
+    key = (fv.PARTITION, "version:" + vid(1))
+    doc = {**json.loads(table.rows[key]["doc"]), **change}
+    doc["base"] = {**doc["base"], "blob_key": fv.film_key(doc["project"], doc["base"]["quote_id"])}
+    doc["digest"] = fv.settings_digest(doc["kind"], doc["base"], doc["settings"])
+    table.rows[key]["doc"] = json.dumps(doc)
+    before = {k: v["doc"] for k, v in table.rows.items()}
+    assert reason(store.approve, vid(1), limits) == "approval_not_proven" and store.claim(vid(1), limits) == ("held", None)
+    clock.go(minutes=20)
+    assert store.claim(vid(1), limits) == ("held", None) and store.get(vid(1)) is None
+    assert {k: v["doc"] for k, v in table.rows.items()} == before
 
 
 def test_a_result_is_never_given_after_the_lease(world):
@@ -964,6 +998,28 @@ def test_a_finished_version_moved_to_another_owner_shows_that_owner_nothing(stud
     assert {get(PROJECT, t).status_code for t in tails} == {404} and len(st.outputs.reads) == reads
     st.table.rows[key]["doc"] = real
     assert get(PROJECT, tails[0]).json()["state"] == "ready"
+
+
+def test_a_draft_changed_between_the_request_and_its_approval_reaches_no_job(studio, monkeypatch):
+    """H5, third review, through the approval route and the message."""
+    st = studio
+    doc = st.ask(st.upload().json()["image"])
+    seen = st.preview(doc).json()
+    real = st.queue.send_message
+
+    def send(content, **kw):                                                     # the row changes right before the approval
+        real(content, **kw)
+        key = (fv.PARTITION, "version:" + vid(1))
+        row = json.loads(st.table.rows[key]["doc"])
+        row["settings"]["logo"]["appearances"][0]["position"] = "center"
+        row["digest"] = fv.settings_digest(row["kind"], row["base"], row["settings"])
+        st.table.rows[key]["doc"] = json.dumps(row)
+    st.queue.send_message = send
+    before = budget(fv.Store(st.table), PROJECT)
+    assert st.approve(doc, seen).status_code == 409
+    code, report = st.run()
+    assert (code, report["state"]) == (2, "held") and budget(fv.Store(st.table), PROJECT) == before and not st.outputs.objects
+    assert not [k for k in st.table.rows if k[1].startswith(("run:", "approval:"))]
 
 
 def test_no_picture_is_kept_without_the_storage_limits_settings(studio, monkeypatch):
