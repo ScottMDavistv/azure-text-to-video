@@ -1,7 +1,9 @@
 """Release 5.4 part 2: the API of versions (design sections 5 to 7). Owner only, off until every setting is there.
 
-The API writes drafts and approvals and puts a version's ID in the queue. It cannot start, change or run the job,
-read the queue, or write a version's files. Reading a status never starts, retries or pays for anything.
+The API writes drafts and approvals, puts a version's ID in the queue and starts the finishing job, which has no other
+trigger. It cannot change the job, read the queue, or write a version's files. Every start is counted first
+(``film_versions``). Reading a status never approves or pays for anything; it may start the job again for work that is
+already approved and paid from its own reservation, within the same daily count.
 """
 import json
 import os
@@ -24,6 +26,7 @@ from long_video_routes import _NO_STORE, _authorization, _problem
 
 router = APIRouter(prefix="/projects", tags=["film-versions"])
 _ONE_LOGO = threading.Lock()
+_ARM = "https://management.azure.com"
 MAX_BODY = 16 * 1024
 MAX_SCRIPT_BODY = 768 * 1024
 _STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
@@ -50,9 +53,39 @@ def _queue():
     return QueueClient.from_queue_url(env["STUDIO_FINISHING_QUEUE"], credential=managed_identity_credential(env["AZURE_CLIENT_ID"], env), retry_total=1)
 
 
+def _start(store, limits, *, again=False):
+    """Counted first and asked once: an unclear or refused answer stays counted. The approved work does not depend on
+    it; a later read asks again."""
+    return store.count_start(limits, again=again) and _request_start()
+
+
+def _request_start():
+    """Ask Azure for one execution of the finishing job, exactly as it is deployed: no body, no other image or setting."""
+    import requests
+    from ledger_identity import managed_identity_credential
+    env = os.environ
+    try:
+        token = managed_identity_credential(env["AZURE_CLIENT_ID"], env).get_token(_ARM + "/.default").token
+        with requests.Session() as session:
+            session.trust_env = False
+            answer = session.post(f"{_ARM}{env['STUDIO_FINISHING_JOB']}/start?api-version=2024-03-01", headers={"Authorization": f"Bearer {token}"},
+                                  timeout=(3, 10), allow_redirects=False)
+        return answer.status_code in (200, 202)
+    except Exception:                                               # nothing here may undo or hide an approval
+        return False
+
+
+def _start_again(store, limits, docs):
+    try:
+        if store.waiting(docs):
+            _start(store, limits, again=True)
+    except fv.VersionUncertain:                                     # not counted, so not started; the answer itself is still right
+        pass
+
+
 def _on():
     env = os.environ
-    if not lv._r184_mode() or not fv.QUEUE.fullmatch(env.get("STUDIO_FINISHING_QUEUE", "")) or not fv.CONTAINER.fullmatch(env.get("STUDIO_VERSIONS_CONTAINER", "")) \
+    if not lv._r184_mode() or not fv.QUEUE.fullmatch(env.get("STUDIO_FINISHING_QUEUE", "")) or not fv.JOB.fullmatch(env.get("STUDIO_FINISHING_JOB", "")) or not fv.CONTAINER.fullmatch(env.get("STUDIO_VERSIONS_CONTAINER", "")) \
             or not env.get("STUDIO_REFERENCE_CONTAINER"):
         raise _problem(404, "versions_off")
     try:
@@ -409,15 +442,22 @@ async def describe_film(project_id: UUID, request: Request):
 
 
 def _send(store, v, limits):
-    """First the message, then the approval: an approved version always has its message."""
+    """First the message, then the approval, then the start: an approved version always has its message."""
     if v["state"] != fv.INTENT:
         return v
+    if not store.can_start(limits):                                 # nothing is approved that could not be started today
+        raise fv.VersionRefused("daily_limit_reached")
     try:
         with _queue() as queue:
             queue.send_message(v["id"], time_to_live=-1)
     except AzureError:
         raise fv.VersionUncertain("versions_unavailable") from None
-    return store.approve(v["id"], limits)
+    done = store.approve(v["id"], limits)
+    try:
+        _start(store, limits)
+    except fv.VersionUncertain:                                     # the approval stands; reading its state starts it later
+        pass
+    return done
 
 
 @router.get("/{project_id}/film-versions")
@@ -427,18 +467,22 @@ async def list_versions(project_id: UUID, request: Request):
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
+        listed = store.listed(pid, owner)
+        _start_again(store, limits, listed)
+        return {"versions": [_view(v, store.clock()) for v in listed], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
 @router.get("/{project_id}/film-versions/{version_id}")
 async def read_version(project_id: UUID, version_id: UUID, request: Request):
-    _on()
+    limits = _on()
     pid, authorization = str(project_id), _authorization(request)
 
     def read():
         store = fv.Store(_versions_table())
-        return _view(store.owned(pid, _owner_of(pid, authorization), str(version_id)), store.clock())
+        v = store.owned(pid, _owner_of(pid, authorization), str(version_id))
+        _start_again(store, limits, [v])
+        return _view(v, store.clock())
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 

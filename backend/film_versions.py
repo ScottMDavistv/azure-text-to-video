@@ -7,7 +7,8 @@ One table partition holds everything, so each rule below is one conditional tran
 - ``approval:<id>``  written once with the approval and never changed: the same, and the room it holds;
 - ``budget:<project>``  spent today, reserved by open versions, bytes stored;
 - ``upload:<project>:<name>``  every kept upload, counted before it is written;
-- ``run:<id>:<n>``  every run of the finishing job, written before it does anything.
+- ``run:<id>:<n>``  every run of the finishing job, written before it does anything;
+- ``starts``  how many starts of the job today were not paid by a run (release 5.4.2).
 
 Money: spent today + everything reserved + the held-back part never passes the daily limit. Approval and its
 reservation are one transaction. A run is spent before it starts, and its reservation is given up only when it has ended. While it
@@ -16,6 +17,12 @@ spent. At midnight UTC the spent amount starts at zero and open reservations sta
 smaller daily limit as well. The price is part of the approval and is checked again, with its date, before each run.
 Storage: an approval holds room for the output of every run it allows. A run that lost its lease keeps its whole
 room for good, so a file it may still write is already counted, and it can never become the version's result.
+
+Starts: only the API starts the job, one execution a time, and counts it here before it asks Azure. A start is taken off
+again only in the transaction that pays for its run. So whatever a start does or fails to do, even before its first
+line of code, it is either paid from the daily limit or one of the few that the held-back part covers at the full
+longest time. When those are used up nothing more is started or approved that day; approved work and its messages
+stay as they are and go on the next day.
 
 States: ``intent`` (15 minutes) then exactly one of ``approved`` or ``expired``; ``approved`` ends as ``ready`` or
 ``failed``. The API commits ``approved`` only on an unexpired intent whose message is already in the queue; the job
@@ -50,6 +57,9 @@ PAGE = 200
 
 
 CONTAINER = re.compile(r"https://[a-z0-9]{3,24}\.blob\.core\.windows\.net/[a-z0-9](?:[a-z0-9-]{1,61})[a-z0-9]")
+JOB = re.compile(r"/subscriptions/[0-9a-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.App/jobs/[a-z0-9-]{2,32}")
+LATE_STARTS = timedelta(hours=1)               # far longer than a start of yesterday can still be on its way or running
+START_AGAIN = tuple(timedelta(minutes=m) for m in (1, 2, 4, 8, 15, 30))      # after the last start, by today's unpaid ones
 QUEUE = re.compile(r"https://[a-z0-9]{3,24}\.queue\.core\.windows\.net/[a-z0-9](?:[a-z0-9-]{1,61})[a-z0-9]")
 
 
@@ -108,6 +118,7 @@ class Limits:
         self.version = whole("STUDIO_FINISHING_VERSION_MICRO", 1, 100_000_000)
         self.held_back = whole("STUDIO_FINISHING_HELD_BACK_MICRO", 0, 100_000_000)
         self.run = whole("STUDIO_FINISHING_RUN_MICRO", 1, 10_000_000)
+        _need(self.held_back >= self.run, "versions_off")             # room for at least one start that pays for nothing
         self.previews = whole("STUDIO_FINISHING_PREVIEW_MICRO", 1, 100_000_000)
         self.storage = whole("STUDIO_FINISHING_STORAGE_BYTES", 1, 10**14)
         # 5.4 part 3: millionths of a dollar for a million units. Without them only their own kinds are off
@@ -407,6 +418,36 @@ class Store:
                 return
         raise VersionUncertain("versions_busy")
 
+    # ------------------------------------------------------------------------------- starts of the finishing job
+    def _starts(self):
+        doc, etag = self._read("starts")
+        day = self.clock().date().isoformat()
+        doc = doc or {"project": "", "day": day, "unpaid": 0, "last": None}
+        return (doc if doc["day"] >= day else {**doc, "day": day, "unpaid": 0}), etag
+
+    def can_start(self, limits):
+        """One more start would still be covered at its full longest time, even if no run ever pays for it."""
+        return (self._starts()[0]["unpaid"] + 1) * limits.run <= limits.held_back
+
+    def count_start(self, limits, *, again=False):
+        """True: one start is counted and may be asked for, once. If the count cannot be written, nothing is started.
+        ``again``: for work whose own start did not finish it; then only some time after the last start."""
+        for _ in range(8):
+            doc, etag = self._starts()
+            now = self.clock()
+            if (doc["unpaid"] + 1) * limits.run > limits.held_back:
+                return False
+            if again and doc["last"] and now < datetime.fromisoformat(doc["last"]) + START_AGAIN[min(doc["unpaid"], len(START_AGAIN) - 1)]:
+                return False
+            if self._commit(("starts", {**doc, "unpaid": doc["unpaid"] + 1, "last": now.isoformat()}, etag)):
+                return True
+        raise VersionUncertain("versions_busy")
+
+    def waiting(self, docs):
+        """Approved work that no run holds now."""
+        now = self.clock()
+        return [d for d in docs if d["state"] == APPROVED and (d["leaseEndsAt"] is None or now >= datetime.fromisoformat(d["leaseEndsAt"]))]
+
     # ------------------------------------------------------------------------------- the finishing job
     def claim(self, version_id, limits):
         """What to do with a message: ("drop", None), ("later", seconds), ("close", (version, reason)),
@@ -455,8 +496,12 @@ class Store:
             n = doc["runs"] + 1
             new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "charging": n, "runDay": b["day"]}
             run = {"project": doc["project"], "version": version_id, "n": n, "day": b["day"], "price": price}
+            started, setag = self._starts()                   # this run pays for the start that brought it here
+            # not in the day's first hour: the start may be yesterday's, and today's count must not lose another one for it
+            early = now - datetime.combine(now.date(), datetime.min.time(), timezone.utc) < LATE_STARTS
+            paid = [("starts", {**started, "unpaid": started["unpaid"] - 1}, setag)] if setag and started["unpaid"] > 0 and not early else []
             if self._commit(("budget:" + doc["project"], {**b, "spent": b["spent"] + price, "previewSpent": b["previewSpent"] + look}, betag),
-                            ("version:" + version_id, new, etag), (f"run:{version_id}:{n:02d}", run, None)):
+                            ("version:" + version_id, new, etag), (f"run:{version_id}:{n:02d}", run, None), *paid):
                 return "work", new
         return "later", 60
 

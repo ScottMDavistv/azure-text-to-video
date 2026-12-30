@@ -675,6 +675,7 @@ from r53_synthetic import OTHER_H, OWNER_H, PROJECT  # noqa: E402
 from test_r53_acceptance import make, pytestmark as needs_ffmpeg, until  # noqa: E402, F401
 
 CONTAINERS = {"STUDIO_FILMS_CONTAINER": "https://synthetic.blob.core.windows.net/videos", "STUDIO_VERSIONS_CONTAINER": "https://synthetic.blob.core.windows.net/versions",
+              "STUDIO_FINISHING_JOB": "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/synthetic/providers/Microsoft.App/jobs/finishing",
               "STUDIO_FINISHING_QUEUE": "https://synthetic.queue.core.windows.net/finishing", "STUDIO_VERSIONS_TABLE_ACCOUNT": "synthetic", "STUDIO_VERSIONS_TABLE": "FilmVersions"}
 
 
@@ -724,7 +725,10 @@ class Studio54:
         self.s, self.table, self.queue = s, Table(), Queue(s.clock)
         self.table.clock = s.clock
         self.outputs = Outputs(CONTAINERS["STUDIO_VERSIONS_CONTAINER"], tmp_path / "versions")
-        self.env = {**ENV, **CONTAINERS, "STUDIO_FINISHING_PRICES_READ": s.clock().date().isoformat()}
+        # room for ten starts that nothing pays for; the same amount to use as ENV
+        self.env = {**ENV, "STUDIO_FINISHING_DAILY_MICRO": "3800000", "STUDIO_FINISHING_HELD_BACK_MICRO": "1000000", **CONTAINERS, "STUDIO_FINISHING_PRICES_READ": s.clock().date().isoformat()}
+        self.started = []
+        monkeypatch.setattr(fvr, "_request_start", lambda: self.started.append(s.clock()) or True)
         for k, v in self.env.items():
             monkeypatch.setenv(k, v)
         import os
@@ -1084,7 +1088,7 @@ def test_a_reference_picture_is_in_the_same_storage_limit(studio, monkeypatch):
 
 def test_it_is_off_until_every_setting_is_there_and_paused_with_the_intake(studio, monkeypatch):
     st = studio
-    for name in (*ENV, "STUDIO_FINISHING_QUEUE", "STUDIO_VERSIONS_CONTAINER"):
+    for name in (*ENV, "STUDIO_FINISHING_QUEUE", "STUDIO_FINISHING_JOB", "STUDIO_VERSIONS_CONTAINER"):
         with monkeypatch.context() as m:
             m.delenv(name)
             assert st.get("film-versions").status_code == 404 and st.upload().status_code == 404, name
