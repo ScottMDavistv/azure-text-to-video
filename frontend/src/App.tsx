@@ -9,6 +9,8 @@ import './App.css'
 
 const authenticatedJourneyEnabled = import.meta.env.VITE_ENABLE_AUTHENTICATED_JOURNEY === 'true'
 
+const READY = 'Entra local sign-in is available; backend authorization is not verified.'
+
 export default function App() {
   const configured = isAuthConfigured()
   const [accountName, setAccountName] = useState<string | null>(null)
@@ -16,7 +18,7 @@ export default function App() {
   const authTransition = useRef(false)
   const authEpoch = useRef(0)
   const [authMessage, setAuthMessage] = useState(
-    configured ? 'Entra local sign-in is available; backend authorization is not verified.' :
+    configured ? READY :
       'Entra frontend registration is required for sign-in.',
   )
   const [busy, setBusy] = useState(false)
@@ -103,7 +105,7 @@ export default function App() {
             </> : <button className="secondary" disabled={!configured || busy} onClick={login}>Sign in with Microsoft</button>}
           </div>
         </div>
-        <p className="muted" role="status">{authMessage}</p>
+        <p className="muted" role="status" data-default-note={authMessage === READY}>{authMessage}</p>
         {authenticatedJourneyEnabled ? <SecureStudio key={accountIdentity ?? "signed-out"} accountIdentity={accountIdentity} /> :
           <p>Authenticated Studio is not enabled for this environment.</p>}
       </main>
