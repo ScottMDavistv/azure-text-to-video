@@ -1,7 +1,8 @@
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
 import { MAX_LOGO_BYTES, readCaptions, readKeptScript, readLogo, readOldPrompts, readScriptLines, readStills, readVersion, readVersionList, readVersionPreview,
-  readWords } from './filmVersions.mjs'
+  readMoney, readWords } from './filmVersions.mjs'
+import { readServices } from './studioServices.mjs'
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, makePreviewPlan, readBoundQuote, readStoredImage, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
   readQuoteCancellation, readQuoteReservation, readRedoQuote } from './longVideoDraft.mjs'
 
@@ -600,6 +601,9 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const one = id => 'film-versions/' + validateProjectId(id)
       return {
         list: async signal => readVersionList(await get('film-versions', signal)),
+        services: async signal => readServices(await get('film-services', signal), readMoney),
+        stopServices: async signal => readServices(await request(root + 'film-services/stop', { method: 'POST', signal, interactive: false }), readMoney),
+        startServices: async signal => readServices(await request(root + 'film-services/start', { method: 'POST', signal, interactive: false }), readMoney),
         read: async (id, signal) => readVersion(await get(one(id), signal)),
         preview: async (ask, signal) => readVersionPreview(await post('film-versions/preview', ask, signal), ask),
         // one ID for one approval: sending it again after a lost answer never makes or pays for a second one

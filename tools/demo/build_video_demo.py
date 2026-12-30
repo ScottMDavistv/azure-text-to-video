@@ -107,7 +107,7 @@ class Demo:
             return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
-        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path:          # the rest of Studio, empty
+        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path and not path.endswith(("/ledger/setup", "/ledger/setup/stop")):          # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
             if path == "/projects/studio-projects":
@@ -135,16 +135,16 @@ class Demo:
         if method == "GET":
             build, old = gateway.BUILD_ROUTE.pattern.fullmatch(path), gateway.PROMPTS_ROUTE.pattern.fullmatch(path)
             film = next((r for r in versions.READS if r.pattern.fullmatch(path)), None)
-            doc = (versions.read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
+            doc = (gateway._setup_status(doc) if path.endswith("/ledger/setup") else versions.read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
                    gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
                    else gateway._build_list(doc, self.syn.PROJECT))
         else:
-            spec = gateway._mutation(method, path, long_video=True, ledger=True, film=True)
+            spec = gateway._mutation(method, path, long_video=True, ledger=True, setup=True, film=True)
             picture = spec is not None and spec.name in gateway.FILE_ROUTES            # 5.4: the body is the picture itself
             sent = json.loads(body) if body and not picture else None
             if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):
                 raise Refused("the production gateway would not relay this")
-            doc = gateway._long_video_receipt(spec, doc, sent, ledger=True)
+            doc = gateway._setup_receipt(spec, doc) if spec.name in gateway.SETUP_ROUTES else gateway._long_video_receipt(spec, doc, sent, ledger=True)
         return json.dumps(doc).encode()
 
     def busy(self):

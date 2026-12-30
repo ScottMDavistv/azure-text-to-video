@@ -42,7 +42,7 @@ export function readVersion(v) {
     tooLong: Array.isArray(v.notes?.lines) ? v.notes.lines.filter(tooLongOk).map(readTooLong) : [], cuts: v.notes?.cuts ?? [], hardToSee: v.notes?.hard_to_see ?? [], files: v.files.map(f => f.name) }
 }
 
-function readMoney(m) {
+export function readMoney(m) {
   const names = ['spent_micro', 'reserved_micro', 'daily_micro', 'preview_spent_micro', 'preview_reserved_micro', 'preview_daily_micro', 'stored_bytes', 'storage_bytes']
   if (!m || !names.every(k => whole(m[k]))) refuse()
   return { leftMicro: Math.max(0, m.daily_micro - m.spent_micro - m.reserved_micro), smallLeftMicro: Math.max(0, m.preview_daily_micro - m.preview_spent_micro - m.preview_reserved_micro),
@@ -93,7 +93,7 @@ export function readOldPrompts(d, projectId, quoteId) {
 
 // ---- words for people
 const REASON_TEXT = Object.freeze({
-  versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
+  services_stopped: 'You stopped the services. Start them on the Money and key page.', versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
   price_too_old: 'The saved prices are more than 30 days old. The administrator needs to update them.', price_changed: 'The price changed. Check it again.', confirm_mismatch: 'Something changed since the price was checked. Check it again.',
   daily_limit_reached: 'Today’s limit for these extras is used up. It starts again at midnight UTC.', preview_limit_reached: 'Today’s limit for translations, suggestions and test pictures is used up. It starts again at midnight UTC.',
   version_too_expensive: 'This would cost more than the limit for one version. Choose fewer languages.', storage_full: 'The storage limit is reached. Nothing is deleted by itself.',

@@ -67,7 +67,26 @@ def main():
             expect(page.get_by_text("This could not be confirmed")).to_have_count(0)
             base.picture(page, "22-not-available-yet")
             assert "POST" not in asked and page.problems == [], (asked, page.problems)
-            print("ok: signed out, could not load, one project opens by itself; voice-over and logo say that they are not available yet")
+            page.close()
+
+            page = base.open_long_video(browser, origin)                                            # everything turned on
+            base.go(page, "Money and key")
+            card = page.get_by_role("region", name="Services")
+            expect(card).to_contain_text("On. New videos can be approved.")
+            expect(card.get_by_role("button", name="Start the services")).to_be_disabled()
+            base.picture(page, "23-services-on")
+            card.get_by_role("button", name="Stop the services").click()
+            expect(card.get_by_role("status")).to_have_text("The services are stopped.")
+            expect(card).to_contain_text("Stopped. No shot is sent to Fal.")
+            expect(card).to_contain_text("Nothing new is approved or started.")
+            base.picture(page, "24-services-stopped")
+            card.get_by_role("button", name="Start the services").click()
+            expect(card.get_by_role("status")).to_have_text("Voice-overs, translations and logos are on.")
+            expect(card.get_by_role("button", name="Resume video renders")).to_be_visible()           # its own checked steps
+            page.set_viewport_size({"width": 390, "height": 900})
+            base.picture(page, "25-services-phone")
+            assert page.problems == [], page.problems
+            print("ok: signed out, could not load, one project opens by itself; voice-over and logo say that they are not available yet; Stop and Start the services")
     finally:
         demo.terminate()
         demo.wait(timeout=20)

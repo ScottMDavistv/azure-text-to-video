@@ -42,6 +42,7 @@ export function readStills(v: unknown, id: string): { name: string; src: string 
 export function readWords(v: unknown, id: string): Words
 export function readOldPrompts(v: unknown, projectId: string, quoteId: string): OldPrompt[]
 export function reasonText(code: string | null): string
+export function readMoney(value: unknown): VersionMoney
 export function versionProblem(cause: unknown): string
 export function smallUsd(micro: number): string
 export function clock(seconds: number): string

@@ -218,7 +218,7 @@ class SyntheticStudio:
                      "V50_LONG_VIDEO_EXPORT_MAX_BYTES": "419430400", "AZURE_CLIENT_ID": str(UUID(int=0x9100)),
                      "V50_LONG_VIDEO_MAX_TOTAL_SECONDS": "300", "V50_LONG_VIDEO_MAX_SHOTS": "24",
                      "V50_LONG_VIDEO_MAX_CENTS": "3000", "AZURE_JOBS_TABLE": JOBS, routes.LEDGER_TABLE_ENV: LEDGER,
-                     "R184_LONG_VIDEO_MODE": "1", "STUDIO_PUBLIC_ORIGIN": ORIGIN, "STUDIO_REFERENCE_KEY": REFERENCE_KEY,
+                     "R184_LONG_VIDEO_MODE": "1", "R184_LEDGER_SETUP": "1", "STUDIO_PUBLIC_ORIGIN": ORIGIN, "STUDIO_REFERENCE_KEY": REFERENCE_KEY,
                      "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}.items():
             p.setenv(k, v)
         import film_version_routes
@@ -246,6 +246,7 @@ class SyntheticStudio:
                   lambda ledger_name=None: nullcontext(self.quotes if ledger_name == LEDGER else self.owners))
         p.setattr(routes, "get_jobs_table_client", lambda: self.owners)
         p.setattr(routes, "_r184_deps", lambda: (self.client(ROLE_API), PayloadRows(self.rows, clock=self.clock)))
+        p.setattr(routes, "_setup_client", lambda: self.client(ROLE_API))
         p.setattr(hosted, "open_export_container", lambda target, env=None: nullcontext(self.container))
         import main
         self.main = importlib.reload(main)

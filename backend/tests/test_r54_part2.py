@@ -107,7 +107,7 @@ def reason(call, *a, **k):
 def test_an_approval_is_one_step_with_its_reservation_and_is_safe_to_repeat(world):
     store, limits, _, table = world
     begun(store, limits)
-    assert budget(store) == {"project": P1, "day": "2026-12-29", "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0}
+    assert budget(store) == {"project": "", "day": "2026-12-29", "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0, "runs": 0, "stoppedAt": None}
     got = store.approve(vid(1), limits)
     assert got["state"] == "approved" and budget(store)["reserved"] == limits.maximum("film", {}) == 500_000
     assert store.approve(vid(1), limits)["approvedAt"] == got["approvedAt"] and budget(store)["reserved"] == 500_000
@@ -147,12 +147,12 @@ def test_approval_and_expiry_exclude_each_other_whatever_the_order(world):
     begun(store, limits, 2)
     real = store._budget
 
-    def late(project):
+    def late():
         store._budget = real
         clock.go(minutes=16)
         assert store.claim(vid(2), limits) == ("drop", None)
         clock.go(minutes=-16)
-        return real(project)
+        return real()
     store._budget = late
     assert reason(store.approve, vid(2), limits) == "approval_too_late"
     assert store.get(vid(2))["state"] == "expired" and budget(store)["reserved"] == 0
@@ -270,8 +270,8 @@ def test_time_that_passes_inside_the_approval_is_seen_before_the_write(world):
     begun(store, limits)
     real = store._budget
 
-    def slow(project):
-        out = real(project)
+    def slow():
+        out = real()
         clock.go(minutes=15)
         return out
     store._budget = slow
@@ -467,8 +467,8 @@ def test_a_result_is_never_given_after_the_lease(world):
     _, mine = store.claim(vid(1), limits)
     real = store._budget
 
-    def slow(project):
-        out = real(project)
+    def slow():
+        out = real()
         clock.go(seconds=fv.LEASE.total_seconds())
         return out
     store._budget = slow

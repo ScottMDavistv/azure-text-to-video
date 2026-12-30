@@ -1,4 +1,5 @@
 import type { StudioBilling } from './studioSpending.mjs'
+import type { Services } from './studioServices.mjs'
 import type { Ask, Captions, Language, OldPrompt, ScriptDoc, ScriptLine, StoredLogo, Version, VersionList, VersionPreview, Words } from './filmVersions.mjs'
 import type { Build, BuildList } from './longVideoBuild.mjs'
 import type { BoundQuote, DraftPlan, DraftPreview, FilmPlace, LedgerPreview, QuoteCancellation, RedoRequest, StoredImage } from './longVideoDraft.mjs'
@@ -41,6 +42,9 @@ export function duplicateOverrideOffered(pageOrigin: string, durableStudioOrigin
 /** Release 5.4: versions of a finished video in one project. */
 export type FilmsApi = {
   list(signal?: AbortSignal): Promise<VersionList>
+  services(signal?: AbortSignal): Promise<Services>
+  stopServices(signal?: AbortSignal): Promise<Services>
+  startServices(signal?: AbortSignal): Promise<Services>
   read(id: string, signal?: AbortSignal): Promise<Version>
   preview(ask: Ask, signal?: AbortSignal): Promise<VersionPreview>
   approve(ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>

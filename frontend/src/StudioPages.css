@@ -48,3 +48,10 @@
 @media (max-width: 740px) { .studio-list thead { display: none; } .studio-list tr { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 14px 0; border-top: 1px solid #2b3b56; } .studio-list tr:first-child { border-top: 0; }
   .studio-list :is(th, td) { display: block; border: 0; padding: 0; } .studio-list tbody th { flex-basis: 100%; } .studio-list td:last-child { flex-basis: 100%; margin-top: 8px; } }
 .studio-later { display: block; font-size: 12px; opacity: 0.8; }
+.studio-services { margin-bottom: 18px; }
+.studio-services-buttons { display: flex; flex-wrap: wrap; gap: 10px; margin-block: 12px; }
+.studio-services .danger { background: #b3261e; color: #fff; border: 0; border-radius: 9px; padding: 12px 17px; font-weight: 700; }
+.studio-services-report { margin: 0; } .studio-services-report > div { border-left: 4px solid #6f86a3; padding-left: 14px; margin-block: 14px; }
+.studio-services-report > div[data-state="on"] { border-color: #5bbf8a; } .studio-services-report > div[data-state="stopped"] { border-color: #e2685f; }
+.studio-services-report > div[data-state="partly"], .studio-services-report > div[data-state="unknown"] { border-color: #e5b454; }
+.studio-services-report dt { font-weight: 700; } .studio-services-report dd { margin: 0; } .studio-services-report ul { margin: 4px 0 0; padding-left: 18px; }
