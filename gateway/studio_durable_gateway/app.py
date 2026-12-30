@@ -309,7 +309,7 @@ SETUP_MUTATIONS = (
 )
 SETUP_ROUTES = frozenset({"lv-setup-stop", "lv-setup-preview", "lv-setup"})
 SETUP_RESULT_FIELDS = frozenset({"scopeKey", "freezeId", "challengeId", "expiresAt", "activationId", "policyDigest"})
-NO_BODY = frozenset({"queue", "lv-cancel", "lv-ledger-preview", "lv-setup-stop"})
+NO_BODY = frozenset({"queue", "lv-cancel", "lv-ledger-preview", "lv-setup-stop"}) | versions.NO_BODY
 # One per-route body cap, enforced by the handler and the adapter alike.
 BODY_LIMITS = {"queue": 0, "lv-cancel": 0, "lv-ledger-preview": 0, "lv-mint": 256 * 1024, "lv-redo": 256 * 1024, "lv-approve": 1024,
                "lv-setup-stop": 0, "lv-setup-preview": 16 * 1024, "lv-setup": 16 * 1024, "lv-image": 10 * 1024 * 1024}

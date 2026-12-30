@@ -231,6 +231,23 @@ def _stored_bytes(outputs, version):
         raise TryAgain("storage_unavailable") from None
 
 
+class _Until:
+    """The services of one run. The owner's Stop is looked at before every paid call."""
+
+    def __init__(self, services, check):
+        self._services, self._check = services, check
+
+    def __getattr__(self, name):
+        found = getattr(self._services, name)
+        if not callable(found):
+            return found
+
+        def call(*args, **kwargs):
+            self._check()
+            return found(*args, **kwargs)
+        return call
+
+
 def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic):
     """(what to do with the message: "delete" or seconds to wait, report)."""
     began = clock()                                                # before the claim: the lease can only end later than this says
@@ -248,10 +265,18 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
         except TryAgain as again:
             return 300, {"state": "approved", "reason": str(again)}
     else:
+        def check():
+            if store.stopped():
+                raise TryAgain("services_stopped")
+
+        def mine():
+            check()
+            return store.still_mine(version)
         try:
             try:
+                check()
                 receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=began + fv.RUN_SECONDS - 60,
-                                      mine=lambda: store.still_mine(version), services=services)
+                                      mine=mine, services=services and (lambda meter: _Until(services(meter), check)))
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
                 lines = getattr(refused, "where", {}).get("lines")

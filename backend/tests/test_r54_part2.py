@@ -54,10 +54,11 @@ class Table(MemTable):
         return row
 
     def query_entities(self, flt, *, parameters):
-        """Only the one filter the store uses."""
-        assert flt == "PartitionKey eq @p and project eq @j and RowKey ge @a and RowKey lt @b"
+        """Only the two filters the store uses: one project's rows, or everyone's."""
+        one = "PartitionKey eq @p and project eq @j and RowKey ge @a and RowKey lt @b"
+        assert flt == (one if "j" in parameters else one.replace(" and project eq @j", ""))
         return [self.get_entity(partition_key=p, row_key=r) for (p, r), v in sorted(self.rows.items())
-                if p == parameters["p"] and v["project"] == parameters["j"] and parameters["a"] <= r < parameters["b"]]
+                if p == parameters["p"] and v["project"] == parameters.get("j", v["project"]) and parameters["a"] <= r < parameters["b"]]
 
 
 @pytest.fixture
@@ -93,7 +94,7 @@ def gave(n=1, tag="x"):
 
 
 def budget(store, project=P1):
-    return store._budget(project)[0]
+    return store._budget()[0]
 
 
 def reason(call, *a, **k):
@@ -704,6 +705,17 @@ class Queue:
                 r["at"] = self.clock() + timedelta(seconds=visibility_timeout)
                 return [SimpleNamespace(content=r["content"], dequeue_count=r["n"], row=r)]
         return []
+
+    def clear_messages(self):
+        if self.down:
+            raise ServiceRequestError("synthetic")
+        self.rows.clear()
+
+    def get_queue_properties(self):
+        from types import SimpleNamespace
+        if self.down:
+            raise ServiceRequestError("synthetic")
+        return SimpleNamespace(approximate_message_count=len(self.rows))
 
     def update_message(self, m, *, visibility_timeout):
         m.row["at"] = self.clock() + timedelta(seconds=visibility_timeout)

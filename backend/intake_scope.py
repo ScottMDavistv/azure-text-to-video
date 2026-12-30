@@ -70,6 +70,7 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/film-descriptions",
         rf"/projects/{_SCOPE_ID}/film-versions/preview",
         rf"/projects/{_SCOPE_ID}/film-versions",
+        rf"/projects/{_SCOPE_ID}/film-services/start",                            # 5.4.2: its Stop is a stop route below
     )),
     # No HTTP route: only the worker's admission check consults this scope.
     RENDER_SCOPE: (),
@@ -97,6 +98,8 @@ INTAKE_STOP_ROUTES = (
     re.compile(rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/cancel", re.ASCII),
     # R184 P11: the ledger's global Stop only latches admission and dispatch.
     re.compile(rf"/projects/{_SCOPE_ID}/ledger/setup/stop", re.ASCII),
+    # 5.4.2: the owner's Stop of voice-overs, translations, logos and looks. It approves and starts nothing.
+    re.compile(rf"/projects/{_SCOPE_ID}/film-services/stop", re.ASCII),
 )
 
 

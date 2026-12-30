@@ -19,22 +19,26 @@ MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/film-descriptions\Z"), "lv-description", 202),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions/preview\Z"), "lv-version-preview", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), "lv-version", 202),
+    (re.compile(rf"/projects/(?P<project>{ID})/film-services/stop\Z"), "lv-services-stop", 200),
+    (re.compile(rf"/projects/(?P<project>{ID})/film-services/start\Z"), "lv-services-start", 200),
 )
-BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-description": 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024}
+NO_BODY = frozenset({"lv-services-stop", "lv-services-start"})
+BODY_LIMITS = {LOGO: 5 * 1024 * 1024, "lv-logo-treated": 1024, "lv-script-parsed": 256 * 1024, "lv-script": 768 * 1024, "lv-description": 1024, "lv-version-preview": 16 * 1024, "lv-version": 16 * 1024, "lv-services-stop": 0, "lv-services-start": 0}
 _ONE = rf"/projects/(?P<project>{ID})/film-versions/{ID}"
 FILE = routes.Route("lv-version-file", re.compile(_ONE + r"/file(?:/[a-z]{2})?\Z"), True, "video", None)
-READS = (routes.Route("lv-version-list", re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), True, "json", None),
+READS = (routes.Route("lv-services", re.compile(rf"/projects/(?P<project>{ID})/film-services\Z"), True, "json", None),
+         routes.Route("lv-version-list", re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), True, "json", None),
          routes.Route("lv-version-read", re.compile(_ONE + r"\Z"), True, "json", None),
          routes.Route("lv-version-stills", re.compile(_ONE + r"/stills\Z"), True, "json", None),
          routes.Route("lv-version-words", re.compile(_ONE + r"/words\Z"), True, "json", None),
          routes.Route("lv-version-captions", re.compile(_ONE + r"/captions\Z"), True, "json", None), FILE)
-NAMES = frozenset(BODY_LIMITS) | {"lv-version-list", "lv-version-read", "lv-version-stills", "lv-version-words", "lv-version-captions"}
+NAMES = frozenset(BODY_LIMITS) | {"lv-services", "lv-version-list", "lv-version-read", "lv-version-stills", "lv-version-words", "lv-version-captions"}
 REASONS = frozenset({
     "logo_invalid", "logo_too_large", "logo_too_small", "logo_empty", "logo_background_not_plain", "logo_missing", "logo_changed", "logo_settings_invalid",
     "logo_time_invalid", "logo_times_overlap", "logo_too_tall", "film_missing", "film_changed", "confirm_mismatch", "approval_too_late", "price_changed",
     "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
     "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
-    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made"})
+    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made", "services_stopped"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
                     "service_unavailable", "speech_refused", "translation_refused", "model_refused", "over_the_approved_amount"}
@@ -113,6 +117,8 @@ _PARTS = {"film": ({"logo"},), "stills": ({"logo"},), "voice": ({"voice"}, {"voi
 
 
 def payload_ok(name, d):
+    if name in NO_BODY:
+        return d == {}
     if name == "lv-script-parsed":
         return set(d) == {"script"} and _text(d["script"], 20_000)
     if name == "lv-script":
@@ -185,8 +191,24 @@ def _version(d):
     return d
 
 
+def _services(d):
+    _need(type(d) is dict and set(d) == {"stopped", "stopped_at", "running", "waiting", "running_until", "runs_today", "messages", "failed", "money", "as_of"}
+          and type(d["stopped"]) is bool and (d["stopped_at"] is not None) == d["stopped"] and (d["stopped_at"] is None or _time(d["stopped_at"]))
+          and all(_whole(d[k], 10**6) for k in ("running", "waiting", "runs_today")) and (d["messages"] is None or _whole(d["messages"], 10**6))
+          and (d["running_until"] is not None) == (d["running"] > 0) and (d["running_until"] is None or _time(d["running_until"])) and _time(d["as_of"])
+          and type(d["failed"]) is list and len(d["failed"]) <= 10
+          and all(type(f) is dict and set(f) == {"version_id", "kind", "reason", "ended_at"} and bool(canonical_uuid(f["version_id"])) and f["kind"] in KINDS
+                  and (f["reason"] is None or f["reason"] in _ENDED) and _time(f["ended_at"]) for f in d["failed"]))
+    _money(d["money"])
+    return d
+
+
 def receipt(name, d, sent):
     """The API's answer to a write, checked against what was asked."""
+    if name in NO_BODY:
+        _services(d)
+        _need(d["stopped"] == (name == "lv-services-stop"))
+        return d
     if name in (LOGO, "lv-logo-treated"):
         return _logo(d)
     if name == "lv-script-parsed":
@@ -215,6 +237,8 @@ def receipt(name, d, sent):
 
 
 def read(name, d):
+    if name == "lv-services":
+        return _services(d)
     if name == "lv-version-list":
         _need(set(d) == {"versions", "money", "as_of"} and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
         _money(d["money"])

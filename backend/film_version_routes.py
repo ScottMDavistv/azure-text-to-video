@@ -6,7 +6,7 @@ read the queue, or write a version's files. Reading a status never starts, retri
 import json
 import os
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from azure.core.exceptions import AzureError
@@ -27,7 +27,7 @@ _ONE_LOGO = threading.Lock()
 MAX_BODY = 16 * 1024
 MAX_SCRIPT_BODY = 768 * 1024
 _STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
-           "version_id_used": 409, "another_being_made": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
+           "version_id_used": 409, "another_being_made": 409, "services_stopped": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
 
 
 def _versions_table():
@@ -320,7 +320,7 @@ async def preview_version(project_id: UUID, request: Request):
         _, base, settings, digest = _plan(pid, authorization, doc)
         limits.current(store.clock())
         return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
-                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits),
+                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(limits),
                 "approve_before": (store.clock() + fv.INTENT_FOR).isoformat()}
     return JSONResponse(await _run(look), headers=_NO_STORE)
 
@@ -395,7 +395,7 @@ async def describe_film(project_id: UUID, request: Request):
             text = film_words.unpack(data, name)
             words = film_words.checked({"task": "describe", "script": name}, text)
             settings = {"words": words, "units": film_words.units(words, text), "services": limits.services}
-            money = store.money(pid, limits)                        # a full day's limit does not use up a try
+            money = store.money(limits)                        # a full day's limit does not use up a try
             if money["preview_spent_micro"] + money["preview_reserved_micro"] + limits.maximum("words", settings) > limits.previews:
                 raise fv.VersionRefused("preview_limit_reached")
             _keep_text(pid, data, name, limits)
@@ -420,6 +420,69 @@ def _send(store, v, limits):
     return store.approve(v["id"], limits)
 
 
+def _services(store, project, owner, limits):
+    """What the owner sees next to Stop and Start. Counts are for the whole installation, details only for this project."""
+    held, waiting = store.open_work()
+    now, mine = store.clock(), store.listed(project, owner)
+    failed = [v for v in mine if v["state"] == fv.FAILED and v["endedAt"] and now - datetime.fromisoformat(v["endedAt"]) < timedelta(days=1)]
+    try:
+        with _queue() as queue:
+            messages = queue.get_queue_properties().approximate_message_count
+    except AzureError:                                              # said as unknown, never as empty
+        messages = None
+    b = store.switch_state()
+    return {"stopped": b["stoppedAt"] is not None, "stopped_at": b["stoppedAt"], "running": len(held), "waiting": len(waiting),
+            "running_until": max((d["leaseEndsAt"] for d in held), default=None), "runs_today": b["runs"], "messages": messages,
+            "failed": [{"version_id": v["id"], "kind": v["kind"], "reason": v["reason"], "ended_at": v["endedAt"]} for v in failed[:10]],
+            "money": store.money(limits), "as_of": now.isoformat()}
+
+
+@router.get("/{project_id}/film-services")
+async def read_services(project_id: UUID, request: Request):
+    limits = _on()
+    pid, authorization = str(project_id), _authorization(request)
+
+    def read():
+        store = fv.Store(_versions_table())
+        return _services(store, pid, _owner_of(pid, authorization), limits)
+    return JSONResponse(await _run(read), headers=_NO_STORE)
+
+
+@router.post("/{project_id}/film-services/stop")
+async def stop_services(project_id: UUID, request: Request):
+    return await _switch(project_id, request, "stop")
+
+
+@router.post("/{project_id}/film-services/start")
+async def start_services(project_id: UUID, request: Request):
+    return await _switch(project_id, request, "start")
+
+
+async def _switch(project_id, request, what):
+    """The owner's Stop and Start of the finishing job's work, safe to repeat. Stop is written first; then the queue is
+    emptied, so Azure has nothing to start the job for. Start is written first; then every approved version gets a
+    new message. If that fails the answer is 503, and asking again sends them again; a message too many does nothing."""
+    limits = _on()
+    if what == "start":
+        _writes()
+    pid, authorization = str(project_id), _authorization(request)
+
+    def switch():
+        store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
+        store.switch(stop=what == "stop")
+        with _queue() as queue:
+            if what == "stop":
+                try:
+                    queue.clear_messages()
+                except AzureError:                                  # stopped all the same: a message that is left does nothing
+                    pass
+            else:
+                for v in store.open_work()[1]:
+                    queue.send_message(v["id"], time_to_live=-1)
+        return _services(store, pid, owner, limits)
+    return JSONResponse(await _run(switch), headers=_NO_STORE)
+
+
 @router.get("/{project_id}/film-versions")
 async def list_versions(project_id: UUID, request: Request):
     limits = _on()
@@ -427,7 +490,7 @@ async def list_versions(project_id: UUID, request: Request):
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
+        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(limits), "as_of": store.clock().isoformat()}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 

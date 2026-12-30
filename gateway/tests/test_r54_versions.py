@@ -109,3 +109,25 @@ def test_a_description_is_asked_for_by_video_alone_and_only_a_short_plain_one_co
                       ({"task": "describe", "name": "A", "about": None}, False), ({"task": "describe", "name": "A\nB", "about": "x"}, False), ({"task": "describe", "name": "A", "about": "x" * 161}, False)):
         g, _ = _real(_Conn(200, {"version_id": VID, "words": words}), FILM)
         assert (send_to_gateway(g, "GET", ROOT + path)[0] == 200) is ok, words
+
+
+SERVICES = {"stopped": True, "stopped_at": "2026-12-30T20:00:00+00:00", "running": 1, "waiting": 2, "running_until": "2026-12-30T20:17:00+00:00", "runs_today": 3, "messages": 0,
+            "failed": [{"version_id": VID, "kind": "voice", "reason": "service_unavailable", "ended_at": "2026-12-30T19:00:00+00:00"}], "money": MONEY, "as_of": "2026-12-30T20:00:01+00:00"}
+
+
+def test_stop_and_start_have_no_body_and_their_answer_must_say_what_was_asked():
+    started = {**SERVICES, "stopped": False, "stopped_at": None}
+    for what, answer, other in (("stop", SERVICES, started), ("start", started, SERVICES)):
+        conn = _Conn(200, answer)
+        g, log = _real(conn, FILM)
+        assert send_to_gateway(g, "POST", ROOT + "film-services/" + what) == (200, answer) and len(conn.calls) == 1 and log[-1]["route"] == "lv-services-" + what
+        assert send_to_gateway(_real(_Conn(200, other), FILM)[0], "POST", ROOT + "film-services/" + what)[0] == 502
+        conn = _Conn(200, answer)
+        assert send_to_gateway(_real(conn, FILM)[0], "POST", ROOT + "film-services/" + what, {"x": 1})[0] in (400, 413, 415, 422) and not conn.calls
+        assert send_to_gateway(_real(conn, ON)[0], "POST", ROOT + "film-services/" + what)[0] in (404, 405) and not conn.calls
+        assert send_to_gateway(_real(conn, FILM)[0], "POST", ROOT + "film-services/" + what, token=False)[0] == 401 and not conn.calls
+    assert send_to_gateway(_real(_Conn(200, SERVICES), FILM)[0], "GET", ROOT + "film-services") == (200, SERVICES)
+    for change in ({"extra": 1}, {"running": 0}, {"stopped": False}, {"messages": -1}, {"failed": [{**SERVICES["failed"][0], "reason": "secret text"}]}, {"stopped_at": "now"}):
+        assert send_to_gateway(_real(_Conn(200, {**SERVICES, **change}), FILM)[0], "GET", ROOT + "film-services")[0] == 502, change
+    got = send_to_gateway(_real(_Conn(409, {"detail": {"code": "services_stopped"}}), FILM)[0], "POST", ROOT + "film-versions", SEND)
+    assert got[0] == 409 and "services_stopped" in json.dumps(got[1])

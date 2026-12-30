@@ -5,7 +5,7 @@ One table partition holds everything, so each rule below is one conditional tran
 - ``version:<id>``  settings, their digest, the exact film, state, and the receipt once it is made;
 - ``origin:<id>``  written once with the version and never changed: whose it is, and exactly what it asks for;
 - ``approval:<id>``  written once with the approval and never changed: the same, and the room it holds;
-- ``budget:<project>``  spent today, reserved by open versions, bytes stored;
+- ``budget``  one for all projects: spent today, reserved by open versions, bytes stored, and the owner's Stop (release 5.4.2);
 - ``upload:<project>:<name>``  every kept upload, counted before it is written;
 - ``run:<id>:<n>``  every run of the finishing job, written before it does anything.
 
@@ -16,6 +16,10 @@ spent. At midnight UTC the spent amount starts at zero and open reservations sta
 smaller daily limit as well. The price is part of the approval and is checked again, with its date, before each run.
 Storage: an approval holds room for the output of every run it allows. A run that lost its lease keeps its whole
 room for good, so a file it may still write is already counted, and it can never become the version's result.
+
+Stop: the owner's "Stop the services" is a mark on the budget row. Every approval and every run is conditional on that
+row, so none can be committed after it. A stopped run ends before its next paid call or stored file. Approved work stays
+as it is; its messages are dropped, and Start sends new ones for all of it.
 
 States: ``intent`` (15 minutes) then exactly one of ``approved`` or ``expired``; ``approved`` ends as ``ready`` or
 ``failed``. The API commits ``approved`` only on an unexpired intent whose message is already in the queue; the job
@@ -35,6 +39,7 @@ from hashlib import sha256
 from uuid import UUID
 
 PARTITION = "film-versions-v1"
+BUDGET = "budget"                              # one row, whatever project asks: the limits are for the whole installation
 INTENT, APPROVED, EXPIRED, READY, FAILED = "intent", "approved", "expired", "ready", "failed"
 FINAL = frozenset({EXPIRED, READY, FAILED})
 KINDS = frozenset({"film", "stills", "voice", "words"})
@@ -278,12 +283,12 @@ class Store:
         except AzureError:
             raise VersionUncertain("versions_unavailable") from None
 
-    def _budget(self, project):
-        doc, etag = self._read("budget:" + project)
+    def _budget(self):
+        doc, etag = self._read(BUDGET)
         day = self.clock().date().isoformat()
-        doc = doc or {"project": project, "day": day, "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0}
+        doc = doc or {"project": "", "day": day, "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0, "runs": 0, "stoppedAt": None}
         if doc["day"] < day:                                  # reservations and stored bytes stay
-            doc = {**doc, "day": day, "spent": 0, "previewSpent": 0}
+            doc = {**doc, "day": day, "spent": 0, "previewSpent": 0, "runs": 0}
         return doc, etag
 
     def get(self, version_id):
@@ -319,11 +324,39 @@ class Store:
         _need(doc is None or (doc["project"], doc["owner"], doc["video"]) == (project, owner, video), "version_missing")
         return (doc["tries"] if doc else []), etag
 
-    def money(self, project, limits):
-        b, _ = self._budget(project)
+    def money(self, limits):
+        b, _ = self._budget()
         return {"spent_micro": b["spent"], "reserved_micro": b["reserved"], "daily_micro": limits.daily - limits.held_back,
                 "preview_spent_micro": b["previewSpent"], "preview_reserved_micro": b["previewReserved"], "preview_daily_micro": limits.previews,
                 "stored_bytes": b["stored"], "storage_bytes": limits.storage}
+
+    # ------------------------------------------------------------------------------- the owner's Stop and Start
+    def switch(self, *, stop):
+        """Stop or start everything here. Safe to repeat; the time of the first Stop is kept."""
+        for _ in range(8):
+            b, etag = self._budget()
+            if bool(b["stoppedAt"]) == stop:
+                return
+            if self._commit((BUDGET, {**b, "stoppedAt": self.clock().isoformat() if stop else None}, etag)):
+                return
+        raise VersionUncertain("versions_busy")
+
+    def switch_state(self):
+        return self._budget()[0]
+
+    def stopped(self):
+        return self._budget()[0]["stoppedAt"] is not None
+
+    def open_work(self):
+        """Every approved version of every project: (those that a run holds now, those that wait)."""
+        from azure.core.exceptions import AzureError
+        try:
+            rows = [json.loads(r["doc"]) for r in self.t.query_entities("PartitionKey eq @p and RowKey ge @a and RowKey lt @b", parameters={"p": PARTITION, "a": "version:", "b": "version;"})]
+        except AzureError:
+            raise VersionUncertain("versions_unavailable") from None
+        now, open_ = self.clock(), [d for d in rows if d["state"] == APPROVED]
+        held = [d for d in open_ if d["leaseEndsAt"] and now < datetime.fromisoformat(d["leaseEndsAt"])]
+        return held, [d for d in open_ if d not in held]
 
     # ------------------------------------------------------------------------------- the API's three steps
     def _open(self, doc, now):
@@ -344,6 +377,7 @@ class Store:
                 have = self.owned(project, owner, version_id)
                 _need((have["digest"], have["maximum"]) == (digest, maximum), "version_id_used")
                 return have
+            _need(not self.stopped(), "services_stopped")     # and no try of a description is used up
             more = []
             if kind not in LOOKS:
                 place = f"making:{project}:{base['quote_id']}"
@@ -375,7 +409,8 @@ class Store:
             if doc["state"] != INTENT:
                 _need(doc["state"] != EXPIRED, doc["reason"])
                 return doc                                    # approved before; its answer was lost
-            b, betag = self._budget(doc["project"])
+            b, betag = self._budget()
+            _need(not b["stoppedAt"], "services_stopped")     # the intent stays: it may be approved after Start, inside its time
             room = MAX_RUNS[doc["kind"]] * output_room(doc["kind"], doc["base"], doc["settings"])
             look = doc["maximum"] if doc["kind"] in LOOKS else 0
             no = ("price_changed" if doc["maximum"] != MAX_RUNS[doc["kind"]] * limits.one_run(doc["settings"]) or doc["maximum"] > limits.version or doc["runPrice"] != limits.one_run(doc["settings"]) else
@@ -389,7 +424,7 @@ class Store:
                     raise VersionRefused(no)
                 continue
             new = {**doc, "state": APPROVED, "approvedAt": now.isoformat(), "reserved": doc["maximum"], "heldBytes": room}
-            if self._commit(("budget:" + doc["project"], {**b, "reserved": b["reserved"] + doc["maximum"], "previewReserved": b["previewReserved"] + look,
+            if self._commit((BUDGET, {**b, "reserved": b["reserved"] + doc["maximum"], "previewReserved": b["previewReserved"] + look,
                                                              "stored": b["stored"] + room}, betag),
                             ("version:" + version_id, new, etag), ("approval:" + version_id, _approval(doc, room), None)):
                 return new
@@ -398,11 +433,11 @@ class Store:
     def count_upload(self, project, name, size, limits):
         """Before an upload is written: its bytes are counted once, whatever happens to the write afterwards."""
         for _ in range(8):
-            b, betag = self._budget(project)
+            b, betag = self._budget()
             if self._read(f"upload:{project}:{name}")[0] is not None:
                 return
             _need(b["stored"] + size <= limits.storage, "storage_full")
-            if self._commit(("budget:" + project, {**b, "stored": b["stored"] + size}, betag),
+            if self._commit((BUDGET, {**b, "stored": b["stored"] + size}, betag),
                             (f"upload:{project}:{name}", {"project": project, "size": size, "at": self.clock().isoformat()}, None)):
                 return
         raise VersionUncertain("versions_busy")
@@ -430,12 +465,14 @@ class Store:
                 continue
             if not self._proved(version_id, doc):
                 return "held", None
+            if self.stopped():
+                return "drop", None                           # Start sends a new message for every approved version
             if doc["leaseEndsAt"] and now < datetime.fromisoformat(doc["leaseEndsAt"]):
                 return "later", max(1, int((datetime.fromisoformat(doc["leaseEndsAt"]) - now).total_seconds()) + 1)
             if doc["leaseEndsAt"]:                            # its run never said how it ended: its room stays counted
-                b, betag = self._budget(doc["project"])
+                b, betag = self._budget()
                 money, mine = self._paid(doc, b)
-                self._commit(("budget:" + doc["project"], {**b, **money}, betag), ("version:" + version_id, {**doc, **mine, "leaseEndsAt": None, "lostRuns": doc["lostRuns"] + 1, "claim": doc["claim"] + 1}, etag))
+                self._commit((BUDGET, {**b, **money}, betag), ("version:" + version_id, {**doc, **mine, "leaseEndsAt": None, "lostRuns": doc["lostRuns"] + 1, "claim": doc["claim"] + 1}, etag))
                 continue
             if doc["runs"] >= MAX_RUNS[doc["kind"]] or doc["reserved"] < doc["runPrice"]:
                 return "close", (doc, doc["reason"] or "stopped_too_often")
@@ -447,7 +484,9 @@ class Store:
                 return "close", (doc, str(refused))
             price = doc["runPrice"]
             look = price if doc["kind"] in LOOKS else 0
-            b, betag = self._budget(doc["project"])
+            b, betag = self._budget()
+            if b["stoppedAt"]:
+                continue
             now = self.clock()                                # read last; no run starts across midnight UTC
             tomorrow = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), timezone.utc)
             if b["day"] != now.date().isoformat() or tomorrow - now <= SURE:
@@ -455,7 +494,7 @@ class Store:
             n = doc["runs"] + 1
             new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "charging": n, "runDay": b["day"]}
             run = {"project": doc["project"], "version": version_id, "n": n, "day": b["day"], "price": price}
-            if self._commit(("budget:" + doc["project"], {**b, "spent": b["spent"] + price, "previewSpent": b["previewSpent"] + look}, betag),
+            if self._commit((BUDGET, {**b, "spent": b["spent"] + price, "previewSpent": b["previewSpent"] + look, "runs": b["runs"] + 1}, betag),
                             ("version:" + version_id, new, etag), (f"run:{version_id}:{n:02d}", run, None)):
                 return "work", new
         return "later", 60
@@ -474,7 +513,7 @@ class Store:
 
     def _end(self, doc, etag, state, *, mine=None, reason=None, receipt=None, notes=None, used=None):
         """The one final write: state, receipt, and everything still reserved given back."""
-        b, betag = self._budget(doc["project"])
+        b, betag = self._budget()
         money, mine_now = self._paid(doc, b)
         b, doc = {**b, **money}, {**doc, **mine_now}
         kept = doc["heldBytes"] if used is None else min(doc["heldBytes"], used + doc["lostRuns"] * (doc["heldBytes"] // MAX_RUNS[doc["kind"]]))
@@ -483,7 +522,7 @@ class Store:
                "reserved": 0, "heldBytes": kept, "leaseEndsAt": None, "publishBy": doc["leaseEndsAt"]}
         if mine is not None and not self._holds(doc, mine, SURE):     # read last, with a minute to spare
             return None
-        return self._commit(("budget:" + doc["project"], {**b, "reserved": b["reserved"] - doc["reserved"],
+        return self._commit((BUDGET, {**b, "reserved": b["reserved"] - doc["reserved"],
                                                                 "previewReserved": b["previewReserved"] - look, "stored": b["stored"] - doc["heldBytes"] + kept}, betag),
                             ("version:" + doc["id"], new, etag))
 
@@ -516,6 +555,6 @@ class Store:
         it may still arrive, so its whole room stays counted."""
         doc, etag = self._read("version:" + mine["id"])
         if self._holds(doc, mine) and self._proved(mine["id"], doc):
-            b, betag = self._budget(doc["project"])
+            b, betag = self._budget()
             money, now_mine = self._paid(doc, b)
-            self._commit(("budget:" + doc["project"], {**b, **money}, betag), ("version:" + mine["id"], {**doc, **now_mine, "leaseEndsAt": None, "reason": reason, "lostRuns": doc["lostRuns"] + uncertain}, etag))
+            self._commit((BUDGET, {**b, **money}, betag), ("version:" + mine["id"], {**doc, **now_mine, "leaseEndsAt": None, "reason": reason, "lostRuns": doc["lostRuns"] + uncertain}, etag))
