@@ -1,0 +1,276 @@
+"""Release 5.4 part 3: the voice-over's text, voices, timing and captions (design sections 6.1 to 6.3).
+
+The owner's own words are never translated in their own language and never changed anywhere: every text that is
+spoken is the text the owner approved, stored once under its SHA-256. Timing is counted in samples of the real
+speech. Nothing here calls a service, and nothing logs a text.
+"""
+import json
+import re
+from hashlib import sha256
+from unicodedata import combining
+from xml.sax.saxutils import escape
+
+RATE, FPS = 48_000, 24
+MAX_SCRIPT, MAX_LINES, MAX_SENTENCE, MAX_ALL = 20_000, 200, 900, 120_000
+FASTEST = 1.08
+LEAD, GAP, PAUSE = RATE // 5, RATE // 4, RATE // 10        # before a shot's first word, between lines, between sentences
+SPARE = RATE // 100
+# language: (its name for the translator, voices that Azure offers ready-made, the first one by default)
+LANGUAGES = {
+    "en": ("en", ("en-US-JennyNeural", "en-US-GuyNeural")), "fr": ("fr", ("fr-FR-DeniseNeural", "fr-FR-HenriNeural")),
+    "de": ("de", ("de-DE-KatjaNeural", "de-DE-ConradNeural")), "it": ("it", ("it-IT-ElsaNeural", "it-IT-DiegoNeural")),
+    "uk": ("uk", ("uk-UA-PolinaNeural", "uk-UA-OstapNeural")), "sv": ("sv", ("sv-SE-SofieNeural", "sv-SE-MattiasNeural")),
+    "ja": ("ja", ("ja-JP-NanamiNeural", "ja-JP-KeitaNeural")), "zh": ("zh-Hans", ("zh-CN-XiaoxiaoNeural", "zh-CN-YunxiNeural")),
+    "ko": ("ko", ("ko-KR-SunHiNeural", "ko-KR-InJoonNeural")), "ar": ("ar", ("ar-EG-SalmaNeural", "ar-EG-ShakirNeural")),
+    "es": ("es", ("es-ES-ElviraNeural", "es-ES-AlvaroNeural"))}
+# spoken characters in a second at a calm pace; only for the estimate before payment
+PACE = {"en": 14, "fr": 15, "de": 14, "it": 15, "uk": 13, "sv": 14, "ja": 7, "zh": 4.5, "ko": 6.5, "ar": 12, "es": 15}
+_WIDE = {"ja", "zh"}                                        # written without spaces
+SHA = re.compile(r"[0-9a-f]{64}")
+
+
+class VoiceRefused(Exception):
+    """A fixed code, and the line it is about."""
+
+    def __init__(self, code, **where):
+        super().__init__(code)
+        self.where = where
+
+
+def _need(ok, code, **where):
+    if not ok:
+        raise VoiceRefused(code, **where)
+
+
+# ------------------------------------------------------------------------------- the script
+def parse(script):
+    """[{"shot": number or None, "text": ...}] from pasted text or a .txt file. "Shot 3:" at the start of a line ties
+    what follows to that shot. Blank lines separate the rest."""
+    _need(type(script) is str and script.strip() and len(script) <= MAX_SCRIPT, "script_invalid")
+    lines, shot, held = [], None, []
+
+    def close():
+        text = clean(" ".join(held))
+        if text:
+            lines.append({"shot": shot, "text": text})
+        elif shot is not None and held:
+            raise VoiceRefused("shot_without_text", shot=shot)
+        held.clear()
+    for raw in script.replace("\r\n", "\n").replace("\r", "\n").lstrip("\ufeff").split("\n"):
+        marked = re.match(r"\s*shot\s+(\d{1,3})\s*:(.*)", raw, re.IGNORECASE)
+        if marked:
+            close()
+            shot, held = int(marked[1]), [marked[2] or " "]
+            _need(shot not in {x["shot"] for x in lines}, "shot_repeated", shot=shot)
+        elif raw.strip():
+            held.append(raw.strip())
+        elif held:
+            close()
+            shot = None
+    close()
+    _need(1 <= len(lines) <= MAX_LINES, "script_invalid")
+    return lines
+
+
+def clean(text):
+    """One line of plain words: no control characters, single spaces."""
+    _need(type(text) is str, "script_invalid")
+    return " ".join("".join(" " if ord(c) < 32 or 0x7F <= ord(c) < 0xA0 or c in "\u2028\u2029" else c for c in text).split())
+
+
+def checked_script(doc):
+    """The whole approved text, exactly as it will be spoken: {"source", "lines": [{"shot", "text": {language: words}}]}."""
+    _need(type(doc) is dict and set(doc) == {"source", "lines"} and doc["source"] in LANGUAGES and type(doc["lines"]) is list and 1 <= len(doc["lines"]) <= MAX_LINES, "script_invalid")
+    languages, last, total = None, 0, 0
+    for n, line in enumerate(doc["lines"], 1):
+        _need(type(line) is dict and set(line) == {"shot", "text"} and type(line["text"]) is dict and doc["source"] in line["text"], "script_invalid", line=n)
+        languages = languages or set(line["text"])
+        _need(set(line["text"]) == languages <= set(LANGUAGES), "translation_missing", line=n)
+        shot = line["shot"]
+        _need(shot is None or (type(shot) is int and 1 <= shot <= 999), "shot_unknown", line=n)
+        if shot is not None:
+            _need(shot > last, "shot_repeated" if shot == last else "shots_out_of_order", line=n)
+            last = shot
+        for words in line["text"].values():
+            _need(type(words) is str and words and words == clean(words), "script_invalid", line=n)
+            total += len(words)
+            _need(all(len(s) <= MAX_SENTENCE for s in sentences(words)), "sentence_too_long", line=n)
+    for code in languages:
+        _need(sum(len(x["text"][code]) for x in doc["lines"]) <= MAX_SCRIPT * 2, "script_too_long")
+    _need(total <= MAX_ALL, "script_too_long")
+    return doc
+
+
+def pack(doc):
+    """The bytes that are kept, and their name."""
+    data = json.dumps({"schema": "voice-script-v1", **checked_script(doc)}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    return data, sha256(data).hexdigest()
+
+
+def unpack(data, name):
+    _need(sha256(data).hexdigest() == name, "script_changed")
+    doc = json.loads(data)
+    _need(doc.pop("schema", None) == "voice-script-v1", "script_changed")
+    return checked_script(doc)
+
+
+def blob_key(project, name):
+    return f"scripts/{project}/{name}.json"
+
+
+_END = re.compile(r"(?<=[.!?…])[\"'”’»)\]]*\s+|(?<=[。！？])[」』”）]*|(?<=[؟])\s+")
+
+
+def sentences(text):
+    """The parts that are spoken and measured one by one. Joined again they are the text, apart from spaces."""
+    out, at = [], 0
+    for m in _END.finditer(text):
+        part = text[at:m.end()].strip()
+        # "Dr. Smith", "3.5" and "A. Jones" go on: the next word starts small or the part is one short word
+        if part and (len(part) > 4 or part[-1] in "。！？") and text[m.end():m.end() + 1] and not text[m.end()].islower():
+            out.append(part)
+            at = m.end()
+    rest = text[at:].strip()
+    return out + [rest] if rest else out
+
+
+def units16(text):
+    """Characters as Translator counts them: a character outside the first plane is two."""
+    return sum(1 + (ord(c) > 0xFFFF) for c in text)
+
+
+def billed(text):
+    """Characters as Azure Speech counts them, never fewer: exactly what is sent between the voice tags (an "&" is sent as
+    five), East Asian characters twice, and one outside the first plane as two of those."""
+    return sum(4 if ord(c) > 0xFFFF else 2 if ord(c) >= 0x1100 and not 0x1E00 <= ord(c) <= 0x2BFF else 1 for c in escape(text))
+
+
+# ------------------------------------------------------------------------------- settings
+def checked(doc, script, shots):
+    """The voice part of a version's settings with everything the server knows added. ``doc``: {"script", "languages":
+    [{"language", "voice"}], "scene_percent", "captions"}."""
+    _need(type(doc) is dict and set(doc) == {"script", "languages", "scene_percent", "captions"} and type(doc["captions"]) is bool
+          and type(doc["scene_percent"]) is int and 0 <= doc["scene_percent"] <= 100 and type(doc["languages"]) is list and 1 <= len(doc["languages"]) <= len(LANGUAGES),
+          "voice_settings_invalid")
+    known, out = set(script["lines"][0]["text"]), []
+    for row in doc["languages"]:
+        _need(type(row) is dict and set(row) == {"language", "voice"} and row["language"] in LANGUAGES and row["voice"] in LANGUAGES[row["language"]][1], "voice_settings_invalid")
+        _need(row["language"] in known, "translation_missing")
+        out.append({**row, "billed": sum(billed(s) for x in script["lines"] for s in sentences(x["text"][row["language"]]))})
+    _need(len({r["language"] for r in out}) == len(out), "voice_settings_invalid")
+    for n, line in enumerate(script["lines"], 1):
+        _need(line["shot"] is None or line["shot"] <= len(shots), "shot_unknown", line=n)
+    return {**doc, "languages": out}
+
+
+def windows(script, shots):
+    """For every line: (earliest start, latest end) in samples. A marked line stays inside its shot; the others may run
+    until the next marked line's shot starts, or the film ends."""
+    edges = [0]
+    for s in shots:
+        edges.append(edges[-1] + s * RATE)
+    out, limit = [], edges[-1]
+    for line in reversed(script["lines"]):
+        if line["shot"] is None:
+            out.append((0, limit))
+        else:
+            out.append((edges[line["shot"] - 1], min(limit, edges[line["shot"]])))
+            limit = edges[line["shot"] - 1]
+    return out[::-1]
+
+
+def lay(script, shots, lengths, faster=None):
+    """One line after the other, each after the end of the one before: ([[(start, samples)]], [speed], [{"line",
+    "over_ms"}] for every line that does not fit). ``lengths``: the measured samples of each sentence.
+    ``faster(n, speed)`` speaks line n again at that speed and gives its new measured lengths; they alone decide where it
+    ends. Nothing is ever cut: what is still too long is in the last list."""
+    at, out, speeds, bad = 0, [], [], []
+    for n, ((low, high), parts) in enumerate(zip(windows(script, shots), lengths, strict=True), 1):
+        start = max(low + LEAD, at + GAP if out else 0)
+        room, need, speed = high - start, sum(parts) + PAUSE * (len(parts) - 1), 1.0
+        over = need / FASTEST - max(room, 0)
+        if need > room and over <= 0:
+            # a little more than needed, so that rounding in the sound tool does not decide
+            speed = min(FASTEST, need / max(1, room - SPARE * len(parts)) if room > SPARE * len(parts) else FASTEST)
+            parts = faster(n, speed) if faster else [int(size / speed) for size in parts]
+            over = sum(parts) + int(PAUSE / speed) * (len(parts) - 1) - room
+        elif need <= room:
+            over = 0
+        if over > 0:
+            bad.append({"line": n, "over_ms": max(1, round(over * 1000 / RATE))})
+        speeds.append(speed)
+        row = []
+        for size in parts:
+            row.append((start, size))
+            start += size + int(PAUSE / speed)
+        out.append(row)
+        at = min(high, row[-1][0] + row[-1][1])                # a line that is refused anyway takes no more than its room
+    return out, speeds, bad
+
+
+def summary(language, bad):
+    """One language's lines that do not fit: how many, and the first twenty. No language is ever left out."""
+    return {"language": language, "count": len(bad), "lines": [{k: r[k] for k in ("line", "over_ms")} for r in bad[:20]]}
+
+
+def place(script, shots, lengths, faster=None):
+    out, speeds, bad = lay(script, shots, lengths, faster)
+    _need(not bad, "line_too_long", **(bad[0] if bad else {}))
+    return out, speeds
+
+
+def estimate(script, shots, language):
+    """Before any payment: every line that will probably not fit, from the language's usual pace, by the same rules as
+    the real speech."""
+    lengths = [[int(len(s) / PACE[language] * RATE) for s in sentences(x["text"][language])] for x in script["lines"]]
+    return lay(script, shots, lengths)[2]
+
+
+# ------------------------------------------------------------------------------- captions
+def _wrap(text, wide):
+    """Pieces of at most two lines each."""
+    limit = 18 if wide else 42
+    if wide:
+        rows, rest = [], text
+        while rest:
+            cut = min(limit, len(rest))
+            while cut < len(rest) and cut < limit + 2 and rest[cut] in "、。，．！？）」』】ー…,.!?)":     # never starts a line
+                cut += 1
+            while cut < len(rest) and (combining(rest[cut]) or rest[cut] in "\u200d\ufe0e\ufe0f" or rest[cut - 1] == "\u200d" or 0x1F3FB <= ord(rest[cut]) <= 0x1F3FF
+                                       or 0xE0100 <= ord(rest[cut]) <= 0xE01EF or 0x1160 <= ord(rest[cut]) <= 0x11FF):
+                cut += 1                                    # never inside one written character
+            rows.append(rest[:cut])
+            rest = rest[cut:]
+    else:
+        rows = [""]
+        for word in text.split(" "):
+            if rows[-1] and len(rows[-1]) + 1 + len(word) > limit:
+                rows.append("")
+            rows[-1] += (" " if rows[-1] else "") + word
+    return ["\n".join(rows[i:i + 2]) for i in range(0, len(rows), 2)]
+
+
+def cues(script, language, placed):
+    """[(start ms, end ms, text)] from the approved words and the real sentence times."""
+    out = []
+    for line, row in zip(script["lines"], placed, strict=True):
+        for words, (start, size) in zip(sentences(line["text"][language]), row, strict=True):
+            pieces = _wrap(words, language in _WIDE)
+            total, seen = sum(map(len, pieces)), 0
+            for piece in pieces:
+                a, seen = start + size * seen // total, seen + len(piece)
+                out.append((a * 1000 // RATE, max(a * 1000 // RATE + 1, (start + size * seen // total) * 1000 // RATE), piece))
+    return out
+
+
+def _clock(ms, mark):
+    return f"{ms // 3600000:02d}:{ms // 60000 % 60:02d}:{ms // 1000 % 60:02d}{mark}{ms % 1000:03d}"
+
+
+def vtt(rows):
+    safe = lambda t: t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")          # noqa: E731
+    return "WEBVTT\n\n" + "\n".join(f"{_clock(a, '.')} --> {_clock(b, '.')}\n{safe(t)}\n" for a, b, t in rows)
+
+
+def srt(rows):
+    return "\n".join(f"{n}\n{_clock(a, ',')} --> {_clock(b, ',')}\n{t}\n" for n, (a, b, t) in enumerate(rows, 1))

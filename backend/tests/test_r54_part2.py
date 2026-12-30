@@ -23,7 +23,7 @@ NOW = datetime(2026, 12, 29, 23, 30, tzinfo=timezone.utc)
 P1, OWNER_ID = str(uuid.UUID(int=0x51)), str(uuid.UUID(int=0x52))
 ENV = {"STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "200000",
        "STUDIO_FINISHING_RUN_MICRO": "100000", "STUDIO_FINISHING_PREVIEW_MICRO": "250000", "STUDIO_FINISHING_STORAGE_BYTES": str(50 * 1024**3), "STUDIO_FINISHING_PRICES_READ": "2026-12-20"}
-BASE = {"quote_id": str(uuid.UUID(int=9)), "blob_key": f"long-videos/{P1}/{uuid.UUID(int=9)}/final.mp4", "blob_etag": '"1"', "size_bytes": 1, "sha256": "a" * 64, "seconds": 4}
+BASE = {"quote_id": str(uuid.UUID(int=9)), "blob_key": f"long-videos/{P1}/{uuid.UUID(int=9)}/final.mp4", "blob_etag": '"1"', "size_bytes": 1, "sha256": "a" * 64, "seconds": 4, "shots": [4]}
 
 
 class Clock:
@@ -102,7 +102,7 @@ def test_an_approval_is_one_step_with_its_reservation_and_is_safe_to_repeat(worl
     begun(store, limits)
     assert budget(store) == {"project": P1, "day": "2026-12-29", "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0}
     got = store.approve(vid(1), limits)
-    assert got["state"] == "approved" and budget(store)["reserved"] == limits.maximum("film") == 500_000
+    assert got["state"] == "approved" and budget(store)["reserved"] == limits.maximum("film", {}) == 500_000
     assert store.approve(vid(1), limits)["approvedAt"] == got["approvedAt"] and budget(store)["reserved"] == 500_000
     assert begun(store, limits)["state"] == "approved"                           # the same request again reads it
     assert reason(begun, store, limits, settings={"logo": 99}) == "version_id_used"
@@ -741,7 +741,7 @@ class Studio54:
         return self.s.api.post(self.url("film-logos"), content=raw or logo_file(ink="white"), headers={**headers, "Content-Type": "image/png"})
 
     def ask(self, image, kind="film", **over):
-        return {"kind": kind, "quote_id": self.quote_id, "logo": {"image": image, "appearances": [show(fade_out_ms=500)]}, **over}
+        return {"kind": kind, "quote_id": self.quote_id, "logo": {"image": image, "appearances": [show(fade_out_ms=500)]}, "voice": None, "words": None, **over}
 
     def preview(self, doc, headers=OWNER_H):
         return self.s.api.post(self.url("film-versions/preview"), json=doc, headers=headers)

@@ -37,13 +37,14 @@ from uuid import UUID
 PARTITION = "film-versions-v1"
 INTENT, APPROVED, EXPIRED, READY, FAILED = "intent", "approved", "expired", "ready", "failed"
 FINAL = frozenset({EXPIRED, READY, FAILED})
-KINDS = frozenset({"film", "stills"})
+KINDS = frozenset({"film", "stills", "voice", "words"})
+LOOKS = frozenset({"stills", "words"})        # previews and suggestions: they have a smaller daily limit of their own
 INTENT_FOR = timedelta(minutes=15)
 SURE = timedelta(seconds=60)                   # far longer than one table request can live
-MAX_RUNS = {"film": 5, "stills": 2}
+MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2}
 RUN_SECONDS = 900                              # one run's fixed longest time; the deployment sets the same limit
 LEASE = timedelta(seconds=RUN_SECONDS + 120)
-MAX_OUTPUT = {"film": 400 * 1024 * 1024, "stills": 700 * 1024}          # stills travel inside one answer
+MAX_OUTPUT = {"film": 400 * 1024 * 1024, "stills": 700 * 1024, "words": 900 * 1024}          # stills travel inside one answer
 MAX_DOC = 30_000                               # one table property holds 32K characters
 PAGE = 200
 
@@ -65,6 +66,36 @@ def _need(ok, reason):
         raise VersionRefused(reason)
 
 
+_ACCOUNT = r"/subscriptions/[0-9a-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.CognitiveServices/accounts/[A-Za-z0-9-]{2,64}"
+_SKU = r"[A-Z][0-9]{1,2}/[a-z0-9]{2,30}"                      # SKU/region
+_RATES = {"speech": "STUDIO_SPEECH_MICRO_PER_MILLION", "translate": "STUDIO_TRANSLATOR_MICRO_PER_MILLION",
+          "model_in": "STUDIO_MODEL_IN_MICRO_PER_MILLION", "model_out": "STUDIO_MODEL_OUT_MICRO_PER_MILLION"}
+
+
+# 5.4 part 3: which services, models and prices an approval is for. The API and the job have the same values; their
+# digest is part of every approval that pays for one of them, so another service, version or price is another approval.
+SERVICES = {
+    "STUDIO_SPEECH_URL": r"https://[a-z0-9-]{2,64}\.cognitiveservices\.azure\.com/(?:tts/)?cognitiveservices/v1",
+    "STUDIO_SPEECH_RESOURCE": _ACCOUNT, "STUDIO_SPEECH_SKU": _SKU,
+    "STUDIO_TRANSLATOR_HOST": r"https://[a-z0-9-]{2,64}\.cognitiveservices\.azure\.com", "STUDIO_TRANSLATOR_RESOURCE": _ACCOUNT, "STUDIO_TRANSLATOR_SKU": _SKU,
+    "STUDIO_MODEL_HOST": r"https://[a-z0-9-]{2,64}\.(?:cognitiveservices|openai)\.azure\.com", "STUDIO_MODEL_RESOURCE": _ACCOUNT, "STUDIO_MODEL_SKU": _SKU,
+    "STUDIO_MODEL_NAME": r"[A-Za-z0-9._-]{1,64}", "STUDIO_MODEL_VERSION": r"[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,32}/[A-Za-z]{1,40}"}      # deployment; model/version/SKU
+
+
+def services(env):
+    """{setting: value} when every one is there and well formed, or None."""
+    out = {name: env.get(name, "") for name in SERVICES}
+    return out if all(re.fullmatch(SERVICES[n], v) for n, v in out.items()) else None
+
+
+def output_room(kind, base, settings):
+    """The most one run may store. A voice-over copies the picture, so its size is known; a logo encodes it again."""
+    if kind != "voice":
+        return MAX_OUTPUT[kind]
+    picture = MAX_OUTPUT["film"] if settings.get("logo") else base["size_bytes"]
+    return len(settings["voice"]["languages"]) * (picture + base["seconds"] * 20_000 + 2 * 1024 * 1024)
+
+
 class Limits:
     """From the deployment. A missing or odd value turns the whole feature off, never a limit."""
 
@@ -79,15 +110,33 @@ class Limits:
         self.run = whole("STUDIO_FINISHING_RUN_MICRO", 1, 10_000_000)
         self.previews = whole("STUDIO_FINISHING_PREVIEW_MICRO", 1, 100_000_000)
         self.storage = whole("STUDIO_FINISHING_STORAGE_BYTES", 1, 10**14)
+        # 5.4 part 3: millionths of a dollar for a million units. Without them only their own kinds are off
+        self.rates = {}
+        for unit, name in _RATES.items():
+            raw = env.get(name, "")
+            if re.fullmatch(r"[0-9]{1,12}", raw) and int(raw) > 0:
+                self.rates[unit] = int(raw)
+        named = services(env)
         priced = env.get("STUDIO_FINISHING_PRICES_READ", "")
         _need(re.fullmatch(r"\d{4}-\d{2}-\d{2}", priced), "versions_off")
         try:
             self.priced = datetime.fromisoformat(priced).replace(tzinfo=timezone.utc)
         except ValueError:
             raise VersionRefused("versions_off") from None
+        self.services = sha256(canonical({"services": named, "rates": self.rates, "read": priced}).encode()).hexdigest() if named and set(self.rates) == set(_RATES) else None
 
-    def maximum(self, kind):
-        return MAX_RUNS[kind] * self.run
+    def one_run(self, settings):
+        """The full possible price of one run: its computing and every paid call it may make, each made once."""
+        units = settings.get("units", {}) if type(settings) is dict else {}
+        if units:
+            _need(self.services is not None and set(units) <= set(self.rates), "services_off")
+            _need(settings.get("services") == self.services, "services_changed")
+        return self.run + sum(-(-n * self.rates[u] // 1_000_000) for u, n in units.items())
+
+    def maximum(self, kind, settings):
+        most = MAX_RUNS[kind] * self.one_run(settings)
+        _need(most <= self.version, "version_too_expensive")
+        return most
 
     def current(self, now):
         """A price older than 30 days stops paid work."""
@@ -271,9 +320,9 @@ class Store:
     def begin(self, version_id, *, project, owner, kind, base, settings, limits):
         """Write the intent. The same ID with the same content gives the version as it is now."""
         _need(_uuid(version_id) and kind in KINDS, "version_invalid")
-        now, maximum = self.clock(), limits.maximum(kind)
+        now, maximum = self.clock(), limits.maximum(kind, settings)
         doc = {"id": version_id, "project": project, "owner": owner, "kind": kind, "base": base, "settings": settings,
-               "digest": settings_digest(kind, base, settings), "maximum": maximum, "runPrice": limits.run, "state": INTENT, "reason": None,
+               "digest": settings_digest(kind, base, settings), "maximum": maximum, "runPrice": limits.one_run(settings), "state": INTENT, "reason": None,
                "createdAt": now.isoformat(), "intentEndsAt": (now + INTENT_FOR).isoformat(), "approvedAt": None, "endedAt": None,
                "reserved": 0, "heldBytes": 0, "runs": 0, "lostRuns": 0, "charging": 0, "runDay": None, "claim": 0, "leaseEndsAt": None, "publishBy": None, "receipt": None, "notes": None}
         if self._commit(("version:" + version_id, doc, None), ("origin:" + version_id, _origin(doc), None)):
@@ -293,8 +342,9 @@ class Store:
                 _need(doc["state"] != EXPIRED, doc["reason"])
                 return doc                                    # approved before; its answer was lost
             b, betag = self._budget(doc["project"])
-            room, look = MAX_RUNS[doc["kind"]] * MAX_OUTPUT[doc["kind"]], doc["maximum"] if doc["kind"] == "stills" else 0
-            no = ("price_changed" if not doc["maximum"] == limits.maximum(doc["kind"]) <= limits.version or doc["runPrice"] != limits.run else
+            room = MAX_RUNS[doc["kind"]] * output_room(doc["kind"], doc["base"], doc["settings"])
+            look = doc["maximum"] if doc["kind"] in LOOKS else 0
+            no = ("price_changed" if doc["maximum"] != MAX_RUNS[doc["kind"]] * limits.one_run(doc["settings"]) or doc["maximum"] > limits.version or doc["runPrice"] != limits.one_run(doc["settings"]) else
                   "daily_limit_reached" if b["spent"] + b["reserved"] + doc["maximum"] + limits.held_back > limits.daily else
                   "preview_limit_reached" if look and b["previewSpent"] + b["previewReserved"] + look > limits.previews else
                   "storage_full" if b["stored"] + room > limits.storage else None)
@@ -355,13 +405,14 @@ class Store:
                 continue
             if doc["runs"] >= MAX_RUNS[doc["kind"]] or doc["reserved"] < doc["runPrice"]:
                 return "close", (doc, doc["reason"] or "stopped_too_often")
-            if limits.run != doc["runPrice"]:
-                return "close", (doc, "price_changed")
             try:
+                if limits.one_run(doc["settings"]) != doc["runPrice"]:
+                    return "close", (doc, "price_changed")
                 limits.current(now)
             except VersionRefused as refused:
                 return "close", (doc, str(refused))
-            look = limits.run if doc["kind"] == "stills" else 0
+            price = doc["runPrice"]
+            look = price if doc["kind"] in LOOKS else 0
             b, betag = self._budget(doc["project"])
             now = self.clock()                                # read last; no run starts across midnight UTC
             tomorrow = datetime.combine(now.date() + timedelta(days=1), datetime.min.time(), timezone.utc)
@@ -369,8 +420,8 @@ class Store:
                 return "later", max(1, int((tomorrow - now).total_seconds()) + 1) if tomorrow - now <= SURE else 1
             n = doc["runs"] + 1
             new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "charging": n, "runDay": b["day"]}
-            run = {"project": doc["project"], "version": version_id, "n": n, "day": b["day"], "price": limits.run}
-            if self._commit(("budget:" + doc["project"], {**b, "spent": b["spent"] + limits.run, "previewSpent": b["previewSpent"] + look}, betag),
+            run = {"project": doc["project"], "version": version_id, "n": n, "day": b["day"], "price": price}
+            if self._commit(("budget:" + doc["project"], {**b, "spent": b["spent"] + price, "previewSpent": b["previewSpent"] + look}, betag),
                             ("version:" + version_id, new, etag), (f"run:{version_id}:{n:02d}", run, None)):
                 return "work", new
         return "later", 60
@@ -383,7 +434,7 @@ class Store:
         if not doc["charging"]:
             return {}, {}
         price, again = doc["runPrice"], doc["runPrice"] * (b["day"] != doc["runDay"])
-        look = doc["kind"] == "stills"
+        look = doc["kind"] in LOOKS
         return ({"reserved": b["reserved"] - price, "previewReserved": b["previewReserved"] - price * look, "spent": b["spent"] + again,
                  "previewSpent": b["previewSpent"] + again * look}, {"charging": 0, "runDay": None, "reserved": doc["reserved"] - price})
 
@@ -392,8 +443,8 @@ class Store:
         b, betag = self._budget(doc["project"])
         money, mine_now = self._paid(doc, b)
         b, doc = {**b, **money}, {**doc, **mine_now}
-        kept = doc["heldBytes"] if used is None else min(doc["heldBytes"], used + doc["lostRuns"] * MAX_OUTPUT[doc["kind"]])
-        look = doc["reserved"] if doc["kind"] == "stills" else 0
+        kept = doc["heldBytes"] if used is None else min(doc["heldBytes"], used + doc["lostRuns"] * (doc["heldBytes"] // MAX_RUNS[doc["kind"]]))
+        look = doc["reserved"] if doc["kind"] in LOOKS else 0
         new = {**doc, "state": state, "reason": reason, "receipt": receipt, "notes": notes, "endedAt": self.clock().isoformat(),
                "reserved": 0, "heldBytes": kept, "leaseEndsAt": None, "publishBy": doc["leaseEndsAt"]}
         if mine is not None and not self._holds(doc, mine, SURE):     # read last, with a minute to spare
