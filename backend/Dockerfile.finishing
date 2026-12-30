@@ -1,0 +1,52 @@
+# Release 5.4 part 2: the finishing job (versions of a finished video). It has no Fal key and no ledger access. Every input is pinned; unresolved values fail the build.
+# Resolve BASE digest and Debian SNAPSHOT in a separately approved step, then
+# verify with: python scripts/check_worker_build_inputs.py backend/Dockerfile.finishing
+# Pinned to the linux/amd64 image manifest digest itself (not the multi-arch index),
+# so the architecture is fixed by content. Build with --platform linux/amd64.
+FROM python:3.12-slim-bookworm@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1
+
+WORKDIR /app
+
+# Worker-only dependencies: exact versions, cp312 linux/amd64 wheel hashes.
+COPY worker-requirements.lock .
+
+# Optional local wheel archive when the builder cannot reach PyPI.
+# Its SHA-256 is a build input (and cache key); archive contents are not saved in a layer.
+ARG V501_WHEELHOUSE_SHA256=""
+RUN --mount=type=bind,source=.,target=/mnt/v501-build \
+    set -eu; \
+    if [ -f /mnt/v501-build/v501_wheelhouse.tar ]; then \
+        test -n "$V501_WHEELHOUSE_SHA256"; \
+        printf '%s  /mnt/v501-build/v501_wheelhouse.tar\n' "$V501_WHEELHOUSE_SHA256" | sha256sum --check --strict --status; \
+        mkdir -p /tmp/v501-wheels; \
+        tar --no-same-owner --no-same-permissions -xf /mnt/v501-build/v501_wheelhouse.tar -C /tmp/v501-wheels; \
+        export PIP_NO_INDEX=1 PIP_FIND_LINKS=/tmp/v501-wheels; \
+    else \
+        test -z "$V501_WHEELHOUSE_SHA256"; \
+    fi; \
+    pip install --no-cache-dir --require-hashes --only-binary=:all: --no-deps -r worker-requirements.lock; \
+    rm -rf /tmp/v501-wheels
+
+# The same FFmpeg as the joining step, from a fixed Debian archive snapshot at an exact version.
+RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20261127T000000Z bookworm main\ndeb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/20261127T000000Z bookworm-security main\n' > /etc/apt/sources.list \
+    && rm -f /etc/apt/sources.list.d/debian.sources \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg=7:5.1.9-0+deb12u1 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Exactly the modules this job loads: no sender, no adopter, no vault reader. test_container_packaging.py runs the
+# job's work from these files alone.
+COPY deadline_send.py duration_policy.py fal_capture_envelope.py film_logo.py film_versions.py finance_controls.py finishing_job_main.py .
+COPY finishing_media.py ledger_client.py ledger_identity.py ledger_inventory.py ledger_wire_schema.py long_video_assembly.py long_video_plan.py .
+COPY long_video_reservations.py long_video_storage_names.py paid_admission.py r184_observability.py render_request.py .
+# the shared identity helper reads this contract file at import
+COPY ledger_writer_protocol.json .
+
+USER 10001:10001
+
+# One start handles at most one queue message, then ends.
+CMD ["python", "finishing_job_main.py"]

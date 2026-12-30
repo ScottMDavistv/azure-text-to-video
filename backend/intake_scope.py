@@ -28,6 +28,8 @@ Scopes:
 - ledger-setup (API, R184 P11 12-22): the owner's ledger setup step previews and commands
   (record cutover, pilot scope, freeze, baseline, activation, Resume). Each command still needs the
   owner's Ledger.Owner token and the preview's confirm hash at the writer.
+- film-versions (API, 5.4): keeping a logo, and previewing and approving a version of a finished video. Paid to
+  Azure inside its own daily limit; it cannot reach Fal or the ledger's money.
 - long-video-render (worker job, Release 5.2.1): lets the long-video worker admit
   a new paid or synthetic shot while intake is paused. It has no HTTP routes, so
   the API middleware never admits a request through it.
@@ -45,6 +47,7 @@ DEV_QUOTE_FLAG = "ENABLE_V501_DEV_QUOTE_ONLY"
 QUOTE_SCOPE = "long-video-quotes"
 RENDER_SCOPE = "long-video-render"
 SETUP_SCOPE = "ledger-setup"
+VERSION_SCOPE = "film-versions"
 _SETUP_STEP = (r"(?:record-cutover|record-pilot-scope|freeze-for-baseline|cancel-freeze|quiet-period-start|"
                r"activation-challenge|record-activation|resume|revoke-activation|record-render-policy|"
                r"accept-key-policy)")
@@ -59,6 +62,12 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/ledger-preview",   # R184 mode: registers the quote, holds nothing
         rf"/projects/{_SCOPE_ID}/long-video/quotes/{_SCOPE_ID}/cancel",
     )),
+    VERSION_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (           # 5.4: its own money limit, never Fal
+        rf"/projects/{_SCOPE_ID}/film-logos",
+        rf"/projects/{_SCOPE_ID}/film-logos/[0-9a-f]{{64}}/treated",
+        rf"/projects/{_SCOPE_ID}/film-versions/preview",
+        rf"/projects/{_SCOPE_ID}/film-versions",
+    )),
     # No HTTP route: only the worker's admission check consults this scope.
     RENDER_SCOPE: (),
     SETUP_SCOPE: tuple(re.compile(pattern, re.ASCII) for pattern in (
@@ -72,6 +81,7 @@ INTAKE_SCOPE_ACTIONS = {
     QUOTE_SCOPE: frozenset({"mint", "approve", "cancel"}),
     RENDER_SCOPE: frozenset({"admit"}),
     SETUP_SCOPE: frozenset({"setup"}),
+    VERSION_SCOPE: frozenset({"version"}),
 }
 _SCOPE_NAME = re.compile(r"[a-z][a-z0-9-]{0,62}", re.ASCII)
 # Release 5.2.1 (ChatGPT Medium 1): the owner's long-video cancel is the

@@ -29,6 +29,7 @@ class PublishedVideo:
     size_bytes: int
     sha256: str
     etag: str
+    path: str | None = None                  # 5.4: a version's own file, from its receipt; None is the original film
 
 
 class DeliveryAborted(RuntimeError):
@@ -89,6 +90,10 @@ def _exact_blob(container, receipt):
         if "public_access" not in container_props or container_props["public_access"] is not None:
             raise _error(503, "private_delivery_unverified")
         path = f"long-videos/{receipt.project_id}/{receipt.video_id}/final.mp4"
+        if receipt.path is not None:
+            if not receipt.path.startswith(f"film-versions/{receipt.project_id}/{receipt.video_id}/"):
+                raise _error(409, "export_publication_unverified")
+            path = receipt.path
         blob = container.get_blob_client(path)
         props = blob.get_blob_properties()
     except ResourceNotFoundError:

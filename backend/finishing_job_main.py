@@ -1,0 +1,239 @@
+"""Release 5.4 part 2: the finishing job. One start handles at most one queue message (design section 6).
+
+It reads finished films and uploads, writes new files under ``film-versions/`` and nothing else. It has no Fal key
+and no ledger access. A message holds only a version ID and is deleted only after a final state was read. Every
+report names IDs, states and fixed reasons, never a setting, a text or an address.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID
+
+import film_logo as fl
+import film_versions as fv
+import finishing_media as fm
+
+SETTINGS = ("AZURE_CLIENT_ID", "STUDIO_VERSIONS_TABLE_ACCOUNT", "STUDIO_VERSIONS_TABLE", "STUDIO_FILMS_CONTAINER", "STUDIO_REFERENCE_CONTAINER",
+            "STUDIO_VERSIONS_CONTAINER", "STUDIO_FINISHING_QUEUE")
+FORBIDDEN = ("FAL_KEY", "FAL_API_KEY", "LEDGER_WRITER_URL", "STUDIO_FAL_VAULT_NAME")
+_CHUNK = 2 * 1024 * 1024
+SPARE_DISK = 64 * 1024 * 1024
+HELD_FOR = 6 * 3600                                         # a person must look; the alert for old messages says so
+
+
+class TryAgain(RuntimeError):
+    """Storage was not reachable or changed under us: another delivery may work."""
+
+
+class WriteUncertain(TryAgain):
+    """A file was being stored and its fate is not known: its room stays counted for good."""
+
+
+class LeaseLost(RuntimeError):
+    """Another run may have the version now. This one stores and says nothing more."""
+
+
+def _film(container, base, path):
+    """The original film's exact bytes, or a fixed refusal."""
+    from azure.core import MatchConditions
+    from azure.core.exceptions import AzureError, ResourceModifiedError, ResourceNotFoundError
+    size, digest, at = base["size_bytes"], sha256(), 0
+    blob = container.get_blob_client(base["blob_key"])
+    try:
+        with path.open("xb") as out:
+            while at < size:
+                part = blob.download_blob(offset=at, length=min(_CHUNK, size - at), etag=base["blob_etag"],
+                                          match_condition=MatchConditions.IfNotModified, max_concurrency=1).readall()
+                if not part:
+                    break
+                digest.update(part)
+                out.write(part)
+                at += len(part)
+    except (ResourceNotFoundError, ResourceModifiedError):
+        raise fm.MediaRefused("film_changed") from None
+    except AzureError:
+        raise TryAgain("storage_unavailable") from None
+    if at != size or digest.hexdigest() != base["sha256"]:
+        raise fm.MediaRefused("film_changed")
+
+
+def _read_back(blob, size, digest):
+    """Hash every stored byte under the ETag read first; metadata and length alone prove nothing."""
+    from azure.core import MatchConditions
+    props = blob.get_blob_properties()
+    seen, at = sha256(), 0
+    while props["size"] == size and at < size:
+        part = blob.download_blob(offset=at, length=min(_CHUNK, size - at), etag=props["etag"], match_condition=MatchConditions.IfNotModified,
+                                  max_concurrency=1).readall()
+        if not part:
+            break
+        seen.update(part)
+        at += len(part)
+    if at != size or seen.hexdigest() != digest:
+        raise TryAgain("storage_unavailable")
+    return props["etag"]
+
+
+def _keep(container, key, path, kind):
+    """Create-only, then every stored byte read back under one ETag. Returns the file's part of the receipt."""
+    from azure.core.exceptions import AzureError
+    from azure.storage.blob import ContentSettings
+    data = path.read_bytes()
+    digest = sha256(data).hexdigest()
+    blob = container.get_blob_client(key)
+    try:
+        blob.upload_blob(data, overwrite=False, length=len(data), max_concurrency=1, content_settings=ContentSettings(content_type=kind),
+                         metadata={"sha256": digest})
+        etag = _read_back(blob, len(data), digest)
+    except (AzureError, TryAgain):
+        raise WriteUncertain("storage_unavailable") from None
+    return {"name": path.name, "key": key, "etag": etag, "size_bytes": len(data), "sha256": digest, "type": kind}
+
+
+def make(version, *, films, uploads, outputs, deadline, mine=lambda: True):
+    """Everything for one version, from the original film. Returns (receipt, notes). ``mine``: this run still holds the
+    version; asked right before every file is stored."""
+    def keep(at, path, kind):
+        if not mine():
+            raise LeaseLost("lease_lost")
+        return _keep(outputs, at + path.name, path, kind)
+    base, logo = version["base"], version["settings"]["logo"]
+    with tempfile.TemporaryDirectory(prefix="film-version-") as work:
+        root = Path(work)
+        room = base["size_bytes"] + fv.MAX_OUTPUT[version["kind"]] + SPARE_DISK
+        if shutil.disk_usage(work).free < room:
+            raise TryAgain("not_enough_disk")
+        fl.checked(logo, base["seconds"])
+        _film(films, base, root / "film.mp4")
+        try:
+            (root / "logo.png").write_bytes(fl.stored(uploads, version["project"], logo["image"]))
+        except fl.LogoRefused as refused:
+            if str(refused) == "unavailable":
+                raise TryAgain("storage_unavailable") from None
+            raise
+        at = fv.prefix(version["project"], version["id"]) + f"{version['claim']:02d}/"          # each run its own place
+        if version["kind"] == "film":
+            path, _, _ = fm.make_film(root / "film.mp4", logo, base["seconds"], root=root, max_bytes=fv.MAX_OUTPUT["film"], deadline=deadline)
+            return {"files": [keep(at, path, "video/mp4")]}, None
+        paths, notes = fm.make_stills(root / "film.mp4", logo, base["seconds"], root=root, deadline=deadline)
+        if sum(p.stat().st_size for p in paths) > fv.MAX_OUTPUT["stills"]:
+            raise fm.MediaRefused("version_unexpected")
+        return {"files": [keep(at, p, "image/jpeg") for p in paths]}, notes
+
+
+def _stored_bytes(outputs, version):
+    """What this version really keeps, earlier runs' files included."""
+    from azure.core.exceptions import AzureError
+    try:
+        return sum(b["size"] for b in outputs.list_blobs(name_starts_with=fv.prefix(version["project"], version["id"])))
+    except AzureError:
+        raise TryAgain("storage_unavailable") from None
+
+
+def handle(version_id, store, limits, *, films, uploads, outputs, first=False, clock=time.monotonic):
+    """(what to do with the message: "delete" or seconds to wait, report)."""
+    what, version = store.claim(version_id, limits)
+    if what == "drop":
+        return "delete", {"state": "final"}
+    if what == "later":                                            # the approval usually follows its message within a second
+        return min(version, 20) if first else version, {"state": "waiting"}
+    if what == "held":                                             # nothing here can say whose version or money it is
+        return HELD_FOR, {"state": "held", "reason": "approval_not_proven"}
+    if what == "close":
+        version, why = version
+        try:
+            store.close(version, why, used=_stored_bytes(outputs, version))
+        except TryAgain as again:
+            return 300, {"state": "approved", "reason": str(again)}
+    else:
+        try:
+            try:
+                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=clock() + fv.RUN_SECONDS - 60,
+                                      mine=lambda: store.still_mine(version))
+                store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
+            except (fm.MediaRefused, fl.LogoRefused) as refused:
+                store.finish(version, fv.FAILED, reason=str(refused), used=_stored_bytes(outputs, version))
+        except LeaseLost:
+            return 60, {"state": "waiting", "reason": "lease_lost"}
+        except TryAgain as again:
+            store.give_back(version, str(again), uncertain=isinstance(again, WriteUncertain))
+            return min(60 * 2 ** version["runs"], 900), {"state": "approved", "run": version["runs"], "reason": str(again)}
+    now = store.get(version_id)                                    # a message goes only after a final state was read
+    if now is not None and now["state"] in fv.FINAL:
+        return "delete", {"state": now["state"], "run": version["runs"], **({"reason": now["reason"]} if now["reason"] else {})}
+    return 60, {"state": "waiting"}
+
+
+def one_message(queue, store, limits, **containers):
+    """Handle at most one message. Returns the exit code and a report without private content."""
+    message = next(iter(queue.receive_messages(max_messages=1, visibility_timeout=int(fv.LEASE.total_seconds()))), None)
+    if message is None:
+        return 0, {"idle": True}
+    try:
+        ok = type(message.content) is str and str(UUID(message.content)) == message.content
+    except ValueError:
+        ok = False
+    if not ok:
+        queue.delete_message(message)
+        return 2, {"refused": "message_invalid"}
+    act, report = handle(message.content, store, limits, first=message.dequeue_count == 1, **containers)
+    if act == "delete":
+        queue.delete_message(message)
+    else:
+        queue.update_message(message, visibility_timeout=act)
+    return 2 if report["state"] == "held" else 0, {"version": message.content, **report}
+
+
+def validate_settings(env):
+    for name in FORBIDDEN:
+        if env.get(name):
+            raise ValueError("setting not allowed here: " + name)
+    for name in SETTINGS:
+        if not env.get(name):
+            raise ValueError("missing setting " + name)
+    if not all(fv.CONTAINER.fullmatch(env[n]) for n in ("STUDIO_FILMS_CONTAINER", "STUDIO_REFERENCE_CONTAINER", "STUDIO_VERSIONS_CONTAINER")) \
+            or not fv.QUEUE.fullmatch(env["STUDIO_FINISHING_QUEUE"]):
+        raise ValueError("a storage address is not valid")
+    if len({env[n] for n in ("STUDIO_FILMS_CONTAINER", "STUDIO_REFERENCE_CONTAINER", "STUDIO_VERSIONS_CONTAINER")}) != 3:
+        raise ValueError("films, uploads and versions need their own containers")
+    return fv.Limits(env)
+
+
+def _production(env):
+    from azure.storage.blob import ContainerClient
+    from azure.storage.queue import QueueClient
+    from ledger_identity import managed_identity_credential
+    cred = managed_identity_credential(env["AZURE_CLIENT_ID"], env)
+
+    def container(name):
+        return ContainerClient.from_container_url(env[name], credential=cred, connection_timeout=5, read_timeout=60, retry_total=1)
+    return (QueueClient.from_queue_url(env["STUDIO_FINISHING_QUEUE"], credential=cred, retry_total=1), fv.Store(fv.open_table(env, cred)),
+            {"films": container("STUDIO_FILMS_CONTAINER"), "uploads": container("STUDIO_REFERENCE_CONTAINER"), "outputs": container("STUDIO_VERSIONS_CONTAINER")})
+
+
+def main(*, env=None, deps=None, out=sys.stdout):
+    env = os.environ if env is None else env
+    say = lambda doc: out.write(json.dumps({"job": "finishing", "at": datetime.now(timezone.utc).isoformat(), **doc}, sort_keys=True) + "\n")  # noqa: E731
+    try:
+        limits = validate_settings(env)
+    except (ValueError, fv.VersionRefused) as exc:
+        say({"refused": str(exc)})
+        return 3
+    try:
+        queue, store, containers = deps if deps is not None else _production(env)
+        code, report = one_message(queue, store, limits, **containers)
+    except Exception as exc:                                        # its type only: the message stays and comes back
+        say({"held": type(exc).__name__})
+        return 5
+    say(report)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

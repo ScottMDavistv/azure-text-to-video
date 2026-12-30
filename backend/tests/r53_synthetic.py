@@ -36,7 +36,7 @@ import test_r184_ledger_writer_service as ws
 import test_r184_protocol_v3 as v3
 from fal_capacity_ledger import (ROLE_ADOPT_LONG, ROLE_API, ROLE_COLLECT, ROLE_DISPATCH, ROLE_SETTLE,
                                  canonical_locators, spec_digest)
-from hosted_lv_fakes import MemContainer
+from hosted_lv_fakes import MemContainer, MemTable
 from ledger_client import LedgerClient
 from ledger_evidence_source import FalEvidenceSource
 from ledger_payload_rows import PayloadRows
@@ -57,6 +57,8 @@ ADOPT_OID = str(uuid.UUID(int=15))
 FAL_KEY = "r:synthetic-not-a-key"                       # its ID "r" is the fingerprint the activation attested
 ENDPOINTS = sorted([FAL_HAPPYWAN_ENDPOINT, FAL_HAPPYWAN_REFERENCE_ENDPOINT, base.ENDPOINT])
 ORIGIN = "https://studio.example"
+FINISHING_ENV = {"STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "200000",
+                 "STUDIO_FINISHING_RUN_MICRO": "100000", "STUDIO_FINISHING_PREVIEW_MICRO": "250000", "STUDIO_FINISHING_STORAGE_BYTES": str(50 * 1024**3)}
 REFERENCE_KEY = "5a" * 32                       # synthetic: signs only the addresses of these tests
 CLOUD_SETTINGS = ("FAL_KEY", "FAL_API_KEY", "FAL_BILLING_KEY", "FAL_REQUESTS_KEY", "AZURE_CLIENT_SECRET",
                   "AZURE_FEDERATED_TOKEN_FILE", "IDENTITY_ENDPOINT", "MSI_ENDPOINT", "AZURE_STORAGE_CONNECTION_STRING",
@@ -219,6 +221,12 @@ class SyntheticStudio:
                      "R184_LONG_VIDEO_MODE": "1", "STUDIO_PUBLIC_ORIGIN": ORIGIN, "STUDIO_REFERENCE_KEY": REFERENCE_KEY,
                      "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}.items():
             p.setenv(k, v)
+        import film_version_routes
+        self.versions = MemTable()
+        for k, v in FINISHING_ENV.items():
+            p.setenv(k, v)
+        p.setenv("STUDIO_FINISHING_PRICES_READ", self.clock().date().isoformat())
+        p.setattr(film_version_routes, "_versions_table", lambda: self.versions)
         store = api_world.World(self.root, p)
         self.container = store.container
         self.images = MemContainer("https://synthetic.blob.core.windows.net/references", self.root / "references")

@@ -271,7 +271,7 @@ def test_only_the_picture_reader_uses_pillow_and_never_its_calculator():
     import re
     from pathlib import Path
     users = {p.name: p.read_text() for p in Path(ri.__file__).parent.glob("*.py") if re.search(r"^\s*(from|import) PIL", p.read_text(), re.M)}
-    assert set(users) == {"reference_images.py"} and "ImageMath" not in users["reference_images.py"]
+    assert set(users) == {"reference_images.py", "film_logo.py"} and "ImageMath" not in users["reference_images.py"]
     assert users["reference_images.py"].count("Image.open(") == 1 and 'formats=("PNG", "JPEG", "WEBP")' in users["reference_images.py"]
     root = Path(ri.__file__).parent
     assert not [p.name for p in root.glob("*.py") if "ImageMath" in p.read_text()]
