@@ -7,11 +7,14 @@ speech. Nothing here calls a service, and nothing logs a text.
 import json
 import re
 from hashlib import sha256
+from unicodedata import combining
+from xml.sax.saxutils import escape
 
 RATE, FPS = 48_000, 24
 MAX_SCRIPT, MAX_LINES, MAX_SENTENCE, MAX_ALL = 20_000, 200, 900, 120_000
 FASTEST = 1.08
 LEAD, GAP, PAUSE = RATE // 5, RATE // 4, RATE // 10        # before a shot's first word, between lines, between sentences
+SPARE = RATE // 100
 # language: (its name for the translator, voices that Azure offers ready-made, the first one by default)
 LANGUAGES = {
     "en": ("en", ("en-US-JennyNeural", "en-US-GuyNeural")), "fr": ("fr", ("fr-FR-DeniseNeural", "fr-FR-HenriNeural")),
@@ -131,9 +134,15 @@ def sentences(text):
     return out + [rest] if rest else out
 
 
+def units16(text):
+    """Characters as Translator counts them: a character outside the first plane is two."""
+    return sum(1 + (ord(c) > 0xFFFF) for c in text)
+
+
 def billed(text):
-    """Characters as Azure Speech counts them, never fewer: East Asian characters count twice."""
-    return sum(2 if ord(c) >= 0x1100 and not 0x1E00 <= ord(c) <= 0x2BFF else 1 for c in text)
+    """Characters as Azure Speech counts them, never fewer: exactly what is sent between the voice tags (an "&" is sent as
+    five), East Asian characters twice, and one outside the first plane as two of those."""
+    return sum(4 if ord(c) > 0xFFFF else 2 if ord(c) >= 0x1100 and not 0x1E00 <= ord(c) <= 0x2BFF else 1 for c in escape(text))
 
 
 # ------------------------------------------------------------------------------- settings
@@ -170,36 +179,46 @@ def windows(script, shots):
     return out[::-1]
 
 
-def place(script, shots, lengths):
-    """Where every sentence starts and how much faster its line is spoken: [[(start, samples)]], [speed]. ``lengths``: the
-    measured samples of each sentence. A line that does not fit at 8% faster is refused by its number; nothing is cut."""
-    at, out, speeds = 0, [], []
+def lay(script, shots, lengths, faster=None):
+    """One line after the other, each after the end of the one before: ([[(start, samples)]], [speed], [{"line",
+    "over_ms"}] for every line that does not fit). ``lengths``: the measured samples of each sentence.
+    ``faster(n, speed)`` speaks line n again at that speed and gives its new measured lengths; they alone decide where it
+    ends. Nothing is ever cut: what is still too long is in the last list."""
+    at, out, speeds, bad = 0, [], [], []
     for n, ((low, high), parts) in enumerate(zip(windows(script, shots), lengths, strict=True), 1):
         start = max(low + LEAD, at + GAP if out else 0)
-        room, need = high - start, sum(parts) + PAUSE * (len(parts) - 1)
-        speed = max(1.0, need / room) if room > 0 else FASTEST + 1
-        _need(speed <= FASTEST, "line_too_long", line=n, over_ms=max(1, round((need / FASTEST - max(room, 0)) * 1000 / RATE)))
+        room, need, speed = high - start, sum(parts) + PAUSE * (len(parts) - 1), 1.0
+        over = need / FASTEST - max(room, 0)
+        if need > room and over <= 0:
+            # a little more than needed, so that rounding in the sound tool does not decide
+            speed = min(FASTEST, need / max(1, room - SPARE * len(parts)) if room > SPARE * len(parts) else FASTEST)
+            parts = faster(n, speed) if faster else [int(size / speed) for size in parts]
+            over = sum(parts) + int(PAUSE / speed) * (len(parts) - 1) - room
+        elif need <= room:
+            over = 0
+        if over > 0:
+            bad.append({"line": n, "over_ms": max(1, round(over * 1000 / RATE))})
         speeds.append(speed)
         row = []
         for size in parts:
-            took = int(size / speed)
-            row.append((start, took))
-            start += took + int(PAUSE / speed)
+            row.append((start, size))
+            start += size + int(PAUSE / speed)
         out.append(row)
-        at = row[-1][0] + row[-1][1]
+        at = min(high, row[-1][0] + row[-1][1])                # a line that is refused anyway takes no more than its room
+    return out, speeds, bad
+
+
+def place(script, shots, lengths, faster=None):
+    out, speeds, bad = lay(script, shots, lengths, faster)
+    _need(not bad, "line_too_long", **(bad[0] if bad else {}))
     return out, speeds
 
 
 def estimate(script, shots, language):
-    """Before any payment: the lines that will probably not fit, from the language's usual pace."""
+    """Before any payment: every line that will probably not fit, from the language's usual pace, by the same rules as
+    the real speech."""
     lengths = [[int(len(s) / PACE[language] * RATE) for s in sentences(x["text"][language])] for x in script["lines"]]
-    out = []
-    for n in range(1, len(lengths) + 1):                    # each line by itself: the first one must not hide the others
-        low, high = windows(script, shots)[n - 1]
-        over = (sum(lengths[n - 1]) + PAUSE * (len(lengths[n - 1]) - 1)) / FASTEST - (high - low - LEAD)
-        if over > 0:
-            out.append({"language": language, "line": n, "over_ms": round(over * 1000 / RATE)})
-    return out
+    return [{"language": language, **row} for row in lay(script, shots, lengths)[2]]
 
 
 # ------------------------------------------------------------------------------- captions
@@ -212,6 +231,9 @@ def _wrap(text, wide):
             cut = min(limit, len(rest))
             while cut < len(rest) and cut < limit + 2 and rest[cut] in "、。，．！？）」』】ー…,.!?)":     # never starts a line
                 cut += 1
+            while cut < len(rest) and (combining(rest[cut]) or rest[cut] in "\u200d\ufe0e\ufe0f" or rest[cut - 1] == "\u200d" or 0x1F3FB <= ord(rest[cut]) <= 0x1F3FF
+                                       or 0xE0100 <= ord(rest[cut]) <= 0xE01EF or 0x1160 <= ord(rest[cut]) <= 0x11FF):
+                cut += 1                                    # never inside one written character
             rows.append(rest[:cut])
             rest = rest[cut:]
     else:

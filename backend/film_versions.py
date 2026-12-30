@@ -66,8 +66,25 @@ def _need(ok, reason):
         raise VersionRefused(reason)
 
 
+_ACCOUNT = r"/subscriptions/[0-9a-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.CognitiveServices/accounts/[A-Za-z0-9-]{2,64}"
 _RATES = {"speech": "STUDIO_SPEECH_MICRO_PER_MILLION", "translate": "STUDIO_TRANSLATOR_MICRO_PER_MILLION",
           "model_in": "STUDIO_MODEL_IN_MICRO_PER_MILLION", "model_out": "STUDIO_MODEL_OUT_MICRO_PER_MILLION"}
+
+
+# 5.4 part 3: which services, models and prices an approval is for. The API and the job have the same values; their
+# digest is part of every approval that pays for one of them, so another service, version or price is another approval.
+SERVICES = {
+    "STUDIO_SPEECH_URL": r"https://[a-z0-9-]{2,64}\.cognitiveservices\.azure\.com/(?:tts/)?cognitiveservices/v1",
+    "STUDIO_SPEECH_RESOURCE": _ACCOUNT, "STUDIO_SPEECH_SKU": r"[A-Z][0-9]{1,2}",
+    "STUDIO_TRANSLATOR_HOST": r"https://[a-z0-9-]{2,64}\.cognitiveservices\.azure\.com", "STUDIO_TRANSLATOR_SKU": r"[A-Z][0-9]{1,2}",
+    "STUDIO_MODEL_HOST": r"https://[a-z0-9-]{2,64}\.(?:cognitiveservices|openai)\.azure\.com", "STUDIO_MODEL_RESOURCE": _ACCOUNT,
+    "STUDIO_MODEL_NAME": r"[A-Za-z0-9._-]{1,64}", "STUDIO_MODEL_VERSION": r"[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,32}/[A-Za-z]{1,40}"}      # deployment; model/version/SKU
+
+
+def services(env):
+    """{setting: value} when every one is there and well formed, or None."""
+    out = {name: env.get(name, "") for name in SERVICES}
+    return out if all(re.fullmatch(SERVICES[n], v) for n, v in out.items()) else None
 
 
 def output_room(kind, base, settings):
@@ -98,17 +115,21 @@ class Limits:
             raw = env.get(name, "")
             if re.fullmatch(r"[0-9]{1,12}", raw) and int(raw) > 0:
                 self.rates[unit] = int(raw)
+        named = services(env)
         priced = env.get("STUDIO_FINISHING_PRICES_READ", "")
         _need(re.fullmatch(r"\d{4}-\d{2}-\d{2}", priced), "versions_off")
         try:
             self.priced = datetime.fromisoformat(priced).replace(tzinfo=timezone.utc)
         except ValueError:
             raise VersionRefused("versions_off") from None
+        self.services = sha256(canonical({"services": named, "rates": self.rates, "read": priced}).encode()).hexdigest() if named and set(self.rates) == set(_RATES) else None
 
     def one_run(self, settings):
         """The full possible price of one run: its computing and every paid call it may make, each made once."""
         units = settings.get("units", {}) if type(settings) is dict else {}
-        _need(set(units) <= set(self.rates), "services_off")
+        if units:
+            _need(self.services is not None and set(units) <= set(self.rates), "services_off")
+            _need(settings.get("services") == self.services, "services_changed")
         return self.run + sum(-(-n * self.rates[u] // 1_000_000) for u, n in units.items())
 
     def maximum(self, kind, settings):

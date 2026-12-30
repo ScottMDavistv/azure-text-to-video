@@ -33,7 +33,7 @@ REASONS = frozenset({
     "logo_time_invalid", "logo_times_overlap", "logo_too_tall", "film_missing", "film_changed", "confirm_mismatch", "approval_too_late", "price_changed",
     "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
     "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
-    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive"})
+    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
                     "service_unavailable", "speech_refused", "translation_refused", "model_refused", "over_the_approved_amount"}
@@ -126,13 +126,14 @@ def _logo(d):
 
 
 def _settings(d):
-    _need(type(d) is dict and set(d) - {"units"} in ({"logo"}, {"voice"}, {"voice", "logo"}, {"words"}) and ("units" in d) == bool({"voice", "words"} & set(d)))
+    _need(type(d) is dict and set(d) - {"units", "services"} in ({"logo"}, {"voice"}, {"voice", "logo"}, {"words"}) and ("units" in d) == ("services" in d) == bool({"voice", "words"} & set(d)))
     if "logo" in d:
         _need(type(d["logo"]) is dict)
         _logo({k: v for k, v in d["logo"].items() if k != "appearances"})
         _need(_appearances(d["logo"].get("appearances")))
     _need(("voice" not in d or _voice(d["voice"], billed=True)) and ("words" not in d or _words(d["words"])))
     if "units" in d:
+        _need(_sha(d["services"]))
         _need(type(d["units"]) is dict and d["units"] and set(d["units"]) <= {"speech", "translate", "model_in", "model_out"} and all(map(_whole, d["units"].values())))
     return d
 

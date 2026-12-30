@@ -260,8 +260,11 @@ def _plan(project, authorization, doc):
     if "words" in parts:
         settings["words"] = film_words.checked(doc["words"], script)
         settings["units"] = film_words.units(settings["words"], script)
-    if about is not None and not services_on():
-        raise fv.VersionRefused("services_off")
+    if about is not None:
+        now = fv.Limits(os.environ).services
+        if not services_on() or now is None:
+            raise fv.VersionRefused("services_off")
+        settings["services"] = now
     return owner, base, settings, fv.settings_digest(doc["kind"], base, settings)
 
 
@@ -270,7 +273,7 @@ _PARTS = {"film": [{"logo"}], "stills": [{"logo"}], "voice": [{"voice"}, {"voice
 
 
 def services_on():
-    """The rollout sets this only together with the job's own service addresses."""
+    """The rollout sets this only together with the services, versions and prices that the job has too."""
     return os.environ.get("STUDIO_FINISHING_SERVICES") == "1"
 
 

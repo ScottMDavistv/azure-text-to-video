@@ -131,19 +131,20 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
     for row in chosen["languages"]:
         code = row["language"]
         parts = [[services.speak(s, code, row["voice"]) for s in voice.sentences(x["text"][code])] for x in script["lines"]]
-        try:
-            placed, speeds = voice.place(script, base["shots"], [[len(p) // 2 for p in line] for line in parts])
-        except voice.VoiceRefused as refused:
-            bad.append({"language": code, **refused.where})
+
+        def again(n, speed, parts=parts):
+            parts[n - 1] = [sound.faster(p, speed, root=root, deadline=deadline) for p in parts[n - 1]]
+            return [len(p) // 2 for p in parts[n - 1]]
+        placed, _, long = voice.lay(script, base["shots"], [[len(p) // 2 for p in line] for line in parts], again)
+        if long:
+            bad += [{"language": code, **row} for row in long]
             continue
         spoken = []
-        for line, at, speed in zip(parts, placed, speeds, strict=True):
+        for line, at in zip(parts, placed, strict=True):
             begin, end = at[0][0], at[-1][0] + at[-1][1]
             whole = sound.array("h", bytes(2 * (end - begin)))
             for data, (start, size) in zip(line, at, strict=True):
-                if speed > 1:
-                    data = sound.faster(data, speed, size, root=root, deadline=deadline)
-                whole[start - begin:start - begin + size] = sound.samples(data)[:size]
+                whole[start - begin:start - begin + size] = sound.samples(data)
             spoken.append((begin, whole))
         path = sound.join(film, sound.mix(background, spoken, chosen["scene_percent"]), base["seconds"], f"voice-{code}.mp4", root=root,
                           max_bytes=room // len(chosen["languages"]), deadline=deadline)
@@ -154,7 +155,7 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
                 (root / name).write_text(text, encoding="utf-8", newline="\n")
                 made.append((root / name, kind))
     if bad:
-        raise voice.VoiceRefused("line_too_long", lines=bad)
+        raise voice.VoiceRefused("line_too_long", lines=bad[:200])
     if sum(p.stat().st_size for p, _ in made) > room:
         raise fm.MediaRefused("version_unexpected")
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole
@@ -232,6 +233,7 @@ def _stored_bytes(outputs, version):
 
 def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic):
     """(what to do with the message: "delete" or seconds to wait, report)."""
+    began = clock()                                                # before the claim: the lease can only end later than this says
     what, version = store.claim(version_id, limits)
     if what == "drop":
         return "delete", {"state": "final"}
@@ -248,7 +250,7 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
     else:
         try:
             try:
-                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=clock() + fv.RUN_SECONDS - 60,
+                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=began + fv.RUN_SECONDS - 60,
                                       mine=lambda: store.still_mine(version), services=services)
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:

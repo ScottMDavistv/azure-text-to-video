@@ -29,7 +29,9 @@ RATE = voice.RATE
 SERVICES = {"STUDIO_SPEECH_URL": "https://synthetic-speech.cognitiveservices.azure.com/tts/cognitiveservices/v1",
             "STUDIO_SPEECH_RESOURCE": "/subscriptions/" + str(uuid.UUID(int=3)) + "/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/speech",
             "STUDIO_TRANSLATOR_HOST": "https://synthetic-translate.cognitiveservices.azure.com", "STUDIO_MODEL_HOST": "https://synthetic-model.openai.azure.com",
-            "STUDIO_MODEL_NAME": "small"}
+            "STUDIO_MODEL_NAME": "small", "STUDIO_MODEL_RESOURCE": "/subscriptions/" + str(uuid.UUID(int=3)) + "/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/model",
+            "STUDIO_MODEL_VERSION": "synthetic-small/2026-10-01/Standard", "STUDIO_SPEECH_SKU": "S0", "STUDIO_TRANSLATOR_SKU": "S1"}
+DEPLOYED = {"properties": {"model": {"name": "synthetic-small", "version": "2026-10-01"}, "versionUpgradeOption": "NoAutoUpgrade", "provisioningState": "Succeeded"}, "sku": {"name": "Standard"}}
 RATES = {"STUDIO_SPEECH_MICRO_PER_MILLION": "15000000", "STUDIO_TRANSLATOR_MICRO_PER_MILLION": "10000000", "STUDIO_MODEL_IN_MICRO_PER_MILLION": "1000000",
          "STUDIO_MODEL_OUT_MICRO_PER_MILLION": "4000000", "STUDIO_FINISHING_SERVICES": "1"}
 
@@ -80,7 +82,7 @@ def test_sentences_keep_every_word(text, parts):
 
 
 def test_east_asian_characters_are_billed_twice_and_nothing_less_than_once():
-    assert voice.billed("abc é ü") == 7 and voice.billed("日本") == 4 and voice.billed("한국") == 4 and voice.billed("مرحبا") == 5
+    assert voice.billed("abc é ü") == 7 and voice.billed("日本") == 4 and voice.billed("한국") == 4 and voice.billed("&") == 5 and voice.billed("𠮷") == 4 and voice.units16("a𠮷é") == 4 and voice.billed("مرحبا") == 5
 
 
 # ------------------------------------------------------------------ timing: in samples, inside the shot and the film
@@ -94,6 +96,27 @@ def test_lines_stay_in_their_shots_and_speed_up_by_at_most_eight_percent():
     assert 1.079 < speeds[0] <= 1.08 and placed[0][0][0] + placed[0][0][1] <= 4 * RATE
     why, where = refused(voice.place, script((1, "a"), (2, "b")), [4, 5], [[int(room * 1.09)], [RATE]])
     assert why == "line_too_long" and where["line"] == 1 and 0 < where["over_ms"] < 60
+
+
+def test_what_the_sound_tool_really_gives_decides_and_is_never_cut():
+    room = 4 * RATE - voice.LEAD
+    asked = []
+
+    def real(extra):
+        return lambda n, speed: asked.append((n, speed)) or [int(room * 1.05 / speed) + extra]
+    placed, _ = voice.place(script((1, "a")), [4, 5], [[int(room * 1.05)]], real(3))
+    assert placed[0][0][1] == int(room * 1.05 / asked[0][1]) + 3 and placed[0][0][0] + placed[0][0][1] <= 4 * RATE
+    assert refused(voice.place, script((1, "a")), [4, 5], [[int(room * 1.05)]], real(RATE // 10)) == ("line_too_long", {"line": 1, "over_ms": 90})
+
+
+def test_lines_that_fit_alone_but_not_together_are_all_named_before_the_payment():
+    text = "word " * 13 + "end."                                                     # about 4.9 seconds
+    both = script((None, text), (None, text))
+    assert voice.estimate(both, [4, 4], "en") == [{"language": "en", "line": 2, "over_ms": voice.estimate(both, [4, 4], "en")[0]["over_ms"]}]
+    assert voice.estimate(both, [5, 6], "en") == []
+    mixed = script((None, text), (2, "Short."), (None, text), (None, text), (4, "Short."))
+    assert [x["line"] for x in voice.estimate(mixed, [5, 1, 4, 2], "en")] == [3, 4]
+    assert [x["line"] for x in voice.lay(both, [4, 4], [[5 * RATE], [5 * RATE]])[2]] == [2]        # the same rule for the real speech
 
 
 def test_the_estimate_names_every_line_that_will_probably_not_fit():
@@ -115,6 +138,12 @@ def test_captions_have_two_lines_at_most_and_exactly_the_sentences_time(language
     assert all(a < b for a, b, _ in rows) and all(x[1] <= y[0] + 1 for x, y in zip(rows, rows[1:]))
 
 
+def test_one_written_character_is_never_split_between_two_caption_lines():
+    text = "あ" * 17 + "か\u3099" + "い" * 17 + "👨\u200d👩\u200d👧" + "う" * 5
+    rows = [r for t in voice._wrap(text, True) for r in t.split("\n")]
+    assert "".join(rows) == text and not any(r[0] in "\u3099\u200d" or r[-1] == "\u200d" for r in rows)
+
+
 def test_caption_files_are_well_formed_and_escape_marks():
     rows = [(0, 1500, "a < b & c"), (3_599_999, 3_600_001, "x")]
     assert voice.vtt(rows).startswith("WEBVTT\n\n00:00:00.000 --> 00:00:01.500\na &lt; b &amp; c\n") and "00:59:59.999 --> 01:00:00.001" in voice.vtt(rows)
@@ -130,10 +159,10 @@ class Azure:
     """Speech, Translator and the model as the job sees them. Every call is written down."""
 
     def __init__(self):
-        self.calls, self.pace, self.fail, self.answer = [], 0.05, [], {"line": "Short."}
+        self.calls, self.pace, self.fail, self.answer, self.deployed = [], 0.05, [], {"line": "Short."}, DEPLOYED
 
     def __call__(self, url, *, headers, body, limit):
-        kind = "speech" if "speech" in url else "translate" if "translator" in url else "model"
+        kind = "deployment" if url.startswith("https://management.azure.com/") else "speech" if "speech" in url else "translate" if "translator" in url else "model"
         self.calls.append((kind, url, headers, body))
         if self.fail:
             f = self.fail.pop(0)
@@ -141,6 +170,9 @@ class Azure:
                 raise f
             if f:
                 return f, b"private words of the service"
+        if kind == "deployment":
+            assert body is None
+            return 200, json.dumps(self.deployed).encode()
         if kind == "speech":
             words = re.search(r"<voice[^>]*>(.*)</voice>", body.decode())[1]
             return 200, tone(max(0.2, len(words) * self.pace))
@@ -168,10 +200,79 @@ def test_speech_is_asked_for_with_the_jobs_own_identity_and_text_that_cannot_bec
 
 def test_no_call_starts_after_the_runs_time():
     a, now = Azure(), [0.0]
-    s = a.services(fs.Meter(ends=10, clock=lambda: now[0], speech=100))
+    s = a.services(fs.Meter(ends=fs.CALL_SECONDS + 10, clock=lambda: now[0], speech=100))
     s.speak("Hi", "en", "en-US-JennyNeural")
-    now[0] = 10.0
+    now[0] = 10.1
     assert refused(s.speak, "Hi", "en", "en-US-JennyNeural")[0] == "took_too_long" and len(a.calls) == 1
+
+
+def test_a_slow_sign_in_does_not_let_a_call_start_too_late():
+    a, now = Azure(), [0.0]
+
+    def token(scope):
+        now[0] += 25
+        return "synthetic-token"
+    calls = [lambda s: s.speak("Hi", "en", "en-US-JennyNeural"), lambda s: s.translate(["Hi"], "en", "fr"), lambda s: s.ask("r", "g", {}, most=5)]
+    for call in calls:
+        now[0] = 0.0
+        meter = fs.Meter(ends=fs.CALL_SECONDS + 20, clock=lambda: now[0], speech=100, translate=100, model_in=1000, model_out=10)
+        assert refused(call, fs.Services(SERVICES, token, meter, post=a))[0] == "took_too_long" and a.calls == []
+        assert meter.left == {"speech": 100, "translate": 100, "model_in": 1000, "model_out": 10}
+
+
+def test_one_call_ends_after_its_time_however_slowly_the_answer_arrives():
+    import socket
+    import threading
+    server = socket.create_server(("127.0.0.1", 0))
+
+    def drip():
+        c, _ = server.accept()
+        with c:
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n")
+            for _ in range(60):
+                try:
+                    c.sendall(b"x")
+                except OSError:
+                    return
+                time.sleep(0.05)
+    threading.Thread(target=drip, daemon=True).start()
+    begin = time.monotonic()
+    with pytest.raises(TimeoutError):
+        fs.post_once(f"http://127.0.0.1:{server.getsockname()[1]}/", headers={}, body=b"", limit=2000, seconds=0.5)
+    assert time.monotonic() - begin < 2
+    server.close()
+
+
+def test_translation_counts_and_batches_what_the_service_counts():
+    a = Azure()
+    s = a.services(fs.Meter(translate=7))
+    s.translate(["𠮷𠮷", "abc"], "ja", "en")
+    assert s.meter.left == {"translate": 0}
+    assert refused(a.services(fs.Meter(translate=3)).translate, ["𠮷𠮷"], "ja", "en")[0] == "over_the_approved_amount" and len(a.calls) == 1
+    doc = film_words.checked({"task": "translate", "script": "a", "to": ["en", "fr"]}, script((None, "𠮷𠮷"), source="ja"))
+    assert film_words.units(doc, script((None, "𠮷𠮷"), source="ja")) == {"translate": 8}
+
+
+@pytest.mark.parametrize("path,value", [(("properties", "model", "version"), "2026-12-01"), (("properties", "model", "name"), "other"), (("sku", "name"), "GlobalStandard"),
+                                        (("properties", "versionUpgradeOption"), "OnceNewDefaultVersionAvailable"), (("properties", "provisioningState"), "Updating"), (("properties",), None)])
+def test_the_same_deployment_name_with_another_model_is_never_paid(path, value):
+    a = Azure()
+    a.deployed = json.loads(json.dumps(DEPLOYED))
+    at = a.deployed
+    for k in path[:-1]:
+        at = at[k]
+    at[path[-1]] = value
+    assert refused(a.services(fs.Meter(model_in=1000, model_out=10)).ask, "r", "g", {}, most=5)[0] == "services_changed" and "model" not in a and len(a.calls) == 1
+
+
+@pytest.mark.parametrize("speed", [1.01, 1.05, 1.08])
+def test_faster_speech_keeps_its_last_sound(speed, tmp_path):
+    data = tone(1.5) + sound.raw(array("h", [0] * (RATE // 10))) + tone(0.08, hz=1800, loud=16000)
+    out = sound.samples(sound.faster(data, speed, root=tmp_path, deadline=time.monotonic() + 60))
+    assert abs(len(out) - len(data) / 2 / speed) < RATE // 50
+    end = out[-int(0.07 * RATE):]
+    turns = sum((a < 0) != (b < 0) for a, b in zip(end, end[1:]))
+    assert max(map(abs, end)) > 8000 and turns > 0.6 * 2 * 1800 * 0.07                # the short high sound at the very end is there
 
 
 def test_the_meter_stops_a_call_before_it_is_made():
@@ -180,7 +281,7 @@ def test_the_meter_stops_a_call_before_it_is_made():
     s.speak("12345", "en", "en-US-JennyNeural")
     for call in ((s.speak, "1", "en", "en-US-JennyNeural"), (s.translate, ["123456"], "en", "fr"), (s.ask, "r", "g", {}, )):
         assert refused(*call, **({"most": 5} if call[0] == s.ask else {}))[0] == "over_the_approved_amount"
-    assert len(a.calls) == 1
+    assert [c[0] for c in a.calls] == ["speech", "deployment"]                       # reading the deployment costs nothing
 
 
 @pytest.mark.parametrize("answer,what", [(429, fs.ServiceDown), (500, fs.ServiceDown), (302, fs.ServiceDown), (401, fs.ServiceDown), (ConnectionError("https://private"), fs.ServiceDown), (400, MediaRefused)])
@@ -210,7 +311,7 @@ def test_a_logo_description_only_ever_fills_in_values_inside_the_ranges():
     for bad in ({"appearances": [{**good, "end_ms": 21_000}]}, {"appearances": []}, {"appearances": [good], "approve": True}, {"appearances": [{**good, "position": "x"}]}, [], "text", None):
         a.answer = bad
         assert run() == {"task": "logo", "appearances": None}, bad
-    sent = json.loads(a.calls[0][3])
+    sent = json.loads(a.calls[1][3])
     assert sent["store"] is False and sent["response_format"]["json_schema"]["strict"] is True and "buy a render" in sent["messages"][1]["content"] and "buy" not in sent["messages"][0]["content"]
 
 
@@ -252,7 +353,7 @@ def test_the_scene_is_lowered_only_around_speech_and_nothing_clips():
 @pytest.fixture
 def studio(make, monkeypatch, tmp_path):  # noqa: F811
     st = Studio54(make(), monkeypatch, tmp_path)
-    for k, v in RATES.items():
+    for k, v in {**RATES, **SERVICES}.items():
         monkeypatch.setenv(k, v)
         st.env[k] = v
     st.azure = Azure()
@@ -351,7 +452,7 @@ def test_lines_that_do_not_fit_are_all_named_and_nothing_is_stored(studio):
     assert run(st)[1] | {"at": 0} == {"at": 0, "job": "finishing", "version": vid(1), "state": "failed", "run": 1, "reason": "line_too_long"}
     v = st.get(f"film-versions/{vid(1)}")
     st.checked("lv-version-read", v)
-    assert [(x["language"], x["line"]) for x in v.json()["notes"]["lines"]] == [("en", 1), ("fr", 1)] and not st.outputs.objects
+    assert [(x["language"], x["line"]) for x in v.json()["notes"]["lines"]] == [("en", 1), ("en", 2), ("fr", 1), ("fr", 2)] and not st.outputs.objects
     assert budget(fv.Store(st.table), PROJECT)["reserved"] == 0
 
 
@@ -372,6 +473,26 @@ def test_a_service_that_is_down_gets_the_second_run_and_no_third(studio):
         assert run(st)[1]["state"] == want
         st.s.clock.t += timedelta(minutes=20)
     assert len(st.azure.calls) == 6 and st.get(f"film-versions/{vid(2)}").json()["reason"] == "service_unavailable"
+
+
+@pytest.mark.parametrize("name,value", [("STUDIO_SPEECH_MICRO_PER_MILLION", "14000000"), ("STUDIO_SPEECH_SKU", "S1"), ("STUDIO_MODEL_VERSION", "synthetic-small/2026-12-01/Standard"),
+                                        ("STUDIO_TRANSLATOR_HOST", "https://another.cognitiveservices.azure.com"), ("STUDIO_FINISHING_PRICES_READ", None), ("STUDIO_SPEECH_URL", "")])
+def test_an_approval_is_for_exactly_those_services_versions_and_prices(studio, monkeypatch, name, value):
+    st = studio
+    script_name = keep(st, TEXT).json()["script"]
+    doc = ask(st, "voice", voice=voiced(script_name, "en"))
+    seen = st.preview(doc).json()
+    assert st.approve(doc, seen).status_code == 202
+    st.env[name] = (st.s.clock().date() - timedelta(days=1)).isoformat() if value is None else value        # only the job's settings differ
+    report = run(st)[1]
+    if value == "":                                                               # the job does not even start
+        assert "state" not in report and not st.azure.calls
+        return
+    assert report["state"] == "failed" and report["reason"] in ("services_changed", "services_off") and not st.azure.calls
+    b = budget(fv.Store(st.table), PROJECT)
+    assert b["spent"] == b["reserved"] == 0
+    monkeypatch.setenv(name, st.env[name])                                         # and with the API's too, the old look is no longer good
+    assert st.approve(doc, seen, 2).status_code in (409, 422)
 
 
 def test_translations_are_suggestions_inside_the_small_daily_limit(studio, monkeypatch):

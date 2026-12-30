@@ -262,10 +262,13 @@ One rollout, four reviewed parts:
 - **One failing language.** All languages are tried and every line that does not fit is named. A version is ready only when every chosen language is, and nothing is stored before.
 - **Suggestions.** Translations, shorter lines and logo values are files the owner reads. They change nothing by themselves. Values outside the ranges are no answer.
 - **Voices** are Azure's ready-made neural voices, two for each of the eleven languages.
-- **Settings:** `STUDIO_SPEECH_URL`, `STUDIO_SPEECH_RESOURCE`, `STUDIO_TRANSLATOR_HOST`, `STUDIO_MODEL_HOST`, `STUDIO_MODEL_NAME` (job only); `STUDIO_SPEECH_MICRO_PER_MILLION`, `STUDIO_TRANSLATOR_MICRO_PER_MILLION`, `STUDIO_MODEL_IN_MICRO_PER_MILLION`, `STUDIO_MODEL_OUT_MICRO_PER_MILLION` (API and job); `STUDIO_FINISHING_SERVICES=1` (API). Without them only these two kinds are off.
+- **After the review of `a1f5a54`:** characters are counted as each service counts them, or higher (Translator: two outside the first plane; Speech: the escaped text, East Asian twice). An approval names the exact services, model, version, SKU, prices and price date by one digest; the job compares it before a run is paid. Right before each model call the job reads the deployment from Azure: another model, version or SKU, or one that may upgrade by itself, is not called. A token is fetched before the last look at the time, no call starts with less than 60 seconds left, and none lasts longer. A faster line is measured again after the change and never cut. The warning before the payment uses the same placing rules as the real speech and names every line.
+- **Settings:** `STUDIO_SPEECH_URL`, `STUDIO_SPEECH_RESOURCE`, `STUDIO_SPEECH_SKU`, `STUDIO_TRANSLATOR_HOST`, `STUDIO_TRANSLATOR_SKU`, `STUDIO_MODEL_HOST`, `STUDIO_MODEL_RESOURCE`, `STUDIO_MODEL_NAME`, `STUDIO_MODEL_VERSION` (`model/version/SKU`), the same for API and job; `STUDIO_SPEECH_MICRO_PER_MILLION`, `STUDIO_TRANSLATOR_MICRO_PER_MILLION`, `STUDIO_MODEL_IN_MICRO_PER_MILLION`, `STUDIO_MODEL_OUT_MICRO_PER_MILLION` (API and job); `STUDIO_FINISHING_SERVICES=1` (API). Without them only these two kinds are off.
 - **To prove at the rollout, with a few cents and the owner's approval:** the exact speech address and sign-in form on the private network, that all 22 voices exist, how each service counts characters, the prices, and that no service keeps the texts.
 
 **Four older findings, added on 12-29 at the owner's request.** Studio warns 14 days before the first Fal key ends; the API image no longer runs as root; the finishing job checks the clips' total size and the free disk space before it downloads anything; the finishing job requires the collector's identity in its settings, so it can prove it is not that identity.
+
+- **More rights for the job:** read the model's deployment (Azure's own reader role on that one account). The deployment must have automatic upgrades off.
 
 ## 11. Tests
 | Area | Must prove |

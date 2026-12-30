@@ -39,15 +39,16 @@ def level(line):
     return min(TARGET / (sum(loud) / len(loud)) ** 0.5, PEAK / max(map(abs, line)))
 
 
-def faster(data, speed, size, *, root, deadline):
-    """The same words in exactly ``size`` samples, at most 8% faster, with the voice's own pitch."""
+def faster(data, speed, *, root, deadline):
+    """The same words at most 8% faster, with the voice's own pitch. Whatever length comes out is kept whole and measured;
+    one that is not about what the speed gives has lost or gained something and is refused."""
     (Path(root) / "slow.raw").write_bytes(data)
     target = Path(root) / "fast.raw"
     target.unlink(missing_ok=True)
     form = ["-f", "s16le", "-ar", str(voice.RATE), "-ac", "1"]
-    fm._run([*form, "-i", "slow.raw", "-af", f"atempo={speed:.6f},apad,atrim=end_sample={size}", *form, target.name], root=root, deadline=deadline)
+    fm._run([*form, "-i", "slow.raw", "-af", f"atempo={speed:.6f}", *form, target.name], root=root, deadline=deadline)
     out = target.read_bytes()
-    if len(out) != size * 2:
+    if len(out) % 2 or abs(len(out) / 2 - len(data) / 2 / speed) > voice.RATE // 50:
         raise fm.MediaRefused("version_unexpected")
     return out
 

@@ -57,7 +57,7 @@ def _given(doc, script):
 def units(doc, script):
     """The most this task may use, for its price and for the job's meter."""
     if doc["task"] == "translate":
-        return {"translate": len(doc["to"]) * sum(len(x["text"][script["source"]]) for x in script["lines"])}
+        return {"translate": len(doc["to"]) * sum(voice.units16(x["text"][script["source"]]) for x in script["lines"])}
     import json
     rules, schema = (_LOGO, _FORM) if doc["task"] == "logo" else (_SHORTEN, _ONE_LINE)
     extra = 100 if doc["task"] == "logo" else 0                 # the film's length, told to the model
