@@ -2,6 +2,8 @@
 import json
 from datetime import timedelta
 
+import pytest
+
 import film_versions as fv
 import film_words
 from r53_synthetic import OTHER_H, OWNER_H, PROJECT
@@ -155,17 +157,102 @@ def test_an_intent_that_nobody_finished_is_over_after_its_time(studio):  # noqa:
     assert new["state"] == "approved" and new["version_id"] != v["version_id"]
 
 
-def test_a_stop_right_after_the_record_goes_on_with_the_same_one(studio, monkeypatch):  # noqa: F811
-    st, real = studio, fv.Store.begin
+@pytest.mark.parametrize("where", ["before", "after"])
+def test_a_first_request_that_stalls_over_midnight_never_makes_a_second_payment(studio, monkeypatch, where):  # noqa: F811
+    """It stops right before its one write, or right after it, while another request comes the next day."""
+    import threading
+    st = studio
+    st.azure.answer = GOOD
+    real, here, go, got, used = fv.Store._commit, threading.Event(), threading.Event(), [], []
 
-    def stop(*a, **k):
-        raise fv.VersionUncertain("versions_unavailable")
-    monkeypatch.setattr(fv.Store, "begin", stop)
-    assert describe(st).status_code == 503
-    monkeypatch.setattr(fv.Store, "begin", real)
-    assert describe(st).json()["state"] == "approved"
+    def slow(self, *ops, real=real, here=here, go=go, where=where, used=used):
+        mine = not used and any(k.startswith("described:") for k, *_ in ops)
+        if mine:
+            used.append(True)
+        if mine and where == "before":
+            here.set()
+            go.wait(20)
+        done = real(self, *ops)
+        if mine and where == "after":
+            here.set()
+            go.wait(20)
+        return done
+    monkeypatch.setattr(fv.Store, "_commit", slow)
+    first = threading.Thread(target=lambda st=st, got=got: got.append(describe(st)))
+    first.start()
+    assert here.wait(20)
+    st.s.clock.t += timedelta(minutes=5) if where == "after" else timedelta(days=1)
+    second = describe(st)
+    go.set()
+    first.join(30)
+    monkeypatch.setattr(fv.Store, "_commit", real)
+    assert second.status_code == 202 and got[0].status_code == 202 and got[0].json()["version_id"] == second.json()["version_id"], where
     tries, _ = fv.Store(st.table).description(PROJECT, _owner(st), st.quote_id)
-    assert len(tries) == 1
+    assert len(tries) == 1 and budget(fv.Store(st.table), PROJECT)["previewReserved"] == second.json()["maximum_micro"]
+    ended = run(st)[1]
+    assert ended["state"] == "ready", (where, ended)
+    while run(st)[1].get("state"):                                             # a repeated message pays nothing
+        pass
+    assert len([k for k in st.table.rows if k[1].startswith("approval:")]) == 1
+
+
+def logo(st, **over):
+    return {**st.ask(st.upload().json()["image"]), **over}
+
+
+def test_one_film_has_one_version_in_the_making_whoever_asks(studio):  # noqa: F811
+    from test_r54_part2 import show, vid
+    st = studio
+    one = logo(st)
+    two = {**one, "logo": {**one["logo"], "appearances": [show(position="center")]}}
+    a, b = st.preview(one).json(), st.preview(two).json()
+    assert st.approve(one, a, 1).status_code == 202
+    got = st.approve(two, b, 2)                                                     # another tab, other settings
+    assert got.status_code == 409 and got.json()["detail"]["code"] == "another_being_made" and st.get(f"film-versions/{vid(2)}").status_code == 404
+    assert st.approve(one, a, 1).status_code == 202                                 # the same operation again is no other one
+    assert run(st)[1]["state"] == "ready" and st.approve(two, b, 2).status_code == 202
+
+
+def test_two_tabs_at_the_same_moment_with_other_settings_make_one(studio):  # noqa: F811
+    import threading
+    from test_r54_part2 import show
+    st = studio
+    base = logo(st)
+    docs = [{**base, "logo": {**base["logo"], "appearances": [show(width_percent=w)]}} for w in (20, 21, 22, 23)]
+    seen, got = [st.preview(d).json() for d in docs], []
+    threads = [threading.Thread(target=lambda n=n: got.append(st.approve(docs[n], seen[n], n + 1).status_code)) for n in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert sorted(got) == [202, 409, 409, 409] and budget(fv.Store(st.table), PROJECT)["reserved"] == seen[0]["maximum_micro"]
+
+
+def test_a_request_that_arrives_after_its_price_ended_makes_nothing(studio):  # noqa: F811
+    from test_r54_part2 import vid
+    st = studio
+    doc = logo(st)
+    seen = st.preview(doc).json()
+    st.s.clock.t += timedelta(minutes=14, seconds=1)                                # inside the last minute already
+    late = st.approve(doc, seen, 1)
+    assert late.status_code == 422 and late.json()["detail"]["code"] == "approval_too_late" and st.get(f"film-versions/{vid(1)}").status_code == 404
+    assert st.get("film-versions").json()["as_of"] == st.s.clock().isoformat()
+    for bad in (None, 5, "soon", "2026-12-29T10:00:00"):
+        assert st.approve(doc, seen, 1, approve_before=bad).status_code == 422
+    # no one can stretch it either: a made-up later time ends like a new price would
+    assert st.approve(doc, seen, 1, approve_before="2099-01-01T00:00:00+00:00").status_code == 202
+
+
+def test_a_price_that_ends_while_the_request_works_makes_nothing(studio, monkeypatch):  # noqa: F811
+    st = studio
+    doc = logo(st)
+    seen, real = st.preview(doc).json(), fv.Store._read
+
+    def slow(self, key):
+        if key.startswith("making:"):
+            st.s.clock.t += timedelta(minutes=15)
+        return real(self, key)
+    monkeypatch.setattr(fv.Store, "_read", slow)
+    assert st.approve(doc, seen, 1).json()["detail"]["code"] == "approval_too_late"
+    assert not [k for k in st.table.rows if k[1].startswith(("version:", "making:"))]
 
 
 def _owner(st):

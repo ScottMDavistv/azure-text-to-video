@@ -39,7 +39,7 @@ test('answers are read whole or not at all', () => {
   assert.deepEqual(v.tooLong, [{ language: 'fr', count: 30, lines: [{ line: 4, overMs: 900 }] }])
   for (const bad of [{ version_id: 'x' }, { state: 'done' }, { reason: 'Free text' }, { maximum_micro: -1 }, { files: null }]) assert.throws(() => f.readVersion(version(bad)))
   const ask = { kind: 'film', quote_id: id(9), logo: null, voice: null, words: null }
-  const seen = { kind: 'film', quote_id: id(9), settings_digest: SHA, maximum_micro: 5, probably_too_long: [], money: MONEY }
+  const seen = { kind: 'film', quote_id: id(9), settings_digest: SHA, maximum_micro: 5, probably_too_long: [], money: MONEY, approve_before: T }
   assert.equal(f.readVersionPreview(seen, ask).maxMicro, 5)
   for (const bad of [{ quote_id: id(8) }, { settings_digest: 'x' }, { probably_too_long: [{ language: 'xx', count: 1, lines: [] }] }]) assert.throws(() => f.readVersionPreview({ ...seen, ...bad }, ask))
   assert.throws(() => f.readOldPrompts({ project_id: id(1), quote_id: id(2), shots: [{ prompt: 'a', same_look: true }] }, id(1), id(3)))
@@ -60,23 +60,34 @@ test('a lost answer is asked once more with the same ID; a refusal never is', as
   assert.equal(await f.approveOnce(films([new VideoApiError(503, 'x')]), {}, {}, 'one'), 'ok')
   assert.equal(await f.approveOnce(films([new TypeError('network')]), {}, {}, 'two'), 'ok')
   assert.deepEqual(calls, ['one', 'one', 'two', 'two'])
-  const refused = Object.assign(new VideoApiError(422, 'x'), { code: 'daily_limit_reached' })
+  const refused = Object.assign(new VideoApiError(422, 'x'), { code: 'daily_limit_reached' }), named = Object.assign(new VideoApiError(503, 'x'), { code: 'versions_unavailable' })
   await assert.rejects(f.approveOnce(films([refused]), {}, {}, 'three'), refused)
   assert.equal(calls.length, 5)
+  await assert.rejects(f.approveOnce(films([named, named]), {}, {}, 'named'), e => e.lost === true)                 // a 503 with a name is as unsure as one without
+  await assert.rejects(f.approveOnce(films([Object.assign(new VideoApiError(503, 'x'), { intakePaused: true })]), {}, {}, 'paused'), e => e.intakePaused)
   // after a lost answer even a clear refusal of the second request proves nothing about the first
   await assert.rejects(f.approveOnce(films([new TypeError('network'), refused]), {}, {}, 'four'), e => e.lost === true)
 })
 
-/** A server that makes one version for one ID, as the real one does. */
+const at = ms => new Date(ms).toISOString()
+/** A server that makes one version for one ID and one of a film at a time, by its own clock, as the real one does. */
 function server() {
-  const made = new Map(), s = { made, sent: 0, lose: 0, down: 0, read: async id => { if (!made.has(id)) throw new VideoApiError(404, 'x'); return made.get(id) },
-    preview: async ask => ({ digest: ask.logo.image, maxMicro: 5, tooLong: [] }),
+  const made = new Map(), s = { made, sent: 0, lose: 0, down: 0, now: 1e12, late: [], async list() { return { versions: [], money: null, asOf: at(s.now) } },
+    read: async id => { if (!made.has(id)) throw new VideoApiError(404, 'x'); return made.get(id) },
+    preview: async ask => ({ digest: ask.logo.image, maxMicro: 5, tooLong: [], before: at(s.now + 900000) }),
+    arrive(ask, seen, id) {
+      if (made.has(id)) return made.get(id)
+      if ([...made.values()].some(v => v.video === ask.quote_id && v.state === 'approved')) throw Object.assign(new VideoApiError(409, 'x'), { code: 'another_being_made' })
+      if (s.now >= Date.parse(seen.before) - 60000) throw Object.assign(new VideoApiError(422, 'x'), { code: 'approval_too_late' })
+      made.set(id, { id, video: ask.quote_id, state: 'approved' })
+      return made.get(id)
+    },
     approve: async (ask, seen, id) => {
       s.sent++
-      if (s.down > 0) { s.down--; throw new TypeError('network') }
-      if (!made.has(id)) made.set(id, { id, video: ask.quote_id, state: 'approved' })
-      if (s.lose > 0) { s.lose--; throw new TypeError('network') }
-      return made.get(id)
+      if (s.down > 0) { s.down--; s.late.push(() => s.arrive(ask, seen, id)); throw new TypeError('network') }
+      const v = s.arrive(ask, seen, id)
+      if (s.lose > 0) { s.lose--; throw Object.assign(new VideoApiError(503, 'x'), { code: 'versions_unavailable' }) }
+      return v
     } }
   return s
 }
@@ -96,31 +107,79 @@ test('the same settings are the same operation in every page, tab and visit', as
   assert.notEqual((await f.prepare(s, 'q', ASK)).id, a.id)
 })
 
-test('an approval whose answer was lost is followed by its ID, also after a reload, and is never sent as another', async () => {
-  const s = server(), store = memory(), shown = []
-  let at = 1000, changed = 0
-  const make = () => f.createApprovals({ films: s, storage: store.open, owner: 'me', project: 'p', publish: w => shown.push(w.length), changed: () => { changed++ }, now: () => at, sleep: () => new Promise(done => setTimeout(done, 5)) })
-  const wait = () => new Promise(done => setTimeout(done, 40))
-  let page = make()
-  const seen = await f.prepare(s, 'p', ASK)
-  s.lose = 2                                                                                  // it arrived, but both answers were lost
-  await assert.rejects(page.send(seen), e => e.lost)
+const wait = () => new Promise(done => setTimeout(done, 40))
+/** Tabs of one browser: they share its storage and hear of each other's changes. */
+function browser(s, owner = 'me', store = memory()) {
+  const looks = new Set()
+  const open = store.open, told = () => ({ ...open(), setItem: (k, v) => { open().setItem(k, v); for (const l of looks) setImmediate(l) }, removeItem: k => { open().removeItem(k); for (const l of looks) setImmediate(l) } })
+  return { store, tab() {
+    const t = { shown: [], changed: 0 }
+    t.api = f.createApprovals({ films: s, storage: told, owner, project: 'p', publish: w => t.shown.push(w.map(x => x.id)), changed: () => { t.changed++ }, listen: (_, l) => { looks.add(l); return () => looks.delete(l) },
+      sleep: () => new Promise(done => setTimeout(done, 5)) })
+    t.api.start()
+    return t
+  } }
+}
+const OTHER = { ...ASK, logo: { image: 'c'.repeat(64) } }
+
+test('an approval that was made, but answered 503 with a name, is found by its ID', async () => {
+  const s = server(), b = browser(s), t = b.tab(), seen = await f.prepare(s, 'p', ASK)
+  s.lose = 2
+  await assert.rejects(t.api.send(seen), e => e.lost)
+  assert.ok(t.shown.some(x => x[0] === seen.id))
   await wait()
-  assert.deepEqual([s.made.size, shown.at(-1), changed, store.map.size], [1, 0, 1, 0])
-  const other = await f.prepare(s, 'p', { ...ASK, logo: { image: 'c'.repeat(64) } })
-  s.down = 2                                                                                  // it never arrived
-  await assert.rejects(page.send(other), e => e.lost)
-  await wait()
-  assert.equal(shown.at(-1), 1)
-  assert.ok(!JSON.stringify([...store.map]).includes('c'.repeat(64)))                         // the browser keeps the ID, not the settings
-  page.close(); page = make(); page.start(); await wait()                                      // the page is opened again
-  assert.equal(shown.at(-1), 1)
-  at += 17 * 60000; await wait()                                                              // too late for it to be approved any more
-  assert.deepEqual([shown.at(-1), store.map.size, s.made.size], [0, 0, 1])
-  page.close()
-  const stranger = f.createApprovals({ films: s, storage: store.open, owner: 'someone else', project: 'p', publish: w => shown.push(w.length) })
-  stranger.start(); stranger.close()
-  assert.equal(shown.at(-1), 0)
+  assert.deepEqual([s.made.size, t.shown.at(-1), t.changed, b.store.map.size], [1, [], 1, 0])
+  t.api.close()
+})
+
+test('a request that is still on its way is never given up by this computer’s clock', async () => {
+  const s = server(), b = browser(s), t = b.tab(), seen = await f.prepare(s, 'p', ASK)
+  s.down = 2
+  await assert.rejects(t.api.send(seen), e => e.lost)
+  assert.ok(!JSON.stringify([...b.store.map]).includes(SHA))                                   // the browser keeps the ID, not the settings
+  const real = Date.now
+  try { Date.now = () => real() + 9e9; await wait() } finally { Date.now = real }
+  assert.deepEqual(t.shown.at(-1), [seen.id])                                                  // a missing record and a late local clock decide nothing
+  t.api.close()
+  const again = b.tab(); await wait()                                                           // the page is opened again
+  assert.deepEqual(again.shown.at(-1), [seen.id])
+  s.late[0](); await wait()                                                                     // now it arrives
+  assert.deepEqual([again.shown.at(-1), s.made.size], [[], 1])
+  again.api.close()
+})
+
+test('only the server’s clock ends the wait, and then the late request makes nothing', async () => {
+  const s = server(), b = browser(s), t = b.tab(), seen = await f.prepare(s, 'p', ASK)
+  s.down = 2
+  await assert.rejects(t.api.send(seen), e => e.lost)
+  s.now = Date.parse(seen.preview.before) + 60000; await wait()
+  assert.deepEqual(t.shown.at(-1), [seen.id])
+  s.now += 61000; await wait()
+  assert.deepEqual(t.shown.at(-1), [])
+  assert.throws(() => s.late[0](), e => e.code === 'approval_too_late')
+  assert.equal(s.made.size, 0)
+  t.api.close()
+})
+
+test('a second tab with other settings waits for the first one’s approval', async () => {
+  const s = server(), b = browser(s), one = b.tab(), two = b.tab()
+  const first = await f.prepare(s, 'p', ASK), second = await f.prepare(s, 'p', OTHER)           // both have a price already
+  s.down = 2
+  await assert.rejects(one.api.send(first), e => e.lost)
+  await tick(); await tick()
+  assert.deepEqual(two.shown.at(-1), [first.id])                                               // the other tab knows at once
+  const sent = s.sent
+  await assert.rejects(two.api.send(second), e => e.code === 'unconfirmed' && !e.lost)
+  assert.equal(s.sent, sent)                                                                    // nothing left this browser
+  s.late[0](); await wait()
+  await assert.rejects(two.api.send(second), e => e.code === 'another_being_made')              // and the server says the same to any browser
+  assert.deepEqual([s.made.size, two.shown.at(-1)], [1, []])
+  s.made.get(first.id).state = 'ready'
+  assert.equal((await two.api.send(second)).id, second.id)
+  one.api.close(); two.api.close()
+  const stranger = browser(s, 'someone else', b.store).tab()
+  assert.deepEqual(stranger.shown.at(-1), [])
+  stranger.api.close()
 })
 
 test('the same question to a service is asked and paid once', async () => {
@@ -188,9 +247,10 @@ test('the player shows one video at a time and gives every private address back'
 
 /** The rules of the real one, which the browser test proves against IndexedDB. */
 function book(rows = new Map()) {
-  let known = new Set(), on = true
+  let known = new Set(), on = true, n = 0
   return { rows, async baseline(kind, ids) { if (known.has(kind)) return false; known.add(kind); for (const x of ids) rows.set(x, 'done'); return true },
-    async claim(x) { if (rows.has(x)) return false; rows.set(x, 'claimed'); return true }, async done(x) { rows.set(x, 'done') }, async release(x) { if (rows.get(x) === 'claimed') rows.delete(x) },
+    async claim(x) { if (rows.has(x)) return null; rows.set(x, ++n); return n }, async done(x, mine) { if (rows.get(x) !== mine) return false; rows.set(x, 'done'); return true },
+    async release(x, mine) { if (rows.get(x) === mine) rows.delete(x) }, async mark(x) { rows.set(x, 'done') },
     async isOn() { return on }, async setOn(v) { on = v; if (v) known = new Set() }, close() {} }
 }
 const item = (n, get = async () => 'blob' + n) => ({ id: 'b:' + n, name: n + '.mp4', get })
@@ -226,15 +286,33 @@ test('two open pages save a video once, and a browser that cannot remember saves
   assert.deepEqual(saved, ['1.mp4'])
 })
 
+test('a tab that wakes up late, a hand download and another person each save nothing more', async () => {
+  const b = book(), saved = []
+  let go
+  const slow = f.createAutoDownload({ ledger: Promise.resolve(b), saveFile: () => saved.push('slow') }), quick = f.createAutoDownload({ ledger: Promise.resolve(b), saveFile: () => saved.push('quick') })
+  await slow.offer('build', [])
+  const first = slow.offer('build', [item(1, () => new Promise(done => { go = done }))]); await tick(); await tick()
+  b.rows.delete('b:1')                                                                          // its claim was too old and is taken over
+  await quick.offer('build', [item(1)])
+  go('late'); await first
+  assert.deepEqual([saved, b.rows.get('b:1')], [['quick'], 'done'])
+  const second = slow.offer('build', [item(2, () => new Promise(done => { go = done }))]); await tick(); await tick()
+  await quick.mark('b:2'); go('late'); await second
+  assert.deepEqual([saved, b.rows.get('b:2')], [['quick'], 'done'])
+  const gone = f.createAutoDownload({ ledger: Promise.resolve(b), saveFile: () => saved.push('gone'), allowed: async () => false })
+  await gone.offer('build', [item(3)])
+  assert.deepEqual([saved, b.rows.has('b:3')], [['quick'], false])
+})
+
 test('Studio sends exactly the approved settings and reads a refusal’s line, never its text', async () => {
   const sent = []
   let answer = new Response(JSON.stringify(version({ version_id: id(5) })), { status: 202 })
   const api = createVideoApi({ tokenProvider: async () => 'token', fetcher: async (url, o) => { sent.push([url, o]); return answer }, r184Ledger: true, ownerTokenProvider: async () => 'x' })
   const films = api.films(id(1)), ask = { kind: 'film', quote_id: id(9), logo: { image: SHA, appearances: [] }, voice: null, words: null }
-  assert.equal((await films.approve(ask, { digest: SHA, maxMicro: 540000 }, id(5))).id, id(5))
-  assert.deepEqual(JSON.parse(sent[0][1].body), { ...ask, version_id: id(5), settings_digest: SHA, maximum_micro: 540000 })
+  assert.equal((await films.approve(ask, { digest: SHA, maxMicro: 540000, before: T }, id(5))).id, id(5))
+  assert.deepEqual(JSON.parse(sent[0][1].body), { ...ask, version_id: id(5), settings_digest: SHA, maximum_micro: 540000, approve_before: T })
   answer = new Response(JSON.stringify(version({ version_id: id(6) })), { status: 202 })
-  await assert.rejects(films.approve(ask, { digest: SHA, maxMicro: 540000 }, id(5)))
+  await assert.rejects(films.approve(ask, { digest: SHA, maxMicro: 540000, before: T }, id(5)))
   answer = new Response(JSON.stringify({ detail: 'secret words', code: 'shot_unknown', line: 3, shot: 'x' }), { status: 422 })
   await assert.rejects(films.preview(ask), e => e.code === 'shot_unknown' && e.line === 3 && e.shot === undefined && f.versionProblem(e) === 'Line 3: The script names a shot that this video does not have.' && !e.message.includes('secret'))
   await assert.rejects(films.uploadLogo({ type: 'image/svg+xml', size: 5 }))

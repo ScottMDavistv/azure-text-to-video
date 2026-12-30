@@ -14,15 +14,15 @@ VID, QUOTE = "77777777-7777-4777-8777-777777777777", "55555555-5555-4555-8555-55
 SHOW = {"start_ms": 0, "end_ms": 2000, "position": "center", "width_percent": 20, "fade_in_ms": 0, "fade_out_ms": 500, "black_from_ms": None, "black_to_ms": None}
 LOGO = {"image": "a" * 64, "width": 400, "height": 100, "light": 255}
 ASK = {"kind": "film", "quote_id": QUOTE, "logo": {"image": "a" * 64, "appearances": [SHOW]}, "voice": None, "words": None}
-SEND = {**ASK, "version_id": VID, "settings_digest": "b" * 64, "maximum_micro": 500000}
+SEND = {**ASK, "version_id": VID, "settings_digest": "b" * 64, "maximum_micro": 500000, "approve_before": "2026-12-29T23:15:00+00:00"}
 VERSION = {"version_id": VID, "kind": "film", "quote_id": QUOTE, "seconds": 20, "state": "approved", "reason": None, "created_at": "2026-12-29T23:00:00+00:00", "ended_at": None,
            "maximum_micro": 500000, "settings": {"logo": {**LOGO, "appearances": [SHOW]}}, "settings_digest": "b" * 64, "notes": None, "files": []}
 READY = {**VERSION, "state": "ready", "ended_at": "2026-12-29T23:05:00.5+00:00", "files": [{"name": "version.mp4", "type": "video/mp4", "size_bytes": 9, "sha256": "c" * 64}]}
 MONEY = {"spent_micro": 1, "reserved_micro": 2, "daily_micro": 3, "preview_spent_micro": 0, "preview_reserved_micro": 0, "preview_daily_micro": 250000, "stored_bytes": 4, "storage_bytes": 5}
-SEEN = {"probably_too_long": [], "kind": "film", "quote_id": QUOTE, "seconds": 20, "settings": VERSION["settings"], "settings_digest": "b" * 64, "maximum_micro": 500000, "money": MONEY}
+SEEN = {"probably_too_long": [], "kind": "film", "quote_id": QUOTE, "seconds": 20, "settings": VERSION["settings"], "settings_digest": "b" * 64, "maximum_micro": 500000, "money": MONEY, "approve_before": "2026-12-29T23:15:00+00:00"}
 WRITES = [("film-logos", None, 201, LOGO), (f"film-logos/{'a' * 64}/treated", {"remove_background": True, "white": False}, 201, LOGO),
           ("film-versions/preview", ASK, 200, SEEN), ("film-versions", SEND, 202, VERSION)]
-READS = [("film-versions", {"versions": [READY], "money": MONEY}), (f"film-versions/{VID}", READY),
+READS = [("film-versions", {"versions": [READY], "money": MONEY, "as_of": "2026-12-29T23:00:00+00:00"}), (f"film-versions/{VID}", READY),
          (f"film-versions/{VID}/stills", {"version_id": VID, "stills": [{"name": "still-1.jpg", "jpeg": "/9j/AAAA"}]})]
 
 

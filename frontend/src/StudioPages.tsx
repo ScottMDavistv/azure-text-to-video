@@ -29,6 +29,7 @@ function saveFile(blob: Blob, name: string) {
 /** What this project has turned on beside the videos themselves. */
 export type StudioExtras = {
   owner: string                      // the signed-in account: what this browser remembers belongs to it alone
+  stillSignedIn: () => Promise<boolean>
   films?: FilmsApi
   readKey?: (signal: AbortSignal) => Promise<LedgerSetupStatus>
   openSetup?: () => void
@@ -115,7 +116,8 @@ export function StudioPages(parts: StudioExtras & {
     const seen = () => { if (document.visibilityState !== 'hidden') mine.refresh() }
     document.addEventListener('visibilitychange', seen)
     const sending = createApprovals({ storage, owner, project: projectId, publish: setWaiting, changed: () => mine.refresh(), films: { preview: (...a) => now.current.films!.preview(...a),
-      approve: (...a) => now.current.films!.approve(...a), read: (...a) => now.current.films!.read(...a) } })
+      approve: (...a) => now.current.films!.approve(...a), read: (...a) => now.current.films!.read(...a), list: (...a) => now.current.films!.list(...a) },
+      listen: (key, look) => { const heard = (e: StorageEvent) => { if (e.key === key || e.key === null) look() }; window.addEventListener('storage', heard); return () => window.removeEventListener('storage', heard) } })
     approvals.current = sending
     sending.start()
     mine.refresh()
@@ -129,7 +131,7 @@ export function StudioPages(parts: StudioExtras & {
   useEffect(() => {
     const mine = createPlayer({ publish: setPlayer, describe: versionProblem })
     const ledger = openDownloadLedger({ owner, project: projectId })
-    const auto = createAutoDownload({ ledger, saveFile })
+    const auto = createAutoDownload({ ledger, saveFile, allowed: () => now.current.parts.stillSignedIn() })
     play.current = mine
     downloads.current = auto
     let gone = false

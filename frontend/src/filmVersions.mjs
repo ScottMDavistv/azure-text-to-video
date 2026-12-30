@@ -51,14 +51,15 @@ function readMoney(m) {
 
 export function readVersionList(d) {
   if (!d || !Array.isArray(d.versions)) refuse()
-  return { versions: d.versions.map(readVersion), money: readMoney(d.money) }
+  if (!time(d.as_of)) refuse()
+  return { versions: d.versions.map(readVersion), money: readMoney(d.money), asOf: d.as_of }
 }
 
 /** What the owner is about to approve: the digest and the most it can cost, and lines that will probably not fit. */
 export function readVersionPreview(d, ask) {
-  if (!d || d.kind !== ask.kind || d.quote_id !== ask.quote_id || !SHA.test(d.settings_digest ?? '') || !whole(d.maximum_micro) || !Array.isArray(d.probably_too_long) ||
+  if (!d || d.kind !== ask.kind || d.quote_id !== ask.quote_id || !SHA.test(d.settings_digest ?? '') || !whole(d.maximum_micro) || !time(d.approve_before) || !Array.isArray(d.probably_too_long) ||
       !d.probably_too_long.every(tooLongOk)) refuse()
-  return { digest: d.settings_digest, maxMicro: d.maximum_micro, tooLong: d.probably_too_long.map(readTooLong), money: readMoney(d.money) }
+  return { digest: d.settings_digest, maxMicro: d.maximum_micro, tooLong: d.probably_too_long.map(readTooLong), money: readMoney(d.money), before: d.approve_before }
 }
 
 export function readLogo(d) {
@@ -102,7 +103,7 @@ const REASON_TEXT = Object.freeze({
   logo_settings_invalid: 'Check the logo settings.', script_invalid: 'The script could not be read. Use plain text of up to 20,000 characters.', script_too_long: 'The script is too long.', shot_without_text: 'A shot mark has no text after it.',
   shot_repeated: 'A shot is marked twice.', shot_unknown: 'The script names a shot that this video does not have.', shots_out_of_order: 'The shot marks are not in order.', sentence_too_long: 'One sentence is too long. Split it.',
   translation_missing: 'A translation is missing.', line_too_long: 'Some lines are too long for the video. Nothing was cut, and no video was made.', service_unavailable: 'The service did not answer. Try again later.',
-  stopped_too_often: 'The work stopped twice before it was finished.', film_missing: 'The finished video could not be confirmed.', approval_too_late: 'The approval did not arrive in time, so nothing was made or charged.', unconfirmed: 'The answer was lost. Studio is checking whether it was approved. Do not send it again.', studio_intake_paused: 'New work is paused.',
+  stopped_too_often: 'The work stopped twice before it was finished.', film_missing: 'The finished video could not be confirmed.', approval_too_late: 'The approval did not arrive in time, so nothing was made or charged.', another_being_made: 'Another version of this video is being made. Wait until it is finished.', unconfirmed: 'The answer was lost. Studio is checking whether it was approved. Do not send it again.', studio_intake_paused: 'New work is paused.',
 })
 export const reasonText = code => REASON_TEXT[code] ?? 'It could not be made. The original video is unchanged.'
 
@@ -270,7 +271,7 @@ const STALE_MS = 3600000, MAX_TRIES = 3
  * one IndexedDB transaction, so two pages can never both take the same video. Without IndexedDB there is no automatic
  * download (null); the Download buttons still work.
  */
-export async function openDownloadLedger({ owner, project, idb = globalThis.indexedDB, now = () => Date.now() }) {
+export async function openDownloadLedger({ owner, project, idb = globalThis.indexedDB, now = () => Date.now(), token = () => crypto.randomUUID() }) {
   if (!idb || !owner || !project) return null
   let db
   try {
@@ -300,13 +301,22 @@ export async function openDownloadLedger({ owner, project, idb = globalThis.inde
       items.put({ state: 'known' }, key('known:' + kind))
       for (const id of ids) items.put({ state: 'done' }, key(id))
     })),
+    /** A claim of one's own, or null. Only its holder can finish it or give it back; one that was taken over is worth nothing. */
     claim: id => once((items, say) => read(items, id, had => {
       const tries = had?.tries ?? 0, free = !had || had.state === 'free' || (had.state === 'claimed' && now() - had.at > STALE_MS)
-      say(free && tries < MAX_TRIES)
-      if (free && tries < MAX_TRIES) items.put({ state: 'claimed', at: now(), tries: tries + 1 }, key(id))
+      const mine = free && tries < MAX_TRIES ? token() : null
+      say(mine)
+      if (mine) items.put({ state: 'claimed', by: mine, at: now(), tries: tries + 1 }, key(id))
     })),
-    done: id => once(items => { items.put({ state: 'done' }, key(id)) }),
-    release: id => once(items => read(items, id, had => { if (had?.state === 'claimed') items.put({ state: 'free', tries: had.tries }, key(id)) })),
+    /** True only for the one page that may save the file now. */
+    done: (id, mine) => once((items, say) => read(items, id, had => {
+      const ok = had?.state === 'claimed' && had.by === mine
+      say(ok)
+      if (ok) items.put({ state: 'done' }, key(id))
+    })),
+    release: (id, mine) => once(items => read(items, id, had => { if (had?.state === 'claimed' && had.by === mine) items.put({ state: 'free', tries: had.tries }, key(id)) })),
+    /** Downloaded by hand: whoever is still fetching it has nothing to finish any more. */
+    mark: id => once(items => { items.put({ state: 'done' }, key(id)) }),
     isOn: () => once((items, say) => read(items, 'off', off => say(!off))),
     /** Turned on again it starts from then: what was finished in between is not downloaded all at once. */
     setOn: (on, kinds = ['build', 'version']) => once(items => {
@@ -316,8 +326,9 @@ export async function openDownloadLedger({ owner, project, idb = globalThis.inde
   }
 }
 
-/** ``offer(kind, items)``: every finished item of one kind that the server lists now. ``ledger``: a promise. */
-export function createAutoDownload({ ledger, saveFile }) {
+/** ``offer(kind, items)``: every finished item of one kind that the server lists now. ``ledger``: a promise. ``allowed``: the
+ *  same person is still signed in, asked last of all. */
+export function createAutoDownload({ ledger, saveFile, allowed = async () => true }) {
   const tried = new Set()
   let closed = false, line = Promise.resolve()
   const task = new AbortController()
@@ -327,18 +338,18 @@ export function createAutoDownload({ ledger, saveFile }) {
       if (await book.baseline(kind, items.map(x => x.id)) || !await book.isOn()) return
       for (const item of items) {
         if (closed) return
-        if (tried.has(item.id) || !await book.claim(item.id)) continue
+        const mine = tried.has(item.id) ? null : await book.claim(item.id)
+        if (!mine) continue
         tried.add(item.id)                                        // one try while this page is open
         try {
           const blob = await item.get(task.signal)
-          if (closed || !await book.isOn()) throw new Error('not now')
-          await book.done(item.id)                               // first the note, then the file: never two copies
-          saveFile(blob, item.name)
-        } catch { await book.release(item.id) }
+          if (closed || !await book.isOn() || !await allowed() || closed) throw new Error('not now')
+          if (await book.done(item.id, mine)) saveFile(blob, item.name)                               // first the note, then the file: never two copies
+        } catch { await book.release(item.id, mine) }
       }
     }),
     /** Downloaded by hand: no second copy by itself. */
-    mark: id => next(book => book.done(id)),
+    mark: id => next(book => book.mark(id)),
     idle: () => line,
     close() { closed = true; task.abort() },
   }
@@ -366,11 +377,15 @@ export async function prepare(films, project, ask, signal) {
   }
   throw Object.assign(new Error('not made'), { code: 'stopped_too_often' })
 }
+/** A clear refusal of one request: it made nothing. Any 5xx, with or without a code, a timeout and a broken line are not. */
+const refusal = cause => cause?.intakePaused === true || (cause?.status >= 400 && cause.status < 500 && cause.status !== 408)
 /** Send an approval. When the answer is lost it is asked once more with the same ID. ``lost``: still nobody knows. */
 export async function approveOnce(films, ask, seen, id, signal) {
   try { return await films.approve(ask, seen, id, signal) } catch (cause) {
-    if (signal?.aborted || cause?.code || (cause?.status >= 400 && cause.status < 500)) throw cause
-    try { return await films.approve(ask, seen, id, signal) } catch (second) { throw Object.assign(new Error('not confirmed'), { code: 'unconfirmed', lost: true, second }) }
+    if (refusal(cause)) throw cause
+    const lost = second => Object.assign(new Error('not confirmed'), { code: 'unconfirmed', lost: true, second })
+    if (signal?.aborted) throw lost(cause)
+    try { return await films.approve(ask, seen, id, signal) } catch (second) { throw lost(second) }
   }
 }
 /** A translation, a suggestion or test pictures: priced, sent and awaited. It counts against the small daily limit. The
@@ -381,38 +396,56 @@ export async function smallTask(films, project, ask, { signal, ...rest } = {}) {
   return finished(films.read, seen.id, { signal, ...rest })
 }
 
-const PENDING = 'studio.finishing.', FORGET_MS = 16 * 60000
+const PENDING = 'studio.finishing.', SURELY_MS = 120000
 /**
  * Approvals of versions, kept above the pages. Leaving a page never cancels one. One whose answer was lost stays here, by
- * ID only and also after a reload, until the server's own record has decided it or the time for it has passed.
+ * ID only and also after a reload, until the server decides it: by the record of that ID, or because its own clock is past
+ * the time after which it makes nothing from that request any more. This computer's clock decides nothing. Every open tab
+ * sees the same list; and the server itself makes one version of a film at a time, whoever asks.
  */
-export function createApprovals({ films, storage, owner, project, publish, changed = () => {}, now = () => Date.now(), sleep = ms => new Promise(done => setTimeout(done, ms)) }) {
+export function createApprovals({ films, storage, owner, project, publish, changed = () => {}, listen = () => () => {}, sleep = ms => new Promise(done => setTimeout(done, ms)) }) {
   const key = PENDING + owner + '.' + project
-  let closed = false, waiting = []
-  try {
-    const d = JSON.parse(storage().getItem(key) ?? '[]')
-    if (Array.isArray(d)) waiting = d.filter(x => UUID.test(x?.id ?? '') && UUID.test(x.video ?? '') && Number.isFinite(x.at) && x.at <= now())
-  } catch { /* only this page then */ }
-  const keep = next => {
-    waiting = next
-    try { if (waiting.length) storage().setItem(key, JSON.stringify(waiting)); else storage().removeItem(key) } catch { /* only this page then */ }
-    if (!closed) publish(waiting)
+  let closed = false, waiting = [], stop = () => {}
+  const following = new Set()
+  const stored = () => {
+    try {
+      const d = JSON.parse(storage().getItem(key) ?? '[]')
+      return Array.isArray(d) ? d.filter(x => UUID.test(x?.id ?? '') && UUID.test(x.video ?? '') && time(x.before)) : []
+    } catch { return waiting }                                    // only this page then
   }
-  const drop = id => keep(waiting.filter(x => x.id !== id))
+  const show = () => { if (!closed) publish(waiting) }
+  const keep = edit => {                                          // read and written at once, so another tab's entry stays
+    waiting = edit(stored())
+    try { if (waiting.length) storage().setItem(key, JSON.stringify(waiting)); else storage().removeItem(key) } catch { /* only this page then */ }
+    show()
+  }
+  const drop = id => keep(all => all.filter(x => x.id !== id))
   async function follow(item) {
+    if (following.has(item.id)) return
+    following.add(item.id)
     for (let wait = 3000; !closed; wait = Math.min(wait * 2, 30000)) {
-      let v = null, missing = false
-      try { v = await films.read(item.id) } catch (cause) { missing = cause?.status === 404 }
+      let decided = false
+      try {
+        const asOf = Date.parse((await films.list()).asOf)          // the server's clock, read before its record
+        try { decided = (await films.read(item.id)).state !== 'intent' } catch (cause) {
+          decided = cause?.status === 404 && asOf > Date.parse(item.before) + SURELY_MS
+        }
+      } catch { /* not readable now: nothing is decided */ }
       if (closed) return
-      if ((v && v.state !== 'intent') || ((v || missing) && now() - item.at > FORGET_MS)) { drop(item.id); changed(); return }
+      if (decided || !stored().some(x => x.id === item.id)) { following.delete(item.id); drop(item.id); changed(); return }
       await sleep(wait)
     }
   }
   return {
-    start() { if (waiting.length) publish(waiting); for (const item of waiting) void follow(item) },
+    start() {
+      const look = () => { waiting = stored(); show(); for (const item of waiting) void follow(item) }
+      stop = listen(key, look)                                    // another tab sent or settled one
+      look()
+    },
     async send(seen) {
-      const item = { id: seen.id, video: seen.ask.quote_id, at: now() }
-      keep([...waiting.filter(x => x.id !== item.id), item])
+      const item = { id: seen.id, video: seen.ask.quote_id, before: seen.preview.before }
+      if (stored().some(x => x.video === item.video && x.id !== item.id)) throw Object.assign(new Error('not sent'), { code: 'unconfirmed' })
+      keep(all => [...all.filter(x => x.id !== item.id), item])
       try {
         const v = await approveOnce(films, seen.ask, seen.preview, seen.id)
         drop(item.id)
@@ -424,7 +457,7 @@ export function createApprovals({ films, storage, owner, project, publish, chang
         throw cause
       }
     },
-    close() { closed = true },
+    close() { closed = true; stop() },
   }
 }
 /** How long a line may be to fit, a little less than the estimate says. */

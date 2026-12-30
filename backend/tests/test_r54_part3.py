@@ -515,7 +515,7 @@ def test_a_voice_over_in_three_languages_is_one_version_with_exact_sound_and_cap
     chars = sum(voice.billed(s) for x in TEXT["lines"] for t in x["text"].values() for s in voice.sentences(t))
     assert seen.status_code == 200 and seen.json()["maximum_micro"] == 2 * (100_000 + math.ceil(chars * 15)) and seen.json()["probably_too_long"] == [] and "speech" not in st.azure
     got = st.approve(doc, seen.json())
-    st.checked("lv-version", got, {**doc, "version_id": vid(1), "settings_digest": seen.json()["settings_digest"], "maximum_micro": seen.json()["maximum_micro"]})
+    st.checked("lv-version", got, {**doc, "version_id": vid(1), "settings_digest": seen.json()["settings_digest"], "maximum_micro": seen.json()["maximum_micro"], "approve_before": seen.json()["approve_before"]})
     code, report = run(st)
     assert (code, report["state"]) == (0, "ready"), report
     v = st.get(f"film-versions/{vid(1)}")
@@ -591,7 +591,8 @@ def test_a_service_that_is_down_gets_the_second_run_and_no_third(studio):
     assert run(st)[1]["state"] == "approved" and budget(fv.Store(st.table), PROJECT)["spent"] == price
     st.s.clock.t += timedelta(minutes=20)
     assert run(st)[1]["state"] == "ready" and len(st.azure.paid) == 2 + 2 and budget(fv.Store(st.table), PROJECT)["spent"] == 2 * price
-    st.approve(doc, seen, 2)
+    seen = st.preview(doc).json()                                                  # the first price has ended by now
+    assert st.approve(doc, seen, 2).status_code == 202
     st.azure.fail = [503, 503]
     for want in ("approved", "approved", "failed"):
         assert run(st)[1]["state"] == want

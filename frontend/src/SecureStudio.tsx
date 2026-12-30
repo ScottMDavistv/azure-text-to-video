@@ -867,7 +867,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         return video
       } : undefined}
       oldPrompts={studioPages ? (quoteId, signal) => api.longVideoPrompts(projectId, quoteId, signal) : undefined}
-      pages={studioPages && accountIdentity ? { owner: accountIdentity, films: films ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
+      pages={studioPages && accountIdentity ? { owner: accountIdentity, stillSignedIn: async () => (await getSignedInAccount())?.homeAccountId === accountIdentity, films: films ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
         openSetup: r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
       onClose={() => { setDraftProject(null); setOtherTools(projectId) }} />
   )

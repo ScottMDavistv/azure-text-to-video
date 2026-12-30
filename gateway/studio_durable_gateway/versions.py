@@ -34,7 +34,7 @@ REASONS = frozenset({
     "logo_time_invalid", "logo_times_overlap", "logo_too_tall", "film_missing", "film_changed", "confirm_mismatch", "approval_too_late", "price_changed",
     "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
     "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
-    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed"})
+    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
                     "service_unavailable", "speech_refused", "translation_refused", "model_refused", "over_the_approved_amount"}
@@ -46,6 +46,10 @@ MAX_TEXT = 40_000
 _SHOWN = {"start_ms", "end_ms", "position", "width_percent", "fade_in_ms", "fade_out_ms", "black_from_ms", "black_to_ms"}
 _POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right", "center")
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00\Z")
+
+
+def _time(v):
+    return type(v) is str and _TIME.fullmatch(v) is not None
 
 
 def _whole(v, high=10**14):
@@ -117,12 +121,12 @@ def payload_ok(name, d):
         return set(d) == {"quote_id"} and bool(canonical_uuid(d["quote_id"]))
     if name == "lv-logo-treated":
         return set(d) == {"remove_background", "white"} and all(type(v) is bool for v in d.values())
-    keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro"} if name == "lv-version" else set())
+    keys = {"kind", "quote_id", "logo", "voice", "words"} | ({"version_id", "settings_digest", "maximum_micro", "approve_before"} if name == "lv-version" else set())
     return (name in ("lv-version-preview", "lv-version") and set(d) == keys and type(d["kind"]) is str and d["kind"] in KINDS and bool(canonical_uuid(d["quote_id"]))
             and {k for k in ("logo", "voice", "words") if d[k] is not None} in _PARTS[d["kind"]]
             and (d["logo"] is None or (type(d["logo"]) is dict and set(d["logo"]) == {"image", "appearances"} and _sha(d["logo"]["image"]) and _appearances(d["logo"]["appearances"])))
             and (d["voice"] is None or _voice(d["voice"])) and (d["words"] is None or _words(d["words"]))
-            and (name != "lv-version" or (bool(canonical_uuid(d["version_id"])) and _sha(d["settings_digest"]) and _whole(d["maximum_micro"]))))
+            and (name != "lv-version" or (bool(canonical_uuid(d["version_id"])) and _sha(d["settings_digest"]) and _whole(d["maximum_micro"]) and _time(d["approve_before"]))))
 
 
 def _logo(d):
@@ -196,7 +200,7 @@ def receipt(name, d, sent):
         _need(d["quote_id"] == sent["quote_id"] and d["settings"].get("words", {}).get("task") == "describe")
         return d
     if name == "lv-version-preview":
-        _need(_long(d.get("probably_too_long")) and set(d) == {"probably_too_long", "kind", "quote_id", "seconds", "settings", "settings_digest", "maximum_micro", "money"} and _sha(d["settings_digest"])
+        _need(_long(d.get("probably_too_long")) and set(d) == {"probably_too_long", "kind", "quote_id", "seconds", "settings", "settings_digest", "maximum_micro", "money", "approve_before"} and _time(d["approve_before"]) and _sha(d["settings_digest"])
               and _whole(d["maximum_micro"]) and _whole(d["seconds"], 3600))
         _money(d["money"])
         _settings(d["settings"])
@@ -212,7 +216,7 @@ def receipt(name, d, sent):
 
 def read(name, d):
     if name == "lv-version-list":
-        _need(set(d) == {"versions", "money"} and type(d["versions"]) is list and len(d["versions"]) <= 200)
+        _need(set(d) == {"versions", "money", "as_of"} and _time(d["as_of"]) and type(d["versions"]) is list and len(d["versions"]) <= 200)
         _money(d["money"])
         for v in d["versions"]:
             _version(v)

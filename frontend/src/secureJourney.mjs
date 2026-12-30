@@ -604,7 +604,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         preview: async (ask, signal) => readVersionPreview(await post('film-versions/preview', ask, signal), ask),
         // one ID for one approval: sending it again after a lost answer never makes or pays for a second one
         approve: async (ask, seen, id, signal) => {
-          const v = readVersion(await post('film-versions', { ...ask, version_id: validateProjectId(id), settings_digest: seen.digest, maximum_micro: seen.maxMicro }, signal))
+          const v = readVersion(await post('film-versions', { ...ask, version_id: validateProjectId(id), settings_digest: seen.digest, maximum_micro: seen.maxMicro, approve_before: seen.before }, signal))
           if (v.id !== id || v.video !== ask.quote_id) throw new Error('The approval was not confirmed.')
           return v
         },

@@ -34,18 +34,19 @@ ONCE = """async () => {
   const ids = Array.from({ length: 1000 }, (_, i) => 'v:' + i)
   const first = await Promise.all([a.baseline('version', ids.slice(0, 450)), b.baseline('version', ids.slice(0, 450))])
   const got = await Promise.all(ids.flatMap(id => [a.claim(id), b.claim(id)]))
-  await Promise.all(ids.slice(450).map(id => a.done(id)))
+  const finished = await Promise.all(ids.flatMap((id, i) => [a.done(id, got[2 * i] ?? 'x'), b.done(id, got[2 * i + 1] ?? 'x')]))
   const later = await open('me', () => Date.now() + 9e9)
   const again = (await Promise.all(ids.map(id => later.claim(id)))).filter(Boolean).length
   const tries = []
-  for (let i = 0; i < 5; i++) { tries.push(await a.claim('bad')); await a.release('bad') }
-  await a.claim('stopped')
-  const stopped = [await b.claim('stopped'), await later.claim('stopped')]
+  for (let i = 0; i < 5; i++) { const mine = await a.claim('bad'); tries.push(!!mine); await a.release('bad', mine) }
+  const asleep = await a.claim('stopped'), blocked = await b.claim('stopped'), taken = await later.claim('stopped')
+  await a.release('stopped', asleep)                                       // the first page wakes up late: it gives back and finishes nothing
+  const woke = [blocked, !!taken, await a.done('stopped', asleep), await b.claim('stopped'), await later.done('stopped', taken), await later.done('stopped', taken)]
   await a.setOn(false)
   const off = [await b.isOn(), await other.isOn()]
   await b.setOn(true)
   const fresh = await a.baseline('version', ['v:new'])
-  return { first: first.filter(Boolean).length, once: got.filter(Boolean).length, again, tries, stopped, off, fresh, isNew: await a.claim('v:new'), stranger: await other.claim('v:1') }
+  return { first: first.filter(Boolean).length, once: got.filter(Boolean).length, finished: finished.filter(Boolean).length, again, tries, woke, off, fresh, isNew: await a.claim('v:new'), stranger: !!await other.claim('v:1') }
 }"""
 
 
@@ -194,8 +195,8 @@ def main():
             page.get_by_role("button", name="Check length and price").click()
             expect(page.get_by_text("You already have exactly this voice-over.")).to_be_visible()
             expect(page.get_by_role("button", name="Make the voice-over")).to_be_disabled()
-            assert page.evaluate(ONCE) == {"first": 1, "once": 550, "again": 0, "tries": [True, True, True, False, False], "stopped": [False, True], "off": [False, True],
-                                           "fresh": True, "isNew": False, "stranger": True}
+            assert page.evaluate(ONCE) == {"first": 1, "once": 550, "finished": 550, "again": 0, "tries": [True, True, True, False, False], "woke": [None, True, False, None, True, False], "off": [False, True],
+                                           "fresh": True, "isNew": None, "stranger": True}
             go(page, "Money and key")
             expect(page.get_by_role("region", name="Money available")).to_be_visible()
             for width in (390, 1100):

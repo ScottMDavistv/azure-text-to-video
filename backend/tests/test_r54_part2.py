@@ -72,8 +72,14 @@ def vid(n):
     return str(uuid.UUID(int=0x1000 + n))
 
 
+def film_of(n, project=P1):
+    """A finished film of its own for each version: one film has one version in the making at a time."""
+    q = str(uuid.UUID(int=8 + n))
+    return {**BASE, "quote_id": q, "blob_key": f"long-videos/{project}/{q}/final.mp4"}
+
+
 def begun(store, limits, n=1, **kw):
-    return store.begin(vid(n), **{**dict(project=P1, owner=OWNER_ID, kind="film", base=BASE, settings={"logo": n}, limits=limits), **kw})
+    return store.begin(vid(n), **{**dict(project=P1, owner=OWNER_ID, kind="film", base=film_of(n, kw.get("project", P1)), settings={"logo": n}, limits=limits), **kw})
 
 
 def approved(store, limits, n=1, **kw):
@@ -750,7 +756,7 @@ class Studio54:
 
     def approve(self, doc, seen, n=1, headers=OWNER_H, **over):
         return self.s.api.post(self.url("film-versions"), headers=headers, json={
-            **doc, "version_id": vid(n), "settings_digest": seen["settings_digest"], "maximum_micro": seen["maximum_micro"], **over})
+            **doc, "version_id": vid(n), "settings_digest": seen["settings_digest"], "maximum_micro": seen["maximum_micro"], "approve_before": seen.get("approve_before", "2099-01-01T00:00:00+00:00"), **over})
 
     def checked(self, name, answer, sent=None):
         """Every real answer must also pass the gateway's own field-by-field check."""
@@ -808,7 +814,7 @@ def test_a_logo_becomes_a_new_version_beside_an_unchanged_film_and_nothing_goes_
     st.checked("lv-logo-treated", white, {"remove_background": False, "white": True})
     st.checked("lv-version-preview", seen, doc)
     got = st.approve(doc, seen.json())
-    st.checked("lv-version", got, {**doc, "version_id": vid(1), "settings_digest": seen.json()["settings_digest"], "maximum_micro": 500_000})
+    st.checked("lv-version", got, {**doc, "version_id": vid(1), "settings_digest": seen.json()["settings_digest"], "maximum_micro": 500_000, "approve_before": seen.json()["approve_before"]})
     assert got.status_code == 202 and got.json()["state"] == "approved" and [r["content"] for r in st.queue.rows] == [vid(1)]
     assert st.approve(doc, seen.json()).json() == got.json() and len(st.queue.rows) == 1                                          # sent twice, made once
     code, report = st.run()
@@ -931,11 +937,11 @@ def test_a_repeated_and_a_reordered_message_make_nothing_twice(studio):
 def test_a_changed_film_or_logo_fails_with_its_reason_and_gives_the_money_back(studio):
     st = studio
     st.made(1)
+    assert st.run()[1]["state"] == "ready"
     st.made(2, logo={"image": st.upload(logo_file(ink="red")).json()["image"], "appearances": [show()]})
     red = [k for k in st.s.images.objects if k.startswith("logos/")][-1]
     st.s.images.objects[red]["path"].write_bytes(b"other bytes")
     film_key = next(k for k in st.s.container.objects if k.endswith("final.mp4"))
-    assert st.run()[1]["state"] == "ready"
     assert st.run()[1] | {"at": 0} == {"at": 0, "job": "finishing", "version": vid(2), "state": "failed", "run": 1, "reason": "logo_changed"}
     st.made(3)
     st.s.container.objects[film_key]["etag"] = '"changed"'

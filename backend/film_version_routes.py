@@ -27,7 +27,7 @@ _ONE_LOGO = threading.Lock()
 MAX_BODY = 16 * 1024
 MAX_SCRIPT_BODY = 768 * 1024
 _STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
-           "version_id_used": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
+           "version_id_used": 409, "another_being_made": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
 
 
 def _versions_table():
@@ -320,8 +320,20 @@ async def preview_version(project_id: UUID, request: Request):
         _, base, settings, digest = _plan(pid, authorization, doc)
         limits.current(store.clock())
         return {"kind": doc["kind"], "quote_id": base["quote_id"], "seconds": base["seconds"], "settings": settings, "settings_digest": digest,
-                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits)}
+                "probably_too_long": _notice(pid, doc, settings, base), "maximum_micro": limits.maximum(doc["kind"], settings), "money": store.money(pid, limits),
+                "approve_before": (store.clock() + fv.INTENT_FOR).isoformat()}
     return JSONResponse(await _run(look), headers=_NO_STORE)
+
+
+def _before(doc, now):
+    """When the price that is being approved ends: the time the preview gave, never later than a new one would get."""
+    try:
+        at = datetime.fromisoformat(doc["approve_before"]) if type(doc["approve_before"]) is str else None
+        if at is None or at.utcoffset() is None:
+            raise ValueError
+    except ValueError:
+        raise fv.VersionRefused("invalid_request") from None
+    return min(at, now + fv.INTENT_FOR)
 
 
 @router.post("/{project_id}/film-versions", status_code=202)
@@ -330,7 +342,7 @@ async def approve_version(project_id: UUID, request: Request):
     limits = _on()
     _writes()
     pid, authorization = str(project_id), _authorization(request)
-    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK | {"version_id", "settings_digest", "maximum_micro"})
+    doc = _document(await _bytes(request, MAX_BODY, "invalid_request"), _ASK | {"version_id", "settings_digest", "maximum_micro", "approve_before"})
 
     def approve():
         owner, base, settings, digest = _plan(pid, authorization, doc)
@@ -338,7 +350,7 @@ async def approve_version(project_id: UUID, request: Request):
             raise fv.VersionRefused("confirm_mismatch")
         store = fv.Store(_versions_table())
         limits.current(store.clock())
-        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits)
+        v = store.begin(doc["version_id"], project=pid, owner=owner, kind=doc["kind"], base=base, settings=settings, limits=limits, before=_before(doc, store.clock()))
         return _view(_send(store, v, limits))
     return JSONResponse(await _run(approve), status_code=202, headers=_NO_STORE)
 
@@ -368,19 +380,12 @@ async def describe_film(project_id: UUID, request: Request):
         for _ in range(8):
             now = store.clock()
             tries, etag = store.description(pid, owner, quote_id)
-            last = None
             if tries:
-                try:
-                    last = store.owned(pid, owner, tries[-1]["id"])
-                except fv.VersionRefused:                       # recorded, and then nothing more was written
-                    last = None
-                open_now = last is not None and (last["state"] == fv.APPROVED or (last["state"] == fv.INTENT and now < datetime.fromisoformat(last["intentEndsAt"]) - fv.SURE))
-                if last is not None and last["state"] == fv.INTENT and open_now:      # its message or approval was lost: both again, for the same one
-                    return _view(_send(store, last, limits), now)
-                if last is not None and (open_now or last["state"] == fv.READY or len(tries) >= TRIES or tries[-1]["day"] == now.date().isoformat()):
+                last = store.owned(pid, owner, tries[-1]["id"])       # written together with its try
+                if last["state"] == fv.INTENT and now < datetime.fromisoformat(last["intentEndsAt"]) - fv.SURE:
+                    return _view(_send(store, last, limits), now)       # its message or approval was lost: both again, for the same one
+                if store._open(last, now) or last["state"] == fv.READY or len(tries) >= TRIES or tries[-1]["day"] == now.date().isoformat():
                     return _view(last, now)
-                if last is None and len(tries) >= TRIES and tries[-1]["day"] != now.date().isoformat():
-                    raise fv.VersionRefused("version_missing")
             if not services_on() or limits.services is None:
                 raise fv.VersionRefused("services_off")
             limits.current(now)
@@ -394,13 +399,10 @@ async def describe_film(project_id: UUID, request: Request):
             if money["preview_spent_micro"] + money["preview_reserved_micro"] + limits.maximum("words", settings) > limits.previews:
                 raise fv.VersionRefused("preview_limit_reached")
             _keep_text(pid, data, name, limits)
-            if tries and last is None and tries[-1]["day"] == now.date().isoformat():
-                new = tries[-1]                                     # go on with the recorded one
-            else:
-                new = {"id": str(uuid5(NAMESPACE_URL, f"film-description:{pid}:{quote_id}:{len(tries) + 1}")), "day": now.date().isoformat()}
-                if not store.another_description(pid, owner, quote_id, tries, etag, new):
-                    continue
-            v = store.begin(new["id"], project=pid, owner=owner, kind="words", base=base, settings=settings, limits=limits)
+            new = {"id": str(uuid5(NAMESPACE_URL, f"film-description:{pid}:{quote_id}:{len(tries) + 1}")), "day": now.date().isoformat()}
+            v = store.begin(new["id"], project=pid, owner=owner, kind="words", base=base, settings=settings, limits=limits, tries=(tries, etag, new))
+            if v is None:
+                continue
             return _view(_send(store, v, limits), now)
         raise fv.VersionUncertain("versions_busy")
     return JSONResponse(await _run(describe), status_code=202, headers=_NO_STORE)
@@ -425,7 +427,7 @@ async def list_versions(project_id: UUID, request: Request):
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits)}
+        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
