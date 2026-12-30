@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react'
 import { makeRedoRequest, shotSeconds, SOUNDS, type FilmPlace, type RedoRequest, type Sound } from './longVideoDraft.mjs'
+import type { OldPrompt } from './filmVersions.mjs'
 import { LongVideoShotImages, type AddImage, type PickedImage } from './LongVideoShotImages'
 
 type Redo = { prompt: string; seconds: number; images: readonly PickedImage[] }
@@ -7,7 +8,7 @@ const SECONDS = shotSeconds('happywan-720p')
 
 // Release 5.3: choose the shots of a finished video to make again. The other clips are reused as they are, and the
 // finished video is kept. This only asks for a quote; Build Video is still the one approval.
-export function LongVideoRedo({ film, busy, locked, addImage, onQuote, onChange, onCancel }: {
+export function LongVideoRedo({ film, busy, locked, addImage, onQuote, onChange, onCancel, oldPrompt }: {
   film: readonly FilmPlace[]
   busy: boolean
   locked: boolean
@@ -15,6 +16,7 @@ export function LongVideoRedo({ film, busy, locked, addImage, onQuote, onChange,
   onQuote: (body: RedoRequest) => void
   onChange: () => void
   onCancel: () => void
+  oldPrompt?: (position: number) => Promise<OldPrompt>
 }) {
   const [chosen, setChosen] = useState<ReadonlyMap<number, Redo>>(new Map())
   const [redoSound, setRedoSound] = useState<Sound>('silent')
@@ -27,6 +29,22 @@ export function LongVideoRedo({ film, busy, locked, addImage, onQuote, onChange,
     else next.set(position, edit(next.get(position) ?? { prompt: '', seconds: Math.min(film[position - 1].seconds, 10), images: [] }))
     return next
   }))
+  const [fetching, setFetching] = useState(0)
+  // 5.4: the stored prompt, read from the server only now and only for the owner
+  async function readOld(position: number) {
+    if (!oldPrompt || fetching) return
+    setFetching(position)
+    setProblem('')
+    try {
+      const old = await oldPrompt(position)
+      put(position, now => ({ ...now, prompt: old.prompt }))
+      if (!old.sameLook) setProblem(`Shot ${position} was first made with another shared look. Check the shared visual brief below.`)
+    } catch {
+      setProblem('The old prompt could not be read. Try again, or write a new one.')
+    } finally {
+      setFetching(0)
+    }
+  }
   function submit(event: FormEvent) {
     event.preventDefault()
     try {
@@ -50,6 +68,8 @@ export function LongVideoRedo({ film, busy, locked, addImage, onQuote, onChange,
           {row && <>
             <label>New prompt for shot {position}
               <textarea value={row.prompt} maxLength={10000} onChange={event => put(position, now => ({ ...now, prompt: event.target.value }))} /></label>
+            {oldPrompt && <button type="button" className="secondary" disabled={!!fetching} aria-label={`Start from the old prompt for shot ${position}`}
+              onClick={() => void readOld(position)}>{fetching === position ? 'Reading…' : 'Start from the old prompt'}</button>}
             <label>New length for shot {position}{' '}
               <select value={row.seconds} onChange={event => put(position, now => ({ ...now, seconds: Number(event.target.value) }))}>
                 {SECONDS.map(n => <option key={n} value={n}>{n} seconds</option>)}

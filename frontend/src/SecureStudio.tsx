@@ -32,6 +32,9 @@ const longVideoExportEnabled = import.meta.env.VITE_ENABLE_LONG_VIDEO_EXPORT ===
 const r184Ledger = import.meta.env.VITE_ENABLE_R184_LEDGER === 'true'
 // R184 P11: the owner's ledger setup page (needs the ledger flag too).
 const r184Setup = r184Ledger && import.meta.env.VITE_ENABLE_R184_SETUP === 'true'
+// Release 5.4: Studio as pages, and versions of finished videos. Each has its own switch.
+const studioPages = r184Ledger && import.meta.env.VITE_ENABLE_STUDIO_PAGES === 'true'
+const filmVersions = studioPages && import.meta.env.VITE_ENABLE_FILM_VERSIONS === 'true'
 // 4.3 durable Studio (served from its gateway origin) forbids the duplicate override.
 const durableStudio = !apiOrigin && window.location.origin === STUDIO_OWNER_V43_ORIGIN
 const duplicateOverride = duplicateOverrideOffered(window.location.origin, STUDIO_OWNER_V43_ORIGIN, studioOneClip)
@@ -811,6 +814,17 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal.aborted) return {}
     return result
   }, [api, projectId, accountIdentity])
+  const [otherTools, setOtherTools] = useState<string | null>(null)
+  // the account is checked again before any private file reaches the page, as for the original video
+  const films = useMemo(() => {
+    if (!filmVersions || !projectId || !validHistoryProject) return null
+    const real = api.films(projectId)
+    return { ...real, file: async (id: string, language: Parameters<typeof real.file>[1], signal?: AbortSignal) => {
+      const video = await real.file(id, language, signal)
+      if ((await getSignedInAccount())?.homeAccountId !== accountIdentity || signal?.aborted) throw new Error('Authentication session changed')
+      return video
+    } }
+  }, [api, projectId, validHistoryProject, accountIdentity])
   const canOpenLongVideo = longVideoDraftEnabled && !!accountIdentity && !!projectId &&
     validHistoryProject && projectAllowed && !studioOneClip && !creationUncertain
   if (r184Setup && canOpenLongVideo && setupProject === projectId) return (
@@ -823,7 +837,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         stop: signal => api.ledgerSetupStop(projectId, signal),
       }} />
   )
-  if (canOpenLongVideo && draftProject === projectId) return (
+  if (canOpenLongVideo && (draftProject === projectId || (studioPages && otherTools !== projectId))) return (
     <LongVideoStudio key={accountIdentity + ":" + projectId} projectName={selectedProject?.name ?? projectId}
       estimate={(plan, signal) => api.longVideoPreview(projectId, plan, signal)}
       readBilling={billingReadsEnabled ? readBilling : undefined}
@@ -852,7 +866,10 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         }
         return video
       } : undefined}
-      onClose={() => setDraftProject(null)} />
+      oldPrompts={studioPages ? (quoteId, signal) => api.longVideoPrompts(projectId, quoteId, signal) : undefined}
+      pages={studioPages ? { films: films ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
+        openSetup: r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
+      onClose={() => { setDraftProject(null); setOtherTools(projectId) }} />
   )
 
   if (adminView && accountIdentity) return <div>
@@ -878,7 +895,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
     <div className="dashboard">
       {canOpenLongVideo ?
         <div className="panel full"><button type="button" className="secondary" disabled={busy}
-          onClick={() => setDraftProject(projectId)}>{r184Ledger ? 'Open Long Video' : 'Open Long Video draft'}</button>
+          onClick={() => { setDraftProject(projectId); setOtherTools(null) }}>{studioPages ? 'Back to videos' : r184Ledger ? 'Open Long Video' : 'Open Long Video draft'}</button>
           {r184Setup ? <button type="button" className="secondary" disabled={busy}
             onClick={() => setSetupProject(projectId)}>Open Ledger setup</button> : null}</div> : null}
       {accountIdentity && !durableStudio && validHistoryProject && projectAllowed ?

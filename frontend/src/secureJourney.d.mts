@@ -1,8 +1,9 @@
 import type { StudioBilling } from './studioSpending.mjs'
+import type { Ask, Captions, Language, OldPrompt, ScriptDoc, ScriptLine, StoredLogo, Version, VersionList, VersionPreview, Words } from './filmVersions.mjs'
 import type { Build, BuildList } from './longVideoBuild.mjs'
 import type { BoundQuote, DraftPlan, DraftPreview, FilmPlace, LedgerPreview, QuoteCancellation, RedoRequest, StoredImage } from './longVideoDraft.mjs'
 
-export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; code?: string; constructor(status: number, message: string) }
+export class VideoApiError extends Error { status: number; outcomeUnknown?: boolean; duplicate?: { job_id: string; seconds_ago: number }; contention?: boolean; intakePaused?: boolean; code?: string; line?: number; shot?: number; constructor(status: number, message: string) }
 export const PAID_ONE_CLIP_PROFILE: "wan26-single-5s-720p-v1"
 export const PAID_CLIP_DURATIONS: readonly [5, 10, 15]
 export const LONG_VIDEO_MAX_BYTES: number
@@ -37,6 +38,22 @@ export function validateProjectId(value: string): string
 export function validateJob(data: unknown): VideoJob
 export function isIntakePausedAnswer(response: { headers?: { get?(name: string): string | null } } | null | undefined, document: unknown): boolean
 export function duplicateOverrideOffered(pageOrigin: string, durableStudioOrigin: string, studioOneClip: boolean): boolean
+/** Release 5.4: versions of a finished video in one project. */
+export type FilmsApi = {
+  list(signal?: AbortSignal): Promise<VersionList>
+  read(id: string, signal?: AbortSignal): Promise<Version>
+  preview(ask: Ask, signal?: AbortSignal): Promise<VersionPreview>
+  approve(ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>
+  describe(quoteId: string, signal?: AbortSignal): Promise<Version>
+  words(id: string, signal?: AbortSignal): Promise<Words>
+  captions(id: string, signal?: AbortSignal): Promise<Captions>
+  stills(id: string, signal?: AbortSignal): Promise<{ name: string; src: string }[]>
+  file(id: string, language: Language | null, signal?: AbortSignal): Promise<Blob>
+  uploadLogo(file: File, signal?: AbortSignal): Promise<StoredLogo>
+  treatLogo(image: string, how: { remove_background: boolean; white: boolean }, signal?: AbortSignal): Promise<StoredLogo>
+  parseScript(script: string, signal?: AbortSignal): Promise<ScriptLine[]>
+  keepScript(doc: ScriptDoc, signal?: AbortSignal): Promise<string>
+}
 export function createVideoApi(options: {
   baseUrl?: string
   tokenProvider: (interactive?: boolean) => Promise<string>
@@ -62,6 +79,8 @@ export function createVideoApi(options: {
   longVideoRedo(projectId: string, baseId: string, film: readonly FilmPlace[], body: RedoRequest, signal?: AbortSignal): Promise<BoundQuote>
   longVideoBuilds(projectId: string, signal?: AbortSignal): Promise<BuildList>
   longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
+  longVideoPrompts(projectId: string, quoteId: string, signal?: AbortSignal): Promise<OldPrompt[]>
+  films(projectId: string): FilmsApi
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoStopStatus(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoExport(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Blob>

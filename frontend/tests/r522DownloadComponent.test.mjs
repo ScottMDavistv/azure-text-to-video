@@ -89,7 +89,7 @@ function longVideo({ download } = {}) {
     './longVideoBuild.mjs': builds, './LongVideoBuilds': { LongVideoBuilds: () => null },
     './LongVideoMoney': { LongVideoMoney: () => null }, './LongVideoRedo': { LongVideoRedo: () => null },
     './LongVideoShotImages': { LongVideoShotImages: () => null },
-    './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {},
+    './StudioSpending': { StudioSpending: () => null }, './LongVideoStudio.css': {}, './StudioPages': { StudioPages: () => null },
   })[name] ?? assert.fail('unmocked module: ' + name), window: { setTimeout: () => 0, clearTimeout() {} },
   URL: { createObjectURL: () => 'blob:fixture-' + Math.random(), revokeObjectURL() {} }, performance, AbortController })
   const props = { projectName: 'Fixture', estimate: async () => assert.fail('no estimate'), onClose() {}, download }

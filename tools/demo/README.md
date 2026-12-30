@@ -18,6 +18,8 @@ To try a used-up balance and a deposit, start it with `--balance 5`, build three
 
 When a video is ready, **Redo some shots** makes only the shots you choose again and reuses the rest.
 
+Since 5.4 the demo also has voice-overs, captions, logos and descriptions, with stand-ins for Azure Speech, Translator and the language model: the voice is a tone, and a translation is the English text with the language in front. `frontend/e2e/r54-studio-pages.browser.py` goes through all of it.
+
 **It cannot touch production.** It refuses to start when any Azure identity, storage, ledger or Fal setting is present. It blocks every connection that is not to this computer, and listens on this computer only. Its sign-in tokens use a new random key each time, which the real ledger does not trust. No deployed image contains this folder or `backend/tests`.
 
 Everything is deleted when it stops.

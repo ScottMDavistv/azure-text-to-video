@@ -77,8 +77,9 @@ export function filmValid(film, shots) {
 export const placeOf = (film, shot) => film.findIndex(p => p.shot === shot) + 1
 
 export function readBuildStatus(v, projectId, quoteId) {
+  if (v && typeof v === 'object') v = { sound: null, finished_at: null, ...v }          // a server before 5.4 has no such fields
   if (!keys(v, ['quote_id', 'project_id', 'as_of', 'phase', 'reason', 'shot', 'shots', 'shot_count', 'max_charge_nano',
-    'charged_nano', 'held_nano', 'approved_at', 'closed_at', 'cutoff', 'settling', 'stopped', 'film']) ||
+    'charged_nano', 'held_nano', 'approved_at', 'closed_at', 'cutoff', 'settling', 'stopped', 'film', 'sound', 'finished_at']) || !time(v.finished_at) || !(v.sound === null || ['scene', 'all', 'silent'].includes(v.sound)) ||
       v.project_id !== projectId || v.quote_id !== quoteId || !has(PHASES, v.phase) ||
       !(v.reason === null || has(REASONS, v.reason)) || !time(v.as_of, false) ||
       !time(v.approved_at) || !time(v.closed_at) || !time(v.cutoff) ||
@@ -95,6 +96,7 @@ export function readBuildStatus(v, projectId, quoteId) {
   return { id: quoteId, phase: v.phase, reason: v.reason, shot: v.shot, shotCount: v.shot_count,
     maxCents: money(v.max_charge_nano), chargedCents: money(v.charged_nano), heldCents: money(v.held_nano),
     approvedAt: v.approved_at, closedAt: v.closed_at, cutoff: v.cutoff, settling: v.settling, stopped: v.stopped,
+    sound: v.sound, finishedAt: v.finished_at,
     film: v.film.map(p => ({ seconds: p.duration_s, shot: p.shot })),
     shots: v.shots.map(s => ({ position: s.position, seconds: s.duration_s, state: s.state,
       chargedCents: cents(s.charged_nano), heldCents: cents(s.held_nano) })) }

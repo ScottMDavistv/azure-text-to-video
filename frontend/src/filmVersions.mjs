@@ -1,0 +1,328 @@
+// Release 5.4: versions of a finished video (logo, voice-over, captions), its description, the player and the automatic
+// download. The gateway and the API check every value; this file reads their answers, words them and keeps the page's
+// own small state. Nothing private is written to browser storage: only video IDs that were already downloaded.
+
+export const LANGUAGES = Object.freeze({
+  en: 'English', fr: 'French', de: 'German', it: 'Italian', uk: 'Ukrainian', sv: 'Swedish', ja: 'Japanese', zh: 'Mandarin', ko: 'Korean', ar: 'Arabic', es: 'Spanish',
+})
+const VOICES = Object.freeze({
+  en: ['en-US-JennyNeural', 'en-US-GuyNeural'], fr: ['fr-FR-DeniseNeural', 'fr-FR-HenriNeural'], de: ['de-DE-KatjaNeural', 'de-DE-ConradNeural'],
+  it: ['it-IT-ElsaNeural', 'it-IT-DiegoNeural'], uk: ['uk-UA-PolinaNeural', 'uk-UA-OstapNeural'], sv: ['sv-SE-SofieNeural', 'sv-SE-MattiasNeural'],
+  ja: ['ja-JP-NanamiNeural', 'ja-JP-KeitaNeural'], zh: ['zh-CN-XiaoxiaoNeural', 'zh-CN-YunxiNeural'], ko: ['ko-KR-SunHiNeural', 'ko-KR-InJoonNeural'],
+  ar: ['ar-EG-SalmaNeural', 'ar-EG-ShakirNeural'], es: ['es-ES-ElviraNeural', 'es-ES-AlvaroNeural'],
+})
+export const SPEAKERS = Object.freeze({ female: 'Female', male: 'Male' })
+export const voiceOf = (language, speaker) => VOICES[language][speaker === 'male' ? 1 : 0]
+// spoken characters in a second at a calm pace, as the server estimates
+const PACE = { en: 14, fr: 15, de: 14, it: 15, uk: 13, sv: 14, ja: 7, zh: 4.5, ko: 6.5, ar: 12, es: 15 }
+export const speakingSeconds = (language, lines) => Math.round(lines.reduce((n, t) => n + t.length, 0) / PACE[language])
+export const POSITIONS = Object.freeze({ 'top-left': 'Top left', 'top-right': 'Top right', center: 'Center', 'bottom-left': 'Bottom left', 'bottom-right': 'Bottom right' })
+export const MAX_LOGO_BYTES = 5 * 1024 * 1024
+export const MAX_SCRIPT_CHARS = 20000
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const SHA = /^[0-9a-f]{64}$/
+const refuse = () => { throw new Error('Unexpected answer about a video version.') }
+const whole = v => Number.isSafeInteger(v) && v >= 0
+const time = v => typeof v === 'string' && v.length <= 40 && Number.isFinite(Date.parse(v))
+const text = v => typeof v === 'string' && v.length > 0
+
+const tooLongOk = r => Object.hasOwn(LANGUAGES, r?.language) && whole(r.count) && Array.isArray(r.lines) && r.lines.length > 0 && r.lines.every(x => whole(x?.line) && whole(x.over_ms))
+/** One language: how many lines do not fit, and the first twenty. */
+export const readTooLong = r => ({ language: r.language, count: r.count, lines: r.lines.map(x => ({ line: x.line, overMs: x.over_ms })) })
+
+export function readVersion(v) {
+  if (!v || !UUID.test(v.version_id ?? '') || !UUID.test(v.quote_id ?? '') || !['film', 'stills', 'voice', 'words'].includes(v.kind) || !whole(v.seconds) ||
+      !['intent', 'approved', 'expired', 'ready', 'failed'].includes(v.state) || !(v.reason === null || /^[a-z_]{2,40}$/.test(v.reason)) || !time(v.created_at) ||
+      !(v.ended_at === null || time(v.ended_at)) || !whole(v.maximum_micro) || !v.settings || typeof v.settings !== 'object' || !Array.isArray(v.files) ||
+      !v.files.every(f => text(f?.name) && whole(f.size_bytes))) refuse()
+  return { id: v.version_id, video: v.quote_id, kind: v.kind, seconds: v.seconds, state: v.state, reason: v.reason, createdAt: v.created_at, endedAt: v.ended_at,
+    maxMicro: v.maximum_micro, logo: v.settings.logo ?? null, voice: v.settings.voice ?? null, words: v.settings.words ?? null,
+    tooLong: Array.isArray(v.notes?.lines) ? v.notes.lines.filter(tooLongOk).map(readTooLong) : [], cuts: v.notes?.cuts ?? [], hardToSee: v.notes?.hard_to_see ?? [], files: v.files.map(f => f.name) }
+}
+
+function readMoney(m) {
+  const names = ['spent_micro', 'reserved_micro', 'daily_micro', 'preview_spent_micro', 'preview_reserved_micro', 'preview_daily_micro', 'stored_bytes', 'storage_bytes']
+  if (!m || !names.every(k => whole(m[k]))) refuse()
+  return { leftMicro: Math.max(0, m.daily_micro - m.spent_micro - m.reserved_micro), smallLeftMicro: Math.max(0, m.preview_daily_micro - m.preview_spent_micro - m.preview_reserved_micro),
+    dailyMicro: m.daily_micro, smallDailyMicro: m.preview_daily_micro, storedShare: m.storage_bytes ? m.stored_bytes / m.storage_bytes : 0 }
+}
+
+export function readVersionList(d) {
+  if (!d || !Array.isArray(d.versions)) refuse()
+  return { versions: d.versions.map(readVersion), money: readMoney(d.money) }
+}
+
+/** What the owner is about to approve: the digest and the most it can cost, and lines that will probably not fit. */
+export function readVersionPreview(d, ask) {
+  if (!d || d.kind !== ask.kind || d.quote_id !== ask.quote_id || !SHA.test(d.settings_digest ?? '') || !whole(d.maximum_micro) || !Array.isArray(d.probably_too_long) ||
+      !d.probably_too_long.every(tooLongOk)) refuse()
+  return { digest: d.settings_digest, maxMicro: d.maximum_micro, tooLong: d.probably_too_long.map(readTooLong), money: readMoney(d.money) }
+}
+
+export function readLogo(d) {
+  if (!d || !SHA.test(d.image ?? '') || !whole(d.width) || !whole(d.height)) refuse()
+  return { image: d.image, width: d.width, height: d.height }
+}
+export function readScriptLines(d) {
+  if (!Array.isArray(d?.lines) || !d.lines.length || !d.lines.every(r => (r?.shot === null || (whole(r?.shot) && r.shot > 0)) && text(r.text))) refuse()
+  return d.lines.map(r => ({ shot: r.shot, text: r.text }))
+}
+export function readKeptScript(d) {
+  if (!SHA.test(d?.script ?? '')) refuse()
+  return d.script
+}
+export function readCaptions(d, id) {
+  if (d?.version_id !== id || !Array.isArray(d.captions) || !d.captions.every(c => Object.hasOwn(LANGUAGES, c?.language) && text(c.vtt) && c.vtt.startsWith('WEBVTT\n') && text(c.srt))) refuse()
+  return Object.fromEntries(d.captions.map(c => [c.language, { vtt: c.vtt, srt: c.srt }]))
+}
+export function readStills(d, id) {
+  if (d?.version_id !== id || !Array.isArray(d.stills) || !d.stills.every(s => text(s?.name) && /^[A-Za-z0-9+/]+={0,2}$/.test(s.jpeg ?? ''))) refuse()
+  return d.stills.map(s => ({ name: s.name, src: 'data:image/jpeg;base64,' + s.jpeg }))
+}
+export function readWords(d, id) {
+  if (d?.version_id !== id || !['translate', 'shorten', 'logo', 'describe'].includes(d.words?.task)) refuse()
+  return d.words
+}
+export function readOldPrompts(d, projectId, quoteId) {
+  if (d?.project_id !== projectId || d.quote_id !== quoteId || !Array.isArray(d.shots) || !d.shots.every(s => text(s?.prompt) && typeof s.same_look === 'boolean')) refuse()
+  return d.shots.map(s => ({ prompt: s.prompt, sameLook: s.same_look }))
+}
+
+// ---- words for people
+const REASON_TEXT = Object.freeze({
+  versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
+  price_too_old: 'The saved prices are more than 30 days old. The administrator needs to update them.', price_changed: 'The price changed. Check it again.', confirm_mismatch: 'Something changed since the price was checked. Check it again.',
+  daily_limit_reached: 'Today’s limit for these extras is used up. It starts again at midnight UTC.', preview_limit_reached: 'Today’s limit for translations, suggestions and test pictures is used up. It starts again at midnight UTC.',
+  version_too_expensive: 'This would cost more than the limit for one version. Choose fewer languages.', storage_full: 'The storage limit is reached. Nothing is deleted by itself.',
+  logo_invalid: 'This file could not be read as a picture. Use a PNG, JPEG or WebP.', logo_too_large: 'This logo file is too large. Use one of up to 5 MB.', logo_too_small: 'This logo is too small.',
+  logo_empty: 'Nothing of the logo would be left.', logo_background_not_plain: 'The background is not one plain color, so it cannot be removed.', logo_missing: 'The logo file was not found. Choose it again.',
+  logo_time_invalid: 'Check the times: each logo needs at least as long as its fades, inside the video.', logo_times_overlap: 'Two logos would show at the same time.', logo_too_tall: 'The logo is too tall at this size. Make it smaller.',
+  logo_settings_invalid: 'Check the logo settings.', script_invalid: 'The script could not be read. Use plain text of up to 20,000 characters.', script_too_long: 'The script is too long.', shot_without_text: 'A shot mark has no text after it.',
+  shot_repeated: 'A shot is marked twice.', shot_unknown: 'The script names a shot that this video does not have.', shots_out_of_order: 'The shot marks are not in order.', sentence_too_long: 'One sentence is too long. Split it.',
+  translation_missing: 'A translation is missing.', line_too_long: 'Some lines are too long for the video. Nothing was cut, and no video was made.', service_unavailable: 'The service did not answer. Try again later.',
+  stopped_too_often: 'The work stopped twice before it was finished.', film_missing: 'The finished video could not be confirmed.', approval_too_late: 'That took too long. Try again.', studio_intake_paused: 'New work is paused.',
+})
+export const reasonText = code => REASON_TEXT[code] ?? 'It could not be made. The original video is unchanged.'
+
+/** The refusal of a request, in words, with the line or shot it is about. */
+export function versionProblem(cause) {
+  if (cause?.status === 403) return 'Only the project owner can do this.'
+  if (cause?.status === 401) return 'Sign in again to continue.'
+  const code = cause?.code
+  if (!code) return cause?.status === 503 ? 'The service is starting or busy. Try again in a minute.' : cause?.status === 413 ? 'That file is too large.' : 'This could not be confirmed. Try again; asking twice is safe.'
+  const where = cause.line ? `Line ${cause.line}: ` : cause.shot ? `Shot ${cause.shot}: ` : ''
+  return where + reasonText(code)
+}
+
+/** Small amounts, never shown as less than they are. */
+export function smallUsd(micro) {
+  const cents = Math.ceil(micro / 10000)
+  return '$' + (cents / 100).toFixed(2)
+}
+export const clock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`
+/** "1:55", "4" or "End" as milliseconds, or null. */
+export function parseClock(value, seconds) {
+  const v = String(value).trim()
+  if (/^end$/i.test(v)) return seconds * 1000
+  const m = /^(?:(\d{1,3}):)?(\d{1,3})(?:\.(\d))?$/.exec(v)
+  if (!m || (m[1] !== undefined && Number(m[2]) > 59)) return null
+  const ms = (Number(m[1] ?? 0) * 60 + Number(m[2])) * 1000 + Number(m[3] ?? 0) * 100
+  return ms <= seconds * 1000 ? ms : null
+}
+export const showClock = (ms, seconds) => ms === seconds * 1000 ? 'End' : clock(ms / 1000) + (ms % 1000 ? '.' + Math.floor(ms % 1000 / 100) : '')
+
+const list = words => words.length < 2 ? words.join('') : words.slice(0, -1).join(', ') + ' and ' + words.at(-1)
+export function versionTitle(v) {
+  const spoken = v.voice ? list(v.voice.languages.map(r => LANGUAGES[r.language])) + ' voice-over' : ''
+  return 'With ' + list([spoken, v.logo ? 'logo' : ''].filter(Boolean))
+}
+/** The facts of a finished video from its build record. */
+export function videoFacts(build) {
+  const total = build.film.length, made = build.shotCount, plural = n => n === 1 ? 'shot' : 'shots'
+  const shots = made === total ? `${total} new ${plural(total)}` : `${total} shots, ${made} redone and ${total - made} reused`
+  return shots + (build.sound === 'silent' ? ', silent' : ', with sound')
+}
+export const videoSeconds = build => build.film.reduce((n, p) => n + p.seconds, 0)
+export const dayTime = value => value ? new Date(value).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : 'Unknown time'
+/** A name that every system accepts. */
+export function fileName(name, ending) {
+  const plain = String(name).normalize('NFC').replace(/[^\p{L}\p{M}\p{N} ._-]+/gu, ' ').replace(/\s+/g, ' ').replace(/^[ .]+|[ .]+$/g, '').slice(0, 80)
+  return (plain || 'video') + ending
+}
+
+// ---- the logo form: what is typed, and what is sent
+export const newAppearance = (seconds, atEnd = false) => ({ from: atEnd ? showClock(Math.max(0, seconds - 5) * 1000, seconds) : '0:00', to: atEnd ? 'End' : showClock(Math.min(4, seconds) * 1000, seconds),
+  position: atEnd ? 'center' : 'bottom-right', size: atEnd ? 48 : 18, fade: 1, black: atEnd })
+export function appearanceToSend(row, seconds) {
+  const start = parseClock(row.from, seconds), end = parseClock(row.to, seconds), fade = Math.round(Number(row.fade) * 1000), size = Number(row.size)
+  if (start === null || end === null || end <= start) throw new Error('Check the times. Use minutes and seconds, like 1:55, or End.')
+  if (!Number.isInteger(size) || size < 5 || size > 80) throw new Error('The size is a whole number from 5 to 80 percent.')
+  if (!(fade >= 0 && fade <= 5000) || fade * (end === seconds * 1000 ? 1 : 2) > end - start) throw new Error('The fade is longer than the logo shows.')
+  return { start_ms: start, end_ms: end, position: row.position, width_percent: size, fade_in_ms: start === 0 ? 0 : fade, fade_out_ms: end === seconds * 1000 ? 0 : fade,
+    black_from_ms: row.black ? start : null, black_to_ms: row.black ? Math.min(end, start + 1000) : null }
+}
+export const appearanceToShow = (a, seconds) => ({ from: showClock(a.start_ms, seconds), to: showClock(a.end_ms, seconds), position: a.position, size: a.width_percent,
+  fade: Math.max(a.fade_in_ms, a.fade_out_ms) / 1000, black: a.black_from_ms !== null })
+
+// ---- the list of versions, read again by itself only while something is being made
+export const OPEN_WAIT_MS = 5000
+export const openVersion = v => v.state === 'intent' || v.state === 'approved'
+export function createVersionWatch({ list: read, publish, setTimer = (f, ms) => setTimeout(f, ms), clearTimer = id => clearTimeout(id), visible = () => true }) {
+  let closed = false, timer = null, task = null, again = false, view = { versions: null, money: null, problem: '' }
+  async function run() {
+    if (closed) return
+    if (task) { again = true; return }
+    clearTimer(timer)
+    timer = null
+    const mine = task = new AbortController()
+    try {
+      const got = await read(mine.signal)
+      if (closed) return
+      view = { ...got, problem: '' }
+    } catch (cause) {
+      if (closed) return
+      view = { ...view, problem: versionProblem(cause) }
+    } finally { task = null }
+    publish(view)
+    if (again) { again = false; void run() } else if (view.versions?.some(v => openVersion(v) && v.state === 'approved') || view.problem) {
+      timer = setTimer(() => { if (visible()) void run(); else timer = null }, view.problem ? 6 * OPEN_WAIT_MS : OPEN_WAIT_MS)
+    }
+  }
+  return { refresh: () => { void run() }, close() { closed = true; clearTimer(timer); task?.abort() } }
+}
+
+/** Wait until one small task has ended. Reading costs nothing and starts nothing. */
+export async function finished(read, id, { signal, sleep = ms => new Promise(done => setTimeout(done, ms)), wait = 3000, tries = 400 } = {}) {
+  for (let n = 0; n < tries; n++) {
+    signal?.throwIfAborted()
+    let v = null
+    try { v = await read(id, signal) } catch (cause) { if (cause?.status === 403 || cause?.status === 404) throw cause }
+    if (v?.state === 'ready') return v
+    if (v && (v.state === 'failed' || v.state === 'expired')) throw Object.assign(new Error('not made'), { code: v.reason ?? 'unknown', version: v })
+    await sleep(wait)
+  }
+  throw Object.assign(new Error('not made'), { code: 'approval_too_late' })
+}
+
+// ---- names and descriptions of finished videos: asked for once per video and page, kept in memory only
+export function createDescriptions({ describe, words, publish }) {
+  const names = new Map(), asked = new Set(), read = new Set()
+  let closed = false, line = Promise.resolve()
+  const step = job => { line = line.then(() => closed ? undefined : job()).catch(() => {}) }           // the facts stand alone without it
+  return {
+    feed(videos, versions, more = () => {}) {
+      for (const id of videos) {
+        const mine = versions.filter(v => v.video === id && v.words?.task === 'describe'), done = mine.find(v => v.state === 'ready')
+        if (done && !read.has(done.id)) {
+          read.add(done.id)
+          step(async () => {
+            const w = await words(done.id)
+            if (closed || !w.name || !w.about) return
+            names.set(id, { name: w.name, about: w.about })
+            publish(new Map(names))
+          })
+        } else if (!done && !mine.some(openVersion) && !asked.has(id)) {
+          asked.add(id)
+          step(async () => { await describe(id); if (!closed) more() })
+        }
+      }
+    },
+    close() { closed = true },
+  }
+}
+
+// ---- one private video at a time in the player, with its captions when it has some
+export function createPlayer({ publish, describe, makeUrl = b => URL.createObjectURL(b), revokeUrl = u => URL.revokeObjectURL(u) }) {
+  let closed = false, task = null, view = { key: '', busy: false, url: null, captions: null, notice: '' }
+  const show = next => { view = next; if (!closed) publish(view) }
+  const drop = () => { task?.abort(); task = null; for (const u of [view.url, view.captions]) if (u) revokeUrl(u) }
+  return {
+    clear() { if (closed) return; drop(); show({ key: '', busy: false, url: null, captions: null, notice: '' }) },
+    async load(key, get) {
+      if (closed || (view.key === key && (view.busy || view.url))) return
+      drop()
+      const mine = task = new AbortController()
+      show({ key, busy: true, url: null, captions: null, notice: '' })
+      try {
+        const got = await get(mine.signal)
+        if (!closed && task === mine) show({ key, busy: false, url: makeUrl(got.video), captions: got.captions ? makeUrl(got.captions) : null, notice: '' })
+      } catch (cause) {
+        if (!closed && task === mine) show({ key, busy: false, url: null, captions: null, notice: describe(cause) })
+      }
+    },
+    close() { drop(); closed = true },
+  }
+}
+
+// ---- automatic download: every video that is finished from now on, once in this browser
+const KEY = 'studio.autoDownload.', KEEP = 400
+function stored(storage, project) {
+  try {
+    const d = JSON.parse(storage().getItem(KEY + project) ?? 'null')
+    if (d && typeof d.on === 'boolean' && Array.isArray(d.seen) && Array.isArray(d.known) && d.seen.every(x => typeof x === 'string')) return d
+  } catch { /* unreadable: start again */ }
+  return { on: true, seen: [], known: [] }
+}
+function save(storage, project, d) {
+  try { storage().setItem(KEY + project, JSON.stringify({ ...d, seen: d.seen.slice(-KEEP) })); return true } catch { return false }
+}
+export const downloadsOn = (storage, project) => stored(storage, project).on
+export function setDownloads(storage, project, on) { save(storage, project, { ...stored(storage, project), on }) }
+
+/**
+ * ``offer(kind, items)``: every finished item of one kind that the server lists now. The first list of a kind in this
+ * browser is only remembered, so turning this on never downloads the whole past. An item is marked before it is saved
+ * to disk, and nothing is marked while the switch is off, so it can still come later.
+ */
+export function createAutoDownload({ storage, project, saveFile, alone = job => job() }) {
+  const tried = new Set()
+  let closed = false, line = Promise.resolve()
+  const task = new AbortController()
+  return {
+    offer(kind, items) {
+      const now = stored(storage, project)
+      if (!now.known.includes(kind)) {
+        save(storage, project, { ...now, known: [...now.known, kind], seen: [...now.seen, ...items.map(x => x.id)] })
+        return
+      }
+      if (!now.on) return
+      for (const item of items) {
+        if (now.seen.includes(item.id) || tried.has(item.id)) continue
+        tried.add(item.id)                                        // one try while this page is open
+        line = line.then(() => closed ? undefined : alone(async () => {
+          const before = stored(storage, project)
+          if (closed || !before.on || before.seen.includes(item.id)) return
+          const blob = await item.get(task.signal)
+          const latest = stored(storage, project)
+          if (closed || !latest.on || latest.seen.includes(item.id)) return
+          if (save(storage, project, { ...latest, seen: [...latest.seen, item.id] })) saveFile(blob, item.name)
+        })).catch(() => {})
+      }
+    },
+    /** Downloaded by hand: no second copy by itself. */
+    mark(id) {
+      const now = stored(storage, project)
+      if (!now.seen.includes(id)) save(storage, project, { ...now, seen: [...now.seen, id] })
+    },
+    idle: () => line,
+    close() { closed = true; task.abort() },
+  }
+}
+
+// ---- one approval, whatever happens to its answer
+/** Send an approval. When the answer is lost it is asked once more with the same ID, which never makes or pays twice. */
+export async function approveOnce(films, ask, seen, id, signal) {
+  try { return await films.approve(ask, seen, id, signal) } catch (cause) {
+    if (signal?.aborted || cause?.code || (cause?.status >= 400 && cause.status < 500)) throw cause
+    return films.approve(ask, seen, id, signal)
+  }
+}
+/** A translation, a suggestion or test pictures: priced, sent and awaited. It counts against the small daily limit. */
+export async function smallTask(films, ask, { signal, id = crypto.randomUUID(), ...rest } = {}) {
+  const seen = await films.preview(ask, signal)
+  await approveOnce(films, ask, seen, id, signal)
+  return finished(films.read, id, { signal, ...rest })
+}
+/** How long a line may be to fit, a little less than the estimate says. */
+export const shorterBy = (language, words, overMs) => Math.max(5, Math.min(words.length - 1, words.length - Math.ceil(overMs / 1000 * PACE[language]) - 2))

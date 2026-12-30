@@ -121,6 +121,10 @@ BUILDS_ROUTE = routes.Route(
 BUILD_ROUTE = routes.Route(
     "lv-build", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/quotes/(?P<quote>{routes.UUID_RE})/build\Z"),
     True, "json", None)
+# 5.4: the prompts one finished video was made from, for its owner, when "Start from the old prompt" is chosen.
+PROMPTS_ROUTE = routes.Route(
+    "lv-prompts", re.compile(rf"/projects/(?P<project>{routes.UUID_RE})/long-video/quotes/(?P<quote>{routes.UUID_RE})/prompts\Z"),
+    True, "json", None)
 BUILD_PHASES = frozenset({"not_approved", "prepared", "unconfirmed", "rendering", "finishing", "ready", "stopped", "failed"})
 BUILD_REASONS = frozenset({
     "joining_video", "publish_failed", "shot_failed", "price_changed", "send_lost", "clip_unavailable", "cutoff_passed",
@@ -155,14 +159,17 @@ def _build_status(doc, project, quote):
     """Exactly the fixed fields, each checked, for the exact project and quote relayed. Status words only:
     no prompt, request ID, Blob path or digest can pass."""
     keys = {"quote_id", "project_id", "as_of", "phase", "reason", "shot", "shots", "shot_count", "max_charge_nano",
-            "charged_nano", "held_nano", "approved_at", "closed_at", "cutoff", "settling", "stopped", "film"}
+            "charged_nano", "held_nano", "approved_at", "closed_at", "cutoff", "settling", "stopped", "film", "sound", "finished_at"}
+    if isinstance(doc, dict):
+        doc = {"sound": None, "finished_at": None, **doc}     # an API before 5.4 part 4 has no such fields
     if (not isinstance(doc, dict) or set(doc) != keys or doc["project_id"] != project or doc["quote_id"] != quote
             or doc["phase"] not in BUILD_PHASES or not (doc["reason"] is None or doc["reason"] in BUILD_REASONS)
             or type(doc["shot_count"]) is not int or not 1 <= doc["shot_count"] <= 256
             or not _film_ok(doc["film"], doc["shot_count"])
             or not (doc["shot"] is None or (type(doc["shot"]) is int and 1 <= doc["shot"] <= doc["shot_count"]))
             or not all(_is_nano(doc[k], none=True) for k in ("max_charge_nano", "charged_nano", "held_nano"))
-            or not all(_is_time(doc[k]) for k in ("approved_at", "closed_at", "cutoff"))
+            or not all(_is_time(doc[k]) for k in ("approved_at", "closed_at", "cutoff", "finished_at"))
+            or not (doc["sound"] is None or doc["sound"] in SOUNDS)
             or not _is_time(doc["as_of"], none=False)
             or type(doc["settling"]) is not bool or type(doc["stopped"]) is not bool
             or type(doc["shots"]) is not list or len(doc["shots"]) not in (0, doc["shot_count"])):
@@ -173,6 +180,15 @@ def _build_status(doc, project, quote):
                 or not 1 <= s["duration_s"] <= 60 or s["state"] not in SHOT_STATES
                 or not _is_nano(s["charged_nano"]) or not _is_nano(s["held_nano"])):
             raise ValueError("unexpected build shot")
+    return doc
+
+
+def _prompts(doc, project, quote):
+    if (not isinstance(doc, dict) or set(doc) != {"project_id", "quote_id", "shared_brief", "shots"} or (doc["project_id"], doc["quote_id"]) != (project, quote)
+            or type(doc["shared_brief"]) is not str or len(doc["shared_brief"]) > 20_000 or type(doc["shots"]) is not list or not 1 <= len(doc["shots"]) <= 256
+            or not all(type(s) is dict and set(s) == {"prompt", "same_look"} and type(s["prompt"]) is str and 1 <= len(s["prompt"]) <= 20_000
+                       and type(s["same_look"]) is bool for s in doc["shots"])):
+        raise ValueError("unexpected prompts")
     return doc
 
 
@@ -984,7 +1000,7 @@ class DurableOwnerGateway(OwnerGateway):
     def _match_read_route(self, method, path, query):
         read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE, CANCEL_STATUS_ROUTE)
         if self.r184_ledger:
-            read_routes += (BUILDS_ROUTE, BUILD_ROUTE)
+            read_routes += (BUILDS_ROUTE, BUILD_ROUTE, PROMPTS_ROUTE)
         if self.r184_setup:
             read_routes += (SETUP_STATUS_ROUTE,)
         if self.billing_config is not None:
@@ -1006,10 +1022,11 @@ class DurableOwnerGateway(OwnerGateway):
     async def _forward_json(self, send, route, response):
         if route.name == CANCEL_STATUS_ROUTE.name:
             return await self._forward_cancel_status(send, route, response)
-        if route.name in (BUILDS_ROUTE.name, BUILD_ROUTE.name):
+        if route.name in (BUILDS_ROUTE.name, BUILD_ROUTE.name, PROMPTS_ROUTE.name):
             try:
                 document = await asyncio.to_thread(_response_object, response)
                 answer = (_build_list(document, self.binding.project_id) if route.name == BUILDS_ROUTE.name
+                          else _prompts(document, self.binding.project_id, _BUILD_QUOTE.get()) if route.name == PROMPTS_ROUTE.name
                           else _build_status(document, self.binding.project_id, _BUILD_QUOTE.get()))
             except (ValueError, OSError, http.client.HTTPException, RecursionError, KeyError, TypeError):
                 await self._deny(send, 502, "Build status unavailable.")
@@ -1247,7 +1264,7 @@ class DurableOwnerGateway(OwnerGateway):
                 return await super()._handle(scope, receive, send, method)
             finally:
                 _STATUS_QUOTE.reset(token)
-        if method == "GET" and isinstance(path, str) and (build := BUILD_ROUTE.pattern.fullmatch(path)):
+        if method == "GET" and isinstance(path, str) and (build := BUILD_ROUTE.pattern.fullmatch(path) or PROMPTS_ROUTE.pattern.fullmatch(path)):
             token = _BUILD_QUOTE.set(build["quote"])
             try:
                 return await super()._handle(scope, receive, send, method)

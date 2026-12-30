@@ -87,3 +87,25 @@ def test_the_finished_file_streams_as_a_video_and_a_changed_read_is_refused():
         g, _ = _real(_Conn(200, answer), FILM)
         assert send_to_gateway(g, "GET", ROOT + tail)[0] == 502
     assert json.dumps(READY)
+
+
+DESCRIBED = {**VERSION, "kind": "words", "maximum_micro": 70000, "settings": {"words": {"task": "describe", "script": "d" * 64}, "units": {"model_in": 900, "model_out": 1500}, "services": "5" * 64}}
+
+
+def test_a_description_is_asked_for_by_video_alone_and_only_a_short_plain_one_comes_back():
+    got, conn, _ = write(FILM, "film-descriptions", {"quote_id": QUOTE}, 202, DESCRIBED)
+    assert got == (202, DESCRIBED) and len(conn.calls) == 1
+    for doc in ({"quote_id": "x"}, {}, {"quote_id": QUOTE, "text": "mine"}):
+        got, conn, _ = write(FILM, "film-descriptions", doc, 202, DESCRIBED)
+        assert got[0] in (400, 422) and not conn.calls
+    other = {**DESCRIBED, "settings": {**DESCRIBED["settings"], "words": {"task": "logo", "description": "x"}}}
+    for answer in (other, {**DESCRIBED, "quote_id": VID}, VERSION):
+        assert write(FILM, "film-descriptions", {"quote_id": QUOTE}, 202, answer)[0][0] == 502
+    # no one can ask for a description through the general way
+    got, conn, _ = write(FILM, "film-versions/preview", {**ASK, "kind": "words", "logo": None, "words": {"task": "describe", "script": "d" * 64}}, 200, SEEN)
+    assert got[0] in (400, 422) and not conn.calls
+    path = f"film-versions/{VID}/words"
+    for words, ok in (({"task": "describe", "name": "A park", "about": "One day."}, True), ({"task": "describe", "name": None, "about": None}, True),
+                      ({"task": "describe", "name": "A", "about": None}, False), ({"task": "describe", "name": "A\nB", "about": "x"}, False), ({"task": "describe", "name": "A", "about": "x" * 161}, False)):
+        g, _ = _real(_Conn(200, {"version_id": VID, "words": words}), FILM)
+        assert (send_to_gateway(g, "GET", ROOT + path)[0] == 200) is ok, words

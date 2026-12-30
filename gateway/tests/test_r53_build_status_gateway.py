@@ -12,7 +12,7 @@ T = "2026-12-28T07:00:00.123456+00:00"
 STATUS = {"quote_id": JOB, "project_id": PROJECT, "as_of": T, "phase": "rendering", "reason": "provider_rendering",
           "shot": 2, "shot_count": 2, "max_charge_nano": "3000000000", "charged_nano": "1500000000",
           "held_nano": "1500000000", "approved_at": T, "closed_at": None, "cutoff": "2026-12-28T13:00:00+00:00",
-          "settling": True, "stopped": False,
+          "settling": True, "stopped": False, "sound": "scene", "finished_at": None,
           "film": [{"duration_s": 10, "shot": 1}, {"duration_s": 10, "shot": None}, {"duration_s": 10, "shot": 2}],
           "shots": [{"position": 1, "duration_s": 10, "state": "saved", "charged_nano": "1500000000", "held_nano": "0"},
                     {"position": 2, "duration_s": 10, "state": "rendering", "charged_nano": "0",
@@ -125,3 +125,23 @@ def test_another_project_and_writes_reach_nothing():
 def test_the_apis_refusals_keep_their_status():
     for status in (401, 403, 404, 503):
         assert get(BUILD, {"detail": {"code": "x"}}, status=status)[0][0] == status
+
+
+PROMPTS = f"/projects/{PROJECT}/long-video/quotes/{JOB}/prompts"
+WORDS = {"project_id": PROJECT, "quote_id": JOB, "shared_brief": "", "shots": [{"prompt": "A gate opens.", "same_look": True}, {"prompt": "A train leaves.", "same_look": False}]}
+
+
+def test_the_old_prompts_pass_only_whole_and_only_with_the_ledger_flag():
+    got, up = get(PROMPTS, WORDS)
+    assert got == (200, WORDS) and up.requests[0][:2] == ("GET", PROMPTS)
+    for env in (MODE, {**ON, "STUDIO_ENABLE_R184_LEDGER": "false"}):
+        got, up = get(PROMPTS, WORDS, env)
+        assert got[0] in (404, 405) and up.requests == []
+    for path, value in ((("quote_id",), "f" * 8), (("extra",), 1), (("shots",), []), (("shots", 0, "prompt"), ""), (("shots", 0, "same_look"), 1), (("shots", 0, "blob"), "x"), (("shared_brief",), None)):
+        assert get(PROMPTS, change(WORDS, path, value))[0][0] == 502, path
+
+
+def test_an_api_from_before_part_four_still_reads():
+    old = {k: v for k, v in STATUS.items() if k not in ("sound", "finished_at")}
+    assert get(BUILD, old)[0] == (200, STATUS | {"sound": None})
+    assert get(BUILD, {**STATUS, "sound": "loud"})[0][0] == 502 and get(BUILD, {**STATUS, "finished_at": "today"})[0][0] == 502

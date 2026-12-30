@@ -828,6 +828,35 @@ async def r53_build(project_id: UUID, quote_id: UUID, request: Request):
     return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
 
 
+def film_prompts(project_id, authorization, quote):
+    """5.4: the prompt each place of this video was made from, with its shared look. A reused clip's words are in the
+    earlier quote it came from, which must be the same owner's."""
+    known, out = {quote.quote_id: quote}, []
+    for slot in quote.film_slots:
+        where, at = (quote.quote_id, slot.shot) if slot.shot is not None else (slot.quote_id, slot.position)
+        if where not in known:
+            known[where] = _r184_quote(project_id, authorization, where)
+        made = known[where]
+        if made.owner_id != quote.owner_id or not 1 <= at <= len(made.shots):
+            raise _problem(404, "not_found")
+        out.append({"prompt": made.shots[at - 1].prompt, "same_look": made.shared_brief == quote.shared_brief})
+    return out
+
+
+@router.get("/{project_id}/long-video/quotes/{quote_id}/prompts")
+async def r54_prompts(project_id: UUID, quote_id: UUID, request: Request):
+    """Only for the project owner, only when asked, never logged: "Start from the old prompt"."""
+    if not _r184_mode():
+        raise _problem(404, "not_found")
+    authorization = _authorization(request)
+
+    def run():
+        pid, qid = str(project_id), str(quote_id)
+        quote = _r184_quote(pid, authorization, qid)
+        return {"project_id": pid, "quote_id": qid, "shared_brief": quote.shared_brief, "shots": film_prompts(pid, authorization, quote)}
+    return JSONResponse(await run_in_threadpool(_r184_call, run), headers=_NO_STORE)
+
+
 @router.post("/{project_id}/long-video/quotes/{quote_id}/ledger-preview")
 async def r184_preview(project_id: UUID, quote_id: UUID, request: Request):
     if not _r184_mode():

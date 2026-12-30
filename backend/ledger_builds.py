@@ -83,7 +83,9 @@ def build_status(client, quote, now, env):
         if o.kind == COMMITTED:
             b = _read(client, "build", {"approval_id": quote.quote_id})
     base = {"quote_id": quote.quote_id, "project_id": quote.project_id, "as_of": now.isoformat(),
-            "film": [{"duration_s": s.duration_s, "shot": s.shot} for s in quote.film_slots]}
+            "film": [{"duration_s": s.duration_s, "shot": s.shot} for s in quote.film_slots], "finished_at": None,
+            # 5.4: what the owner chose; an older model has no such choice and always makes sound
+            "sound": "silent" if quote.film is not None and quote.film.silent else quote.sound or "all"}
     if b is None or b["closeReason"] == "not_approved":
         if b is None:                                    # was Build sent, or only its price read?
             doc = _read(client, "builds", {"project": quote.project_id}) or {"opened": []}
@@ -109,7 +111,7 @@ def build_status(client, quote, now, env):
                     reason = "waiting_for_funds"
     shots = [{"position": s["position"], "duration_s": quote.shots[s["position"] - 1].duration_s,
               "state": _shot_word(s), "charged_nano": s["billedNano"], "held_nano": s["holdNano"]} for s in b["shots"]]
-    return {**base, "phase": phase, "reason": reason, "shot": at, "shots": shots, "shot_count": len(quote.shots),
+    return {**base, "finished_at": (b["finalAt"] or b["closedAt"]) if phase == "ready" else None, "phase": phase, "reason": reason, "shot": at, "shots": shots, "shot_count": len(quote.shots),
             "max_charge_nano": b["maxChargeNano"], "charged_nano": b["billedNano"], "held_nano": b["holdNano"],
             "approved_at": b["approvedAt"], "closed_at": b["closedAt"], "cutoff": b["cutoff"],
             "settling": b["fenced"] or b["holdNano"] != "0", "stopped": b["stopped"]}

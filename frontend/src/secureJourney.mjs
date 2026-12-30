@@ -1,5 +1,7 @@
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
+import { MAX_LOGO_BYTES, readCaptions, readKeptScript, readLogo, readOldPrompts, readScriptLines, readStills, readVersion, readVersionList, readVersionPreview,
+  readWords } from './filmVersions.mjs'
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, makePreviewPlan, readBoundQuote, readStoredImage, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
   readQuoteCancellation, readQuoteReservation, readRedoQuote } from './longVideoDraft.mjs'
 
@@ -337,6 +339,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
         'Video API request failed.')
       // The gateway passes a long-video refusal's reason only as one fixed lower-case code.
       if (typeof refusal?.code === 'string' && /^[a-z][a-z_]{2,40}$/.test(refusal.code)) failure.code = refusal.code
+      for (const k of ['line', 'shot']) if (failure.code && Number.isInteger(refusal[k]) && refusal[k] > 0 && refusal[k] <= 999) failure[k] = refusal[k]
       throw failure
     }
     if (video || videoLimit) {
@@ -583,6 +586,42 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const quote = validateProjectId(quoteId)
       const data = await request('/projects/' + id + '/long-video/quotes/' + quote + '/build', { signal, interactive: false })
       return readBuildStatus(data, id, quote)
+    },
+    // Release 5.4: the prompts a finished video was made from. Asked for only by "Start from the old prompt".
+    async longVideoPrompts(projectId, quoteId, signal) {
+      const id = validateProjectId(projectId), quote = validateProjectId(quoteId)
+      return readOldPrompts(await request('/projects/' + id + '/long-video/quotes/' + quote + '/prompts', { signal, interactive: false }), id, quote)
+    },
+    // Release 5.4: versions of a finished video. The server prices, checks and limits everything.
+    films(projectId) {
+      const root = '/projects/' + validateProjectId(projectId) + '/'
+      const get = (path, signal) => request(root + path, { signal, interactive: false })
+      const post = (path, body, signal) => request(root + path, { method: 'POST', body, signal, interactive: false })
+      const one = id => 'film-versions/' + validateProjectId(id)
+      return {
+        list: async signal => readVersionList(await get('film-versions', signal)),
+        read: async (id, signal) => readVersion(await get(one(id), signal)),
+        preview: async (ask, signal) => readVersionPreview(await post('film-versions/preview', ask, signal), ask),
+        // one ID for one approval: sending it again after a lost answer never makes or pays for a second one
+        approve: async (ask, seen, id, signal) => {
+          const v = readVersion(await post('film-versions', { ...ask, version_id: validateProjectId(id), settings_digest: seen.digest, maximum_micro: seen.maxMicro }, signal))
+          if (v.id !== id || v.video !== ask.quote_id) throw new Error('The approval was not confirmed.')
+          return v
+        },
+        describe: async (quoteId, signal) => readVersion(await post('film-descriptions', { quote_id: validateProjectId(quoteId) }, signal)),
+        words: async (id, signal) => readWords(await get(one(id) + '/words', signal), id),
+        captions: async (id, signal) => readCaptions(await get(one(id) + '/captions', signal), id),
+        stills: async (id, signal) => readStills(await get(one(id) + '/stills', signal), id),
+        file: (id, language, signal) => request(root + one(id) + '/file' + (language === null ? '' : '/' + language), {
+          videoLimit: LONG_VIDEO_MAX_BYTES, readTimeoutMs: 300000, signal, interactive: false }),
+        uploadLogo: async (file, signal) => {
+          if (!IMAGE_TYPES.includes(file?.type) || !(file.size > 0) || file.size > MAX_LOGO_BYTES) throw new VideoApiError(413, 'Choose a PNG, JPEG or WebP picture of up to 5 MB.')
+          return readLogo(await request(root + 'film-logos', { method: 'POST', file, signal, interactive: false }))
+        },
+        treatLogo: async (image, how, signal) => readLogo(await post('film-logos/' + image + '/treated', how, signal)),
+        parseScript: async (script, signal) => readScriptLines(await post('film-scripts/parsed', { script }, signal)),
+        keepScript: async (doc, signal) => readKeptScript(await post('film-scripts', doc, signal)),
+      }
     },
     async longVideoApprove(projectId, quote, signal) {
       if (r184Ledger) throw new Error('Approve through the ledger preview.')

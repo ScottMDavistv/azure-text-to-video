@@ -714,7 +714,7 @@ class Outputs(MemContainer):
 class Studio54:
     """The real API routes and the real job over the synthetic Studio's finished film."""
 
-    def __init__(self, s, monkeypatch, tmp_path):
+    def __init__(self, s, monkeypatch, tmp_path, *, film=True):
         self.s, self.table, self.queue = s, Table(), Queue(s.clock)
         self.table.clock = s.clock
         self.outputs = Outputs(CONTAINERS["STUDIO_VERSIONS_CONTAINER"], tmp_path / "versions")
@@ -728,6 +728,8 @@ class Studio54:
         monkeypatch.setattr(fvr, "_queue", lambda: self.queue)
         real = fv.Store.__init__
         monkeypatch.setattr(fv.Store, "__init__", lambda me, table, *, clock=s.clock: real(me, table, clock=clock))
+        if not film:                                                   # the demo: the owner makes the first one
+            return
         s.collector()
         q = s.quote()
         assert s.build(q, s.preview(q).json()).status_code == 200

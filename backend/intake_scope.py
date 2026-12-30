@@ -67,6 +67,7 @@ INTAKE_SCOPE_ROUTES = {
         rf"/projects/{_SCOPE_ID}/film-logos/[0-9a-f]{{64}}/treated",
         rf"/projects/{_SCOPE_ID}/film-scripts/parsed",
         rf"/projects/{_SCOPE_ID}/film-scripts",
+        rf"/projects/{_SCOPE_ID}/film-descriptions",
         rf"/projects/{_SCOPE_ID}/film-versions/preview",
         rf"/projects/{_SCOPE_ID}/film-versions",
     )),

@@ -85,7 +85,8 @@ export default function App() {
       <aside className="sidebar">
         <div className="brand">◈ Video Render Tool</div>
         <div className="nav-label">Workspace</div>
-        <p className="nav-item active">Studio</p>
+        <p className="nav-item active studio-default">Studio</p>
+        <nav id="studio-menu" aria-label="Studio" />
       </aside>
       <main className="workspace">
         <header className="topbar"><span className="eyebrow">Development workspace</span></header>

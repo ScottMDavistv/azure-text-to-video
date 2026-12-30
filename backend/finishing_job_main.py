@@ -7,6 +7,7 @@ report names IDs, states and fixed reasons, never a setting, a text or an addres
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -120,7 +121,7 @@ def _script(uploads, project, name):
         raise voice.VoiceRefused("script_missing") from None
     except AzureError:
         raise TryAgain("storage_unavailable") from None
-    return voice.unpack(got, name)
+    return film_words.unpack(got, name)
 
 
 def _voices(version, film, script, *, root, services, deadline, room, keep):
@@ -248,9 +249,12 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
         except TryAgain as again:
             return 300, {"state": "approved", "reason": str(again)}
     else:
+        small = version["kind"] == "words"
+        if small:                                                  # the system ends this process then, whatever it waits for;
+            signal.alarm(max(1, int(began + fv.WORDS_SECONDS - 20 - clock())))      # such a run stays paid and counted
         try:
             try:
-                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=began + fv.RUN_SECONDS - 60,
+                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=began + (fv.WORDS_SECONDS if small else fv.RUN_SECONDS) - 60,
                                       mine=lambda: store.still_mine(version), services=services)
                 store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
@@ -263,6 +267,9 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
         except TryAgain as again:
             store.give_back(version, str(again), uncertain=isinstance(again, WriteUncertain))
             return min(60 * 2 ** version["runs"], 900), {"state": "approved", "run": version["runs"], "reason": str(again)}
+        finally:
+            if small:
+                signal.alarm(0)
     now = store.get(version_id)                                    # a message goes only after a final state was read
     if now is not None and now["state"] in fv.FINAL:
         return "delete", {"state": now["state"], "run": version["runs"], **({"reason": now["reason"]} if now["reason"] else {})}
