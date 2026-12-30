@@ -112,7 +112,8 @@ def make_stills(film, logo, seconds, *, root, deadline):
     _run([*base, *inputs, "-filter_complex", ";".join(chain), *outs], root=root, deadline=deadline)
     notes = {"cuts": [], "hard_to_see": []}
     checks = ["[0:v:0]" + f"split={len(logo['appearances']) + 1}[scan]" + "".join(f"[b{i}]" for i in range(1, len(logo["appearances"]) + 1)),
-              f"[scan]select='gt(scene,{CUT})',metadata=print:file=cuts.txt[c0]"]
+              # every frame goes on with its score: an output with no frame at all is an error in newer FFmpeg releases
+              "[scan]select='gte(scene,0)',metadata=print:key=lavfi.scene_score:file=cuts.txt[c0]"]
     maps = ["-map", "[c0]", "-f", "null", "-"]
     for i, a in enumerate(logo["appearances"], 1):
         w, h, x, y = fl.placed(logo, a)
@@ -120,7 +121,10 @@ def make_stills(film, logo, seconds, *, root, deadline):
         checks.append(f"[b{i}]select='{at}',crop={w}:{h}:{x}:{y},signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=light{i}.txt[c{i}]")
         maps += ["-map", f"[c{i}]", "-f", "null", "-"]
     _run([*base, "-filter_complex", ";".join(checks), *maps], root=root, deadline=deadline)
-    cuts = [round(float(t) * 1000) for t in re.findall(r"pts_time:([0-9.]+)", (Path(root) / "cuts.txt").read_text())] if (Path(root) / "cuts.txt").exists() else []
+    scores = re.findall(r"pts_time:([0-9.]+)\s+lavfi\.scene_score=([0-9.]+)", (Path(root) / "cuts.txt").read_text())
+    if len(scores) != seconds * fl.FPS:                         # never "no cut" only because nothing was read
+        raise MediaRefused("media_refused")
+    cuts = [round(float(t) * 1000) for t, score in scores if float(score) > CUT]
     for i, a in enumerate(logo["appearances"], 1):
         notes["cuts"] += [{"appearance": i, "at_ms": c} for c in cuts if a["start_ms"] < c < a["end_ms"]][:20]
         light = [float(v) for v in re.findall(r"YAVG=([0-9.]+)", (Path(root) / f"light{i}.txt").read_text())]

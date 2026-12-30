@@ -630,6 +630,27 @@ def test_stills_show_the_right_moments_and_warn_of_a_cut_and_of_a_hidden_logo(tm
     assert {n["appearance"] for n in notes["hard_to_see"]} == {2} and all(n["at_ms"] >= 2500 for n in notes["hard_to_see"])
 
 
+def test_no_step_ends_with_an_empty_output_when_the_film_has_no_cut(tmp_path, film, monkeypatch):
+    """FFmpeg 8 calls an output without one frame an error; 5.1 and 6.1 do not. So count the frames of each."""
+    path, extra = work(tmp_path, film)
+    still = tmp_path / "still.mp4"
+    subprocess.run([FF, "-v", "error", "-f", "lavfi", "-i", "color=c=gray:s=1280x720:r=24:d=4", "-f", "lavfi", "-i", "sine=duration=4:sample_rate=48000", "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "1", "-t", "4", str(still)], check=True)
+    path.write_bytes(still.read_bytes())
+    runs, real = [], fm._run
+    monkeypatch.setattr(fm, "_run", lambda args, **kw: runs.append(args) or real(args, **kw))
+    paths, notes = fm.make_stills(path, fl.checked(logo(**extra), 4), 4, root=tmp_path, deadline=time.monotonic() + 120)
+    assert notes["cuts"] == [] and len(paths) == 3
+    chain = runs[-1][runs[-1].index("-filter_complex") + 1]
+    labels = re.findall(r"\[(c\d)\]", chain)
+    assert labels == ["c0", "c1"]
+    for label in labels:
+        others = [x for x in labels if x != label]
+        done = subprocess.run([FF, "-v", "error", "-y", "-i", str(path), "-filter_complex", chain, "-map", f"[{label}]", "-f", "framecrc", "-",
+                               *[a for o in others for a in ("-map", f"[{o}]", "-f", "null", "-")]], cwd=tmp_path, capture_output=True, text=True, check=True)
+        assert [x for x in done.stdout.splitlines() if x and x[0] != "#"], label
+
+
 def test_a_film_that_is_not_what_its_plan_says_is_refused(tmp_path, film):
     path, extra = work(tmp_path, film)
     doc = logo(**extra)
