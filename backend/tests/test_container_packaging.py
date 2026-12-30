@@ -36,6 +36,10 @@ def instructions(dockerfile, instruction):
     return [parts[1] for parts in lines if parts and parts[0].upper() == instruction]
 
 
+# 5.4: patterns that Docker and Python read the same way; together every module except film_*.py and finishing_*.py
+WORKER_SOURCES = ("[a-e]*.py", "fal_*.py", "finance_*.py", "financial_*.py", "first_*.py", "[g-z]*.py")
+
+
 def payload(dockerfile):
     """Only accept the current flat COPY forms; don't silently skip new forms."""
     result = {}
@@ -54,7 +58,7 @@ def payload(dockerfile):
         assert dest in {".", "./"} and sources
         for source in sources:
             # R184 v3: the ledger client reads its contract file at import (one named data file)
-            assert source in {"requirements.txt", "worker-requirements.lock", "*.py", "ledger_writer_protocol.json"} or (
+            assert source in {"requirements.txt", "worker-requirements.lock", "*.py", "ledger_writer_protocol.json", *WORKER_SOURCES} or (
                 source.endswith(".py") and source[:-3].isidentifier())
             matches = sorted(BACKEND.glob(source))
             assert matches, f"{dockerfile.name}: empty COPY source {source}"
@@ -89,7 +93,9 @@ def test_runtime_imports_are_in_copy_payload(recipe):
     local_modules = {path.stem for path in BACKEND.glob("*.py")}
     missing = {(path.name, mod) for path in packaged.values() if path.suffix == ".py"
                for mod in imports(path) if mod in local_modules and mod + ".py" not in packaged}
-    assert not missing, sorted(missing)
+    # 5.4: the patterns also bring the API's own two entry files, which no job starts (see the closure test below)
+    api_only = {("main.py", "film_version_routes"), ("long_video_routes.py", "film_version_routes")}
+    assert missing == (api_only if recipe == "Dockerfile.worker" else set()), sorted(missing)
 
 
 def test_worker_default_cannot_consume():
@@ -156,9 +162,9 @@ def test_worker_build_input_checker_accepts_committed_pins_and_refuses_drift(tmp
     # Preserve the base/dependency pins and the verified local wheel archive path.
     assert "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d" in pinned
     assert pinned.count("/20261127T000000Z ") == 2 and "ffmpeg=7:5.1.9-0+deb12u1" in pinned
-    # R184 v3 (12-19): re-pinned after adding the one COPY of ledger_writer_protocol.json
+    # R184 v3 (12-19): re-pinned after adding the one COPY of ledger_writer_protocol.json; 5.4: without the versions code
     assert hashlib.sha256(pinned.encode()).hexdigest() == \
-        "103e202138e744e6eb05c289c62a4095e2e4eb2ee9c7acc89f79e9712fd94301"
+        "fd808f3682f2ee1a23de6f5e973db9be1f49377472e8dfa2c8dfbab14924738e"
     assert checker["problems"](BACKEND / "Dockerfile.worker", lock) == []
     bad_file = tmp_path / "Dockerfile.worker"
     digest = "@sha256:1475c4f5b6bcb7d35e57661d6f5d7429ec4041275633c15f2b49350ac898276d"
@@ -666,6 +672,29 @@ def test_r184_images_carry_the_ledger_contract_and_the_writer_runs_only_the_writ
     assert [json.loads(c) for c in instructions(writer, "CMD")] == [
         ["uvicorn", "ledger_writer_main:app", "--host", "0.0.0.0", "--port", "8080"]]
     assert instructions(writer, "USER") == ["10001:10001"] and not instructions(writer, "ENTRYPOINT")
+
+
+def test_the_image_with_the_fal_key_has_no_code_for_versions():
+    """5.4: the build of 12-29 stopped here. The versions code is in the API and finishing images only."""
+    def about_versions(recipe):
+        return {n for n in payload(BACKEND / recipe) if n.startswith(("film_", "finishing_"))}
+    assert about_versions("Dockerfile.worker") == set() == about_versions("Dockerfile.writer")
+    assert {"film_versions.py", "film_version_routes.py"} <= about_versions("Dockerfile")
+    assert {"film_versions.py", "finishing_job_main.py"} <= about_versions("Dockerfile.finishing")
+    # they are never copied, so no layer has them; and nothing else is left out
+    recipe = (BACKEND / "Dockerfile.worker").read_text()
+    assert "*.py ./" not in recipe.replace("[g-z]*.py ./", "") and "\nRUN rm " not in recipe
+    packed, seen = payload(BACKEND / "Dockerfile.worker"), set()
+    assert {p.name for p in BACKEND.glob("*.py")} - packed.keys() == about_versions("Dockerfile") | about_versions("Dockerfile.finishing")
+    # no job that this image starts needs one of them
+    stack = ["worker_runtime", "ledger_worker_main", "ledger_jobs_main", "ledger_adopter_main"]
+    while stack:
+        name = stack.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        assert name + ".py" in packed, name
+        stack += [m for m in imports(packed[name + ".py"]) if (BACKEND / f"{m}.py").exists()]
 
 
 def test_the_finishing_job_has_its_own_small_image_without_any_sender(tmp_path):

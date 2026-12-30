@@ -41,7 +41,9 @@ RUN printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian
 
 # Copy only top-level Python modules.
 # Do not copy local virtual environments, tests, or secrets.
-COPY *.py ./
+# 5.4: without film_*.py and finishing_*.py. Versions of finished videos belong to the finishing job's own image; no layer
+# of the image that holds the Fal key ever has them.
+COPY [a-e]*.py fal_*.py finance_*.py financial_*.py first_*.py [g-z]*.py ./
 # R184: the ledger client reads its contract file at import
 COPY ledger_writer_protocol.json ./
 
