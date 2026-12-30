@@ -93,7 +93,7 @@ export function readOldPrompts(d, projectId, quoteId) {
 
 // ---- words for people
 const REASON_TEXT = Object.freeze({
-  stop_not_finished: 'The last Stop is not finished. Press Stop the services once more, then Start.', services_stopped: 'You stopped the services. Start them on the Money and key page.', versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
+  services_stopped: 'You stopped the services. Start them on the Money and key page.', versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
   price_too_old: 'The saved prices are more than 30 days old. The administrator needs to update them.', price_changed: 'The price changed. Check it again.', confirm_mismatch: 'Something changed since the price was checked. Check it again.',
   daily_limit_reached: 'Today’s limit for these extras is used up. It starts again at midnight UTC.', preview_limit_reached: 'Today’s limit for translations, suggestions and test pictures is used up. It starts again at midnight UTC.',
   version_too_expensive: 'This would cost more than the limit for one version. Choose fewer languages.', storage_full: 'The storage limit is reached. Nothing is deleted by itself.',

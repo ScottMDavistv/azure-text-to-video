@@ -52,11 +52,11 @@ def finishing(studio, patch, folder):
     films = two.Studio54(studio, patch, Path(folder), film=False)
 
     class Azure(three.Azure):
-        def __call__(self, url, *, headers, body, limit):
+        def __call__(self, url, *, headers, body, limit, **before):
             asked = json.loads(body)["response_format"]["json_schema"]["schema"]["required"] if body and b"json_schema" in body else []
             self.answer = ({"name": "Kites in the wind", "about": "Colored kites rise over a quiet beach."} if "name" in asked else {"line": "Shorter words."} if "line" in asked else
                            {"appearances": [{"start_ms": 0, "end_ms": 3000, "position": "bottom-right", "width_percent": 18, "fade_in_ms": 0, "fade_out_ms": 1000, "black_from_ms": None, "black_to_ms": None}]})
-            return super().__call__(url, headers=headers, body=body, limit=limit)
+            return super().__call__(url, headers=headers, body=body, limit=limit, **before)
     films.azure = Azure()
     return films
 

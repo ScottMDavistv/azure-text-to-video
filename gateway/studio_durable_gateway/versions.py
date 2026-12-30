@@ -21,7 +21,7 @@ MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), "lv-version", 202),
     (re.compile(rf"/projects/(?P<project>{ID})/film-services/start\Z"), "lv-services-start", 200),
 )
-# Stop and the report: open with the ledger's own setup page, also when versions are off, so a Stop is never refused for that.
+# Stop and the report: open whenever this gateway serves the ledger, whatever other switch is off, so a Stop is never refused for that.
 STOP = ((re.compile(rf"/projects/(?P<project>{ID})/film-services/stop\Z"), "lv-services-stop", 200),)
 SERVICES = routes.Route("lv-services", re.compile(rf"/projects/(?P<project>{ID})/film-services\Z"), True, "json", None)
 NO_BODY = frozenset({"lv-services-stop", "lv-services-start"})
@@ -39,7 +39,7 @@ REASONS = frozenset({
     "logo_time_invalid", "logo_times_overlap", "logo_too_tall", "film_missing", "film_changed", "confirm_mismatch", "approval_too_late", "price_changed",
     "price_too_old", "daily_limit_reached", "preview_limit_reached", "settings_changed", "storage_full", "version_id_used", "settings_too_large",
     "script_invalid", "script_too_long", "script_changed", "script_missing", "shot_without_text", "shot_repeated", "shot_unknown", "shots_out_of_order", "translation_missing",
-    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made", "services_stopped", "stop_not_finished"})
+    "sentence_too_long", "voice_settings_invalid", "words_settings_invalid", "line_too_long", "services_off", "version_too_expensive", "services_changed", "another_being_made", "services_stopped"})
 _ENDED = REASONS | {"media_refused", "took_too_long", "film_unreadable", "film_unexpected", "version_unexpected", "stopped_too_often", "storage_unavailable",
                     "not_enough_disk", "published_too_late",
                     "service_unavailable", "speech_refused", "translation_refused", "model_refused", "over_the_approved_amount"}
@@ -196,9 +196,9 @@ def _services(d):
     if type(d) is dict and d.get("installed") is False:       # said by the API itself, never concluded from an error
         _need(set(d) == {"installed"})
         return d
-    _need(type(d) is dict and set(d) == {"stopped", "stopped_at", "emptied", "running", "waiting", "running_until", "runs_today", "messages", "failed", "money", "as_of"}
-          and type(d["stopped"]) is bool and type(d["emptied"]) is bool and (d["stopped_at"] is not None) == d["stopped"] and (d["stopped_at"] is None or _time(d["stopped_at"]))
-          and all(_whole(d[k], 10**6) for k in ("running", "waiting", "runs_today")) and (d["messages"] is None or _whole(d["messages"], 10**6))
+    _need(type(d) is dict and set(d) == {"stopped", "stopped_at", "running", "waiting", "running_until", "runs_today", "failed", "money", "as_of"}
+          and type(d["stopped"]) is bool and (d["stopped_at"] is not None) == d["stopped"] and (d["stopped_at"] is None or _time(d["stopped_at"]))
+          and all(_whole(d[k], 10**6) for k in ("running", "waiting", "runs_today"))
           and (d["running_until"] is not None) == (d["running"] > 0) and (d["running_until"] is None or _time(d["running_until"])) and _time(d["as_of"])
           and type(d["failed"]) is list and len(d["failed"]) <= 10
           and all(type(f) is dict and set(f) == {"version_id", "kind", "reason", "ended_at"} and bool(canonical_uuid(f["version_id"])) and f["kind"] in KINDS

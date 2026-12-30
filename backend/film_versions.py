@@ -7,6 +7,7 @@ One table partition holds everything, so each rule below is one conditional tran
 - ``approval:<id>``  written once with the approval and never changed: the same, and the room it holds;
 - ``budget:<project>``  spent today, reserved by open versions, bytes stored, and the owner's Stop (release 5.4.2);
 - ``upload:<project>:<name>``  every kept upload, counted before it is written;
+- ``installation``  written once: the one project (release 5.4.2);
 - ``run:<id>:<n>``  every run of the finishing job, written before it does anything.
 
 Money: spent today + everything reserved + the held-back part never passes the daily limit. Approval and its
@@ -17,16 +18,17 @@ smaller daily limit as well. The price is part of the approval and is checked ag
 Storage: an approval holds room for the output of every run it allows. A run that lost its lease keeps its whole
 room for good, so a file it may still write is already counted, and it can never become the version's result.
 
-One project: only STUDIO_FINISHING_PROJECT may have versions (release 5.4.2), so its budget row is the whole
-installation's, and its owner is the one who may stop and start the finishing work and see its money.
+One project: only the project of the ``installation`` row may have versions (release 5.4.2). That row is written once and
+never changed, and only when no row of another project is there, so a changed setting can never begin a second budget
+or leave the first one behind. Its budget row is the whole installation's, and its owner alone may stop and start the
+finishing work and see its money.
 
-Stop: every press of "Stop the services" writes the next stop number on the budget row, before anything else. An
-approval holds the number it was read under, before its message was sent; a run holds the number it was claimed under.
-Both are conditional on that row, so neither is ever committed across a Stop, also not when Start follows at once. A run looks at the number
-before every paid call and every stored file. After its number is written, Stop empties the queue and then notes that it is
-empty; Start is refused before that. Start sends a message for every approved version, also one that a run still
-holds, and only then opens. Nothing is lost if a message is: the approved row is the work, and ``wake`` finds one
-that no run took up. A result whose files were all stored before the Stop may still be written; that pays for nothing.
+Stop: every press of "Stop the services" writes the next stop number on the budget row. Every approval and every run is
+conditional on that row, so none is committed after it. A run holds the number it was claimed under and looks at it at the
+last moment before every paid request is sent and before every stored file, so a quick Start does not revive it. Messages are
+left where they are: a start that Azure still makes reads one, puts it back for five minutes and ends. So neither
+Stop nor Start can lose approved work, and Start is only the mark. A result whose files were all stored before the
+Stop may still be written; that pays for nothing.
 
 States: ``intent`` (15 minutes) then exactly one of ``approved`` or ``expired``; ``approved`` ends as ``ready`` or
 ``failed``. The API commits ``approved`` only on an unexpired intent whose message is already in the queue; the job
@@ -51,7 +53,6 @@ FINAL = frozenset({EXPIRED, READY, FAILED})
 KINDS = frozenset({"film", "stills", "voice", "words"})
 LOOKS = frozenset({"stills", "words"})        # previews and suggestions: they have a smaller daily limit of their own
 INTENT_FOR = timedelta(minutes=15)
-WAKE_AFTER = timedelta(minutes=20)              # longer than any wait the job gives a message
 SURE = timedelta(seconds=60)                   # far longer than one table request can live
 MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2}
 RUN_SECONDS = 900                              # one run's fixed longest time; the deployment sets the same limit
@@ -296,7 +297,7 @@ class Store:
         doc, etag = self._read("budget:" + project)
         day = self.clock().date().isoformat()
         doc = {"project": project, "day": day, "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0,
-               "runs": 0, "stoppedAt": None, "stops": 0, "emptied": True, **(doc or {})}                     # a row of 5.4.0 keeps what it counted
+               "runs": 0, "stoppedAt": None, "stops": 0, **(doc or {})}                     # a row of 5.4.0 keeps what it counted
         if doc["day"] < day:                                  # reservations and stored bytes stay
             doc = {**doc, "day": day, "spent": 0, "previewSpent": 0, "runs": 0}
         return doc, etag
@@ -341,33 +342,37 @@ class Store:
                 "stored_bytes": b["stored"], "storage_bytes": limits.storage}
 
     # ------------------------------------------------------------------------------- the owner's Stop and Start
+    def installed(self, project, *, create=False):
+        """True: ``project`` is the one project of this installation. The row is made once, before the first approval or Stop."""
+        _need(_uuid(project), "versions_off")
+        doc, _ = self._read("installation")
+        if doc is None and create:
+            from azure.core.exceptions import AzureError
+            try:
+                others = [r for r in self.t.query_entities(f"PartitionKey eq '{PARTITION}'") if r["project"] != project]
+            except AzureError:
+                raise VersionUncertain("versions_unavailable") from None
+            _need(not others, "versions_off")                 # what is counted there must be moved by a person first
+            self._commit(("installation", {"project": project}, None))
+            doc, _ = self._read("installation")
+        return doc is not None and doc["project"] == project
+
     def _press(self, project, change):
+        _need(self.installed(project, create=True), "versions_off")
         for _ in range(8):
             b, etag = self._budget(project)
             new = change(b)
-            if new is None:
-                return b
-            if self._commit(("budget:" + project, new, etag)):
-                return new
+            if new is None or self._commit(("budget:" + project, new, etag)):
+                return
         raise VersionUncertain("versions_busy")
 
     def stop(self, project):
-        """Every press is a Stop of its own, with the next number. Returns that number."""
+        """Every press is a Stop of its own, with the next number. The time of the first one is kept."""
         now = self.clock().isoformat()
-        return self._press(project, lambda b: {**b, "stoppedAt": b["stoppedAt"] or now, "stops": b["stops"] + 1, "emptied": False})["stops"]
+        self._press(project, lambda b: {**b, "stoppedAt": b["stoppedAt"] or now, "stops": b["stops"] + 1})
 
-    def emptied(self, project, number):
-        """The queue was emptied after Stop ``number``. A later Stop has its own emptying to do."""
-        return self._press(project, lambda b: {**b, "emptied": True} if b["stoppedAt"] and b["stops"] == number else None)["emptied"]
-
-    def start(self, project, number):
-        """Opens again, only if Stop ``number`` is still the last one and its queue was emptied."""
-        def change(b):
-            if b["stoppedAt"] is None:
-                return None
-            _need(b["stops"] == number and b["emptied"], "stop_not_finished")
-            return {**b, "stoppedAt": None}
-        self._press(project, change)
+    def start(self, project):
+        self._press(project, lambda b: {**b, "stoppedAt": None} if b["stoppedAt"] else None)
 
     def state(self, project):
         return self._budget(project)[0]
@@ -389,19 +394,6 @@ class Store:
         held = [d for d in open_ if d["leaseEndsAt"] and now < datetime.fromisoformat(d["leaseEndsAt"])]
         return held, [d for d in open_ if d not in held]
 
-    def wake(self, project):
-        """The IDs of approved versions that no run took up for a while: each needs a message again, and is noted as woken."""
-        b, out = self.state(project), []
-        if b["stoppedAt"]:
-            return out
-        for seen in self.open_work(project)[1]:
-            doc, etag = self._read("version:" + seen["id"])
-            now = self.clock()
-            since = max(datetime.fromisoformat(t) for t in (doc.get("wokenAt"), doc["approvedAt"], doc["leaseEndsAt"]) if t)
-            if doc["state"] == APPROVED and now >= since + WAKE_AFTER and self._commit(("version:" + seen["id"], {**doc, "wokenAt": now.isoformat()}, etag)):
-                out.append(seen["id"])
-        return out
-
     # ------------------------------------------------------------------------------- the API's three steps
     def _open(self, doc, now):
         """An approval of it exists, or could still be made. An intent past its whole time is over for certain: the job takes
@@ -421,7 +413,7 @@ class Store:
                 have = self.owned(project, owner, version_id)
                 _need((have["digest"], have["maximum"]) == (digest, maximum), "version_id_used")
                 return have
-            _need(limits.project == project, "versions_off")
+            _need(limits.project == project and self.installed(project, create=True), "versions_off")
             _need(not self.state(project)["stoppedAt"], "services_stopped")     # and no try of a description is used up
             more = []
             if kind not in LOOKS:
@@ -444,9 +436,8 @@ class Store:
                 return None                                   # another request was first: its try counts
         raise VersionUncertain("versions_busy")
 
-    def approve(self, version_id, limits, *, stops=0):
-        """After the message is in the queue: the approval and its reservation, in one transaction. ``stops``: the number of
-        the last Stop as it was before the message was sent; a Stop since then may have removed that message."""
+    def approve(self, version_id, limits):
+        """After the message is in the queue: the approval and its reservation, in one transaction."""
         limits.current(self.clock())
         for _ in range(8):
             doc, etag = self._read("version:" + version_id)
@@ -457,7 +448,7 @@ class Store:
                 return doc                                    # approved before; its answer was lost
             b, betag = self._budget(doc["project"])
             _need(limits.project == doc["project"], "versions_off")
-            _need(not b["stoppedAt"] and b["stops"] == stops, "services_stopped")     # the intent stays: sent again, it gets a new message
+            _need(not b["stoppedAt"], "services_stopped")     # the intent stays, and so does its message
             room = MAX_RUNS[doc["kind"]] * output_room(doc["kind"], doc["base"], doc["settings"])
             look = doc["maximum"] if doc["kind"] in LOOKS else 0
             no = ("price_changed" if doc["maximum"] != MAX_RUNS[doc["kind"]] * limits.one_run(doc["settings"]) or doc["maximum"] > limits.version or doc["runPrice"] != limits.one_run(doc["settings"]) else
@@ -512,7 +503,7 @@ class Store:
                 continue
             if not self._proved(version_id, doc):
                 return "held", None
-            if limits.project != doc["project"]:
+            if limits.project != doc["project"] or not self.installed(doc["project"]):
                 return "held", None
             if self.state(doc["project"])["stoppedAt"]:
                 return "later", 300

@@ -111,13 +111,13 @@ def test_a_description_is_asked_for_by_video_alone_and_only_a_short_plain_one_co
         assert (send_to_gateway(g, "GET", ROOT + path)[0] == 200) is ok, words
 
 
-SERVICES = {"stopped": True, "stopped_at": "2026-12-30T20:00:00+00:00", "emptied": True, "running": 1, "waiting": 2, "running_until": "2026-12-30T20:17:00+00:00", "runs_today": 3, "messages": 0,
+SERVICES = {"stopped": True, "stopped_at": "2026-12-30T20:00:00+00:00", "running": 1, "waiting": 2, "running_until": "2026-12-30T20:17:00+00:00", "runs_today": 3,
             "failed": [{"version_id": VID, "kind": "voice", "reason": "service_unavailable", "ended_at": "2026-12-30T19:00:00+00:00"}], "money": MONEY, "as_of": "2026-12-30T20:00:01+00:00"}
 
 
 def test_stop_and_start_have_no_body_and_their_answer_must_say_what_was_asked():
     started = {**SERVICES, "stopped": False, "stopped_at": None}
-    setup = {**FILM, "STUDIO_ENABLE_R184_SETUP": "true"}
+    setup = FILM
     for what, answer, other in (("stop", SERVICES, started), ("start", started, SERVICES)):
         conn = _Conn(200, answer)
         g, log = _real(conn, setup)
@@ -134,8 +134,7 @@ def test_stop_and_start_have_no_body_and_their_answer_must_say_what_was_asked():
     for answer in (SERVICES, {"installed": False}, {**SERVICES, "money": None}):
         assert send_to_gateway(_real(_Conn(200, answer), off)[0], "GET", ROOT + "film-services") == (200, answer)
     assert send_to_gateway(_real(_Conn(200, {"installed": False}), setup)[0], "POST", ROOT + "film-services/start")[0] == 502
-    for change in ({"extra": 1}, {"running": 0}, {"stopped": False}, {"messages": -1}, {"failed": [{**SERVICES["failed"][0], "reason": "secret text"}]}, {"stopped_at": "now"}, {"installed": False}, {"emptied": None}):
+    for change in ({"extra": 1}, {"running": 0}, {"stopped": False}, {"failed": [{**SERVICES["failed"][0], "reason": "secret text"}]}, {"stopped_at": "now"}, {"installed": False}):
         assert send_to_gateway(_real(_Conn(200, {**SERVICES, **change}), setup)[0], "GET", ROOT + "film-services")[0] == 502, change
-    for code in ("services_stopped", "stop_not_finished"):
-        got = send_to_gateway(_real(_Conn(409, {"detail": {"code": code}}), setup)[0], "POST", ROOT + ("film-versions" if code == "services_stopped" else "film-services/start"), *([SEND] if code == "services_stopped" else []))
-        assert got[0] == 409 and code in json.dumps(got[1])
+    got = send_to_gateway(_real(_Conn(409, {"detail": {"code": "services_stopped"}}), setup)[0], "POST", ROOT + "film-versions", SEND)
+    assert got[0] == 409 and "services_stopped" in json.dumps(got[1])

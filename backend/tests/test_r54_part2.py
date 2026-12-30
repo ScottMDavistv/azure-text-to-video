@@ -53,11 +53,12 @@ class Table(MemTable):
         row.metadata = {**row.metadata, "timestamp": (self.stamps or {}).get((kw["partition_key"], kw["row_key"]))}
         return row
 
-    def query_entities(self, flt, *, parameters):
-        """Only the one filter the store uses."""
-        assert flt == "PartitionKey eq @p and project eq @j and RowKey ge @a and RowKey lt @b"
+    def query_entities(self, flt, *, parameters=None):
+        """Only the two filters the store uses: one project's rows of a kind, or every row."""
+        every = parameters is None and flt == f"PartitionKey eq '{fv.PARTITION}'"
+        assert every or flt == "PartitionKey eq @p and project eq @j and RowKey ge @a and RowKey lt @b"
         return [self.get_entity(partition_key=p, row_key=r) for (p, r), v in sorted(self.rows.items())
-                if p == parameters["p"] and v["project"] == parameters["j"] and parameters["a"] <= r < parameters["b"]]
+                if every and p == fv.PARTITION or not every and (p == parameters["p"] and (v["project"] == parameters["j"] and parameters["a"] <= r < parameters["b"]))]
 
 
 @pytest.fixture
@@ -106,7 +107,7 @@ def reason(call, *a, **k):
 def test_an_approval_is_one_step_with_its_reservation_and_is_safe_to_repeat(world):
     store, limits, _, table = world
     begun(store, limits)
-    assert budget(store) == {"project": P1, "day": "2026-12-29", "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0, "runs": 0, "stoppedAt": None, "stops": 0, "emptied": True}
+    assert budget(store) == {"project": P1, "day": "2026-12-29", "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0, "runs": 0, "stoppedAt": None, "stops": 0}
     got = store.approve(vid(1), limits)
     assert got["state"] == "approved" and budget(store)["reserved"] == limits.maximum("film", {}) == 500_000
     assert store.approve(vid(1), limits)["approvedAt"] == got["approvedAt"] and budget(store)["reserved"] == 500_000
@@ -704,17 +705,6 @@ class Queue:
                 r["at"] = self.clock() + timedelta(seconds=visibility_timeout)
                 return [SimpleNamespace(content=r["content"], dequeue_count=r["n"], row=r)]
         return []
-
-    def clear_messages(self):
-        if self.down:
-            raise ServiceRequestError("synthetic")
-        self.rows.clear()
-
-    def get_queue_properties(self):
-        from types import SimpleNamespace
-        if self.down:
-            raise ServiceRequestError("synthetic")
-        return SimpleNamespace(approximate_message_count=len(self.rows))
 
     def update_message(self, m, *, visibility_timeout):
         m.row["at"] = self.clock() + timedelta(seconds=visibility_timeout)

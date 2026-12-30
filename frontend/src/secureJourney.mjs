@@ -594,6 +594,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       return readOldPrompts(await request('/projects/' + id + '/long-video/quotes/' + quote + '/prompts', { signal, interactive: false }), id, quote)
     },
     // Release 5.4: versions of a finished video. The server prices, checks and limits everything.
+    /** 5.4.2: Stop, Start and the report. They need no switch of Studio's own, so a Stop is always asked for. */
+    services(projectId) {
+      const root = '/projects/' + validateProjectId(projectId) + '/film-services'
+      const press = what => async signal => readServices(await request(root + what, { method: 'POST', signal, interactive: false }), readMoney)
+      return { read: async signal => readServices(await request(root, { signal, interactive: false }), readMoney), stop: press('/stop'), start: press('/start') }
+    },
     films(projectId) {
       const root = '/projects/' + validateProjectId(projectId) + '/'
       const get = (path, signal) => request(root + path, { signal, interactive: false })
@@ -601,9 +607,6 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       const one = id => 'film-versions/' + validateProjectId(id)
       return {
         list: async signal => readVersionList(await get('film-versions', signal)),
-        services: async signal => readServices(await get('film-services', signal), readMoney),
-        stopServices: async signal => readServices(await request(root + 'film-services/stop', { method: 'POST', signal, interactive: false }), readMoney),
-        startServices: async signal => readServices(await request(root + 'film-services/start', { method: 'POST', signal, interactive: false }), readMoney),
         read: async (id, signal) => readVersion(await get(one(id), signal)),
         preview: async (ask, signal) => readVersionPreview(await post('film-versions/preview', ask, signal), ask),
         // one ID for one approval: sending it again after a lost answer never makes or pays for a second one

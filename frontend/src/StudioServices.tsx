@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 import type { BuildRow } from './longVideoBuild.mjs'
 import { versionProblem } from './filmVersions.mjs'
-import type { FilmsApi, LedgerSetupStatus } from './secureJourney.mjs'
+import type { LedgerSetupStatus, ServicesApi } from './secureJourney.mjs'
 import { look, parts, report, stopAll, type Seen } from './studioServices.mjs'
 
 /** 5.4.2: one Stop for everything, one Start, and what is going on. Stop needs one press. Start turns the extras on;
  *  renders are resumed by the ledger's own checked steps, because that lets Fal money be spent again. */
-export function StudioServices({ readLedger, stopLedger, films, builds, openSetup, changed }: {
+export function StudioServices({ readLedger, stopLedger, services, builds, openSetup, changed }: {
   readLedger: (signal: AbortSignal) => Promise<LedgerSetupStatus>
   stopLedger: (signal: AbortSignal) => Promise<'stopped' | 'stop_pending_confirmation'>
-  films?: FilmsApi
+  services: ServicesApi
   builds: readonly BuildRow[] | null
   openSetup?: () => void
   changed: () => void
@@ -17,8 +17,8 @@ export function StudioServices({ readLedger, stopLedger, films, builds, openSetu
   const [seen, setSeen] = useState<Seen | null>(null)
   const [busy, setBusy] = useState<'stop' | 'start' | 'read' | ''>('read')
   const [notice, setNotice] = useState('')
-  const api = useRef({ readLedger, stopLedger, films, changed })
-  useEffect(() => { api.current = { readLedger, stopLedger, films, changed } })
+  const api = useRef({ readLedger, stopLedger, services, changed })
+  useEffect(() => { api.current = { readLedger, stopLedger, services, changed } })
   const task = useRef<AbortController | null>(null)
 
   useEffect(() => {
@@ -37,8 +37,8 @@ export function StudioServices({ readLedger, stopLedger, films, builds, openSetu
     let said = ''
     try {
       if (kind === 'stop') said = await stopAll(api.current, mine.signal)
-      if (kind === 'start' && api.current.films) {
-        await api.current.films.startServices(mine.signal)
+      if (kind === 'start') {
+        await api.current.services.start(mine.signal)
         said = 'Voice-overs, translations and logos are on.'
       }
     } catch (cause) {

@@ -27,7 +27,7 @@ _ONE_LOGO = threading.Lock()
 MAX_BODY = 16 * 1024
 MAX_SCRIPT_BODY = 768 * 1024
 _STATUS = {"version_missing": 404, "film_missing": 404, "file_missing": 404, "versions_off": 404, "unavailable": 503, "logo_too_large": 413,
-           "version_id_used": 409, "another_being_made": 409, "services_stopped": 409, "stop_not_finished": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
+           "version_id_used": 409, "another_being_made": 409, "services_stopped": 409, "approval_not_proven": 409, "script_missing": 404, "confirm_mismatch": 409}
 
 
 def _versions_table():
@@ -413,107 +413,75 @@ def _send(store, v, limits):
     """First the message, then the approval: an approved version always has its message."""
     if v["state"] != fv.INTENT:
         return v
-    before = store.state(v["project"])
-    fv._need(not before["stoppedAt"], "services_stopped")
-    _messages([v["id"]])
-    return store.approve(v["id"], limits, stops=before["stops"])
+    try:
+        with _queue() as queue:
+            queue.send_message(v["id"], time_to_live=-1)
+    except AzureError:
+        raise fv.VersionUncertain("versions_unavailable") from None
+    return store.approve(v["id"], limits)
 
 
 _NOT_INSTALLED = {"installed": False}
 
 
 def _services_project(project_id):
-    """Stop and the report work whatever else is wrong with the settings. None ("not installed") only when no part of the
-    installation is there, or when it belongs to another project."""
-    env, pid = os.environ, str(project_id)
-    named = env.get("STUDIO_FINISHING_PROJECT", "")
-    if not lv._r184_mode() or not (named or env.get("STUDIO_FINISHING_QUEUE") or env.get("STUDIO_VERSIONS_CONTAINER")) or (fv._uuid(named) and named != pid):
+    """The one project, whatever else is wrong with the settings. None: the deployment itself says that this part is not
+    installed ("none"). A missing or odd value is unknown, never "not installed"."""
+    named = os.environ.get("STUDIO_FINISHING_PROJECT", "")
+    if named == "none":
         return None
-    return pid
+    if not fv._uuid(named):
+        raise _problem(503, "services_unknown")
+    if named != str(project_id):
+        raise _problem(403, "project_owner_required")
+    return named
 
 
 def _services(store, project, owner):
-    """What the owner sees next to Stop and Start. An unknown count is said as unknown, never as empty."""
+    """What the owner sees next to Stop and Start."""
     held, waiting = store.open_work(project)
     now, mine = store.clock(), store.listed(project, owner)
     failed = [v for v in mine if v["state"] == fv.FAILED and v["endedAt"] and now - datetime.fromisoformat(v["endedAt"]) < timedelta(days=1)]
-    try:
-        with _queue() as queue:
-            messages = queue.get_queue_properties().approximate_message_count
-    except Exception:                                               # unavailable, or a setting that is not valid
-        messages = None
     try:
         money = store.money(project, _on(project))
     except HTTPException:                                           # nothing new can be approved then; Stop does not need them
         money = None
     b = store.state(project)
-    return {"stopped": b["stoppedAt"] is not None, "stopped_at": b["stoppedAt"], "emptied": b["emptied"], "running": len(held), "waiting": len(waiting),
-            "running_until": max((d["leaseEndsAt"] for d in held), default=None), "runs_today": b["runs"], "messages": messages,
+    return {"stopped": b["stoppedAt"] is not None, "stopped_at": b["stoppedAt"], "running": len(held), "waiting": len(waiting),
+            "running_until": max((d["leaseEndsAt"] for d in held), default=None), "runs_today": b["runs"],
             "failed": [{"version_id": v["id"], "kind": v["kind"], "reason": v["reason"], "ended_at": v["endedAt"]} for v in failed[:10]],
             "money": money, "as_of": now.isoformat()}
 
 
+async def _switch(project_id, request, change):
+    authorization = _authorization(request)
+
+    def switch():
+        owner, pid = _owner_of(str(project_id), authorization), _services_project(project_id)
+        if pid is None:
+            return _NOT_INSTALLED
+        store = fv.Store(_versions_table())
+        change(store, pid)
+        return _services(store, pid, owner)
+    return JSONResponse(await _run(switch), headers=_NO_STORE)
+
+
 @router.get("/{project_id}/film-services")
 async def read_services(project_id: UUID, request: Request):
-    pid, authorization = _services_project(project_id), _authorization(request)
-
-    def read():
-        owner = _owner_of(str(project_id), authorization)
-        return _services(fv.Store(_versions_table()), pid, owner) if pid else _NOT_INSTALLED
-    return JSONResponse(await _run(read), headers=_NO_STORE)
+    return await _switch(project_id, request, lambda store, pid: None)
 
 
 @router.post("/{project_id}/film-services/stop")
 async def stop_services(project_id: UUID, request: Request):
-    """First the Stop itself, then the queue is emptied so that Azure has nothing to start the job for, then that is noted.
-    Safe to press again; that finishes an emptying that failed."""
-    pid, authorization = _services_project(project_id), _authorization(request)
-
-    def stop():
-        owner = _owner_of(str(project_id), authorization)
-        if pid is None:
-            return _NOT_INSTALLED
-        store = fv.Store(_versions_table())
-        number = store.stop(pid)
-        try:
-            with _queue() as queue:
-                if store.state(pid)["stops"] == number:             # a later Stop empties it itself
-                    queue.clear_messages()
-                    store.emptied(pid, number)
-        except Exception:                                           # stopped all the same, and shown as not emptied
-            pass
-        return _services(store, pid, owner)
-    return JSONResponse(await _run(stop), headers=_NO_STORE)
+    """The owner's Stop needs no switch, limit or queue: only the table that every approval and run is bound to."""
+    return await _switch(project_id, request, lambda store, pid: store.stop(pid))
 
 
 @router.post("/{project_id}/film-services/start")
 async def start_services(project_id: UUID, request: Request):
-    """First a message for every approved version, then open. If a message cannot be sent it stays stopped; safe to press
-    again, a message too many does nothing."""
     _on(project_id)
     _writes()
-    pid, authorization = str(project_id), _authorization(request)
-
-    def start():
-        store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        b = store.state(pid)
-        if b["stoppedAt"]:
-            fv._need(b["emptied"], "stop_not_finished")
-            held, waiting = store.open_work(pid)
-            _messages([v["id"] for v in held + waiting])
-            store.start(pid, b["stops"])
-        return _services(store, pid, owner)
-    return JSONResponse(await _run(start), headers=_NO_STORE)
-
-
-def _messages(ids):
-    try:
-        if ids:
-            with _queue() as queue:
-                for i in ids:
-                    queue.send_message(i, time_to_live=-1)
-    except AzureError:
-        raise fv.VersionUncertain("versions_unavailable") from None
+    return await _switch(project_id, request, lambda store, pid: store.start(pid))
 
 
 @router.get("/{project_id}/film-versions")
@@ -523,10 +491,6 @@ async def list_versions(project_id: UUID, request: Request):
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        try:
-            _messages(store.wake(pid))                              # approved work whose message was lost; it was paid for by its approval
-        except fv.VersionUncertain:
-            pass
         return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits), "as_of": store.clock().isoformat()}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 

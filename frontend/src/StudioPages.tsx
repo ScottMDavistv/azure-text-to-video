@@ -4,7 +4,7 @@ import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
 import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonText, versionProblem,
   versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
   type Player, type PlayerView, type Prepared, type Version, type VersionView, type VersionWatch, type WaitingApproval } from './filmVersions.mjs'
-import type { FilmsApi, LedgerSetupStatus } from './secureJourney.mjs'
+import type { FilmsApi, LedgerSetupStatus, ServicesApi } from './secureJourney.mjs'
 import { StudioServices } from './StudioServices'
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { StudioLogo } from './StudioLogo'
@@ -34,6 +34,7 @@ export type StudioExtras = {
   films?: FilmsApi
   readKey?: (signal: AbortSignal) => Promise<LedgerSetupStatus>
   stopLedger?: (signal: AbortSignal) => Promise<'stopped' | 'stop_pending_confirmation'>
+  services?: ServicesApi
   openSetup?: () => void
 }
 
@@ -51,7 +52,7 @@ export function StudioPages(parts: StudioExtras & {
   onDownload?: (quoteId: string, signal: AbortSignal) => Promise<Blob>
   onClose: () => void
 }) {
-  const { buildView, projectId, approval, films, readKey, stopLedger, openSetup, owner } = parts
+  const { buildView, projectId, approval, films, readKey, stopLedger, services, openSetup, owner } = parts
   const [page, setPage] = useState<Page>('new')
   const [chosen, setChosen] = useState('')
   const [facts, setFacts] = useState<ReadonlyMap<string, Build>>(new Map())
@@ -253,7 +254,7 @@ export function StudioPages(parts: StudioExtras & {
       {ended.length > 0 && <details className="studio-card"><summary>Builds that did not finish ({ended.length})</summary>
         <ul>{ended.map(b => <li key={b.id}>{dayTime(b.approvedAt ?? b.closedAt)}: {b.phase === 'stopped' ? 'stopped' : 'did not finish'}</li>)}</ul></details>}
     </>
-  } else if (page === 'money') body = <>{readKey && stopLedger && <StudioServices readLedger={readKey} stopLedger={stopLedger} films={films} builds={buildView?.builds ?? null} openSetup={openSetup} changed={parts.onRefresh} />}
+  } else if (page === 'money') body = <>{readKey && stopLedger && services && <StudioServices readLedger={readKey} stopLedger={stopLedger} services={services} builds={buildView?.builds ?? null} openSetup={openSetup} changed={parts.onRefresh} />}
     <section className="studio-card">{parts.moneyPanel ?? <p>Reading…</p>}</section>{readKey && <KeyCard read={readKey} openSetup={openSetup} />}</>
   else if (!picked) body = nothing
   else if (page === 'watch') body = <>{picker}<Watch key={picked.id} title={nameOf(picked.id, picked.at)} about={names.get(picked.id)?.about ?? ''} id={picked.id} at={picked.at} build={picked.build} versions={mine}
