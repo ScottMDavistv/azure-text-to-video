@@ -9,8 +9,9 @@ import pytest
 import test_r184_capacity_ledger as base
 from test_r184_capacity_ledger import ACCOUNT, ENV
 from test_r184_protocol_v3 import V3World, code
-from fal_capacity_ledger import (EVIDENCE_SCHEMA, MAX_EVIDENCE_STR, MAX_EVIDENCE_STR_BY_FIELD, Ledger, LedgerRefused,
-                                 spec_digest)
+import fal_capacity_ledger as L
+from fal_capacity_ledger import (EVIDENCE_SCHEMA, MAX_ACCOUNT_PRICES, MAX_EVIDENCE_STR, MAX_EVIDENCE_STR_BY_FIELD,
+                                 MAX_PRICE_TEXT, Ledger, LedgerRefused, spec_digest)
 from ledger_collector import batches
 
 TABLES_TEXT = 32_768            # characters Azure Tables holds in one text property (64 KiB of UTF-16)
@@ -103,11 +104,15 @@ def shapes_and_prices(n):
     return shapes, prices
 
 
+def configure(w, shapes):
+    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, clock=w.clock, shapes=shapes, owner_oids=[base.OWNER],
+                      tag_secret=b"k")
+
+
 @pytest.mark.parametrize("n", [21, 22, 23, 24, 60, 84])
 def test_more_shapes_than_today_are_priced(w, n):
     shapes, prices = shapes_and_prices(n)
-    w.ledger = Ledger(w.table, account=ACCOUNT, environment=ENV, clock=w.clock, shapes=shapes, owner_oids=[base.OWNER],
-                      tag_secret=b"k")
+    configure(w, shapes)
     assert tick(w, ids(3), prices=prices)["recorded"] == 3
     stored = w.acct()["prices"]
     assert set(json.loads(stored)) >= set(prices) and len(stored) < TABLES_TEXT
@@ -134,3 +139,77 @@ def test_only_those_three_fields_have_more_room(w):
         with pytest.raises(LedgerRefused) as e:
             w.ledger.publish_evidence(w.collector, epoch=w.epoch, rows=[{**row, field: long}], claim=w.claim)
         assert code(e) == "evidence_invalid"
+
+
+# ---- the account row's own price list (WorkSpace, PR #137 H1)
+def named(prefix, n):
+    return {f"{prefix}-{i:03d}s": base.SPEC[base.SHAPE] for i in range(n)}
+
+
+def priced(names, unit_price="0.123456", digest=base.SPEC_DIGEST):
+    return {k: {"unit": "second", "unitPrice": unit_price, "specDigest": digest, "estimateNano": 1_500_000_000} for k in names}
+
+
+def test_a_shape_that_is_no_longer_configured_leaves_the_price_list(w):
+    """Many configurations one after the other: the list holds the current shapes only and never adds up."""
+    for step in range(8):
+        shapes = {**base.SPEC, **named(f"family{step}-1080p", 60)}
+        configure(w, shapes)
+        assert tick(w, ids(2), prices=priced(shapes))["recorded"] == 3
+        stored = w.acct()["prices"]
+        assert set(json.loads(stored)) == set(shapes) and len(stored) <= MAX_ACCOUNT_PRICES
+
+
+def test_runs_that_each_price_other_shapes_never_pass_the_bound_and_keep_the_money_evidence(w):
+    """Every run is within its own bound, but together they are not: no shape stays priced, and the balance, the
+    reconciliation and a bill are still recorded."""
+    shapes = {**base.SPEC, **named("a", 80), **named("b", 80), **named("c", 80)}
+    configure(w, shapes)
+    sizes = []
+    for part in ("a", "b", "c"):
+        assert tick(w, ids(2), prices=priced(named(part, 80)))["recorded"] == 3
+        sizes.append(len(w.acct()["prices"]))
+        assert sizes[-1] <= MAX_ACCOUNT_PRICES
+        assert w.acct()["lastObsReceivedAt"] == w.clock().isoformat()                     # the balance counts
+    assert 2 in sizes                                                                     # "{}": unpriced, not too long
+    unmatched = int(w.acct()["unmatchedNano"])
+    w.bill(str(uuid.uuid4()), 1.0)
+    assert int(w.acct()["unmatchedNano"]) == unmatched + base.USD                         # a bill still counts
+
+
+def test_an_unpriced_list_blocks_a_new_approval(w, monkeypatch):
+    monkeypatch.setattr(L, "MAX_ACCOUNT_PRICES", 10)
+    assert tick(w, [])["recorded"] == 3
+    assert w.acct()["prices"] == "{}" and w.ledger._price(w.acct(), base.SHAPE, L.PRICE_FRESH_INTENT) is None
+
+
+@pytest.mark.parametrize("bad", [
+    {"unitPrice": "0." + "1" * MAX_PRICE_TEXT}, {"unitPrice": "0.1" + "0" * 9000}, {"specDigest": "f" * 9000},
+    {"specDigest": None}, {"specDigest": 7}, {"specDigest": "F" * 64}])
+def test_a_price_that_is_not_in_its_exact_form_leaves_the_shape_unpriced(w, bad):
+    tick(w, [])
+    assert base.SHAPE in json.loads(w.acct()["prices"])
+    good = priced([base.SHAPE])
+    good[base.SHAPE].update(bad)
+    assert tick(w, [], prices=good)["recorded"] == 3
+    assert w.acct()["prices"] == "{}" and w.acct()["lastObsReceivedAt"] == w.clock().isoformat()
+
+
+def test_the_longest_valid_price_is_kept(w):
+    longest = "0." + "1" * (MAX_PRICE_TEXT - 2)
+    assert tick(w, [], prices=priced([base.SHAPE], longest))["recorded"] == 3
+    assert json.loads(w.acct()["prices"])[base.SHAPE]["unitPrice"] == longest
+
+
+def test_an_earlier_writer_reads_long_rows_but_cannot_record_another_long_run(w, monkeypatch):
+    """The rollback limit: with more than 102 IDs the earlier writer must not come back."""
+    assert tick(w, ids(500))["recorded"] == 3
+    monkeypatch.setattr(L, "MAX_EVIDENCE_STR_BY_FIELD", {})
+    acct = w.acct()
+    row = w.row(f"ev:recon:r-{w.epoch}-g{w.gen}")
+    assert len(json.loads(row["requestIds"])) == 500
+    with pytest.raises(LedgerRefused) as e:
+        tick(w, ids(103))
+    assert code(e) == "evidence_invalid"
+    assert w.acct()["lastObsGeneration"] == acct["lastObsGeneration"]
+    assert tick(w, ids(102))["recorded"] == 3

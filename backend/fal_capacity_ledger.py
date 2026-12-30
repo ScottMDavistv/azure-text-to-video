@@ -124,6 +124,9 @@ MAX_EVIDENCE_STR = 4096
 # the account row keeps each price with more fields, so this bound is lower. Azure Tables holds 32,768 characters in
 # one text. This is room, not a cure: the collector still reads every ID since the baseline on every run.
 MAX_EVIDENCE_STR_BY_FIELD = {"recon": {"requestIds": 32_000, "billedIds": 32_000}, "obs": {"prices": 16_000}}
+# The account row's own price list is built from many runs, so the bound of one run does not bound it.
+MAX_ACCOUNT_PRICES = 32_000
+MAX_PRICE_TEXT = 40             # characters of one stored unit price; a longer text is not a price
 MAX_INT32 = 2**31 - 1
 UNTRUSTED = "untrusted"
 
@@ -686,7 +689,8 @@ class Ledger:
         rows.sort(key=lambda r: int(r["key"].split("-g")[1]))
         changes = {}
         low = _n(acct["providerLowNano"])
-        prices = json.loads(acct.get("prices", "{}"))
+        # 5.4.1: a shape this writer no longer has is never priced (``_price``), so its old entry is not carried on
+        prices = {k: v for k, v in json.loads(acct.get("prices", "{}")).items() if k in self.shapes}
         hist = json.loads(acct.get("balanceHistory", "[]"))
         now = self.clock()
         for r in rows:
@@ -723,15 +727,19 @@ class Ledger:
             for shape, p in observed.items():
                 spec = self.shapes.get(shape)
                 ok = valid_price(p, spec) if isinstance(p, dict) and spec is not None else None
-                if ok is None:
+                if ok is None or len(ok[0]) > MAX_PRICE_TEXT or type(p.get("specDigest")) is not str \
+                        or not SHA256_RE.fullmatch(p["specDigest"]):
                     prices.pop(shape, None)  # an invalid price makes the shape unpriced, never cheaper
                     continue
                 prices[shape] = {"unit": p["unit"], "unitPrice": ok[0], "estimateNano": str(ok[1]),
                                  "receivedAt": _iso(received), "epoch": epoch, "specDigest": p.get("specDigest")}
             hist = (hist + [[_iso(received), str(balance), epoch]])[-HISTORY:]
         if last != int(acct.get("lastObsGeneration", 0)):
+            text = json.dumps(prices, sort_keys=True)          # ASCII only: one character is one UTF-16 unit
+            if len(text) > MAX_ACCOUNT_PRICES:
+                text = "{}"           # 5.4.1: no shape is priced, so nothing new is sent; the balance still counts
             changes.update(lastObsGeneration=last, providerLowNano=str(low),
-                           prices=json.dumps(prices, sort_keys=True), balanceHistory=json.dumps(hist))
+                           prices=text, balanceHistory=json.dumps(hist))
         return changes
 
     def _state(self, acct):
