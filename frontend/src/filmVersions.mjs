@@ -344,7 +344,9 @@ export function createAutoDownload({ ledger, saveFile, allowed = async () => tru
         try {
           const blob = await item.get(task.signal)
           if (closed || !await book.isOn() || !await allowed() || closed) throw new Error('not now')
-          if (await book.done(item.id, mine)) saveFile(blob, item.name)                               // first the note, then the file: never two copies
+          // first the note, then the file: never two copies. The note takes time too, so the person and the page are asked
+          // again after it, and nothing comes between that answer and the file
+          if (await book.done(item.id, mine) && await allowed() && !closed) saveFile(blob, item.name)
         } catch { await book.release(item.id, mine) }
       }
     }),

@@ -241,6 +241,33 @@ def test_a_request_that_arrives_after_its_price_ended_makes_nothing(studio):  # 
     assert st.approve(doc, seen, 1, approve_before="2099-01-01T00:00:00+00:00").status_code == 202
 
 
+@pytest.mark.parametrize("wait,ok", [(timedelta(seconds=30), True), (timedelta(minutes=2), False), (timedelta(minutes=10), False)])
+def test_a_slow_queue_never_stretches_the_time_of_the_price(studio, monkeypatch, wait, ok):  # noqa: F811
+    """The intent is made two and a half minutes before the price ends; then its message takes its time."""
+    from test_r54_part2 import vid
+    st = studio
+    doc = logo(st)
+    seen, real = st.preview(doc).json(), st.queue.send_message
+    st.s.clock.t += timedelta(minutes=12, seconds=30)
+
+    def slow(*a, **k):
+        real(*a, **k)
+        st.s.clock.t += wait
+    monkeypatch.setattr(st.queue, "send_message", slow)
+    got = st.approve(doc, seen, 1)
+    assert got.status_code == (202 if ok else 422) and (ok or got.json()["detail"]["code"] == "approval_too_late")
+    monkeypatch.setattr(st.queue, "send_message", real)
+    if ok:
+        return
+    again = st.approve(doc, seen, 1)                                               # the same request once more: still too late
+    assert again.status_code == 422 and again.json()["detail"]["code"] == "approval_too_late"
+    st.s.clock.t += timedelta(minutes=3)
+    assert st.get(f"film-versions/{vid(1)}").json()["state"] == "expired" and run(st)[1]["state"] in ("final", "expired")
+    b = budget(fv.Store(st.table), PROJECT)
+    assert b["reserved"] == b["spent"] == 0 and not st.outputs.objects
+    assert st.approve(doc, st.preview(doc).json(), 2).status_code == 202            # and the film is free for a new one
+
+
 def test_a_price_that_ends_while_the_request_works_makes_nothing(studio, monkeypatch):  # noqa: F811
     st = studio
     doc = logo(st)

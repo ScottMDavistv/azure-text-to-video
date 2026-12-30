@@ -335,7 +335,7 @@ class Store:
         """Write the intent. The same ID with the same content gives the version as it is now.
 
         ``before``: when the price that the owner saw ends; a request that arrives later makes nothing, so its ID can be
-        given up for good then. A film has one version in the making at a time, whichever page or browser asks.
+        given up for good then. The intent ends then too, so nothing slow after it, like the queue, stretches that time. A film has one version in the making at a time, whichever page or browser asks.
         ``tries``: (those before it, their row's ETag, this one) for a description: its row and the intent are one write."""
         _need(_uuid(version_id) and kind in KINDS, "version_invalid")
         maximum, digest = limits.maximum(kind, settings), settings_digest(kind, base, settings)
@@ -357,7 +357,7 @@ class Store:
             _need(before is None or now < before - SURE, "approval_too_late")
             doc = {"id": version_id, "project": project, "owner": owner, "kind": kind, "base": base, "settings": settings,
                    "digest": digest, "maximum": maximum, "runPrice": limits.one_run(settings), "state": INTENT, "reason": None,
-                   "createdAt": now.isoformat(), "intentEndsAt": (now + INTENT_FOR).isoformat(), "approvedAt": None, "endedAt": None,
+                   "createdAt": now.isoformat(), "intentEndsAt": min(now + INTENT_FOR, before or now + INTENT_FOR).astimezone(timezone.utc).isoformat(), "approvedAt": None, "endedAt": None,
                    "reserved": 0, "heldBytes": 0, "runs": 0, "lostRuns": 0, "charging": 0, "runDay": None, "claim": 0, "leaseEndsAt": None, "publishBy": None, "receipt": None, "notes": None}
             if self._commit(("version:" + version_id, doc, None), ("origin:" + version_id, _origin(doc), None), *more):
                 return doc

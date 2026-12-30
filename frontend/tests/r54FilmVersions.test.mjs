@@ -302,6 +302,17 @@ test('a tab that wakes up late, a hand download and another person each save not
   const gone = f.createAutoDownload({ ledger: Promise.resolve(b), saveFile: () => saved.push('gone'), allowed: async () => false })
   await gone.offer('build', [item(3)])
   assert.deepEqual([saved, b.rows.has('b:3')], [['quick'], false])
+  // signed out, or the page closed, while the browser was writing its note
+  for (const [n, end] of [[4, 'signed out'], [5, 'closed']]) {
+    let signedIn = true, write
+    const late = { ...b, done: async (x, mine) => { await new Promise(done => { write = done }); return b.done(x, mine) } }
+    const page = f.createAutoDownload({ ledger: Promise.resolve(late), saveFile: () => saved.push(end), allowed: async () => signedIn })
+    const job = page.offer('build', [item(n)])
+    while (!write) await tick()
+    if (end === 'closed') page.close(); else signedIn = false
+    write(); await job
+    assert.deepEqual([saved, b.rows.get('b:' + n)], [['quick'], 'done'], end)
+  }
 })
 
 test('Studio sends exactly the approved settings and reads a refusal’s line, never its text', async () => {
