@@ -1021,7 +1021,7 @@ def test_a_finished_version_moved_to_another_owner_shows_that_owner_nothing(stud
         for project in (theirs, PROJECT):
             monkeypatch.setenv("STUDIO_FINISHING_PROJECT", project)                                  # 5.4.2: even if theirs were the one project
             assert {get(project, t).status_code for t in tails} == {404}
-            assert get(project, "film-versions").json()["versions"] == []
+            assert get(project, "film-versions").json().get("versions", []) == []                       # theirs is not the installation's project: refused
     monkeypatch.setenv("STUDIO_FINISHING_PROJECT", PROJECT)
     st.table.rows[key].update(doc=real, project=PROJECT)
     moved = json.loads(real)

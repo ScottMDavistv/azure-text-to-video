@@ -692,8 +692,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       })
       return readSetupResult(data, step)
     },
-    async ledgerSetupStop(projectId, signal) {
-      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+    async ledgerSetupStop(projectId, signal) {                  // 5.4.2: a Stop depends on no switch
       const id = validateProjectId(projectId)
       const data = await request('/projects/' + id + '/ledger/setup/stop', { method: 'POST', signal, interactive: false })
       if (!data || !['stopped', 'stop_pending_confirmation'].includes(data.state)) throw new Error('The stop was not confirmed.')

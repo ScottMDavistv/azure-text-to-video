@@ -93,13 +93,22 @@ def test_the_one_project_is_written_once_and_a_changed_setting_never_begins_a_se
     assert {k: v["doc"] for k, v in table.rows.items()} == before                                   # nothing was written, nothing starts at zero
     limits.project = None
     assert store.claim(vid(1), limits) == ("held", None) and reason(begun, store, limits, 2) == "versions_off"
+    # another project's uploads, and a repeated request for an intent that is already there
+    assert reason(store.count_upload, other, "x", 1, limits) == "versions_off" and reason(begun, store, limits, 5) == "versions_off"
+    limits.project = other
+    assert reason(begun, store, limits, 5) == "versions_off" and reason(store.count_upload, P1, "x", 1, limits) == "versions_off"
+    assert {k: v["doc"] for k, v in table.rows.items()} == before
+    limits.project = P1
+    store.count_upload(P1, "x", 7, limits)
+    assert store.money(P1, limits)["stored_bytes"] >= 7 and begun(store, limits, 5)["state"] == "intent"
 
 
 @pytest.mark.parametrize("press", ["begin", "stop"])
 def test_rows_of_another_project_keep_everything_off_until_a_person_moved_them(world, press):      # noqa: F811
     store, limits, _, table = world
     table.rows.clear()
-    store.count_upload(str(uuid4()), "a", 5, limits)
+    theirs = str(uuid4())                                                                           # as 5.4.0 counted a picture of another project
+    store._commit(("budget:" + theirs, {"project": theirs, "day": store.clock().date().isoformat(), "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 5}, None))
     assert reason(begun, store, limits, 1) == "versions_off" if press == "begin" else reason(store.stop, P1) == "versions_off"
     assert not [k for k in table.rows if k[1] == "installation"]
 
@@ -310,9 +319,15 @@ def test_not_installed_is_only_what_the_deployment_itself_says(studio, monkeypat
         assert got.status_code == 503 and "services_unknown" in got.text and st.get("film-services").status_code == 503
     assert not [k for k in st.table.rows if k[1].startswith(("budget:", "installation"))]
     monkeypatch.setenv("STUDIO_FINISHING_PROJECT", "none")
+    fv.Store(st.table).count_upload(PROJECT, "picture", 5, fv.Limits({**st.env, "STUDIO_FINISHING_PROJECT": "none"}))      # stage A's own rows are no installation
     got = press(st, "stop")
     st.checked("lv-services-stop", got, {})
     assert got.json() == {"installed": False} and press(st, "stop", OTHER_H).status_code == 403
+    monkeypatch.setenv("STUDIO_FINISHING_PROJECT", PROJECT)
+    st.made()
+    for value in ("none", str(uuid4())):                                                            # the table knows better than a changed setting
+        monkeypatch.setenv("STUDIO_FINISHING_PROJECT", value)
+        assert press(st, "stop").status_code == st.get("film-services").status_code == (503 if value == "none" else 403)
 
 
 def test_start_needs_the_scope_and_stop_does_not(studio, monkeypatch):      # noqa: F811

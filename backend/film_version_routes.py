@@ -426,7 +426,7 @@ _NOT_INSTALLED = {"installed": False}
 
 def _services_project(project_id):
     """The one project, whatever else is wrong with the settings. None: the deployment itself says that this part is not
-    installed ("none"). A missing or odd value is unknown, never "not installed"."""
+    installed ("none"); the table must agree. A missing or odd value is unknown, never "not installed"."""
     named = os.environ.get("STUDIO_FINISHING_PROJECT", "")
     if named == "none":
         return None
@@ -458,9 +458,11 @@ async def _switch(project_id, request, change):
 
     def switch():
         owner, pid = _owner_of(str(project_id), authorization), _services_project(project_id)
-        if pid is None:
-            return _NOT_INSTALLED
         store = fv.Store(_versions_table())
+        if pid is None and not store.anything_installed():
+            return _NOT_INSTALLED
+        if pid is None or not store.bound(pid):                     # the setting and the table disagree: nothing may be concluded
+            raise fv.VersionUncertain("services_unknown")
         change(store, pid)
         return _services(store, pid, owner)
     return JSONResponse(await _run(switch), headers=_NO_STORE)

@@ -294,6 +294,9 @@ class Store:
             raise VersionUncertain("versions_unavailable") from None
 
     def _budget(self, project):
+        """The project's row. Every change of money, storage, Stop or a run begins here, so the one-project rule is here too:
+        once the installation is written, no other project's row is ever read for a change or begun."""
+        _need(self.bound(project), "versions_off")
         doc, etag = self._read("budget:" + project)
         day = self.clock().date().isoformat()
         doc = {"project": project, "day": day, "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0,
@@ -342,6 +345,19 @@ class Store:
                 "stored_bytes": b["stored"], "storage_bytes": limits.storage}
 
     # ------------------------------------------------------------------------------- the owner's Stop and Start
+    def bound(self, project):
+        """False: the installation is written and it is another project's."""
+        doc, _ = self._read("installation")
+        return doc is None or doc["project"] == project
+
+    def anything_installed(self):
+        """True unless the table itself shows that no version was ever made and no project was ever written down."""
+        from azure.core.exceptions import AzureError
+        try:
+            return any(r["RowKey"].partition(":")[0] not in ("budget", "upload") for r in self.t.query_entities(f"PartitionKey eq '{PARTITION}'"))
+        except AzureError:
+            raise VersionUncertain("versions_unavailable") from None
+
     def installed(self, project, *, create=False):
         """True: ``project`` is the one project of this installation. The row is made once, before the first approval or Stop."""
         _need(_uuid(project), "versions_off")
@@ -408,12 +424,12 @@ class Store:
         ``tries``: (those before it, their row's ETag, this one) for a description: its row and the intent are one write."""
         _need(_uuid(version_id) and kind in KINDS, "version_invalid")
         maximum, digest = limits.maximum(kind, settings), settings_digest(kind, base, settings)
+        _need(limits.project == project and self.installed(project, create=True), "versions_off")      # before anything, a repeated request too
         for _ in range(8):
             if self._read("version:" + version_id)[0] is not None:
                 have = self.owned(project, owner, version_id)
                 _need((have["digest"], have["maximum"]) == (digest, maximum), "version_id_used")
                 return have
-            _need(limits.project == project and self.installed(project, create=True), "versions_off")
             _need(not self.state(project)["stoppedAt"], "services_stopped")     # and no try of a description is used up
             more = []
             if kind not in LOOKS:
@@ -447,7 +463,7 @@ class Store:
                 _need(doc["state"] != EXPIRED, doc["reason"])
                 return doc                                    # approved before; its answer was lost
             b, betag = self._budget(doc["project"])
-            _need(limits.project == doc["project"], "versions_off")
+            _need(limits.project == doc["project"] and self.installed(doc["project"]), "versions_off")
             _need(not b["stoppedAt"], "services_stopped")     # the intent stays, and so does its message
             room = MAX_RUNS[doc["kind"]] * output_room(doc["kind"], doc["base"], doc["settings"])
             look = doc["maximum"] if doc["kind"] in LOOKS else 0
@@ -469,7 +485,9 @@ class Store:
         raise VersionUncertain("versions_busy")
 
     def count_upload(self, project, name, size, limits):
-        """Before an upload is written: its bytes are counted once, whatever happens to the write afterwards."""
+        """Before an upload is written: its bytes are counted once, whatever happens to the write afterwards. Bound to the one
+        project like everything else; before any project is written down, the setting decides if it names one."""
+        _need(limits.project in (None, project), "versions_off")
         for _ in range(8):
             b, betag = self._budget(project)
             if self._read(f"upload:{project}:{name}")[0] is not None:

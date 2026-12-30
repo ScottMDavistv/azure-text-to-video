@@ -974,8 +974,7 @@ async def ledger_setup_status(project_id: UUID, request: Request):
 
 @router.post("/{project_id}/ledger/setup/stop")
 async def ledger_setup_stop(project_id: UUID, request: Request):
-    if not _setup_enabled():
-        raise _problem(404, "not_found")
+    """5.4.2: needs no switch of the setup page or the R184 mode, only the owner and the writer itself."""
     import ledger_setup
     authorization = _authorization(request)
 

@@ -21,7 +21,7 @@ MUTATIONS = (
     (re.compile(rf"/projects/(?P<project>{ID})/film-versions\Z"), "lv-version", 202),
     (re.compile(rf"/projects/(?P<project>{ID})/film-services/start\Z"), "lv-services-start", 200),
 )
-# Stop and the report: open whenever this gateway serves the ledger, whatever other switch is off, so a Stop is never refused for that.
+# Stop and the report: always open to a signed-in owner, whatever switch is off, so a Stop is never refused for that.
 STOP = ((re.compile(rf"/projects/(?P<project>{ID})/film-services/stop\Z"), "lv-services-stop", 200),)
 SERVICES = routes.Route("lv-services", re.compile(rf"/projects/(?P<project>{ID})/film-services\Z"), True, "json", None)
 NO_BODY = frozenset({"lv-services-stop", "lv-services-start"})

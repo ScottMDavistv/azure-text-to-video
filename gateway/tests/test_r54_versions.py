@@ -131,6 +131,9 @@ def test_stop_and_start_have_no_body_and_their_answer_must_say_what_was_asked():
     conn = _Conn(200, SERVICES)
     assert send_to_gateway(_real(conn, off)[0], "POST", ROOT + "film-services/start")[0] in (404, 405) and not conn.calls
     assert send_to_gateway(_real(_Conn(200, SERVICES), off)[0], "POST", ROOT + "film-services/stop") == (200, SERVICES)
+    from test_r184_ledger_setup_gateway import MODE               # nothing of the ledger or of long video is switched on
+    assert send_to_gateway(_real(_Conn(200, SERVICES), MODE)[0], "POST", ROOT + "film-services/stop") == (200, SERVICES)
+    assert send_to_gateway(_real(_Conn(200, SERVICES), MODE)[0], "GET", ROOT + "film-services") == (200, SERVICES)
     for answer in (SERVICES, {"installed": False}, {**SERVICES, "money": None}):
         assert send_to_gateway(_real(_Conn(200, answer), off)[0], "GET", ROOT + "film-services") == (200, answer)
     assert send_to_gateway(_real(_Conn(200, {"installed": False}), setup)[0], "POST", ROOT + "film-services/start")[0] == 502
