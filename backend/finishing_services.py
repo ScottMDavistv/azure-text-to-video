@@ -4,9 +4,12 @@ Every call is made at most once in a run, and only while the run's meter has roo
 exactly what the approved settings were priced for. The run was paid before the first call (``film_versions.claim``),
 so a lost answer is already counted. No text, address or token is logged or put into an error.
 """
+import http.client
 import json
-import threading
+import socket
+import ssl
 import time
+from urllib.parse import urlsplit
 from xml.sax.saxutils import escape, quoteattr
 
 import film_versions as fv
@@ -50,31 +53,77 @@ def settings(env):
     return out
 
 
+class _Bound:
+    """A socket whose every step has only the time that is left. Nothing runs beside it, so when the call returns or
+    raises, its connection is closed and nothing of it goes on."""
+    until = None
+
+    def _left(self):
+        if self.until is not None:
+            left = self.until - time.monotonic()
+            if left <= 0:
+                raise TimeoutError
+            self.settimeout(left)
+
+    def recv_into(self, *a, **k):
+        self._left()
+        return super().recv_into(*a, **k)
+
+    def send(self, *a, **k):
+        self._left()
+        return super().send(*a, **k)
+
+    def sendall(self, *a, **k):
+        self._left()
+        return super().sendall(*a, **k)
+
+
+class _Tls(_Bound, ssl.SSLSocket):
+    pass
+
+
+class _Plain(_Bound, socket.socket):
+    """Only for a synthetic service on this computer."""
+
+
+def _tls():
+    import certifi
+    context = ssl.create_default_context(cafile=certifi.where())
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.sslsocket_class = _Tls
+    return context
+
+
 def post_once(url, *, headers, body, limit, seconds=CALL_SECONDS):
     """(status, at most ``limit`` bytes), or an error after ``seconds`` in all, however slowly an answer arrives. No
-    redirect, no proxy from the environment, no retry. ``body`` None reads."""
-    import requests
-    got = []
-
-    def call():
-        try:
-            with requests.Session() as s:
-                s.trust_env = False
-                with s.request("GET" if body is None else "POST", url, data=body, headers=headers, timeout=(10, seconds), allow_redirects=False, stream=True) as r:
-                    got.append((r.status_code, r.raw.read(limit + 1, decode_content=True)))
-        except Exception:                                       # the caller only learns that there is no answer
-            pass
-    worker = threading.Thread(target=call, daemon=True)
-    worker.start()
-    worker.join(seconds)
-    if not got:
-        raise TimeoutError
-    return got[0]
+    redirect, no proxy, no retry. ``body`` None reads."""
+    until, at = time.monotonic() + seconds, urlsplit(url)
+    secure = at.scheme == "https"
+    if not secure and at.hostname != "127.0.0.1":
+        raise ValueError("https only")
+    sock = socket.create_connection((at.hostname, at.port or 443), timeout=min(10, seconds))
+    try:
+        if secure:
+            sock.settimeout(max(0.001, until - time.monotonic()))
+            sock = _tls().wrap_socket(sock, server_hostname=at.hostname)
+        else:
+            sock = _Plain(fileno=sock.detach())
+        sock.until = until
+        conn = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(at.hostname, at.port)
+        conn.sock = sock
+        conn.request("GET" if body is None else "POST", at.path + ("?" + at.query if at.query else ""), body=body, headers=headers)
+        with conn.getresponse() as r:
+            data = b""
+            while len(data) <= limit and (part := r.read(min(64 * 1024, limit + 1 - len(data)))):
+                data += part
+            return r.status, data
+    finally:
+        sock.close()
 
 
 class Services:
     def __init__(self, env, token, meter, *, post=post_once):
-        self.env, self.token, self.meter, self.post = settings(env), token, meter, post
+        self.env, self.token, self.meter, self.post, self.proven = settings(env), token, meter, post, set()
 
     def _call(self, url, headers, body, limit, refused):
         try:
@@ -87,10 +136,37 @@ class Services:
             raise ServiceDown("service_unavailable")
         return data
 
+    def _read(self, path):
+        """One resource as Azure itself describes it. Reading it costs nothing."""
+        token = self.token(ARM + "/.default")
+        self.meter.in_time()
+        data = self._call(f"{ARM}{path}?api-version=2024-10-01", {"Authorization": f"Bearer {token}"}, None, MAX_JSON, "services_changed")
+        try:
+            return json.loads(data)
+        except ValueError:
+            raise MediaRefused("services_changed") from None
+
+    def _prove(self, resource, address, kind):
+        """Once a run and account, before its first paid call: the approved account is the one behind the address that is
+        called, in the approved region and SKU. The first part of the address belongs to one account in all of Azure."""
+        if resource in self.proven:
+            return
+        doc, (sku, region) = self._read(self.env[resource]), kind
+        try:
+            p, name = doc["properties"], urlsplit(self.env[address]).hostname.split(".")[0]
+            same = (doc["id"].lower() == self.env[resource].lower() and doc["sku"]["name"] == sku and doc["location"].lower().replace(" ", "") == region
+                    and p["customSubDomainName"].lower() == name and urlsplit(p["endpoint"]).hostname.split(".")[0].lower() == name and p["provisioningState"] == "Succeeded")
+        except (KeyError, TypeError, AttributeError):
+            same = False
+        if not same:
+            raise MediaRefused("services_changed")
+        self.proven.add(resource)
+
     def speak(self, words, language, name):
         """One sentence as 48 kHz 16-bit mono samples."""
         if name not in voice.LANGUAGES[language][1]:
             raise MediaRefused("speech_refused")
+        self._prove("STUDIO_SPEECH_RESOURCE", "STUDIO_SPEECH_URL", self.env["STUDIO_SPEECH_SKU"].split("/"))
         token, tag = self.token(SCOPE), quoteattr(name[:5])
         body = f"<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang={tag}><voice name={quoteattr(name)}>{escape(words)}</voice></speak>".encode()
         self.meter.take("speech", voice.billed(words))
@@ -106,6 +182,7 @@ class Services:
         out, batch = [], []
 
         def send():
+            self._prove("STUDIO_TRANSLATOR_RESOURCE", "STUDIO_TRANSLATOR_HOST", self.env["STUDIO_TRANSLATOR_SKU"].split("/"))
             token = self.token(SCOPE)
             self.meter.take("translate", sum(map(voice.units16, batch)))
             data = self._call(f"{self.env['STUDIO_TRANSLATOR_HOST']}/translator/text/v3.0/translate?api-version=3.0&from={voice.LANGUAGES[source][0]}&to={voice.LANGUAGES[target][0]}",
@@ -127,19 +204,16 @@ class Services:
         return out
 
     def _prove_model(self):
-        """The deployment is still the approved model, version and kind, and cannot change by itself. Read from Azure right
-        before the paid call; reading it costs nothing."""
+        """The account behind the address, and in it the deployment: still the approved model, version and kind, and one that
+        cannot change by itself."""
         name, version, kind = self.env["STUDIO_MODEL_VERSION"].split("/")
-        token = self.token(ARM + "/.default")
-        self.meter.in_time()
-        data = self._call(f"{ARM}{self.env['STUDIO_MODEL_RESOURCE']}/deployments/{self.env['STUDIO_MODEL_NAME']}?api-version=2024-10-01",
-                          {"Authorization": f"Bearer {token}"}, None, MAX_JSON, "services_changed")
+        self._prove("STUDIO_MODEL_RESOURCE", "STUDIO_MODEL_HOST", self.env["STUDIO_MODEL_SKU"].split("/"))
+        doc = self._read(f"{self.env['STUDIO_MODEL_RESOURCE']}/deployments/{self.env['STUDIO_MODEL_NAME']}")
         try:
-            doc = json.loads(data)
             p = doc["properties"]
             same = (p["model"]["name"], p["model"]["version"], doc["sku"]["name"], p["versionUpgradeOption"], p["provisioningState"]) \
                 == (name, version, kind, "NoAutoUpgrade", "Succeeded")
-        except (ValueError, KeyError, TypeError):
+        except (KeyError, TypeError):
             same = False
         if not same:
             raise MediaRefused("services_changed")

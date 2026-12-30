@@ -145,8 +145,11 @@ def _money(d):
 
 
 def _long(rows):
-    return type(rows) is list and len(rows) <= 200 and all(type(r) is dict and set(r) == {"language", "line", "over_ms"} and _language(r["language"]) and _whole(r["line"], 200)
-                                                           and _whole(r["over_ms"], 10**7) for r in rows)
+    return (type(rows) is list and len(rows) <= len(LANGUAGES) and all(
+        type(r) is dict and set(r) == {"language", "count", "lines"} and _language(r["language"]) and _whole(r["count"], 200) and type(r["lines"]) is list
+        and len(r["lines"]) == min(r["count"], 20) > 0
+        and all(type(x) is dict and set(x) == {"line", "over_ms"} and _whole(x["line"], 200) and _whole(x["over_ms"], 10**7) for x in r["lines"]) for r in rows)
+        and len({r["language"] for r in rows}) == len(rows))
 
 
 def _notes(d):

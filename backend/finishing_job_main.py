@@ -137,7 +137,7 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
             return [len(p) // 2 for p in parts[n - 1]]
         placed, _, long = voice.lay(script, base["shots"], [[len(p) // 2 for p in line] for line in parts], again)
         if long:
-            bad += [{"language": code, **row} for row in long]
+            bad.append(voice.summary(code, long))
             continue
         spoken = []
         for line, at in zip(parts, placed, strict=True):
@@ -155,7 +155,7 @@ def _voices(version, film, script, *, root, services, deadline, room, keep):
                 (root / name).write_text(text, encoding="utf-8", newline="\n")
                 made.append((root / name, kind))
     if bad:
-        raise voice.VoiceRefused("line_too_long", lines=bad[:200])
+        raise voice.VoiceRefused("line_too_long", lines=bad)
     if sum(p.stat().st_size for p, _ in made) > room:
         raise fm.MediaRefused("version_unexpected")
     return [keep(p, kind) for p, kind in made]                       # nothing is stored before every language is whole

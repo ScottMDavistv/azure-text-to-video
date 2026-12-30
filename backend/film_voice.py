@@ -208,6 +208,11 @@ def lay(script, shots, lengths, faster=None):
     return out, speeds, bad
 
 
+def summary(language, bad):
+    """One language's lines that do not fit: how many, and the first twenty. No language is ever left out."""
+    return {"language": language, "count": len(bad), "lines": [{k: r[k] for k in ("line", "over_ms")} for r in bad[:20]]}
+
+
 def place(script, shots, lengths, faster=None):
     out, speeds, bad = lay(script, shots, lengths, faster)
     _need(not bad, "line_too_long", **(bad[0] if bad else {}))
@@ -218,7 +223,7 @@ def estimate(script, shots, language):
     """Before any payment: every line that will probably not fit, from the language's usual pace, by the same rules as
     the real speech."""
     lengths = [[int(len(s) / PACE[language] * RATE) for s in sentences(x["text"][language])] for x in script["lines"]]
-    return [{"language": language, **row} for row in lay(script, shots, lengths)[2]]
+    return lay(script, shots, lengths)[2]
 
 
 # ------------------------------------------------------------------------------- captions

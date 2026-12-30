@@ -278,12 +278,12 @@ def services_on():
 
 
 def _notice(project, doc, settings, base):
-    """Lines that will probably not fit, said before anything is paid."""
+    """For every language, the lines that will probably not fit: said before anything is paid."""
     if "voice" not in settings:
         return []
     with lv._reference_container() as container:
         script = _script(container, project, settings["voice"]["script"])
-    return [x for r in settings["voice"]["languages"] for x in voice.estimate(script, base["shots"], r["language"])][:200]
+    return [voice.summary(r["language"], bad) for r in settings["voice"]["languages"] if (bad := voice.estimate(script, base["shots"], r["language"]))]
 
 
 def _view(v):

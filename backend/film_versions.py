@@ -67,6 +67,7 @@ def _need(ok, reason):
 
 
 _ACCOUNT = r"/subscriptions/[0-9a-f-]{36}/resourceGroups/[A-Za-z0-9._()-]{1,90}/providers/Microsoft\.CognitiveServices/accounts/[A-Za-z0-9-]{2,64}"
+_SKU = r"[A-Z][0-9]{1,2}/[a-z0-9]{2,30}"                      # SKU/region
 _RATES = {"speech": "STUDIO_SPEECH_MICRO_PER_MILLION", "translate": "STUDIO_TRANSLATOR_MICRO_PER_MILLION",
           "model_in": "STUDIO_MODEL_IN_MICRO_PER_MILLION", "model_out": "STUDIO_MODEL_OUT_MICRO_PER_MILLION"}
 
@@ -75,9 +76,9 @@ _RATES = {"speech": "STUDIO_SPEECH_MICRO_PER_MILLION", "translate": "STUDIO_TRAN
 # digest is part of every approval that pays for one of them, so another service, version or price is another approval.
 SERVICES = {
     "STUDIO_SPEECH_URL": r"https://[a-z0-9-]{2,64}\.cognitiveservices\.azure\.com/(?:tts/)?cognitiveservices/v1",
-    "STUDIO_SPEECH_RESOURCE": _ACCOUNT, "STUDIO_SPEECH_SKU": r"[A-Z][0-9]{1,2}",
-    "STUDIO_TRANSLATOR_HOST": r"https://[a-z0-9-]{2,64}\.cognitiveservices\.azure\.com", "STUDIO_TRANSLATOR_SKU": r"[A-Z][0-9]{1,2}",
-    "STUDIO_MODEL_HOST": r"https://[a-z0-9-]{2,64}\.(?:cognitiveservices|openai)\.azure\.com", "STUDIO_MODEL_RESOURCE": _ACCOUNT,
+    "STUDIO_SPEECH_RESOURCE": _ACCOUNT, "STUDIO_SPEECH_SKU": _SKU,
+    "STUDIO_TRANSLATOR_HOST": r"https://[a-z0-9-]{2,64}\.cognitiveservices\.azure\.com", "STUDIO_TRANSLATOR_RESOURCE": _ACCOUNT, "STUDIO_TRANSLATOR_SKU": _SKU,
+    "STUDIO_MODEL_HOST": r"https://[a-z0-9-]{2,64}\.(?:cognitiveservices|openai)\.azure\.com", "STUDIO_MODEL_RESOURCE": _ACCOUNT, "STUDIO_MODEL_SKU": _SKU,
     "STUDIO_MODEL_NAME": r"[A-Za-z0-9._-]{1,64}", "STUDIO_MODEL_VERSION": r"[A-Za-z0-9._-]{1,64}/[A-Za-z0-9._-]{1,32}/[A-Za-z]{1,40}"}      # deployment; model/version/SKU
 
 
