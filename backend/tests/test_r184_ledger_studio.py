@@ -31,6 +31,7 @@ class Quote:
     model_endpoint: str = ENDPOINT
     owner_id: str = "owner-1"
     per_shot = False                                # a plan from before 5.4: one endpoint for all its shots
+    film = sound = None                             # and no changed film or sound choice
 
     def shot_endpoint(self, shot):
         return self.model_endpoint
