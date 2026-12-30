@@ -52,11 +52,11 @@ def finishing(studio, patch, folder):
     films = two.Studio54(studio, patch, Path(folder), film=False)
 
     class Azure(three.Azure):
-        def __call__(self, url, *, headers, body, limit):
+        def __call__(self, url, *, headers, body, limit, **before):
             asked = json.loads(body)["response_format"]["json_schema"]["schema"]["required"] if body and b"json_schema" in body else []
             self.answer = ({"name": "Kites in the wind", "about": "Colored kites rise over a quiet beach."} if "name" in asked else {"line": "Shorter words."} if "line" in asked else
                            {"appearances": [{"start_ms": 0, "end_ms": 3000, "position": "bottom-right", "width_percent": 18, "fade_in_ms": 0, "fade_out_ms": 1000, "black_from_ms": None, "black_to_ms": None}]})
-            return super().__call__(url, headers=headers, body=body, limit=limit)
+            return super().__call__(url, headers=headers, body=body, limit=limit, **before)
     films.azure = Azure()
     return films
 
@@ -107,7 +107,7 @@ class Demo:
             return reply({"ok": True})
         if (method, path) == ("GET", "/projects/demo-time"):           # the page's clock follows this one
             return reply({"now": self.studio.clock().isoformat()})
-        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path:          # the rest of Studio, empty
+        if path.startswith("/projects/") and "/long-video/" not in path and "/film-" not in path and not path.endswith(("/ledger/setup", "/ledger/setup/stop")):          # the rest of Studio, empty
             if bearer != self.syn.OWNER_H["Authorization"]:
                 return reply({"detail": "sign in"}, 401)
             if path == "/projects/studio-projects":
@@ -134,17 +134,17 @@ class Demo:
         doc = got.json()
         if method == "GET":
             build, old = gateway.BUILD_ROUTE.pattern.fullmatch(path), gateway.PROMPTS_ROUTE.pattern.fullmatch(path)
-            film = next((r for r in versions.READS if r.pattern.fullmatch(path)), None)
-            doc = (versions.read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
+            film = next((r for r in (*versions.READS, versions.SERVICES) if r.pattern.fullmatch(path)), None)
+            doc = (gateway._setup_status(doc) if path.endswith("/ledger/setup") else versions.read(film.name, doc) if film else gateway._prompts(doc, self.syn.PROJECT, old["quote"]) if old else
                    gateway._build_status(doc, self.syn.PROJECT, build["quote"]) if build
                    else gateway._build_list(doc, self.syn.PROJECT))
         else:
-            spec = gateway._mutation(method, path, long_video=True, ledger=True, film=True)
+            spec = gateway._mutation(method, path, long_video=True, ledger=True, setup=True, film=True)
             picture = spec is not None and spec.name in gateway.FILE_ROUTES            # 5.4: the body is the picture itself
             sent = json.loads(body) if body and not picture else None
             if spec is None or (sent is not None and not gateway._payload_ok(spec.name, sent, hosted=True, ledger=True)):
                 raise Refused("the production gateway would not relay this")
-            doc = gateway._long_video_receipt(spec, doc, sent, ledger=True)
+            doc = gateway._setup_receipt(spec, doc) if spec.name in gateway.SETUP_ROUTES else gateway._long_video_receipt(spec, doc, sent, ledger=True)
         return json.dumps(doc).encode()
 
     def busy(self):

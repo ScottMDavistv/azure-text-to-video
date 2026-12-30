@@ -43,8 +43,11 @@ def test_setup_routes_exist_only_with_the_setup_flag():
         conn = _Conn(200, PREVIEW)
         g, _ = _real(conn, env)
         assert send_to_gateway(g, "POST", ROOT + "/freeze-for-baseline/preview", {"args": {}})[0] == 405
-        assert send_to_gateway(g, "POST", ROOT + "/stop")[0] == 405
         assert send_to_gateway(g, "GET", ROOT)[0] in (404, 405) and not conn.calls
+        stopped = {"state": "stopped"}                              # 5.4.2: the emergency Stop depends on no switch, only on the sign-in
+        conn = _Conn(200, stopped)
+        assert send_to_gateway(_real(conn, env)[0], "POST", ROOT + "/stop") == (200, stopped) and len(conn.calls) == 1
+        assert send_to_gateway(_real(conn, env)[0], "POST", ROOT + "/stop", token=False)[0] == 401 and len(conn.calls) == 1
 
 
 def test_preview_is_relayed_without_the_owner_token_and_checked():

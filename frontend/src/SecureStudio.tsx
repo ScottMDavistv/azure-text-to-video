@@ -14,6 +14,7 @@ import { answersKey, focusedQuestions, readyToConfirm, type QuestionResponse } f
 import { DEFAULT_BRAND_TERMS } from './composer/brandTerms.mjs'
 import { StudioJobList } from './StudioJobList'
 import { StudioAdmin } from './StudioAdmin'
+import StudioStart from './StudioStart'
 import LongVideoStudio from './LongVideoStudio'
 import LedgerSetup from './LedgerSetup'
 import { readSavedStudioJob, rememberSavedStudioJob } from './studioSavedJob'
@@ -207,6 +208,9 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       const saved = readSavedStudioJob(accountIdentity)
       if (saved && list.some(project => project.id === saved.project)) {
         setProjectId((previous: string) => previous || saved.project)
+      } else if (studioPages && list.length === 1) {         // 5.4.2: nothing to choose, so nothing to ask
+        setProjectId((previous: string) => previous || list[0].id)
+        rememberProjects(browserStore, accountIdentity, list, list[0].id)
       }
     }).catch(cause => {
       if (task.signal.aborted) return
@@ -868,6 +872,7 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
       } : undefined}
       oldPrompts={studioPages ? (quoteId, signal) => api.longVideoPrompts(projectId, quoteId, signal) : undefined}
       pages={studioPages && accountIdentity ? { owner: accountIdentity, stillSignedIn: async () => (await getSignedInAccount())?.homeAccountId === accountIdentity, films: films ?? undefined, readKey: r184Setup ? signal => api.ledgerSetupStatus(projectId, signal) : undefined,
+        services: api.services(projectId), stopLedger: signal => api.ledgerSetupStop(projectId, signal), readLedger: signal => api.ledgerSetupStatus(projectId, signal),
         openSetup: r184Setup ? () => setSetupProject(projectId) : undefined } : undefined}
       onClose={() => { setDraftProject(null); setOtherTools(projectId) }} />
   )
@@ -890,6 +895,17 @@ export default function SecureStudio({ accountIdentity }: { accountIdentity: str
         <div><p role="status">Studio Admin access could not be checked.</p>
           <button type="button" onClick={() => setAccessRevision(revision => revision + 1)}>Try access check again</button></div>}
   </div>
+
+  // 5.4.2: until a project is open, one plain page. The earlier test forms are only behind "Other tools".
+  if (studioPages && projectPicker && !studioOneClip && !creationUncertain && otherTools !== projectId) return (
+    <StudioStart signedIn={!!accountIdentity} projects={projects} failed={projectListError}
+      retry={() => { setProjectListError(false); setProjectListRevision(n => n + 1) }}
+      open={id => {
+        if (!projects?.some(project => project.id === id)) return
+        selectProject(id)
+        rememberProjects(browserStore, accountIdentity, projects ?? [], id)
+      }} />
+  )
 
   return (
     <div className="dashboard">

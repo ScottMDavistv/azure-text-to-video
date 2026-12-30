@@ -102,6 +102,7 @@ function fixture({ entries = new Map(), fail = false, paid = true, synthetic = f
     './studioProjectCache.mjs': { readProjects: () => null, rememberProjects() {} }, './studioSavedJob': savedJobExports,
     './StudioJobList': { StudioJobList: MyJobs },
     './StudioAdmin': { StudioAdmin: Admin },
+    './StudioStart': { default() { throw new Error('The start page must not mount without the Studio pages') } },
     './LongVideoStudio': { default() { throw new Error('The default-off Long Video draft must not mount') } },
     './LedgerSetup': { default() { throw new Error('The default-off Ledger setup must not mount') } },
   }

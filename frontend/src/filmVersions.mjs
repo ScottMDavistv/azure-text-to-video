@@ -42,7 +42,7 @@ export function readVersion(v) {
     tooLong: Array.isArray(v.notes?.lines) ? v.notes.lines.filter(tooLongOk).map(readTooLong) : [], cuts: v.notes?.cuts ?? [], hardToSee: v.notes?.hard_to_see ?? [], files: v.files.map(f => f.name) }
 }
 
-function readMoney(m) {
+export function readMoney(m) {
   const names = ['spent_micro', 'reserved_micro', 'daily_micro', 'preview_spent_micro', 'preview_reserved_micro', 'preview_daily_micro', 'stored_bytes', 'storage_bytes']
   if (!m || !names.every(k => whole(m[k]))) refuse()
   return { leftMicro: Math.max(0, m.daily_micro - m.spent_micro - m.reserved_micro), smallLeftMicro: Math.max(0, m.preview_daily_micro - m.preview_spent_micro - m.preview_reserved_micro),
@@ -93,7 +93,7 @@ export function readOldPrompts(d, projectId, quoteId) {
 
 // ---- words for people
 const REASON_TEXT = Object.freeze({
-  versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
+  services_stopped: 'You stopped the services. Start them on the Money and key page.', versions_off: 'This is not turned on yet.', services_off: 'Voices and translation are not turned on yet.', services_changed: 'The voice or translation service changed. Check the price again.',
   price_too_old: 'The saved prices are more than 30 days old. The administrator needs to update them.', price_changed: 'The price changed. Check it again.', confirm_mismatch: 'Something changed since the price was checked. Check it again.',
   daily_limit_reached: 'Today’s limit for these extras is used up. It starts again at midnight UTC.', preview_limit_reached: 'Today’s limit for translations, suggestions and test pictures is used up. It starts again at midnight UTC.',
   version_too_expensive: 'This would cost more than the limit for one version. Choose fewer languages.', storage_full: 'The storage limit is reached. Nothing is deleted by itself.',
@@ -107,10 +107,16 @@ const REASON_TEXT = Object.freeze({
 })
 export const reasonText = code => REASON_TEXT[code] ?? 'It could not be made. The original video is unchanged.'
 
+/** 5.4.2: logos and voice-overs are not part of this installation yet. Then Studio's own server has no such address
+ *  (404 for a read, 405 for an action, both without a reason), or the video server says so. */
+export const notTurnedOn = (cause, reading = false) => cause?.code === 'versions_off' ||
+  (!cause?.code && (cause?.status === 405 || (reading && cause?.status === 404)))
+
 /** The refusal of a request, in words, with the line or shot it is about. */
 export function versionProblem(cause) {
   if (cause?.status === 403) return 'Only the project owner can do this.'
   if (cause?.status === 401) return 'Sign in again to continue.'
+  if (notTurnedOn(cause)) return REASON_TEXT.versions_off
   const code = cause?.code
   if (!code) return cause?.status === 503 ? 'The service is starting or busy. Try again in a minute.' : cause?.status === 413 ? 'That file is too large.' : 'This could not be confirmed. Try again; asking twice is safe.'
   const where = cause.line ? `Line ${cause.line}: ` : cause.shot ? `Shot ${cause.shot}: ` : ''
@@ -171,7 +177,7 @@ export const appearanceToShow = (a, seconds) => ({ from: showClock(a.start_ms, s
 export const OPEN_WAIT_MS = 5000
 export const openVersion = v => v.state === 'intent' || v.state === 'approved'
 export function createVersionWatch({ list: read, publish, setTimer = (f, ms) => setTimeout(f, ms), clearTimer = id => clearTimeout(id), visible = () => true }) {
-  let closed = false, timer = null, task = null, again = false, view = { versions: null, money: null, problem: '' }
+  let closed = false, timer = null, task = null, again = false, view = { versions: null, money: null, problem: '', off: false }
   async function run() {
     if (closed) return
     if (task) { again = true; return }
@@ -181,10 +187,11 @@ export function createVersionWatch({ list: read, publish, setTimer = (f, ms) => 
     try {
       const got = await read(mine.signal)
       if (closed) return
-      view = { ...got, problem: '' }
+      view = { ...got, problem: '', off: false }
     } catch (cause) {
       if (closed) return
-      view = { ...view, problem: versionProblem(cause) }
+      const off = notTurnedOn(cause, true)                    // not a fault: nothing to report and nothing to ask again
+      view = { ...view, off, problem: off ? '' : versionProblem(cause) }
     } finally { task = null }
     publish(view)
     if (again) { again = false; void run() } else if (view.versions?.some(v => openVersion(v) && v.state === 'approved') || view.problem) {

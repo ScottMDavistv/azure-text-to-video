@@ -12,7 +12,7 @@ export type Version = { id: string; video: string; kind: Ask['kind']; seconds: n
 export type TooLong = { language: Language; count: number; lines: { line: number; overMs: number }[] }
 export type VersionMoney = { leftMicro: number; smallLeftMicro: number; dailyMicro: number; smallDailyMicro: number; storedShare: number }
 export type VersionList = { versions: Version[]; money: VersionMoney; asOf: string }
-export type VersionView = { versions: Version[] | null; money: VersionMoney | null; problem: string }
+export type VersionView = { versions: Version[] | null; money: VersionMoney | null; problem: string; off?: boolean }
 export type VersionPreview = { before: string; digest: string; maxMicro: number; tooLong: TooLong[]; money: VersionMoney }
 export type StoredLogo = { image: string; width: number; height: number }
 export type ScriptLine = { shot: number | null; text: string }
@@ -42,6 +42,7 @@ export function readStills(v: unknown, id: string): { name: string; src: string 
 export function readWords(v: unknown, id: string): Words
 export function readOldPrompts(v: unknown, projectId: string, quoteId: string): OldPrompt[]
 export function reasonText(code: string | null): string
+export function readMoney(value: unknown): VersionMoney
 export function versionProblem(cause: unknown): string
 export function smallUsd(micro: number): string
 export function clock(seconds: number): string
@@ -58,6 +59,7 @@ export function appearanceToSend(row: AppearanceRow, seconds: number): Appearanc
 export function appearanceToShow(a: Appearance, seconds: number): AppearanceRow
 export function openVersion(v: Version): boolean
 export type VersionWatch = { refresh(): void; close(): void }
+export function notTurnedOn(cause: unknown, reading?: boolean): boolean
 export function createVersionWatch(options: { list: (signal: AbortSignal) => Promise<VersionList>; publish: (view: VersionView) => void
   setTimer?: (f: () => void, ms: number) => unknown; clearTimer?: (id: unknown) => void; visible?: () => boolean }): VersionWatch
 export function finished(read: (id: string, signal?: AbortSignal) => Promise<Version>, id: string, options?: { signal?: AbortSignal; sleep?: (ms: number) => Promise<void>; wait?: number; tries?: number }): Promise<Version>

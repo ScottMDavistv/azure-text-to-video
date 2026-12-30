@@ -21,7 +21,7 @@ from hosted_lv_fakes import MemTable
 
 NOW = datetime(2026, 12, 29, 23, 30, tzinfo=timezone.utc)
 P1, OWNER_ID = str(uuid.UUID(int=0x51)), str(uuid.UUID(int=0x52))
-ENV = {"STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "200000",
+ENV = {"STUDIO_FINISHING_PROJECT": P1, "STUDIO_FINISHING_DAILY_MICRO": "3000000", "STUDIO_FINISHING_VERSION_MICRO": "1000000", "STUDIO_FINISHING_HELD_BACK_MICRO": "200000",
        "STUDIO_FINISHING_RUN_MICRO": "100000", "STUDIO_FINISHING_PREVIEW_MICRO": "250000", "STUDIO_FINISHING_STORAGE_BYTES": str(50 * 1024**3), "STUDIO_FINISHING_PRICES_READ": "2026-12-20"}
 BASE = {"quote_id": str(uuid.UUID(int=9)), "blob_key": f"long-videos/{P1}/{uuid.UUID(int=9)}/final.mp4", "blob_etag": '"1"', "size_bytes": 1, "sha256": "a" * 64, "seconds": 4, "shots": [4]}
 
@@ -53,11 +53,12 @@ class Table(MemTable):
         row.metadata = {**row.metadata, "timestamp": (self.stamps or {}).get((kw["partition_key"], kw["row_key"]))}
         return row
 
-    def query_entities(self, flt, *, parameters):
-        """Only the one filter the store uses."""
-        assert flt == "PartitionKey eq @p and project eq @j and RowKey ge @a and RowKey lt @b"
+    def query_entities(self, flt, *, parameters=None):
+        """Only the two filters the store uses: one project's rows of a kind, or every row."""
+        every = parameters is None and flt == f"PartitionKey eq '{fv.PARTITION}'"
+        assert every or flt == "PartitionKey eq @p and project eq @j and RowKey ge @a and RowKey lt @b"
         return [self.get_entity(partition_key=p, row_key=r) for (p, r), v in sorted(self.rows.items())
-                if p == parameters["p"] and v["project"] == parameters["j"] and parameters["a"] <= r < parameters["b"]]
+                if every and p == fv.PARTITION or not every and (p == parameters["p"] and (v["project"] == parameters["j"] and parameters["a"] <= r < parameters["b"]))]
 
 
 @pytest.fixture
@@ -106,7 +107,7 @@ def reason(call, *a, **k):
 def test_an_approval_is_one_step_with_its_reservation_and_is_safe_to_repeat(world):
     store, limits, _, table = world
     begun(store, limits)
-    assert budget(store) == {"project": P1, "day": "2026-12-29", "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0}
+    assert budget(store) == {"project": P1, "day": "2026-12-29", "spent": 0, "reserved": 0, "previewSpent": 0, "previewReserved": 0, "stored": 0, "runs": 0, "stoppedAt": None, "stops": 0}
     got = store.approve(vid(1), limits)
     assert got["state"] == "approved" and budget(store)["reserved"] == limits.maximum("film", {}) == 500_000
     assert store.approve(vid(1), limits)["approvedAt"] == got["approvedAt"] and budget(store)["reserved"] == 500_000
@@ -245,7 +246,7 @@ def test_an_old_price_a_changed_price_and_full_storage_stop_new_work_only(world)
     assert store.owned(P1, OWNER_ID, done["id"]) and len(store.listed(P1, OWNER_ID)) == 5
 
 
-@pytest.mark.parametrize("name", sorted(ENV))
+@pytest.mark.parametrize("name", sorted(set(ENV) - {"STUDIO_FINISHING_PROJECT"}))       # its own tests are in test_r542_stop.py
 def test_a_missing_or_odd_limit_turns_the_feature_off(name):
     for bad in (None, "", "-1", "1.5", "x", " 1"):
         env = {**ENV, name: bad} if bad is not None else {k: v for k, v in ENV.items() if k != name}
@@ -724,7 +725,7 @@ class Studio54:
         self.s, self.table, self.queue = s, Table(), Queue(s.clock)
         self.table.clock = s.clock
         self.outputs = Outputs(CONTAINERS["STUDIO_VERSIONS_CONTAINER"], tmp_path / "versions")
-        self.env = {**ENV, **CONTAINERS, "STUDIO_FINISHING_PRICES_READ": s.clock().date().isoformat()}
+        self.env = {**ENV, **CONTAINERS, "STUDIO_FINISHING_PROJECT": PROJECT, "STUDIO_FINISHING_PRICES_READ": s.clock().date().isoformat()}
         for k, v in self.env.items():
             monkeypatch.setenv(k, v)
         import os
@@ -1018,8 +1019,10 @@ def test_a_finished_version_moved_to_another_owner_shows_that_owner_nothing(stud
     for change in ({"project": theirs, "owner": them}, {"owner": them}, {"project": theirs, "owner": them, "digest": "f" * 64}):
         st.table.rows[key].update(doc=json.dumps({**json.loads(real), **change}), project=change.get("project", PROJECT))
         for project in (theirs, PROJECT):
+            monkeypatch.setenv("STUDIO_FINISHING_PROJECT", project)                                  # 5.4.2: even if theirs were the one project
             assert {get(project, t).status_code for t in tails} == {404}
-            assert get(project, "film-versions").json()["versions"] == []
+            assert get(project, "film-versions").json().get("versions", []) == []                       # theirs is not the installation's project: refused
+    monkeypatch.setenv("STUDIO_FINISHING_PROJECT", PROJECT)
     st.table.rows[key].update(doc=real, project=PROJECT)
     moved = json.loads(real)
     moved["receipt"]["files"][0]["key"] = "film-versions/" + theirs + "/x/version.mp4"
@@ -1055,7 +1058,7 @@ def test_no_picture_is_kept_without_the_storage_limits_settings(studio, monkeypa
     """H1: missing or malformed settings turn pictures off; nothing is written."""
     st = studio
     kept = len(st.s.images.objects)
-    for name in ENV:
+    for name in set(ENV) - {"STUDIO_FINISHING_PROJECT"}:                                              # pictures need the limits, not the one project
         for bad in (None, "x"):
             with monkeypatch.context() as m:
                 m.delenv(name) if bad is None else m.setenv(name, bad)

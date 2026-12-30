@@ -1,7 +1,8 @@
 import { readStudioBilling } from './studioSpending.mjs'
 import { readBuildList, readBuildStatus } from './longVideoBuild.mjs'
 import { MAX_LOGO_BYTES, readCaptions, readKeptScript, readLogo, readOldPrompts, readScriptLines, readStills, readVersion, readVersionList, readVersionPreview,
-  readWords } from './filmVersions.mjs'
+  readMoney, readWords } from './filmVersions.mjs'
+import { readServices } from './studioServices.mjs'
 import { IMAGE_TYPES, MAX_IMAGE_BYTES, makePreviewPlan, readBoundQuote, readStoredImage, readDraftPreview, readLedgerApproval, readLedgerCancellation, readLedgerPreview,
   readQuoteCancellation, readQuoteReservation, readRedoQuote } from './longVideoDraft.mjs'
 
@@ -593,6 +594,12 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       return readOldPrompts(await request('/projects/' + id + '/long-video/quotes/' + quote + '/prompts', { signal, interactive: false }), id, quote)
     },
     // Release 5.4: versions of a finished video. The server prices, checks and limits everything.
+    /** 5.4.2: Stop, Start and the report. They need no switch of Studio's own, so a Stop is always asked for. */
+    services(projectId) {
+      const root = '/projects/' + validateProjectId(projectId) + '/film-services'
+      const press = what => async signal => readServices(await request(root + what, { method: 'POST', signal, interactive: false }), readMoney)
+      return { read: async signal => readServices(await request(root, { signal, interactive: false }), readMoney), stop: press('/stop'), start: press('/start') }
+    },
     films(projectId) {
       const root = '/projects/' + validateProjectId(projectId) + '/'
       const get = (path, signal) => request(root + path, { signal, interactive: false })
@@ -685,8 +692,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       })
       return readSetupResult(data, step)
     },
-    async ledgerSetupStop(projectId, signal) {
-      if (!r184Setup) throw new Error('Ledger setup is not enabled in this Studio.')
+    async ledgerSetupStop(projectId, signal) {                  // 5.4.2: a Stop depends on no switch
       const id = validateProjectId(projectId)
       const data = await request('/projects/' + id + '/ledger/setup/stop', { method: 'POST', signal, interactive: false })
       if (!data || !['stopped', 'stop_pending_confirmation'].includes(data.state)) throw new Error('The stop was not confirmed.')

@@ -170,7 +170,8 @@ class Azure:
         self.calls, self.pace, self.fail, self.answer, self.deployed = [], 0.05, [], {"line": "Short."}, DEPLOYED
         self.accounts = {"speech": account("SPEECH", "synthetic-speech", "S0"), "translate": account("TRANSLATOR", "synthetic-translate", "S1"), "model": account("MODEL", "synthetic-model", "S0")}
 
-    def __call__(self, url, *, headers, body, limit):
+    def __call__(self, url, *, headers, body, limit, before=lambda: None):
+        before()
         kind = "azure" if url.startswith("https://management.azure.com/") else "speech" if "speech" in url else "translate" if "translator" in url else "model"
         self.calls.append((kind, url, headers, body))
         if self.fail and kind != "azure":

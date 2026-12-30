@@ -35,12 +35,13 @@ IN_SCOPE = {
 # Release 5.2.1 (ChatGPT Medium 1): the owner's cancel is the durable live
 # stop and is admitted in every intake state, outside Dev quote mode.
 STOP = {f"/projects/{P}/long-video/quotes/{Q}/cancel",
-        f"/projects/{P}/ledger/setup/stop"}                    # R184 P11: the ledger's global Stop
+        f"/projects/{P}/ledger/setup/stop",                    # R184 P11: the ledger's global Stop
+        f"/projects/{P}/film-services/stop"}                    # 5.4.2: voice-overs, translations, logos and looks
 # R184 P11 (12-22): the owner's ledger setup steps, admitted only by the ledger-setup scope.
 SETUP_SCOPE_NAME = "ledger-setup"
 VERSION_SCOPE_NAME, LOGO = "film-versions", "a" * 64         # 5.4 part 2: its own scope
 IN_VERSIONS = {f"/projects/{P}/film-logos", f"/projects/{P}/film-logos/{LOGO}/treated", f"/projects/{P}/film-descriptions", f"/projects/{P}/film-scripts/parsed", f"/projects/{P}/film-scripts",
-               f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions"}
+               f"/projects/{P}/film-versions/preview", f"/projects/{P}/film-versions", f"/projects/{P}/film-services/start"}
 SETUP_STEP = "record-cutover"                                 # one of the eight fixed step names
 IN_SETUP = {f"/projects/{P}/ledger/setup/{SETUP_STEP}", f"/projects/{P}/ledger/setup/{SETUP_STEP}/preview"}
 # Every write route of the real app (OpenAPI at v5.1.0) plus the env-gated Dev
@@ -65,6 +66,7 @@ ALL_WRITES = {
     *{("POST", path) for path in IN_SETUP},
     *{("POST", path) for path in IN_VERSIONS},
     ("POST", f"/projects/{P}/ledger/setup/stop"),
+    ("POST", f"/projects/{P}/film-services/stop"),
 }
 CLEAR = ("STUDIO_INTAKE_PAUSED", "STUDIO_INTAKE_SCOPES", "ENABLE_V501_DEV_QUOTE_ONLY",
          "ALLOW_UNAUTHENTICATED_DEV", "API_ACCESS_TOKEN")

@@ -1,4 +1,5 @@
 import type { StudioBilling } from './studioSpending.mjs'
+import type { Services } from './studioServices.mjs'
 import type { Ask, Captions, Language, OldPrompt, ScriptDoc, ScriptLine, StoredLogo, Version, VersionList, VersionPreview, Words } from './filmVersions.mjs'
 import type { Build, BuildList } from './longVideoBuild.mjs'
 import type { BoundQuote, DraftPlan, DraftPreview, FilmPlace, LedgerPreview, QuoteCancellation, RedoRequest, StoredImage } from './longVideoDraft.mjs'
@@ -39,6 +40,7 @@ export function validateJob(data: unknown): VideoJob
 export function isIntakePausedAnswer(response: { headers?: { get?(name: string): string | null } } | null | undefined, document: unknown): boolean
 export function duplicateOverrideOffered(pageOrigin: string, durableStudioOrigin: string, studioOneClip: boolean): boolean
 /** Release 5.4: versions of a finished video in one project. */
+export type ServicesApi = { read(signal?: AbortSignal): Promise<Services | 'off'>; stop(signal?: AbortSignal): Promise<Services | 'off'>; start(signal?: AbortSignal): Promise<Services | 'off'> }
 export type FilmsApi = {
   list(signal?: AbortSignal): Promise<VersionList>
   read(id: string, signal?: AbortSignal): Promise<Version>
@@ -81,6 +83,7 @@ export function createVideoApi(options: {
   longVideoBuild(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Build>
   longVideoPrompts(projectId: string, quoteId: string, signal?: AbortSignal): Promise<OldPrompt[]>
   films(projectId: string): FilmsApi
+  services(projectId: string): ServicesApi
   longVideoCancel(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoStopStatus(projectId: string, quoteId: string, signal?: AbortSignal): Promise<QuoteCancellation>
   longVideoExport(projectId: string, quoteId: string, signal?: AbortSignal): Promise<Blob>

@@ -151,3 +151,20 @@ def test_a_new_attempt_is_a_new_operation_even_with_the_same_confirmation(api):
              **{"X-Ledger-Owner-Token": "tok"})
         ops.append([x for x in fake.calls if x[0] == "command"][-1][2]["operation_id"])
     assert ops[0] != ops[1] and ops[1] == ops[2]          # a retry of the same attempt is the same operation
+
+
+def test_the_stop_depends_on_no_switch(monkeypatch, api):
+    """5.4.2: the setup page and the whole R184 mode may be off; the owner's Stop still reaches the writer."""
+    import ledger_setup
+    import long_video_routes as routes
+    asked = []
+    monkeypatch.setattr(routes, "_setup_client", lambda: "client")
+    monkeypatch.setattr(ledger_setup, "stop", lambda client: asked.append(client) or {"state": "stopped"})
+    for name in ("R184_LEDGER_SETUP", "R184_LONG_VIDEO_MODE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(routes, "_setup_owner", lambda project, authorization, seen=None: None)
+    import asyncio
+    from types import SimpleNamespace
+    monkeypatch.setattr(routes, "_authorization", lambda request: "Bearer x")
+    got = asyncio.run(routes.ledger_setup_stop("p", SimpleNamespace()))
+    assert got.status_code == 200 and asked == ["client"]

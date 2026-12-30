@@ -303,13 +303,13 @@ SETUP_STEPS = ("record-cutover", "record-pilot-scope", "freeze-for-baseline", "c
                "accept-key-policy")
 _STEP = "(?P<job>" + "|".join(SETUP_STEPS) + ")"
 SETUP_MUTATIONS = (
-    (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/stop\Z"), "lv-setup-stop", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/{_STEP}/preview\Z"), "lv-setup-preview", 200),
     (re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/{_STEP}\Z"), "lv-setup", 200),
 )
+STOPS = ((re.compile(rf"/projects/(?P<project>{ID})/ledger/setup/stop\Z"), "lv-setup-stop", 200), *versions.STOP)
 SETUP_ROUTES = frozenset({"lv-setup-stop", "lv-setup-preview", "lv-setup"})
 SETUP_RESULT_FIELDS = frozenset({"scopeKey", "freezeId", "challengeId", "expiresAt", "activationId", "policyDigest"})
-NO_BODY = frozenset({"queue", "lv-cancel", "lv-ledger-preview", "lv-setup-stop"})
+NO_BODY = frozenset({"queue", "lv-cancel", "lv-ledger-preview", "lv-setup-stop"}) | versions.NO_BODY
 # One per-route body cap, enforced by the handler and the adapter alike.
 BODY_LIMITS = {"queue": 0, "lv-cancel": 0, "lv-ledger-preview": 0, "lv-mint": 256 * 1024, "lv-redo": 256 * 1024, "lv-approve": 1024,
                "lv-setup-stop": 0, "lv-setup-preview": 16 * 1024, "lv-setup": 16 * 1024, "lv-image": 10 * 1024 * 1024}
@@ -474,6 +474,10 @@ def _mutation(method, path, *, long_video=False, ledger=False, setup=False, film
         for pattern, name, status in versions.MUTATIONS:
             if match := pattern.fullmatch(path):
                 return Mutation(name, match["project"], match.groupdict().get("job"), status)
+    if method == "POST":                                        # 5.4.2: the two Stops depend on no switch
+        for pattern, name, status in STOPS:
+            if match := pattern.fullmatch(path):
+                return Mutation(name, match["project"], None, status)
     for verb, pattern, name, status in MUTATIONS:
         match = pattern.fullmatch(path) if method == verb else None
         if match:
@@ -998,7 +1002,7 @@ class DurableOwnerGateway(OwnerGateway):
         self.billing_config = billing.settings(environ)
 
     def _match_read_route(self, method, path, query):
-        read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE, CANCEL_STATUS_ROUTE)
+        read_routes = (*routes.ROUTES, LIMITS_ROUTE, PAID_LIMITS_ROUTE, CANCEL_STATUS_ROUTE, versions.SERVICES)
         if self.r184_ledger:
             read_routes += (BUILDS_ROUTE, BUILD_ROUTE, PROMPTS_ROUTE)
         if self.r184_setup:

@@ -31,15 +31,16 @@ class ServiceDown(RuntimeError):
 class Meter:
     """``ends``: every call is over by then. None starts with less than a whole call's time left."""
 
-    def __init__(self, *, ends=float("inf"), clock=time.monotonic, **units):
-        self.left, self.ends, self.clock = units, ends, clock
+    def __init__(self, *, ends=float("inf"), clock=time.monotonic, before=lambda: None, **units):
+        self.left, self.ends, self.clock, self.before = units, ends, clock, before
 
     def in_time(self):
         if self.clock() + CALL_SECONDS > self.ends:
             raise MediaRefused("took_too_long")
 
     def take(self, kind, units):
-        """The last step before a call: nothing slow may come between the two."""
+        """The last step before a call: nothing slow may come between the two. ``before`` raises after the owner's Stop."""
+        self.before()
         self.in_time()
         if type(units) is not int or units <= 0 or units > self.left.get(kind, 0):
             raise MediaRefused("over_the_approved_amount")
@@ -94,9 +95,10 @@ def _tls():
     return context
 
 
-def post_once(url, *, headers, body, limit, seconds=CALL_SECONDS):
+def post_once(url, *, headers, body, limit, seconds=CALL_SECONDS, before=lambda: None):
     """(status, at most ``limit`` bytes), or an error after ``seconds`` in all, however slowly an answer arrives. No
-    redirect, no proxy, no retry. ``body`` None reads."""
+    redirect, no proxy, no retry. ``body`` None reads. ``before``: raises to give up, asked when the connection is ready and
+    nothing but the request itself is left to send."""
     until, at = time.monotonic() + seconds, urlsplit(url)
     secure = at.scheme == "https"
     if not secure and at.hostname != "127.0.0.1":
@@ -111,6 +113,7 @@ def post_once(url, *, headers, body, limit, seconds=CALL_SECONDS):
         sock.until = until
         conn = (http.client.HTTPSConnection if secure else http.client.HTTPConnection)(at.hostname, at.port)
         conn.sock = sock
+        before()
         conn.request("GET" if body is None else "POST", at.path + ("?" + at.query if at.query else ""), body=body, headers=headers)
         with conn.getresponse() as r:
             data = b""
@@ -126,9 +129,20 @@ class Services:
         self.env, self.token, self.meter, self.post, self.proven = settings(env), token, meter, post, set()
 
     def _call(self, url, headers, body, limit, refused):
+        given_up = []
+
+        def before():
+            try:
+                self.meter.before()
+            except Exception as stopped:                        # said as it is, not as a service that is down
+                given_up.append(stopped)
+                raise
         try:
-            status, data = self.post(url, headers={"User-Agent": "video-render-finishing", **headers}, body=body, limit=limit)
+            status, data = self.post(url, headers={"User-Agent": "video-render-finishing", **headers}, body=body, limit=limit,
+                                     **({} if body is None else {"before": before}))
         except Exception:                                       # its type could carry an address
+            if given_up:
+                raise given_up[0] from None
             raise ServiceDown("service_unavailable") from None
         if status in (400, 404, 413, 415, 422):
             raise MediaRefused(refused)
