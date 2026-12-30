@@ -6,6 +6,7 @@ read the queue, or write a version's files. Reading a status never starts, retri
 import json
 import os
 import threading
+from datetime import datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from azure.core.exceptions import AzureError
@@ -292,8 +293,11 @@ def _notice(project, doc, settings, base):
     return [voice.summary(r["language"], bad) for r in settings["voice"]["languages"] if (bad := voice.estimate(script, base["shots"], r["language"]))]
 
 
-def _view(v):
-    """What Studio may see of a version: no storage name, no ETag."""
+def _view(v, now=None):
+    """What Studio may see of a version: no storage name, no ETag. An intent past its time can never be approved any more,
+    whether or not its message still comes to say so."""
+    if v["state"] == fv.INTENT and now is not None and now >= datetime.fromisoformat(v["intentEndsAt"]):
+        v = {**v, "state": fv.EXPIRED, "reason": "approval_too_late", "endedAt": v["intentEndsAt"]}
     done = v["receipt"]
     return {"version_id": v["id"], "kind": v["kind"], "quote_id": v["base"]["quote_id"], "seconds": v["base"]["seconds"], "state": v["state"], "reason": v["reason"],
             "created_at": v["createdAt"], "ended_at": v["endedAt"], "maximum_micro": v["maximum"], "settings": v["settings"], "settings_digest": v["digest"],
@@ -347,7 +351,7 @@ TRIES = 3
 async def describe_film(project_id: UUID, request: Request):
     """A name and one sentence for one finished video, from its own prompts. The owner decided once that Studio writes
     these; each counts against the small daily limit. One a video: asking again gives the one there is, and after a
-    failure at most one new try a day, three in all."""
+    failure at most one new try a day, three in all. The row that says so belongs to the video, not to any list."""
     limits = _on()
     _writes()
     pid, authorization = str(project_id), _authorization(request)
@@ -361,25 +365,44 @@ async def describe_film(project_id: UUID, request: Request):
         if quote_id is None:
             raise fv.VersionRefused("invalid_request")
         owner, store = _owner_of(pid, authorization), fv.Store(_versions_table())
-        have = [v for v in store.listed(pid, owner) if v["kind"] == "words" and v["settings"]["words"]["task"] == "describe" and v["base"]["quote_id"] == quote_id]
-        today = store.clock().date().isoformat()
-        if have and (any(v["state"] in (fv.INTENT, fv.APPROVED, fv.READY) for v in have) or len(have) >= TRIES or have[0]["createdAt"][:10] == today):
-            return _view(next((v for v in have if v["state"] == fv.READY), have[0]))
-        if not services_on() or limits.services is None:
-            raise fv.VersionRefused("services_off")
-        limits.current(store.clock())
-        quote = lv._r184_quote(pid, authorization, quote_id)
-        _, base = _base(pid, authorization, quote_id)
-        data, name = film_words.prompts(quote.shared_brief, [x["prompt"] for x in lv.film_prompts(pid, authorization, quote)])
-        text = film_words.unpack(data, name)
-        words = film_words.checked({"task": "describe", "script": name}, text)
-        settings = {"words": words, "units": film_words.units(words, text), "services": limits.services}
-        money = store.money(pid, limits)                            # a full day's limit does not use up a try
-        if money["preview_spent_micro"] + money["preview_reserved_micro"] + limits.maximum("words", settings) > limits.previews:
-            raise fv.VersionRefused("preview_limit_reached")
-        _keep_text(pid, data, name, limits)
-        v = store.begin(str(uuid5(NAMESPACE_URL, f"film-description:{pid}:{quote_id}:{today}")), project=pid, owner=owner, kind="words", base=base, settings=settings, limits=limits)
-        return _view(_send(store, v, limits))
+        for _ in range(8):
+            now = store.clock()
+            tries, etag = store.description(pid, owner, quote_id)
+            last = None
+            if tries:
+                try:
+                    last = store.owned(pid, owner, tries[-1]["id"])
+                except fv.VersionRefused:                       # recorded, and then nothing more was written
+                    last = None
+                open_now = last is not None and (last["state"] == fv.APPROVED or (last["state"] == fv.INTENT and now < datetime.fromisoformat(last["intentEndsAt"]) - fv.SURE))
+                if last is not None and last["state"] == fv.INTENT and open_now:      # its message or approval was lost: both again, for the same one
+                    return _view(_send(store, last, limits), now)
+                if last is not None and (open_now or last["state"] == fv.READY or len(tries) >= TRIES or tries[-1]["day"] == now.date().isoformat()):
+                    return _view(last, now)
+                if last is None and len(tries) >= TRIES and tries[-1]["day"] != now.date().isoformat():
+                    raise fv.VersionRefused("version_missing")
+            if not services_on() or limits.services is None:
+                raise fv.VersionRefused("services_off")
+            limits.current(now)
+            quote = lv._r184_quote(pid, authorization, quote_id)
+            _, base = _base(pid, authorization, quote_id)
+            data, name = film_words.prompts(quote.shared_brief, [x["prompt"] for x in lv.film_prompts(pid, authorization, quote)])
+            text = film_words.unpack(data, name)
+            words = film_words.checked({"task": "describe", "script": name}, text)
+            settings = {"words": words, "units": film_words.units(words, text), "services": limits.services}
+            money = store.money(pid, limits)                        # a full day's limit does not use up a try
+            if money["preview_spent_micro"] + money["preview_reserved_micro"] + limits.maximum("words", settings) > limits.previews:
+                raise fv.VersionRefused("preview_limit_reached")
+            _keep_text(pid, data, name, limits)
+            if tries and last is None and tries[-1]["day"] == now.date().isoformat():
+                new = tries[-1]                                     # go on with the recorded one
+            else:
+                new = {"id": str(uuid5(NAMESPACE_URL, f"film-description:{pid}:{quote_id}:{len(tries) + 1}")), "day": now.date().isoformat()}
+                if not store.another_description(pid, owner, quote_id, tries, etag, new):
+                    continue
+            v = store.begin(new["id"], project=pid, owner=owner, kind="words", base=base, settings=settings, limits=limits)
+            return _view(_send(store, v, limits), now)
+        raise fv.VersionUncertain("versions_busy")
     return JSONResponse(await _run(describe), status_code=202, headers=_NO_STORE)
 
 
@@ -402,7 +425,7 @@ async def list_versions(project_id: UUID, request: Request):
 
     def read():
         store, owner = fv.Store(_versions_table()), _owner_of(pid, authorization)
-        return {"versions": [_view(v) for v in store.listed(pid, owner)], "money": store.money(pid, limits)}
+        return {"versions": [_view(v, store.clock()) for v in store.listed(pid, owner)], "money": store.money(pid, limits)}
     return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
@@ -410,7 +433,11 @@ async def list_versions(project_id: UUID, request: Request):
 async def read_version(project_id: UUID, version_id: UUID, request: Request):
     _on()
     pid, authorization = str(project_id), _authorization(request)
-    return JSONResponse(await _run(lambda: _view(fv.Store(_versions_table()).owned(pid, _owner_of(pid, authorization), str(version_id)))), headers=_NO_STORE)
+
+    def read():
+        store = fv.Store(_versions_table())
+        return _view(store.owned(pid, _owner_of(pid, authorization), str(version_id)), store.clock())
+    return JSONResponse(await _run(read), headers=_NO_STORE)
 
 
 @router.get("/{project_id}/film-versions/{version_id}/stills")

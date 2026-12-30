@@ -29,13 +29,14 @@ def png(width, height):
 PICTURE = png(320, 180)
 
 
-def open_long_video(browser, origin):
+def open_long_video(browser, origin, before=lambda page: None):
     context = browser.new_context(viewport={"width": 1100, "height": 1000})
     context.set_default_timeout(20000)
     page = context.new_page()
     page.problems, page.approvals = [], []
     page.on("pageerror", lambda e: page.problems.append(str(e)))
     page.on("request", lambda r: page.approvals.append(r.url) if r.url.endswith("/approve") else None)
+    before(page)
     page.goto(origin, wait_until="domcontentloaded")
     page.get_by_role("button", name="Sign in with Microsoft").click()
     project = page.get_by_role("combobox", name="PROJECT")
@@ -145,6 +146,43 @@ def main():
             assert len(fresh.approvals) == 1 and fresh.problems == []
             assert fresh.evaluate("document.documentElement.scrollWidth <= innerWidth")
             picture(fresh, "6-redo-ready-to-play")
+
+            # 5.4: another video's form and price never stay behind when the video is changed
+            held, free = [], []
+            two = open_long_video(browser, origin)
+            go(two, "My videos")
+            expect(two.get_by_role("row").filter(has=two.get_by_role("button", name="Play"))).to_have_count(2, timeout=30000)
+            go(two, "Redo some shots")
+            two.get_by_label("Redo shot 1 (10 seconds)").check()
+            two.get_by_label("New prompt for shot 1").fill("A white kite")
+            two.get_by_role("button", name="Get exact quote").click()
+            expect(two.get_by_role("button", name="Build Video")).to_be_visible(timeout=30000)
+            picker = two.get_by_role("combobox", name="Video")
+            newest, older = [o.get_attribute("value") for o in picker.locator("option").all()]
+            picker.select_option(older)
+            expect(two.get_by_role("button", name="Build Video")).to_have_count(0)
+            expect(two.get_by_label("New prompt for shot 1")).to_have_count(0)
+            expect(two.get_by_label("Redo shot 2 (10 seconds)")).to_be_visible()                      # the older video's own form
+            two.context.close()
+
+            late = open_long_video(browser, origin, before=lambda p: p.route(f"**/quotes/{older}/build", lambda route: route.continue_() if free else held.append(route)))
+            go(late, "My videos")
+            expect(late.get_by_role("row").filter(has=late.get_by_role("button", name="Play"))).to_have_count(2, timeout=30000)
+            go(late, "Redo some shots")
+            late.get_by_label("Redo shot 1 (10 seconds)").check()
+            late.get_by_label("New prompt for shot 1").fill("A white kite")
+            late.get_by_role("button", name="Get exact quote").click()
+            expect(late.get_by_role("button", name="Build Video")).to_be_visible(timeout=30000)
+            late.get_by_role("combobox", name="Video").select_option(older)                           # its own record has not arrived yet
+            expect(late.get_by_text("Reading this video…")).to_be_visible()
+            expect(late.get_by_role("button", name="Build Video")).to_have_count(0)
+            expect(late.get_by_label("Redo shot 1 (10 seconds)")).to_have_count(0)
+            assert held
+            free.append(True)
+            [route.continue_() for route in held]
+            late.get_by_role("button", name="Choose shots").click()
+            expect(late.get_by_label("Redo shot 2 (10 seconds)")).to_be_visible()
+            assert late.approvals == [] and late.problems == [] and two.approvals == []
             browser.close()
         print("ok: one Build Video, closed browser, fresh session played 30 s, charged $1.50, held $0.00; "
               "then one shot of three redone at 6 seconds with a picture for $0.30, the others reused")

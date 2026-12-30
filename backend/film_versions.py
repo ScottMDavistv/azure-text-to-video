@@ -43,7 +43,6 @@ INTENT_FOR = timedelta(minutes=15)
 SURE = timedelta(seconds=60)                   # far longer than one table request can live
 MAX_RUNS = {"film": 5, "stills": 2, "voice": 2, "words": 2}
 RUN_SECONDS = 900                              # one run's fixed longest time; the deployment sets the same limit
-WORDS_SECONDS = 240                            # a language task needs no video: it is ended for certain by then, and priced for that
 LEASE = timedelta(seconds=RUN_SECONDS + 120)
 MAX_OUTPUT = {"film": 400 * 1024 * 1024, "stills": 700 * 1024, "words": 900 * 1024}          # stills travel inside one answer
 MAX_DOC = 30_000                               # one table property holds 32K characters
@@ -132,8 +131,7 @@ class Limits:
         if units:
             _need(self.services is not None and set(units) <= set(self.rates), "services_off")
             _need(settings.get("services") == self.services, "services_changed")
-        compute = -(-self.run * WORDS_SECONDS // RUN_SECONDS) if type(settings) is dict and "words" in settings else self.run
-        return compute + sum(-(-n * self.rates[u] // 1_000_000) for u, n in units.items())
+        return self.run + sum(-(-n * self.rates[u] // 1_000_000) for u, n in units.items())
 
     def maximum(self, kind, settings):
         most = MAX_RUNS[kind] * self.one_run(settings)
@@ -313,6 +311,17 @@ class Store:
         # suggestions and stills never push a finished video off the page
         kept = ([d for d in docs if d["kind"] not in LOOKS][:PAGE // 2 + 40] + [d for d in docs if d["kind"] in LOOKS])[:PAGE]
         return sorted(kept, key=lambda d: (d["createdAt"], d["id"]), reverse=True)
+
+    def description(self, project, owner, video):
+        """The IDs of every try to describe one finished video, oldest first: a row of its own, so no list and no page size
+        decides whether another one may be paid."""
+        doc, etag = self._read(f"described:{project}:{video}")
+        _need(doc is None or (doc["project"], doc["owner"], doc["video"]) == (project, owner, video), "version_missing")
+        return (doc["tries"] if doc else []), etag
+
+    def another_description(self, project, owner, video, tries, etag, new):
+        """One more try, recorded before anything is made for it. False: another browser was first; read again."""
+        return self._commit((f"described:{project}:{video}", {"project": project, "owner": owner, "video": video, "tries": [*tries, new]}, etag))
 
     def money(self, project, limits):
         b, _ = self._budget(project)

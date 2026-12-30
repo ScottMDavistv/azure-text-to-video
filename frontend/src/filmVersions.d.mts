@@ -62,17 +62,26 @@ export function createVersionWatch(options: { list: (signal: AbortSignal) => Pro
   setTimer?: (f: () => void, ms: number) => unknown; clearTimer?: (id: unknown) => void; visible?: () => boolean }): VersionWatch
 export function finished(read: (id: string, signal?: AbortSignal) => Promise<Version>, id: string, options?: { signal?: AbortSignal; sleep?: (ms: number) => Promise<void>; wait?: number; tries?: number }): Promise<Version>
 export type Descriptions = { feed(videos: string[], versions: Version[], more?: () => void): void; close(): void }
-export function createDescriptions(options: { describe: (id: string) => Promise<unknown>; words: (id: string) => Promise<Words>; publish: (names: Map<string, Description>) => void }): Descriptions
+export function createDescriptions(options: { describe: (id: string) => Promise<Version>; words: (id: string) => Promise<Words>; publish: (names: Map<string, Description>) => void }): Descriptions
 export type PlayerView = { key: string; busy: boolean; url: string | null; captions: string | null; notice: string }
 export type Player = { clear(): void; load(key: string, get: (signal: AbortSignal) => Promise<{ video: Blob; captions?: Blob }>): Promise<void>; close(): void }
 export function createPlayer(options: { publish: (view: PlayerView) => void; describe: (cause: unknown) => string; makeUrl?: (b: Blob) => string; revokeUrl?: (u: string) => void }): Player
-export function downloadsOn(storage: () => Storage, project: string): boolean
-export function setDownloads(storage: () => Storage, project: string, on: boolean): void
+export type DownloadLedger = { baseline(kind: string, ids: string[]): Promise<boolean>; claim(id: string): Promise<boolean>; done(id: string): Promise<void>; release(id: string): Promise<void>
+  isOn(): Promise<boolean>; setOn(on: boolean): Promise<void>; close(): void }
+export function openDownloadLedger(options: { owner: string; project: string; idb?: IDBFactory; now?: () => number }): Promise<DownloadLedger | null>
 export type AutoItem = { id: string; name: string; get: (signal: AbortSignal) => Promise<Blob> }
-export type AutoDownload = { offer(kind: string, items: AutoItem[]): void; mark(id: string): void; idle(): Promise<unknown>; close(): void }
-export function createAutoDownload(options: { storage: () => Storage; project: string; saveFile: (blob: Blob, name: string) => void; alone?: (job: () => Promise<void>) => Promise<unknown> }): AutoDownload
+export type AutoDownload = { offer(kind: string, items: AutoItem[]): Promise<void>; mark(id: string): Promise<void>; idle(): Promise<void>; close(): void }
+export function createAutoDownload(options: { ledger: Promise<DownloadLedger | null>; saveFile: (blob: Blob, name: string) => void }): AutoDownload
 type SmallFilms = { preview(ask: Ask, signal?: AbortSignal): Promise<VersionPreview>; approve(ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>
   read(id: string, signal?: AbortSignal): Promise<Version> }
+/** ``same``: exactly these settings are being made or were made already. */
+export type Prepared = { ask: Ask; preview: VersionPreview; id: string; same: Version | null }
+export function operationId(project: string, digest: string, n: number): Promise<string>
+export function prepare(films: SmallFilms, project: string, ask: Ask, signal?: AbortSignal): Promise<Prepared>
 export function approveOnce(films: Pick<SmallFilms, 'approve'>, ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>
-export function smallTask(films: SmallFilms, ask: Ask, options?: { signal?: AbortSignal; id?: string; sleep?: (ms: number) => Promise<void>; wait?: number; tries?: number }): Promise<Version>
+export function smallTask(films: SmallFilms, project: string, ask: Ask, options?: { signal?: AbortSignal; sleep?: (ms: number) => Promise<void>; wait?: number; tries?: number }): Promise<Version>
+export type WaitingApproval = { id: string; video: string; at: number }
+export type Approvals = { start(): void; send(seen: Prepared): Promise<Version>; close(): void }
+export function createApprovals(options: { films: SmallFilms; storage: () => Storage; owner: string; project: string; publish: (waiting: WaitingApproval[]) => void; changed?: () => void
+  now?: () => number; sleep?: (ms: number) => Promise<void> }): Approvals
 export function shorterBy(language: Language, words: string, overMs: number): number

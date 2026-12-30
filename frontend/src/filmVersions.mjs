@@ -1,6 +1,7 @@
 // Release 5.4: versions of a finished video (logo, voice-over, captions), its description, the player and the automatic
 // download. The gateway and the API check every value; this file reads their answers, words them and keeps the page's
-// own small state. Nothing private is written to browser storage: only video IDs that were already downloaded.
+// own small state. Nothing private is written to browser storage: only IDs of videos that were downloaded and of approvals
+// that are still being confirmed.
 
 export const LANGUAGES = Object.freeze({
   en: 'English', fr: 'French', de: 'German', it: 'Italian', uk: 'Ukrainian', sv: 'Swedish', ja: 'Japanese', zh: 'Mandarin', ko: 'Korean', ar: 'Arabic', es: 'Spanish',
@@ -101,7 +102,7 @@ const REASON_TEXT = Object.freeze({
   logo_settings_invalid: 'Check the logo settings.', script_invalid: 'The script could not be read. Use plain text of up to 20,000 characters.', script_too_long: 'The script is too long.', shot_without_text: 'A shot mark has no text after it.',
   shot_repeated: 'A shot is marked twice.', shot_unknown: 'The script names a shot that this video does not have.', shots_out_of_order: 'The shot marks are not in order.', sentence_too_long: 'One sentence is too long. Split it.',
   translation_missing: 'A translation is missing.', line_too_long: 'Some lines are too long for the video. Nothing was cut, and no video was made.', service_unavailable: 'The service did not answer. Try again later.',
-  stopped_too_often: 'The work stopped twice before it was finished.', film_missing: 'The finished video could not be confirmed.', approval_too_late: 'That took too long. Try again.', studio_intake_paused: 'New work is paused.',
+  stopped_too_often: 'The work stopped twice before it was finished.', film_missing: 'The finished video could not be confirmed.', approval_too_late: 'The approval did not arrive in time, so nothing was made or charged.', unconfirmed: 'The answer was lost. Studio is checking whether it was approved. Do not send it again.', studio_intake_paused: 'New work is paused.',
 })
 export const reasonText = code => REASON_TEXT[code] ?? 'It could not be made. The original video is unchanged.'
 
@@ -210,21 +211,28 @@ export function createDescriptions({ describe, words, publish }) {
   const names = new Map(), asked = new Set(), read = new Set()
   let closed = false, line = Promise.resolve()
   const step = job => { line = line.then(() => closed ? undefined : job()).catch(() => {}) }           // the facts stand alone without it
+  async function tell(id, version) {
+    read.add(version)
+    const w = await words(version)
+    if (closed || !w.name || !w.about) return
+    names.set(id, { name: w.name, about: w.about })
+    publish(new Map(names))
+  }
   return {
     feed(videos, versions, more = () => {}) {
       for (const id of videos) {
         const mine = versions.filter(v => v.video === id && v.words?.task === 'describe'), done = mine.find(v => v.state === 'ready')
         if (done && !read.has(done.id)) {
           read.add(done.id)
-          step(async () => {
-            const w = await words(done.id)
-            if (closed || !w.name || !w.about) return
-            names.set(id, { name: w.name, about: w.about })
-            publish(new Map(names))
-          })
+          step(() => tell(id, done.id))
         } else if (!done && !mine.some(openVersion) && !asked.has(id)) {
           asked.add(id)
-          step(async () => { await describe(id); if (!closed) more() })
+          step(async () => {
+            const v = await describe(id)                           // the server gives the one there is, also when no list shows it
+            if (closed) return
+            if (v?.state === 'ready' && v.words?.task === 'describe') await tell(id, v.id)
+            else if (v && openVersion(v)) more()
+          })
         }
       }
     },
@@ -256,73 +264,168 @@ export function createPlayer({ publish, describe, makeUrl = b => URL.createObjec
 }
 
 // ---- automatic download: every video that is finished from now on, once in this browser
-const KEY = 'studio.autoDownload.', KEEP = 400
-function stored(storage, project) {
-  try {
-    const d = JSON.parse(storage().getItem(KEY + project) ?? 'null')
-    if (d && typeof d.on === 'boolean' && Array.isArray(d.seen) && Array.isArray(d.known) && d.seen.every(x => typeof x === 'string')) return d
-  } catch { /* unreadable: start again */ }
-  return { on: true, seen: [], known: [] }
-}
-function save(storage, project, d) {
-  try { storage().setItem(KEY + project, JSON.stringify({ ...d, seen: d.seen.slice(-KEEP) })); return true } catch { return false }
-}
-export const downloadsOn = (storage, project) => stored(storage, project).on
-export function setDownloads(storage, project, on) { save(storage, project, { ...stored(storage, project), on }) }
-
+const STALE_MS = 3600000, MAX_TRIES = 3
 /**
- * ``offer(kind, items)``: every finished item of one kind that the server lists now. The first list of a kind in this
- * browser is only remembered, so turning this on never downloads the whole past. An item is marked before it is saved
- * to disk, and nothing is marked while the switch is off, so it can still come later.
+ * What this browser has downloaded, for one signed-in person and project: IDs only, without a limit. Every decision is
+ * one IndexedDB transaction, so two pages can never both take the same video. Without IndexedDB there is no automatic
+ * download (null); the Download buttons still work.
  */
-export function createAutoDownload({ storage, project, saveFile, alone = job => job() }) {
+export async function openDownloadLedger({ owner, project, idb = globalThis.indexedDB, now = () => Date.now() }) {
+  if (!idb || !owner || !project) return null
+  let db
+  try {
+    db = await new Promise((done, fail) => {
+      const open = idb.open('studio-downloads', 1)
+      open.onupgradeneeded = () => { open.result.createObjectStore('items') }
+      open.onsuccess = () => done(open.result)
+      open.onerror = open.onblocked = () => fail(new Error('unavailable'))
+    })
+  } catch { return null }
+  db.onversionchange = () => db.close()
+  const key = id => [owner, project, id]
+  /** ``job`` runs inside one transaction; its answer counts only when the whole transaction is on disk. */
+  const once = job => new Promise((done, fail) => {
+    const t = db.transaction('items', 'readwrite'), items = t.objectStore('items')
+    let answer
+    t.oncomplete = () => done(answer)
+    t.onerror = t.onabort = () => fail(new Error('unavailable'))
+    job(items, v => { answer = v })
+  })
+  const read = (items, id, then) => { items.get(key(id)).onsuccess = e => then(e.target.result) }
+  return {
+    /** The first list of a kind is only remembered. True: this was the first. */
+    baseline: (kind, ids) => once((items, say) => read(items, 'known:' + kind, known => {
+      say(!known)
+      if (known) return
+      items.put({ state: 'known' }, key('known:' + kind))
+      for (const id of ids) items.put({ state: 'done' }, key(id))
+    })),
+    claim: id => once((items, say) => read(items, id, had => {
+      const tries = had?.tries ?? 0, free = !had || had.state === 'free' || (had.state === 'claimed' && now() - had.at > STALE_MS)
+      say(free && tries < MAX_TRIES)
+      if (free && tries < MAX_TRIES) items.put({ state: 'claimed', at: now(), tries: tries + 1 }, key(id))
+    })),
+    done: id => once(items => { items.put({ state: 'done' }, key(id)) }),
+    release: id => once(items => read(items, id, had => { if (had?.state === 'claimed') items.put({ state: 'free', tries: had.tries }, key(id)) })),
+    isOn: () => once((items, say) => read(items, 'off', off => say(!off))),
+    /** Turned on again it starts from then: what was finished in between is not downloaded all at once. */
+    setOn: (on, kinds = ['build', 'version']) => once(items => {
+      if (on) { items.delete(key('off')); for (const k of kinds) items.delete(key('known:' + k)) } else items.put({ state: 'off' }, key('off'))
+    }),
+    close: () => db.close(),
+  }
+}
+
+/** ``offer(kind, items)``: every finished item of one kind that the server lists now. ``ledger``: a promise. */
+export function createAutoDownload({ ledger, saveFile }) {
   const tried = new Set()
   let closed = false, line = Promise.resolve()
   const task = new AbortController()
+  const next = job => { line = line.then(async () => { const book = await ledger; if (book && !closed) await job(book) }).catch(() => {}); return line }
   return {
-    offer(kind, items) {
-      const now = stored(storage, project)
-      if (!now.known.includes(kind)) {
-        save(storage, project, { ...now, known: [...now.known, kind], seen: [...now.seen, ...items.map(x => x.id)] })
-        return
-      }
-      if (!now.on) return
+    offer: (kind, items) => next(async book => {
+      if (await book.baseline(kind, items.map(x => x.id)) || !await book.isOn()) return
       for (const item of items) {
-        if (now.seen.includes(item.id) || tried.has(item.id)) continue
+        if (closed) return
+        if (tried.has(item.id) || !await book.claim(item.id)) continue
         tried.add(item.id)                                        // one try while this page is open
-        line = line.then(() => closed ? undefined : alone(async () => {
-          const before = stored(storage, project)
-          if (closed || !before.on || before.seen.includes(item.id)) return
+        try {
           const blob = await item.get(task.signal)
-          const latest = stored(storage, project)
-          if (closed || !latest.on || latest.seen.includes(item.id)) return
-          if (save(storage, project, { ...latest, seen: [...latest.seen, item.id] })) saveFile(blob, item.name)
-        })).catch(() => {})
+          if (closed || !await book.isOn()) throw new Error('not now')
+          await book.done(item.id)                               // first the note, then the file: never two copies
+          saveFile(blob, item.name)
+        } catch { await book.release(item.id) }
       }
-    },
+    }),
     /** Downloaded by hand: no second copy by itself. */
-    mark(id) {
-      const now = stored(storage, project)
-      if (!now.seen.includes(id)) save(storage, project, { ...now, seen: [...now.seen, id] })
-    },
+    mark: id => next(book => book.done(id)),
     idle: () => line,
     close() { closed = true; task.abort() },
   }
 }
 
 // ---- one approval, whatever happens to its answer
-/** Send an approval. When the answer is lost it is asked once more with the same ID, which never makes or pays twice. */
+/** The ID of the nth making of exactly these settings. The same operation has the same ID in every page, tab and visit,
+ *  and the server makes and reserves one version for one ID. */
+export async function operationId(project, digest, n) {
+  const h = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${project}:${digest}:${n}`)))].slice(0, 16)
+  h[6] = (h[6] & 15) | 80
+  h[8] = (h[8] & 63) | 128
+  const x = h.map(b => b.toString(16).padStart(2, '0')).join('')
+  return [x.slice(0, 8), x.slice(8, 12), x.slice(12, 16), x.slice(16, 20), x.slice(20)].join('-')
+}
+/** The price, and whether exactly this is being made or was made already. Only one that failed or ran out of time is
+ *  followed by a new one. Reads only. */
+export async function prepare(films, project, ask, signal) {
+  const preview = await films.preview(ask, signal)
+  for (let n = 0; n < 50; n++) {
+    const id = await operationId(project, preview.digest, n)
+    let same = null
+    try { same = await films.read(id, signal) } catch (cause) { if (cause?.status !== 404) throw cause }
+    if (!same || (same.state !== 'failed' && same.state !== 'expired')) return { ask, preview, id, same: same?.state === 'intent' ? null : same }
+  }
+  throw Object.assign(new Error('not made'), { code: 'stopped_too_often' })
+}
+/** Send an approval. When the answer is lost it is asked once more with the same ID. ``lost``: still nobody knows. */
 export async function approveOnce(films, ask, seen, id, signal) {
   try { return await films.approve(ask, seen, id, signal) } catch (cause) {
     if (signal?.aborted || cause?.code || (cause?.status >= 400 && cause.status < 500)) throw cause
-    return films.approve(ask, seen, id, signal)
+    try { return await films.approve(ask, seen, id, signal) } catch (second) { throw Object.assign(new Error('not confirmed'), { code: 'unconfirmed', lost: true, second }) }
   }
 }
-/** A translation, a suggestion or test pictures: priced, sent and awaited. It counts against the small daily limit. */
-export async function smallTask(films, ask, { signal, id = crypto.randomUUID(), ...rest } = {}) {
-  const seen = await films.preview(ask, signal)
-  await approveOnce(films, ask, seen, id, signal)
-  return finished(films.read, id, { signal, ...rest })
+/** A translation, a suggestion or test pictures: priced, sent and awaited. It counts against the small daily limit. The
+ *  same question again gives the same answer and costs nothing. */
+export async function smallTask(films, project, ask, { signal, ...rest } = {}) {
+  const seen = await prepare(films, project, ask, signal)
+  if (!seen.same) await approveOnce(films, ask, seen.preview, seen.id, signal)
+  return finished(films.read, seen.id, { signal, ...rest })
+}
+
+const PENDING = 'studio.finishing.', FORGET_MS = 16 * 60000
+/**
+ * Approvals of versions, kept above the pages. Leaving a page never cancels one. One whose answer was lost stays here, by
+ * ID only and also after a reload, until the server's own record has decided it or the time for it has passed.
+ */
+export function createApprovals({ films, storage, owner, project, publish, changed = () => {}, now = () => Date.now(), sleep = ms => new Promise(done => setTimeout(done, ms)) }) {
+  const key = PENDING + owner + '.' + project
+  let closed = false, waiting = []
+  try {
+    const d = JSON.parse(storage().getItem(key) ?? '[]')
+    if (Array.isArray(d)) waiting = d.filter(x => UUID.test(x?.id ?? '') && UUID.test(x.video ?? '') && Number.isFinite(x.at) && x.at <= now())
+  } catch { /* only this page then */ }
+  const keep = next => {
+    waiting = next
+    try { if (waiting.length) storage().setItem(key, JSON.stringify(waiting)); else storage().removeItem(key) } catch { /* only this page then */ }
+    if (!closed) publish(waiting)
+  }
+  const drop = id => keep(waiting.filter(x => x.id !== id))
+  async function follow(item) {
+    for (let wait = 3000; !closed; wait = Math.min(wait * 2, 30000)) {
+      let v = null, missing = false
+      try { v = await films.read(item.id) } catch (cause) { missing = cause?.status === 404 }
+      if (closed) return
+      if ((v && v.state !== 'intent') || ((v || missing) && now() - item.at > FORGET_MS)) { drop(item.id); changed(); return }
+      await sleep(wait)
+    }
+  }
+  return {
+    start() { if (waiting.length) publish(waiting); for (const item of waiting) void follow(item) },
+    async send(seen) {
+      const item = { id: seen.id, video: seen.ask.quote_id, at: now() }
+      keep([...waiting.filter(x => x.id !== item.id), item])
+      try {
+        const v = await approveOnce(films, seen.ask, seen.preview, seen.id)
+        drop(item.id)
+        changed()
+        return v
+      } catch (cause) {
+        if (cause?.lost) void follow(item)
+        else drop(item.id)
+        throw cause
+      }
+    },
+    close() { closed = true },
+  }
 }
 /** How long a line may be to fit, a little less than the estimate says. */
 export const shorterBy = (language, words, overMs) => Math.max(5, Math.min(words.length - 1, words.length - Math.ceil(overMs / 1000 * PACE[language]) - 2))

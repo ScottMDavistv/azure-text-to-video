@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState } from 'react'
-import { appearanceToSend, appearanceToShow, approveOnce, clock, LANGUAGES, newAppearance, POSITIONS, smallTask, smallUsd, versionProblem,
-  type AppearanceRow, type Ask, type LogoSettings, type Position, type StoredLogo, type Version, type VersionMoney, type VersionPreview } from './filmVersions.mjs'
+import { appearanceToSend, appearanceToShow, clock, LANGUAGES, newAppearance, POSITIONS, prepare, smallTask, smallUsd, versionProblem,
+  type AppearanceRow, type Ask, type LogoSettings, type Position, type Prepared, type StoredLogo, type Version, type VersionMoney } from './filmVersions.mjs'
 import type { FilmsApi } from './secureJourney.mjs'
 
-type Seen = { ask: Ask; preview: VersionPreview; id: string }
 type Stills = { pictures: { name: string; src: string }[]; cuts: Version['cuts']; hardToSee: Version['hardToSee'] }
 const NAMES = ['First appearance', 'Second appearance', 'Third appearance']
 
 // Release 5.4: a logo on a finished video. The description only fills in the form; the form is what is approved.
-export function StudioLogo({ films, video, seconds, voiceFrom, money, onMade }: {
+export function StudioLogo({ films, project, video, seconds, voiceFrom, money, waiting, onSend, onSent }: {
   films: FilmsApi
+  project: string
   video: string
   seconds: number
   voiceFrom: Version | null         // the newest voice-over of this video: it can be kept
   money: VersionMoney | null
-  onMade: (version: Version) => void
+  waiting: boolean                   // an approval for this video is still being confirmed
+  onSend: (seen: Prepared) => Promise<unknown>
+  onSent: () => void                 // only while this page is still open
 }) {
   const [first, setFirst] = useState<(StoredLogo & { name: string }) | null>(null)       // as uploaded
   const [logo, setLogo] = useState<StoredLogo | null>(null)                               // as it will be used
@@ -23,7 +25,7 @@ export function StudioLogo({ films, video, seconds, voiceFrom, money, onMade }: 
   const [rows, setRows] = useState<AppearanceRow[]>(() => [newAppearance(seconds)])
   const [keepVoice, setKeepVoice] = useState(true)
   const [stills, setStills] = useState<Stills | null>(null)
-  const [seen, setSeen] = useState<Seen | null>(null)
+  const [seen, setSeen] = useState<Prepared | null>(null)
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
   const work = useRef<AbortController | null>(null)
@@ -60,7 +62,7 @@ export function StudioLogo({ films, video, seconds, voiceFrom, money, onMade }: 
     setStills(null)
   })
   const fill = () => during('Reading what you want. This can take a few minutes…', async signal => {
-    const v = await smallTask(films, { kind: 'words', quote_id: video, logo: null, voice: null, words: { task: 'logo', description: say.trim().replace(/\s+/g, ' ') } }, { signal })
+    const v = await smallTask(films, project, { kind: 'words', quote_id: video, logo: null, voice: null, words: { task: 'logo', description: say.trim().replace(/\s+/g, ' ') } }, { signal })
     const got = await films.words(v.id, signal)
     if (got.task === 'logo' && got.appearances) {
       const found = got.appearances.map(a => appearanceToShow(a, seconds))
@@ -68,15 +70,18 @@ export function StudioLogo({ films, video, seconds, voiceFrom, money, onMade }: 
     } else setNotice('The settings could not be read from this. Say when, where and how large, or fill them in below.')
   })
   const look = () => during('Making test pictures. This can take a few minutes…', async signal => {
-    const v = await smallTask(films, { kind: 'stills', quote_id: video, logo: settings(), voice: null, words: null }, { signal })
+    const v = await smallTask(films, project, { kind: 'stills', quote_id: video, logo: settings(), voice: null, words: null }, { signal })
     setStills({ pictures: await films.stills(v.id, signal), cuts: v.cuts, hardToSee: v.hardToSee })
   })
   const check = () => during('Checking the price…', async signal => {
     const ask: Ask = { kind: voice ? 'voice' : 'film', quote_id: video, logo: settings(), voice, words: null }
-    setSeen({ ask, preview: await films.preview(ask, signal), id: crypto.randomUUID() })
+    setSeen(await prepare(films, project, ask, signal))
   })
   const make = () => during('Sending…', async signal => {
-    if (seen) onMade(await approveOnce(films, seen.ask, seen.preview, seen.id, signal))
+    if (!seen) return
+    setSeen(null)                                              // one press sends it once; another needs the price again
+    await onSend(seen)
+    if (!signal.aborted) onSent()
   })
   const put = (at: number, edit: Partial<AppearanceRow>) => change(() => setRows(now => now.map((r, i) => i === at ? { ...r, ...edit } : r)))
 
@@ -125,8 +130,10 @@ export function StudioLogo({ films, video, seconds, voiceFrom, money, onMade }: 
       {voiceFrom?.voice && <label><input type="checkbox" checked={keepVoice} disabled={!!busy} onChange={event => change(() => setKeepVoice(event.target.checked))} />{' '}
         Keep the voice-over from your last version ({voiceFrom.voice.languages.map(x => LANGUAGES[x.language]).join(', ')})</label>}
       {seen && <div className="studio-cost" aria-label="Logo price"><span>Most this can cost</span><strong>{smallUsd(seen.preview.maxMicro)}</strong><span className="muted">No text to video charge.</span></div>}
-      {seen ? <button type="button" className="primary" disabled={!!busy || !!seen.preview.tooLong.length} onClick={() => void make()}>Make the new video</button>
+      {seen ? <button type="button" className="primary" disabled={!!busy || waiting || !!seen.same || !!seen.preview.tooLong.length} onClick={() => void make()}>Make the new video</button>
         : <button type="button" className="primary" disabled={!!busy || !logo} onClick={() => void check()}>Check the price</button>}
+      {seen?.same && <p role="status">{seen.same.state === 'ready' ? 'You already have exactly this version. It is with the versions of this video.' : 'Exactly this version is being made now.'}</p>}
+      {waiting && <p role="status">Studio is still checking whether your last approval for this video arrived. This is decided within about 15 minutes.</p>}
       <p className="muted">The video without the logo is kept.</p>
       {money && <p className="muted">Test pictures and suggestions share a limit of {smallUsd(money.smallDailyMicro)} a day.</p>}
       {busy && <p role="status">{busy}</p>}

@@ -4,7 +4,6 @@ from datetime import timedelta
 
 import film_versions as fv
 import film_words
-import finishing_job_main as job
 from r53_synthetic import OTHER_H, OWNER_H, PROJECT
 from test_r53_acceptance import make  # noqa: F401
 from test_r54_part2 import _Open, budget  # noqa: F401
@@ -105,19 +104,69 @@ def test_the_general_route_never_makes_a_description(studio):  # noqa: F811
     assert st.preview(ask).json()["detail"]["code"] == "words_settings_invalid"
 
 
-def test_a_language_task_is_priced_for_its_own_short_time_and_ended_by_the_system(studio, monkeypatch):  # noqa: F811
-    st, set_to = studio, []
-    monkeypatch.setattr(job.signal, "alarm", set_to.append)
+def test_the_number_of_tries_does_not_depend_on_any_list(studio, monkeypatch):  # noqa: F811
+    """More than a page of newer versions, and the description is still the one that was made."""
+    st = studio
     st.azure.answer = GOOD
-    v = describe(st).json()
-    whole = 2 * 100_000
-    assert v["maximum_micro"] < whole / 2                                          # 240 of 900 seconds, and a fraction of a cent for the model
+    first = describe(st).json()["version_id"]
     assert run(st)[1]["state"] == "ready"
-    assert len(set_to) == 2 and fv.WORDS_SECONDS - 25 <= set_to[0] <= fv.WORDS_SECONDS - 20 and set_to[1] == 0
+    monkeypatch.setattr(fv, "PAGE", 0)
+    st.s.clock.t += timedelta(days=2)
+    assert st.get("film-versions").json()["versions"] == []
+    paid = len(st.azure.paid)
+    got = describe(st)
+    assert (got.json()["version_id"], got.json()["state"]) == (first, "ready") and len(st.azure.paid) == paid
 
 
-def test_the_system_really_ends_a_task_that_hangs():
-    import subprocess
-    import sys
-    code = "import signal, time\nsignal.alarm(1)\ntry:\n    time.sleep(30)\nexcept BaseException:\n    time.sleep(30)"
-    assert subprocess.run([sys.executable, "-c", code], timeout=10).returncode == -14
+def test_browsers_at_the_same_moment_make_one_description(studio):  # noqa: F811
+    import threading
+    st, got = studio, []
+    threads = [threading.Thread(target=lambda: got.append(describe(st))) for _ in range(4)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert {g.json()["version_id"] for g in got if g.status_code == 202} == {describe(st).json()["version_id"]} and any(g.status_code == 202 for g in got)
+    b = budget(fv.Store(st.table), PROJECT)
+    assert b["previewReserved"] == describe(st).json()["maximum_micro"]
+
+
+def test_a_lost_message_or_a_stop_in_between_never_blocks_a_description(studio, monkeypatch):  # noqa: F811
+    st = studio
+    st.azure.answer = GOOD
+    st.queue.down = True
+    assert describe(st).status_code == 503                                          # the intent is there, its message is not
+    st.queue.down = False
+    again = describe(st).json()
+    assert again["state"] == "approved" and run(st)[1]["state"] == "ready" and describe(st).json()["version_id"] == again["version_id"]
+
+
+def test_an_intent_that_nobody_finished_is_over_after_its_time(studio):  # noqa: F811
+    st = studio
+    st.azure.answer = GOOD
+    st.queue.down = True
+    assert describe(st).status_code == 503
+    st.queue.down = False
+    st.s.clock.t += timedelta(minutes=16)
+    [v] = st.get("film-versions").json()["versions"]
+    assert (v["state"], v["reason"]) == ("expired", "approval_too_late")
+    st.checked("lv-version-read", st.get(f"film-versions/{v['version_id']}"))
+    assert describe(st).json()["state"] == "expired"                                # today's try is used
+    st.s.clock.t += timedelta(days=1)
+    new = describe(st).json()
+    assert new["state"] == "approved" and new["version_id"] != v["version_id"]
+
+
+def test_a_stop_right_after_the_record_goes_on_with_the_same_one(studio, monkeypatch):  # noqa: F811
+    st, real = studio, fv.Store.begin
+
+    def stop(*a, **k):
+        raise fv.VersionUncertain("versions_unavailable")
+    monkeypatch.setattr(fv.Store, "begin", stop)
+    assert describe(st).status_code == 503
+    monkeypatch.setattr(fv.Store, "begin", real)
+    assert describe(st).json()["state"] == "approved"
+    tries, _ = fv.Store(st.table).description(PROJECT, _owner(st), st.quote_id)
+    assert len(tries) == 1
+
+
+def _owner(st):
+    return next(json.loads(v["doc"])["owner"] for (_, k), v in st.table.rows.items() if k.startswith("version:"))

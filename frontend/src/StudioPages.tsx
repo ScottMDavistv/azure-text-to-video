@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
-import { createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, downloadsOn, fileName, LANGUAGES, openVersion, reasonText, setDownloads, versionProblem,
-  versionTitle, videoFacts, videoSeconds, type AutoDownload, type Description, type Language, type Player, type PlayerView, type Version, type VersionView, type VersionWatch } from './filmVersions.mjs'
+import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonText, versionProblem,
+  versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
+  type Player, type PlayerView, type Prepared, type Version, type VersionView, type VersionWatch, type WaitingApproval } from './filmVersions.mjs'
 import type { FilmsApi, LedgerSetupStatus } from './secureJourney.mjs'
 import { LongVideoBuilds } from './LongVideoBuilds'
 import { StudioLogo } from './StudioLogo'
@@ -24,11 +25,10 @@ function saveFile(blob: Blob, name: string) {
   a.remove()
   window.setTimeout(() => URL.revokeObjectURL(url), 60000)
 }
-/** Two open pages never download the same video twice. */
-const alone = (job: () => Promise<void>): Promise<unknown> => navigator.locks ? navigator.locks.request('studio-auto-download', job) : job()
 
 /** What this project has turned on beside the videos themselves. */
 export type StudioExtras = {
+  owner: string                      // the signed-in account: what this browser remembers belongs to it alone
   films?: FilmsApi
   readKey?: (signal: AbortSignal) => Promise<LedgerSetupStatus>
   openSetup?: () => void
@@ -48,18 +48,20 @@ export function StudioPages(parts: StudioExtras & {
   onDownload?: (quoteId: string, signal: AbortSignal) => Promise<Blob>
   onClose: () => void
 }) {
-  const { buildView, projectId, approval, films, readKey, openSetup } = parts
+  const { buildView, projectId, approval, films, readKey, openSetup, owner } = parts
   const [page, setPage] = useState<Page>('new')
   const [chosen, setChosen] = useState('')
   const [facts, setFacts] = useState<ReadonlyMap<string, Build>>(new Map())
   const [versions, setVersions] = useState<VersionView>({ versions: null, money: null, problem: '' })
   const [names, setNames] = useState<ReadonlyMap<string, Description>>(new Map())
   const [player, setPlayer] = useState<PlayerView>({ key: '', busy: false, url: null, captions: null, notice: '' })
-  const [auto, setAuto] = useState(() => downloadsOn(storage, projectId))
+  const [auto, setAuto] = useState<boolean | null>(null)       // null: not known yet, or this browser cannot
+  const [waiting, setWaiting] = useState<readonly WaitingApproval[]>([])
   const [saving, setSaving] = useState('')
   const [notice, setNotice] = useState('')
   const [lastApproval, setLastApproval] = useState(approval)
   const watch = useRef<VersionWatch | null>(null), play = useRef<Player | null>(null), downloads = useRef<AutoDownload | null>(null)
+  const book = useRef<DownloadLedger | null>(null), approvals = useRef<Approvals | null>(null)
   const now = useRef({ parts, films })
   useEffect(() => { now.current = { parts, films } })
 
@@ -80,11 +82,15 @@ export function StudioPages(parts: StudioExtras & {
   const nameOf = useCallback((id: string, at: string | null) => names.get(id)?.name ?? `Video of ${dayTime(at)}`, [names])
 
   // one read for each finished video; again only while its costs are still being settled
-  const asking = useRef(false), factsNow = useRef(facts)
+  const asking = useRef(false), factsNow = useRef(facts), reading = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const task = reading.current = new AbortController()
+    return () => { task.abort(); reading.current = null; asking.current = false }
+  }, [])
   useEffect(() => { factsNow.current = facts })
   useEffect(() => {
-    if (asking.current || !ready) return
-    const task = new AbortController()
+    if (asking.current || !ready || !reading.current) return           // a slow read is never cut off by the next list
+    const task = reading.current
     asking.current = true
     void (async () => {
       for (const id of ready.split(',')) {
@@ -97,7 +103,6 @@ export function StudioPages(parts: StudioExtras & {
         } catch { if (task.signal.aborted) return }              // the next reading of the list tries again
       }
     })().finally(() => { asking.current = false })
-    return () => { task.abort(); asking.current = false }
   }, [ready, lastRead])
 
   const hasFilms = !!films
@@ -109,9 +114,13 @@ export function StudioPages(parts: StudioExtras & {
     describing.current = names
     const seen = () => { if (document.visibilityState !== 'hidden') mine.refresh() }
     document.addEventListener('visibilitychange', seen)
+    const sending = createApprovals({ storage, owner, project: projectId, publish: setWaiting, changed: () => mine.refresh(), films: { preview: (...a) => now.current.films!.preview(...a),
+      approve: (...a) => now.current.films!.approve(...a), read: (...a) => now.current.films!.read(...a) } })
+    approvals.current = sending
+    sending.start()
     mine.refresh()
-    return () => { document.removeEventListener('visibilitychange', seen); mine.close(); names.close(); watch.current = null; describing.current = null }
-  }, [hasFilms, projectId])
+    return () => { document.removeEventListener('visibilitychange', seen); mine.close(); names.close(); sending.close(); watch.current = null; describing.current = null; approvals.current = null }
+  }, [hasFilms, projectId, owner])
   const describing = useRef<ReturnType<typeof createDescriptions> | null>(null)
   useEffect(() => {
     if (ready && versions.versions) describing.current?.feed(ready.split(','), versions.versions, () => watch.current?.refresh())
@@ -119,20 +128,31 @@ export function StudioPages(parts: StudioExtras & {
 
   useEffect(() => {
     const mine = createPlayer({ publish: setPlayer, describe: versionProblem })
-    const auto = createAutoDownload({ storage, project: projectId, saveFile, alone })
+    const ledger = openDownloadLedger({ owner, project: projectId })
+    const auto = createAutoDownload({ ledger, saveFile })
     play.current = mine
     downloads.current = auto
-    return () => { mine.close(); auto.close(); play.current = null; downloads.current = null }
-  }, [projectId])
+    let gone = false
+    void ledger.then(async got => {
+      if (gone) return got?.close()
+      book.current = got
+      if (got) { const on = await got.isOn(); if (!gone) setAuto(on) }
+    }).catch(() => {})
+    return () => { gone = true; mine.close(); auto.close(); void auto.idle().then(() => book.current?.close()); play.current = null; downloads.current = null }
+  }, [projectId, owner])
+  async function switchAuto(on: boolean) {
+    if (!book.current) return
+    try { await book.current.setOn(on); setAuto(on) } catch { setNotice('This could not be changed in this browser.') }
+  }
 
   const canDownload = !!parts.onDownload
   useEffect(() => {
     if (!canDownload || lastRead === null) return
-    downloads.current?.offer('build', rows.map(r => ({ id: 'b:' + r.id, name: fileName(nameOf(r.id, r.at), '.mp4'), get: signal => now.current.parts.onDownload!(r.id, signal) })))
+    void downloads.current?.offer('build', rows.map(r => ({ id: 'b:' + r.id, name: fileName(nameOf(r.id, r.at), '.mp4'), get: signal => now.current.parts.onDownload!(r.id, signal) })))
   }, [canDownload, lastRead, rows, nameOf, auto])
   useEffect(() => {
     if (!versions.versions) return
-    downloads.current?.offer('version', versions.versions.filter(v => v.state === 'ready' && (v.kind === 'film' || v.kind === 'voice')).flatMap(v => filesOf(v).map(c => ({
+    void downloads.current?.offer('version', versions.versions.filter(v => v.state === 'ready' && (v.kind === 'film' || v.kind === 'voice')).flatMap(v => filesOf(v).map(c => ({
       id: 'v:' + v.id + (c ? ':' + c : ''), name: versionFile(nameOf(v.video, rows.find(r => r.id === v.video)?.at ?? null), v, c), get: (signal: AbortSignal) => now.current.films!.file(v.id, c, signal) }))))
   }, [versions.versions, rows, nameOf, auto])
 
@@ -145,10 +165,11 @@ export function StudioPages(parts: StudioExtras & {
     const target = id ?? picked?.id ?? ''
     if (id) setChosen(id)
     if (next !== 'watch') play.current?.clear()
-    if (next === 'redo') {
-      const row = rows.find(r => r.id === target)
-      if (row?.build && row.build.film.length > 1 && parts.redoing !== row.id && (approval === 'idle' || approval === 'reserved')) parts.onStartRedo(row.build)
-    } else if (parts.redoing && approval === 'idle') parts.onLeaveRedo()
+    if (approval === 'idle' || approval === 'reserved') {         // while an approval is being sent, its quote stays as it is
+      const row = next === 'redo' ? rows.find(r => r.id === target) : undefined
+      if (row?.build && row.build.film.length > 1) { if (parts.redoing !== row.id) parts.onStartRedo(row.build) }
+      else if (parts.redoing) parts.onLeaveRedo()                 // the form and quote of another video never stay behind
+    }
     setPage(next)
   }
   function open(id: string) {
@@ -161,11 +182,12 @@ export function StudioPages(parts: StudioExtras & {
     setNotice('')
     try {
       const blob = await get()
-      downloads.current?.mark(key)
+      void downloads.current?.mark(key)
       saveFile(blob, name)
     } catch (cause) { setNotice(versionProblem(cause)) } finally { setSaving('') }
   }
-  const onMade = () => { watch.current?.refresh(); go('watch') }
+  const onSend = (seen: Prepared) => approvals.current!.send(seen)            // goes on whatever page is open
+  const onSent = () => go('watch')
 
   const following = buildView?.build ?? null
   const building = following && (following.phase !== 'ready' || following.settling) && !(undecided(following.phase) && approval === 'idle')
@@ -174,26 +196,28 @@ export function StudioPages(parts: StudioExtras & {
   const shown = (p: Page) => films || (p !== 'voice' && p !== 'logo')
   const link = (p: Page) => <button key={p} type="button" className={'nav-item' + (page === p ? ' active' : '') + (INNER.includes(p) ? ' inner' : '')} aria-current={page === p ? 'page' : undefined}
     disabled={INNER.includes(p) && !rows.length} onClick={() => go(p)}>{TITLES[p]}</button>
-  const picker = rows.length > 1 && picked ? <label className="studio-picker">Video{' '}<select value={picked.id} onChange={event => { play.current?.clear(); go(page, event.target.value) }}>
-    {rows.map(r => <option key={r.id} value={r.id}>{nameOf(r.id, r.at)}{names.has(r.id) ? `, ${dayTime(r.at)}` : ''}</option>)}</select></label> : null
-  const nothing = <section className="studio-card"><p>{lastRead === null ? 'Reading your videos…' : 'No finished video yet.'}</p></section>
   const locked = approval === 'busy' || approval === 'unknown'
+  const picker = rows.length > 1 && picked ? <label className="studio-picker">Video{' '}<select value={picked.id} disabled={page === 'redo' && locked} onChange={event => { play.current?.clear(); go(page, event.target.value) }}>
+    {rows.map(r => <option key={r.id} value={r.id}>{nameOf(r.id, r.at)}{names.has(r.id) ? `, ${dayTime(r.at)}` : ''}</option>)}</select></label> : null
+  // only the quote of the video on this page may be seen and approved here
+  const mineToApprove = page === 'redo' ? !!parts.redoing && parts.redoing === picked?.id : !parts.redoing
+  const nothing = <section className="studio-card"><p>{lastRead === null ? 'Reading your videos…' : 'No finished video yet.'}</p></section>
 
   let body: ReactNode
   if (page === 'new' || page === 'redo') {
     const redoing = page === 'redo'
     body = redoing && !picked ? nothing : <>
       {redoing && picker}
-      {redoing && !parts.redoForm ? <section className="studio-card"><p>{locked ? 'A build is being sent. Wait until it is confirmed.'
+      {redoing && !mineToApprove ? <section className="studio-card"><p>{locked ? 'A build is being sent. Wait until it is confirmed.'
         : picked?.build ? picked.build.film.length > 1 ? 'Choose the shots of this video to make again.' : 'This video has one shot. Make a new video instead.' : 'Reading this video…'}</p>
         {picked?.build && picked.build.film.length > 1 && !locked && <button type="button" className="primary" onClick={() => go('redo')}>Choose shots</button>}</section>
         : <div className="studio-two">
-          <div className="studio-main">{redoing ? <section className="studio-card">{parts.redoForm}</section> : parts.redoing ? null : parts.editor}</div>
+          <div className="studio-main">{redoing ? <section className="studio-card">{parts.redoForm}</section> : mineToApprove ? parts.editor : <section className="studio-card"><p>{locked ? 'A redo is being sent. Wait until it is confirmed.' : 'The redo was approved.'}</p>{parts.anotherButton}</section>}</div>
           <aside className="studio-card studio-side" aria-label="Cost and build">
             <h2>Cost and build</h2>
             {!redoing && <dl className="studio-facts"><div><dt>Shots</dt><dd>{parts.shots}</dd></div><div><dt>Video length</dt><dd>{clock(parts.seconds)}</dd></div></dl>}
-            {parts.quotePanel}
-            {parts.anotherButton}
+            {mineToApprove && parts.quotePanel}
+            {mineToApprove && parts.anotherButton}
             {buildView?.account && <p className="muted">You have {usd(buildView.account.capacityCents)} to use.</p>}
             <p className="muted">One approval. You can close the page. The finished video downloads by itself the next time Studio is open.</p>
             {redoing && films && <p className="muted">A voice-over or logo added earlier is not carried over. You can add it to the new video when it is finished.</p>}
@@ -208,7 +232,7 @@ export function StudioPages(parts: StudioExtras & {
       {!building && buildView?.problem ? <p role="status">{buildView.problem}</p> : null}
       <section className="studio-card" aria-labelledby="finished-videos">
         <div className="panel-heading"><h2 id="finished-videos">Finished videos</h2>
-          {canDownload && <label><input type="checkbox" checked={auto} onChange={event => { setDownloads(storage, projectId, event.target.checked); setAuto(event.target.checked) }} /> Download new videos automatically</label>}</div>
+          {canDownload && <label><input type="checkbox" checked={auto === true} disabled={auto === null} onChange={event => void switchAuto(event.target.checked)} /> Download new videos automatically</label>}</div>
         {!rows.length ? <p>{lastRead === null ? 'Reading your videos…' : 'No finished video yet.'}</p> : <div className="studio-scroll"><table className="studio-list">
           <thead><tr><th scope="col">Video</th><th scope="col">Finished</th><th scope="col">Length</th><th scope="col">Cost</th><th scope="col"><span className="studio-hidden">Actions</span></th></tr></thead>
           <tbody>{rows.map(r => <tr key={r.id}>
@@ -231,7 +255,7 @@ export function StudioPages(parts: StudioExtras & {
     load={(key, get) => void play.current?.load(key, get)} original={signal => parts.onDownload!(picked.id, signal)} download={(key, name, get) => void download(key, name, get)} /></>
   else {
     const seconds = picked.build ? videoSeconds(picked.build) : 0
-    const common = { films: films!, video: picked.id, seconds, money: versions.money, onMade }
+    const common = { films: films!, project: projectId, video: picked.id, seconds, money: versions.money, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
     body = <>{picker}{!seconds || !films ? <section className="studio-card"><p>Reading this video…</p></section>
       : page === 'voice' ? <StudioVoice key={picked.id} {...common} logoFrom={newestLogo} /> : <StudioLogo key={picked.id} {...common} voiceFrom={newestVoice} />}</>
   }
@@ -240,6 +264,7 @@ export function StudioPages(parts: StudioExtras & {
     {menu && createPortal(<>{(['new', 'videos', ...INNER, 'money'] as Page[]).filter(shown).map(link)}
       <button type="button" className="nav-item studio-other" disabled={locked} onClick={parts.onClose}>Other tools</button></>, menu)}
     <header className="studio-head"><h1>{TITLES[page]}</h1><p className="muted">{page === 'new' ? `Project: ${parts.projectName}. Your draft is kept while this screen is open.` : intro}</p></header>
+    {waiting.length > 0 && page !== 'voice' && page !== 'logo' && <p role="status">Studio is checking whether your last voice-over or logo was approved. This is decided within about 15 minutes. Nothing is sent twice.</p>}
     {notice && <p role="alert">{notice}</p>}
     {body}
   </>
@@ -257,12 +282,12 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
   download: (key: string, name: string, get: () => Promise<Blob>) => void
 }) {
   const [picked, setPicked] = useState<string | null>(null)
-  const [language, setLanguage] = useState<Language>('en')
-  const [captions, setCaptions] = useState(true)
+  const [language, setLanguage] = useState<Language | null>(null)       // until one is chosen: the script's own
+  const [captions, setCaptions] = useState(false)                    // off until the owner asks for them
   const screen = useRef<HTMLVideoElement>(null)
   const version = versions.find(v => v.id === picked && v.state === 'ready') ?? null
   const spoken = version?.voice?.languages.map(r => r.language) ?? []
-  const code = spoken.includes(language) ? language : spoken[0] ?? null
+  const code = language && spoken.includes(language) ? language : spoken[0] ?? null
   const captioned = !!version?.voice?.captions
   const keyOf = (v: Version | null, c: Language | null) => v ? 'v:' + v.id + (c ? ':' + c : '') : id
   const key = keyOf(version, code)
@@ -291,7 +316,7 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
         <h2>{title}</h2>
         <p className="muted">{about} Finished {dayTime(at)}.{build ? ` ${videoFacts(build)}, ${clock(videoSeconds(build))}.` : ''}{cost}</p>
         {showing?.url ? <video key={showing.url} ref={screen} controls autoPlay preload="metadata" src={showing.url} aria-label="Finished video" onLoadedMetadata={() => tracks(captions)}>
-          {showing.captions && code && <track key={showing.captions} kind="captions" srcLang={code} label={LANGUAGES[code]} src={showing.captions} default />}</video>
+          {showing.captions && code && <track key={showing.captions} kind="captions" srcLang={code} label={LANGUAGES[code]} src={showing.captions} />}</video>
           : <div className="studio-screen">{showing?.busy ? <p role="status">Getting the video…</p>
             : canPlay ? <button type="button" className="primary" onClick={() => start(version, code)}>Play</button> : <p>Playing is not turned on.</p>}</div>}
         {showing?.notice && <p role="alert">{showing.notice}</p>}

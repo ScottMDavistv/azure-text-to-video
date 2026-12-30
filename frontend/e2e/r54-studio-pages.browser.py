@@ -3,6 +3,7 @@
 One video is built; then a voice-over in two languages, a logo that keeps it, captions, downloads and the automatic
 download. Run:  python frontend/e2e/r54-studio-pages.browser.py [folder for screenshots]"""
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,27 @@ def fits(page):
 def playing(page, seconds):
     page.wait_for_function("document.querySelector('video')?.readyState >= 1", timeout=30000)
     assert abs(page.evaluate("document.querySelector('video').duration") - seconds) < 0.5
+
+
+ONCE = """async () => {
+  const f = await import('/src/filmVersions.mjs'), open = (owner, now) => f.openDownloadLedger({ owner, project: 'test', now })
+  const [a, b, other] = [await open('me'), await open('me'), await open('someone else')]
+  const ids = Array.from({ length: 1000 }, (_, i) => 'v:' + i)
+  const first = await Promise.all([a.baseline('version', ids.slice(0, 450)), b.baseline('version', ids.slice(0, 450))])
+  const got = await Promise.all(ids.flatMap(id => [a.claim(id), b.claim(id)]))
+  await Promise.all(ids.slice(450).map(id => a.done(id)))
+  const later = await open('me', () => Date.now() + 9e9)
+  const again = (await Promise.all(ids.map(id => later.claim(id)))).filter(Boolean).length
+  const tries = []
+  for (let i = 0; i < 5; i++) { tries.push(await a.claim('bad')); await a.release('bad') }
+  await a.claim('stopped')
+  const stopped = [await b.claim('stopped'), await later.claim('stopped')]
+  await a.setOn(false)
+  const off = [await b.isOn(), await other.isOn()]
+  await b.setOn(true)
+  const fresh = await a.baseline('version', ['v:new'])
+  return { first: first.filter(Boolean).length, once: got.filter(Boolean).length, again, tries, stopped, off, fresh, isNew: await a.claim('v:new'), stranger: await other.claim('v:1') }
+}"""
 
 
 def main():
@@ -72,6 +94,8 @@ def main():
             page.get_by_label("Arabic, line 2").fill("الطائرات الورقية تطير والجميع سعداء.")
             expect(check).to_be_disabled()
             page.get_by_role("button", name="Approve the Arabic translation").click()
+            expect(page.get_by_label("Make captions in each language")).not_to_be_checked()                # captions are off by default
+            page.get_by_label("Make captions in each language").check()
             check.click()
             expect(page.get_by_label("Voice-over price")).to_contain_text("Most this can cost$", timeout=30000)
             picture(page, "12-voice-over")
@@ -85,7 +109,19 @@ def main():
             page.get_by_role("button", name="Use the shorter wording").click(timeout=90000)
             expect(page.get_by_label("English, line 2")).to_have_value("Shorter words.")
             check.click()
+            lost = []
+
+            def arrives_but_its_answer_does_not(route):
+                route.fetch()
+                lost.append(json.loads(route.request.post_data)["version_id"])
+                route.abort()
+            page.route("**/film-versions", lambda route: arrives_but_its_answer_does_not(route) if route.request.method == "POST" else route.continue_())
             page.get_by_role("button", name="Make the voice-over").click()
+            go(page, "My videos")                                                                          # away before any answer
+            page.wait_for_timeout(1500)
+            page.unroute("**/film-versions")
+            assert len(lost) == 2 and lost[0] == lost[1], lost                                              # the same operation, asked twice, made once
+            go(page, "Watch a video")
             version = page.get_by_role("button", name="With English and Arabic voice-over", exact=True)
             expect(page.get_by_text("Being made.")).to_be_visible()
             expect(version).to_be_visible(timeout=120000)
@@ -93,10 +129,12 @@ def main():
             playing(page, 20)
             shown = lambda: page.evaluate("[...document.querySelector('video').textTracks].map(t => [t.language, t.mode, [...(t.cues || [])].map(c => c.text)])")      # noqa: E731
             page.wait_for_function("document.querySelector('video').textTracks[0]?.cues?.length === 2")
-            assert shown() == [["en", "showing", ["Welcome to the beach.", "Shorter words."]]], shown()
+            assert shown() == [["en", "hidden", ["Welcome to the beach.", "Shorter words."]]], shown()
+            page.get_by_role("button", name="Captions off").click()
+            assert shown()[0][1] == "showing"
             page.get_by_role("combobox", name="Voice").select_option("ar")
             page.wait_for_function("document.querySelector('video')?.textTracks[0]?.language === 'ar' && document.querySelector('video').textTracks[0].cues?.length === 2", timeout=30000)
-            assert "Hitech" in shown()[0][2][0]
+            assert "Hitech" in shown()[0][2][0] and shown()[0][1] == "showing"                               # the choice stays with the next language
             page.get_by_role("button", name="Captions on").click()
             assert shown()[0][1] == "hidden"
             with page.expect_download() as got:
@@ -128,6 +166,36 @@ def main():
             page.get_by_role("button", name="Original", exact=True).click()
             playing(page, 20)
             assert page.evaluate("document.querySelector('video').textTracks.length") == 0
+            go(page, "Add a voice-over")                                                                   # a French script, with English added
+            page.get_by_label("This script is written in").select_option("fr")
+            page.get_by_role("textbox", name="Script").fill("Bienvenue à la plage.")
+            page.get_by_role("button", name="Use this script").click()
+            page.get_by_label("English", exact=True).check()
+            page.get_by_role("button", name="Translate", exact=True).click()
+            expect(page.get_by_label("English, line 1")).to_have_value("[en] Bienvenue à la plage.", timeout=90000)
+            page.get_by_role("button", name="Approve the English translation").click()
+            page.get_by_label("Keep the logo from your last version").uncheck()
+            page.get_by_role("button", name="Check length and price").click()
+            page.get_by_role("button", name="Make the voice-over").click()
+            french = page.get_by_role("button", name="With French and English voice-over", exact=True)
+            expect(french).to_be_visible(timeout=120000)
+            french.click()
+            playing(page, 20)
+            expect(page.get_by_role("combobox", name="Voice")).to_have_value("fr")
+            expect(page.get_by_role("button", name="Captions")).to_have_count(0)                            # none were asked for
+            go(page, "Add a voice-over")                                                                   # exactly the same again is never a second one
+            page.get_by_label("This script is written in").select_option("fr")
+            page.get_by_role("textbox", name="Script").fill("Bienvenue à la plage.")
+            page.get_by_role("button", name="Use this script").click()
+            page.get_by_label("English", exact=True).check()
+            page.get_by_role("button", name="Translate", exact=True).click()
+            page.get_by_role("button", name="Approve the English translation").click(timeout=30000)
+            page.get_by_label("Keep the logo from your last version").uncheck()
+            page.get_by_role("button", name="Check length and price").click()
+            expect(page.get_by_text("You already have exactly this voice-over.")).to_be_visible()
+            expect(page.get_by_role("button", name="Make the voice-over")).to_be_disabled()
+            assert page.evaluate(ONCE) == {"first": 1, "once": 550, "again": 0, "tries": [True, True, True, False, False], "stopped": [False, True], "off": [False, True],
+                                           "fresh": True, "isNew": False, "stranger": True}
             go(page, "Money and key")
             expect(page.get_by_role("region", name="Money available")).to_be_visible()
             for width in (390, 1100):

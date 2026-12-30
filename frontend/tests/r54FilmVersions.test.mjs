@@ -10,7 +10,7 @@ const MONEY = { spent_micro: 0, reserved_micro: 0, daily_micro: 2800000, preview
 const version = (over = {}) => ({ version_id: id(1), kind: 'film', quote_id: id(9), seconds: 20, state: 'ready', reason: null, created_at: T, ended_at: T, maximum_micro: 540000,
   settings: { logo: { image: SHA, appearances: [] } }, settings_digest: SHA, notes: null, files: [{ name: 'version.mp4', type: 'video/mp4', size_bytes: 5, sha256: SHA }], ...over })
 const words = (n, over = {}) => version({ version_id: id(n), kind: 'words', settings: { words: { task: 'describe', script: SHA } }, files: [{ name: 'words.json', size_bytes: 1 }], ...over })
-const memory = (start = {}) => { const m = new Map(Object.entries(start)); return { map: m, open: () => ({ getItem: k => m.get(k) ?? null, setItem: (k, v) => { m.set(k, v) } }) } }
+const memory = (start = {}) => { const m = new Map(Object.entries(start)); return { map: m, open: () => ({ getItem: k => m.get(k) ?? null, setItem: (k, v) => { m.set(k, v) }, removeItem: k => { m.delete(k) } }) } }
 const tick = () => new Promise(done => setImmediate(done))
 
 test('times, sizes and names', () => {
@@ -63,6 +63,70 @@ test('a lost answer is asked once more with the same ID; a refusal never is', as
   const refused = Object.assign(new VideoApiError(422, 'x'), { code: 'daily_limit_reached' })
   await assert.rejects(f.approveOnce(films([refused]), {}, {}, 'three'), refused)
   assert.equal(calls.length, 5)
+  // after a lost answer even a clear refusal of the second request proves nothing about the first
+  await assert.rejects(f.approveOnce(films([new TypeError('network'), refused]), {}, {}, 'four'), e => e.lost === true)
+})
+
+/** A server that makes one version for one ID, as the real one does. */
+function server() {
+  const made = new Map(), s = { made, sent: 0, lose: 0, down: 0, read: async id => { if (!made.has(id)) throw new VideoApiError(404, 'x'); return made.get(id) },
+    preview: async ask => ({ digest: ask.logo.image, maxMicro: 5, tooLong: [] }),
+    approve: async (ask, seen, id) => {
+      s.sent++
+      if (s.down > 0) { s.down--; throw new TypeError('network') }
+      if (!made.has(id)) made.set(id, { id, video: ask.quote_id, state: 'approved' })
+      if (s.lose > 0) { s.lose--; throw new TypeError('network') }
+      return made.get(id)
+    } }
+  return s
+}
+const ASK = { kind: 'film', quote_id: id(9), logo: { image: SHA }, voice: null, words: null }
+
+test('the same settings are the same operation in every page, tab and visit', async () => {
+  const s = server(), a = await f.prepare(s, 'p', ASK), b = await f.prepare(s, 'p', ASK)
+  assert.equal(a.id, b.id)
+  assert.match(a.id, /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  await Promise.all([f.approveOnce(s, ASK, a.preview, a.id), f.approveOnce(s, ASK, b.preview, b.id)])
+  assert.equal(s.made.size, 1)
+  assert.equal((await f.prepare(s, 'p', ASK)).same.state, 'approved')                       // coming back shows it, and offers no second one
+  s.made.get(a.id).state = 'failed'
+  const again = await f.prepare(s, 'p', ASK)
+  assert.ok(again.id !== a.id && again.same === null)                                       // after a failure, a new try is a new one
+  assert.notEqual((await f.prepare(s, 'p', { ...ASK, logo: { image: 'b'.repeat(64) } })).id, a.id)
+  assert.notEqual((await f.prepare(s, 'q', ASK)).id, a.id)
+})
+
+test('an approval whose answer was lost is followed by its ID, also after a reload, and is never sent as another', async () => {
+  const s = server(), store = memory(), shown = []
+  let at = 1000, changed = 0
+  const make = () => f.createApprovals({ films: s, storage: store.open, owner: 'me', project: 'p', publish: w => shown.push(w.length), changed: () => { changed++ }, now: () => at, sleep: () => new Promise(done => setTimeout(done, 5)) })
+  const wait = () => new Promise(done => setTimeout(done, 40))
+  let page = make()
+  const seen = await f.prepare(s, 'p', ASK)
+  s.lose = 2                                                                                  // it arrived, but both answers were lost
+  await assert.rejects(page.send(seen), e => e.lost)
+  await wait()
+  assert.deepEqual([s.made.size, shown.at(-1), changed, store.map.size], [1, 0, 1, 0])
+  const other = await f.prepare(s, 'p', { ...ASK, logo: { image: 'c'.repeat(64) } })
+  s.down = 2                                                                                  // it never arrived
+  await assert.rejects(page.send(other), e => e.lost)
+  await wait()
+  assert.equal(shown.at(-1), 1)
+  assert.ok(!JSON.stringify([...store.map]).includes('c'.repeat(64)))                         // the browser keeps the ID, not the settings
+  page.close(); page = make(); page.start(); await wait()                                      // the page is opened again
+  assert.equal(shown.at(-1), 1)
+  at += 17 * 60000; await wait()                                                              // too late for it to be approved any more
+  assert.deepEqual([shown.at(-1), store.map.size, s.made.size], [0, 0, 1])
+  page.close()
+  const stranger = f.createApprovals({ films: s, storage: store.open, owner: 'someone else', project: 'p', publish: w => shown.push(w.length) })
+  stranger.start(); stranger.close()
+  assert.equal(shown.at(-1), 0)
+})
+
+test('the same question to a service is asked and paid once', async () => {
+  const s = server(), run = () => f.smallTask(s, 'p', ASK, { sleep: async () => { for (const v of s.made.values()) v.state = 'ready' } })
+  const [a, b] = [await run(), await run()]
+  assert.deepEqual([a.id === b.id, s.sent], [true, 1])
 })
 
 test('waiting for a small task reads only, and says why it failed', async () => {
@@ -94,13 +158,17 @@ test('the list is read again by itself only while something is being made', asyn
 test('a description is asked for once a page and read once', async () => {
   const asked = [], read = []
   let names = new Map()
-  const d = f.createDescriptions({ describe: async v => { asked.push(v); if (v === id(8)) throw new Error('limit') }, words: async w => { read.push(w); return { task: 'describe', name: 'Park', about: 'A day.' } }, publish: n => { names = n } })
+  const d = f.createDescriptions({ describe: async v => { asked.push(v); if (v === id(8)) throw new Error('limit'); return f.readVersion(words(1, { state: 'approved', files: [] })) }, words: async w => { read.push(w); return { task: 'describe', name: 'Park', about: 'A day.' } }, publish: n => { names = n } })
   let more = 0
   d.feed([id(9), id(8)], [], () => { more++ }); await tick(); await tick()
   d.feed([id(9), id(8)], [f.readVersion(words(1, { state: 'approved', files: [] }))]); await tick()
   assert.deepEqual([asked, more], [[id(9), id(8)], 1])
   d.feed([id(9)], [f.readVersion(words(1))]); d.feed([id(9)], [f.readVersion(words(1))]); await tick(); await tick()
   assert.deepEqual([read, names.get(id(9))], [[id(1)], { name: 'Park', about: 'A day.' }])
+  // the server knows one that no list shows any more: it is read, not made again
+  const e = f.createDescriptions({ describe: async () => f.readVersion(words(4)), words: async w => { read.push(w); return { task: 'describe', name: 'Old', about: 'One.' } }, publish: n => { names = n } })
+  e.feed([id(7)], []); await tick(); await tick()
+  assert.deepEqual([read.at(-1), names.get(id(7)).name], [id(4), 'Old'])
 })
 
 test('the player shows one video at a time and gives every private address back', async () => {
@@ -118,42 +186,44 @@ test('the player shows one video at a time and gives every private address back'
   assert.equal(live.size, 0)
 })
 
+/** The rules of the real one, which the browser test proves against IndexedDB. */
+function book(rows = new Map()) {
+  let known = new Set(), on = true
+  return { rows, async baseline(kind, ids) { if (known.has(kind)) return false; known.add(kind); for (const x of ids) rows.set(x, 'done'); return true },
+    async claim(x) { if (rows.has(x)) return false; rows.set(x, 'claimed'); return true }, async done(x) { rows.set(x, 'done') }, async release(x) { if (rows.get(x) === 'claimed') rows.delete(x) },
+    async isOn() { return on }, async setOn(v) { on = v; if (v) known = new Set() }, close() {} }
+}
+const item = (n, get = async () => 'blob' + n) => ({ id: 'b:' + n, name: n + '.mp4', get })
+
 test('automatic download: never the past, each new video once, and off means off', async () => {
-  const store = memory(), saved = [], item = (n, get = async () => 'blob' + n) => ({ id: 'b:' + n, name: n + '.mp4', get })
-  const make = () => f.createAutoDownload({ storage: store.open, project: 'p', saveFile: (_, name) => saved.push(name) })
+  const b = book(), saved = [], make = () => f.createAutoDownload({ ledger: Promise.resolve(b), saveFile: (_, name) => saved.push(name) })
   let a = make()
-  a.offer('build', [item(1), item(2)]); await a.idle()
+  await a.offer('build', [item(1), item(2)])
   assert.deepEqual(saved, [])
-  a.offer('build', [item(1), item(2), item(3)]); a.offer('build', [item(3)]); await a.idle()
+  void a.offer('build', [item(1), item(2), item(3)]); await a.offer('build', [item(3)])
   assert.deepEqual(saved, ['3.mp4'])
-  a.offer('version', [item('v1')]); await a.idle()
-  assert.deepEqual(saved, ['3.mp4'])                                                                                    // each kind starts with its own past
-  a.offer('build', [item(4, async () => { throw new Error('offline') })]); await a.idle()
-  a.close(); a = make()                                                                                                   // the page is opened again
-  a.offer('build', [item(3), item(4)]); await a.idle()
+  await a.offer('version', [item('v1')])
+  assert.deepEqual(saved, ['3.mp4'])                                                          // each kind starts with its own past
+  await a.offer('build', [item(4, async () => { throw new Error('offline') })])
+  a.close(); a = make()                                                                       // the page is opened again
+  await a.offer('build', [item(3), item(4)])
   assert.deepEqual(saved, ['3.mp4', '4.mp4'])
-  f.setDownloads(store.open, 'p', false)
-  a.offer('build', [item(5)]); await a.idle()
-  assert.deepEqual([saved.length, f.downloadsOn(store.open, 'p')], [2, false])
-  f.setDownloads(store.open, 'p', true)
-  a.mark('b:6')
-  a.offer('build', [item(5), item(6)]); await a.idle()
-  assert.deepEqual(saved, ['3.mp4', '4.mp4', '5.mp4'])
-  assert.ok(![...store.map.values()].join().includes('blob'))
+  await b.setOn(false); await a.offer('build', [item(5)])
+  await b.setOn(true); await a.offer('build', [item(5)])                                     // on again: from now on
+  await a.mark('b:6'); await a.offer('build', [item(5), item(6), item(7)])
+  assert.deepEqual(saved, ['3.mp4', '4.mp4', '7.mp4'])
 })
 
-test('two open pages save a video once, and a browser without storage saves nothing by itself', async () => {
-  const store = memory(), saved = []
-  let line = Promise.resolve()
-  const alone = job => { const next = line.then(job); line = next.catch(() => {}); return next }
-  const pages = [1, 2].map(() => f.createAutoDownload({ storage: store.open, project: 'p', saveFile: (_, n) => saved.push(n), alone }))
-  pages[0].offer('build', [])
-  for (const p of pages) p.offer('build', [{ id: 'b:1', name: 'x', get: async () => 'b' }])
-  await Promise.all(pages.map(p => p.idle()))
-  assert.deepEqual(saved, ['x'])
-  const none = f.createAutoDownload({ storage: () => { throw new Error('blocked') }, project: 'p', saveFile: () => saved.push('no') })
-  none.offer('build', []); none.offer('build', [{ id: 'b:2', name: 'y', get: async () => 'b' }]); await none.idle()
-  assert.deepEqual(saved, ['x'])
+test('two open pages save a video once, and a browser that cannot remember saves nothing by itself', async () => {
+  const b = book(), saved = [], pages = [1, 2].map(() => f.createAutoDownload({ ledger: Promise.resolve(b), saveFile: (_, n) => saved.push(n) }))
+  await pages[0].offer('build', [])
+  await Promise.all(pages.map(p => p.offer('build', [item(1)])))
+  assert.deepEqual(saved, ['1.mp4'])
+  assert.equal(await f.openDownloadLedger({ owner: 'me', project: 'p', idb: undefined }), null)
+  assert.equal(await f.openDownloadLedger({ owner: 'me', project: 'p', idb: { open() { throw new Error('blocked') } } }), null)
+  const none = f.createAutoDownload({ ledger: Promise.resolve(null), saveFile: () => saved.push('no') })
+  await none.offer('build', []); await none.offer('build', [item(2)])
+  assert.deepEqual(saved, ['1.mp4'])
 })
 
 test('Studio sends exactly the approved settings and reads a refusal’s line, never its text', async () => {

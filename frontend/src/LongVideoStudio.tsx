@@ -712,7 +712,7 @@ export default function LongVideoStudio({ projectName, estimate, onClose, quoteC
       </section> : null
   // Release 5.4: the pages. Everything above stays the one owner of quotes, approvals and builds.
   if (pages && ledger) return <div className="long-video studio-pages"><StudioPages {...pages} projectName={projectName} projectId={ledger.projectId} editor={editor} redoForm={redoForm}
-    redoing={redo?.id ?? null} onStartRedo={startRedo} onLeaveRedo={() => { invalidate(); setRedo(null) }} quotePanel={quotePanel} anotherButton={anotherButton} moneyPanel={moneyPanel}
+    redoing={redo?.id ?? null} onStartRedo={startRedo} onLeaveRedo={prepareAnother} quotePanel={quotePanel} anotherButton={anotherButton} moneyPanel={moneyPanel}
     stopPanel={stopPanel} buildView={buildView} ownQuote={quote?.id ?? null} onRefresh={refresh} onStop={onStop} approval={approval} shots={shots.length} seconds={duration}
     onReadBuild={ledger.status} onDownload={download} onClose={onClose} /></div>
   return <div className="dashboard long-video">
