@@ -107,10 +107,16 @@ const REASON_TEXT = Object.freeze({
 })
 export const reasonText = code => REASON_TEXT[code] ?? 'It could not be made. The original video is unchanged.'
 
+/** 5.4.2: logos and voice-overs are not part of this installation yet. Then Studio's own server has no such address
+ *  (404 for a read, 405 for an action, both without a reason), or the video server says so. */
+export const notTurnedOn = (cause, reading = false) => cause?.code === 'versions_off' ||
+  (!cause?.code && (cause?.status === 405 || (reading && cause?.status === 404)))
+
 /** The refusal of a request, in words, with the line or shot it is about. */
 export function versionProblem(cause) {
   if (cause?.status === 403) return 'Only the project owner can do this.'
   if (cause?.status === 401) return 'Sign in again to continue.'
+  if (notTurnedOn(cause)) return REASON_TEXT.versions_off
   const code = cause?.code
   if (!code) return cause?.status === 503 ? 'The service is starting or busy. Try again in a minute.' : cause?.status === 413 ? 'That file is too large.' : 'This could not be confirmed. Try again; asking twice is safe.'
   const where = cause.line ? `Line ${cause.line}: ` : cause.shot ? `Shot ${cause.shot}: ` : ''
@@ -171,7 +177,7 @@ export const appearanceToShow = (a, seconds) => ({ from: showClock(a.start_ms, s
 export const OPEN_WAIT_MS = 5000
 export const openVersion = v => v.state === 'intent' || v.state === 'approved'
 export function createVersionWatch({ list: read, publish, setTimer = (f, ms) => setTimeout(f, ms), clearTimer = id => clearTimeout(id), visible = () => true }) {
-  let closed = false, timer = null, task = null, again = false, view = { versions: null, money: null, problem: '' }
+  let closed = false, timer = null, task = null, again = false, view = { versions: null, money: null, problem: '', off: false }
   async function run() {
     if (closed) return
     if (task) { again = true; return }
@@ -181,10 +187,11 @@ export function createVersionWatch({ list: read, publish, setTimer = (f, ms) => 
     try {
       const got = await read(mine.signal)
       if (closed) return
-      view = { ...got, problem: '' }
+      view = { ...got, problem: '', off: false }
     } catch (cause) {
       if (closed) return
-      view = { ...view, problem: versionProblem(cause) }
+      const off = notTurnedOn(cause, true)                    // not a fault: nothing to report and nothing to ask again
+      view = { ...view, off, problem: off ? '' : versionProblem(cause) }
     } finally { task = null }
     publish(view)
     if (again) { again = false; void run() } else if (view.versions?.some(v => openVersion(v) && v.state === 'approved') || view.problem) {

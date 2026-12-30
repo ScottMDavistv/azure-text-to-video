@@ -1,0 +1,7 @@
+.studio-start { max-width: 640px; }
+.studio-start h1 { font-size: 28px; margin: 0 0 12px; }
+.studio-start ul { list-style: none; margin: 16px 0 0; padding: 0; display: grid; gap: 10px; }
+.studio-start li button { width: 100%; text-align: left; }
+.app-shell:has(.studio-start) .topbar, .app-shell:has(.studio-start) .heading-row > div:first-child,
+.app-shell:has(.studio-start) .workspace > p[data-default-note="true"] { display: none; }
+.app-shell:has(.studio-start) .heading-row { justify-content: flex-end; margin-bottom: 16px; }

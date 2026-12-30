@@ -196,8 +196,9 @@ export function StudioPages(parts: StudioExtras & {
   const ended = (buildView?.builds ?? []).filter(b => b.phase === 'failed' || b.phase === 'stopped')
   const menu = document.getElementById('studio-menu')
   const shown = (p: Page) => films || (p !== 'voice' && p !== 'logo')
+  const later = (p: Page) => versions.off === true && (p === 'voice' || p === 'logo')
   const link = (p: Page) => <button key={p} type="button" className={'nav-item' + (page === p ? ' active' : '') + (INNER.includes(p) ? ' inner' : '')} aria-current={page === p ? 'page' : undefined}
-    disabled={INNER.includes(p) && !rows.length} onClick={() => go(p)}>{TITLES[p]}</button>
+    disabled={(INNER.includes(p) && !rows.length) || later(p)} onClick={() => go(p)}>{TITLES[p]}{later(p) && <span className="studio-later">Not available yet</span>}</button>
   const locked = approval === 'busy' || approval === 'unknown'
   const picker = rows.length > 1 && picked ? <label className="studio-picker">Video{' '}<select value={picked.id} disabled={page === 'redo' && locked} onChange={event => { play.current?.clear(); go(page, event.target.value) }}>
     {rows.map(r => <option key={r.id} value={r.id}>{nameOf(r.id, r.at)}{names.has(r.id) ? `, ${dayTime(r.at)}` : ''}</option>)}</select></label> : null
@@ -253,13 +254,17 @@ export function StudioPages(parts: StudioExtras & {
   } else if (page === 'money') body = <><section className="studio-card">{parts.moneyPanel ?? <p>Reading…</p>}</section>{readKey && <KeyCard read={readKey} openSetup={openSetup} />}</>
   else if (!picked) body = nothing
   else if (page === 'watch') body = <>{picker}<Watch key={picked.id} title={nameOf(picked.id, picked.at)} about={names.get(picked.id)?.about ?? ''} id={picked.id} at={picked.at} build={picked.build} versions={mine}
-    problem={versions.problem} player={player} canPlay={canDownload} saving={saving} films={films} canRedo={!!picked.build && picked.build.film.length > 1} go={go}
+    problem={versions.problem} player={player} canPlay={canDownload} saving={saving} films={films} off={versions.off === true} canRedo={!!picked.build && picked.build.film.length > 1} go={go}
     load={(key, get) => void play.current?.load(key, get)} original={signal => parts.onDownload!(picked.id, signal)} download={(key, name, get) => void download(key, name, get)} /></>
   else {
     const seconds = picked.build ? videoSeconds(picked.build) : 0
+    if (later(page)) body = <section className="studio-card"><h2>Not available yet</h2>
+      <p>{page === 'voice' ? 'Voice-overs' : 'Logos'} are planned for a later update. Nothing was made or charged, and your videos are not affected.</p></section>
+    else {
     const common = { films: films!, project: projectId, video: picked.id, seconds, money: versions.money, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
     body = <>{picker}{!seconds || !films ? <section className="studio-card"><p>Reading this video…</p></section>
       : page === 'voice' ? <StudioVoice key={picked.id} {...common} logoFrom={newestLogo} /> : <StudioLogo key={picked.id} {...common} voiceFrom={newestVoice} />}</>
+    }
   }
   const intro = page === 'voice' || page === 'logo' ? 'The picture stays the same. No shot is rendered again.' : ''
   return <>
@@ -275,9 +280,9 @@ export function StudioPages(parts: StudioExtras & {
 const filesOf = (v: Version): (Language | null)[] => v.kind === 'voice' ? v.voice!.languages.map(r => r.language) : [null]
 const versionFile = (name: string, v: Version, language: Language | null) => fileName(`${name}${v.logo ? ' with logo' : ''}${language ? ' ' + LANGUAGES[language] : ''}`, '.mp4')
 
-function Watch({ title, about, id, at, build, versions, problem, player, canPlay, saving, films, canRedo, go, load, original, download }: {
+function Watch({ title, about, id, at, build, versions, problem, player, canPlay, saving, films, off, canRedo, go, load, original, download }: {
   title: string; about: string; id: string; at: string | null; build: Build | null; versions: Version[]; problem: string; player: PlayerView; canPlay: boolean; saving: string
-  films?: FilmsApi; canRedo: boolean
+  films?: FilmsApi; off: boolean; canRedo: boolean
   go: (page: Page) => void
   load: (key: string, get: (signal: AbortSignal) => Promise<{ video: Blob; captions?: Blob }>) => void
   original: (signal: AbortSignal) => Promise<Blob>
@@ -352,7 +357,8 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
       <h2>Make a new version</h2>
       <p className="muted">This video is always kept.</p>
       {canRedo && <button type="button" className="studio-next" onClick={() => go('redo')}><strong>Redo some shots</strong><span>Change a prompt, length or image</span><span>You pay for the new shots only</span></button>}
-      {films && <><button type="button" className="studio-next" onClick={() => go('voice')}><strong>Add a voice-over</strong><span>From your script, in up to eleven languages</span><span>No text to video charge</span></button>
+      {films && off && <p className="muted">Voice-overs and logos are not available yet.</p>}
+      {films && !off && <><button type="button" className="studio-next" onClick={() => go('voice')}><strong>Add a voice-over</strong><span>From your script, in up to eleven languages</span><span>No text to video charge</span></button>
         <button type="button" className="studio-next" onClick={() => go('logo')}><strong>Add a logo</strong><span>Place it at up to three points</span><span>No text to video charge</span></button></>}
     </aside>
   </div>
