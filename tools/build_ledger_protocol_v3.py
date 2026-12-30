@@ -20,7 +20,7 @@ names = {svc._str: "str", svc._nano: "nano", svc._bool: "bool", svc._lane: "lane
          svc._payload: "payload_b64", svc._sha: "sha256", svc._obj: "object", svc._int: "int"}
 out = dict(base)
 out["protocol"] = 3
-out["contractRevision"] = "v3-rev10-2026-12-29"
+out["contractRevision"] = "v3-rev11-2026-12-30"
 out["commands"] = {n: {"roles": sorted(r), "owner": o, "required": {k: names[v] for k, v in q.items()},
                        "optional": {k: names[v] for k, v in p.items()}, "executionId": e}
                    for n, (r, o, q, p, e) in sorted(svc.COMMANDS.items())}
@@ -118,7 +118,8 @@ out["gates"] = {"G1": "stops", "G2": "freeze_active", "G3": "baseline + current 
                 "G5": "predecessor final and archived", "G6": "price, capacity, cutoff, single send",
                 "G7": "fence ownership in create_intent (lane_fenced) and mark_sending (aborted_unsent: fence_not_owned)"}
 out["limits"] = dict(base["limits"], challengeSeconds=900, activationExpiryMarginSeconds=3600,
-                     activationMaxLifetimeDays=30, evidenceFreshSeconds=120)
+                     activationMaxLifetimeDays=30, evidenceFreshSeconds=120,
+                     maxEvidenceStrByField=L.MAX_EVIDENCE_STR_BY_FIELD)             # 5.4.1 (rev 11)
 # B4: exact typed shapes for the v3 results and reads (validated by ledger_wire_schema / the client)
 out["resultTypes"] = {
     "record_pilot_scope": {"scopeKey": "str"}, "record_render_policy": {"policyDigest": "sha256"}, "accept_key_policy": {"policyDigest": "sha256"}, "freeze_for_baseline": {"freezeId": "str"},
