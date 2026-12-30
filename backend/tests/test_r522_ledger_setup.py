@@ -184,7 +184,7 @@ def test_packaged_in_the_worker_image_only():
     worker = (BACKEND / "Dockerfile.worker").read_text()
     ignored = set((BACKEND / ".dockerignore").read_text().splitlines())
     assert "long_video_ledger_setup.py" not in api
-    assert "COPY *.py ./" in worker and "long_video_ledger_setup.py" not in ignored
+    assert "COPY [a-e]*.py " in worker and "[g-z]*.py ./" in worker and "long_video_ledger_setup.py" not in ignored
 
 
 # --------------------------------------------------------------------------
