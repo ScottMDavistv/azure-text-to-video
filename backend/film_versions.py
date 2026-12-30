@@ -18,8 +18,8 @@ smaller daily limit as well. The price is part of the approval and is checked ag
 Storage: an approval holds room for the output of every run it allows. A run that lost its lease keeps its whole
 room for good, so a file it may still write is already counted, and it can never become the version's result.
 
-One project: only the project of the ``installation`` row may have versions (release 5.4.2). That row is written once and
-never changed, and only when no row of another project is there, so a changed setting can never begin a second budget
+One project: only the project of the ``installation`` row may have versions (release 5.4.2). That row is written once, before
+anything is counted, and never changed, and only when no row of another project is there, so a changed setting can never begin a second budget
 or leave the first one behind. Its budget row is the whole installation's, and its owner alone may stop and start the
 finishing work and see its money.
 
@@ -351,15 +351,16 @@ class Store:
         return doc is None or doc["project"] == project
 
     def anything_installed(self):
-        """True unless the table itself shows that no version was ever made and no project was ever written down."""
+        """True unless the table itself shows that nothing but uploaded pictures was ever there."""
         from azure.core.exceptions import AzureError
         try:
-            return any(r["RowKey"].partition(":")[0] not in ("budget", "upload") for r in self.t.query_entities(f"PartitionKey eq '{PARTITION}'"))
+            return any(r["RowKey"].partition(":")[0] not in ("installation", "budget", "upload") for r in self.t.query_entities(f"PartitionKey eq '{PARTITION}'"))
         except AzureError:
             raise VersionUncertain("versions_unavailable") from None
 
     def installed(self, project, *, create=False):
-        """True: ``project`` is the one project of this installation. The row is made once, before the first approval or Stop."""
+        """True: ``project`` is the one project of this installation. The row is made once, before the first upload, approval or
+        Stop is counted, and only one of several first requests can make it."""
         _need(_uuid(project), "versions_off")
         doc, _ = self._read("installation")
         if doc is None and create:
@@ -486,8 +487,9 @@ class Store:
 
     def count_upload(self, project, name, size, limits):
         """Before an upload is written: its bytes are counted once, whatever happens to the write afterwards. Bound to the one
-        project like everything else; before any project is written down, the setting decides if it names one."""
-        _need(limits.project in (None, project), "versions_off")
+        project like everything else: the first upload of an installation writes that project down before it counts a byte, so
+        no other project's bytes can ever be counted beside it, whatever arrives at the same time."""
+        _need(limits.project in (None, project) and self.installed(project, create=True), "versions_off")
         for _ in range(8):
             b, betag = self._budget(project)
             if self._read(f"upload:{project}:{name}")[0] is not None:

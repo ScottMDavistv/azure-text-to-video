@@ -13,7 +13,7 @@ import film_version_routes as fvr
 import film_versions as fv
 import finishing_job_main as fj
 import finishing_services as fs
-from test_r54_part2 import OTHER_H, OWNER_H, P1, PROJECT, approved, begun, gave, make, reason, studio, vid, world      # noqa: F401  (fixtures)
+from test_r54_part2 import ENV, OTHER_H, OWNER_H, P1, PROJECT, approved, begun, gave, make, reason, studio, vid, world      # noqa: F401  (fixtures)
 
 
 # ------------------------------------------------------------------ the table's rules
@@ -119,6 +119,49 @@ def test_two_first_requests_at_once_make_one_installation(world):      # noqa: F
     table.during = lambda: fv.Store(table, clock=store.clock).stop(P1)
     store.stop(P1)
     assert store.state(P1)["stops"] == 2 and store.installed(P1)
+
+
+@pytest.mark.parametrize("first", ["upload", "stop", "begin"])
+@pytest.mark.parametrize("second", ["upload", "stop"])
+def test_two_projects_at_the_very_first_moment_leave_one_installation_and_one_budget(world, first, second):      # noqa: F811
+    """Whatever comes in between any two steps of the first request, only one project's money and bytes are ever counted."""
+    store, limits, clock, table = world
+    other, left = str(uuid4()), [0]
+
+    def act(s, what, project):
+        lim = fv.Limits(ENV | {"STUDIO_FINISHING_PROJECT": project if what == "begin" else "none"})
+        return {"upload": lambda: s.count_upload(project, "a", 5, lim), "stop": lambda: s.stop(project), "begin": lambda: begun(s, lim, 1)}[what]()
+
+    def tried(*a):
+        try:
+            act(*a)
+        except fv.VersionRefused as no:
+            assert str(no) == "versions_off"
+    real = {n: getattr(table, n) for n in ("get_entity", "submit_transaction", "query_entities")}
+    for step in range(30):                                                                          # the other request runs whole before table call number ``step``
+        table.rows.clear()
+        left[0], inside = step, []
+
+        def between(name, inside=inside):
+            def call(*a, **k):
+                if not inside:
+                    if left[0] == 0:
+                        inside.append(1)
+                        tried(fv.Store(table, clock=clock), second, other)
+                        inside.clear()
+                    left[0] -= 1
+                return real[name](*a, **k)
+            return call
+        for n in real:
+            setattr(table, n, between(n))
+        tried(store, first, P1)
+        for n in real:
+            setattr(table, n, real[n])
+        counted = {v["project"] for v in table.rows.values()}
+        assert len(counted) == 1 and (fv.PARTITION, "installation") in table.rows, (step, counted)
+        if left[0] >= 0:                                                                            # every gap of the first request was tried
+            break
+    assert step > 4
 
 
 def test_what_the_release_before_counted_stays(world):      # noqa: F811
