@@ -39,10 +39,7 @@ def open_long_video(browser, origin, before=lambda page: None):
     before(page)
     page.goto(origin, wait_until="domcontentloaded")
     page.get_by_role("button", name="Sign in with Microsoft").click()
-    project = page.get_by_role("combobox", name="PROJECT")
-    expect(project.locator("option")).not_to_have_count(0)
-    project.select_option(label="Demo project")
-    expect(page.get_by_role("heading", name="New video", level=1)).to_be_visible()          # 5.4: the pages open by themselves
+    expect(page.get_by_role("heading", name="New video", level=1)).to_be_visible()          # 5.4.2: the only project opens by itself
     return page
 
 

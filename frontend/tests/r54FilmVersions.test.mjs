@@ -214,6 +214,24 @@ test('the list is read again by itself only while something is being made', asyn
   watch.close()
 })
 
+test('5.4.2: a part that is not turned on is said as such and not asked for again', async () => {
+  const off = [[404, true], [405, false], [405, true]]
+  for (const [status, reading] of off) assert.equal(f.notTurnedOn(new VideoApiError(status, 'x'), reading), true)
+  assert.equal(f.notTurnedOn({ status: 503, code: 'versions_off' }), true)
+  // a real refusal, a missing video and a lost answer are not "off"
+  for (const cause of [{ status: 404, code: 'not_found' }, { status: 503 }, { status: 0 }, { status: 403 }, undefined]) assert.equal(f.notTurnedOn(cause, true), false)
+  assert.equal(f.notTurnedOn({ status: 404 }), false)
+  assert.equal(f.versionProblem({ status: 405 }), 'This is not turned on yet.')
+  assert.equal(f.versionProblem({ status: 0 }), 'This could not be confirmed. Try again; asking twice is safe.')
+  for (const status of [404, 405]) {
+    const shown = [], timers = []
+    const watch = f.createVersionWatch({ list: async () => { throw new VideoApiError(status, 'x') }, publish: v => shown.push(v), setTimer: (fn, ms) => { timers.push([fn, ms]); return timers.length }, clearTimer() {} })
+    watch.refresh(); await tick(); await tick()
+    assert.deepEqual([shown.at(-1).off, shown.at(-1).problem, timers.length], [true, '', 0])
+    watch.close()
+  }
+})
+
 test('a description is asked for once a page and read once', async () => {
   const asked = [], read = []
   let names = new Map()
