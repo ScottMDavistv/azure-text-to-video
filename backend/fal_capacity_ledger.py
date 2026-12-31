@@ -505,10 +505,13 @@ class Ledger:
     def _rows(self, prefix):
         # The service selects the RowKey range [prefix, next prefix). Without it every call read the whole
         # partition, which grows with every collector tick. The local check still decides.
-        end = prefix[:-1] + chr(ord(prefix[-1]) + 1)
-        flt = (f"PartitionKey eq '{self.pk}' and RowKey ge '{prefix.replace(chr(39), chr(39) * 2)}' "
+        return self._between(prefix, prefix[:-1] + chr(ord(prefix[-1]) + 1))
+
+    def _between(self, first, end):
+        """The rows from ``first`` up to, not with, ``end``. Both the service and this check select them."""
+        flt = (f"PartitionKey eq '{self.pk}' and RowKey ge '{first.replace(chr(39), chr(39) * 2)}' "
                f"and RowKey lt '{end.replace(chr(39), chr(39) * 2)}'")
-        return [r for r in self.t.query_entities(query_filter=flt) if r["RowKey"].startswith(prefix)]
+        return [r for r in self.t.query_entities(query_filter=flt) if first <= r["RowKey"] < end]
 
     def _evidence(self, kind, staged=()):
         """Effective evidence of ``kind``: rows the ledger itself recorded (``ev:<kind>:<key>``), plus,
@@ -685,7 +688,12 @@ class Ledger:
         if epoch <= 0:
             return {}
         last = int(acct.get("lastObsGeneration", 0))
-        rows = [r for r in self._evidence("obs", staged) if r["key"].startswith(f"e{epoch:010d}-g")]
+        # 5.4.3: only what is not folded yet. One row is added every minute and none is ever removed, so reading them all
+        # made every publish, approval, send and look at the money slower each day, until the collector gave up waiting.
+        # Both numbers in the key have a fixed width, so its order is their order.
+        mine = f"e{epoch:010d}-g"
+        rows = self._between(f"ev:obs:{mine}{last + 1:012d}", f"ev:obs:{mine[:-1]}h") + \
+            [r for r in staged if r["kind"] == "obs" and r["key"].startswith(mine)]
         rows.sort(key=lambda r: int(r["key"].split("-g")[1]))
         changes = {}
         low = _n(acct["providerLowNano"])
