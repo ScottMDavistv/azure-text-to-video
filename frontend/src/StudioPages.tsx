@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { undecided, type Build, type BuildView } from './longVideoBuild.mjs'
-import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonText, versionProblem,
+import { createApprovals, createAutoDownload, createDescriptions, createPlayer, createVersionWatch, clock, dayTime, fileName, LANGUAGES, openDownloadLedger, openVersion, reasonCode, reasonText, versionProblem,
   versionTitle, videoFacts, videoSeconds, type Approvals, type AutoDownload, type Description, type DownloadLedger, type Language,
   type Player, type PlayerView, type Prepared, type Version, type VersionView, type VersionWatch, type WaitingApproval } from './filmVersions.mjs'
+import { createReading, type ReadingView } from './filmWork.mjs'
 import type { FilmsApi, LedgerSetupStatus, ServicesApi } from './secureJourney.mjs'
 import { StudioServices } from './StudioServices'
 import { LongVideoBuilds } from './LongVideoBuilds'
@@ -266,7 +267,7 @@ export function StudioPages(parts: StudioExtras & {
     if (later(page)) body = <section className="studio-card"><h2>Not available yet</h2>
       <p>{page === 'voice' ? 'Voice-overs' : 'Logos'} are planned for a later update. Nothing was made or charged, and your videos are not affected.</p></section>
     else {
-    const common = { films: films!, project: projectId, video: picked.id, seconds, money: versions.money, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
+    const common = { films: films!, owner, saveFile, shots: picked.build?.film.map(p => p.seconds) ?? [], project: projectId, video: picked.id, seconds, money: versions.money, onSend, onSent, waiting: waiting.some(w => w.video === picked.id) }
     body = <>{picker}{!seconds || !films ? <section className="studio-card"><p>Reading this video…</p></section>
       : page === 'voice' ? <StudioVoice key={picked.id} {...common} logoFrom={newestLogo} /> : <StudioLogo key={picked.id} {...common} voiceFrom={newestVoice} />}</>
     }
@@ -352,7 +353,7 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
         {problem && <p role="status">{problem}</p>}
         <ul className="studio-versions">
           {versions.map(v => <li key={v.id}>{v.state === 'ready' ? <button type="button" className="studio-link" aria-pressed={version?.id === v.id} onClick={() => choose(v)}>{versionTitle(v)}</button> : <strong>{versionTitle(v)}</strong>}
-            <span className="muted">{openVersion(v) ? 'Being made. This takes a few minutes. You can close this page.' : v.state === 'ready' ? dayTime(v.endedAt) : `Not made. ${reasonText(v.reason)}`}</span>
+            <span className="muted">{openVersion(v) ? 'Being made. It usually starts within 5 minutes, and then takes a few more. You can close this page.' : v.state === 'ready' ? dayTime(v.endedAt) : `Not made. ${reasonText(v.reason)}`}{v.state !== 'ready' && !openVersion(v) && <small> Reason code: {reasonCode(v.reason)}</small>}</span>
             {v.tooLong.map(r => <span key={r.language} className="muted">{LANGUAGES[r.language]}: {r.count === 1 ? 'line' : 'lines'} {r.lines.map(x => x.line).join(', ')}{r.count > r.lines.length ? ` and ${r.count - r.lines.length} more` : ''}</span>)}</li>)}
           <li><button type="button" className="studio-link" aria-pressed={!version} onClick={() => canPlay && choose(null)}>Original</button><span className="muted">{dayTime(at)}</span></li>
         </ul>
@@ -364,21 +365,22 @@ function Watch({ title, about, id, at, build, versions, problem, player, canPlay
       {canRedo && <button type="button" className="studio-next" onClick={() => go('redo')}><strong>Redo some shots</strong><span>Change a prompt, length or image</span><span>You pay for the new shots only</span></button>}
       {films && off && <p className="muted">Voice-overs and logos are not available yet.</p>}
       {films && !off && <><button type="button" className="studio-next" onClick={() => go('voice')}><strong>Add a voice-over</strong><span>From your script, in up to eleven languages</span><span>No text to video charge</span></button>
-        <button type="button" className="studio-next" onClick={() => go('logo')}><strong>Add a logo</strong><span>Place it at up to three points</span><span>No text to video charge</span></button></>}
+        <button type="button" className="studio-next" onClick={() => go('logo')}><strong>Add a logo</strong><span>On the shots you choose, or the whole video</span><span>No text to video charge</span></button></>}
     </aside>
   </div>
 }
 
 function KeyCard({ read, openSetup }: { read: (signal: AbortSignal) => Promise<LedgerSetupStatus>; openSetup?: () => void }) {
-  const [status, setStatus] = useState<LedgerSetupStatus | null>(null)
-  const [failed, setFailed] = useState(false)
-  const reading = useRef(read)
+  const [view, setView] = useState<ReadingView<LedgerSetupStatus>>({ value: null, busy: true, failed: false })
+  const reading = useRef(read), again = useRef(() => {})
   useEffect(() => { reading.current = read })
   useEffect(() => {
-    const task = new AbortController()
-    reading.current(task.signal).then(got => { if (!task.signal.aborted) setStatus(got) }, () => { if (!task.signal.aborted) setFailed(true) })
-    return () => task.abort()
+    const mine = createReading<LedgerSetupStatus>({ read: signal => reading.current(signal), publish: setView })
+    again.current = mine.refresh
+    mine.refresh()
+    return () => mine.close()
   }, [])
+  const status = view.value
   const act = status?.activation
   return <section className="studio-card" aria-labelledby="render-key">
     <h2 id="render-key">Render key</h2>
@@ -387,7 +389,8 @@ function KeyCard({ read, openSetup }: { read: (signal: AbortSignal) => Promise<L
       <div><dt>Status</dt><dd>{act ? 'Active' : 'No key is active'}</dd></div>
       {act?.expiresAt && <div><dt>Approved until</dt><dd>{dayTime(act.expiresAt)}</dd></div>}
       {status.policy && <div><dt>Can do</dt><dd>{status.policy.permissions.join(', ')}</dd></div>}
-    </dl> : <p role="status">{failed ? 'The key’s status could not be read right now.' : 'Reading…'}</p>}
+    </dl> : <p role="status">{view.failed ? 'The key’s status could not be read yet. The video server may still be starting. Studio tries again by itself.' : 'Reading…'}</p>}
+    {view.failed && <button type="button" className="secondary" disabled={view.busy} onClick={() => again.current()}>{view.busy ? 'Reading…' : 'Try again now'}</button>}
     {status?.policy && <><h3>Check these yourself in Fal</h3><p className="muted">Fal does not let Studio read them. They do not block activation.</p>
       <ul><li>The key allows only: {status.policy.endpoints.join(', ')}</li><li>The key accepts only: {status.policy.egressIps.join(', ')}</li></ul></>}
     {openSetup && <button type="button" className="secondary" onClick={openSetup}>Switch, check or stop the key</button>}

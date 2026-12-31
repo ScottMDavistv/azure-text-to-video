@@ -42,6 +42,8 @@ export function readStills(v: unknown, id: string): { name: string; src: string 
 export function readWords(v: unknown, id: string): Words
 export function readOldPrompts(v: unknown, projectId: string, quoteId: string): OldPrompt[]
 export function reasonText(code: string | null): string
+export function reasonCode(code: string | null): string
+export function ahead(versions: Version[], id: string): number | null
 export function readMoney(value: unknown): VersionMoney
 export function versionProblem(cause: unknown): string
 export function smallUsd(micro: number): string
@@ -62,7 +64,7 @@ export type VersionWatch = { refresh(): void; close(): void }
 export function notTurnedOn(cause: unknown, reading?: boolean): boolean
 export function createVersionWatch(options: { list: (signal: AbortSignal) => Promise<VersionList>; publish: (view: VersionView) => void
   setTimer?: (f: () => void, ms: number) => unknown; clearTimer?: (id: unknown) => void; visible?: () => boolean }): VersionWatch
-export function finished(read: (id: string, signal?: AbortSignal) => Promise<Version>, id: string, options?: { signal?: AbortSignal; sleep?: (ms: number) => Promise<void>; wait?: number; tries?: number }): Promise<Version>
+export function finished(read: (id: string, signal?: AbortSignal) => Promise<Version>, id: string, options?: { signal?: AbortSignal; sleep?: (ms: number) => Promise<void>; wait?: number; waits?: (n: number, seen: Version | null) => void }): Promise<Version>
 export type Descriptions = { feed(videos: string[], versions: Version[], more?: () => void): void; close(): void }
 export function createDescriptions(options: { describe: (id: string) => Promise<Version>; words: (id: string) => Promise<Words>; publish: (names: Map<string, Description>) => void }): Descriptions
 export type PlayerView = { key: string; busy: boolean; url: string | null; captions: string | null; notice: string }
@@ -81,7 +83,7 @@ export type Prepared = { ask: Ask; preview: VersionPreview; id: string; same: Ve
 export function operationId(project: string, digest: string, n: number): Promise<string>
 export function prepare(films: SmallFilms, project: string, ask: Ask, signal?: AbortSignal): Promise<Prepared>
 export function approveOnce(films: Pick<SmallFilms, 'approve'>, ask: Ask, seen: VersionPreview, id: string, signal?: AbortSignal): Promise<Version>
-export function smallTask(films: SmallFilms, project: string, ask: Ask, options?: { signal?: AbortSignal; sleep?: (ms: number) => Promise<void>; wait?: number; tries?: number }): Promise<Version>
+export function smallTask(films: SmallFilms, project: string, ask: Ask, options?: { signal?: AbortSignal; sleep?: (ms: number) => Promise<void>; wait?: number; waits?: (n: number, seen: Version | null) => void; sent?: (id: string) => void }): Promise<Version>
 export type WaitingApproval = { id: string; video: string; before: string }
 export type Approvals = { start(): void; send(seen: Prepared): Promise<Version>; close(): void }
 export function createApprovals(options: { films: SmallFilms & { list(signal?: AbortSignal): Promise<VersionList> }; storage: () => Storage; owner: string; project: string; publish: (waiting: WaitingApproval[]) => void; changed?: () => void

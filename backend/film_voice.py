@@ -13,7 +13,8 @@ from xml.sax.saxutils import escape
 RATE, FPS = 48_000, 24
 MAX_SCRIPT, MAX_LINES, MAX_SENTENCE, MAX_ALL = 20_000, 200, 900, 120_000
 FASTEST = 1.08
-LEAD, GAP, PAUSE = RATE // 5, RATE // 4, RATE // 10        # before a shot's first word, between lines, between sentences
+LEAD, GAP, PAUSE = RATE // 5, RATE // 4, RATE // 10        # before a shot's first word, between lines, the shortest between sentences
+BREATH = RATE * 7 // 20                                    # between sentences where there is room for it
 SPARE = RATE // 100
 # language: (its name for the translator, voices that Azure offers ready-made, the first one by default)
 LANGUAGES = {
@@ -183,26 +184,35 @@ def lay(script, shots, lengths, faster=None):
     """One line after the other, each after the end of the one before: ([[(start, samples)]], [speed], [{"line",
     "over_ms"}] for every line that does not fit). ``lengths``: the measured samples of each sentence.
     ``faster(n, speed)`` speaks line n again at that speed and gives its new measured lengths; they alone decide where it
-    ends. Nothing is ever cut: what is still too long is in the last list."""
+    ends; None: it cannot be spoken faster. Nothing is ever cut: what is still too long is in the last list.
+    Whether a line fits is decided with the shortest pauses between its sentences. A line with a shot of its own then
+    gets longer ones, as far as its room goes; nobody else's time is used for them."""
     at, out, speeds, bad = 0, [], [], []
+    marked = [x["shot"] is not None for x in script["lines"]] + [True]
     for n, ((low, high), parts) in enumerate(zip(windows(script, shots), lengths, strict=True), 1):
         start = max(low + LEAD, at + GAP if out else 0)
-        room, need, speed = high - start, sum(parts) + PAUSE * (len(parts) - 1), 1.0
+        room, need, speed, pause = high - start, sum(parts) + PAUSE * (len(parts) - 1), 1.0, PAUSE
         over = need / FASTEST - max(room, 0)
         if need > room and over <= 0:
             # a little more than needed, so that rounding in the sound tool does not decide
             speed = min(FASTEST, need / max(1, room - SPARE * len(parts)) if room > SPARE * len(parts) else FASTEST)
-            parts = faster(n, speed) if faster else [int(size / speed) for size in parts]
-            over = sum(parts) + int(PAUSE / speed) * (len(parts) - 1) - room
+            sooner = faster(n, speed) if faster else [int(size / speed) for size in parts]
+            if sooner is None:
+                over, speed = need - room, 1.0
+            else:
+                parts, pause = sooner, int(PAUSE / speed)
+                over = sum(parts) + pause * (len(parts) - 1) - room
         elif need <= room:
             over = 0
+            if len(parts) > 1 and marked[n - 1] and marked[n]:
+                pause = min(BREATH, PAUSE + (room - need) // (len(parts) - 1))
         if over > 0:
             bad.append({"line": n, "over_ms": max(1, round(over * 1000 / RATE))})
         speeds.append(speed)
         row = []
         for size in parts:
             row.append((start, size))
-            start += size + int(PAUSE / speed)
+            start += size + pause
         out.append(row)
         at = min(high, row[-1][0] + row[-1][1])                # a line that is refused anyway takes no more than its room
     return out, speeds, bad

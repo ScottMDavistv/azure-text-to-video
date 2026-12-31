@@ -48,6 +48,7 @@ KINDS = ("film", "stills", "voice", "words")
 LANGUAGES = ("en", "fr", "de", "it", "uk", "sv", "ja", "zh", "ko", "ar", "es")
 _VOICE = re.compile(r"[a-z]{2}-[A-Z]{2}-[A-Za-z]{2,30}Neural")
 MAX_TEXT = 40_000
+MAX_APPEARANCES = 12                 # as in the API: one for each shot of a two-minute film
 _SHOWN = {"start_ms", "end_ms", "position", "width_percent", "fade_in_ms", "fade_out_ms", "black_from_ms", "black_to_ms"}
 _POSITIONS = ("top-left", "top-right", "bottom-left", "bottom-right", "center")
 _TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?\+00:00\Z")
@@ -76,7 +77,7 @@ def _appearance(a):
 
 
 def _appearances(rows):
-    return type(rows) is list and 1 <= len(rows) <= 3 and all(map(_appearance, rows))
+    return type(rows) is list and 1 <= len(rows) <= MAX_APPEARANCES and all(map(_appearance, rows))
 
 
 def _text(v, high=MAX_TEXT):
@@ -185,7 +186,7 @@ def _version(d):
           and d["state"] in STATES and (d["reason"] is None or d["reason"] in _ENDED) and type(d["created_at"]) is str and _TIME.fullmatch(d["created_at"]) is not None
           and (d["ended_at"] is None or (type(d["ended_at"]) is str and _TIME.fullmatch(d["ended_at"]) is not None)) and _whole(d["maximum_micro"])
           and _sha(d["settings_digest"]) and type(d["files"]) is list and len(d["files"]) <= 33 and (d["state"] == "ready") == bool(d["files"])
-          and all(type(f) is dict and set(f) == {"name", "type", "size_bytes", "sha256"} and type(f["name"]) is str and re.fullmatch(r"version\.mp4|still-[1-9]\.jpg|words\.json|voice-[a-z]{2}\.mp4|captions-[a-z]{2}\.(?:vtt|srt)", f["name"])
+          and all(type(f) is dict and set(f) == {"name", "type", "size_bytes", "sha256"} and type(f["name"]) is str and re.fullmatch(r"version\.mp4|still-(?:[1-9]|1[0-2])\.jpg|words\.json|voice-[a-z]{2}\.mp4|captions-[a-z]{2}\.(?:vtt|srt)", f["name"])
                   and f["type"] in ("video/mp4", "image/jpeg", "application/json", "text/vtt", "application/x-subrip") and _whole(f["size_bytes"]) and _sha(f["sha256"]) for f in d["files"]))
     _settings(d["settings"])
     _notes(d["notes"])
@@ -268,8 +269,8 @@ def read(name, d):
         for c in d["captions"]:
             _need(type(c) is dict and set(c) == {"language", "vtt", "srt"} and _language(c["language"]) and _text(c["vtt"], 200_000) and c["vtt"].startswith("WEBVTT\n") and _text(c["srt"], 200_000))
         return d
-    _need(name == "lv-version-stills" and set(d) == {"version_id", "stills"} and bool(canonical_uuid(d["version_id"])) and type(d["stills"]) is list and 1 <= len(d["stills"]) <= 9)
+    _need(name == "lv-version-stills" and set(d) == {"version_id", "stills"} and bool(canonical_uuid(d["version_id"])) and type(d["stills"]) is list and 1 <= len(d["stills"]) <= MAX_APPEARANCES)
     for s in d["stills"]:
-        _need(type(s) is dict and set(s) == {"name", "jpeg"} and type(s["name"]) is str and re.fullmatch(r"still-[1-9]\.jpg", s["name"]) and type(s["jpeg"]) is str)
+        _need(type(s) is dict and set(s) == {"name", "jpeg"} and type(s["name"]) is str and re.fullmatch(r"still-(?:[1-9]|1[0-2])\.jpg", s["name"]) and type(s["jpeg"]) is str)
         _need(base64.b64decode(s["jpeg"], validate=True)[:3] == b"\xff\xd8\xff")
     return d

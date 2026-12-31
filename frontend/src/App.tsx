@@ -1,3 +1,4 @@
+import { forgetDrafts } from './filmWork.mjs'
 import { useEffect, useRef, useState } from 'react'
 import {
   getSignedInAccount, initializeAuth,
@@ -70,6 +71,7 @@ export default function App() {
   }
   async function logout() {
     forgetProjects(() => window.localStorage)
+    forgetDrafts(() => window.sessionStorage)
     authTransition.current = true
     authEpoch.current += 1
     // Unmount SecureStudio and revoke any owned Blob URL before MSAL popup.

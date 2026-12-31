@@ -1,0 +1,18 @@
+import type { AppearanceRow, Language } from './filmVersions.mjs'
+export type FileRow = { mark: 'shot' | 'line'; n: number; text: string }
+export type LanguageFile = Partial<Record<Language, FileRow[]>>
+export type DraftLine = { shot: number | null; text: Partial<Record<Language, string>> }
+export function readLanguageFile(text: string): LanguageFile | null
+export function matchLanguages(file: LanguageFile, lines: DraftLine[], source: Language): Partial<Record<Language, string[]>>
+export function scriptOf(file: LanguageFile, source: Language): string | null
+export function writeLanguageFile(lines: DraftLine[], codes: readonly Language[]): string
+export type VoiceDraft = { script: string; lines: DraftLine[] | null; source: Language; chosen: readonly Language[]; approved: readonly Language[]; speaker: 'female' | 'male'; scene: number; captions: boolean
+  task: { id: string; to: Language[]; at: number } | null }
+export function voiceDraft(options: { storage: () => Storage; owner: string; project: string; video: string }): { read(): VoiceDraft | null; works(): boolean; write(d: VoiceDraft): void; clear(): void }
+export function forgetDrafts(storage: () => Storage): void
+export const MAX_APPEARANCES: number
+export function shotTimes(shots: number[]): { from: number; to: number }[]
+export function appearancesForShots(shots: number[], chosen: ReadonlySet<number>, like: AppearanceRow): AppearanceRow[]
+export const AGAIN_MS: readonly number[]
+export type ReadingView<T> = { value: T | null; busy: boolean; failed: boolean }
+export function createReading<T>(options: { read: (signal: AbortSignal) => Promise<T>; publish: (view: ReadingView<T>) => void; setTimer?: (f: () => void, ms: number) => unknown; clearTimer?: (id: unknown) => void }): { refresh(): void; close(): void }

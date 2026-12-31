@@ -563,7 +563,7 @@ def logo(*rows, **over):
     (logo(show(position="middle")), "logo_settings_invalid"), (logo(show(width_percent=81)), "logo_settings_invalid"), (logo(show(width_percent=20.0)), "logo_settings_invalid"),
     (logo(show(start_ms=True)), "logo_settings_invalid"), (logo(show(end_ms=4001)), "logo_settings_invalid"), (logo(show(extra=1)), "logo_settings_invalid"),
     (logo(show(end_ms=499)), "logo_time_invalid"), (logo(show(fade_in_ms=1500, fade_out_ms=501)), "logo_time_invalid"),
-    (logo(show(), show(start_ms=1999, end_ms=3000)), "logo_times_overlap"), (logo(*[show()] * 4), "logo_settings_invalid"), (logo(appearances=[]), "logo_settings_invalid"),
+    (logo(show(), show(start_ms=1999, end_ms=3000)), "logo_times_overlap"), (logo(*[show(start_ms=300 * i, end_ms=300 * i + 300) for i in range(13)]), "logo_settings_invalid"), (logo(appearances=[]), "logo_settings_invalid"),
     (logo(show(black_from_ms=100)), "logo_settings_invalid"), (logo(show(black_from_ms=500, black_to_ms=2001)), "logo_time_invalid"), (logo(show(black_from_ms=500, black_to_ms=500)), "logo_time_invalid"),
     (logo(show(width_percent=60), width=100, height=100), "logo_too_tall"), (logo(image="../x"), "logo_settings_invalid"), ([], "logo_settings_invalid"),
     (logo(show(position="0:enable=1")), "logo_settings_invalid")])
@@ -697,14 +697,14 @@ class Queue:
             raise ServiceRequestError("synthetic")
         self.rows.append({"content": content, "at": self.clock(), "n": 0})
 
-    def receive_messages(self, *, max_messages, visibility_timeout):
+    def receive_messages(self, *, messages_per_page, max_messages, visibility_timeout):
         from types import SimpleNamespace
-        for r in self.rows:
-            if r["at"] <= self.clock():
-                r["n"] += 1
-                r["at"] = self.clock() + timedelta(seconds=visibility_timeout)
-                return [SimpleNamespace(content=r["content"], dequeue_count=r["n"], row=r)]
-        return []
+        assert messages_per_page == max_messages <= 32
+        got = [r for r in self.rows if r["at"] <= self.clock()][:max_messages]
+        for r in got:
+            r["n"] += 1
+            r["at"] = self.clock() + timedelta(seconds=visibility_timeout)
+        return [SimpleNamespace(content=r["content"], dequeue_count=r["n"], row=r) for r in got]
 
     def update_message(self, m, *, visibility_timeout):
         m.row["at"] = self.clock() + timedelta(seconds=visibility_timeout)
@@ -777,7 +777,8 @@ class Studio54:
         out = io.StringIO()
         env = {**self.env, "AZURE_CLIENT_ID": str(uuid.UUID(int=1)), "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}
         code = job.main(env=env, out=out, deps=(self.queue, fv.Store(self.table), {"films": self.s.container, "uploads": self.s.images, "outputs": self.outputs, **containers}))
-        return code, json.loads(out.getvalue())
+        self.lines = [json.loads(x) for x in out.getvalue().splitlines()]
+        return code, self.lines[0]
 
     def get(self, tail, headers=OWNER_H, **kw):
         return self.s.api.get(self.url(tail), headers={**headers, **kw})
@@ -930,8 +931,9 @@ def test_a_repeated_and_a_reordered_message_make_nothing_twice(studio):
     st.queue.rows.append(dict(st.queue.rows[0]))
     st.queue.rows.insert(0, {"content": vid(77), "at": st.s.clock(), "n": 0})                    # no such version
     st.queue.rows.append({"content": "not an id", "at": st.s.clock(), "n": 0})
-    reports = [st.run() for _ in range(5)]
-    assert [r["state"] for _, r in reports if "state" in r] == ["final", "ready", "final"] and reports[3][0] == 2 and reports[4][1]["idle"]
+    code, _ = st.run()                                                                           # one start works through all of them
+    assert [(r["kind"], r.get("state")) for r in st.lines] == [("unknown", "final"), ("film", "ready"), ("film", "final"), ("invalid", None)] and code == 2
+    assert st.lines[3]["refused"] == "message_invalid" and st.run()[1]["idle"]
     assert st.queue.rows == [] and len(st.outputs.objects) == 1
 
 
@@ -943,7 +945,7 @@ def test_a_changed_film_or_logo_fails_with_its_reason_and_gives_the_money_back(s
     red = [k for k in st.s.images.objects if k.startswith("logos/")][-1]
     st.s.images.objects[red]["path"].write_bytes(b"other bytes")
     film_key = next(k for k in st.s.container.objects if k.endswith("final.mp4"))
-    assert st.run()[1] | {"at": 0} == {"at": 0, "job": "finishing", "version": vid(2), "state": "failed", "run": 1, "reason": "logo_changed"}
+    assert st.run()[1] | {"at": 0, "seconds": 0} == {"at": 0, "seconds": 0, "kind": "film", "job": "finishing", "version": vid(2), "state": "failed", "run": 1, "reason": "logo_changed"}
     st.made(3)
     st.s.container.objects[film_key]["etag"] = '"changed"'
     assert st.run()[1]["reason"] == "film_changed"

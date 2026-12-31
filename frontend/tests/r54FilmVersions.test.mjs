@@ -188,6 +188,35 @@ test('the same question to a service is asked and paid once', async () => {
   assert.deepEqual([a.id === b.id, s.sent], [true, 1])
 })
 
+test('an accepted request is never called lost, however long it stands in line', async () => {
+  let n = 0
+  const waited = [], looks = []
+  const read = async () => ({ state: ++n > 900 ? 'ready' : 'approved', reason: null })                 // 45 minutes and more
+  assert.equal((await f.finished(read, 'x', { sleep: async ms => { waited.push(ms) }, waits: k => looks.push(k) })).state, 'ready')
+  assert.deepEqual([n, waited[0], waited.at(-1), looks.length], [901, 3000, 9000, 900])
+  assert.ok(waited.reduce((a, b) => a + b, 0) > 45 * 60000)
+  const stop = new AbortController()
+  await assert.rejects(f.finished(async () => ({ state: 'approved', reason: null }), 'x', { signal: stop.signal, sleep: async () => { stop.abort() } }), e => e.name === 'AbortError')
+})
+
+test('the line in front counts what is waited for, never a description', () => {
+  const at = m => `2026-12-31T15:${String(m).padStart(2, '0')}:00+00:00`
+  const v = (n, m, over = {}) => f.readVersion(words(n, { state: 'approved', files: [], created_at: at(m), ended_at: null, settings: { words: { task: 'translate', script: SHA, to: ['fr'] } }, ...over }))
+  const all = [v(1, 1, { settings: { words: { task: 'describe', script: SHA } } }), v(2, 2), v(3, 3), v(4, 4), v(5, 1, { state: 'ready', files: [{ name: 'words.json', size_bytes: 1 }] })]
+  assert.deepEqual([f.ahead(all, id(3)), f.ahead(all, id(2)), f.ahead(all, id(9))], [1, 0, null])
+})
+
+test('every reason the server can give has its own words', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const source = await readFile(new URL('../../gateway/studio_durable_gateway/versions.py', import.meta.url), 'utf8')
+  const block = source.slice(source.indexOf('REASONS = frozenset'), source.indexOf('STATES = frozenset'))
+  const codes = [...block.matchAll(/"([a-z_]+)"/g)].map(m => m[1])
+  assert.ok(codes.length > 45)
+  const general = f.reasonText('something_new')
+  assert.deepEqual(codes.filter(c => f.reasonText(c) === general), [])
+  assert.deepEqual([f.reasonCode('version_unexpected'), f.reasonCode(null), f.reasonCode('<b>')], ['version_unexpected', 'none', 'none'])
+})
+
 test('waiting for a small task reads only, and says why it failed', async () => {
   const states = [null, 'approved', 'ready'], read = async () => { const s = states.shift(); if (!s) throw new VideoApiError(503, 'x'); return { state: s, reason: null } }
   assert.equal((await f.finished(read, 'x', { sleep: async () => {} })).state, 'ready')

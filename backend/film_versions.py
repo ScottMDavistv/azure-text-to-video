@@ -26,7 +26,7 @@ finishing work and see its money.
 Stop: every press of "Stop the services" writes the next stop number on the budget row. Every approval and every run is
 conditional on that row, so none is committed after it. A run holds the number it was claimed under and looks at it at the
 last moment before every paid request is sent and before every stored file, so a quick Start does not revive it. Messages are
-left where they are: a start that Azure still makes reads one, puts it back for five minutes and ends. So neither
+left where they are: a start that Azure still makes reads them, puts them back for five minutes and ends. So neither
 Stop nor Start can lose approved work, and Start is only the mark. A result whose files were all stored before the
 Stop may still be written; that pays for nothing.
 
@@ -309,6 +309,17 @@ class Store:
         _need(_uuid(version_id), "version_missing")
         doc, _, stamp = self._read_stamped("version:" + version_id)
         return None if doc is None else self._seen(version_id, doc, stamp, self._read("origin:" + version_id)[0])
+
+    def about(self, version_id):
+        """(what a waiting message is for, True if nobody waits for it): only for the job's order and its log. Nothing is
+        decided by it; ``claim`` reads and proves everything itself."""
+        try:
+            doc = self._read("version:" + version_id)[0]
+        except VersionUncertain:
+            doc = None
+        task = ((doc or {}).get("settings") or {}).get("words")
+        kind = (doc or {}).get("kind")
+        return (kind if kind in KINDS else "unknown"), type(task) is dict and task.get("task") == "describe"
 
     def owned(self, project, owner, version_id):
         """The version, or the same refusal for a missing one and for someone else's."""

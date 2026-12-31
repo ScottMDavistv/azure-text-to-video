@@ -16,7 +16,11 @@ TOO_ALIKE = 60                                  # brightness steps between the l
 
 
 class MediaRefused(RuntimeError):
-    """A fixed reason: the same inputs would fail again."""
+    """A fixed reason: the same inputs would fail again. ``step``: a fixed word for the job's own log."""
+
+    def __init__(self, reason, *, step=None):
+        super().__init__(reason)
+        self.step = step
 
 
 def _run(args, *, root, deadline):
@@ -79,11 +83,11 @@ def make_film(film, logo, seconds, *, root, max_bytes, deadline):
           "-r", str(fl.FPS), "-fps_mode", "cfr", "-frames:v", str(seconds * fl.FPS), "-c:a", "copy", "-movflags", "+faststart",
           "-fs", str(max_bytes), target.name], root=root, deadline=deadline)
     if film_facts(target, seconds, root=root, deadline=deadline) != samples:
-        raise MediaRefused("version_unexpected")
+        raise MediaRefused("version_unexpected", step="logo_sound")
     try:
         size, digest = _hash_file(target, max_bytes, deadline)
     except AssemblyHeld:
-        raise MediaRefused("version_unexpected") from None
+        raise MediaRefused("version_unexpected", step="size") from None
     return target, size, digest
 
 
@@ -95,19 +99,24 @@ def moments(a):
     return [first, (first + last) // 2, last]
 
 
+def looks(rows):
+    """The frames of the test pictures: three for each appearance, or with more than three appearances the middle one."""
+    return [n for a in rows for n in (moments(a) if len(rows) <= 3 else moments(a)[1:2])]
+
+
 def make_stills(film, logo, seconds, *, root, deadline):
     """([JPEG paths], notes). Notes: cuts inside an appearance (ms), and stills where the logo is hard to see."""
     film_facts(film, seconds, root=root, deadline=deadline)
     inputs, chain = _graph(logo)
     base = [*_MOV_INPUT, "-i", film.name]
-    wanted = [n for a in logo["appearances"] for n in moments(a)]
+    wanted, fine = looks(logo["appearances"]), "5" if len(logo["appearances"]) <= 3 else "9"          # together inside one answer
     paths = []
     for k in range(1, len(wanted) + 1):                         # one pass, one output for each still, so repeats are fine
         chain.append(f"[{'film' if k == 1 else f'rest{k - 1}'}]split=2[take{k}][rest{k}]" if k < len(wanted) else
                      f"[{'film' if k == 1 else f'rest{k - 1}'}]null[take{k}]")
         chain.append(f"[take{k}]select='eq(n,{wanted[k - 1]})',scale=640:360[still{k}]")
         paths.append(Path(root) / f"still-{k}.jpg")
-    outs = [x for k, p in enumerate(paths, 1) for x in ("-map", f"[still{k}]", "-map_metadata", "-1", "-frames:v", "1", "-q:v", "5", "-f", "image2",
+    outs = [x for k, p in enumerate(paths, 1) for x in ("-map", f"[still{k}]", "-map_metadata", "-1", "-frames:v", "1", "-q:v", fine, "-f", "image2",
                                                         "-update", "1", p.name)]
     _run([*base, *inputs, "-filter_complex", ";".join(chain), *outs], root=root, deadline=deadline)
     notes = {"cuts": [], "hard_to_see": []}
@@ -126,7 +135,7 @@ def make_stills(film, logo, seconds, *, root, deadline):
         raise MediaRefused("media_refused")
     cuts = [round(float(t) * 1000) for t, score in scores if float(score) > CUT]
     for i, a in enumerate(logo["appearances"], 1):
-        notes["cuts"] += [{"appearance": i, "at_ms": c} for c in cuts if a["start_ms"] < c < a["end_ms"]][:20]
+        notes["cuts"] += [{"appearance": i, "at_ms": c} for c in cuts if a["start_ms"] < c < a["end_ms"]][:60 // max(3, len(logo["appearances"]))]
         light = [float(v) for v in re.findall(r"YAVG=([0-9.]+)", (Path(root) / f"light{i}.txt").read_text())]
         for n, v in zip(sorted(set(moments(a))), light):
             if abs((v - 16) * 255 / 219 - logo["light"]) < TOO_ALIKE:

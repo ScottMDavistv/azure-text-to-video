@@ -12,6 +12,7 @@ import film_voice as voice
 import finishing_media as fm
 from long_video_assembly import _MOV_INPUT
 
+HUSH, HEAD, TAIL = 100, voice.RATE // 25, voice.RATE // 8     # below this it is silence; what is kept of it around the speech
 TARGET, PEAK = 3300, 26_000                                  # about -20 dB, and never above -2 dB
 RAMP = voice.RATE * 3 // 20
 
@@ -39,18 +40,42 @@ def level(line):
     return min(TARGET / (sum(loud) / len(loud)) ** 0.5, PEAK / max(map(abs, line)))
 
 
+def _heard(values):
+    """(first, one past the last) sample that is not silence."""
+    first = next((i for i, v in enumerate(values) if abs(v) > HUSH), None)
+    if first is None:
+        raise fm.MediaRefused("speech_refused", step="silent")
+    return first, next(i for i in range(len(values), 0, -1) if abs(values[i - 1]) > HUSH)
+
+
+def trimmed(data):
+    """One sentence without the silence that a ready-made voice puts around it: a breath of it stays on both sides. The
+    pauses between sentences are ours (``film_voice.lay``), so a shot's time is spent on words. No sound is taken away."""
+    values = samples(data)
+    first, end = _heard(values)
+    return raw(values[max(0, first - HEAD):end + TAIL])
+
+
 def faster(data, speed, *, root, deadline):
-    """The same words at most 8% faster, with the voice's own pitch. Whatever length comes out is kept whole and measured;
-    one that is not about what the speed gives has lost or gained something and is refused."""
-    (Path(root) / "slow.raw").write_bytes(data)
+    """The same words at most 8% faster, with the voice's own pitch, or None: then the line does not fit, and says so.
+    The sound tool needs sound to compare at both ends and gives a few hundredths of a second more or less there. So it gets
+    silence to work in, and what counts is what is heard: from the first sound to the last one it must take the time
+    that the speed gives."""
+    values = samples(data)
+    first, end = _heard(values)
+    room = array("h", bytes(2 * (voice.RATE // 4)))
+    (Path(root) / "slow.raw").write_bytes(raw(room + values[first:end] + room))
     target = Path(root) / "fast.raw"
     target.unlink(missing_ok=True)
     form = ["-f", "s16le", "-ar", str(voice.RATE), "-ac", "1"]
     fm._run([*form, "-i", "slow.raw", "-af", f"atempo={speed:.6f}", *form, target.name], root=root, deadline=deadline)
-    out = target.read_bytes()
-    if len(out) % 2 or abs(len(out) / 2 - len(data) / 2 / speed) > voice.RATE // 50:
-        raise fm.MediaRefused("version_unexpected")
-    return out
+    out = samples(target.read_bytes())
+    begin, last = _heard(out)
+    if abs((last - begin) - (end - first) / speed) > voice.RATE // 20:
+        return None
+    # its own silence at both ends, as much shorter; the end's gives way so that the whole takes exactly the planned time
+    before = min(int(first / speed), begin)
+    return raw(out[begin - before:max(last, begin - before + int(len(values) / speed))])
 
 
 def scene(film, seconds, *, root, deadline):
@@ -71,7 +96,7 @@ def mix(background, spoken, percent):
     spans = []                                               # lines closer together than two ramps share one lowering
     for at, line in spoken:
         if at < 0 or at + len(line) > end:
-            raise fm.MediaRefused("version_unexpected")
+            raise fm.MediaRefused("version_unexpected", step="mix")
         if spans and at - spans[-1][1] < 2 * RAMP:
             spans[-1][1] = at + len(line)
         else:
@@ -96,7 +121,7 @@ def join(film, sound, seconds, name, *, root, max_bytes, deadline):
              "-map_chapters", "-1", "-c:v", "copy", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-fs", str(max_bytes), target.name], root=root, deadline=deadline)
     fm.film_facts(target, seconds, root=root, deadline=deadline)
     if picture(target, root=root, deadline=deadline) != picture(film, root=root, deadline=deadline):
-        raise fm.MediaRefused("version_unexpected")
+        raise fm.MediaRefused("version_unexpected", step="picture")
     return target
 
 

@@ -55,3 +55,5 @@
 .studio-services-report > div[data-state="on"] { border-color: #5bbf8a; } .studio-services-report > div[data-state="stopped"] { border-color: #e2685f; }
 .studio-services-report > div[data-state="partly"], .studio-services-report > div[data-state="unknown"] { border-color: #e5b454; }
 .studio-services-report dt { font-weight: 700; } .studio-services-report dd { margin: 0; } .studio-services-report ul { margin: 4px 0 0; padding-left: 18px; }
+.studio-waiting { display: flex; flex-direction: column; gap: 4px; margin-top: 14px; padding: 14px 16px; border-left: 4px solid #e5b454; border-radius: 9px; background: #22344f; color: #e8effb; } .studio-waiting strong { color: #fff; }
+.studio-versions small { color: #a7b9d1; } .studio-main .studio-file input { max-width: 100%; }

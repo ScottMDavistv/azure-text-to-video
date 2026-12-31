@@ -411,6 +411,7 @@ export function createVideoApi({ baseUrl = '', tokenProvider, fetcher = fetch, r
       if (controller.signal.aborted) rejectOnAbort()
       else controller.signal.addEventListener('abort', rejectOnAbort, { once: true })
     })
+    cancelled.catch(() => {})                                        // a request cancelled before it began never reaches the race below
     const isLedgerRoute = /^\/projects\/[0-9a-f-]{36}\/(?:ledger\/setup(?:\/[a-z-]+(?:\/preview)?)?|long-video\/(?:builds|images|quotes(?:\/[0-9a-f-]{36}(?:\/[a-z-]+)?)?))$/.test(path)
     const traceId = isLedgerRoute && (origin === '' || origin === globalThis.location?.origin)
       && typeof globalThis.crypto?.randomUUID === 'function' ? globalThis.crypto.randomUUID() : undefined
