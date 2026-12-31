@@ -512,9 +512,10 @@ class Store:
         raise VersionUncertain("versions_busy")
 
     # ------------------------------------------------------------------------------- the finishing job
-    def claim(self, version_id, limits):
+    def claim(self, version_id, limits, in_time=lambda: True):
         """What to do with a message: ("drop", None), ("later", seconds), ("close", (version, reason)),
-        ("held", None) or ("work", version). A run
+        ("held", None), ("late", None) or ("work", version). ``in_time``: asked after everything was read, right before a run
+        is counted; False: too little time is left, nothing was counted and the message is for another start. A run
         is recorded, and its price moved from reserved to spent, before anything is done for it. "close": no more
         runs, and nothing was charged now; the job looks what is stored and then writes ``failed``."""
         for _ in range(8):
@@ -565,6 +566,8 @@ class Store:
             n = doc["runs"] + 1
             new = {**doc, "runs": n, "claim": doc["claim"] + 1, "leaseEndsAt": (now + LEASE).isoformat(), "charging": n, "runDay": b["day"], "stops": b["stops"]}
             run = {"project": doc["project"], "version": version_id, "n": n, "day": b["day"], "price": price}
+            if not in_time():
+                return "late", None
             if self._commit(("budget:" + doc["project"], {**b, "spent": b["spent"] + price, "previewSpent": b["previewSpent"] + look, "runs": b["runs"] + 1}, betag),
                             ("version:" + version_id, new, etag), (f"run:{version_id}:{n:02d}", run, None)):
                 return "work", new

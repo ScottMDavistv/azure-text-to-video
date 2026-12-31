@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { clock, finished, LANGUAGES, MAX_SCRIPT_CHARS, prepare, shorterBy, smallTask, smallUsd, SPEAKERS, speakingSeconds, versionProblem, voiceOf,
   type Ask, type Language, type Prepared, type Speaker, type Version, type VersionMoney } from './filmVersions.mjs'
 import type { FilmsApi } from './secureJourney.mjs'
-import { matchLanguages, readLanguageFile, scriptOf, voiceDraft, writeLanguageFile, type VoiceDraft } from './filmWork.mjs'
+import { askedOf, matchLanguages, readLanguageFile, scriptOf, voiceDraft, withTranslation, writeLanguageFile, type VoiceTask } from './filmWork.mjs'
 import { StudioWaiting } from './StudioWaiting'
 import { useWaiting } from './useWaiting'
 
@@ -35,7 +35,7 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
   const [speaker, setSpeaker] = useState<Speaker>(old?.speaker ?? 'female')
   const [scene, setScene] = useState(old?.scene ?? 25)
   const [captions, setCaptions] = useState(old?.captions ?? false)
-  const [task, setTask] = useState<VoiceDraft['task']>(old?.task ?? null)              // a translation that was sent and is not here yet
+  const [task, setTask] = useState<VoiceTask | null>(old?.task ?? null)              // a translation that was sent and is not here yet
   const [unkept] = useState(() => !draft.works())
   const { waiting: line, begin, end, follow } = useWaiting(films)
   const [keepLogo, setKeepLogo] = useState(true)
@@ -93,29 +93,33 @@ export function StudioVoice({ films, owner, project, video, seconds, logoFrom, m
     setSeen(null)
   })
   const names = (codes: readonly Language[]) => codes.map(c => LANGUAGES[c]).join(', ')
-  async function translated(id: string, to: readonly Language[], signal: AbortSignal) {
-    const words = await films.words(id, signal)
+  async function translated(sent: VoiceTask, signal: AbortSignal) {
+    const words = await films.words(sent.id, signal)
     setTask(null)
     if (words.task !== 'translate') return
-    setLines(now => now && now.map((l, i) => ({ ...l, text: { ...l.text, ...Object.fromEntries(to.map(c => [c, words.lines[c]?.[i] ?? ''])) } })))
+    // nothing can be typed while the page waits, so these are the lines that stand there now
+    const got = withTranslation(lines, source, sent, words.lines)
+    setLines(got.lines)
+    setApproved(now => now.filter(c => !got.filled.includes(c)))   // whatever was approved before: this text was not read yet
     setSeen(null)
+    if (got.left.length) setNotice(`An older translation arrived and was not used for ${names(got.left)}, because the text was changed after it was asked for. Your own text is still there.`)
   }
   /** Only the server ends a task; then the page forgets it. A lost connection does not. */
   const over = (cause: unknown) => { if (cause instanceof Error && ('version' in cause || (cause as { status?: number }).status === 404)) setTask(null); throw cause }
   const translate = () => during('Translating…', async signal => {
-    const to = missing, at = Date.now()
+    const to = [...missing], at = Date.now(), of = askedOf(lines ?? [], source, to)
     begin(`Waiting for the translation: ${names(to)}`, at)
     const name = await kept(signal, [source]), options = follow(signal)
-    const v = await smallTask(films, project, { kind: 'words', quote_id: video, logo: null, voice: null, words: { task: 'translate', script: name, to: [...to] } },
-      { ...options, sent: id => { options.sent(id); setTask({ id, to: [...to], at }) } }).catch(over)
-    await translated(v.id, to, signal)
+    const v = await smallTask(films, project, { kind: 'words', quote_id: video, logo: null, voice: null, words: { task: 'translate', script: name, to } },
+      { ...options, sent: id => { options.sent(id); setTask({ id, to, at, of }) } }).catch(over)
+    await translated({ id: v.id, to, at, of }, signal)
   })
   // a translation that was still under way when the page was left: only read, never asked for again
   const again = useRef(() => {})
   useEffect(() => { again.current = () => { if (task) void during('Translating…', async signal => {
     begin(`Waiting for the translation: ${names(task.to)}`, task.at)
-    const v = await finished(films.read, task.id, follow(signal, task.id)).catch(over)
-    await translated(v.id, task.to, signal)
+    await finished(films.read, task.id, follow(signal, task.id)).catch(over)
+    await translated(task, signal)
   }) } })
   useEffect(() => { again.current() }, [])
   const check = () => during('Checking the length and the price…', async signal => {

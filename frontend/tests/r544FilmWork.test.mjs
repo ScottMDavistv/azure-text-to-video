@@ -38,7 +38,7 @@ test('a downloaded file comes back the same', () => {
   assert.deepEqual(w.matchLanguages(file, all, 'en'), { fr: ['F0', 'F1', 'F2'], uk: ['Привіт, 0', 'Привіт, 1', 'Привіт, 2'] })
 })
 
-const DRAFT = { script: 'x', lines, source: 'en', chosen: ['fr'], approved: [], speaker: 'male', scene: 30, captions: true, task: { id: '00000000-0000-4000-8000-000000000001', to: ['fr'], at: 5 } }
+const DRAFT = { script: 'x', lines, source: 'en', chosen: ['fr'], approved: [], speaker: 'male', scene: 30, captions: true, task: { id: '00000000-0000-4000-8000-000000000001', to: ['fr'], at: 5, of: { source: [[1, 'x']], texts: { fr: [''] } } } }
 test('a draft survives a reload, belongs to one account, project and video, and goes at sign-out', () => {
   const s = memory(), of = (owner, video = 'v') => w.voiceDraft({ storage: s.open, owner, project: 'p', video })
   assert.ok(of('me').works() && s.m.size === 0)
@@ -51,7 +51,7 @@ test('a draft survives a reload, belongs to one account, project and video, and 
 })
 test('a changed or broken draft is not used, and a browser without storage is no error', () => {
   const s = memory(), d = w.voiceDraft({ storage: s.open, owner: 'me', project: 'p', video: 'v' })
-  for (const bad of [{ source: 'xx' }, { chosen: ['en'] }, { chosen: ['fr', 'fr'] }, { lines: [] }, { lines: [{ shot: 1, text: { fr: 'x' } }] }, { scene: 101 }, { speaker: 'x' }, { task: { id: 'x', to: [], at: 1 } }, { captions: 1 }]) {
+  for (const bad of [{ source: 'xx' }, { chosen: ['en'] }, { chosen: ['fr', 'fr'] }, { lines: [] }, { lines: [{ shot: 1, text: { fr: 'x' } }] }, { scene: 101 }, { speaker: 'x' }, { task: { id: 'x', to: [], at: 1 } }, { task: { ...DRAFT.task, of: undefined } }, { captions: 1 }]) {
     d.write({ ...DRAFT, ...bad }); assert.equal(d.read(), null, JSON.stringify(bad))
   }
   d.write({ ...DRAFT, script: 'x'.repeat(1_100_000) }); assert.equal(d.read(), null)
@@ -101,4 +101,55 @@ test('leaving the page during a look asks nothing more and leaves no loose error
     await new Promise(done => setTimeout(done, 20))
   } finally { process.off('unhandledRejection', seen) }
   assert.deepEqual(loose, [])
+})
+
+const store = () => { const m = new Map(); return { get length() { return m.size }, key: i => [...m.keys()][i] ?? null, getItem: k => m.get(k) ?? null, setItem: (k, v) => { m.set(k, String(v)) }, removeItem: k => { m.delete(k) } } }
+const LINES = [{ shot: 1, text: { en: 'Hello.', fr: '' } }, { shot: 2, text: { en: 'Bye.', fr: '' } }]
+const sentTask = lines => ({ id: '00000000-0000-0000-0000-000000000001', to: ['fr', 'de'], at: 1, of: w.askedOf(lines, 'en', ['fr', 'de']) })
+const ANSWER = { fr: ['Bonjour.', 'Au revoir.'], de: ['Hallo.', 'Tschüss.'] }
+
+test('a translation fills only the exact script and texts it was asked for', () => {
+  const task = sentTask(LINES), all = w.withTranslation(LINES, 'en', task, ANSWER)
+  assert.deepEqual([all.filled, all.left, all.lines[1].text], [['fr', 'de'], [], { en: 'Bye.', fr: 'Au revoir.', de: 'Tschüss.' }])
+  const own = LINES.map((l, i) => ({ ...l, text: { ...l.text, fr: ['Salut.', 'À bientôt.'][i] } }))       // written by the owner since
+  const some = w.withTranslation(own, 'en', task, ANSWER)
+  assert.deepEqual([some.filled, some.left, some.lines.map(l => l.text.fr), some.lines[0].text.de], [['de'], ['fr'], ['Salut.', 'À bientôt.'], 'Hallo.'])
+  for (const other of [LINES.map(l => ({ ...l, text: { ...l.text, en: l.text.en + '!' } })), [LINES[1], LINES[0]], LINES.map(l => ({ ...l, shot: l.shot + 1 })), LINES.slice(1), null]) {
+    const got = w.withTranslation(other, 'en', task, ANSWER)
+    assert.deepEqual([got.lines, got.filled, got.left], [other, [], ['fr', 'de']])                          // another script: nothing of it
+  }
+  assert.deepEqual(w.withTranslation(LINES, 'en', task, { fr: ['Bonjour.'], de: ANSWER.de }).filled, ['de'])
+})
+
+test('drafts live through a reload of the same account and through nothing else', () => {
+  const D = { script: 'Shot 1: Hello.', lines: LINES, source: 'en', chosen: ['fr'], approved: [], speaker: 'female', scene: 25, captions: false, task: null }
+  const lines = [], channel = () => { const c = { onmessage: null, postMessage: () => { for (const o of lines) if (o !== c) o.onmessage?.({}) }, close: () => { lines.splice(lines.indexOf(c), 1) } }; lines.push(c); return c }
+  const tab = () => {
+    const s = store(), t = { s, open: () => { t.guard?.close(); t.guard = w.draftGuard({ storage: () => s, channel }) }, page: owner => w.voiceDraft({ storage: () => s, owner, project: 'p', video: 'v' }) }
+    t.open()
+    return t
+  }
+  const kept = t => Array.from({ length: t.s.length }, (_, i) => t.s.key(i)).filter(k => k.startsWith('studio.voice-draft.')).length
+  const a = tab(), sign = (t, who) => { t.guard.saw(who); const page = t.page(who); page.write(D); return page }
+  sign(a, 'one')
+  a.open(); a.guard.saw(null); a.guard.saw(null)                                              // a reload: nobody is signed in yet
+  assert.equal(kept(a), 1)
+  a.guard.saw('one')
+  assert.deepEqual(a.page('one').read(), D)
+  a.open(); a.guard.saw(null); a.guard.saw('two')                                             // after the reload it is somebody else
+  assert.equal(kept(a), 0)
+  let page = sign(a, 'one')
+  a.guard.saw(null)                                                                           // signed out outside the page's own button
+  page.write(D)                                                                               // a write that was still under way
+  assert.equal(kept(a), 0)
+  page = sign(a, 'one')
+  a.guard.saw('two'); page.write(D)
+  assert.equal(kept(a), 0)
+  const b = tab(), mine = sign(a, 'one'), other = sign(b, 'one')
+  a.guard.left(); mine.write(D); other.write(D)                                               // Sign out in one of two tabs
+  assert.deepEqual([kept(a), kept(b)], [0, 0])
+  sign(a, 'one'); const late = sign(b, 'one')
+  a.guard.saw(null); late.write(D)                                                            // and the same when it was not the button
+  assert.deepEqual([kept(a), kept(b)], [0, 0])
+  assert.doesNotThrow(() => { const g = w.draftGuard({ storage: () => { throw new Error('blocked') }, channel: () => { throw new Error('none') } }); g.saw('x'); g.saw(null); g.left(); g.close() })
 })

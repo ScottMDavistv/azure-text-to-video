@@ -12,7 +12,9 @@ import film_voice as voice
 import finishing_media as fm
 from long_video_assembly import _MOV_INPUT
 
-HUSH, HEAD, TAIL = 100, voice.RATE // 25, voice.RATE // 8     # below this it is silence; what is kept of it around the speech
+# at most this is silence: under -78 dB nobody hears anything. A quiet last consonant or a room's own tone is far above it, so it
+# counts as speech and stays. Then: what is kept of the silence before and after
+HUSH, HEAD, TAIL = 4, voice.RATE // 25, voice.RATE // 8
 TARGET, PEAK = 3300, 26_000                                  # about -20 dB, and never above -2 dB
 RAMP = voice.RATE * 3 // 20
 
@@ -56,11 +58,22 @@ def trimmed(data):
     return raw(values[max(0, first - HEAD):end + TAIL])
 
 
+def _survives(values, out, speed):
+    """Every sound of the slow sentence is there in the fast one, at its place and not much quieter: also a quiet last
+    consonant after a pause. Both start with their first sound."""
+    size, near = voice.RATE // 25, voice.RATE // 20
+    for i in range(0, len(values), size):
+        loud = max(map(abs, values[i:i + size]))
+        if loud > HUSH and 2 * max(map(abs, out[max(0, int(i / speed) - near):int((i + size) / speed) + near]), default=0) < loud:
+            return False
+    return True
+
+
 def faster(data, speed, *, root, deadline):
     """The same words at most 8% faster, with the voice's own pitch, or None: then the line does not fit, and says so.
     The sound tool needs sound to compare at both ends and gives a few hundredths of a second more or less there. So it gets
-    silence to work in, and what counts is what is heard: from the first sound to the last one it must take the time
-    that the speed gives."""
+    silence to work in, and what counts is what is heard, before any silence is added again: from the first sound to the last
+    one it must take the time that the speed gives, and no sound of the sentence may be missing."""
     values = samples(data)
     first, end = _heard(values)
     room = array("h", bytes(2 * (voice.RATE // 4)))
@@ -71,7 +84,7 @@ def faster(data, speed, *, root, deadline):
     fm._run([*form, "-i", "slow.raw", "-af", f"atempo={speed:.6f}", *form, target.name], root=root, deadline=deadline)
     out = samples(target.read_bytes())
     begin, last = _heard(out)
-    if abs((last - begin) - (end - first) / speed) > voice.RATE // 20:
+    if abs((last - begin) - (end - first) / speed) > voice.RATE // 20 or not _survives(values[first:end], out[begin:last], speed):
         return None
     # its own silence at both ends, as much shorter; the end's gives way so that the whole takes exactly the planned time
     before = min(int(first / speed), begin)

@@ -69,7 +69,7 @@ export const scriptOf = (file, source) => file[source]?.length ? file[source].ma
 export const writeLanguageFile = (lines, codes) => codes.map(c => [LANGUAGES[c], ...lines.map((l, i) => `${l.shot === null ? 'Line ' + (i + 1) : 'Shot ' + l.shot}: ${l.text[c] ?? ''}`)].join('\r\n')).join('\r\n\r\n') + '\r\n'
 
 // ---- the draft of a voice-over: in this tab only, for this account, project and video, until it is sent or the tab is closed
-const DRAFT = 'studio.voice-draft.', MAX_DRAFT = 1_000_000
+const DRAFT = 'studio.voice-draft.', DRAFT_OF = 'studio.voice-drafts-of', MAX_DRAFT = 1_000_000
 const codeOk = c => Object.hasOwn(LANGUAGES, c)
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 function draftOk(d) {
@@ -78,21 +78,60 @@ function draftOk(d) {
     Number.isInteger(d.scene) && d.scene >= 0 && d.scene <= 100 && typeof d.captions === 'boolean' &&
     (d.lines === null || (Array.isArray(d.lines) && d.lines.length > 0 && d.lines.every(l => (l?.shot === null || Number.isInteger(l?.shot)) && l.text && typeof l.text === 'object' &&
       Object.entries(l.text).every(([c, t]) => codeOk(c) && typeof t === 'string') && typeof l.text[d.source] === 'string'))) &&
-    (d.task === null || (UUID.test(d.task?.id ?? '') && codes(d.task.to) && Number.isFinite(d.task.at)))
+    (d.task === null || (UUID.test(d.task?.id ?? '') && codes(d.task.to) && Number.isFinite(d.task.at) && Array.isArray(d.task.of?.source) && d.task.to.every(c => Array.isArray(d.task.of.texts?.[c]))))
 }
+/** What a translation is asked for: the script's lines with their shots, and what stood in every language then. */
+export const askedOf = (lines, source, to) => ({ source: lines.map(l => [l.shot, l.text[source] ?? '']), texts: Object.fromEntries(to.map(c => [c, lines.map(l => l.text[c] ?? '')])) })
+/** A translation that arrives. It belongs to the exact script it was asked for, else it is thrown away. A language whose text
+ *  was written, filled in or changed since keeps that text. Returns the lines, and which languages were filled: nobody has
+ *  read those yet, whatever was approved before. */
+export function withTranslation(lines, source, task, words) {
+  const now = lines && askedOf(lines, source, task.to), same = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  if (!now || !same(now.source, task.of.source)) return { lines, filled: [], left: [...task.to] }
+  const filled = task.to.filter(c => same(now.texts[c], task.of.texts[c]) && words[c]?.length === lines.length)
+  return { filled, left: task.to.filter(c => !filled.includes(c)), lines: filled.length ? lines.map((l, i) => ({ ...l, text: { ...l.text, ...Object.fromEntries(filled.map(c => [c, words[c][i]])) } })) : lines }
+}
+let signOuts = 0                                                   // a page from before a sign-out never writes again, however late
 export function voiceDraft({ storage, owner, project, video }) {
+  const born = signOuts
   const key = DRAFT + [owner, project, video].join('.')
   return {
     read() { try { const d = JSON.parse(storage().getItem(key) ?? 'null'); return draftOk(d) ? d : null } catch { return null } },
     /** False: this browser keeps nothing, and the page says so. */
     works() { try { storage().setItem(key + '.try', '1'); storage().removeItem(key + '.try'); return true } catch { return false } },
-    write(d) { try { const text = JSON.stringify(d); if (text.length <= MAX_DRAFT) storage().setItem(key, text); else storage().removeItem(key) } catch { /* only this page then */ } },
+    write(d) { if (born !== signOuts) return; try { const text = JSON.stringify(d); if (text.length <= MAX_DRAFT) storage().setItem(key, text); else storage().removeItem(key) } catch { /* only this page then */ } },
     clear() { try { storage().removeItem(key) } catch { /* nothing was kept */ } },
   }
 }
-/** At sign-out: no text of anybody stays behind in this tab. */
+/** At a sign-out or another account: no text of anybody stays behind in this tab. */
 export function forgetDrafts(storage) {
+  signOuts++
   try { const s = storage(); for (const k of Array.from({ length: s.length }, (_, i) => s.key(i))) if (k?.startsWith(DRAFT)) s.removeItem(k) } catch { /* nothing was kept */ }
+}
+
+// ---- whose drafts this tab may hold
+/** ``saw(account)``: after every look at who is signed in (null: nobody). A reload always signs out of this page's memory, so
+ *  until somebody has signed in, the drafts wait; they stay only if it is the same account. Any later change, a sign-out
+ *  here (``left()``) or one in another tab clears everything in every tab. */
+export function draftGuard({ storage, channel = () => new BroadcastChannel('studio.sign-out') }) {
+  let last, line = null
+  const forget = () => forgetDrafts(storage)
+  const holder = who => { try { if (who) storage().setItem(DRAFT_OF, who); else storage().removeItem(DRAFT_OF) } catch { /* nothing is kept */ } }
+  const held = () => { try { return storage().getItem(DRAFT_OF) } catch { return null } }
+  const tell = () => { try { line?.postMessage('signed-out') } catch { /* closed */ } }
+  // another tab signed out: whoever is still signed in here goes on, but what was kept is gone, and nothing old writes again
+  try { line = channel(); line.onmessage = () => { forget(); holder(last ?? null) } } catch { /* this tab only then */ }
+  return {
+    saw(who) {
+      if (who === last || (last === undefined && !who)) return
+      if (last === undefined ? held() !== who : true) forget()
+      if (last) tell()
+      last = who
+      holder(who)
+    },
+    left() { forget(); holder(null); last = null; tell() },
+    close() { try { line?.close() } catch { /* closed */ } },
+  }
 }
 
 // ---- the logo: times from shots

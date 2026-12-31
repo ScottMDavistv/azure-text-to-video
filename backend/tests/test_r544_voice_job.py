@@ -55,7 +55,43 @@ def test_trimming_takes_silence_only():
     assert out == data[first - sound.HEAD:end + sound.TAIL] and heard(sound.raw(out)) == end - first
     short = sound.samples(tone(0.5))
     assert heard(sound.trimmed(sound.raw(short))) == heard(sound.raw(short))
-    assert refused(sound.trimmed, sound.raw(array("h", [40, -40] * RATE)))[0] == "speech_refused"
+    assert refused(sound.trimmed, sound.raw(array("h", [4, -4] * RATE)))[0] == "speech_refused"
+
+
+def quiet(seconds, loud=40):
+    return array("h", [int(loud * math.sin(2 * math.pi * 900 * i / RATE)) for i in range(int(seconds * RATE))])
+
+
+@pytest.mark.parametrize("room", [0, 15])
+@pytest.mark.parametrize("speed", [1.0, 1.005, 1.02, 1.04, 1.06, 1.08])
+def test_a_quiet_last_sound_after_a_pause_is_still_there(speed, room, tmp_path):
+    """A last consonant is easily 45 dB quieter than the vowel before it, and a studio has a tone of its own."""
+    for seed in range(4):
+        rnd = random.Random(seed)
+        words = sound.samples(spoken(1 + seed, before=0.1, after=0.12 + seed / 10, seed=seed)) + quiet(0.05)
+        whole = array("h", [v + rnd.randint(-room, room) for v in words + array("h", bytes(2 * int(0.6 * RATE)))])
+        data = sound.trimmed(sound.raw(whole))
+        kept, lead = sound.samples(data), 0 if room else int(0.1 * RATE) - sound.HEAD                  # with a room's tone nothing is taken away
+        near = lambda values, at: max(map(abs, values[max(0, int(at) - RATE // 20):int(at) + RATE // 10]))     # noqa: E731
+        at = len(words) - RATE // 20 - lead - 30 * (not room)
+        assert near(kept, at) >= 39 - room
+        out = sound.faster(data, speed, root=tmp_path, deadline=time.monotonic() + 60)
+        assert out is not None and near(sound.samples(out), at / speed) >= 30
+
+
+def test_a_sentence_whose_last_sound_is_lost_by_the_tool_is_not_used(tmp_path, monkeypatch):
+    """The end is measured before silence is added: the right length alone proves nothing."""
+    data = sound.trimmed(sound.raw(sound.samples(spoken(2, after=0.03)) + quiet(0.04, 60) + array("h", bytes(RATE))))
+    real = fm._run
+
+    def cut(args, *, root, deadline):
+        real(args, root=root, deadline=deadline)
+        out = sound.samples((root / "fast.raw").read_bytes())
+        end = sound._heard(out)[1]
+        (root / "fast.raw").write_bytes(sound.raw(out[:end - RATE // 25] + array("h", bytes(2 * (len(out) - end + RATE // 25)))))
+    assert sound.faster(data, 1.05, root=tmp_path, deadline=time.monotonic() + 60) is not None
+    monkeypatch.setattr(fm, "_run", cut)
+    assert sound.faster(data, 1.05, root=tmp_path, deadline=time.monotonic() + 60) is None
 
 
 def test_a_line_that_cannot_be_spoken_faster_is_named_and_not_a_failure_of_the_job():
@@ -72,26 +108,58 @@ def test_pauses_are_longer_only_where_the_shot_has_room_for_them():
     assert gap(lay((1, "a"), (None, "b"), shots=[5, 5], lengths=[[RATE, RATE], [RATE]])[0][0]) == voice.PAUSE      # the next line may need that time
 
 
-def test_a_whole_voice_over_with_the_silence_of_real_voices_is_made(studio, capfd):  # noqa: F811
-    """As on Dec 31: lines a little too long for their shot, in more than one language."""
-    st, real = studio, studio.azure.services
-    shots = [s for s in _shots(st)]
+FIVE = ("en", "fr", "de", "es", "ar")
+LONG = script(*((n, {c: f"{c} line {n}." for c in FIVE}) for n in (1, 2)))
+
+
+def _speaks(st, seconds):
+    """Every sentence takes ``seconds`` times its shot, with the silence of real voices. Returns the calls."""
+    real, calls, shots = st.azure.services, [], _shots(st)
 
     class Real:
         def __init__(self, inner):
-            self.inner, self.n = inner, 0
+            self.inner = inner
 
         def speak(self, words, language, name):
             self.inner.speak(words, language, name)
-            self.n += 1
-            return spoken((shots[0] - 0.2 - 0.17) * 1.05, seed=self.n)                 # with its short edges about 4% more than the shot has
+            calls.append((language, words))
+            return spoken((shots[0] - 0.2 - 0.17) * seconds(language), seed=len(calls))
     st.azure.services = lambda meter: Real(real(meter))
-    name = keep(st, TEXT).json()["script"]
-    doc = ask(st, "voice", voice=voiced(name, "en", "fr"))
+    return calls
+
+
+def _five(st):
+    doc = ask(st, "voice", voice=voiced(keep(st, LONG).json()["script"], *FIVE))
     assert st.approve(doc, st.preview(doc).json()).status_code == 202
-    report = run(st)[1]
+    return run(st)[1]
+
+
+@pytest.fixture
+def rich(monkeypatch, studio):  # noqa: F811
+    for k in ("STUDIO_FINISHING_PREVIEW_MICRO", "STUDIO_FINISHING_DAILY_MICRO"):
+        studio.env[k] = "50000000"
+        monkeypatch.setenv(k, "50000000")
+    return studio
+
+
+def test_a_whole_voice_over_in_five_languages_with_the_silence_of_real_voices_is_made(rich):
+    """As on Dec 31: every line about 4% too long for its shot, in every language."""
+    st = rich
+    calls = _speaks(st, lambda language: 1.05)
+    report = _five(st)
     assert (report["state"], report["kind"]) == ("ready", "voice"), report
-    assert [f["name"] for f in st.get(f"film-versions/{vid(1)}").json()["files"]][0] == "voice-en.mp4"
+    assert {f["name"] for f in st.get(f"film-versions/{vid(1)}").json()["files"] if f["name"].endswith("mp4")} == {f"voice-{c}.mp4" for c in FIVE} and len(calls) == len(set(calls)) == 10
+
+
+def test_a_line_that_is_really_too_long_stores_nothing_and_asks_no_voice_again(rich):
+    st = rich
+    films = {k: (v["etag"], v["path"].read_bytes()) for k, v in st.s.container.objects.items()}
+    calls = _speaks(st, lambda language: 1.2 if language == "de" else 1.05)
+    report = _five(st)
+    assert (report["state"], report["reason"]) == ("failed", "line_too_long"), report
+    v = st.get(f"film-versions/{vid(1)}").json()
+    assert not v["files"] and not [k for k in st.outputs.objects if vid(1) in k] and "de" in str(v) and st.queue.rows == []
+    assert len(calls) == len(set(calls)) == 10 and {k: (v["etag"], v["path"].read_bytes()) for k, v in st.s.container.objects.items()} == films
 
 
 def _shots(st):
@@ -167,19 +235,19 @@ def test_what_arrives_during_a_run_takes_its_place_and_what_is_left_goes_back_at
     real, order = job.one_message, []
 
     def slow(queue, store, limits, message, **kw):
-        order.append((message.content, kw["ends"] is None))
+        order.append((message.content, kw["ends"]))
         now["t"] += 350
         if len(order) == 1:
             words(st, 4)
             st.s.clock.t += timedelta(seconds=1)
-        kw["ends"] = None                                         # the job's own clock is synthetic here
+        kw["ends"], kw["clock"] = None, time.monotonic                                         # the times in it are real, this test's clock is not
         return real(queue, store, limits, message, **kw)
     monkeypatch.setattr(job, "one_message", slow)
     lines = []
     env = {**st.env, "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}
     code = job.every_message(st.queue, fv.Store(st.table), fv.Limits(env), lines.append, clock=lambda: now["t"],
                              films=st.s.container, uploads=st.s.images, outputs=st.outputs, services=st.azure.services)
-    assert code == 0 and order == [(vid(1), True), (vid(4), False)] and lines[-1] == {"left": 2}                 # 140 seconds are too few for another
+    assert code == 0 and order == [(vid(1), job.WORK_SECONDS), (vid(4), job.WORK_SECONDS)] and lines[-1] == {"left": 2}                 # 140 seconds are too few for another
     assert sorted(r["content"] for r in st.queue.rows) == [vid(2), vid(3)] and all(r["at"] <= st.s.clock() for r in st.queue.rows)
 
 
@@ -195,6 +263,76 @@ def test_a_later_message_that_ran_out_of_the_starts_time_is_tried_again_with_all
     act, report = job.handle(vid(1), store, limits, ends=time.monotonic() + 500, **parts)
     assert (report["state"], report["reason"]) == ("approved", "took_too_long") and act > 0
     assert job.handle(vid(1), store, limits, **parts)[1]["state"] == "failed"                                    # with a whole start's time it is final
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def _start(st, clock, **more):
+    lines = []
+    env = {**st.env, "STUDIO_REFERENCE_CONTAINER": "https://synthetic.blob.core.windows.net/references"}
+    job.every_message(st.queue, fv.Store(st.table), fv.Limits(env), lines.append, clock=clock,
+                      **{"films": st.s.container, "uploads": st.s.images, "outputs": st.outputs, "services": st.azure.services, **more})
+    return lines
+
+
+@pytest.mark.parametrize("slow", ["queue", "table"])
+def test_a_slow_look_at_the_queue_uses_the_same_time_and_costs_no_run(studio, monkeypatch, slow):  # noqa: F811
+    """No message, not even the first, starts with less time than its work may take, or gets a new end."""
+    st, clock = studio, Clock()
+    st.made(1)                                                       # a film: 600 of the 840 seconds must be left
+    before = {k: dict(v) for k, v in st.table.rows.items()}
+
+    def late(real):
+        def wrapped(*a, **k):
+            clock.t += 300
+            return real(*a, **k)
+        return wrapped
+    if slow == "queue":
+        monkeypatch.setattr(st.queue, "receive_messages", late(st.queue.receive_messages))
+    else:
+        monkeypatch.setattr(fv.Store, "about", late(fv.Store.about))
+    monkeypatch.setattr(job, "make", lambda *a, **k: pytest.fail("started too late"))
+    assert _start(st, clock) == [{"left": 1}]
+    assert {k: dict(v) for k, v in st.table.rows.items()} == before and [r["at"] <= st.s.clock() for r in st.queue.rows] == [True]
+
+
+def test_time_lost_inside_the_claim_is_seen_before_the_run_is_counted(studio, monkeypatch):  # noqa: F811
+    st, clock, real = studio, Clock(), fv.Store._budget
+    st.made(1)
+    before = {k: dict(v) for k, v in st.table.rows.items()}
+
+    def slow(self, project):
+        clock.t += 300
+        return real(self, project)
+    monkeypatch.setattr(fv.Store, "_budget", slow)
+    monkeypatch.setattr(job, "make", lambda *a, **k: pytest.fail("started too late"))
+    lines = _start(st, clock)
+    assert (lines[0]["state"], lines[0]["reason"], lines[1]) == ("waiting", "no_time_left", {"left": 1})
+    assert {k: dict(v) for k, v in st.table.rows.items()} == before
+
+
+def test_every_message_has_the_starts_one_end_and_nothing_is_paid_or_stored_after_it(studio, waits, monkeypatch):  # noqa: F811
+    st, clock, ends = studio, Clock(), []
+    words(st, 1)
+    words(st, 2)
+    st.s.clock.t += timedelta(seconds=1)
+
+    def make(version, *, deadline, mine, check, **_):  # noqa: F811
+        ends.append(deadline)
+        check()
+        clock.t += 400 if len(ends) == 1 else 450                   # the second one works past the end
+        mine()
+        return {"files": []}, None
+    monkeypatch.setattr(job, "make", make)
+    monkeypatch.setattr(fv.Store, "finish", lambda self, mine, state, **r: pytest.fail(state) if clock.t > job.WORK_SECONDS + job.LAST_SECONDS else True)
+    lines = _start(st, clock)
+    assert ends == [job.WORK_SECONDS] * 2 and lines[1]["reason"] == "took_too_long" and lines[1]["state"] == "approved"
 
 
 def test_one_broken_message_does_not_keep_the_others(studio, waits, monkeypatch):  # noqa: F811
@@ -225,7 +363,7 @@ def test_a_message_that_keeps_coming_back_ends_the_start():
         def update_message(self, m, *, visibility_timeout):
             self.put.append(visibility_timeout)
     q = Again()
-    store = SimpleNamespace(about=lambda v: ("words", False), claim=lambda v, limits: ("later", 1))
+    store = SimpleNamespace(about=lambda v: ("words", False), claim=lambda v, limits, in_time: ("later", 1))
     lines = []
     assert job.every_message(q, store, None, lines.append, films=None, uploads=None, outputs=None) == 0
     assert q.put == [1, 1, 1, 300] and [x["state"] for x in lines] == ["waiting"] * 3

@@ -33,8 +33,9 @@ SPARE_DISK = 64 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
 WORK_SECONDS = fv.RUN_SECONDS - 60                          # of one start; the deployment ends it at RUN_SECONDS
 AT_ONCE = 32                                                # Azure's most for one look at the queue
-# a start's first message has all its time. A later one starts only with this much left, and is tried again if that was not enough
-TIME_FOR = {"words": 180, "stills": 300, "film": 600, "voice": 600}
+LAST_SECONDS = 30                                           # past the working time, only for the last write of a result that is stored
+# a message starts only with this much left of the start's one fixed end, the first one too; a kind that could not be read needs the most
+TIME_FOR = {"words": 180, "stills": 300, "film": 600, "voice": 600, "unknown": 600, "invalid": 0}
 HELD_FOR = 6 * 3600                                         # a person must look; the alert for old messages says so
 
 
@@ -240,11 +241,15 @@ def _stored_bytes(outputs, version):
         raise TryAgain("storage_unavailable") from None
 
 
-def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic, ends=None):
-    """(what to do with the message: "delete" or seconds to wait, report). ``ends``: when this start must be done; None:
-    the version has a start's whole time."""
+def handle(version_id, store, limits, *, films, uploads, outputs, services=None, first=False, clock=time.monotonic, ends=None, need=0):
+    """(what to do with the message: "delete" or seconds to wait, report). ``ends``: the start's one fixed end, for every
+    message the same; None: a start that begins now. ``need``: the time that must be left when a run is counted."""
     began, step = clock(), {}                                      # before the claim: the lease can only end later than this says
-    what, version = store.claim(version_id, limits)
+    ends = began + WORK_SECONDS if ends is None else ends
+    whole = ends - began >= WORK_SECONDS - 60                      # False: others used a part of this start before
+    what, version = store.claim(version_id, limits, lambda: ends - clock() >= need)
+    if what == "late":                                             # nothing was counted: another start has the time for it
+        return 0, {"state": "waiting", "reason": "no_time_left"}
     if what == "drop":
         return "delete", {"state": "final"}
     if what == "later":                                            # the approval usually follows its message within a second
@@ -258,9 +263,11 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
         except TryAgain as again:
             return 300, {"state": "approved", "reason": str(again)}
     else:
-        def check():
+        def check(more=0):                                         # before every paid call, every stored file and the last write
             if store.stopped_for(version):
                 raise TryAgain("services_stopped")
+            if clock() >= ends + more:                             # asked last: the reading above may have been slow
+                raise fm.MediaRefused("took_too_long")
 
         def mine():
             check()
@@ -268,11 +275,13 @@ def handle(version_id, store, limits, *, films, uploads, outputs, services=None,
         try:
             try:
                 check()
-                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=min(began + WORK_SECONDS, ends or began + WORK_SECONDS),
+                receipt, notes = make(version, films=films, uploads=uploads, outputs=outputs, deadline=ends,
                                       mine=mine, services=services, check=check)
-                store.finish(version, fv.READY, receipt=receipt, notes=notes, used=_stored_bytes(outputs, version))
+                used = _stored_bytes(outputs, version)
+                check(LAST_SECONDS)
+                store.finish(version, fv.READY, receipt=receipt, notes=notes, used=used)
             except (fm.MediaRefused, fl.LogoRefused, voice.VoiceRefused) as refused:
-                if str(refused) == "took_too_long" and ends is not None:
+                if str(refused) == "took_too_long" and not whole:
                     raise TryAgain("took_too_long") from None      # it had only what others left of this start
                 step = {"step": refused.step} if getattr(refused, "step", None) else {}
                 lines = getattr(refused, "where", {}).get("lines")
@@ -297,12 +306,12 @@ def _known(content):
         return False
 
 
-def one_message(queue, store, limits, message, *, ends=None, **containers):
+def one_message(queue, store, limits, message, *, ends=None, need=0, clock=time.monotonic, **containers):
     """One received message. Returns the exit code and a report without private content."""
     if not _known(message.content):
         queue.delete_message(message)
         return 2, {"refused": "message_invalid"}
-    act, report = handle(message.content, store, limits, first=message.dequeue_count == 1, ends=ends, **containers)
+    act, report = handle(message.content, store, limits, first=message.dequeue_count == 1, ends=ends, need=need, clock=clock, **containers)
     if act == "delete":
         queue.delete_message(message)
     else:
@@ -318,19 +327,24 @@ def _put_back(queue, message):
         pass                                                        # it comes back by itself when its hidden time is over
 
 
-def every_message(queue, store, limits, say, *, clock=time.monotonic, **containers):
+def every_message(queue, store, limits, say, *, clock=time.monotonic, ends=None, **containers):
     """What waits, one after the other, until nothing is left or there is too little time for the next one. The queue is
     looked at again before each, so what arrives meanwhile takes its place too. A message that this start does not get
-    to goes back at once; if the start dies, all of its messages come back by themselves. Returns the exit code."""
-    ends, held, tried, worst = clock() + WORK_SECONDS, [], {}, 0
+    to goes back at once; if the start dies, all of its messages come back by themselves. ``ends``: this start's one fixed
+    end. Looking at the queue uses it up too, and no message gets a new one. Returns the exit code."""
+    ends, held, tried, worst = clock() + WORK_SECONDS if ends is None else ends, [], {}, 0
     try:
         while True:
             if len(held) < AT_ONCE:
                 n = AT_ONCE - len(held)
-                held += [(m, store.about(m.content) if _known(m.content) else ("invalid", False)) for m in
-                         queue.receive_messages(messages_per_page=n, max_messages=n, visibility_timeout=int(fv.LEASE.total_seconds()))]
+                for m in queue.receive_messages(messages_per_page=n, max_messages=n, visibility_timeout=int(fv.LEASE.total_seconds())):
+                    held.append((m, ("unknown", False)))            # held first: whatever happens now, it goes back
+                    if not _known(m.content):
+                        held[-1] = (m, ("invalid", False))
+                    elif ends - clock() >= TIME_FOR["words"]:       # no reading that nobody has time to use
+                        held[-1] = (m, store.about(m.content))
             left = ends - clock()
-            ready = [x for x in held if not tried or left >= TIME_FOR.get(x[1][0], 60)]
+            ready = [x for x in held if left >= TIME_FOR[x[1][0]]]
             if not ready:
                 break
             message, (kind, _) = chosen = min(ready, key=lambda x: x[1][1])        # the first that someone waits for, else the first
@@ -339,16 +353,16 @@ def every_message(queue, store, limits, say, *, clock=time.monotonic, **containe
             if tried[message.content] > 3:                          # it keeps coming back: another start looks at it
                 queue.update_message(message, visibility_timeout=300)
                 continue
-            code, report = one_message(queue, store, limits, message, ends=ends if sum(tried.values()) > 1 else None, **containers)
+            code, report = one_message(queue, store, limits, message, ends=ends, need=TIME_FOR[kind], clock=clock, **containers)
             worst = max(worst, code)
             say({"kind": kind, "seconds": round(clock() - began), **report})
     finally:
         for message, _ in held:
             _put_back(queue, message)
-    if not tried:
-        say({"idle": True})
-    elif held:
+    if held:
         say({"left": len(held)})
+    elif not tried:
+        say({"idle": True})
     return worst
 
 
@@ -386,6 +400,7 @@ def _production(env):
 
 
 def main(*, env=None, deps=None, out=sys.stdout):
+    ends = time.monotonic() + WORK_SECONDS                          # before anything else: signing in and reading count too
     env = os.environ if env is None else env
     say = lambda doc: out.write(json.dumps({"job": "finishing", "at": datetime.now(timezone.utc).isoformat(), **doc}, sort_keys=True) + "\n")  # noqa: E731
     try:
@@ -395,7 +410,7 @@ def main(*, env=None, deps=None, out=sys.stdout):
         return 3
     try:
         queue, store, containers = deps if deps is not None else _production(env)
-        return every_message(queue, store, limits, say, **containers)
+        return every_message(queue, store, limits, say, ends=ends, **containers)
     except Exception as exc:                                        # its type only: the message stays and comes back
         say({"held": type(exc).__name__})
         return 5

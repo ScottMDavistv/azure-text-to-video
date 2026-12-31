@@ -103,6 +103,21 @@ def main():
             assert "Welcome to the beach." in page.get_by_role("textbox", name="Script").input_value()
             expect(page.get_by_label("Arabic, line 1")).to_have_value("[ar] Welcome to the beach.", timeout=90000)
             expect(note).to_have_count(0)
+            page.get_by_label("French", exact=True).check()                                                # a translation is ready, but its text cannot be fetched
+            page.route("**/film-versions/*/words", lambda route: route.abort())
+            page.get_by_role("button", name="Translate", exact=True).click()
+            expect(page.get_by_role("alert")).to_be_visible(timeout=90000)
+            fill = page.get_by_label("Fill in translations from a file")                                    # so the owner fills in and approves other words
+            fill.set_input_files({"name": "f.txt", "mimeType": "text/plain", "buffer": "French\nLine 1: Mon texte.\nLine 2: Le mien aussi.\n".encode()})
+            page.get_by_role("button", name="Approve the French translation").click()
+            page.unroute("**/film-versions/*/words")
+            go(page, "Watch a video")
+            go(page, "Add a voice-over")
+            expect(page.get_by_text("An older translation arrived and was not used for French")).to_be_visible(timeout=60000)
+            expect(page.get_by_label("French, line 1")).to_have_value("Mon texte.")                         # what was approved is what stands there
+            expect(page.get_by_label("French, line 2")).to_have_value("Le mien aussi.")
+            expect(page.get_by_role("button", name="Approve the French translation")).to_have_count(0)
+            page.get_by_label("French", exact=True).uncheck()
             fill = page.get_by_label("Fill in translations from a file")                                    # 5.4.4: one file fills every language
             fill.set_input_files({"name": "t.txt", "mimeType": "text/plain", "buffer": "German\nLine 1: Hallo.\n".encode()})
             expect(page.get_by_role("alert")).to_contain_text("German: no text for")
@@ -233,6 +248,21 @@ def main():
                     if width == 390:
                         picture(page, "narrow-" + name.replace(" ", "-").lower())
             assert len(page.approvals) == 1 and page.problems == [], (page.approvals, page.problems)       # nothing was sent to Fal again
+            drafts = "() => Object.keys(sessionStorage).filter(k => k.startsWith('studio.voice-draft.')).length"
+            assert page.evaluate(drafts) == 1
+            page.reload()                                                                                  # a reload forgets who is signed in, not the draft
+            page.get_by_role("button", name="Sign in with Microsoft").click()
+            expect(page.get_by_role("button", name="Sign out")).to_be_visible()
+            assert page.evaluate(drafts) == 1
+            other = page.context.new_page()
+            other.goto(origin)
+            expect(other.get_by_role("button", name="Sign in with Microsoft")).to_be_visible()
+            other.evaluate("() => sessionStorage.setItem('studio.voice-draft.a.b.c', '{}')")
+            other.wait_for_timeout(1500)
+            assert other.evaluate(drafts) == 1
+            page.get_by_role("button", name="Sign out").click()
+            page.wait_for_timeout(1000)
+            assert page.evaluate(drafts) == 0 and other.evaluate(drafts) == 0                               # signed out in one tab: gone in both
             page.context.close()
 
             fresh = base.open_long_video(browser, origin)                                                 # another browser: the past is not downloaded
